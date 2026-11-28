@@ -60,7 +60,7 @@ pub fn names_now() -> Vec<&'static str> {
     LEVELS.iter().map(|l| l.name).collect()
 }
 
-/// A level's earlier name and its name now. The earlier name is read and never written: a save or a pre-packed repo made before v0.36.0 carries
+/// A level's earlier name and its name now. The earlier name is read and never written: a save or a pre-packed repo made before v0.35.1 carries
 /// it in its manifest and its name, and a command line may still give it.
 pub const FORMER: [(&str, &str); 1] = [("swift", "linnet")];
 
