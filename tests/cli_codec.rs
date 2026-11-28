@@ -5,7 +5,7 @@ use std::fs;
 use std::process::Command;
 
 fn glyd(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_glyd")).current_dir(dir).env("GLYD_FORWARDED", "").args(args).output().unwrap()
+    Command::new(env!("CARGO_BIN_EXE_glyd")).current_dir(dir).args(args).output().unwrap()
 }
 
 #[test]

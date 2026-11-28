@@ -273,17 +273,14 @@ pub fn no_code_for(gpu: &Gpu) -> String {
     )
 }
 
-/// The way out of `no_code_for`: a build for this GPU, or vLLM.
+/// The way out of `no_code_for`: a build of the engine for this GPU.
 pub fn no_code_fix(gpu: &Gpu) -> String {
     let arch = format!("{}{}", gpu.cc.0, gpu.cc.1);
-    machine::instead(
-        &format!("Build the engine for this GPU (GLYD_ENGINE_ARCHS={arch} cargo build --release -p glyd-engine, CUDA toolkit 13), or use the vLLM-based glyd"),
-        &format!("Build the engine for this GPU (GLYD_ENGINE_ARCHS={arch} cargo build --release -p glyd-engine, CUDA toolkit 13): {}", machine::FULL_TOOL),
-    )
+    format!("Build the engine for this GPU: GLYD_ENGINE_ARCHS={arch} cargo build --release -p glyd-engine (CUDA toolkit 13)")
 }
 
 /// An error from loading the engine in words (memory, a driver too old for the kernels), by its kind and the status of the call that failed (`ffi::Error`: "cuMemAlloc: out of memory (2)" is
-/// the call, the driver's text and its status). Whatever it is, the engine is not the only way to run the model: status 3.
+/// the call, the driver's text and its status). Whatever it is, it is a status 3: the engine cannot run the model here.
 fn engine_refusal(e: crate::ffi::Error, name: &str, fit: &LoadPlan, gpu: &Gpu) -> Refusal {
     let status = e.status();
     if e.out_of_memory() {
@@ -304,10 +301,7 @@ fn engine_refusal(e: crate::ffi::Error, name: &str, fit: &LoadPlan, gpu: &Gpu) -
         let series = machine::driver_series(machine::driver_min(gpu.cc));
         return Refusal::unsupported(
             format!("the GPU's driver cannot run the engine's kernels ({})", e.msg),
-            machine::instead(
-                &format!("Update the NVIDIA driver (the engine's kernels need {need}), or use the vLLM-based glyd"),
-                &format!("Update the NVIDIA driver to {series} or newer: on Ubuntu `sudo apt install nvidia-driver-{series}` and reboot, elsewhere the installer at https://www.nvidia.com/drivers"),
-            ),
+            format!("Update the NVIDIA driver to {series} or newer (the engine's kernels need {need}): on Ubuntu `sudo apt install nvidia-driver-{series}` and reboot, elsewhere the installer at https://www.nvidia.com/drivers"),
         );
     }
     cannot(e.msg)
@@ -327,9 +321,9 @@ fn dense_lacks(d: &crate::runtime::describe::Described) -> Option<&'static str> 
     })
 }
 
-/// What to do with a model the engine does not run (yet): vLLM runs it where it is installed, else the whole tool does.
+/// What to do with a model the engine does not run (yet): another model, and how to tell which run.
 pub(crate) fn unrun_fix() -> String {
-    machine::instead("Run it with the vLLM-based glyd, which is installed here", &format!("The engine does not run it yet: {}", machine::FULL_TOOL))
+    machine::ANOTHER_MODEL.to_string()
 }
 
 /// A model's config.json against what the description executor runs of its kind, with no file read but the config. A plain dense decoder (`dynamic::dense::is_dense`)
@@ -457,7 +451,7 @@ fn prepare(a: &Args, ui: &RefCell<Ui>) -> Done<PathBuf> {
         return Ok(dir);
     }
     let (gpu, gpus) = gpus_pick()?;
-    if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH, true, machine::ANY_FAMILY) {
+    if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
     }
     let (dir, packed, layout) = level_dir(&a, &model, layout_for(&model, layout), &gpu, &gpus, ui)?;
@@ -1353,7 +1347,7 @@ fn load_lossy(
     }
     let name = short_name(&model);
     let (gpu, gpus) = gpus_pick()?;
-    if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH, true, machine::ANY_FAMILY) {
+    if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
     }
     // (the directory made ready, as `glyd prepare` makes it: downloaded, packed once)
@@ -1575,7 +1569,7 @@ fn dynamic_gpus() -> Done<(Vec<Gpu>, Gpu)> {
         .first()
         .cloned()
         .ok_or_else(|| Refusal::unsupported("the driver shows no GPU of the Ampere generation or newer", "Check that nvidia-smi shows it"))?;
-    if let Some(r) = machine::gpu_refusal(&first, std::env::consts::ARCH, true, machine::ANY_FAMILY) {
+    if let Some(r) = machine::gpu_refusal(&first, std::env::consts::ARCH) {
         return Err(r);
     }
     Ok((gpus, first))
@@ -2123,7 +2117,7 @@ fn check(a: &Args, ui: &RefCell<Ui>) -> Done<String> {
         // the GPU a run would use and its driver, with no model
         (None, _) => {
             let gpu = gpu_pick()?;
-            if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH, true, machine::ANY_FAMILY) {
+            if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
                 return Err(r);
             }
             Ok(format!("{} ({} free)", gpu.name, gib(gpu.free)))
@@ -2131,8 +2125,7 @@ fn check(a: &Args, ui: &RefCell<Ui>) -> Done<String> {
     }
 }
 
-/// `preflight MODEL:kestrel` (or `:linnet`, or `--lossy`): the kind of model, the GPU and its driver (the list of GPUs measured against vLLM is not looked at: vLLM has no lossy levels), the memory, the disk a
-/// download takes.
+/// `preflight MODEL[:LEVEL]` (or `--lossy`): the kind of model, the GPU and its driver, the memory, the disk a download takes (a family of the dynamic route at its own levels: `check_dynamic`).
 fn check_lossy(a: &Args, model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<String> {
     match dynamic_family(model) {
         Some(family) if lossy_route(family, layout) => {}
@@ -2141,14 +2134,7 @@ fn check_lossy(a: &Args, model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<
     }
     let c = model_config(model)?;
     let (gpu, gpus) = gpus_pick()?;
-    // (a plain dense decoder at penguin goes to the engine by the measured list, `machine::GPUS`, where vLLM is here to run it otherwise: GLYD_ENGINE=1, passed on by glyd run
-    // and glyd serve, asks for the engine by name; every other path is the engine's whatever the list)
-    let dense = c.is_dense() && layout == Layout::Tiered;
-    let (asked, family) = match dense {
-        true => (machine::engine_chosen(std::env::var("GLYD_ENGINE_ASKED").is_ok_and(|v| v.trim() == "1")), machine::QWEN3),
-        false => (true, machine::ANY_FAMILY),
-    };
-    if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH, asked, family) {
+    if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
     }
     let plan = plan_level(a, model, layout, &c, None, &gpu, &gpus, v7_layout(model)?.map(|_| Path::new(model)))?;
@@ -2278,7 +2264,7 @@ pub fn verify(a: &Args) -> i32 {
 
 /// What `doctor` says of a driver below `machine::driver_min` (this build's kernels are CUDA 13's, and CUDA 12's where it has them): what it runs, what the engine needs and the exact update; None where it is new enough.
 pub fn driver_problem(g: &Gpu) -> Option<String> {
-    (g.driver < machine::driver_min(g.cc)).then(|| format!("too old: {}", machine::driver_fix(g.driver, g.cc, "run the model with vLLM")))
+    (g.driver < machine::driver_min(g.cc)).then(|| format!("too old: {}", machine::driver_fix(g.driver, g.cc)))
 }
 
 /// `glyd doctor [--json] [--bundle [FILE]]`: src/doctor.rs.
@@ -2642,7 +2628,7 @@ mod tests {
         }
         let other = supported("other", OTHER).unwrap_err();
         assert_eq!(other.code, 3);
-        assert_eq!(other.what, "other is a OtherForCausalLM model, which this engine has no description of yet");
+        assert_eq!(other.what, "other is a OtherForCausalLM model, which this engine does not support yet: it has no description of it");
         assert!(!other.what.contains("Qwen3") && !other.fix.contains("Qwen3 model") && !other.fix.contains("Qwen3-"), "{other:?}");
         assert_eq!(supported("x", "{}").unwrap_err().code, 3);
         assert_eq!(short_name("google/gemma-4-12B-it"), "gemma-4-12B-it");
@@ -2693,7 +2679,7 @@ mod tests {
         let ui = RefCell::new(Ui::silent());
         let other = dir_with("prepare-other", OTHER);
         let r = prepare(&args(&["prepare", other.to_str().unwrap()]), &ui).unwrap_err();
-        assert!(r.code == CANNOT && r.what.contains("is a OtherForCausalLM model, which this engine has no description of yet"), "{r}");
+        assert!(r.code == CANNOT && r.what.contains("is a OtherForCausalLM model, which this engine does not support yet: it has no description of it"), "{r}");
         let g = fixture_dir("prepare-g4", "gemma4_12b_config.json");
         let gp = g.to_str().unwrap();
         let r = prepare(&args(&["prepare", &format!("{gp}:hummingbird")]), &ui).unwrap_err();
@@ -2795,7 +2781,10 @@ mod tests {
         let l = dir_with("supports-llama", OTHER);
         for tag in ["", ":kestrel"] {
             let e = supports_check(&format!("{}{tag}", l.to_str().unwrap()), false).unwrap_err();
-            assert!(e.code == 3 && e.what.contains("is a OtherForCausalLM model, which this engine has no description of yet"), "{e:?}");
+            assert!(
+                e.code == 3 && e.what.contains("is a OtherForCausalLM model, which this engine does not support yet: it has no description of it"),
+                "{e:?}"
+            );
         }
         // a model that cannot be read is "not told", whatever the level
         assert_eq!(supports_check("/nonexistent/model:kestrel", false).unwrap_err().code, 1);
@@ -2840,7 +2829,7 @@ mod tests {
 
     /// A level is the tag after the model's last ':' when that is all ASCII letters, in any case, and it comes off; --lossy is kestrel; a name that is no level, and --lossy with another level, are
     /// refused (status 1); a model with no tag (a Hub name, a path whose text after a ':' has a '/' or more) is as it is.
-    /// The Hub repo of a model at a level is `glyd/NAME-LEVEL` (glyd-gpu-py's test_engine_packed.py pins the same examples), and a pre-packed repo's own name is its level.
+    /// The Hub repo of a model at a level is `glyd/NAME-LEVEL`, and a pre-packed repo's own name is its level.
     #[test]
     fn a_pre_packed_repo_is_named_by_its_model_and_level() {
         for (model, level, repo) in [

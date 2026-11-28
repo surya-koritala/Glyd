@@ -466,8 +466,8 @@ jobs:
 
   engine:
     # glyd-engine (glyd-engine/) as a development build (the default features; the release build is the next job): its host-side tests, with no nvcc (the crate
-    # is built without its kernels); and the Rust glyd's hand-off of glyd run and glyd serve to the engine or the Python tool.
-    name: The Rust engine (tests, the Rust glyd's hand-off)
+    # is built without its kernels); and the Rust glyd's routing of glyd run and glyd serve to the engine.
+    name: The Rust engine (tests, the Rust glyd's routing)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
@@ -499,8 +499,8 @@ jobs:
       # logits against the digest recorded for it in glyd-engine/tests/packs; the unit test above holds the same, this prints a line for each format)
       - name: Every pack format loads to its recorded logits on the CPU (src/packcheck.rs)
         run: cargo run --profile ci -q -p glyd-engine -- packcheck
-      - name: The Rust glyd's hand-off (the engine, the Python tool, GLYD_ENGINE=0)
-        run: cargo test --profile ci -p glyd --test cli_python_tool
+      - name: The Rust glyd's routing of the model commands to the engine
+        run: cargo test --profile ci -p glyd --test cli_engine_program
 
   # The engine's release build (--no-default-features), in a job of its own so that the two builds of the crate run side by side.
   engine-release:

@@ -3,7 +3,7 @@
 #![cfg(all(unix, feature = "engine", feature = "deflate"))]
 
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -60,27 +60,6 @@ fn a_link_named_glyd_engine_is_the_engines_old_command_line() {
     let o = run(&d.join("glyd-engine"), &[], &d, &[]);
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o.stderr).contains("usage: glyd-engine run MODEL"), "{}", text(&o.stderr));
-}
-
-#[test]
-fn with_the_python_tool_the_link_beside_is_the_engine_it_is_told_about() {
-    let d = install("tool");
-    let bin = d.join("pybin");
-    fs::create_dir_all(&bin).unwrap();
-    let tool = bin.join("glyd");
-    fs::write(&tool, "#!/bin/sh\n# from glyd.cli import main\necho \"python glyd: engine=$GLYD_ENGINE args=$*\"\n").unwrap();
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = bin.display().to_string();
-    let go = |home: &Path| {
-        let mut c = Command::new(d.join("glyd"));
-        c.args(["run", "m"]).env_clear().env("PATH", &path).env("HOME", home);
-        text(&c.output().unwrap().stdout)
-    };
-    // no glyd-engine beside: the tool is told of none (its own package has an engine, or vLLM runs it)
-    assert_eq!(go(&d).trim(), "python glyd: engine= args=run m");
-    // the link beside is the engine the tool starts (as its child: its name makes it the engine's command line)
-    symlink("glyd", d.join("glyd-engine")).unwrap();
-    assert_eq!(go(&d).trim(), format!("python glyd: engine={} args=run m", d.join("glyd-engine").display()));
 }
 
 #[test]

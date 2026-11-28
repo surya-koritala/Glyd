@@ -145,14 +145,6 @@ mod tests {
         }
     }
 
-    /// The engine's copy of the corpus is the plugin's (where the plugin's file is beside it).
-    #[test]
-    fn the_corpus_is_the_plugins() {
-        if let Ok(t) = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../glyd-gpu-py/glyd_gpu/kvcorpus.bin")) {
-            assert!(t == include_bytes!("../data/kvcorpus.bin"), "glyd-engine/data/kvcorpus.bin differs from glyd-gpu-py/glyd_gpu/kvcorpus.bin: copy it again");
-        }
-    }
-
     #[test]
     fn the_corpus_parses_as_the_plugin_reads_it() {
         let f = fixtures();

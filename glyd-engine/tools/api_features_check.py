@@ -15,7 +15,7 @@ What it checks, by feature (a line `ok` or `FAIL` for each, `SAME` or `DIFF` for
                sampling (GLYD_ENGINE_HOST_SAMPLING=1 on a development build: run this script against that server too)
   openwebui    the requests Open WebUI sends: a chat with its built-in tools offered (an ordinary answer), a question that asks for one, the follow-up after a tool's result, its title request
   other        stop_token_ids, min_tokens, include_stop_str_in_output, skip_special_tokens, echo, prompt as token ids and as a list, request_id, reasoning_effort, allowed_token_ids; fields that are not done refused in
-               words that name GLYD_ENGINE=0 (response_format and the guided_* fields are done: constrained_check.py)
+               words (response_format and the guided_* fields are done: constrained_check.py)
   loopback     (the engine, unless --no-guard) a Host that is not localhost, 127.0.0.1 or [::1] is 421, another site's Origin 403 and its preflight 403, the page's own origin and a program with none are answered; with
                --key the API is 401 without it, with a wrong one, with another scheme, and open for /health and the page
 """
@@ -322,7 +322,7 @@ def other(eng, ref):
         ("prompt_logprobs", dict(prompt_logprobs=1)),
     ):
         st, msg = eng.refused("/v1/chat/completions", dict(messages=msgs, **body))
-        check(f"[engine] {what}: refused in words that name the way to vLLM", st == 400 and "not supported" in msg and "GLYD_ENGINE=0" in msg, msg)
+        check(f"[engine] {what}: refused in words, not ignored", st == 400 and "not supported" in msg, msg)
 
 
 def openwebui(eng, ref):

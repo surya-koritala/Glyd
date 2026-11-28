@@ -158,7 +158,7 @@ pub fn draft_repo(model: &str) -> Option<String> {
     name.to_ascii_lowercase().starts_with("gemma-4-").then(|| format!("google/{name}-assistant"))
 }
 
-/// A model's Hub name and the shorter one its pre-packed repos have (glyd-gpu-py's engine.REPO_NAMES is the same table).
+/// A model's Hub name and the shorter one its pre-packed repos have.
 /// Gemma 4: the instruction-tuned model is the plain name (its wren packed from Google's QAT checkpoint), the base model "-base".
 const REPO_NAMES: [(&str, &str); 7] = [
     ("NVIDIA-Nemotron-3-Super-120B-A12B-BF16", "nemotron-3"),

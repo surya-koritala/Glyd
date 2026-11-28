@@ -5,7 +5,7 @@ use std::io::{IsTerminal, Write};
 use std::time::Instant;
 
 /// The exit status of a refusal that says this engine cannot run this model on this computer, before it is up (a model of another kind, a GPU or a driver it has not run on, a model that
-/// does not fit, a KV cache that refuses the model): the program that started it runs the model another way. Every other refusal is 1.
+/// does not fit, a KV cache that refuses the model): not supported here (`glyd supports MODEL` says it before anything is downloaded). Every other refusal is 1.
 pub const CANNOT: i32 = 3;
 
 /// The exit status of a server whose GPU's context was lost while it ran (a sticky device error, `ffi::Error::sticky`: an illegal address in a kernel, a launch that failed, the GPU gone):
