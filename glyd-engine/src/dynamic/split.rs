@@ -1016,9 +1016,6 @@ pub fn not_run(d: &crate::runtime::describe::Described) -> Option<&'static str> 
     }
     use crate::runtime::kinds::{Body, Ffn, Residual, Router, StreamsP};
     let blocks = || d.desc.blocks.iter().chain(d.desc.mtp.iter().flat_map(|h| h.blocks.iter()));
-    if blocks().any(|b| matches!(b.residual, Residual::Streams(StreamsP { eps_outside: true, .. }))) {
-        return Some(StreamsP::EPS_OUTSIDE_NOT_RUN);
-    }
     if blocks().any(|b| matches!(b.residual, Residual::Streams(StreamsP { apart: Some(_), .. }))) {
         return Some(StreamsP::APART_NOT_RUN);
     }
@@ -1342,22 +1339,33 @@ mod tests {
         let mut d = base.clone();
         d.extra.push(("out_hc_fn".into(), Source::Transposed("model.mhc_contract.hc_head_fn".into())));
         refused(&d, super::STORED_FORM_NOT_RUN);
-        // (the streams' norm with its epsilon outside the root: one block's is enough)
+        // (the streams' norm with its epsilon outside the root runs: the block's mix of them says so, and the others' do not)
         use crate::runtime::kinds::{Residual, StreamsP};
         let mut d = base.clone();
         let Residual::Streams(s) = &mut d.desc.blocks[5].residual else { panic!("no streams") };
         s.eps_outside = true;
-        refused(&d, StreamsP::EPS_OUTSIDE_NOT_RUN);
-        let Err(e) = crate::dynamic::lower::deepseek_v4(
-            &d,
-            vec![1],
-            4096,
-            &crate::dynamic::Stage::whole(43),
-            &crate::dynamic::deepseek_v4::V4Opts { exact8: true, f8_min: 16 << 20, ostack: true, sim: true, ctx: 4096 },
-        ) else {
-            panic!("lowered")
+        assert_eq!(super::not_run(&d), None);
+        assert!(super::loader(&d).is_ok());
+        let lowered = super::lowered_described(&d, 43, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let mixes = |l: usize| -> Vec<crate::dynamic::StreamsMix> {
+            lowered.layers[l].iter().filter_map(|op| if let crate::dynamic::Op::StreamsPre { mix, .. } = op { Some(*mix) } else { None }).collect()
         };
-        assert_eq!(e.msg, StreamsP::EPS_OUTSIDE_NOT_RUN);
+        assert!(matches!(mixes(2)[..], [crate::dynamic::StreamsMix::Hc { .. }, crate::dynamic::StreamsMix::HcOutside { .. }]), "{:?}", mixes(2));
+        assert!(mixes(1).iter().all(|m| matches!(m, crate::dynamic::StreamsMix::Hc { .. })));
+        // (and every block's, the hyper-head's too, where the model's streams are so; lagged streams' norm is the other form's alone, refused by its name)
+        let mut d = base.clone();
+        for b in d.desc.blocks.iter_mut() {
+            if let Residual::Streams(s) = &mut b.residual {
+                s.eps_outside = true;
+            }
+        }
+        let lowered = super::lowered_described(&d, 43, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(matches!(lowered.layers[42].last(), Some(crate::dynamic::Op::StreamsHead { mix: crate::dynamic::HeadMix::WeightedOutside(_), .. })));
+        let mut d = base.clone();
+        let Residual::Streams(s) = &mut d.desc.blocks[5].residual else { panic!("no streams") };
+        (s.eps_outside, s.lagged) = (true, true);
+        let e = super::lowered_described(&d, 43, 4096).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(StreamsP::EPS_OUTSIDE_NOT_RUN), "{e}");
         // (streams that do not mix with each other: one block's is enough, and the compressed layers' lowering asks each block's)
         let mut d = base.clone();
         let Residual::Streams(s) = &mut d.desc.blocks[5].residual else { panic!("no streams") };

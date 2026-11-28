@@ -472,6 +472,8 @@ pub enum StreamsMix {
     /// mHC (`Residual::Streams`): the mixing weights of S by the projection `f` (small, [24, 4 hidden]: fp32 where the rounding is `Once`, else bf16), `base` and
     /// `scale`, made doubly stochastic (the model's `hc`), and the collapse normed by the op's `norm` into H.
     Hc { f: usize, base: usize, scale: usize },
+    /// `Hc` of streams whose weightless norm has its epsilon outside the root (`StreamsP::eps_outside`, ERNIE's): 1 / (sqrt(mean x^2) + eps).
+    HcOutside { f: usize, base: usize, scale: usize },
     /// Lagged mHC (`StreamsP::lagged`): `Hc`'s weights made, the collapse by the previous lagged block's input weights (one-hot on stream 0 where `first`), this block's own kept for the
     /// next (kernels/residual.cu hc_lag).
     HcLagged { f: usize, base: usize, scale: usize, first: bool },
@@ -488,6 +490,8 @@ pub enum HeadMix {
     Mean,
     /// The hyper-head's weights of them (its projection, base and scale), then the final norm (`Collapse::Weighted`).
     Weighted([usize; 3]),
+    /// `Weighted`, the hyper-head's norm of the streams with its epsilon outside the root, as the model's streams' (`StreamsP::eps_outside`).
+    WeightedOutside([usize; 3]),
     /// The gated residuals' mix of them, normed a stream at a time by the op's `norm` (`Collapse::GatedMix`): `StreamsMix::Gated` with no inject.
     Gated { down: usize, up: usize },
     /// Lagged mHC's: weighed by the last lagged block's input weights, then the final norm (`Collapse::LastPre`).
@@ -1099,7 +1103,10 @@ fn read_f32(d: &ModelDesc) -> Vec<usize> {
         .flat_map(|op| match *op {
             Op::GdnDelta { a_log, .. } => vec![a_log],
             Op::KdaDelta { a_log, dt_bias, .. } => vec![a_log, dt_bias],
-            Op::StreamsPre { mix: StreamsMix::Hc { base, scale, .. } | StreamsMix::HcLagged { base, scale, .. }, .. } => vec![base, scale],
+            Op::StreamsPre {
+                mix: StreamsMix::Hc { base, scale, .. } | StreamsMix::HcOutside { base, scale, .. } | StreamsMix::HcLagged { base, scale, .. },
+                ..
+            } => vec![base, scale],
             _ => Vec::new(),
         })
         .collect()
@@ -3211,16 +3218,17 @@ impl Dyn {
             }
             Op::Moe(ref m) => self.moe(p, m, n),
             Op::Streams => self.kres.streams(s, p.slot(Slot::X), p.slot(Slot::S), nu, hid, p.d.streams()),
-            Op::StreamsPre { mix: StreamsMix::Hc { f, base, scale }, norm, round } => {
+            Op::StreamsPre { mix: mix @ (StreamsMix::Hc { f, base, scale } | StreamsMix::HcOutside { f, base, scale }), norm, round } => {
                 let (fp, bp, sp) = (p.small[f].ptr, p.small[base].ptr, p.small[scale].ptr);
                 let (h, nw, (hc_eps, iters)) = (p.slot(Slot::H), p.small[norm].ptr, p.d.hc);
-                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round)?;
+                let outside = matches!(mix, StreamsMix::HcOutside { .. });
+                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round, outside)?;
                 self.mark("hyper-connections")
             }
             Op::StreamsPre { mix: StreamsMix::HcLagged { f, base, scale, first }, norm, round } => {
                 let (fp, bp, sp) = (p.small[f].ptr, p.small[base].ptr, p.small[scale].ptr);
                 let (h, nw, (hc_eps, iters)) = (p.slot(Slot::H), p.small[norm].ptr, p.d.hc);
-                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round)?;
+                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round, false)?;
                 // (H again, from the previous lagged block's weights; this block's kept in Lag for the next)
                 self.kres.lag(s, p.slot(Slot::S), p.slot(Slot::Lag), self.hcp.ptr, nw, h, nu, hid, eps, (first, true), round)?;
                 self.mark("hyper-connections")
@@ -3246,8 +3254,12 @@ impl Dyn {
                 self.mark("gated residuals")
             }
             Op::StreamsHead { mix, norm, round } => {
-                let w = if let HeadMix::Weighted([f, b, sc]) = mix { Some((p.small[f].ptr, p.small[b].ptr, p.small[sc].ptr)) } else { None };
-                self.kres.head(s, p.slot(Slot::S), w, self.hc_part.ptr, p.small[norm].ptr, p.slot(Slot::H), nu, hid, (eps, p.d.hc.0), round)?;
+                let w = match mix {
+                    HeadMix::Weighted([f, b, sc]) | HeadMix::WeightedOutside([f, b, sc]) => Some((p.small[f].ptr, p.small[b].ptr, p.small[sc].ptr)),
+                    _ => None,
+                };
+                let outside = matches!(mix, HeadMix::WeightedOutside(_));
+                self.kres.head(s, p.slot(Slot::S), w, self.hc_part.ptr, p.small[norm].ptr, p.slot(Slot::H), nu, hid, (eps, p.d.hc.0), round, outside)?;
                 self.mark("hyper-connections")
             }
             Op::IdxMean { heads, dim, block, q_norm, k_norm, rope, keys, pools } => {
