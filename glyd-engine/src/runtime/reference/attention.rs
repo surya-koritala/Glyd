@@ -699,8 +699,10 @@ mod tests {
             }
             out
         };
-        let iq = prep("index_q", "index_q_norm", last);
-        let keys: Vec<Vec<f32>> = (0..=last).map(|t| prep("index_k", "index_k_norm", t)).collect();
+        // (the index query and keys as the release's readers hold them: bf16)
+        let b16 = |v: Vec<f32>| -> Vec<f32> { v.into_iter().map(crate::runtime::reference::bf16).collect() };
+        let iq = b16(prep("index_q", "index_q_norm", last));
+        let keys: Vec<Vec<f32>> = (0..=last).map(|t| b16(prep("index_k", "index_k_norm", t))).collect();
         assert_eq!(c.ikey, keys);
         let mut picks = Vec::new();
         for h in 0..2 {
