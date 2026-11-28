@@ -125,49 +125,12 @@ jobs:
           EOF
           python -m glyd_gpu fit Qwen/Qwen3.5-0.8B --gpu 16GB
 
-  # glyd[vllm]==V as a user installs it (no GPU on the runner): vLLM registers the plugin's quantization method from the
-  # entry point of the glyd-gpu wheel it brings, of this version. The plugin's tests run in glyd-gpu's own repository, against
-  # its wheels, before they are published.
-  vllm:
-    needs: [version, release-assets]  # (the release's files and wheels take over an hour after the release is published; release-assets waits for them)
-    runs-on: ubuntu-latest
-    timeout-minutes: 55
-    env:
-      V: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: "pip install glyd[vllm]==V (retry: PyPI can lag the release)"
-        run: |
-          set -e
-          ok=0
-          for i in $(seq 1 80); do
-            python -m pip install --quiet --no-cache-dir "glyd[vllm]==$V" && { ok=1; break; }
-            echo "glyd[vllm]==$V not resolvable yet on PyPI (attempt $i/80); retrying in 30s"
-            sleep 30
-          done
-          [ "$ok" = 1 ] || { echo "glyd[vllm]==$V never became installable from PyPI"; exit 1; }
-      - name: vLLM loads the plugin from glyd-gpu's entry point
-        run: |
-          python - <<'EOF'
-          import os
-          from vllm.plugins import load_general_plugins
-          load_general_plugins()
-          from vllm.model_executor.layers.quantization import get_quantization_config
-          import glyd_gpu
-          cfg = get_quantization_config("glyd")
-          assert cfg.__name__ == "GlydConfig" and cfg.__module__.startswith("glyd_gpu."), cfg
-          assert glyd_gpu.__version__ == os.environ["V"], (glyd_gpu.__version__, os.environ["V"])
-          print("vllm", __import__("vllm").__version__, "->", cfg.__module__, cfg.__name__, "of glyd-gpu", glyd_gpu.__version__)
-          EOF
-
   # scripts/install.sh from the release's own tag, as a user runs it, on a runner with no GPU: there is nothing for glyd run to run on,
   # so it installs the compression program (the release's tarball for the platform, its sha256 checked) and says what glyd run
   # needs. Then the program itself: its version, a file through it and back, and the answer of glyd run. The GPU path of the script
-  # (uv, glyd[vllm], the compiler stand-in) is run by gpu/vllm/acceptance.sh on a machine with a GPU.
+  # (the engine's tarball) is installer-gpu's, below.
   installer:
-    needs: [version, release-assets]  # (as vllm: after the release's files are up)
+    needs: [version, release-assets]  # (the release's files and wheels take over an hour after the release is published; release-assets waits for them)
     strategy:
       fail-fast: false
       matrix:

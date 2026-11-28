@@ -90,12 +90,6 @@
 |
 |[dependencies]
 |  version = "9.9.9"
---- IN glyd-gpu-py/glyd_gpu/__init__.py
-|__version__ = "0.36.0"
---- IN glyd-gpu-py/pyproject.toml
-|[project]
-|name = "glyd-gpu"
-|version = "0.36.0"
 --- IN glyd-gpu/Cargo.toml
 |[package]
 |name = "glyd-gpu"

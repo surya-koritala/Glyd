@@ -210,7 +210,7 @@ fn this_tree() {
         py::write(&root.join(FRAGMENTS).join(name), entry).unwrap();
     }
     let changed = bump(&root, &parse("9.9.9").unwrap(), day).unwrap(); // the release: the docs and the heading too, and changelog.d's two entries
-    assert_eq!(changed.len(), 16, "{changed:?}");
+    assert_eq!(changed.len(), 14, "{changed:?}");
     assert!(problems(&root, &parse("9.9.9").unwrap()).unwrap().is_empty());
     assert!(text(CHANGELOG).contains("## v9.9.9 — 2031-02-03\n\n- A thing.\n- Another thing.\n\n") && !text(CHANGELOG).contains("(Unreleased)"));
     assert_eq!(fragments(&root), Vec::<String>::new());

@@ -14,7 +14,7 @@
 //! pre-releases (X.Y.Zrc3, X.Y.Za1, X.Y.Zb2) exist here.
 //!
 //! What carries it: the four Cargo.toml (and glyd-store's dependency on glyd, and glyd's on glyd-engine), the four glyd entries in Cargo.lock, pyproject.toml (and its
-//! extras' pins of glyd-gpu), glyd/__init__.py, glyd-gpu-py's pyproject.toml and glyd_gpu/__init__.py and scripts/install.sh and scripts/install.ps1 (the release they
+//! extras' pins of glyd-gpu), glyd/__init__.py and scripts/install.sh and scripts/install.ps1 (the release they
 //! install), in every version. In a release (X.Y.Z) also ROADMAP.md and docs/index.html, where they name the current release, and CHANGELOG.md's heading
 //! (`## Unreleased` or `## vX.Y.Z (Unreleased)` becomes `## vX.Y.Z` with the date), with the entries waiting in changelog.d/ (one file per pull request) put under
 //! it, newest first, and their files removed. Formula/glyd.rb is not here: it needs the release's files to exist.
@@ -70,7 +70,7 @@ const CODE: &[Code] = &[
         1,
     ),
     code("glyd-gpu/Cargo.toml", false, CARGO_VERSION, &["version = \""], '"', "\"", 1),
-    code("glyd-engine/Cargo.toml", false, CARGO_VERSION, &["version = \""], '"', "\"", 1), // the engine ships in the glyd-gpu wheels, as glyd-engine's own version
+    code("glyd-engine/Cargo.toml", false, CARGO_VERSION, &["version = \""], '"', "\"", 1), // the engine ships in the release's engine tarballs and zip, as glyd-engine's own version
     code(
         "Cargo.lock",
         false,
@@ -85,8 +85,6 @@ const CODE: &[Code] = &[
     code("bindings/python/pyproject.toml", true, r#"^gpu = \["glyd-gpu\[gpu\]==(?P<v>[^"]+)"\]"#, &["gpu = [\"glyd-gpu[gpu]=="], '"', "\"]", 1),
     code("bindings/python/pyproject.toml", true, r#"^vllm = \["glyd-gpu\[vllm\]==(?P<v>[^"]+)"\]"#, &["vllm = [\"glyd-gpu[vllm]=="], '"', "\"]", 1),
     code("bindings/python/glyd/__init__.py", true, r#"^__version__ = "(?P<v>[^"]+)""#, &["__version__ = \""], '"', "\"", 1),
-    code("glyd-gpu-py/pyproject.toml", true, CARGO_VERSION, &["version = \""], '"', "\"", 1), // glyd-gpu: the same version as glyd
-    code("glyd-gpu-py/glyd_gpu/__init__.py", true, r#"^__version__ = "(?P<v>[^"]+)""#, &["__version__ = \""], '"', "\"", 1),
     // the release the installer pins
     code("scripts/install.sh", true, r#"^GLYD_VERSION="\$\{GLYD_VERSION:-(?P<v>[^}]+)\}""#, &["GLYD_VERSION=\"${GLYD_VERSION:-"], '}', "}\"", 1),
     // the Windows installer's pin

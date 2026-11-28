@@ -75,12 +75,6 @@
 |
 |[dependencies]
 |  version = "9.9.9"
---- IN glyd-gpu-py/glyd_gpu/__init__.py
-|__version__ = "0.36.0rc1"
---- IN glyd-gpu-py/pyproject.toml
-|[project]
-|name = "glyd-gpu"
-|version = "0.36.0rc1"
 --- IN glyd-gpu/Cargo.toml
 |[package]
 |name = "glyd-gpu"
@@ -116,8 +110,6 @@
 |  bindings/python/pyproject.toml: 0.36.0rc1, expected 0.36.0rc2
 |  bindings/python/pyproject.toml: 0.36.0rc1, expected 0.36.0rc2
 |  bindings/python/glyd/__init__.py: 0.36.0rc1, expected 0.36.0rc2
-|  glyd-gpu-py/pyproject.toml: 0.36.0rc1, expected 0.36.0rc2
-|  glyd-gpu-py/glyd_gpu/__init__.py: 0.36.0rc1, expected 0.36.0rc2
 |  scripts/install.sh: 0.36.0rc1, expected 0.36.0rc2
 |  scripts/install.ps1: 0.36.0rc1, expected 0.36.0rc2
 |(python3 scripts/bump_version.py VERSION sets them all)

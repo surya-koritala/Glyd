@@ -1,34 +1,27 @@
 name: Release (GPU and engine)
 
-# glyd-gpu's wheels. On a pushed v* tag: build the CUDA libraries (CUDA 12 and 13, on each architecture) and Glyd's engine (glyd-engine, the release build
-# of the Rust program, with its CUDA 13 kernels), build the compiled wheel of each
-# architecture for Linux (x86_64 and aarch64: glibc 2.28, manylinux_2_28; the stable ABI of CPython 3.10, cp310-abi3, which every CPython from
-# 3.10 on takes) with the libraries and the engine's program in it, install it in every CPython from 3.10 to 3.14 and test it there, and publish the wheels to PyPI
-# by trusted publishing: pypi.org trusts this workflow file in the `pypi` environment of this repository, so there is no token.
+# Glyd's engine. On a pushed v* tag: build the engine (glyd with the engine linked: the release build of the Rust program, with its CUDA 13 and CUDA 12
+# kernels) for Linux (x86_64 and aarch64: glibc 2.28) and Windows x86_64, check it, pack it into the release's tarballs and zip, sign them and attach
+# them to the GitHub release that release.yml makes. Nothing of it goes to PyPI: since v0.36.0 there is no glyd-gpu package, and the PyPI package glyd
+# (release.yml) is the compression program alone.
 #
-# Run by hand (gh workflow run release.yml --ref BRANCH [-f pythons="3.12"]): the same builds and checks of that branch (or of a tag
-# that is not v*), kept as the run's artifacts. Only a v* tag publishes, pushed or run by hand on the tag (--ref vX.Y.Z): `publish` does
-# not run for anything else, and the `pypi` environment accepts v* tags alone. The plan job decides what is built: a tag must exist,
+# Run by hand (gh workflow run release-gpu.yml --ref BRANCH): the same builds and checks of that branch (or of a tag that is not v*), kept as the
+# run's artifacts. Only a v* tag is attached to a release, pushed or run by hand on the tag (--ref vX.Y.Z). The plan job decides what is built: a tag must exist,
 # be on main or a release-X.Y.Z branch, the version files must say its version (cargo xtask bump-version --check TAG), and CI (ci.yml)
 # must have succeeded on its exact commit in a push or a run by hand (a pull request's run tests a merge, not the commit); every later
 # job builds the commit it names. Tag a commit after its CI passed (scripts/release_ready.sh VERSION says), an rc too: tag a main
 # commit whose own CI run passed. A tag whose commit has no passed run fails here: run CI on the tag (gh workflow run ci.yml --ref
 # vX.Y.Z), then re-run this run (gh run rerun RUN). In an emergency only, a run by hand on the tag with -f untested_ok=true releases
-# it without CI's success, and says so in a warning; that publishes on one person's say-so, as a pushed tag always could.
+# it without CI's success, and says so in a warning; that releases on one person's say-so, as a pushed tag always could.
 #
-# Permissions: read everywhere (`plan` also reads the Actions runs, actions: read, in a step that runs nothing of the tag's tree).
-# `publish` has id-token: write, and runs only the wheels' download and PyPI's action: no source tree, no build tool, no secret; `sign-engine` (id-token and attestations: write) runs only the
-# sign-release action on the engine bundles as built (provenance, SBOM and Sigstore signatures: docs/verify-releases.md).
-# Every action is a commit, with its version in the comment. The CUDA builds take about an hour of runner time: a run by hand takes `pythons` to test the wheels on fewer CPythons.
+# Permissions: read everywhere (`plan` also reads the Actions runs, actions: read, in a step that runs nothing of the tag's tree; `attach-engine`
+# writes to the release). `sign-engine` (id-token and attestations: write) runs only the sign-release action on the engine bundles as built
+# (provenance, SBOM and Sigstore signatures: docs/verify-releases.md). Every action is a commit, with its version in the comment.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      pythons:
-        description: "CPython versions to install and test the wheels on, separated by spaces (3.10 3.11 3.12 3.13 3.14); a tag tests all of them"
-        required: false
-        default: "3.10 3.11 3.12 3.13 3.14"
       untested_ok:
         description: "Emergencies only, run on a tag (--ref vX.Y.Z): release it although CI has not succeeded on its commit"
         type: boolean
@@ -46,13 +39,9 @@ defaults:
   run:
     shell: bash
 
-env:
-  # the build tools the wheels are made with (ci.yml has the same)
-  BUILD_TOOLS: "build==1.6.1 wheel==0.48.0 setuptools==84.0.0 Cython==3.3.0"
-
 jobs:
   plan:
-    # What this run builds (a commit, not a ref: a tag can move between jobs), the Pythons it tests on, and whether it publishes.
+    # What this run builds (a commit, not a ref: a tag can move between jobs), and whether it is a release's.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -64,8 +53,6 @@ jobs:
       label: ${{ steps.plan.outputs.label }}
       version: ${{ steps.plan.outputs.version }}
       publish: ${{ steps.plan.outputs.publish }}
-      pythons: ${{ steps.plan.outputs.pythons }}
-      wheels: ${{ steps.plan.outputs.wheels }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,18 +68,17 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
-          INPUT_PYTHONS: ${{ github.event.inputs.pythons }}
         run: |
           set -euo pipefail
           fail() { printf '::error::%s\n' "$*"; exit 1; }
           case "$EVENT" in
             push) tag="$REF_NAME" ;;
             workflow_dispatch) tag=""; if [ "$REF_TYPE" = tag ] && [[ "$REF_NAME" == v* ]]; then tag="$REF_NAME"; fi ;;
-            *) fail "release.yml does not run on $EVENT" ;;
+            *) fail "release-gpu.yml does not run on $EVENT" ;;
           esac
           if [ -z "$tag" ]; then
             # by hand: this ref as it stands, nothing published
-            sha="$GITHUB_SHA"; label="dev-${GITHUB_SHA:0:7}"; publish=false; pythons="${INPUT_PYTHONS:-3.10 3.11 3.12 3.13 3.14}"
+            sha="$GITHUB_SHA"; label="dev-${GITHUB_SHA:0:7}"; publish=false
             cargo xtask bump-version --check
           else
             [[ "$tag" =~ ^v[0-9][0-9A-Za-z._-]*$ ]] || fail "$(printf '%q' "$tag") is not a v* version tag"
@@ -103,24 +89,17 @@ jobs:
             echo "$tag is $sha, on: $(echo "$on" | tr '\n' ' ')"
             git checkout -q --detach "$sha"
             cargo xtask bump-version --check "$tag"
-            label="$tag"; publish=true; pythons="3.10 3.11 3.12 3.13 3.14"
+            label="$tag"; publish=true
           fi
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "$sha is not a commit"
-          json=$(python3 - "$pythons" <<'EOF'
-          import json, re, sys
-          v = sys.argv[1].split()
-          assert v and all(re.fullmatch(r"3\.(10|11|12|13|14)", x) for x in v), f"pythons: {v}: some of 3.10 3.11 3.12 3.13 3.14"
-          print(json.dumps(sorted(set(v), key=lambda s: int(s.split(".")[1]))))
-          EOF
-          )
+          # (the release's version in Python's spelling, 0.36.0rc1, as install.sh and install.ps1 name the files: the version files agree, checked above)
+          version=$(cargo xtask bump-version --py "$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)")
           {
             echo "sha=$sha"
             echo "tag=$tag"
             echo "label=$label"
-            echo "version=$(grep -m1 '^version = ' glyd-gpu-py/pyproject.toml | cut -d'"' -f2)"
+            echo "version=$version"
             echo "publish=$publish"
-            echo "pythons=$json"
-            echo "wheels=2" # (one an architecture)
           } >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
       - name: CI passed on the commit
@@ -146,95 +125,11 @@ jobs:
           fi
           echo "CI (ci.yml) succeeded on $SHA"
 
-  gpu-lib:
-    # The GPU kernels behind their C API (gpu/build_lib.sh, GLYD_GPU_RELEASE=1: machine code for sm_80, 86, 89, 90a, 100 and 120, no
-    # PTX, stripped, the public header's eight functions and glyd_gpu_table exported)
-    # for CUDA 12 and 13 on each Linux architecture, once: every wheel of an architecture takes its two. Built on Rocky Linux 8
-    # (glibc 2.28) for manylinux_2_28 systems, with GCC 13 from gcc-toolset (its newer libstdc++ parts linked in, as on the manylinux
-    # images). Checked here, where cuobjdump is: the architectures and the exports.
-    needs: plan
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # the wheels' libraries (device code compressed for size: a driver of CUDA 12.4 or newer reads CUDA 12's) ...
-          - {os: ubuntu-latest, name: linux-x86_64, cuda: "12.8.2", compress: size, artifact: gpu-lib}
-          - {os: ubuntu-latest, name: linux-x86_64, cuda: "13.0.3", compress: size, artifact: gpu-lib}
-          - {os: ubuntu-24.04-arm, name: linux-aarch64, cuda: "12.8.2", compress: size, artifact: gpu-lib}
-          - {os: ubuntu-24.04-arm, name: linux-aarch64, cuda: "13.0.3", compress: size, artifact: gpu-lib}
-    runs-on: ${{ matrix.name == 'linux-x86_64' && vars.CI_RUNNER && !startsWith(github.ref, 'refs/tags/') && fromJSON(vars.CI_RUNNER) || matrix.os }}  # (a release candidate's x86_64 Linux on glyd-pc where CI_RUNNER is set: the owner's PC, not GitHub's 2-core runners. A v* tag, which is signed and published,
-    # builds only on GitHub's fresh runners: the PC also runs pull requests' CI, Dependabot's included, and keeps state between jobs. aarch64 stays on GitHub's arm runners)
-    container:
-      image: nvidia/cuda:${{ matrix.cuda }}-devel-rockylinux8
-      # (on glyd-pc a cap on the container's memory, swap included, and its cores, as kernels.yml has: ptxas cannot take the machine)
-      options: ${{ matrix.name == 'linux-x86_64' && vars.CI_RUNNER && !startsWith(github.ref, 'refs/tags/') && '--memory=12g --memory-swap=12g --cpus=8' || '' }}
-    env:
-      GLYD_GPU_RELEASE: "1"
-      GLYD_GPU_COMPRESS: ${{ matrix.compress }}
-      GLYD_GPU_NVCC_THREADS: ${{ matrix.name == 'linux-x86_64' && vars.CI_RUNNER && !startsWith(github.ref, 'refs/tags/') && '2' || '2' }} # (GitHub's runner has 2 cores and 7 GB: one nvcc thread an architecture would be 6; on glyd-pc 4 threads ran ptxas out of its 10 GB, run 44943346511: 2 there too)
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.sha }}
-          persist-credentials: false
-      - name: Tools (GCC 13, binutils, Python)
-        run: dnf install -y -q --disablerepo="cuda*" --setopt=install_weak_deps=False gcc-toolset-13-gcc-c++ gcc-toolset-13-binutils python3.11
-      # (a run that is not a tag takes the library from the Actions cache where the GPU library's sources did not change; a tag builds it fresh. The check below runs either way.)
-      - id: memo
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
-        with:
-          path: lib
-          key: gpulib-${{ matrix.name }}-cuda${{ matrix.cuda }}-${{ matrix.compress }}-${{ hashFiles('gpu/*.cu', 'gpu/*.h', 'gpu/build_lib.sh') }}-v1
-      - name: Build
-        if: steps.memo.outputs.cache-hit != 'true'
-        run: |
-          set -e
-          source /opt/rh/gcc-toolset-13/enable
-          time bash gpu/build_lib.sh lib
-      - name: Check (glibc 2.28, the system's libraries only; the architectures; stripped; the eight functions and the table exported)
-        run: |
-          set -e
-          source /opt/rh/gcc-toolset-13/enable
-          for f in lib/*.so; do
-            needed=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort | tr '\n' ' ')
-            top() { objdump -T "$f" | grep -oE "$1_[0-9]+(\.[0-9]+)*" | sed "s/$1_//" | sort -uV | tail -1; }
-            echo "$f: $(stat -c %s "$f") bytes; needs $needed; GLIBC up to $(top GLIBC), GLIBCXX $(top GLIBCXX), CXXABI $(top CXXABI), GCC $(top GCC)"
-            other=$(echo "$needed" | tr ' ' '\n' | grep -vxE 'lib(c|m|dl|pthread|rt)\.so\.[0-9]+|libstdc\+\+\.so\.6|libgcc_s\.so\.1|ld-linux-(x86-64|aarch64)\.so\.[0-9]+' || true)
-            [ -z "$other" ] || { echo "$f needs more than the system's libraries: $other"; exit 1; }
-            [ "$(printf '%s\n' "$(top GLIBC)" 2.28 | sort -V | tail -1)" = 2.28 ] || { echo "$f needs GLIBC $(top GLIBC), past 2.28"; exit 1; }
-            sass=$(cuobjdump --list-elf "$f" | grep -oE 'sm_[0-9]+a?' | sort -u | tr '\n' ' ')
-            [ "$sass" = "sm_100 sm_120 sm_80 sm_86 sm_89 sm_90a " ] || { echo "$f has machine code for $sass"; exit 1; }
-            ! readelf -S "$f" | grep -qE '\.symtab|\.debug' || { echo "$f is not stripped"; exit 1; }
-            echo "$f: machine code for $sass (no PTX), stripped, $(nm -D --defined-only "$f" | wc -l) exports (the eight functions and the table)"
-          done
-          cd lib && for f in libglyd_gpu_cuda*.so; do sha256sum "$f" > "$f.sha256"; done && cat ./*.sha256
-      - if: ${{ !startsWith(github.ref, 'refs/tags/') && steps.memo.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
-        with:
-          path: lib
-          key: gpulib-${{ matrix.name }}-cuda${{ matrix.cuda }}-${{ matrix.compress }}-${{ hashFiles('gpu/*.cu', 'gpu/*.h', 'gpu/build_lib.sh') }}-v1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.artifact }}-${{ matrix.name }}-cuda${{ matrix.cuda }}
-          path: |
-            lib/*.so
-            lib/*.sha256
-          if-no-files-found: error
-      - name: The workspace back to the runner's user (the container wrote it as root; the PC's next job cleans it as that user)
-        if: always() && runner.environment == 'self-hosted'
-        # (the temp folder too: the runner cleans it as its user before the next job, and leaves it where it cannot)
-        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-
   engine:
     # Glyd's own engine, glyd-engine (Rust, glyd-engine/): its release build (--no-default-features: none of a development build's commands or tuning variables
     # is compiled in), once for each Linux architecture, with CUDA 13's nvcc for its kernels (GLYD_ENGINE_RELEASE=1: machine code for sm_80, 86, 89, 90a, 100 and
-    # 120) and stripped, on Rocky Linux 8 (glibc 2.28) as the libraries are, with the build machine's paths remapped (the cargo and rustup homes). It opens the
-    # CUDA driver and the library at run time; nothing else is linked. Checked here: its glibc, its libraries, and that it is stripped. Every wheel of an
-    # architecture takes it. Rust 1.98.1 by
+    # 120) and stripped, on Rocky Linux 8 (glibc 2.28), with the build machine's paths remapped (the cargo and rustup homes). It opens the
+    # CUDA driver at run time; nothing else is linked. Checked here: its glibc, its libraries, and that it is stripped. Rust 1.98.1 by
     # rustup (the toolchain's own files are checked by rustup against Rust's signed hashes).
     needs: plan
     timeout-minutes: 60
@@ -500,166 +395,8 @@ jobs:
             out/*.zip.sha256
           if-no-files-found: error
 
-  wheels:
-    # One wheel for each architecture, for every CPython from 3.10 on (the stable ABI): every module compiled (Cython), the two libraries of the
-    # architecture, the engine's program, the public header. Built in the manylinux_2_28 image (AlmaLinux 8, glibc 2.28) by CPython 3.10, the floor of its ABI, tagged
-    # after auditwheel has looked at it, listed, then installed in a fresh environment of each CPython the plan lists, and
-    # tested there.
-    needs: [plan, gpu-lib, engine]
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {arch: x86_64, os: ubuntu-latest, name: linux-x86_64}
-          - {arch: aarch64, os: ubuntu-24.04-arm, name: linux-aarch64}
-    runs-on: ${{ matrix.name == 'linux-x86_64' && vars.CI_RUNNER && !startsWith(github.ref, 'refs/tags/') && fromJSON(vars.CI_RUNNER) || matrix.os }}  # (a release candidate's x86_64 Linux on glyd-pc where CI_RUNNER is set: the owner's PC, not GitHub's 2-core runners. A v* tag, which is signed and published,
-    # builds only on GitHub's fresh runners: the PC also runs pull requests' CI, Dependabot's included, and keeps state between jobs. aarch64 stays on GitHub's arm runners)
-    container:
-      image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
-      # (on glyd-pc a cap on the container's memory, swap included, and its cores, as kernels.yml has: ptxas cannot take the machine)
-      options: ${{ matrix.name == 'linux-x86_64' && vars.CI_RUNNER && !startsWith(github.ref, 'refs/tags/') && '--memory=12g --memory-swap=12g --cpus=8' || '' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: gpu-lib-${{ matrix.name }}-*
-          path: libs
-          merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: glyd-engine-${{ matrix.name }}
-          path: engine
-      - name: Build
-        run: |
-          set -euo pipefail
-          py=/opt/python/cp310-cp310/bin/python
-          "$py" --version
-          ls -l libs engine
-          read -ra tools <<< "$BUILD_TOOLS"
-          "$py" -m pip install --quiet "${tools[@]}"
-          # (the wheel holds the two GPU libraries and no engine: the engine carries the libraries' kernels too since the one kernel build, and a wheel with
-          # both was 124 MB, past PyPI's 100 MB. The installer puts the engine on the PATH, where glyd_gpu.engine finds it)
-          PATH="$(dirname "$py"):$PATH" GLYD_GPU_LIBS="$PWD/libs" GLYD_GPU_NO_ENGINE=1 GLYD_GPU_BUILD_ARGS=--no-isolation bash glyd-gpu-py/build.sh
-      - name: "Tag (auditwheel: at most manylinux_2_28)"
-        env:
-          ARCH: ${{ matrix.arch }}
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          set -euo pipefail
-          py=/opt/python/cp310-cp310/bin/python
-          cd glyd-gpu-py/dist
-          auditwheel show ./*.whl | tee ../../auditwheel.txt
-          # The oldest tag the wheel's files allow: at most manylinux_2_28 (or an older alias).
-          tag=$(grep -oE 'platform tag: "[^"]+"' ../../auditwheel.txt | head -1 | sed 's/.*"\(.*\)"/\1/')
-          v=$(echo "$tag" | sed -n 's/^manylinux_\([0-9]*\)_\([0-9]*\)_.*/\1.\2/p')
-          case "$tag" in manylinux1_*|manylinux2010_*|manylinux2014_*) v=2.17 ;; esac
-          [ -n "$v" ] && [ "$(printf '%s\n' "$v" 2.28 | sort -V | tail -1)" = 2.28 ] || { echo "the wheel needs $tag, past manylinux_2_28"; exit 1; }
-          "$py" -m wheel tags --platform-tag "manylinux_2_28_$ARCH" --remove ./*.whl
-          ls -l
-          [ "$(ls)" = "glyd_gpu-$VERSION-cp310-abi3-manylinux_2_28_$ARCH.whl" ] || { echo "the wheel is not glyd_gpu-$VERSION-cp310-abi3-manylinux_2_28_$ARCH.whl"; exit 1; }
-      - name: What the wheel holds
-        run: /opt/python/cp310-cp310/bin/python -m zipfile -l glyd-gpu-py/dist/*.whl
-      - name: Test the wheel in every CPython the plan lists (a fresh environment each, nothing of the checkout on the path)
-        env:
-          PYTHONS: ${{ needs.plan.outputs.pythons }}
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          set -euo pipefail
-          chmod 755 engine/glyd-engine  # (the engine job's program, an artifact: the install check runs its engine half against it)
-          for v in $(python3 -c 'import json, sys; print(" ".join(json.loads(sys.argv[1])))' "$PYTHONS"); do
-            echo "::group::CPython $v"
-            py=/opt/python/cp${v/./}-cp${v/./}/bin/python
-            "$py" --version
-            rm -rf /tmp/t && "$py" -m venv /tmp/t
-            /tmp/t/bin/python -m pip install --quiet glyd-gpu-py/dist/*.whl
-            (cd glyd-gpu-py/tests && /tmp/t/bin/python test_gpu.py)
-            # from outside the source tree, so it is the installed wheel that is looked at
-            (cd / && /tmp/t/bin/python -I "$OLDPWD/glyd-gpu-py/check_install.py" "$VERSION" --engine "$OLDPWD/engine/glyd-engine")
-            /tmp/t/bin/python -m glyd_gpu --help | head -5
-            echo "::endgroup::"
-          done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-${{ matrix.name }}
-          path: glyd-gpu-py/dist/*.whl
-          if-no-files-found: error
-      - name: The workspace back to the runner's user (the container wrote it as root; the PC's next job cleans it as that user)
-        if: always() && runner.environment == 'self-hosted'
-        # (the temp folder too: the runner cleans it as its user before the next job, and leaves it where it cannot)
-        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-
-  collect:
-    # Every wheel of every architecture and Python, together: the count the plan asked for, all of this version, and what PyPI refuses
-    # at upload (twine check --strict: the metadata and the README). What it keeps is what `publish` uploads, and what a run by hand
-    # leaves as its artifact.
-    needs: [plan, wheels]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: wheels-*
-          path: wheels
-          merge-multiple: true
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Every wheel there, and what PyPI refuses
-        env:
-          WANT: ${{ needs.plan.outputs.wheels }}
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          set -euo pipefail
-          ls -l wheels
-          all=(wheels/*) mine=(wheels/glyd_gpu-"$VERSION"-*.whl)
-          [ "${#all[@]}" = "$WANT" ] || { echo "expected $WANT wheels, found ${#all[@]}"; exit 1; }
-          [ "${#mine[@]}" = "$WANT" ] || { echo "not all of them are glyd_gpu-$VERSION wheels"; exit 1; }
-          python -m pip install --quiet "twine==7.0.0"
-          twine check --strict wheels/*.whl
-          # PyPI refuses a file over 100 MB (glyd-gpu's limit): v0.33.0's wheels were 181 MB and v0.33.0 never reached PyPI
-          for w in wheels/*.whl; do
-            size=$(stat -c %s "$w"); echo "$w: $size bytes"
-            [ "$size" -lt 95000000 ] || { echo "$w is $size bytes: PyPI's limit is 100 MB (95 MB here, to keep room)"; exit 1; }
-          done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: glyd-gpu-wheels
-          path: wheels/*.whl
-          if-no-files-found: error
-
-  publish:
-    # Trusted publishing: pypi.org trusts this workflow file in the `pypi` environment, whose deployment rule lets v* tags alone in. Runs
-    # only for a v* tag (pushed, or a run by hand on the tag; never for a run by hand on a branch), once every wheel is built, checked and collected. The one job with
-    # id-token: write; it has no source tree, no build tool and no secret.
-    needs: [plan, collect]
-    if: needs.plan.outputs.publish == 'true' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    environment: pypi
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: glyd-gpu-wheels
-          path: wheels
-      - name: PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          packages-dir: wheels/
-          skip-existing: true
-
   sign-engine:
-    # Provenance, an SBOM and keyless signatures of the engine bundles that attach-engine puts on the release (.github/actions/sign-release): with id-token: write besides `publish`;
+    # Provenance, an SBOM and keyless signatures of the engine bundles that attach-engine puts on the release (.github/actions/sign-release): the one job with id-token: write;
     # it builds nothing and runs pinned actions on the bundles as they are. docs/verify-releases.md says how to check them.
     # (on every run, a build-only dispatch included: that is the dry run of the signing, whose files are the run's artifacts)
     # The Windows zip (engine-windows, artifact engine-bundle-windows-x86_64) is signed with them where that job succeeded; its failure does not stop the Linux bundles'.

@@ -53,12 +53,6 @@
 |
 |[dependencies]
 |  version = "9.9.9"
---- OUT glyd-gpu-py/glyd_gpu/__init__.py
-|__version__ = "0.36.0b2"
---- OUT glyd-gpu-py/pyproject.toml
-|[project]
-|name = "glyd-gpu"
-|version = "0.36.0b2"
 --- OUT glyd-gpu/Cargo.toml
 |[package]
 |name = "glyd-gpu"
@@ -78,7 +72,7 @@
 |GLYD_VERSION="${GLYD_VERSION:-0.36.0b2}"
 |echo "$GLYD_VERSION"
 --- STDOUT
-|11 files set to 0.36.0-beta.2 (Cargo), 0.36.0b2 (Python): Cargo.toml, glyd-store/Cargo.toml, glyd-gpu/Cargo.toml, glyd-engine/Cargo.toml, Cargo.lock, bindings/python/pyproject.toml, bindings/python/glyd/__init__.py, glyd-gpu-py/pyproject.toml, glyd-gpu-py/glyd_gpu/__init__.py, scripts/install.sh, scripts/install.ps1
+|9 files set to 0.36.0-beta.2 (Cargo), 0.36.0b2 (Python): Cargo.toml, glyd-store/Cargo.toml, glyd-gpu/Cargo.toml, glyd-engine/Cargo.toml, Cargo.lock, bindings/python/pyproject.toml, bindings/python/glyd/__init__.py, scripts/install.sh, scripts/install.ps1
 |a pre-release: the docs stay at the last release
 --- STDERR
 --- EXIT

@@ -9,7 +9,7 @@ readme = "README.md"
 keywords = ["compression", "storage", "s3", "zstd", "deduplication"]
 categories = ["compression"]
 license = "Apache-2.0"
-exclude = ["corpus/", "benchmarks/", "docs/codec/benchmarks/", "bindings/", "contrib/", "Formula/", "scripts/", ".github/", "glyd-store/", "gpu/", "glyd-gpu/", "glyd-engine/", "glyd-gpu-py/", "ibis/", "starlings/", "fuzz/", "research/", "tools/", "cards/", "huggingface/", "ckpt/", "xtask/"]
+exclude = ["corpus/", "benchmarks/", "docs/codec/benchmarks/", "bindings/", "contrib/", "Formula/", "scripts/", ".github/", "glyd-store/", "gpu/", "glyd-gpu/", "glyd-engine/", "ibis/", "starlings/", "fuzz/", "research/", "tools/", "cards/", "huggingface/", "ckpt/", "xtask/"]
 
 [workspace]
 members = [
