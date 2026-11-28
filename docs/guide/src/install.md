@@ -23,8 +23,7 @@ curl -LsSf https://getglyd.com/install.sh | sh
 On Linux x86_64 with an NVIDIA GPU, the script installs `glyd` with the engine in one folder (its kernels are in the program: no GPU library)
 (about 100 MB, no Python, no PyTorch), checks each download against the release's sha256, and ends with `glyd doctor`. It
 also sets up the background service as a user unit of your account (see [Serving](serve.md)); `GLYD_NO_SERVICE=1` in front of
-`sh` leaves that out. `GLYD_WITH_VLLM=1` adds the Python tool with vLLM and PyTorch (about 8 GB), for the bf16 models the
-engine does not run.
+`sh` leaves that out. Nothing it installs is Python, and no command of this guide starts Python.
 
 On a Mac, or a machine with no NVIDIA GPU, it installs the file compression program only.
 
@@ -59,6 +58,25 @@ Expect these warnings, which do not mean the file is bad:
 
 Check the file instead of trusting a warning: every release file is attested and signed by the workflow that built it, with no key of ours
 (`gh attestation verify`, or `cosign` with the `.sigstore.json` beside the file). [Verifying a release](../../verify-releases.md) has the commands.
+
+## The vLLM path (frozen)
+
+Before the engine, `glyd run` started vLLM with a plugin of Glyd's (Python: the `glyd-gpu` package's `vllm` extra). That path is
+frozen: it takes security fixes to the plugin's own code and nothing else, it stays on the vLLM release it was last tested with
+(0.30), and no model, GPU or feature is added to it. It is not part of the install above, and nothing else in this guide needs it.
+[#182](https://github.com/surya-koritala/Glyd/issues/182) is where it is retired.
+
+It is there for a lossless bf16 model of a family the engine has no description of yet. To add it beside the engine, on Linux with
+an NVIDIA GPU (about 8 GB: vLLM and PyTorch, in an environment of its own):
+
+```bash
+curl -LsSf https://getglyd.com/install.sh | GLYD_WITH_VLLM=1 sh
+```
+
+or, in a virtual environment of your own, `pip install "glyd[vllm]"`. With it installed, `glyd run` and `glyd serve` are started
+through the Python tool: the engine still runs every family and level it has, and vLLM takes a plain dense model at the lossless
+level on a GPU the engine has not been measured against it on, and `glyd serve` of a lossless model. `GLYD_ENGINE=1` uses the
+engine wherever it runs the model; `GLYD_ENGINE=0` keeps vLLM.
 
 ## Build from source
 
