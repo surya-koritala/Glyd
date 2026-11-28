@@ -516,6 +516,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                         keys: super::IdxKeys::BlockMax { ring: keys, local },
                         weighted: false,
                         cand: None,
+                        own: false,
                     }),
                 ]);
                 index_w = (ih, idim);
@@ -4056,6 +4057,7 @@ mod tests {
                 keys: IdxKeys::BlockMax { ring: ring + 2, local: 1 },
                 weighted: false,
                 cand: None,
+                own: false,
             };
             assert_eq!(*x, want, "layer {l}");
             // (the index product: the queries' rows, then the key's; its matrix after the attention's two and before the MLP's)
