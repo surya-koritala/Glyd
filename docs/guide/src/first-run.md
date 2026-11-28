@@ -75,6 +75,9 @@ The first run downloads the model into the Hugging Face cache and packs it for t
 from the packed copy.
 
 - `--prompt "TEXT"` gives one answer and exits. `--no-think` turns a thinking model's thinking off.
+- In the chat: `/bye` (or Ctrl-D) leaves, `/clear` starts a new chat, `/think` turns the thinking on or off, `/?` lists these, and a
+  line that starts with `"""` begins a message of several lines, which the next `"""` ends. Ctrl-C stops an answer. The thinking is
+  shown dimmed (`NO_COLOR=1`: plain) between `Thinking...` and `...done thinking.`
 - `MODEL:LEVEL` picks a level: [Choosing a level](levels.md). `--context N` sets the context.
 - The chat page is at `http://localhost:8000` while it runs: the same server as [serve](serve.md).
 - A gated model needs a Hugging Face token: `glyd login`, or `HF_TOKEN` in the environment.

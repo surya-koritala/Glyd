@@ -165,6 +165,7 @@ pub mod stacked;
 pub mod status;
 pub mod store;
 pub mod support;
+pub mod term;
 pub mod tiering;
 pub mod tok;
 pub mod tools;
