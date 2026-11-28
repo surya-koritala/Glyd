@@ -10,8 +10,8 @@ Usage: glyd COMMAND [ARGS]   (glyd help COMMAND says more of one; glyd man print
 {commands}       glyd compress|decompress FILE [-o OUT]   compress or decompress a file: Glyd's file codec (docs/codec/README.md; the options below; `glyd [OPTIONS] FILE` is the same)
        (the store, which compresses across objects, is the glyd-store command)
        The engine is in this program where it was built with it (glyd --version says so), else the glyd-engine command beside it or on PATH.
-       On a computer with the Python tool and vLLM, run and serve are its where the engine does not take the model; GLYD_ENGINE=1
-       uses the engine on any GPU it runs on, GLYD_ENGINE=0 keeps vLLM; a file named run is ./run
+       Only where the vLLM path was added (the Python tool: frozen, security fixes only), run and serve are its where the engine does not take
+       the model: GLYD_ENGINE=1 uses the engine on any GPU it runs on, GLYD_ENGINE=0 keeps vLLM. A file named run is ./run
 Exit status: 0 done, 1 an error, 3 not supported (glyd supports MODEL: the engine does not run it)
 
 File compression options (the codec; `glyd compress` is -c, `glyd decompress` is -d):
@@ -121,8 +121,8 @@ fn find_python_tool() -> Option<PathBuf> {
         .find(|exe| exe.is_file() && exe.canonicalize().ok() != me && is_python_tool(exe))
 }
 
-/// `glyd run`, `glyd serve`, `glyd doctor` and `glyd login` are the local chat's commands, in Glyd's Python tool (install.sh,
-/// `pip install "glyd[vllm]"`): not a file's name here, which is what `glyd run MODEL` was before, with the usage text for an answer.
+/// `glyd run`, `glyd serve`, `glyd doctor` and `glyd login` where no engine takes them: the local chat's commands in Glyd's Python tool (the frozen vLLM path:
+/// install.sh with GLYD_WITH_VLLM=1, `pip install "glyd[vllm]"`): not a file's name here, which is what `glyd run MODEL` was before, with the usage text for an answer.
 /// The tool's `glyd` takes them over from this program (its Ctrl-C and its exit status are its own), started with GLYD_FORWARDED=1:
 /// the tool passes the compression commands the other way with the same variable and takes none of them back, so an older tool that
 /// sends `run` here cannot start a loop. Where there is no tool the answer says what to do, or that this computer is not for it.
@@ -146,8 +146,10 @@ fn python_command(args: &[String], extra: &[(&str, &str)]) -> ! {
     }
     let why = if forwarded {
         "the Python tool's glyd sent it back to this program, so it has no such command: update it with curl -LsSf https://getglyd.com/install.sh | sh"
+    } else if cfg!(target_os = "linux") && engine_choice() == Engine::Off {
+        "GLYD_ENGINE asks for vLLM, and the vLLM path (Glyd's Python tool: frozen, security fixes only) is not installed here. Without GLYD_ENGINE the engine runs it; the vLLM path: curl -LsSf https://getglyd.com/install.sh | GLYD_WITH_VLLM=1 sh"
     } else if cfg!(target_os = "linux") {
-        "that is the local chat's command, in Glyd's Python tool, which is not installed here. On Linux with an NVIDIA GPU: curl -LsSf https://getglyd.com/install.sh | sh"
+        "that is a command of Glyd's engine, which is not installed here. On Linux with an NVIDIA GPU: curl -LsSf https://getglyd.com/install.sh | sh"
     } else {
         "glyd run needs Linux with an NVIDIA GPU, and this computer is not one (this program compresses files: glyd --help)"
     };
