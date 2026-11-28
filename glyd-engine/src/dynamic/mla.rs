@@ -292,6 +292,14 @@ pub struct MlaRot {
     pub index: usize,
 }
 
+impl MlaRot {
+    /// The refusal of an indexer that turns fewer channels than its attention's rotary: the rotary's table holds the attention's `rope / 2` pairs a
+    /// position, and kernels/mla.cu `mla_rope` (and `idx_pool`'s turn) step through it by the pairs they are given, so a narrower turn would read another
+    /// position's angles. No family's indexer turns so: each turns its attention's channels or none.
+    pub const NARROW_INDEX_NOT_RUN: &'static str =
+        "a latent attention's indexer that turns fewer channels than its attention's rotary, which the executor does not run yet";
+}
+
 impl MlaOp {
     /// The operation of layer kind `k` whose input products are `input`, its other matrices `q_b` and `o`, its small tensors from `s0` (the q latent's norm, the
     /// key-value latent's, kv_b_proj, then an indexer's in `MlaIndexer::at`'s order), its caches the rings `ring` and `ring + 1`; a kind with a rotary turns by
@@ -604,6 +612,10 @@ impl MlaOp {
                     "a rotary of {} channels, {} of the indexer's {ix}: the kernels turn an even count up to 128, the indexer's no more than the attention's",
                     self.rope, r.index
                 ));
+            }
+            // (the table's rows are the attention's pairs: an indexer turns as many or none)
+            if r.index != 0 && r.index != self.rope {
+                return err(format!("a latent attention: {}", MlaRot::NARROW_INDEX_NOT_RUN));
             }
         }
         if self.indexer.is_some() && self.lent.is_some() {
@@ -1599,12 +1611,15 @@ mod tests {
         let turning = |ix_rope: usize| kinds::Mla {
             rope: Some(yarn.clone()),
             rope_learned: true,
-            indexer: one(64).indexer.map(|x| Indexer { rope: ix_rope, ..x }),
+            indexer: one(64).indexer.map(|x| Indexer { rope: ix_rope, head_dim: 128, ..x }),
             ..one(64)
         };
-        let t = MlaOp::of(&turning(32), MlaIn::Direct { kv_a: 1 }, 0, 2, 0, 0, false, Some(0)).unwrap();
-        assert_eq!((t.rot, t.rope), (Some(MlaRot { table: 0, index: 32 }), 64));
-        assert!(MlaOp::of(&turning(32), MlaIn::Direct { kv_a: 1 }, 0, 2, 0, 0, false, None).is_err(), "a rotary and no table");
+        let t = MlaOp::of(&turning(64), MlaIn::Direct { kv_a: 1 }, 0, 2, 0, 0, false, Some(0)).unwrap();
+        assert_eq!((t.rot, t.rope), (Some(MlaRot { table: 0, index: 64 }), 64));
+        assert!(MlaOp::of(&turning(64), MlaIn::Direct { kv_a: 1 }, 0, 2, 0, 0, false, None).is_err(), "a rotary and no table");
+        // (an indexer that turns fewer channels than the attention's rotary would step through the table's rows by its own pairs: refused by name)
+        let e = MlaOp::of(&turning(32), MlaIn::Direct { kv_a: 1 }, 0, 2, 0, 0, false, Some(0)).unwrap_err().msg;
+        assert!(e.contains(MlaRot::NARROW_INDEX_NOT_RUN), "{e}");
         // (what the kind and its input do not say together; learned frequencies of no rotary; an indexer on a query latent the layer does not have; a
         // norm of the layer's input that is no LayerNorm)
         let e = |k: &kinds::Mla, input: MlaIn| MlaOp::of(k, input, 0, 1, 0, 0, false, None).unwrap_err().msg;
@@ -1879,6 +1894,36 @@ mod tests {
                 v.sort_unstable();
                 assert_eq!(v, (s0..s0 + want).collect::<Vec<_>>(), "{input:?}: the slots are each its own and fill the operation's range");
                 assert_eq!(op.sinks, Some(s0 + want - 1), "{input:?}: the sinks last");
+            }
+        }
+    }
+
+    /// An indexer turns its attention's rotary channels or none (`MlaRot::NARROW_INDEX_NOT_RUN`): the rotary's table holds `rope / 2` pairs a position and
+    /// `mla_rope` steps through it by the pairs it turns, so a turn of fewer channels would read pair j of position p from the table's row p rope / 4 + ..
+    /// (another position's angles). Here on the host: the row a narrower turn reads is not its position's, and a whole one's is. The leading form (GLM-5.3's,
+    /// Mistral Large's) and the trailing one (Hunyuan's groups) alike.
+    #[test]
+    fn an_indexer_turns_the_attentions_channels_or_none() {
+        let (rope, pos) = (64usize, 5usize);
+        // (the place mla_rope reads pair j's angle from: pos x the pairs it is given + j; the table's own: pos x rope / 2 + j)
+        let read = |pairs: usize, j: usize| pos * pairs + j;
+        assert!((0..rope / 2).all(|j| read(rope / 2, j) == pos * (rope / 2) + j));
+        assert!((0..16).any(|j| read(16, j) != pos * (rope / 2) + j), "a turn of 32 channels reads another position's angles");
+        let r = kinds::Rope { style: kinds::RopeStyle::Interleaved, ..kinds::Rope::plain(1e4, rope) };
+        for grouped in [false, true] {
+            let ix = |turn: usize| {
+                let n = Norm::rms(1e-5);
+                let form = if grouped { kinds::IndexForm::Grouped { key: n, pool: n } } else { kinds::IndexForm::Gated { key: n } };
+                Indexer { rope: turn, head_dim: 128, block: 4, top_k: 12, form, ..kind(rope, false, true).indexer.unwrap() }
+            };
+            let k = |turn: usize| kinds::Mla { rope: Some(r.clone()), indexer: Some(ix(turn)), ..kind(rope, false, false) };
+            for turn in [0, rope] {
+                let a = MlaOp::of(&k(turn), MlaIn::Apart { q_a: 1, kv_a: 2 }, 3, 4, 0, 0, true, Some(0)).unwrap_or_else(|e| panic!("{turn}: {}", e.msg));
+                assert_eq!(a.rot.map(|x| x.index), Some(turn));
+            }
+            for turn in [2, 32, 62] {
+                let e = MlaOp::of(&k(turn), MlaIn::Apart { q_a: 1, kv_a: 2 }, 3, 4, 0, 0, true, Some(0)).unwrap_err().msg;
+                assert!(e.contains(MlaRot::NARROW_INDEX_NOT_RUN), "{turn}: {e}");
             }
         }
     }
