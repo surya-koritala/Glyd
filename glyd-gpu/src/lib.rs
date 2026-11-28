@@ -429,7 +429,7 @@ pub struct Moe {
 }
 
 /// Attention for one new token a sequence over a KV cache in the tiered
-/// layout (gpu/kv.py): q and out [pairs G, head_dim]; the keys P pages of
+/// layout (glyd_gpu.h describes it): q and out [pairs G, head_dim]; the keys P pages of
 /// [pairs 64 tokens, head_dim], the values [pairs head_dim, 64 tokens], then
 /// a tail of `tail` (0-63) tokens as they are, `tail_keys` and `tail_values`
 /// [pairs, tail, head_dim].

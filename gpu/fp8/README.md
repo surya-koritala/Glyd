@@ -297,11 +297,8 @@ and the benchmarks, which are not in the wheel, say what they like. Task 2's `ke
 
 ```
 python gpu/fp8/fetch_samples.py DIR                  # 5 repos x 10 tensors, about 570 MB, a minute
-python gpu/fp8/fmt_study.py DIR [study.md]           # the tables above (about 20 s); DIR/study.json
-GLYD_FP8_SAMPLES=DIR python glyd-gpu-py/tests/test_fp8ref.py     # the reference: every case, and each of the 50 samples bit for bit
-python gpu/fp8/check_f8.py --emu --quick             # the kernels' logic on the CPU (emu_f8.cpp from glyd_gpu.cu's f8c text), about 7 minutes
-python gpu/fp8/check_f8.py --samples DIR             # on a GPU (GLYD_GPU_LIB: a library of this tree): every check, and the unpack's bandwidth
-python gpu/fp8/bench_f8.py --samples DIR --numerics  # on a GPU with vllm 0.30.0: ours against vLLM's FP8 GEMM, every shape and M; bench_f8.json
 ```
 
-`GLYD_FP8_SAMPLES` defaults to `~/.cache/glyd-fp8-samples`; without samples the real-sample test says it was skipped.
+The study, the checks and the bench (fmt_study.py, check_f8.py, emu.py, bench_f8.py) and the reference they were held to
+(glyd_gpu/fp8ref.py) ran on the Python package `glyd_gpu`, removed in v0.36.0; they are in the releases before it. The engine's
+own check of the FP8 format is among `glyd-engine foldcheck`'s, on a GPU (glyd-engine/REFERENCE.md).
