@@ -4229,7 +4229,7 @@ fn minimax_m3_1_flash_describes_its_sparse_attention_its_experts_and_its_stored_
             }
             Body::Ffn(Ffn::Mlp(m)) => {
                 assert!(i < 6 && *m == mlp, "block {i}: {m:?}");
-                assert_eq!(m.not_run(), Some(Act::SWIGLU_OAI_NOT_RUN));
+                assert_eq!(m.not_run(), None);
                 dense += 1;
             }
             Body::Ffn(Ffn::Moe(m)) => {

@@ -307,11 +307,21 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             b => return err(format!("{what}: layer {l}'s first block is {b:?}, not attention nor a short convolution")),
         };
         // (the feed-forward: the gated SiLU MLP, or a mixture of experts, the layer's block of them in `Op::Moe`'s order: `experts::of_layers`)
+        // (`oai`: a dense MLP of the gpt-oss SwiGLU, MiniMax's: its two products with the activation's own operation between them, `Op::GatedAct`)
+        let mut oai = None;
         let experts = match &fb.body {
             Body::Ffn(Ffn::Mlp(mlp)) if mlp.act == Act::Silu && mlp.gated && !mlp.bias && mlp.clamp.is_none() => false,
             Body::Ffn(Ffn::Mlp(mlp)) if mlp.not_run().is_some() => return err(format!("{what}: layer {l}'s MLP: {}", mlp.not_run().unwrap_or_default())),
+            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::SwigluOai { alpha }, gated: true, bias: false, clamp })) => {
+                oai = Some(crate::moe::Act::SwiGluOai { alpha: *alpha, limit: clamp.map(|c| c.limit()) });
+                false
+            }
             Body::Ffn(Ffn::Moe(_)) => true,
-            b => return err(format!("{what}: layer {l}'s second block is {b:?}, where the executor's is the gated SiLU MLP or a mixture of experts")),
+            b => {
+                return err(format!(
+                    "{what}: layer {l}'s second block is {b:?}, where the executor's is the gated SiLU MLP, one of the gpt-oss SwiGLU, or a mixture of experts"
+                ))
+            }
         };
         for b in [ab, fb] {
             plain(&b.norm_in, &format!("layer {l}"))?;
@@ -481,6 +491,12 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             if experts {
                 n_moe += 1;
                 vec![Op::Moe(MoeOp { y, ..MoeOp::of(n_moe - 1) })]
+            } else if let Some(act) = oai {
+                vec![
+                    Op::Linear { w: w + 2, x: Slot::H, y: Slot::Gu, name: "MLP: gate and up product" },
+                    Op::GatedAct { inter, act },
+                    Op::Linear { w: w + 3, x: Slot::M, y, name: "MLP: down product" },
+                ]
             } else {
                 vec![Op::GateUpSilu { w: w + 2, inter }, Op::Linear { w: w + 3, x: Slot::M, y, name: "MLP: down product" }]
             }
@@ -2005,7 +2021,12 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                 if let Some(why) = mlp.not_run() {
                     return err(format!("{what}: layer {l}'s MLP: {why}"));
                 }
-                if !mlp.gated || mlp.bias || mlp.act != crate::runtime::kinds::Act::Silu {
+                // (the gpt-oss SwiGLU: the activation's own mode, its limit on the gate before it or none, which `not_run` has left)
+                let oai = match mlp.act {
+                    crate::runtime::kinds::Act::SwigluOai { alpha } => Some(alpha),
+                    _ => None,
+                };
+                if !mlp.gated || mlp.bias || (mlp.act != crate::runtime::kinds::Act::Silu && oai.is_none()) {
                     return err(format!("{what}: layer {l}'s MLP of {mlp:?}, where the executor's is SwiGLU"));
                 }
                 let gate = match role(f, "gate") {
@@ -2017,10 +2038,11 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                     return err(format!("{what}: layer {l}'s MLP of {rows}, where an earlier layer's is {inter}: one width"));
                 }
                 inter = rows;
-                Some(match mlp.clamp {
-                    None => Act::SwiGlu { limit: None },
-                    Some(Clamp::Gate(x)) => Act::SwiGlu { limit: Some(x) },
-                    Some(Clamp::Activated(x)) => Act::SwiGluAfter { limit: x },
+                Some(match (oai, mlp.clamp) {
+                    (Some(alpha), c) => Act::SwiGluOai { alpha, limit: c.map(|c| c.limit()) },
+                    (None, None) => Act::SwiGlu { limit: None },
+                    (None, Some(Clamp::Gate(x))) => Act::SwiGlu { limit: Some(x) },
+                    (None, Some(Clamp::Activated(x))) => Act::SwiGluAfter { limit: x },
                 })
             }
             Body::Ffn(Ffn::Moe(e)) => {

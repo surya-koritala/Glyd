@@ -198,17 +198,18 @@ pub enum Act {
     },
     /// The SwiGLU of gpt-oss, the gate's sigmoid sharpened and the up shifted: a gated pair's act(g, u) = g sigmoid(alpha g) (u + 1); as a single
     /// activation, its gate factor g sigmoid(alpha g) (alpha 1: SiLU). With an MLP's `Clamp::Gate(l)` the gate is min(g, l) and the up clamp(u, -l, l)
-    /// before both, so the shifted up is within 1 - l and 1 + l (MiniMax M3's `hidden_act` "swigluoai" with `swiglu_alpha` and `swiglu_limit`). In `Ref`.
+    /// before both, so the shifted up is within 1 - l and 1 + l (MiniMax M3's `hidden_act` "swigluoai" with `swiglu_alpha` and `swiglu_limit`).
     SwigluOai {
         alpha: f32,
     },
 }
 
 impl Act {
-    /// The refusal of the gpt-oss SwiGLU: the CPU reference computes it (`reference::gated`), the executor's activations have no sharpened sigmoid and no
-    /// shifted up.
+    /// The refusal of the forms of the gpt-oss SwiGLU no kernel has: the executor's activation runs it gated, its limit on the gate before the activation
+    /// (`Clamp::Gate`) or none (kernels/moe.cu MOE_SILU_OAI: the experts', a shared expert's and a dense MLP's); the CPU reference computes the others too
+    /// (`reference::gated`).
     pub const SWIGLU_OAI_NOT_RUN: &'static str =
-        "the SwiGLU whose gate is g sigmoid(alpha g) and whose up is shifted by 1 (swigluoai), which the executor does not run yet";
+        "the SwiGLU whose gate is g sigmoid(alpha g) and whose up is shifted by 1 (swigluoai) with no gate or with its limit on the activated gate, which the executor does not run yet";
 
     /// The name transformers' configs give the activation (`hidden_act`, `output_gate_type`).
     pub fn name(&self) -> &'static str {
@@ -777,9 +778,10 @@ pub struct Mlp {
 }
 
 impl Mlp {
-    /// What of an MLP the executor has no operation for yet (the CPU reference computes it), in words; None where it has none of them.
+    /// What of an MLP the executor has no operation for yet (the CPU reference computes it), in words; None where it has none of them: the gpt-oss SwiGLU
+    /// with no gate, or with its limit on the activated gate.
     pub fn not_run(&self) -> Option<&'static str> {
-        matches!(self.act, Act::SwigluOai { .. }).then_some(Act::SWIGLU_OAI_NOT_RUN)
+        (matches!(self.act, Act::SwigluOai { .. }) && (!self.gated || matches!(self.clamp, Some(Clamp::Activated(_))))).then_some(Act::SWIGLU_OAI_NOT_RUN)
     }
 }
 
