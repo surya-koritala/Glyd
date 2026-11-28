@@ -31,10 +31,10 @@ yours), is how any C program builds against the library:
 
     gcc -O2 -I . -I /usr/local/cuda/include unpack.c -o unpack -L . -lglyd_gpu_cudaN -L /usr/local/cuda/lib64 -lcudart -Wl,-rpath,"$PWD:/usr/local/cuda/lib64"
 
-A saved model comes from the glyd package (`pip install "glyd[gpu]"`); the
+A saved model comes from `glyd pack` (the glyd-gpu command; the Python package of the releases before v0.36.0 made the same saves); the
 bf16 checkpoint it was packed from is in the Hugging Face cache:
 
-    python -m glyd_gpu pack Qwen/Qwen3.5-0.8B qwen3.5-0.8b-glyd
+    glyd pack Qwen/Qwen3.5-0.8B qwen3.5-0.8b-glyd
     ./unpack qwen3.5-0.8b-glyd ~/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/*/ [PACK]
 
 (`unpack` was run on Qwen3 saves; not yet on a 2026 model's.)

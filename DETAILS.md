@@ -2,8 +2,8 @@
 
 The measured results for the GPU package and the file codec and store, each with the machine and a link to its log. The codec is described in [docs/codec/README.md](docs/codec/README.md). The
 engine is described in [README.md](README.md) and [docs/architecture.md](docs/architecture.md). Everything under "AI models
-on fewer GPUs" and "Serving with vLLM" was measured on the Python package and the vLLM plugin (frozen), not on
-`glyd-engine`. Raw logs that left the tree in [#265](https://github.com/surya-koritala/Glyd/pull/265) are at commit
+on fewer GPUs" and "Serving with vLLM" was measured on the Python package and the vLLM plugin of the releases before v0.36.0 (both
+removed in v0.36.0), not on `glyd-engine`. Raw logs that left the tree in [#265](https://github.com/surya-koritala/Glyd/pull/265) are at commit
 [7d9e9be6](https://github.com/surya-koritala/Glyd/tree/7d9e9be6f33395f39421304b33c9f8481afa5962/benchmarks); a link to a path
 that is not here is there.
 
@@ -13,18 +13,8 @@ Glyd holds a bf16 model's weights and KV cache in fewer bits in GPU
 memory and rebuilds the exact values on the GPU as the model runs: the
 model bit for bit ([docs](https://getglyd.com/docs/gpu/)).
 
-```bash
-pip install "glyd[gpu]"      # Linux x86_64 / aarch64, a CUDA GPU (Ampere or later), PyTorch for CUDA 12 or 13
-```
-```python
-import glyd
-model = glyd.from_pretrained("Qwen/Qwen3.5-9B")               # packed on the GPU as it loads
-model = glyd.from_pretrained("Qwen/Qwen3.5-9B", exact=True)   # logits bit for bit bf16's
-# generate() runs compiled on PyTorch 2.13.0 or later (a static cache, CUDA graphs); compile=False, or GLYD_COMPILE=0, runs it eager
-```
-```bash
-glyd pack Qwen/Qwen3.5-9B qwen3.5-9b-glyd     # saved packed, on the GPU (as python -m glyd_gpu pack); glyd verify PATH checks a save
-```
+These were measured with the Python GPU package of the releases before v0.36.0 (`glyd.from_pretrained`, which packed a model on the GPU
+as it loaded), removed in v0.36.0; the engine runs the same lossless level, `glyd run MODEL`.
 
 Measured on models released in 2026:
 
@@ -130,21 +120,10 @@ puts bf16 and Glyd alike near 12,000.)
 
 ### Serving with vLLM
 
-```bash
-curl -LsSf https://getglyd.com/install.sh | sh   # Glyd, vLLM 0.30 and PyTorch as one tool: Linux, an NVIDIA GPU, driver 580 or newer (on a Mac, or with no GPU: the compression program)
-glyd run Qwen/Qwen3.5-9B                         # downloads the model, starts it packed, and opens a chat
-```
-
-`glyd run` checks the machine, works out the memory share, the context and
-the parsers from the GPU it finds (a 16 GB card included), and chats in the
-terminal and at http://localhost:8000; `glyd serve MODEL` leaves it up as an
-OpenAI API, and `glyd doctor` says what this machine has and which models fit.
-The steps, the settings and the manual `vllm serve` commands:
-[getglyd.com/docs/vllm](https://getglyd.com/docs/vllm/#local-chat-like-ollama).
-The GPU package, `glyd-gpu`, its kernels and Glyd's engine are open source
-in this repository (`gpu/`, `glyd-gpu/`, `glyd-gpu-py/`, `glyd-engine/`),
-under the Apache License 2.0 as all of Glyd ([License](#license)). Releases
-v0.27 to v0.32.1 shipped them compiled only.
+The vLLM plugin (the PyPI package `glyd-gpu`) and the Python tool that ran it as `glyd run` were removed in v0.36.0; this section keeps
+what they measured. From v0.36.0 `glyd run` and `glyd serve` are Glyd's engine on every machine. Its kernels and the engine are open
+source in this repository (`gpu/`, `glyd-gpu/`, `glyd-engine/`), under the Apache License 2.0 as all of Glyd ([License](#license)).
+Releases v0.27 to v0.32.1 shipped them compiled only.
 
 vLLM holds the whole model packed: the Linears, from v0.28.0 the embedding
 and the output layer too (every embedding row comes back bit for bit), and a
@@ -406,15 +385,14 @@ million a year at list price; the percentages above are what to multiply.
 
 ```bash
 brew install surya-koritala/glyd/glyd        # macOS / Linux: the glyd and glyd-store CLIs, glyd.h
-pip install glyd                             # the codec's Python binding: Linux x86_64 / aarch64, macOS arm64 (PyPI)
-pip install "glyd[gpu]"                      # the Python GPU package (frozen: security fixes only; the engine is glyd run, no Python)
+pip install glyd                             # the glyd program as a wheel (PyPI, v0.36.0 on): Linux x86_64 / aarch64, macOS arm64; no engine in it
 cargo install --git https://github.com/surya-koritala/Glyd glyd glyd-store   # from source
 ```
 
 Every [release](https://github.com/surya-koritala/Glyd/releases) carries
 the CLIs, the shared and static libraries and `glyd.h` for Linux
-x86_64, Linux aarch64 and macOS arm64, plus a Python wheel for each.
-Bindings: [Python](bindings/python/README.md), [Go](bindings/go/glyd.go)
+x86_64, Linux aarch64 and macOS arm64, plus a wheel of the glyd program for each (PyPI).
+Bindings: [Go](bindings/go/glyd.go)
 (cgo over `include/glyd.h`), C (`include/glyd.h`). Formats:
 [docs/codec/spec.md](docs/codec/spec.md). lzbench: `contrib/lzbench/setup.sh <checkout>`.
 
@@ -447,9 +425,7 @@ let mut store = glyd_store::Store::open("bucket/")?;   // the glyd-store crate: 
 let id = store.put("wed.tar", &data)?;  let back = store.get(id)?;
 ```
 
-```python
-import glyd                                   # bindings/python
-c = glyd.compress(data, records=True)         # decompress(c); pack(objects); Store("bucket/").put(name, data)
+```rust
 glyd::decompress_stream(&out, |batch| file.write_all(batch))?;   // batches of units, bounded memory
 
 // Dictionaries for small objects: train once on samples, keep the bytes.
@@ -1131,15 +1107,13 @@ whole of it is in [CONTRIBUTING.md](CONTRIBUTING.md); the
 Install checks: every release is installed the way a user installs it, on
 a fresh machine, by
 [.github/workflows/install-check.yml](.github/workflows/install-check.yml) —
-PyPI (with and without the `gpu` extra) on Linux x86_64, Linux aarch64 and
+PyPI (the wheel of the glyd program: its version, a file through it and back, what `glyd run` says) on Linux x86_64, Linux aarch64 and
 macOS arm64 across the Python versions this project supports, Homebrew on
 macOS and Linux, and the release's own tarballs (every asset present, each
 `.sha256` matching, the tag's commit and `Formula/glyd.rb` agreeing with
 it). It runs when a release publishes, weekly, and by hand for a chosen
 version (`gh workflow run install-check.yml -f version=X.Y.Z`). GitHub's
-runners have no GPU, so `pip install "glyd[gpu]"` is checked there for
-resolving and for `python -m glyd_gpu fit` only; the GPU half is run on
-machines with an NVIDIA GPU before each release.
+runners have no GPU; the engine's install is checked on the GPU runner (`installer-gpu`: install.sh and a first answer).
 
 ---
 
@@ -1148,7 +1122,7 @@ machines with an NVIDIA GPU before each release.
 **All of Glyd is open source under the [Apache License 2.0](LICENSE)**: the
 `glyd` crate and CLI, the C ABI, the Python and Go bindings, the store
 (`glyd-store`), the GPU library and its kernels (`gpu/`), the packer
-(`glyd-gpu`), the Python GPU package (`glyd-gpu-py`), the inference engine
+(`glyd-gpu`), the inference engine
 (`glyd-engine`), Ibis (`ibis/`) and Starlings (`starlings/`). Any use,
 commercial included, with no license to ask for.
 

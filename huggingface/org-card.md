@@ -28,16 +28,6 @@ curl -LsSf https://getglyd.com/install.sh | sh
 glyd run Qwen/Qwen3.8-27B:linnet
 ```
 
-```bash
-pip install "glyd[vllm]"
-vllm serve Qwen/Qwen3.5-9B --quantization glyd
-```
-
-```python
-import glyd
-model = glyd.from_pretrained("Qwen/Qwen3.5-9B")
-```
-
 Linux (x86_64 or aarch64) with an NVIDIA GPU: Ampere, Ada, Hopper or Blackwell, driver 580 or newer.
 
 | Measured | bf16 | Glyd |

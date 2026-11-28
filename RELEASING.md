@@ -6,7 +6,7 @@ versions, no separate model versions.
 | Where | What carries X.Y.Z |
 |---|---|
 | GitHub, surya-koritala/Glyd | tag `vX.Y.Z` and a release page (notes below, binaries attached) |
-| PyPI | `glyd` and `glyd-gpu` X.Y.Z |
+| PyPI | `glyd` X.Y.Z (a wheel of the glyd program for each platform; no `glyd-gpu` from v0.36.0) |
 | Homebrew | surya-koritala/homebrew-glyd formula X.Y.Z |
 | Hugging Face | every `glyd/*` model repo added or changed in this release gets tag `vX.Y.Z` (the Glyd that packed it); its card says "Glyd X.Y.Z or newer" |
 | Site | version badge, the models table, install.sh from the tag byte for byte |
@@ -25,23 +25,24 @@ bird: penguin, kestrel, linnet, wren, hummingbird.
 - [ ] Consumer benchmarks: `scripts/consumer_bench.sh` on each owned GPU's tier (or the `Consumer bench` workflow), the results and page in
       `benchmarks/consumer/vX.Y.Z/`; the 1x H100 occupancy check held to the last one (benchmarks/consumer/README.md).
 - [ ] Binaries: the tag's workflows build Linux in the manylinux_2_28 image (glibc 2.28) and write each sha256 (step 3).
-- [ ] Clean-install check on a fresh machine: `pip install glyd==X.Y.Z`, `glyd run` each new model, `glyd verify` it.
+- [ ] Clean-install check on a fresh machine: `curl -LsSf https://raw.githubusercontent.com/surya-koritala/Glyd/vX.Y.Z/scripts/install.sh | sh` on Linux with an NVIDIA GPU,
+      then `glyd run` each new model and `glyd verify` it; and the binary wheel: `pip install glyd==X.Y.Z` in a fresh virtual environment, its `glyd --version`
+      says X.Y.Z, a file goes through `glyd --max` and `glyd -d` and back, and its `glyd run` says how to get the engine.
 - [ ] Plain style everywhere (first person, raw numbers, no adjectives, no comparisons with other projects).
 
 ## Release day (one repository: surya-koritala/Glyd)
 
-1. `cargo xtask bump-version X.Y.Z` (the four Cargo.toml and their Cargo.lock entries, both pyproject.toml and `__init__.py`, both installers' pins), CHANGELOG `## Unreleased` → `## vX.Y.Z`,
+1. `cargo xtask bump-version X.Y.Z` (the four Cargo.toml and their Cargo.lock entries, both installers' pins), CHANGELOG `## Unreleased` → `## vX.Y.Z`,
    with every `changelog.d/*.md` entry put under it and the files removed.
    PR to main, CI green.
 2. `scripts/release_ready.sh X.Y.Z` on the merge commit, then tag `vX.Y.Z` there, push the tag, and right away
    `gh release create vX.Y.Z --verify-tag --notes-file notes.md` (notes below): both workflows upload to that release.
 3. The tag runs both release workflows from this source:
-   - `release.yml`: the `glyd` CLI tarballs and wheels attached to the release, `glyd` to PyPI and crates.io.
-   - `release-gpu.yml`: the GPU library (for the Python package), the engine, the `glyd-gpu` wheels to PyPI, and the engine bundles
+   - `release.yml`: the `glyd` CLI tarballs and the wheels of the glyd program (`cargo xtask wheel`) attached to the release, `glyd` to PyPI and crates.io.
+   - `release-gpu.yml`: the engine, and the engine bundles
      (`glyd-engine-vX.Y.Z-linux-*.tar.gz` and their `.sha256`: `glyd` with the engine linked, `glyd-engine` as a link to it, LICENSE; the engine loads
      no GPU library, so none is in them; and, where its job succeeded, `glyd-engine-vX.Y.Z-windows-x86_64.zip` with its `.sha256`) attached to the same
      GitHub release (`attach-engine`), which `install.sh` and `ibis/tools/install.sh` download.
-   PyPI's trusted publisher for `glyd-gpu` must name this repository and `release-gpu.yml` (environment `pypi`).
 4. Check the release page has the CLI tarballs, the wheels and the engine bundles (the Linux tarballs, and the Windows zip where its job succeeded), each tarball's `.sigstore.json`, `SHA256SUMS`, `SHA256SUMS-engine` and the two SBOMs
    (`*.spdx.json`), and verify one tarball as a user would (docs/verify-releases.md).
    Then run the site's workflow by hand on main, so that the guide of this tag is published at `/guide/vX.Y.Z/`:
@@ -70,5 +71,5 @@ Glyd X.Y.Z
 Known limits
 - <flat statements>
 
-Install: pip install glyd==X.Y.Z (or brew upgrade glyd)
+Install: curl -LsSf https://getglyd.com/install.sh | sh (the glyd program alone: pip install glyd==X.Y.Z, or brew upgrade glyd)
 ```

@@ -6,7 +6,7 @@
 | :--- | :--- |
 | Linux x86_64, NVIDIA Ampere or newer, driver 535 or newer (570 for Blackwell; 580 for a build with CUDA 13 kernels alone) | The engine: `run`, `serve`, `fit`, `doctor`. |
 | Linux x86_64, NVIDIA older than Ampere (Turing and before) | Refused: "older than the engine runs on". |
-| Linux aarch64 (Grace, Jetson, DGX Spark) | The engine, planned as on x86_64 and built and unit-tested for aarch64 (CI, no GPU); it has not run a model on one yet, and the speed bar's list names no Arm-hosted GPU. |
+| Linux aarch64 (Grace, Jetson, DGX Spark) | The engine, planned as on x86_64 and built and unit-tested for aarch64 (CI, no GPU); it has not run a model on one yet. |
 | macOS, Apple GPU | Refused: Apple GPUs are not supported yet. File compression only. |
 | Windows x86_64, NVIDIA Ampere or newer, driver 535 or newer | From v0.34.0 a zip with `glyd.exe` (the engine linked in; its kernels are in the program, so no GPU library), and `install.ps1` (below). The release workflow builds it and installs it on a runner with no GPU; a first chat on a Windows GPU is still to be shown ([#159](https://github.com/surya-koritala/Glyd/issues/159)). [Ibis](ibis.md) has PowerShell scripts for its own model. |
 | AMD (RDNA 3 and 4) | A development build: `GLYD_HIP=1 cargo build --release -p glyd --features engine`. Not in releases. |
@@ -59,24 +59,24 @@ Expect these warnings, which do not mean the file is bad:
 Check the file instead of trusting a warning: every release file is attested and signed by the workflow that built it, with no key of ours
 (`gh attestation verify`, or `cosign` with the `.sigstore.json` beside the file). [Verifying a release](../../verify-releases.md) has the commands.
 
-## The vLLM path (frozen)
-
-Before the engine, `glyd run` started vLLM with a plugin of Glyd's (Python: the `glyd-gpu` package's `vllm` extra). That path is
-frozen: it takes security fixes to the plugin's own code and nothing else, it stays on the vLLM release it was last tested with
-(0.30), and no model, GPU or feature is added to it. It is not part of the install above, and nothing else in this guide needs it.
-[#182](https://github.com/surya-koritala/Glyd/issues/182) is where it is retired.
-
-It is there for a lossless bf16 model of a family the engine has no description of yet. To add it beside the engine, on Linux with
-an NVIDIA GPU (about 8 GB: vLLM and PyTorch, in an environment of its own):
+## PyPI
 
 ```bash
-curl -LsSf https://getglyd.com/install.sh | GLYD_WITH_VLLM=1 sh
+pip install glyd        # or: uv tool install glyd
 ```
 
-or, in a virtual environment of your own, `pip install "glyd[vllm]"`. With it installed, `glyd run` and `glyd serve` are started
-through the Python tool: the engine still runs every family and level it has, and vLLM takes a plain dense model at the lossless
-level on a GPU the engine has not been measured against it on, and `glyd serve` of a lossless model. `GLYD_ENGINE=1` uses the
-engine wherever it runs the model; `GLYD_ENGINE=0` keeps vLLM.
+From v0.36.0 the PyPI package `glyd` is the `glyd` program itself, as a binary wheel for Linux (x86_64, aarch64) and macOS (arm64):
+the file compression commands, and no Python code. Glyd's engine is not in it (PyPI takes at most 100 MB a file): `glyd run` of
+that program says so and how to get it, which is the release script above. Where the release script's `glyd-engine` is on the
+PATH, the wheel's `glyd` passes the engine's commands to it.
+
+## The vLLM path (removed)
+
+The vLLM path, a Python tool that ran vLLM with a plugin of Glyd's for a lossless model the engine did not take, was removed in
+v0.36.0; releases before it had it. From v0.36.0 `glyd run` and `glyd serve` are the engine's on every machine, and a model of a
+family the engine does not run yet is refused with exit 3 (`glyd supports MODEL` says so before anything is downloaded). On a
+computer that has an earlier release's Python tool, the release script says so and leaves the tool as it is: `uv tool uninstall glyd`
+removes it.
 
 ## Build from source
 

@@ -27,14 +27,12 @@ than about 34% off bf16 weights: the floor measured is about 10.6 bits a weight.
 
 ## Install
 
-```bash
-curl -LsSf https://getglyd.com/install.sh | sh   # Glyd, vLLM 0.30 and PyTorch as one tool: Linux, an NVIDIA GPU, driver 580 or newer
-pip install "glyd[gpu]"                          # models on the GPU (glyd.from_pretrained)
-pip install "glyd[vllm]"                         # and serving them: vllm serve MODEL --quantization glyd (vLLM 0.30)
-```
+The Python package these scripts import (`glyd_gpu`, the PyPI package `glyd-gpu` with its `gpu` and `vllm` extras) and the vLLM
+plugin were removed in v0.36.0: the scripts here that import it do not run from this tree since. Glyd's engine (`glyd run`, no
+Python) is what runs a model: `curl -LsSf https://getglyd.com/install.sh | sh`.
 
-The wheels carry the prebuilt library, for PyTorch's CUDA 12 or 13. From a checkout, `bash build_lib.sh`
-builds it (it needs nvcc) next to `glyd_gpu_dev.py`; without it the scripts here build the extension on first
+From a checkout, `bash build_lib.sh`
+builds the library (it needs nvcc) next to `glyd_gpu_dev.py`; without it the scripts here build the extension on first
 import. `GLYD_GPU_LIB` names another library.
 
 ## Use
@@ -236,7 +234,6 @@ python gemm.py MODEL_DIR 1,16,64          # several tokens: one layer's matrices
 python e2e.py MODEL_DIR --format mma --fused --baseline [--batch 1,8,32] [--compile] [--prefill 16,64] [--ppl TEXT] [--mmlu 1000] [--kv 1024,4096]
 python kv.py                              # the KV cache packed and unpacked bit for bit; attention against SDPA
 python sizes.py MODEL_DIR ...             # every Linear's matrix in both layouts, bit for bit: bits a weight, GB
-python vllm/check_vllm.py [MODEL ...]     # vllm serve --quantization glyd against vLLM's own bf16 (glyd[vllm])
 ```
 
 ## The library
