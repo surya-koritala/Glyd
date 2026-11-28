@@ -11,6 +11,9 @@ use crate::runtime::kinds::{Attn, AttnRounding, GateFrom, IndexForm, Indexer, No
 
 /// A sequence's keys and values in one layer, each after its norm and rope, with their positions; with an indexer, each token's indexer key (Ibis's:
 /// raw; the block-max indexer's: normed and rotated at the token's position), and how near the last query's picks were to another (`ffn::margin`).
+/// With the block-max indexer, where a check asks: `take`, a list a KV head of the picks of the queries to come, each query's in turn, in the place of
+/// that index head's own (another engine's: the entries the head's queries attend to; an empty list, or none left: the head's own); and `picked`, a
+/// list a KV head of each query's record in turn (`mla::Picked`: the entries taken, the head's own, its blocks' scores).
 #[derive(Default)]
 pub struct KvCache {
     pub pos: Vec<u32>,
@@ -18,6 +21,8 @@ pub struct KvCache {
     pub v: Vec<Vec<f32>>,
     pub ikey: Vec<Vec<f32>>,
     pub margin: f32,
+    pub take: Vec<std::collections::VecDeque<Vec<usize>>>,
+    pub picked: Option<Vec<Vec<super::mla::Picked>>>,
 }
 
 /// A rope and its angles at a step (`rope::inv_freq_at`).
@@ -82,6 +87,18 @@ pub fn mean_picks(
 /// `MiniMaxM3VLIndexer`: the local blocks' scores set to infinity before the top-k; SGLang's kernel adds 1e29 to them). Equal scores keep the earlier block.
 /// With the picks, a list a head, how near the nearest head's choice was to another.
 pub fn max_picks(ix: &Indexer, local: usize, c: &KvCache, seen: &[usize], q: &[f32], pos: u32) -> Result<(Vec<Vec<usize>>, f32)> {
+    let each = max_choices(ix, local, c, seen, q, pos)?;
+    let margin = each.iter().fold(f32::INFINITY, |m, p| m.min(p.gap));
+    Ok((each.into_iter().map(|p| p.own).collect(), margin))
+}
+
+/// `max_picks`, each index head's choice as a record (`mla::Picked`): the entries it keeps (`own`, and `picks` the same), how near its choice was to another
+/// (`gap`: among the blocks kept by their scores; infinite where every block is kept), and, where the sequence's entries are its positions from 0 on (a
+/// block's tokens are then entries j block .. (j + 1) block), each whole block's score (a block kept whatever it scores: its own score all the same), so
+/// that another choice of whole blocks is judged by them (`Picked::margin_between`); the query's own block, where it is not whole yet, is no pool of the
+/// record and is in every choice.
+pub fn max_choices(ix: &Indexer, local: usize, c: &KvCache, seen: &[usize], q: &[f32], pos: u32) -> Result<Vec<super::mla::Picked>> {
+    use super::mla::Picked;
     let (b, dim) = (ix.block.max(1), ix.head_dim);
     let keep = ix.top_k / b;
     if c.ikey.len() != c.pos.len() || q.len() != ix.heads * dim || local > keep {
@@ -98,12 +115,13 @@ pub fn max_picks(ix: &Indexer, local: usize, c: &KvCache, seen: &[usize], q: &[f
     blocks.sort_unstable();
     blocks.dedup();
     if blocks.len() <= keep {
-        return Ok((vec![seen.to_vec(); ix.heads], f32::INFINITY));
+        return Ok(vec![Picked { picks: seen.to_vec(), own: seen.to_vec(), gap: f32::INFINITY, score: Vec::new(), block: b }; ix.heads]);
     }
     let own = pos as usize / b;
     let forced = |j: usize| j <= own && own - j < local;
-    let mut margin = f32::INFINITY;
-    let mut picks = Vec::with_capacity(ix.heads);
+    // (the whole blocks, where an entry is its position: blocks 0 .. (pos + 1) / block, each of `block` entries)
+    let whole = if seen.iter().enumerate().all(|(i, &t)| t == i && c.pos[t] as usize == i) { (pos as usize + 1) / b } else { 0 };
+    let mut out = Vec::with_capacity(ix.heads);
     for qh in q.chunks(dim) {
         let score: Vec<f32> =
             blocks.iter().map(|&j| seen.iter().filter(|&&t| block_of(t) == j).map(|&t| dot(qh, &c.ikey[t])).fold(f32::NEG_INFINITY, f32::max)).collect();
@@ -112,10 +130,13 @@ pub fn max_picks(ix: &Indexer, local: usize, c: &KvCache, seen: &[usize], q: &[f
         let kept: Vec<usize> = ord[..keep].iter().map(|&i| blocks[i]).collect();
         // (how near: among the blocks that are kept by their scores)
         let free: Vec<f32> = (0..blocks.len()).filter(|&i| !forced(blocks[i])).map(|i| score[i]).collect();
-        margin = margin.min(super::ffn::margin(&free, keep - (blocks.len() - free.len())));
-        picks.push(seen.iter().copied().filter(|&t| kept.contains(&block_of(t))).collect());
+        let gap = super::ffn::margin(&free, keep - (blocks.len() - free.len()));
+        let picks: Vec<usize> = seen.iter().copied().filter(|&t| kept.contains(&block_of(t))).collect();
+        // (a block kept whatever it scores is above every other in a judge's eyes: a choice without it is no near tie)
+        let judged = (0..whole).map(|j| if forced(j) { f32::INFINITY } else { score[j] }).collect();
+        out.push(Picked { picks: picks.clone(), own: picks, gap, score: judged, block: b });
     }
-    Ok((picks, margin))
+    Ok(out)
 }
 
 /// The rope on `x` at `pos`: in bf16 arithmetic where `rope16`, else in f32 then rounded by `r16`.
@@ -274,18 +295,37 @@ pub fn step_with(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache>,
         c.k.push(k);
         c.v.push(v);
     }
+    // (a check's picks for this query, a list a KV head, in the place of the block-max indexer's own)
+    let given: Vec<Option<Vec<usize>>> = match &imax {
+        Some(_) => (0..nk).map(|h| c.take.get_mut(h).and_then(|t| t.pop_front()).filter(|t| !t.is_empty())).collect(),
+        None => Vec::new(),
+    };
     let src: &KvCache = match store {
         Some(st) => st,
         None => &*c,
     };
     let seen: Vec<usize> = (0..src.pos.len()).filter(|&j| src.pos[j] <= pos && a.window.is_none_or(|w| pos - src.pos[j] < w as u32)).collect();
     // (the tokens attended to: one list for every head, or with the block-max indexer a list a KV head)
+    let mut records = None;
     let (picked, margin) = match (iq, imax) {
         (Some((ix, inorm, q)), _) => {
             let (seen, margin) = mean_picks(ix, &inorm, p, src, &seen, &q, &rot, &r16, rope16)?;
             (vec![seen], margin)
         }
-        (None, Some((ix, local, q))) => max_picks(ix, local, src, &seen, &q, pos)?,
+        (None, Some((ix, local, q))) => {
+            let mut each = max_choices(ix, local, src, &seen, &q, pos)?;
+            for (h, (rec, t)) in each.iter_mut().zip(given).enumerate() {
+                if let Some(t) = t {
+                    if t.iter().any(|j| !seen.contains(j)) || t.windows(2).any(|w| w[0] >= w[1]) {
+                        return err(format!("attention: picks {t:?} given for KV head {h} at position {pos}: entries the query sees, in order"));
+                    }
+                    rec.picks = t;
+                }
+            }
+            let out = (each.iter().map(|r| r.picks.clone()).collect(), each.iter().fold(f32::INFINITY, |m, r| m.min(r.gap)));
+            records = Some(each);
+            out
+        }
         (None, None) => (vec![seen], f32::INFINITY),
     };
     let sinks = if a.sinks { Some(p.vec("sinks")?) } else { None };
@@ -335,6 +375,11 @@ pub fn step_with(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache>,
         out.extend(o);
     }
     c.margin = margin;
+    // (each KV head's record of this query, where a check reads them)
+    if let (Some(each), Some(kept)) = (records, c.picked.as_mut()) {
+        kept.resize_with(each.len().max(kept.len()), Vec::new);
+        kept.iter_mut().zip(each).for_each(|(k, r)| k.push(r));
+    }
     p.prod("o", &out)
 }
 

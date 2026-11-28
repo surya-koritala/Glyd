@@ -36,6 +36,7 @@ pub(crate) fn attention(c: &ConfigG4, kind: KindG4, nq: usize, q_norm: usize, k_
         round: true,
         sbf16: true,
         picked: false,
+        kept: None,
         sinks: None,
         v_scale: 1.0,
         shards: 1,

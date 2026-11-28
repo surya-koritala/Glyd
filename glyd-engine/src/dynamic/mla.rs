@@ -69,6 +69,11 @@ pub enum IdxKeys {
     Entries(usize),
     /// A ring of the pools' keys, a pool a row (`Ring::entries` of 4 tokens: `Op::IdxMean`'s, the mean-pooled indexer's), scored in f32 (`IdxScore::F32`).
     Pools(usize),
+    /// A ring of a key a token (`Op::IdxMean`'s pools of one token: each token's normed and turned key), scored a head by the largest dot product among a
+    /// block's tokens (`runtime::kinds::IndexForm::Max`, MiniMax's): the pick's `ratio` the positions a block, its `top_k` the blocks an index head keeps, the
+    /// query's own block and the `local` - 1 before it among them; a list a head, as a mask of the blocks (src/dynamic/picked.rs `KeptRun`), which the attention
+    /// after it reads (`AttnOp::kept`).
+    BlockMax { ring: usize, local: usize },
 }
 
 /// The sparse-attention indexer's pick (`runtime::kinds::Indexer`), every family's: for each query, the score of each complete entry of `ratio` tokens that it can
@@ -688,6 +693,9 @@ pub(crate) struct PickAt {
 #[derive(Clone, Debug)]
 pub struct PickTrace {
     pub layer: usize,
+    /// The index head the picks are, where an indexer picks a list a head (the block-max indexer's, `picked::KeptRun`: its queries, weights and keys are not
+    /// recorded); 0 for every other, whose heads pick as one.
+    pub head: usize,
     pub pos: Vec<usize>,
     pub picks: Vec<Vec<usize>>,
     pub q: Vec<Vec<f32>>,
@@ -773,6 +781,7 @@ impl Dyn {
         }
         let rec = PickTrace {
             layer: l,
+            head: 0,
             pos: at.iter().map(|&x| x as usize).collect(),
             inside: vec![None; picks.len()],
             picks,

@@ -870,7 +870,7 @@ impl Op {
             Op::CompAttn { ring, cache, .. } => std::iter::once(ring).chain(cache).collect(),
             Op::Compress { cache, raw, .. } => std::iter::once(cache).chain(raw).collect(),
             Op::IdxKeys { raw, keys, .. } => vec![raw, keys],
-            Op::IdxPick(IdxPick { keys: IdxKeys::Entries(r) | IdxKeys::Pools(r), .. }) => vec![r],
+            Op::IdxPick(IdxPick { keys: IdxKeys::Entries(r) | IdxKeys::Pools(r) | IdxKeys::BlockMax { ring: r, .. }, .. }) => vec![r],
             _ => Vec::new(),
         }
     }
@@ -1662,6 +1662,8 @@ pub struct Dyn {
     /// Where Some: each eager pass keeps its rows' choices of those operations by the row's sequence and place, the last pass's that ran it (`trace_row_routes`).
     row_routes: std::cell::RefCell<Option<std::collections::HashMap<(usize, usize), Vec<RowRoute>>>>,
     picks: Option<picked::PickRun>,
+    /// The block-max indexers' room (`IdxKeys::BlockMax`): each row's masks of the blocks its key-value heads attend to, and the scores they are made of.
+    kept: Option<picked::KeptRun>,
     /// The latent attentions' scratch, where the model has one.
     mla: Option<mla::MlaRun>,
     /// A verify pass's room (made at the first one), whether a pass is one, and the last chunk's (start, rows) where it was one (`rewind` goes back in it).
@@ -1783,6 +1785,8 @@ fn unverifiable_op(d: &ModelDesc) -> Option<&Op> {
         Op::CompKv { .. } | Op::IdxKeys { .. } | Op::CompAttn { .. } => false,
         Op::IdxPick(x) => match x.keys {
             IdxKeys::Pools(_) => x.weighted,
+            // (the block-max indexer's masks are a pass's rows' in the pass's order: not rewound to)
+            IdxKeys::BlockMax { .. } => true,
             IdxKeys::Entries(_) => x.score != IdxScore::Release,
             IdxKeys::Ring(_) => true,
         },
@@ -2505,6 +2509,8 @@ impl Dyn {
         });
         let kqx = if qx { Some(crate::kern::qwen4x::KernQx::load(&dev)?) } else { None };
         let picks = picked::PickRun::new(d, ch)?;
+        // (masks for every position a sequence can hold: the positions the rotary's tables are made for)
+        let kept = picked::KeptRun::new(d, ch, (ctx + ch + 16).min(d.max_pos))?;
         let ones = if moes().any(|m| m.weigh_act) {
             let k = big
                 .moe
@@ -2631,6 +2637,7 @@ impl Dyn {
             route_trace: std::cell::RefCell::new(None),
             row_routes: std::cell::RefCell::new(None),
             picks,
+            kept,
             mla,
             verify: None,
             verifying: std::cell::Cell::new(false),
@@ -3254,6 +3261,7 @@ impl Dyn {
                 self.idx_mean(p, (heads, dim, block), q_norm, k_norm, rope, keys, pools, n, pos.0)
             }
             Op::IdxPick(ref x) if matches!(x.keys, IdxKeys::Pools(_)) => self.idx_pick_pools(p, l, x, n, pos.0),
+            Op::IdxPick(ref x) if matches!(x.keys, IdxKeys::BlockMax { .. }) => self.idx_pick_max(p, l, x, n, pos.0),
             Op::NgramRows(ref x) => self.ngram_rows(p, x, n),
             Op::NgramAdd(ref x) => {
                 self.ngram_add(p, x, n)?;
@@ -3375,6 +3383,7 @@ impl Dyn {
                 self.idx_mean_lead(p, (*heads, *dim, *block), (*q_norm, *k_norm, *rope), (*keys, *pools), rows.0, pos)
             }
             Op::IdxPick(x) if matches!(x.keys, IdxKeys::Pools(_)) => self.pick_pools_lead(p, l, x, rows.0, pos),
+            Op::IdxPick(x) if matches!(x.keys, IdxKeys::BlockMax { .. }) => self.pick_max_lead(p, l, x, rows.0, pos),
             Op::NgramRows(x) => self.ngram_rows_lead(p, x, rows.0),
             Op::NgramAdd(x) => self.ngram_add_lead(p, x, rows.0),
             op => self.comp_lead(p, l, op, rows, pos),

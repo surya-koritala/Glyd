@@ -225,24 +225,32 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 /// attention's place (LFM's conv layers: its input product into Proj, `Op::ShortConv` over the sequence's state into Xc, its output product; a state a
 /// layer, fp32, in `states`), and an attention's gate one value a head (LFM's: its matrix stacked after q, k and v, the rows padded to rows that pack). An
 /// attention's values may be narrower than its queries and keys and times a factor, and its q, k and v one stored matrix cut in shards (MiMo's: the matrix as
-/// stored is the product's, `AttnOp::sharded`; stored in FP8 it is refused by name). A
+/// stored is the product's, `AttnOp::sharded`; stored in FP8 it is refused by name). Every norm of a model may be times (1 + its weight) (MiniMax's: the
+/// Qwen3.5 layout's norm operations), an MLP the gpt-oss SwiGLU (its two products with `Op::GatedAct` between them), and an attention sparse by the indexer
+/// that keeps blocks by their best key, a choice a key-value head (MiniMax's: the index queries and a key a token one product, `Op::IdxMean` over pools of
+/// one token, `Op::IdxPick` of `IdxKeys::BlockMax`, and the attention over the pick's masks, `AttnOp::kept`). A
 /// kind this lowering does not take (a bias, a rope with scaling, a norm or activation of another kind) is refused, named.
 pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     super::split::runs(d)?;
     use super::SmallForm;
-    use crate::runtime::kinds::{Act, Collapse, NormKind, NormWeight, Residual, RopeScaling};
+    use crate::runtime::kinds::{Act, Collapse, IndexForm, NormKind, NormWeight, Residual, RopeScaling};
     let m = &d.desc;
     let what = super::dense::FAMILY;
     if m.blocks.len() % 2 != 0 || m.blocks.is_empty() {
         return err(format!("{what}: {} blocks, where each layer is an attention block and an MLP block", m.blocks.len()));
     }
     let eps = m.blocks[0].norm_in.eps;
+    // (the blocks' norms and the final one times (1 + w), every one of a model or none: MiniMax's, the Qwen3.5 layout's norm kernels)
+    let plus1 = m.final_norm.weight == NormWeight::PlusOne;
     let plain = |n: &crate::runtime::kinds::Norm, at: &str| -> Result<()> {
-        if n.kind != NormKind::Rms || n.weight != NormWeight::Plain || n.eps != eps {
-            return err(format!("{what}: {at}'s norm is {n:?}, where the executor's takes an RMS norm times its weight, eps {eps}"));
+        if n.kind != NormKind::Rms || n.weight != if plus1 { NormWeight::PlusOne } else { NormWeight::Plain } || n.eps != eps {
+            return err(format!(
+                "{what}: {at}'s norm is {n:?}, where the executor's takes an RMS norm times its weight, or every norm of a model times (1 + its weight), eps {eps}"
+            ));
         }
         Ok(())
     };
+    let nw = if plus1 { NormW::PlusOne } else { NormW::Plain };
     plain(&m.final_norm, "the final norm")?;
     if m.embed.norm.is_some() || m.embed.streams != 1 || m.embed.per_layer.is_some() {
         return err(format!("{what}: an embedding of {:?}, where the executor's reads the rows as they are, or times a scale", m.embed));
@@ -265,11 +273,18 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     };
     // (the widest first product's rows, queries, attention output (its heads the values' width) and MLP)
     let (mut proj_w, mut q_w, mut att_w, mut inter_w, mut first) = (0, 0, 0, 0, None);
+    // (the widest index product's rows and index queries of a sparse attention: 0 where no layer has an indexer)
+    let (mut qr_w, mut iq_w) = (0, 0);
     let mut n_moe = 0usize;
     // (a short convolution's state a sequence, a layer: `Op::ShortConv`)
     let mut states: Vec<usize> = Vec::new();
     // (a norm after each block as well as before it: the sandwich residual, every layer's or none's)
     let sandwich = m.blocks[0].norm_out.is_some();
+    if plus1 && (sandwich || m.embed.scale != 1.0 || !matches!(m.blocks[0].residual, Residual::Add)) {
+        return err(format!(
+            "{what}: norms times (1 + their weight) with a norm after each block, a scaled add or a scaled embedding: the executor's are a plain add's alone"
+        ));
+    }
     // (a block's output times a scale before it is added, Granite's: the gated residual x = 1 x + scale y, its two factors made once, fp32 a column)
     let scaled = match m.blocks[0].residual {
         Residual::Add => None,
@@ -293,7 +308,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     // (the first operation: the embedding's rows times its scale where it has one, and the first block's norm)
     let begin = |norm: usize| {
         if m.embed.scale == 1.0 {
-            Op::RmsNorm { x: Slot::X, w: norm, y: Slot::H, weight: NormW::Plain, eps }
+            Op::RmsNorm { x: Slot::X, w: norm, y: Slot::H, weight: nw, eps }
         } else {
             Op::EmbedNorm { scale: bf16_round(m.embed.scale), norm }
         }
@@ -337,6 +352,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         }
         let (norm_in, post) = (name(&mut small, one(ar, "norm_in")?), name(&mut small, one(fr, "norm_in")?));
         let w = mats.len();
+        // (a sparse attention's index queries' heads and width: `Slot::Qr` and `Slot::Iq`)
+        let mut index_w = (0, 0);
         // (the mixer's operations, from the block's normed input in H to its output in O; the width of its first product's rows, of its queries, and of its
         // attention's output)
         let (mixer, stride, heads_w, out_w): (Vec<Op>, usize, usize, usize) = if let Some(a) = a {
@@ -384,9 +401,40 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             // (the ring's heads are the keys' width: a narrower value head is held in a key head's room, zeros after its values, `AttnOp::dv`)
             let ring = rings.len();
             rings.push(Ring::kv(a.head_dim, a.kv_heads, a.window.unwrap_or(0)));
-            let mut attn = match a.sinks {
-                false => AttnOp::of(a, Slot::Proj, ring, table, qk)?,
-                true => AttnOp::of_sinks(a, Slot::Proj, ring, table, qk, name(&mut small, one(ar, "sinks")?))?,
+            // (a sparse attention: the indexer that keeps blocks by their best key, a choice a key-value head, MiniMax's; its queries and a key a token are one
+            // product of the block's input, the queries' rows then the key's; a token's raw key and its normed and turned one are rings after the attention's)
+            let sparse = match &a.indexer {
+                None => None,
+                Some(ix) => {
+                    let IndexForm::Max { norm: inorm, local } = ix.form else {
+                        return err(format!(
+                            "{what}: layer {l}'s indexer is {:?}, where the executor's on plain attention keeps blocks by their best key",
+                            ix.form
+                        ));
+                    };
+                    let (Some(table), Some(r)) = (table, a.rope.as_ref()) else {
+                        return err(format!("{what}: layer {l}'s indexer with no rotary: its queries and keys turn by the attention's"));
+                    };
+                    if inorm.kind != NormKind::Rms
+                        || inorm.weight != NormWeight::PlusOne
+                        || inorm.eps != eps
+                        || crate::kern::qwen4x::index_fits(ix.head_dim, ix.block).is_err()
+                        || r.dim > ix.head_dim
+                        || r.dim != 2 * r.freqs
+                        || ix.top_k % ix.block.max(1) != 0
+                    {
+                        return err(format!(
+                            "{what}: layer {l}'s indexer of {ix:?} under a rotary of {r:?}: the kernels take a (1 + w) RMS norm at eps {eps}, heads of a multiple of 32 up to \
+                             1,024, every pair of the rotary's span turned within them, and whole blocks kept"
+                        ));
+                    }
+                    Some((ix, local, table))
+                }
+            };
+            let mut attn = match (a.sinks, sparse.is_some()) {
+                (_, true) => AttnOp::kept(a, Slot::Proj, ring, table, qk).map_err(|e| e.context(&format!("{what}: layer {l}")))?,
+                (false, false) => AttnOp::of(a, Slot::Proj, ring, table, qk)?,
+                (true, false) => AttnOp::of_sinks(a, Slot::Proj, ring, table, qk, name(&mut small, one(ar, "sinks")?))?,
             };
             // (a gate of one value a head, LFM's: its matrix's rows, one a query head, stacked after q, k and v, the product's rows then padded with zero rows to
             // rows the library packs; the attention reads its rows that far apart)
@@ -438,11 +486,41 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             }
             mats.push(qkv);
             mats.push(item(vec![one(ar, "o")?], &shape)?);
-            let ops = vec![
-                Op::Linear { w, x: Slot::H, y: Slot::Proj, name: "attention: qkv product" },
-                Op::Attn(attn),
-                Op::Linear { w: w + 1, x: Slot::Att, y: Slot::O, name: "attention: o product" },
-            ];
+            let mut ops = vec![Op::Linear { w, x: Slot::H, y: Slot::Proj, name: "attention: qkv product" }];
+            if let Some((ix, local, table)) = sparse {
+                let (ih, idim) = (ix.heads, ix.head_dim);
+                let index = item(vec![one(ar, "index_q")?, one(ar, "index_k")?], &shape)?;
+                if index.rows != (ih + 1) * idim {
+                    return err(format!(
+                        "{what}: layer {l}'s index queries and key are {} rows, where {ih} query heads and a key of {idim} are {}",
+                        index.rows,
+                        (ih + 1) * idim
+                    ));
+                }
+                mats.push(index);
+                let (iqn, ikn) = (name(&mut small, one(ar, "index_q_norm")?), name(&mut small, one(ar, "index_k_norm")?));
+                rings.extend([Ring::keys(idim, 1, 0), Ring::keys(idim, 1, 0)]);
+                let (raw, keys) = (ring + 1, ring + 2);
+                ops.extend([
+                    Op::Linear { w: mats.len() - 1, x: Slot::H, y: Slot::Qr, name: "indexer: product" },
+                    // (pools of one token: each token's key normed and turned at its own position)
+                    Op::IdxMean { heads: ih, dim: idim, block: 1, q_norm: iqn, k_norm: ikn, rope: table, keys: raw, pools: keys },
+                    Op::IdxPick(super::IdxPick {
+                        heads: ih,
+                        ratio: ix.block,
+                        top_k: ix.top_k / ix.block,
+                        expand: true,
+                        tail: false,
+                        wscale: 1.0,
+                        score: super::IdxScore::F32 { dim: idim, scale: 1.0 },
+                        keys: super::IdxKeys::BlockMax { ring: keys, local },
+                        weighted: false,
+                        cand: None,
+                    }),
+                ]);
+                index_w = (ih, idim);
+            }
+            ops.extend([Op::Attn(attn), Op::Linear { w: w + 1, x: Slot::Att, y: Slot::O, name: "attention: o product" }]);
             (ops, stride, a.heads * a.head_dim, a.heads * a.v_head_dim)
         } else {
             let Body::Mixer(Mixer::ShortConv(c)) = &ab.body else { unreachable!() };
@@ -475,6 +553,9 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             ];
             (ops, 3 * m.hidden, 0, 0)
         };
+        (qr_w, iq_w) = (qr_w.max((index_w.0 + 1) * index_w.1), iq_w.max(index_w.0 * index_w.1));
+        // (the MLP's two matrices, after the mixer's: its two, and a sparse attention's index product)
+        let mlp_w = mats.len();
         let inter = if experts {
             // (experts stored as packed 4-bit codes with a byte's scale a run, MiMo's as released: read by the scales the description names,
             // `experts::Held::stored`, each matrix the bf16 it stands for)
@@ -493,12 +574,12 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 vec![Op::Moe(MoeOp { y, ..MoeOp::of(n_moe - 1) })]
             } else if let Some(act) = oai {
                 vec![
-                    Op::Linear { w: w + 2, x: Slot::H, y: Slot::Gu, name: "MLP: gate and up product" },
+                    Op::Linear { w: mlp_w, x: Slot::H, y: Slot::Gu, name: "MLP: gate and up product" },
                     Op::GatedAct { inter, act },
-                    Op::Linear { w: w + 3, x: Slot::M, y, name: "MLP: down product" },
+                    Op::Linear { w: mlp_w + 1, x: Slot::M, y, name: "MLP: down product" },
                 ]
             } else {
-                vec![Op::GateUpSilu { w: w + 2, inter }, Op::Linear { w: w + 3, x: Slot::M, y, name: "MLP: down product" }]
+                vec![Op::GateUpSilu { w: mlp_w, inter }, Op::Linear { w: mlp_w + 1, x: Slot::M, y, name: "MLP: down product" }]
             }
         };
         let mut layer = Vec::with_capacity(8);
@@ -541,10 +622,10 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         }
         match l {
             0 => first = Some(begin(norm_in)),
-            _ => layer.push(Op::NormAdd { y: Slot::D, w: norm_in, plus1: false }),
+            _ => layer.push(Op::NormAdd { y: Slot::D, w: norm_in, plus1 }),
         }
         layer.extend(mixer);
-        layer.push(Op::NormAdd { y: Slot::O, w: post, plus1: false });
+        layer.push(Op::NormAdd { y: Slot::O, w: post, plus1 });
         layer.extend(feed(Slot::D));
         ops.push(layer);
         (proj_w, q_w, att_w, inter_w) = (proj_w.max(stride), q_w.max(heads_w), att_w.max(out_w), inter_w.max(inter));
@@ -576,6 +657,9 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         (Slot::D, m.hidden),
         // (a short convolution's output, which its second product reads)
         (Slot::Xc, if states.is_empty() { 0 } else { m.hidden }),
+        // (a sparse attention's index product, and its normed and turned queries)
+        (Slot::Qr, qr_w),
+        (Slot::Iq, iq_w),
         (Slot::Hlast, m.hidden),
     ] {
         widths[s as usize] = w;
@@ -596,7 +680,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         layers: ops,
         states,
         // (the sandwich residual's last add leaves the final norm's output in H, which the head reads)
-        final_norm: (!sandwich && scaled.is_none()).then_some((final_norm, Slot::D, false)),
+        final_norm: (!sandwich && scaled.is_none()).then_some((final_norm, Slot::D, plus1)),
         decoded: true,
         skinny: false,
         embed,
@@ -766,9 +850,6 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
                     }
                     Mixer::Attention(a) => {
                         let ix = a.indexer.as_ref().ok_or_else(|| Error(format!("{what}: an attention with no indexer")))?;
-                        if let IndexForm::Max { .. } = ix.form {
-                            return err(format!("{what}: {}", IndexForm::MAX_NOT_RUN));
-                        }
                         let IndexForm::Mean { norm: inorm } = ix.form else {
                             return err(format!("{what}: an indexer of {:?}, where the model's pools are mean-pooled", ix.form));
                         };
@@ -3282,6 +3363,132 @@ mod tests {
         let moe: Vec<bool> = d.layers.iter().map(|ops| ops.iter().any(|o| matches!(o, Op::Moe(_)))).collect();
         assert_eq!(moe, [false, true, true, true]);
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// MiniMax's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering
+    /// names every one of them, a matrix's member or a small tensor. Every norm is times (1 + its weight): the first operation's, each layer's two, the q and k
+    /// norms', the final one's. A sparse layer is the index product (its queries' rows, then the key's), the indexer's queries and a key a token (`Op::IdxMean`
+    /// over pools of one token), the pick that keeps blocks by their best key, a mask a key-value head (`IdxKeys::BlockMax`), and the attention over the masks
+    /// (`AttnOp::kept`), with a ring of raw keys and one of the tokens' keys after its keys and values; the layer that is not sparse is the plain attention. The
+    /// first layer's MLP is its two products with the gpt-oss SwiGLU's operation between them, the others' blocks of experts.
+    #[test]
+    fn the_random_minimax_lowers_with_every_tensor_named() {
+        use super::super::{IdxKeys, IdxPick};
+        use crate::moe::Act;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/minimax_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let experts: std::collections::BTreeSet<String> =
+            super::super::experts::of_layers(&kinds, (0, 4), 2).flat_map(|(_, _, roles)| roles.iter().flat_map(|(_, s)| s.names())).collect();
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().chain(experts).collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.states.is_empty(), d.lm == d.embed + 1), (4, true, true));
+        // (the norms times (1 + w): the first, each layer's, the final one on the last rows)
+        assert!(matches!(d.first, Op::RmsNorm { weight: NormW::PlusOne, .. }));
+        assert!(d.layers.iter().flatten().all(|o| !matches!(o, Op::NormAdd { plus1: false, .. })));
+        assert_eq!(d.layers.iter().flatten().filter(|o| matches!(o, Op::NormAdd { plus1: true, .. })).count(), 7);
+        assert!(matches!(d.final_norm, Some((_, Slot::D, true))));
+        // (a sparse layer's three rings, the other's one; the index product's rows and the index queries' in their slots)
+        let kv = (128, 2, 0, true);
+        let key = (64, 1, 0, false);
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window, r.values)).collect::<Vec<_>>(), vec![kv, key, key, kv, key, key, kv, kv, key, key]);
+        assert_eq!((d.width(Slot::Proj), d.width(Slot::Qo), d.width(Slot::Att), d.width(Slot::Qr), d.width(Slot::Iq)), (4608, 4096, 4096, 192, 128));
+        let names = |ops: &[Op]| ops.iter().map(crate::dynamic::rows::op_name).collect::<Vec<_>>();
+        let sparse = ["Linear", "Linear", "IdxMean", "IdxPick", "Attn", "Linear", "NormAdd"];
+        assert_eq!(names(&d.layers[0]), [&sparse[..], &["Linear", "GatedAct", "Linear"]].concat());
+        assert_eq!(names(&d.layers[1]), [&["NormAdd"], &sparse[..], &["Moe"]].concat());
+        assert_eq!(names(&d.layers[2]), ["NormAdd", "Linear", "Attn", "Linear", "NormAdd", "Moe"]);
+        assert_eq!(names(&d.layers[3]), [&["NormAdd"], &sparse[..], &["Moe"]].concat());
+        for (l, ring) in [(0usize, 0usize), (1, 3), (3, 7)] {
+            let ops = &d.layers[l];
+            let Some(Op::Attn(a)) = ops.iter().find(|o| matches!(o, Op::Attn(_))) else { panic!("layer {l}: no attention") };
+            assert_eq!(
+                (a.kept, a.ring, a.nq, a.nk, a.d, a.picked, a.warp_only(), a.lib_decode()),
+                (Some(8), ring, 32, 2, 128, false, true, false),
+                "layer {l}"
+            );
+            assert!(matches!(a.norm, super::super::attn::QkNorm::Plus1 { .. }) && a.rope.is_some_and(|r| (r.span, r.pairs) == (64, 32)), "layer {l}");
+            let Some(Op::IdxMean { heads: 2, dim: 64, block: 1, keys, pools, .. }) = ops.iter().find(|o| matches!(o, Op::IdxMean { .. })) else {
+                panic!("layer {l}: no index operation of pools of one token")
+            };
+            assert_eq!((*keys, *pools), (ring + 1, ring + 2), "layer {l}");
+            let Some(Op::IdxPick(x)) = ops.iter().find(|o| matches!(o, Op::IdxPick(_))) else { panic!("layer {l}: no pick") };
+            let want = IdxPick {
+                heads: 2,
+                ratio: 8,
+                top_k: 3,
+                expand: true,
+                tail: false,
+                wscale: 1.0,
+                score: super::super::IdxScore::F32 { dim: 64, scale: 1.0 },
+                keys: IdxKeys::BlockMax { ring: ring + 2, local: 1 },
+                weighted: false,
+                cand: None,
+            };
+            assert_eq!(*x, want, "layer {l}");
+            // (the index product: the queries' rows, then the key's; its matrix after the attention's two and before the MLP's)
+            let index = ops.iter().filter_map(|o| if let Op::Linear { w, y: Slot::Qr, .. } = o { Some(*w) } else { None }).next().unwrap();
+            assert_eq!((d.mats[index].rows, d.mats[index].cols, d.mats[index].members.len()), (192, 256, 2), "layer {l}");
+            assert!(d.mats[index].members[0].ends_with("index_q_proj.weight") && d.mats[index].members[1].ends_with("index_k_proj.weight"));
+        }
+        // (the layer that is not sparse: the plain attention, on the tensor cores and the library's decode)
+        let Some(Op::Attn(plain)) = d.layers[2].iter().find(|o| matches!(o, Op::Attn(_))) else { panic!("no attention") };
+        assert_eq!((plain.kept, plain.ring, plain.warp_only()), (None, 6, false));
+        // (the dense MLP: the gpt-oss SwiGLU between its two products)
+        let act = d.layers[0].iter().find_map(|o| if let Op::GatedAct { inter, act } = o { Some((*inter, *act)) } else { None });
+        assert_eq!(act, Some((512, Act::SwiGluOai { alpha: 1.702, limit: Some(7.0) })));
+        // (the experts: sigmoid scores with a choice bias, the best 2 divided by their sum, the sum times 2, a shared expert of their activation)
+        for (_, moe, _) in super::super::experts::of_layers(&kinds, (0, 4), 2) {
+            let (c, own) = super::super::experts::cfg_shared(moe, 256, 128).unwrap();
+            assert_eq!((c.act, own, c.router.scale, c.router.top_k, c.router.renorm), (Act::SwiGluOai { alpha: 1.702, limit: Some(7.0) }, None, 2.0, 2, true));
+            assert!(moe.shared.is_some() && moe.router.bias);
+        }
+    }
+
+    /// MiniMax as released lowers whole from its recorded header's config (its stored formats named by the description and handed to the loader with it):
+    /// 60 layers, each sparse by the block-max indexer (64 query heads over 4 of 128, 16 a key-value head: the most the warp kernels take; 4 index heads of
+    /// 128 and a key a token, blocks of 128 positions of which 16 are kept), three rings a layer; the first three layers' feed-forward a dense MLP of 12,288
+    /// with the gpt-oss SwiGLU's operation, the other 57 blocks of 128 experts. The masks' room is made for every layer's shape, which is one here. The
+    /// family is in no row of what the engine runs: its release's routers are fp32, which the resident block of experts does not read
+    /// (`experts::block`).
+    #[test]
+    fn minimax_as_released_lowers_whole() {
+        let (text, _) = header("MiniMax-M3.1-Flash.json");
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let d = dense(&kinds, vec![2], 1 << 20).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((d.layers.len(), d.rings.len(), d.states.len(), d.hidden), (60, 180, 0, 6144));
+        assert_eq!((d.width(Slot::Proj), d.width(Slot::Qo), d.width(Slot::Att), d.width(Slot::Qr), d.width(Slot::Iq)), (9216, 8192, 8192, 640, 512));
+        assert_eq!((d.width(Slot::Gu), d.width(Slot::M)), (2 * 12288, 12288));
+        for (l, ops) in d.layers.iter().enumerate() {
+            let a = ops.iter().find_map(|o| if let Op::Attn(a) = o { Some(a) } else { None }).unwrap();
+            assert_eq!((a.kept, a.nq, a.nk, a.d, a.dv, a.ring, a.window), (Some(128), 64, 4, 128, 128, 3 * l, 0), "layer {l}");
+            assert!(a.nq / a.nk <= super::super::attn::MAX_G && a.warp_only(), "layer {l}");
+            let pick = ops.iter().find_map(|o| if let Op::IdxPick(x) = o { Some(x) } else { None }).unwrap();
+            assert_eq!(
+                (pick.heads, pick.ratio, pick.top_k, pick.keys),
+                (4, 128, 16, super::super::IdxKeys::BlockMax { ring: 3 * l + 2, local: 1 }),
+                "layer {l}"
+            );
+            assert!(ops.iter().any(|o| matches!(o, Op::IdxMean { heads: 4, dim: 128, block: 1, .. })), "layer {l}");
+            assert_eq!(ops.iter().any(|o| matches!(o, Op::GatedAct { inter: 12288, .. })), l < 3, "layer {l}");
+            assert_eq!(ops.iter().any(|o| matches!(o, Op::Moe(_))), l >= 3, "layer {l}");
+        }
+        assert_eq!(d.rings.iter().map(|r| r.token_bytes()).sum::<usize>(), 60 * (2 * 4 * 128 * 2 + 2 * 128 * 2));
+        // (the stored formats ride with the lowering: every FP8 product's scales, every expert's codes' scales and the scales' own)
+        assert!(d.stored.scales.len() > 60 * 6 && d.stored.scales.keys().any(|k| k.ends_with(".weight_packed")));
+        assert_eq!(super::super::experts::of_layers(&kinds, (0, 60), 2).count(), 57);
+        // (not a family of the described layers yet)
+        assert_eq!(crate::runtime::config::ModelConfig::parse(&text).unwrap().family(), None);
     }
 
     /// A small config of MiMo's layout: three layers 256 wide, each a dense MLP; the first over the whole context (8 query heads over 2), the others sliding over
