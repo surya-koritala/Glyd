@@ -1465,6 +1465,64 @@ fn packed_mat(ck: &Checkpoint, names: &[String], layout: Layout) -> Result<Mat> 
     Ok(Mat::Packed(pk))
 }
 
+/// The Moe kind's block of experts in a latent with its own projections and the norm of their sum (`Latent::norm_out`), the experts as the checkpoint holds
+/// them in bf16 (ERNIE's): the core's layer held as the resident experts are (`held`: the router over the model's width, two routers' fp32 weights where it
+/// has them, the choice bias, a scale an expert), the latent's down projection with the shared expert's gate and up riding in its product, the experts on
+/// the latent, its norm of their sum (an RMS norm with a weight, the normed value rounded before the weight: `KernLatent::rms2`) and its up projection, the
+/// shared expert's down; `LatentMoe` runs it. What it does not run is refused in words: a latent with a norm of its input or of each expert's output, no norm
+/// of the sum or another, a gated shared expert.
+pub(crate) fn latent_resident(
+    m: &kinds::Moe,
+    roles: &[(String, Source)],
+    hidden: usize,
+    ck: &Checkpoint,
+    level: Layout,
+    at: (Ix, &Held),
+    k: &Rc<KernLatent>,
+) -> Result<Box<dyn MoeBlock>> {
+    let l = at.0.layer;
+    let f = format!("layer {l}'s experts");
+    let lat = m.latent.as_ref().ok_or_else(|| Error(format!("{f}: no latent, where the latent block's experts work in one")))?;
+    let eps = match lat.norm_out {
+        Some(n) if n.kind == NormKind::Rms && n.weight == NormWeight::Plain && lat.norm_in.is_none() && lat.expert_norm.is_none() && !m.shared_gate => n.eps,
+        _ => {
+            return err(format!(
+                "{f}: a latent of {lat:?} (a shared gate {}): this block norms the experts' sum alone, an RMS norm with a weight",
+                m.shared_gate
+            ))
+        }
+    };
+    let one = |r: &str| match roles.iter().find(|(n, _)| n == r).map(|(_, s)| s) {
+        Some(Source::Tensor(n)) => Ok(n.clone()),
+        x => err(format!("{f}: the role {r} is {x:?}, where one tensor is")),
+    };
+    let mut layer = held(m, roles, hidden, ck, level, Some(at))?;
+    // (the shared expert's gate and up are the down projection's product's rows: its own first matrix a shape alone)
+    if let Some(sx) = layer.shared.as_mut() {
+        let (r, c) = (sx.up.pack.rows as usize, sx.up.pack.cols as usize);
+        sx.up = PackBuf::shape_only(r, c)?;
+    }
+    let dense = at.1.dense.unwrap_or(level);
+    let first: Vec<String> = match m.shared {
+        Some(_) => vec![one("latent_down")?, one("shared_gate")?, one("shared_up")?],
+        None => vec![one("latent_down")?],
+    };
+    let small = |n: &str| -> Result<Buf> { upload_bytes(&io(ck.read(n))?) };
+    let norm = one("latent_norm_out")?;
+    if ck.get(&norm).map(|(_, t)| t.dtype.as_str()) != Some("BF16") {
+        return err(format!("{norm}: not bf16, where the latent's norm reads its weight so"));
+    }
+    Ok(Box::new(LatentMoe {
+        layer,
+        dg: packed_mat(ck, &first, dense)?,
+        up: packed_mat(ck, &[one("latent_up")?], dense)?,
+        norm: small(&norm)?,
+        latent: lat.dim,
+        eps,
+        k: k.clone(),
+    }))
+}
+
 /// What the latent block takes of its kind `m`: its latent (`kinds::Latent`) and the epsilon of the latent's norm of the experts' sum (`Latent::norm_out`, RMS
 /// with a weight and two roundings, KimiRMSNorm's). What the block does not run is refused in words: no latent, another norm of the sum or none, a norm of
 /// the latent's input or of each expert's output (the executor's latent operations and `latent_normed`'s), a gated shared expert.

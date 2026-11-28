@@ -1,6 +1,6 @@
 //! `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR | --dir MODEL] [--chain | --sequence [--tokens T,T,...]]` (R2, #135): every layer kind the families' descriptions hold, run by the executor's CUDA
 //! kernels against its CPU f32 reference (`runtime::reference`), kind by kind, on each logits case's random model (Gemma 4, the Qwen3.5 layout,
-//! the plain dense block, the Mamba-2 layout, Muse Spark, Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, DeepSeek-V4.1, Qwen3.8-Flash-Next) at the lossless level.
+//! the plain dense block, the Mamba-2 layout, Muse Spark, Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, DeepSeek-V4.1, Qwen3.8-Flash-Next, ERNIE 5.5) at the lossless level.
 //! With lagged mHC (DeepSeek-V4.1's) each layer's pass is given the weights its first block takes as well (the first layer's one-hot, another's at
 //! random), on both sides; an indexer that picks for itself (a latent attention's, a compressed attention's index source) is traced and its picks taken
 //! by the reference, so that a layer reading another's picks reads the same ones.
@@ -855,9 +855,10 @@ fn pass(
         let h = &m.desc.head;
         let want: Vec<f32> = m.logits_of(&hin)?;
         let kind = format!(
-            "head: the LM head{}{}",
+            "head: the LM head{}{}{}",
             if h.scale != 1.0 { format!(", times {}", h.scale) } else { String::new() },
-            h.softcap.map_or(String::new(), |c| format!(", soft-capped at {c}"))
+            h.softcap.map_or(String::new(), |c| format!(", soft-capped at {c}")),
+            if h.correction { ", corrected in four parts" } else { "" }
         );
         put("the head".into(), kind, Class::Mlp, rel(&logits, &want), Vec::new(), Vec::new());
     }
@@ -1048,7 +1049,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 24] = [
+    const ALL: [&str; 25] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1073,6 +1074,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "deepseek-v41",
         "qwen4x",
         "qwen4x-s2",
+        "ernie",
     ];
     let want: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
     if let Some(w) = want.iter().find(|w| !ALL.contains(w)) {

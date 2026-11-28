@@ -231,7 +231,21 @@ pub fn rope_tables(theta: f64, dim: usize, max_pos: usize) -> (Vec<u16>, Vec<u16
 /// its rows pack, and slice across a group of GPUs whatever the group: no product reads them).
 pub(crate) const ZERO_ROWS: &str = "";
 
+/// An item's member that is rows `r0..r1` of the bf16 matrix `name`, not the whole of it (a group's rows of a compressed attention's grouped output
+/// product, which the checkpoint holds as one matrix): `name[r0..r1]`, which no tensor is named.
+pub(crate) fn rows_member(name: &str, r0: usize, r1: usize) -> String {
+    format!("{name}[{r0}..{r1}]")
+}
+
+/// `rows_member`'s tensor and rows, of a member so named.
+pub(crate) fn member_rows(m: &str) -> Option<(&str, usize, usize)> {
+    let (name, range) = m.strip_suffix(']')?.rsplit_once('[')?;
+    let (a, b) = range.split_once("..")?;
+    Some((name, a.parse().ok()?, b.parse().ok()?))
+}
+
 /// A matrix to pack: the checkpoint's tensors stacked by rows (q, k, v; gate, up; or one), zero rows after them where its last member is `ZERO_ROWS`.
+/// A member may be some rows of a tensor (`rows_member`).
 #[derive(Clone, Debug)]
 pub(crate) struct Item {
     pub members: Vec<String>,
@@ -286,6 +300,23 @@ pub(crate) fn item_words_as(ck: &Checkpoint, it: &Item, stored: &crate::formats:
                 return err(format!("{}: zero rows that are not after its {at} weights, within {} x {}", it.members.join(" + "), it.rows, it.cols));
             }
             at = w.len();
+            continue;
+        }
+        // (some rows of a bf16 matrix: `rows_member`)
+        if let Some((name, r0, r1)) = member_rows(m) {
+            let (_, t) = ck.get(name).ok_or_else(|| Error(format!("{}: no tensor {name}", ck.dir.display())))?;
+            let rows = t.shape.first().copied().unwrap_or(0) as usize;
+            if t.dtype != "BF16" || t.shape.len() != 2 || t.shape[1] as usize != it.cols || r0 > r1 || r1 > rows {
+                return err(format!("{m}: {} {:?}, where rows {r0}..{r1} of a bf16 matrix of {} columns are wanted", t.dtype, t.shape, it.cols));
+            }
+            let n = (r1 - r0) * it.cols;
+            if at + n > w.len() {
+                return err(format!("{}: {} weights past its {} x {}", it.members.join(" + "), at + n, it.rows, it.cols));
+            }
+            let mut all = vec![0u16; rows * it.cols];
+            io(ck.read_bf16(name, &mut all))?;
+            w[at..at + n].copy_from_slice(&all[r0 * it.cols..r1 * it.cols]);
+            at += n;
             continue;
         }
         // (a table stored at 4 bits beside its name: the bf16 it decodes to, every row as the host's gather decodes it)

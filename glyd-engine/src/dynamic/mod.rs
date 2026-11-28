@@ -7,6 +7,7 @@ mod comp;
 pub mod deepseek_v4;
 pub mod dense;
 pub(crate) mod entry;
+pub mod ernie;
 pub mod experts;
 pub mod gemma4;
 pub mod glm;
@@ -828,6 +829,9 @@ pub enum SmallForm {
     /// Several tensors one after another, each as saved and all of one type: the small tensor's name lists them, `|` between them (a delta attention layer's
     /// three convolutions as the one its kernel reads).
     Joined,
+    /// A matrix of this many rows that the checkpoint stores transposed, [cols, rows] (bf16 or fp32), turned as it is read: fp32 [rows, cols], each value
+    /// its own (`describe::Source::Transposed`: ERNIE's mixing projections).
+    Turned(usize),
 }
 
 /// What the head does to the logits after the LM head's product.
@@ -872,7 +876,9 @@ impl Op {
     /// The matrix the operation multiplies by, the ring it reads or writes, the state it carries.
     fn mats(&self) -> Vec<usize> {
         match *self {
-            Op::Linear { w, .. } | Op::LinearAt { w, .. } | Op::GateUpSilu { w, .. } | Op::OGroupLora { w, in_f8: false, .. } => vec![w],
+            Op::Linear { w, .. } | Op::LinearAt { w, .. } | Op::GateUpSilu { w, .. } => vec![w],
+            // (a matrix a group, one after another)
+            Op::OGroupLora { w, in_f8: false, groups, .. } => (w..w + groups.max(1)).collect(),
             Op::MtpIn { front: MtpFront::Streams { embed, hidden }, .. } => vec![embed, hidden],
             Op::MtpIn { front: MtpFront::Joined { eh }, .. } => vec![eh],
             Op::MtpIn { front: MtpFront::Block { markov: (e, h), .. }, .. } => vec![e, h],
@@ -1118,7 +1124,8 @@ fn f8_small(d: &ModelDesc) -> Vec<usize> {
 }
 
 /// The small tensors an operation reads in fp32 (the gated delta rule's A_log; the Kimi delta rule's A_log and dt_bias; the mHC streams' mix's base and
-/// scale; the head's correction's ranges and factors): a bf16 one is widened.
+/// scale, and its projection where the streams round once; the hyper-head's three so; an attention's heads' mix's factors; a compressed attention's
+/// sinks and its compressor's pooling bias, a latent attention's sinks; the head's correction's ranges and factors): a bf16 one is widened.
 fn read_f32(d: &ModelDesc) -> Vec<usize> {
     d.layers
         .iter()
@@ -1126,12 +1133,25 @@ fn read_f32(d: &ModelDesc) -> Vec<usize> {
         .flat_map(|op| match *op {
             Op::GdnDelta { a_log, .. } => vec![a_log],
             Op::KdaDelta { a_log, dt_bias, .. } => vec![a_log, dt_bias],
+            // (the streams' projection too where they round once: fp32 as the release's, `KernRes::pre`; a matrix turned as it is read is fp32 already)
+            Op::StreamsPre { mix: StreamsMix::Hc { f, base, scale } | StreamsMix::HcOutside { f, base, scale }, round: Rounding::Once, .. } => {
+                vec![f, base, scale]
+            }
             Op::StreamsPre {
                 mix: StreamsMix::Hc { base, scale, .. } | StreamsMix::HcOutside { base, scale, .. } | StreamsMix::HcLagged { base, scale, .. },
                 ..
             } => vec![base, scale],
+            Op::StreamsHead { mix: HeadMix::Weighted([f, base, scale]) | HeadMix::WeightedOutside([f, base, scale]), round, .. } => {
+                if round == Rounding::Once {
+                    vec![f, base, scale]
+                } else {
+                    vec![base, scale]
+                }
+            }
             Op::HeadMix { u, v, .. } => vec![u, v],
             Op::Mla(ref a) => a.f32_small(),
+            Op::CompAttn { sink, .. } => vec![sink],
+            Op::Compress { ape, .. } => vec![ape],
             _ => Vec::new(),
         })
         .chain(d.correction)
@@ -1212,9 +1232,18 @@ fn rotary_scaled(inv: &[f32], af: f32, max_pos: usize) -> (Vec<u16>, Vec<u16>) {
     (c, s)
 }
 
-/// Whether form `f` makes fp32 values (a residual gate's factors), not bf16.
+/// A matrix stored transposed, `v` [cols, rows] by rows, turned: [rows, cols] by rows (`SmallForm::Turned`); None where `v` is not whole rows of `rows`.
+pub(crate) fn turned(v: &[f32], rows: usize) -> Option<Vec<f32>> {
+    if rows == 0 || !v.len().is_multiple_of(rows) {
+        return None;
+    }
+    let cols = v.len() / rows;
+    Some((0..rows).flat_map(|i| (0..cols).map(move |j| v[j * rows + i])).collect())
+}
+
+/// Whether form `f` makes fp32 values (a residual gate's factors, a matrix turned), not bf16.
 fn form_f32(f: SmallForm) -> bool {
-    matches!(f, SmallForm::GateAlpha(_) | SmallForm::GateBeta(_) | SmallForm::Const(..))
+    matches!(f, SmallForm::GateAlpha(_) | SmallForm::GateBeta(_) | SmallForm::Const(..) | SmallForm::Turned(_))
 }
 
 /// Small tensor `name` made in form `f` from its checkpoint's values (bf16; a residual gate's parameter bf16 or fp32): its bytes, bf16 words or, where the
@@ -1236,6 +1265,7 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
         SmallForm::GateAlpha(t) => crate::runtime::reference::residual_gate(&vals()?, t).0,
         SmallForm::GateBeta(t) => crate::runtime::reference::residual_gate(&vals()?, t).1,
         SmallForm::Joined => return err(format!("{name}: several tensors as one are read as saved, not made from their values")),
+        SmallForm::Turned(rows) => turned(&vals()?, rows).ok_or_else(|| Error(format!("{name}: stored transposed, and its values are not {rows} a row")))?,
     };
     let bf16: Vec<u16> = if form_f32(f) { Vec::new() } else { v.iter().map(|&x| crate::weights::bf16_bits(x)).collect() };
     Ok(if form_f32(f) { crate::weights::as_bytes(&v) } else { crate::weights::as_bytes(&bf16) }.to_vec())
@@ -2184,6 +2214,23 @@ impl Dyn {
         experts: &Experts,
         placing: &Placing,
     ) -> Result<Dyn> {
+        Dyn::new_placed_tables(dir, m, d, draft, st, o, experts, placing, &|_, _| Ok(None))
+    }
+
+    /// `new_placed`, a rotary table of the description's made by `table` where it gives one (the table's index and the positions it holds: a compressed
+    /// attention's fp32 tables, which its kernels read, beside a latent attention's bf16 one), else from the description's `ropes` as every other is.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_placed_tables(
+        dir: &Path,
+        m: &ModelConfig,
+        d: ModelDesc,
+        draft: Option<DraftSpec>,
+        st: Stage,
+        o: &Opts,
+        experts: &Experts,
+        placing: &Placing,
+        table: &dyn Fn(usize, usize) -> Result<Option<(Buf, Buf)>>,
+    ) -> Result<Dyn> {
         // (across GPUs a draft head of the model drafts on the last stage, which holds the model's last state (`head::state`) and its LM head; a draft
         // model, or a head elsewhere, is not split)
         let head_drafts = draft.as_ref().is_some_and(|x| matches!(x.desc.first, Op::MtpIn { .. }));
@@ -2225,7 +2272,11 @@ impl Dyn {
         let ropes: Vec<(Buf, Buf)> = d
             .ropes
             .iter()
-            .map(|r| {
+            .enumerate()
+            .map(|(k, r)| {
+                if let Some(own) = table(k, mp)? {
+                    return Ok(own);
+                }
                 let (c, s) = match &r.scaled {
                     Some((inv, af)) => rotary_scaled(&inv[..r.pairs.min(inv.len())], *af, mp),
                     None if r.trig64 => rotary64(r.theta, r.dim, r.pairs, mp),
@@ -2437,6 +2488,12 @@ impl Dyn {
             // (and a draft head's blocks, of its own experts' shapes)
             let mut layers: Vec<&crate::moe::MoeLayer> = crate::moe::first_of_each(&keys).into_iter().map(|i| all[i]).collect();
             layers.extend(draft.iter().flat_map(|x| x.p.moe.iter()).filter_map(|b| b.resident()).map(|x| x.0));
+            let _ = moe_sc.set(crate::moe::MoeScratch::new(&dev, &lib, &layers, ch)?);
+        } else if !big.moe.is_empty() && big.moe.iter().all(|b| b.core().is_some()) {
+            // (blocks that run their own launches over cores all on the GPU (the latent block's): the scratch made here too, for a layer of each shape)
+            let all: Vec<&crate::moe::MoeLayer> = big.moe.iter().filter_map(|b| b.core()).collect();
+            let keys: Vec<_> = all.iter().map(|l| l.scratch_key()).collect();
+            let layers: Vec<&crate::moe::MoeLayer> = crate::moe::first_of_each(&keys).into_iter().map(|i| all[i]).collect();
             let _ = moe_sc.set(crate::moe::MoeScratch::new(&dev, &lib, &layers, ch)?);
         }
         // the decoded-then-dense way, as Qwen3.5's engine chooses it: the library's dense product off Ada, our own on Ampere and Ada; made where a matrix takes it at a
