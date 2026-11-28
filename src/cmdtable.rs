@@ -254,7 +254,7 @@ pub fn man() -> String {
     for (c, t) in EXIT {
         s.push_str(&format!(".TP\n.B {c}\n{}\n", roff(t)));
     }
-    s.push_str(".SH ENVIRONMENT\n.TP\n.B GLYD_API_KEY\nThe API key that guards /v1 of glyd serve and the service.\n.TP\n.B GLYD_CACHE\nWhere packed models are kept.\n.TP\n.B HF_TOKEN\nA Hugging Face token.\n.TP\n.B GLYD_ENGINE\n0 keeps vLLM, 1 uses the engine on any GPU it runs on.\n.TP\n.B GLYD_SERVICE_PORT\nThe service's port, for glyd ps, stop and run.\n");
+    s.push_str(".SH ENVIRONMENT\n.TP\n.B GLYD_API_KEY\nThe API key that guards /v1 of glyd serve and the service.\n.TP\n.B GLYD_CACHE\nWhere packed models are kept.\n.TP\n.B HF_TOKEN\nA Hugging Face token.\n.TP\n.B GLYD_ENGINE\nOnly where the vLLM path was added (frozen, security fixes only): 0 keeps vLLM, 1 uses the engine on any GPU it runs on.\n.TP\n.B GLYD_SERVICE_PORT\nThe service's port, for glyd ps, stop and run.\n");
     s.push_str(".SH SEE ALSO\nhttps://github.com/surya-koritala/Glyd\n");
     s
 }
