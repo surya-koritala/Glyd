@@ -1,13 +1,13 @@
 name: Release (glyd)
 
-# On a version tag: build the CLIs, the shared libraries and the Python wheels
-# for Linux (x86_64, aarch64: glibc 2.28, manylinux_2_28) and macOS (arm64),
+# On a version tag: build the CLIs, the shared libraries and the PyPI package glyd (a binary wheel of the glyd
+# program, no Python code: cargo xtask wheel) for Linux (x86_64, aarch64: glibc 2.28, manylinux_2_28) and macOS (arm64),
 # attach them to the GitHub release, and publish them: to PyPI by trusted
 # publishing (pypi.org trusts this workflow file, in the `pypi` environment, no
-# token), to crates.io when the CARGO_REGISTRY_TOKEN secret is set. The GPU half
-# of glyd (the glyd-gpu package, with the CUDA libraries, and the engine bundles) is
-# built and published by release-gpu.yml on the same tag: nothing of it is built here,
-# and the wheel's `gpu` and `vllm` extras name it.
+# token), to crates.io when the CARGO_REGISTRY_TOKEN secret is set. Glyd's engine (glyd
+# with the engine linked, the tarballs and the zip install.sh and install.ps1 take) is
+# built by release-gpu.yml on the same tag: nothing of it is built here, and the wheel
+# does not hold it (PyPI takes at most 100 MB a file).
 #
 # What publishes: a pushed v* tag, or a dispatch whose `tag` is one, that exists, whose
 # commit is on main or a release-X.Y.Z branch, whose version files all say the tag's version
@@ -100,11 +100,13 @@ jobs:
             label="$tag"; publish=true
           fi
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "$sha is not a commit"
+          # (the version in Python's spelling, 0.36.0rc1, as the wheel is named: the version files agree, checked above)
+          version=$(cargo xtask bump-version --py "$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)")
           {
             echo "sha=$sha"
             echo "tag=$tag"
             echo "label=$label"
-            echo "version=$(grep -m1 '^version = ' bindings/python/pyproject.toml | cut -d'"' -f2)"
+            echo "version=$version"
             echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
@@ -189,60 +191,67 @@ jobs:
           cp include/glyd.h LICENSE README.md "$DIR/"
           tar -czf "$DIR.tar.gz" "$DIR"
           (shasum -a 256 "$DIR.tar.gz" 2> /dev/null || sha256sum "$DIR.tar.gz") > "$DIR.tar.gz.sha256"
-      - name: Build the Python wheel
+      - name: The PyPI wheel (cargo xtask wheel: the glyd program as the wheel's one script, no Python code)
         env:
           VERSION: ${{ needs.plan.outputs.version }}
+          PLATFORM: ${{ matrix.wheel }}
         run: |
           set -e
-          cp target/release/libglyd_store.* bindings/python/glyd/ 2>/dev/null || true
-          cp LICENSE bindings/python/
-          ${{ matrix.python }} -m pip install --quiet build wheel
-          ${{ matrix.python }} -m build --wheel --outdir wheels bindings/python
-          # The wheel carries this platform's shared library (the codec's): tag it so.
-          ${{ matrix.python }} -m wheel tags --python-tag py3 --abi-tag none --platform-tag ${{ matrix.wheel }} --remove wheels/*.whl
+          cargo xtask wheel --bin target/release/glyd --version "$VERSION" --platform "$PLATFORM" --out wheels
           ls -l wheels
-          # plan checked the version files (a release's against its tag); this, that the build made that version
-          [ "$(ls wheels)" = "glyd-$VERSION-py3-none-${{ matrix.wheel }}.whl" ] || { echo "the wheel is not glyd-$VERSION-py3-none-${{ matrix.wheel }}.whl"; exit 1; }
+          # plan checked the version files (a release's against its tag); this, that the wheel is of that version
+          [ "$(ls wheels)" = "glyd-$VERSION-py3-none-$PLATFORM.whl" ] || { echo "the wheel is not glyd-$VERSION-py3-none-$PLATFORM.whl"; exit 1; }
       - name: Check the wheel's tag (auditwheel)
         if: runner.os == 'Linux'
         run: |
           set -e
           auditwheel show wheels/*.whl | tee auditwheel.txt
-          # The oldest tag the wheel's libraries allow: at most manylinux_2_28 (or an older alias).
+          # The oldest tag the program allows: at most manylinux_2_28 (or an older alias).
           tag=$(grep -oE 'platform tag: "[^"]+"' auditwheel.txt | head -1 | sed 's/.*"\(.*\)"/\1/')
           v=$(echo "$tag" | sed -n 's/^manylinux_\([0-9]*\)_\([0-9]*\)_.*/\1.\2/p')
           case "$tag" in manylinux1_*|manylinux2010_*|manylinux2014_*) v=2.17 ;; esac
           [ -n "$v" ] && [ "$(printf '%s\n' "$v" 2.28 | sort -V | tail -1)" = 2.28 ] || { echo "the wheel needs $tag, past manylinux_2_28"; exit 1; }
       - name: Test the wheel
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          PY: ${{ matrix.python }}
         run: |
           set -e
-          ${{ matrix.python }} -m pip install --quiet wheels/*.whl
-          cd bindings/python && ${{ matrix.python }} -c "import glyd; import test_glyd; test_glyd.test_round_trips()"
-          # glyd.gpu and the `glyd` command's GPU half are the glyd-gpu package's: with it missing, one clear message; with a stand-in, the same objects
-          ${{ matrix.python }} test_shim.py
-          # From outside the source tree, so it is the installed wheel that is looked at: it carries no GPU library and no GPU code (the
-          # glyd-gpu package's, which its extras name), importing glyd.gpu pulls in nothing, and the wheel installs the `glyd` console script.
-          cd / && ${{ matrix.python }} - <<'EOF'
-          import glob, os, sys
-          from importlib.metadata import entry_points, requires
-          import glyd, glyd.gpu
-          here = os.path.dirname(glyd.__file__)
-          assert sorted(f for f in os.listdir(here + "/gpu") if f != "__pycache__") == ["__init__.py"], os.listdir(here + "/gpu")
-          assert not glob.glob(here + "/**/*glyd_gpu*", recursive=True), "a GPU library or module is in the wheel"
-          assert 'glyd-gpu[gpu]==' + glyd.__version__ + '; extra == "gpu"' in requires("glyd") and 'glyd-gpu[vllm]==' + glyd.__version__ + '; extra == "vllm"' in requires("glyd"), requires("glyd")
-          assert not {e.name for e in entry_points(group="vllm.general_plugins")} & {"glyd"}, "vLLM's entry point is glyd-gpu's"
-          assert {e.name: e.value for e in entry_points(group="console_scripts")}.get("glyd") == "glyd.cli:main"
-          assert "torch" not in sys.modules, "import glyd.gpu pulled in torch"
+          # what it holds: the program as its one script, executable, and the metadata; nothing of Python. And what PyPI refuses at upload (twine check --strict)
+          "$PY" -m zipfile -l wheels/*.whl
+          "$PY" - wheels/*.whl <<'EOF'
+          import os, sys, zipfile
+          v = os.environ["VERSION"]
+          z = zipfile.ZipFile(sys.argv[1])
+          want = [f"glyd-{v}.data/scripts/glyd"] + [f"glyd-{v}.dist-info/{n}" for n in ("METADATA", "WHEEL", "licenses/LICENSE", "RECORD")]
+          assert z.namelist() == want, z.namelist()
+          assert (z.getinfo(want[0]).external_attr >> 16) & 0o111, "the program is not executable in the wheel"
+          meta = z.read(want[1]).decode()
+          assert "Requires-Dist" not in meta and "Provides-Extra" not in meta, "the wheel names other packages"
+          print("the wheel holds", want)
           EOF
-          bindir=$(${{ matrix.python }} -c 'import sysconfig; print(sysconfig.get_path("scripts"))')
-          "$bindir/glyd" --version | head -3
-          "$bindir/glyd" --version | grep -q "$(${{ matrix.python }} -c 'import glyd; print(glyd.__version__)')"
-          # glyd-gpu is not installed here: glyd run says so, and what to install, and does not start
-          out=$("$bindir/glyd" run Qwen/Qwen3.8-27B 2>&1) && { echo "glyd run succeeded without glyd-gpu"; exit 1; } || true
+          "$PY" -m pip install --quiet "twine==7.0.0"
+          "$PY" -m twine check --strict wheels/*.whl
+          # installed as a user installs it, in a fresh environment: its glyd is the release's program
+          "$PY" -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet wheels/*.whl
+          g="$RUNNER_TEMP/venv/bin/glyd"
+          "$g" --version | head -3
+          "$g" --version | grep -qx "glyd $(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)" || { echo "glyd --version does not say Cargo.toml's version"; exit 1; }
+          printf 'glyd wheel check %.0s' $(seq 1 500) > "$RUNNER_TEMP/a.txt"
+          "$g" --max "$RUNNER_TEMP/a.txt" -o "$RUNNER_TEMP/a.glyd"
+          "$g" -d "$RUNNER_TEMP/a.glyd" -o "$RUNNER_TEMP/b.txt"
+          cmp "$RUNNER_TEMP/a.txt" "$RUNNER_TEMP/b.txt"
+          # the engine is not in the wheel: glyd run says how to get it (on Linux, install.sh; on a Mac, that it needs Linux or Windows with an NVIDIA GPU) and starts nothing
+          rc=0; out=$("$g" run Qwen/Qwen3.8-27B 2>&1) || rc=$?
           echo "$out" | head -4
-          # (on Linux it names glyd[gpu]; elsewhere glyd-gpu has no build, and it says glyd runs on Linux with an NVIDIA GPU)
-          if [ "$(uname)" = Linux ]; then says='pip install "glyd\[gpu\]"'; else says='runs on Linux with an NVIDIA GPU'; fi
-          echo "$out" | grep -q "$says"
+          [ "$rc" = 127 ] || { echo "glyd run exited $rc, not 127"; exit 1; }
+          if [ "$(uname)" = Linux ]; then says='not installed here.*https://getglyd.com/install.sh'; else says='needs Linux or Windows with an NVIDIA GPU'; fi
+          echo "$out" | grep -qE "$says" || { echo "glyd run did not say how to get the engine"; exit 1; }
+          ! echo "$out" | grep -qiE 'vllm|pip install' || { echo "glyd run names another way to run the model"; exit 1; }
+          # and pip takes it out again, by its RECORD
+          "$RUNNER_TEMP/venv/bin/python" -m pip uninstall --yes --quiet glyd
+          [ ! -e "$g" ] || { echo "pip uninstall left $g"; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarballs-${{ matrix.name }}

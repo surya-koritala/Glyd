@@ -1,14 +1,12 @@
 name: Install check
 
-# Every release installs the way a user installs it, on a fresh machine: PyPI (with and
-# without the gpu extra), Homebrew, and the release's own tarballs. Runs when a release is
+# Every release installs the way a user installs it, on a fresh machine: PyPI (the wheel of the
+# glyd program, from v0.36.0), Homebrew, and the release's own tarballs. Runs when a release is
 # published, weekly (catches the Homebrew tap or an index drifting after the fact), and by
 # hand for a chosen version (default: the latest release).
 #
-# The GPU half is the glyd-gpu package (compiled wheels, published by release-gpu.yml on the
-# same tag, which tests them before it publishes): its extras are checked as a user installs
-# them, that they bring glyd-gpu of this version. No GPU runner for these: the gpu extra is checked for its
-# wheel resolving and its GPU-free CLI (`python -m glyd_gpu fit`) only. One job runs on the GPU runner of vars.GPU_RUNNER (installer-gpu: the Rust-only install and a first answer).
+# The engine is not in the PyPI wheel: its install is install.sh's, checked on the GPU runner of vars.GPU_RUNNER (installer-gpu: the
+# release's install.sh and a first answer).
 on:
   release:
     types: [published]
@@ -88,42 +86,24 @@ jobs:
             sleep 30
           done
           [ "$ok" = 1 ] || { echo "glyd==$V never became installable from PyPI"; exit 1; }
-      - name: glyd.__version__, a codec round trip, import glyd.gpu without torch
+      - name: The wheel's glyd is the release's program, a file goes through it and back, and glyd run says what it needs
         run: |
           set -e
-          python -c "
-          import os, sys
-          import glyd
-          v = os.environ['V']
-          assert glyd.__version__ == v, ('glyd.__version__', glyd.__version__, v)
-          data = b'glyd install check ' * 500
-          assert glyd.decompress(glyd.compress(data)) == data, 'codec round trip'
-          import glyd.gpu
-          assert 'torch' not in sys.modules, 'import glyd.gpu pulled in torch'
-          print(f'glyd {glyd.__version__}: version ok, round trip ok, import glyd.gpu ok (no torch)')
-          "
-      - name: "Linux x86_64 only: pip install glyd[gpu]==V brings glyd-gpu==V; python -m glyd_gpu fit answers (no GPU on the runner)"
-        if: matrix.name == 'linux-x86_64' && matrix.python == '3.14'
-        run: |
-          set -e
-          ok=0
-          for i in $(seq 1 80); do
-            python -m pip install --quiet --no-cache-dir "glyd[gpu]==$V" && { ok=1; break; }
-            echo "glyd[gpu]==$V not resolvable yet on PyPI (attempt $i/80); retrying in 30s"
-            sleep 30
-          done
-          [ "$ok" = 1 ] || { echo "glyd[gpu]==$V never resolved from PyPI"; exit 1; }
-          python - <<'EOF'
-          import glob, os
-          import glyd.gpu, glyd_gpu
-          v = os.environ["V"]
-          assert glyd_gpu.__version__ == v, ("glyd_gpu.__version__", glyd_gpu.__version__, v)
-          assert glyd.gpu.fit is glyd_gpu.fit, "glyd.gpu is not glyd_gpu's API"
-          libs = sorted(os.path.basename(f) for f in glob.glob(os.path.dirname(glyd_gpu.__file__) + "/libglyd_gpu_cuda*.so"))
-          assert libs == ["libglyd_gpu_cuda12.so", "libglyd_gpu_cuda13.so"], libs
-          print("glyd-gpu", v, "came with glyd[gpu]:", libs)
-          EOF
-          python -m glyd_gpu fit Qwen/Qwen3.5-0.8B --gpu 16GB
+          # (glyd on PyPI before 0.36.0 is the Python package of the vLLM path, which this check no longer covers)
+          if [ "$(printf '%s\n' "$V" 0.36.0 | sort -V | head -n 1)" != 0.36.0 ]; then echo "glyd $V on PyPI is the Python package of the releases before 0.36.0: not checked"; exit 0; fi
+          g="$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')/glyd"
+          "$g" --version | head -3
+          "$g" --version | grep -qx "glyd $V" || { echo "glyd --version does not say $V"; exit 1; }
+          printf 'glyd install check %.0s' $(seq 1 500) > a.txt
+          "$g" --max a.txt -o a.glyd
+          "$g" -d a.glyd -o b.txt
+          cmp a.txt b.txt
+          # (the engine is not in the wheel: on Linux it says how to get it, on a Mac that it needs Linux or Windows with an NVIDIA GPU)
+          rc=0; out=$("$g" run Qwen/Qwen3.8-27B 2>&1) || rc=$?
+          echo "$out" | head -4
+          [ "$rc" = 127 ] || { echo "glyd run exited $rc, not 127"; exit 1; }
+          echo "$out" | grep -qE 'not installed here.*getglyd.com/install.sh|needs Linux or Windows with an NVIDIA GPU' || { echo "glyd run did not say what it needs"; exit 1; }
+          echo "pypi: glyd $V, round trip ok, glyd run says what it needs"
 
   # scripts/install.sh from the release's own tag, as a user runs it, on a runner with no GPU: there is nothing for glyd run to run on,
   # so it installs the compression program (the release's tarball for the platform, its sha256 checked) and says what glyd run
@@ -169,7 +149,7 @@ jobs:
           cmp a.txt b.txt
           out=$(glyd run Qwen/Qwen3.8-27B 2>&1) && { echo "glyd run succeeded with no GPU"; exit 1; } || true
           echo "$out" | head -4
-          echo "$out" | grep -qE 'needs Linux with an NVIDIA GPU|not installed here' || { echo "glyd run did not say what it needs"; exit 1; }
+          echo "$out" | grep -qE 'needs Linux( or Windows)? with an NVIDIA GPU|not installed here' || { echo "glyd run did not say what it needs"; exit 1; }
           echo "installer: glyd $V, round trip ok, glyd run says what it needs"
 
   # The Rust-only install on the GPU runner (vars.GPU_RUNNER: the owner's PC, CI only), as a user with an NVIDIA GPU and no Python tools runs it: the release's own scripts/install.sh with its
@@ -190,7 +170,6 @@ jobs:
       V: ${{ needs.version.outputs.version }}
       HF_HOME: /cache/hf
       GLYD_NO_SERVICE: "1"
-      GLYD_ENGINE: "1"
       MODEL: google/gemma-4-12B-it:kestrel
     steps:
       - name: Tools (a clean Ubuntu has curl; this image has not)
@@ -287,9 +266,8 @@ jobs:
         run: |
           set -e
           # release.yml's tarballs (+.sha256) and wheels, and release-gpu.yml's engine bundles
-          # (glyd-engine, its GPU library; what install.sh downloads on Linux with an NVIDIA GPU).
-          # The glyd-gpu wheels are on PyPI only. Extra assets beyond this list are fine; only these
-          # are required.
+          # (glyd with the engine linked; what install.sh downloads on Linux with an NVIDIA GPU).
+          # Extra assets beyond this list are fine; only these are required.
           expected=(
             "glyd-$TAG-linux-x86_64.tar.gz" "glyd-$TAG-linux-x86_64.tar.gz.sha256"
             "glyd-$TAG-linux-aarch64.tar.gz" "glyd-$TAG-linux-aarch64.tar.gz.sha256"
@@ -326,7 +304,7 @@ jobs:
           done
           [ "$fail" -eq 0 ] || exit 1
           echo "every .sha256 in $D matches its file"
-      - name: The tag's commit has version V in Cargo.toml, glyd-store/Cargo.toml, pyproject.toml, glyd/__init__.py
+      - name: The tag's commit has version V in Cargo.toml and glyd-store/Cargo.toml (and the Python package's files, in a release before 0.36.0)
         run: |
           set -e
           COMMIT=$(git rev-list -n1 "$TAG")
@@ -335,10 +313,12 @@ jobs:
           [ "$v_cargo" = "$V" ] || { echo "Cargo.toml at ${TAG}: $v_cargo != $V"; fail=1; }
           v_store=$(git show "${COMMIT}:glyd-store/Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
           [ "$v_store" = "$V" ] || { echo "glyd-store/Cargo.toml at ${TAG}: $v_store != $V"; fail=1; }
-          v_py=$(git show "${COMMIT}:bindings/python/pyproject.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
-          [ "$v_py" = "$V" ] || { echo "bindings/python/pyproject.toml at ${TAG}: $v_py != $V"; fail=1; }
-          v_init=$(git show "${COMMIT}:bindings/python/glyd/__init__.py" | sed -n 's/^__version__ = "\(.*\)"/\1/p' | head -1)
-          [ "$v_init" = "$V" ] || { echo "bindings/python/glyd/__init__.py at ${TAG}: $v_init != $V"; fail=1; }
+          if git cat-file -e "${COMMIT}:bindings/python/pyproject.toml" 2> /dev/null; then
+            v_py=$(git show "${COMMIT}:bindings/python/pyproject.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+            [ "$v_py" = "$V" ] || { echo "bindings/python/pyproject.toml at ${TAG}: $v_py != $V"; fail=1; }
+            v_init=$(git show "${COMMIT}:bindings/python/glyd/__init__.py" | sed -n 's/^__version__ = "\(.*\)"/\1/p' | head -1)
+            [ "$v_init" = "$V" ] || { echo "bindings/python/glyd/__init__.py at ${TAG}: $v_init != $V"; fail=1; }
+          fi
           [ "$fail" -eq 0 ] || exit 1
           echo "$TAG -> ${COMMIT}: every version file agrees on $V"
       - name: Formula/glyd.rb's version and sha256 match the release (allow the bump PR to land; else check the tap)

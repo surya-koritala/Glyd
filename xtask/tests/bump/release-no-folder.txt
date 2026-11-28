@@ -54,17 +54,6 @@
 |## Where it stands (v0.36.0, 2031-02-03)
 |
 |Text that says (v0.35.0, 2026-11-20) again, not as the heading.
---- OUT bindings/python/glyd/__init__.py
-|"""glyd"""
-|__version__ = "0.36.0"
---- OUT bindings/python/pyproject.toml
-|[project]
-|name = "glyd"
-|version = "0.36.0"
-|
-|[project.optional-dependencies]
-|gpu = ["glyd-gpu[gpu]==0.36.0"]
-|vllm = ["glyd-gpu[vllm]==0.36.0"]
 --- OUT docs/index.html
 |<p>One library. Rust, C ABI, CLI; v0.36.0, February 2031.</p>
 |<p>Rust, C ABI, CLI; v0.35.0, november 2026.</p>
@@ -94,7 +83,7 @@
 |GLYD_VERSION="${GLYD_VERSION:-0.36.0}"
 |echo "$GLYD_VERSION"
 --- STDOUT
-|12 files set to 0.36.0 (Cargo), 0.36.0 (Python): Cargo.toml, glyd-store/Cargo.toml, glyd-gpu/Cargo.toml, glyd-engine/Cargo.toml, Cargo.lock, bindings/python/pyproject.toml, bindings/python/glyd/__init__.py, scripts/install.sh, scripts/install.ps1, ROADMAP.md, docs/index.html, CHANGELOG.md
+|10 files set to 0.36.0 (Cargo), 0.36.0 (Python): Cargo.toml, glyd-store/Cargo.toml, glyd-gpu/Cargo.toml, glyd-engine/Cargo.toml, Cargo.lock, scripts/install.sh, scripts/install.ps1, ROADMAP.md, docs/index.html, CHANGELOG.md
 |the docs and the CHANGELOG heading name it; once the release is up: python3 scripts/bump_formula.py 0.36.0
 --- STDERR
 --- EXIT

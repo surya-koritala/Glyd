@@ -1,7 +1,7 @@
 //! A bf16 checkpoint packed on the CPU and saved as glyd-v4 (glyd-v3 in the
 //! 12-bit layout; glyd-v1 and glyd-v2, the tiered layout of glyd 0.20 to 0.27,
-//! are read, not written), byte for byte as
-//! `python -m glyd.gpu pack` saves it (bindings/python/glyd/gpu/format.py's
+//! are read, not written), byte for byte as the Python package of the
+//! releases before v0.36.0 saved it (`python -m glyd.gpu pack`: its format.py's
 //! save_pretrained over the model hf.py's from_pretrained loads): the same
 //! tensors, names, shards, glyd.json and index; and a saved one checked
 //! (`verify`).

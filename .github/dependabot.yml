@@ -3,7 +3,6 @@
 # are not on this schedule: GitHub opens them as soon as an advisory is published (a repository setting).
 #
 #   cargo          the root workspace (glyd, glyd-store, glyd-gpu, glyd-engine and Starlings' crates, one Cargo.lock) and the two fuzz workspaces that have a lock file of their own
-#   pip            the Python package (bindings/python)
 #   gomod          the Go binding
 #   github-actions the workflows and the composite actions in .github/actions
 #
@@ -17,14 +16,6 @@ updates:
     open-pull-requests-limit: 2
     groups:
       cargo:
-        update-types: ["minor", "patch"]
-  - package-ecosystem: pip
-    directories: ["/bindings/python"]
-    schedule:
-      interval: monthly
-    open-pull-requests-limit: 2
-    groups:
-      pip:
         update-types: ["minor", "patch"]
   - package-ecosystem: gomod
     directory: "/bindings/go"

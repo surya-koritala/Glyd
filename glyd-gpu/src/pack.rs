@@ -1,6 +1,6 @@
-//! The mma layouts packed and decoded on the CPU, byte for byte as glyd.gpu's
-//! pack_mma and pack_mma12 make them on the GPU (bindings/python/glyd/gpu/
-//! kernels.py; glyd_gpu.h has the layouts).
+//! The mma layouts packed and decoded on the CPU, byte for byte as the Python
+//! package of the releases before v0.36.0 made them on the GPU (its pack_mma
+//! and pack_mma12; glyd_gpu.h has the layouts).
 //!
 //! W [O, K] (O a multiple of 64, K of 16) goes as O K / 1024 warp steps of
 //! 64 rows by 16 columns, row block by row block, a step's 1024 weights in

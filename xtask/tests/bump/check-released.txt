@@ -59,17 +59,6 @@
 |## Where it stands (v0.36.0, 2031-02-03)
 |
 |Text that says (v0.35.0, 2026-11-20) again, not as the heading.
---- IN bindings/python/glyd/__init__.py
-|"""glyd"""
-|__version__ = "0.36.0"
---- IN bindings/python/pyproject.toml
-|[project]
-|name = "glyd"
-|version = "0.36.0"
-|
-|[project.optional-dependencies]
-|gpu = ["glyd-gpu[gpu]==0.36.0"]
-|vllm = ["glyd-gpu[vllm]==0.36.0"]
 --- IN changelog.d/README.md
 |how
 --- NOT changelog.d/a-thing.md

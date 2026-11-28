@@ -42,14 +42,6 @@
 |## Where it stands (v0.34.2, 2026-10-01)
 |
 |Text that says (v0.35.0, 2026-11-20) again, not as the heading.
---- IN bindings/python/pyproject.toml
-|[project]
-|name = "glyd"
-|version = "0.35.0-rc.1"
-|
-|[project.optional-dependencies]
-|gpu = ["glyd-gpu[gpu]==0.35.0"]
-|vllm = ["glyd-gpu[vllm]==0.34.2"]
 --- IN docs/index.html
 |<p>Rust, C ABI, CLI; v0.35.0, Nov. 2026.</p>
 --- IN glyd-store/Cargo.toml
@@ -72,8 +64,6 @@
 |  glyd-store/Cargo.toml: 0.34.0, expected 0.35.0
 |  Cargo.lock: 3 matches of '^name = "glyd(?:-engine|-gpu|-store)?"\\nversion = "(?P<v>[^"]+)"', expected 4 (this script's table is out of date)
 |  Cargo.lock: 0.34.0, expected 0.35.0
-|  bindings/python/pyproject.toml: 0.35.0-rc.1, expected 0.35.0
-|  bindings/python/pyproject.toml: 0.34.2, expected 0.35.0
 |  scripts/install.sh: 0.34.2, expected 0.35.0
 |  scripts/install.ps1: 0 matches of "^\\$GlydVersion = if \\(\\$env:GLYD_VERSION\\) \\{ \\$env:GLYD_VERSION \\} else \\{ '(?P<v>[^']+)' \\}", expected 1 (this script's table is out of date)
 |  ROADMAP.md: does not name v0.35.0 (## Where it stands (v0.34.2, 2026-10-01))

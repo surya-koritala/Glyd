@@ -200,9 +200,7 @@ fn this_tree() {
     assert!(problems(&root, &current(&root).unwrap()).unwrap().is_empty() && problems(&root, &parse("v9.9.9-rc.1").unwrap()).unwrap().is_empty());
     assert!(!problems(&root, &parse("9.9.9rc2").unwrap()).unwrap().is_empty());
     assert!(text("Cargo.toml").contains("version = \"9.9.9-rc.1\"") && text("Cargo.lock").matches("version = \"9.9.9-rc.1\"").count() == 4);
-    assert!(
-        text("bindings/python/pyproject.toml").contains("gpu = [\"glyd-gpu[gpu]==9.9.9rc1\"]") && text("scripts/install.ps1").contains("else { '9.9.9rc1' }")
-    );
+    assert!(text("scripts/install.sh").contains("GLYD_VERSION:-9.9.9rc1}") && text("scripts/install.ps1").contains("else { '9.9.9rc1' }"));
     assert!(DOCS.iter().zip(&docs).all(|(d, t)| text(d.0) == *t) && text(CHANGELOG).contains("## v9.9.9 (Unreleased)"));
 
     std::fs::create_dir_all(root.join(FRAGMENTS)).unwrap();
@@ -210,7 +208,7 @@ fn this_tree() {
         py::write(&root.join(FRAGMENTS).join(name), entry).unwrap();
     }
     let changed = bump(&root, &parse("9.9.9").unwrap(), day).unwrap(); // the release: the docs and the heading too, and changelog.d's two entries
-    assert_eq!(changed.len(), 14, "{changed:?}");
+    assert_eq!(changed.len(), 12, "{changed:?}");
     assert!(problems(&root, &parse("9.9.9").unwrap()).unwrap().is_empty());
     assert!(text(CHANGELOG).contains("## v9.9.9 — 2031-02-03\n\n- A thing.\n- Another thing.\n\n") && !text(CHANGELOG).contains("(Unreleased)"));
     assert_eq!(fragments(&root), Vec::<String>::new());
