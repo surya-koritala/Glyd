@@ -158,7 +158,7 @@ impl Facts {
 }
 
 /// Where a command goes.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Route {
     /// A file to compress or decompress (or this program's own flags).
     Codec,
@@ -178,8 +178,8 @@ enum Route {
 /// program found), and its refusals are the last word; with no engine the answer says how to get it.
 fn route(cmd: &str, f: &Facts) -> Route {
     let engine = f.engine();
-    if cmd == "verify" && !f.gpu_tool_beside && engine.is_some() {
-        return engine.unwrap(); // (no glyd-gpu beside this program, as install.sh lays it out: `glyd verify MODEL` is the engine's)
+    if let (true, Some(e)) = (cmd == "verify" && !f.gpu_tool_beside, &engine) {
+        return e.clone(); // (no glyd-gpu beside this program, as install.sh lays it out: `glyd verify MODEL` is the engine's)
     }
     if matches!(cmd, "pack" | "verify") {
         return Route::GpuTool; // (a file named pack or verify: ./pack)
@@ -187,8 +187,8 @@ fn route(cmd: &str, f: &Facts) -> Route {
     if matches!(cmd, "run" | "serve" | "doctor" | "login") {
         return engine.unwrap_or(Route::NoEngine); // (a file named run: ./run)
     }
-    if is_model_command(cmd) && engine.is_some() {
-        return engine.unwrap();
+    if let (true, Some(e)) = (is_model_command(cmd), &engine) {
+        return e.clone();
     }
     if cmd == "cluster" && !f.is_file {
         return Route::Cluster;
