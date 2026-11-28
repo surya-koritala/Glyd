@@ -212,7 +212,13 @@ pub fn choose_among(ix: &Indexer, q: &[f32], w: &[f32], keys: &[Vec<f32>], seen:
 
 fn choose_pools(ix: &Indexer, q: &[f32], w: &[f32], keys: &[Vec<f32>], seen: &[usize]) -> Picked {
     let (b, dim) = (ix.block.max(1), ix.head_dim);
-    let (pools, keep) = (keys.len(), ix.top_k / b);
+    // (the grouped form, `picks_grouped`'s: the groups closed before the query's own alone are scored, the best top_k / block - 1 of them kept, then
+    // the query's own up to it)
+    let (pools, keep) = match ix.form {
+        IndexForm::Grouped { .. } => (keys.len().min(seen.len().saturating_sub(1) / b), (ix.top_k / b).saturating_sub(1)),
+        _ => (keys.len(), ix.top_k / b),
+    };
+    let keys = &keys[..pools];
     if pools <= keep {
         return Picked { picks: seen.to_vec(), own: seen.to_vec(), gap: f32::INFINITY, score: Vec::new(), block: b };
     }

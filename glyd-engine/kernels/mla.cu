@@ -222,18 +222,23 @@ extern "C" __global__ void __launch_bounds__(256) mla_absorb(const bf16* q, int 
 // executor keeps it in its last token's key, pstep = kp, poff = kp - 1, which only this block reads, each channel by the thread that writes it; a caller that keeps each pool's key in a row of its own passes pstep 1, poff 0). A block a pool
 // from pos[0] / kp on (grid ceil(n / kp) + 1); a pool whose last token is past the call's last row is left (a later call completes it). Grid y: a step's rows that decode, a sequence's each (n 1): row y's
 // position at pos + y, its table ml_row_tab's (gridDim.y 1: one sequence's rows); a negative position (a graph's padding row) makes none.
+// Hunyuan's groups (`IndexForm::Grouped`; nw not null): ik and gs a token's value and gate products of its normed key, the position term apef fp32 [kp, D] (ape unread), and the pool, kept in fp32,
+// RMS-normed over its D channels (eps, the weight nw fp32 [D]) and, where cs is given, its pairs roff + 2j, roff + 2j + 1 (j < pairs: the trailing channels, interleaved) turned to the group's first
+// token's position p kp by the rotary tables cs and sn (bf16 [positions, pairs]), then rounded once. D up to 256.
 extern "C" __global__ void __launch_bounds__(128) idx_pool(const bf16* ik, int iks, const bf16* gs, int gss, const bf16* ape, bf16* pk, int pks, int pstep, int poff, const int* tab, long long ts, const int* pos,
-                                                           int n, int D, int kp) {
+                                                           int n, int D, int kp, const float* apef, const float* nw, float eps, const bf16* cs, const bf16* sn, int roff, int pairs) {
+    __shared__ float pv[256];  // (with a norm: the pooled values, which the norm and the turn read across channels)
     pos += blockIdx.y;
     tab = ml_row_tab(tab, ts, blockIdx.y);
     if (pos[0] < 0) return;
     const int p = pos[0] / kp + blockIdx.x;
     if ((p + 1) * kp - 1 > pos[n - 1]) return;
     bf16* out = pk + ml_place(tab, p * pstep + poff) * pks;
+    float ss = 0.f;
     for (int c = threadIdx.x; c < D; c += blockDim.x) {
         float l[8], mx = -INFINITY;
         for (int j = 0; j < kp; j++) {
-            l[j] = b2f(gs[ml_place(tab, p * kp + j) * gss + c]) + b2f(ape[j * D + c]);
+            l[j] = b2f(gs[ml_place(tab, p * kp + j) * gss + c]) + (apef ? apef[j * D + c] : b2f(ape[j * D + c]));
             mx = fmaxf(mx, l[j]);
         }
         float sum = 0.f, acc = 0.f;
@@ -242,7 +247,27 @@ extern "C" __global__ void __launch_bounds__(128) idx_pool(const bf16* ik, int i
             sum += l[j];
         }
         for (int j = 0; j < kp; j++) acc = fmaf(l[j] / sum, b2f(ik[ml_place(tab, p * kp + j) * iks + c]), acc);
-        out[c] = f2b(acc);
+        if (nw) {
+            pv[c] = acc;
+            ss = fmaf(acc, acc, ss);
+        } else {
+            out[c] = f2b(acc);
+        }
+    }
+    if (!nw) return;
+    // (every row of the group read above: the pool's row is its last token's, written over below)
+    const float r = rsqrtf(block_sum(ss) / D + eps);
+    for (int c = threadIdx.x; c < D; c += blockDim.x) {
+        float v = pv[c] * r * nw[c];
+        const int j = (c - roff) >> 1;
+        if (cs && c >= roff && j < pairs) {
+            const int o = c ^ 1;  // (roff even: the pair's other channel)
+            const float u = pv[o] * r * nw[o];
+            const size_t at = (size_t)(p * kp) * pairs + j;
+            const float co = b2f(cs[at]), si = b2f(sn[at]);
+            v = (c & 1) ? v * co + u * si : v * co - u * si;
+        }
+        out[c] = f2b(v);
     }
 }
 
@@ -345,9 +370,11 @@ __device__ __forceinline__ unsigned gm_key(float f) {  // (the order of the floa
 // (all where ne <= k), equal scores the earlier entry first, in the entries' order. Each entry is `expand` positions of sel (entry e: e expand .. e expand + expand - 1: a pool's tokens, or 1: the entry itself), then
 // where `tail` the (pos + 1) % ratio tokens of the incomplete entry after them; sel [n, sk] int32, their count into cnt [n]. The k-th largest key found bit by bit (32 counts over the row), then the larger ones and
 // the equal ones up to k taken in order by a scan. Block a row, 1,024 threads. `nent` (where not null): each row's entries, in place of its complete ones (the candidate blocks' pick, idx_blocks'); `masked`: the
-// entries of score -inf are none of the row's candidates (idx_inside's), so a row of no more than k others takes those alone.
-extern "C" __global__ void __launch_bounds__(1024) idx_pick(const float* scores, int emax, const int* pos, int ratio, int k, int expand, int tail, int* sel, int sk, int* cnt, const int* nent, int masked) {
-    const int t = blockIdx.x, tid = threadIdx.x, P = (pos[t] + 1) / ratio, ne = nent ? min(nent[t], emax) : min(P, emax), tl = tail ? (pos[t] + 1) % ratio : 0;
+// entries of score -inf are none of the row's candidates (idx_inside's), so a row of no more than k others takes those alone. `own` (Hunyuan's groups): the entries before the query's own,
+// pos / ratio of them, and with `tail` its own entry's pos % ratio + 1 tokens up to the query, whole or not, whatever it scores.
+extern "C" __global__ void __launch_bounds__(1024) idx_pick(const float* scores, int emax, const int* pos, int ratio, int k, int expand, int tail, int* sel, int sk, int* cnt, const int* nent, int masked, int own) {
+    const int t = blockIdx.x, tid = threadIdx.x, P = own ? pos[t] / ratio : (pos[t] + 1) / ratio, ne = nent ? min(nent[t], emax) : min(P, emax);
+    const int tl = tail ? (own ? pos[t] % ratio + 1 : (pos[t] + 1) % ratio) : 0;
     const float* sr = scores + (size_t)t * emax;
     int* out = sel + (size_t)t * sk;
     __shared__ int warp_n[32];
@@ -675,6 +702,21 @@ extern "C" __global__ void __launch_bounds__(256) small_linear_f32(const bf16* x
         }
         s = warp_sum(s);
         if (lane == 0) y[(size_t)blockIdx.x * ys + o] = s;
+    }
+}
+
+// y [m, N] bf16 (rows ys apart) = x [m, K] (rows xs apart) W^T for an fp32 W (Hunyuan's indexer's value and gate products of each normed key, which the release holds in
+// fp32 and the reference of the kind multiplies by as they are): each product and the sums in fp32, one rounding. small_linear's grid and order of sums (a warp an output, 8
+// a block; grid m x ceil(N / 8)), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) small_linear_w32(const bf16* x, int xs, const float* W, bf16* y, int ys, int N, int K) {
+    const bf16* xr = x + (size_t)blockIdx.x * xs;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    for (int o = blockIdx.y * nw + w; o < N; o += nw * gridDim.y) {
+        const float* wr = W + (size_t)o * K;
+        float s = 0.f;
+        for (int k = lane; k < K; k += 32) s = fmaf(b2f(xr[k]), wr[k], s);
+        s = warp_sum(s);
+        if (lane == 0) y[(size_t)blockIdx.x * ys + o] = f2b(s);
     }
 }
 

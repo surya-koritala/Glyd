@@ -300,10 +300,11 @@ impl Indexer {
     /// The refusal of an indexer whose rotary pairs its channels otherwise than its attention's: the CPU reference computes it, the executor turns the
     /// indexer's channels by the attention's table.
     pub const ROPE_STYLE_NOT_RUN: &'static str = "an indexer's rotary of another pairing than its attention's, which the executor does not run yet";
-    /// The refusal of an indexer of the grouped form (`IndexForm::Grouped`): the CPU reference computes it, the executor's indexers pool a product of the
-    /// block's input and score every complete pool.
+    /// The refusal of an indexer of the grouped form (`IndexForm::Grouped`) beside an attention or a compressed attention, or shared by a later layer: the
+    /// CPU reference computes it, the executor runs it as a latent attention's own (`dynamic::mla::IdxGroups`).
     pub const GROUPED_NOT_RUN: &'static str =
-        "an indexer whose closed groups of tokens are each one key pooled from the tokens' normed keys, which the executor does not run yet";
+        "an indexer whose closed groups of tokens are each one key pooled from the tokens' normed keys, beside an attention that is not a latent attention \
+         or shared, which the executor does not run yet";
 }
 
 /// The derived form, with `form` said only where it is not the gated form with LayerNorm-ed keys (`IndexForm::LAYER_KEYS`), `rope` only where it

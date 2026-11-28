@@ -1096,7 +1096,7 @@ fn f8_small(d: &ModelDesc) -> Vec<usize> {
 }
 
 /// The small tensors an operation reads in fp32 (the gated delta rule's A_log; the Kimi delta rule's A_log and dt_bias; the mHC streams' mix's base and
-/// scale): a bf16 one is widened.
+/// scale; streams that do not mix, and the hyper-head that joins them; a latent attention's sinks and its indexer's groups): a bf16 one is widened.
 fn read_f32(d: &ModelDesc) -> Vec<usize> {
     // (streams that do not mix: their projection too, and the hyper-head's three that collapse them, each fp32 as the kernels read them rounded once)
     let apart = d.layers.iter().flatten().any(|op| matches!(op, Op::StreamsPre { mix: StreamsMix::Apart { .. }, .. }));
@@ -1109,8 +1109,12 @@ fn read_f32(d: &ModelDesc) -> Vec<usize> {
             Op::StreamsPre { mix: StreamsMix::Hc { base, scale, .. } | StreamsMix::HcLagged { base, scale, .. }, .. } => vec![base, scale],
             Op::StreamsPre { mix: StreamsMix::Apart { f, base, scale, .. }, .. } => vec![f, base, scale],
             Op::StreamsHead { mix: HeadMix::Weighted(w), .. } if apart => w.to_vec(),
-            // (a latent attention's sinks: a logit a head beside the scores, fp32)
-            Op::Mla(MlaOp { sinks: Some(k), .. }) => vec![k],
+            // (a latent attention's sinks: a logit a head beside the scores, fp32; Hunyuan's groups' products of a key, position term and norm, fp32 as
+            // released)
+            Op::Mla(ref a) => {
+                let groups = a.indexer.as_ref().and_then(|x| x.groups.map(|g| [g.value, x.gate, x.ape, g.norm]));
+                a.sinks.into_iter().chain(groups.into_iter().flatten()).collect()
+            }
             _ => Vec::new(),
         })
         .collect()

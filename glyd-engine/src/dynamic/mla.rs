@@ -88,6 +88,9 @@ pub struct IdxPick {
     pub weighted: bool,
     /// A shared compressed attention's candidate blocks (`kinds::CompShare`); None: every visible entry is a candidate.
     pub cand: Option<Cand>,
+    /// The query's own entry kept whatever it scores and never scored (Hunyuan's groups, `kinds::IndexForm::Grouped`): the best `top_k` of the entries
+    /// before it, then its own entry's tokens up to the query, whole or not (`tail`; kernels/mla.cu `idx_pick`'s `own`).
+    pub own: bool,
 }
 
 /// Candidate blocks (`kinds::CompShare::publish`, `candidates`): the candidate source's pick publishes, for each query, the best `top` blocks of `block` entries (a
@@ -134,6 +137,21 @@ pub struct MlaIndexer {
     pub ape: usize,
     pub gate: usize,
     pub key: KeyNorm,
+    /// Hunyuan's groups (`kinds::IndexForm::Grouped`): see `IdxGroups`. None: a pool's key is its tokens' keys pooled (GLM-5.3's), or a token's own.
+    pub groups: Option<IdxGroups>,
+}
+
+/// Hunyuan's groups (`kinds::IndexForm::Grouped`): each token's key normed (`MlaIndexer::key`) and multiplied by the small tensors `value` and the
+/// indexer's `gate` (fp32 [dim, dim] each: products of the normed key, not of the layer's input), the two side by side in its ring's row; a closed
+/// group's key the gated pool of its tokens' values (the indexer's `ape` fp32), normed by `norm` (fp32 [dim], at `eps`), and its trailing rotary
+/// channels (`MlaRot::index` of them) turned to the group's first token's position (kernels/mla.cu `idx_pool`), into its last token's row. Each query
+/// head's trailing channels are turned to the query's position; a query keeps the best groups closed before its own and its own up to itself
+/// (`IdxPick::own`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IdxGroups {
+    pub value: usize,
+    pub norm: usize,
+    pub eps: f32,
 }
 
 impl MlaIndexer {
@@ -142,13 +160,13 @@ impl MlaIndexer {
         self.pick.ratio > 1
     }
 
-    /// Its small tensors: the four every indexer has, a LayerNorm's bias, a pooled indexer's two.
+    /// Its small tensors: the four every indexer has, a LayerNorm's bias, a pooled indexer's two, the groups' two.
     pub fn small_count(&self) -> usize {
-        4 + matches!(self.key, KeyNorm::Layer(_)) as usize + 2 * self.pooled() as usize
+        4 + matches!(self.key, KeyNorm::Layer(_)) as usize + 2 * self.pooled() as usize + 2 * self.groups.is_some() as usize
     }
 
     /// The same indexer with its small tensors from `s`, in the order a loader holds them (q_b, k, the key norm's weight, its bias where it has one, the head
-    /// weights, then a pooled indexer's bias and gate), and its cache the ring `ring`.
+    /// weights, then a pooled indexer's bias and gate, then the groups' value and norm), and its cache the ring `ring`.
     pub fn at(&self, s: usize, ring: usize) -> MlaIndexer {
         let w = s + 3 + matches!(self.key, KeyNorm::Layer(_)) as usize;
         MlaIndexer {
@@ -160,6 +178,7 @@ impl MlaIndexer {
             weights: w,
             ape: w + 1,
             gate: w + 2,
+            groups: self.groups.map(|g| IdxGroups { value: w + 3, norm: w + 4, ..g }),
             ..self.clone()
         }
     }
@@ -246,7 +265,7 @@ impl MlaOp {
             // (a window alone is the attention's own; beside an indexer's picks it is not run)
             (k.window.is_some() && k.indexer.is_some(), kinds::Mla::WINDOW_NOT_RUN),
             (k.indexer.as_ref().is_some_and(|x| x.rope_style.is_some()), kinds::Indexer::ROPE_STYLE_NOT_RUN),
-            (k.indexer.as_ref().is_some_and(|x| matches!(x.form, kinds::IndexForm::Grouped { .. })), kinds::Indexer::GROUPED_NOT_RUN),
+            (k.indexer.as_ref().is_some_and(|x| matches!(x.form, kinds::IndexForm::Grouped { .. }) && x.shared), kinds::Indexer::GROUPED_NOT_RUN),
             (k.gate.is_some_and(|g| g.from == kinds::GateFrom::Latent), kinds::GateFrom::LATENT_NOT_RUN),
         ];
         if let Some((_, part)) = not_run.iter().find(|x| x.0) {
@@ -289,34 +308,46 @@ impl MlaOp {
         if let Some(x) = k.indexer.as_ref().filter(|x| x.rope > 0 && rot.is_none()) {
             return err(format!("a latent attention's indexer whose first {} channels turn, under no rotary of the attention's", x.rope));
         }
+        // (Hunyuan's groups: the best top_k / block - 1 closed before the query's own, then its own up to it)
+        let grouped = |x: &kinds::Indexer| matches!(x.form, kinds::IndexForm::Grouped { .. });
         let pick = |x: &kinds::Indexer| IdxPick {
             heads: x.heads,
             ratio: x.block.max(1),
-            top_k: x.top_k / x.block.max(1),
+            top_k: (x.top_k / x.block.max(1)).saturating_sub(grouped(x) as usize),
             expand: true,
-            tail,
+            tail: tail || grouped(x),
             wscale: (x.heads as f32).powf(-0.5),
             score: IdxScore::F32 { dim: x.head_dim, scale: (x.head_dim as f32).powf(-0.5) },
             keys: IdxKeys::Ring(ring + 1),
             weighted: true,
             cand: None,
+            own: grouped(x),
         };
         let lent = k.indexer.as_ref().filter(|x| x.shared).map(pick);
         let indexer = match &k.indexer {
             None => None,
             Some(x) if x.shared => None,
             Some(x) => {
-                // (the keys' norm as the kind's form gives it: a LayerNorm with its bias, or an RMS norm with a weight; the mean-pooled form is an attention's)
-                let key = match x.form {
-                    kinds::IndexForm::Gated { key } if key.weight == kinds::NormWeight::Plain && key.kind == kinds::NormKind::Layer => KeyNorm::Layer(key.eps),
-                    kinds::IndexForm::Gated { key } if key.weight == kinds::NormWeight::Plain && key.kind == kinds::NormKind::Rms => KeyNorm::Rms(key.eps),
+                // (the keys' norm as the kind's form gives it: a LayerNorm with its bias, or an RMS norm with a weight; the mean-pooled form is an attention's.
+                // Hunyuan's groups: each token's key and each group's RMS-normed with a weight, a group a pool of more than one token)
+                let rms = |n: kinds::Norm| n.weight == kinds::NormWeight::Plain && n.kind == kinds::NormKind::Rms;
+                let (key, groups) = match x.form {
+                    kinds::IndexForm::Gated { key } if key.weight == kinds::NormWeight::Plain && key.kind == kinds::NormKind::Layer => {
+                        (KeyNorm::Layer(key.eps), None)
+                    }
+                    kinds::IndexForm::Gated { key } if rms(key) => (KeyNorm::Rms(key.eps), None),
+                    kinds::IndexForm::Grouped { key, pool } if rms(key) && rms(pool) && x.block > 1 => {
+                        (KeyNorm::Rms(key.eps), Some(IdxGroups { value: 0, norm: 0, eps: pool.eps }))
+                    }
                     form => {
                         return err(format!(
-                            "a latent attention's indexer of {form:?}: the kernels take keys LayerNorm-ed with a bias or RMS-normed with a weight"
+                            "a latent attention's indexer of {form:?} on groups of {}: the kernels take keys LayerNorm-ed with a bias or RMS-normed with a \
+                             weight, and groups of more than one token RMS-normed with a weight",
+                            x.block
                         ))
                     }
                 };
-                let ix = MlaIndexer { pick: pick(x), dim: x.head_dim, q_b: 0, k: 0, k_norm: 0, k_bias: 0, weights: 0, ape: 0, gate: 0, key };
+                let ix = MlaIndexer { pick: pick(x), dim: x.head_dim, q_b: 0, k: 0, k_norm: 0, k_bias: 0, weights: 0, ape: 0, gate: 0, key, groups };
                 Some(ix.at(s0 + 3, ring + 1))
             }
         };
@@ -374,7 +405,7 @@ impl MlaOp {
     /// The small tensors it takes released in FP8 with fp32 block scales (the release's E4M3 codes in bf16 and their scales: `Part::scales`): kv_b_proj, and
     /// its indexer's products (its queries', keys', head weights' and a pooled indexer's gate), and the gate a head's.
     pub fn f8_small(&self) -> Vec<usize> {
-        let ix = self.indexer.iter().flat_map(|x| [x.q_b, x.k, x.weights].into_iter().chain(x.pooled().then_some(x.gate)));
+        let ix = self.indexer.iter().flat_map(|x| [x.q_b, x.k, x.weights].into_iter().chain((x.pooled() && x.groups.is_none()).then_some(x.gate)));
         std::iter::once(self.kv_b).chain(ix).chain(self.head_gate).collect()
     }
 
@@ -471,10 +502,11 @@ impl MlaOp {
         Ok(())
     }
 
-    /// The tokens a row attends to at most where the indexer picks them: the best pools' and the incomplete last pool's; with none, the context.
-    fn tmax(&self, ctx: usize) -> usize {
+    /// The tokens a row attends to at most where the indexer picks them: the best pools' and the incomplete last pool's (the query's own, whole or not,
+    /// where it keeps its own: `IdxPick::own`); with none, the context.
+    pub(crate) fn tmax(&self, ctx: usize) -> usize {
         match self.pick() {
-            Some(p) => p.top_k * p.ratio + p.ratio - 1,
+            Some(p) => p.top_k * p.ratio + p.ratio - 1 + p.own as usize,
             None => ctx,
         }
     }
@@ -534,6 +566,8 @@ pub(crate) struct KernMla {
     rope: crate::kt::mla_rope,
     /// The pages a 12-bit latent ring unpacks for a sequence (`Dyn::kv12_latents`).
     pub(super) pages: crate::kt::ml_pages,
+    /// Hunyuan's groups' products of each normed key by fp32 matrices (`IdxGroups`).
+    small_w32: crate::kt::small_linear_w32,
 }
 
 impl KernMla {
@@ -565,6 +599,7 @@ impl KernMla {
             dense_cnt: dev.typed()?,
             rope: dev.typed()?,
             pages: dev.typed()?,
+            small_w32: dev.typed()?,
         })
     }
 
@@ -613,6 +648,17 @@ impl KernMla {
         let grid = [m as u32, (rows.max(1) as u32).div_ceil(8), 1];
         launch!(self.small_f32, grid, [256, 1, 1], s; x, xs as i32, w.0, w.1, y, ys as i32, rows as i32, cols as i32)
     }
+
+    /// `small_linear` by an fp32 W [rows, cols] (kernels/mla.cu `small_linear_w32`, the same grid and order of sums): Hunyuan's groups' products of each
+    /// normed key (`IdxGroups`).
+    ///
+    /// # Safety
+    /// Live device buffers of those sizes, W of fp32 values, on the engine's stream.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn small_linear_w32(&self, s: crate::ffi::Stream, x: u64, xs: usize, w: u64, y: u64, ys: usize, m: usize, rows: usize, cols: usize) -> Result<()> {
+        let grid = [m as u32, (rows.max(1) as u32).div_ceil(8), 1];
+        launch!(self.small_w32, grid, [256, 1, 1], s; x, xs as i32, w, y, ys as i32, rows as i32, cols as i32)
+    }
 }
 
 /// The latent attentions' scratch, one for every layer, sized for the largest: the input products (`x`, a row as wide as the widest), the normed q latent, the
@@ -633,6 +679,8 @@ pub(crate) struct MlaRun {
     sel: Buf,
     cnt: Buf,
     part: Buf,
+    /// Hunyuan's groups: each row's value and gate products of its normed key, side by side (bf16 [chunk, 2 dim]), before they are its ring's row.
+    ik: Buf,
 }
 
 impl MlaRun {
@@ -670,6 +718,7 @@ impl MlaRun {
             sel: b(ch.max(sub) * most(&|a| if a.pick().is_some() { a.tmax(ctx) } else { 0 }) * 4)?,
             cnt: b(ch.max(sub) * 4)?,
             part: b(FEW as usize * most(&|a| a.heads * 8 * (a.kv_rank + 2)) * 4)?,
+            ik: b(ch * most(&|a| ix(a, &|x| if x.groups.is_some() { 2 * x.dim } else { 0 })) * 2)?,
         }))
     }
 }
@@ -831,7 +880,7 @@ impl Dyn {
         match x.cand {
             Some(Cand::Publish { block, top }) => {
                 launch!(k.blocks, [n, 1, 1], [256, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, block as i32, c.bsc, c.bmax as i32, c.nent)?;
-                launch!(k.pick, [n, 1, 1], [1024, 1, 1], s; c.bsc, c.bmax as i32, at.pos, 1i32, top as i32, 1i32, 0i32, c.blocks, top as i32, c.nblocks, c.nent, 0i32)?;
+                launch!(k.pick, [n, 1, 1], [1024, 1, 1], s; c.bsc, c.bmax as i32, at.pos, 1i32, top as i32, 1i32, 0i32, c.blocks, top as i32, c.nblocks, c.nent, 0i32, 0i32)?;
             }
             Some(Cand::Inside { block, top }) => {
                 launch!(k.inside, [n, 1, 1], [256, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, block as i32, c.blocks, top as i32, c.nblocks)?;
@@ -840,7 +889,7 @@ impl Dyn {
         }
         let masked = matches!(x.cand, Some(Cand::Inside { .. })) as i32;
         let expand = if x.expand { x.ratio } else { 1 } as i32;
-        launch!(k.pick, [n, 1, 1], [1024, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, x.top_k as i32, expand, x.tail as i32, at.sel, at.sk as i32, at.cnt, 0u64, masked)
+        launch!(k.pick, [n, 1, 1], [1024, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, x.top_k as i32, expand, x.tail as i32, at.sel, at.sk as i32, at.cnt, 0u64, masked, x.own as i32)
     }
 
     /// `Op::Mla` (of part `p`) on n rows at positions `pos`: the input products, the q latent's norm and q's product; each sequence's key-value latents normed into its
@@ -936,8 +985,12 @@ impl Dyn {
             k.small_linear(s, r.qr.ptr, a.q_rank, wt(ix.q_b), r.iq.ptr, ih * id, n, ih * id, a.q_rank)?;
             k.small_linear(s, h, hid, wt(ix.k), r.ix.ptr, id, n, id, hid)?;
             // (a rotary of the indexer's: each query head's first channels, and each key's after its norm, turned at the row's position: the keys normed in
-            // place, turned, then into the cache)
-            let turn = a.rot.filter(|rt| rt.index > 0);
+            // place, turned, then into the cache. Hunyuan's groups: each query head's trailing channels, and each group's key's as it is pooled)
+            let turn = a.rot.filter(|rt| rt.index > 0 && ix.groups.is_none());
+            let trailing = a.rot.filter(|rt| rt.index > 0 && ix.groups.is_some());
+            if let Some(rt) = trailing {
+                self.mla_rope(r.iq.ptr, ih * id, (ih, id), id - rt.index, pos, rt.table, rt.index / 2, n)?;
+            }
             if let Some(rt) = turn {
                 self.mla_rope(r.iq.ptr, ih * id, (ih, id), 0, pos, rt.table, rt.index / 2, n)?;
                 match ix.key {
@@ -957,7 +1010,17 @@ impl Dyn {
                 let (ring, tab) = self.ring_at(kc, slot, a.ring + 1);
                 (r0, m, ring, tab, 0)
             }));
-            for (r0, m, ring, tab, ts) in keyed.clone() {
+            if let Some(g) = ix.groups {
+                // (Hunyuan's groups: each row's key normed in place, its value and gate products side by side, then each into its row of the ring)
+                let KeyNorm::Rms(eps) = ix.key else { return err("a latent attention's indexer of groups whose keys are not RMS-normed") };
+                launch!(k.rms2, [nr, 1, 1], [256, 1, 1], s; r.ix.ptr, id as i32, sm(ix.k_norm), r.ix.ptr, id as i32, 0u64, 0u64, 0i64, id as i32, eps)?;
+                k.small_linear_w32(s, r.ix.ptr, id, sm(g.value), r.ik.ptr, 2 * id, n, id, id)?;
+                k.small_linear_w32(s, r.ix.ptr, id, sm(ix.gate), r.ik.ptr + (id * 2) as u64, 2 * id, n, id, id)?;
+                for (r0, m, ring, tab, ts) in keyed.clone() {
+                    launch!(k.scatter, [m as u32, 1, 1], [256, 1, 1], s; r.ik.ptr + (r0 * 2 * id * 2) as u64, (2 * id) as i32, ring, (2 * id) as i32, pos + (r0 * 4) as u64, tab, ts as i64, (2 * id) as i32)?;
+                }
+            }
+            for (r0, m, ring, tab, ts) in keyed.clone().filter(|_| ix.groups.is_none()) {
                 let (x, at, ts) = (r.ix.ptr + (r0 * id * 2) as u64, pos + (r0 * 4) as u64, ts as i64);
                 if turn.is_some() {
                     launch!(k.scatter, [m as u32, 1, 1], [256, 1, 1], s; x, id as i32, ring, (2 * id) as i32, at, tab, ts, id as i32)?;
@@ -974,7 +1037,7 @@ impl Dyn {
             }
             // (pools: each token's gate scores beside its key, then the keys of the pools these rows complete; a key a token is its entry's as it is. A row that decodes
             // completes its pool alone, a call of one row: grid y its rows)
-            if ix.pooled() {
+            if ix.pooled() && ix.groups.is_none() {
                 k.small_linear(s, h, hid, wt(ix.gate), r.ix.ptr, id, n, id, hid)?;
                 for (r0, m, ring, tab, ts) in keyed.clone() {
                     launch!(k.scatter, [m as u32, 1, 1], [256, 1, 1], s; r.ix.ptr + (r0 * id * 2) as u64, id as i32, ring + (id * 2) as u64, (2 * id) as i32, pos + (r0 * 4) as u64, tab, ts as i64, id as i32)?;
@@ -982,11 +1045,24 @@ impl Dyn {
             }
             k.small_linear_f32(s, h, hid, wt(ix.weights), r.wts.ptr, ih, n, ih, hid)?;
             if ix.pooled() {
+                // (Hunyuan's groups: the position term fp32, the pool normed and its trailing channels turned by the attention's rotary table)
+                let (apef, nw, geps) = ix.groups.map_or((0, 0, 0.0), |g| (sm(ix.ape), sm(g.norm), g.eps));
+                let (cs, sn, roff, pairs) = match trailing {
+                    Some(rt) => {
+                        let (cs, sn) = self
+                            .ropes
+                            .get(rt.table)
+                            .ok_or_else(|| Error(format!("a latent attention's rotary table {}, of {}", rt.table, self.ropes.len())))?;
+                        (cs.ptr, sn.ptr, (id - rt.index) as i32, (rt.index / 2) as i32)
+                    }
+                    None => (0, 0, 0, 0),
+                };
                 for (r0, m, ring, tab, ts) in keyed {
                     // (the rows that decode (their tables `ts` apart): a call of one row each, grid y; a sequence's rows: one call)
                     let (w2, (calls, rows)) = ((2 * id) as i32, if ts > 0 { (1, m) } else { (m, 1) });
                     launch!(k.pool, [(calls as u32).div_ceil(kp as u32) + 1, rows as u32, 1], [128, 1, 1], s;
-                        ring, w2, ring + (id * 2) as u64, w2, sm(ix.ape), ring, w2, kp as i32, kp as i32 - 1, tab, ts as i64, pos + (r0 * 4) as u64, calls as i32, id as i32, kp as i32)?;
+                        ring, w2, ring + (id * 2) as u64, w2, sm(ix.ape), ring, w2, kp as i32, kp as i32 - 1, tab, ts as i64, pos + (r0 * 4) as u64, calls as i32, id as i32, kp as i32,
+                        apef, nw, geps, cs, sn, roff, pairs)?;
                 }
             }
             self.mark("latent attention: the indexer's products and pools")?;
@@ -1413,5 +1489,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Hunyuan's indexer of groups lands where the kernels read it: its eight small tensors after the latent's three (the four every indexer has, the
+    /// position term and the gate, then the value and the pool's norm), its pick the best `top_k / block` - 1 groups closed before the query's own and
+    /// its own up to it, the room a row's picks take one more than the pooled form's. Groups of one token are refused.
+    #[test]
+    fn the_indexer_of_groups_lands_where_the_kernels_read_it() {
+        let n = Norm::rms(1e-5);
+        let grouped = |block: usize| Indexer {
+            block,
+            top_k: 12,
+            form: kinds::IndexForm::Grouped { key: n, pool: Norm::rms(1e-6) },
+            ..kind(0, false, true).indexer.unwrap()
+        };
+        let k = kinds::Mla { indexer: Some(grouped(4)), sinks: true, ..kind(0, true, false) };
+        let a = MlaOp::of(&k, MlaIn::Fused { w: 5 }, 6, 7, 20, 2, false, None).unwrap();
+        let x = a.indexer.as_ref().unwrap();
+        let g = x.groups.unwrap();
+        assert_eq!((x.q_b, x.k, x.k_norm, x.weights, x.ape, x.gate, g.value, g.norm, g.eps, a.sinks), (23, 24, 25, 26, 27, 28, 29, 30, 1e-6, Some(31)));
+        assert_eq!((x.key, x.pick.top_k, x.pick.tail, x.pick.own, a.small_count(), a.tmax(1024)), (KeyNorm::Rms(1e-5), 2, true, true, 12, 12));
+        let moved = a.placed(40, 50, 9).indexer.unwrap();
+        assert_eq!((moved.groups.map(|g| (g.value, g.norm)), moved.pick.keys), (Some((59, 60)), IdxKeys::Ring(10)));
+        assert!(!a.f8_small().contains(&x.gate));
+        let e = MlaOp::of(&kinds::Mla { indexer: Some(grouped(1)), ..kind(0, true, false) }, MlaIn::Fused { w: 0 }, 1, 2, 0, 0, false, None).unwrap_err().msg;
+        assert!(e.contains("groups of more than one token"), "{e}");
+        // (idx_pick's `own`: the groups closed before the query's own, pos / 4 of them, then its own pos % 4 + 1 tokens; the reference's count of a
+        // query's tokens, `reference::mla::picks_grouped`'s)
+        for pos in 0..40usize {
+            let (closed, mine, keep) = (pos / 4, pos % 4 + 1, 2);
+            let count = if closed <= keep { pos + 1 } else { keep * 4 + pos - closed * 4 + 1 };
+            assert_eq!(closed.min(keep) * 4 + mine, count, "position {pos}");
+            assert!(count <= a.tmax(1024));
+        }
+    }
+
+    /// The arithmetic of idx_pool's groups (kernels/mla.cu), written out on the host as a block computes it: from each token's value and gate products
+    /// (bf16, as its ring's row holds them), the softmax a channel at a time of the gates plus the fp32 position term weighing the values, the pool in
+    /// fp32 normed by its weight and its trailing pairs turned to the group's first position by bf16 tables, rounded once. Against the reference's group
+    /// key (`reference::mla::group_key`) turned as the reference turns it: within a few bf16 places of the largest value.
+    #[test]
+    fn a_groups_key_is_the_references() {
+        use crate::runtime::reference::{bf16, rope, Params};
+        let (d, kp, rd, p0) = (128usize, 4usize, 64usize, 8usize);
+        let mut s = 0x2026_1128_0071u64;
+        let mut u = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let mut prm = Params::default();
+        prm.put("indexer_pool_ape", &[kp, d], (0..kp * d).map(|_| 0.3 * u()).collect());
+        prm.put("indexer_pool_value", &[d, d], (0..d * d).map(|_| 0.2 * u()).collect());
+        prm.put("indexer_pool_gate", &[d, d], (0..d * d).map(|_| 0.4 * u()).collect());
+        prm.put("indexer_pool_norm", &[d], (0..d).map(|_| 1.0 + 0.4 * u()).collect());
+        let keys: Vec<Vec<f32>> = (0..kp).map(|_| (0..d).map(|_| bf16(2.0 * u())).collect()).collect();
+        let pool = Norm::rms(1e-6);
+        let ix = Indexer { block: kp, rope: rd, head_dim: d, form: kinds::IndexForm::Grouped { key: pool, pool }, ..kind(0, false, true).indexer.unwrap() };
+        let r = kinds::Rope { style: kinds::RopeStyle::Interleaved, ..kinds::Rope::plain(1e7, rd) };
+        let mut want = crate::runtime::reference::mla::group_key(&ix, &pool, &prm, &keys).unwrap();
+        let (inv, af) = rope::inv_freq_at(&r, p0 as u32 + 1);
+        rope::apply(&r, &inv, af, &mut want[d - rd..], p0 as u32);
+        // (the kernel: the ring's rows bf16, its tables the angles' cos and sin in bf16)
+        let prod = |w: &[f32], k: &[f32]| (0..d).map(|o| bf16((0..d).map(|i| w[o * d + i] * k[i]).sum())).collect::<Vec<f32>>();
+        let (vals, gates): (Vec<Vec<f32>>, Vec<Vec<f32>>) =
+            keys.iter().map(|k| (prod(prm.vec("indexer_pool_value").unwrap(), k), prod(prm.vec("indexer_pool_gate").unwrap(), k))).unzip();
+        let (ape, nw) = (prm.vec("indexer_pool_ape").unwrap(), prm.vec("indexer_pool_norm").unwrap());
+        let pv: Vec<f32> = (0..d)
+            .map(|c| {
+                let l: Vec<f32> = (0..kp).map(|j| gates[j][c] + ape[j * d + c]).collect();
+                let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = l.iter().map(|x| (x - mx).exp()).collect();
+                let sum: f32 = e.iter().sum();
+                (0..kp).fold(0f32, |acc, j| (e[j] / sum).mul_add(vals[j][c], acc))
+            })
+            .collect();
+        let rn = 1.0 / (pv.iter().map(|x| x * x).sum::<f32>() / d as f32 + 1e-6).sqrt();
+        let (roff, pairs) = (d - rd, rd / 2);
+        let got: Vec<f32> = (0..d)
+            .map(|c| {
+                let v = pv[c] * rn * nw[c];
+                if c < roff {
+                    return bf16(v);
+                }
+                let j = (c - roff) >> 1;
+                let o = c ^ 1;
+                let w = pv[o] * rn * nw[o];
+                let ang = p0 as f32 * inv[j];
+                let (co, si) = (bf16(ang.cos()), bf16(ang.sin()));
+                bf16(if c & 1 == 1 { v * co + w * si } else { v * co - w * si })
+            })
+            .collect();
+        assert_eq!(inv.len(), pairs, "a pair an angle");
+        let top = want.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let worst = got.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / top;
+        assert!(worst < 2e-2, "a group's key {worst:.2e} of its largest value from the reference's");
+        // (and the turn is the trailing channels': the leading ones are the normed pool's alone)
+        assert!(got[..roff].iter().zip(&want[..roff]).all(|(a, b)| (a - b).abs() <= 2e-2 * top));
     }
 }

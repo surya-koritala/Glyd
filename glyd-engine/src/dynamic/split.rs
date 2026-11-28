@@ -1063,10 +1063,11 @@ pub fn not_run(d: &crate::runtime::describe::Described) -> Option<&'static str> 
     }) {
         return Some(Indexer::ROPE_STYLE_NOT_RUN);
     }
+    // (the indexer of groups is a latent attention's own, `MlaIndexer::groups`; beside another attention, or lent to a layer that shares it, it is not run)
     let grouped = |ix: &Option<Indexer>| ix.as_ref().is_some_and(|ix| matches!(ix.form, crate::runtime::kinds::IndexForm::Grouped { .. }));
     if mixer(&|m| match m {
         Mixer::Attention(a) => grouped(&a.indexer),
-        Mixer::Mla(x) => grouped(&x.indexer),
+        Mixer::Mla(x) => grouped(&x.indexer) && x.indexer.as_ref().is_some_and(|ix| ix.shared),
         Mixer::Compressed(c) => grouped(&c.indexer),
         _ => false,
     }) {
@@ -1433,7 +1434,7 @@ mod tests {
         };
         let of =
             |x: &Mla| crate::dynamic::mla::MlaOp::of(x, crate::dynamic::mla::MlaIn::Fused { w: 0 }, 1, 2, 3, 4, false, Some(5)).map(|_| ()).unwrap_err().msg;
-        // (sinks, and a window with no indexer, are the operation's own: not refused, and where the kernels read them)
+        // (sinks, a window with no indexer, and an indexer of groups its own, are the operation's: not refused, and where the kernels read them)
         for (edit, sinks, window) in [
             (&(|x: &mut Mla| x.sinks = true) as &dyn Fn(&mut Mla), true, None),
             (&|x: &mut Mla| (x.indexer, x.window, x.sinks) = (None, Some(512), true), true, Some(512)),
@@ -1443,13 +1444,26 @@ mod tests {
             let op = crate::dynamic::mla::MlaOp::of(&kind, crate::dynamic::mla::MlaIn::Fused { w: 0 }, 1, 2, 3, 4, false, Some(5)).unwrap();
             assert_eq!((op.sinks.is_some(), op.window), (sinks, window));
         }
+        let (d, kind) = with(&|x: &mut Mla| {
+            let n = crate::runtime::kinds::Norm::rms(1e-5);
+            x.indexer.as_mut().unwrap().form = crate::runtime::kinds::IndexForm::Grouped { key: n, pool: n };
+        });
+        assert_eq!(super::not_run(&d), None);
+        let op = crate::dynamic::mla::MlaOp::of(&kind, crate::dynamic::mla::MlaIn::Fused { w: 0 }, 1, 2, 3, 4, false, Some(5));
+        // (GLM-5.3's indexer keys a token: groups of one, which no group's key pools, are refused by the kernels' words)
+        let blocks = kind.indexer.as_ref().unwrap().block;
+        match op {
+            Ok(op) => assert!(blocks > 1 && op.indexer.is_some_and(|x| x.groups.is_some() && x.pick.own)),
+            Err(e) => assert!(blocks == 1 && e.msg.contains("groups of more than one token"), "{}", e.msg),
+        }
         for (edit, part) in [
             (&(|x: &mut Mla| x.window = Some(128)) as &dyn Fn(&mut Mla), Mla::WINDOW_NOT_RUN),
             (&|x: &mut Mla| x.indexer.as_mut().unwrap().rope_style = Some(RopeStyle::Half), Indexer::ROPE_STYLE_NOT_RUN),
             (
                 &|x: &mut Mla| {
                     let n = crate::runtime::kinds::Norm::rms(1e-5);
-                    x.indexer.as_mut().unwrap().form = crate::runtime::kinds::IndexForm::Grouped { key: n, pool: n };
+                    let ix = x.indexer.as_mut().unwrap();
+                    (ix.form, ix.shared) = (crate::runtime::kinds::IndexForm::Grouped { key: n, pool: n }, true);
                 },
                 Indexer::GROUPED_NOT_RUN,
             ),

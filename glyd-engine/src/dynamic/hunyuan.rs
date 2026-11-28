@@ -1,8 +1,8 @@
-//! Hunyuan's layout (Hy4 Flash, `hy_v4_flash`) on the executor: the latent attention with its sinks, and on a sliding layer its window, on four residual
-//! streams that do not mix (`lower::latent_streams`), the feed-forward a dense MLP or a block of experts in a latent of its own projections
-//! (`experts::block`), every expert on the GPU; the hyper-head and the final norm. The parts of the family the executor does not run yet are refused by
-//! name before anything is read (`split::not_run`): the indexer of groups on the layers that have one, and the n-gram memory. The drafter and the
-//! vision tower are the description's to leave: it has neither.
+//! Hunyuan's layout (Hy4 Flash, `hy_v4_flash`) on the executor: the latent attention with its sinks, over the tokens its indexer of groups picks or, on a
+//! sliding layer, in its window, on four residual streams that do not mix (`lower::latent_streams`), the feed-forward a dense MLP or a block of experts in
+//! a latent of its own projections (`experts::block`), every expert on the GPU; the hyper-head and the final norm. The part of the family the executor
+//! does not run yet is refused by name before anything is read (`split::not_run`): the n-gram memory. The drafter and the vision tower are the
+//! description's to leave: it has neither.
 
 use super::{Dyn, ModelDesc, Opts, Placing, Stage};
 use crate::ffi::{err, Error, Result};

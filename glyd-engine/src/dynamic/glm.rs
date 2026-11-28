@@ -223,6 +223,7 @@ pub(crate) fn latent(c: &ConfigGlm) -> MlaOp {
                 keys: IdxKeys::Ring(1),
                 weighted: true,
                 cand: None,
+                own: false,
             },
             dim: ix.dim,
             q_b: 0,
@@ -233,6 +234,7 @@ pub(crate) fn latent(c: &ConfigGlm) -> MlaOp {
             ape: 0,
             gate: 0,
             key: super::KeyNorm::Layer(1e-6),
+            groups: None,
         }),
     }
 }

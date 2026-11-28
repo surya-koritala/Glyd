@@ -2241,23 +2241,27 @@ pub fn ling_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/ling_tiny_manifest.json"), out, seed, true, "Ling model")
 }
 
-/// Hunyuan's small model of the Hy4 Flash layout (tests/fixtures/hunyuan_tiny_manifest.json: four layers of the latent attention in a window of 16
-/// tokens, 4 heads of 64 + 64 and values of 64 from latents of 128 and 64, the rotary on the 64 shared key channels in interleaved pairs, a sink a head
-/// and each channel of the heads' output gated by a product of the block's input; on four residual streams that do not mix (a magnitude of 2), each
-/// block's output normed before the streams take it; the first layer's feed-forward a dense MLP, the others' 8 experts in a latent of 128, 2 a token by
-/// a sigmoid router with a choice bias, beside a shared MLP, the experts' SwiGLU held to 1 on the gate; the hyper-head and the logits in fp32; 256 wide,
-/// the head its own, a vocabulary of 4096): the family's case, no release's. Its layers with the indexer of groups and its n-gram memory are not in it:
-/// the executor refuses them by name. The streams' projections, the hyper-head's, the sinks and the choice biases are stored fp32, as released.
+/// Hunyuan's small model of the Hy4 Flash layout (tests/fixtures/hunyuan_tiny_manifest.json: four layers of the latent attention from latents of 128
+/// and 64, heads of 64 + 64 and values of 64, a sink a head and each channel of the heads' output gated by a product of the block's input; the first and
+/// third its 2 heads over the tokens its indexer of groups picks (2 heads of 128, groups of 4: the best 2 closed before the query's own and its own up to
+/// it), the second and fourth 4 heads in a window of 16 tokens; each sort its own rotary on the 64 shared key channels in interleaved pairs, of which
+/// the indexer's queries and groups turn their trailing 64; on four residual streams that do not mix (a magnitude of 2), each block's output normed
+/// before the streams take it; the first layer's feed-forward a dense MLP, the others' 8 experts in a latent of 128, 2 a token by a sigmoid router with a
+/// choice bias, beside a shared MLP, the experts' SwiGLU held to 1 on the gate; the hyper-head and the logits in fp32; 256 wide, the head its own, a
+/// vocabulary of 4096): the family's case, no release's. Its n-gram memory is not in it: the executor refuses it by name. The streams' projections, the
+/// hyper-head's, the sinks, the indexer's group products, position term and norm, and the choice biases are stored fp32, as released.
 ///
-/// The case is held on its routers' choices (`Case::on_choices`), and its seed is one of 96 tried, of the 3 whose routers are past `kindcheck::NEAR`
-/// from a tie on every row the fixture holds (1.22e-2 at the least: `the_hunyuan_draw_is_far_from_a_tie_on_the_rows_it_holds`). With 16 experts and 4
-/// a token no seed of 104 tried was (6.7e-3 at the most).
+/// The case is held on its routers' and its indexers' choices (`Case::on_choices`). Its seed is one of 128 tried, of the 6 whose routers are past
+/// `kindcheck::NEAR` from a tie on every row the fixture holds (1.20e-2 at the least), one of the 2 of them whose reference with free choices is within
+/// a tenth of the bound of itself held (`the_hunyuan_draw_is_far_from_a_tie_on_the_rows_it_holds`). Many groups' scores are exactly 0 (each head's
+/// relu): an exact tie, which both arithmetics break the same way, the earlier group first. With 16 experts and 4 a token no seed of 104 tried was
+/// past the router threshold (6.7e-3 at the most).
 pub fn hunyuan_random(out: &Path) -> Result<()> {
     hunyuan_draw(out, HUNYUAN_SEED)
 }
 
 /// The seed of `hunyuan_random`'s draw.
-pub const HUNYUAN_SEED: u64 = 0x2026_1128_0000_0087;
+pub const HUNYUAN_SEED: u64 = 0x2026_1128_0000_009c;
 
 /// `hunyuan_random` drawn from `seed` (not 0).
 pub fn hunyuan_draw(out: &Path, seed: u64) -> Result<()> {
@@ -2714,9 +2718,11 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else {
             return err(format!("no rule for {name} {shape:?}"));
         };
-        // (bf16; a router's choice bias fp32 where the manifest says the release holds it so, and Hunyuan's streams' projections, hyper-head and sinks. The
+        // (bf16; a router's choice bias fp32 where the manifest says the release holds it so, and Hunyuan's streams' projections, hyper-head, sinks and its
+        // indexer's group products, position term and norm. The
         // other manifests' fp32 tensors are drawn as bf16, as they always were: their models' fixtures are of those bytes)
-        let hunyuan_f32 = name.contains(".hc_pre.") || name.starts_with("model.hc_head.") || name.ends_with(".learnable_sink_param");
+        let hunyuan_f32 =
+            name.contains(".hc_pre.") || name.starts_with("model.hc_head.") || name.ends_with(".learnable_sink_param") || name.contains(".compressed_indexer.");
         if e[1] == "F32" && (name.ends_with("e_score_correction_bias") || hunyuan_f32) {
             tensors.push((name, "F32", shape, vals.iter().flat_map(|&x| x.to_le_bytes()).collect()));
             continue;
@@ -2922,7 +2928,7 @@ pub fn cases() -> Vec<Case> {
             engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
-            // (its routers take 2 experts of 8 by sigmoid scores: near ties that a bf16 engine takes either way)
+            // (its routers take 2 experts of 8 by sigmoid scores, its indexers 2 groups: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -2938,12 +2944,12 @@ pub fn cases() -> Vec<Case> {
         },
         Case {
             id: "hunyuan",
-            family: "Hunyuan (the latent attention with sinks in a window, on streams that do not mix; experts in a latent of their own projections)",
+            family: "Hunyuan (the latent attention with sinks, in a window or over its indexer's groups, on streams that do not mix; experts in a latent)",
             weights: Weights::Random(hunyuan_random),
             engine: hunyuan_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
-            // (its routers take 2 experts of 8 by sigmoid scores: near ties that a bf16 engine takes either way)
+            // (its routers take 2 experts of 8 by sigmoid scores, its indexers 2 groups: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -4299,10 +4305,10 @@ mod tests {
     /// past `kindcheck::NEAR` of its largest score; and with the routers free, the reference with the storage roundings (`noise_floor`: the norms'
     /// outputs, and the FP8 values as the loader holds them dequantised) is within a tenth of the bound of the reference without them. The draw
     /// first recorded had a gap of 2.8e-3 on one such row, which a GPU took the other way: one row 3.0e-2 of KL apart.
-    /// Hunyuan's case is held on its routers' choices, and its draw does not lean on that: on every row its fixture holds (the prompt's last token, each
-    /// decode token, the long prompt's last), each of its three routers' gap between the last expert chosen and the first left out is past
-    /// `kindcheck::NEAR` of its largest score; and with the routers free, the reference with the storage roundings (`noise_floor`: the norms' outputs) is
-    /// within a tenth of the bound of the reference without them.
+    /// Hunyuan's case is held on its routers' and indexers' choices, and its draw does not lean on that: on every row its fixture holds (the prompt's last
+    /// token, each decode token, the long prompt's last), each of its three routers' gap between the last expert chosen and the first left out is past
+    /// `kindcheck::NEAR` of its largest score; and with the choices free, the reference with the storage roundings (`noise_floor`: the norms' outputs) is
+    /// within a tenth of the bound of the reference without them. Both of its indexers pick on rows the fixture holds.
     #[test]
     fn the_hunyuan_draw_is_far_from_a_tie_on_the_rows_it_holds() {
         let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/hunyuan.json.gz")).unwrap();
@@ -4313,7 +4319,7 @@ mod tests {
         let free = noise_floor(&dir, &fx, false, &tenth).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         let held = fx.prompt.len() + fx.decode.len();
-        assert_eq!(base.routed.len(), 3);
+        assert_eq!((base.routed.len(), base.picked.len()), (3, 2));
         let mut least = f32::INFINITY;
         for (l, rows) in base.routed.iter().enumerate() {
             assert_eq!(rows.len(), held + fx.long.len(), "block {l}");
@@ -4322,8 +4328,13 @@ mod tests {
                 least = least.min(rows[i].gap);
             }
         }
+        // (the indexers pick on the rows held: their queries' closed groups are more than the 2 kept, so the picks are a choice)
+        for (l, rows) in base.picked.iter().enumerate() {
+            assert_eq!(rows.len(), held + fx.long.len(), "indexer {l}");
+            assert!(rows[fx.prompt.len() - 1..held].iter().all(|r| r.score.len() > 2), "indexer {l}");
+        }
         println!(
-            "hunyuan: the least gap on a row it holds {least:.2e}; with free routers, noise floor KL mean {:.2e} max {:.2e}, best token {}/{}",
+            "hunyuan: the least gap on a row it holds {least:.2e}; with free choices, noise floor KL mean {:.2e} max {:.2e}, best token {}/{}",
             free.mean_kl, free.max_kl, free.top1.0, free.top1.1
         );
         assert!(free.ok, "{:?}", free.notes);

@@ -605,7 +605,19 @@ pub(crate) fn shares_parts(c: &crate::runtime::config::ModelConfig) -> bool {
 
 /// The pick of an indexer of `heads` over entries of `ratio` tokens (state `keys`), its `top_k` best kept as entries, its scores the release's bf16 arithmetic.
 fn pick(heads: usize, ratio: usize, top_k: usize, wscale: f32, keys: usize, cand: Option<Cand>) -> IdxPick {
-    IdxPick { heads, ratio, top_k, expand: false, tail: false, wscale, score: IdxScore::Release, keys: IdxKeys::Entries(keys), weighted: true, cand }
+    IdxPick {
+        heads,
+        ratio,
+        top_k,
+        expand: false,
+        tail: false,
+        wscale,
+        score: IdxScore::Release,
+        keys: IdxKeys::Entries(keys),
+        weighted: true,
+        cand,
+        own: false,
+    }
 }
 
 /// An n-gram block on the streams (`Body::Ngram`) of block `b`: its rows of the tables into In (E4M3 in blocks of `fp8`, the input of its quantized product as the

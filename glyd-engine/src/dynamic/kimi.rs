@@ -203,6 +203,7 @@ pub(crate) fn latent_at(c: &ConfigKimi, l: usize) -> MlaOp {
                 keys: super::IdxKeys::Ring(1),
                 weighted: true,
                 cand: None,
+                own: false,
             },
             dim: d.dim,
             q_b: 0,
@@ -213,6 +214,7 @@ pub(crate) fn latent_at(c: &ConfigKimi, l: usize) -> MlaOp {
             ape: 0,
             gate: 0,
             key: if d.layer_norm { super::KeyNorm::Layer(c.eps) } else { super::KeyNorm::Rms(c.eps) },
+            groups: None,
         };
         op.indexer = Some(ix.at(3, 1));
     }

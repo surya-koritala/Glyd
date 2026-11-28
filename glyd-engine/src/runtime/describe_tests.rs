@@ -4809,12 +4809,12 @@ fn hy4_flashs_released_config_is_read_and_described_part_by_part() {
         let e = describe(&hy4_config(text.clone(), none())).expect_err("refused").msg;
         assert!(e.starts_with("hy_v4_flash: ") && e.contains(want) && keys_named(&e).is_empty(), "{text}: {e}");
     }
-    // (described, not run: the executor names the first part it has no operation for, and has no loader. The streams that do not mix, the sinks and
-    // the sliding layers' window are the executor's: `lower::latent_streams`)
+    // (described, not run: the executor names the first part it has no operation for, and has no loader. The streams that do not mix, the sinks, the
+    // sliding layers' window and the indexer of groups are the executor's: `lower::latent_streams`)
     let e = crate::dynamic::split::loader(&d).err().map(|e| e.msg).unwrap_or_default();
-    assert_eq!(e, super::kinds::Indexer::GROUPED_NOT_RUN);
+    assert_eq!(e, super::kinds::Ngram::NORMED_NOT_RUN);
     let Err(e) = crate::dynamic::split::lowered_described(&d, 42, 4096) else { panic!("lowered") };
-    assert_eq!(e.msg, super::kinds::Indexer::GROUPED_NOT_RUN);
+    assert_eq!(e.msg, super::kinds::Ngram::NORMED_NOT_RUN);
     // (and each of the family's other parts, where the ones before it are taken out of the description)
     let mut rest = d.clone();
     let mut named = Vec::new();
@@ -4822,16 +4822,24 @@ fn hy4_flashs_released_config_is_read_and_described_part_by_part() {
         assert!(part.ends_with("which the executor does not run yet"), "{part}");
         named.push(part);
         for b in rest.desc.blocks.iter_mut() {
-            match (&mut b.body, part) {
-                (Body::Mixer(Mixer::Mla(x)), super::kinds::Indexer::GROUPED_NOT_RUN) => x.indexer = None,
-                (Body::Ngram(n), super::kinds::Ngram::NORMED_NOT_RUN) => n.form = NgramForm::Engram,
-                _ => {}
+            if let (Body::Ngram(n), super::kinds::Ngram::NORMED_NOT_RUN) = (&mut b.body, part) {
+                n.form = NgramForm::Engram;
             }
         }
-        assert!(named.len() <= 2, "{named:?}");
+        assert!(named.len() <= 1, "{named:?}");
     }
-    use super::kinds::{Indexer, Ngram};
-    assert_eq!(named, [Indexer::GROUPED_NOT_RUN, Ngram::NORMED_NOT_RUN]);
+    assert_eq!(named, [super::kinds::Ngram::NORMED_NOT_RUN]);
+    // (the release's layers with the indexer of groups lower: Hunyuan's without its memory blocks, whatever its experts' widths)
+    let mut bare = d.clone();
+    let memory: Vec<usize> = (0..bare.desc.blocks.len()).filter(|&b| matches!(bare.desc.blocks[b].body, Body::Ngram(_))).collect();
+    for &b in memory.iter().rev() {
+        bare.desc.blocks.remove(b);
+        bare.blocks.remove(b);
+    }
+    let low = crate::dynamic::split::lowered_described(&bare, 42, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+    let groups =
+        low.layers.iter().flatten().filter(|o| matches!(o, crate::dynamic::Op::Mla(a) if a.indexer.as_ref().is_some_and(|x| x.groups.is_some()))).count();
+    assert_eq!((low.layers.len(), groups, low.rings.len()), (42, 12, 54));
 }
 
 /// Hy4-flash's released header: the description reads every tensor of the text model, each at the shape the checkpoint stores it in (the compressed
