@@ -1131,6 +1131,7 @@ fn read_f32(d: &ModelDesc) -> Vec<usize> {
                 ..
             } => vec![base, scale],
             Op::HeadMix { u, v, .. } => vec![u, v],
+            Op::Mla(ref a) => a.f32_small(),
             _ => Vec::new(),
         })
         .chain(d.correction)

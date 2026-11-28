@@ -137,14 +137,16 @@ extern "C" __global__ void scatter_rows(const bf16* src, int ss, bf16* dst, int 
 // off + 2j and off + 2j + 1 (pair j < pairs) of x's row (rows xs apart, heads hs apart) turned by pair j's angle at that position, (a, b) -> (a cos - b sin, b cos + a sin)
 // in fp32 and rounded once; cos and sin bf16 [positions, pairs] (the executor's rotary tables, transformers' bf16 cos and sin). The latent attention's queries and shared
 // key part, and its indexer's queries and keys, before they are cached or scored. Grid (rows, heads), a thread a pair; a row at a negative position (a graph's padding row) is left.
-extern "C" __global__ void mla_rope(bf16* x, int xs, int hs, int off, const int* pos, const bf16* cs, const bf16* sn, int pairs) {
+// `half`: pair j is channels off + j and off + j + pairs instead, the same angle (the halves' pairing: ERNIE's indexer's, `kinds::Indexer::rope_style`).
+extern "C" __global__ void mla_rope(bf16* x, int xs, int hs, int off, const int* pos, const bf16* cs, const bf16* sn, int pairs, int half) {
     const int j = threadIdx.x;
     if (j >= pairs || pos[blockIdx.x] < 0) return;
-    bf16* p = x + (size_t)blockIdx.x * xs + (size_t)blockIdx.y * hs + off + 2 * j;
+    bf16* p = x + (size_t)blockIdx.x * xs + (size_t)blockIdx.y * hs + off + (half ? j : 2 * j);
+    bf16* q = p + (half ? pairs : 1);
     const size_t t = (size_t)pos[blockIdx.x] * pairs + j;
-    const float c = b2f(cs[t]), s = b2f(sn[t]), a = b2f(p[0]), b = b2f(p[1]);
+    const float c = b2f(cs[t]), s = b2f(sn[t]), a = b2f(p[0]), b = b2f(q[0]);
     p[0] = f2b(a * c - b * s);
-    p[1] = f2b(b * c + a * s);
+    q[0] = f2b(b * c + a * s);
 }
 
 // qa [n, NH, KR] fp32 = for each row and head, Wk_h^T q_h: qa[i][h][j] = sum over d < nope of q[i][h nope + d] * wkv[h (nope + vd) + d][j] (wkv = kv_b_proj, bf16 [NH (nope + vd), KR]). A block a head and GM_RB rows (grid NH x
@@ -345,9 +347,13 @@ __device__ __forceinline__ unsigned gm_key(float f) {  // (the order of the floa
 // (all where ne <= k), equal scores the earlier entry first, in the entries' order. Each entry is `expand` positions of sel (entry e: e expand .. e expand + expand - 1: a pool's tokens, or 1: the entry itself), then
 // where `tail` the (pos + 1) % ratio tokens of the incomplete entry after them; sel [n, sk] int32, their count into cnt [n]. The k-th largest key found bit by bit (32 counts over the row), then the larger ones and
 // the equal ones up to k taken in order by a scan. Block a row, 1,024 threads. `nent` (where not null): each row's entries, in place of its complete ones (the candidate blocks' pick, idx_blocks'); `masked`: the
-// entries of score -inf are none of the row's candidates (idx_inside's), so a row of no more than k others takes those alone.
-extern "C" __global__ void __launch_bounds__(1024) idx_pick(const float* scores, int emax, const int* pos, int ratio, int k, int expand, int tail, int* sel, int sk, int* cnt, const int* nent, int masked) {
-    const int t = blockIdx.x, tid = threadIdx.x, P = (pos[t] + 1) / ratio, ne = nent ? min(nent[t], emax) : min(P, emax), tl = tail ? (pos[t] + 1) % ratio : 0;
+// entries of score -inf are none of the row's candidates (idx_inside's), so a row of no more than k others takes those alone. `win` (0: none): the row's last
+// min(win, pos + 1) tokens are its window, read whatever is picked (`kinds::Mla::window`, ERNIE's latent layers): the pick is among the entries before them, and
+// the window's tokens follow the picks (after an open entry's tokens, where `tail`), so a row reads at most k expand + win of them.
+extern "C" __global__ void __launch_bounds__(1024) idx_pick(const float* scores, int emax, const int* pos, int ratio, int k, int expand, int tail, int* sel, int sk, int* cnt, const int* nent, int masked,
+                                                            int win) {
+    const int t = blockIdx.x, tid = threadIdx.x, last = win > 0 ? min(win, pos[t] + 1) : 0, before = pos[t] + 1 - last, P = before / ratio,
+              ne = nent ? min(nent[t], emax) : min(P, emax), tl = (tail ? before % ratio : 0) + last;
     const float* sr = scores + (size_t)t * emax;
     int* out = sel + (size_t)t * sk;
     __shared__ int warp_n[32];
@@ -455,8 +461,10 @@ extern "C" __global__ void __launch_bounds__(256) idx_inside(float* scores, int 
 // The scores are over KS channels (qa's heads KS wide, lat's rows ls >= KS apart), the values the first KR of them (Kimi-K3: the latent's 512 and the shared key part's 64; GLM: KS = KR); sel null: every
 // position from 0 (a dense attention, cnt[i] = pos + 1). lat is a ring (ls = KS) or a 12-bit ring's pages unpacked to bf16 (ls its padded width, tab null): the same values in the same order, the same bits.
 // Row i's positions through its table (ml_row_tab: a step's rows that decode each through its own sequence's).
+// `sinks` (fp32 [NH], null: none): a head's sink is one more logit of its softmax, which weighs no value (`kinds::Mla::sinks`): its exp joins the sum the output is divided
+// by (with one split; with more, mla_merge's).
 extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, const bf16* lat, int ls, const int* tab, long long ts, const int* sel, const int* cnt, float* olat, float* part, int Tmax, int NH, int KR,
-                                                           int KS, float scale, int splits, int tile) {
+                                                           int KS, float scale, int splits, int tile, const float* sinks) {
     GM_DYN_FLOATS(sma)
     const int h = blockIdx.x, i = blockIdx.y, sp = blockIdx.z, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nw = blockDim.x >> 5;
     tab = ml_row_tab(tab, ts, i);
@@ -527,7 +535,9 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, cons
         __syncthreads();
     }
     if (splits == 1) {
-        const float inv = z > 0.f ? 1.f / z : 0.f;  // (no tokens at all: zeros, as the reference's)
+        // (no tokens at all: zeros, as the reference's; a sink's term in the sum at the scores' largest)
+        const float es = sinks && m != -INFINITY ? expf(sinks[h] - m) : 0.f;
+        const float inv = z > 0.f ? 1.f / (z + es) : 0.f;
         float* o = olat + ((size_t)i * NH + h) * KR;
         if (j2 < KR) {
             o[j2] = a0 * inv;
@@ -547,14 +557,15 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, cons
 }
 
 // olat [n, NH, KR] = the splits of mla_attn merged: with M the largest of the splits' largest scores, sum_s exp(m_s - M) o_s / sum_s exp(m_s - M) z_s (a split without tokens has m = -inf and z = 0). A block a (head,
-// row), 256 threads.
-extern "C" __global__ void __launch_bounds__(256) mla_merge(const float* part, float* olat, int NH, int KR, int splits) {
+// row), 256 threads. `sinks` (fp32 [NH], null: none): a head's sink's exp(sink - M) in the sum too (mla_attn's).
+extern "C" __global__ void __launch_bounds__(256) mla_merge(const float* part, float* olat, int NH, int KR, int splits, const float* sinks) {
     const int h = blockIdx.x, i = blockIdx.y;
     const float* p = part + ((size_t)i * NH + h) * splits * (KR + 2);
     float M = -INFINITY;
     for (int sp = 0; sp < splits; sp++) M = fmaxf(M, p[(size_t)sp * (KR + 2) + KR]);
-    if (M == -INFINITY) M = 0.f;  // (no tokens in any split: zeros)
-    float den = 0.f;
+    const bool none = M == -INFINITY;
+    if (none) M = 0.f;  // (no tokens in any split: zeros)
+    float den = sinks && !none ? expf(sinks[h] - M) : 0.f;
     for (int sp = 0; sp < splits; sp++) den += expf(p[(size_t)sp * (KR + 2) + KR] - M) * p[(size_t)sp * (KR + 2) + KR + 1];
     for (int j = threadIdx.x; j < KR; j += blockDim.x) {
         float v = 0.f;

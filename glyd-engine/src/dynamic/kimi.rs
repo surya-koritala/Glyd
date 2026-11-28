@@ -181,6 +181,7 @@ pub(crate) fn latent(c: &ConfigKimi) -> MlaOp {
         indexer: None,
         rot: None,
         lent: None,
+        parts: Default::default(),
     }
 }
 

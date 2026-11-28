@@ -214,6 +214,39 @@ pub struct MlaOp {
     /// A layer whose indexer is `shared`: no indexer of its own; its rows attend to the picks the latent attention with an indexer before it made for them, a pick
     /// of this shape (the lender's: its room a row, `tmax`).
     pub lent: Option<IdxPick>,
+    /// The parts of ERNIE's latent layers (`MlaOp::with_parts`); none of them elsewhere.
+    pub parts: MlaParts,
+}
+
+/// A latent attention's parts beyond the others' (`MlaOp::with_parts`, ERNIE 5.5's latent layers), each where the kind has it: a sink a head (`kinds::Mla::sinks`:
+/// the small tensor, fp32 [heads], one more logit of each head's softmax); a window of the row's last `window` tokens beside its indexer's picks, which are among
+/// the tokens before them (`kinds::Mla::window`; 0: none); the indexer's rotary in halves (`kinds::Indexer::rope_style`: channels j and j + rope / 2);
+/// the output gate of the normed query latent (`GateFrom::Latent`: the small tensor [heads v, q_rank], each channel of the heads' outputs times the sigmoid
+/// of its product); the low-rank mix of the heads' outputs before that gate (`kinds::Mla::head_mix`: U and V, fp32 [heads, rank], and the rank). Their small
+/// tensors follow the operation's others, in the order gate, U, V, sinks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MlaParts {
+    pub sinks: Option<usize>,
+    pub window: usize,
+    pub index_half: bool,
+    pub gate: Option<usize>,
+    pub mix: Option<(usize, usize, usize)>,
+}
+
+impl MlaParts {
+    /// Its small tensors.
+    fn small_count(&self) -> usize {
+        self.gate.is_some() as usize + 2 * self.mix.is_some() as usize + self.sinks.is_some() as usize
+    }
+
+    /// The same parts with their small tensors from `s` (the gate's, U and V, the sinks', in that order).
+    fn at(&self, s: usize) -> MlaParts {
+        let gate = self.gate.map(|_| s);
+        let m = s + gate.is_some() as usize;
+        let mix = self.mix.map(|(_, _, r)| (m, m + 1, r));
+        let sinks = self.sinks.map(|_| m + 2 * mix.is_some() as usize);
+        MlaParts { gate, mix, sinks, ..self.clone() }
+    }
 }
 
 /// A latent attention's rotary: table `table` of the description's (`ModelDesc::ropes`, `rope / 2` pairs) turns interleaved pairs of each query head's rope
@@ -230,18 +263,32 @@ impl MlaOp {
     /// the description's table `table` (made for the kind's rotary: `ModelDesc::ropes`). A gate takes a fused product.
     #[allow(clippy::too_many_arguments)]
     pub fn of(k: &kinds::Mla, input: MlaIn, q_b: usize, o: usize, s0: usize, ring: usize, tail: bool, table: Option<usize>) -> Result<MlaOp> {
+        MlaOp::of_with(k, input, q_b, o, s0, ring, tail, table, false)
+    }
+
+    /// `of`, the parts of ERNIE's latent layers taken (`MlaParts`: the sinks, the window beside the picks of an indexer of a key a token, the indexer's
+    /// rotary in halves, the gate of the query latent, the heads' mix), their small tensors after the operation's others.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_parts(k: &kinds::Mla, input: MlaIn, q_b: usize, o: usize, s0: usize, ring: usize, tail: bool, table: Option<usize>) -> Result<MlaOp> {
+        MlaOp::of_with(k, input, q_b, o, s0, ring, tail, table, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn of_with(k: &kinds::Mla, input: MlaIn, q_b: usize, o: usize, s0: usize, ring: usize, tail: bool, table: Option<usize>, parts: bool) -> Result<MlaOp> {
         // (the forms the CPU reference computes and no kernel does: refused by their names)
         if let Some(why) = k.not_run() {
             return err(why);
         }
-        // (the parts of a latent attention the CPU reference computes and no kernel does: each refused by its name, before the kind is read further)
+        // (the parts of a latent attention the CPU reference computes and no kernel does: each refused by its name, before the kind is read further; ERNIE's
+        // where they are taken: the window beside the picks of an indexer of a key a token alone, the indexer's rotary in halves alone)
+        let own_keys = k.indexer.as_ref().is_some_and(|x| !x.shared && x.block <= 1);
         let not_run = [
-            (k.head_mix != 0, kinds::HEAD_MIX_NOT_RUN),
-            (k.sinks, kinds::Mla::SINKS_NOT_RUN),
-            (k.window.is_some(), kinds::Mla::WINDOW_NOT_RUN),
-            (k.indexer.as_ref().is_some_and(|x| x.rope_style.is_some()), kinds::Indexer::ROPE_STYLE_NOT_RUN),
+            (k.head_mix != 0 && !parts, kinds::HEAD_MIX_NOT_RUN),
+            (k.sinks && !parts, kinds::Mla::SINKS_NOT_RUN),
+            (k.window.is_some() && !(parts && own_keys), kinds::Mla::WINDOW_NOT_RUN),
+            (k.indexer.as_ref().is_some_and(|x| x.rope_style.is_some_and(|st| !parts || st != kinds::RopeStyle::Half)), kinds::Indexer::ROPE_STYLE_NOT_RUN),
             (k.indexer.as_ref().is_some_and(|x| matches!(x.form, kinds::IndexForm::Grouped { .. })), kinds::Indexer::GROUPED_NOT_RUN),
-            (k.gate.is_some_and(|g| g.from == kinds::GateFrom::Latent), kinds::GateFrom::LATENT_NOT_RUN),
+            (k.gate.is_some_and(|g| g.from == kinds::GateFrom::Latent) && !parts, kinds::GateFrom::LATENT_NOT_RUN),
         ];
         if let Some((_, part)) = not_run.iter().find(|x| x.0) {
             return err(format!("a latent attention: {part}"));
@@ -268,9 +315,20 @@ impl MlaOp {
                 ))
             }
         };
-        // (the output gate: a value a channel in a fused input product, or one a head, a small tensor's product of the layer's input)
+        // (the output gate: a value a channel in a fused input product, or one a head, a small tensor's product of the layer's input; ERNIE's of the query
+        // latent, a part of its own)
+        let latent_gate = match k.gate {
+            Some(g) if g.from == kinds::GateFrom::Latent && parts => {
+                if g.act != kinds::Act::Sigmoid || g.norm.is_some() || k.q_lora.is_none() {
+                    return err(format!("a latent attention's gate of {g:?}: the kernels gate by the sigmoid of the query latent's product, with no norm"));
+                }
+                true
+            }
+            _ => false,
+        };
         let (gate, by_head) = match (k.gate, input) {
             (None, _) => (false, false),
+            (Some(_), _) if latent_gate => (false, false),
             (Some(g), _) if g.from == kinds::GateFrom::Latent => return err(format!("a latent attention: {}", kinds::GateFrom::LATENT_NOT_RUN)),
             (Some(g), _) if g.from == kinds::GateFrom::Head && g.act == kinds::Act::Sigmoid && g.norm.is_none() => (false, true),
             (Some(g), MlaIn::Fused { .. }) if g.from != kinds::GateFrom::Head && g.act == kinds::Act::Sigmoid && g.norm.is_none() => (true, false),
@@ -318,6 +376,16 @@ impl MlaOp {
         // and an indexer's)
         let base = if q_rank == 0 { 2 } else { 3 };
         let head_gate = by_head.then(|| s0 + base + indexer.as_ref().map_or(0, MlaIndexer::small_count));
+        // (ERNIE's parts' small tensors after the others)
+        let after = s0 + base + indexer.as_ref().map_or(0, MlaIndexer::small_count) + head_gate.is_some() as usize;
+        let own = MlaParts {
+            sinks: k.sinks.then_some(0),
+            window: k.window.unwrap_or(0),
+            index_half: k.indexer.as_ref().is_some_and(|x| x.rope_style == Some(kinds::RopeStyle::Half)),
+            gate: latent_gate.then_some(0),
+            mix: (k.head_mix > 0).then_some((0, 0, k.head_mix)),
+        }
+        .at(after);
         let a = MlaOp {
             heads: k.heads,
             nope: k.nope,
@@ -340,6 +408,7 @@ impl MlaOp {
             indexer,
             rot,
             lent,
+            parts: own,
         };
         a.check()?;
         Ok(a)
@@ -354,9 +423,14 @@ impl MlaOp {
         }
     }
 
-    /// The small tensors the operation reads: the latent's (`latent_small`), an indexer's (`MlaIndexer::small_count`), and the gate a head's.
+    /// The small tensors the operation reads: the latent's (`latent_small`), an indexer's (`MlaIndexer::small_count`), the gate a head's, and ERNIE's parts'.
     pub fn small_count(&self) -> usize {
-        self.latent_small() + self.indexer.as_ref().map_or(0, MlaIndexer::small_count) + self.head_gate.is_some() as usize
+        self.latent_small() + self.indexer.as_ref().map_or(0, MlaIndexer::small_count) + self.head_gate.is_some() as usize + self.parts.small_count()
+    }
+
+    /// The small tensors it reads in fp32 (`MlaParts`: the heads' mix's factors, the sinks), a bf16 one widened.
+    pub fn f32_small(&self) -> Vec<usize> {
+        self.parts.mix.iter().flat_map(|&(u, v, _)| [u, v]).chain(self.parts.sinks).collect()
     }
 
     /// The small tensors it takes released in FP8 with fp32 block scales (the release's E4M3 codes in bf16 and their scales: `Part::scales`): kv_b_proj, and
@@ -386,7 +460,8 @@ impl MlaOp {
         let indexer = self.indexer.as_ref().map(|x| x.at(s0 + 3, ring + 1));
         let base = self.latent_small();
         let head_gate = self.head_gate.map(|_| s0 + base + indexer.as_ref().map_or(0, MlaIndexer::small_count));
-        MlaOp { input, q_b, o, q_norm: s0, kv_norm: s0 + base - 2, kv_b: s0 + base - 1, ring, indexer, head_gate, ..self.clone() }
+        let parts = self.parts.at(s0 + base + indexer.as_ref().map_or(0, MlaIndexer::small_count) + head_gate.is_some() as usize);
+        MlaOp { input, q_b, o, q_norm: s0, kv_norm: s0 + base - 2, kv_b: s0 + base - 1, ring, indexer, head_gate, parts, ..self.clone() }
     }
 
     /// Its caches as rings of the description: the latents', and an indexer's [key | gate score] a token; keys alone.
@@ -438,6 +513,20 @@ impl MlaOp {
         if self.indexer.is_some() && self.lent.is_some() {
             return err("a latent attention with an indexer of its own and lent picks");
         }
+        // (a window beside the picks of an indexer of the layer's own, a key a token; the heads' mix of up to 64 heads at a rank up to 16, the kernel's)
+        if self.parts.window > 0 && self.indexer.as_ref().is_none_or(|x| x.pooled()) {
+            return err("a latent attention's window beside the picks of no indexer of its own of a key a token");
+        }
+        if self.parts.mix.is_some_and(|(_, _, r)| self.heads > 64 || r == 0 || r > 16) {
+            return err(format!(
+                "a mix of {} heads' outputs at rank {:?}: the kernel mixes up to 64 heads at a rank up to 16",
+                self.heads,
+                self.parts.mix.map(|m| m.2)
+            ));
+        }
+        if self.parts.gate.is_some() && (self.gate || self.head_gate.is_some() || self.q_rank == 0) {
+            return err("a latent attention's gate of the query latent beside another gate, or with no query latent");
+        }
         if let Some(x) = &self.indexer {
             let (p, kp) = (&x.pick, x.pick.ratio);
             if x.dim == 0 || x.dim > 256 || kp == 0 || kp > 8 || p.top_k == 0 {
@@ -454,10 +543,11 @@ impl MlaOp {
         Ok(())
     }
 
-    /// The tokens a row attends to at most where the indexer picks them: the best pools' and the incomplete last pool's; with none, the context.
+    /// The tokens a row attends to at most where the indexer picks them: the best pools' and the incomplete last pool's, and a window's beside them; with none,
+    /// the context.
     fn tmax(&self, ctx: usize) -> usize {
         match self.pick() {
-            Some(p) => p.top_k * p.ratio + p.ratio - 1,
+            Some(p) => p.top_k * p.ratio + p.ratio - 1 + self.parts.window,
             None => ctx,
         }
     }
@@ -619,6 +709,7 @@ pub(crate) struct MlaRun {
     sel: Buf,
     cnt: Buf,
     part: Buf,
+    g: Buf,
 }
 
 impl MlaRun {
@@ -649,6 +740,8 @@ impl MlaRun {
             iq: b(ch * most(&|a| ix(a, &|x| x.pick.heads * x.dim)) * 2)?,
             // (an indexer's head weights, or the product of a gate a head: fp32, a value a head)
             wts: b(ch * most(&|a| ix(a, &|x| x.pick.heads).max(if a.head_gate.is_some() { a.heads } else { 0 })) * 4)?,
+            // (the product of a gate of the query latent: bf16, a value a channel of the heads' outputs)
+            g: b(ch * most(&|a| if a.parts.gate.is_some() { a.heads * a.v } else { 0 }) * 2)?,
             qa: b(sub * most(&|a| a.heads * (a.kv_rank + a.rope)) * 4)?,
             olat: b(sub * most(&|a| a.heads * a.kv_rank) * 4)?,
             scores: b(sub * most(&|a| a.pmax(ctx)) * 4)?,
@@ -682,7 +775,8 @@ pub(crate) struct PickAt {
     pub cand: CandAt,
 }
 
-/// One latent attention's indexer in a pass `Dyn::trace_picks` traced: its layer, each row's position and picks (the positions its query attends to, in order),
+/// One latent attention's indexer in a pass `Dyn::trace_picks` traced: its layer, each row's position and picks (the positions its query attends to, in order;
+/// beside a window, `MlaParts::window`, the last position before the window and the picks among the positions up to it),
 /// and the indexer's inputs as the GPU held them: each row's queries [heads dim] (bf16) and head weights' product [heads] (before heads^-0.5; fp32 where the GPU
 /// holds it so, a latent attention's, else bf16), and the key of
 /// each complete entry the pass's last row sees, in order (a pool's as pooled; a token's own where an entry is a token); and where a row picks inside a
@@ -772,11 +866,14 @@ impl Dyn {
             if c < 0 || c as usize > tmax || got.iter().any(|&e| e < 0) {
                 return err(format!("layer {l} row {t}: {c} picks of at most {tmax}, or one below 0"));
             }
-            picks.push(got.iter().map(|&e| e as usize).collect());
+            // (a window beside the picks: its tokens, the row's last, after them; the picks alone are the indexer's)
+            let last = a.parts.window.min(at[t] as usize + 1).min(got.len());
+            picks.push(got[..got.len() - last].iter().map(|&e| e as usize).collect());
         }
+        // (a row's last position the indexer picks among: its own, or with a window the last one before it)
         let rec = PickTrace {
             layer: l,
-            pos: at.iter().map(|&x| x as usize).collect(),
+            pos: at.iter().map(|&x| (x as usize).saturating_sub(a.parts.window)).collect(),
             inside: vec![None; picks.len()],
             picks,
             q: q.chunks(ih * id).map(f).collect(),
@@ -794,6 +891,14 @@ impl Dyn {
     /// # Safety
     /// `at`'s buffers live and of the sizes its fields give.
     pub(super) unsafe fn idx_pick(&self, x: &IdxPick, at: &PickAt) -> Result<()> {
+        self.idx_pick_in(x, at, 0)
+    }
+
+    /// `idx_pick` beside a window of each row's last `win` tokens (`MlaParts::window`; 0: none): the pick among the tokens before it, the window's after the picks.
+    ///
+    /// # Safety
+    /// As `idx_pick`.
+    pub(super) unsafe fn idx_pick_in(&self, x: &IdxPick, at: &PickAt, win: usize) -> Result<()> {
         let (s, k, n) = (self.dev.stream, &self.km, at.rows as u32);
         match x.score {
             IdxScore::F32 { dim, scale } => {
@@ -817,7 +922,7 @@ impl Dyn {
         match x.cand {
             Some(Cand::Publish { block, top }) => {
                 launch!(k.blocks, [n, 1, 1], [256, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, block as i32, c.bsc, c.bmax as i32, c.nent)?;
-                launch!(k.pick, [n, 1, 1], [1024, 1, 1], s; c.bsc, c.bmax as i32, at.pos, 1i32, top as i32, 1i32, 0i32, c.blocks, top as i32, c.nblocks, c.nent, 0i32)?;
+                launch!(k.pick, [n, 1, 1], [1024, 1, 1], s; c.bsc, c.bmax as i32, at.pos, 1i32, top as i32, 1i32, 0i32, c.blocks, top as i32, c.nblocks, c.nent, 0i32, 0i32)?;
             }
             Some(Cand::Inside { block, top }) => {
                 launch!(k.inside, [n, 1, 1], [256, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, block as i32, c.blocks, top as i32, c.nblocks)?;
@@ -826,7 +931,7 @@ impl Dyn {
         }
         let masked = matches!(x.cand, Some(Cand::Inside { .. })) as i32;
         let expand = if x.expand { x.ratio } else { 1 } as i32;
-        launch!(k.pick, [n, 1, 1], [1024, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, x.top_k as i32, expand, x.tail as i32, at.sel, at.sk as i32, at.cnt, 0u64, masked)
+        launch!(k.pick, [n, 1, 1], [1024, 1, 1], s; at.scores, at.emax as i32, at.pos, x.ratio as i32, x.top_k as i32, expand, x.tail as i32, at.sel, at.sk as i32, at.cnt, 0u64, masked, win as i32)
     }
 
     /// `Op::Mla` (of part `p`) on n rows at positions `pos`: the input products, the q latent's norm and q's product; each sequence's key-value latents normed into its
@@ -870,7 +975,7 @@ impl Dyn {
         }
         // (a rotary: each head's rope channels, after its nope ones, turned at the row's position)
         if let Some(rt) = a.rot {
-            self.mla_rope(r.q.ptr, nh * qw, (nh, qw), a.nope, pos, rt.table, a.rope / 2, n)?;
+            self.mla_rope(r.q.ptr, nh * qw, (nh, qw), a.nope, pos, rt.table, a.rope / 2, n, false)?;
         }
         self.mark("latent attention: q")?;
         // the key-value latent normed into the cache, the shared key part after it
@@ -883,7 +988,7 @@ impl Dyn {
         };
         // (a rotary: the shared key part, after the latent, turned at the row's position before it is cached)
         if let Some(rt) = a.rot {
-            self.mla_rope(kv, kv_row, (1, 0), kr, pos, rt.table, a.rope / 2, n)?;
+            self.mla_rope(kv, kv_row, (1, 0), kr, pos, rt.table, a.rope / 2, n, false)?;
         }
         if let Some((pw, rows)) = staged.filter(|x| x.0 > ks) {
             crate::dev::memset_async(rows, 0, n * pw * 2, s)?;
@@ -925,7 +1030,7 @@ impl Dyn {
             // place, turned, then into the cache)
             let turn = a.rot.filter(|rt| rt.index > 0);
             if let Some(rt) = turn {
-                self.mla_rope(r.iq.ptr, ih * id, (ih, id), 0, pos, rt.table, rt.index / 2, n)?;
+                self.mla_rope(r.iq.ptr, ih * id, (ih, id), 0, pos, rt.table, rt.index / 2, n, a.parts.index_half)?;
                 match ix.key {
                     KeyNorm::Layer(eps) => {
                         launch!(k.layernorm, [nr, 1, 1], [128, 1, 1], s; r.ix.ptr, id as i32, sm(ix.k_norm), sm(ix.k_bias), r.ix.ptr, id as i32, 0u64, 0u64, 0i64, id as i32, eps)?
@@ -934,7 +1039,7 @@ impl Dyn {
                         launch!(k.rms2, [nr, 1, 1], [256, 1, 1], s; r.ix.ptr, id as i32, sm(ix.k_norm), r.ix.ptr, id as i32, 0u64, 0u64, 0i64, id as i32, eps)?
                     }
                 }
-                self.mla_rope(r.ix.ptr, id, (1, 0), 0, pos, rt.table, rt.index / 2, n)?;
+                self.mla_rope(r.ix.ptr, id, (1, 0), 0, pos, rt.table, rt.index / 2, n, a.parts.index_half)?;
             }
             // (each token's key normed into its cache's row, as the kind's form says: a LayerNorm with its bias, or the weighted RMS norm; the rows that decode at once,
             // each through its own table, then each other sequence's rows)
@@ -1009,7 +1114,7 @@ impl Dyn {
                         cnt: cnt_at,
                         cand: CandAt::default(),
                     };
-                    self.idx_pick(&ix.pick, &at)?;
+                    self.idx_pick_in(&ix.pick, &at, a.parts.window)?;
                     sel_at
                 }
                 None if a.lent.is_some() => sel_at,
@@ -1018,7 +1123,7 @@ impl Dyn {
                     0
                 }
             };
-            self.mla_attn(r, (lat, ls), (tab, ts), (sel, cnt_at), tmax, a, m)?;
+            self.mla_attn(r, (lat, ls), (tab, ts), (sel, cnt_at), tmax, a, m, a.parts.sinks.map_or(0, |i| p.small[i].ptr))?;
             launch!(k.expand, [nh as u32, (m as u32).div_ceil(4), 1], [256, 1, 1], smem (4 * kr * 4) as u32, s;
                 r.olat.ptr, wkv, wsc, r.ov.ptr + (r0 * nh * a.v * 2) as u64, m as i32, nh as i32, a.nope as i32, a.v as i32, kr as i32)
         };
@@ -1054,6 +1159,17 @@ impl Dyn {
             }
         }
         self.mark("latent attention: attention")?;
+        // (ERNIE's: the heads' outputs mixed over the head axis, then gated by the sigmoid of the normed query latent's product)
+        if let Some((u, v, rank)) = a.parts.mix {
+            let w = a.v;
+            launch!(self.km.mix, [(w as u32).div_ceil(256), nr, 1], [256, 1, 1], s;
+                r.ov.ptr, p.small[u].ptr, p.small[v].ptr, nh as i32, rank as i32, w as i32, nh as i32, 0i64, (nh * w) as i64, w as i32, n as i32)?;
+        }
+        if let Some(g) = a.parts.gate {
+            let w = nh * a.v;
+            k.small_linear(s, r.qr.ptr, a.q_rank, (p.small[g].ptr, p.scales(g)), r.g.ptr, w, n, w, a.q_rank)?;
+            launch!(k.gate, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; r.ov.ptr, r.g.ptr, w as i32, w as i32, n as i32)?;
+        }
         if a.gate {
             let w = nh * a.v;
             launch!(k.gate, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; r.ov.ptr, x + (a.q_rank * 2) as u64, q_row as i32, w as i32, n as i32)?;
@@ -1094,18 +1210,42 @@ impl Dyn {
     }
 
     /// `mla_rope` (kernels/mla.cu) on n rows of x (rows xs apart) at the rows' positions `pos`: `heads` heads `hs` apart, `pairs` interleaved pairs from channel
-    /// `off`, by the description's rotary table `t`.
+    /// `off` (where `half`, channels j and j + pairs), by the description's rotary table `t`.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn mla_rope(&self, x: u64, xs: usize, (heads, hs): (usize, usize), off: usize, pos: u64, t: usize, pairs: usize, n: usize) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn mla_rope(
+        &self,
+        x: u64,
+        xs: usize,
+        (heads, hs): (usize, usize),
+        off: usize,
+        pos: u64,
+        t: usize,
+        pairs: usize,
+        n: usize,
+        half: bool,
+    ) -> Result<()> {
         let (cs, sn) = self.ropes.get(t).ok_or_else(|| Error(format!("a latent attention's rotary table {t}, of {}", self.ropes.len())))?;
         launch!(self.km.rope, [n as u32, heads.max(1) as u32, 1], [pairs.next_multiple_of(32) as u32, 1, 1], self.dev.stream;
-            x, xs as i32, hs as i32, off as i32, pos, cs.ptr, sn.ptr, pairs as i32)
+            x, xs as i32, hs as i32, off as i32, pos, cs.ptr, sn.ptr, pairs as i32, half as i32)
     }
 
     /// olat [m, heads, kv_rank] fp32: each row's and head's softmax attention over the tokens the counts (and picks, `sel`; 0: every position up to the row's) give,
-    /// of the latents `lat.0` (rows `lat.1` apart: the ring's, through `tab`, or a 12-bit ring's pages unpacked, position p at row p). A few rows (at most `FEW`) cut
-    /// their tokens into 8 runs over blocks and merge them; more rows are parallel enough by themselves.
-    unsafe fn mla_attn(&self, r: &MlaRun, lat: (u64, usize), (tab, ts): (u64, usize), (sel, cnt): (u64, u64), tmax: usize, a: &MlaOp, m: usize) -> Result<()> {
+    /// of the latents `lat.0` (rows `lat.1` apart: the ring's, through `tab`, or a 12-bit ring's pages unpacked, position p at row p), a sink a head in the softmax
+    /// where `sinks` is given (fp32 [heads]; 0: none). A few rows (at most `FEW`) cut their tokens into 8 runs over blocks and merge them; more rows are parallel
+    /// enough by themselves.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn mla_attn(
+        &self,
+        r: &MlaRun,
+        lat: (u64, usize),
+        (tab, ts): (u64, usize),
+        (sel, cnt): (u64, u64),
+        tmax: usize,
+        a: &MlaOp,
+        m: usize,
+        sinks: u64,
+    ) -> Result<()> {
         let (s, k) = (self.dev.stream, &self.km);
         let (nh, kr, ks) = (a.heads as i32, a.kv_rank as i32, (a.kv_rank + a.rope) as i32);
         let splits: i32 = if m as u32 <= FEW { 8 } else { 1 };
@@ -1121,9 +1261,9 @@ impl Dyn {
         }
         let smem = ((ks + 2 * tile) * 4) as u32;
         launch!(k.attn, [nh as u32, m as u32, splits as u32], [256, 1, 1], smem smem, s;
-            r.qa.ptr, lat.0, lat.1 as i32, tab, ts as i64, sel, cnt, r.olat.ptr, r.part.ptr, tmax, nh, kr, ks, a.scale, splits, tile)?;
+            r.qa.ptr, lat.0, lat.1 as i32, tab, ts as i64, sel, cnt, r.olat.ptr, r.part.ptr, tmax, nh, kr, ks, a.scale, splits, tile, sinks)?;
         if splits > 1 {
-            launch!(k.merge, [nh as u32, m as u32, 1], [256, 1, 1], s; r.part.ptr, r.olat.ptr, nh, kr, splits)?;
+            launch!(k.merge, [nh as u32, m as u32, 1], [256, 1, 1], s; r.part.ptr, r.olat.ptr, nh, kr, splits, sinks)?;
         }
         Ok(())
     }
@@ -1167,6 +1307,51 @@ mod tests {
             kv_from: None,
             rope_learned: false,
         }
+    }
+
+    /// ERNIE's latent layers' parts (`MlaOp::with_parts`): the sinks, a window beside the picks of an indexer of a key a token, the indexer's rotary in
+    /// halves, the gate of the query latent and the heads' mix are each refused by name by `MlaOp::of` and taken here, their small tensors after the
+    /// operation's others in the order gate, U, V, sinks (where it is placed elsewhere too), the mix's and the sinks' read in fp32; the window is in the room
+    /// a row's picks take. A window beside a pooled indexer, or with none, stays refused; a rotary pairing of another style too.
+    #[test]
+    fn ernies_parts_are_taken_where_asked_and_refused_elsewhere() {
+        let rope = Some(kinds::Rope { style: kinds::RopeStyle::Interleaved, ..kinds::Rope::plain(1e4, 64) });
+        let mut k = kind(64, false, true);
+        k.rope = rope.clone();
+        let ix = k.indexer.as_mut().unwrap();
+        (ix.block, ix.rope, ix.rope_style) = (1, 32, Some(kinds::RopeStyle::Half));
+        let k = kinds::Mla {
+            gate: Some(OutGate { act: kinds::Act::Sigmoid, from: kinds::GateFrom::Latent, norm: None }),
+            head_mix: 1,
+            sinks: true,
+            window: Some(16),
+            ..k
+        };
+        let input = MlaIn::Apart { q_a: 0, kv_a: 2 };
+        let e = MlaOp::of(&k, input, 1, 3, 10, 0, false, Some(0)).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(kinds::HEAD_MIX_NOT_RUN), "{e}");
+        let op = MlaOp::with_parts(&k, input, 1, 3, 10, 0, false, Some(0)).unwrap_or_else(|e| panic!("{}", e.msg));
+        // (the latent's three, the indexer's five (a LayerNorm's bias among them), then the gate, U, V and the sinks)
+        assert_eq!(op.small_count(), 3 + 5 + 4);
+        assert_eq!((op.parts.gate, op.parts.mix, op.parts.sinks, op.parts.window, op.parts.index_half), (Some(18), Some((19, 20, 1)), Some(21), 16, true));
+        assert_eq!(op.f32_small(), [19, 20, 21]);
+        assert!(!op.gate && op.head_gate.is_none());
+        assert_eq!(op.tmax(1024), 8 + 16);
+        let moved = op.placed(0, 40, 2);
+        assert_eq!((moved.parts.gate, moved.parts.mix, moved.parts.sinks), (Some(48), Some((49, 50, 1)), Some(51)));
+        // (a window beside a pooled indexer, or with no indexer; a rotary of another pairing than the halves')
+        let mut pooled = k.clone();
+        pooled.indexer.as_mut().unwrap().block = 4;
+        assert!(MlaOp::with_parts(&pooled, input, 1, 3, 10, 0, false, Some(0)).unwrap_err().msg.contains(kinds::Mla::WINDOW_NOT_RUN));
+        let bare = kinds::Mla { indexer: None, ..k.clone() };
+        assert!(MlaOp::with_parts(&bare, input, 1, 3, 10, 0, false, Some(0)).unwrap_err().msg.contains(kinds::Mla::WINDOW_NOT_RUN));
+        let mut other = k.clone();
+        other.indexer.as_mut().unwrap().rope_style = Some(kinds::RopeStyle::Interleaved);
+        assert!(MlaOp::with_parts(&other, input, 1, 3, 10, 0, false, Some(0)).unwrap_err().msg.contains(kinds::Indexer::ROPE_STYLE_NOT_RUN));
+        // (no part: the operation `of` makes)
+        let plain = kind(64, false, true);
+        let k0 = kinds::Mla { rope, ..plain };
+        assert_eq!(MlaOp::with_parts(&k0, input, 1, 3, 10, 0, false, Some(0)).unwrap(), MlaOp::of(&k0, input, 1, 3, 10, 0, false, Some(0)).unwrap());
     }
 
     /// Kimi-K3's and GLM-5.3-Flash's descriptions (their releases' configs) keep their latents, and GLM-5.3's indexer keys, in rings of keys alone that every latent
