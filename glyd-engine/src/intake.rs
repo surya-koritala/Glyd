@@ -1,6 +1,7 @@
-//! `glyd-engine intake MODEL [--record DIR]`: the first step of adding a model family, or of meeting a new release of one the engine has (#617).
+//! `glyd-engine intake MODEL [--revision R] [--record DIR]`: the first step of adding a model family, or of meeting a new release of one the engine has (#617).
 //!
-//! MODEL is a Hub repo (its config.json and its safetensors files' headers are read by ranges: nothing of the weights is downloaded), a directory, or a
+//! MODEL is a Hub repo (its config.json and its safetensors files' headers are read by ranges: nothing of the weights is downloaded) at `--revision`
+//! (a branch, a tag or a commit; main where none is given), a directory, or a
 //! recorded header (tests/fixtures/headers/NAME.json). It tries to describe the model (`runtime::describe`) and prints, in one pass:
 //!
 //!   - what the model is: its model type, its architecture's name, its tensors and their bytes;
@@ -297,8 +298,8 @@ pub fn render(name: &str, r: &Report) -> String {
     s
 }
 
-/// The config's text and the table of MODEL: a recorded header's file, a directory, else a Hub repo by ranges (with its record, for `--record`).
-fn read(model: &str) -> Result<(String, String, Table, Option<serde_json::Value>)> {
+/// The config's text and the table of MODEL: a recorded header's file, a directory, else a Hub repo by ranges at `revision` (with its record, for `--record`).
+fn read(model: &str, revision: &str) -> Result<(String, String, Table, Option<serde_json::Value>)> {
     let p = Path::new(model);
     if p.is_file() {
         let v: serde_json::Value =
@@ -313,7 +314,7 @@ fn read(model: &str) -> Result<(String, String, Table, Option<serde_json::Value>
         return Ok((model.to_string(), config, Table::from_dir(p).map_err(Error)?, None));
     }
     let hub = hub::Hub::from_env();
-    let remote = hub.list(model, "main").map_err(|e| Error(format!("{model}: {e}")))?;
+    let remote = hub.list(model, revision).map_err(|e| Error(format!("{model}: {e}")))?;
     let table = Table::from_hub(&hub, &remote).map_err(|e| Error(format!("{model}: {e}")))?;
     let record = sizes::header_record(&hub, &remote, &table);
     let config = record["config"].as_str().unwrap_or_default().to_string();
@@ -323,10 +324,15 @@ fn read(model: &str) -> Result<(String, String, Table, Option<serde_json::Value>
     Ok((model.to_string(), config, table, Some(record)))
 }
 
-/// `glyd-engine intake MODEL [--record DIR]`: prints the report; whether the model describes and its checkpoint is read whole.
+/// The revision a Hub repo is read at: `--revision R` (a branch, a tag or a commit), else main.
+fn revision_of(a: &Args) -> &str {
+    a.flag("revision").filter(|r| !r.is_empty()).unwrap_or("main")
+}
+
+/// `glyd-engine intake MODEL [--revision R] [--record DIR]`: prints the report; whether the model describes and its checkpoint is read whole.
 pub fn run(a: &Args) -> Result<bool> {
     let model = a.need(1, "MODEL (a Hub repo, a directory, or a recorded header's file)")?;
-    let (name, config, table, record) = read(model)?;
+    let (name, config, table, record) = read(model, revision_of(a))?;
     let r = inspect(&config, &table)?;
     print!("{}", render(&name, &r));
     if let Some(dir) = a.flag("record") {
@@ -473,6 +479,19 @@ mod tests {
     fn record_takes_a_folder() {
         let a = Args::from(["intake", "org/model", "--record", "some/dir"].map(String::from));
         assert_eq!((a.flag("record"), a.need(1, "MODEL").unwrap()), (Some("some/dir"), "org/model"));
+        // and `--revision R` its commit (CI's CPU pack names the commit it checks: .github/actions/cpu-pack)
+        let a = Args::from(["intake", "org/model", "--revision", "c2022362", "--record", "d"].map(String::from));
+        assert_eq!((a.flag("revision"), a.flag("record"), a.need(1, "MODEL").unwrap()), (Some("c2022362"), Some("d"), "org/model"));
+    }
+
+    /// A Hub repo is read at the revision asked, main where none is given (or an empty one).
+    #[test]
+    fn a_hub_repo_is_read_at_its_revision() {
+        for (args, want) in
+            [(&["intake", "org/m"][..], "main"), (&["intake", "org/m", "--revision", "v1.2"][..], "v1.2"), (&["intake", "org/m", "--revision="][..], "main")]
+        {
+            assert_eq!(revision_of(&Args::from(args.iter().map(|s| s.to_string()))), want, "{args:?}");
+        }
     }
 
     /// The words of a refusal give its keys back, one or several, and another refusal gives none.

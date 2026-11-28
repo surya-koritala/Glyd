@@ -437,7 +437,7 @@ impl Plan {
         let arch = config.get("architectures").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str).unwrap_or("");
         let family = FAMILIES.iter().find(|f| f.architectures.contains(&arch)).ok_or_else(|| {
             let known: Vec<&str> = FAMILIES.iter().flat_map(|f| f.architectures.iter().copied()).collect();
-            bad(format!("{arch}: not a family this packer knows ({}); python -m glyd.gpu pack packs any", known.join(", ")))
+            bad(format!("{arch}: not a family this packer knows ({}); glyd-engine pack MODEL OUT packs every family the engine runs", known.join(", ")))
         })?;
         let layers = config.get("num_hidden_layers").and_then(Value::as_u64).ok_or_else(|| bad("config.json: no num_hidden_layers"))? as usize;
         let get = |name: &str| src.get(name).map(|(_, t)| t.clone());
@@ -1210,7 +1210,7 @@ pub fn save(source: &Source, out: &Path, threads: usize, shard_bytes: u64, merge
     })
 }
 
-/// `save` with a plan made elsewhere (huggingface/plan.py: what save_pretrained writes for the model transformers
+/// `save` with a plan made elsewhere (glyd-engine pack's, from the model's description; the releases before v0.36.0 made it in Python too: what save_pretrained writes for the model transformers
 /// builds, for a family `Plan::new` does not know), as JSON text: [`Plan::from_json`].
 pub fn save_planned(source: &Source, out: &Path, threads: usize, shard_bytes: u64, layout: Layout, plan: &str) -> io::Result<Saving> {
     save_as::<false>(source, out, threads, shard_bytes, layout, None, None, false, |src, _| Plan::from_json(plan, src))
@@ -2957,7 +2957,7 @@ mod tests {
         tiny_qwen3(&src);
         let source = Source::find(src.to_str().unwrap()).unwrap();
         let s = save(&source, &out, 3, 64 << 10, true, Layout::Tiered).unwrap();
-        // the family's plan written as JSON (as huggingface/plan.py writes one) saves the same files, byte for byte
+        // the family's plan written as JSON (as glyd-engine pack writes one) saves the same files, byte for byte
         let config = json::parse(&std::fs::read_to_string(src.join("config.json")).unwrap()).unwrap();
         let puts: Vec<String> = Plan::new(&Checkpoint::open(&src).unwrap(), &config, true, false)
             .unwrap()

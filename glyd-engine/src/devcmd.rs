@@ -1,6 +1,6 @@
 //! The commands of a development build (`--features dev`, the default): the checks, the proofs and the measurements. A release build has none of them.
 //!
-//!   glyd-engine intake MODEL [--record DIR]   the first step of adding a model family, or of meeting a new release (src/intake.rs): MODEL (a Hub repo, read by ranges with no weights;
+//!   glyd-engine intake MODEL [--revision R] [--record DIR]   the first step of adding a model family, or of meeting a new release (src/intake.rs): MODEL (a Hub repo, read by ranges with no weights;
 //!                                                             a directory; a recorded header) against the description builders: whether it describes, every config key not understood, every tensor
 //!                                                             not read or missing, a new family's keys and tensor groups, signs of the layer kinds it needs; --record writes the header fixture
 //!   glyd-engine pack MODEL OUT [--threads N] [--layout auto|mma|mma12|i6|i5|i4]   pack a checkpoint (every matrix, the embedding too); i6, i5 and i4: a lossy level's glyd-v7 directory (Qwen3.5, Nemotron 3 Super: at i4 its experts in four-bit codes, every other matrix in six-bit ones; GLM-5.3-Flash)
