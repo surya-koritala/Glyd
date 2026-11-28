@@ -152,6 +152,12 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage, vo: &V4Op
         }
         i = a + 2;
     }
+    // (its experts score by one router of one factor, as the release's loader reads them: `deepseek_v4::experts`)
+    for (l, &(_, _, eb)) in at.iter().enumerate() {
+        if let Body::Ffn(Ffn::Moe(e)) = &m.blocks[eb].body {
+            e.router.one_scored().map_err(|x| x.context(format!("{what}: layer {l}'s experts")))?;
+        }
+    }
     let comp = |b: usize| match &m.blocks[b].body {
         Body::Mixer(Mixer::Compressed(c)) => c,
         _ => unreachable!("checked above"),

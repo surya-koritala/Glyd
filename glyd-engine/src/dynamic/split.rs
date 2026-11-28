@@ -1014,17 +1014,10 @@ pub fn not_run(d: &crate::runtime::describe::Described) -> Option<&'static str> 
     if roles.any(|(r, s)| matches!(s, Source::Transposed(_)) || (r == "hc_scale" && matches!(s, Source::Rows(_)))) {
         return Some(STORED_FORM_NOT_RUN);
     }
-    use crate::runtime::kinds::{Body, Ffn, Residual, Router, StreamsP};
+    use crate::runtime::kinds::{Body, Residual, StreamsP};
     let blocks = || d.desc.blocks.iter().chain(d.desc.mtp.iter().flat_map(|h| h.blocks.iter()));
     if blocks().any(|b| matches!(b.residual, Residual::Streams(StreamsP { apart: Some(_), .. }))) {
         return Some(StreamsP::APART_NOT_RUN);
-    }
-    let router = |f: &dyn Fn(&Router) -> bool| blocks().any(|b| matches!(&b.body, Body::Ffn(Ffn::Moe(m)) if f(&m.router)));
-    if router(&|r| r.routers != 1) {
-        return Some(Router::ROUTERS_NOT_RUN);
-    }
-    if router(&|r| r.expert_scale) {
-        return Some(Router::EXPERT_SCALE_NOT_RUN);
     }
     if d.desc.head.correction {
         return Some(crate::runtime::kinds::Head::CORRECTION_NOT_RUN);
@@ -1390,14 +1383,23 @@ mod tests {
             f(&mut m.router);
             m.clone()
         };
+        // (the resident experts take them: two routers of sigmoid scores, and the scale; the compressed attention's experts do not, refused by name where
+        // it is lowered)
+        let lowered = |d: &Described| super::lowered_described(d, 43, 4096).map(|_| ()).unwrap_err().msg;
         let mut d = base.clone();
         let m = moe(&mut d, 9, &|r| r.routers = 2);
-        refused(&d, Router::ROUTERS_NOT_RUN);
-        assert!(crate::dynamic::experts::cfg(&m, 4096, 2048).unwrap_err().msg.contains(Router::ROUTERS_NOT_RUN));
+        assert_eq!(super::not_run(&d), None);
+        assert!(lowered(&d).contains(Router::ROUTERS_NOT_RUN), "{}", lowered(&d));
+        assert!(crate::dynamic::experts::cfg(&m, 4096, 2048).unwrap_err().msg.contains("2 routers whose scores add"), "sqrt-softplus scores");
+        let sigmoid =
+            crate::runtime::kinds::Moe { router: Router { score: crate::runtime::kinds::RouterScore::Sigmoid, hash: false, ..m.router.clone() }, ..m };
+        let c = crate::dynamic::experts::cfg(&sigmoid, 4096, 2048).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((c.router.routers, c.router.scoring), (2, crate::moe::Scoring::Sigmoid));
         let mut d = base.clone();
         let m = moe(&mut d, 9, &|r| r.expert_scale = true);
-        refused(&d, Router::EXPERT_SCALE_NOT_RUN);
-        assert!(crate::dynamic::experts::cfg(&m, 4096, 2048).unwrap_err().msg.contains(Router::EXPERT_SCALE_NOT_RUN));
+        assert_eq!(super::not_run(&d), None);
+        assert!(lowered(&d).contains(Router::EXPERT_SCALE_NOT_RUN), "{}", lowered(&d));
+        assert!(crate::dynamic::experts::cfg(&m, 4096, 2048).is_ok());
         // (the logits' four-part correction)
         let mut d = base.clone();
         d.desc.head.correction = true;

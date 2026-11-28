@@ -696,7 +696,15 @@ fn experts(x: &ExpertsAt, ml: &MoeLoad, d: usize, pack: PackFn, dense: DenseFn) 
         router_hidden: d,
         hidden: d,
         inter: i,
-        router: Router { scoring: Scoring::SqrtSoftplus, top_k: k, renorm: m.router.renorm, scale: m.router.scale, bf16_logits: false, groups: None },
+        router: Router {
+            scoring: Scoring::SqrtSoftplus,
+            top_k: k,
+            renorm: m.router.renorm,
+            scale: m.router.scale,
+            bf16_logits: false,
+            groups: None,
+            routers: 1,
+        },
         act,
     };
     let w = MoeWeights {
