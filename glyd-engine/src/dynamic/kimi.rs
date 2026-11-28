@@ -182,6 +182,8 @@ pub(crate) fn latent(c: &ConfigKimi) -> MlaOp {
         rot: None,
         lent: None,
         pos_scale: None,
+        sinks: None,
+        window: None,
     }
 }
 
@@ -202,6 +204,7 @@ pub(crate) fn latent_at(c: &ConfigKimi, l: usize) -> MlaOp {
                 keys: super::IdxKeys::Ring(1),
                 weighted: true,
                 cand: None,
+                own: false,
             },
             dim: d.dim,
             q_b: 0,
@@ -218,6 +221,7 @@ pub(crate) fn latent_at(c: &ConfigKimi, l: usize) -> MlaOp {
             pos_scale: false,
             scale_s: 0,
             scale_b: 0,
+            groups: None,
         };
         op.indexer = Some(ix.at(3, 1));
     }

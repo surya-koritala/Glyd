@@ -11,6 +11,7 @@ pub mod experts;
 pub mod gemma4;
 pub mod glm;
 pub mod head;
+pub mod hunyuan;
 pub mod images;
 pub mod kimi;
 #[cfg(feature = "dev")]
@@ -479,6 +480,10 @@ pub enum StreamsMix {
     /// `down` (Hq into Mid), silu of a quarter, `up` (Mid into Cp); H the mean over the streams of sigmoid(Cp) Hq; the streams' weights 2 sigmoid(`inject` Hq / 4)
     /// (`inject`'s product into Kv) kept for StreamsPost. Four streams (kernels/qwen4x.cu's).
     Gated { down: usize, up: usize, inject: usize },
+    /// Streams that do not mix (`StreamsP::apart`, Hunyuan's): `Hc`'s collapse by the projection `f` (small, fp32 [8, 4 hidden]), `base` [8] and `scale` [2];
+    /// the weights of the block's output over the streams `magnitude` times their sigmoid plus the model's `hc` epsilon, and no mixing of the streams, which
+    /// StreamsPost reads as the identity's (kernels/residual.cu `hc_tail`). Rounded once.
+    Apart { f: usize, base: usize, scale: usize, magnitude: f32 },
 }
 
 /// How a streams kind's streams become the head's input (`Op::StreamsHead`).
@@ -1096,8 +1101,10 @@ fn f8_small(d: &ModelDesc) -> Vec<usize> {
 }
 
 /// The small tensors an operation reads in fp32 (the gated delta rule's A_log; the Kimi delta rule's A_log and dt_bias; the mHC streams' mix's base and
-/// scale): a bf16 one is widened.
+/// scale; streams that do not mix, and the hyper-head that joins them; a latent attention's sinks and its indexer's groups): a bf16 one is widened.
 fn read_f32(d: &ModelDesc) -> Vec<usize> {
+    // (streams that do not mix: their projection too, and the hyper-head's three that collapse them, each fp32 as the kernels read them rounded once)
+    let apart = d.layers.iter().flatten().any(|op| matches!(op, Op::StreamsPre { mix: StreamsMix::Apart { .. }, .. }));
     d.layers
         .iter()
         .flatten()
@@ -1105,6 +1112,14 @@ fn read_f32(d: &ModelDesc) -> Vec<usize> {
             Op::GdnDelta { a_log, .. } => vec![a_log],
             Op::KdaDelta { a_log, dt_bias, .. } => vec![a_log, dt_bias],
             Op::StreamsPre { mix: StreamsMix::Hc { base, scale, .. } | StreamsMix::HcLagged { base, scale, .. }, .. } => vec![base, scale],
+            Op::StreamsPre { mix: StreamsMix::Apart { f, base, scale, .. }, .. } => vec![f, base, scale],
+            Op::StreamsHead { mix: HeadMix::Weighted(w), .. } if apart => w.to_vec(),
+            // (a latent attention's sinks: a logit a head beside the scores, fp32; Hunyuan's groups' products of a key, position term and norm, fp32 as
+            // released)
+            Op::Mla(ref a) => {
+                let groups = a.indexer.as_ref().and_then(|x| x.groups.map(|g| [g.value, x.gate, x.ape, g.norm]));
+                a.sinks.into_iter().chain(groups.into_iter().flatten()).collect()
+            }
             _ => Vec::new(),
         })
         .collect()
@@ -3243,13 +3258,19 @@ impl Dyn {
             Op::StreamsPre { mix: StreamsMix::Hc { f, base, scale }, norm, round } => {
                 let (fp, bp, sp) = (p.small[f].ptr, p.small[base].ptr, p.small[scale].ptr);
                 let (h, nw, (hc_eps, iters)) = (p.slot(Slot::H), p.small[norm].ptr, p.d.hc);
-                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round)?;
+                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round, None)?;
+                self.mark("hyper-connections")
+            }
+            Op::StreamsPre { mix: StreamsMix::Apart { f, base, scale, magnitude }, norm, round } => {
+                let (fp, bp, sp) = (p.small[f].ptr, p.small[base].ptr, p.small[scale].ptr);
+                let (h, nw, (hc_eps, _)) = (p.slot(Slot::H), p.small[norm].ptr, p.d.hc);
+                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, 0), round, Some(magnitude))?;
                 self.mark("hyper-connections")
             }
             Op::StreamsPre { mix: StreamsMix::HcLagged { f, base, scale, first }, norm, round } => {
                 let (fp, bp, sp) = (p.small[f].ptr, p.small[base].ptr, p.small[scale].ptr);
                 let (h, nw, (hc_eps, iters)) = (p.slot(Slot::H), p.small[norm].ptr, p.d.hc);
-                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round)?;
+                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round, None)?;
                 // (H again, from the previous lagged block's weights; this block's kept in Lag for the next)
                 self.kres.lag(s, p.slot(Slot::S), p.slot(Slot::Lag), self.hcp.ptr, nw, h, nu, hid, eps, (first, true), round)?;
                 self.mark("hyper-connections")
