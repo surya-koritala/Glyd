@@ -17,7 +17,7 @@ What holds today:
 - `glyd-engine run` refuses with one line and a fix where it cannot run a model (`machine.rs`, `support.rs`).
 - Every choice can be overridden: `MODEL:level`, `--context`, `--split`, `--devices`, `--users`.
 - At run time the engine needs only the GPU driver, which it opens itself (`glyd-engine/src/ffi.rs`); building it needs
-  nvcc, or hipcc for AMD. The v0.33.0 `install.sh` installs the engine without Python; `glyd run` goes through the Python tool (vLLM) only where that tool is installed and the model is a plain dense one at penguin on a GPU the engine is not the default on: every other family and level is the engine's.
+  nvcc, or hipcc for AMD. `install.sh` (from v0.33.0) installs the engine without Python, and no documented command starts Python there. The vLLM path (the Python tool: `GLYD_WITH_VLLM=1`) is frozen, security fixes only; where a user has added it, `glyd run` goes through it only for a plain dense model at penguin on a GPU the engine is not the default on: every other family and level is the engine's.
 
 What is planned:
 

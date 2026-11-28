@@ -9,8 +9,8 @@ The contract tests are in glyd-engine/src/server.rs and cli.rs (the `#[test]`s n
 ## Start, ready, stop
 
 ```
-glyd serve Qwen/Qwen3.5-9B:linnet                         # the Python front end: hands a level to the engine
-glyd-engine serve Qwen/Qwen3.5-9B:linnet --ctx 4096       # the engine itself
+glyd serve Qwen/Qwen3.5-9B:linnet                         # the one program: the engine is linked into it
+glyd-engine serve Qwen/Qwen3.5-9B:linnet --ctx 4096       # the engine under its own name: the same code
 HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3.5-9B-linnet/snapshots/073a2132... \
     --ctx 4096 --port 8238 --status-file /run/glyd.status  # offline: the directory alone is read
 ```
@@ -21,8 +21,10 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   which steps would take it there and what each costs, and the start is refused (exit 3) unless `--yes` (or `GLYD_DEGRADE=yes`) takes them; a lower level, or a step that
   costs more than 30% of the speed, is such a step (`glyd run` at a terminal asks instead). Two steps are taken and said in those lines, with no word asked: a shorter
   context than the one asked for, and the experts or the dense layers of a large model kept in the computer's memory where that costs no more than 30%.
-- `glyd serve` of a level, of a Gemma 4 model, of a glyd-v7 directory or of a glyd/ repo vLLM cannot read goes to the engine without GLYD_ENGINE=1.
-  `glyd serve` of any other lossless model is vLLM's unless GLYD_ENGINE=1, as before.
+- `glyd serve` is the engine's: the release's install has no Python and no vLLM. Only on a computer where the frozen vLLM path was added
+  (`GLYD_WITH_VLLM=1`, or `pip install "glyd[vllm]"`: security fixes only, [the guide's install page](guide/src/install.md)) does it differ:
+  there `glyd serve` of a level, of a Gemma 4 model, of a glyd-v7 directory or of a glyd/ repo vLLM cannot read goes to the engine, and
+  `glyd serve` of any other lossless model is vLLM's unless GLYD_ENGINE=1. `glyd-engine serve` is the engine everywhere.
 - A Hub name with a level reads the base model's config.json (the cache, else the Hub) and loads glyd/NAME-LEVEL from the
   cache (else downloads it). Offline, give the snapshot directory: nothing else is read.
 - The address is 127.0.0.1:8000, or the next free port up to 8020; `--port N` is that port or a refusal. `--host H`
