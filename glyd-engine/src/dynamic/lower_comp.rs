@@ -962,7 +962,9 @@ mod v4_today {
             .replace("sim: B128", "sim: true")
             .replace("sim: Off", "sim: false")
             .replace("fp8: 128", "fp8: true")
-            .replace("fp8: 0", "fp8: false");
+            .replace("fp8: 0", "fp8: false")
+            // (a field added since, at the value that leaves the lowering as it was: an indexer that keeps no group of its own)
+            .replace(", own: false", "");
         text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
     }
 
