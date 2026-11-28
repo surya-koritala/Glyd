@@ -2264,15 +2264,17 @@ pub fn mimo_released_draw(out: &Path, seed: u64) -> Result<()> {
 /// 128 with their first 64 channels turned, base 1e7; three of the layers sparse by the block-max indexer, 2 index heads of 64 (an index head a key-value
 /// head) and a key a token, blocks of 8 positions of which 3 are kept, the query's own among them, so that a query past position 23 picks (the fixture's
 /// decode steps, and its long prompt from its 25th token on; `kindcheck`'s prompt from its 25th row and its steps), and one layer attending to
-/// everything; the first layer's feed-forward a dense MLP of 512, the others' 8 experts of 128, the best 2 by sigmoid scores with a choice bias (fp32)
-/// divided by their sum, their sum times 2, beside a shared expert; every MLP the gpt-oss SwiGLU at 1.702 and a limit of 7): the family's case, no
+/// everything; the first layer's feed-forward a dense MLP of 512, the others' 8 experts of 128, the best one by sigmoid scores with a choice bias (fp32),
+/// its score divided by itself and times 2, beside a shared expert; every MLP the gpt-oss SwiGLU at 1.702 and a limit of 7): the family's case, no
 /// release's. Every matrix is bf16: the release's FP8 products and NVFP4 experts are stored forms, not this case's. Its head is drawn at half a head's
 /// width (the manifest's `head`), and its norms' weights about 0 (`norm_plus`).
 ///
-/// The seed is the one of 94 tried (0x2026_1128_0000_0071 and the 93 after it) whose routers and index heads are all past `kindcheck::NEAR` from a tie on
-/// every row the fixture holds (the least gap between the last expert chosen and the first left out, over the largest score: 1.17e-2; between the last
-/// block kept by its score and the first left out: 1.19e-2; `minimaxs_draw_is_far_from_a_tie_on_the_rows_its_fixture_holds`). On the rows the fixture
-/// does not hold, the long prompt's 125 that pick among them, some choice is always near a tie (of the 828 picks the case's tokens make, 51 are), and one
+/// The seed is the best of 120 tried (0x2026_1128_0000_0400 and the 119 after it), one of the 3 whose routers and index heads are all past
+/// `kindcheck::NEAR` from a tie on every row the fixture holds (the least gap between the expert chosen and the first left out, over the largest score:
+/// 1.78e-2; between the last block kept by its score and the first left out: 1.82e-2; `minimaxs_draw_is_far_from_a_tie_on_the_rows_its_fixture_holds`).
+/// A token takes one expert, not two: with the index query and key in bf16, as the release's readers hold them, no seed of 420 tried at two experts a
+/// token was past the threshold on every row held (8.7e-3 at the most), its routers' gaps the nearest. On the rows the fixture
+/// does not hold, the long prompt's 125 that pick among them, some choice is always near a tie (of the 828 picks the case's tokens make, 46 are), and one
 /// taken the other way there reaches the rows held through the attention: the case is held on its routers' choices and its index heads' picks
 /// (`Case::on_choices`), a list of picks a key-value head (`ref_indexed_blocks`).
 pub fn minimax_random(out: &Path) -> Result<()> {
@@ -2280,7 +2282,7 @@ pub fn minimax_random(out: &Path) -> Result<()> {
 }
 
 /// The seed of `minimax_random`'s draw.
-pub const MINIMAX_SEED: u64 = 0x2026_1128_0000_00be;
+pub const MINIMAX_SEED: u64 = 0x2026_1128_0000_0411;
 
 /// `minimax_random` drawn from `seed` (not 0).
 pub fn minimax_draw(out: &Path, seed: u64) -> Result<()> {
@@ -3003,7 +3005,7 @@ pub fn cases() -> Vec<Case> {
             engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
-            // (its routers take 2 experts of 8 by sigmoid scores and its index heads the best blocks of those a query sees: near ties, which a bf16 engine
+            // (its routers take 1 expert of 8 by sigmoid scores and its index heads the best blocks of those a query sees: near ties, which a bf16 engine
             // takes either way)
             on_choices: Some(ref_drive),
             also: None,

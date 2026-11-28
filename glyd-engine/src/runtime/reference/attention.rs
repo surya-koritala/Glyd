@@ -258,6 +258,9 @@ pub fn step_with(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache>,
                     }
                 }
             }
+            // (the index query and key as every reader of the release holds them, bf16, whatever the attention's own rounding: the score is their
+            // product summed in f32, as the kernel's)
+            q.iter_mut().chain(key.iter_mut()).for_each(|x| *x = super::bf16(*x));
             c.ikey.push(key);
             Some((ix, *local, q))
         }

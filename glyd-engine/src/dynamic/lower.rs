@@ -3643,10 +3643,10 @@ mod tests {
         // (the dense MLP: the gpt-oss SwiGLU between its two products)
         let act = d.layers[0].iter().find_map(|o| if let Op::GatedAct { inter, act } = o { Some((*inter, *act)) } else { None });
         assert_eq!(act, Some((512, Act::SwiGluOai { alpha: 1.702, limit: Some(7.0) })));
-        // (the experts: sigmoid scores with a choice bias, the best 2 divided by their sum, the sum times 2, a shared expert of their activation)
+        // (the experts: sigmoid scores with a choice bias, the best one divided by itself, times 2, a shared expert of their activation)
         for (_, moe, _) in super::super::experts::of_layers(&kinds, (0, 4), 2) {
             let (c, own) = super::super::experts::cfg_shared(moe, 256, 128).unwrap();
-            assert_eq!((c.act, own, c.router.scale, c.router.top_k, c.router.renorm), (Act::SwiGluOai { alpha: 1.702, limit: Some(7.0) }, None, 2.0, 2, true));
+            assert_eq!((c.act, own, c.router.scale, c.router.top_k, c.router.renorm), (Act::SwiGluOai { alpha: 1.702, limit: Some(7.0) }, None, 2.0, 1, true));
             assert!(moe.shared.is_some() && moe.router.bias);
         }
     }
