@@ -6,6 +6,134 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.35.1 — 2026-11-28
+
+- The terminal chat of `glyd run` takes `/exit`, `/quit`, `/?` and a `"""` message that starts and ends on a line with text, says so for a slash word
+  that is no command, cleans the model's text of control characters, and says when an answer was cut off or the window is nearly used; the chat
+  through the background service has the same commands and shows the thinking.
+- The docs' default path names no Python: `GLYD_WITH_VLLM=1` and `pip install "glyd[vllm]"` are in a section of their own for the vLLM path,
+  which is frozen (security fixes only).
+- Mistral Large's layers are on the engine's executor: the latent attention with its queries as one product scaled by the logarithm of their position,
+  a rotary of YaRN's frequencies times the model's learned factors, layers with no positions beside layers with them, layers that attend to an earlier
+  layer's latents with their own expansion, and an indexer that reads the layer's input through a LayerNorm and scales its queries by position; beside
+  them the dense MLP, softmax-routed experts with a shared MLP, and the head capped at 30 tanh(x / 30). A small random model of the layout is a case of
+  `kindcheck` and of the logits checks, held to the CPU reference.
+- Mistral Large does not run from its release yet: the family is in no row of what `fit`, `run` and `serve` take. Its release's FP8 matrices keep their
+  scales under a name the executor's loaders do not read, its draft model and its vision side are unread, and a layer that attends to another layer's
+  latents is refused by name where those are held in 12-bit pages. A model split across GPUs keeps such a layer with the layer it reads.
+- The release's own tools are Rust: `cargo xtask bump-version X.Y.Z` (and `--check`) sets the version in every file that carries it and puts
+  `changelog.d/`'s entries under the release's heading, and `cargo xtask bump-formula X.Y.Z` points the Homebrew formula at a release. They write the
+  same files as `scripts/bump_version.py` and `scripts/bump_formula.py`, which are gone, as are the GPU job's `scripts/ci_*_check.py` and
+  `ci_restore_mtimes.py` (`cargo xtask ci-plan-check`, `ci-doctor-check`, `ci-restore-mtimes`); `cargo test -p xtask` holds what the scripts wrote.
+- A MiMo release is read by the loader of the engine's executor, and is no longer refused. Its two stored forms are read where the loader reads a
+  matrix, by the scales the model's description names: the fused attention matrices' FP8 with block scales that start again at each shard, and the
+  experts' packed 4-bit codes. Each such matrix is decoded on the host to the bf16 its codes and scales stand for, and then goes the way a bf16
+  matrix does: packed at the plan's level (kestrel, linnet, wren), or held lossless at penguin. The 4-bit experts decode exactly; a fused FP8
+  weight is the bf16 nearest its code times its block's fp32 scale. A small model in the release's stored forms loads to the same bytes as its bf16
+  twin at every level, on the host. It is a case of the logits checks and of `kindcheck` (`mimo-released`), held to the CPU reference on its
+  routers' choices, as the other cases with free routers are: an RTX 4080 SUPER held every layer kind of it and loaded its experts word for word,
+  and took one near-tied expert choice the other way from the reference. No GPU had loaded a release when this was written.
+- `glyd fit` sizes a MiMo release as the bf16 model its description makes, at each level's bits, not at its files' bytes: the release's files are
+  172.9 GB, and the engine holds it in 174.9 GB at wren, 213.5 GB at linnet, 252.1 GB at kestrel and 416.9 GB at penguin. It plans linnet on a GPU
+  of 80 GB with 200 GB of memory, its experts in the computer's memory, and holds no level on a GPU of 16 or 24 GB. A release stored quantized is
+  not held as released: penguin is not smaller than bf16 would be.
+- FP8 with fp32 scales under a release's own name and in blocks of any size (Mistral Large's), FP8 with a byte's scale a run of 32 and NVFP4 experts
+  (MiniMax's) are read by the same loader code, and held to their bf16 twins at the loader. Those two families' layouts do not run on the executor
+  yet, so their releases do not load.
+- Still not done for MiMo: its draft layers are not read, so it runs without drafting; `glyd pack` of a release stored in these forms is refused by
+  name (the release runs as it is); its layers are not cut over several GPUs.
+- Ling's layers are on the engine's executor: the Kimi delta attention on plain residuals (each sequence's states counted in the plan), the latent
+  attention with its queries as one product and its output gated by one value a head, experts chosen inside the best groups, and the SwiGLU limit on
+  the activated gate a layer, the shared MLP's another than its experts'. A small random model of the layout is a case of `kindcheck` and of the logits
+  checks, held to the CPU reference.
+- Ling does not run from its release yet: the family is in no row of what `fit`, `run` and `serve` take. Its draft head is refused by name, and
+  neither its FP8 matrices nor its experts in the computer's memory have been loaded on a GPU.
+- The engine's reader of stored weights decodes two more forms of FP8 on the CPU reference, by the scales a model's description names rather than by a
+  fixed suffix, the block read from the scales' shape and the config's `weight_block_size`: fp32 scales a block under another name (Mistral Large's
+  `X.qscale_weight`), and a byte's power-of-two scale a run of 32 columns of a row (MiniMax M3's products: the weight is its E4M3 value times
+  2^(scale - 127)). The executor's loaders read `weight_scale_inv` with fp32 scales, as before.
+- FP8 block scales that start again at each shard of a fused matrix are read on the CPU reference: MiMo V2's `qkv_proj`, cut for its key heads'
+  shards, holds a grid of scales a shard (4 x 27 rows of blocks where one grid over the matrix would be 106), and each shard is decoded with its own.
+- MXFP4 experts stored under a release's own names are read on the CPU reference: MiMo V2's `X.weight` (4-bit codes two a byte) with `X.weight_scale`
+  (a byte's power-of-two scale a run of 32), the bytes compressed-tensors packs as `X.weight_packed`. With the two forms of FP8 above, a MiMo V2
+  release's tensors all decode on the CPU reference; the executor does not load them yet.
+- NVFP4 is read on the CPU reference, as compressed-tensors packs it (MiniMax M3's experts): 4-bit E2M1 codes two a byte (`X.weight_packed`), an FP8
+  E4M3 scale a run of 16 (`X.weight_scale`) and the scales' own fp32 scale (`X.weight_global_scale`), which divides: a weight is its code's value times
+  its run's scale over that number. `X.input_global_scale` is the activations' and is not read.
+- MiMo's layout runs on the engine's executor in bf16: attention heads of 192 with values of 128, the values times the family's factor, the three attention
+  products as one matrix stored in shards, sliding layers with a sink a head, and experts routed by sigmoid scores with a choice bias. A small random model
+  of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference.
+- MiMo's draft layers are not read.
+- An attention layer with heads of 192, or with values narrower than its queries and keys, runs on the attention kind's own kernels and keeps its keys and
+  values in bf16 pages; narrower values with an output gate are refused by name.
+- MiniMax is described: `glyd-engine intake` reads its config and its checkpoint whole but the vision tower and its projectors (layers of a
+  grouped-query attention with a sparse indexer, three dense MLPs then sigmoid-routed experts beside a shared expert). Two forms are new to the
+  layer kinds and computed by the CPU reference: an indexer on grouped-query attention that keeps blocks of positions by their best key, a choice a
+  key head, and the SwiGLU whose gate's sigmoid has a gain and whose up is shifted by 1. Its stored formats are named, FP8 with a scale a run of 32
+  and 4-bit experts with FP8 scales a run of 16 under one scale a matrix; no loader reads them yet. It does not run yet: the executor refuses the
+  indexer and the activation by name.
+- Hunyuan is described: `glyd-engine intake` reads every key of its config (the text model's and the drafter's), holds each to the form the family
+  computes, and says its layers (latent attention with a compressed indexer and in a window, a dense feed-forward and experts in a latent, residual
+  streams, an n-gram memory); the released checkpoint's text model is read whole. The layer kinds say what its layers add, each with its CPU reference:
+  a window on the latent attention that is all a query reads, residual streams that do not mix with each other, an n-gram memory whose compressed
+  vocabulary is in the checkpoint and whose rows and value are normed, and an indexer that pools each closed group of tokens into one key and always
+  keeps the query's own group. The drafter and the vision tower are parts the description leaves, by name: the text model runs without them, and
+  drafting is not described. The family is described, not run: the executor refuses each of these parts by its name.
+- LFM runs. `glyd fit`, `run` and `serve` take the family on one GPU at penguin, kestrel, linnet and wren: its short convolution layers and its attention
+  gated a head are on the engine's executor, in kernels of their own, and each sequence's convolution state is counted in the plan.
+- A layer of the engine's dense kind may now be a gated short convolution in the attention's place; a convolution with biases is refused by name.
+- Mistral Large is described: `glyd-engine intake` reads its config and its checkpoint whole (a latent attention with a sparse indexer in every layer,
+  a layer in four without positions, layers that attend to an earlier layer's latents, softmax-routed experts with a shared one, a capped head). The
+  latent attention gains four forms, each computed by the CPU reference: queries scaled by the logarithm of their position, latents shared across
+  layers, learned rotary frequencies, and an indexer that reads the layer's input. It does not run yet: the executor refuses each form by name.
+- ERNIE is described: `glyd-engine intake` reads every key of its config, holds each to the form the family computes, and says its layers (compressed
+  attention and latent attention, a dense feed-forward and experts in a latent, residual streams, a drafter); the released checkpoint is read whole, its
+  drafter too. The layer kinds say what its layers add, each with its CPU reference: an attention's output gate from the query latent, a low-rank mix of
+  the heads' outputs, sinks on the latent attention and a window of its last tokens read beside its indexer's picks, an indexer whose rotary pairs its
+  channels its own way, routers whose scores add with a learned scale an expert, residual streams whose norm has its epsilon outside the root, a four-part
+  correction of the logits, a drafter whose targets are read after their layers, and matrices stored transposed. The family is described, not run: the
+  executor refuses each of these parts by its name.
+- Mellum runs at penguin where the GPU holds it whole: `glyd fit` and `glyd run MODEL:penguin` plan its experts lossless on the GPU.
+- A described family with experts that one GPU does not hold whole at kestrel, linnet or wren now loads as its plan says: its experts in the
+  computer's memory with places on the GPU. Before, the plan said so and the loader put every expert on the GPU.
+- Ling is described: `glyd-engine intake` reads its config and its checkpoint whole but the vision tower (layers of the Kimi delta attention with a
+  latent attention closing each group, grouped sigmoid-routed experts beside a shared MLP, a draft head). Two forms are new to the layer kinds and
+  computed by the CPU reference: a latent attention's output gate of one value a head, and a SwiGLU limit held on the activated gate. It does not run
+  yet: the executor refuses the layout, the gate and the limit by name.
+- LFM is described: `glyd-engine intake` reads its config and its checkpoint whole (layers of three sorts: a gated short convolution, attention over
+  the whole context, attention with a window; a norm after each part as well as before it; each attention head's output gated by one value). The gated
+  short convolution is a new layer kind, computed by the CPU reference. It does not run yet: the executor refuses the convolution and the gate by name.
+- The codes-pack class and its folder are now named **Ibis** (`ibis/`, the guide's Ibis page, `Ibis CI`). Nothing a command line takes changes:
+  `qwenserve`, `tools/serve.sh` and the pack format are as they were.
+- The five-bit level is now named **linnet** (it was "swift" before v0.35.1). `MODEL:linnet`, `glyd fit`, `glyd models` and the pre-packed
+  repos' names (`glyd/NAME-linnet`) use the new name. The earlier name is still read where it is already written: a save's manifest, a
+  pre-packed repo's name, and a tag on a command line; nothing writes it.
+- MiMo V2 is described: `glyd-engine intake` reads its config and its checkpoint whole (two sorts of attention layer, values narrower than the queries
+  and scaled, sinks on the sliding layers, a dense MLP or a mixture of experts a layer, its draft layers as draft heads).
+- Four more families run: Domyn Edge, Granite Swash (dense), Mellum 2 and Aion 1.0. `glyd fit`, `run` and `serve` take them on one GPU: Domyn Edge,
+  Granite Swash and Aion at penguin, kestrel, linnet and wren; Mellum 2 at kestrel, linnet and wren (its experts are not held lossless on one GPU yet).
+- The engine's dense layer takes more of what recent families are built of: a norm after each block as well as before it, queries normed with no weight,
+  a learned sink a head in the attention (in the attention kernels), a scaled embedding, residual and logits, a mixture of experts as a layer's
+  feed-forward, and a rotary scaled the same at every length (yarn, linear, Llama 3's). A family built of these needs a description and nothing else:
+  it is sized from its description and loaded by the dense loader.
+- The first consumer benchmark of a release against llama.cpp is in the tree: v0.35.0 on an RTX 4080 SUPER (`benchmarks/consumer/v0.35.0/rtx4080s`),
+  every side's command lines and logs beside the page. Decode, one user: Gemma 4 12B 65.6 tokens/s at kestrel against llama.cpp's 61.7 at Q6_K, and
+  90.5 at wren against 82.1 at Q4_0 of Google's QAT checkpoint; Nemotron 3.5 Lightning 126.1 at wren against 85.1 at Q4_K_M (a file of 6.18 bits a
+  weight against wren's 4.53). llama.cpp answers the first token of a 4K prompt sooner on Gemma at four bits (1.00 s against 1.09) and uses less
+  GPU memory on Gemma (9.8 against 11.8 GB at four bits).
+- `glyd-engine intake MODEL` (a development build): the first step of adding a model family, or of meeting a new release of one. It reads a Hub
+  repository's config and file headers by ranges (no weights), tries to describe the model, and prints in one pass every config key that is not
+  understood, every tensor not read or missing, a new family's keys and tensor groups, and signs of the layer kinds it needs; `--record` writes
+  the header the family's tests hold. A config with several keys the builder does not know now names all of them, not the first. The guide has a
+  page, "Adding a model family".
+- The consumer benchmark's llama.cpp side is measured as intended: each of llama.cpp's 4 slots has 8,192 tokens (its context is shared by its
+  slots, so `-c 8192 -np 4` refused the 4K prompt), a GGUF that could not be made says why in the row's `.skip`, Gemma 4 converts (the newest
+  transformers over the one llama.cpp pins), and `glyd-engine bench --against` no longer marks a result contended for the memory of the server it
+  measures. Nemotron 3.5 Lightning is counted at its 32.9 billion parameters.
+- The consumer benchmark (`scripts/consumer_bench.sh`) runs its 16 GB rows: Nemotron 3.5 Lightning is measured at wren with its experts in the
+  computer's memory (the server takes the steps its plan marks), and Qwen3.8-27B, which fits a 16 GB card at no level, is no longer a 16 GB row.
+  A run whose server loaded another level than the row's is set aside and not shown as that row's result.
+
 ## v0.35.0 — 2026-11-27
 
 - The `glyd-gpu` wheel no longer holds the engine's program. Since the engine carries the GPU library's kernels as well, a wheel with both the libraries and the engine was 124 MB, and PyPI takes at most 100 MB. The installer (`curl -LsSf https://getglyd.com/install.sh | sh`) puts `glyd-engine` on the PATH, where the Python package's `glyd run` and `glyd serve` find it; with none there they take the vLLM path, as before. `GLYD_ENGINE=PATH` still names another engine.
