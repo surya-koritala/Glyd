@@ -1019,7 +1019,10 @@ pub fn not_run(d: &crate::runtime::describe::Described) -> Option<&'static str> 
     if blocks().any(|b| matches!(b.residual, Residual::Streams(StreamsP { eps_outside: true, .. }))) {
         return Some(StreamsP::EPS_OUTSIDE_NOT_RUN);
     }
-    if blocks().any(|b| matches!(b.residual, Residual::Streams(StreamsP { apart: Some(_), .. }))) {
+    // (streams that do not mix run around a latent attention, `lower::latent_streams`; beside another mixer no lowering takes them)
+    use crate::runtime::kinds::Mixer;
+    let apart = blocks().any(|b| matches!(b.residual, Residual::Streams(StreamsP { apart: Some(_), .. })));
+    if apart && blocks().any(|b| matches!(&b.body, Body::Mixer(m) if !matches!(m, Mixer::Mla(_)))) {
         return Some(StreamsP::APART_NOT_RUN);
     }
     let router = |f: &dyn Fn(&Router) -> bool| blocks().any(|b| matches!(&b.body, Body::Ffn(Ffn::Moe(m)) if f(&m.router)));
@@ -1032,7 +1035,7 @@ pub fn not_run(d: &crate::runtime::describe::Described) -> Option<&'static str> 
     if d.desc.head.correction {
         return Some(crate::runtime::kinds::Head::CORRECTION_NOT_RUN);
     }
-    use crate::runtime::kinds::{GateFrom, Mixer, OutGate};
+    use crate::runtime::kinds::{GateFrom, OutGate};
     let mixer = |f: &dyn Fn(&Mixer) -> bool| blocks().any(|b| matches!(&b.body, Body::Mixer(m) if f(m)));
     let latent = |g: &Option<OutGate>| g.is_some_and(|g| g.from == GateFrom::Latent);
     if mixer(&|m| match m {
@@ -1047,10 +1050,8 @@ pub fn not_run(d: &crate::runtime::describe::Described) -> Option<&'static str> 
         return Some(crate::runtime::kinds::HEAD_MIX_NOT_RUN);
     }
     use crate::runtime::kinds::{Indexer, Mla};
-    if mixer(&|m| matches!(m, Mixer::Mla(x) if x.sinks)) {
-        return Some(Mla::SINKS_NOT_RUN);
-    }
-    if mixer(&|m| matches!(m, Mixer::Mla(x) if x.window.is_some())) {
+    // (a window alone is the latent attention's own, `MlaOp::window`; beside an indexer's picks it is not run)
+    if mixer(&|m| matches!(m, Mixer::Mla(x) if x.window.is_some() && x.indexer.is_some())) {
         return Some(Mla::WINDOW_NOT_RUN);
     }
     let own = |ix: &Option<Indexer>| ix.as_ref().is_some_and(|ix| ix.rope_style.is_some());
@@ -1062,10 +1063,11 @@ pub fn not_run(d: &crate::runtime::describe::Described) -> Option<&'static str> 
     }) {
         return Some(Indexer::ROPE_STYLE_NOT_RUN);
     }
+    // (the indexer of groups is a latent attention's own, `MlaIndexer::groups`; beside another attention, or lent to a layer that shares it, it is not run)
     let grouped = |ix: &Option<Indexer>| ix.as_ref().is_some_and(|ix| matches!(ix.form, crate::runtime::kinds::IndexForm::Grouped { .. }));
     if mixer(&|m| match m {
         Mixer::Attention(a) => grouped(&a.indexer),
-        Mixer::Mla(x) => grouped(&x.indexer),
+        Mixer::Mla(x) => grouped(&x.indexer) && x.indexer.as_ref().is_some_and(|ix| ix.shared),
         Mixer::Compressed(c) => grouped(&c.indexer),
         _ => false,
     }) {
@@ -1105,11 +1107,14 @@ enum Lowering {
     /// The latent attention with plain residuals, the feed-forwards dense or experts (`lower::latent_moe`; GLM-5.3's), and the Kimi delta attention in its
     /// place on layers of the same residual (Ling's groups of layers).
     LatentPlain,
+    /// The latent attention on residual streams that do not mix, the feed-forwards dense or experts (`lower::latent_streams`; Hunyuan's).
+    LatentStreams,
 }
 
 /// The lowering of the description `d`, by the layer kinds it holds, in this order: a compressed attention; Mamba-2 with plain residuals; the Kimi delta attention
 /// with residual streams, or with the blocks' depth mix; gated residuals; the gated residuals' streams; the gated delta rule with plain residuals; the latent
-/// attention, or the Kimi delta attention, with plain residuals. A description of other kinds is refused in words: no loader of the dynamic route lowers them.
+/// attention, or the Kimi delta attention, with plain residuals; the latent attention on streams that do not mix. A description of other kinds is refused in
+/// words: no loader of the dynamic route lowers them.
 fn lowering(d: &crate::runtime::describe::Described) -> Result<Lowering> {
     use crate::runtime::kinds::{Body, LinearKind, Mixer, Residual};
     let blocks = &d.desc.blocks;
@@ -1137,11 +1142,13 @@ fn lowering(d: &crate::runtime::describe::Described) -> Result<Lowering> {
         Lowering::GatedDelta
     } else if (mixer(&|m| matches!(m, Mixer::Mla(_))) || linear(LinearKind::KimiDelta)) && plain {
         Lowering::LatentPlain
+    } else if mixer(&|m| matches!(m, Mixer::Mla(_))) && blocks.iter().all(|b| matches!(&b.residual, Residual::Streams(s) if s.apart.is_some())) {
+        Lowering::LatentStreams
     } else {
         return err(
             "no loader of the dynamic route lowers its layer kinds (a compressed attention; Mamba-2 with plain residuals; the Kimi delta attention with residual \
              streams or the blocks' depth mix; gated residuals; the gated residuals' streams; the gated delta rule with plain residuals; the latent attention \
-             or the Kimi delta attention with plain residuals)",
+             or the Kimi delta attention with plain residuals; the latent attention on residual streams that do not mix)",
         );
     };
     // (Mistral Large's forms of a latent attention are the plain residuals' lowering's: another lowering names none of their tensors)
@@ -1173,6 +1180,7 @@ pub fn loader(d: &crate::runtime::describe::Described) -> Result<Loader> {
         }
         Lowering::GatedDelta => Loader { ends: super::qwen35::ends, stage: super::qwen35::stage },
         Lowering::LatentPlain => Loader { ends: super::glm::plain_ends, stage: super::glm::stage_plain },
+        Lowering::LatentStreams => Loader { ends: super::hunyuan::ends, stage: super::hunyuan::stage },
     })
 }
 
@@ -1209,6 +1217,7 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
         Lowering::GatedStreams => lower::qwen4x(d, Vec::new(), max_pos),
         Lowering::GatedDelta => lower::qwen35(d, Vec::new(), max_pos, &st),
         Lowering::LatentPlain => lower::latent_moe(d, Vec::new(), max_pos, &st),
+        Lowering::LatentStreams => lower::latent_streams(d, Vec::new(), max_pos, &st),
     }
 }
 
@@ -1407,7 +1416,7 @@ mod tests {
         let Body::Mixer(Mixer::Compressed(c)) = &mut d.desc.blocks[4].body else { panic!("block 4 is no attention") };
         c.head_mix = 16;
         refused(&d, crate::runtime::kinds::HEAD_MIX_NOT_RUN);
-        // (a latent attention's sinks, its window beside the picks, its indexer's own pairing, its heads' mix and its gate from the latent: on GLM-5.3's
+        // (a latent attention's window beside the picks, its indexer's own pairing and groups, its heads' mix and its gate from the latent: on GLM-5.3's
         // released description, whose latent attention the executor lowers, and where the latent attention's kind is made the executor's)
         let glm = {
             let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/GLM-5.3.json");
@@ -1426,15 +1435,36 @@ mod tests {
         };
         let of =
             |x: &Mla| crate::dynamic::mla::MlaOp::of(x, crate::dynamic::mla::MlaIn::Fused { w: 0 }, 1, 2, 3, 4, false, Some(5)).map(|_| ()).unwrap_err().msg;
+        // (sinks, a window with no indexer, and an indexer of groups its own, are the operation's: not refused, and where the kernels read them)
+        for (edit, sinks, window) in [
+            (&(|x: &mut Mla| x.sinks = true) as &dyn Fn(&mut Mla), true, None),
+            (&|x: &mut Mla| (x.indexer, x.window, x.sinks) = (None, Some(512), true), true, Some(512)),
+        ] {
+            let (d, kind) = with(edit);
+            assert_eq!(super::not_run(&d), None);
+            let op = crate::dynamic::mla::MlaOp::of(&kind, crate::dynamic::mla::MlaIn::Fused { w: 0 }, 1, 2, 3, 4, false, Some(5)).unwrap();
+            assert_eq!((op.sinks.is_some(), op.window), (sinks, window));
+        }
+        let (d, kind) = with(&|x: &mut Mla| {
+            let n = crate::runtime::kinds::Norm::rms(1e-5);
+            x.indexer.as_mut().unwrap().form = crate::runtime::kinds::IndexForm::Grouped { key: n, pool: n };
+        });
+        assert_eq!(super::not_run(&d), None);
+        let op = crate::dynamic::mla::MlaOp::of(&kind, crate::dynamic::mla::MlaIn::Fused { w: 0 }, 1, 2, 3, 4, false, Some(5));
+        // (GLM-5.3's indexer keys a token: groups of one, which no group's key pools, are refused by the kernels' words)
+        let blocks = kind.indexer.as_ref().unwrap().block;
+        match op {
+            Ok(op) => assert!(blocks > 1 && op.indexer.is_some_and(|x| x.groups.is_some() && x.pick.own)),
+            Err(e) => assert!(blocks == 1 && e.msg.contains("groups of more than one token"), "{}", e.msg),
+        }
         for (edit, part) in [
-            (&(|x: &mut Mla| x.sinks = true) as &dyn Fn(&mut Mla), Mla::SINKS_NOT_RUN),
-            (&|x: &mut Mla| x.window = Some(128), Mla::WINDOW_NOT_RUN),
-            (&|x: &mut Mla| (x.indexer, x.window) = (None, Some(512)), Mla::WINDOW_NOT_RUN),
+            (&(|x: &mut Mla| x.window = Some(128)) as &dyn Fn(&mut Mla), Mla::WINDOW_NOT_RUN),
             (&|x: &mut Mla| x.indexer.as_mut().unwrap().rope_style = Some(RopeStyle::Half), Indexer::ROPE_STYLE_NOT_RUN),
             (
                 &|x: &mut Mla| {
                     let n = crate::runtime::kinds::Norm::rms(1e-5);
-                    x.indexer.as_mut().unwrap().form = crate::runtime::kinds::IndexForm::Grouped { key: n, pool: n };
+                    let ix = x.indexer.as_mut().unwrap();
+                    (ix.form, ix.shared) = (crate::runtime::kinds::IndexForm::Grouped { key: n, pool: n }, true);
                 },
                 Indexer::GROUPED_NOT_RUN,
             ),

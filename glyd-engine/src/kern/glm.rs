@@ -203,7 +203,7 @@ impl KernGlm {
         if ksel <= 0 || ksel > 1024 {
             return err(format!("an indexer that picks {ksel} groups of keys: this engine runs up to 1,024"));
         }
-        launch!(self.select, [n, 1, 1], [1024, 1, 1], s; scores, pmax, pos, kp, ksel, kp, tail as i32, sel, tmax, cnt, 0u64, 0i32)
+        launch!(self.select, [n, 1, 1], [1024, 1, 1], s; scores, pmax, pos, kp, ksel, kp, tail as i32, sel, tmax, cnt, 0u64, 0i32, 0i32)
     }
 
     /// y [m, rows] = x [m, cols] W^T for a bf16 W the library does not pack.

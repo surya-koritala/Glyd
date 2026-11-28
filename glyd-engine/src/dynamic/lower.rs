@@ -899,6 +899,7 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
                             keys: super::IdxKeys::Pools(pools),
                             weighted: false,
                             cand: None,
+                            own: false,
                         };
                         layer.extend([
                             Op::Linear { w: qkv, x: Slot::H, y: Slot::Mix, name: "attention: qkv product" },
@@ -2224,7 +2225,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                     .chain(["indexer_weights"])
                     .chain(if ix.pooled() { ["indexer_pool_ape", "indexer_pool_gate"].as_slice() } else { &[] }.iter().copied())
                     .chain(if ix.q_in.is_some() { ["indexer_q_norm", "indexer_q_norm_bias"].as_slice() } else { &[] }.iter().copied())
-                    .chain(if ix.pos_scale { ["indexer_scale_s", "indexer_scale_b"].as_slice() } else { &[] }.iter().copied());
+                    .chain(if ix.pos_scale { ["indexer_scale_s", "indexer_scale_b"].as_slice() } else { &[] }.iter().copied())
+                    .chain(if ix.groups.is_some() { ["indexer_pool_value", "indexer_pool_norm"].as_slice() } else { &[] }.iter().copied());
                 for r in names {
                     small.push(one(a, r)?);
                 }
@@ -2233,9 +2235,12 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             if op.head_gate.is_some() {
                 small.push(one(a, "g")?);
             }
-            // (the queries' scale by position: a value a head each, the operation's last two)
+            // (the queries' scale by position: a value a head each; then the sinks, the operation's last)
             if op.pos_scale.is_some() {
                 small.extend([one(a, "q_scale_s")?, one(a, "q_scale_b")?]);
+            }
+            if op.sinks.is_some() {
+                small.push(one(a, "sinks")?);
             }
             n_small += op.small_count();
             n_mats += op.mat_count();
@@ -2363,6 +2368,275 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         post: None,
         v4: None,
         hc: (0.0, 0),
+        logit_mult: 0.0,
+        host: Vec::new(),
+        context: Vec::new(),
+        stored: Default::default(),
+    })
+}
+
+/// The name of a latent attention model on streams that do not mix, in its refusals.
+pub(crate) const LATENT_STREAMS: &str = "a latent attention model on streams that do not mix";
+
+/// Blocks of a latent attention and a feed-forward on four residual streams that do not mix (Hunyuan's layout: `StreamsP::apart`), stage `st` (a model
+/// split across GPUs). A block reads the streams' weighed sum normed (`StreamsMix::Apart`, the mixing projection of 8 rows, fp32) and each stream adds its
+/// own weight of the block's output (`Op::StreamsPost`, on the identity's mixing), which the block's own RMS norm takes first where it has one
+/// (`Block::norm_out`: `Op::RmsNorm` of O in place); the hyper-head's weighed sum and the final norm (`HeadMix::Weighted`), the head. The streams round once
+/// (`Rounding::Once`) and every norm is an RMS norm with a weight at the model's one epsilon, which the kernels round once.
+///
+/// The latent attention is the kind's operation (`Op::Mla`) with q's latent, the gate a channel and the key-value latent one product of the block's input
+/// (`MlaIn::Fused`: q_a, g and kv_a stacked, zero rows to `FUSED_ROWS`), its sinks (`MlaOp::sinks`), and its indexer of groups (`MlaIndexer::groups`) or,
+/// on a sliding layer, its window with no indexer (`MlaOp::window`); a rotary table a sort of layer (the description's `ropes`: a text's positions are
+/// one, so the three axes of the tower's tokens are not read). The feed-forward is a SwiGLU MLP or a block of experts (`dynamic::experts::block`: in a
+/// latent of its own projections where the kind has one). Every matrix and small tensor is named from the description's roles in the order the
+/// operations index them. A layer's small tensors: its two norms and its attention block's stream mix (projection, base, scale); the q latent's norm,
+/// the key-value latent's, kv_b, an indexer's (`MlaIndexer::at`'s order) and the sinks; the attention's post-norm;
+/// the feed-forward block's stream mix; its post-norm. The last stage's: the hyper-head's projection, base and scale, and the final norm. Matrices: a
+/// layer's fused product, q_b and o, then a dense MLP's gate and up as one and its down (a layer of experts holds its own); the embedding, then the head
+/// where it is not the embedding.
+///
+/// The head's logits are the product's output in bf16, as every dense head of the executor gives them: where the kind keeps them in fp32 (Hunyuan's
+/// `enable_lm_head_fp32`) they are that product rounded once. What the executor does not run is refused by name: the n-gram memory and an indexer of
+/// groups a later layer shares (`split::not_run`, before anything else is read), and a window beside an indexer's picks (`MlaOp::of`).
+pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> Result<ModelDesc> {
+    super::split::runs(d)?;
+    use super::mla::{MlaIn, MlaOp};
+    use super::residual::HC_N;
+    use crate::moe::Act;
+    use crate::runtime::kinds::{Clamp, Collapse, Norm, NormKind, NormWeight, Residual, Rounding};
+    let m = &d.desc;
+    let h = m.hidden;
+    let what = LATENT_STREAMS;
+    if m.blocks.is_empty()
+        || m.blocks.len() % 2 != 0
+        || m.embed.streams != HC_N
+        || m.embed.scale != 1.0
+        || m.embed.norm.is_some()
+        || m.embed.per_layer.is_some()
+    {
+        return err(format!(
+            "{what}: {} blocks over {} streams, where each layer is a latent attention block and a feed-forward block over {HC_N}",
+            m.blocks.len(),
+            m.embed.streams
+        ));
+    }
+    // (the head: the hyper-head's weighed sum of the streams, the final norm, the product's output in bf16, unscaled and uncapped)
+    let Collapse::Weighted { eps: head_eps, norm_eps: head_norm_eps } = m.head.collapse else {
+        return err(format!("{what}: a head of {:?}, where the streams are joined by the hyper-head's weights", m.head));
+    };
+    if m.head.rounding == Rounding::Twice || m.head.scale != 1.0 || m.head.softcap.is_some() || m.head.correction {
+        return err(format!("{what}: a head of {:?}, where the executor's rounds the product's output to bf16, unscaled and uncapped", m.head));
+    }
+    // (the streams: one rule for every block, which the kernels take rounded once at a magnitude above 0)
+    let sp = match &m.blocks[0].residual {
+        Residual::Streams(s) => *s,
+        r => return err(format!("{what}: a residual of {r:?}, not streams")),
+    };
+    if sp.apart.is_none() || sp.lagged || sp.eps_outside || sp.streams != HC_N || m.blocks.iter().any(|b| b.residual != Residual::Streams(sp)) {
+        return err(format!("{what}: streams of {sp:?}, where every block's are {HC_N} that do not mix, their norm's epsilon inside the root"));
+    }
+    super::residual::apart_rows(sp.apart, sp.rounding, h).map_err(|e| e.context(what))?;
+    let magnitude = sp.apart.unwrap_or(0.0);
+    // (the norms: RMS with a weight, rounded once by the kernels; one epsilon for the blocks', the streams' and the final norm, which the kernels take as one)
+    let eps = m.final_norm.eps;
+    let norms = m.blocks.iter().flat_map(|b| std::iter::once(&b.norm_in).chain(b.norm_out.as_ref())).chain([&m.final_norm]);
+    if let Some(n) = norms.clone().find(|n| n.kind != NormKind::Rms || n.weight != NormWeight::Plain || n.rounding == Rounding::Twice) {
+        return err(format!("{what}: a norm of {n:?}, where the executor's are RMS norms with a weight, rounded once"));
+    }
+    if m.blocks.iter().any(|b| b.norm_in.eps != eps) || sp.norm_eps != eps || head_norm_eps != eps || head_eps != sp.eps {
+        return err(format!(
+            "{what}: norms at {eps}, streams normed at {} with weights' epsilon {}, a hyper-head at {head_norm_eps} and {head_eps}: one epsilon for the norms and \
+             one for the weights",
+            sp.norm_eps, sp.eps
+        ));
+    }
+    let layers = m.blocks.len() / 2;
+    let shape = |n: &str| d.shapes.get(n).cloned();
+    let one = |roles: &[(String, Source)], r: &str| match role(roles, r) {
+        Some(Source::Tensor(n)) => Ok(n.clone()),
+        x => err(format!("{what}: the role {r} is {x:?}, where one tensor is")),
+    };
+    let mut ropes: Vec<Rope> = Vec::new();
+    let (mut mats, mut small, mut rings, mut ops_all) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut n_mats, mut n_small, mut n_moe, mut inter, mut latent) = (0, 0, 0, 0, 0);
+    for l in 0..layers {
+        let (ab, fb) = (&m.blocks[2 * l], &m.blocks[2 * l + 1]);
+        let (a, f) = (&d.blocks[2 * l], &d.blocks[2 * l + 1]);
+        let mine = (st.layers.0..st.layers.1).contains(&l);
+        let Body::Mixer(Mixer::Mla(x)) = &ab.body else {
+            return err(format!("{what}: layer {l}'s first block is {:?}, not a latent attention", ab.body));
+        };
+        // (Mistral Large's forms are the plain residuals' lowering's: refused by their name)
+        if let Some(why) = x.plain_only() {
+            return err(format!("{what}: layer {l}: {why}"));
+        }
+        // (the rotary: a table a sort of layer, the kind's base, channels and angles; a text's positions are one, whatever axes the tower's tokens turn by)
+        let table = x.rope.as_ref().map(|r| match ropes.iter().position(|t| (t.theta, t.dim, t.pairs) == (r.theta, r.dim, r.freqs)) {
+            Some(t) => t,
+            None => {
+                ropes.push(Rope { theta: r.theta, dim: r.dim, pairs: r.freqs, trig64: false, scaled: None, learned: None });
+                ropes.len() - 1
+            }
+        });
+        let kind = crate::runtime::kinds::Mla { rope: x.rope.clone().map(|r| crate::runtime::kinds::Rope { mrope: None, ..r }), ..x.clone() };
+        let m0 = n_mats;
+        // (pools of tokens give the query's own pool's tokens after the best pools')
+        let tail = x.indexer.as_ref().is_some_and(|i| i.block > 1);
+        let op = MlaOp::of(&kind, MlaIn::Fused { w: m0 }, m0 + 1, m0 + 2, n_small + 5, rings.len(), tail, table)
+            .map_err(|e| e.context(format!("{what}: layer {l}")))?;
+        // (the feed-forward: a dense MLP's activation with its SwiGLU limit; None: a block of experts, in a latent of its own projections where it has one)
+        let mlp_act = match &fb.body {
+            Body::Ffn(Ffn::Mlp(mlp)) => {
+                if let Some(why) = mlp.not_run() {
+                    return err(format!("{what}: layer {l}'s MLP: {why}"));
+                }
+                if !mlp.gated || mlp.bias || mlp.act != crate::runtime::kinds::Act::Silu {
+                    return err(format!("{what}: layer {l}'s MLP of {mlp:?}, where the executor's is SwiGLU"));
+                }
+                let rows = shape(&one(f, "gate")?).map(|s| s[0]).ok_or_else(|| Error(format!("{what}: no shape for layer {l}'s MLP gate")))?;
+                if inter != 0 && inter != rows {
+                    return err(format!("{what}: layer {l}'s MLP of {rows}, where an earlier layer's is {inter}: one width"));
+                }
+                inter = rows;
+                Some(match mlp.clamp {
+                    None => Act::SwiGlu { limit: None },
+                    Some(Clamp::Gate(x)) => Act::SwiGlu { limit: Some(x) },
+                    Some(Clamp::Activated(x)) => Act::SwiGluAfter { limit: x },
+                })
+            }
+            Body::Ffn(Ffn::Moe(e)) => {
+                super::experts::cfg_shared(e, h, 0).map_err(|x| x.context(format!("{what}: layer {l}")))?;
+                if let Some(lt) = &e.latent {
+                    if lt.norm_in.is_some() || lt.expert_norm.is_some() || lt.norm_out.is_some() {
+                        return err(format!(
+                            "{what}: layer {l}'s experts in a latent of {lt:?}, where the executor's on these streams has its own projections alone"
+                        ));
+                    }
+                    latent = latent.max(lt.dim);
+                }
+                None
+            }
+            b => return err(format!("{what}: layer {l}'s feed-forward is {b:?}")),
+        };
+        if !mine {
+            ops_all.push(Vec::new());
+            continue;
+        }
+        for (roles, r) in [(a, "norm_in"), (f, "norm_in"), (a, "hc_fn"), (a, "hc_base"), (a, "hc_scale")] {
+            small.push(one(roles, r)?);
+        }
+        let s0 = n_small;
+        n_small += 5;
+        let pre = |f: usize, norm: usize| Op::StreamsPre { mix: StreamsMix::Apart { f, base: f + 1, scale: f + 2, magnitude }, norm, round: sp.rounding };
+        let post = Op::StreamsPost { round: sp.rounding, gated: false };
+        let mut ops = vec![pre(s0 + 2, s0)];
+        // (q_a, the gate where the kind has one, and kv_a one product; q_b; o)
+        let fused: Vec<String> = ["q_a"].into_iter().chain(op.gate.then_some("g")).chain(["kv_a"]).map(|r| one(a, r)).collect::<Result<_>>()?;
+        mats.extend([padded(fused, &shape, FUSED_ROWS)?, item(vec![one(a, "q_b")?], &shape)?, item(vec![one(a, "o")?], &shape)?]);
+        // (the latent's three; the indexer's in the order the operation reads them, `MlaIndexer::at`'s; the sinks)
+        let ix: Vec<&str> = match &op.indexer {
+            Some(ix) => ["indexer_wq_b", "indexer_wk", "indexer_k_norm"]
+                .into_iter()
+                .chain(matches!(ix.key, super::mla::KeyNorm::Layer(_)).then_some("indexer_k_norm_bias"))
+                .chain(["indexer_weights"])
+                .chain(if ix.pooled() { ["indexer_pool_ape", "indexer_pool_gate"].as_slice() } else { &[] }.iter().copied())
+                .chain(if ix.groups.is_some() { ["indexer_pool_value", "indexer_pool_norm"].as_slice() } else { &[] }.iter().copied())
+                .collect(),
+            None => Vec::new(),
+        };
+        for r in ["q_a_norm", "kv_a_norm", "kv_b"].into_iter().chain(ix).chain(op.sinks.map(|_| "sinks")) {
+            small.push(one(a, r)?);
+        }
+        n_small += op.small_count();
+        n_mats += op.mat_count();
+        rings.extend(op.rings());
+        ops.push(Op::Mla(op));
+        // (a block's own norm of its output, in place, before the streams take it)
+        let norm_out = |roles: &[(String, Source)], n: Option<Norm>, w: usize| -> Result<Option<(String, Op)>> {
+            n.map(|n| Ok((one(roles, "norm_out")?, Op::RmsNorm { x: Slot::O, w, y: Slot::O, weight: NormW::Plain, eps: n.eps }))).transpose()
+        };
+        if let Some((name, op)) = norm_out(a, ab.norm_out, n_small)? {
+            small.push(name);
+            ops.push(op);
+            n_small += 1;
+        }
+        for r in ["hc_fn", "hc_base", "hc_scale"] {
+            small.push(one(f, r)?);
+        }
+        ops.extend([post.clone(), pre(n_small, s0 + 1)]);
+        n_small += 3;
+        if let Some(act) = mlp_act {
+            mats.extend([item(vec![one(f, "gate")?, one(f, "up")?], &shape)?, item(vec![one(f, "down")?], &shape)?]);
+            ops.extend([
+                Op::Linear { w: n_mats, x: Slot::H, y: Slot::Gu, name: "MLP: gate and up product" },
+                Op::GatedAct { inter, act },
+                Op::Linear { w: n_mats + 1, x: Slot::M, y: Slot::O, name: "MLP: down product" },
+            ]);
+            n_mats += 2;
+        } else {
+            ops.push(Op::Moe(MoeOp::of(n_moe)));
+            n_moe += 1;
+        }
+        if let Some((name, op)) = norm_out(f, fb.norm_out, n_small)? {
+            small.push(name);
+            ops.push(op);
+            n_small += 1;
+        }
+        ops.push(post);
+        ops_all.push(ops);
+    }
+    if st.last {
+        // (the hyper-head's weights of the streams and the final norm, into H, which the head reads)
+        let extra = |r: &str| match role(&d.extra, r) {
+            Some(Source::Tensor(n)) => Ok(n.clone()),
+            x => err(format!("{what}: the model's role {r} is {x:?}, where one tensor is")),
+        };
+        small.extend([extra("out_hc_fn")?, extra("out_hc_base")?, extra("out_hc_scale")?, d.final_norm.clone()]);
+        let last = ops_all.last_mut().ok_or_else(|| Error(format!("{what}: no layers")))?;
+        last.push(Op::StreamsHead { mix: HeadMix::Weighted([n_small, n_small + 1, n_small + 2]), norm: n_small + 3, round: sp.rounding });
+        n_small += 4;
+    }
+    let e = n_mats;
+    let lm = if st.last && d.head.is_some() { e + 1 } else { e };
+    mats.push(item(vec![d.embed.clone()], &shape)?);
+    if let Some(head) = d.head.as_ref().filter(|_| st.last) {
+        mats.push(item(vec![head.clone()], &shape)?);
+    }
+    if (mats.len(), small.len()) != (lm + 1, n_small) {
+        return err(format!("{what}: {} matrices and {} small tensors named, where its operations index {} and {n_small}", mats.len(), small.len(), lm + 1));
+    }
+    let mut widths = [0usize; SLOTS];
+    // (the experts' latent of their own projections: its input and its sum, `Dyn::moe`'s)
+    for (s, w) in
+        [(Slot::X, h), (Slot::S, HC_N * h), (Slot::H, h), (Slot::O, h), (Slot::Gu, 2 * inter), (Slot::M, inter), (Slot::Mix, latent), (Slot::Xc, latent)]
+    {
+        widths[s as usize] = w;
+    }
+    Ok(ModelDesc {
+        family: "Hunyuan",
+        hidden: h,
+        vocab: m.vocab,
+        eps,
+        max_pos,
+        widths,
+        mats,
+        small,
+        forms: Vec::new(),
+        ropes,
+        rings,
+        first: Op::Streams,
+        layers: ops_all,
+        states: Vec::new(),
+        final_norm: None,
+        decoded: false,
+        skinny: false,
+        embed: e,
+        lm,
+        softcap: 0.0,
+        eos,
+        post: None,
+        v4: None,
+        hc: (sp.eps, 0),
         logit_mult: 0.0,
         host: Vec::new(),
         context: Vec::new(),
@@ -3495,6 +3769,158 @@ mod tests {
         // no rows for the limited layers' activation: their kernels wrote past it on a GPU)
         let acts: Vec<Act> = blocks.iter().map(|b| b.1).collect();
         assert_eq!(crate::moe::first_of_each(&acts), [0, 2, 4]);
+    }
+
+    /// Hunyuan's small model's config (tests/fixtures/hunyuan_tiny_manifest.json) with `keys` over it, described.
+    fn hunyuan_tiny(keys: serde_json::Value) -> Described {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(root.join("tests/fixtures/hunyuan_tiny_manifest.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+        cfg.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg))
+    }
+
+    /// Hunyuan's small model (the logits checks' random one) lowers whole by the planner's choice of a lowering (`latent_streams`): the description reads
+    /// every tensor of its manifest at the manifest's shape and the lowering names every one that is not a block of experts' own. A layer is the streams'
+    /// weighed sum into the latent attention (its q latent, gate and key-value latent one product, its sinks), the attention's post-norm in place, each
+    /// stream's own add of it, the same around the feed-forward; the last layer's hyper-head and final norm. The first and third layers' latent attention
+    /// picks by its indexer of groups (groups of 4, the best 2 closed before the query's own, then its own up to it; its products of each normed key, its
+    /// position term and its norm after the latent's small tensors, its keys a ring of their own, its queries' and groups' trailing 64 channels turned by
+    /// the layer's rotary, of 10,000,000); the second and fourth read a window of 16, no indexer. The streams' projections, the hyper-head's, the sinks and
+    /// the groups' four are read in fp32, as the kernels read them; the experts' latent is the slots' width. Refused by name: a window beside an indexer's
+    /// picks, an indexer of groups a later layer shares, streams rounded as transformers' bf16.
+    #[test]
+    fn the_random_hunyuan_lowers_with_every_tensor_named() {
+        use super::super::mla::{IdxKeys, KeyNorm, MlaIn};
+        use super::super::Stage;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/hunyuan_tiny_manifest.json")).unwrap()).unwrap();
+        let kinds = hunyuan_tiny(serde_json::json!({}));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = super::super::split::lowered_described(&kinds, 4, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((d.family, super::super::unnamed(&d)), ("Hunyuan", None));
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).filter(|m| *m != crate::weights::ZERO_ROWS).cloned().chain(d.small.iter().cloned()).collect();
+        // (a block of experts reads its own tensors: the router, its choice bias, the latent's projections, the experts' and the shared MLP's matrices)
+        let own: std::collections::BTreeSet<String> =
+            have.iter().filter(|n| n.contains(".mlp.") && !n.ends_with("norm.weight") && !n.contains(".layers.0.")).cloned().collect();
+        assert!(named.is_disjoint(&own) && named.union(&own).cloned().collect::<std::collections::BTreeSet<_>>() == have);
+        assert_eq!((d.states.len(), d.rings.len(), d.ropes.len(), d.lm, matches!(d.first, Op::Streams)), (0, 6, 2, d.embed + 1, true));
+        // (a layer's operations: the streams around each block, the attention's and the feed-forward's post-norms in place)
+        let kind = |o: &Op| match o {
+            Op::StreamsPre { mix: StreamsMix::Apart { magnitude, .. }, .. } => format!("pre {magnitude}"),
+            Op::StreamsPost { gated: false, .. } => "post".into(),
+            Op::StreamsHead { mix: HeadMix::Weighted(_), .. } => "head".into(),
+            Op::Mla(_) => "mla".into(),
+            Op::RmsNorm { x: Slot::O, y: Slot::O, .. } => "norm".into(),
+            Op::Linear { .. } => "linear".into(),
+            Op::GatedAct { .. } => "act".into(),
+            Op::Moe(_) => "moe".into(),
+            o => format!("{o:?}"),
+        };
+        let ops = |l: usize| d.layers[l].iter().map(kind).collect::<Vec<_>>().join(", ");
+        assert_eq!(ops(0), "pre 2, mla, norm, post, pre 2, linear, act, linear, norm, post");
+        assert_eq!(ops(1), "pre 2, mla, norm, post, pre 2, moe, norm, post");
+        assert_eq!(ops(3), "pre 2, mla, norm, post, pre 2, moe, norm, post, head");
+        // (the latent attention: its sinks fp32 after the latent's and the indexer's small tensors, its gate a channel in the fused product padded to 512
+        // rows; the layers with the indexer of groups, and the sliding ones with their window, each sort its rotary's table)
+        let mut f32s = Vec::new();
+        for (l, ops) in d.layers.iter().enumerate() {
+            let p = format!("model.layers.{l}.self_attn");
+            for op in ops {
+                match op {
+                    Op::Mla(a) => {
+                        let MlaIn::Fused { w } = a.input else { panic!("{:?}", a.input) };
+                        let k = a.sinks.unwrap();
+                        assert_eq!((d.mats[w].rows, d.mats[w].members.len(), a.gate, a.q_rank, a.kv_rank, a.rope), (512, 4, true, 128, 64, 64));
+                        assert_eq!((k, d.small[k].as_str()), (a.small_count() + a.q_norm - 1, format!("{p}.learnable_sink_param").as_str()));
+                        f32s.push(k);
+                        let Some(ix) = &a.indexer else {
+                            assert_eq!((l % 2, a.window, a.heads, a.small_count(), a.rot.map(|r| (r.table, r.index))), (1, Some(16), 4, 4, Some((1, 0))));
+                            continue;
+                        };
+                        let g = ix.groups.unwrap();
+                        assert_eq!((l % 2, a.window, a.heads, a.small_count(), a.rot.map(|r| (r.table, r.index))), (0, None, 2, 12, Some((0, 64))));
+                        assert_eq!((ix.pick.ratio, ix.pick.top_k, ix.pick.tail, ix.pick.own, ix.pick.keys), (4, 2, true, true, IdxKeys::Ring(a.ring + 1)));
+                        assert_eq!((ix.key, ix.dim, ix.pick.heads, a.tmax(1024), a.rings()[1].d), (KeyNorm::Rms(1e-5), 128, 2, 12, 256));
+                        let names: Vec<&str> =
+                            [ix.q_b, ix.k, ix.k_norm, ix.weights, ix.ape, ix.gate, g.value, g.norm].iter().map(|&i| d.small[i].as_str()).collect();
+                        let want: Vec<String> = [
+                            "query_projection.weight",
+                            "token_key_projection.weight",
+                            "token_key_norm.weight",
+                            "head_weight_projection.weight",
+                            "intra_group_ape",
+                            "key_gate_projection.weight",
+                            "key_value_projection.weight",
+                            "key_norm.weight",
+                        ]
+                        .iter()
+                        .map(|n| format!("{p}.compressed_indexer.{n}"))
+                        .collect();
+                        assert_eq!(names, want);
+                        f32s.extend([g.value, ix.gate, ix.ape, g.norm]);
+                    }
+                    Op::StreamsPre { mix: StreamsMix::Apart { f, base, scale, .. }, .. } => f32s.extend([*f, *base, *scale]),
+                    Op::StreamsHead { mix: HeadMix::Weighted(w), .. } => f32s.extend(w),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(f32s.len(), 4 * 7 + 2 * 4 + 3);
+        assert!(f32s.iter().all(|&i| super::super::small_f32(&d, i)), "{f32s:?}");
+        assert!(d.small.iter().enumerate().filter(|(i, _)| super::super::small_f32(&d, *i)).all(|(i, _)| f32s.contains(&i)));
+        assert_eq!((d.width(Slot::S), d.width(Slot::Mix), d.width(Slot::Xc), d.width(Slot::Gu), d.hc), (4 * 256, 128, 128, 1024, (1e-6, 0)));
+        // (the blocks of experts: 2 of 8 by a sigmoid router, on a latent of 128, the experts' SwiGLU held to 1 on the gate, the shared MLP's not)
+        let blocks: Vec<_> = super::super::experts::of_layers(&kinds, (0, 4), 2)
+            .map(|(ix, m, _)| {
+                let (c, shared) = super::super::experts::cfg_shared(m, 256, 128).unwrap_or_else(|e| panic!("{}", e.msg));
+                c.check().unwrap_or_else(|e| panic!("{}", e.msg));
+                assert_eq!((c.experts, c.router.top_k, c.hidden, c.router_hidden, c.router.scale), (8, 2, 128, 256, 2.5));
+                (ix.layer, c.act, shared)
+            })
+            .collect();
+        let (held, plain) = (crate::moe::Act::SwiGlu { limit: Some(1.0) }, crate::moe::Act::SwiGlu { limit: None });
+        assert_eq!(blocks, [(1, held, Some(plain)), (2, held, Some(plain)), (3, held, Some(plain))]);
+        assert_eq!(crate::runtime::config::ModelConfig::parse(manifest["config"].as_str().unwrap()).unwrap().family(), None);
+        // (a split's second stage: its layers' rings alone, the hyper-head with the last)
+        let tail = latent_streams(&kinds, vec![2], 4096, &Stage { layers: (2, 4), first: false, last: true }).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(
+            (tail.rings.len(), tail.layers[..2].iter().all(Vec::is_empty), tail.lm, tail.embed + 1),
+            (3, true, tail.mats.len() - 1, tail.mats.len() - 1)
+        );
+        // (what the executor does not run, by name)
+        let refused = |edit: &dyn Fn(&mut crate::runtime::kinds::Mla), what: &str| {
+            let mut k = kinds.clone();
+            for b in k.desc.blocks.iter_mut() {
+                if let Body::Mixer(Mixer::Mla(x)) = &mut b.body {
+                    edit(x);
+                }
+            }
+            let e = latent_streams(&k, vec![2], 4096, &Stage::whole(4)).unwrap_err().msg;
+            assert!(e.contains(what), "{what}: {e}");
+        };
+        let ix = kinds.desc.blocks.iter().find_map(|b| if let Body::Mixer(Mixer::Mla(x)) = &b.body { x.indexer.clone() } else { None }).unwrap();
+        refused(&|x| (x.window, x.indexer) = (Some(16), Some(ix.clone())), crate::runtime::kinds::Mla::WINDOW_NOT_RUN);
+        refused(
+            &|x| x.indexer = x.indexer.clone().map(|i| crate::runtime::kinds::Indexer { shared: true, ..i }),
+            crate::runtime::kinds::Indexer::GROUPED_NOT_RUN,
+        );
+        let mut twice = kinds.clone();
+        for b in twice.desc.blocks.iter_mut() {
+            if let crate::runtime::kinds::Residual::Streams(s) = &mut b.residual {
+                s.rounding = crate::runtime::kinds::Rounding::Twice;
+            }
+        }
+        let e = latent_streams(&twice, vec![2], 4096, &Stage::whole(4)).unwrap_err().msg;
+        assert!(e.contains("the kernels take them rounded once"), "{e}");
     }
 
     /// LFM's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering
