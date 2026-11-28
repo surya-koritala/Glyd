@@ -1060,6 +1060,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "mellum",
         "lfm3",
         "mimo",
+        "mimo-released",
         "nemotron-h",
         "muse",
         "kimi",
