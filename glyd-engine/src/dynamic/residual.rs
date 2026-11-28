@@ -33,6 +33,21 @@ fn split(round: Rounding, d: usize) -> Result<bool> {
     Ok(round == Rounding::Once || (HC_N * d).is_multiple_of(cpb(round)?))
 }
 
+/// The rows of a block's mixing projection: mHC's `HC_NP`, or the 2 `HC_N` of streams that do not mix (`apart`, `StreamsP::apart`'s magnitude), which the
+/// kernels take rounded once at a width the fp32 projection's blocks divide (`hc_proj_f32` reads the rows it is given; `hc_mix` reads `HC_NP`) and with a
+/// magnitude above 0 (the kernels' sign for them).
+pub fn apart_rows(apart: Option<f32>, round: Rounding, d: usize) -> Result<usize> {
+    match apart {
+        None => Ok(HC_NP),
+        Some(m) if round == Rounding::Once && m > 0.0 && (HC_N * d).is_multiple_of(cpb(round)?) => Ok(2 * HC_N),
+        Some(m) => err(format!(
+            "residual streams that do not mix, of {d} values at a magnitude of {m}, rounded as {round:?}: the kernels take them rounded once, in widths of {}s, the \
+             magnitude above 0",
+            cpb(Rounding::Once)? / HC_N
+        )),
+    }
+}
+
 pub struct KernRes {
     streams: crate::kt::hc_streams,
     tap: crate::kt::hc_tap,
@@ -94,6 +109,8 @@ impl KernRes {
 
     /// A block's mixing weights of the streams x [n, 4, d] (the projection `f` [24, 4d], base [24] and scale [3] fp32) into hcp [n, 24] fp32, made doubly stochastic
     /// (`iters` rounds, `hc_eps`), and the collapse normed (`eps`) with the weight nw [d] into h [n, d]. `part`: the split projection's sums (`part_words`).
+    /// `apart`: streams that do not mix (`StreamsP::apart`, its magnitude): the projection `f` [8, 4d] fp32, base [8] and scale [2], the output's weights the
+    /// magnitude times their sigmoid plus `hc_eps`, hcp's mixing the identity (kernels/residual.cu `hc_tail`); rounded once, whose widths split.
     ///
     /// # Safety
     /// As `streams`.
@@ -111,17 +128,19 @@ impl KernRes {
         d: i32,
         (eps, hc_eps, iters): (f32, f32, i32),
         round: Rounding,
+        apart: Option<f32>,
     ) -> Result<()> {
         if d <= 0 || d % 2 != 0 || d > 16 * 480 {
             return err(format!("streams of {d} values: not supported"));
         }
         let single = (round == Rounding::Once) as i32;
+        let (np, magnitude) = (apart_rows(apart, round, d as usize)?, apart.unwrap_or(0.0));
         // (split over many blocks, then its rest; a block a row where the shape does not split)
         if split(round, d as usize)? {
-            let ks = self.proj(s, x, f, part, n, d, HC_NP as i32, round)?;
-            return launch!(self.fin, [n, 1, 1], [512, 1, 1], s; x, part, ks as i32, base, scale, nw, h, hcp, d, eps, hc_eps, iters, single, single);
+            let ks = self.proj(s, x, f, part, n, d, np as i32, round)?;
+            return launch!(self.fin, [n, 1, 1], [512, 1, 1], s; x, part, ks as i32, base, scale, nw, h, hcp, d, eps, hc_eps, iters, single, single, magnitude);
         }
-        launch!(self.mix, [n, 1, 1], [512, 1, 1], s; x, f, base, scale, nw, h, hcp, d, eps, hc_eps, iters, single)
+        launch!(self.mix, [n, 1, 1], [512, 1, 1], s; x, f, base, scale, nw, h, hcp, d, eps, hc_eps, iters, single, magnitude)
     }
 
     /// The streams x [n, 4, d] after a block whose output is o [n, d]: updated in place by the weights hcp [n, 24] holds.

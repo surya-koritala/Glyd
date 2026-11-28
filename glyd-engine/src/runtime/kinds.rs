@@ -513,12 +513,10 @@ pub struct Mla {
 }
 
 impl Mla {
-    /// The refusal of a latent attention with sinks: the CPU reference computes them, the executor's latent attention has no sink.
-    pub const SINKS_NOT_RUN: &'static str = "a latent attention with sinks, which the executor does not run yet";
-    /// The refusal of a latent attention with a window (its last tokens attended beside the indexer's picks, or alone): the CPU reference computes it,
-    /// the executor's indexer picks among every token and its latent attention with no indexer reads them all.
+    /// The refusal of a latent attention with a window beside an indexer (its last tokens attended whatever the indexer picks): the CPU reference
+    /// computes it, the executor's indexer picks among every token. A window alone, with no indexer, the executor runs (`dynamic::mla::MlaOp::window`).
     pub const WINDOW_NOT_RUN: &'static str =
-        "a latent attention that reads a window of its last tokens (beside its indexer's picks, or alone), which the executor does not run yet";
+        "a latent attention that reads a window of its last tokens beside its indexer's picks, which the executor does not run yet";
 }
 
 /// The derived form, with `head_mix`, `sinks`, `window`, `pos_scale`, `kv_from` and `rope_learned` said only where they are set: the other latent
@@ -1119,8 +1117,10 @@ pub struct StreamsP {
 }
 
 impl StreamsP {
-    /// The refusal of streams that do not mix: the CPU reference computes them, the executor's kernels read mHC's roles and mix.
-    pub const APART_NOT_RUN: &'static str = "residual streams that do not mix with each other, which the executor does not run yet";
+    /// The refusal of streams that do not mix by a lowering whose streams are mHC's (beside the Kimi delta attention, or a compressed attention): the
+    /// CPU reference computes them, and the executor runs them around a latent attention alone (`dynamic::lower::latent_streams`).
+    pub const APART_NOT_RUN: &'static str =
+        "residual streams that do not mix with each other beside a mixer that is not a latent attention, which the executor does not run yet";
 
     /// The refusal of streams whose norm has its epsilon outside the root: the CPU reference computes it, the executor's kernels the other form.
     pub const EPS_OUTSIDE_NOT_RUN: &'static str =

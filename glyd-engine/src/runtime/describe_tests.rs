@@ -4809,11 +4809,12 @@ fn hy4_flashs_released_config_is_read_and_described_part_by_part() {
         let e = describe(&hy4_config(text.clone(), none())).expect_err("refused").msg;
         assert!(e.starts_with("hy_v4_flash: ") && e.contains(want) && keys_named(&e).is_empty(), "{text}: {e}");
     }
-    // (described, not run: the executor names the first part it has no operation for, and has no loader)
+    // (described, not run: the executor names the first part it has no operation for, and has no loader. The streams that do not mix, the sinks and
+    // the sliding layers' window are the executor's: `lower::latent_streams`)
     let e = crate::dynamic::split::loader(&d).err().map(|e| e.msg).unwrap_or_default();
-    assert_eq!(e, super::kinds::StreamsP::APART_NOT_RUN);
+    assert_eq!(e, super::kinds::Indexer::GROUPED_NOT_RUN);
     let Err(e) = crate::dynamic::split::lowered_described(&d, 42, 4096) else { panic!("lowered") };
-    assert_eq!(e.msg, super::kinds::StreamsP::APART_NOT_RUN);
+    assert_eq!(e.msg, super::kinds::Indexer::GROUPED_NOT_RUN);
     // (and each of the family's other parts, where the ones before it are taken out of the description)
     let mut rest = d.clone();
     let mut named = Vec::new();
@@ -4821,19 +4822,16 @@ fn hy4_flashs_released_config_is_read_and_described_part_by_part() {
         assert!(part.ends_with("which the executor does not run yet"), "{part}");
         named.push(part);
         for b in rest.desc.blocks.iter_mut() {
-            match (&mut b.residual, &mut b.body, part) {
-                (Residual::Streams(s), _, super::kinds::StreamsP::APART_NOT_RUN) => s.apart = None,
-                (_, Body::Mixer(Mixer::Mla(x)), super::kinds::Mla::SINKS_NOT_RUN) => x.sinks = false,
-                (_, Body::Mixer(Mixer::Mla(x)), super::kinds::Mla::WINDOW_NOT_RUN) => x.window = None,
-                (_, Body::Mixer(Mixer::Mla(x)), super::kinds::Indexer::GROUPED_NOT_RUN) => x.indexer = None,
-                (_, Body::Ngram(n), super::kinds::Ngram::NORMED_NOT_RUN) => n.form = NgramForm::Engram,
+            match (&mut b.body, part) {
+                (Body::Mixer(Mixer::Mla(x)), super::kinds::Indexer::GROUPED_NOT_RUN) => x.indexer = None,
+                (Body::Ngram(n), super::kinds::Ngram::NORMED_NOT_RUN) => n.form = NgramForm::Engram,
                 _ => {}
             }
         }
-        assert!(named.len() <= 5, "{named:?}");
+        assert!(named.len() <= 2, "{named:?}");
     }
-    use super::kinds::{Indexer, Mla, Ngram, StreamsP};
-    assert_eq!(named, [StreamsP::APART_NOT_RUN, Mla::SINKS_NOT_RUN, Mla::WINDOW_NOT_RUN, Indexer::GROUPED_NOT_RUN, Ngram::NORMED_NOT_RUN]);
+    use super::kinds::{Indexer, Ngram};
+    assert_eq!(named, [Indexer::GROUPED_NOT_RUN, Ngram::NORMED_NOT_RUN]);
 }
 
 /// Hy4-flash's released header: the description reads every tensor of the text model, each at the shape the checkpoint stores it in (the compressed

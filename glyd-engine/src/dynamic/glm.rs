@@ -209,6 +209,8 @@ pub(crate) fn latent(c: &ConfigGlm) -> MlaOp {
         ring: 0,
         rot: None,
         lent: None,
+        sinks: None,
+        window: None,
         indexer: Some(MlaIndexer {
             pick: IdxPick {
                 heads: ix.heads,

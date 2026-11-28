@@ -214,6 +214,12 @@ pub struct MlaOp {
     /// A layer whose indexer is `shared`: no indexer of its own; its rows attend to the picks the latent attention with an indexer before it made for them, a pick
     /// of this shape (the lender's: its room a row, `tmax`).
     pub lent: Option<IdxPick>,
+    /// Sinks (`kinds::Mla::sinks`): the small tensor [heads], fp32, whose value a head is one more logit of the head's softmax, beside the scaled scores and
+    /// as it is, and weighs nothing (kernels/mla.cu `mla_attn`, `mla_merge`). The operation's last small tensor, after an indexer's and a gate a head's.
+    pub sinks: Option<usize>,
+    /// A window with no indexer (`kinds::Mla::window`, Hunyuan's sliding layers): a row attends to its last `window` positions alone, its own the last of
+    /// them. The ring holds every position all the same: the window is what the attention reads of it.
+    pub window: Option<usize>,
 }
 
 /// A latent attention's rotary: table `table` of the description's (`ModelDesc::ropes`, `rope / 2` pairs) turns interleaved pairs of each query head's rope
@@ -237,8 +243,8 @@ impl MlaOp {
         // (the parts of a latent attention the CPU reference computes and no kernel does: each refused by its name, before the kind is read further)
         let not_run = [
             (k.head_mix != 0, kinds::HEAD_MIX_NOT_RUN),
-            (k.sinks, kinds::Mla::SINKS_NOT_RUN),
-            (k.window.is_some(), kinds::Mla::WINDOW_NOT_RUN),
+            // (a window alone is the attention's own; beside an indexer's picks it is not run)
+            (k.window.is_some() && k.indexer.is_some(), kinds::Mla::WINDOW_NOT_RUN),
             (k.indexer.as_ref().is_some_and(|x| x.rope_style.is_some()), kinds::Indexer::ROPE_STYLE_NOT_RUN),
             (k.indexer.as_ref().is_some_and(|x| matches!(x.form, kinds::IndexForm::Grouped { .. })), kinds::Indexer::GROUPED_NOT_RUN),
             (k.gate.is_some_and(|g| g.from == kinds::GateFrom::Latent), kinds::GateFrom::LATENT_NOT_RUN),
@@ -318,6 +324,10 @@ impl MlaOp {
         // and an indexer's)
         let base = if q_rank == 0 { 2 } else { 3 };
         let head_gate = by_head.then(|| s0 + base + indexer.as_ref().map_or(0, MlaIndexer::small_count));
+        let sinks = k.sinks.then(|| s0 + base + indexer.as_ref().map_or(0, MlaIndexer::small_count) + by_head as usize);
+        if k.window == Some(0) {
+            return err("a latent attention with a window of no positions: a row reads itself at least");
+        }
         let a = MlaOp {
             heads: k.heads,
             nope: k.nope,
@@ -340,6 +350,8 @@ impl MlaOp {
             indexer,
             rot,
             lent,
+            sinks,
+            window: k.window,
         };
         a.check()?;
         Ok(a)
@@ -354,9 +366,9 @@ impl MlaOp {
         }
     }
 
-    /// The small tensors the operation reads: the latent's (`latent_small`), an indexer's (`MlaIndexer::small_count`), and the gate a head's.
+    /// The small tensors the operation reads: the latent's (`latent_small`), an indexer's (`MlaIndexer::small_count`), the gate a head's, and the sinks.
     pub fn small_count(&self) -> usize {
-        self.latent_small() + self.indexer.as_ref().map_or(0, MlaIndexer::small_count) + self.head_gate.is_some() as usize
+        self.latent_small() + self.indexer.as_ref().map_or(0, MlaIndexer::small_count) + self.head_gate.is_some() as usize + self.sinks.is_some() as usize
     }
 
     /// The small tensors it takes released in FP8 with fp32 block scales (the release's E4M3 codes in bf16 and their scales: `Part::scales`): kv_b_proj, and
@@ -386,7 +398,8 @@ impl MlaOp {
         let indexer = self.indexer.as_ref().map(|x| x.at(s0 + 3, ring + 1));
         let base = self.latent_small();
         let head_gate = self.head_gate.map(|_| s0 + base + indexer.as_ref().map_or(0, MlaIndexer::small_count));
-        MlaOp { input, q_b, o, q_norm: s0, kv_norm: s0 + base - 2, kv_b: s0 + base - 1, ring, indexer, head_gate, ..self.clone() }
+        let sinks = self.sinks.map(|_| s0 + base + indexer.as_ref().map_or(0, MlaIndexer::small_count) + head_gate.is_some() as usize);
+        MlaOp { input, q_b, o, q_norm: s0, kv_norm: s0 + base - 2, kv_b: s0 + base - 1, ring, indexer, head_gate, sinks, ..self.clone() }
     }
 
     /// Its caches as rings of the description: the latents', and an indexer's [key | gate score] a token; keys alone.
@@ -437,6 +450,10 @@ impl MlaOp {
         }
         if self.indexer.is_some() && self.lent.is_some() {
             return err("a latent attention with an indexer of its own and lent picks");
+        }
+        // (a window is every position's of a row with no picks: the attention reads the ring from the window's first position)
+        if self.window.is_some() && self.pick().is_some() {
+            return err(format!("a latent attention: {}", kinds::Mla::WINDOW_NOT_RUN));
         }
         if let Some(x) = &self.indexer {
             let (p, kp) = (&x.pick, x.pick.ratio);
@@ -1015,7 +1032,7 @@ impl Dyn {
                     0
                 }
             };
-            self.mla_attn(r, (lat, ls), (tab, ts), (sel, cnt_at), tmax, a, m)?;
+            self.mla_attn(p, r, (lat, ls), (tab, ts), (sel, cnt_at), tmax, a, m)?;
             launch!(k.expand, [nh as u32, (m as u32).div_ceil(4), 1], [256, 1, 1], smem (4 * kr * 4) as u32, s;
                 r.olat.ptr, wkv, wsc, r.ov.ptr + (r0 * nh * a.v * 2) as u64, m as i32, nh as i32, a.nope as i32, a.v as i32, kr as i32)
         };
@@ -1078,7 +1095,19 @@ impl Dyn {
     /// olat [m, heads, kv_rank] fp32: each row's and head's softmax attention over the tokens the counts (and picks, `sel`; 0: every position up to the row's) give,
     /// of the latents `lat.0` (rows `lat.1` apart: the ring's, through `tab`, or a 12-bit ring's pages unpacked, position p at row p). A few rows (at most `FEW`) cut
     /// their tokens into 8 runs over blocks and merge them; more rows are parallel enough by themselves.
-    unsafe fn mla_attn(&self, r: &MlaRun, lat: (u64, usize), (tab, ts): (u64, usize), (sel, cnt): (u64, u64), tmax: usize, a: &MlaOp, m: usize) -> Result<()> {
+    /// The operation's sinks (part `p`'s small tensor, fp32 a head) join each softmax, and its window is the positions a row with no picks reads.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn mla_attn(
+        &self,
+        p: &Part,
+        r: &MlaRun,
+        lat: (u64, usize),
+        (tab, ts): (u64, usize),
+        (sel, cnt): (u64, u64),
+        tmax: usize,
+        a: &MlaOp,
+        m: usize,
+    ) -> Result<()> {
         let (s, k) = (self.dev.stream, &self.km);
         let (nh, kr, ks) = (a.heads as i32, a.kv_rank as i32, (a.kv_rank + a.rope) as i32);
         let splits: i32 = if m as u32 <= FEW { 8 } else { 1 };
@@ -1093,10 +1122,11 @@ impl Dyn {
             tile = tile.min(t);
         }
         let smem = ((ks + 2 * tile) * 4) as u32;
+        let (sinks, window) = (a.sinks.map_or(0, |i| p.small[i].ptr), a.window.map_or(0, |w| w.min(i32::MAX as usize) as i32));
         launch!(k.attn, [nh as u32, m as u32, splits as u32], [256, 1, 1], smem smem, s;
-            r.qa.ptr, lat.0, lat.1 as i32, tab, ts as i64, sel, cnt, r.olat.ptr, r.part.ptr, tmax, nh, kr, ks, a.scale, splits, tile)?;
+            r.qa.ptr, lat.0, lat.1 as i32, tab, ts as i64, sel, cnt, r.olat.ptr, r.part.ptr, tmax, nh, kr, ks, a.scale, splits, tile, sinks, window)?;
         if splits > 1 {
-            launch!(k.merge, [nh as u32, m as u32, 1], [256, 1, 1], s; r.part.ptr, r.olat.ptr, nh, kr, splits)?;
+            launch!(k.merge, [nh as u32, m as u32, 1], [256, 1, 1], s; r.part.ptr, r.olat.ptr, nh, kr, splits, sinks)?;
         }
         Ok(())
     }
@@ -1289,5 +1319,99 @@ mod tests {
             assert!(why.ends_with("which the executor does not run yet"));
         }
         assert_eq!(kind(64, true, true).not_run(), None);
+    }
+
+    /// Sinks and a window with no indexer land where the kernels read them: the sinks a small tensor after the latent's three, an indexer's and a gate
+    /// a head's (fp32, `read_f32`), where a placed operation keeps them; the window the attention's own (no ring of its own: the latents' ring holds every
+    /// position). A window beside an indexer's picks, and one of no positions, are refused.
+    #[test]
+    fn sinks_and_a_window_land_where_the_kernels_read_them() {
+        let k = kinds::Mla { sinks: true, window: Some(16), ..kind(64, true, false) };
+        let a = MlaOp::of(&k, MlaIn::Fused { w: 5 }, 6, 7, 10, 2, false, None).unwrap();
+        assert_eq!((a.sinks, a.window, a.small_count(), a.rings().len()), (Some(13), Some(16), 4, 1));
+        let moved = a.placed(40, 50, 9);
+        assert_eq!((moved.sinks, moved.window), (Some(53), Some(16)));
+        let x = MlaOp::of(&kinds::Mla { sinks: true, ..kind(0, false, true) }, MlaIn::Apart { q_a: 1, kv_a: 2 }, 3, 4, 20, 6, true, None).unwrap();
+        assert_eq!((x.sinks, x.small_count()), (Some(30), 11));
+        assert_eq!(x.placed(40, 50, 9).sinks, Some(60));
+        let refused = |k: kinds::Mla| MlaOp::of(&k, MlaIn::Fused { w: 0 }, 1, 2, 0, 0, false, None).unwrap_err().msg;
+        assert!(refused(kinds::Mla { window: Some(16), ..kind(0, false, true) }).contains(kinds::Mla::WINDOW_NOT_RUN));
+        assert!(refused(kinds::Mla { window: Some(0), ..kind(0, false, false) }).contains("a window of no positions"));
+    }
+
+    /// The arithmetic of mla_attn's softmax over a row's tokens in its window (kernels/mla.cu), written out on the host as a block computes it: the row's
+    /// tokens cut into runs, each run's tiles carrying the largest score and the sums, the sink folded in after the last tile where one run takes them all,
+    /// else by mla_merge with the runs'. Against the reference's softmax with the sink one more logit (`runtime::reference::mla`): the same weights to a
+    /// few units of the last place, over windows shorter and longer than the row's positions and sinks below, among and above the scores.
+    #[test]
+    fn the_attentions_sums_with_a_sink_are_the_softmax_with_one_more_logit() {
+        fn kernel(sc: &[f32], v: &[f32], sink: Option<f32>, window: usize, splits: usize, tile: usize) -> f32 {
+            let skip = sc.len().saturating_sub(window);
+            let t = sc.len() - skip;
+            let per = t.div_ceil(splits);
+            let mut parts = Vec::new();
+            for sp in 0..splits {
+                let (t0, t1) = ((sp * per).min(t), (sp * per + per).min(t));
+                let (mut m, mut z, mut a) = (f32::NEG_INFINITY, 0f32, 0f32);
+                for c0 in (t0..t1).step_by(tile) {
+                    let c1 = (c0 + tile).min(t1);
+                    let mt = (c0..c1).map(|j| sc[skip + j]).fold(m, f32::max);
+                    let r = if m == f32::NEG_INFINITY { 0.0 } else { (m - mt).exp() };
+                    let e: Vec<f32> = (c0..c1).map(|j| (sc[skip + j] - mt).exp()).collect();
+                    z = z * r + e.iter().sum::<f32>();
+                    a = (c0..c1).zip(&e).fold(a * r, |a, (j, &p)| p.mul_add(v[skip + j], a));
+                    m = mt;
+                }
+                parts.push((m, z, a));
+            }
+            if splits == 1 {
+                let (mut m, mut z, mut a) = parts[0];
+                if let Some(sk) = sink {
+                    let ms = m.max(sk);
+                    let r = if m == f32::NEG_INFINITY { 0.0 } else { (m - ms).exp() };
+                    (z, a) = (z * r + (sk - ms).exp(), a * r);
+                    m = ms;
+                }
+                let _ = m;
+                return if z > 0.0 { a / z } else { 0.0 };
+            }
+            let mut big = parts.iter().fold(sink.unwrap_or(f32::NEG_INFINITY), |b, p| b.max(p.0));
+            if big == f32::NEG_INFINITY {
+                big = 0.0;
+            }
+            let den = parts.iter().fold(sink.map_or(0.0, |s| (s - big).exp()), |d, p| d + (p.0 - big).exp() * p.1);
+            let num: f32 = parts.iter().map(|p| (p.0 - big).exp() * p.2).sum();
+            if den > 0.0 {
+                num / den
+            } else {
+                0.0
+            }
+        }
+        let mut s = 0x2026_1128u64;
+        let mut u = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let (sc, v): (Vec<f32>, Vec<f32>) = (0..300).map(|_| (6.0 * u(), u())).unzip();
+        for (n, window) in [(300, 16), (12, 16), (300, 300), (1, 16), (40, 1)] {
+            for sink in [None, Some(-1e30), Some(-0.7), Some(1.5), Some(40.0)] {
+                // (the reference: the window's scores and the sink, one softmax; the sink weighs nothing)
+                let mut l: Vec<f32> = sc[n - window.min(n)..n].to_vec();
+                let w = l.len();
+                l.extend(sink);
+                let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f64> = l.iter().map(|&x| ((x - mx) as f64).exp()).collect();
+                let want = (0..w).map(|j| e[j] * v[n - w + j] as f64).sum::<f64>() / e.iter().sum::<f64>();
+                for (splits, tile) in [(1, 64), (1, 5), (8, 64), (8, 3)] {
+                    let got = kernel(&sc[..n], &v[..n], sink, window, splits, tile);
+                    assert!(
+                        (got as f64 - want).abs() <= 1e-6 * (1.0 + want.abs()),
+                        "{n} tokens, window {window}, sink {sink:?}, {splits} runs of tiles of {tile}: {got} for {want}"
+                    );
+                }
+            }
+        }
     }
 }

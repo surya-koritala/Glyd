@@ -455,12 +455,17 @@ extern "C" __global__ void __launch_bounds__(256) idx_inside(float* scores, int 
 // The scores are over KS channels (qa's heads KS wide, lat's rows ls >= KS apart), the values the first KR of them (Kimi-K3: the latent's 512 and the shared key part's 64; GLM: KS = KR); sel null: every
 // position from 0 (a dense attention, cnt[i] = pos + 1). lat is a ring (ls = KS) or a 12-bit ring's pages unpacked to bf16 (ls its padded width, tab null): the same values in the same order, the same bits.
 // Row i's positions through its table (ml_row_tab: a step's rows that decode each through its own sequence's).
+// `window` above 0, with sel null: the row's last `window` positions alone, the row's own the last of them (a sliding layer's: positions cnt[i] - window to cnt[i] - 1, from 0 while
+// the sequence is shorter), in order, cut into the same runs. `sinks` (fp32 [NH]; null: none): head h's sink is one more logit of its softmax, the value as it is beside the scaled
+// scores, and weighs nothing: with one split it joins the sum of the exponentials here (the largest score and the sums rescaled where the sink is the larger); with more, mla_merge adds it.
 extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, const bf16* lat, int ls, const int* tab, long long ts, const int* sel, const int* cnt, float* olat, float* part, int Tmax, int NH, int KR,
-                                                           int KS, float scale, int splits, int tile) {
+                                                           int KS, float scale, int splits, int tile, const float* sinks, int window) {
     GM_DYN_FLOATS(sma)
     const int h = blockIdx.x, i = blockIdx.y, sp = blockIdx.z, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nw = blockDim.x >> 5;
     tab = ml_row_tab(tab, ts, i);
-    const int T = cnt[i], per = (T + splits - 1) / splits, t0 = min(T, sp * per), t1 = min(T, t0 + per), m_n = t1 - t0;
+    // (a window: the positions before it are no tokens of the row)
+    const int skip = (!sel && window > 0) ? max(0, cnt[i] - window) : 0;
+    const int T = cnt[i] - skip, per = (T + splits - 1) / splits, t0 = min(T, sp * per), t1 = min(T, t0 + per), m_n = t1 - t0;
     float* qh = sma;                                // [KS]
     float* sc = sma + KS;                           // [tile] a tile's scores, then its weights
     int* idm = reinterpret_cast<int*>(sma + KS + tile);  // [tile] the rows of the tile's tokens (a copy: the rows' loads then wait for no other load)
@@ -472,7 +477,7 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, cons
     const int j2 = 2 * tid;
     for (int c0 = 0; c0 < m_n; c0 += tile) {
         const int cn = min(tile, m_n - c0);
-        for (int t = tid; t < cn; t += blockDim.x) idm[t] = (int)ml_place(tab, ids ? ids[c0 + t] : t0 + c0 + t);
+        for (int t = tid; t < cn; t += blockDim.x) idm[t] = (int)ml_place(tab, ids ? ids[c0 + t] : skip + t0 + c0 + t);
         __syncthreads();
         for (int tb = w * 4; tb < cn; tb += nw * 4) {
             const bf16* rows[4];
@@ -527,6 +532,14 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, cons
         __syncthreads();
     }
     if (splits == 1) {
+        if (sinks) {
+            // (the sink's logit beside the scores: the sums carried to the larger of it and the largest score, as a tile's larger score carries them)
+            const float sk = sinks[h], ms = fmaxf(m, sk);
+            const float r = m == -INFINITY ? 0.f : expf(m - ms);
+            z = z * r + expf(sk - ms);
+            a0 *= r;
+            a1 *= r;
+        }
         const float inv = z > 0.f ? 1.f / z : 0.f;  // (no tokens at all: zeros, as the reference's)
         float* o = olat + ((size_t)i * NH + h) * KR;
         if (j2 < KR) {
@@ -547,14 +560,15 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, cons
 }
 
 // olat [n, NH, KR] = the splits of mla_attn merged: with M the largest of the splits' largest scores, sum_s exp(m_s - M) o_s / sum_s exp(m_s - M) z_s (a split without tokens has m = -inf and z = 0). A block a (head,
-// row), 256 threads.
-extern "C" __global__ void __launch_bounds__(256) mla_merge(const float* part, float* olat, int NH, int KR, int splits) {
+// row), 256 threads. `sinks` (fp32 [NH]; null: none): head h's sink, one more logit of the softmax that weighs nothing: M the larger of it and the splits' largest, exp(sink - M) one more
+// term of the denominator.
+extern "C" __global__ void __launch_bounds__(256) mla_merge(const float* part, float* olat, int NH, int KR, int splits, const float* sinks) {
     const int h = blockIdx.x, i = blockIdx.y;
     const float* p = part + ((size_t)i * NH + h) * splits * (KR + 2);
-    float M = -INFINITY;
+    float M = sinks ? sinks[h] : -INFINITY;
     for (int sp = 0; sp < splits; sp++) M = fmaxf(M, p[(size_t)sp * (KR + 2) + KR]);
     if (M == -INFINITY) M = 0.f;  // (no tokens in any split: zeros)
-    float den = 0.f;
+    float den = sinks ? expf(sinks[h] - M) : 0.f;
     for (int sp = 0; sp < splits; sp++) den += expf(p[(size_t)sp * (KR + 2) + KR] - M) * p[(size_t)sp * (KR + 2) + KR + 1];
     for (int j = threadIdx.x; j < KR; j += blockDim.x) {
         float v = 0.f;
