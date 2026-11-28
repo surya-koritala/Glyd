@@ -464,6 +464,23 @@ pub enum Op {
         alpha: usize,
         beta: usize,
     },
+    /// The low-rank mix of an attention's heads' outputs over the head axis, in place (`kinds::Comp::head_mix`, ERNIE's; kernels/mla.cu `head_mix`): Att's
+    /// `heads` heads of `width` channels in the grouped low rank's order (`hpg` heads a group, a group's rows of the pass then the next group's: a compressed
+    /// attention's output, `Op::CompAttn`), each channel of head h plus sum_r V[h][r] sum_g U[g][r] of head g's, by the small `u` and `v` (fp32 [heads, rank]).
+    HeadMix {
+        u: usize,
+        v: usize,
+        heads: usize,
+        rank: usize,
+        width: usize,
+        hpg: usize,
+    },
+    /// x = bf16(x bf16(sigmoid(g))) (kernels/mla.cu `mla_gate`), g as wide as x: an attention's output gate of a product of its own (a compressed attention's of
+    /// its normed query latent on its grouped low-rank output: `GateFrom::Latent`).
+    SigmoidGate {
+        x: Slot,
+        g: Slot,
+    },
 }
 
 /// How a streams kind's block takes its input from the streams (`Op::StreamsPre`).
@@ -713,9 +730,12 @@ pub struct ModelDesc {
     /// matrix), where its lowering hands them to the loader (the dense lowering's): a matrix the checkpoint holds so is dequantised to bf16 as it is
     /// read (`weights::item_words_as`). Empty for a lowering whose loader reads the checkpoint by its own names.
     pub(crate) stored: crate::formats::Stored,
+    /// The logits' four-part correction (`kinds::Head::correction`, ERNIE's), small tensor fp32 [8]: its ranges then its factors, the bf16 logits
+    /// corrected after the soft-cap (kernels/engine.cu `logit_fix`); None: none.
+    pub correction: Option<usize>,
 }
 
-/// The derived form, with `host` and `context` said only where they hold something: the other descriptions read as they did before the fields (a lowering's
+/// The derived form, with `host`, `context` and `correction` said only where they hold something: the other descriptions read as they did before the fields (a lowering's
 /// recorded digest is of this text). `stored` is not said: it is how the checkpoint is read, not what the executor runs.
 impl std::fmt::Debug for ModelDesc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -752,6 +772,9 @@ impl std::fmt::Debug for ModelDesc {
         }
         if !self.context.is_empty() {
             s.field("context", &self.context);
+        }
+        if let Some(c) = self.correction {
+            s.field("correction", &c);
         }
         s.finish()
     }
@@ -1095,7 +1118,7 @@ fn f8_small(d: &ModelDesc) -> Vec<usize> {
 }
 
 /// The small tensors an operation reads in fp32 (the gated delta rule's A_log; the Kimi delta rule's A_log and dt_bias; the mHC streams' mix's base and
-/// scale): a bf16 one is widened.
+/// scale; the head's correction's ranges and factors): a bf16 one is widened.
 fn read_f32(d: &ModelDesc) -> Vec<usize> {
     d.layers
         .iter()
@@ -1107,8 +1130,10 @@ fn read_f32(d: &ModelDesc) -> Vec<usize> {
                 mix: StreamsMix::Hc { base, scale, .. } | StreamsMix::HcOutside { base, scale, .. } | StreamsMix::HcLagged { base, scale, .. },
                 ..
             } => vec![base, scale],
+            Op::HeadMix { u, v, .. } => vec![u, v],
             _ => Vec::new(),
         })
+        .chain(d.correction)
         .collect()
 }
 
@@ -3318,6 +3343,8 @@ impl Dyn {
                 Ok(())
             }
             Op::Mla(ref a) => self.mla(p, a, n, pos.0),
+            Op::HeadMix { u, v, heads, rank, width, hpg } => self.head_mix(p, (u, v), (heads, rank, width, hpg), n),
+            Op::SigmoidGate { x, g } => self.sigmoid_gate(p, x, g, n),
             Op::DepthMix(m) => {
                 let (blk, hd) = (p.slot(Slot::Blk), hid as usize);
                 let o = if m.add { p.slot(Slot::O) } else { 0 };
@@ -3673,6 +3700,10 @@ impl Dyn {
             HeadAfter::Scaled { mult, cap } => launch!(self.kmuse.softcap, [64, 1, 1], [256, 1, 1], s; p.logits.ptr, (head * p.d.vocab) as i32, mult, cap)?,
             HeadAfter::Capped(cap) => launch!(self.kg.softcap, [64, 1, 1], [256, 1, 1], s; p.logits.ptr, (head * p.d.vocab) as i32, cap)?,
             HeadAfter::Nothing => {}
+        }
+        // (the logits' four-part correction after the cap, where the head has one)
+        if let Some(c) = p.d.correction {
+            launch!(self.kmuse.fix, [64, 1, 1], [256, 1, 1], s; p.logits.ptr, (head * p.d.vocab) as i32, p.small[c].ptr)?;
         }
         self.kern.argmax_rows(s, p.logits.ptr, p.d.vocab as i32, head as u32, p.tok.ptr, p.val.ptr)?;
         self.mark("head")

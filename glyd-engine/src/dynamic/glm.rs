@@ -405,5 +405,6 @@ pub(crate) fn glm_desc(
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     }
 }

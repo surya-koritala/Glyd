@@ -209,6 +209,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 
@@ -596,6 +597,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         context: Vec::new(),
         // (the stored formats the description names: its loader reads a matrix held quantized by them)
         stored: d.stored(),
+        correction: None,
     })
 }
 
@@ -900,6 +902,7 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
         host: super::tables::held(m, embed, lm, &tables),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 
@@ -1331,6 +1334,7 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 
@@ -1499,6 +1503,7 @@ pub fn nemotron(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage)
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 
@@ -1663,6 +1668,7 @@ pub fn muse(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> 
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 
@@ -2182,6 +2188,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 

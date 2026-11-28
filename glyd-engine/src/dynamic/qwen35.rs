@@ -309,6 +309,7 @@ pub fn describe(c: &crate::qwen35::Config35, st: &Stage) -> Result<ModelDesc> {
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 

@@ -439,5 +439,6 @@ pub(crate) fn kimi_desc(k: &KimiDims, ls: &[KimiLayer], starts: &[bool], st: &St
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     }
 }

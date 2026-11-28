@@ -513,6 +513,8 @@ pub(crate) struct KernMla {
     expand: crate::kt::mla_expand_v,
     gate: crate::kt::mla_gate,
     gate_head: crate::kt::mla_gate_head,
+    /// the heads' mix (`Op::HeadMix`)
+    mix: crate::kt::head_mix,
     dense_cnt: crate::kt::mla_dense_cnt,
     rope: crate::kt::mla_rope,
     /// The pages a 12-bit latent ring unpacks for a sequence (`Dyn::kv12_latents`).
@@ -545,6 +547,7 @@ impl KernMla {
             expand: dev.typed()?,
             gate: dev.typed()?,
             gate_head: dev.typed()?,
+            mix: dev.typed()?,
             dense_cnt: dev.typed()?,
             rope: dev.typed()?,
             pages: dev.typed()?,
@@ -1064,6 +1067,30 @@ impl Dyn {
         }
         self.lin(&p.mats[a.o], r.ov.ptr, n, p.slot(Slot::O))?;
         self.mark("latent attention: o product")
+    }
+
+    /// `Op::HeadMix` on n rows of Att: `heads` heads of `width` channels, `hpg` a group in the grouped low rank's order, mixed at `rank` by the small U and V.
+    pub(super) unsafe fn head_mix(&self, p: &Part, (u, v): (usize, usize), (heads, rank, width, hpg): (usize, usize, usize, usize), n: usize) -> Result<()> {
+        if heads == 0 || heads > 64 || rank == 0 || rank > 16 || hpg == 0 || !heads.is_multiple_of(hpg) || p.d.width(Slot::Att) < heads * width {
+            return err(format!(
+                "a mix of {heads} heads of {width} at rank {rank}, {hpg} a group: the kernel mixes up to 64 heads at a rank up to 16, in Att of {}",
+                p.d.width(Slot::Att)
+            ));
+        }
+        let (gs, rs) = ((n * hpg * width) as i64, (hpg * width) as i64);
+        launch!(self.km.mix, [(width as u32).div_ceil(256), n as u32, 1], [256, 1, 1], self.dev.stream;
+            p.slot(Slot::Att), p.small[u].ptr, p.small[v].ptr, heads as i32, rank as i32, width as i32, hpg as i32, gs, rs, width as i32, n as i32)?;
+        self.mark("attention: heads' mix")
+    }
+
+    /// `Op::SigmoidGate` on n rows: x times the sigmoid of g, each as wide as x's slot.
+    pub(super) unsafe fn sigmoid_gate(&self, p: &Part, x: Slot, g: Slot, n: usize) -> Result<()> {
+        let w = p.d.width(x);
+        if p.d.width(g) < w {
+            return err(format!("a gate of {} values on {w}", p.d.width(g)));
+        }
+        launch!(self.km.gate, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], self.dev.stream; p.slot(x), p.slot(g), w as i32, w as i32, n as i32)?;
+        self.mark("attention: gate")
     }
 
     /// `mla_rope` (kernels/mla.cu) on n rows of x (rows xs apart) at the rows' positions `pos`: `heads` heads `hs` apart, `pairs` interleaved pairs from channel
