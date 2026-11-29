@@ -64,6 +64,20 @@ pub enum Family {
     /// NVFP4 and its routers fp32, which the dense loader dequantises to bf16 as it reads them (each router rounded to bf16, as the release's serving
     /// code holds it by default: `experts::router_bf16`); its vision tower and its draft model (a checkpoint of its own beside the release's) are not read.
     Layers,
+    /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
+    /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
+    /// layers cut over several, every expert of a stage on its GPU: no form of the expert cache holds the latent block's bf16 experts yet, and the
+    /// loader refuses a caching in words. Its DSpark drafter (`model.mtp.`, its targets read after their layers) is described and not loaded: the model
+    /// runs without it, and drafting with it is refused by name (`dynamic::lower::draft_head`, `dynamic::head::tap`). The packer saves no level of it: its
+    /// penguin is the release's own files, read as stored.
+    Ernie,
+    /// Hunyuan (Hy4 Flash, `hy_v4_flash`: the latent attention with a sink a head over its indexer of groups' picks or a window, on four residual streams
+    /// that do not mix, a dense MLP then experts in a latent of their own projections, the n-gram memory before four of its layers; bf16 as released):
+    /// penguin on the dynamic route (src/dynamic/hunyuan.rs `stage`), on one GPU or its layers cut over several, every expert of a stage on its GPU, the
+    /// n-gram memory's tables on the host (`dynamic::tables`: the checkpoint's files mapped, their rows read as a pass asks). Its loader takes a caching
+    /// of its experts, which no GPU has run: the row keeps none in the computer's memory. Its drafter (`dfly_*`, `model.dfly_layers.`) and its vision
+    /// tower (`vit.`) are left by name. The packer saves no level of it: no save holds an n-gram memory (`pack::walk`).
+    Hunyuan,
 }
 
 /// One family's row.
@@ -234,7 +248,7 @@ const HB: &[&str] = &["hummingbird"];
 /// else as released (src/dynamic/experts.rs `pack_into_host`).
 const FP4_PACKS: &[u32] = &[glyd_gpu::pack::FP4R_TAG, glyd_gpu::pack::FP4_TAG];
 
-pub static TABLE: [Support; 13] = [
+pub static TABLE: [Support; 15] = [
     Support {
         family: Family::Qwen3,
         name: "plain dense",
@@ -441,6 +455,38 @@ pub static TABLE: [Support; 13] = [
         saves: Some(SAVED),
         // (nothing of its own: the description and the dense lowering are the whole reading, the dense loader the engine)
         lossy: Some(Lossy { kind: Kind::Qwen3, chunk: LOSSY_CHUNK, page: 1, draft: 0, pack: None, reads: described, lossless_experts: true }),
+    },
+    Support {
+        family: Family::Ernie,
+        name: "ERNIE 5.5",
+        levels: PENGUIN,
+        hummingbird_packed_only: false,
+        default_ctx: Some(DEFAULT_CTX),
+        max_ctx: None,
+        // (its loader loads a stage of its layers: src/dynamic/ernie.rs `stage`, the streams handed over between stages)
+        split_levels: PENGUIN,
+        // (none: its loader refuses the expert cache in words)
+        experts_in_ram_levels: NONE,
+        drafts: false,
+        route: Route { sizing: Sizing::Dynamic, ..ONE_GPU },
+        saves: None,
+        lossy: None,
+    },
+    Support {
+        family: Family::Hunyuan,
+        name: "Hunyuan",
+        levels: PENGUIN,
+        hummingbird_packed_only: false,
+        default_ctx: Some(DEFAULT_CTX),
+        max_ctx: None,
+        // (its loader loads a stage of its layers: src/dynamic/hunyuan.rs `stage`; every stage has the tokens' ids its n-gram memory reads)
+        split_levels: PENGUIN,
+        // (none: no GPU has run its loader's caching of its experts)
+        experts_in_ram_levels: NONE,
+        drafts: false,
+        route: Route { sizing: Sizing::Dynamic, ..ONE_GPU },
+        saves: None,
+        lossy: None,
     },
 ];
 
@@ -783,6 +829,57 @@ mod tests {
         assert_eq!(crate::dynamic::split::family(&v), Some("DeepSeek-V4.1"), "opened by the dynamic route from its release's directory");
         let d = crate::runtime::describe::describe(&serde_json::from_str(&v).unwrap()).unwrap();
         assert!(crate::dynamic::split::loader(&d).is_ok());
+    }
+
+    /// ERNIE 5.5 (`ernie5_5_moe`, its release's config with its DSpark drafter) is a family of its own: penguin on the dynamic route, its layers cut over
+    /// GPUs, every expert on them (no expert cache: its loader refuses one in words), no level saved by the packer; opened by its own lowering's loader,
+    /// the drafter described and not run.
+    #[test]
+    fn ernie_runs_on_the_dynamic_route() {
+        let h: Value = json::parse(&fixture("headers/ERNIE-5.5-Flash-Preview-BF16.json")).unwrap();
+        let v = h.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(v, "e").unwrap(), Family::Ernie);
+        let (model, name) = ("baidu/ERNIE-5.5-Flash-Preview-BF16", "ERNIE-5.5-Flash-Preview-BF16");
+        assert!(check(v, model, name, "penguin").is_ok());
+        for level in ["kestrel", "linnet", "wren", "hummingbird"] {
+            let r = check(v, model, name, level).unwrap_err();
+            assert_eq!(r.what, format!("{name} (ERNIE 5.5) runs at the penguin level in this engine, not {level}"), "{r:?}");
+        }
+        let r = row(Family::Ernie);
+        assert_eq!((r.split_levels, r.experts_in_ram_levels, r.route.expert_cache, r.route.sizing), (PENGUIN, NONE, ExpertCache::None, Sizing::Dynamic));
+        assert!(r.saves.is_none() && r.lossy.is_none() && !r.drafts && r.route.across == Across::No);
+        assert_eq!(crate::dynamic::split::family(v), Some("ERNIE 5.5"), "opened by the dynamic route from its release's directory");
+        let d = crate::runtime::describe::describe(&serde_json::from_str(v).unwrap()).unwrap();
+        assert!(d.desc.mtp.first().is_some_and(|h| h.dspark.as_ref().is_some_and(|x| x.after)));
+        assert!(crate::dynamic::split::loader(&d).is_ok());
+    }
+
+    /// Hunyuan (Hy4 Flash, `hy_v4_flash`, its release's config) is a family of its own: penguin on the dynamic route, its layers cut over GPUs, every expert
+    /// on them, its n-gram memory's tables on the host; opened by the loader of the latent attention on streams that do not mix, its drafter and vision
+    /// tower left by name. No lossy level: a save of the packer holds no n-gram memory, so it saves none of it.
+    #[test]
+    fn hunyuan_runs_on_the_dynamic_route() {
+        let h: Value = json::parse(&fixture("headers/Hy4-flash.json")).unwrap();
+        let v = h.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(v, "h").unwrap(), Family::Hunyuan);
+        let (model, name) = ("tencent/Hy4-flash", "Hy4-flash");
+        assert!(check(v, model, name, "penguin").is_ok());
+        for level in ["kestrel", "linnet", "wren", "hummingbird"] {
+            let r = check(v, model, name, level).unwrap_err();
+            assert_eq!(r.what, format!("{name} (Hunyuan) runs at the penguin level in this engine, not {level}"), "{r:?}");
+        }
+        let r = row(Family::Hunyuan);
+        assert_eq!((r.split_levels, r.experts_in_ram_levels, r.route.expert_cache, r.route.sizing), (PENGUIN, NONE, ExpertCache::None, Sizing::Dynamic));
+        assert!(r.saves.is_none() && r.lossy.is_none() && !r.drafts && r.route.across == Across::No);
+        assert_eq!(crate::dynamic::split::family(v), Some("Hunyuan"), "opened by the dynamic route from its release's directory");
+        let d = crate::runtime::describe::describe(&serde_json::from_str(v).unwrap()).unwrap();
+        assert!(crate::dynamic::split::loader(&d).is_ok());
+        assert!(["vit.", "model.dfly_layers."].iter().all(|p| d.unread.iter().any(|u| u == p)) && d.desc.mtp.is_empty(), "{:?}", d.unread);
+        assert_eq!(d.desc.blocks.iter().filter(|b| matches!(b.body, crate::runtime::kinds::Body::Ngram(_))).count(), 4);
+        // (the packer's plan of a save refuses it: the n-gram memory's four blocks are no layer's two, and their kind is no save's either)
+        let e = crate::pack::walk(&d, 42, &|n| d.shapes.get(n).cloned(), false, &|_, _| false).map(|_| ()).unwrap_err().msg;
+        assert_eq!(e, "88 blocks (88 with roles) over 42 layers");
+        assert!(d.desc.blocks.iter().filter(|b| matches!(b.body, crate::runtime::kinds::Body::Ngram(_))).all(|b| b.body.products().is_none()));
     }
 
     /// What the one-GPU route's lossy levels read of a row besides the description is the row's (`Lossy`): the rows sized on one GPU have it and no other row;

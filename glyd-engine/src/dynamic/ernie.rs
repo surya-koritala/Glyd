@@ -6,7 +6,8 @@
 //! attention's rotary is the fp32 table its kernels read (kernels/dsv4.cu, `deepseek_v4::tables`), table 0; a latent attention's the bf16 one of the
 //! description's, table 1. The parts of the kinds this lowering runs and no other does (`split::ERNIE_RUNS`): the stored forms, the attentions' output gate
 //! from their query latent and their heads' mix, a latent attention's window beside its indexer's picks and its indexer's rotary in halves
-//! (`MlaOp::with_parts`; its sinks are the operation's own), the logits' correction. What it does not run is refused by name: a drafter whose targets are read after their layers.
+//! (`MlaOp::with_parts`; its sinks are the operation's own), the logits' correction. The release's DSpark drafter, whose targets are read after their
+//! layers, is described and left: the model lowers and loads without it, and drafting with it is refused by name (`lower::draft_head`, `head::tap`).
 
 use super::mla::{MlaIn, MlaOp};
 use super::{Dyn, HeadMix, ModelDesc, MoeOp, NormW, Op, Opts, Ring, Rope, Slot, SmallForm, Stage, StreamsMix, V4Dims, SLOTS};
@@ -566,6 +567,22 @@ mod tests {
         assert_eq!(manifest()["tensors"].as_array().unwrap(), &want);
     }
 
+    /// The small model is in the release's form (bf16 as released, no stored form of a quantization): each of its tensors is in the type the recorded
+    /// header's tensor of its name stores (the layer and expert numbers aside), so the logits case of the release is this one, no case of its own.
+    #[test]
+    fn the_small_model_is_stored_as_the_release_is() {
+        let h: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/headers/ERNIE-5.5-Flash-Preview-BF16.json")).unwrap();
+        let released: std::collections::HashMap<&str, &str> =
+            h["groups"].as_array().unwrap().iter().map(|g| (g["mask"].as_str().unwrap(), g["dtype"].as_str().unwrap())).collect();
+        assert!(released.values().all(|t| matches!(*t, "BF16" | "F32")), "{released:?}");
+        let tensors = manifest()["tensors"].as_array().unwrap().clone();
+        assert_eq!(tensors.len(), 161);
+        for t in &tensors {
+            let (name, dtype) = (t[0].as_str().unwrap(), t[1].as_str().unwrap());
+            assert_eq!(released.get(crate::sizes::masked(name).as_str()), Some(&dtype), "{name}");
+        }
+    }
+
     /// The small model of compressed layers lowers with every matrix and small tensor named in the form the checkpoint stores it: a mixing matrix turned,
     /// a mixing scale's three scalars joined, a group's rows of o_a a matrix of its own; each compressed layer's heads mixed and its grouped output gated by
     /// its query latent; the hyper-head's norm of the streams and every block's with the epsilon outside the root; the logits' correction; a dense MLP on
@@ -626,8 +643,8 @@ mod tests {
 
     /// The small model's latent layer lowers to the latent attention's operation with ERNIE's parts (its sinks, its window beside its indexer's picks, its
     /// indexer's rotary in halves, its gate of the query latent, its heads' mix), their tensors named after its others; its rotary is table 1, bf16. The
-    /// release's config lowers whole without its drafter, and with it is refused by the drafter's part's name where it is lowered and where its loader is
-    /// chosen.
+    /// release's config, its DSpark drafter described, has its loader and lowers whole without the drafter, as the config without the drafter's keys does
+    /// (the same 43 layers); drafting with it is refused by the drafter's part's name, where its head is lowered and where the model's taps are made.
     #[test]
     fn a_latent_layer_lowers_with_its_parts_and_the_release_without_its_drafter() {
         let d = tiny(serde_json::json!({}));
@@ -644,16 +661,30 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(h["config"].as_str().unwrap()).unwrap()
         };
         let whole = describe(&released).unwrap();
-        assert_eq!(super::super::split::loader(&whole).map(|_| ()).unwrap_err().msg, kinds::DSpark::AFTER_NOT_RUN);
-        assert_eq!(super::super::split::lowered_described(&whole, 43, 4096).map(|_| ()).unwrap_err().msg, kinds::DSpark::AFTER_NOT_RUN);
+        assert!(whole.desc.mtp.first().and_then(|h| h.dspark.as_ref()).is_some_and(|ds| ds.after && ds.targets == [40, 41, 42]));
         let mut bare = released.clone();
         for k in ["dspark_block_size", "dspark_markov_rank", "dspark_noise_token_id", "dspark_target_layer_ids"] {
             bare.as_object_mut().unwrap().remove(k);
         }
         let bare = describe(&bare).unwrap();
-        assert!(super::super::split::loader(&bare).is_ok());
-        let x = super::super::split::lowered_described(&bare, 43, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
-        assert_eq!((x.layers.len(), x.layers.iter().filter(|l| l.iter().any(|op| matches!(op, Op::Mla(_)))).count()), (43, 6));
+        let mut lowered = Vec::new();
+        for d in [&whole, &bare] {
+            assert!(super::super::split::loader(d).is_ok());
+            let x = super::super::split::lowered_described(d, 43, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+            assert_eq!((x.layers.len(), x.layers.iter().filter(|l| l.iter().any(|op| matches!(op, Op::Mla(_)))).count()), (43, 6));
+            lowered.push(x);
+        }
+        assert_eq!(format!("{:?}", lowered[0].layers), format!("{:?}", lowered[1].layers), "the drafter changes nothing of the model's layers");
+        // (and none of the drafter's tensors is one the loader reads: the matrices and small tensors the lowering names)
+        let x = &lowered[0];
+        let names: Vec<&str> = x.mats.iter().flat_map(|m| m.members.iter().map(String::as_str)).chain(x.small.iter().flat_map(|s| s.split('|'))).collect();
+        assert!(names.len() > 43 * 10 && !names.iter().any(|n| n.starts_with("model.mtp.")), "{} names", names.len());
+        // (drafting with it: refused by name where its head is lowered and where the model's taps for it are made)
+        let low = |d: &Described, e: Vec<i64>, mp: usize| lower(d, e, mp, &Stage::whole(d.desc.blocks.len() / 2));
+        let e = super::super::lower::draft_head(&whole, vec![2], 4096, low).map(|_| ()).unwrap_err().msg;
+        assert!(e.ends_with(kinds::DSpark::AFTER_NOT_RUN), "{e}");
+        let e = super::super::head::tap(&mut lowered.remove(0), &whole).unwrap_err().msg;
+        assert!(e.ends_with(kinds::DSpark::AFTER_NOT_RUN), "{e}");
     }
 
     /// A matrix stored transposed is turned as it is read: value (i, j) of the role's [rows, cols] is the stored [cols, rows]'s (j, i).

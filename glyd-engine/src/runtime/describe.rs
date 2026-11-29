@@ -4,9 +4,10 @@
 //! GLM-5.3-Flash (transformers' keys or the release's, FP8 block-scaled matrices), Kimi-K3, Muse Spark, DeepSeek-V4, Nemotron 3
 //! (`nemotron_h`), LFM3 (`lfm3`), Ling 3 (`bailing_hybrid`: described, its layers lowered to the executor and its random model a case of the
 //! checks; its release is in no row of what the engine runs yet), ERNIE 5.5 (`ernie5_5_moe`: described, its layers lowered to the executor and its
-//! random model a case of the checks; its drafter is not run yet), Hy4 Flash (`hy_v4_flash`: described, its layers lowered to the executor),
-//! Mistral Large (`mistral_large4_text`: a row of its own, its release read by the latent route's loader by the scales' names its description gives),
-//! MiniMax M3 (`minimax_m3_vl`: a family of described layers, its release read by the dense loader in its stored forms), and the
+//! random model a case of the checks; its release a family of the dynamic route, run without its drafter), Hy4 Flash (`hy_v4_flash`: described, its
+//! layers lowered to the executor and its random model a case of the checks; its release Hunyuan's family of the dynamic route), Mistral Large
+//! (`mistral_large4_text`: a row of its own, its release read by the latent route's loader by the scales' names its description gives), MiniMax M3
+//! (`minimax_m3_vl`: a family of described layers, its release read by the dense loader in its stored forms), and the
 //! Llama-style standard architectures (Llama, Mistral, Qwen2, Qwen3). Weight maps name the released tensors,
 //! through the tables of their naming convention (`names`); a format detail such as Kimi-K3's MXFP4 experts (`.weight_packed` for
 //! `.weight`) is the loader's. The config comes parsed once (`config::ModelConfig`).
@@ -5470,7 +5471,8 @@ fn shape_sources(shapes: &mut BTreeMap<String, Vec<usize>>, r: &[(String, Source
 /// weighed sum normed, a projection up), two routers whose sigmoid scores add and a learned scale an expert, a shared expert on the full vector. The
 /// residual streams' norm has its epsilon outside the root (`StreamsP::eps_outside`); the head's logits take the four-part correction
 /// (`Head::correction`), a bf16 tensor between operations. A DSpark drafter of `dspark_target_layer_ids`' length is under `model.mtp.`: its layers the
-/// compressed attention's window with the compressing layers' rotary, its targets read after their layers (`DSpark::after`).
+/// compressed attention's window with the compressing layers' rotary, its targets read after their layers (`DSpark::after`); the executor runs the model
+/// without it, and drafting with it is refused by name.
 ///
 /// Read from SGLang's implementation (models/ernie55.py, configs/ernie55.py, models/ernie55_dspark.py, layers/attention/ernie55_backend.py), the one
 /// reader of the family: the release ships no modeling code. Every key is read and held to what that reader computes; a key it does not read is held to
