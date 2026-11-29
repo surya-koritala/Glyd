@@ -1453,4 +1453,132 @@ mod tests {
         assert_eq!(packs.iter().filter(|(k, _)| k.contains(".mlp.experts.")).count(), 3 * 8 * 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// Every family the dense loader runs (the plain dense kind and the described layers' row, `runtime::describe::LAYERS`: each by its random model of the
+    /// logits checks; Aion has none, and its builder is Mellum's without experts), saved by `pack` at each level its row runs, loads as its source does at
+    /// that level, or is refused before anything is written: the save's lowered description the source's, every matrix of it as the loader reads it on the
+    /// host (`dynamic::host_pack`: the save's packs as saved, a matrix the save keeps in bf16 packed there; one held in bf16 as it is) the bytes the source's
+    /// gives, each block of experts' too (`experts::host_mats`), every tensor of the source in the save (as it is, an F32 one rounded to bf16 where the plan
+    /// casts it) or in one of its packs. LFM's attention has a gate matrix of its own (a value a head, `kinds::GateFrom::Head`), which the lowering stacks
+    /// after q, k and v with zero rows to 64: the save packs q, k and v and keeps the gate in bf16 (rows the library does not pack alone), and the loader
+    /// joins the two (`weights::read_v7_joined`). Before it did, such a save was refused at its load (q's pack, q, k and v's 1,024 rows, read as the
+    /// lowering's 1,088).
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_dense_loaders_save_loads_as_its_source() {
+        use crate::runtime::kinds::{Body, Ffn};
+        let root = std::env::temp_dir().join(format!("glyd-pack-loads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cases = ["dense", "domynedge", "granite-swa", "mellum", "lfm3", "mimo", "minimax"];
+        let (mut differ, mut types, mut refused, mut joined) = (Vec::new(), Vec::new(), Vec::new(), 0);
+        for case in cases {
+            let src = root.join(case);
+            crate::logits::random_model(case, &src).unwrap();
+            let config = ModelConfig::load(&src).unwrap();
+            types.push(config.model_type.clone());
+            let (row, a) = (crate::support::row(config.family().unwrap()), crate::dynamic::dense::lowered(&src).unwrap());
+            let cka = Checkpoint::open(&src).unwrap();
+            let (da, _) = crate::runtime::describe::describe_dir(&src).unwrap();
+            for layout in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+                let at = format!("{case} {}", crate::levels::name_of(layout));
+                assert!(row.allows(crate::levels::name_of(layout)), "{at}: a level its row runs");
+                let out = root.join(format!("{case}-{}", layout.name()));
+                if let Err(e) = run_with(src.to_str().unwrap(), &out, 4, layout, true) {
+                    assert!(!out.join("glyd.json").exists(), "{at}: refused ({}), and a save written", e.msg);
+                    refused.push(format!("{at}: {}", e.msg));
+                    continue;
+                }
+                let b = crate::dynamic::dense::lowered(&out).unwrap_or_else(|e| panic!("{at}: {}", e.msg));
+                let ckb = Checkpoint::open(&out).unwrap();
+                let shape = |d: &crate::dynamic::ModelDesc| d.mats.iter().map(|it| (it.members.clone(), it.rows, it.cols)).collect::<Vec<_>>();
+                assert!(shape(&a) == shape(&b) && a.small == b.small, "{at}: the save's lowered description is not the source's");
+                let v7 = crate::dynamic::stored(&out).unwrap();
+                let (ra, rb) = (|n: &str| cka.get(n).map(|(_, t)| t.shape[0] as usize), |n: &str| ckb.get(n).map(|(_, t)| t.shape[0] as usize));
+                for (k, it) in a.mats.iter().enumerate() {
+                    let what = format!("{at}: {}", it.members.join(" + "));
+                    let saved = crate::dynamic::held_as_saved(&a, k, &ra);
+                    assert_eq!(saved, crate::dynamic::held_as_saved(&b, k, &rb), "{what}: held as saved in one and packed in the other");
+                    if saved {
+                        let words =
+                            |ck: &Checkpoint, d: &crate::dynamic::ModelDesc| crate::weights::item_words_as(ck, &d.mats[k], &d.stored).map_err(|e| e.msg);
+                        if words(&cka, &a) != words(&ckb, &b) {
+                            differ.push(format!("{what}: its bf16 words"));
+                        }
+                        continue;
+                    }
+                    let x = crate::dynamic::host_pack(&cka, None, &a, k, layout).unwrap_or_else(|e| panic!("{what}: the source's: {}", e.msg));
+                    match crate::dynamic::host_pack(&ckb, v7.as_ref(), &b, k, layout) {
+                        Ok(y) => {
+                            let bytes = |p: &crate::weights::Packed| (p.rows, p.cols, format!("{:?}", p.words), [&p.data[..], &p.b1, &p.b2].concat());
+                            let (bx, by) = (bytes(&x), bytes(&y));
+                            if bx != by {
+                                let n = bx.3.iter().zip(&by.3).filter(|(p, q)| p != q).count() + bx.3.len().abs_diff(by.3.len());
+                                differ.push(format!("{what}: {} x {} where the source's is {} x {}, {n} of its bytes differ", by.0, by.1, bx.0, bx.1));
+                            }
+                            let first = it.members[0].trim_end_matches(".weight");
+                            let head = v7.as_ref().and_then(|(_, m)| m.get("packs")?.get(first)?.get("shape")?.as_u64s()?.first().copied());
+                            joined += head.is_some_and(|r| (r as usize) < it.rows) as usize;
+                        }
+                        Err(e) => differ.push(format!("{what}: not loaded: {}", e.msg)),
+                    }
+                }
+                // (the blocks of experts, each matrix as the loader packs it at a block level)
+                if layout != Layout::Tiered {
+                    let (db, _) = crate::runtime::describe::describe_dir(&out).unwrap();
+                    for (b, blk) in da.desc.blocks.iter().enumerate() {
+                        let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
+                        let (x, y) = (
+                            crate::dynamic::experts::host_mats(m, &da.blocks[b], &cka, layout, &da.stored())
+                                .unwrap_or_else(|e| panic!("{at}: block {b}: {}", e.msg)),
+                            crate::dynamic::experts::host_mats(m, &db.blocks[b], &ckb, layout, &db.stored()),
+                        );
+                        match y {
+                            Ok(y) if x == y => {}
+                            Ok(y) => differ.extend(x.iter().zip(&y).filter(|(p, q)| p != q).map(|(p, _)| format!("{at}: block {b}: {}", p.0))),
+                            Err(e) => differ.push(format!("{at}: block {b}'s experts not loaded: {}", e.msg)),
+                        }
+                    }
+                }
+                // (every tensor of the source: in the save as it is, an F32 one cast to bf16 where the plan says, or in one of its packs)
+                let m = crate::weights::v7_manifest(&out).unwrap().map(|x| x.1).or_else(|| crate::weights::lossless_manifest(&out).unwrap());
+                let packed: std::collections::HashSet<String> = m
+                    .iter()
+                    .flat_map(|m| m.get("packs").and_then(|p| p.as_object()).into_iter().flatten())
+                    .flat_map(|(_, e)| e.get("tensors").and_then(|t| t.as_array()).into_iter().flatten())
+                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                    .collect();
+                for n in cka.names() {
+                    let (ta, tb) = (&cka.get(n).unwrap().1, ckb.get(n).map(|x| x.1.clone()));
+                    match tb {
+                        None if packed.contains(n) => {}
+                        None => differ.push(format!("{at}: {n}: in no tensor and no pack of the save")),
+                        Some(tb) => {
+                            let (xa, xb) = (cka.read(n).unwrap(), ckb.read(n).unwrap());
+                            let want = match (ta.dtype.as_str(), tb.dtype.as_str()) {
+                                ("F32", "BF16") => {
+                                    xa.as_chunks::<4>().0.iter().flat_map(|x| crate::weights::bf16_bits(f32::from_le_bytes(*x)).to_le_bytes()).collect()
+                                }
+                                _ => xa,
+                            };
+                            if ta.shape != tb.shape || xb != want {
+                                differ
+                                    .push(format!("{at}: {n}: {} {:?} where the source's is {} {:?}, or other values", tb.dtype, tb.shape, ta.dtype, ta.shape));
+                            }
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&out);
+            }
+            let _ = std::fs::remove_dir_all(&src);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        // (every family of the row has its case here but Aion's)
+        let unseen: Vec<&str> = crate::runtime::describe::LAYERS.iter().copied().filter(|t| !types.iter().any(|x| x == t)).collect();
+        assert_eq!(unseen, ["aion_instruct"], "a family of the described layers' row with no case here");
+        assert!(differ.is_empty(), "saves that do not load as their sources:\n{}", differ.join("\n"));
+        // (LFM's two attention layers at each block level: q, k and v as saved, the gate and the zero rows joined to them)
+        assert_eq!(joined, 2 * 3, "the matrices read as a pack and the rows after it");
+        let refused = refused.iter().map(|r| r.replace(&root.display().to_string(), "ROOT")).collect::<Vec<_>>().join("\n");
+        println!("refused:\n{refused}");
+    }
 }

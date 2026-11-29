@@ -1127,7 +1127,7 @@ pub(crate) fn layer_tensors(d: &ModelDesc, l: usize) -> Vec<String> {
 /// Whether matrix `k` of `d` is held as saved (bf16), not packed: a table an operation reads by row (`Op::NgramRows`), or a shape the library does not pack
 /// (columns not a multiple of 16, or a member's rows, `rows_of` it where the checkpoint holds it, not a multiple of 64: a save keeps such a merge as its parts;
 /// an item padded with zero rows is one matrix of its own rows, whatever its members').
-fn held_as_saved(d: &ModelDesc, k: usize, rows_of: &dyn Fn(&str) -> Option<usize>) -> bool {
+pub(crate) fn held_as_saved(d: &ModelDesc, k: usize, rows_of: &dyn Fn(&str) -> Option<usize>) -> bool {
     let it = &d.mats[k];
     let padded = it.members.last().is_some_and(|m| m == crate::weights::ZERO_ROWS);
     !it.cols.is_multiple_of(16)
@@ -1405,11 +1405,66 @@ pub(crate) fn small_f32(d: &ModelDesc, i: usize) -> bool {
 }
 
 /// A saved directory's layout and manifest: a glyd-v7 one's, or a lossless glyd-v4 save's (the tiered layout); None: a Hub-format directory.
-fn stored(dir: &Path) -> Result<Option<(Layout, glyd_gpu::json::Value)>> {
+pub(crate) fn stored(dir: &Path) -> Result<Option<(Layout, glyd_gpu::json::Value)>> {
     Ok(match crate::weights::v7_manifest(dir)? {
         Some(x) => Some(x),
         None => crate::weights::lossless_manifest(dir)?.map(|m| (Layout::Tiered, m)),
     })
+}
+
+/// Matrix `k` of `d` packed on the host as `load_part` reads it whole from `ck` (`v7`: a saved directory's layout and manifest, `stored`'s): a save's packs
+/// as saved (under the first member's name where the save merged the members, else each member's), else packed here at `level` from the bf16 the
+/// checkpoint holds (a matrix its description says is stored quantized dequantised to bf16 first, `weights::item_words_as`), as any matrix a save holds
+/// as bf16 is.
+pub(crate) fn host_pack(
+    ck: &Checkpoint,
+    v7: Option<&(Layout, glyd_gpu::json::Value)>,
+    d: &ModelDesc,
+    k: usize,
+    level: Layout,
+) -> Result<crate::weights::Packed> {
+    let it = &d.mats[k];
+    let has = |k: &str| ck.get(&format!("{k}.glyd_data")).is_some();
+    let pack_rows =
+        |k: &str| -> usize { v7.and_then(|(_, m)| m.get("packs")?.get(k)?.get("shape")?.as_u64s()).and_then(|s| s.first().copied()).unwrap_or(0) as usize };
+    let each: Vec<&str> = it.members.iter().map(|m| m.trim_end_matches(".weight")).collect();
+    // (a pack under the first member's name of fewer rows than the item: the save's pack of the members its entry names, the item's first ones, and the
+    // rest kept as bf16 with the item's zero rows after them (an attention's own gate matrix after q, k and v, LFM's: rows the library does not pack
+    // alone, `pack::walk`): those packed here in the pack's layout and joined to it, `weights::read_v7_joined`)
+    if let Some((l, m)) = v7.filter(|_| has(each[0])) {
+        let head = pack_rows(each[0]);
+        let named: Vec<&str> = m
+            .get("packs")
+            .and_then(|p| p.get(each[0])?.get("tensors")?.as_array().map(|t| t.iter().filter_map(|x| x.get("name")?.as_str()).collect()))
+            .unwrap_or_default();
+        let n = named.len();
+        if head > 0
+            && head < it.rows
+            && n > 0
+            && n < it.members.len()
+            && named.iter().zip(&it.members).all(|(a, b)| a == b)
+            && !each[n..].iter().any(|k| has(k))
+        {
+            let rest = Item { members: it.members[n..].to_vec(), rows: it.rows - head, cols: it.cols };
+            let w = crate::weights::item_words_as(ck, &rest, &d.stored)?;
+            return crate::weights::read_v7_joined(ck, m, *l, each[0], head, &w, it.cols);
+        }
+    }
+    let parts: Vec<(&str, usize)> = if v7.is_none() {
+        Vec::new()
+    } else if has(each[0]) && (each.len() == 1 || !has(each[1])) {
+        vec![(each[0], it.rows)]
+    } else if each.iter().all(|k| has(k)) {
+        each.iter().map(|k| (*k, pack_rows(k))).collect()
+    } else {
+        Vec::new()
+    };
+    match v7 {
+        Some((Layout::Tiered, m)) if !parts.is_empty() => crate::weights::read_lossless_parts(ck, m, &parts, it.cols),
+        Some((l, m)) if !parts.is_empty() => crate::weights::read_v7(ck, m, *l, &parts, it.cols),
+        // (a matrix its description says is stored quantized: dequantised to bf16 here, then packed as any other, `weights::item_words_as`)
+        _ => crate::weights::pack_item_as(ck, it, level, &d.stored),
+    }
 }
 
 /// A matrix as `load_part`'s readers hand it on: packed on the host, or an FP8 one's bytes and scales as released (this GPU's `rows` of its `whole`), packed
@@ -1462,32 +1517,16 @@ fn load_part(
         }
     }
     let in_ram = |k: usize| layer_of[k].filter(|&l| placing.ram.in_ram(l));
-    let has = |k: &str| ck.get(&format!("{k}.glyd_data")).is_some();
-    let pack_rows = |k: &str| -> usize {
-        v7.as_ref().and_then(|(_, m)| m.get("packs")?.get(k)?.get("shape")?.as_u64s()).and_then(|s| s.first().copied()).unwrap_or(0) as usize
-    };
     let one = |k: usize| -> Result<crate::weights::Packed> {
-        let it = &d.mats[k];
-        let each: Vec<&str> = it.members.iter().map(|m| m.trim_end_matches(".weight")).collect();
-        let parts: Vec<(&str, usize)> = if v7.is_none() {
-            Vec::new()
-        } else if has(each[0]) && (each.len() == 1 || !has(each[1])) {
-            vec![(each[0], it.rows)]
-        } else if each.iter().all(|k| has(k)) {
-            each.iter().map(|k| (*k, pack_rows(k))).collect()
-        } else {
-            Vec::new()
-        };
-        match (&v7, slice(k)) {
-            (Some((Layout::Tiered, m)), _) if !parts.is_empty() => crate::weights::read_lossless_parts(&ck, m, &parts, it.cols),
-            (Some((l, m)), _) if !parts.is_empty() => crate::weights::read_v7(&ck, m, *l, &parts, it.cols),
-            (_, Some(t)) => {
+        match slice(k) {
+            // (a slice is of a Hub-format directory's matrix alone: `sl` is none for a saved one)
+            Some(t) => {
+                let it = &d.mats[k];
                 let (r0, rn) = t.rows(it.rows);
                 let w = crate::weights::item_words_as(&ck, it, &d.stored)?;
                 crate::weights::pack_words(&w[r0 * it.cols..(r0 + rn) * it.cols], rn, it.cols, level(k), &it.members.join(" + "))
             }
-            // (a matrix its description says is stored quantized: dequantised to bf16 here, then packed as any other, `weights::item_words_as`)
-            _ => crate::weights::pack_item_as(&ck, it, level(k), &d.stored),
+            None => host_pack(&ck, v7.as_ref(), &d, k, level(k)),
         }
     };
     let rows_of = |n: &str| ck.get(n).map(|(_, t)| t.shape[0] as usize);
