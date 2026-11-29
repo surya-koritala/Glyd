@@ -1144,6 +1144,10 @@ fn block_head<L: Lowered>(d: &Described, eos: Vec<i64>, max_pos: usize, blocks: 
         return err(format!("{what}: the description names no draft head"));
     };
     let ds = h.dspark.as_ref().ok_or_else(|| Error(format!("{what}: no DSpark form")))?;
+    // (a drafter whose targets are read after their layers, ERNIE's: the model runs without it, and drafting with it is refused here, by name)
+    if ds.after {
+        return err(format!("{what}: {}", crate::runtime::kinds::DSpark::AFTER_NOT_RUN));
+    }
     if ds.block < 2 || ds.block > super::VERIFY_ROWS || ds.targets.is_empty() || ds.markov_rank == 0 {
         return err(format!(
             "{what}: a block of {} tokens over {} target layers, a Markov rank of {}: blocks of 2 to {} and some of each",

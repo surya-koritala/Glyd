@@ -53,6 +53,13 @@ pub enum Family {
     /// packed 4-bit codes, two stored forms the dense loader dequantises to bf16 as it reads them, by the scales the description names
     /// (`weights::item_words_as`), and then packs at the plan's level; its draft layers are not read.
     Layers,
+    /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
+    /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
+    /// layers cut over several, every expert of a stage on its GPU: no form of the expert cache holds the latent block's bf16 experts yet, and the
+    /// loader refuses a caching in words. Its DSpark drafter (`model.mtp.`, its targets read after their layers) is described and not loaded: the model
+    /// runs without it, and drafting with it is refused by name (`dynamic::lower::draft_head`, `dynamic::head::tap`). The packer saves no level of it: its
+    /// penguin is the release's own files, read as stored.
+    Ernie,
 }
 
 /// One family's row.
@@ -223,7 +230,7 @@ const HB: &[&str] = &["hummingbird"];
 /// else as released (src/dynamic/experts.rs `pack_into_host`).
 const FP4_PACKS: &[u32] = &[glyd_gpu::pack::FP4R_TAG, glyd_gpu::pack::FP4_TAG];
 
-pub static TABLE: [Support; 12] = [
+pub static TABLE: [Support; 13] = [
     Support {
         family: Family::Qwen3,
         name: "plain dense",
@@ -416,6 +423,22 @@ pub static TABLE: [Support; 12] = [
         saves: Some(SAVED),
         // (nothing of its own: the description and the dense lowering are the whole reading, the dense loader the engine)
         lossy: Some(Lossy { kind: Kind::Qwen3, chunk: LOSSY_CHUNK, page: 1, draft: 0, pack: None, reads: described, lossless_experts: true }),
+    },
+    Support {
+        family: Family::Ernie,
+        name: "ERNIE 5.5",
+        levels: PENGUIN,
+        hummingbird_packed_only: false,
+        default_ctx: Some(DEFAULT_CTX),
+        max_ctx: None,
+        // (its loader loads a stage of its layers: src/dynamic/ernie.rs `stage`, the streams handed over between stages)
+        split_levels: PENGUIN,
+        // (none: its loader refuses the expert cache in words)
+        experts_in_ram_levels: NONE,
+        drafts: false,
+        route: Route { sizing: Sizing::Dynamic, ..ONE_GPU },
+        saves: None,
+        lossy: None,
     },
 ];
 
@@ -728,6 +751,29 @@ mod tests {
         assert_eq!((r.split_levels, r.experts_in_ram_levels, r.route.expert_cache, r.route.sizing), (PENGUIN, PENGUIN, ExpertCache::Release, Sizing::Dynamic));
         assert_eq!(crate::dynamic::split::family(&v), Some("DeepSeek-V4.1"), "opened by the dynamic route from its release's directory");
         let d = crate::runtime::describe::describe(&serde_json::from_str(&v).unwrap()).unwrap();
+        assert!(crate::dynamic::split::loader(&d).is_ok());
+    }
+
+    /// ERNIE 5.5 (`ernie5_5_moe`, its release's config with its DSpark drafter) is a family of its own: penguin on the dynamic route, its layers cut over
+    /// GPUs, every expert on them (no expert cache: its loader refuses one in words), no level saved by the packer; opened by its own lowering's loader,
+    /// the drafter described and not run.
+    #[test]
+    fn ernie_runs_on_the_dynamic_route() {
+        let h: Value = json::parse(&fixture("headers/ERNIE-5.5-Flash-Preview-BF16.json")).unwrap();
+        let v = h.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(v, "e").unwrap(), Family::Ernie);
+        let (model, name) = ("baidu/ERNIE-5.5-Flash-Preview-BF16", "ERNIE-5.5-Flash-Preview-BF16");
+        assert!(check(v, model, name, "penguin").is_ok());
+        for level in ["kestrel", "linnet", "wren", "hummingbird"] {
+            let r = check(v, model, name, level).unwrap_err();
+            assert_eq!(r.what, format!("{name} (ERNIE 5.5) runs at the penguin level in this engine, not {level}"), "{r:?}");
+        }
+        let r = row(Family::Ernie);
+        assert_eq!((r.split_levels, r.experts_in_ram_levels, r.route.expert_cache, r.route.sizing), (PENGUIN, NONE, ExpertCache::None, Sizing::Dynamic));
+        assert!(r.saves.is_none() && r.lossy.is_none() && !r.drafts && r.route.across == Across::No);
+        assert_eq!(crate::dynamic::split::family(v), Some("ERNIE 5.5"), "opened by the dynamic route from its release's directory");
+        let d = crate::runtime::describe::describe(&serde_json::from_str(v).unwrap()).unwrap();
+        assert!(d.desc.mtp.first().is_some_and(|h| h.dspark.as_ref().is_some_and(|x| x.after)));
         assert!(crate::dynamic::split::loader(&d).is_ok());
     }
 

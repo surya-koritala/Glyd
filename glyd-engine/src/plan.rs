@@ -8405,6 +8405,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(qdir.parent().unwrap());
     }
 
+    /// ERNIE 5.5 as released, by its recorded header (bf16: no stored form), planned as `fit` plans it from its files' headers, its DSpark drafter left
+    /// (`sizes::Part::Mtp`: `model.mtp.`): the files hold 599.6 GB, the model without the drafter's 40.0 GB is 559.6 GB of bf16, and penguin holds it in
+    /// 403.2 GB (375.5 GiB, 11.5 bits a weight), its only level. `fit` plans it on a machine of eight H100s, its 43 layers cut into stages over seven of
+    /// them, every expert on the GPUs, at the row's 8,192 tokens of context; one GPU of 16, 24 or 80 GB holds no level (the row keeps no expert in the
+    /// computer's memory: its loader takes no expert cache).
+    #[test]
+    fn ernie_as_released_is_planned_from_its_header() {
+        let name = "ERNIE-5.5-Flash-Preview-BF16";
+        let (text, table) = recorded_release(name);
+        let nl = mc(&text).num("num_hidden_layers").unwrap();
+        let drafter = |r: &&crate::sizes::Row| crate::sizes::classify(&r.name, nl) == crate::sizes::Part::Mtp;
+        assert!(table.rows.iter().filter(drafter).all(|r| r.name.starts_with("model.mtp.")));
+        assert!(table.rows.iter().all(|r| matches!(r.dtype.as_str(), "BF16" | "F32")), "bf16 as released, its small tensors fp32");
+        let files: u64 = table.rows.iter().map(|r| r.bytes).sum();
+        let draft: u64 = table.rows.iter().filter(drafter).map(|r| r.bytes).sum();
+        assert_eq!((nl, files, files - draft), (43, 599_573_371_912, 559_608_086_636));
+        let dir = model_dir("ernie-release", name, &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        for (machine, free) in [("rtx4080s", "15.2"), ("rtx4090", "23.0"), ("a100-80g", "79.0"), ("h100", "79.0")] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert!(plan.chosen.is_none() && plan.options.len() == 1 && plan.options[0].level == "penguin", "{machine}: {plan:?}");
+            let want = format!("{name} needs about 375.6 GiB of GPU memory at penguin, and the 1 GPU here have {free} GiB free");
+            assert_eq!(plan.options[0].why.as_deref(), Some(want.as_str()), "{machine}");
+        }
+        let f = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "8xh100"])).unwrap();
+        let lp = f.plan.chosen.as_ref().and_then(|c| c.load.clone()).unwrap_or_else(|| panic!("{:?}", f.refusal));
+        let sp = lp.spread.as_ref().unwrap();
+        assert_eq!((lp.kind, lp.family, lp.level, lp.context, lp.weights, lp.experts), (Kind::Dynamic, "ERNIE 5.5", "penguin", 8192, 403_158_778_464, None));
+        assert_eq!((&sp.cuts[..], &sp.devices[..], sp.host_bytes, sp.across), (&[7, 13, 19, 25, 31, 37][..], &[0, 1, 2, 3, 4, 5, 6][..], 0, false));
+        assert!(lp.gpu_total() <= lp.free, "{lp:?}");
+        let t = super::text(name, &f.shape, &f.machine, &f.plan);
+        assert!(t.contains("Plan: penguin (11.5 bits) · split over GPUs 0, 1, 2, 3, 4, 5, 6 · 8192 tokens of context"), "{t}");
+        assert!(
+            t.contains("375.5 GiB of weights on the GPU") && t.contains("stages from layer [0, 7, 13, 19, 25, 31, 37] on GPUs [0, 1, 2, 3, 4, 5, 6]"),
+            "{t}"
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     /// The dynamic route reads a family's row, never its name: a row of another name with GLM-5.3-Flash's fields plans GLM-5.3-Flash's checkpoint as its own
     /// row does, on every machine; a row that says no expert cache is refused where the cache was the plan; and a name the table has no row for is refused.
     #[test]
