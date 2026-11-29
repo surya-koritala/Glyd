@@ -5321,7 +5321,7 @@ fn mistral_large_as_released_in_fp8_is_its_weights_on_the_reference() {
 
 /// An FP8 matrix with a byte's power-of-two scale (U8: 2^(s - 127), here 1/8 to 1/2) a run of 32 columns of a row under the name `scales`, as `twins`
 /// stores one; a row's last run short where its columns do not divide.
-fn fp8_runs(n: &str, scales: &str, shape: &[usize], next: &mut dyn FnMut() -> u64) -> (Vec<Written>, Vec<f32>) {
+pub(crate) fn fp8_runs(n: &str, scales: &str, shape: &[usize], next: &mut dyn FnMut() -> u64) -> (Vec<Written>, Vec<f32>) {
     let (rows, cols) = (shape[0], shape[1]);
     let runs = cols.div_ceil(32);
     let q = small_codes(next, rows * cols);
@@ -5333,7 +5333,7 @@ fn fp8_runs(n: &str, scales: &str, shape: &[usize], next: &mut dyn FnMut() -> u6
 /// An NVFP4 matrix as `twins` stores one: 4-bit codes two a byte along a row, the even column in the low four bits (`codes`), an E4M3 scale from 1 to
 /// 7.5 a run of 16 (`scales`), and the scales' own scale, a power of two (`global`, a scalar); each weight its code's E2M1 value times its run's scale
 /// over that scale, here in f64, which bf16 holds.
-fn nvfp4_runs(codes: &str, scales: &str, global: &str, shape: &[usize], next: &mut dyn FnMut() -> u64) -> (Vec<Written>, Vec<f32>) {
+pub(crate) fn nvfp4_runs(codes: &str, scales: &str, global: &str, shape: &[usize], next: &mut dyn FnMut() -> u64) -> (Vec<Written>, Vec<f32>) {
     let (rows, cols) = (shape[0], shape[1]);
     assert_eq!(cols % 16, 0, "{codes}");
     let packed: Vec<u8> = (0..rows * cols / 2).map(|_| next() as u8).collect();

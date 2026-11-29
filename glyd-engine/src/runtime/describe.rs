@@ -5,9 +5,9 @@
 //! (`nemotron_h`), LFM3 (`lfm3`), Ling 3 (`bailing_hybrid`: described, its layers lowered to the executor and its random model a case of the
 //! checks; its release is in no row of what the engine runs yet), ERNIE 5.5 (`ernie5_5_moe`: described, its layers lowered to the executor and its
 //! random model a case of the checks; its drafter is not run yet), Hy4 Flash (`hy_v4_flash`: described, not run yet), Mistral Large
-//! (`mistral_large4_text`) and MiniMax M3 (`minimax_m3_vl`) (each described, its layers lowered to the executor and its random model a case of the
-//! checks; its release is in no row of what the engine runs yet), and the Llama-style standard architectures (Llama, Mistral, Qwen2, Qwen3). Weight
-//! maps name the released tensors,
+//! (`mistral_large4_text`: described, its layers lowered to the executor and its random model a case of the checks; its release is in no row of what
+//! the engine runs yet), MiniMax M3 (`minimax_m3_vl`: a family of described layers, its release read by the dense loader in its stored forms), and the
+//! Llama-style standard architectures (Llama, Mistral, Qwen2, Qwen3). Weight maps name the released tensors,
 //! through the tables of their naming convention (`names`); a format detail such as Kimi-K3's MXFP4 experts (`.weight_packed` for
 //! `.weight`) is the loader's. The config comes parsed once (`config::ModelConfig`).
 //!
@@ -515,8 +515,9 @@ fn shape_roles(shapes: &mut std::collections::BTreeMap<String, Vec<usize>>, r: &
 pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 
 /// The model types of the families whose description is the whole of them (`support::Family::Layers`): each has a builder here whose blocks the dense
-/// lowering takes, and nothing else of its own in the engine. A new family of that kind adds its builder and its model type to this list.
-pub const LAYERS: &[&str] = &["domynedge", "granite_swa", "mellum", "aion_instruct", "lfm3", "mimo_v2"];
+/// lowering takes, and nothing else of its own in the engine. A new family of that kind adds its builder and its model type to this list (a wrapper's
+/// where its text model names none: MiniMax M3's `minimax_m3_vl`).
+pub const LAYERS: &[&str] = &["domynedge", "granite_swa", "mellum", "aion_instruct", "lfm3", "mimo_v2", "minimax_m3_vl"];
 
 /// The description of the model whose `config.json` is `cfg`.
 pub fn describe(cfg: &Value) -> Result<Described> {
@@ -1851,8 +1852,9 @@ fn minimax_quant(q: &Value, mt: &str) -> Result<MinimaxQuant> {
 /// scale a run of 32 (`X.weight_scale_inv`); the routed experts NVFP4, `X.weight_packed` the codes, `X.weight_scale` their runs' scales and, the scales' own
 /// scale, `X.weight_global_scale`; the routers fp32, the norms, the embedding and the head bf16. The CPU reference reads both formats by the
 /// tensors the description names (`Described::stored`, `formats::Stored`: the block [1, 32] from the scales' shape, `formats::nvfp4`); the dense
-/// lowering hands them to its loader (`ModelDesc::stored`), which no GPU has run on a release, and the resident block of experts does not read the
-/// release's fp32 routers. The blocks are not square, so `fp8_block` says none.
+/// lowering hands them to its loader (`ModelDesc::stored`), which dequantises each to bf16 as it reads it, and the block of experts takes the release's
+/// fp32 routers rounded to bf16 (`experts::router_bf16`, as the release's serving code holds them by default). No GPU has run a release. The blocks
+/// are not square, so `fp8_block` says none.
 /// Left unread, by name: the vision tower, its projector and the patch merger (`vision_config` and the wrapper's keys of the image's path;
 /// `names::MINIMAX`), and the release's draft model, which is a checkpoint of its own beside this one (`dspark/`).
 fn minimax_m3(c: &ModelConfig) -> Result<Described> {

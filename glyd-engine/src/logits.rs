@@ -2297,7 +2297,7 @@ pub fn mimo_released_draw(out: &Path, seed: u64) -> Result<()> {
 /// decode steps, and its long prompt from its 25th token on; `kindcheck`'s prompt from its 25th row and its steps), and one layer attending to
 /// everything; the first layer's feed-forward a dense MLP of 512, the others' 8 experts of 128, the best one by sigmoid scores with a choice bias (fp32),
 /// its score divided by itself and times 2, beside a shared expert; every MLP the gpt-oss SwiGLU at 1.702 and a limit of 7): the family's case, no
-/// release's. Every matrix is bf16: the release's FP8 products and NVFP4 experts are stored forms, not this case's. Its head is drawn at half a head's
+/// release's. Every matrix is bf16: the release's FP8 products, NVFP4 experts and fp32 routers are `minimax-released`'s. Its head is drawn at half a head's
 /// width (the manifest's `head`), and its norms' weights about 0 (`norm_plus`).
 ///
 /// The seed is the best of 120 tried (0x2026_1128_0000_0400 and the 119 after it), one of the 3 whose routers and index heads are all past
@@ -2318,6 +2318,88 @@ pub const MINIMAX_SEED: u64 = 0x2026_1128_0000_0411;
 /// `minimax_random` drawn from `seed` (not 0).
 pub fn minimax_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/minimax_tiny_manifest.json"), out, seed, true, "MiniMax model")
+}
+
+/// MiniMax M3's `quantization_config` as its release gives it, for a model of the config `cfg`'s layers: its products FP8 with a byte's power-of-two
+/// scale a run of 32 (mxfp8, blocks of [1, 32]), its routed experts NVFP4 (nvfp4-pack-quantized, runs of 16), and left out the sparse layers' routers,
+/// the head, the embedding and the image path's modules.
+pub fn minimax_quant(cfg: &Value) -> Value {
+    let t = &cfg["text_config"];
+    let layers = t["num_hidden_layers"].as_u64().unwrap_or(0) as usize;
+    let sparse = |l: usize| t["moe_layer_freq"].as_array().is_none_or(|f| f.get(l).and_then(Value::as_u64).is_some_and(|x| x != 0));
+    let mut ignored: Vec<String> = (0..layers).filter(|&l| sparse(l)).map(|l| format!("language_model.model.layers.{l}.block_sparse_moe.gate")).collect();
+    ignored.extend(["lm_head", "model.embed_tokens", "multi_modal_projector", "patch_merge_mlp", "vision_tower"].map(String::from));
+    json!({"quant_method": "mxfp8", "activation_scheme": "dynamic", "weight_block_size": [1, 32], "group_size": 16, "moe_quant_algo": "NVFP4",
+        "moe_quant_format": "nvfp4-pack-quantized", "ignored_layers": ignored})
+}
+
+/// MiniMax's small model as the family releases it (the `minimax-released` case): `minimax_random`'s manifest drawn by the same rules from a seed of its
+/// own, each matrix its description names scales for then written in the release's stored form, under the release's names, its config the release's
+/// `quantization_config` (`minimax_quant`). Every product (the attention's q, k, v and o, the indexer's two, the dense MLP's and the shared expert's
+/// three) is FP8 with a byte's power-of-two scale a run of 32 columns of a row under `X.weight_scale_inv` (`formats::mxfp8_encode`); every routed
+/// expert's matrix NVFP4: its codes `X.weight_packed`, an E4M3 scale a run of 16 `X.weight_scale`, the scales' own scale `X.weight_global_scale` (a
+/// power of two here, so every weight is one bf16 holds: `formats::nvfp4_encode`) and the activations' `X.input_global_scale` beside them, which no
+/// reader of the weights takes; the routers fp32 (`gate.weight`), as the choice biases are. The weights are so the nearest codes to the draw's, not its
+/// bits: the case's reference reads the stored forms by the description (`model::described_source`), as its loader does (the routers widened from the
+/// draw's bf16, so that the loader's bf16 of them, `experts::router_bf16`, is the reference's fp32 exactly).
+///
+/// The case is held on its routers' choices and its index heads' picks, as `minimax` is (`Case::on_choices`), and its seed is the one of 200 tried
+/// whose routers and index heads are past `kindcheck::NEAR` from a tie on every row the fixture holds, if barely: its least gaps there are 1.005e-2 and
+/// 1.29e-2 (`minimax_releaseds_draw_is_far_from_a_tie_on_the_rows_it_holds`).
+pub fn minimax_released_random(out: &Path) -> Result<()> {
+    minimax_released_draw(out, MINIMAX_RELEASED_SEED)
+}
+
+/// The seed of `minimax_released_random`'s draw.
+pub const MINIMAX_RELEASED_SEED: u64 = 0x2026_1128_0000_05be;
+
+/// `minimax_released_random` drawn from `seed` (not 0).
+pub fn minimax_released_draw(out: &Path, seed: u64) -> Result<()> {
+    minimax_draw(out, seed)?;
+    let path = out.join("config.json");
+    let mut cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(&path))?).map_err(|e| Error(e.to_string()))?;
+    cfg["quantization_config"] = minimax_quant(&cfg);
+    let d = crate::runtime::describe::describe(&cfg)?;
+    let st = d.stored();
+    let ck = glyd_gpu::safetensors::Checkpoint::open(out).map_err(|e| Error(e.to_string()))?;
+    let mut tensors: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
+    let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    for name in ck.names() {
+        let (t, bytes) = (ck.get(name).map(|x| x.1.clone()).ok_or_else(|| Error(format!("no tensor {name}")))?, io(ck.read(name))?);
+        let dtype = match t.dtype.as_str() {
+            "BF16" => "BF16",
+            "F32" => "F32",
+            other => return err(format!("{name}: {other}, where MiniMax's small model holds bf16 and fp32")),
+        };
+        let v: Vec<f32> = bytes.chunks_exact(2).map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect();
+        let packed = name.strip_suffix(".weight").map(|s| format!("{s}.weight_packed"));
+        match (dtype, &t.shape[..], packed.filter(|p| st.scales.contains_key(p))) {
+            // (a routed expert's matrix: NVFP4 under the release's four names)
+            ("BF16", &[rows, cols], Some(p)) => {
+                let stem = &p[..p.len() - ".weight_packed".len()];
+                let (codes, scales, global) = crate::formats::nvfp4_encode(&v, rows as usize, cols as usize)?;
+                tensors.push((p.clone(), "U8", vec![rows, cols / 2], codes));
+                tensors.push((st.scales[&p].clone(), "F8_E4M3", vec![rows, cols / 16], scales));
+                tensors.push((format!("{stem}.weight_global_scale"), "F32", vec![], f32s(&[global])));
+                tensors.push((format!("{stem}.input_global_scale"), "F32", vec![], f32s(&[1.0])));
+            }
+            // (a product: FP8 with a byte's power of two a run of 32)
+            ("BF16", &[rows, cols], None) if st.scales.contains_key(name) => {
+                let (codes, scales) = crate::formats::mxfp8_encode(&v, rows as usize, cols as usize)?;
+                tensors.push((name.to_string(), "F8_E4M3", t.shape.clone(), codes));
+                tensors.push((st.scales[name].clone(), "U8", vec![rows, cols.div_ceil(32)], scales));
+            }
+            // (a router: fp32, the draw's bf16 widened)
+            ("BF16", _, None) if name.ends_with(".block_sparse_moe.gate.weight") => tensors.push((name.to_string(), "F32", t.shape.clone(), f32s(&v))),
+            _ => tensors.push((name.to_string(), dtype, t.shape.clone(), bytes)),
+        }
+    }
+    drop(ck);
+    io(std::fs::write(&path, cfg.to_string()))?;
+    let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), &b[..])).collect();
+    crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "pt".to_string())], &refs)?;
+    println!("{}: as released, {} tensors, {:.0} MB", out.display(), tensors.len(), tensors.iter().map(|t| t.3.len()).sum::<usize>() as f64 / 1e6);
+    Ok(())
 }
 
 /// Ling's small model (six layers in groups of three: two of the Kimi delta attention, two heads of 128 with each of q, k and v through its own convolution
@@ -3185,6 +3267,17 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             // (its routers take 1 expert of 8 by sigmoid scores and its index heads the best blocks of those a query sees: near ties, which a bf16 engine
             // takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "minimax-released",
+            family: "MiniMax as released (products FP8 with a byte's scale a run of 32, experts NVFP4, routers fp32: read by the description's scales)",
+            weights: Weights::Random(minimax_released_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (as minimax's: its routers' and index heads' choices are near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -4802,6 +4895,42 @@ mod tests {
         let all = base.picked.iter().flatten().filter(|r| r.gap.is_finite()).count();
         let near = base.picked.iter().flatten().filter(|r| r.gap < crate::dynamic::kindcheck::NEAR).count();
         println!("minimax: on the rows its fixture holds, the least router gap {router:.2e} and the least index head's {pick:.2e} ({picked} picks); on all its rows {all} picks, {near} of them nearer a tie than {:e}", crate::dynamic::kindcheck::NEAR);
+    }
+
+    /// MiniMax's released case is held on its routers' choices and its index heads' picks, as `minimax` is, and its draw does not lean on that for the
+    /// rows its fixture holds: on each of them each of its three routers' gap between the expert chosen and the first left out, and each of its six index
+    /// heads' gap between the last block kept by its score and the first left out (a row that sees no more blocks than are kept has none), is past
+    /// `kindcheck::NEAR` of its largest score. Its seed is the one of 200 tried (0x2026_1128_0000_0500 and the 199 after it) that is: the release's stored
+    /// forms (its experts' NVFP4 above all) move the scores the bf16 draw's seed was chosen by, and its least gaps on those rows, 1.005e-2 and 1.29e-2,
+    /// are near the threshold. And the case picks: every decode token and the long prompt's last are past the blocks kept.
+    #[test]
+    fn minimax_releaseds_draw_is_far_from_a_tie_on_the_rows_it_holds() {
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/minimax-released.json.gz")).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-minimax-released-margin-{}", std::process::id()));
+        minimax_released_random(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let held = fx.prompt.len() + fx.decode.len();
+        assert_eq!((base.routed.len(), base.picked.len()), (3, 6));
+        let rows = |len: usize| (fx.prompt.len() - 1..held).chain([len - 1]);
+        let (mut router, mut pick, mut picked) = (f32::INFINITY, f32::INFINITY, 0);
+        for (l, r) in base.routed.iter().enumerate() {
+            assert_eq!(r.len(), held + fx.long.len(), "block {l}");
+            for i in rows(r.len()) {
+                assert!(r[i].gap > crate::dynamic::kindcheck::NEAR, "block {l}, token {i}: a router's gap of {:.2e}", r[i].gap);
+                router = router.min(r[i].gap);
+            }
+        }
+        for (l, r) in base.picked.iter().enumerate() {
+            for i in rows(r.len()) {
+                assert!(r[i].gap > crate::dynamic::kindcheck::NEAR, "index head {l}, token {i}: a gap of {:.2e}", r[i].gap);
+                if r[i].gap.is_finite() {
+                    (pick, picked) = (pick.min(r[i].gap), picked + 1);
+                }
+            }
+        }
+        assert_eq!(picked, 6 * (fx.decode.len() + 1));
+        println!("minimax-released: on the rows its fixture holds, the least router gap {router:.3e} and the least index head's {pick:.3e} ({picked} picks)");
     }
 
     /// A block-max indexer's pick that is not the reference's own is judged by the reference's scoring of the blocks on the engine's own index query and keys
@@ -6687,7 +6816,9 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "mimo" | "mimo-released" | "minimax" => crate::dynamic::dense::load(dir, o)?,
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "mimo" | "mimo-released" | "minimax" | "minimax-released" => {
+            crate::dynamic::dense::load(dir, o)?
+        }
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
         "glm-dsa" | "glm-dsa-f8" | "ling" | "mistral" => crate::dynamic::glm::load_plain(dir, o)?,
@@ -6779,6 +6910,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "mimo" => mimo_random(dir),
         "mimo-released" => mimo_released_random(dir),
         "minimax" => minimax_random(dir),
+        "minimax-released" => minimax_released_random(dir),
         "ling" => ling_random(dir),
         "mistral" => mistral_random(dir),
         "hunyuan" => hunyuan_random(dir),
