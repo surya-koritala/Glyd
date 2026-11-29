@@ -357,6 +357,18 @@ impl Hub {
         r.body_mut().with_config().limit(16 << 20).read_to_string().map_err(net)
     }
 
+    /// The text of `remote`'s root index (`model.safetensors.index.json`) where its checkpoint may be sharded into folders of the repo: the index is at the
+    /// top and a safetensors file is in a folder (Cosmos3-Edge's `transformer/` and `vision_encoder/`). None, and nothing read, otherwise: a repo whose
+    /// checkpoint is at its top is read as it always was.
+    pub fn folder_index(&self, remote: &Remote) -> Res<Option<String>> {
+        let index = glyd_gpu::safetensors::INDEX_NAMES[0];
+        let top = remote.files.iter().any(|e| e.path == index);
+        if !top || !remote.files.iter().any(|e| e.path.ends_with(".safetensors") && e.path.contains('/')) {
+            return Ok(None);
+        }
+        self.text(&remote.repo, &remote.commit, index).map(Some)
+    }
+
     /// Whose token this is (the Hub's `whoami`), or Denied where it is not accepted.
     pub fn whoami(&self) -> Res<String> {
         let v = self.json(&format!("{}/api/whoami-v2", self.endpoint))?;
@@ -652,7 +664,7 @@ impl Hub {
     /// shape: the shape it keeps, the same or fewer rows, which are the first ones), into `out` as one model.safetensors (each tensor in pieces of the ranges' size, by
     /// the threads). The tensors and bytes it holds.
     pub fn slice(&self, remote: &Remote, keep: &dyn Fn(&str, &[u64]) -> Option<Vec<u64>>, out: &Path, progress: &dyn Fn(u64, u64)) -> Res<(usize, u64)> {
-        let files: Vec<&Entry> = remote.files.iter().filter(|e| e.path.ends_with(".safetensors") && !e.path.contains('/')).collect();
+        let files = shards(remote, self.folder_index(remote)?.as_deref(), &|_| true)?;
         // (file, name, dtype, shape, its bytes' place in the file, their length)
         let mut ts: Vec<(usize, String, String, Vec<u64>, u64, u64)> = Vec::new();
         for (fi, e) in files.iter().enumerate() {
@@ -866,9 +878,48 @@ pub fn slice_cmd(a: &crate::args::Args) -> crate::ffi::Result<()> {
     Ok(())
 }
 
+/// A checkpoint's index (its text, `model.safetensors.index.json`): each shard its weight map names, in the order first named, with the tensors it names in
+/// it. A shard that is not a path under the repo (`glyd_gpu::safetensors::shard_path`: `..`, a root, an empty part) is refused.
+pub fn index_shards(index: &str) -> Res<Vec<(String, Vec<String>)>> {
+    let v = glyd_gpu::json::parse(index).map_err(|e| other(format!("the checkpoint's index: {e}")))?;
+    let map = v.get("weight_map").and_then(Value::as_object).ok_or_else(|| other("the checkpoint's index has no weight_map"))?;
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for (name, f) in map {
+        let Some(f) = f.as_str().and_then(glyd_gpu::safetensors::shard_path) else {
+            return Err(other(format!("the checkpoint's index names {name}'s shard {}, which is not a file under the repo", glyd_gpu::json::to_compact(f))));
+        };
+        match out.iter_mut().find(|(s, _)| s == f) {
+            Some((_, t)) => t.push(name.clone()),
+            None => out.push((f.to_string(), vec![name.clone()])),
+        }
+    }
+    Ok(out)
+}
+
+/// The safetensors files of `remote` its checkpoint is in: those at its top, as the engine has always read them, and the shards in folders that its root
+/// index (`index`, the text `Hub::folder_index` gave) names, those of them `keep` takes (by the tensors the index names in each). A shard the index names
+/// that the Hub does not list is refused.
+pub fn shards<'a>(remote: &'a Remote, index: Option<&str>, keep: &dyn Fn(&[String]) -> bool) -> Res<Vec<&'a Entry>> {
+    let mut out: Vec<&Entry> = remote.files.iter().filter(|e| e.path.ends_with(".safetensors") && !e.path.contains('/')).collect();
+    for (s, tensors) in index.map(index_shards).transpose()?.unwrap_or_default() {
+        if !s.contains('/') || !keep(&tensors) {
+            continue;
+        }
+        let e = remote.files.iter().find(|e| e.path == s);
+        out.push(e.ok_or_else(|| other(format!("{}: its index names the shard {s}, which the Hub does not list", remote.repo)))?);
+    }
+    Ok(out)
+}
+
 /// The files of a repo this engine reads: the checkpoint's safetensors at the top (the other copies in folders, and Mistral's consolidated one where both are there), and the small files
 /// at the top (config, index, tokenizer, chat template, generation config).
 pub fn wanted(remote: &Remote) -> Vec<Entry> {
+    wanted_reading(remote, &[])
+}
+
+/// `wanted`, and of the shards in folders a root index names (`folders`: `shards` of the repo's `Hub::folder_index`), those given: Cosmos3-Edge's shards
+/// that hold a tensor its description reads (`folder_shards`).
+pub fn wanted_reading(remote: &Remote, folders: &[&Entry]) -> Vec<Entry> {
     let st: Vec<&Entry> = remote.files.iter().filter(|e| e.path.ends_with(".safetensors") && !e.path.contains('/')).collect();
     let all_consolidated = st.iter().all(|e| e.path.starts_with("consolidated"));
     remote
@@ -876,7 +927,8 @@ pub fn wanted(remote: &Remote) -> Vec<Entry> {
         .iter()
         .filter(|e| {
             let top = !e.path.contains('/');
-            let weight = e.path.ends_with(".safetensors") && top && (all_consolidated || !e.path.starts_with("consolidated"));
+            let weight = e.path.ends_with(".safetensors")
+                && ((top && (all_consolidated || !e.path.starts_with("consolidated"))) || folders.iter().any(|f| f.path == e.path));
             let small = top
                 && !e.path.ends_with(".safetensors")
                 && (e.path.ends_with(".json")

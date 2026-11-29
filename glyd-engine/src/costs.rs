@@ -91,7 +91,8 @@ impl Found {
                 }
             }
             (None, Some((hub, r))) => {
-                for e in r.files.iter().filter(|e| e.path.ends_with(".safetensors") && !e.path.contains('/')) {
+                // (the files at the top, and the shards in folders a root index names: `hub::shards`)
+                for e in crate::hub::shards(r, hub.folder_index(r).ok()?.as_deref(), &|_| true).ok()? {
                     let (h, _) = hub.header(r, e).ok()?;
                     for (name, _, _, a, b) in h {
                         t.insert(name, b.saturating_sub(a));

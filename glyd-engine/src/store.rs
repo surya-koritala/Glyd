@@ -110,7 +110,20 @@ pub fn hub_plan_as(model: &str, ui: &RefCell<Ui>, exact: bool) -> Done<(Hub, Rem
         Err(HubError::Denied(_)) => return Err(hub_refusal(model)),
         Err(e) => return Err(Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection and run this again")),
     };
-    let wanted = hub::wanted(&remote);
+    let cannot = |e: HubError| match e {
+        HubError::Denied(_) => hub_refusal(model),
+        e => Refusal::new(
+            format!("cannot read {model}'s index of its shards from the Hugging Face Hub ({e})"),
+            "Check the network connection and run this again",
+        ),
+    };
+    let wanted = match hub.folder_index(&remote).map_err(cannot)? {
+        None => hub::wanted(&remote),
+        Some(index) => {
+            let config = hub.text(model, &remote.commit, "config.json").ok();
+            hub::wanted_reading(&remote, &folder_shards(&remote, &index, config.as_deref()).map_err(cannot)?)
+        }
+    };
     let weights: u64 = wanted.iter().filter(|e| e.path.ends_with(".safetensors")).map(|e| e.size).sum();
     if weights == 0 {
         return Err(Refusal::unsupported(
@@ -123,6 +136,16 @@ pub fn hub_plan_as(model: &str, ui: &RefCell<Ui>, exact: bool) -> Done<(Hub, Rem
         return Err(r);
     }
     Ok((hub, remote, wanted))
+}
+
+/// Of the shards in folders that `remote`'s root index (`index`, its text: `Hub::folder_index`) names, those a download takes: each that holds a tensor the
+/// model's description reads (its config.json's text, `config`). Cosmos3-Edge's two shards of `transformer/` hold its text model, and its generator's
+/// tensors beside it, which are downloaded with them (a shard is fetched whole); its vision encoder's shard holds the tower alone and is left. A model no
+/// description builder takes (or no config) takes every shard its index names.
+pub fn folder_shards<'a>(remote: &'a Remote, index: &str, config: Option<&str>) -> std::result::Result<Vec<&'a Entry>, HubError> {
+    let reads = config.and_then(|c| serde_json::from_str(c).ok()).and_then(|c| crate::runtime::describe::describe(&c).ok()).map(|d| d.names());
+    let keep = |tensors: &[String]| reads.as_ref().is_none_or(|r| tensors.iter().any(|t| r.contains(t)));
+    Ok(hub::shards(remote, Some(index), &keep)?.into_iter().filter(|e| e.path.contains('/')).collect())
 }
 
 /// The level a glyd.json (text) names where it is a glyd-v7 save's.
