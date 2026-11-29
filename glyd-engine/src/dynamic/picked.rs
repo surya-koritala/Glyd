@@ -167,6 +167,7 @@ impl Dyn {
                 w: vec![Vec::new(); n],
                 keys: keys.clone(),
                 inside: vec![None; n],
+                window: 0,
             };
             if let Some(t) = self.pick_trace.borrow_mut().as_mut() {
                 t.push(rec);

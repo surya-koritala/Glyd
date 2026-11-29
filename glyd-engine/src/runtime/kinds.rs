@@ -986,9 +986,10 @@ pub enum NgramForm {
 }
 
 impl Ngram {
-    /// The refusal of Hunyuan's form of the n-gram memory: the CPU reference computes it, the executor's n-gram operations are the other two forms'.
-    pub const NORMED_NOT_RUN: &'static str =
-        "an n-gram memory whose rows and value are normed, with a compressed vocabulary from the checkpoint, which the executor does not run yet";
+    /// The refusal of Hunyuan's form of the n-gram memory by a lowering of another family's layers: the lowering of the latent attention on streams that do
+    /// not mix runs it (`dynamic::lower::latent_streams`), the others the other two forms.
+    pub const NORMED_ELSEWHERE: &'static str = "an n-gram memory whose rows and value are normed, with a compressed vocabulary from the checkpoint, \
+         which the executor runs beside a latent attention on streams that do not mix alone";
 }
 
 /// The derived form, with `form` said only where it is not `Segmented` and `table` only where it is not `Gpu`: descriptions of that form read as they did
