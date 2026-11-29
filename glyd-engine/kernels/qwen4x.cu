@@ -244,11 +244,11 @@ extern "C" __global__ void __launch_bounds__(128, 1) qx_gdn_rec_gn(const bf16* x
 // its norm per stream bf16(norm(gv_s) (1 + wc_s)) into gvn [n, 4 D] for qx_ple_conv. Engram's (`engram` 1, `kinds::NgramForm::Engram`): the weights fp32 and plain (key_s = norm(key_s) wk_s, q_s = norm(x_s)
 // wq_s), the gate in fp32 (a dot of 0 gives sqrt(1e-6)), and x_s = bf16(x_s + sigmoid(g_s) value) in one store: no convolution. Hunyuan's (`engram` 2, `kinds::NgramForm::EngramNormed`): Engram's
 // with the keys' and the value's biases added (bias fp32 [5 D], the keys' first), the gate's signed root of 0 being 0, the value normed with its weight (signal = v vg / sqrt(mean v^2 + f32's epsilon),
-// vg fp32 [D]) and each stream's scale beside its gate (x_s = bf16(x_s + (sigmoid(g_s) + sc_s) signal), sc fp32 [4 D]); a row whose token tok[t] is `pad` leaves its streams as they are. A block of
+// vg fp32 [D]) and each stream's scale beside its gate (x_s = bf16(x_s + (sigmoid(g_s) + ss_s) signal), ss fp32 [4 D]); a row whose token tok[t] is `pad` leaves its streams as they are. A block of
 // 1024 threads a row, a quarter a stream (D at most 256 * QX_PLE_COLS: DeepSeek-V4.1-Flash's 5,120 too; a thread's columns past D are zeros, which leave its sums as they were).
 #define QX_PLE_COLS 32
 extern "C" __global__ void __launch_bounds__(1024) qx_ple_gate(const bf16* kv, bf16* x, const bf16* wk, const bf16* wq, const bf16* wc, bf16* gv, bf16* gvn, int D, float eps, int engram,
-                                                                const float* bias, const float* vg, const float* sc, const int* tok, int pad) {
+                                                                const float* bias, const float* vg, const float* ss, const int* tok, int pad) {
     __shared__ float sh[32];
     const int q = threadIdx.x >> 8, j = threadIdx.x & 255;
     const size_t t = blockIdx.x, krow = t * 5 * D + (size_t)q * D, vrow = t * 5 * D + 4 * (size_t)D, xrow = t * QX_HC * D + (size_t)q * D;
@@ -288,7 +288,7 @@ extern "C" __global__ void __launch_bounds__(1024) qx_ple_gate(const bf16* kv, b
 #pragma unroll
             for (int k = 0; k < QX_PLE_COLS; k++) {
                 const int c = j + k * 256;
-                if (c < D) x[xrow + c] = f2b(xx[k] + (sg + sc[q * D + c]) * (vg[c] * kk[k] * sv));
+                if (c < D) x[xrow + c] = f2b(xx[k] + (sg + ss[q * D + c]) * (vg[c] * kk[k] * sv));
             }
             return;
         }
