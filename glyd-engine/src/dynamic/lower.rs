@@ -683,7 +683,7 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
             Body::Ngram(n) => {
                 let Ngram { order, heads, dim, conv, dilation, streams, eos: end, .. } = *n;
                 if n.form == crate::runtime::kinds::NgramForm::EngramNormed {
-                    return err(format!("{what}: {}", Ngram::NORMED_NOT_RUN));
+                    return err(format!("{what}: {}", Ngram::NORMED_ELSEWHERE));
                 }
                 if (order, conv, dilation, streams, hc) != (3, 4, 3, 4, 4)
                     || n.form != crate::runtime::kinds::NgramForm::Segmented
@@ -2286,38 +2286,54 @@ pub(crate) const LATENT_STREAMS: &str = "a latent attention model on streams tha
 /// (`MlaIn::Fused`: q_a, g and kv_a stacked, zero rows to `FUSED_ROWS`), its sinks (`MlaOp::sinks`), and its indexer of groups (`MlaIndexer::groups`) or,
 /// on a sliding layer, its window with no indexer (`MlaOp::window`); a rotary table a sort of layer (the description's `ropes`: a text's positions are
 /// one, so the three axes of the tower's tokens are not read). The feed-forward is a SwiGLU MLP or a block of experts (`dynamic::experts::block`: in a
-/// latent of its own projections where the kind has one). Every matrix and small tensor is named from the description's roles in the order the
-/// operations index them. A layer's small tensors: its two norms and its attention block's stream mix (projection, base, scale); the q latent's norm,
-/// the key-value latent's, kv_b, an indexer's (`MlaIndexer::at`'s order) and the sinks; the attention's post-norm;
-/// the feed-forward block's stream mix; its post-norm. The last stage's: the hyper-head's projection, base and scale, and the final norm. Matrices: a
-/// layer's fused product, q_b and o, then a dense MLP's gate and up as one and its down (a layer of experts holds its own); the embedding, then the head
-/// where it is not the embedding.
+/// latent of its own projections where the kind has one). Before a layer's attention its n-gram memory where it has one (`NgramForm::EngramNormed`, a
+/// block of its own that adds to the streams): `Op::NgramRows` through the checkpoint's compressed vocabulary (`SmallForm::TokenMap`), the hash's numbers
+/// made from it (`SmallForm::NgramHash`), each table's row normed (`NgramRows::norm`); the keys' and the value's product (`Op::Linear` of In into Gu); and
+/// the gated add (`Op::NgramAdd` with `NgramNormed`), the memory's state its sequence's last ids; its table held where its kind says (`tables::held`: on
+/// the host, the release's). Every matrix and small tensor is named from the description's roles in the order the operations index them. A layer's small
+/// tensors: its memory's (the vocabulary, the hash's three, then fp32 as its readers take them: the rows' norms, the streams' and the keys' norms, the
+/// products' biases, the value's weight, the streams' scales; several tensors of a role joined, `SmallForm::Joined`); its two norms and its attention
+/// block's stream mix (projection, base, scale); the q latent's norm, the key-value latent's, kv_b, an indexer's (`MlaIndexer::at`'s order) and the
+/// sinks; the attention's post-norm; the feed-forward block's stream mix; its post-norm. The last stage's: the hyper-head's projection, base and scale,
+/// and the final norm. Matrices: a layer's memory's table and its keys' and value's product, its fused product, q_b and o, then a dense MLP's gate and up
+/// as one and its down (a layer of experts holds its own); the embedding, then the head where it is not the embedding.
 ///
 /// The head's logits are the product's output in bf16, as every dense head of the executor gives them: where the kind keeps them in fp32 (Hunyuan's
-/// `enable_lm_head_fp32`) they are that product rounded once. What the executor does not run is refused by name: the n-gram memory and an indexer of
-/// groups a later layer shares (`split::not_run`, before anything else is read), and a window beside an indexer's picks (`MlaOp::of`).
+/// `enable_lm_head_fp32`) they are that product rounded once. What the executor does not run is refused by name: an indexer of groups a later layer
+/// shares (`split::not_run`, before anything else is read), and a window beside an indexer's picks (`MlaOp::of`).
 pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> Result<ModelDesc> {
     super::split::runs(d)?;
     use super::mla::{MlaIn, MlaOp};
+    use super::ngram::{NgramAdd, NgramNormed, NgramRows};
     use super::residual::HC_N;
     use crate::moe::Act;
+    use crate::runtime::kinds::NgramForm;
     use crate::runtime::kinds::{Clamp, Collapse, Norm, NormKind, NormWeight, Residual, Rounding};
     let m = &d.desc;
     let h = m.hidden;
     let what = LATENT_STREAMS;
-    if m.blocks.is_empty()
-        || m.blocks.len() % 2 != 0
+    // (each layer's blocks: its n-gram memory where it has one, then its latent attention block and its feed-forward block)
+    let mut at: Vec<(Option<usize>, usize)> = Vec::new();
+    while let Some(b) = at.last().map_or(Some(0), |&(_, a)| Some(a + 2)).filter(|&b| b < m.blocks.len()) {
+        let memory = matches!(m.blocks[b].body, Body::Ngram(_)).then_some(b);
+        at.push((memory, b + memory.is_some() as usize));
+    }
+    if at.is_empty()
+        || at.last().is_some_and(|&(_, a)| a + 2 != m.blocks.len())
         || m.embed.streams != HC_N
         || m.embed.scale != 1.0
         || m.embed.norm.is_some()
         || m.embed.per_layer.is_some()
     {
         return err(format!(
-            "{what}: {} blocks over {} streams, where each layer is a latent attention block and a feed-forward block over {HC_N}",
+            "{what}: {} blocks over {} streams, where each layer is a latent attention block and a feed-forward block over {HC_N}, an n-gram memory before \
+             some",
             m.blocks.len(),
             m.embed.streams
         ));
     }
+    // (the blocks on the streams: every one but the memory's, which adds to them)
+    let on_streams = || m.blocks.iter().filter(|b| !matches!(b.body, Body::Ngram(_)));
     // (the head: the hyper-head's weighed sum of the streams, the final norm, the product's output in bf16, unscaled and uncapped)
     let Collapse::Weighted { eps: head_eps, norm_eps: head_norm_eps } = m.head.collapse else {
         return err(format!("{what}: a head of {:?}, where the streams are joined by the hyper-head's weights", m.head));
@@ -2326,11 +2342,11 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
         return err(format!("{what}: a head of {:?}, where the executor's rounds the product's output to bf16, unscaled and uncapped", m.head));
     }
     // (the streams: one rule for every block, which the kernels take rounded once at a magnitude above 0)
-    let sp = match &m.blocks[0].residual {
-        Residual::Streams(s) => *s,
+    let sp = match on_streams().next().map(|b| &b.residual) {
+        Some(Residual::Streams(s)) => *s,
         r => return err(format!("{what}: a residual of {r:?}, not streams")),
     };
-    if sp.apart.is_none() || sp.lagged || sp.eps_outside || sp.streams != HC_N || m.blocks.iter().any(|b| b.residual != Residual::Streams(sp)) {
+    if sp.apart.is_none() || sp.lagged || sp.eps_outside || sp.streams != HC_N || on_streams().any(|b| b.residual != Residual::Streams(sp)) {
         return err(format!("{what}: streams of {sp:?}, where every block's are {HC_N} that do not mix, their norm's epsilon inside the root"));
     }
     super::residual::apart_rows(sp.apart, sp.rounding, h).map_err(|e| e.context(what))?;
@@ -2341,26 +2357,113 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
     if let Some(n) = norms.clone().find(|n| n.kind != NormKind::Rms || n.weight != NormWeight::Plain || n.rounding == Rounding::Twice) {
         return err(format!("{what}: a norm of {n:?}, where the executor's are RMS norms with a weight, rounded once"));
     }
-    if m.blocks.iter().any(|b| b.norm_in.eps != eps) || sp.norm_eps != eps || head_norm_eps != eps || head_eps != sp.eps {
+    if on_streams().any(|b| b.norm_in.eps != eps) || sp.norm_eps != eps || head_norm_eps != eps || head_eps != sp.eps {
         return err(format!(
             "{what}: norms at {eps}, streams normed at {} with weights' epsilon {}, a hyper-head at {head_norm_eps} and {head_eps}: one epsilon for the norms and \
              one for the weights",
             sp.norm_eps, sp.eps
         ));
     }
-    let layers = m.blocks.len() / 2;
+    // (the n-gram memory: Hunyuan's form over the four streams, of orders 2 to 4 and no convolution, which the streams' norm and the keys' share, an RMS norm
+    // with a weight: the gate's kernel takes one)
+    for (b, blk) in m.blocks.iter().enumerate() {
+        let Body::Ngram(n) = &blk.body else { continue };
+        if n.form != NgramForm::EngramNormed {
+            return err(format!("{what}: block {b}'s n-gram embedding of {:?}, where the streams' lowering takes Hunyuan's n-gram memory alone", n.form));
+        }
+        if n.streams != HC_N
+            || !(2..=4).contains(&n.order)
+            || n.conv != 0
+            || n.heads == 0
+            || n.dim % ((n.order - 1) * n.heads) != 0
+            || h > 32 * 256
+            || blk.residual != Residual::Add
+            || blk.norm_out.is_some()
+            || blk.norm_in != n.norm
+        {
+            return err(format!(
+                "{what}: block {b}'s n-gram memory of {n:?} under a norm of {:?}: the kernels take orders 2 to 4 over {HC_N} streams of up to 8,192, no \
+                 convolution, the memory's norm the streams' too, its output added",
+                blk.norm_in
+            ));
+        }
+    }
     let shape = |n: &str| d.shapes.get(n).cloned();
     let one = |roles: &[(String, Source)], r: &str| match role(roles, r) {
         Some(Source::Tensor(n)) => Ok(n.clone()),
         x => err(format!("{what}: the role {r} is {x:?}, where one tensor is")),
     };
+    let rows_of = |roles: &[(String, Source)], r: &str| match role(roles, r) {
+        Some(Source::Rows(v)) => Ok(v.clone()),
+        Some(Source::Tensor(n)) => Ok(vec![n.clone()]),
+        x => err(format!("{what}: the role {r} is {x:?}, where tensors stacked by rows are")),
+    };
+    // (a role's tensors one after another: one tensor, or several stacked by rows, `SmallForm::Joined`)
+    let joined = |roles: &[(String, Source)], r: &str| match role(roles, r) {
+        Some(Source::Tensor(n)) => Ok((n.clone(), None)),
+        Some(Source::Rows(v)) => Ok((v.join("|"), Some(super::SmallForm::Joined))),
+        x => err(format!("{what}: the role {r} is {x:?}, where one tensor or several joined are")),
+    };
     let mut ropes: Vec<Rope> = Vec::new();
     let (mut mats, mut small, mut rings, mut ops_all) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut n_mats, mut n_small, mut n_moe, mut inter, mut latent) = (0, 0, 0, 0, 0);
-    for l in 0..layers {
-        let (ab, fb) = (&m.blocks[2 * l], &m.blocks[2 * l + 1]);
-        let (a, f) = (&d.blocks[2 * l], &d.blocks[2 * l + 1]);
+    let (mut forms, mut states, mut tables) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut n_mats, mut n_small, mut n_moe, mut inter, mut latent, mut memory_w) = (0, 0, 0, 0, 0, 0);
+    for (l, &(memory, ai)) in at.iter().enumerate() {
+        let (ab, fb) = (&m.blocks[ai], &m.blocks[ai + 1]);
+        let (a, f) = (&d.blocks[ai], &d.blocks[ai + 1]);
         let mine = (st.layers.0..st.layers.1).contains(&l);
+        // (the n-gram memory before the layer's attention, on the stage's layers: its rows of the tables into In through the compressed vocabulary, each table's
+        // row normed; its keys' and value's product into Gu; their gated add into the streams. Its small tensors before the layer's own: the vocabulary, the
+        // hash's three numbers, the rows' norms, the streams' and the keys' norms, the products' biases, the value's weight, the streams' scales)
+        let mut ops: Vec<Op> = Vec::new();
+        if let Some(mb) = memory.filter(|_| mine) {
+            let (Body::Ngram(n), r) = (&m.blocks[mb].body, &d.blocks[mb]) else { unreachable!("a memory block") };
+            let map = one(r, "ngram_map")?;
+            let s = n_small;
+            let made = [
+                (map.clone(), Some(super::SmallForm::TokenMap(n.vocab))),
+                (map, Some(super::SmallForm::NgramHash(*n, 0))),
+                (String::new(), Some(super::SmallForm::NgramHash(*n, 1))),
+                (String::new(), Some(super::SmallForm::NgramHash(*n, 2))),
+            ];
+            let read = [
+                joined(r, "ngram_norm")?,
+                joined(r, "norm_in")?,
+                joined(r, "norm_key")?,
+                joined(r, "kv_bias")?,
+                joined(r, "value_gamma")?,
+                joined(r, "stream_scale")?,
+            ];
+            for (name, form) in made.into_iter().chain(read) {
+                forms.extend(form.map(|f| (small.len(), f)));
+                small.push(name);
+            }
+            n_small += 10;
+            let (table, kv) = (n_mats, n_mats + 1);
+            mats.extend([item(vec![one(r, "ngram")?], &shape)?, item(rows_of(r, "kv")?, &shape)?]);
+            n_mats += 2;
+            tables.push((table, n.table));
+            states.push((n.order - 1) * 4);
+            let rows = NgramRows {
+                table,
+                hash: [s + 1, s + 2, s + 3],
+                hist: states.len() - 1,
+                per: n.heads,
+                row: n.dim / ((n.order - 1) * n.heads),
+                eos: n.eos,
+                order: n.order,
+                map: Some(s),
+                segments: false,
+                norm: Some(s + 4),
+            };
+            let normed = NgramNormed { bias: s + 7, gamma: s + 8, scale: s + 9, pad: n.eos };
+            ops.extend([
+                Op::NgramRows(rows),
+                Op::Linear { w: kv, x: Slot::In, y: Slot::Gu, name: "n-gram memory: keys' and value's product" },
+                Op::NgramAdd(NgramAdd { q: s + 5, k: s + 6, conv: None, plus_one: false, eps: n.norm.eps, normed: Some(normed) }),
+            ]);
+            memory_w = memory_w.max(n.dim);
+        }
         let Body::Mixer(Mixer::Mla(x)) = &ab.body else {
             return err(format!("{what}: layer {l}'s first block is {:?}, not a latent attention", ab.body));
         };
@@ -2427,7 +2530,7 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
         n_small += 5;
         let pre = |f: usize, norm: usize| Op::StreamsPre { mix: StreamsMix::Apart { f, base: f + 1, scale: f + 2, magnitude }, norm, round: sp.rounding };
         let post = Op::StreamsPost { round: sp.rounding, gated: false };
-        let mut ops = vec![pre(s0 + 2, s0)];
+        ops.push(pre(s0 + 2, s0));
         // (q_a, the gate where the kind has one, and kv_a one product; q_b; o)
         let fused: Vec<String> = ["q_a"].into_iter().chain(op.gate.then_some("g")).chain(["kv_a"]).map(|r| one(a, r)).collect::<Result<_>>()?;
         mats.extend([padded(fused, &shape, FUSED_ROWS)?, item(vec![one(a, "q_b")?], &shape)?, item(vec![one(a, "o")?], &shape)?]);
@@ -2504,10 +2607,20 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
         return err(format!("{what}: {} matrices and {} small tensors named, where its operations index {} and {n_small}", mats.len(), small.len(), lm + 1));
     }
     let mut widths = [0usize; SLOTS];
-    // (the experts' latent of their own projections: its input and its sum, `Dyn::moe`'s)
-    for (s, w) in
-        [(Slot::X, h), (Slot::S, HC_N * h), (Slot::H, h), (Slot::O, h), (Slot::Gu, 2 * inter), (Slot::M, inter), (Slot::Mix, latent), (Slot::Xc, latent)]
-    {
+    // (the experts' latent of their own projections: its input and its sum, `Dyn::moe`'s; the n-gram memory's rows in In and its products in Gu, which the
+    // dense MLP's gate and up share)
+    let memory_gu = if memory_w > 0 { 5 * h } else { 0 };
+    for (s, w) in [
+        (Slot::X, h),
+        (Slot::S, HC_N * h),
+        (Slot::H, h),
+        (Slot::O, h),
+        (Slot::Gu, (2 * inter).max(memory_gu)),
+        (Slot::M, inter),
+        (Slot::Mix, latent),
+        (Slot::Xc, latent),
+        (Slot::In, memory_w),
+    ] {
         widths[s as usize] = w;
     }
     Ok(ModelDesc {
@@ -2519,12 +2632,12 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
         widths,
         mats,
         small,
-        forms: Vec::new(),
+        forms,
         ropes,
         rings,
         first: Op::Streams,
         layers: ops_all,
-        states: Vec::new(),
+        states,
         final_norm: None,
         decoded: false,
         skinny: false,
@@ -2536,7 +2649,7 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
         v4: None,
         hc: (sp.eps, 0),
         logit_mult: 0.0,
-        host: Vec::new(),
+        host: super::tables::held(m, e, lm, &tables),
         context: Vec::new(),
         stored: Default::default(),
     })
