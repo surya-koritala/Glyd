@@ -2208,6 +2208,17 @@ pub fn lfm3_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/lfm3_tiny_manifest.json"), out, 0x2026_1127_0000_0051, true, "LFM model")
 }
 
+/// Muse Glimmer's small model (four layers 512 wide, each part between two norms times (1 + their weight), the norms after a part at an eps of 1e-8 and the
+/// others at 1e-5; the embedding normed with no weight; 4 query and 2 key-value heads of 128, the queries and keys normed with no weight, the queries times
+/// 3.87 on top of 1/sqrt(128), each channel of the attention's output gated by its own product; the first three layers windowed to 8 positions with the
+/// plain rotary, the last over the whole context with no positions; the gated MLP; the final norm times its weight; the logits times 0.707, then soft-capped
+/// at 2 (the release's 20 does not bend a small model's logits); a head of its own, a vocabulary of 4096): the family's case, no release's. Its head is
+/// drawn at half a head's width (the manifest's `head`): at a whole one the case's noise floor was past a tenth of its bound (KL mean 1.37e-5 against
+/// 1.0e-5, `every_case_held_to_a_reference_is_well_conditioned`), four norms a layer each rounding its output.
+pub fn muse_glimmer_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/glimmer_tiny_manifest.json"), out, 0x2026_1129_0000_0071, true, "Muse Glimmer model")
+}
+
 /// MiMo's small model (four layers 512 wide, a vocabulary of 4096, the head its own matrix; queries and keys of 192 with their first 64 channels turned,
 /// values of 128 times 0.707, the three products one matrix stored in 2 shards: the first and last layers attend over the whole context, 8 query heads over
 /// 2, the rotary's base 1e7; the middle two slide over 8 positions and the query's own, 8 over 4, a sink a head, base 1e4; the first layer's feed-forward a
@@ -3300,6 +3311,16 @@ pub fn cases() -> Vec<Case> {
             id: "lfm3",
             family: "LFM (the gated short convolution and attention gated a head, each between two norms, on the executor)",
             weights: Weights::Random(lfm3_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "muse-glimmer",
+            family: "Muse Glimmer (Gemma's four norms times (1 + w) at two eps, a normed embedding, an output gate a channel, a capped head, on the executor)",
+            weights: Weights::Random(muse_glimmer_random),
             engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -6929,7 +6950,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "mimo" | "mimo-released" | "minimax" | "minimax-released" => {
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "mimo" | "mimo-released" | "minimax" | "minimax-released" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
@@ -7020,6 +7041,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "granite-swa" => granite_swa_random(dir),
         "mellum" => mellum_random(dir),
         "lfm3" => lfm3_random(dir),
+        "muse-glimmer" => muse_glimmer_random(dir),
         "mimo" => mimo_random(dir),
         "mimo-released" => mimo_released_random(dir),
         "minimax" => minimax_random(dir),

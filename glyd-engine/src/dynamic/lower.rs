@@ -4539,6 +4539,59 @@ mod tests {
         assert!(e.contains("layer 1") && e.contains("norm after it"), "{e}");
     }
 
+    /// Muse Glimmer's small model (the logits checks' random one) lowers by the plain dense lowering with norms of their own: the embedding's rows normed in
+    /// place with no weight (the first operation, a weight of ones the hidden width), the first layer's own first operation its first norm; each block's output
+    /// normed in place at the norms' after a block eps (1e-8) times (1 + w), then added by the pre-norm residual's (1 + w) norm (`Op::NormAdd`), no
+    /// `Op::AddNorm`; the final norm times its plain weight on the last rows, after the last block's output; the attention's gate stacked after q, k and v, and
+    /// its queries and keys normed with no weight; a rotary on the windowed layers alone; the logits times 0.707, capped at 2. Every tensor is named.
+    #[test]
+    fn muse_glimmer_lowers_with_its_norms_of_their_own() {
+        use super::super::attn::QkNorm;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/glimmer_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().collect();
+        assert_eq!(named, have);
+        let Op::RmsNorm { x: Slot::X, w, y: Slot::X, weight: NormW::Plain, eps } = d.first else { panic!("{:?}", d.first) };
+        assert_eq!((d.forms.iter().find(|f| f.0 == w).map(|f| f.1), eps), (Some(super::super::SmallForm::Ones(512)), 1e-5));
+        assert!(matches!(d.layers[0][0], Op::RmsNorm { x: Slot::X, y: Slot::H, weight: NormW::PlusOne, .. }), "{:?}", d.layers[0][0]);
+        for (l, ops) in d.layers.iter().enumerate() {
+            assert!(!ops.iter().any(|o| matches!(o, Op::AddNorm { .. })), "layer {l}");
+            let posts: Vec<(Slot, f32)> = ops
+                .iter()
+                .filter_map(|o| match o {
+                    Op::RmsNorm { x, y, weight: NormW::PlusOne, eps, .. } if x == y => Some((*x, *eps)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(posts, [(Slot::O, 1e-8), (Slot::D, 1e-8)], "layer {l}");
+            assert_eq!(ops.iter().filter(|o| matches!(o, Op::NormAdd { plus1: true, .. })).count(), if l == 0 { 1 } else { 2 }, "layer {l}");
+            let Some(Op::Attn(a)) = ops.iter().find(|o| matches!(o, Op::Attn(_))) else { panic!("layer {l}: no attention") };
+            assert_eq!(
+                (a.norm, a.rope.is_some(), a.window, a.gate.map(|g| (g.off, g.step, g.head))),
+                (QkNorm::Plain, l < 3, if l < 3 { 8 } else { 0 }, Some((1024, 128, false))),
+                "layer {l}"
+            );
+            assert!((a.scale - 3.87 / 128f32.sqrt()).abs() < 1e-6 && a.q_scale == 1.0, "layer {l}: {} {}", a.scale, a.q_scale);
+        }
+        assert_eq!(d.mats[0].members.iter().map(|m| m.rsplit('.').nth(1).unwrap()).collect::<Vec<_>>(), ["q_proj", "k_proj", "v_proj", "gate_proj"]);
+        assert_eq!((d.mats[0].rows, d.widths[Slot::Proj as usize]), (4 * 128 + 2 * 2 * 128 + 4 * 128, 1536));
+        let (fw, slot, plus1) = d.final_norm.unwrap();
+        assert!(d.small[fw].ends_with("language_model.norm.weight") && slot == Slot::D && !plus1);
+        assert_eq!((d.logit_mult, d.softcap, d.lm == d.embed), (0.70710677, 2.0, false));
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
     /// Granite Swash's small dense model (the logits checks' random one) lowers by the plain dense lowering: the embedding's rows times 12 with the first norm
     /// (`Op::EmbedNorm`); each block's output added times 0.28 by the gated residual of two constant factors, 1 and the scale, fp32 a column
     /// (`Op::GatedResidual`, `SmallForm::Const`); every attention with its sinks (the layer's small tensor) and the scores' factor 1/128; a window on the layers
