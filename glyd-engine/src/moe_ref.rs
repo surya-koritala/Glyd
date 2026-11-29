@@ -15,8 +15,13 @@ fn dot(a: &[f32], b: &[f32]) -> f64 {
 }
 
 /// The router's scores of one token's logits: softmax over the experts, or sigmoid (the logits first rounded to bf16 where the gate is a bf16 Linear).
+/// Two routers (`Router::routers`): the logits are both routers' [2 E], an expert's score the first's sigmoid plus the second's (kernels/moe.cu MOE_TWO).
 pub fn scores(r: &Router, logits: &[f32]) -> Vec<f32> {
     let l: Vec<f32> = logits.iter().map(|&x| if r.bf16_logits { bf16(x) } else { x }).collect();
+    if r.routers == 2 && r.scoring == Scoring::Sigmoid {
+        let e = l.len() / 2;
+        return (0..e).map(|i| sigmoid(l[i]) + sigmoid(l[e + i])).collect();
+    }
     match r.scoring {
         Scoring::Sigmoid => l.iter().map(|&x| sigmoid(x)).collect(),
         Scoring::SqrtSoftplus => l.iter().map(|&x| (if x > 20.0 { x } else { x.exp().ln_1p() }).sqrt()).collect(),
@@ -81,6 +86,12 @@ fn gated(a: &Act, g: f32, u: f32) -> f32 {
         Act::Situ { beta, linear } => beta * (g / beta).tanh() / (1.0 + (-g).exp()) * linear * (u / linear).tanh(),
         // (the limit on the activated gate)
         Act::SwiGluAfter { limit: l } => silu(g).min(l) * u.min(l).max(-l),
+        // (the gpt-oss SwiGLU: the gate held to the limit before its sharpened sigmoid, the up clamped and then shifted by 1)
+        Act::SwiGluOai { alpha, limit } => {
+            let l = limit.unwrap_or(f32::INFINITY);
+            let g = g.min(l);
+            g / (1.0 + (-alpha * g).exp()) * (u.min(l).max(-l) + 1.0)
+        }
     }
 }
 
@@ -288,6 +299,34 @@ mod tests {
         assert!(close(w[0], 2.5));
     }
 
+    /// Two routers whose sigmoid scores add (kernels/moe.cu MOE_TWO, ERNIE's), with a learned scale an expert as the selection's scale an expert: the
+    /// kinds' reference's choice and weights (`runtime::reference::ffn::route_scaled`) on the same logits, the logits both routers' side by side.
+    #[test]
+    fn two_routers_and_a_scale_an_expert_are_the_kinds() {
+        use crate::runtime::kinds::{Router as Kind, RouterScore};
+        let kind = Kind {
+            score: RouterScore::Sigmoid,
+            logit_scale: 1.0,
+            bias: true,
+            groups: None,
+            top_k: 3,
+            renorm: true,
+            scale: 1.0,
+            hash: false,
+            routers: 2,
+            expert_scale: true,
+        };
+        let r = Router { routers: 2, ..Router::sigmoid(3, 1.0) };
+        let logits: Vec<f32> = (0..16).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.37).collect();
+        let (bias, scale): (Vec<f32>, Vec<f32>) = ((0..8).map(|i| (i % 3) as f32 * 0.05).collect(), (0..8).map(|i| 0.5 + 0.25 * i as f32).collect());
+        let (ids, w) = route(&r, &logits, Some(&bias), Some(&scale));
+        let want = crate::runtime::reference::ffn::route_scaled(&kind, &logits, Some(&bias), None, None, Some(&scale)).unwrap();
+        assert_eq!(ids, want.ids);
+        assert!(w.iter().zip(&want.w).all(|(a, b)| close(*a, *b)), "{w:?} {:?}", want.w);
+        // (each score the sum of the two: one router's alone chooses otherwise here)
+        assert_ne!(route(&Router::sigmoid(3, 1.0), &logits[..8], Some(&bias), Some(&scale)).0, ids);
+    }
+
     /// Equal scores: the smaller expert first, whatever the scoring; and bf16 logits that round to the same value are equal.
     #[test]
     fn ties_go_to_the_smaller_expert() {
@@ -346,6 +385,11 @@ mod tests {
         // (the limit on the activated gate: silu(5) held to 1, where the gate's own limit gives silu(1))
         let after = Act::SwiGluAfter { limit: 1.0 };
         assert_eq!((gated(&after, 5.0, 3.0), gated(&after, -5.0, -3.0), gated(&after, 0.5, 0.25)), (1.0, -silu(-5.0), silu(0.5) * 0.25));
+        // (the gpt-oss SwiGLU: the gate held to the limit before its sharpened sigmoid, the up clamped and then shifted by 1)
+        let oai = Act::SwiGluOai { alpha: 2.0, limit: Some(1.0) };
+        let sharp = |g: f32| g / (1.0 + (-2.0 * g).exp());
+        assert_eq!((gated(&oai, 5.0, 3.0), gated(&oai, -5.0, -3.0), gated(&oai, 0.5, 0.25)), (sharp(1.0) * 2.0, 0.0, sharp(0.5) * 1.25));
+        assert_eq!(gated(&Act::SwiGluOai { alpha: 1.0, limit: None }, 5.0, 3.0), silu(5.0) * 4.0);
         let lc = RefLayer { cfg: &clamped, ..l };
         assert_ne!(lc.token(&x, &[e], &[w]), want);
     }

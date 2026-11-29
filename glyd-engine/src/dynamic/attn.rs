@@ -176,6 +176,10 @@ pub struct AttnOp {
     /// The projection's rows are stored in this many shards, `stride` / `shards` apart, each its query heads, then its key heads, then its value heads (a fused
     /// q-k-v matrix as MiMo stores it, `sharded`): `k_off` and `v_off` are then into a shard. 1: every query head, then every key head, then every value head.
     pub shards: usize,
+    /// The attention over the blocks a block-max indexer's pick before it kept (`Op::IdxPick` with `IdxKeys::BlockMax`: `IndexForm::Max`, MiniMax's), blocks of this
+    /// many positions: each key-value head's query heads score the keys of the blocks its index head's mask holds, and no other (`picked::KeptRun`; kernels/attn.cu
+    /// `at_kept`). The warp kernels alone read the mask (`warp_only`).
+    pub kept: Option<usize>,
 }
 
 impl AttnOp {
@@ -199,11 +203,8 @@ impl AttnOp {
         if nk == 0 || nq % nk != 0 || nq / nk > MAX_G {
             return err(format!("{nq} query heads over {nk} key-value heads: the kernels take up to {MAX_G} a key-value head"));
         }
-        if a.indexer.as_ref().is_some_and(|x| matches!(x.form, kinds::IndexForm::Max { .. })) {
-            return err(kinds::IndexForm::MAX_NOT_RUN);
-        }
         if a.sinks || a.bias || a.indexer.is_some() {
-            return err("attention with sinks, a bias or an indexer: not an operation of this executor");
+            return err("attention with sinks, a bias or an indexer: not an operation of this executor (a sparse attention's is `picked` or `kept`)");
         }
         if a.gate.is_some_and(|g| g.from == kinds::GateFrom::Latent) {
             return err(format!("attention: {}", kinds::GateFrom::LATENT_NOT_RUN));
@@ -289,7 +290,39 @@ impl AttnOp {
             sinks: None,
             v_scale: a.v_scale,
             shards: 1,
+            kept: None,
         })
+    }
+
+    /// The operation of a sparse attention whose indexer keeps blocks by their best key, a choice a key-value head (`a` with an `IndexForm::Max` indexer), over
+    /// the masks the indexer's pick before it makes (`kept`); the rest as `of`. An index head a key-value head, over the whole context: a window, sinks and
+    /// another indexer are not this operation's.
+    pub fn kept(a: &kinds::Attn, src: Slot, ring: usize, table: Option<usize>, qk: Option<(usize, usize)>) -> Result<AttnOp> {
+        let Some(ix @ kinds::Indexer { form: kinds::IndexForm::Max { local, .. }, .. }) = a.indexer.as_ref() else {
+            return err("an attention with no block-max indexer");
+        };
+        let keep = ix.top_k / ix.block.max(1);
+        if ix.heads != a.kv_heads
+            || ix.block == 0
+            || keep == 0
+            || *local == 0
+            || *local > keep
+            || ix.shared
+            || ix.rope_style.is_some()
+            || ix.q_in.is_some()
+            || ix.pos_scale
+        {
+            return err(format!(
+                "a block-max indexer of {ix:?} for {} key-value heads: an index head a key-value head, blocks of a position or more, the query's own among those kept",
+                a.kv_heads
+            ));
+        }
+        if a.window.is_some() || a.sinks {
+            return err(format!("a block-max indexer on an attention with a window ({:?}) or sinks: not an operation of this executor", a.window));
+        }
+        let mut x = AttnOp::of(&kinds::Attn { indexer: None, ..a.clone() }, src, ring, table, qk)?;
+        x.kept = Some(ix.block);
+        Ok(x)
     }
 
     /// This operation reading a product stored in `shards` shards, each shard its query heads' rows, then its key heads', then its value heads' (the fused
@@ -325,7 +358,7 @@ impl AttnOp {
     /// (`picked`); the rest as `of`. The kernel of the picks takes heads of 256 and an in-query gate.
     pub fn picked(a: &kinds::Attn, src: Slot, ring: usize, table: Option<usize>, qk: Option<(usize, usize)>) -> Result<AttnOp> {
         if a.indexer.as_ref().is_some_and(|x| matches!(x.form, kinds::IndexForm::Max { .. })) {
-            return err(kinds::IndexForm::MAX_NOT_RUN);
+            return err("a sparse attention whose indexer keeps blocks by their best key: `kept`'s operation, not the kernel of the picks'");
         }
         if a.head_dim != 256 || !a.gate.is_some_and(|g| g.from == kinds::GateFrom::InQuery && g.norm.is_none()) || a.window.is_some() || a.softcap.is_some() {
             return err(format!(
@@ -379,6 +412,7 @@ impl AttnOp {
             g_head: g.head as i32,
             dv: self.dv as i32,
             shards: self.shards as i32,
+            pblock: self.kept.unwrap_or(0) as i32,
             round: self.round as i32,
             sbf16: self.sbf16 as i32,
             S: SPLITS as i32,
@@ -403,7 +437,7 @@ impl AttnOp {
     /// those add to a row's sum; heads of 192, which only those have an instance for; values narrower than the head, whose output those write `dv` apart. Not
     /// the prompt kernel on the tensor cores, not the GPU library's decode, and its ring is not held in 12-bit pages (`kv12::shapes`).
     pub(crate) fn warp_only(&self) -> bool {
-        self.sinks.is_some() || self.d == 192 || self.dv != self.d
+        self.sinks.is_some() || self.d == 192 || self.dv != self.d || self.kept.is_some()
     }
 
     /// The decode's calls a row's query heads take (8 at most each).
@@ -452,6 +486,8 @@ pub(crate) struct AttnArgs {
     pub tstride: i64,
     /// Two bits an angle: the position of `rpos` its M-RoPE section turns by.
     pub rax: u64,
+    /// The masks of the blocks each row's key-value heads attend to (`AttnOp::kept`), row t's head j at (t nk + j) `pwords` words; 0: every position.
+    pub pick: u64,
     pub d: i32,
     pub stride: i32,
     pub q_step: i32,
@@ -476,6 +512,9 @@ pub(crate) struct AttnArgs {
     pub dv: i32,
     /// The shards the projection's rows are stored in (`AttnOp::shards`); 0 or 1: none.
     pub shards: i32,
+    /// `pick`'s positions a block and its words a row's key-value head.
+    pub pblock: i32,
+    pub pwords: i32,
     pub round: i32,
     pub sbf16: i32,
     pub S: i32,
@@ -613,9 +652,9 @@ impl KernAttn {
     /// As `prep`; the rows are at positions `start` .. `start + a.n` (`a.kpos` holds them).
     pub(crate) unsafe fn prompt(&self, lib: &crate::ffi::Lib, s: Stream, a: &AttnArgs, start: usize) -> Result<()> {
         let (n, d, g, nk) = (a.n as usize, a.d as usize, (a.nq / a.nk) as usize, a.nk as i64);
-        // (an attention with sinks: the warp kernels, which add the sink to each row's sum; heads of 192, and values narrower than the head: theirs alone too,
-        // `AttnOp::warp_only`)
-        if !self.fa || a.sink != 0 || a.d == 192 || (a.dv != 0 && a.dv != a.d) {
+        // (an attention with sinks: the warp kernels, which add the sink to each row's sum; heads of 192, values narrower than the head, and a block-max
+        // indexer's masks: theirs alone too, `AttnOp::warp_only`)
+        if !self.fa || a.sink != 0 || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 {
             return self.rows(s, a);
         }
         if KernAttn::own_prompt(d) {
@@ -753,7 +792,13 @@ impl Dyn {
             x.gate = p.slot(a.src) + (g.off * 2) as u64;
         }
         x.sink = self.sink_of(p, a)?;
+        if let Some(block) = a.kept {
+            // (the pass's first rows, whose masks the pick before it left at their places)
+            let (pick, words) = self.kept_at(a, block, 0, k)?;
+            (x.pick, x.pwords) = (pick, words as i32);
+        }
         if let Some(rp) = self.pages12(p, a.ring) {
+            self.kept_alone(a)?;
             self.kv12_decode_at(a.ring, k, a.nq, x.qo, x.out, (tab, dup / rp.parts * t), 0)?;
             self.ka.gate(s, &x)?;
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });
@@ -816,6 +861,15 @@ impl Dyn {
         }
     }
 
+    /// An attention over a block-max indexer's masks is the warp kernels' alone: over 12-bit pages, whose attention is the GPU library's and reads no mask,
+    /// it is refused by name (`kv12::shapes` gives such a layer no pages, so this is not met).
+    fn kept_alone(&self, a: &AttnOp) -> Result<()> {
+        match a.kept {
+            Some(_) => err("an attention over a block-max indexer's picks over 12-bit pages: the pages' attention reads no mask (serve it with bf16 pages)"),
+            None => Ok(()),
+        }
+    }
+
     /// The attention of the prepared queries over the ring into Att: a decode row's (n up to the step's rows, or a verify pass's) in parts, a prompt chunk's whole.
     unsafe fn attn_read(&self, p: &Part, a: &AttnOp, n: usize, pos: (u64, u64)) -> Result<()> {
         let s = self.dev.stream;
@@ -827,9 +881,17 @@ impl Dyn {
             x.gate = p.slot(a.src) + self.rows_before(a.stride) + (g.off * 2) as u64;
         }
         x.sink = self.sink_of(p, a)?;
+        if let Some(block) = a.kept {
+            // (the sequence's rows in the pass, where the pick before it left their masks)
+            let (pick, words) = self.kept_at(a, block, self.rows_before(1) as usize / 2, n)?;
+            (x.pick, x.pwords) = (pick, words as i32);
+        }
         let decode = n <= self.split_rows || self.verifying.get();
         // (a ring of 12-bit pages: decode rows read the pages, then the gate; a prompt chunk's are unpacked to a bf16 ring the kernels below read, with no table)
         let twelve = self.pages12(p, a.ring).is_some();
+        if twelve {
+            self.kept_alone(a)?;
+        }
         if twelve && n <= self.split_rows {
             self.kv12_decode(a.ring, n, a.nq, x.qo, x.out)?;
             self.ka.gate(s, &x)?;
@@ -1377,41 +1439,78 @@ mod tests {
         assert_eq!((scaled.v_scale, scaled.args(3, 1e-5).v_scale, m.v_scale, m.args(3, 1e-5).v_scale), (0.707, 0.707, 1.0, 1.0));
         let Err(zero) = AttnOp::of(&Attn { v_scale: 0.0, ..kind(128, None) }, Slot::Mix, 0, Some(0), Some((2, 3))) else { panic!("values times 0, and taken") };
         assert!(zero.msg.contains("values are scaled by 0"), "{}", zero.msg);
-        // (the block-max indexer, a choice a KV head: refused by its name, as an attention and as the attention of an indexer's picks)
+        // (the block-max indexer, a choice a KV head: neither the plain attention's operation nor the kernel of the picks', but `kept`'s, which reads the
+        // pick's masks on the warp kernels alone: no 12-bit pages, no library decode)
         let form = kinds::IndexForm::Max { norm: Norm::rms_plus_one(1e-6), local: 1 };
         let ix =
             kinds::Indexer { heads: 2, head_dim: 128, top_k: 2048, block: 128, shared: false, form, rope: 0, rope_style: None, q_in: None, pos_scale: false };
-        let sparse = Attn { indexer: Some(ix), ..kind(128, None) };
+        let sparse = Attn { indexer: Some(ix.clone()), ..kind(128, None) };
         for got in [AttnOp::of(&sparse, Slot::Mix, 0, Some(0), Some((2, 3))), AttnOp::picked(&sparse, Slot::Mix, 0, Some(0), Some((2, 3)))] {
             let Err(e) = got else { panic!("a block-max indexer, and taken") };
-            assert_eq!(e.msg, kinds::IndexForm::MAX_NOT_RUN);
+            assert!(e.msg.contains("kept") && e.msg.contains("indexer"), "{}", e.msg);
         }
+        let k = AttnOp::kept(&sparse, Slot::Mix, 0, Some(0), Some((2, 3))).unwrap();
+        assert_eq!((k.kept, k.picked, k.warp_only(), k.lib_decode(), k.norm), (Some(128), false, true, false, QkNorm::Plus1 { q: 2, k: 3 }));
+        let x = k.args(3, 1e-6);
+        assert_eq!((x.pblock, x.pwords, x.pick), (128, 0, 0));
+        assert_eq!(AttnOp { kept: None, ..k.clone() }, AttnOp::of(&kind(128, None), Slot::Mix, 0, Some(0), Some((2, 3))).unwrap());
+        // (what it is not: an index head for other than each key-value head, more local blocks than are kept, a window, an attention with no such indexer)
+        let refused = |a: Attn, word: &str| {
+            let Err(e) = AttnOp::kept(&a, Slot::Mix, 0, Some(0), Some((2, 3))) else { panic!("{word}: taken") };
+            assert!(e.msg.contains(word), "{}", e.msg);
+        };
+        refused(Attn { indexer: Some(kinds::Indexer { heads: 4, ..ix.clone() }), ..kind(128, None) }, "an index head a key-value head");
+        let local3 = kinds::IndexForm::Max { norm: Norm::rms_plus_one(1e-6), local: 3 };
+        refused(Attn { indexer: Some(kinds::Indexer { form: local3, top_k: 256, ..ix.clone() }), ..kind(128, None) }, "the query's own among those kept");
+        refused(Attn { window: Some(64), ..sparse.clone() }, "window");
+        refused(kind(128, None), "no block-max indexer");
     }
 
-    /// kernels/attn.cu's AttnArgs: 16 pointers, a long long and an unsigned long long, 24 ints, 6 floats, no padding.
+    /// kernels/attn.cu's AttnArgs: 16 pointers, a long long, an unsigned long long and a pointer more, 26 ints, 6 floats, no padding.
     #[test]
     fn the_arguments_are_the_kernels_struct() {
-        assert_eq!(std::mem::size_of::<AttnArgs>(), 18 * 8 + 30 * 4);
+        assert_eq!(std::mem::size_of::<AttnArgs>(), 19 * 8 + 32 * 4);
         assert_eq!(
             (
                 std::mem::offset_of!(AttnArgs, gnorm),
                 std::mem::offset_of!(AttnArgs, g_head),
                 std::mem::offset_of!(AttnArgs, dv),
                 std::mem::offset_of!(AttnArgs, shards),
+                std::mem::offset_of!(AttnArgs, pblock),
+                std::mem::offset_of!(AttnArgs, pwords),
                 std::mem::offset_of!(AttnArgs, round),
                 std::mem::offset_of!(AttnArgs, softcap),
                 std::mem::offset_of!(AttnArgs, v_scale)
             ),
-            (18 * 8 + 17 * 4, 18 * 8 + 18 * 4, 18 * 8 + 19 * 4, 18 * 8 + 20 * 4, 18 * 8 + 21 * 4, 18 * 8 + 28 * 4, 18 * 8 + 29 * 4)
+            (
+                19 * 8 + 17 * 4,
+                19 * 8 + 18 * 4,
+                19 * 8 + 19 * 4,
+                19 * 8 + 20 * 4,
+                19 * 8 + 21 * 4,
+                19 * 8 + 22 * 4,
+                19 * 8 + 23 * 4,
+                19 * 8 + 30 * 4,
+                19 * 8 + 31 * 4
+            )
         );
         assert_eq!(
             (
                 std::mem::offset_of!(AttnArgs, rpos),
                 std::mem::offset_of!(AttnArgs, sink),
                 std::mem::offset_of!(AttnArgs, tstride),
-                std::mem::offset_of!(AttnArgs, rax)
+                std::mem::offset_of!(AttnArgs, rax),
+                std::mem::offset_of!(AttnArgs, pick),
+                std::mem::offset_of!(AttnArgs, d)
             ),
-            (14 * 8, 15 * 8, 16 * 8, 17 * 8)
+            (14 * 8, 15 * 8, 16 * 8, 17 * 8, 18 * 8, 19 * 8)
         );
+        // (the kernels' struct, field for field: the same names in the same order)
+        let src = include_str!("../../kernels/attn.cu");
+        let body = &src[src.find("struct AttnArgs {").unwrap()..];
+        let body = &body[..body.find("};").unwrap()];
+        let at = |n: &str| body.find(n).unwrap_or_else(|| panic!("{n}"));
+        assert!(at("unsigned long long rax;") < at("const unsigned* pick;") && at("const unsigned* pick;") < at("int d, stride, q_step, k_off, v_off;"));
+        assert!(at("int shards;") < at("int pblock, pwords;") && at("int pblock, pwords;") < at("int round, sbf16, S;"));
     }
 }

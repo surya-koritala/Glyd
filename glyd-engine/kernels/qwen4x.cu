@@ -544,6 +544,75 @@ extern "C" __global__ void qx_ix_cmp(const bf16* ik, const int* ktab, long long 
     pk[ml_place(ptab, b) * ID + i] = f2b(o);
 }
 
+// The block-max indexer's pick (`IndexForm::Max`, MiniMax's sparse attention): for row t at position p = pos[t] and index head h, which blocks of B positions the query heads of
+// key-value head h attend to, as a mask of a bit a block, m [n, IH, W] words (block b: bit b & 31 of word b >> 5), which the attention kind's warp kernels read (attn.cu at_kept). The
+// blocks the row sees are 0 .. p / B. While they number no more than K, every one is kept. Else block b's score is the largest q_h . k_j among its tokens j at or before p (fp32, summed
+// in the channels' order; iq [n, IH ID] the normed and turned queries qx_ix_prep made, pk [positions, ID] each token's normed and turned key, qx_ix_cmp's at pools of one token, through
+// the row's block table where it has one), the row's own block and the `local` - 1 before it are kept whatever they score, and the best of the others fill the K: K rounds, each taking
+// the largest score left, the earlier block of equal ones. sc [n, IH, NB] fp32 is the scores' room (a taken block's score is then -inf). Block (row, head), 256 threads: a thread
+// scores the blocks i, i + 256, ... and finds each round's best of them; thread 0 takes the round's choice. A padding row (a negative position), and a row whose blocks are more than NB
+// or than the mask's bits (neither is launched: the host refuses a context past the room), keep nothing.
+extern "C" __global__ void __launch_bounds__(256) qx_ix_max(const bf16* iq, const bf16* pk, const int* ptab, long long pts, const int* pos, float* sc, unsigned* m, int IH, int ID, int B, int K,
+                                                            int local, int NB, int W) {
+    __shared__ float s_v[256];
+    __shared__ int s_b[256];
+    const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x, T = blockDim.x, p = pos[t];
+    unsigned* mk = m + ((size_t)t * IH + h) * W;
+    for (int w = i; w < W; w += T) mk[w] = 0u;
+    if (p < 0) return;
+    const int nb = p / B + 1;
+    if (nb > NB || nb > 32 * W) return;
+    if (nb <= K) {
+        for (int w = i; w < W; w += T) {
+            const int left = nb - 32 * w;
+            mk[w] = left >= 32 ? 0xffffffffu : left > 0 ? (1u << left) - 1u : 0u;
+        }
+        return;
+    }
+    ptab = ml_row_tab(ptab, pts, t);
+    const bf16* q = iq + ((size_t)t * IH + h) * ID;
+    float* s = sc + ((size_t)t * IH + h) * NB;
+    for (int b = i; b < nb; b += T) {
+        float best = -INFINITY;
+        const int j1 = min(p, b * B + B - 1);
+        for (int j = b * B; j <= j1; j++) {
+            const bf16* k = pk + ml_place(ptab, j) * ID;
+            float d = 0.f;
+            for (int c = 0; c < ID; c++) d = fmaf(b2f(q[c]), b2f(k[c]), d);
+            best = fmaxf(best, d);
+        }
+        s[b] = nb - 1 - b < local ? INFINITY : best;
+    }
+    for (int r = 0; r < K; r++) {
+        __syncthreads();  // (the scores are written, and the round before's choice is out of them)
+        float bv = -INFINITY;
+        int bb = -1;
+        for (int b = i; b < nb; b += T) {
+            const float v = s[b];
+            if (v > bv) {
+                bv = v;
+                bb = b;
+            }
+        }
+        s_v[i] = bv;
+        s_b[i] = bb;
+        __syncthreads();
+        if (i == 0) {
+            float v = -INFINITY;
+            int b = -1;
+            for (int j = 0; j < T; j++)
+                if (s_b[j] >= 0 && (b < 0 || s_v[j] > v || (s_v[j] == v && s_b[j] < b))) {
+                    v = s_v[j];
+                    b = s_b[j];
+                }
+            if (b >= 0) {
+                mk[b >> 5] |= 1u << (b & 31);
+                s[b] = -INFINITY;
+            }
+        }
+    }
+}
+
 // conv_silu (qwen35.cu) for a prompt chunk with a thread a channel and QX_CT of the rows (grid (ceil(C / 256), ceil(n / QX_CT))), the same arithmetic for each output: conv_silu's single pass over the rows with a
 // thread a channel had 40 blocks for Qwen's 10,240 channels. The state st [3, C] (the inputs before the chunk, the oldest first) is only read here; qx_conv_state moves it on after.
 #define QX_CT 16

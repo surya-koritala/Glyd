@@ -3485,12 +3485,12 @@ fn ernie_5_5s_released_config_is_read_and_described_part_by_part() {
         let e = describe(&ernie_config(keys.clone())).expect_err("refused").msg;
         assert!(e.starts_with("ernie5_5_moe: ") && e.contains(want) && keys_named(&e).is_empty(), "{keys}: {e}");
     }
-    // (described, not run: the executor names the first part it has no operation for, and has no loader)
+    // (described, not run whole: its lowering (src/dynamic/ernie.rs) names the first part it has no operation for, its drafter's, and there is no loader)
     let e = crate::dynamic::split::loader(&d).err().map(|e| e.msg).unwrap_or_default();
-    assert_eq!(e, crate::dynamic::split::STORED_FORM_NOT_RUN);
+    assert_eq!(e, super::kinds::DSpark::AFTER_NOT_RUN);
     assert!(e.ends_with("which the executor does not run yet"));
     let Err(e) = crate::dynamic::split::lowered_described(&d, 43, 4096) else { panic!("lowered") };
-    assert_eq!(e.msg, crate::dynamic::split::STORED_FORM_NOT_RUN);
+    assert_eq!(e.msg, super::kinds::DSpark::AFTER_NOT_RUN);
 }
 
 /// ERNIE-5.5-Flash-Preview's released header: the description reads every one of its 70,826 tensors, the drafter's too, each at the shape the
@@ -4229,7 +4229,7 @@ fn minimax_m3_1_flash_describes_its_sparse_attention_its_experts_and_its_stored_
             }
             Body::Ffn(Ffn::Mlp(m)) => {
                 assert!(i < 6 && *m == mlp, "block {i}: {m:?}");
-                assert_eq!(m.not_run(), Some(Act::SWIGLU_OAI_NOT_RUN));
+                assert_eq!(m.not_run(), None);
                 dense += 1;
             }
             Body::Ffn(Ffn::Moe(m)) => {

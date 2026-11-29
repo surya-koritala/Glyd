@@ -490,7 +490,8 @@ pub trait Run {
 /// One row of an engine's indexer in a traced pass (`dynamic::PickTrace`): its position, its picks (the positions its query attends to, in order), and the
 /// inputs they were made from as the engine held them: its queries [heads dim], its head weights' product [heads], and the keys of the complete entries
 /// its pass's last row sees (its own the first (position + 1) / block of them); where it picks inside a candidate source's published blocks, the entries
-/// they hold (`inside`).
+/// they hold (`inside`). Beside a window of its last `window` positions (`dynamic::mla::MlaParts::window`; 0: none) its candidates are the positions before
+/// the window, and its picks are among them alone: the window's, which the row reads whatever is picked, are on neither side of a judge's comparison.
 pub struct PickRow {
     pub pos: usize,
     pub picks: Vec<usize>,
@@ -498,18 +499,45 @@ pub struct PickRow {
     pub w: Vec<f32>,
     pub keys: std::rc::Rc<Vec<Vec<f32>>>,
     pub inside: Option<Vec<usize>>,
+    pub window: usize,
 }
 
-/// An engine's picks: for each latent attention with an indexer, in the model's order, its rows in the order they ran.
+impl PickRow {
+    /// The positions the row's indexer picks among (those before its window; none while its window holds every position it sees) and the keys of the
+    /// complete entries of `block` they make: what a judge runs the reference's choice on.
+    pub fn candidates(&self, block: usize) -> (&[Vec<f32>], Vec<usize>) {
+        let n = self.pos + 1 - self.window.min(self.pos + 1);
+        (&self.keys[..(n / block.max(1)).min(self.keys.len())], (0..n).collect())
+    }
+}
+
+/// The reference's choice (`mla::choose_among`) on the row's own queries and keys with the head weights `w` (the engine's traced ones, or the reference's
+/// product of the row's input), among the row's candidates (`PickRow::candidates`): what the engine's picks are judged against.
+pub fn pick_on(ix: &crate::runtime::kinds::Indexer, r: &PickRow, w: &[f32]) -> crate::runtime::reference::mla::Picked {
+    let (keys, seen) = r.candidates(ix.block);
+    crate::runtime::reference::mla::choose_among(ix, &r.q, w, keys, &seen, r.inside.as_deref())
+}
+
+/// An engine's picks: for each latent attention with an indexer, in the model's order, its rows in the order they ran; an attention whose indexer picks a
+/// list a key-value head (the block-max indexer) is a list a head, one after another (`ref_indexed_blocks`).
 pub type Picks = Vec<Vec<PickRow>>;
 
 /// `Picks` of an engine's traced passes (`Dyn::trace_picks`), by layer.
 fn picks_of(traces: Vec<crate::dynamic::PickTrace>) -> Picks {
-    let mut by: BTreeMap<usize, Vec<PickRow>> = BTreeMap::new();
+    // (by layer, and by index head where an indexer picks a list a head: the block-max indexer's, a list of rows a head)
+    let mut by: BTreeMap<(usize, usize), Vec<PickRow>> = BTreeMap::new();
     for t in traces {
-        let keys = std::rc::Rc::new(t.keys);
+        let (keys, window) = (std::rc::Rc::new(t.keys), t.window);
         let rows = t.pos.into_iter().zip(t.picks).zip(t.q.into_iter().zip(t.w)).zip(t.inside);
-        by.entry(t.layer).or_default().extend(rows.map(|(((pos, picks), (q, w)), inside)| PickRow { pos, picks, q, w, keys: keys.clone(), inside }));
+        by.entry((t.layer, t.head)).or_default().extend(rows.map(|(((pos, picks), (q, w)), inside)| PickRow {
+            pos,
+            picks,
+            q,
+            w,
+            keys: keys.clone(),
+            inside,
+            window,
+        }));
     }
     by.into_values().collect()
 }
@@ -530,7 +558,6 @@ pub struct PickApart {
 /// Where the engine's `picks` are not the reference's own choices `picked` (each layer's records, a token at a time, of the reference run that took the
 /// engine's picks), each judged by the reference's indexer on the engine's own inputs (`PickApart`); `kinds` the layers' indexers.
 pub fn picks_apart(picked: &[Vec<crate::runtime::reference::mla::Picked>], picks: &Picks, kinds: &[crate::runtime::kinds::Indexer]) -> Vec<PickApart> {
-    use crate::runtime::reference::mla::choose_among;
     let mut v = Vec::new();
     for (l, ((r, e), ix)) in picked.iter().zip(picks).zip(kinds).enumerate() {
         let b = ix.block.max(1);
@@ -538,9 +565,22 @@ pub fn picks_apart(picked: &[Vec<crate::runtime::reference::mla::Picked>], picks
             if r.own == e.picks {
                 continue;
             }
-            let on = choose_among(ix, &e.q, &e.w, &e.keys[..((e.pos + 1) / b).min(e.keys.len())], &(0..=e.pos).collect::<Vec<usize>>(), e.inside.as_deref());
+            // (the block-max indexer's picks a head: the reference's scoring of the blocks on the engine's own index query of the head and its keys, as
+            // traced; a trace without them is judged by the reference's own scores of the blocks. Every other: the reference's choice among the row's
+            // candidates, the positions before its window where it has one)
+            let on = match ix.form {
+                crate::runtime::kinds::IndexForm::Max { local, .. } => (!e.q.is_empty() && e.keys.len() > e.pos)
+                    .then(|| {
+                        use crate::runtime::reference::attention::{max_choices, KvCache};
+                        let one = crate::runtime::kinds::Indexer { heads: 1, ..ix.clone() };
+                        let c = KvCache { pos: (0..=e.pos as u32).collect(), ikey: e.keys[..=e.pos].to_vec(), ..Default::default() };
+                        max_choices(&one, local, &c, &(0..=e.pos).collect::<Vec<usize>>(), &e.q, e.pos as u32).ok().and_then(|mut v| v.pop())
+                    })
+                    .flatten(),
+                _ => Some(pick_on(ix, e, &e.w)),
+            };
             let pools = |a: &[usize], z: &[usize]| {
-                let n = r.score.len().max(on.score.len());
+                let n = r.score.len().max(on.as_ref().map_or(0, |on| on.score.len()));
                 let mut p: Vec<usize> = a.iter().filter(|x| !z.contains(x) && **x < n * b).map(|x| x / b).collect();
                 p.dedup();
                 p
@@ -551,7 +591,11 @@ pub fn picks_apart(picked: &[Vec<crate::runtime::reference::mla::Picked>], picks
                 reference: pools(&r.own, &e.picks),
                 engine: pools(&e.picks, &r.own),
                 own_margin: r.margin_between(&e.picks),
-                margin: if on.own == e.picks { 0.0 } else { on.margin_between(&e.picks) },
+                margin: match &on {
+                    Some(on) if on.own == e.picks => 0.0,
+                    Some(on) => on.margin_between(&e.picks),
+                    None => r.margin_between(&e.picks),
+                },
             });
         }
     }
@@ -988,16 +1032,22 @@ fn ref_moe_blocks(m: &crate::runtime::reference::model::RefModel) -> Vec<usize> 
 
 /// The blocks of a reference model with an indexer of their own, in the model's order, each with its indexer as the picks' judge takes it: each latent
 /// attention's with one of its own, and each compressed attention's that picks for itself (an index source: DeepSeek-V4.1's, V4's own indexers), each
-/// entry a pool of its own.
+/// entry a pool of its own; and an attention's whose indexer picks a list a key-value head (the block-max indexer: MiniMax's), once for each of its
+/// index heads, in the heads' order (`ref_pass` gives head h's picks to the h-th of a block's entries).
 fn ref_indexed_blocks(m: &crate::runtime::reference::model::RefModel) -> Vec<(usize, crate::runtime::kinds::Indexer)> {
-    use crate::runtime::kinds::{Body, Indexer, Mixer};
+    use crate::runtime::kinds::{Body, IndexForm, Indexer, Mixer};
     (0..m.layers.len())
-        .filter_map(|b| match &m.layers[b].block.body {
-            Body::Mixer(Mixer::Mla(x)) => x.indexer.clone().filter(|ix| !ix.shared).map(|ix| (b, ix)),
+        .flat_map(|b| match &m.layers[b].block.body {
+            Body::Mixer(Mixer::Mla(x)) => x.indexer.clone().filter(|ix| !ix.shared).map(|ix| (b, ix)).into_iter().collect::<Vec<_>>(),
             Body::Mixer(Mixer::Compressed(c)) if c.ratio > 0 && c.share.is_none_or(|s| s.picks.is_none()) => {
-                c.indexer.clone().map(|ix| (b, Indexer { block: 1, ..ix }))
+                c.indexer.clone().map(|ix| (b, Indexer { block: 1, ..ix })).into_iter().collect()
             }
-            _ => None,
+            // (an attention whose indexer picks a list a key-value head, the block-max one: an entry a head, the block's heads in order)
+            Body::Mixer(Mixer::Attention(a)) => match &a.indexer {
+                Some(ix @ Indexer { form: IndexForm::Max { .. }, .. }) => vec![(b, ix.clone()); ix.heads],
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
         })
         .collect()
 }
@@ -1038,10 +1088,27 @@ fn ref_pass(
         }
     }
     // (each block with an indexer of its own: its state of the sequence records every query's choice, and takes the engine's picks)
+    // (the index head an entry of `mla` is, of an attention whose indexer picks a list a head: its place among its block's entries)
+    let head_of = |i: usize| mla[..i].iter().filter(|(b, _)| *b == mla[i].0).count();
     for (i, &(b, _)) in mla.iter().enumerate() {
         let take = picks.map(|p| p[i].iter().cloned().collect()).unwrap_or_default();
-        let st = match m.layers[b].block.body {
+        let st = match &m.layers[b].block.body {
             Body::Mixer(Mixer::Compressed(_)) => SeqState::Comp(CompState { take, picked: Some(Vec::new()), ..Default::default() }),
+            Body::Mixer(Mixer::Attention(a)) => {
+                // (a list a key-value head: the block's cache holds every head's, each given as its entry comes)
+                let heads = a.kv_heads;
+                let st = m.layers[b].seqs.entry(0).or_insert_with(|| {
+                    SeqState::Attention(crate::runtime::reference::attention::KvCache {
+                        take: vec![Default::default(); heads],
+                        picked: Some(vec![Vec::new(); heads]),
+                        ..Default::default()
+                    })
+                });
+                if let SeqState::Attention(c) = st {
+                    c.take[head_of(i)] = take;
+                }
+                continue;
+            }
             _ => SeqState::Mla(LatentCache { take, picked: Some(Vec::new()), ..Default::default() }),
         };
         m.layers[b].seqs.insert(0, st);
@@ -1056,9 +1123,11 @@ fn ref_pass(
     out.routed = moe.iter().map(|&b| m.layers[b].routed.take().unwrap_or_default()).collect();
     out.picked = mla
         .iter()
-        .map(|&(b, _)| match m.layers[b].seqs.get_mut(&0) {
+        .enumerate()
+        .map(|(i, &(b, _))| match m.layers[b].seqs.get_mut(&0) {
             Some(SeqState::Mla(c)) => c.picked.take().unwrap_or_default(),
             Some(SeqState::Comp(c)) => c.picked.take().unwrap_or_default(),
+            Some(SeqState::Attention(c)) => c.picked.as_mut().and_then(|p| p.get_mut(head_of(i))).map(std::mem::take).unwrap_or_default(),
             _ => Vec::new(),
         })
         .collect();
@@ -2222,6 +2291,35 @@ pub fn mimo_released_draw(out: &Path, seed: u64) -> Result<()> {
     Ok(())
 }
 
+/// MiniMax's small model (four layers 256 wide, a vocabulary of 4096, the head its own matrix; every norm times (1 + its weight); 32 query heads over 2 of
+/// 128 with their first 64 channels turned, base 1e7; three of the layers sparse by the block-max indexer, 2 index heads of 64 (an index head a key-value
+/// head) and a key a token, blocks of 8 positions of which 3 are kept, the query's own among them, so that a query past position 23 picks (the fixture's
+/// decode steps, and its long prompt from its 25th token on; `kindcheck`'s prompt from its 25th row and its steps), and one layer attending to
+/// everything; the first layer's feed-forward a dense MLP of 512, the others' 8 experts of 128, the best one by sigmoid scores with a choice bias (fp32),
+/// its score divided by itself and times 2, beside a shared expert; every MLP the gpt-oss SwiGLU at 1.702 and a limit of 7): the family's case, no
+/// release's. Every matrix is bf16: the release's FP8 products and NVFP4 experts are stored forms, not this case's. Its head is drawn at half a head's
+/// width (the manifest's `head`), and its norms' weights about 0 (`norm_plus`).
+///
+/// The seed is the best of 120 tried (0x2026_1128_0000_0400 and the 119 after it), one of the 3 whose routers and index heads are all past
+/// `kindcheck::NEAR` from a tie on every row the fixture holds (the least gap between the expert chosen and the first left out, over the largest score:
+/// 1.78e-2; between the last block kept by its score and the first left out: 1.82e-2; `minimaxs_draw_is_far_from_a_tie_on_the_rows_its_fixture_holds`).
+/// A token takes one expert, not two: with the index query and key in bf16, as the release's readers hold them, no seed of 420 tried at two experts a
+/// token was past the threshold on every row held (8.7e-3 at the most), its routers' gaps the nearest. On the rows the fixture
+/// does not hold, the long prompt's 125 that pick among them, some choice is always near a tie (of the 828 picks the case's tokens make, 46 are), and one
+/// taken the other way there reaches the rows held through the attention: the case is held on its routers' choices and its index heads' picks
+/// (`Case::on_choices`), a list of picks a key-value head (`ref_indexed_blocks`).
+pub fn minimax_random(out: &Path) -> Result<()> {
+    minimax_draw(out, MINIMAX_SEED)
+}
+
+/// The seed of `minimax_random`'s draw.
+pub const MINIMAX_SEED: u64 = 0x2026_1128_0000_0411;
+
+/// `minimax_random` drawn from `seed` (not 0).
+pub fn minimax_draw(out: &Path, seed: u64) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/minimax_tiny_manifest.json"), out, seed, true, "MiniMax model")
+}
+
 /// Ling's small model (six layers in groups of three: two of the Kimi delta attention, two heads of 128 with each of q, k and v through its own convolution
 /// of 4 taps, the bounded decay a key channel, and a latent attention closing each group, its queries one product, its rotary on the 64 shared key
 /// channels, each head's output gated by one value; the first layer's feed-forward a dense MLP, the others 16 experts in 4 groups of which the best 2 are
@@ -2691,7 +2789,11 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
     let on_grid = m["experts"] != OFF_GRID;
     // (the Gated DeltaNet's dt_bias about N(`dt_bias`, 1), and the LM head's scale times `head`, an embedding's that is the head too: the manifest's, else 0 and 1)
     let (dt_bias, head) = (m["dt_bias"].as_f64().unwrap_or(0.0), m["head"].as_f64().unwrap_or(1.0));
-    let tied = !m["tensors"].as_array().is_some_and(|t| t.iter().any(|e| e[0] == "lm_head.weight"));
+    // (a head of its own: `lm_head.weight`, under a wrapper's prefix too, MiniMax's `language_model.`)
+    let is_head = |n: &str| n == "lm_head.weight" || n.ends_with(".lm_head.weight");
+    let tied = !m["tensors"].as_array().is_some_and(|t| t.iter().any(|e| e[0].as_str().is_some_and(is_head)));
+    // (the norms' weights about `norm_plus` where the manifest says: 0 for norms that are times (1 + w), MiniMax's; else the rule by the name and the kind)
+    let norm_plus = m["norm_plus"].as_f64();
     let mut tensors: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
     for e in m["tensors"].as_array().ok_or_else(|| Error("manifest".into()))? {
         let name = e[0].as_str().unwrap_or_default().to_string();
@@ -2717,7 +2819,7 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             || name.ends_with("layernorm.weight")
             || ["hc_norm", "norm_key", "norm_query", "norm_conv", "pre_fc_norm", "lookup_per_head_norms"].iter().any(|k| name.contains(k))
         {
-            let plus = if name.contains(".linear_attn.norm.") || dense_norms { 1.0 } else { 0.0 };
+            let plus = norm_plus.unwrap_or(if name.contains(".linear_attn.norm.") || dense_norms { 1.0 } else { 0.0 });
             (0..n).map(|_| (u01() - 0.5 + plus) as f32).collect()
         } else if name.ends_with("A_log") {
             (0..n).map(|_| (u01() * 15.0 + 1.0).ln() as f32).collect()
@@ -2767,7 +2869,7 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             let std = if tied && name.contains("embed_tokens") { head / (cols as f64).sqrt() } else { 1.0 };
             (0..n).map(|_| (gauss(&mut u01) * std) as f32).collect()
         } else if shape.len() == 2 || name.contains("experts.") {
-            let s = if name == "lm_head.weight" || name == "output.weight" { head } else { 1.0 } / (cols as f64).sqrt();
+            let s = if is_head(&name) || name == "output.weight" { head } else { 1.0 } / (cols as f64).sqrt();
             (0..n).map(|_| (gauss(&mut u01) * s) as f32).collect()
         } else {
             return err(format!("no rule for {name} {shape:?}"));
@@ -2903,6 +3005,94 @@ pub fn deepseek_v41_draw(out: &Path, seed: u64) -> Result<()> {
     Ok(())
 }
 
+/// ERNIE 5.5's small model (tests/fixtures/ernie_tiny_manifest.json: three layers 512 wide on four residual streams; the first and the last the compressed
+/// attention of 4 heads of 512 over a window of 16 and every closed window of 128, in 2 output groups; the second a latent attention of 4 heads (64 + 64,
+/// values of 64, latents of 128 and 64) over its window of 16 and the 32 tokens before it its indexer keeps (4 heads of 64, a key a token, its rotary in
+/// halves), a sink a head; each attention's heads mixed at a rank of one and its output gated by its query latent; a dense SiTU MLP of 1,024 on the first
+/// layer, and on the others 8 experts of 128 in a latent of 256, two of them a token by two routers whose sigmoid scores add, a choice bias and a scale an
+/// expert, beside a shared expert; the streams' norm with its epsilon outside the root; the logits corrected in four parts; a vocabulary of 4096): the
+/// family's case, no release's, its tensors at the manifest's shapes and in the release's types. No drafter: the executor does not read its targets after
+/// their layers. The values, by the tensor's part: the matrices about N(0, 1 / cols), the embedding N(0, 1), the head's at the manifest's `head`; the
+/// norms' weights about 1 and a LayerNorm's bias about 0; the streams' mixing matrices small, their biases and scales about the scores' size and 1; the
+/// sinks about the scores' size; the choice bias a tenth of the scores' range; the scale an expert about 1; the heads' mix's factors about a half; the
+/// correction's ranges at about one and two logits either side of 0 and its factors about a fifth.
+pub fn ernie_random(out: &Path) -> Result<()> {
+    ernie_draw(out, ERNIE_SEED)
+}
+
+/// The seed of `ernie_random`'s draw.
+pub const ERNIE_SEED: u64 = 0x2026_1128_0000_005b;
+
+/// `ernie_random` drawn from `seed` (not 0).
+pub fn ernie_draw(out: &Path, seed: u64) -> Result<()> {
+    let m: Value = serde_json::from_str(include_str!("../tests/fixtures/ernie_tiny_manifest.json")).map_err(|e| Error(e.to_string()))?;
+    let head = m["head"].as_f64().unwrap_or(1.0) as f32;
+    let mut r = seed;
+    let mut uni = move |a: f32, b: f32| {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        a + (b - a) * ((r >> 40) as f32 / (1u64 << 24) as f32)
+    };
+    let bf = |x: f32| -> u16 {
+        let b = x.to_bits();
+        ((b.wrapping_add(0x7fff + ((b >> 16) & 1))) >> 16) as u16
+    };
+    let mut tensors: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
+    for e in m["tensors"].as_array().ok_or_else(|| Error("the ERNIE manifest has no tensors".into()))? {
+        let name = e[0].as_str().unwrap_or_default().to_string();
+        let dtype = if e[1] == "F32" { "F32" } else { "BF16" };
+        let shape: Vec<u64> = e[2].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+        let n: usize = shape.iter().product::<u64>() as usize;
+        let cols = *shape.last().unwrap_or(&1) as f32;
+        let a = (3.0 / cols).sqrt();
+        let vals: Vec<f32> = if name.ends_with("multimax_ranges") {
+            (0..n).map(|i| if i % 2 == 0 { -1.0 } else { 1.0 } * (1.0 + (i / 2) as f32 + uni(0.0, 0.5))).collect()
+        } else {
+            let (lo, hi) = if name.ends_with("mapping_proj.weight") || name.ends_with("hc_head_fn") {
+                (-0.02, 0.02)
+            } else if name.contains("alpha_") || name.ends_with("hc_head_scale") || name.ends_with("routed_scaling_factor_param") {
+                (0.5, 1.5)
+            } else if name.ends_with("hyper_connection.bias")
+                || name.ends_with("hc_head_base")
+                || name.ends_with("attn_sink")
+                || name.ends_with("softmax_offset")
+                || name.ends_with("vha_postmix_U")
+                || name.ends_with("vha_postmix_V")
+                || name.ends_with("compressor.ape")
+            {
+                (-0.5, 0.5)
+            } else if name.ends_with("multimax_ts") {
+                (-0.2, 0.2)
+            } else if name.ends_with("e_score_correction_bias") || name.ends_with("norm.bias") {
+                (-0.1, 0.1)
+            } else if name.contains("norm") {
+                (0.9, 1.1)
+            } else if name.ends_with("embed_tokens.weight") {
+                (-1.7, 1.7)
+            } else if name == "lm_head.weight" {
+                (-a * head, a * head)
+            } else {
+                (-a, a)
+            };
+            (0..n).map(|_| uni(lo, hi)).collect()
+        };
+        let bytes = if dtype == "F32" { vals.iter().flat_map(|x| x.to_le_bytes()).collect() } else { vals.iter().flat_map(|&x| bf(x).to_le_bytes()).collect() };
+        tensors.push((name, dtype, shape, bytes));
+    }
+    io(std::fs::create_dir_all(out))?;
+    io(std::fs::write(out.join("config.json"), m["config"].as_str().unwrap_or_default()))?;
+    let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, t, s, b)| (n.as_str(), *t, s.clone(), &b[..])).collect();
+    crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "pt".to_string())], &refs)?;
+    println!("{}: a random ERNIE 5.5 model, {} tensors, {:.0} MB", out.display(), tensors.len(), tensors.iter().map(|t| t.3.len()).sum::<usize>() as f64 / 1e6);
+    Ok(())
+}
+
+/// ERNIE 5.5's layout on the executor (src/dynamic/ernie.rs), packed at the level (penguin: lossless).
+fn ernie_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
+    boxed(crate::dynamic::ernie::load(dir, &dyn_opts(level_layout(level)?)))
+}
+
 fn qwen35_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     boxed(crate::dynamic::qwen35::load(dir, &dyn_opts(level_layout(level)?)))
 }
@@ -2983,6 +3173,18 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 2 experts of 8 by sigmoid scores, its indexers 2 groups: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "minimax",
+            family: "MiniMax (norms times 1 + w, attention sparse by the block-max indexer, a pick list a key-value head, the gpt-oss SwiGLU, a shared expert)",
+            weights: Weights::Random(minimax_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 1 expert of 8 by sigmoid scores and its index heads the best blocks of those a query sees: near ties, which a bf16 engine
+            // takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -3184,6 +3386,17 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             on_choices: Some(ref_drive),
             also: Some(dsv41_also),
+        },
+        Case {
+            id: "ernie",
+            family: "ERNIE 5.5 (compressed and latent attention on four residual streams normed with the epsilon outside the root, heads mixed and gated by the query latent, sinks and a window beside the picks, two routers' experts in a latent, the logits corrected)",
+            weights: Weights::Random(ernie_random),
+            engine: ernie_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by the sum of two sigmoid scores: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
         },
         Case {
             id: "glm",
@@ -4355,13 +4568,111 @@ mod tests {
             base.picked
                 .iter()
                 .map(|l| {
-                    l.iter().map(|r| PickRow { pos: 0, picks: r.picks.clone(), q: Vec::new(), w: Vec::new(), keys: Default::default(), inside: None }).collect()
+                    l.iter()
+                        .map(|r| PickRow { pos: 0, picks: r.picks.clone(), q: Vec::new(), w: Vec::new(), keys: Default::default(), inside: None, window: 0 })
+                        .collect()
                 })
                 .collect()
         });
         let rounded = ref_drive_by(dir, fx, take.as_ref(), picks.as_ref(), load)?;
         let own = Fixture { rows: base.rows.iter().map(|r| Row::from_logits(r)).collect::<Result<_>>()?, ..fx.clone() };
         Ok(compare(&own, bound, &rounded.rows))
+    }
+
+    /// The judges of an engine's picks (`pick_on`, kindcheck's and `picks_apart`) beside a window of the row's last positions (ERNIE's latent layers): a
+    /// row's candidates are its positions before the window alone, and its traced picks are among them, so a row at position 0, one inside its first
+    /// window and one that sees no more candidates than its indexer keeps take every candidate and are 0 from the reference's choice, as a row past them
+    /// that picks the reference's own is; a pick of another set is its margin, a finite one. Judged as the rows were before the window was known (every
+    /// position a candidate), the row at position 0 was NaN from the reference's choice, as the GPU's kindcheck had it.
+    #[test]
+    fn picks_beside_a_window_are_judged_among_the_positions_before_it() {
+        use crate::runtime::kinds::{IndexForm, Indexer};
+        let ix = Indexer {
+            heads: 2,
+            head_dim: 4,
+            top_k: 3,
+            block: 1,
+            shared: false,
+            form: IndexForm::LAYER_KEYS,
+            rope: 0,
+            rope_style: None,
+            q_in: None,
+            pos_scale: false,
+        };
+        let keys: Vec<Vec<f32>> = (0..13).map(|t| (0..4).map(|c| (((t * 7 + c * 3) % 11) as f32 - 5.0) * 0.25).collect()).collect();
+        let keys = std::rc::Rc::new(keys);
+        let (q, w) = (vec![0.5, -0.25, 1.0, 0.75, -0.5, 0.25, 0.5, 1.0], vec![1.0, 0.5]);
+        let row = |pos: usize, picks: Vec<usize>, window: usize| PickRow { pos, picks, q: q.clone(), w: w.clone(), keys: keys.clone(), inside: None, window };
+        // (a window of 4: position 0 and 2 see no candidate, 5 sees two (fewer than the 3 kept), 12 nine)
+        for (pos, n) in [(0usize, 0usize), (2, 0), (5, 2), (12, 9)] {
+            let probe = row(pos, Vec::new(), 4);
+            let (k, seen) = probe.candidates(ix.block);
+            assert_eq!((k.len(), seen), (n, (0..n).collect::<Vec<usize>>()), "position {pos}");
+            let own = pick_on(&ix, &probe, &w).own;
+            assert_eq!(own.len(), n.min(ix.top_k), "position {pos}");
+            let r = row(pos, own.clone(), 4);
+            let on = pick_on(&ix, &r, &r.w);
+            assert_eq!(on.margin_between(&r.picks), 0.0, "position {pos}: the reference's own picks are 0 from its choice");
+            // (the reference's run on the same rows: nothing apart)
+            let picked = vec![vec![on.clone()]];
+            assert!(picks_apart(&picked, &vec![vec![r]], std::slice::from_ref(&ix)).is_empty(), "position {pos}");
+        }
+        // (past the window, another set: its margin from the reference's choice, finite, and the judges name it)
+        let best = pick_on(&ix, &row(12, Vec::new(), 4), &w);
+        let out = (0..9).find(|e| !best.own.contains(e)).unwrap();
+        let mut other: Vec<usize> = best.own[1..].iter().copied().chain([out]).collect();
+        other.sort_unstable();
+        assert_ne!(other, best.own);
+        let m = best.margin_between(&other);
+        assert!(m.is_finite() && m > 0.0, "{m}");
+        let apart = picks_apart(&[vec![best.clone()]], &vec![vec![row(12, other.clone(), 4)]], std::slice::from_ref(&ix));
+        assert!(apart.len() == 1 && apart[0].margin.is_finite() && apart[0].margin > 0.0, "{:?}", apart.first().map(|a| a.margin));
+        // (judged with every position a candidate, as before: the row at 0 that picks none of its window is NaN from the reference's choice)
+        let blind = row(0, Vec::new(), 0);
+        assert!(pick_on(&ix, &blind, &w).margin_between(&blind.picks).is_nan());
+    }
+
+    /// ERNIE's case is held on its routers' and its indexer's choices, and its draw does not lean on that: on every row its fixture holds (the prompt's
+    /// last token, each decode token, the long prompt's last), each of its two blocks of experts' gap between the last expert chosen and the first left
+    /// out, and its latent layer's indexer's between the last token picked and the first left out (a choice on the long prompt's last row alone: 32 of
+    /// the 134 tokens before its window of 16; the other rows keep every token), is past `kindcheck::NEAR` of the largest score; and on those choices,
+    /// the reference with the storage roundings (`noise_floor`: the norms' outputs rounded once) is within a tenth of the bound of the reference without
+    /// them. The seed is the one of 16 tried (0x2026_1128_0000_0055 to 0x..64) whose least gap of either is the largest, 1.07e-2; the others' were 0 to
+    /// 8.5e-3.
+    #[test]
+    fn ernies_draw_is_far_from_a_tie_on_the_rows_it_holds() {
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/ernie.json.gz")).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-ernie-margin-{}", std::process::id()));
+        ernie_random(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        let tenth = Bound::Kl { mean: 1e-5, max: 2.5e-5, top1: 0.85 };
+        let floor = noise_floor(&dir, &fx, true, &tenth).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let held = fx.prompt.len() + fx.decode.len();
+        assert_eq!((base.routed.len(), base.picked.len()), (2, 1));
+        let mut least = (f32::INFINITY, f32::INFINITY);
+        for (k, rows) in base
+            .routed
+            .iter()
+            .map(|r| r.iter().map(|x| x.gap).collect::<Vec<f32>>())
+            .chain(base.picked.iter().map(|p| p.iter().map(|x| x.gap).collect()))
+            .enumerate()
+        {
+            assert_eq!(rows.len(), held + fx.long.len(), "choice {k}");
+            for i in (fx.prompt.len() - 1..held).chain([rows.len() - 1]) {
+                assert!(rows[i] > crate::dynamic::kindcheck::NEAR, "choice {k}, token {i}: a gap of {:.2e}", rows[i]);
+                if k < 2 {
+                    least.0 = least.0.min(rows[i]);
+                } else {
+                    least.1 = least.1.min(rows[i]);
+                }
+            }
+        }
+        println!(
+            "ernie: the least gap on a row it holds {:.2e} (routers), {:.2e} (indexer); on its choices, noise floor KL mean {:.2e} max {:.2e}, best token {}/{}",
+            least.0, least.1, floor.mean_kl, floor.max_kl, floor.top1.0, floor.top1.1
+        );
+        assert!(floor.ok, "{:?}", floor.notes);
     }
 
     /// MiMo's released case is held on its routers' choices, and its draw does not lean on that: on every row its fixture holds (the prompt's last
@@ -4428,6 +4739,123 @@ mod tests {
             free.mean_kl, free.max_kl, free.top1.0, free.top1.1
         );
         assert!(free.ok, "{:?}", free.notes);
+    }
+
+    /// MiniMax's case is held on its routers' choices and its index heads' picks, and its draw does not lean on that for the rows its fixture holds: on
+    /// each of them (the prompt's last token, each decode token, the long prompt's last) each of its three routers' gap between the last expert chosen
+    /// and the first left out, and each of its six index heads' gap between the last block kept by its score and the first left out (three sparse
+    /// layers, an index head a key-value head; a row that sees no more blocks than are kept has none), is past `kindcheck::NEAR` of its largest score. A
+    /// choice on a row the fixture does not hold can still be near a tie (the long prompt's rows before its last: hundreds of picks), which is what the
+    /// case is held on its choices for. And the case picks: the fixture's decode tokens and its long prompt's last are past the blocks kept.
+    #[test]
+    fn minimaxs_draw_is_far_from_a_tie_on_the_rows_its_fixture_holds() {
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/minimax.json.gz")).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-minimax-margin-{}", std::process::id()));
+        minimax_random(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        // (the reference taking its own choices and picks back is itself: the lists a head are given and taken in the order they are recorded)
+        let take: Choices = base.routed.iter().map(|l| l.iter().map(|r| r.ids.clone()).collect()).collect();
+        let own_picks = || -> Picks {
+            let row = |r: &crate::runtime::reference::mla::Picked| PickRow {
+                pos: 0,
+                picks: r.picks.clone(),
+                q: Vec::new(),
+                w: Vec::new(),
+                keys: Default::default(),
+                inside: None,
+                window: 0,
+            };
+            base.picked.iter().map(|l| l.iter().map(row).collect()).collect()
+        };
+        let again = ref_drive(&dir, &fx, Some(&take), Some(&own_picks())).unwrap();
+        // (and taking another head's picks for the first index head moves the rows: the picks given are the ones attended to)
+        let mut swapped = own_picks();
+        swapped.swap(0, 1);
+        let other = ref_drive(&dir, &fx, Some(&take), Some(&swapped)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(again.rows, base.rows);
+        assert_ne!(other.rows, base.rows);
+        let held = fx.prompt.len() + fx.decode.len();
+        assert_eq!((base.routed.len(), base.picked.len(), base.indexers.len()), (3, 6, 6));
+        let (mut router, mut pick, mut picked) = (f32::INFINITY, f32::INFINITY, 0);
+        let rows = |len: usize| (fx.prompt.len() - 1..held).chain([len - 1]);
+        for (l, r) in base.routed.iter().enumerate() {
+            assert_eq!(r.len(), held + fx.long.len(), "block {l}");
+            for i in rows(r.len()) {
+                assert!(r[i].gap > crate::dynamic::kindcheck::NEAR, "block {l}, token {i}: a router's gap of {:.2e}", r[i].gap);
+                router = router.min(r[i].gap);
+            }
+        }
+        for (l, r) in base.picked.iter().enumerate() {
+            assert_eq!(r.len(), held + fx.long.len(), "index head {l}");
+            for i in rows(r.len()) {
+                assert!(r[i].gap > crate::dynamic::kindcheck::NEAR, "index head {l}, token {i}: a gap of {:.2e}", r[i].gap);
+                // (a row that picks: fewer entries attended to than it sees)
+                if r[i].gap.is_finite() {
+                    (pick, picked) = (pick.min(r[i].gap), picked + 1);
+                    assert!(r[i].own.len() <= 3 * 8 && r[i].own.len() > 2 * 8, "index head {l}, token {i}: {} entries kept", r[i].own.len());
+                }
+            }
+        }
+        // (every decode token and the long prompt's last pick, on each of the six heads; the prompt's last token, at position 23, sees the three blocks kept)
+        assert_eq!(picked, 6 * (fx.decode.len() + 1));
+        let all = base.picked.iter().flatten().filter(|r| r.gap.is_finite()).count();
+        let near = base.picked.iter().flatten().filter(|r| r.gap < crate::dynamic::kindcheck::NEAR).count();
+        println!("minimax: on the rows its fixture holds, the least router gap {router:.2e} and the least index head's {pick:.2e} ({picked} picks); on all its rows {all} picks, {near} of them nearer a tie than {:e}", crate::dynamic::kindcheck::NEAR);
+    }
+
+    /// A block-max indexer's pick that is not the reference's own is judged by the reference's scoring of the blocks on the engine's own index query and keys
+    /// as traced (`picked::trace_kept`): the engine's pick where that scoring takes it is no pick apart (margin 0), another is as far from it as those
+    /// scores say, and a trace without the query is judged by the reference's own scores, as before.
+    #[test]
+    fn a_block_max_pick_is_judged_on_the_engines_own_query_and_keys() {
+        use crate::runtime::kinds::{IndexForm, Indexer};
+        use crate::runtime::reference::attention::{max_choices, KvCache};
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/minimax.json.gz")).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-minimax-judge-{}", std::process::id()));
+        minimax_random(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let ix = base.indexers[0].clone();
+        let IndexForm::Max { local, .. } = ix.form else { panic!("{:?}", ix.form) };
+        let (dim, b, pos) = (ix.head_dim, ix.block, 40usize);
+        let mut seed = 0x2026_1129u64;
+        let mut draw = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let q: Vec<f32> = (0..dim).map(|_| draw()).collect();
+        let keys: Vec<Vec<f32>> = (0..=pos).map(|_| (0..dim).map(|_| draw()).collect()).collect();
+        let c = KvCache { pos: (0..=pos as u32).collect(), ikey: keys.clone(), ..Default::default() };
+        let one = Indexer { heads: 1, ..ix.clone() };
+        let best = max_choices(&one, local, &c, &(0..=pos).collect::<Vec<usize>>(), &q, pos as u32).unwrap().pop().unwrap();
+        // (another choice: the first block the scoring kept by its score for one it left out)
+        let own_block = pos / b;
+        let kept: Vec<usize> = best.own.iter().map(|t| t / b).filter(|&j| j != own_block).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let out = (0..own_block).find(|j| !kept.contains(j)).unwrap();
+        let blocks: Vec<usize> = kept[1..].iter().copied().chain([out, own_block]).collect();
+        let other: Vec<usize> = (0..=pos).filter(|t| blocks.contains(&(t / b))).collect();
+        assert_ne!(other, best.own);
+        let row = |picks: &Vec<usize>, q: &Vec<f32>| PickRow {
+            pos,
+            picks: picks.clone(),
+            q: q.clone(),
+            w: Vec::new(),
+            keys: std::rc::Rc::new(keys.clone()),
+            inside: None,
+            window: 0,
+        };
+        let rec = |own: &Vec<usize>| crate::runtime::reference::mla::Picked { picks: own.clone(), own: own.clone(), ..best.clone() };
+        // (the engine took what the scoring takes on its inputs, the reference another: no pick apart on the engine's inputs)
+        let v = picks_apart(&[vec![rec(&other)]], &vec![vec![row(&best.own, &q)]], std::slice::from_ref(&ix));
+        assert_eq!((v.len(), v[0].margin), (1, 0.0));
+        // (the engine took the other: as far from the scoring's choice as its scores say)
+        let v = picks_apart(&[vec![rec(&best.own)]], &vec![vec![row(&other, &q)]], std::slice::from_ref(&ix));
+        assert_eq!(v[0].margin, best.margin_between(&other));
+        assert!(v[0].margin > 0.0);
+        // (no traced query: the reference's own scores)
+        let v = picks_apart(&[vec![rec(&best.own)]], &vec![vec![row(&other, &Vec::new())]], std::slice::from_ref(&ix));
+        assert_eq!(v[0].margin, v[0].own_margin);
     }
 
     /// The family's draft head (`qwen4x_mtp_random`: the `qwen4x` case's model with one MTP layer) is well conditioned for the bound the family is held to
@@ -4845,7 +5273,9 @@ mod tests {
                 .picked
                 .iter()
                 .map(|l| {
-                    l.iter().map(|r| PickRow { pos: 0, picks: r.picks.clone(), q: Vec::new(), w: Vec::new(), keys: Default::default(), inside: None }).collect()
+                    l.iter()
+                        .map(|r| PickRow { pos: 0, picks: r.picks.clone(), q: Vec::new(), w: Vec::new(), keys: Default::default(), inside: None, window: 0 })
+                        .collect()
                 })
                 .collect();
             crate::dsv4_ref::PLAIN.with(|p| p.set(true));
@@ -5195,7 +5625,7 @@ mod tests {
                 .map(|(l, v)| {
                     v.iter()
                         .enumerate()
-                        .map(|(t, r)| PickRow { pos: 0, picks: f(l, t, r), q: Vec::new(), w: Vec::new(), keys: Default::default(), inside: None })
+                        .map(|(t, r)| PickRow { pos: 0, picks: f(l, t, r), q: Vec::new(), w: Vec::new(), keys: Default::default(), inside: None, window: 0 })
                         .collect()
                 })
                 .collect()
@@ -5246,7 +5676,7 @@ mod tests {
         let row = |near: bool, picks: Vec<usize>| {
             let s = [0.1f32, 0.2, if near { 0.6999 } else { 0.3 }, 0.7, 0.9];
             let keys: Vec<Vec<f32>> = s.iter().map(|&x| vec![x, 0.0, 0.0, 0.0]).collect();
-            PickRow { pos: 4, picks, q: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], w: vec![1.0, 1.0], keys: std::rc::Rc::new(keys), inside: None }
+            PickRow { pos: 4, picks, q: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], w: vec![1.0, 1.0], keys: std::rc::Rc::new(keys), inside: None, window: 0 }
         };
         let seen: Vec<usize> = (0..5).collect();
         let own = |keys: &[Vec<f32>]| choose(&ix, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], &[1.0, 1.0], keys, &seen);
@@ -6257,7 +6687,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "mimo" | "mimo-released" => crate::dynamic::dense::load(dir, o)?,
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "mimo" | "mimo-released" | "minimax" => crate::dynamic::dense::load(dir, o)?,
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
         "glm-dsa" | "glm-dsa-f8" | "ling" | "mistral" => crate::dynamic::glm::load_plain(dir, o)?,
@@ -6270,9 +6700,10 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load(dir, o)?,
         "qwen4x" | "qwen4x-s2" => crate::dynamic::qwen4x::load(dir, o)?,
         "qwen4x-cb" | "qwen4x-rel" => qwen4x_cb_load(dir, o)?,
+        "ernie" => crate::dynamic::ernie::load(dir, o)?,
         other => {
             return err(format!(
-                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb or qwen4x-rel"
+                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel or ernie"
             ))
         }
     })
@@ -6347,6 +6778,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "lfm3" => lfm3_random(dir),
         "mimo" => mimo_random(dir),
         "mimo-released" => mimo_released_random(dir),
+        "minimax" => minimax_random(dir),
         "ling" => ling_random(dir),
         "mistral" => mistral_random(dir),
         "hunyuan" => hunyuan_random(dir),
@@ -6363,8 +6795,9 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "qwen4x-s2" => qwen4x_s2_random(dir),
         "qwen4x-cb" => qwen4x_cb_random(dir),
         "qwen4x-rel" => qwen4x_release_random(dir),
+        "ernie" => ernie_random(dir),
         other => err(format!(
-            "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb or qwen4x-rel (each + q4: its tables on the host at 4 bits)"
+            "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel or ernie (each + q4: its tables on the host at 4 bits)"
         )),
     }
 }

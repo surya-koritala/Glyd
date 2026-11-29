@@ -32,6 +32,8 @@ struct AttnArgs {
     const bf16* sink;  // a learned logit a query head [nq] that joins each row's softmax and attends to nothing (`kinds::Attn::sinks`); null: none
     long long tstride; // row t's table at tab + t tstride (a pass's decode rows of several sequences: src/dynamic/rows.rs `RowTabs`); 0: one table for every row
     unsigned long long rax; // two bits an angle: the position (0 t, 1 h, 2 w) of rpos its M-RoPE section turns by
+    const unsigned* pick;   // the blocks of positions each row's key-value heads attend to, a bit a block (the block-max indexer's picks, qwen4x.cu qx_ix_max): row t's key-value
+                            // head j at pick + (t nk + j) pwords words, block b its word b >> 5's bit b & 31; null: every position the row sees. The warp kernels alone read it.
     int d, stride, q_step, k_off, v_off;
     int norm;          // the q and k norms: 0 none, 1 x w, 2 x (1 + w), 3 no weight
     int v_norm;        // the values normed without a weight
@@ -43,6 +45,7 @@ struct AttnArgs {
     int dv;            // the values' head width where it is not the queries' and keys' (`kinds::Attn::v_head_dim` below head_dim); 0: d
     int shards;        // the projection's rows are stored in this many shards, stride / shards apart, each its query heads, then its key heads (k_off into the
                        // shard), then its value heads (v_off into it): a fused q-k-v matrix as MiMo stores it; 0 or 1: q, then k, then v
+    int pblock, pwords; // `pick`'s positions a block, and its words a row's key-value head
     int round, sbf16, S;
     float q_scale, eps, scale, sl2, softcap;
     float v_scale;     // the values times this as the cache takes them (`kinds::Attn::v_scale`); 0 or 1: as they are
@@ -70,6 +73,15 @@ __device__ __forceinline__ float at_score(const AttnArgs& a, float s) {
     }
     if (a.softcap > 0.f) return a.softcap * tanhf(s * a.scale / a.softcap) * 1.4426950408889634f;
     return s * a.sl2;
+}
+
+// Whether row t's key-value head `kvh` attends to the key at position kp: every key where no indexer picked (`pick` null), else the keys of the blocks its mask holds
+// (a block past the mask's bits is none: the host makes the mask for every block of the context).
+__device__ __forceinline__ bool at_kept(const AttnArgs& a, int t, int kvh, int kp) {
+    if (!a.pick) return true;
+    const int b = kp / a.pblock;
+    if (b >= 32 * a.pwords) return false;
+    return (a.pick[((size_t)t * a.nk + kvh) * a.pwords + (b >> 5)] >> (b & 31)) & 1u;
 }
 
 // A sink's share of a row's softmax sum, the sum being of 2^(score - m) (m the row's largest score, log2 units): 2^(sink log2(e) - m). The sink is a logit as the
@@ -196,7 +208,8 @@ extern "C" __global__ void __launch_bounds__(256) attn_prep512(AttnArgs a, NextP
 // (AT_KB (D/2 + 1) + AT_KB D/2 + R G D/2) * 4 bytes.
 // SPLIT (a decode step, R = 1): block z takes the S-th part z of the row's keys and writes its outputs, maximum (log2 units) and sum to part [(t nq + h) S + z][D + 2]; the
 // block's warps past the first G only fill the tiles (more loads in flight). Its row's own table (tstride: the rows of several sequences in one launch); a padding row (a negative
-// position) has no keys.
+// position) has no keys. With `pick` (a sparse attention's block-max indexer) a row's key-value head scores the keys of the blocks its mask holds alone (at_kept): a key of
+// another block is as one outside the row's window.
 template <int D, bool SPLIT>
 __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
     constexpr int W2 = D / 2, KS = W2 + 1, PER = D / 32;
@@ -266,7 +279,7 @@ __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
             s1 = fmaf(x.y, y.y, s1);
         }
         const int kp = k0 + lane;
-        const float s = kp >= my_lo && kp < my_hi ? at_score(a, s0 + s1) : -INFINITY;
+        const float s = kp >= my_lo && kp < my_hi && at_kept(a, t, kvh, kp) ? at_score(a, s0 + s1) : -INFINITY;
         const float m_new = fmaxf(m_run, warp_max(s));
         if (m_new == -INFINITY) continue;  // (no key of this tile, nor before, in the row's window)
         const float p = exp2f(s - m_new), corr = exp2f(m_run - m_new);

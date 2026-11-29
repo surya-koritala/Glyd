@@ -8,6 +8,7 @@
 #define MOE_RENORM 2   // the chosen scores divided by their sum
 #define MOE_BF16 4     // the logits rounded to bf16 first (the gate is a bf16 Linear)
 #define MOE_SQRTSP 8   // the scores by sqrt(softplus) (DeepSeek-V4; softplus is the logit itself past 20, as torch's)
+#define MOE_TWO 16     // with MOE_SIGMOID: two routers' logits a token, [2 E], an expert's score sigmoid(l) + sigmoid(l') (ERNIE's)
 #define MOE_GROUPS_SHIFT 8  // the flags' bits 8 to 15: the experts' groups, the choice made inside the best of them (0: no groups); at most 32
 #define MOE_KEEP_SHIFT 16   // bits 16 to 23: the groups kept
 #define MOE_SILU 0     // moe_act's modes: silu(gate) up, gelu_tanh(gate) up, relu(x)^2 without a gate
@@ -16,6 +17,7 @@
 #define MOE_SITU 3     // situ: lim tanh(g / lim) sigmoid(g) x lin tanh(u / lin) (Kimi-K3: 4 and 25)
 #define MOE_SILU_R 4   // silu(gate) rounded to bf16, then times up (transformers' act_fn on a bf16 tensor, then the product: Muse Spark's), no clamp
 #define MOE_SILU_A 5   // min(silu(gate), lim) clamp(up, -lim, lim): the limit holds the activated gate, not the gate before it (Ling's)
+#define MOE_SILU_OAI 6 // the gpt-oss SwiGLU: g sigmoid(lin g) (u + 1) with g = min(gate, lim) and u = clamp(up, -lim, lim), lin the sigmoid's factor (MiniMax's: 1.702 and 7)
 
 // 8 bf16 of a 16-byte load as floats (exact).
 __device__ __forceinline__ void moe_bf8(const uint4 q, float* f) {
@@ -78,6 +80,8 @@ extern "C" __global__ void __launch_bounds__(256) moe_logits(const bf16* x, int 
 // A token's experts and their weights from its logits [E]: a warp a token, a lane's experts lane + 32 i in registers (N * 32 >= E). The scores: softmax over the experts, or sigmoid; the k largest of the
 // scores (+ bias [E] where there is one: the bias picks, the score weighs; with softmax scores it is the expert cache's -1e30 for an expert a pack left out), largest first, equal ones by the smaller expert; their scores divided by their sum + 1e-20 (RENORM),
 // times escale[expert] (Gemma 4's per-expert scale) where there is one, times scale (routed_scaling_factor). ids [T, k] are int64, as glyd_gpu_moe_way reads them (-1: no expert, if k > E); wts [T, k] fp32.
+// With MOE_TWO the row holds two routers' logits [2 E] and an expert's score is the sum of its two sigmoids (ERNIE's two routers; the bias, the choice and
+// the weights as with one).
 // k at most 32. With groups in the flags (MOE_GROUPS_SHIFT: G groups of E / G experts one after another, at most 32; MOE_KEEP_SHIFT: how many are kept) the
 // choice is made inside the best groups: a group's score is the sum of its two largest choice scores (the scores + bias), the groups of the largest sums are
 // kept (equal sums: the smaller group), and an expert of another group is never chosen (DeepSeek-V3's noaux_tc with n_group and topk_group, as Ling runs it);
@@ -89,7 +93,8 @@ template <int N>
 __device__ __forceinline__ void moe_select_t(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
     const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;  // (a whole warp)
-    moe_select_row<N>(logits + (size_t)t * E, bias, escale, ids, wts, t, E, k, flags, scale);
+    // (two routers: a token's row is both routers' logits, 2 E)
+    moe_select_row<N>(logits + (size_t)t * E * ((flags & MOE_TWO) ? 2 : 1), bias, escale, ids, wts, t, E, k, flags, scale);
 }
 
 // moe_select_t's work for token t's row of logits, on the calling warp.
@@ -111,6 +116,12 @@ __device__ __forceinline__ void moe_select_row(const float* row, const float* bi
     } else if (flags & MOE_SIGMOID) {
 #pragma unroll
         for (int i = 0; i < N; i++) s[i] = lane + 32 * i < E ? 1.f / (1.f + expf(-s[i])) : -INFINITY;
+        if (flags & MOE_TWO) {
+            // (the second router's logits after the first's in the row: the two sigmoids added, the first's first)
+#pragma unroll
+            for (int i = 0; i < N; i++)
+                if (lane + 32 * i < E) s[i] += 1.f / (1.f + expf(-row[E + lane + 32 * i]));
+        }
     } else {
         mx = moe_warp_max(mx);
         float z = 0.f;
@@ -277,7 +288,8 @@ __device__ __forceinline__ float moe_situ(float g, float u, float lim, float lin
 
 // out [rows, I]: MOE_SILU or MOE_GELU (tanh): act(min(g, lim)) * clamp(u, -lim, lim) of gu [rows, 2 I] (the gate in the first I columns, the up in the next I; lim = INFINITY: no clamp, GLM-5.x's is 10);
 // MOE_SITU: lim tanh(g / lim) sigmoid(g) x lin tanh(u / lin) of the same halves (moe_situ: the host's to the bit); MOE_RELU2: relu(x)^2 of gu [rows, I] (in place where out = gu). One rounding (MOE_SILU_R: silu(g) rounded before the
-// product too; MOE_SILU_A: min(silu(g), lim) * clamp(u, -lim, lim), the limit on the activated gate). I a multiple of 8; a thread takes
+// product too; MOE_SILU_A: min(silu(g), lim) * clamp(u, -lim, lim), the limit on the activated gate; MOE_SILU_OAI: g sigmoid(lin g) (u + 1) of g = min(gate, lim) and
+// u = clamp(up, -lim, lim), the gate's sigmoid sharpened by `lin` and the up shifted by 1 after its clamp). I a multiple of 8; a thread takes
 // 8 columns, block (row, chunk of 256 threads' columns). With an experts' plan (`plan` of E experts, not null) the rows are its order's: a row past the pairs it routes is none (no
 // product wrote it), as in v4_moe_act.
 extern "C" __global__ void moe_act(const bf16* gu, bf16* out, int I, int mode, float lim, float lin, const int* plan, int E) {
@@ -314,6 +326,11 @@ extern "C" __global__ void moe_act(const bf16* gu, bf16* out, int I, int mode, f
             if (mode == MOE_SILU_A) {
                 const float g = b2f(gp[k]), u = fminf(fmaxf(b2f(up[k]), -lim), lim);
                 op[k] = f2b(fminf(g / (1.f + expf(-g)), lim) * u);
+                continue;
+            }
+            if (mode == MOE_SILU_OAI) {
+                const float g = fminf(b2f(gp[k]), lim), u = fminf(fmaxf(b2f(up[k]), -lim), lim);
+                op[k] = f2b(g / (1.f + expf(-lin * g)) * (u + 1.f));
                 continue;
             }
             const float g = fminf(b2f(gp[k]), lim), u = fminf(fmaxf(b2f(up[k]), -lim), lim);
