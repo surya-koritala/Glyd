@@ -4670,9 +4670,9 @@ fn hy4_config(text: serde_json::Value, top: serde_json::Value) -> serde_json::Va
 /// compressed indexer and 30 in a window, each sort with its own heads and rotary, sinks and the gate of the block's input; a dense feed-forward on the
 /// first layer and experts in a latent on the rest; four residual streams that do not mix; the n-gram memory a block before the attention of four
 /// layers, numbered from 1; the hyper-head and fp32 logits. The drafter and the vision tower are left, by name: no draft head is described. The counts
-/// are the config's: a model of other layers says its own. What it still refuses is the executor's to say: each part the executor has no operation
-/// for, by its name, and no loader. (Until every part had a kind the builder refused here and named the parts that had none: the latent attention's
-/// sinks and window, the compressed indexer, the streams, the memory's form.)
+/// are the config's: a model of other layers says its own. The executor lowers every part of it, the n-gram memory too (`lower::latent_streams`). (Until
+/// every part had a kind the builder refused here and named the parts that had none: the latent attention's sinks and window, the compressed indexer,
+/// the streams, the memory's form; until the executor ran each, it named the first it had no operation for.)
 #[test]
 fn hy4_flashs_released_config_is_read_and_described_part_by_part() {
     use super::describe::keys_named;
@@ -4809,37 +4809,30 @@ fn hy4_flashs_released_config_is_read_and_described_part_by_part() {
         let e = describe(&hy4_config(text.clone(), none())).expect_err("refused").msg;
         assert!(e.starts_with("hy_v4_flash: ") && e.contains(want) && keys_named(&e).is_empty(), "{text}: {e}");
     }
-    // (described, not run: the executor names the first part it has no operation for, and has no loader. The streams that do not mix, the sinks, the
-    // sliding layers' window and the indexer of groups are the executor's: `lower::latent_streams`)
-    let e = crate::dynamic::split::loader(&d).err().map(|e| e.msg).unwrap_or_default();
-    assert_eq!(e, super::kinds::Ngram::NORMED_NOT_RUN);
-    let Err(e) = crate::dynamic::split::lowered_described(&d, 42, 4096) else { panic!("lowered") };
-    assert_eq!(e.msg, super::kinds::Ngram::NORMED_NOT_RUN);
-    // (and each of the family's other parts, where the ones before it are taken out of the description)
-    let mut rest = d.clone();
-    let mut named = Vec::new();
-    while let Some(part) = crate::dynamic::split::not_run(&rest) {
-        assert!(part.ends_with("which the executor does not run yet"), "{part}");
-        named.push(part);
-        for b in rest.desc.blocks.iter_mut() {
-            if let (Body::Ngram(n), super::kinds::Ngram::NORMED_NOT_RUN) = (&mut b.body, part) {
-                n.form = NgramForm::Engram;
-            }
-        }
-        assert!(named.len() <= 1, "{named:?}");
-    }
-    assert_eq!(named, [super::kinds::Ngram::NORMED_NOT_RUN]);
-    // (the release's layers with the indexer of groups lower: Hunyuan's without its memory blocks, whatever its experts' widths)
-    let mut bare = d.clone();
-    let memory: Vec<usize> = (0..bare.desc.blocks.len()).filter(|&b| matches!(bare.desc.blocks[b].body, Body::Ngram(_))).collect();
-    for &b in memory.iter().rev() {
-        bare.desc.blocks.remove(b);
-        bare.blocks.remove(b);
-    }
-    let low = crate::dynamic::split::lowered_described(&bare, 42, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
-    let groups =
-        low.layers.iter().flatten().filter(|o| matches!(o, crate::dynamic::Op::Mla(a) if a.indexer.as_ref().is_some_and(|x| x.groups.is_some()))).count();
+    // (run: the executor has an operation for every part (the streams that do not mix, the sinks, the sliding layers' window, the indexer of groups and the
+    // n-gram memory: `lower::latent_streams`) and a loader of the layout)
+    assert_eq!(crate::dynamic::split::not_run(&d), None);
+    assert!(crate::dynamic::split::loader(&d).is_ok());
+    // (the release lowers: its 42 layers, 12 with the indexer of groups, 54 rings; the memory before the attention of the layers the config numbers 2, 12, 22
+    // and 32: its rows through the checkpoint's compressed vocabulary, each table's row normed, its keys' and value's product and its normed add, the pad
+    // token adding nothing; a state of the last two ids each, its table on the host)
+    use crate::dynamic::{Op, Slot};
+    let low = crate::dynamic::split::lowered_described(&d, 42, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+    let groups = low.layers.iter().flatten().filter(|o| matches!(o, Op::Mla(a) if a.indexer.as_ref().is_some_and(|x| x.groups.is_some()))).count();
     assert_eq!((low.layers.len(), groups, low.rings.len()), (42, 12, 54));
+    let mut at = Vec::new();
+    for (l, ops) in low.layers.iter().enumerate() {
+        let Some(Op::NgramRows(r)) = ops.first() else { continue };
+        let Some(Op::NgramAdd(a)) = ops.get(2) else { panic!("layer {l}: {:?}", ops.get(2)) };
+        assert!(matches!(ops[1], Op::Linear { x: Slot::In, y: Slot::Gu, .. }) && matches!(ops[3], Op::StreamsPre { .. }), "layer {l}");
+        assert_eq!((r.order, r.per, r.row, r.eos, r.segments, r.map.is_some(), r.norm.is_some()), (3, 8, 96, 120002, false, true, true), "layer {l}");
+        assert!(a.conv.is_none() && !a.plus_one && a.eps == 0.0078125 && a.normed.is_some_and(|x| x.pad == 120002), "layer {l}");
+        assert!(low.states[r.hist] == 8 && low.mats[r.table].cols == 96 && low.host.contains(&r.table), "layer {l}");
+        at.push(l);
+    }
+    assert_eq!((at, low.states.len(), low.host.len()), (vec![1, 11, 21, 31], 4, 4));
+    // (its rows in In; its products in Gu, which the dense MLP's gate and up are wider than)
+    assert_eq!((low.width(Slot::In), low.width(Slot::Gu)), (1536, 2 * 13824));
 }
 
 /// Hy4-flash's released header: the description reads every tensor of the text model, each at the shape the checkpoint stores it in (the compressed

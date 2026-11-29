@@ -285,7 +285,8 @@ pub(super) fn ngram_ids(x: &NgramRows, tokens: &[u32], hist: &[i32], mult: &[u64
             m ^= (v as u64).wrapping_mul(mult[p]);
             mixed[p] = m;
         }
-        out.extend((0..sizes.len()).map(|h| mixed[h / x.per + 1] % sizes[h] + offsets[h]));
+        // (the int64 remainder of the divisor's sign, as the reference's: the unsigned one where the products are below 2^63, `qx_ngram_mod`)
+        out.extend((0..sizes.len()).map(|h| (mixed[h / x.per + 1] as i64).rem_euclid(sizes[h] as i64) as u64 + offsets[h]));
     }
     out
 }
@@ -473,7 +474,7 @@ pub fn rows_cmd(a: &crate::args::Args) -> Result<()> {
                 })
                 .collect();
         }
-        let x = NgramRows { table: 0, hash: [0; 3], hist: 0, per: g.heads, row: cols, eos: g.eos, order: g.order, map: None, segments: true };
+        let x = NgramRows { table: 0, hash: [0; 3], hist: 0, per: g.heads, row: cols, eos: g.eos, order: g.order, map: None, segments: true, norm: None };
         let ids = ngram_ids(&x, &tokens, &vec![0; g.order - 1], &mult, &sizes[..heads], &offsets[..heads], None);
         let at = rows.len();
         rows.resize(at + ids.len() * table.row_bytes, 0);
@@ -580,8 +581,10 @@ mod tests {
     }
 
     /// The host's ids are the CPU reference's (`reference::ngram::context`, `ids`) for every row of passes cut anywhere in a sequence, read as the GPU's hash
-    /// reads them (the sequence's last ids its state, + 1): Ibis's trigrams, the end token inside the sequence cutting the n-grams after it, and Engram's
-    /// order 4 over its compressed vocabulary with no segments (the pad's own id before the sequence).
+    /// reads them (the sequence's last ids its state, + 1): Ibis's trigrams, the end token inside the sequence cutting the n-grams after it, Engram's
+    /// order 4 over its compressed vocabulary with no segments (the pad's own id before the sequence), and Hunyuan's trigrams over a compressed vocabulary of
+    /// the first 1,900 tokens as the loader extends it (`SmallForm::TokenMap`: a token past it its own id), whose multipliers are bounded by its largest id:
+    /// the products of the tokens past it wrap, and their rows are the int64 remainder's, which the unsigned one is not on some of them.
     #[test]
     fn the_hosts_ids_are_the_references() {
         use crate::runtime::kinds::{Ngram, NgramForm, Norm};
@@ -603,10 +606,15 @@ mod tests {
             table: TableAt::Host,
         };
         let engram = Ngram { order: 4, heads: 2, dim: 48, base: 50, vocab: 600, seed: 10007 * 3, conv: 0, dilation: 1, form: NgramForm::Engram, ..seg };
+        let normed =
+            Ngram { order: 3, heads: 2, dim: 32, base: 70, seed: 7 + 10007 * 2, eos: 1950, conv: 0, dilation: 1, form: NgramForm::EngramNormed, ..seg };
         let map: Vec<i32> = (0..2048).map(|t| (t * 7 % 600) as i32).collect();
-        let seq: Vec<u32> = [3, 1900, 7, 7, 12, 7, 5, 2047, 0, 7, 9, 44].to_vec();
-        for (n, m) in [(seg, None), (engram, Some(&map[..]))] {
-            let (mult, (sizes, offsets)) = (r::multipliers(&n).unwrap(), r::tables(&n));
+        let short: Vec<i32> = (0..1900).map(|t| (t * 13 % 500) as i32).chain(1900..2048).collect();
+        let seq: Vec<u32> = [3, 1900, 7, 7, 12, 7, 5, 2047, 0, 7, 9, 44, 2001, 1950, 1999].to_vec();
+        let mut wrapped = 0;
+        for (n, m) in [(seg, None), (engram, Some(&map[..])), (normed, Some(&short[..]))] {
+            let mult = if n.form == NgramForm::EngramNormed { r::multipliers_over(&n, 500).unwrap() } else { r::multipliers(&n).unwrap() };
+            let (sizes, offsets) = r::tables(&n);
             let id = |t: u32| m.map_or(t, |m| m[t as usize] as u32);
             let ids: Vec<u32> = seq.iter().map(|&t| id(t)).collect();
             let want: Vec<u64> = (0..seq.len()).flat_map(|i| r::ids(&n, &mult, &sizes, &offsets, &r::context(&n, &ids[..i], ids[i], id(n.eos)))).collect();
@@ -620,6 +628,7 @@ mod tests {
                 order: n.order,
                 map: m.map(|_| 0),
                 segments: n.form == NgramForm::Segmented,
+                norm: None,
             };
             let h = sizes.len();
             for cut in 0..seq.len() {
@@ -627,6 +636,19 @@ mod tests {
                 let got = ngram_ids(&x, &seq[cut..], &hist, &mult, &sizes, &offsets, m);
                 assert_eq!(got, want[cut * h..], "{:?}: a pass from token {cut}", n.form);
             }
+            // (the rows an unsigned remainder would give: the same but where a hash's top bit is set)
+            for i in 0..seq.len() {
+                let ctx = r::context(&n, &ids[..i], ids[i], id(n.eos));
+                for o in 2..=n.order {
+                    let mixed = (0..o).fold(0u64, |a, p| a ^ (ctx[p] as u64).wrapping_mul(mult[p]));
+                    for t in (o - 2) * n.heads..(o - 1) * n.heads {
+                        let differs = mixed % sizes[t] + offsets[t] != want[i * h + t];
+                        assert!(!differs || (n.form == NgramForm::EngramNormed && mixed >> 63 == 1), "{:?}: token {i}", n.form);
+                        wrapped += differs as usize;
+                    }
+                }
+            }
         }
+        assert!(wrapped > 0, "no row of Hunyuan's that the unsigned remainder takes elsewhere");
     }
 }

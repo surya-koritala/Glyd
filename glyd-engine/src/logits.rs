@@ -2366,21 +2366,25 @@ pub fn mistral_draw(out: &Path, seed: u64) -> Result<()> {
 /// it), the second and fourth 4 heads in a window of 16 tokens; each sort its own rotary on the 64 shared key channels in interleaved pairs, of which
 /// the indexer's queries and groups turn their trailing 64; on four residual streams that do not mix (a magnitude of 2), each block's output normed
 /// before the streams take it; the first layer's feed-forward a dense MLP, the others' 8 experts in a latent of 128, 2 a token by a sigmoid router with a
-/// choice bias, beside a shared MLP, the experts' SwiGLU held to 1 on the gate; the hyper-head and the logits in fp32; 256 wide, the head its own, a
-/// vocabulary of 4096): the family's case, no release's. Its n-gram memory is not in it: the executor refuses it by name. The streams' projections, the
-/// hyper-head's, the sinks, the indexer's group products, position term and norm, and the choice biases are stored fp32, as released.
+/// choice bias, beside a shared MLP, the experts' SwiGLU held to 1 on the gate; before the second and third layers' attention the n-gram memory, of
+/// bigrams and trigrams, 2 tables an order of 1,009 to 1,049 rows of 32, through a compressed vocabulary of the first 3,968 tokens onto ids below 2,976,
+/// the same on both layers as the release's (a token past it is its own id: four of the long prompt's), its pad token one of the prompt's (418); the
+/// hyper-head and the logits in fp32; 256 wide, the head its own, a vocabulary of 4096): the family's case, no release's. The streams' projections, the
+/// hyper-head's, the sinks, the indexer's group products, position term and norm, and the choice biases are stored fp32, the memory's compressed
+/// vocabulary int32 and its other tensors bf16, as released.
 ///
-/// The case is held on its routers' and its indexers' choices (`Case::on_choices`). Its seed is one of 128 tried, of the 6 whose routers are past
-/// `kindcheck::NEAR` from a tie on every row the fixture holds (1.20e-2 at the least), one of the 2 of them whose reference with free choices is within
-/// a tenth of the bound of itself held (`the_hunyuan_draw_is_far_from_a_tie_on_the_rows_it_holds`). Many groups' scores are exactly 0 (each head's
-/// relu): an exact tie, which both arithmetics break the same way, the earlier group first. With 16 experts and 4 a token no seed of 104 tried was
-/// past the router threshold (6.7e-3 at the most).
+/// The case is held on its routers' and its indexers' choices (`Case::on_choices`). Its seed is one of 512 tried with the memory, of the 16 whose
+/// routers are past `kindcheck::NEAR` from a tie on every row the fixture holds, the one of the 7 of them whose reference with free choices is within a
+/// tenth of the bound of itself held (`the_hunyuan_draw_is_far_from_a_tie_on_the_rows_it_holds`) with the widest least gap (1.78e-2; its noise floor
+/// KL mean 1.4e-6, max 1.1e-5). Before the memory it was one of 128, of 6 past the threshold (1.20e-2 at the least). Many groups' scores are exactly 0
+/// (each head's relu): an exact tie, which both arithmetics break the same way, the earlier group first. With 16 experts and 4 a token no seed of 104
+/// tried was past the router threshold (6.7e-3 at the most).
 pub fn hunyuan_random(out: &Path) -> Result<()> {
     hunyuan_draw(out, HUNYUAN_SEED)
 }
 
 /// The seed of `hunyuan_random`'s draw.
-pub const HUNYUAN_SEED: u64 = 0x2026_1128_0000_009c;
+pub const HUNYUAN_SEED: u64 = 0x2026_1128_0000_021a;
 
 /// `hunyuan_random` drawn from `seed` (not 0).
 pub fn hunyuan_draw(out: &Path, seed: u64) -> Result<()> {
@@ -2800,10 +2804,20 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             tensors.push((name, "I64", shape, vals.iter().flat_map(|x| x.to_le_bytes()).collect()));
             continue;
         }
+        if e[1] == "I32" {
+            // (a compressed vocabulary, Hunyuan's n-gram memory's: each token an id below three quarters of the map's length, from the token alone (not the
+            // seed's draws), so that every layer's map is the same, as the release's are)
+            if !name.ends_with("engram_layer.lookup_table") {
+                return err(format!("no rule for {name}, int32"));
+            }
+            let ids = (0..n as u64).map(|t| ((t.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % (n as u64 * 3 / 4).max(1)) as i32);
+            tensors.push((name, "I32", shape, ids.flat_map(|x| x.to_le_bytes()).collect()));
+            continue;
+        }
         let cols = *shape.last().unwrap_or(&1) as usize;
         let vals: Vec<f32> = if name.ends_with("norm.weight")
             || name.ends_with("layernorm.weight")
-            || ["hc_norm", "norm_key", "norm_query", "norm_conv", "pre_fc_norm"].iter().any(|k| name.contains(k))
+            || ["hc_norm", "norm_key", "norm_query", "norm_conv", "pre_fc_norm", "lookup_per_head_norms"].iter().any(|k| name.contains(k))
         {
             let plus = norm_plus.unwrap_or(if name.contains(".linear_attn.norm.") || dense_norms { 1.0 } else { 0.0 });
             (0..n).map(|_| (u01() - 0.5 + plus) as f32).collect()
@@ -2841,6 +2855,15 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name.ends_with("_norm.bias") {
             // (a LayerNorm's bias: a tenth of its normed values)
             (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()
+        } else if name.contains(".engram_layer.") && name.ends_with(".bias") {
+            // (the n-gram memory's keys' and value's biases: a fifth of their products, which are about 1, before the norms)
+            (0..n).map(|_| (gauss(&mut u01) * 0.2) as f32).collect()
+        } else if name.ends_with(".unified_pre_gamma") {
+            // (the memory's value's weight after its norm, 0.25 to 0.75: its add a part of the streams, which are about 1)
+            (0..n).map(|_| (u01() * 0.5 + 0.25) as f32).collect()
+        } else if name.contains(".unified_per_hc_scales.") {
+            // (each stream's scale beside its gate, which is 0 to 1: -0.3 to 0.3)
+            (0..n).map(|_| ((u01() - 0.5) * 0.6) as f32).collect()
         } else if name.contains("ngram_embedding") || name.contains("embed_tokens") || name.contains("word_embeddings") || name.contains("tok_embeddings") {
             // (an embedding that is the head too, as Qwen3.5's tied one is, is as wide as a head's rows: else its logits are tens apart and the softmax a point)
             let std = if tied && name.contains("embed_tokens") { head / (cols as f64).sqrt() } else { 1.0 };
@@ -3187,7 +3210,7 @@ pub fn cases() -> Vec<Case> {
         },
         Case {
             id: "hunyuan",
-            family: "Hunyuan (the latent attention with sinks, in a window or over its indexer's groups, on streams that do not mix; experts in a latent)",
+            family: "Hunyuan (the latent attention with sinks, in a window or over its indexer's groups, on streams that do not mix; an n-gram memory; experts in a latent)",
             weights: Weights::Random(hunyuan_random),
             engine: hunyuan_engine,
             cpu: Some(described_cpu),

@@ -840,6 +840,12 @@ pub enum SmallForm {
     /// Several tensors one after another, each as saved and all of one type: the small tensor's name lists them, `|` between them (a delta attention layer's
     /// three convolutions as the one its kernel reads).
     Joined,
+    /// A compressed vocabulary the checkpoint holds (int32 [its length], the small tensor's name: Hunyuan's n-gram memory, `kinds::NgramForm::EngramNormed`) as
+    /// `Op::NgramRows` reads one: int32 [n], n the model's vocabulary, a token past the tensor's length its own id.
+    TokenMap(usize),
+    /// The hash's numbers of such a memory (`kinds::Ngram`), int64 as `Op::NgramRows` reads them, its `hash`'s order: the multipliers (0; bounded by the largest
+    /// id of the compressed vocabulary the small tensor's name is), the tables' sizes (1) and their offsets (2), which read no tensor.
+    NgramHash(crate::runtime::kinds::Ngram, usize),
     /// A matrix of this many rows that the checkpoint stores transposed, [cols, rows] (bf16 or fp32), turned as it is read: fp32 [rows, cols], each value
     /// its own (`describe::Source::Transposed`: ERNIE's mixing projections).
     Turned(usize),
@@ -1166,6 +1172,10 @@ fn read_f32(d: &ModelDesc) -> Vec<usize> {
                 let groups = a.indexer.as_ref().and_then(|x| x.groups.map(|g| [g.value, x.gate, x.ape, g.norm]));
                 a.sinks.into_iter().chain(groups.into_iter().flatten()).chain(a.f32_small()).collect()
             }
+            // (Hunyuan's n-gram memory: its rows' norms, the queries' and keys' norms, the biases, the value's weight and the streams' scales, fp32 as its readers
+            // take them)
+            Op::NgramRows(x) => x.norm.into_iter().collect(),
+            Op::NgramAdd(x) => x.normed.map_or(Vec::new(), |nm| vec![x.q, x.k, nm.bias, nm.gamma, nm.scale]),
             Op::CompAttn { sink, .. } => vec![sink],
             Op::Compress { ape, .. } => vec![ape],
             _ => Vec::new(),
@@ -1285,8 +1295,30 @@ fn form_f32(f: SmallForm) -> bool {
 }
 
 /// Small tensor `name` made in form `f` from its checkpoint's values (bf16; a residual gate's parameter bf16 or fp32): its bytes, bf16 words or, where the
-/// form makes fp32 values (`form_f32`), fp32 ones.
+/// form makes fp32 values (`form_f32`), fp32 ones; a compressed vocabulary's (`SmallForm::TokenMap`) int32 words and its hash's (`SmallForm::NgramHash`)
+/// int64 ones.
 fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
+    match f {
+        SmallForm::TokenMap(n) => {
+            let map = token_map(ck, name, n)?;
+            let all: Vec<i32> = map.iter().copied().chain(map.len() as i32..n as i32).collect();
+            return Ok(crate::weights::as_bytes(&all).to_vec());
+        }
+        SmallForm::NgramHash(g, part) => {
+            use crate::runtime::reference::ngram as r;
+            let v: Vec<u64> = match part {
+                0 => {
+                    let largest = token_map(ck, name, g.vocab)?.into_iter().max().unwrap_or(0) as usize;
+                    r::multipliers_over(&g, largest + 1)?
+                }
+                1 => r::tables(&g).0,
+                2 => r::tables(&g).1,
+                _ => return err(format!("{name}: part {part} of an n-gram hash's three")),
+            };
+            return Ok(v.iter().flat_map(|x| x.to_le_bytes()).collect());
+        }
+        _ => {}
+    }
     let vals = || -> Result<Vec<f32>> {
         let (_, t) = ck.get(name).ok_or_else(|| Error(format!("no tensor {name}")))?;
         let b = ck.read(name).map_err(|e| Error(format!("{name}: {e}")))?;
@@ -1303,10 +1335,26 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
         SmallForm::GateAlpha(t) => crate::runtime::reference::residual_gate(&vals()?, t).0,
         SmallForm::GateBeta(t) => crate::runtime::reference::residual_gate(&vals()?, t).1,
         SmallForm::Joined => return err(format!("{name}: several tensors as one are read as saved, not made from their values")),
+        SmallForm::TokenMap(_) | SmallForm::NgramHash(..) => unreachable!("made above"),
         SmallForm::Turned(rows) => turned(&vals()?, rows).ok_or_else(|| Error(format!("{name}: stored transposed, and its values are not {rows} a row")))?,
     };
     let bf16: Vec<u16> = if form_f32(f) { Vec::new() } else { v.iter().map(|&x| crate::weights::bf16_bits(x)).collect() };
     Ok(if form_f32(f) { crate::weights::as_bytes(&v) } else { crate::weights::as_bytes(&bf16) }.to_vec())
+}
+
+/// The compressed vocabulary checkpoint tensor `name` holds (int32 [its length]), as the CPU reference takes one (`reference::ngram::step`): one id at least, as
+/// many as the model's `vocab` tokens at most, none negative.
+fn token_map(ck: &Checkpoint, name: &str, vocab: usize) -> Result<Vec<i32>> {
+    let (_, t) = ck.get(name).ok_or_else(|| Error(format!("no tensor {name}")))?;
+    let b = ck.read(name).map_err(|e| Error(format!("{name}: {e}")))?;
+    if t.dtype != "I32" {
+        return err(format!("{name}: {}, where a compressed vocabulary of int32 ids is read", t.dtype));
+    }
+    let v: Vec<i32> = b.as_chunks::<4>().0.iter().map(|x| i32::from_le_bytes(*x)).collect();
+    if v.is_empty() || v.len() > vocab || v.iter().any(|&x| x < 0) {
+        return err(format!("{name}: a compressed vocabulary of {} ids for a vocabulary of {vocab}: as many as the tokens at most, none negative", v.len()));
+    }
+    Ok(v)
 }
 
 /// Small tensor `name` as its checkpoint holds it, its type and bytes; `joined`: the tensors the name lists (`SmallForm::Joined`), one after another, all of one type.
@@ -1334,6 +1382,12 @@ fn small_saved(ck: &Checkpoint, name: &str, joined: bool) -> Result<(String, Vec
 /// Bytes a value of small tensor `i` takes on the GPU, stored as `dtype`.
 fn small_width(d: &ModelDesc, i: usize, dtype: &str) -> u64 {
     let formed = d.forms.iter().any(|&(j, f)| j == i && form_f32(f));
+    // (a compressed vocabulary made from the checkpoint's int32 ids; a hash's few int64 numbers, made, not read: its name is the vocabulary's)
+    match d.forms.iter().find(|x| x.0 == i).map(|x| x.1) {
+        Some(SmallForm::TokenMap(_)) => return 4,
+        Some(SmallForm::NgramHash(..)) => return 0,
+        _ => {}
+    }
     if formed || read_f32(d).contains(&i) || read_f32_as_bf16(d).contains(&i) || read_typed(d).contains(&(i, true)) {
         4
     } else if dtype == "I64" {
@@ -1346,7 +1400,8 @@ fn small_width(d: &ModelDesc, i: usize, dtype: &str) -> u64 {
 /// Whether the loader holds small tensor `i` of `d` in fp32, whatever the checkpoint's type (`small_width`'s four bytes): what a save's sizer counts it at
 /// (src/pack.rs `described`).
 pub(crate) fn small_f32(d: &ModelDesc, i: usize) -> bool {
-    small_width(d, i, "BF16") == 4
+    // (a compressed vocabulary's four bytes a value are int32 ids)
+    small_width(d, i, "BF16") == 4 && !d.forms.iter().any(|&(j, f)| j == i && matches!(f, SmallForm::TokenMap(_)))
 }
 
 /// A saved directory's layout and manifest: a glyd-v7 one's, or a lossless glyd-v4 save's (the tiered layout); None: a Hub-format directory.
@@ -4881,6 +4936,62 @@ mod tests {
         }
         assert_eq!(small_of(&ck, "g16", SmallForm::PlusOne).unwrap().len(), 8);
         assert!(small_of(&ck, "g32", SmallForm::PlusOne).unwrap_err().msg.contains("F32, where bf16 is read"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Hunyuan's n-gram memory's small tensors as the loader makes them: its compressed vocabulary the checkpoint's int32 ids, then each token past them its
+    /// own id, to the model's vocabulary; the hash's multipliers numpy's draws bounded by the vocabulary's largest id plus one (the CPU reference's
+    /// `multipliers_over`, not its vocabulary of the model's tokens), its tables' sizes and offsets the kind's; int32 and int64 words. A map longer than the
+    /// vocabulary, of a negative id or not int32, is refused.
+    #[test]
+    fn the_memorys_vocabulary_and_hash_are_made_from_the_checkpoints_map() {
+        use crate::runtime::kinds::{Ngram, NgramForm, Norm};
+        use crate::runtime::reference::ngram as r;
+        let dir = std::env::temp_dir().join(format!("glyd-memory-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map: Vec<i32> = (0..12).map(|t| t % 6).collect();
+        let (good, bad): (Vec<u8>, Vec<u8>) = (map.iter().flat_map(|x| x.to_le_bytes()).collect(), [0i32, -1].iter().flat_map(|x| x.to_le_bytes()).collect());
+        let f32s: Vec<u8> = map.iter().flat_map(|&x| (x as f32).to_le_bytes()).collect();
+        crate::pack::write_safetensors(
+            &dir.join("model.safetensors"),
+            &[("format", "pt".to_string())],
+            &[("map", "I32", vec![12], &good), ("neg", "I32", vec![2], &bad), ("f", "F32", vec![12], &f32s)],
+        )
+        .unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        let n = Ngram {
+            order: 3,
+            heads: 1,
+            dim: 4,
+            base: 5,
+            vocab: 16,
+            seed: 7 + 10007 * 2,
+            index: 0,
+            eos: 9,
+            streams: 4,
+            conv: 0,
+            dilation: 1,
+            norm: Norm::rms(0.0078125),
+            form: NgramForm::EngramNormed,
+            table: Default::default(),
+        };
+        let words = |b: Vec<u8>, w: usize| -> Vec<u64> {
+            b.chunks_exact(w)
+                .map(|c| if w == 4 { i32::from_le_bytes(c.try_into().unwrap()) as u64 } else { u64::from_le_bytes(c.try_into().unwrap()) })
+                .collect()
+        };
+        let want: Vec<u64> = (0..16).map(|t| if t < 12 { t % 6 } else { t }).collect();
+        assert_eq!(words(small_of(&ck, "map", SmallForm::TokenMap(16)).unwrap(), 4), want);
+        assert_eq!(words(small_of(&ck, "map", SmallForm::NgramHash(n, 0)).unwrap(), 8), r::multipliers_over(&n, 6).unwrap());
+        assert_ne!(r::multipliers_over(&n, 6).unwrap(), r::multipliers_over(&n, 16).unwrap());
+        let (sizes, offsets) = r::tables(&n);
+        assert_eq!(
+            (words(small_of(&ck, "", SmallForm::NgramHash(n, 1)).unwrap(), 8), words(small_of(&ck, "", SmallForm::NgramHash(n, 2)).unwrap(), 8)),
+            (sizes, offsets)
+        );
+        for (name, vocab) in [("map", 11), ("neg", 16), ("f", 16)] {
+            assert!(small_of(&ck, name, SmallForm::TokenMap(vocab)).is_err(), "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

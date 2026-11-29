@@ -650,7 +650,7 @@ fn ngram(
     d: usize,
 ) -> Result<Vec<Op>> {
     if g.form == NgramForm::EngramNormed {
-        return err(format!("block {b}: {}", Ngram::NORMED_NOT_RUN));
+        return err(format!("block {b}: {}", Ngram::NORMED_ELSEWHERE));
     }
     if g.order < 2 || g.order > 4 || g.streams != 4 || g.dim % ((g.order - 1) * g.heads) != 0 || g.dim > 8192 {
         return err(format!("block {b}: an n-gram block of {g:?}: the kernels take orders 2 to 4 over four streams"));
@@ -688,6 +688,7 @@ fn ngram(
         order: g.order,
         map,
         segments: g.form == NgramForm::Segmented,
+        norm: None,
     })];
     if fp8 > 0 {
         if g.dim % fp8 != 0 {
@@ -697,7 +698,7 @@ fn ngram(
     }
     ops.extend([
         kv.op(Slot::In, Slot::Gu, "n-gram block: key and value product"),
-        Op::NgramAdd(NgramAdd { q, k, conv, plus_one: g.norm.weight == NormWeight::PlusOne, eps: g.norm.eps }),
+        Op::NgramAdd(NgramAdd { q, k, conv, plus_one: g.norm.weight == NormWeight::PlusOne, eps: g.norm.eps, normed: None }),
     ]);
     Ok(ops)
 }
