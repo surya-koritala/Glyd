@@ -993,7 +993,7 @@ mod tests {
         std::fs::write(bad.join("config.json"), text.replace("\"silu\"", "\"gelu\"")).unwrap();
         std::fs::copy(dir.join("fp8").join("model.safetensors"), bad.join("model.safetensors")).unwrap();
         let e = level_plan(&bad, Layout::Int6, ModelConfig::load(&bad).ok().as_ref(), None).unwrap_err().msg;
-        assert!(e.contains("the kernels take SwiGLU, GeGLU, relu squared and SiTU"), "{e:?}");
+        assert!(e.contains("the kernels take SwiGLU (the gpt-oss form too), GeGLU, relu squared and SiTU"), "{e:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

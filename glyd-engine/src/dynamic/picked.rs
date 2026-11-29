@@ -4,6 +4,11 @@
 //! `picked`) of the queries, and of the keys and values into its ring, and the attention over the picked tokens with the in-query gate (kernels/qwen4x.cu `qx_attn_sel`).
 //! The keys and values, the raw keys and the pools' keys are rings (the pools' `Ring::entries` of 4 tokens), paged as every attention's (R4b): each read and written
 //! through the sequence's block table where it has one.
+//!
+//! And the sparse attention whose indexer keeps blocks by their best key, a choice a key-value head (`IndexForm::Max`, MiniMax's): `Op::IdxMean` over pools of ONE
+//! token (the index queries normed and turned; each token's key normed and turned at its own position, its pool's key), `Op::IdxPick` with `IdxKeys::BlockMax`
+//! (kernels/qwen4x.cu `qx_ix_max`: a mask of the blocks each index head keeps, `KeptRun`), then the attention kind's own operation reading the mask
+//! (`AttnOp::kept`: the warp kernels, kernels/attn.cu `at_kept`), each key-value head's query heads over the tokens of its index head's blocks.
 
 use super::attn::AttnOp;
 use super::{Dyn, IdxKeys, IdxPick, ModelDesc, Op, Part, Slot};
@@ -24,8 +29,13 @@ pub(super) struct PickRun {
 impl PickRun {
     /// The room of the description's unweighted picks for chunks of `ch` rows (None: it has none).
     pub(super) fn new(d: &ModelDesc, ch: usize) -> Result<Option<PickRun>> {
-        let picks: Vec<&IdxPick> =
-            d.layers.iter().flatten().filter_map(|op| if let Op::IdxPick(x) = op { Some(x) } else { None }).filter(|x| !x.weighted).collect();
+        let picks: Vec<&IdxPick> = d
+            .layers
+            .iter()
+            .flatten()
+            .filter_map(|op| if let Op::IdxPick(x) = op { Some(x) } else { None })
+            .filter(|x| !x.weighted && !KeptRun::takes(x))
+            .collect();
         let Some(first) = picks.first() else { return Ok(None) };
         if picks.iter().any(|x| x.ratio != first.ratio || x.top_k != first.top_k || x.heads != first.heads || !x.expand || !x.tail) {
             return err("unweighted indexers of other pools or picks in one model: not an operation of this executor");
@@ -37,7 +47,179 @@ impl PickRun {
     }
 }
 
+/// The block-max indexers' room for a chunk's rows (`IdxKeys::BlockMax`): each row's masks, a bit a block of positions for each of the pick's index heads (a
+/// key-value head each), which the pick writes and the attention after it reads, and the blocks' scores the pick chooses by. One room for every layer, made for
+/// the largest of them (their heads and blocks may differ by layer): a layer's rows lie in it at the layer's own widths, and `at` refuses by name rows or widths
+/// past it.
+pub(super) struct KeptRun {
+    pub mask: Buf,
+    pub scores: Buf,
+    /// The rows it holds, the most mask words and scores a row of any layer, and the positions a sequence holds at most.
+    rows: usize,
+    words: usize,
+    most: usize,
+    positions: usize,
+}
+
+/// Where a block-max pick's rows lie in the room: the blocks of the context and a head's mask words, the rows' masks and scores.
+pub(super) struct KeptAt {
+    pub nb: usize,
+    pub words: usize,
+    pub mask: u64,
+    pub scores: u64,
+}
+
+impl KeptRun {
+    /// Whether `x` is a block-max pick.
+    pub(super) fn takes(x: &IdxPick) -> bool {
+        matches!(x.keys, IdxKeys::BlockMax { .. })
+    }
+
+    /// The blocks of `block` positions a context of `positions` has, and the words of a mask of them.
+    pub(super) fn shape(positions: usize, block: usize) -> (usize, usize) {
+        let nb = positions.div_ceil(block.max(1)).max(1);
+        (nb, nb.div_ceil(32))
+    }
+
+    /// The room of the description's block-max picks for chunks of `ch` rows of sequences of at most `positions` positions (None: it has none), made for the
+    /// layer whose rows are the widest.
+    pub(super) fn new(d: &ModelDesc, ch: usize, positions: usize) -> Result<Option<KeptRun>> {
+        let picks: Vec<&IdxPick> =
+            d.layers.iter().flatten().filter_map(|op| if let Op::IdxPick(x) = op { Some(x) } else { None }).filter(|x| KeptRun::takes(x)).collect();
+        if picks.is_empty() {
+            return Ok(None);
+        }
+        let (mut words, mut most) = (0, 0);
+        for x in &picks {
+            let (nb, w) = KeptRun::shape(positions, x.ratio);
+            (words, most) = (words.max(x.heads * w), most.max(x.heads * nb));
+        }
+        Ok(Some(KeptRun { mask: Buf::zeroed(ch * words * 4)?, scores: Buf::zeroed(ch * most * 4)?, rows: ch, words, most, positions }))
+    }
+
+    /// The masks and scores of `n` rows from row `row0` of a pick of `heads` heads over blocks of `block` positions: refused where the room does not hold them.
+    pub(super) fn at(&self, heads: usize, block: usize, row0: usize, n: usize) -> Result<KeptAt> {
+        let (nb, words) = KeptRun::shape(self.positions, block);
+        if row0 + n > self.rows || heads * words > self.words || heads * nb > self.most {
+            return err(format!(
+                "the block-max indexer's masks of rows {row0} to {} of {heads} heads over {nb} blocks: the room holds {} rows of {} mask words and {} scores",
+                row0 + n,
+                self.rows,
+                self.words,
+                self.most
+            ));
+        }
+        Ok(KeptAt { nb, words, mask: self.mask.ptr + (row0 * heads * words * 4) as u64, scores: self.scores.ptr + (row0 * heads * nb * 4) as u64 })
+    }
+}
+
 impl Dyn {
+    /// `Dyn::trace_picks`' record of a block-max pick `x` of layer `l` on the `n` rows whose masks are `at`'s, at positions `pos`: a record an index head
+    /// (`PickTrace::head`), each row's picks the positions its mask holds up to its own, in order (what the head's queries attend to), with the head's
+    /// index query of each row (`iq`: n rows of the heads' queries, bf16) and the ring `ring`'s keys, one a position up to the last row's, as the pick read
+    /// them: what a check judges the pick on. A pass of one sequence in order, its ring unpaged, as every traced pick's.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn trace_kept(&self, p: &Part, l: usize, x: &IdxPick, at: &KeptAt, n: usize, pos: u64, iq: u64, ring: usize) -> Result<()> {
+        if !std::ptr::eq(p, &self.big) || self.pick_trace.borrow().is_none() {
+            return Ok(());
+        }
+        if !self.parts.is_empty() {
+            return err(format!("layer {l}: picks traced on a pass of one sequence (this one: {})", self.parts.len()));
+        }
+        let (mut places, mut mask) = (vec![0i32; n], vec![0u32; n * x.heads * at.words]);
+        self.dev.sync()?;
+        // SAFETY: the n positions the pick read and its n rows' masks (`KeptRun::at` checked the room holds them), into host memory of those sizes; the
+        // stream is synchronized after.
+        crate::dev::copy_d2h_async(places.as_mut_ptr() as *mut _, pos, n * 4, self.dev.stream)?;
+        crate::dev::copy_d2h_async(mask.as_mut_ptr() as *mut _, at.mask, mask.len() * 4, self.dev.stream)?;
+        self.dev.sync()?;
+        if places.iter().any(|&q| q < 0) || places.windows(2).any(|w| w[1] != w[0] + 1) {
+            return err(format!("layer {l}: picks traced on rows at positions {places:?}, where a pass's rows are one sequence's in order"));
+        }
+        if self.table_of(self.seq, ring) != 0 {
+            return err(format!("layer {l}: picks traced on a paged ring of index keys"));
+        }
+        // (the rows' index queries and the keys of every position the last row sees, as the pick read them)
+        let (dim, last) = (x.dim(), places.last().map_or(0, |&q| q as usize));
+        let (mut q16, mut k16) = (vec![0u16; n * x.heads * dim], vec![0u16; (last + 1) * dim]);
+        // SAFETY: the n rows of the heads' queries the pick read, from the pass's slot, into host memory of that size; the stream is synchronized after.
+        crate::dev::copy_d2h_async(q16.as_mut_ptr() as *mut _, iq, q16.len() * 2, self.dev.stream)?;
+        self.dev.sync()?;
+        self.kc.read(self.ring_off[ring].0 as usize, &mut k16)?;
+        let f = |v: &[u16]| v.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect::<Vec<f32>>();
+        let keys: Vec<Vec<f32>> = k16.chunks(dim).map(f).collect();
+        let block = x.ratio.max(1);
+        for h in 0..x.heads {
+            let picks = places
+                .iter()
+                .enumerate()
+                .map(|(t, &q)| {
+                    let m = &mask[(t * x.heads + h) * at.words..][..at.words];
+                    (0..=q as usize).filter(|j| m.get((j / block) >> 5).is_some_and(|w| (w >> ((j / block) & 31)) & 1 == 1)).collect()
+                })
+                .collect();
+            let rec = super::mla::PickTrace {
+                layer: l,
+                head: h,
+                pos: places.iter().map(|&q| q as usize).collect(),
+                picks,
+                q: (0..n).map(|t| f(&q16[(t * x.heads + h) * dim..][..dim])).collect(),
+                w: vec![Vec::new(); n],
+                keys: keys.clone(),
+                inside: vec![None; n],
+            };
+            if let Some(t) = self.pick_trace.borrow_mut().as_mut() {
+                t.push(rec);
+            }
+        }
+        Ok(())
+    }
+
+    /// `Op::IdxPick` with `IdxKeys::BlockMax` of layer `l` on n rows of one sequence at positions `pos`: each row's masks into the room at the sequence's rows
+    /// (and each row's picks kept where a check traces them, `trace_kept`).
+    pub(super) unsafe fn idx_pick_max(&self, p: &Part, l: usize, x: &IdxPick, n: usize, pos: u64) -> Result<()> {
+        let k = self.kqx.as_ref().ok_or_else(|| Error("an indexer in a model loaded without its kernels".into()))?;
+        let r = self.kept.as_ref().ok_or_else(|| Error("a block-max indexer's pick in a model loaded without its room".into()))?;
+        let IdxKeys::BlockMax { ring, local } = x.keys else { return err("not a block-max indexer") };
+        let at = r.at(x.heads, x.ratio, self.rows_before(1) as usize / 2, n)?;
+        let iq = p.slot(Slot::Iq) + self.rows_before(x.heads * x.dim());
+        let keys = (self.cache(ring).0, self.table(ring), 0);
+        k.ix_max_at(self.dev.stream, iq, keys, pos, at.scores, at.mask, n, (x.heads, x.dim()), (x.ratio, x.top_k, local), (at.nb, at.words))?;
+        self.trace_kept(p, l, x, &at, n, pos, iq, ring)?;
+        self.mark("indexer: picks")
+    }
+
+    /// `Op::IdxPick` with `IdxKeys::BlockMax` of layer `l` on the pass's first `rows` rows, each a decode row of its own sequence (`Dyn::lead`), at positions
+    /// `pos`: one launch, each row's keys through its own block table (`rows::RowTabs`), its masks at its place in the pass.
+    pub(super) unsafe fn pick_max_lead(&self, p: &Part, l: usize, x: &IdxPick, rows: usize, pos: u64) -> Result<()> {
+        let k = self.kqx.as_ref().ok_or_else(|| Error("an indexer in a model loaded without its kernels".into()))?;
+        let r = self.kept.as_ref().ok_or_else(|| Error("a block-max indexer's pick in a model loaded without its room".into()))?;
+        let IdxKeys::BlockMax { ring, local } = x.keys else { return err("not a block-max indexer") };
+        let at = r.at(x.heads, x.ratio, 0, rows)?;
+        k.ix_max_at(
+            self.dev.stream,
+            p.slot(Slot::Iq),
+            self.lead_ring(ring),
+            pos,
+            at.scores,
+            at.mask,
+            rows,
+            (x.heads, x.dim()),
+            (x.ratio, x.top_k, local),
+            (at.nb, at.words),
+        )?;
+        self.trace_kept(p, l, x, &at, rows, pos, p.slot(Slot::Iq), ring)?;
+        self.mark("indexer: picks")
+    }
+
+    /// The masks an attention over a block-max indexer's picks reads (`AttnOp::kept`: blocks of `block` positions, a mask a key-value head) for `n` rows from row
+    /// `row0` of the pass: their address and a head's words, for the kernels' arguments.
+    pub(super) fn kept_at(&self, a: &AttnOp, block: usize, row0: usize, n: usize) -> Result<(u64, usize)> {
+        let r = self.kept.as_ref().ok_or_else(|| Error("an attention over a block-max indexer's picks in a model loaded without their room".into()))?;
+        let at = r.at(a.nk, block, row0, n)?;
+        Ok((at.mask, at.words))
+    }
+
     /// `Op::IdxMean` on n rows of one sequence at positions `pos`.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn idx_mean(
@@ -196,5 +378,25 @@ impl Dyn {
         let (out, w, kv) = (p.slot(Slot::Att), a.nq * a.d, (kc, vc, tab, dup * t));
         k.attn_sel_at(s, x.qo, w, p.slot(a.src), a.stride, kv, r.sel.ptr, r.cnt.ptr, r.sk, out, w, a.nq, a.nk, 0, 1, rows)?;
         self.mark("attention (the indexer's picks)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The masks' shape: a bit a block of positions for every position a sequence holds, in whole words; the last block may be part of one.
+    #[test]
+    fn a_mask_has_a_bit_for_every_block_of_the_context() {
+        assert_eq!(KeptRun::shape(1104, 8), (138, 5));
+        assert_eq!(KeptRun::shape(1 << 20, 128), (8192, 256));
+        assert_eq!(KeptRun::shape(1025, 128), (9, 1));
+        assert_eq!(KeptRun::shape(32 * 8, 8), (32, 1));
+        assert_eq!(KeptRun::shape(32 * 8 + 1, 8), (33, 2));
+        // (every position's block has a bit: the kernels read block position / block of positions below the context)
+        for (positions, block) in [(1104usize, 8usize), (4096, 128), (77, 5), (1, 1)] {
+            let (nb, words) = KeptRun::shape(positions, block);
+            assert!((positions - 1) / block < nb && nb <= 32 * words, "{positions} positions in blocks of {block}");
+        }
     }
 }

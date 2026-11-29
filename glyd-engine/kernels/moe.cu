@@ -16,6 +16,7 @@
 #define MOE_SITU 3     // situ: lim tanh(g / lim) sigmoid(g) x lin tanh(u / lin) (Kimi-K3: 4 and 25)
 #define MOE_SILU_R 4   // silu(gate) rounded to bf16, then times up (transformers' act_fn on a bf16 tensor, then the product: Muse Spark's), no clamp
 #define MOE_SILU_A 5   // min(silu(gate), lim) clamp(up, -lim, lim): the limit holds the activated gate, not the gate before it (Ling's)
+#define MOE_SILU_OAI 6 // the gpt-oss SwiGLU: g sigmoid(lin g) (u + 1) with g = min(gate, lim) and u = clamp(up, -lim, lim), lin the sigmoid's factor (MiniMax's: 1.702 and 7)
 
 // 8 bf16 of a 16-byte load as floats (exact).
 __device__ __forceinline__ void moe_bf8(const uint4 q, float* f) {
@@ -277,7 +278,8 @@ __device__ __forceinline__ float moe_situ(float g, float u, float lim, float lin
 
 // out [rows, I]: MOE_SILU or MOE_GELU (tanh): act(min(g, lim)) * clamp(u, -lim, lim) of gu [rows, 2 I] (the gate in the first I columns, the up in the next I; lim = INFINITY: no clamp, GLM-5.x's is 10);
 // MOE_SITU: lim tanh(g / lim) sigmoid(g) x lin tanh(u / lin) of the same halves (moe_situ: the host's to the bit); MOE_RELU2: relu(x)^2 of gu [rows, I] (in place where out = gu). One rounding (MOE_SILU_R: silu(g) rounded before the
-// product too; MOE_SILU_A: min(silu(g), lim) * clamp(u, -lim, lim), the limit on the activated gate). I a multiple of 8; a thread takes
+// product too; MOE_SILU_A: min(silu(g), lim) * clamp(u, -lim, lim), the limit on the activated gate; MOE_SILU_OAI: g sigmoid(lin g) (u + 1) of g = min(gate, lim) and
+// u = clamp(up, -lim, lim), the gate's sigmoid sharpened by `lin` and the up shifted by 1 after its clamp). I a multiple of 8; a thread takes
 // 8 columns, block (row, chunk of 256 threads' columns). With an experts' plan (`plan` of E experts, not null) the rows are its order's: a row past the pairs it routes is none (no
 // product wrote it), as in v4_moe_act.
 extern "C" __global__ void moe_act(const bf16* gu, bf16* out, int I, int mode, float lim, float lin, const int* plan, int E) {
@@ -314,6 +316,11 @@ extern "C" __global__ void moe_act(const bf16* gu, bf16* out, int I, int mode, f
             if (mode == MOE_SILU_A) {
                 const float g = b2f(gp[k]), u = fminf(fmaxf(b2f(up[k]), -lim), lim);
                 op[k] = f2b(fminf(g / (1.f + expf(-g)), lim) * u);
+                continue;
+            }
+            if (mode == MOE_SILU_OAI) {
+                const float g = fminf(b2f(gp[k]), lim), u = fminf(fmaxf(b2f(up[k]), -lim), lim);
+                op[k] = f2b(g / (1.f + expf(-lin * g)) * (u + 1.f));
                 continue;
             }
             const float g = fminf(b2f(gp[k]), lim), u = fminf(fmaxf(b2f(up[k]), -lim), lim);

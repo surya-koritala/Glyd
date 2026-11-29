@@ -42,6 +42,7 @@ const ACT_RELU2: i32 = 2;
 const ACT_SITU: i32 = 3;
 const ACT_SILU_R: i32 = 4;
 const ACT_SILU_A: i32 = 5;
+const ACT_SILU_OAI: i32 = 6;
 
 /// How a router scores the experts of a token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +110,9 @@ pub enum Act {
     /// min(silu(gate), limit) up, the up within `limit` of zero: the limit holds the activated gate, where `SwiGlu`'s holds the gate before its activation (Ling's
     /// limits a layer: 4 to 7 on its last layers)
     SwiGluAfter { limit: f32 },
+    /// The gpt-oss SwiGLU: g sigmoid(alpha g) (u + 1) with g = min(gate, limit) and u the up within `limit` of zero, shifted by 1 after its clamp (MiniMax's:
+    /// 1.702 and 7; no limit: the gate and the up as they are)
+    SwiGluOai { alpha: f32, limit: Option<f32> },
 }
 
 impl Act {
@@ -125,6 +129,7 @@ impl Act {
             Act::Relu2 => (ACT_RELU2, f32::INFINITY, 0.0),
             Act::Situ { beta, linear } => (ACT_SITU, beta, linear),
             Act::SwiGluAfter { limit } => (ACT_SILU_A, limit, 0.0),
+            Act::SwiGluOai { alpha, limit } => (ACT_SILU_OAI, limit.unwrap_or(f32::INFINITY), alpha),
         }
     }
 }
@@ -180,9 +185,14 @@ impl MoeCfg {
                 self.up_rows()
             ));
         }
-        if let Act::SwiGlu { limit: Some(l) } | Act::SwiGluAfter { limit: l } = self.act {
+        if let Act::SwiGlu { limit: Some(l) } | Act::SwiGluAfter { limit: l } | Act::SwiGluOai { limit: Some(l), .. } = self.act {
             if l.is_nan() || l <= 0.0 {
                 return err(format!("a SwiGLU clamp of {l}"));
+            }
+        }
+        if let Act::SwiGluOai { alpha, .. } = self.act {
+            if !alpha.is_finite() {
+                return err(format!("a SwiGLU whose sigmoid's factor is {alpha}"));
             }
         }
         // (the choice within the best groups: a group a lane of the selection's warp, each of two experts or more, the kept ones holding the choices)
@@ -929,7 +939,9 @@ impl MoeLayer {
                 return err("the shared expert's gate is smaller than its input");
             }
             if let Some(a) = sx.act {
-                if a.gated() != cfg.act.gated() || matches!(a, Act::SwiGlu { limit: Some(l) } | Act::SwiGluAfter { limit: l } if l.is_nan() || l <= 0.0) {
+                if a.gated() != cfg.act.gated()
+                    || matches!(a, Act::SwiGlu { limit: Some(l) } | Act::SwiGluAfter { limit: l } | Act::SwiGluOai { limit: Some(l), .. } if l.is_nan() || l <= 0.0)
+                {
                     return err(format!("a shared expert of {a:?} beside experts of {:?}: one gated as they are, its limit above 0", cfg.act));
                 }
             }
@@ -2878,6 +2890,7 @@ mod tests {
             ("MOE_SITU", ACT_SITU),
             ("MOE_SILU_R", ACT_SILU_R),
             ("MOE_SILU_A", ACT_SILU_A),
+            ("MOE_SILU_OAI", ACT_SILU_OAI),
             ("MOE_SQRTSP", FLAG_SQRTSP),
             ("MOE_GROUPS_SHIFT", GROUPS_SHIFT),
             ("MOE_KEEP_SHIFT", KEEP_SHIFT),
@@ -3050,6 +3063,10 @@ mod tests {
         assert_eq!(Act::Relu2.kernel().0, ACT_RELU2);
         assert_eq!(Act::SwiGluAfter { limit: 4.0 }.kernel(), (ACT_SILU_A, 4.0, 0.0));
         assert!(Act::SwiGluAfter { limit: 4.0 }.gated());
+        // (the gpt-oss SwiGLU: the limit and the sigmoid's factor are the kernel's two numbers, and no product applies it as it writes its sums)
+        let oai = Act::SwiGluOai { alpha: 1.702, limit: Some(7.0) };
+        assert_eq!((oai.kernel(), oai.gated()), ((ACT_SILU_OAI, 7.0, 1.702), true));
+        assert_eq!(Act::SwiGluOai { alpha: 1.0, limit: None }.kernel(), (ACT_SILU_OAI, f32::INFINITY, 1.0));
         assert!(Act::GeGlu.gated() && !Act::Relu2.gated());
     }
 }
