@@ -240,9 +240,15 @@ impl F8Mat {
 /// (`formats::scales_beside`): its rows and columns, where every member is so held and their blocks stack (each member but the last whole blocks of rows);
 /// None otherwise. The header alone is read.
 pub fn released_shape(ck: &glyd_gpu::safetensors::Checkpoint, members: &[String]) -> Option<(usize, usize)> {
+    released_shape_as(ck, members, &crate::formats::Stored::default())
+}
+
+/// `released_shape` of a model whose description names its stored formats (`stored`): a member's scales under the checkpoint's own name or the one the
+/// description gives them (`Stored::block_scales`: Mistral Large's `X.qscale_weight`).
+pub fn released_shape_as(ck: &glyd_gpu::safetensors::Checkpoint, members: &[String], stored: &crate::formats::Stored) -> Option<(usize, usize)> {
     let (mut rows, mut cols) = (0, 0);
     for (i, n) in members.iter().enumerate() {
-        crate::formats::scales_beside(ck, n)?;
+        stored.block_scales(ck, n)?;
         let (_, t) = ck.get(n)?;
         let (r, c) = (t.shape[0] as usize, t.shape[1] as usize);
         if (cols != 0 && c != cols) || (i + 1 < members.len() && !r.is_multiple_of(128)) {
@@ -253,12 +259,17 @@ pub fn released_shape(ck: &glyd_gpu::safetensors::Checkpoint, members: &[String]
     (rows > 0).then_some((rows, cols))
 }
 
-/// Rows `r0 .. r0 + rn` of the matrix of `members` that `released_shape` takes: their E4M3 bytes and fp32 scales ([ceil(rn / 128), ceil(cols / 128)]), `r0`
-/// and, but at the end, `rn` whole blocks of 128 rows.
-pub fn released(ck: &glyd_gpu::safetensors::Checkpoint, members: &[String], (r0, rn): (usize, usize)) -> Result<(Vec<u8>, Vec<f32>)> {
+/// Rows `r0 .. r0 + rn` of the matrix of `members` that `released_shape_as` takes (`stored`: the description's stored formats): their E4M3 bytes and fp32
+/// scales ([ceil(rn / 128), ceil(cols / 128)]), `r0` and, but at the end, `rn` whole blocks of 128 rows.
+pub fn released_as(
+    ck: &glyd_gpu::safetensors::Checkpoint,
+    members: &[String],
+    (r0, rn): (usize, usize),
+    stored: &crate::formats::Stored,
+) -> Result<(Vec<u8>, Vec<f32>)> {
     let (mut q, mut sc) = (Vec::new(), Vec::new());
     for n in members {
-        let s = crate::formats::scales_beside(ck, n).ok_or_else(|| crate::ffi::Error(format!("{n}: no fp32 block scales beside it")))?;
+        let s = stored.block_scales(ck, n).ok_or_else(|| crate::ffi::Error(format!("{n}: no fp32 block scales beside it")))?;
         q.extend(ck.read(n).map_err(|e| crate::ffi::Error(format!("{n}: {e}")))?);
         sc.extend(ck.read(&s).map_err(|e| crate::ffi::Error(format!("{s}: {e}")))?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
     }

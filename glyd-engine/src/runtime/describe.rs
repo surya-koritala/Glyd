@@ -4,9 +4,9 @@
 //! GLM-5.3-Flash (transformers' keys or the release's, FP8 block-scaled matrices), Kimi-K3, Muse Spark, DeepSeek-V4, Nemotron 3
 //! (`nemotron_h`), LFM3 (`lfm3`), Ling 3 (`bailing_hybrid`: described, its layers lowered to the executor and its random model a case of the
 //! checks; its release is in no row of what the engine runs yet), ERNIE 5.5 (`ernie5_5_moe`: described, not run yet), Hy4 Flash
-//! (`hy_v4_flash`: described, not run yet), Mistral Large (`mistral_large4_text`: described, its layers lowered to the executor and its random
-//! model a case of the checks; its release is in no row of what the engine runs yet), MiniMax M3 (`minimax_m3_vl`: a family of described layers,
-//! its release read by the dense loader in its stored forms), and the
+//! (`hy_v4_flash`: described, not run yet), Mistral Large (`mistral_large4_text`: a row of its own, its release read by the latent route's loader
+//! by the scales' names its description gives), MiniMax M3 (`minimax_m3_vl`: a family of described layers, its release read by the dense loader in
+//! its stored forms), and the
 //! Llama-style standard architectures (Llama, Mistral, Qwen2, Qwen3). Weight maps name the released tensors,
 //! through the tables of their naming convention (`names`); a format detail such as Kimi-K3's MXFP4 experts (`.weight_packed` for
 //! `.weight`) is the loader's. The config comes parsed once (`config::ModelConfig`).
@@ -218,7 +218,8 @@ pub fn describe_dir(dir: &std::path::Path) -> Result<(Described, String)> {
 /// `describe_dir` of a config.json parsed once.
 pub fn describe_dir_of(dir: &std::path::Path, c: &ModelConfig) -> Result<(Described, String)> {
     let label = dir.join("config.json").display().to_string();
-    let hub = !dir.join("glyd.json").exists() && (dir.join("model.safetensors.index.json").exists() || dir.join("model.safetensors").exists());
+    // (transformers' form, or a consolidated checkpoint's: Mistral's)
+    let hub = !dir.join("glyd.json").exists() && glyd_gpu::safetensors::holds_checkpoint(dir);
     let have = if hub { Some(names::index_names(dir)?) } else { None };
     let d = describe_config_in(c, have.as_ref())?;
     if let Some(have) = &have {
@@ -4243,7 +4244,7 @@ const MISTRAL_FP8: &[(&str, &str)] = &[
 /// Stored formats: the checkpoint is Mistral's consolidated one, in Mistral's names (`names::MISTRAL`). `quantization_config` (fp8, blocks of
 /// `weight_block_size`): every product of a layer but the modules of `modules_to_not_convert` is FP8 E4M3 with an fp32 scale a block, W = code x scale, in a
 /// tensor named `X.qscale_weight` beside `X.weight` (the scales of DeepSeek's `weight_scale_inv`, under Mistral's name: the CPU reference reads them by
-/// the description's `scales`, `formats::Stored`; the executor's loaders read `weight_scale_inv` alone). As released the key-value latent's two
+/// the description's `scales`, `formats::Stored`, and so does the latent route's loader, `Stored::block_scales`). As released the key-value latent's two
 /// products, the indexer's key product and head weights, the routers, the embedding and the head are bf16.
 /// Left unread: the vision encoder, its norm, patch merger and adapter (`vision_config` and the wrapper's projector keys), and the draft model under
 /// `mtp_dspark.`, which the config says nothing of.

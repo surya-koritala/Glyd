@@ -7961,6 +7961,64 @@ mod tests {
         f.set_len(8 + header.len() as u64 + at).unwrap();
     }
 
+    /// The bytes the text model of the description `d` holds in bf16: every tensor its layers, its embedding, final norm and head read, at the shape the
+    /// description decodes it to (a draft head's and a tower's not counted).
+    fn text_bf16(d: &crate::runtime::describe::Described) -> u64 {
+        let mut names: std::collections::BTreeSet<&String> = [&d.embed, &d.final_norm].into_iter().chain(d.head.as_ref()).collect();
+        let owned: Vec<String> = d.blocks.iter().flatten().flat_map(|(_, s)| s.names()).collect();
+        names.extend(owned.iter());
+        names.iter().filter_map(|n| d.shapes.get(*n)).map(|s| s.iter().product::<usize>() as u64 * 2).sum()
+    }
+
+    /// `fit` of a release of the dynamic route by its recorded header (its files' table beside its config, as a planning directory holds it): on each of
+    /// `machines`, the plan chosen (its level, its experts' layers, experts a layer, places a layer and bytes in the computer's memory where they are
+    /// there, its cuts and GPUs) or the refusal's words.
+    #[allow(clippy::type_complexity)]
+    fn release_plans(name: &str, machines: &[&str]) -> Vec<(String, Result<(&'static str, Option<(usize, usize, usize, u64)>, Vec<usize>, Vec<i32>), String>)> {
+        let (text, table) = recorded_release(name);
+        let dir = model_dir(&format!("released-{name}"), name, &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let out = machines
+            .iter()
+            .map(|m| {
+                let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", m])).unwrap_or_else(|e| panic!("{name} on {m}: {e:?}")).plan;
+                assert_eq!(plan.options.iter().map(|o| o.level).collect::<Vec<_>>(), ["penguin"], "{name} on {m}: the row's one level");
+                let got = match plan.chosen.as_ref().and_then(|c| c.load.as_ref()) {
+                    Some(p) => {
+                        let sp = p.spread.as_ref().unwrap_or_else(|| panic!("{name} on {m}: the dynamic route's plan spreads the model"));
+                        assert_eq!(sp.host_per_stage.iter().sum::<u64>(), sp.host_bytes, "{name} on {m}");
+                        Ok((p.level, p.experts.as_ref().map(|x| (x.layers, x.experts, x.slots, x.ram)), sp.cuts.clone(), sp.devices.clone()))
+                    }
+                    None => Err(plan.options[0].why.clone().unwrap_or_default()),
+                };
+                (m.to_string(), got)
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        out
+    }
+
+    /// Mistral Large as released, by its recorded header: its products FP8 with fp32 scales a block of 128 under Mistral's name (`X.qscale_weight`), which
+    /// its loader reads by the description's scales and holds as released; its vision encoder and its drafter (`mtp_dspark.`) not the model's. 1,060.5 GB
+    /// of files (3.4 GB of them the tower, 4.2 GB the drafter), 2,098.7 GB of bf16. `fit` plans its penguin on the dynamic route: on a machine of H100s with
+    /// 1,800 GiB of memory its layers cut over two GPUs (at layer 35), its 71 layers of 128 experts (958.7 GiB) in the computer's memory, places of them on
+    /// the GPUs; an A100 or an H100 of 80 GB with 200 GiB of memory, and the cards of 16 and 24 GB, hold none: the experts take 958.7 GiB.
+    #[test]
+    fn a_mistral_large_release_is_planned_from_its_header() {
+        use crate::sizes::Part;
+        let (text, table) = recorded_release("Mistral-Large-4-1T-A52B");
+        assert_eq!(crate::support::family(&text, "m").unwrap(), crate::support::Family::MistralLarge);
+        let parts = table.by_part(72);
+        assert_eq!((table.total_bytes(), parts[&Part::Vision], parts[&Part::Mtp]), (1_060_548_427_328, 3_408_437_248, 4_199_938_048));
+        let d = crate::runtime::describe::describe_config(&mc(&text)).unwrap();
+        assert_eq!((text_bf16(&d), d.desc.mtp.len()), (2_098_714_731_072, 0));
+        let plans = release_plans("Mistral-Large-4-1T-A52B", &["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s"]);
+        assert_eq!(plans[0].1, Ok(("penguin", Some((71, 128, 15, 1_029_432_803_328)), vec![35], vec![0, 1])), "{plans:?}");
+        for (m, p) in &plans[1..] {
+            assert!(p.as_ref().is_err_and(|w| w.contains("they take 958.7 GiB")), "{m}: {p:?}");
+        }
+    }
+
     /// A model of the dynamic route whose files are here (GLM-5.3-Flash, from its real header): `fit` prints the plan `run` loads, with the layers cut over the
     /// GPUs of each machine as their room holds them (each stage's bytes and the route's work and reserve inside its GPU's free memory, every layer in exactly
     /// one stage), and refuses where `run` refuses, in its words.

@@ -293,7 +293,7 @@
     "kinds": "a66194f41870a4c3",
     "weights": "7c1f64d6ebce060d",
     "plan": "b5b110dd47de47f5",
-    "family": "refused: m is a MistralLarge4ForConditionalGeneration model, which this engine has no description of yet"
+    "family": "MistralLarge"
   },
   "headers/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json": {
     "blocks": 52,

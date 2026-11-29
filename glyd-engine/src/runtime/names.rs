@@ -958,11 +958,11 @@ pub fn all(_: &str) -> bool {
     true
 }
 
-/// The tensor names a checkpoint directory holds: its safetensors index's weight map (`model.safetensors.index.json`), else its one file's header.
+/// The tensor names a checkpoint directory holds: its safetensors index's weight map (`model.safetensors.index.json`, or a consolidated checkpoint's
+/// `consolidated.safetensors.index.json`: `glyd_gpu::safetensors::index_of`), else its one file's header.
 pub fn index_names(dir: &Path) -> crate::ffi::Result<BTreeSet<String>> {
     let io = |e: std::io::Error| crate::ffi::Error(format!("{}: {e}", dir.display()));
-    let idx = dir.join("model.safetensors.index.json");
-    if idx.exists() {
+    if let Some(idx) = glyd_gpu::safetensors::index_of(dir) {
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&idx).map_err(io)?).map_err(|e| crate::ffi::Error(format!("{}: {e}", idx.display())))?;
         let map = v.get("weight_map").and_then(|m| m.as_object()).ok_or_else(|| crate::ffi::Error(format!("{}: no weight_map", idx.display())))?;

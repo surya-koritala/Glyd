@@ -2006,6 +2006,10 @@ pub(crate) fn split_apart_latents(l: usize, j: usize) -> String {
 /// that layer's ring and must be in its stage; an indexer on the layer's input adds, after its other small tensors, the weight and bias of the norm its
 /// queries read and their scale by position; the attention's queries' scale by position is the layer's last two small tensors; the head is soft-capped
 /// (`ModelDesc::softcap`, each of the cap's operations rounded).
+///
+/// Its loader reads the stored formats the description names (`ModelDesc::stored`): an FP8 matrix with fp32 scales a block of 128 under the name the
+/// description gives them (Mistral Large's `X.qscale_weight` as GLM-5.3's `X.weight_scale_inv`) is held as released at penguin, a small tensor's E4M3
+/// values with their scales where its operation takes them so (the indexer's query product), and dequantised to bf16 at a block level.
 pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> Result<ModelDesc> {
     super::split::runs(d)?;
     use super::mla::{MlaIn, MlaOp};
@@ -2372,7 +2376,9 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         logit_mult: 0.0,
         host: Vec::new(),
         context: Vec::new(),
-        stored: Default::default(),
+        // (the stored formats the description names: its loader reads an FP8 matrix by the scales' name the description gives, as released at
+        // penguin and dequantised to bf16 at a block level)
+        stored: d.stored(),
     })
 }
 

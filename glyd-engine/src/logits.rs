@@ -2423,6 +2423,13 @@ pub fn mistral_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/mistral_tiny_manifest.json"), out, seed, true, "Mistral Large model")
 }
 
+/// Mistral Large's `quantization_config` as its release gives it: FP8 with fp32 scales a block of 128 x 128, every product but the modules it leaves out
+/// (the image path, the head, the key-value latent's two products, the indexer's key product and head weights).
+pub fn mistral_quant() -> Value {
+    json!({"activation_scheme": "dynamic", "quant_method": "fp8", "weight_block_size": [128, 128], "modules_to_not_convert": ["model.vision_tower",
+        "model.multi_modal_projector", "lm_head", "kv_b_proj", "indexer.wk", "indexer.weights_proj", "kv_a_proj_with_mqa"]})
+}
+
 /// Hunyuan's small model of the Hy4 Flash layout (tests/fixtures/hunyuan_tiny_manifest.json: four layers of the latent attention from latents of 128
 /// and 64, heads of 64 + 64 and values of 64, a sink a head and each channel of the heads' output gated by a product of the block's input; the first and
 /// third its 2 heads over the tokens its indexer of groups picks (2 heads of 128, groups of 4: the best 2 closed before the query's own and its own up to
@@ -3998,6 +4005,8 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
         Some(F::Kimi) => "kimi",
         Some(F::Glm) => "glm",
         Some(F::GlmDsa) => "glm-dsa",
+        // (the latent attention's loader, GLM-5.3's: `glm::load_plain`)
+        Some(F::MistralLarge) => "mistral",
         Some(F::DeepSeekV4) => "deepseek-v4",
         Some(F::DeepSeekV41) => "deepseek-v41",
         Some(F::Muse) => "muse",
