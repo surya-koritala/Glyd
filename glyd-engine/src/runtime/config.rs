@@ -269,6 +269,8 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         _ if m == "glm_moe_dsa" => Family::GlmDsa,
         // (Mistral Large by its text model's type, in the vision-language wrapper `mistral_large4` or alone: before the plain dense kind, which `mistral` is)
         _ if nested.unwrap_or(m) == "mistral_large4_text" => Family::MistralLarge,
+        // (Ling by its text model's type, in the vision-language wrapper `bailing_moe_v3_vl` or alone)
+        _ if nested.unwrap_or(m) == "bailing_hybrid" => Family::Ling,
         _ if a == "NemotronHForCausalLM" => Family::NemotronH,
         _ if m == "deepseek_v4" => Family::DeepSeekV4,
         _ if m == "deepseek_v41" => Family::DeepSeekV41,

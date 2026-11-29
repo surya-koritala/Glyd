@@ -2492,6 +2492,23 @@ fn fp8_released(out: &Path, quant: Value, fp32: &[&str], what: &str) -> Result<(
     Ok(())
 }
 
+/// Ling's `quantization_config` as its release gives it, for a model of the config `cfg`'s layers: FP8 with fp32 scales a block of 128 x 128, every
+/// product of a layer but the modules it leaves out: the delta attention's beta (`b_proj`), each latent attention's head gate (`g_proj`), each sparse
+/// layer's router, the head, the embedding and the image path's modules.
+pub fn ling_quant(cfg: &Value) -> Value {
+    let (layers, group) = (cfg["num_hidden_layers"].as_u64().unwrap_or(0) as usize, cfg["layer_group_size"].as_u64().unwrap_or(1).max(1) as usize);
+    let dense = cfg["first_k_dense_replace"].as_u64().unwrap_or(0) as usize;
+    let mut keep = vec!["model.visual".to_string(), "linear_proj".into(), "lm_head".into(), "model.word_embeddings".into()];
+    for l in 0..layers {
+        let latent = (l + 1) % group == 0 || l >= layers / group * group;
+        keep.push(format!("model.layers.{l}.attention.{}", if latent { "g_proj" } else { "b_proj" }));
+        if l >= dense {
+            keep.push(format!("model.layers.{l}.mlp.gate"));
+        }
+    }
+    json!({"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8", "weight_block_size": [128, 128], "modules_to_not_convert": keep})
+}
+
 /// Hunyuan's small model of the Hy4 Flash layout (tests/fixtures/hunyuan_tiny_manifest.json: four layers of the latent attention from latents of 128
 /// and 64, heads of 64 + 64 and values of 64, a sink a head and each channel of the heads' output gated by a product of the block's input; the first and
 /// third its 2 heads over the tokens its indexer of groups picks (2 heads of 128, groups of 4: the best 2 closed before the query's own and its own up to
@@ -4079,6 +4096,7 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
         Some(F::GlmDsa) => "glm-dsa",
         // (the latent attention's loader, GLM-5.3's: `glm::load_plain`)
         Some(F::MistralLarge) => "mistral",
+        Some(F::Ling) => "ling",
         Some(F::DeepSeekV4) => "deepseek-v4",
         Some(F::DeepSeekV41) => "deepseek-v41",
         Some(F::Muse) => "muse",

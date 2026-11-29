@@ -3771,7 +3771,7 @@ mod tests {
             blocks,
             [(1, plain, None), (2, plain, None), (3, after(1.0), Some(plain)), (4, after(1.0), Some(after(0.75))), (5, after(0.5), Some(after(1.5)))]
         );
-        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), None);
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Ling));
         // (the blocks are not alike: one of each activation is what the engine's one scratch is made for, `Dyn::new`. Made for the first alone it held
         // no rows for the limited layers' activation: their kernels wrote past it on a GPU)
         let acts: Vec<Act> = blocks.iter().map(|b| b.1).collect();

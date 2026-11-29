@@ -38,6 +38,13 @@ pub enum Family {
     /// as released, the indexer's query product as a small tensor's E4M3 values with its scales. Its vision encoder and its draft model (`mtp_dspark.`)
     /// are not read.
     MistralLarge,
+    /// Ling 3 (`bailing_hybrid`, the text model of `bailing_moe_v3_vl` or alone: groups of layers of the Kimi delta attention closed by a latent attention
+    /// gated a head, on plain residuals; experts chosen inside the best groups, with limits on the activated gate): penguin on the dynamic route by its
+    /// description (src/dynamic/glm.rs `stage_plain`), on one GPU or its layers cut over several, a stage's experts on its GPU or in the expert cache as
+    /// released. As released its products are FP8 with fp32 scales a block of 128 (`X.weight_scale_inv`), held as released. Its draft layer is left by
+    /// name: the release runs without drafting (the draft head beside the delta attention is not run, `glm::DRAFT_BESIDE_DELTA_NOT_RUN`); its vision
+    /// tower and its projector are not read.
+    Ling,
     DeepSeekV4,
     /// DeepSeek-V4.1 (`deepseek_v41`: CSA2's compressed attention sharing its parts across layers, lagged mHC, Engram): penguin on the dynamic route, on one
     /// GPU or its layers cut over several (a stage begins where no layer after it reads a compressed part of a layer before: `plan::sizing::stage_starts`;
@@ -234,7 +241,7 @@ const HB: &[&str] = &["hummingbird"];
 /// else as released (src/dynamic/experts.rs `pack_into_host`).
 const FP4_PACKS: &[u32] = &[glyd_gpu::pack::FP4R_TAG, glyd_gpu::pack::FP4_TAG];
 
-pub static TABLE: [Support; 13] = [
+pub static TABLE: [Support; 14] = [
     Support {
         family: Family::Qwen3,
         name: "plain dense",
@@ -360,6 +367,20 @@ pub static TABLE: [Support; 13] = [
     Support {
         family: Family::MistralLarge,
         name: "Mistral Large",
+        levels: PENGUIN,
+        hummingbird_packed_only: false,
+        default_ctx: Some(DEFAULT_CTX),
+        max_ctx: None,
+        split_levels: PENGUIN,
+        experts_in_ram_levels: PENGUIN,
+        drafts: false,
+        route: Route { sizing: Sizing::Dynamic, expert_cache: ExpertCache::Release, ..ONE_GPU },
+        saves: None,
+        lossy: None,
+    },
+    Support {
+        family: Family::Ling,
+        name: "Ling",
         levels: PENGUIN,
         hummingbird_packed_only: false,
         default_ctx: Some(DEFAULT_CTX),
@@ -763,6 +784,30 @@ mod tests {
         let r = check(text, "mistralai/Mistral-Large-4-1T-A52B", "Mistral-Large-4-1T-A52B", "kestrel").unwrap_err();
         assert_eq!(r.what, "Mistral-Large-4-1T-A52B (Mistral Large) runs at the penguin level in this engine, not kestrel", "{r:?}");
         let r = row(Family::MistralLarge);
+        assert_eq!(
+            (r.split_levels, r.experts_in_ram_levels, r.route.expert_cache, r.route.sizing, r.drafts),
+            (PENGUIN, PENGUIN, ExpertCache::Release, Sizing::Dynamic, false)
+        );
+    }
+
+    /// Ling (`bailing_moe_v3_vl`, its release's config, a wrapper over `bailing_hybrid`; and the text model's config alone) is a family of its own: penguin
+    /// on the dynamic route, its layers cut over GPUs there, opened by the loader of the latent attention with plain residuals (its delta attention layers
+    /// on the same residual), its experts on the GPUs or in the expert cache as released; it drafts with nothing, its draft layer left by name.
+    #[test]
+    fn ling_runs_on_the_dynamic_route() {
+        let h: Value = json::parse(&fixture("headers/Ling-3.2-air.json")).unwrap();
+        let text = h.get("config").and_then(Value::as_str).unwrap();
+        let alone: Value = json::parse(&fixture("ling_tiny_manifest.json")).unwrap();
+        for t in [text, alone.get("config").and_then(Value::as_str).unwrap()] {
+            assert_eq!(family(t, "l").unwrap(), Family::Ling);
+            assert!(check(t, "inclusionAI/Ling-3.2-air", "Ling-3.2-air", "penguin").is_ok());
+            assert_eq!(crate::dynamic::split::family(t), Some("Ling"), "opened by the dynamic route from its release's directory");
+            let d = crate::runtime::describe::describe(&serde_json::from_str(t).unwrap()).unwrap();
+            assert!(crate::dynamic::split::loader(&d).is_ok());
+        }
+        let r = check(text, "inclusionAI/Ling-3.2-air", "Ling-3.2-air", "wren").unwrap_err();
+        assert_eq!(r.what, "Ling-3.2-air (Ling) runs at the penguin level in this engine, not wren", "{r:?}");
+        let r = row(Family::Ling);
         assert_eq!(
             (r.split_levels, r.experts_in_ram_levels, r.route.expert_cache, r.route.sizing, r.drafts),
             (PENGUIN, PENGUIN, ExpertCache::Release, Sizing::Dynamic, false)
