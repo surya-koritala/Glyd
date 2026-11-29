@@ -295,7 +295,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
                     mats.push(it(vec![one(a, "g", ab)?], og * ol, ql));
                     ops.extend([
                         Op::Linear { w: mats.len() - 1, x: Slot::Qr, y: Slot::Mid, name: "attention: gate" },
-                        Op::SigmoidGate { x: Slot::M, g: Slot::Mid },
+                        Op::SigmoidGate { x: Slot::M, g: Slot::Mid, width: og * ol },
                     ]);
                 }
                 mats.push(it(vec![one(a, "o_b", ab)?], h, og * ol));

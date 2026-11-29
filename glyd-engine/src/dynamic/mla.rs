@@ -1469,11 +1469,12 @@ impl Dyn {
         self.mark("attention: heads' mix")
     }
 
-    /// `Op::SigmoidGate` on n rows: x times the sigmoid of g, each as wide as x's slot.
-    pub(super) unsafe fn sigmoid_gate(&self, p: &Part, x: Slot, g: Slot, n: usize) -> Result<()> {
-        let w = p.d.width(x);
-        if p.d.width(g) < w {
-            return err(format!("a gate of {} values on {w}", p.d.width(g)));
+    /// `Op::SigmoidGate` on n rows of `w` values, packed in x and in g as the products that wrote them left them: x times the sigmoid of g. The slots may be
+    /// wider (ERNIE's M is the MLP's too).
+    pub(super) unsafe fn sigmoid_gate(&self, p: &Part, x: Slot, g: Slot, w: usize, n: usize) -> Result<()> {
+        let (xw, gw) = (p.d.width(x), p.d.width(g));
+        if w == 0 || xw < w || gw < w {
+            return err(format!("a gate of {w} values on rows of {w}: slots of {gw} and {xw}"));
         }
         launch!(self.km.gate, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], self.dev.stream; p.slot(x), p.slot(g), w as i32, w as i32, n as i32)?;
         self.mark("attention: gate")

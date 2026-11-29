@@ -477,11 +477,13 @@ pub enum Op {
         width: usize,
         hpg: usize,
     },
-    /// x = bf16(x bf16(sigmoid(g))) (kernels/mla.cu `mla_gate`), g as wide as x: an attention's output gate of a product of its own (a compressed attention's of
-    /// its normed query latent on its grouped low-rank output: `GateFrom::Latent`).
+    /// x = bf16(x bf16(sigmoid(g))) (kernels/mla.cu `mla_gate`) on the first `width` channels of a row of each: an attention's output gate of a product of its
+    /// own (a compressed attention's of its normed query latent on its grouped low-rank output: `GateFrom::Latent`), in slots that may be wider for other
+    /// operations.
     SigmoidGate {
         x: Slot,
         g: Slot,
+        width: usize,
     },
 }
 
@@ -3460,7 +3462,7 @@ impl Dyn {
             }
             Op::Mla(ref a) => self.mla(p, a, n, pos.0),
             Op::HeadMix { u, v, heads, rank, width, hpg } => self.head_mix(p, (u, v), (heads, rank, width, hpg), n),
-            Op::SigmoidGate { x, g } => self.sigmoid_gate(p, x, g, n),
+            Op::SigmoidGate { x, g, width } => self.sigmoid_gate(p, x, g, width, n),
             Op::DepthMix(m) => {
                 let (blk, hd) = (p.slot(Slot::Blk), hid as usize);
                 let o = if m.add { p.slot(Slot::O) } else { 0 };
