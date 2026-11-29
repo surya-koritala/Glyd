@@ -2220,6 +2220,33 @@ pub fn cosmos_random(out: &Path) -> Result<()> {
 /// The seed of `cosmos_random`'s draw.
 pub const COSMOS_SEED: u64 = 0x2026_1129_0000_0071;
 
+/// Muse Glimmer's small model (four layers 512 wide, each part between two norms times (1 + their weight), the norms after a part at an eps of 1e-8 and the
+/// others at 1e-5; the embedding normed with no weight; 4 query and 2 key-value heads of 128, the queries and keys normed with no weight, the queries times
+/// 3.87 on top of 1/sqrt(128), each channel of the attention's output gated by its own product; the first three layers windowed to 8 positions with the
+/// plain rotary, the last over the whole context with no positions; the gated MLP; the final norm times its weight; the logits times 0.707, then soft-capped
+/// at 2 (the release's 20 does not bend a small model's logits); a head of its own, a vocabulary of 4096): the family's case, no release's. Its head is
+/// drawn at half a head's width (the manifest's `head`): at a whole one the case's noise floor was past a tenth of its bound (KL mean 1.37e-5 against
+/// 1.0e-5, `every_case_held_to_a_reference_is_well_conditioned`), four norms a layer each rounding its output.
+pub fn muse_glimmer_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/glimmer_tiny_manifest.json"), out, 0x2026_1129_0000_0071, true, "Muse Glimmer model")
+}
+
+/// Flint's small model (four layers 512 wide, a vocabulary of 4096, a head of its own; 4 query and 2 key-value heads of 128, the queries and keys normed with
+/// a weight, a sink a head on every layer: the first and last layers over the whole context with no positions, the middle two windowed to 8 positions with
+/// the plain rotary; the first layer's feed-forward the gated MLP of 1024, the others' 8 experts of 128 by the router's sigmoid scores with no choice bias,
+/// the best 2 divided by their sum, beside a shared expert of 256 added in full): the family's case, no release's. Its seed is `FLINT_SEED`.
+pub fn flint_random(out: &Path) -> Result<()> {
+    flint_draw(out, FLINT_SEED)
+}
+
+/// The seed of `flint_random`'s draw.
+pub const FLINT_SEED: u64 = 0x2026_1129_0000_0106;
+
+/// `flint_random` drawn from `seed` (not 0).
+pub fn flint_draw(out: &Path, seed: u64) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/flint_tiny_manifest.json"), out, seed, true, "Flint model")
+}
+
 /// MiMo's small model (four layers 512 wide, a vocabulary of 4096, the head its own matrix; queries and keys of 192 with their first 64 channels turned,
 /// values of 128 times 0.707, the three products one matrix stored in 2 shards: the first and last layers attend over the whole context, 8 query heads over
 /// 2, the rotary's base 1e7; the middle two slide over 8 positions and the query's own, 8 over 4, a sink a head, base 1e4; the first layer's feed-forward a
@@ -3037,7 +3064,11 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             (0..shape[0]).flat_map(|_| grid(shape[1] as usize, shape[2] as usize, &mut u01, &mut gauss)).collect()
         } else if on_grid && name.contains("shared_expert.") {
             grid(shape[0] as usize, shape[1] as usize, &mut u01, &mut gauss)
-        } else if name.ends_with(".sinks") || name.ends_with(".attention_sink_bias") || name.ends_with(".learnable_sink_param") {
+        } else if name.ends_with(".sinks")
+            || name.ends_with(".attention_sink_bias")
+            || name.ends_with(".learnable_sink_param")
+            || name.ends_with(".softmax_offset")
+        {
             // (a sink a head: a logit beside the keys' scores, about theirs in size)
             (0..n).map(|_| gauss(&mut u01) as f32).collect()
         } else if name.ends_with(".hc_base") || name.ends_with(".hc_head_base") {
@@ -3369,6 +3400,27 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "muse-glimmer",
+            family: "Muse Glimmer (Gemma's four norms times (1 + w) at two eps, a normed embedding, an output gate a channel, a capped head, on the executor)",
+            weights: Weights::Random(muse_glimmer_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "flint",
+            family: "Flint (Qwen3-style attention with a sink a head, windowed or with no positions, sigmoid-routed experts with no choice bias beside a shared expert)",
+            weights: Weights::Random(flint_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by sigmoid scores: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
             also: None,
         },
         Case {
@@ -4892,6 +4944,37 @@ mod tests {
         // (judged with every position a candidate, as before: the row at 0 that picks none of its window is NaN from the reference's choice)
         let blind = row(0, Vec::new(), 0);
         assert!(pick_on(&ix, &blind, &w).margin_between(&blind.picks).is_nan());
+    }
+
+    /// Flint's case is held on its routers' choices, and its draw does not lean on that: on every row its fixture holds (the prompt's last token, each
+    /// decode token, the long prompt's last) each of its three blocks of experts' gap between the last expert chosen and the first left out is past
+    /// `kindcheck::NEAR` of the largest score; and on those choices the reference with the storage roundings (`noise_floor`) is within a tenth of the
+    /// bound of the reference without them. The seed is the one of 48 tried (0x2026_1129_0000_0100 and the 47 after it) whose least gap on those rows is
+    /// past it, 1.36e-2; the others' were 1.6e-4 to 8.6e-3.
+    #[test]
+    fn flints_draw_is_far_from_a_tie_on_the_rows_it_holds() {
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/flint.json.gz")).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-flint-margin-{}", std::process::id()));
+        flint_random(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        let tenth = Bound::Kl { mean: 1e-5, max: 2.5e-5, top1: 0.85 };
+        let floor = noise_floor(&dir, &fx, true, &tenth).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let held = fx.prompt.len() + fx.decode.len();
+        assert_eq!(base.routed.len(), 3);
+        let mut least = f32::INFINITY;
+        for (l, r) in base.routed.iter().enumerate() {
+            assert_eq!(r.len(), held + fx.long.len(), "block {l}");
+            for i in (fx.prompt.len() - 1..held).chain([r.len() - 1]) {
+                assert!(r[i].gap > crate::dynamic::kindcheck::NEAR, "block {l}, token {i}: a gap of {:.2e}", r[i].gap);
+                least = least.min(r[i].gap);
+            }
+        }
+        println!(
+            "flint: the least gap on a row it holds {least:.2e}; on its choices, noise floor KL mean {:.2e} max {:.2e}, best token {}/{}",
+            floor.mean_kl, floor.max_kl, floor.top1.0, floor.top1.1
+        );
+        assert!(floor.ok, "{:?}", floor.notes);
     }
 
     /// ERNIE's case is held on its routers' and its indexer's choices, and its draw does not lean on that: on every row its fixture holds (the prompt's
@@ -7027,7 +7110,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "mimo" | "mimo-released" | "minimax" | "minimax-released" | "cosmos" => {
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "mimo" | "mimo-released" | "minimax" | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
@@ -7118,6 +7201,8 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "granite-swa" => granite_swa_random(dir),
         "mellum" => mellum_random(dir),
         "lfm3" => lfm3_random(dir),
+        "muse-glimmer" => muse_glimmer_random(dir),
+        "flint" => flint_random(dir),
         "mimo" => mimo_random(dir),
         "mimo-released" => mimo_released_random(dir),
         "minimax" => minimax_random(dir),
