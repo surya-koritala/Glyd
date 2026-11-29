@@ -295,6 +295,14 @@
     "plan": "b5b110dd47de47f5",
     "family": "MistralLarge"
   },
+  "headers/Muse-Glimmer-30B.json": {
+    "blocks": 104,
+    "tensors": 627,
+    "kinds": "f0c9e311d663ecee",
+    "weights": "efd3c9653534f7cc",
+    "plan": "60460eefb9c352e5",
+    "family": "Layers"
+  },
   "headers/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json": {
     "blocks": 52,
     "tensors": 6243,

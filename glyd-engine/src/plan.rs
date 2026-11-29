@@ -6583,6 +6583,42 @@ mod tests {
         assert!(p.level == "penguin" && p.kind == Kind::Qwen3 && p.experts.is_none(), "{p:?}");
     }
 
+    /// Muse Glimmer as released (#549), by its recorded header: a family of the described layers, sized from its description at each level (its text model's
+    /// 55.7 GB of bf16; the release's files hold 59.6 GB, its vision tower among them, which the description leaves): penguin 38.5 GB, kestrel 24.4, linnet
+    /// 21.1, wren 17.8, its 52 layers on the dense engine, no experts, a ring a layer (its 13 layers over the whole context a token's 13,312 bytes, its 39
+    /// windowed ones a sequence's). `fit` plans it where a level's weights have room: on an A100 of 80 GB lossless, on an RTX 4090 at linnet; an RTX 4080 SUPER
+    /// holds no level (wren takes about 18.8 GiB at 4,096 tokens).
+    #[test]
+    fn muse_glimmer_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "Muse-Glimmer-30B";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let sizes: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv =
+                    sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16), (Kind::Qwen3, "described layers", 0, None, 55_709_561_856), "{l:?}");
+                assert_eq!(lv.layers.as_ref().unwrap().low.layers.len(), 52, "{l:?}");
+                assert!(lv.experts.is_none() && lv.per[0] == 13 * 2 * 2 * 128 * 2 && lv.rings[0] > 0, "{l:?}: {:?} {:?}", lv.per, lv.rings);
+                lv.weights
+            })
+            .collect();
+        assert_eq!((released, sizes), (59_553_253_376, vec![38_526_346_912, 24_416_284_052, 21_111_819_668, 17_807_355_284]));
+        let dir = model_dir("described", name, &text);
+        for (machine, want) in [("a100-80g", Some("penguin")), ("rtx4090", Some("linnet")), ("rtx4080s", None)] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
+            assert_eq!(chosen.map(|p| (p.level, p.kind, p.experts.is_none())), want.map(|l| (l, Kind::Qwen3, true)), "{machine}: {chosen:?}");
+        }
+        let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap().plan;
+        let wren = plan.options.iter().find(|o| o.level == "wren").unwrap();
+        assert!(wren.why.as_deref().is_some_and(|w| w.contains("takes about 18.8 GiB of GPU memory")), "{wren:?}");
+    }
+
     /// Both formats of the keys and values are lossless, so a plan takes the 12-bit pages GLYD_KV=lossless asks for only where they reserve no more than bf16
     /// (`sizing::one_gpu_pages`). One user at gemma-4-12B's whole context (262,144 tokens) reserves more in them than in bf16 (their worst case beside the tokens:
     /// a raw slab for every page of the sequence and the rows a pass unpacks): on an L4 and an RTX 4080 SUPER the plan is bf16's, its level bf16's (penguin on
