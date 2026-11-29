@@ -4,7 +4,8 @@
 //! GLM-5.3-Flash (transformers' keys or the release's, FP8 block-scaled matrices), Kimi-K3, Muse Spark, DeepSeek-V4, Nemotron 3
 //! (`nemotron_h`), LFM3 (`lfm3`), Ling 3 (`bailing_hybrid`: described, its layers lowered to the executor and its random model a case of the
 //! checks; its release is in no row of what the engine runs yet), ERNIE 5.5 (`ernie5_5_moe`: described, its layers lowered to the executor and its
-//! random model a case of the checks; its release a family of the dynamic route, run without its drafter), Hy4 Flash (`hy_v4_flash`: described, not run yet), Mistral Large
+//! random model a case of the checks; its release a family of the dynamic route, run without its drafter), Hy4 Flash (`hy_v4_flash`: described, its
+//! layers lowered to the executor and its random model a case of the checks; its release Hunyuan's family of the dynamic route), Mistral Large
 //! (`mistral_large4_text`) and MiniMax M3 (`minimax_m3_vl`) (each described, its layers lowered to the executor and its random model a case of the
 //! checks; its release is in no row of what the engine runs yet), and the Llama-style standard architectures (Llama, Mistral, Qwen2, Qwen3). Weight
 //! maps name the released tensors,

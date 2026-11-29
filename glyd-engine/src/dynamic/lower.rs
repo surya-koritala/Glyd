@@ -3906,6 +3906,24 @@ mod tests {
         crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg))
     }
 
+    /// Hunyuan's small model is in the release's form (Hy4 Flash's: bf16, its streams' and hyper-head's mixing tensors, sinks, choice bias and indexer's
+    /// small products fp32, the n-gram memory's compressed vocabulary int32): each of its tensors is in the type the recorded header's tensor of its name
+    /// stores (the layer and expert numbers aside), so the logits case of the release is this one, no case of its own.
+    #[test]
+    fn the_small_hunyuan_is_stored_as_the_release_is() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |p: &str| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(root.join(p)).unwrap()).unwrap() };
+        let (h, manifest) = (read("tests/fixtures/headers/Hy4-flash.json"), read("tests/fixtures/hunyuan_tiny_manifest.json"));
+        let released: std::collections::HashMap<&str, &str> =
+            h["groups"].as_array().unwrap().iter().map(|g| (g["mask"].as_str().unwrap(), g["dtype"].as_str().unwrap())).collect();
+        let tensors = manifest["tensors"].as_array().unwrap();
+        assert_eq!(tensors.len(), 186);
+        for t in tensors {
+            let (name, dtype) = (t[0].as_str().unwrap(), t[1].as_str().unwrap());
+            assert_eq!(released.get(crate::sizes::masked(name).as_str()), Some(&dtype), "{name}");
+        }
+    }
+
     /// Hunyuan's small model (the logits checks' random one) lowers whole by the planner's choice of a lowering (`latent_streams`): the description reads
     /// every tensor of its manifest at the manifest's shape and the lowering names every one that is not a block of experts' own. A layer is the streams'
     /// weighed sum into the latent attention (its q latent, gate and key-value latent one product, its sinks), the attention's post-norm in place, each
@@ -4065,7 +4083,8 @@ mod tests {
             .collect();
         let (held, plain) = (crate::moe::Act::SwiGlu { limit: Some(1.0) }, crate::moe::Act::SwiGlu { limit: None });
         assert_eq!(blocks, [(1, held, Some(plain)), (2, held, Some(plain)), (3, held, Some(plain))]);
-        assert_eq!(crate::runtime::config::ModelConfig::parse(manifest["config"].as_str().unwrap()).unwrap().family(), None);
+        // (a family of what the engine runs: Hunyuan's, the dynamic route's)
+        assert_eq!(crate::runtime::config::ModelConfig::parse(manifest["config"].as_str().unwrap()).unwrap().family(), Some(crate::support::Family::Hunyuan));
         // (a split's second stage: its layers' rings alone, the hyper-head with the last)
         let tail = latent_streams(&kinds, vec![2], 4096, &Stage { layers: (2, 4), first: false, last: true }).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!(

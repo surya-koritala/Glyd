@@ -4051,6 +4051,7 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
         Some(F::Muse) => "muse",
         Some(F::FlashNext) => "qwen4x",
         Some(F::Ernie) => "ernie",
+        Some(F::Hunyuan) => "hunyuan",
         None => return err(format!("{}: no family the engine runs", dir.display())),
     })
 }

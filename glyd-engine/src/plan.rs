@@ -8444,6 +8444,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
+    /// Hunyuan as released (Hy4 Flash, its recorded header: bf16, no stored form), planned as `fit` plans it from its files' headers: the files hold 440.5
+    /// GB, of which the n-gram memory's four tables are 126.7 GB, held on the host (the checkpoint's files mapped, 118.0 GiB), and 313.8 GB of bf16 the rest.
+    /// Penguin, its only level, holds that on the GPUs in 309.1 GB (287.9 GiB): its routed experts, stacked a tensor a layer, are counted at their bf16
+    /// bytes, as no matrix the planner counts packed (the loader packs them lossless). `fit` plans it on a machine of eight H100s, its 42 layers cut into
+    /// stages over seven of them, every expert on the GPUs, at the row's 8,192 tokens of context; one GPU of 16, 24 or 80 GB holds no level. The figures
+    /// count 2.6 GB of the vision tower's and the drafter's layers (`vit.layers.`, `model.dfly_layers.`), which the description leaves and
+    /// `sizes::classify` takes for text layers by their numbers.
+    #[test]
+    fn hunyuan_as_released_is_planned_from_its_header() {
+        let name = "Hy4-flash";
+        let (text, table) = recorded_release(name);
+        let c = mc(&text);
+        let nl = c.num("num_hidden_layers").unwrap();
+        assert!(table.rows.iter().all(|r| matches!(r.dtype.as_str(), "BF16" | "F32" | "I32")), "bf16 as released, its small tensors fp32");
+        let files: u64 = table.rows.iter().map(|r| r.bytes).sum();
+        let (on_gpu, tables) = crate::dynamic::tables::off_gpu(&table, &c);
+        let (per, base) = on_gpu.per_layer(nl, &|_| true, &|r| r.bytes);
+        let left = |r: &&crate::sizes::Row| {
+            (r.name.starts_with("vit.") || r.name.starts_with("model.dfly_layers."))
+                && !matches!(crate::sizes::classify(&r.name, nl), crate::sizes::Part::Vision | crate::sizes::Part::Mtp)
+        };
+        let counted: u64 = table.rows.iter().filter(left).map(|r| r.bytes).sum();
+        assert_eq!((nl, files, tables, per.iter().sum::<u64>() + base, counted), (42, 440_520_833_910, 126_721_231_872, 313_760_056_950, 2_585_086_498));
+        let dir = model_dir("hunyuan-release", name, &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        for (machine, free) in [("rtx4080s", "15.2"), ("rtx4090", "23.0"), ("a100-80g", "79.0"), ("h100", "79.0")] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert!(plan.chosen.is_none() && plan.options.len() == 1 && plan.options[0].level == "penguin", "{machine}: {plan:?}");
+            let want = format!("{name} needs about 288.3 GiB of GPU memory at penguin, and the 1 GPU here have {free} GiB free");
+            assert_eq!(plan.options[0].why.as_deref(), Some(want.as_str()), "{machine}");
+        }
+        let f = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "8xh100"])).unwrap();
+        let lp = f.plan.chosen.as_ref().and_then(|c| c.load.clone()).unwrap_or_else(|| panic!("{:?}", f.refusal));
+        let sp = lp.spread.as_ref().unwrap();
+        assert_eq!((lp.kind, lp.family, lp.level, lp.context, lp.experts), (Kind::Dynamic, "Hunyuan", "penguin", 8192, None));
+        assert_eq!((lp.weights, lp.weights_on_gpu(), lp.weights - lp.weights_on_gpu()), (435_866_556_958, 309_145_325_086, tables));
+        assert_eq!((&sp.cuts[..], &sp.devices[..], sp.host_bytes, sp.across), (&[6, 12, 18, 24, 30, 36][..], &[0, 1, 2, 3, 4, 5, 6][..], 0, false));
+        assert!(lp.gpu_total() <= lp.free, "{lp:?}");
+        let t = super::text(name, &f.shape, &f.machine, &f.plan);
+        assert!(t.contains("Plan: penguin (15.8 bits) · split over GPUs 0, 1, 2, 3, 4, 5, 6 · 8192 tokens of context"), "{t}");
+        assert!(t.contains("287.9 GiB of weights on the GPU") && t.contains("its tables read by rows (118.0 GiB) from the checkpoint's files"), "{t}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     /// The dynamic route reads a family's row, never its name: a row of another name with GLM-5.3-Flash's fields plans GLM-5.3-Flash's checkpoint as its own
     /// row does, on every machine; a row that says no expert cache is refused where the cache was the plan; and a name the table has no row for is refused.
     #[test]
