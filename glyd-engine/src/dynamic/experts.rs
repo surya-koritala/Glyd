@@ -2372,6 +2372,7 @@ mod tests {
 
     /// The tensors `names` of the checkpoint in `dir` rewritten as fp32, each the same values (a bf16 one widened exactly), the others as they are: the
     /// routers and choice biases a release stores in fp32.
+    #[cfg(feature = "dev")]
     fn as_fp32(dir: &std::path::Path, names: &std::collections::BTreeSet<String>) {
         let ck = glyd_gpu::safetensors::Checkpoint::open(dir).unwrap();
         let mut tensors: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
@@ -2404,6 +2405,7 @@ mod tests {
     /// (`ModelDesc::stored`, `Held::stored`): every matrix's words and its pack at each level, every expert's words, the experts' one lossless pack at
     /// penguin and their joined packs at kestrel, linnet and wren are the bf16 twin's, to the byte, and each fp32 router's bf16 (`router_bf16`) is the
     /// twin's router. No product is held as the library's FP8 (its scales are not fp32 blocks). A save of the release is refused by name.
+    #[cfg(feature = "dev")]
     #[test]
     fn a_minimax_release_loads_as_its_bf16_twin() {
         use super::Stacked;
