@@ -912,8 +912,8 @@ pub(crate) struct PickAt {
 #[derive(Clone, Debug)]
 pub struct PickTrace {
     pub layer: usize,
-    /// The index head the picks are, where an indexer picks a list a head (the block-max indexer's, `picked::KeptRun`: its queries, weights and keys are not
-    /// recorded); 0 for every other, whose heads pick as one.
+    /// The index head the picks are, where an indexer picks a list a head (the block-max indexer's, `picked::KeptRun`: its query a row and its keys are the
+    /// head's, it has no weights); 0 for every other, whose heads pick as one.
     pub head: usize,
     pub pos: Vec<usize>,
     pub picks: Vec<Vec<usize>>,

@@ -540,10 +540,17 @@ pub fn picks_apart(picked: &[Vec<crate::runtime::reference::mla::Picked>], picks
             if r.own == e.picks {
                 continue;
             }
-            // (the block-max indexer's picks: judged by the reference's own scores of the blocks, on the reference's inputs after the engine's earlier
-            // choices; the engine's own index queries and keys are not traced, so there is no second judgement on them)
+            // (the block-max indexer's picks a head: the reference's scoring of the blocks on the engine's own index query of the head and its keys, as
+            // traced; a trace without them is judged by the reference's own scores of the blocks)
             let on = match ix.form {
-                crate::runtime::kinds::IndexForm::Max { .. } => None,
+                crate::runtime::kinds::IndexForm::Max { local, .. } => (!e.q.is_empty() && e.keys.len() > e.pos)
+                    .then(|| {
+                        use crate::runtime::reference::attention::{max_choices, KvCache};
+                        let one = crate::runtime::kinds::Indexer { heads: 1, ..ix.clone() };
+                        let c = KvCache { pos: (0..=e.pos as u32).collect(), ikey: e.keys[..=e.pos].to_vec(), ..Default::default() };
+                        max_choices(&one, local, &c, &(0..=e.pos).collect::<Vec<usize>>(), &e.q, e.pos as u32).ok().and_then(|mut v| v.pop())
+                    })
+                    .flatten(),
                 _ => Some(choose_among(
                     ix,
                     &e.q,
@@ -4555,6 +4562,59 @@ mod tests {
         let all = base.picked.iter().flatten().filter(|r| r.gap.is_finite()).count();
         let near = base.picked.iter().flatten().filter(|r| r.gap < crate::dynamic::kindcheck::NEAR).count();
         println!("minimax: on the rows its fixture holds, the least router gap {router:.2e} and the least index head's {pick:.2e} ({picked} picks); on all its rows {all} picks, {near} of them nearer a tie than {:e}", crate::dynamic::kindcheck::NEAR);
+    }
+
+    /// A block-max indexer's pick that is not the reference's own is judged by the reference's scoring of the blocks on the engine's own index query and keys
+    /// as traced (`picked::trace_kept`): the engine's pick where that scoring takes it is no pick apart (margin 0), another is as far from it as those
+    /// scores say, and a trace without the query is judged by the reference's own scores, as before.
+    #[test]
+    fn a_block_max_pick_is_judged_on_the_engines_own_query_and_keys() {
+        use crate::runtime::kinds::{IndexForm, Indexer};
+        use crate::runtime::reference::attention::{max_choices, KvCache};
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/minimax.json.gz")).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-minimax-judge-{}", std::process::id()));
+        minimax_random(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let ix = base.indexers[0].clone();
+        let IndexForm::Max { local, .. } = ix.form else { panic!("{:?}", ix.form) };
+        let (dim, b, pos) = (ix.head_dim, ix.block, 40usize);
+        let mut seed = 0x2026_1129u64;
+        let mut draw = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let q: Vec<f32> = (0..dim).map(|_| draw()).collect();
+        let keys: Vec<Vec<f32>> = (0..=pos).map(|_| (0..dim).map(|_| draw()).collect()).collect();
+        let c = KvCache { pos: (0..=pos as u32).collect(), ikey: keys.clone(), ..Default::default() };
+        let one = Indexer { heads: 1, ..ix.clone() };
+        let best = max_choices(&one, local, &c, &(0..=pos).collect::<Vec<usize>>(), &q, pos as u32).unwrap().pop().unwrap();
+        // (another choice: the first block the scoring kept by its score for one it left out)
+        let own_block = pos / b;
+        let kept: Vec<usize> = best.own.iter().map(|t| t / b).filter(|&j| j != own_block).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let out = (0..own_block).find(|j| !kept.contains(j)).unwrap();
+        let blocks: Vec<usize> = kept[1..].iter().copied().chain([out, own_block]).collect();
+        let other: Vec<usize> = (0..=pos).filter(|t| blocks.contains(&(t / b))).collect();
+        assert_ne!(other, best.own);
+        let row = |picks: &Vec<usize>, q: &Vec<f32>| PickRow {
+            pos,
+            picks: picks.clone(),
+            q: q.clone(),
+            w: Vec::new(),
+            keys: std::rc::Rc::new(keys.clone()),
+            inside: None,
+        };
+        let rec = |own: &Vec<usize>| crate::runtime::reference::mla::Picked { picks: own.clone(), own: own.clone(), ..best.clone() };
+        // (the engine took what the scoring takes on its inputs, the reference another: no pick apart on the engine's inputs)
+        let v = picks_apart(&[vec![rec(&other)]], &vec![vec![row(&best.own, &q)]], std::slice::from_ref(&ix));
+        assert_eq!((v.len(), v[0].margin), (1, 0.0));
+        // (the engine took the other: as far from the scoring's choice as its scores say)
+        let v = picks_apart(&[vec![rec(&best.own)]], &vec![vec![row(&other, &q)]], std::slice::from_ref(&ix));
+        assert_eq!(v[0].margin, best.margin_between(&other));
+        assert!(v[0].margin > 0.0);
+        // (no traced query: the reference's own scores)
+        let v = picks_apart(&[vec![rec(&best.own)]], &vec![vec![row(&other, &Vec::new())]], std::slice::from_ref(&ix));
+        assert_eq!(v[0].margin, v[0].own_margin);
     }
 
     /// The family's draft head (`qwen4x_mtp_random`: the `qwen4x` case's model with one MTP layer) is well conditioned for the bound the family is held to

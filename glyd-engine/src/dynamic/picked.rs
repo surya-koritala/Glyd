@@ -115,9 +115,11 @@ impl KeptRun {
 
 impl Dyn {
     /// `Dyn::trace_picks`' record of a block-max pick `x` of layer `l` on the `n` rows whose masks are `at`'s, at positions `pos`: a record an index head
-    /// (`PickTrace::head`), each row's picks the positions its mask holds up to its own, in order (what the head's queries attend to). The indexer's
-    /// queries and keys are not recorded. A pass of one sequence, as every traced pick's.
-    unsafe fn trace_kept(&self, p: &Part, l: usize, x: &IdxPick, at: &KeptAt, n: usize, pos: u64) -> Result<()> {
+    /// (`PickTrace::head`), each row's picks the positions its mask holds up to its own, in order (what the head's queries attend to), with the head's
+    /// index query of each row (`iq`: n rows of the heads' queries, bf16) and the ring `ring`'s keys, one a position up to the last row's, as the pick read
+    /// them: what a check judges the pick on. A pass of one sequence in order, its ring unpaged, as every traced pick's.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn trace_kept(&self, p: &Part, l: usize, x: &IdxPick, at: &KeptAt, n: usize, pos: u64, iq: u64, ring: usize) -> Result<()> {
         if !std::ptr::eq(p, &self.big) || self.pick_trace.borrow().is_none() {
             return Ok(());
         }
@@ -131,9 +133,21 @@ impl Dyn {
         crate::dev::copy_d2h_async(places.as_mut_ptr() as *mut _, pos, n * 4, self.dev.stream)?;
         crate::dev::copy_d2h_async(mask.as_mut_ptr() as *mut _, at.mask, mask.len() * 4, self.dev.stream)?;
         self.dev.sync()?;
-        if places.iter().any(|&q| q < 0) {
-            return err(format!("layer {l}: picks traced on rows at positions {places:?}"));
+        if places.iter().any(|&q| q < 0) || places.windows(2).any(|w| w[1] != w[0] + 1) {
+            return err(format!("layer {l}: picks traced on rows at positions {places:?}, where a pass's rows are one sequence's in order"));
         }
+        if self.table_of(self.seq, ring) != 0 {
+            return err(format!("layer {l}: picks traced on a paged ring of index keys"));
+        }
+        // (the rows' index queries and the keys of every position the last row sees, as the pick read them)
+        let (dim, last) = (x.dim(), places.last().map_or(0, |&q| q as usize));
+        let (mut q16, mut k16) = (vec![0u16; n * x.heads * dim], vec![0u16; (last + 1) * dim]);
+        // SAFETY: the n rows of the heads' queries the pick read, from the pass's slot, into host memory of that size; the stream is synchronized after.
+        crate::dev::copy_d2h_async(q16.as_mut_ptr() as *mut _, iq, q16.len() * 2, self.dev.stream)?;
+        self.dev.sync()?;
+        self.kc.read(self.ring_off[ring].0 as usize, &mut k16)?;
+        let f = |v: &[u16]| v.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect::<Vec<f32>>();
+        let keys: Vec<Vec<f32>> = k16.chunks(dim).map(f).collect();
         let block = x.ratio.max(1);
         for h in 0..x.heads {
             let picks = places
@@ -149,9 +163,9 @@ impl Dyn {
                 head: h,
                 pos: places.iter().map(|&q| q as usize).collect(),
                 picks,
-                q: vec![Vec::new(); n],
+                q: (0..n).map(|t| f(&q16[(t * x.heads + h) * dim..][..dim])).collect(),
                 w: vec![Vec::new(); n],
-                keys: Vec::new(),
+                keys: keys.clone(),
                 inside: vec![None; n],
             };
             if let Some(t) = self.pick_trace.borrow_mut().as_mut() {
@@ -171,7 +185,7 @@ impl Dyn {
         let iq = p.slot(Slot::Iq) + self.rows_before(x.heads * x.dim());
         let keys = (self.cache(ring).0, self.table(ring), 0);
         k.ix_max_at(self.dev.stream, iq, keys, pos, at.scores, at.mask, n, (x.heads, x.dim()), (x.ratio, x.top_k, local), (at.nb, at.words))?;
-        self.trace_kept(p, l, x, &at, n, pos)?;
+        self.trace_kept(p, l, x, &at, n, pos, iq, ring)?;
         self.mark("indexer: picks")
     }
 
@@ -194,7 +208,7 @@ impl Dyn {
             (x.ratio, x.top_k, local),
             (at.nb, at.words),
         )?;
-        self.trace_kept(p, l, x, &at, rows, pos)?;
+        self.trace_kept(p, l, x, &at, rows, pos, p.slot(Slot::Iq), ring)?;
         self.mark("indexer: picks")
     }
 
