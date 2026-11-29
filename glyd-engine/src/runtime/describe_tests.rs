@@ -5525,3 +5525,116 @@ fn released_headers_scales_are_of_the_shapes_the_reader_takes() {
     }
     assert_eq!(seen, [(27_668, 0, 0, 0, 0, 0), (63, 51, 9, 47 * 256 * 3, 0, 0), (0, 0, 0, 0, 540, 57 * 128 * 3)]);
 }
+
+/// Cosmos3-Edge: the release (its recorded header: the 992 tensors of the shards its root index names in `transformer/` and `vision_encoder/`) describes
+/// its text model alone, 28 layers of an attention then an MLP: 16 query heads over 8 of 128, no biases, no q or k norm, the scores times 1 / sqrt(128),
+/// every layer over the whole context, the rotary M-RoPE of sections 24, 20 and 20 over the whole head at base 1e8; the MLP two products and no gate,
+/// relu(x)^2 between them, 9,216 wide; RMS norms at 1e-5; the head its own. Its 227 tensors are under the release's names (`names::COSMOS`) at the
+/// checkpoint's shapes, and the checkpoint is read whole but the parts left by name: the vision encoder and its projector (443 tensors) and the diffusion
+/// generator (322: the 294 its shards hold beside the text model, which the root index does not name, and the 28 norms of the text's keys for its own
+/// attention, which it does). No vision tower is described: the model reads no images. Its family is one of described layers.
+#[test]
+fn cosmos3_edge_describes_its_text_model_and_leaves_its_tower_and_generator() {
+    use super::kinds::{Act, Body, Ffn, Mixer, Mlp, Rope};
+    let h = fixture("headers/Cosmos3-Edge.json");
+    let text = h["config"].as_str().unwrap();
+    let cfg: serde_json::Value = serde_json::from_str(text).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.convention), (56, false, 2048, 131_072, "Cosmos3-Edge"));
+    assert_eq!((d.embed.as_str(), d.final_norm.as_str(), d.head.as_deref()), ("embed_tokens.weight", "norm.weight", Some("lm_head.weight")));
+    assert!(d.desc.vision.is_none() && d.vision.is_none() && d.desc.mtp.is_empty() && d.scales.is_empty());
+    let rope = Rope { mrope: Some([24, 20, 20]), ..Rope::plain(1e8, 128) };
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        assert!(b.norm_out.is_none() && b.norm_in == super::kinds::Norm::rms(1e-5), "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => {
+                assert_eq!((a.heads, a.kv_heads, a.head_dim, a.v_head_dim, a.bias, a.sinks, a.window), (16, 8, 128, 128, false, false, None), "block {i}");
+                assert!(a.q_norm.is_none() && a.k_norm.is_none() && a.gate.is_none() && a.scale == 128f32.powf(-0.5), "block {i}");
+                assert_eq!(a.rope.as_ref(), Some(&rope), "block {i}");
+            }
+            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(*m, Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None }, "block {i}"),
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    assert_eq!(d.blocks[1].iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["norm_in", "up", "down"]);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let have = header_names(&h);
+    assert_eq!((d.names().len(), have.len()), (227, 992));
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    for (n, s) in
+        [("self_attn.to_q", vec![2048, 2048]), ("self_attn.to_k", vec![1024, 2048]), ("mlp.up_proj", vec![9216, 2048]), ("mlp.down_proj", vec![2048, 9216])]
+    {
+        assert_eq!(d.shapes.get(&format!("layers.27.{n}.weight")), Some(&s), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (what is left, by part: the tower and its projector, the generator)
+    let names = d.names();
+    let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
+    let tower = left.iter().filter(|n| n.starts_with("model.visual.") || n.starts_with("model.projector.")).count();
+    let und = left.iter().filter(|n| n.ends_with(".self_attn.k_norm_und_for_gen.weight")).count();
+    assert_eq!((left.len(), tower, und), (443 + 294 + 28, 443, 28));
+    assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+}
+
+/// A small config of Cosmos3-Edge's wrapper: heads of 128 (4 over 2), a text model 512 wide, and `keys` over its text config.
+fn cosmos_tiny(keys: serde_json::Value) -> serde_json::Value {
+    let mut c = serde_json::json!({
+        "architectures": ["Cosmos3EdgeForConditionalGeneration"], "model_type": "cosmos3_edge", "image_token_id": 19, "projector_hidden_size": 64,
+        "projector_config": {"input_hidden_size": 32, "out_hidden_size": 512}, "tie_word_embeddings": false, "allow_patterns_overrides": ["*/*.safetensors"],
+        "vision_config": {"hidden_size": 32, "model_type": "cosmos3_edge_vision"},
+        "text_config": {"model_type": "cosmos3_edge_text", "hidden_size": 512, "num_hidden_layers": 2, "vocab_size": 64, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "head_dim": 128, "intermediate_size": 768, "hidden_act": "relu2", "rms_norm_eps": 1e-5, "attention_bias": false,
+            "mlp_bias": false, "max_position_embeddings": 4096,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 100000000, "mrope_section": [24, 20, 20]}},
+    });
+    c["text_config"].as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+    c
+}
+
+/// The Cosmos3-Edge builder reads its config as the release's classes do: a text config that leaves the rotary unsaid takes the class's (base 1e8,
+/// sections 24, 20 and 20), the norms' eps 1e-5 and relu(x)^2; and what it does not take is refused in words that name it: biases, a rotary of another
+/// type or of part of the head, sections that are not the head's angles, a key no code reads, a top key of the wrapper no code reads, and another text
+/// model under the wrapper.
+#[test]
+fn cosmos3_edge_reads_its_config_as_the_releases_code_does() {
+    use super::kinds::{Body, Ffn, Mixer, Rope};
+    let rope_of = |d: &super::describe::Described| match &d.desc.blocks[0].body {
+        Body::Mixer(Mixer::Attention(a)) => a.rope.clone().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let base = describe(&cosmos_tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(rope_of(&base), Rope { mrope: Some([24, 20, 20]), ..Rope::plain(1e8, 128) });
+    let mut unsaid = cosmos_tiny(serde_json::json!({}));
+    for k in ["rope_parameters", "rms_norm_eps", "hidden_act"] {
+        unsaid["text_config"].as_object_mut().unwrap().remove(k);
+    }
+    let d = describe(&unsaid).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((rope_of(&d), d.desc.final_norm.eps), (rope_of(&base), 1e-5));
+    assert!(matches!(&d.desc.blocks[1].body, Body::Ffn(Ffn::Mlp(m)) if m.act == super::kinds::Act::Relu2 && !m.gated));
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(cosmos_tiny(serde_json::json!({"attention_bias": true})), "attention_bias = true is not supported");
+    refused(cosmos_tiny(serde_json::json!({"mlp_bias": true})), "mlp_bias = true is not supported");
+    refused(
+        cosmos_tiny(serde_json::json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 1e8, "factor": 2.0, "original_max_position_embeddings": 4096,
+        "mrope_section": [24, 20, 20]}})),
+        "rope_type default over the whole head",
+    );
+    refused(
+        cosmos_tiny(serde_json::json!({"rope_parameters": {"rope_theta": 1e8, "partial_rotary_factor": 0.5, "mrope_section": [12, 10, 10]}})),
+        "the whole head",
+    );
+    refused(cosmos_tiny(serde_json::json!({"rope_parameters": {"rope_theta": 1e8, "mrope_section": [16, 16, 16]}})), "mrope_section Some([16, 16, 16])");
+    refused(cosmos_tiny(serde_json::json!({"zz_new": 1})), "config key zz_new is not understood");
+    let mut top = cosmos_tiny(serde_json::json!({}));
+    top["zz_top"] = 1.into();
+    refused(top, "cosmos3_edge: config key zz_top is not understood");
+    let mut other = cosmos_tiny(serde_json::json!({}));
+    other["text_config"]["model_type"] = "qwen3".into();
+    refused(other, "where its text_config is a cosmos3_edge_text model");
+}

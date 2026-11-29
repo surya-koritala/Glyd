@@ -138,6 +138,42 @@ pub const MISTRAL: Convention = Convention {
     unread: &["vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter.", "mtp_dspark."],
 };
 
+/// Cosmos3-Edge's (its unified checkpoint, whose root index names shards in the folders `transformer/` and `vision_encoder/`): no prefix, the embedding,
+/// the final norm and the head under Hugging Face's own names; a layer's attention under diffusers' names and its MLP of two products
+/// (`part::COSMOS_ATTN`, `part::COSMOS_MLP`). Left unread: the SigLIP-2 vision encoder and its projector into the text model's width, and the diffusion
+/// generator the text model's shards hold beside it: a layer's own norms and MLP (`*_moe_gen`), its attention's products and norms (`add_q_proj`,
+/// `add_k_proj`, `add_v_proj`, `to_add_out`, `norm_added_q`, `norm_added_k`) and its norm of the text's keys for its own attention
+/// (`k_norm_und_for_gen`, which the text model's attention does not run: `qk_norm_for_text` is false), and its projections in and out, time embedder and
+/// action projections.
+pub const COSMOS: Convention = Convention {
+    name: "Cosmos3-Edge",
+    layers: "layers.",
+    embed: "embed_tokens.weight",
+    final_norm: "norm.weight",
+    head: "lm_head.weight",
+    extra: &[],
+    unread: &[
+        "model.visual.",
+        "model.projector.",
+        "proj_in.",
+        "proj_out.",
+        "time_embedder.",
+        "action_proj_in.",
+        "action_proj_out.",
+        "action_modality_embed",
+        "*_moe_gen.weight",
+        "*.mlp_moe_gen.up_proj.weight",
+        "*.mlp_moe_gen.down_proj.weight",
+        "*.self_attn.add_q_proj.weight",
+        "*.self_attn.add_k_proj.weight",
+        "*.self_attn.add_v_proj.weight",
+        "*.self_attn.to_add_out.weight",
+        "*.self_attn.norm_added_q.weight",
+        "*.self_attn.norm_added_k.weight",
+        "*.self_attn.k_norm_und_for_gen.weight",
+    ],
+};
+
 /// Kimi-K3's (the `kimi_linear` text model under `language_model.`), with the depth mix's output roles.
 pub const KIMI: Convention = Convention {
     name: "Kimi linear",
@@ -221,6 +257,18 @@ pub mod part {
     /// The gated MLP after the attention's norm.
     pub const MLP: Roles =
         &[("norm_in", "post_attention_layernorm.weight"), ("gate", "mlp.gate_proj.weight"), ("up", "mlp.up_proj.weight"), ("down", "mlp.down_proj.weight")];
+
+    // ---- Cosmos3-Edge: a layer's attention under diffusers' names, its MLP of two products and no gate, with no prefix (`COSMOS`)
+    /// Attention: its input norm and the q, k, v and output products (`to_q`, `to_k`, `to_v`, `to_out`).
+    pub const COSMOS_ATTN: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("q", "self_attn.to_q.weight"),
+        ("k", "self_attn.to_k.weight"),
+        ("v", "self_attn.to_v.weight"),
+        ("o", "self_attn.to_out.weight"),
+    ];
+    /// The MLP of two products after the attention's norm: `up` (transformers' `fc1`), the activation, `down` (`fc2`).
+    pub const COSMOS_MLP: Roles = &[("norm_in", "post_attention_layernorm.weight"), ("up", "mlp.up_proj.weight"), ("down", "mlp.down_proj.weight")];
 
     // ---- Granite Swash: Llama-style names, and a learned sink a head beside the attention's matrices
     pub const GRANITE_SINKS: Roles = &[("sinks", "self_attn.sinks")];

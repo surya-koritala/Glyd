@@ -4192,6 +4192,62 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
+    /// Cosmos3-Edge's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense
+    /// lowering names every one of them, a matrix's member or a small tensor. A layer is the attention's norm, its q-k-v product, the attention and its
+    /// output product, the MLP's norm, the up product into Gu, relu(x)^2 (`Op::GatedAct` of `moe::Act::Relu2`, which reads Gu at the up's width) into M and
+    /// the down product: Gu is 1,536 wide, the up's rows, not a gate's and an up's. The M-RoPE of a text model lowers as the plain rotary over the head, one
+    /// table at the release's base.
+    #[test]
+    fn the_random_cosmos_lowers_with_every_tensor_named() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/cosmos3_edge_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![11], 8192).unwrap_or_else(|e| panic!("{}", e.msg));
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.states.is_empty(), d.lm == d.embed, d.final_norm.is_some()), (4, true, false, true));
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 2, 0); 4]);
+        assert_eq!(d.ropes.iter().map(|r| (r.theta, r.dim, r.pairs, r.scaled.is_none())).collect::<Vec<_>>(), [(1e8, 128, 64, true)]);
+        assert_eq!((d.width(Slot::Proj), d.width(Slot::Gu), d.width(Slot::M)), ((4 + 2 + 2) * 128, 1536, 1536));
+        let names = |ops: &[Op]| ops.iter().map(crate::dynamic::rows::op_name).collect::<Vec<_>>();
+        for (l, ops) in d.layers.iter().enumerate() {
+            let act = ops.iter().find_map(|o| if let Op::GatedAct { inter, act } = o { Some((*inter, *act)) } else { None });
+            assert_eq!(act, Some((1536, crate::moe::Act::Relu2)), "layer {l}");
+            let mlp: Vec<&Item> = ops
+                .iter()
+                .filter_map(|o| if let Op::Linear { w, x: Slot::H | Slot::M, y: Slot::Gu | Slot::D, .. } = o { Some(&d.mats[*w]) } else { None })
+                .collect();
+            assert_eq!(mlp.iter().map(|it| (it.members.len(), it.rows)).collect::<Vec<_>>(), [(1, 1536), (1, 512)], "layer {l}: {:?}", names(ops));
+        }
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// The release's config (Cosmos3-Edge's recorded header) lowers on the dense lowering: 28 layers of the attention over the whole context of 16 query heads
+    /// over 8 of 128 and the MLP of relu(x)^2 with no gate, 9,216 wide; one rotary table, base 1e8 over the whole head; the head its own matrix.
+    #[test]
+    fn the_released_cosmos_lowers() {
+        let h: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/Cosmos3-Edge.json")).unwrap(),
+        )
+        .unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
+        let d = dense(&kinds, vec![11], 131_072).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((d.layers.len(), d.hidden, d.vocab, d.lm != d.embed), (28, 2048, 131_072, true));
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 8, 0); 28]);
+        assert_eq!(d.ropes.iter().map(|r| (r.theta, r.dim, r.pairs)).collect::<Vec<_>>(), [(1e8, 128, 64)]);
+        assert_eq!((d.width(Slot::Proj), d.width(Slot::Gu), d.width(Slot::M)), ((16 + 8 + 8) * 128, 9216, 9216));
+        assert!(d.layers.iter().all(|ops| ops.iter().any(|o| matches!(o, Op::GatedAct { inter: 9216, act: crate::moe::Act::Relu2 }))));
+    }
+
     /// MiMo's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering
     /// names every one of them, a matrix's member (a layer's fused q-k-v matrix one member, as stored) or a small tensor; a ring a layer, of heads of 192, the
     /// middle two a window of 9; three layers of experts; and it is a family the description is the whole of.
