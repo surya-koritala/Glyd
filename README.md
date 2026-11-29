@@ -109,6 +109,10 @@ Glyd supports model families, not individual models: any size or fine-tune of th
 | Aion | penguin, kestrel, linnet, wren |
 | LFM | penguin, kestrel, linnet, wren |
 | MiMo | penguin, kestrel, linnet, wren |
+| MiniMax | penguin, kestrel, linnet, wren |
+| ERNIE | penguin |
+| Hunyuan | penguin |
+| Ling | penguin |
 
 The engine tells a family by a model's `config.json`, not by its name.
 

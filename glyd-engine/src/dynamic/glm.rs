@@ -76,7 +76,8 @@ pub fn load_stage_hb(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, st: S
 /// GLM-5.3 (`glm_moe_dsa`, the full-size layout: no streams; the latent attention on every layer, its rotary and its indexer its own or shared) from `dir`, by
 /// its layer kinds alone: the description lowered (`lower::latent_moe`), each layer's experts the Moe kind's resident block (`experts::held`: the sigmoid
 /// router with its choice bias and scale, the experts and the shared expert); every expert on the GPU. A checkpoint as released, in FP8 with fp32 block
-/// scales (`weight_scale_inv`), is held as released at the lossless level: the attention's and the dense MLP's matrices (`Mat::F8`), kv_b_proj and the
+/// scales (`weight_scale_inv`, or the name the description gives them: Mistral Large's `qscale_weight`, `formats::Stored::block_scales`), is held as
+/// released at the lossless level: the attention's and the dense MLP's matrices (`Mat::F8`), kv_b_proj and the
 /// indexer's products as their E4M3 codes and scales (`Part::scales`), the experts and the shared expert (`experts::F8`); at a block level its matrices are
 /// packed from the bf16 they dequantise to. A development build's GLYD_GLM_F8=0: the experts as that bf16 at the lossless level too.
 pub fn load_plain(dir: &Path, o: &Opts) -> Result<Dyn> {
@@ -151,8 +152,19 @@ fn plain(dir: &Path, m: &ModelConfig, o: &Opts, st: Option<Stage>, draft: Option
         lib: &lib,
     });
     let store = caching.map(crate::hbg_store::store_for);
-    let held =
-        super::experts::Held { hb: None, cache: caching.zip(store.as_ref()), ordinal: o.device, f8, dense: None, codebooks: None, codes: None, stored: None };
+    // (experts a release stores in FP8 under the scales' name its description gives: as released at penguin (`f8`), dequantised as they are read at a
+    // block level)
+    let stored = kinds.stored();
+    let held = super::experts::Held {
+        hb: None,
+        cache: caching.zip(store.as_ref()),
+        ordinal: o.device,
+        f8,
+        dense: None,
+        codebooks: None,
+        codes: None,
+        stored: Some(&stored),
+    };
     let experts = |ck: &Checkpoint, level: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
         super::experts::of_layers(&kinds, st.layers, 2)
             .map(|(ix, m, roles)| {
@@ -209,6 +221,9 @@ pub(crate) fn latent(c: &ConfigGlm) -> MlaOp {
         ring: 0,
         rot: None,
         lent: None,
+        sinks: None,
+        window: None,
+        parts: Default::default(),
         indexer: Some(MlaIndexer {
             pick: IdxPick {
                 heads: ix.heads,
@@ -221,6 +236,7 @@ pub(crate) fn latent(c: &ConfigGlm) -> MlaOp {
                 keys: IdxKeys::Ring(1),
                 weighted: true,
                 cand: None,
+                own: false,
             },
             dim: ix.dim,
             q_b: 0,
@@ -237,6 +253,7 @@ pub(crate) fn latent(c: &ConfigGlm) -> MlaOp {
             pos_scale: false,
             scale_s: 0,
             scale_b: 0,
+            groups: None,
         }),
         pos_scale: None,
     }
@@ -412,5 +429,6 @@ pub(crate) fn glm_desc(
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     }
 }

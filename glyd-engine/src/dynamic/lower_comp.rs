@@ -152,13 +152,20 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage, vo: &V4Op
         }
         i = a + 2;
     }
+    // (its experts score by one router of one factor, as the release's loader reads them: `deepseek_v4::experts`)
+    for (l, &(_, _, eb)) in at.iter().enumerate() {
+        if let Body::Ffn(Ffn::Moe(e)) = &m.blocks[eb].body {
+            e.router.one_scored().map_err(|x| x.context(format!("{what}: layer {l}'s experts")))?;
+        }
+    }
     let comp = |b: usize| match &m.blocks[b].body {
         Body::Mixer(Mixer::Compressed(c)) => c,
         _ => unreachable!("checked above"),
     };
     let streams = |b: usize| -> Result<StreamsP> {
         match m.blocks[b].residual {
-            Residual::Streams(s) if s.eps_outside => err(format!("{what}: block {b}: {}", StreamsP::EPS_OUTSIDE_NOT_RUN)),
+            // (lagged streams' collapse is the weights of the block before: their norm's epsilon is the other form's alone)
+            Residual::Streams(s) if s.eps_outside && s.lagged => err(format!("{what}: block {b}: lagged {}", StreamsP::EPS_OUTSIDE_NOT_RUN)),
             Residual::Streams(s) if s.apart.is_some() => err(format!("{what}: block {b}: {}", StreamsP::APART_NOT_RUN)),
             Residual::Streams(s) => Ok(s),
             ref r => err(format!("{what}: block {b}'s residual is {r:?}, not the streams'")),
@@ -253,6 +260,8 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage, vo: &V4Op
             if s.lagged {
                 let first = std::mem::replace(&mut first_lag, false);
                 StreamsMix::HcLagged { f, base, scale, first }
+            } else if s.eps_outside {
+                StreamsMix::HcOutside { f, base, scale }
             } else {
                 StreamsMix::Hc { f, base, scale }
             }
@@ -450,7 +459,12 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage, vo: &V4Op
         let mix = match m.head.collapse {
             Collapse::Weighted { .. } => {
                 let h = [x("out_hc_fn")?, x("out_hc_base")?, x("out_hc_scale")?].map(|t| plan.small(vec![Piece::Tensor(t)]));
-                HeadMix::Weighted(h)
+                // (the hyper-head norms the streams as the model's streams do)
+                if s0.eps_outside {
+                    HeadMix::WeightedOutside(h)
+                } else {
+                    HeadMix::Weighted(h)
+                }
             }
             Collapse::LastPre if s0.lagged => HeadMix::LastPre,
             c => return err(format!("{what}: the head's collapse {c:?} on streams of {s0:?}")),
@@ -522,6 +536,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage, vo: &V4Op
         host,
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
         v4: Some(V4Dims { heads: nh, idx_heads: ih, topk: itop, window: c0.window, all_ratio, sim, o_groups: og, idx_ratio }),
     };
     Ok((desc, plan))
@@ -605,7 +620,19 @@ pub(crate) fn shares_parts(c: &crate::runtime::config::ModelConfig) -> bool {
 
 /// The pick of an indexer of `heads` over entries of `ratio` tokens (state `keys`), its `top_k` best kept as entries, its scores the release's bf16 arithmetic.
 fn pick(heads: usize, ratio: usize, top_k: usize, wscale: f32, keys: usize, cand: Option<Cand>) -> IdxPick {
-    IdxPick { heads, ratio, top_k, expand: false, tail: false, wscale, score: IdxScore::Release, keys: IdxKeys::Entries(keys), weighted: true, cand }
+    IdxPick {
+        heads,
+        ratio,
+        top_k,
+        expand: false,
+        tail: false,
+        wscale,
+        score: IdxScore::Release,
+        keys: IdxKeys::Entries(keys),
+        weighted: true,
+        cand,
+        own: false,
+    }
 }
 
 /// An n-gram block on the streams (`Body::Ngram`) of block `b`: its rows of the tables into In (E4M3 in blocks of `fp8`, the input of its quantized product as the
@@ -623,7 +650,7 @@ fn ngram(
     d: usize,
 ) -> Result<Vec<Op>> {
     if g.form == NgramForm::EngramNormed {
-        return err(format!("block {b}: {}", Ngram::NORMED_NOT_RUN));
+        return err(format!("block {b}: {}", Ngram::NORMED_ELSEWHERE));
     }
     if g.order < 2 || g.order > 4 || g.streams != 4 || g.dim % ((g.order - 1) * g.heads) != 0 || g.dim > 8192 {
         return err(format!("block {b}: an n-gram block of {g:?}: the kernels take orders 2 to 4 over four streams"));
@@ -661,6 +688,7 @@ fn ngram(
         order: g.order,
         map,
         segments: g.form == NgramForm::Segmented,
+        norm: None,
     })];
     if fp8 > 0 {
         if g.dim % fp8 != 0 {
@@ -670,7 +698,7 @@ fn ngram(
     }
     ops.extend([
         kv.op(Slot::In, Slot::Gu, "n-gram block: key and value product"),
-        Op::NgramAdd(NgramAdd { q, k, conv, plus_one: g.norm.weight == NormWeight::PlusOne, eps: g.norm.eps }),
+        Op::NgramAdd(NgramAdd { q, k, conv, plus_one: g.norm.weight == NormWeight::PlusOne, eps: g.norm.eps, normed: None }),
     ]);
     Ok(ops)
 }
@@ -950,7 +978,9 @@ mod v4_today {
             .replace("sim: B128", "sim: true")
             .replace("sim: Off", "sim: false")
             .replace("fp8: 128", "fp8: true")
-            .replace("fp8: 0", "fp8: false");
+            .replace("fp8: 0", "fp8: false")
+            // (a field added since, at the value that leaves the lowering as it was: an indexer that keeps no group of its own)
+            .replace(", own: false", "");
         text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
     }
 

@@ -36,6 +36,7 @@ pub(crate) fn attention(c: &ConfigG4, kind: KindG4, nq: usize, q_norm: usize, k_
         round: true,
         sbf16: true,
         picked: false,
+        kept: None,
         sinks: None,
         v_scale: 1.0,
         shards: 1,
@@ -157,6 +158,7 @@ pub fn describe(c: &ConfigG4) -> ModelDesc {
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     }
 }
 
@@ -262,5 +264,6 @@ pub fn describe_draft(dc: &ConfigG4, c: &ConfigG4) -> ModelDesc {
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     }
 }

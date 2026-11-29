@@ -182,6 +182,9 @@ pub(crate) fn latent(c: &ConfigKimi) -> MlaOp {
         rot: None,
         lent: None,
         pos_scale: None,
+        sinks: None,
+        window: None,
+        parts: Default::default(),
     }
 }
 
@@ -202,6 +205,7 @@ pub(crate) fn latent_at(c: &ConfigKimi, l: usize) -> MlaOp {
                 keys: super::IdxKeys::Ring(1),
                 weighted: true,
                 cand: None,
+                own: false,
             },
             dim: d.dim,
             q_b: 0,
@@ -218,6 +222,7 @@ pub(crate) fn latent_at(c: &ConfigKimi, l: usize) -> MlaOp {
             pos_scale: false,
             scale_s: 0,
             scale_b: 0,
+            groups: None,
         };
         op.indexer = Some(ix.at(3, 1));
     }
@@ -446,5 +451,6 @@ pub(crate) fn kimi_desc(k: &KimiDims, ls: &[KimiLayer], starts: &[bool], st: &St
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     }
 }

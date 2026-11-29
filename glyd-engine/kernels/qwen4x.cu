@@ -242,18 +242,23 @@ extern "C" __global__ void __launch_bounds__(128, 1) qx_gdn_rec_gn(const bf16* x
 // For a row: kv [n, 5 D] the products of its n-gram embedding (key: 4 D, value: D), x [n, 4 D] the streams. Ibis's form (`engram` 0): key_s = bf16(norm(key_s) (1 + wk_s)), q_s = bf16(norm(x_s)
 // (1 + wq_s)), g_s = bf16(bf16(sum bf16(key_s q_s)) / sqrt(D)), g_s = bf16(sign(g) sqrt(max(|g|, 1e-6))) (each op rounded as the reference's), gv_s = bf16(bf16(sigmoid(g_s)) value) into gv [n, 4 D], and
 // its norm per stream bf16(norm(gv_s) (1 + wc_s)) into gvn [n, 4 D] for qx_ple_conv. Engram's (`engram` 1, `kinds::NgramForm::Engram`): the weights fp32 and plain (key_s = norm(key_s) wk_s, q_s = norm(x_s)
-// wq_s), the gate in fp32 (a dot of 0 gives sqrt(1e-6)), and x_s = bf16(x_s + sigmoid(g_s) value) in one store: no convolution. A block of 1024 threads a row, a quarter a stream (D at most 256 *
-// QX_PLE_COLS: DeepSeek-V4.1-Flash's 5,120 too; a thread's columns past D are zeros, which leave its sums as they were).
+// wq_s), the gate in fp32 (a dot of 0 gives sqrt(1e-6)), and x_s = bf16(x_s + sigmoid(g_s) value) in one store: no convolution. Hunyuan's (`engram` 2, `kinds::NgramForm::EngramNormed`): Engram's
+// with the keys' and the value's biases added (bias fp32 [5 D], the keys' first), the gate's signed root of 0 being 0, the value normed with its weight (signal = v vg / sqrt(mean v^2 + f32's epsilon),
+// vg fp32 [D]) and each stream's scale beside its gate (x_s = bf16(x_s + (sigmoid(g_s) + ss_s) signal), ss fp32 [4 D]); a row whose token tok[t] is `pad` leaves its streams as they are. A block of
+// 1024 threads a row, a quarter a stream (D at most 256 * QX_PLE_COLS: DeepSeek-V4.1-Flash's 5,120 too; a thread's columns past D are zeros, which leave its sums as they were).
 #define QX_PLE_COLS 32
-extern "C" __global__ void __launch_bounds__(1024) qx_ple_gate(const bf16* kv, bf16* x, const bf16* wk, const bf16* wq, const bf16* wc, bf16* gv, bf16* gvn, int D, float eps, int engram) {
+extern "C" __global__ void __launch_bounds__(1024) qx_ple_gate(const bf16* kv, bf16* x, const bf16* wk, const bf16* wq, const bf16* wc, bf16* gv, bf16* gvn, int D, float eps, int engram,
+                                                                const float* bias, const float* vg, const float* ss, const int* tok, int pad) {
     __shared__ float sh[32];
     const int q = threadIdx.x >> 8, j = threadIdx.x & 255;
     const size_t t = blockIdx.x, krow = t * 5 * D + (size_t)q * D, vrow = t * 5 * D + 4 * (size_t)D, xrow = t * QX_HC * D + (size_t)q * D;
+    const bool normed = engram == 2;
+    if (normed && tok[t] == pad) return;  // (the whole block: no thread has reached a barrier)
     float kk[QX_PLE_COLS], xx[QX_PLE_COLS], ak = 0.f, ax = 0.f;
 #pragma unroll
     for (int k = 0; k < QX_PLE_COLS; k++) {
         const int c = j + k * 256;
-        kk[k] = c < D ? b2f(kv[krow + c]) : 0.f;
+        kk[k] = c < D ? b2f(kv[krow + c]) + (normed ? bias[q * D + c] : 0.f) : 0.f;
         xx[k] = c < D ? b2f(x[xrow + c]) : 0.f;
         ak += kk[k] * kk[k];
         ax += xx[k] * xx[k];
@@ -268,8 +273,25 @@ extern "C" __global__ void __launch_bounds__(1024) qx_ple_gate(const bf16* kv, b
             if (c < D) dot += (kk[k] * sk * wk32[q * D + c]) * (xx[k] * sx * wq32[q * D + c]);
         }
         float g = qx_quarter_sum(dot, sh) / sqrtf((float)D);
-        g = copysignf(sqrtf(fmaxf(fabsf(g), 1e-6f)), g);
+        g = normed && g == 0.f ? 0.f : copysignf(sqrtf(fmaxf(fabsf(g), 1e-6f)), g);
         const float sg = qx_sig(g);
+        if (normed) {
+            // (the value with its bias, kept in kk: every stream's quarter norms the same value)
+            float av = 0.f;
+#pragma unroll
+            for (int k = 0; k < QX_PLE_COLS; k++) {
+                const int c = j + k * 256;
+                kk[k] = c < D ? b2f(kv[vrow + c]) + bias[4 * D + c] : 0.f;
+                av += kk[k] * kk[k];
+            }
+            const float sv = rsqrtf(qx_quarter_sum(av, sh) / D + 1.1920929e-7f);
+#pragma unroll
+            for (int k = 0; k < QX_PLE_COLS; k++) {
+                const int c = j + k * 256;
+                if (c < D) x[xrow + c] = f2b(xx[k] + (sg + ss[q * D + c]) * (vg[c] * kk[k] * sv));
+            }
+            return;
+        }
         __syncthreads();  // (every quarter has read its stream before any writes it)
 #pragma unroll
         for (int k = 0; k < QX_PLE_COLS; k++) {
@@ -355,10 +377,18 @@ extern "C" __global__ void qx_ple_conv_rows(const bf16* gvn, const bf16* gv, con
     for (int j = 0; j < H; j++) st[(size_t)j * C + c] = f2b(h[j]);
 }
 
+// A hash's row in a table of `size` rows: the int64 remainder of the divisor's sign, as the reference's (torch's) is. Where every product is below 2^63 (the segmented form's and Engram's, whose
+// multipliers are below (2^63 - 1) over their ids' bound) the hash is too, and this is its unsigned remainder; Hunyuan's tokens past its compressed vocabulary are their own ids, past that bound,
+// whose products may wrap.
+__device__ __forceinline__ unsigned long long qx_ngram_mod(unsigned long long mixed, unsigned long long size) {
+    const long long r = (long long)mixed % (long long)size;
+    return (unsigned long long)(r < 0 ? r + (long long)size : r);
+}
+
 // The n-gram embedding's rows of a call's n rows of one sequence (the description executor's `Op::NgramRows`, `kinds::Ngram`): row t's token and the `order` - 1 before it (the call's earlier rows, else the
 // sequence's state hist [order - 1], oldest first, each id + 1 and 0 before the sequence, which reads as `eos`); each token first mapped to its compressed vocabulary's id where `map` (int32 [vocabulary]:
-// Engram's, whose pad `eos` is mapped too). With `segments` (Ibis's), a token past an `eos` reads as `eos` too. Order o's hash (2 <= o <= order <= 4) mixed_o = XOR over p < o of (token p back) mult[p] (unsigned 64-bit: each product is
-// below 2^63, so as the reference's int64); table h of H (`per` an order, the bigrams' first) the row mixed_o mod sizes[h] + offsets[h]; e [n, H row] = those rows of the table [rows, row] bf16. mult [order],
+// Engram's, whose pad `eos` is mapped too). With `segments` (Ibis's), a token past an `eos` reads as `eos` too. Order o's hash (2 <= o <= order <= 4) mixed_o = XOR over p < o of (token p back) mult[p] (64-bit, wrapping
+// as the reference's int64); table h of H (`per` an order, the bigrams' first) the row mixed_o mod sizes[h] + offsets[h] (`qx_ngram_mod`); e [n, H row] = those rows of the table [rows, row] bf16. mult [order],
 // sizes [H], offsets [H]: int64 words. Block a row.
 extern "C" __global__ void qx_ngram_rows(const int* tok, const int* hist, const unsigned long long* mult, const unsigned long long* sizes, const unsigned long long* offsets, const bf16* table, bf16* e, int H,
                                          int per, int row, int eos, int order, const int* map, int segments) {
@@ -381,7 +411,7 @@ extern "C" __global__ void qx_ngram_rows(const int* tok, const int* hist, const 
     }
     for (int i = threadIdx.x; i < H * row; i += blockDim.x) {
         const int h = i / row;
-        const unsigned long long id = mixed[h / per + 1] % sizes[h] + offsets[h];
+        const unsigned long long id = qx_ngram_mod(mixed[h / per + 1], sizes[h]) + offsets[h];
         e[(size_t)t * H * row + i] = table[id * row + i % row];
     }
 }
@@ -428,7 +458,7 @@ extern "C" __global__ void qx_ngram_rows_lead(const int* tok, const unsigned lon
         }
         for (int i = threadIdx.x; i < H * row; i += blockDim.x) {
             const int h = i / row;
-            const unsigned long long id = mixed[h / per + 1] % sizes[h] + offsets[h];
+            const unsigned long long id = qx_ngram_mod(mixed[h / per + 1], sizes[h]) + offsets[h];
             e[(size_t)t * H * row + i] = table[id * row + i % row];
         }
         __syncthreads();
@@ -437,6 +467,22 @@ extern "C" __global__ void qx_ngram_rows_lead(const int* tok, const unsigned lon
         const int k = order - 1;
         for (int i = 0; i + 1 < k; i++) hist[i] = hist[i + 1];
         hist[k - 1] = (map ? map[tok[t]] : tok[t]) + 1;
+    }
+}
+
+// Hunyuan's n-gram memory's rows normed in place (`NgramRows::norm`, `kinds::NgramForm::EngramNormed`): each of row t's H tables' rows of `row` values r = bf16(r / sqrt(mean r^2 + f32's epsilon) w),
+// w the table's weights (fp32 [H row], a table's in turn), as the reference's fp32 norm rounded once. Block a row of e [n, H row], a warp a table's row at a time.
+extern "C" __global__ void qx_ngram_norm(bf16* e, const float* w, int H, int row) {
+    const int lane = threadIdx.x & 31, warps = blockDim.x >> 5;
+    for (int h = threadIdx.x >> 5; h < H; h += warps) {
+        bf16* r = e + ((size_t)blockIdx.x * H + h) * row;
+        float a = 0.f;
+        for (int c = lane; c < row; c += 32) {
+            const float v = b2f(r[c]);
+            a += v * v;
+        }
+        const float f = rsqrtf(warp_sum(a) / row + 1.1920929e-7f);
+        for (int c = lane; c < row; c += 32) r[c] = f2b(b2f(r[c]) * f * w[h * row + c]);
     }
 }
 
@@ -496,6 +542,75 @@ extern "C" __global__ void qx_ix_cmp(const bf16* ik, const int* ktab, long long 
         o = i < half ? qx_r(qx_r(nrm[i] * c) - qx_r(nrm[i + half] * sv)) : qx_r(qx_r(nrm[i] * c) + qx_r(nrm[i - half] * sv));
     }
     pk[ml_place(ptab, b) * ID + i] = f2b(o);
+}
+
+// The block-max indexer's pick (`IndexForm::Max`, MiniMax's sparse attention): for row t at position p = pos[t] and index head h, which blocks of B positions the query heads of
+// key-value head h attend to, as a mask of a bit a block, m [n, IH, W] words (block b: bit b & 31 of word b >> 5), which the attention kind's warp kernels read (attn.cu at_kept). The
+// blocks the row sees are 0 .. p / B. While they number no more than K, every one is kept. Else block b's score is the largest q_h . k_j among its tokens j at or before p (fp32, summed
+// in the channels' order; iq [n, IH ID] the normed and turned queries qx_ix_prep made, pk [positions, ID] each token's normed and turned key, qx_ix_cmp's at pools of one token, through
+// the row's block table where it has one), the row's own block and the `local` - 1 before it are kept whatever they score, and the best of the others fill the K: K rounds, each taking
+// the largest score left, the earlier block of equal ones. sc [n, IH, NB] fp32 is the scores' room (a taken block's score is then -inf). Block (row, head), 256 threads: a thread
+// scores the blocks i, i + 256, ... and finds each round's best of them; thread 0 takes the round's choice. A padding row (a negative position), and a row whose blocks are more than NB
+// or than the mask's bits (neither is launched: the host refuses a context past the room), keep nothing.
+extern "C" __global__ void __launch_bounds__(256) qx_ix_max(const bf16* iq, const bf16* pk, const int* ptab, long long pts, const int* pos, float* sc, unsigned* m, int IH, int ID, int B, int K,
+                                                            int local, int NB, int W) {
+    __shared__ float s_v[256];
+    __shared__ int s_b[256];
+    const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x, T = blockDim.x, p = pos[t];
+    unsigned* mk = m + ((size_t)t * IH + h) * W;
+    for (int w = i; w < W; w += T) mk[w] = 0u;
+    if (p < 0) return;
+    const int nb = p / B + 1;
+    if (nb > NB || nb > 32 * W) return;
+    if (nb <= K) {
+        for (int w = i; w < W; w += T) {
+            const int left = nb - 32 * w;
+            mk[w] = left >= 32 ? 0xffffffffu : left > 0 ? (1u << left) - 1u : 0u;
+        }
+        return;
+    }
+    ptab = ml_row_tab(ptab, pts, t);
+    const bf16* q = iq + ((size_t)t * IH + h) * ID;
+    float* s = sc + ((size_t)t * IH + h) * NB;
+    for (int b = i; b < nb; b += T) {
+        float best = -INFINITY;
+        const int j1 = min(p, b * B + B - 1);
+        for (int j = b * B; j <= j1; j++) {
+            const bf16* k = pk + ml_place(ptab, j) * ID;
+            float d = 0.f;
+            for (int c = 0; c < ID; c++) d = fmaf(b2f(q[c]), b2f(k[c]), d);
+            best = fmaxf(best, d);
+        }
+        s[b] = nb - 1 - b < local ? INFINITY : best;
+    }
+    for (int r = 0; r < K; r++) {
+        __syncthreads();  // (the scores are written, and the round before's choice is out of them)
+        float bv = -INFINITY;
+        int bb = -1;
+        for (int b = i; b < nb; b += T) {
+            const float v = s[b];
+            if (v > bv) {
+                bv = v;
+                bb = b;
+            }
+        }
+        s_v[i] = bv;
+        s_b[i] = bb;
+        __syncthreads();
+        if (i == 0) {
+            float v = -INFINITY;
+            int b = -1;
+            for (int j = 0; j < T; j++)
+                if (s_b[j] >= 0 && (b < 0 || s_v[j] > v || (s_v[j] == v && s_b[j] < b))) {
+                    v = s_v[j];
+                    b = s_b[j];
+                }
+            if (b >= 0) {
+                mk[b >> 5] |= 1u << (b & 31);
+                s[b] = -INFINITY;
+            }
+        }
+    }
 }
 
 // conv_silu (qwen35.cu) for a prompt chunk with a thread a channel and QX_CT of the rows (grid (ceil(C / 256), ceil(n / QX_CT))), the same arithmetic for each output: conv_silu's single pass over the rows with a

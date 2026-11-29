@@ -12,6 +12,16 @@ use crate::runtime::kinds::Rounding;
 pub const HC_NP: usize = 24;
 pub const HC_N: usize = 4;
 
+/// A mixing kernel's `single` (kernels/residual.cu HC_SINGLE, HC_OUTSIDE): the normed value times its weight rounded once (`Rounding::Once`); and the
+/// streams' weightless norm with its epsilon outside the root (`StreamsP::eps_outside`).
+const HC_SINGLE: i32 = 1;
+const HC_OUTSIDE: i32 = 2;
+
+/// `single` of a kernel whose streams round as `round`, their norm's epsilon outside the root where `outside`.
+fn single_of(round: Rounding, outside: bool) -> i32 {
+    (if round == Rounding::Once { HC_SINGLE } else { 0 }) | (if outside { HC_OUTSIDE } else { 0 })
+}
+
 /// The columns of a row of streams a block of the split projection takes (kernels/residual.cu HC_CPB_F32, HC_CPB_BF16).
 fn cpb(round: Rounding) -> Result<usize> {
     match round {
@@ -31,6 +41,21 @@ pub fn part_words(round: Rounding, rows: usize, d: usize) -> Result<usize> {
 /// a row's products in different orders: a prompt of 7 rows alone took one, the same rows in a pass of 15 the other, and the logits came apart).
 fn split(round: Rounding, d: usize) -> Result<bool> {
     Ok(round == Rounding::Once || (HC_N * d).is_multiple_of(cpb(round)?))
+}
+
+/// The rows of a block's mixing projection: mHC's `HC_NP`, or the 2 `HC_N` of streams that do not mix (`apart`, `StreamsP::apart`'s magnitude), which the
+/// kernels take rounded once at a width the fp32 projection's blocks divide (`hc_proj_f32` reads the rows it is given; `hc_mix` reads `HC_NP`) and with a
+/// magnitude above 0 (the kernels' sign for them).
+pub fn apart_rows(apart: Option<f32>, round: Rounding, d: usize) -> Result<usize> {
+    match apart {
+        None => Ok(HC_NP),
+        Some(m) if round == Rounding::Once && m > 0.0 && (HC_N * d).is_multiple_of(cpb(round)?) => Ok(2 * HC_N),
+        Some(m) => err(format!(
+            "residual streams that do not mix, of {d} values at a magnitude of {m}, rounded as {round:?}: the kernels take them rounded once, in widths of {}s, the \
+             magnitude above 0",
+            cpb(Rounding::Once)? / HC_N
+        )),
+    }
 }
 
 pub struct KernRes {
@@ -94,6 +119,9 @@ impl KernRes {
 
     /// A block's mixing weights of the streams x [n, 4, d] (the projection `f` [24, 4d], base [24] and scale [3] fp32) into hcp [n, 24] fp32, made doubly stochastic
     /// (`iters` rounds, `hc_eps`), and the collapse normed (`eps`) with the weight nw [d] into h [n, d]. `part`: the split projection's sums (`part_words`).
+    /// `apart`: streams that do not mix (`StreamsP::apart`, its magnitude): the projection `f` [8, 4d] fp32, base [8] and scale [2], the output's weights the
+    /// magnitude times their sigmoid plus `hc_eps`, hcp's mixing the identity (kernels/residual.cu `hc_tail`); rounded once, whose widths split.
+    /// `outside`: the streams' weightless norm has its epsilon outside the root (`StreamsP::eps_outside`).
     ///
     /// # Safety
     /// As `streams`.
@@ -111,17 +139,20 @@ impl KernRes {
         d: i32,
         (eps, hc_eps, iters): (f32, f32, i32),
         round: Rounding,
+        apart: Option<f32>,
+        outside: bool,
     ) -> Result<()> {
         if d <= 0 || d % 2 != 0 || d > 16 * 480 {
             return err(format!("streams of {d} values: not supported"));
         }
-        let single = (round == Rounding::Once) as i32;
+        let (warps, single) = ((round == Rounding::Once) as i32, single_of(round, outside));
+        let (np, magnitude) = (apart_rows(apart, round, d as usize)?, apart.unwrap_or(0.0));
         // (split over many blocks, then its rest; a block a row where the shape does not split)
         if split(round, d as usize)? {
-            let ks = self.proj(s, x, f, part, n, d, HC_NP as i32, round)?;
-            return launch!(self.fin, [n, 1, 1], [512, 1, 1], s; x, part, ks as i32, base, scale, nw, h, hcp, d, eps, hc_eps, iters, single, single);
+            let ks = self.proj(s, x, f, part, n, d, np as i32, round)?;
+            return launch!(self.fin, [n, 1, 1], [512, 1, 1], s; x, part, ks as i32, base, scale, nw, h, hcp, d, eps, hc_eps, iters, warps, single, magnitude);
         }
-        launch!(self.mix, [n, 1, 1], [512, 1, 1], s; x, f, base, scale, nw, h, hcp, d, eps, hc_eps, iters, single)
+        launch!(self.mix, [n, 1, 1], [512, 1, 1], s; x, f, base, scale, nw, h, hcp, d, eps, hc_eps, iters, single, magnitude)
     }
 
     /// The streams x [n, 4, d] after a block whose output is o [n, d]: updated in place by the weights hcp [n, 24] holds.
@@ -134,7 +165,8 @@ impl KernRes {
     }
 
     /// out [rows, d] = the final norm (`eps`, the weight nw [d]) of each row of the streams x [rows, 4, d] collapsed: by the hyper-head's weights where `weighted`
-    /// gives its projection [4, 4d], base [4] and scale [1] (`part` its sums, `hc_eps`), else the mean.
+    /// gives its projection [4, 4d], base [4] and scale [1] (`part` its sums, `hc_eps`), else the mean. `outside`: the hyper-head's norm of the streams
+    /// has its epsilon outside the root, as the model's streams' (`StreamsP::eps_outside`).
     ///
     /// # Safety
     /// As `streams`.
@@ -151,11 +183,12 @@ impl KernRes {
         d: i32,
         (eps, hc_eps): (f32, f32),
         round: Rounding,
+        outside: bool,
     ) -> Result<()> {
         if d <= 0 || d > 16 * 512 {
             return err(format!("streams of {d} values: not supported"));
         }
-        let single = (round == Rounding::Once) as i32;
+        let single = single_of(round, outside);
         match weighted {
             Some((f, base, scale)) => {
                 let ks = self.proj(s, x, f, part, rows, d, HC_N as i32, round)?;
@@ -268,6 +301,10 @@ mod tests {
             SRC.lines().find_map(|l| l.strip_prefix(&format!("#define {n} "))).and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse().ok())
         };
         assert_eq!((define("HC_N"), define("HC_NP")), (Some(HC_N), Some(HC_NP)));
+        assert_eq!((define("HC_SINGLE"), define("HC_OUTSIDE")), (Some(HC_SINGLE as usize), Some(HC_OUTSIDE as usize)));
+        // (the two bits of `single`: rounding once is 1 as it was before the second, so a kernel that tests it as a flag reads the same)
+        assert_eq!((single_of(Rounding::Once, false), single_of(Rounding::Twice, false)), (1, 0));
+        assert_eq!((single_of(Rounding::Once, true), single_of(Rounding::Twice, true)), (3, 2));
         assert_eq!((define("HC_CPB_F32"), define("HC_CPB_BF16")), (cpb(Rounding::Once).ok(), cpb(Rounding::Twice).ok()));
         for name in ["hc_streams", "hc_mix", "hc_proj_f32", "hc_proj_bf16", "hc_fin", "hc_post", "hc_head", "res_add", "res_gate", "rmsnorm_in", "depth_mix"] {
             assert!(SRC.contains(&format!(" {name}(")), "no kernel {name} in kernels/residual.cu");

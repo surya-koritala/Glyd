@@ -177,6 +177,12 @@ pub fn activate(a: &Act, gu: &[u16], out: &mut [u16]) {
                     Act::Situ { beta, linear } => crate::cpu_fp4::situ_f32(g, u, beta, linear),
                     // (the limit on the activated gate: moe_act's MOE_SILU_A)
                     Act::SwiGluAfter { limit } => (g / (1.0 + (-g).exp())).min(limit) * u.max(-limit).min(limit),
+                    // (the gpt-oss SwiGLU: moe_act's MOE_SILU_OAI)
+                    Act::SwiGluOai { alpha, limit } => {
+                        let l = limit.unwrap_or(f32::INFINITY);
+                        let g = g.min(l);
+                        g / (1.0 + (-alpha * g).exp()) * (u.max(-l).min(l) + 1.0)
+                    }
                     _ => {
                         let (g, u) = (g.min(lim), u.max(-lim).min(lim));
                         let act =
@@ -600,6 +606,13 @@ mod tests {
         assert_eq!(f(out[0]), f(b(silu(1.0) * 3.0)));
         activate(&Act::SwiGluAfter { limit: 0.5 }, &gu, &mut out);
         assert_eq!((f(out[0]), f(out[1])), (f(b(0.5 * 0.5)), f(b(silu(-2.0) * 0.5))));
+        // the gpt-oss SwiGLU at 1.702 and 10: the gate of 20 held to 10 before its sharpened sigmoid, the up of -30 to -10 and then shifted to -9; a
+        // gate and an up under the limit as they are, the up plus 1
+        let half = |g: f32| g / (1.0 + (-1.702 * g).exp());
+        activate(&Act::SwiGluOai { alpha: 1.702, limit: Some(10.0) }, &gu, &mut out);
+        assert_eq!((f(out[0]), f(out[2])), (f(b(half(1.0) * 4.0)), f(b(half(10.0) * -9.0))));
+        activate(&Act::SwiGluOai { alpha: 1.0, limit: None }, &gu, &mut out);
+        assert_eq!((f(out[0]), f(out[2])), (f(b(silu(1.0) * 4.0)), f(b(silu(20.0) * -29.0))));
         activate(&Act::GeGlu, &gu, &mut out);
         let gelu = |g: f32| 0.5 * g * (1.0 + (0.797_884_6 * (g + 0.044_715 * g * g * g)).tanh());
         assert_eq!(f(out[1]), f(b(gelu(-2.0) * 0.5)));

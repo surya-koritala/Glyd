@@ -3372,8 +3372,8 @@ fn ernie_config(keys: serde_json::Value) -> serde_json::Value {
 /// the query latent and its heads' mix; the latent ones with sinks, their window beside the indexer's picks and the indexer's own pairing), a dense
 /// feed-forward on the first layer and experts in a latent on the rest (two routers, a scale an expert), four residual streams whose norm has its
 /// epsilon outside the root, the corrected logits, a drafter of three stages whose targets are read after their layers. The counts are the config's:
-/// a model of other layers says its own, and one with no drafter's keys has none. What it still refuses is the executor's to say: each part the
-/// executor has no operation for, by its name, and no loader.
+/// a model of other layers says its own, and one with no drafter's keys has none. The executor's loader lowers it whole without the drafter, which
+/// drafting is refused with by name.
 #[test]
 fn ernie_5_5s_released_config_is_read_and_described_part_by_part() {
     use super::describe::keys_named;
@@ -3485,12 +3485,12 @@ fn ernie_5_5s_released_config_is_read_and_described_part_by_part() {
         let e = describe(&ernie_config(keys.clone())).expect_err("refused").msg;
         assert!(e.starts_with("ernie5_5_moe: ") && e.contains(want) && keys_named(&e).is_empty(), "{keys}: {e}");
     }
-    // (described, not run: the executor names the first part it has no operation for, and has no loader)
-    let e = crate::dynamic::split::loader(&d).err().map(|e| e.msg).unwrap_or_default();
-    assert_eq!(e, crate::dynamic::split::STORED_FORM_NOT_RUN);
-    assert!(e.ends_with("which the executor does not run yet"));
-    let Err(e) = crate::dynamic::split::lowered_described(&d, 43, 4096) else { panic!("lowered") };
-    assert_eq!(e.msg, crate::dynamic::split::STORED_FORM_NOT_RUN);
+    // (run without its drafter: its lowering (src/dynamic/ernie.rs) has its loader and lowers the 43 layers whole; drafting with the drafter is refused by
+    // the part's name, `lower::draft_head`)
+    assert!(crate::dynamic::split::loader(&d).is_ok());
+    let x = crate::dynamic::split::lowered_described(&d, 43, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(x.layers.len(), 43);
+    assert!(super::kinds::DSpark::AFTER_NOT_RUN.ends_with("which the executor does not run yet"));
 }
 
 /// ERNIE-5.5-Flash-Preview's released header: the description reads every one of its 70,826 tensors, the drafter's too, each at the shape the
@@ -4229,7 +4229,7 @@ fn minimax_m3_1_flash_describes_its_sparse_attention_its_experts_and_its_stored_
             }
             Body::Ffn(Ffn::Mlp(m)) => {
                 assert!(i < 6 && *m == mlp, "block {i}: {m:?}");
-                assert_eq!(m.not_run(), Some(Act::SWIGLU_OAI_NOT_RUN));
+                assert_eq!(m.not_run(), None);
                 dense += 1;
             }
             Body::Ffn(Ffn::Moe(m)) => {
@@ -4670,9 +4670,9 @@ fn hy4_config(text: serde_json::Value, top: serde_json::Value) -> serde_json::Va
 /// compressed indexer and 30 in a window, each sort with its own heads and rotary, sinks and the gate of the block's input; a dense feed-forward on the
 /// first layer and experts in a latent on the rest; four residual streams that do not mix; the n-gram memory a block before the attention of four
 /// layers, numbered from 1; the hyper-head and fp32 logits. The drafter and the vision tower are left, by name: no draft head is described. The counts
-/// are the config's: a model of other layers says its own. What it still refuses is the executor's to say: each part the executor has no operation
-/// for, by its name, and no loader. (Until every part had a kind the builder refused here and named the parts that had none: the latent attention's
-/// sinks and window, the compressed indexer, the streams, the memory's form.)
+/// are the config's: a model of other layers says its own. The executor lowers every part of it, the n-gram memory too (`lower::latent_streams`). (Until
+/// every part had a kind the builder refused here and named the parts that had none: the latent attention's sinks and window, the compressed indexer,
+/// the streams, the memory's form; until the executor ran each, it named the first it had no operation for.)
 #[test]
 fn hy4_flashs_released_config_is_read_and_described_part_by_part() {
     use super::describe::keys_named;
@@ -4809,31 +4809,30 @@ fn hy4_flashs_released_config_is_read_and_described_part_by_part() {
         let e = describe(&hy4_config(text.clone(), none())).expect_err("refused").msg;
         assert!(e.starts_with("hy_v4_flash: ") && e.contains(want) && keys_named(&e).is_empty(), "{text}: {e}");
     }
-    // (described, not run: the executor names the first part it has no operation for, and has no loader)
-    let e = crate::dynamic::split::loader(&d).err().map(|e| e.msg).unwrap_or_default();
-    assert_eq!(e, super::kinds::StreamsP::APART_NOT_RUN);
-    let Err(e) = crate::dynamic::split::lowered_described(&d, 42, 4096) else { panic!("lowered") };
-    assert_eq!(e.msg, super::kinds::StreamsP::APART_NOT_RUN);
-    // (and each of the family's other parts, where the ones before it are taken out of the description)
-    let mut rest = d.clone();
-    let mut named = Vec::new();
-    while let Some(part) = crate::dynamic::split::not_run(&rest) {
-        assert!(part.ends_with("which the executor does not run yet"), "{part}");
-        named.push(part);
-        for b in rest.desc.blocks.iter_mut() {
-            match (&mut b.residual, &mut b.body, part) {
-                (Residual::Streams(s), _, super::kinds::StreamsP::APART_NOT_RUN) => s.apart = None,
-                (_, Body::Mixer(Mixer::Mla(x)), super::kinds::Mla::SINKS_NOT_RUN) => x.sinks = false,
-                (_, Body::Mixer(Mixer::Mla(x)), super::kinds::Mla::WINDOW_NOT_RUN) => x.window = None,
-                (_, Body::Mixer(Mixer::Mla(x)), super::kinds::Indexer::GROUPED_NOT_RUN) => x.indexer = None,
-                (_, Body::Ngram(n), super::kinds::Ngram::NORMED_NOT_RUN) => n.form = NgramForm::Engram,
-                _ => {}
-            }
-        }
-        assert!(named.len() <= 5, "{named:?}");
+    // (run: the executor has an operation for every part (the streams that do not mix, the sinks, the sliding layers' window, the indexer of groups and the
+    // n-gram memory: `lower::latent_streams`) and a loader of the layout)
+    assert_eq!(crate::dynamic::split::not_run(&d), None);
+    assert!(crate::dynamic::split::loader(&d).is_ok());
+    // (the release lowers: its 42 layers, 12 with the indexer of groups, 54 rings; the memory before the attention of the layers the config numbers 2, 12, 22
+    // and 32: its rows through the checkpoint's compressed vocabulary, each table's row normed, its keys' and value's product and its normed add, the pad
+    // token adding nothing; a state of the last two ids each, its table on the host)
+    use crate::dynamic::{Op, Slot};
+    let low = crate::dynamic::split::lowered_described(&d, 42, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+    let groups = low.layers.iter().flatten().filter(|o| matches!(o, Op::Mla(a) if a.indexer.as_ref().is_some_and(|x| x.groups.is_some()))).count();
+    assert_eq!((low.layers.len(), groups, low.rings.len()), (42, 12, 54));
+    let mut at = Vec::new();
+    for (l, ops) in low.layers.iter().enumerate() {
+        let Some(Op::NgramRows(r)) = ops.first() else { continue };
+        let Some(Op::NgramAdd(a)) = ops.get(2) else { panic!("layer {l}: {:?}", ops.get(2)) };
+        assert!(matches!(ops[1], Op::Linear { x: Slot::In, y: Slot::Gu, .. }) && matches!(ops[3], Op::StreamsPre { .. }), "layer {l}");
+        assert_eq!((r.order, r.per, r.row, r.eos, r.segments, r.map.is_some(), r.norm.is_some()), (3, 8, 96, 120002, false, true, true), "layer {l}");
+        assert!(a.conv.is_none() && !a.plus_one && a.eps == 0.0078125 && a.normed.is_some_and(|x| x.pad == 120002), "layer {l}");
+        assert!(low.states[r.hist] == 8 && low.mats[r.table].cols == 96 && low.host.contains(&r.table), "layer {l}");
+        at.push(l);
     }
-    use super::kinds::{Indexer, Mla, Ngram, StreamsP};
-    assert_eq!(named, [StreamsP::APART_NOT_RUN, Mla::SINKS_NOT_RUN, Mla::WINDOW_NOT_RUN, Indexer::GROUPED_NOT_RUN, Ngram::NORMED_NOT_RUN]);
+    assert_eq!((at, low.states.len(), low.host.len()), (vec![1, 11, 21, 31], 4, 4));
+    // (its rows in In; its products in Gu, which the dense MLP's gate and up are wider than)
+    assert_eq!((low.width(Slot::In), low.width(Slot::Gu)), (1536, 2 * 13824));
 }
 
 /// Hy4-flash's released header: the description reads every tensor of the text model, each at the shape the checkpoint stores it in (the compressed
@@ -5287,7 +5286,7 @@ fn twins_agree(d: &super::describe::Described, plain: &std::path::Path, released
 
 /// An FP8 matrix with fp32 scales a block of `block` under the name `scales`, as `twins` stores one: codes below 2 and a power of two from 1/8 to 1/2
 /// a block, so each weight (its code's value times its block's scale, here in f64) is one bf16 holds.
-fn fp8_grid(n: &str, scales: &str, shape: &[usize], block: usize, next: &mut dyn FnMut() -> u64) -> (Vec<Written>, Vec<f32>) {
+pub(crate) fn fp8_grid(n: &str, scales: &str, shape: &[usize], block: usize, next: &mut dyn FnMut() -> u64) -> (Vec<Written>, Vec<f32>) {
     let (rows, cols) = (shape[0], shape[1]);
     let (gr, gc) = (rows.div_ceil(block), cols.div_ceil(block));
     let q = small_codes(next, rows * cols);
@@ -5322,7 +5321,7 @@ fn mistral_large_as_released_in_fp8_is_its_weights_on_the_reference() {
 
 /// An FP8 matrix with a byte's power-of-two scale (U8: 2^(s - 127), here 1/8 to 1/2) a run of 32 columns of a row under the name `scales`, as `twins`
 /// stores one; a row's last run short where its columns do not divide.
-fn fp8_runs(n: &str, scales: &str, shape: &[usize], next: &mut dyn FnMut() -> u64) -> (Vec<Written>, Vec<f32>) {
+pub(crate) fn fp8_runs(n: &str, scales: &str, shape: &[usize], next: &mut dyn FnMut() -> u64) -> (Vec<Written>, Vec<f32>) {
     let (rows, cols) = (shape[0], shape[1]);
     let runs = cols.div_ceil(32);
     let q = small_codes(next, rows * cols);
@@ -5334,7 +5333,7 @@ fn fp8_runs(n: &str, scales: &str, shape: &[usize], next: &mut dyn FnMut() -> u6
 /// An NVFP4 matrix as `twins` stores one: 4-bit codes two a byte along a row, the even column in the low four bits (`codes`), an E4M3 scale from 1 to
 /// 7.5 a run of 16 (`scales`), and the scales' own scale, a power of two (`global`, a scalar); each weight its code's E2M1 value times its run's scale
 /// over that scale, here in f64, which bf16 holds.
-fn nvfp4_runs(codes: &str, scales: &str, global: &str, shape: &[usize], next: &mut dyn FnMut() -> u64) -> (Vec<Written>, Vec<f32>) {
+pub(crate) fn nvfp4_runs(codes: &str, scales: &str, global: &str, shape: &[usize], next: &mut dyn FnMut() -> u64) -> (Vec<Written>, Vec<f32>) {
     let (rows, cols) = (shape[0], shape[1]);
     assert_eq!(cols % 16, 0, "{codes}");
     let packed: Vec<u8> = (0..rows * cols / 2).map(|_| next() as u8).collect();

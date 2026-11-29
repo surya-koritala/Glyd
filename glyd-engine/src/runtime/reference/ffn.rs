@@ -465,7 +465,10 @@ mod tests {
         // (at alpha 1 its gate is SiLU's, and the shift is what is left: silu(g) (u + 1))
         let one = Mlp { act: Act::SwigluOai { alpha: 1.0 }, clamp: None, ..m };
         assert_eq!(activate(&one, Some(0.75), 2.0), super::super::silu(0.75) * 3.0);
-        assert_eq!((oai.not_run(), m.not_run()), (Some(Act::SWIGLU_OAI_NOT_RUN), None));
+        // (the executor runs it gated, the limit on the gate before the activation or none; the other forms are refused by name)
+        assert_eq!((oai.not_run(), one.not_run(), m.not_run()), (None, None, None));
+        let held_after = Mlp { clamp: Some(Clamp::Activated(7.0)), ..oai };
+        assert_eq!((held_after.not_run(), Mlp { gated: false, ..oai }.not_run()), (Some(Act::SWIGLU_OAI_NOT_RUN), Some(Act::SWIGLU_OAI_NOT_RUN)));
         assert_eq!(oai.act.name(), "swigluoai");
     }
 }

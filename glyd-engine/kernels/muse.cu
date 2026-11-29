@@ -67,3 +67,20 @@ extern "C" __global__ void muse_softcap(bf16* x, int n, float mult, float cap) {
         x[i] = f2b(b2f(f2b(tanhf(b))) * cap);
     }
 }
+
+// The logits' four-part correction (`kinds::Head::correction`, ERNIE's multimax), in place after the soft-cap (bf16 [n]): with r the ranges and t the factors
+// (rt fp32 [8]: r0 .. r3, then t0 .. t3), x + t0 relu(r0 - x) + t1 relu(x - r1) + t2 relu(r2 - x)^2 + t3 relu(x - r3)^2, the terms added in that order, each
+// relu, square, product and sum rounded to bf16 as the head's bf16 tensors are between operations (`runtime::reference::model::correct`). A relu keeps a NaN.
+__device__ __forceinline__ float fix_relu(float a) { return (a > 0.f || a != a) ? a : 0.f; }
+__device__ __forceinline__ float fix_r(float a) { return b2f(f2b(a)); }
+extern "C" __global__ void logit_fix(bf16* x, int n, const float* rt) {
+    const float r0 = rt[0], r1 = rt[1], r2 = rt[2], r3 = rt[3], t0 = rt[4], t1 = rt[5], t2 = rt[6], t3 = rt[7];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float v = b2f(x[i]);
+        const float lo = fix_r(fix_relu(r0 - v)), hi = fix_r(fix_relu(v - r1)), lo2 = fix_r(fix_relu(r2 - v)), hi2 = fix_r(fix_relu(v - r3));
+        float y = fix_r(v + fix_r(t0 * lo));
+        y = fix_r(y + fix_r(t1 * hi));
+        y = fix_r(y + fix_r(t2 * fix_r(lo2 * lo2)));
+        x[i] = f2b(y + fix_r(t3 * fix_r(hi2 * hi2)));
+    }
+}

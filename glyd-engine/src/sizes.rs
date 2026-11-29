@@ -46,11 +46,17 @@ pub enum Part {
     Other,
 }
 
-/// The layer a tensor's name is of (`...layers.12....`).
+/// The layer a tensor's name is of (`...layers.12....`): the number after a part of the name that is `layers` itself, not one that ends so (a drafter's
+/// `model.dfly_layers.2`, Hunyuan's, is no layer of the model's).
 pub fn layer_of(name: &str) -> Option<usize> {
-    let rest = &name[name.find("layers.")? + 7..];
-    rest.split('.').next()?.parse().ok()
+    let mut parts = name.split('.');
+    parts.by_ref().find(|p| *p == "layers")?;
+    parts.next()?.parse().ok()
 }
+
+/// The first parts of the names of a tower's tensors that say no `vision` in them: Hunyuan's vision tower (`vit.layers.{L}`, `vit.perceive`) and Ling's
+/// projection of its tower's features into the model (`linear_proj.{0,2}`, which its quantization_config leaves out beside `model.visual`).
+const TOWERS: [&str; 2] = ["vit", "linear_proj"];
 
 /// Whether the tensor `name` is one routed expert's (a shared expert's is not).
 fn is_routed(name: &str) -> bool {
@@ -62,14 +68,17 @@ fn scale_of(name: &str) -> Option<&str> {
     ["weight_scale_inv", "weight_scale", "scale_inv", "scale"].iter().find_map(|s| name.strip_suffix(s)?.strip_suffix('.'))
 }
 
-/// The part of a model the tensor `name` is, of a model of `layers` layers (a layer past them is a multi-token-prediction one).
+/// The part of a model the tensor `name` is, of a model of `layers` layers (a layer past them is a multi-token-prediction one). A tower's tensors are
+/// Vision whatever layers they have (`vision_tower.vision_model.encoder.layers.{L}`, `vit.layers.{L}`), its patch merger's (MiniMax's `patch_merge_mlp`,
+/// Mistral Large's `patch_merger`) too; a drafter's are Mtp (`mtp_dspark.backbone.layers.{L}`, Hunyuan's `model.dfly_layers.{L}`), not the model's.
 pub fn classify(name: &str, layers: usize) -> Part {
     let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
-    if has(&["vision", "visual", "audio", "multi_modal", "mm_projector", "patch_embed", "image_newline"]) {
+    let first = name.split('.').next().unwrap_or("");
+    if has(&["vision", "visual", "audio", "multi_modal", "mm_projector", "patch_embed", "patch_merge", "image_newline"]) || TOWERS.contains(&first) {
         return Part::Vision;
     }
     let layer = layer_of(name);
-    if has(&["mtp", "nextn"]) || layer.is_some_and(|l| l >= layers) {
+    if has(&["mtp", "nextn", "dfly_layers"]) || layer.is_some_and(|l| l >= layers) {
         return Part::Mtp;
     }
     if layer.is_none() {
@@ -418,6 +427,65 @@ pub(crate) mod tests {
         assert_eq!(c("mtp.fc.weight"), Part::Mtp);
         assert_eq!(c("model.layers.61.eh_proj.weight"), Part::Mtp, "a layer past the model's");
         assert_eq!(c("model.norm.weight"), Part::Other);
+    }
+
+    /// A tower's and a drafter's tensors are not the text model's layers, though their names hold `layers.`: Hunyuan's tower (`vit.layers.{L}`) and
+    /// drafter (`model.dfly_layers.{L}`, its own norm and fusion beside them), MiniMax's tower and patch merger, Mistral Large's tower, patch merger and
+    /// drafter (`mtp_dspark.backbone.layers.{L}`), Ling's tower, its projection into the model and its draft layer (the layer past the model's). On
+    /// their recorded headers the tensors of a layer are of the text model's layers alone, each of them, none past them.
+    #[test]
+    fn a_towers_and_a_drafters_tensors_are_not_the_models_layers() {
+        let names = [
+            ("vit.layers.3.self_attn.q_proj.weight", Part::Vision),
+            ("vit.layers.26.mlp.fc1.weight", Part::Vision),
+            ("vit.perceive.proj.0.weight", Part::Vision),
+            ("model.dfly_layers.2.self_attn.q_proj.weight", Part::Mtp),
+            ("model.dfly_layers.4.mlp.experts.3.down_proj.weight", Part::Mtp),
+            ("model.dfly_layers.final_norm.weight", Part::Mtp),
+            ("vision_tower.vision_model.encoder.layers.3.self_attn.q_proj.weight", Part::Vision),
+            ("patch_merge_mlp.linear_1.weight", Part::Vision),
+            ("multi_modal_projector.linear_2.weight", Part::Vision),
+            ("vision_encoder.transformer.layers.4.attention.wq.weight", Part::Vision),
+            ("patch_merger.merging_layer.weight", Part::Vision),
+            ("mtp_dspark.backbone.layers.1.attention.wq.weight", Part::Mtp),
+            ("linear_proj.0.weight", Part::Vision),
+            ("model.visual.blocks.3.attn.qkv.weight", Part::Vision),
+            ("model.layers.42.eh_proj.weight", Part::Mtp),
+            // (and the text model's own)
+            ("model.layers.3.self_attn.q_proj.weight", Part::Attention),
+            ("layers.5.experts.7.w1.weight", Part::RoutedExperts),
+            ("language_model.model.layers.4.block_sparse_moe.gate.weight", Part::Mlp),
+        ];
+        for (n, want) in names {
+            assert_eq!(classify(n, 42), want, "{n}");
+        }
+        assert_eq!(
+            (layer_of("model.dfly_layers.2.mlp.gate.weight"), layer_of("vit.layers.3.mlp.fc1.weight"), layer_of("layers.7.ffn_norm.weight")),
+            (None, Some(3), Some(7))
+        );
+        let fixture = |f: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers").join(f)).unwrap())
+                .unwrap()
+        };
+        for name in ["Hy4-flash", "MiniMax-M3.1-Flash", "Mistral-Large-4-1T-A52B", "Ling-3.2-air"] {
+            let v = fixture(&format!("{name}.json"));
+            let table = Table::expand(&groups_of(&v));
+            let layers = crate::runtime::config::ModelConfig::parse(v["config"].as_str().unwrap()).unwrap().num("num_hidden_layers").unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            for r in &table.rows {
+                let part = classify(&r.name, layers);
+                let tower = ["vit.", "vision", "patch_merge", "multi_modal", "linear_proj.", "model.visual."]
+                    .iter()
+                    .any(|t| r.name.starts_with(t) || r.name.contains(&format!(".{t}")));
+                let drafter = r.name.contains("dfly_layers") || r.name.starts_with("mtp_dspark.");
+                assert!(!tower || part == Part::Vision, "{name}: {} is {part:?}", r.name);
+                assert!(!drafter || part == Part::Mtp, "{name}: {} is {part:?}", r.name);
+                if !matches!(part, Part::Vision | Part::Mtp) {
+                    seen.extend(layer_of(&r.name));
+                }
+            }
+            assert_eq!(seen, (0..layers).collect(), "{name}: the layers of the text model's tensors");
+        }
     }
 
     /// A table file in a directory that has weights is not believed: the weights' own headers are the sizes; a planning directory with none reads its table file.

@@ -10,6 +10,17 @@ use crate::launch;
 const QX_KB: u32 = 32;
 const QX_KS: u32 = 129;
 
+/// What Hunyuan's form of the n-gram gate reads besides Engram's (`KernQx::ple_gate`): the keys' and the value's biases (fp32 [5 d]), the value's weight
+/// (fp32 [d]), each stream's scale (fp32 [4 d]), the rows' tokens (int32 [n]) and the pad token, whose rows add nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct GateNormed {
+    pub bias: u64,
+    pub gamma: u64,
+    pub scale: u64,
+    pub tok: u64,
+    pub pad: u32,
+}
+
 /// The kernels of kernels/qwen4x.cu the executor launches.
 pub(crate) struct KernQx {
     hc_norm: crate::kt::qx_hc_norm,
@@ -24,8 +35,12 @@ pub(crate) struct KernQx {
     ngram_rows: crate::kt::qx_ngram_rows,
     ngram_hist: crate::kt::qx_ngram_hist,
     ngram_lead: crate::kt::qx_ngram_rows_lead,
+    /// (Hunyuan's: each table's row normed with its weights)
+    ngram_norm: crate::kt::qx_ngram_norm,
     ix_prep: crate::kt::qx_ix_prep,
     ix_cmp: crate::kt::qx_ix_cmp,
+    /// (the block-max indexer's pick: a mask of the blocks each row's key-value heads attend to)
+    ix_max: crate::kt::qx_ix_max,
     attn_sel: crate::kt::qx_attn_sel,
     /// (the gated merge of a split attention's parts: the attention kind's, src/dynamic/attn.rs)
     merge: crate::kt::attn_merge,
@@ -62,8 +77,10 @@ impl KernQx {
             ngram_rows: dev.typed()?,
             ngram_hist: dev.typed()?,
             ngram_lead: dev.typed()?,
+            ngram_norm: dev.typed()?,
             ix_prep: dev.typed()?,
             ix_cmp: dev.typed()?,
+            ix_max: dev.typed()?,
             attn_sel: dev.typed()?,
             merge: dev.typed()?,
         })
@@ -125,7 +142,9 @@ impl KernQx {
     }
 
     /// The n-gram embedding's gate from the key and value products kv [n, 5 d] and the streams x: Ibis's form (`engram` false: gv and gvn [n, 4 d] for
-    /// `ple_conv`), or Engram's (`engram`: the gated value added into x, the weights wk and wq fp32; wc unread).
+    /// `ple_conv`), or Engram's (`engram`: the gated value added into x, the weights wk and wq fp32; wc unread), or with `normed` Hunyuan's (Engram's with
+    /// the products' biases, the value's norm and weight and each stream's scale beside its gate, all fp32, and a row whose token is the pad left as it is:
+    /// `normed`'s bias [5 d], gamma [d], scale [4 d], the rows' tokens tok (int32 [n]) and the pad).
     ///
     /// # Safety
     /// As `hc_norm`.
@@ -144,11 +163,22 @@ impl KernQx {
         d: usize,
         eps: f32,
         engram: bool,
+        normed: Option<GateNormed>,
     ) -> Result<()> {
         if d > 32 * 256 {
             return err(format!("streams of {d}: the n-gram embedding's gate takes up to 8,192"));
         }
-        launch!(self.ple_gate, [n as u32, 1, 1], [1024, 1, 1], s; kv, x, wk, wq, wc, gv, gvn, d as i32, eps, engram as i32)
+        let form = if normed.is_some() { 2 } else { engram as i32 };
+        let GateNormed { bias, gamma, scale, tok, pad } = normed.unwrap_or_default();
+        launch!(self.ple_gate, [n as u32, 1, 1], [1024, 1, 1], s; kv, x, wk, wq, wc, gv, gvn, d as i32, eps, form, bias, gamma, scale, tok, pad as i32)
+    }
+
+    /// Hunyuan's n-gram memory's rows e [n, h row] normed in place, each table's row with its weights w (fp32 [h row]) at f32's epsilon (`qx_ngram_norm`).
+    ///
+    /// # Safety
+    /// As `hc_norm`.
+    pub(crate) unsafe fn ngram_norm(&self, s: Stream, e: u64, w: u64, n: usize, h: usize, row: usize) -> Result<()> {
+        launch!(self.ngram_norm, [n as u32, 1, 1], [256, 1, 1], s; e, w, h as i32, row as i32)
     }
 
     /// PLE's dilated convolution of `taps` taps `dilation` rows apart over the n rows (state st [(taps - 1) dilation, c]) and its sum into the streams x.
@@ -318,6 +348,37 @@ impl KernQx {
         index_fits(dim, block)?;
         launch!(self.ix_cmp, [(n as u32).div_ceil(block as u32) + 1, rows as u32, 1], [dim as u32, 1, 1], s;
             ik.0, ik.1, ik.2 as i64, wk, cs, sn, half as i32, pos, rope3.0, rope3.1, pk.0, pk.1, pk.2 as i64, n as i32, eps, dim as i32, block as i32)
+    }
+
+    /// The block-max indexer's pick of `n` rows at `pos` (kernels/qwen4x.cu qx_ix_max): for each row and each of the `ih` index heads of `dim`, the blocks of `block`
+    /// positions kept (`keep` at most, the row's own and the `local` - 1 before it among them), a bit a block in `mask` [n, ih, `words`], from the queries `iq`
+    /// [n, ih dim] and the tokens' keys `pk` (their ring, its block table and, for a step's rows that decode, the entries from a row's table to the next's: 0, one
+    /// sequence's rows); `scores` [n, ih, `nb`] fp32 its room. The room is for a context of `nb` blocks: a row past it keeps nothing, and the caller refuses it.
+    ///
+    /// # Safety
+    /// As `hc_norm`; `mask` and `scores` hold n rows of the sizes above; the table names a block for every position a row sees.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn ix_max_at(
+        &self,
+        s: Stream,
+        iq: u64,
+        pk: (u64, u64, usize),
+        pos: u64,
+        scores: u64,
+        mask: u64,
+        n: usize,
+        (ih, dim): (usize, usize),
+        (block, keep, local): (usize, usize, usize),
+        (nb, words): (usize, usize),
+    ) -> Result<()> {
+        index_fits(dim, block)?;
+        if ih == 0 || keep == 0 || local == 0 || local > keep || nb == 0 || nb > 32 * words {
+            return err(format!(
+                "a block-max indexer of {ih} heads keeping {keep} blocks ({local} of them the query's own and those before it) of {nb} in a mask of {words} words"
+            ));
+        }
+        launch!(self.ix_max, [n as u32, ih as u32, 1], [256, 1, 1], s;
+            iq, pk.0, pk.1, pk.2 as i64, pos, scores, mask, ih as i32, dim as i32, block as i32, keep as i32, local as i32, nb as i32, words as i32)
     }
 
     /// The gated attention of the n rows over the tokens sel/cnt picked (in `splits` parts merged by attn_merge where more than one: `part` holds n nq splits 258

@@ -267,14 +267,20 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         _ if nested == Some("kimi_linear") => Family::Kimi,
         _ if a == "Glm5NextForConditionalGeneration" => Family::Glm,
         _ if m == "glm_moe_dsa" => Family::GlmDsa,
+        // (Mistral Large by its text model's type, in the vision-language wrapper `mistral_large4` or alone: before the plain dense kind, which `mistral` is)
+        _ if nested.unwrap_or(m) == "mistral_large4_text" => Family::MistralLarge,
+        // (Ling by its text model's type, in the vision-language wrapper `bailing_moe_v3_vl` or alone)
+        _ if nested.unwrap_or(m) == "bailing_hybrid" => Family::Ling,
         _ if a == "NemotronHForCausalLM" => Family::NemotronH,
         _ if m == "deepseek_v4" => Family::DeepSeekV4,
         _ if m == "deepseek_v41" => Family::DeepSeekV41,
+        _ if m == "ernie5_5_moe" => Family::Ernie,
+        _ if m == "hy_v4_flash" => Family::Hunyuan,
         _ if m == "qwen4_exp" => Family::FlashNext,
         _ if m.starts_with("gemma4") || nested.is_some_and(|t| t.starts_with("gemma4")) => Family::Gemma4,
         // (the plain dense kind: every model type the description builder's `llama` reading takes, whatever the release calls its architecture)
         _ if super::describe::LLAMA.contains(&nested.unwrap_or(m)) => Family::Qwen3,
-        // (the families a description is the whole of: Domyn Edge, Granite Swash, Mellum 2)
+        // (the families a description is the whole of: Domyn Edge, Granite Swash, Mellum 2, ..., MiniMax M3 by its wrapper's model type)
         _ if crate::runtime::describe::LAYERS.contains(&m) => Family::Layers,
         // (the Qwen3.5 layout, dense or with experts: one family, its loader the one for both, src/dynamic/qwen35.rs)
         _ if matches!(a, "Qwen3_5ForCausalLM" | "Qwen3_5ForConditionalGeneration" | "Qwen3_5MoeForCausalLM" | "Qwen3_5MoeForConditionalGeneration") => {

@@ -425,6 +425,9 @@ pub(super) fn row_wise(op: &Op) -> bool {
             | Op::IdxQ { .. }
             | Op::OGroupLora { .. }
             | Op::OGroupLoraStack { .. }
+            // (an attention's heads' mix over the pass's rows as its output lays them out, and its gate of its own product)
+            | Op::HeadMix { .. }
+            | Op::SigmoidGate { .. }
             | Op::Nop
     )
 }

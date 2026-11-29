@@ -137,14 +137,17 @@ pub fn cfg(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<MoeCfg> {
 /// (Ling's two lists of limits a layer); None where it is theirs. `moe::Shared::act` holds it.
 pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg, Option<Act>)> {
     let r = &m.router;
-    r.one_scored().map_err(|e| e.context("experts"))?;
+    // (routers whose scores add: two of sigmoid scores, as the selection adds them; a learned scale an expert is the selection's scale an expert)
+    if r.routers != 1 && (r.routers != 2 || r.score != RouterScore::Sigmoid || r.groups.is_some() || r.hash) {
+        return err(format!("experts of {m:?}: {} routers whose scores add, where the selection adds two routers' sigmoid scores with no groups", r.routers));
+    }
     if r.hash {
         return err(format!("experts of {m:?}: hash routing is not the resident block's"));
     }
     if r.logit_scale != 1.0 && normed(m).is_none() {
         return err(format!("experts of {m:?}: a logit scale is the router's of experts whose outputs are normed"));
     }
-    // (the gpt-oss SwiGLU, the experts' or the shared expert's: refused by its name)
+    // (the forms of the gpt-oss SwiGLU no kernel has, the experts' or the shared expert's: refused by their name)
     if let Some(why) = m.expert.not_run().or(m.shared.and_then(|s| s.not_run())) {
         return err(format!("experts of {:?}: {why}", m.expert));
     }
@@ -193,11 +196,14 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
         (kinds::Act::GeluTanh, true, None) if m.expert.clamp.is_none() => Act::GeGlu,
         (kinds::Act::Relu2, false, None) if m.expert.clamp.is_none() => Act::Relu2,
         (kinds::Act::Situ { beta, linear }, true, None) if m.expert.clamp.is_none() => Act::Situ { beta, linear },
-        _ => return err(format!("experts of {:?}: the kernels take SwiGLU, GeGLU, relu squared and SiTU", m.expert)),
+        // (the gpt-oss SwiGLU, its limit on the gate before the activation or none: `not_run` has refused the other forms)
+        (kinds::Act::SwigluOai { alpha }, true, None) if !after => Act::SwiGluOai { alpha, limit },
+        _ => return err(format!("experts of {:?}: the kernels take SwiGLU (the gpt-oss form too), GeGLU, relu squared and SiTU", m.expert)),
     };
     // (a softmax router is a bf16 product, its logits rounded before the scores; the others' scores are made in fp32)
     // (the choice within the best groups is the selection's own: `moe::Router::groups`)
-    let router = Router { scoring, top_k: r.top_k, renorm: r.renorm, scale: r.scale, bf16_logits: scoring == Scoring::Softmax, groups: r.groups };
+    let router =
+        Router { scoring, top_k: r.top_k, renorm: r.renorm, scale: r.scale, bf16_logits: scoring == Scoring::Softmax, groups: r.groups, routers: r.routers };
     if let Some((g, keep)) = r.groups {
         if g == 0
             || g > crate::moe::MAX_GROUPS
@@ -676,6 +682,17 @@ pub(crate) fn bias_f32(dtype: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// A router's matrix as the bf16 bytes its product takes: a bf16 one as it is; one stored in fp32 (MiniMax M3's `gate.weight`, [experts, hidden]) each
+/// weight rounded to the bf16 nearest it (ties to even), as the release's serving code holds it by default (its router's product bf16 by bf16 with an
+/// fp32 result: SGLang's bf16 router GEMM, on unless turned off). The product's sums are fp32 either way; only the weights' last bits differ from fp32's.
+pub(crate) fn router_bf16(dtype: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    match dtype {
+        "BF16" => Ok(bytes.to_vec()),
+        "F32" => Ok(bytes.as_chunks::<4>().0.iter().flat_map(|b| crate::weights::bf16_bits(f32::from_le_bytes(*b)).to_le_bytes()).collect()),
+        other => err(format!("a router of {other}, where BF16 or F32 is read")),
+    }
+}
+
 /// The block of the kind `m` whose tensors `roles` names, read from `ck`, its experts and shared expert at `level`, every expert on the GPU.
 pub fn resident(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Checkpoint, level: Layout) -> Result<MoeLayer> {
     held(m, roles, hidden, ck, level, None)
@@ -743,20 +760,28 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     // (the shared expert's matrices at the stage's layout of the block's other matrices, where it gives one)
     let dense = at.and_then(|(_, h)| h.dense).unwrap_or(level);
     let packed = |members: Vec<String>| -> Result<PackBuf> { upload_packed(pack_as(ck, v7, &members, dense, st)?) };
-    // (the normed experts' router is read by its fp32 weights, `MoeLayer::forward_normed`; another's is a bf16 product)
-    let router = {
-        let n = one("router")?;
-        match norm {
-            Some(_) => upload_bytes(&bias_f32(&dtype(&n)?, &read(&n)?)?)?,
-            None => upload_bytes(&bf16(&n)?)?,
+    // (the normed experts' router is read by its fp32 weights, `MoeLayer::forward_normed`; two routers' too, one above the other as they are stored
+    // apart or stacked (`MoeLayer::route`); another's is a bf16 product, of a router stored in fp32 too (MiniMax M3's): `router_bf16`)
+    let f32s = |names: &[String]| -> Result<Buf> {
+        let mut b = Vec::new();
+        for n in names {
+            b.extend(bias_f32(&dtype(n)?, &read(n)?)?);
+        }
+        upload_bytes(&b)
+    };
+    let router = match (find("router"), norm) {
+        (Some(Source::Rows(v)), None) if m.router.routers > 1 => f32s(v)?,
+        (_, Some(_)) => f32s(&[one("router")?])?,
+        (_, None) if m.router.routers > 1 => f32s(&[one("router")?])?,
+        (_, None) => {
+            let n = one("router")?;
+            upload_bytes(&router_bf16(&dtype(&n)?, &read(&n)?).map_err(|e| e.context(&n))?)?
         }
     };
-    let bias = if m.router.bias {
-        let n = one("choice_bias")?;
-        Some(upload_bytes(&bias_f32(&dtype(&n)?, &read(&n)?)?)?)
-    } else {
-        None
-    };
+    let bias = if m.router.bias { Some(f32s(&[one("choice_bias")?])?) } else { None };
+    // (a learned scale an expert: fp32, the selection's factor of each chosen expert's weight)
+    let escale = if m.router.expert_scale { Some(f32s(&[one("expert_scale")?])?) } else { None };
+    let scaled_elsewhere = |what: &str| err(format!("a router's learned scale an expert on {what}: the resident block's experts take it"));
     // (the experts as released in FP8, where the stage asks and the description names their scales: at the lossless level, each expert's [rows, cols] a
     // multiple of 128s; `F8`)
     let f8 = at.and_then(|(_, h)| h.f8);
@@ -818,11 +843,17 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
                 None => crate::cpu_hbg::Finish::Rotated,
             };
             if let Some(x) = crate::hbg_store::hb_layer(h.hb, ix.layer, across.is_some(), h.cache, c.act, finish, h.ordinal, c.router.top_k)? {
+                if escale.is_some() {
+                    return scaled_elsewhere("a hummingbird directory's experts");
+                }
                 return with8(x.into_layer(c, router, bias, None, shared)?, shared8);
             }
         }
         // (R12: the release's experts in the expert cache, every one in the computer's memory; places for every expert of the layer hold them all on the GPU)
         if let Some((cg, store)) = h.cache.filter(|(cg, _)| cg.places < e) {
+            if escale.is_some() {
+                return scaled_elsewhere("experts in the expert cache");
+            }
             if across.is_some() || cg.ram.is_some() {
                 return err("the release's experts in the expert cache: a layer on one GPU, every expert in the computer's memory (the disk holds hummingbird directories' experts alone)");
             }
@@ -856,6 +887,9 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     }
     // (FP8 as released, every expert on the GPU: each of the two matrices of all of them stacked and packed as one, this GPU's rows of each expert's)
     if let Some((f, u, d, (ur, uc), (dr, dc))) = f8x {
+        if escale.is_some() {
+            return scaled_elsewhere("experts held FP8 as released");
+        }
         let x = crate::f8::F8Experts { up: f.stack(ck, u, ur, uc)?, down: f.stack(ck, d, dr, dc)?, experts: e };
         return with8(MoeLayer::new_f8(c, router, bias, x, shared)?, shared8);
     }
@@ -880,7 +914,40 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         let (ju, jd) = blocks()?;
         (ExpertStack::upload(&ju)?, jd.upload()?)
     };
-    with8(MoeLayer::new(c, MoeWeights { router, bias, escale: None, up, down }, shared)?, shared8)
+    with8(MoeLayer::new(c, MoeWeights { router, bias, escale, up, down }, shared)?, shared8)
+}
+
+/// The matrices of the block of experts `m` (its roles `roles`) at the block level `level` as `held` and `block` pack them on the host from `ck` with every
+/// expert on the GPU (a glyd-v7 directory's packs as saved, `st` the stored formats the loader reads a release by): the experts' first and second matrices,
+/// each expert's packs joined (`block_packs`), the shared expert's two and the latent's own projections (`pack_as`), each its bytes by what it is. What a
+/// save's check holds against its source's (src/pack.rs).
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn host_mats(m: &kinds::Moe, roles: &[(String, Source)], ck: &Checkpoint, level: Layout, st: &Stored) -> Result<Vec<(String, Vec<u8>)>> {
+    let v7 = crate::weights::v7_manifest(&ck.dir)?;
+    let v7 = v7.as_ref();
+    let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+    let one = |r: &str| match find(r) {
+        Some(Source::Tensor(n)) => Ok(n.clone()),
+        other => err(format!("the experts' role {r} is {other:?}, where one tensor is")),
+    };
+    let up_role = if m.expert.gated { "experts_gate_up" } else { "experts_up" };
+    let (up, down) = (Stacked::stored(find(up_role), m.experts, up_role, st)?, Stacked::stored(find("experts_down"), m.experts, "experts_down", st)?);
+    let (ju, jd) = block_packs(&up, &down, ck, v7, m.experts, level, m.expert.act)?;
+    let mut out =
+        vec![("the experts' first matrices".to_string(), [ju.data, ju.scales].concat()), ("the experts' second matrices".into(), jd.bytes().concat())];
+    let mut mats = Vec::new();
+    if m.shared.is_some() {
+        mats.push(if m.expert.gated { vec![one("shared_gate")?, one("shared_up")?] } else { vec![one("shared_up")?] });
+        mats.push(vec![one("shared_down")?]);
+    }
+    if own_latent(m).is_some() {
+        mats.extend([vec![one("latent_down")?], vec![one("latent_up")?]]);
+    }
+    for members in mats {
+        let p = pack_as(ck, v7, &members, level, st)?;
+        out.push((members.join(" + "), [p.data, p.b1, p.b2].concat()));
+    }
+    Ok(out)
 }
 
 /// A latent of the block's own projections (`kinds::Latent` with no norm): the down projection of the layer's input the experts read, the up projection of
@@ -1447,6 +1514,64 @@ fn packed_mat(ck: &Checkpoint, names: &[String], layout: Layout) -> Result<Mat> 
     Ok(Mat::Packed(pk))
 }
 
+/// The Moe kind's block of experts in a latent with its own projections and the norm of their sum (`Latent::norm_out`), the experts as the checkpoint holds
+/// them in bf16 (ERNIE's): the core's layer held as the resident experts are (`held`: the router over the model's width, two routers' fp32 weights where it
+/// has them, the choice bias, a scale an expert), the latent's down projection with the shared expert's gate and up riding in its product, the experts on
+/// the latent, its norm of their sum (an RMS norm with a weight, the normed value rounded before the weight: `KernLatent::rms2`) and its up projection, the
+/// shared expert's down; `LatentMoe` runs it. What it does not run is refused in words: a latent with a norm of its input or of each expert's output, no norm
+/// of the sum or another, a gated shared expert.
+pub(crate) fn latent_resident(
+    m: &kinds::Moe,
+    roles: &[(String, Source)],
+    hidden: usize,
+    ck: &Checkpoint,
+    level: Layout,
+    at: (Ix, &Held),
+    k: &Rc<KernLatent>,
+) -> Result<Box<dyn MoeBlock>> {
+    let l = at.0.layer;
+    let f = format!("layer {l}'s experts");
+    let lat = m.latent.as_ref().ok_or_else(|| Error(format!("{f}: no latent, where the latent block's experts work in one")))?;
+    let eps = match lat.norm_out {
+        Some(n) if n.kind == NormKind::Rms && n.weight == NormWeight::Plain && lat.norm_in.is_none() && lat.expert_norm.is_none() && !m.shared_gate => n.eps,
+        _ => {
+            return err(format!(
+                "{f}: a latent of {lat:?} (a shared gate {}): this block norms the experts' sum alone, an RMS norm with a weight",
+                m.shared_gate
+            ))
+        }
+    };
+    let one = |r: &str| match roles.iter().find(|(n, _)| n == r).map(|(_, s)| s) {
+        Some(Source::Tensor(n)) => Ok(n.clone()),
+        x => err(format!("{f}: the role {r} is {x:?}, where one tensor is")),
+    };
+    let mut layer = held(m, roles, hidden, ck, level, Some(at))?;
+    // (the shared expert's gate and up are the down projection's product's rows: its own first matrix a shape alone)
+    if let Some(sx) = layer.shared.as_mut() {
+        let (r, c) = (sx.up.pack.rows as usize, sx.up.pack.cols as usize);
+        sx.up = PackBuf::shape_only(r, c)?;
+    }
+    let dense = at.1.dense.unwrap_or(level);
+    let first: Vec<String> = match m.shared {
+        Some(_) => vec![one("latent_down")?, one("shared_gate")?, one("shared_up")?],
+        None => vec![one("latent_down")?],
+    };
+    let small = |n: &str| -> Result<Buf> { upload_bytes(&io(ck.read(n))?) };
+    let norm = one("latent_norm_out")?;
+    if ck.get(&norm).map(|(_, t)| t.dtype.as_str()) != Some("BF16") {
+        return err(format!("{norm}: not bf16, where the latent's norm reads its weight so"));
+    }
+    Ok(Box::new(LatentMoe {
+        layer,
+        dg: packed_mat(ck, &first, dense)?,
+        up: packed_mat(ck, &[one("latent_up")?], dense)?,
+        norm: small(&norm)?,
+        latent: lat.dim,
+        eps,
+        k: k.clone(),
+    }))
+}
+
 /// What the latent block takes of its kind `m`: its latent (`kinds::Latent`) and the epsilon of the latent's norm of the experts' sum (`Latent::norm_out`, RMS
 /// with a weight and two roundings, KimiRMSNorm's). What the block does not run is refused in words: no latent, another norm of the sum or none, a norm of
 /// the latent's input or of each expert's output (the executor's latent operations and `latent_normed`'s), a gated shared expert.
@@ -1487,6 +1612,8 @@ pub(crate) fn latent_block(
 ) -> Result<Box<dyn MoeBlock>> {
     let h = hidden;
     let (lat, eps) = latent_of(m).map_err(|e| Error(format!("layer {l}'s experts: {}", e.msg)))?;
+    // (its router is one bf16 product of one factor, as the release holds it)
+    m.router.one_scored().map_err(|e| e.context(format!("layer {l}'s experts")))?;
     let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
     let one = |r: &str| match find(r) {
         Some(Source::Tensor(n)) => Ok(n.clone()),
@@ -2034,14 +2161,24 @@ mod tests {
             },
             "SwiGLU",
         );
+        // (the gpt-oss SwiGLU with its limit on the activated gate: no kernel's; on the gate before it, the activation's own mode, the shared expert's too)
         refused(
             &|m| {
                 m.expert.act = kinds::Act::SwigluOai { alpha: 1.702 };
-                m.expert.clamp = Some(kinds::Clamp::Gate(7.0));
+                m.expert.clamp = Some(kinds::Clamp::Activated(7.0));
                 m.shared = Some(m.expert);
             },
             kinds::Act::SWIGLU_OAI_NOT_RUN,
         );
+        let mut oai = qwen();
+        oai.expert.act = kinds::Act::SwigluOai { alpha: 1.702 };
+        oai.expert.clamp = Some(kinds::Clamp::Gate(7.0));
+        oai.shared = Some(oai.expert);
+        let (c, own) = super::cfg_shared(&oai, 1024, 256).unwrap();
+        assert_eq!((c.act, own, c.fused()), (Act::SwiGluOai { alpha: 1.702, limit: Some(7.0) }, None, 0));
+        oai.expert.clamp = None;
+        oai.shared = Some(oai.expert);
+        assert_eq!(super::cfg(&oai, 1024, 256).unwrap().act, Act::SwiGluOai { alpha: 1.702, limit: None });
     }
 
     /// A model of one mixture-of-experts layer with a latent (8 experts of 3 a token, a latent of 64, a model width of 128), small enough to pack in a test and
@@ -2261,6 +2398,396 @@ mod tests {
         let said = crate::pack::level_plan(&released, Layout::Int5, Some(&config), None).unwrap_err().msg;
         assert!(said.contains("a stored form the packer does not save from yet") && said.contains("is stored"), "{said}");
         assert!(crate::pack::level_plan(&plain, Layout::Int5, Some(&config), None).unwrap().is_some());
+        for dir in [plain, released] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The tensors `names` of the checkpoint in `dir` rewritten as fp32, each the same values (a bf16 one widened exactly), the others as they are: the
+    /// routers and choice biases a release stores in fp32.
+    #[cfg(feature = "dev")]
+    fn as_fp32(dir: &std::path::Path, names: &std::collections::BTreeSet<String>) {
+        let ck = glyd_gpu::safetensors::Checkpoint::open(dir).unwrap();
+        let mut tensors: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
+        for n in ck.names() {
+            let (_, t) = ck.get(n).unwrap();
+            let (dtype, shape, bytes) = (t.dtype.clone(), t.shape.clone(), ck.read(n).unwrap());
+            let dt: &str = match dtype.as_str() {
+                "BF16" if names.contains(n) => {
+                    tensors.push((n.to_string(), "F32", shape, super::bias_f32("BF16", &bytes).unwrap()));
+                    continue;
+                }
+                "BF16" => "BF16",
+                "F32" => "F32",
+                "U8" => "U8",
+                "F8_E4M3" => "F8_E4M3",
+                other => panic!("{n}: {other}"),
+            };
+            tensors.push((n.to_string(), dt, shape, bytes));
+        }
+        drop(ck);
+        let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), &b[..])).collect();
+        crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &refs).unwrap();
+    }
+
+    /// MiniMax M3 as released loads as its bf16 twin, on the host, up to the upload: the logits case's small model (256 wide, 8 experts of 128 in each
+    /// of its three sparse layers, a shared expert) written twice, once every matrix bf16 and once as the family releases it: every product (the
+    /// attention's, the indexer's, the dense MLP's and the shared expert's) FP8 with a byte's power-of-two scale a run of 32 under `X.weight_scale_inv`,
+    /// every routed expert's matrix NVFP4 (its codes `X.weight_packed`, an E4M3 scale a run of 16 `X.weight_scale`, their own scale
+    /// `X.weight_global_scale`), the routers and choice biases fp32. Through the loader's own readers with the stored formats the dense lowering carries
+    /// (`ModelDesc::stored`, `Held::stored`): every matrix's words and its pack at each level, every expert's words, the experts' one lossless pack at
+    /// penguin and their joined packs at kestrel, linnet and wren are the bf16 twin's, to the byte, and each fp32 router's bf16 (`router_bf16`) is the
+    /// twin's router. No product is held as the library's FP8 (its scales are not fp32 blocks). A save of the release is refused by name.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_minimax_release_loads_as_its_bf16_twin() {
+        use super::Stacked;
+        use crate::moe_rows::DownHost;
+        use crate::runtime::describe::Source;
+        use crate::runtime::describe_tests::{fp8_runs, nvfp4_runs, twins};
+        use crate::weights::{item_words, item_words_as, pack_item_as, pack_item_map, Layout, Packed};
+        use glyd_gpu::safetensors::Checkpoint;
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/minimax_tiny_manifest.json")).unwrap();
+        let mut cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+        cfg["quantization_config"] = crate::logits::minimax_quant(&cfg);
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        let st = kinds.stored();
+        let (plain, released) = twins("minimax-load", &cfg, &kinds, &|n, s, shape, next| match n.strip_suffix(".weight_packed") {
+            Some(_) => Some(nvfp4_runs(n, s, &kinds.scales[s], shape, next)),
+            None => Some(fp8_runs(n, s, shape, next)),
+        });
+        let routers: std::collections::BTreeSet<String> = super::of_layers(&kinds, (0, 4), 2)
+            .flat_map(|(_, _, roles)| roles.iter().filter(|(r, _)| r == "router" || r == "choice_bias").flat_map(|(_, s)| s.names()).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(routers.len(), 2 * 3);
+        as_fp32(&released, &routers);
+        let (cp, cr) = (Checkpoint::open(&plain).unwrap(), Checkpoint::open(&released).unwrap());
+        let d = super::super::lower::dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let same = |a: &Packed, b: &Packed| {
+            a.data == b.data && a.b1 == b.b1 && a.b2 == b.b2 && (a.rows, a.cols) == (b.rows, b.cols) && format!("{:?}", a.words) == format!("{:?}", b.words)
+        };
+        // the dense matrices, as `load_part` reads each: held as saved or packed at the level, none as the library's FP8
+        let rows_of = |n: &str| cr.get(n).map(|(_, t)| t.shape[0] as usize);
+        let (mut quantized, mut packed) = (0, 0);
+        for (k, it) in d.mats.iter().enumerate() {
+            let name = it.members.join(" + ");
+            let held = it.members.iter().filter(|m| st.quantized(&cr, m)).count();
+            assert!(held == 0 || held == it.members.len(), "{name}");
+            assert!(crate::f8::released_shape(&cr, &it.members).is_none(), "{name}: the library's FP8 takes fp32 blocks of 128");
+            quantized += (held > 0) as usize;
+            let want = item_words(&cp, it).unwrap();
+            assert!(item_words_as(&cr, it, &d.stored).unwrap_or_else(|e| panic!("{name}: {}", e.msg)) == want, "{name}: the words");
+            if super::super::held_as_saved(&d, k, &rows_of) {
+                continue;
+            }
+            packed += 1;
+            for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+                let (got, want) = (pack_item_as(&cr, it, level, &d.stored).unwrap(), pack_item_map(&cp, it, level, &|_| {}).unwrap());
+                assert!(same(&got, &want), "{name} at {}", level.name());
+            }
+        }
+        // (four layers' q-k-v and o, three sparse layers' index q and k, the first layer's two MLP products: all FP8 but the embedding and the head)
+        assert_eq!((d.mats.len(), quantized, packed), (15, 13, 15));
+        // the experts and routers, as `held` reads them with the stage's stored formats
+        let (mut blocks, mut experts) = (0, 0);
+        for (_, m, roles) in super::of_layers(&kinds, (0, 4), 2) {
+            let e = m.experts;
+            let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+            let (up, down) = (Stacked::stored(find("experts_gate_up"), e, "up", &st).unwrap(), Stacked::stored(find("experts_down"), e, "down", &st).unwrap());
+            let (pu, pd) = (Stacked::of(find("experts_gate_up"), e, "up").unwrap(), Stacked::of(find("experts_down"), e, "down").unwrap());
+            for (r, p, shape) in [(&up, &pu, (256, 256)), (&down, &pd, (256, 128))] {
+                let (rows, cols) = r.dims(&cr, None, e).unwrap();
+                assert_eq!(((rows, cols), p.dims(&cp, None, e).unwrap()), (shape, shape));
+                for x in 0..e {
+                    assert!(r.expert(&cr, x, rows, cols).unwrap() == p.expert(&cp, x, rows, cols).unwrap(), "{}", r.name_of(x));
+                    experts += 1;
+                }
+                assert!(same(&r.lossless(&cr, e, Layout::Tiered).unwrap(), &p.lossless(&cp, e, Layout::Tiered).unwrap()), "{}: penguin", r.name());
+                assert_ne!(p.dims(&cr, None, e).unwrap(), shape, "by the checkpoint's names alone, the codes' bytes");
+            }
+            for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+                let (ju, jd) = super::block_packs(&up, &down, &cr, None, e, level, m.expert.act).unwrap();
+                let (wu, wd) = super::block_packs(&pu, &pd, &cp, None, e, level, m.expert.act).unwrap();
+                assert!(ju.data == wu.data && ju.scales == wu.scales && (ju.tag, ju.experts, ju.rows, ju.cols) == (wu.tag, e, 256, 256), "{level:?}: up");
+                let (DownHost::Block(a), DownHost::Block(b)) = (&jd, &wd) else { panic!("{level:?}: SwiGLU experts' second matrices are in the block layout") };
+                assert!(a.data == b.data && a.scales == b.scales && (a.tag, a.experts, a.rows, a.cols) == (b.tag, e, 256, 128), "{level:?}: down");
+            }
+            // (the shared expert's three products, FP8 as the others, at each level)
+            for r in ["shared_gate", "shared_up", "shared_down"] {
+                let Some(Source::Tensor(n)) = find(r) else { panic!("{r}") };
+                assert!(st.quantized(&cr, n), "{n}");
+                for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+                    assert!(
+                        same(
+                            &super::pack_as(&cr, None, std::slice::from_ref(n), level, &st).unwrap(),
+                            &super::pack_of(&cp, None, std::slice::from_ref(n), level).unwrap()
+                        ),
+                        "{n}"
+                    );
+                }
+            }
+            // (the router, stored fp32: its bf16 is the twin's)
+            let Some(Source::Tensor(n)) = find("router") else { panic!("a router") };
+            let ((_, tr), (_, tp)) = (cr.get(n).unwrap(), cp.get(n).unwrap());
+            assert_eq!((tr.dtype.as_str(), tp.dtype.as_str()), ("F32", "BF16"));
+            assert!(super::router_bf16("F32", &cr.read(n).unwrap()).unwrap() == cp.read(n).unwrap(), "{n}");
+            blocks += 1;
+        }
+        assert_eq!((blocks, experts), (3, 3 * 2 * 8));
+        assert!(super::router_bf16("F16", &[0, 0]).unwrap_err().msg.contains("BF16 or F32"));
+        // a save of the release: refused by name before anything is written
+        let config = crate::runtime::config::ModelConfig::load(&released).unwrap();
+        let said = crate::pack::level_plan(&released, Layout::Int5, Some(&config), None).unwrap_err().msg;
+        assert!(said.contains("a stored form the packer does not save from yet") && said.contains("is stored"), "{said}");
+        drop((cp, cr));
+        for dir in [plain, released] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Mistral Large as released loads on the host as the latent route's loader reads it, up to the upload: the logits case's small model (256 wide, 16
+    /// experts of 128 in seven of its eight layers, a shared MLP) written twice, once every matrix bf16 and once as the family releases it: every product
+    /// its quantization_config does not leave out (the queries' and output products, the indexer's query product, the dense MLP's, every expert's and the
+    /// shared MLP's) FP8 with fp32 scales a block of 128 under Mistral's name, `X.qscale_weight`. With the stored formats its lowering carries
+    /// (`ModelDesc::stored`, `Held::stored`): at penguin each such matrix is held as released, its codes and scales the release's bytes
+    /// (`f8::released_shape_as`, `released_as`), the indexer's query product a small tensor's E4M3 values with its scales (`Stored::block_scales`), and
+    /// every expert and the shared MLP of the shape the library's FP8 takes as released (rows and columns 128s, their scales the description's); at
+    /// kestrel, linnet and wren every matrix's pack, every expert's words and the experts' joined packs are the bf16 twin's, to the byte. By the
+    /// checkpoint's names alone none of them is read.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_mistral_release_loads_as_its_bf16_twin() {
+        use super::Stacked;
+        use crate::moe_rows::DownHost;
+        use crate::runtime::describe::Source;
+        use crate::runtime::describe_tests::{fp8_grid, twins};
+        use crate::weights::{item_words, item_words_as, pack_item_as, pack_item_map, Layout, Packed};
+        use glyd_gpu::safetensors::Checkpoint;
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/mistral_tiny_manifest.json")).unwrap();
+        let mut cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+        cfg["quantization_config"] = crate::logits::mistral_quant();
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        let st = kinds.stored();
+        assert!(st.block == Some(128) && st.scales.values().all(|s| s.ends_with(".qscale_weight")), "{:?}", st.block);
+        let (plain, released) = twins("mistral-load", &cfg, &kinds, &|n, s, shape, next| Some(fp8_grid(n, s, shape, 128, next)));
+        let (cp, cr) = (Checkpoint::open(&plain).unwrap(), Checkpoint::open(&released).unwrap());
+        let d = super::super::lower::latent_moe(&kinds, vec![2], 4096, &super::super::Stage::whole(8)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let same = |a: &Packed, b: &Packed| {
+            a.data == b.data && a.b1 == b.b1 && a.b2 == b.b2 && (a.rows, a.cols) == (b.rows, b.cols) && format!("{:?}", a.words) == format!("{:?}", b.words)
+        };
+        let bytes = |n: &str| cr.read(n).unwrap();
+        // the matrices, as `load_part` reads each: FP8 as released at penguin, packed from the bf16 they stand for at a block level
+        let rows_of = |n: &str| cr.get(n).map(|(_, t)| t.shape[0] as usize);
+        let (mut as_released, mut packed) = (0, 0);
+        for (k, it) in d.mats.iter().enumerate() {
+            let name = it.members.join(" + ");
+            let held = it.members.iter().filter(|m| st.quantized(&cr, m)).count();
+            assert!(held == 0 || held == it.members.len(), "{name}");
+            assert!(crate::f8::released_shape(&cr, &it.members).is_none() || held == 0, "{name}: by the checkpoint's names alone");
+            if held > 0 {
+                let (rows, cols) = crate::f8::released_shape_as(&cr, &it.members, &d.stored).unwrap_or_else(|| panic!("{name}: as released"));
+                let (q, sc) = crate::f8::released_as(&cr, &it.members, (0, rows), &d.stored).unwrap();
+                let want_q: Vec<u8> = it.members.iter().flat_map(|m| bytes(m)).collect();
+                let want_sc: Vec<f32> = it
+                    .members
+                    .iter()
+                    .flat_map(|m| bytes(&st.scales[m]).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>())
+                    .collect();
+                assert!((rows, cols) == (it.rows, it.cols) && q == want_q && sc == want_sc, "{name}: the release's codes and scales");
+                assert!(item_words(&cr, it).is_err(), "{name}: no scales under the checkpoint's own name");
+                as_released += 1;
+            }
+            assert!(item_words_as(&cr, it, &d.stored).unwrap_or_else(|e| panic!("{name}: {}", e.msg)) == item_words(&cp, it).unwrap(), "{name}: the words");
+            if super::super::held_as_saved(&d, k, &rows_of) {
+                continue;
+            }
+            packed += 1;
+            for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+                let (got, want) = (pack_item_as(&cr, it, level, &d.stored).unwrap(), pack_item_map(&cp, it, level, &|_| {}).unwrap());
+                assert!(same(&got, &want), "{name} at {}", level.name());
+            }
+        }
+        // (as released: the eight layers' queries' and output products and the first layer's dense MLP's two; bf16: the seven key-value latents'
+        // products (the last layer borrows the fourth's latents), the embedding and the head)
+        assert_eq!((d.mats.len(), as_released, packed), (27, 18, 27));
+        // the small tensors an operation takes in FP8 with their scales: the indexer's query product, as released, where it is FP8
+        let f8_small = super::super::f8_small(&d);
+        let mut queries = 0;
+        for &i in &f8_small {
+            let n = &d.small[i];
+            if st.quantized(&cr, n) {
+                assert!(n.ends_with("indexer.wq_b.weight") && d.stored.block_scales(&cr, n) == Some(st.scales[n].clone()), "{n}");
+                assert!(crate::formats::scales_beside(&cr, n).is_none(), "{n}");
+                queries += 1;
+            }
+        }
+        assert_eq!(queries, 5, "the five layers with an indexer of their own");
+        // the experts and the shared MLP, as `held` reads them with the stage's stored formats
+        let (mut blocks, mut experts) = (0, 0);
+        for (_, m, roles) in super::of_layers(&kinds, (0, 8), 2) {
+            let e = m.experts;
+            let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+            let (up, down) = (Stacked::stored(find("experts_gate_up"), e, "up", &st).unwrap(), Stacked::stored(find("experts_down"), e, "down", &st).unwrap());
+            let (pu, pd) = (Stacked::of(find("experts_gate_up"), e, "up").unwrap(), Stacked::of(find("experts_down"), e, "down").unwrap());
+            // (penguin: each expert's matrices FP8 in 128s with the description's fp32 scales, the form `F8::shape` takes as released)
+            for n in roles.iter().filter(|(r, _)| r.starts_with("experts_") || r.starts_with("shared_")).flat_map(|(_, s)| s.names()) {
+                let ((_, t), (_, sc)) = (cr.get(&n).unwrap(), cr.get(&st.scales[&n]).unwrap());
+                assert!(
+                    t.dtype == "F8_E4M3" && t.shape.iter().all(|x| x % 128 == 0) && sc.dtype == "F32" && sc.shape == [t.shape[0] / 128, t.shape[1] / 128],
+                    "{n}"
+                );
+            }
+            for (r, p, shape) in [(&up, &pu, (256, 256)), (&down, &pd, (256, 128))] {
+                let (rows, cols) = r.dims(&cr, None, e).unwrap();
+                assert_eq!(((rows, cols), p.dims(&cp, None, e).unwrap()), (shape, shape));
+                for x in 0..e {
+                    assert!(r.expert(&cr, x, rows, cols).unwrap() == p.expert(&cp, x, rows, cols).unwrap(), "{}", r.name_of(x));
+                    experts += 1;
+                }
+            }
+            for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+                let (ju, jd) = super::block_packs(&up, &down, &cr, None, e, level, m.expert.act).unwrap();
+                let (wu, wd) = super::block_packs(&pu, &pd, &cp, None, e, level, m.expert.act).unwrap();
+                assert!(ju.data == wu.data && ju.scales == wu.scales && (ju.tag, ju.experts, ju.rows, ju.cols) == (wu.tag, e, 256, 256), "{level:?}: up");
+                let (DownHost::Block(a), DownHost::Block(b)) = (&jd, &wd) else { panic!("{level:?}: SwiGLU experts' second matrices are in the block layout") };
+                assert!(a.data == b.data && a.scales == b.scales && (a.tag, a.experts, a.rows, a.cols) == (b.tag, e, 256, 128), "{level:?}: down");
+                for r in ["shared_gate", "shared_up", "shared_down"] {
+                    let Some(Source::Tensor(n)) = find(r) else { panic!("{r}") };
+                    assert!(
+                        same(
+                            &super::pack_as(&cr, None, std::slice::from_ref(n), level, &st).unwrap(),
+                            &super::pack_of(&cp, None, std::slice::from_ref(n), level).unwrap()
+                        ),
+                        "{n}"
+                    );
+                }
+            }
+            blocks += 1;
+        }
+        assert_eq!((blocks, experts), (7, 7 * 2 * 16));
+        // (and in the release's own form of its files, a consolidated checkpoint: opened and held to the description as transformers' form is)
+        let tensors = cr.names().count();
+        drop((cp, cr));
+        std::fs::rename(released.join("model.safetensors"), released.join("consolidated.safetensors")).unwrap();
+        let (again, _) = crate::runtime::describe::describe_dir(&released).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((again.names(), Checkpoint::open(&released).unwrap().names().count()), (kinds.names(), tensors));
+        for dir in [plain, released] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Ling as released loads on the host as the latent route's loader reads it, up to the upload: the logits case's small model (six layers in groups of
+    /// three, 16 experts of 128 in five of them, a shared MLP) written twice, once every matrix bf16 and once as the family releases it: every product its
+    /// quantization_config does not leave out (the delta attention's q, k, v, decay, gate and output products, the latent attention's queries', key-value
+    /// latent's, kv_b and output products, the dense MLP's, every expert's and the shared MLP's) FP8 with fp32 scales a block of 128 under
+    /// `X.weight_scale_inv`, the delta attention's beta and the latent attention's head gate bf16, as released. With the stored formats its lowering
+    /// carries: at penguin every FP8 matrix is held as released (`f8::released_shape_as`, its codes and scales the release's bytes), kv_b a small tensor's
+    /// E4M3 values with its scales, every expert and the shared MLP of the shape the library's FP8 takes; at kestrel, linnet and wren every matrix's pack,
+    /// every expert's words and the experts' joined packs are the bf16 twin's, to the byte. The release's draft layer is not a layer of the lowering.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_ling_release_loads_as_its_bf16_twin() {
+        use super::Stacked;
+        use crate::moe_rows::DownHost;
+        use crate::runtime::describe::Source;
+        use crate::runtime::describe_tests::{fp8_grid, twins};
+        use crate::weights::{item_words, item_words_as, pack_item_as, pack_item_map, Layout, Packed};
+        use glyd_gpu::safetensors::Checkpoint;
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/ling_tiny_manifest.json")).unwrap();
+        let mut cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+        cfg["quantization_config"] = crate::logits::ling_quant(&cfg);
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        let st = kinds.stored();
+        assert!(st.block == Some(128) && st.scales.values().all(|s| s.ends_with(".weight_scale_inv")), "{:?}", st.block);
+        let (plain, released) = twins("ling-load", &cfg, &kinds, &|n, s, shape, next| Some(fp8_grid(n, s, shape, 128, next)));
+        let (cp, cr) = (Checkpoint::open(&plain).unwrap(), Checkpoint::open(&released).unwrap());
+        let d = super::super::lower::latent_moe(&kinds, vec![2], 4096, &super::super::Stage::whole(6)).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(d.layers.len(), 6);
+        let same = |a: &Packed, b: &Packed| {
+            a.data == b.data && a.b1 == b.b1 && a.b2 == b.b2 && (a.rows, a.cols) == (b.rows, b.cols) && format!("{:?}", a.words) == format!("{:?}", b.words)
+        };
+        let bytes = |n: &str| cr.read(n).unwrap();
+        let rows_of = |n: &str| cr.get(n).map(|(_, t)| t.shape[0] as usize);
+        let (mut as_released, mut packed) = (0, 0);
+        for (k, it) in d.mats.iter().enumerate() {
+            let name = it.members.join(" + ");
+            let held = it.members.iter().filter(|m| st.quantized(&cr, m)).count();
+            assert!(held == 0 || held == it.members.len(), "{name}");
+            if held > 0 {
+                let (rows, cols) = crate::f8::released_shape_as(&cr, &it.members, &d.stored).unwrap_or_else(|| panic!("{name}: as released"));
+                let (q, sc) = crate::f8::released_as(&cr, &it.members, (0, rows), &d.stored).unwrap();
+                let want_q: Vec<u8> = it.members.iter().flat_map(|m| bytes(m)).collect();
+                let want_sc: Vec<f32> = it
+                    .members
+                    .iter()
+                    .flat_map(|m| bytes(&st.scales[m]).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>())
+                    .collect();
+                assert!((rows, cols) == (it.rows, it.cols) && q == want_q && sc == want_sc, "{name}: the release's codes and scales");
+                as_released += 1;
+            }
+            assert!(item_words_as(&cr, it, &d.stored).unwrap_or_else(|e| panic!("{name}: {}", e.msg)) == item_words(&cp, it).unwrap(), "{name}: the words");
+            if super::super::held_as_saved(&d, k, &rows_of) {
+                continue;
+            }
+            packed += 1;
+            for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+                let (got, want) = (pack_item_as(&cr, it, level, &d.stored).unwrap(), pack_item_map(&cp, it, level, &|_| {}).unwrap());
+                assert!(same(&got, &want), "{name} at {}", level.name());
+            }
+        }
+        // (as released: the four delta layers' q-k-v, output, decay and gate products, the two latent layers' queries', key-value latent's and output
+        // products, the first layer's dense MLP's two; bf16: the delta layers' beta (a row a head, held as saved), the embedding and the head)
+        assert_eq!((d.mats.len(), as_released, packed), (30, 24, 26));
+        // (each latent layer's kv_b, a small tensor its operation takes in FP8 with its scales)
+        let kv_b = super::super::f8_small(&d)
+            .into_iter()
+            .filter(|&i| st.quantized(&cr, &d.small[i]))
+            .inspect(|&i| assert!(d.small[i].ends_with("kv_b_proj.weight")))
+            .count();
+        assert_eq!(kv_b, 2);
+        // the experts and the shared MLP, as `held` reads them with the stage's stored formats
+        let (mut blocks, mut experts) = (0, 0);
+        for (_, m, roles) in super::of_layers(&kinds, (0, 6), 2) {
+            let e = m.experts;
+            let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+            let (up, down) = (Stacked::stored(find("experts_gate_up"), e, "up", &st).unwrap(), Stacked::stored(find("experts_down"), e, "down", &st).unwrap());
+            let (pu, pd) = (Stacked::of(find("experts_gate_up"), e, "up").unwrap(), Stacked::of(find("experts_down"), e, "down").unwrap());
+            for n in roles.iter().filter(|(r, _)| r.starts_with("experts_") || r.starts_with("shared_")).flat_map(|(_, s)| s.names()) {
+                let ((_, t), (_, sc)) = (cr.get(&n).unwrap(), cr.get(&st.scales[&n]).unwrap());
+                assert!(
+                    t.dtype == "F8_E4M3" && t.shape.iter().all(|x| x % 128 == 0) && sc.dtype == "F32" && sc.shape == [t.shape[0] / 128, t.shape[1] / 128],
+                    "{n}"
+                );
+            }
+            for (r, p, shape) in [(&up, &pu, (256, 256)), (&down, &pd, (256, 128))] {
+                let (rows, cols) = r.dims(&cr, None, e).unwrap();
+                assert_eq!(((rows, cols), p.dims(&cp, None, e).unwrap()), (shape, shape));
+                for x in 0..e {
+                    assert!(r.expert(&cr, x, rows, cols).unwrap() == p.expert(&cp, x, rows, cols).unwrap(), "{}", r.name_of(x));
+                    experts += 1;
+                }
+            }
+            for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+                let (ju, jd) = super::block_packs(&up, &down, &cr, None, e, level, m.expert.act).unwrap();
+                let (wu, wd) = super::block_packs(&pu, &pd, &cp, None, e, level, m.expert.act).unwrap();
+                assert!(ju.data == wu.data && ju.scales == wu.scales && (ju.tag, ju.experts, ju.rows, ju.cols) == (wu.tag, e, 256, 256), "{level:?}: up");
+                let (DownHost::Block(a), DownHost::Block(b)) = (&jd, &wd) else { panic!("{level:?}: SwiGLU experts' second matrices are in the block layout") };
+                assert!(a.data == b.data && a.scales == b.scales && (a.tag, a.experts, a.rows, a.cols) == (b.tag, e, 256, 128), "{level:?}: down");
+                for r in ["shared_gate", "shared_up", "shared_down"] {
+                    let Some(Source::Tensor(n)) = find(r) else { panic!("{r}") };
+                    assert!(
+                        same(
+                            &super::pack_as(&cr, None, std::slice::from_ref(n), level, &st).unwrap(),
+                            &super::pack_of(&cp, None, std::slice::from_ref(n), level).unwrap()
+                        ),
+                        "{n}"
+                    );
+                }
+            }
+            blocks += 1;
+        }
+        assert_eq!((blocks, experts), (5, 5 * 2 * 16));
+        drop((cp, cr));
         for dir in [plain, released] {
             std::fs::remove_dir_all(dir).unwrap();
         }

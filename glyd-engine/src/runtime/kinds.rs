@@ -198,17 +198,18 @@ pub enum Act {
     },
     /// The SwiGLU of gpt-oss, the gate's sigmoid sharpened and the up shifted: a gated pair's act(g, u) = g sigmoid(alpha g) (u + 1); as a single
     /// activation, its gate factor g sigmoid(alpha g) (alpha 1: SiLU). With an MLP's `Clamp::Gate(l)` the gate is min(g, l) and the up clamp(u, -l, l)
-    /// before both, so the shifted up is within 1 - l and 1 + l (MiniMax M3's `hidden_act` "swigluoai" with `swiglu_alpha` and `swiglu_limit`). In `Ref`.
+    /// before both, so the shifted up is within 1 - l and 1 + l (MiniMax M3's `hidden_act` "swigluoai" with `swiglu_alpha` and `swiglu_limit`).
     SwigluOai {
         alpha: f32,
     },
 }
 
 impl Act {
-    /// The refusal of the gpt-oss SwiGLU: the CPU reference computes it (`reference::gated`), the executor's activations have no sharpened sigmoid and no
-    /// shifted up.
+    /// The refusal of the forms of the gpt-oss SwiGLU no kernel has: the executor's activation runs it gated, its limit on the gate before the activation
+    /// (`Clamp::Gate`) or none (kernels/moe.cu MOE_SILU_OAI: the experts', a shared expert's and a dense MLP's); the CPU reference computes the others too
+    /// (`reference::gated`).
     pub const SWIGLU_OAI_NOT_RUN: &'static str =
-        "the SwiGLU whose gate is g sigmoid(alpha g) and whose up is shifted by 1 (swigluoai), which the executor does not run yet";
+        "the SwiGLU whose gate is g sigmoid(alpha g) and whose up is shifted by 1 (swigluoai) with no gate or with its limit on the activated gate, which the executor does not run yet";
 
     /// The name transformers' configs give the activation (`hidden_act`, `output_gate_type`).
     pub fn name(&self) -> &'static str {
@@ -300,10 +301,11 @@ impl Indexer {
     /// The refusal of an indexer whose rotary pairs its channels otherwise than its attention's: the CPU reference computes it, the executor turns the
     /// indexer's channels by the attention's table.
     pub const ROPE_STYLE_NOT_RUN: &'static str = "an indexer's rotary of another pairing than its attention's, which the executor does not run yet";
-    /// The refusal of an indexer of the grouped form (`IndexForm::Grouped`): the CPU reference computes it, the executor's indexers pool a product of the
-    /// block's input and score every complete pool.
+    /// The refusal of an indexer of the grouped form (`IndexForm::Grouped`) beside an attention or a compressed attention, or shared by a later layer: the
+    /// CPU reference computes it, the executor runs it as a latent attention's own (`dynamic::mla::IdxGroups`).
     pub const GROUPED_NOT_RUN: &'static str =
-        "an indexer whose closed groups of tokens are each one key pooled from the tokens' normed keys, which the executor does not run yet";
+        "an indexer whose closed groups of tokens are each one key pooled from the tokens' normed keys, beside an attention that is not a latent attention \
+         or shared, which the executor does not run yet";
 }
 
 /// The derived form, with `form` said only where it is not the gated form with LayerNorm-ed keys (`IndexForm::LAYER_KEYS`), `rope` only where it
@@ -372,15 +374,13 @@ pub enum IndexForm {
     /// up to `top_k / block` blocks in all. Each index head chooses for one KV head (`heads` is the attention's `kv_heads`): the query heads of KV head h
     /// attend to the tokens of the blocks index head h kept, and to no other. While the blocks number no more than `top_k / block`, every token is
     /// attended to. The indexer has no values and adds nothing to the output. Equal scores keep the earlier block.
+    ///
+    /// On the executor: `dynamic::lower::dense`'s sparse attention (kernels/qwen4x.cu `qx_ix_max`, a mask of the blocks an index head keeps, which the
+    /// attention kind's warp kernels read).
     Max { norm: Norm, local: usize },
 }
 
 impl IndexForm {
-    /// The refusal of an attention whose indexer keeps blocks by their best key, a choice an index head: the CPU reference computes it (`reference::attention`),
-    /// the executor's sparse attention is the mean-pooled one.
-    pub const MAX_NOT_RUN: &'static str =
-        "a sparse attention whose indexer keeps blocks by their best key, a choice a KV head (the block-max indexer), which the executor does not run yet";
-
     /// The gated form whose keys are LayerNorm-ed with a bias at 1e-6 (GLM-5.3-Flash's and the full-size GLM's).
     pub const LAYER_KEYS: IndexForm = IndexForm::Gated { key: Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps: 1e-6, rounding: Rounding::F32 } };
 }
@@ -513,12 +513,10 @@ pub struct Mla {
 }
 
 impl Mla {
-    /// The refusal of a latent attention with sinks: the CPU reference computes them, the executor's latent attention has no sink.
-    pub const SINKS_NOT_RUN: &'static str = "a latent attention with sinks, which the executor does not run yet";
-    /// The refusal of a latent attention with a window (its last tokens attended beside the indexer's picks, or alone): the CPU reference computes it,
-    /// the executor's indexer picks among every token and its latent attention with no indexer reads them all.
+    /// The refusal of a latent attention with a window beside an indexer (its last tokens attended whatever the indexer picks): the CPU reference
+    /// computes it, the executor's indexer picks among every token. A window alone, with no indexer, the executor runs (`dynamic::mla::MlaOp::window`).
     pub const WINDOW_NOT_RUN: &'static str =
-        "a latent attention that reads a window of its last tokens (beside its indexer's picks, or alone), which the executor does not run yet";
+        "a latent attention that reads a window of its last tokens beside its indexer's picks, which the executor does not run yet";
 }
 
 /// The derived form, with `head_mix`, `sinks`, `window`, `pos_scale`, `kv_from` and `rope_learned` said only where they are set: the other latent
@@ -768,9 +766,10 @@ pub struct Mlp {
 }
 
 impl Mlp {
-    /// What of an MLP the executor has no operation for yet (the CPU reference computes it), in words; None where it has none of them.
+    /// What of an MLP the executor has no operation for yet (the CPU reference computes it), in words; None where it has none of them: the gpt-oss SwiGLU
+    /// with no gate, or with its limit on the activated gate.
     pub fn not_run(&self) -> Option<&'static str> {
-        matches!(self.act, Act::SwigluOai { .. }).then_some(Act::SWIGLU_OAI_NOT_RUN)
+        (matches!(self.act, Act::SwigluOai { .. }) && (!self.gated || matches!(self.clamp, Some(Clamp::Activated(_))))).then_some(Act::SWIGLU_OAI_NOT_RUN)
     }
 }
 
@@ -987,9 +986,10 @@ pub enum NgramForm {
 }
 
 impl Ngram {
-    /// The refusal of Hunyuan's form of the n-gram memory: the CPU reference computes it, the executor's n-gram operations are the other two forms'.
-    pub const NORMED_NOT_RUN: &'static str =
-        "an n-gram memory whose rows and value are normed, with a compressed vocabulary from the checkpoint, which the executor does not run yet";
+    /// The refusal of Hunyuan's form of the n-gram memory by a lowering of another family's layers: the lowering of the latent attention on streams that do
+    /// not mix runs it (`dynamic::lower::latent_streams`), the others the other two forms.
+    pub const NORMED_ELSEWHERE: &'static str = "an n-gram memory whose rows and value are normed, with a compressed vocabulary from the checkpoint, \
+         which the executor runs beside a latent attention on streams that do not mix alone";
 }
 
 /// The derived form, with `form` said only where it is not `Segmented` and `table` only where it is not `Gpu`: descriptions of that form read as they did
@@ -1053,7 +1053,9 @@ impl Body {
     /// kind (a norm, a convolution, a router, an indexer's tensors). A block has the roles of its own (a layer that reads another's keys and values has no
     /// k or v; a shared expert without a gate no `shared_gate`): a product is those of its roles it has. A block of experts' routed experts (its
     /// `experts_*` roles) are each expert's matrices besides these. None for a kind with no products of this form (the compressed attention, the n-gram
-    /// embedding, the per-layer inputs). What a lossy save packs (src/pack.rs `walk`).
+    /// embedding, the per-layer inputs). What a lossy save packs (src/pack.rs `walk`). An attention's gate matrix of its own (`g`, LFM's: a value a
+    /// head) is in none, though the dense lowering stacks it after q, k and v with zero rows to 64: its rows are fewer than the library packs alone,
+    /// so a save keeps it as saved, and the loader packs it and joins it to the save's pack of q, k and v (src/weights.rs `read_v7_joined`).
     pub fn products(&self) -> Option<&'static [&'static [&'static str]]> {
         Some(match self {
             Body::Mixer(Mixer::Attention(_)) => &[&["q", "k", "v"], &["o"]],
@@ -1110,8 +1112,10 @@ pub struct StreamsP {
 }
 
 impl StreamsP {
-    /// The refusal of streams that do not mix: the CPU reference computes them, the executor's kernels read mHC's roles and mix.
-    pub const APART_NOT_RUN: &'static str = "residual streams that do not mix with each other, which the executor does not run yet";
+    /// The refusal of streams that do not mix by a lowering whose streams are mHC's (beside the Kimi delta attention, or a compressed attention): the
+    /// CPU reference computes them, and the executor runs them around a latent attention alone (`dynamic::lower::latent_streams`).
+    pub const APART_NOT_RUN: &'static str =
+        "residual streams that do not mix with each other beside a mixer that is not a latent attention, which the executor does not run yet";
 
     /// The refusal of streams whose norm has its epsilon outside the root: the CPU reference computes it, the executor's kernels the other form.
     pub const EPS_OUTSIDE_NOT_RUN: &'static str =

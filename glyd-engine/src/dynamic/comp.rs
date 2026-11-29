@@ -345,12 +345,14 @@ impl Dyn {
         let f = |v: &[u16]| v.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect::<Vec<f32>>();
         let rec = super::mla::PickTrace {
             layer: l,
+            head: 0,
             pos: at.iter().map(|&x| ((x as usize + 1) / ratio).saturating_sub(1)).collect(),
             picks,
             q: q.chunks(ih * 128).map(f).collect(),
             w: w.chunks(ih).map(f).collect(),
             keys: keys.iter().map(|k| f(k)).collect(),
             inside,
+            window: 0,
         };
         if let Some(t) = self.pick_trace.borrow_mut().as_mut() {
             t.push(rec);

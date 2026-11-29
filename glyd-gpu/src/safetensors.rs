@@ -1,7 +1,8 @@
 //! safetensors files: an 8-byte little-endian length, a JSON header naming
 //! each tensor's dtype, shape and byte range in the data after it; and a
 //! checkpoint's directory of them (model.safetensors, or shards named by
-//! model.safetensors.index.json). Every number taken from a file is checked
+//! model.safetensors.index.json; a consolidated checkpoint's, Mistral's, by
+//! consolidated.safetensors.index.json). Every number taken from a file is checked
 //! before it is used, and a file's tensors run back to back from its data's
 //! start to its end, as the safetensors library requires to read one. A matrix
 //! is read as bf16 words ([`Checkpoint::read_bf16`]): a BF16 tensor as it is, an
@@ -161,8 +162,26 @@ fn drop_range(f: &std::fs::File, at: u64, len: u64) {
     let _ = (f, at, len);
 }
 
+/// The names a checkpoint's index of its shards takes in its directory, in the order they are looked for: transformers'
+/// (`model.safetensors.index.json`), then a consolidated checkpoint's (Mistral's `consolidated.safetensors.index.json`, its shards
+/// `consolidated-NNNNN-of-MMMMM.safetensors`), of the same form: a `weight_map` from each tensor's name to its shard's.
+pub const INDEX_NAMES: [&str; 2] = ["model.safetensors.index.json", "consolidated.safetensors.index.json"];
+
+/// The names a checkpoint of one file takes, in the order they are looked for (where there is no index): `model.safetensors`, `consolidated.safetensors`.
+pub const ONE_FILE: [&str; 2] = ["model.safetensors", "consolidated.safetensors"];
+
+/// The index of the checkpoint in `dir` (`INDEX_NAMES`' first that is there), None where it has none.
+pub fn index_of(dir: &Path) -> Option<PathBuf> {
+    INDEX_NAMES.iter().map(|n| dir.join(n)).find(|p| p.exists())
+}
+
+/// Whether `dir` holds a checkpoint in safetensors: an index (`index_of`) or one file (`ONE_FILE`).
+pub fn holds_checkpoint(dir: &Path) -> bool {
+    index_of(dir).is_some() || ONE_FILE.iter().any(|n| dir.join(n).exists())
+}
+
 /// A checkpoint's safetensors: model.safetensors, or the shards
-/// model.safetensors.index.json names (each a file of the directory).
+/// model.safetensors.index.json names (each a file of the directory); a consolidated one's (`INDEX_NAMES`, `ONE_FILE`) where there is no other.
 pub struct Checkpoint {
     pub dir: PathBuf,
     pub files: Vec<File>,
@@ -184,10 +203,9 @@ fn fp8_block(dir: &Path) -> Option<[usize; 2]> {
 
 impl Checkpoint {
     pub fn open(dir: &Path) -> io::Result<Checkpoint> {
-        let index = dir.join("model.safetensors.index.json");
         let mut shards: Vec<String> = Vec::new();
         let mut map = None;
-        if index.exists() {
+        if let Some(index) = index_of(dir) {
             let v = json::parse(&std::fs::read_to_string(&index).map_err(at(&index))?).map_err(|e| bad(&index, e))?;
             let mut m = Vec::new();
             for (name, f) in v.get("weight_map").and_then(Value::as_object).ok_or_else(|| bad(&index, "no weight_map"))? {
@@ -200,7 +218,7 @@ impl Checkpoint {
             }
             map = Some(m);
         } else {
-            shards.push("model.safetensors".into());
+            shards.push(ONE_FILE.iter().find(|n| dir.join(n).exists()).unwrap_or(&ONE_FILE[0]).to_string());
         }
         let mut c = Checkpoint { dir: dir.to_path_buf(), files: Vec::new(), index: map, fp8_block: fp8_block(dir), names: HashMap::new() };
         for s in shards {
@@ -367,6 +385,45 @@ mod tests {
         assert!(file([(0, 4), (5, 10)], 10).unwrap_err().to_string().contains("b's bytes at 5"));
         assert!(file([(0, 5), (4, 10)], 10).unwrap_err().to_string().contains("where the tensor before ends at 5"));
         assert!(file([(0, 4), (4, 10)], 12).unwrap_err().to_string().contains("2 bytes past its last tensor"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A consolidated checkpoint (Mistral's: `consolidated.safetensors.index.json` naming its shards `consolidated-NNNNN-of-MMMMM.safetensors`) is opened
+    /// by its index as transformers' is, every tensor of its shards read where it names it; one of a single `consolidated.safetensors` too; and where both
+    /// indexes are there, transformers' is the one read.
+    #[test]
+    fn a_consolidated_checkpoint_is_read_by_its_index() {
+        let dir = std::env::temp_dir().join(format!("glyd-gpu-st-consolidated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard = |name: &str, tensor: &str, v: u8| {
+            let h = format!(r#"{{"{tensor}":{{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}}}"#);
+            let mut b = (h.len() as u64).to_le_bytes().to_vec();
+            b.extend(h.as_bytes());
+            b.extend([v, v]);
+            std::fs::write(dir.join(name), b).unwrap();
+        };
+        shard("consolidated-00001-of-00002.safetensors", "layers.0.attention.wq.weight", 3);
+        shard("consolidated-00002-of-00002.safetensors", "output.weight", 5);
+        assert!(!holds_checkpoint(&dir) && Checkpoint::open(&dir).is_err(), "no index, no file of one checkpoint");
+        let index = r#"{"metadata": {"total_size": 4}, "weight_map": {"layers.0.attention.wq.weight": "consolidated-00001-of-00002.safetensors",
+            "output.weight": "consolidated-00002-of-00002.safetensors"}}"#;
+        std::fs::write(dir.join("consolidated.safetensors.index.json"), index).unwrap();
+        assert!(holds_checkpoint(&dir) && index_of(&dir) == Some(dir.join("consolidated.safetensors.index.json")));
+        let ck = Checkpoint::open(&dir).unwrap();
+        assert_eq!((ck.files.len(), ck.read("layers.0.attention.wq.weight").unwrap(), ck.read("output.weight").unwrap()), (2, vec![3, 3], vec![5, 5]));
+        // (transformers' index first, where both are there)
+        shard("model.safetensors", "lm_head.weight", 7);
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map": {"lm_head.weight": "model.safetensors"}}"#).unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        assert!(ck.get("lm_head.weight").is_some() && ck.get("output.weight").is_none());
+        // (a consolidated checkpoint of one file, no index)
+        for n in INDEX_NAMES.iter().chain(&["model.safetensors"]) {
+            std::fs::remove_file(dir.join(n)).unwrap();
+        }
+        shard("consolidated.safetensors", "tok_embeddings.weight", 9);
+        let ck = Checkpoint::open(&dir).unwrap();
+        assert_eq!(ck.read("tok_embeddings.weight").unwrap(), vec![9, 9]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

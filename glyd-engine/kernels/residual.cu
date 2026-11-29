@@ -12,6 +12,11 @@
 
 __device__ __forceinline__ float hc_sig(float x) { return 1.f / (1.f + expf(-x)); }
 
+#define HC_SINGLE 1   // a mixing kernel's `single`: the weight times the normed value rounded once (the release's fp32 arithmetic)
+#define HC_OUTSIDE 2  // and: the streams' weightless norm with its epsilon outside the root, 1 / (sqrt(mean x^2) + eps) (kind `StreamsP::eps_outside`)
+// The factor of the streams' weightless norm from the row's mean of squares: the epsilon inside the root, or outside it.
+__device__ __forceinline__ float hc_rs(float mean, float eps, int single) { return (single & HC_OUTSIDE) ? 1.f / (sqrtf(mean) + eps) : rsqrtf(mean + eps); }
+
 // ---- the streams -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 // x [n, ns, D] <- e [n, D] ns times: every stream starts as the token's embedding. Block (row, 256 columns).
 extern "C" __global__ void hc_streams(const bf16* e, bf16* x, int D, int ns) {
@@ -33,8 +38,10 @@ extern "C" __global__ void hc_tap(const bf16* x, bf16* out, int D, int ns, int a
 
 // ---- the mixing weights and the collapse -----------------------------------------------------------------------------------------------------------------------------------------------
 // The rest of a mixing kernel, once tot [HC_NP + 1] (the 24 projections' sums and the sum of squares of the row) is in shared memory: the weights, `iters` rounds of Sinkhorn-Knopp, the collapse and the norm. Called by a
-// block of 512 threads a row (hc_mix and hc_fin); pp [HC_NP] is shared memory too.
-__device__ __forceinline__ void hc_tail(const bf16* xr, const float* base, const float* scale, const bf16* nw, bf16* h, float* hcp, int t, int D, float eps, float hc_eps, int iters, float* tot, float* pp, int single) {
+// block of 512 threads a row (hc_mix and hc_fin); pp [HC_NP] is shared memory too. `apart` above 0: streams that do not mix (kind `StreamsP::apart`, its magnitude): the projection
+// has 2 HC_N rows (base 2 HC_N values, scale 2), post = apart sigmoid(w scale1 + base) + hc_eps, and comb is the identity with no round of Sinkhorn-Knopp, so hc_post adds post times
+// the block's output to each stream's own value.
+__device__ __forceinline__ void hc_tail(const bf16* xr, const float* base, const float* scale, const bf16* nw, bf16* h, float* hcp, int t, int D, float eps, float hc_eps, int iters, float* tot, float* pp, int single, float apart) {
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     const int K = HC_N * D;
     // The collapse's weights first (pre: all the layer's input needs); then warp 0 makes comb by Sinkhorn-Knopp while warps 1 on collapse the row and norm it, at once (the
@@ -43,27 +50,39 @@ __device__ __forceinline__ void hc_tail(const bf16* xr, const float* base, const
     float r[HC_N];
     if (tid < HC_N) {
         const int i = tid;
-        const float rs = rsqrtf(tot[HC_NP] / K + eps);
+        const float rs = hc_rs(tot[HC_NP] / K, eps, single);
         pp[i] = hc_sig(tot[i] * rs * scale[0] + base[i]) + hc_eps;
-        pp[HC_N + i] = 2.f * hc_sig(tot[HC_N + i] * rs * scale[1] + base[HC_N + i]);
-        float z[HC_N], mx = -INFINITY, sum = 0.f;
+        if (apart > 0.f) {
+            // (streams that keep apart: the output's weight the magnitude times the sigmoid, plus hc_eps; no mixing, each stream its own value alone. base holds
+            // 2 HC_N values and scale 2: nothing past them is read)
+            pp[HC_N + i] = apart * hc_sig(tot[HC_N + i] * rs * scale[1] + base[HC_N + i]) + hc_eps;
 #pragma unroll
-        for (int j = 0; j < HC_N; j++) {
-            z[j] = tot[2 * HC_N + HC_N * i + j] * rs * scale[2] + base[2 * HC_N + HC_N * i + j];
-            mx = fmaxf(mx, z[j]);
+            for (int j = 0; j < HC_N; j++) r[j] = j == i ? 1.f : 0.f;
+        } else {
+            pp[HC_N + i] = 2.f * hc_sig(tot[HC_N + i] * rs * scale[1] + base[HC_N + i]);
+            float z[HC_N], mx = -INFINITY, sum = 0.f;
+#pragma unroll
+            for (int j = 0; j < HC_N; j++) {
+                z[j] = tot[2 * HC_N + HC_N * i + j] * rs * scale[2] + base[2 * HC_N + HC_N * i + j];
+                mx = fmaxf(mx, z[j]);
+            }
+#pragma unroll
+            for (int j = 0; j < HC_N; j++) {
+                z[j] = expf(z[j] - mx);
+                sum += z[j];
+            }
+#pragma unroll
+            for (int j = 0; j < HC_N; j++) r[j] = z[j] / sum + hc_eps;
         }
-#pragma unroll
-        for (int j = 0; j < HC_N; j++) {
-            z[j] = expf(z[j] - mx);
-            sum += z[j];
-        }
-#pragma unroll
-        for (int j = 0; j < HC_N; j++) r[j] = z[j] / sum + hc_eps;
     }
     __syncthreads();
     if (w == 0) {
-        // (four threads, a row of comb each, in the order one thread took: a row's sums and a column's in order of index, every division by sum + hc_eps)
-        if (lane < HC_N) {
+        // (four threads, a row of comb each, in the order one thread took: a row's sums and a column's in order of index, every division by sum + hc_eps; streams that keep
+        // apart have no rounds: their rows are the identity's)
+        if (lane < HC_N && apart > 0.f) {
+#pragma unroll
+            for (int j = 0; j < HC_N; j++) pp[2 * HC_N + HC_N * lane + j] = r[j];
+        } else if (lane < HC_N) {
             const int rounds = iters > 0 ? iters : 1;
             for (int it = 0; it < rounds; it++) {
                 if (it > 0) {
@@ -125,7 +144,7 @@ __device__ __forceinline__ void hc_tail(const bf16* xr, const float* base, const
     for (int j = 0; j < HC_PER; j++) {
         const int d = u + j * NT;
         // (single: the weight times the normed value rounded once, the release's; else transformers', the normed value rounded first)
-        if (d < D) h[(size_t)t * D + d] = f2b(b2f(nw[d]) * (single ? cv[j] * rn : b2f(f2b(cv[j] * rn))));
+        if (d < D) h[(size_t)t * D + d] = f2b(b2f(nw[d]) * ((single & HC_SINGLE) ? cv[j] * rn : b2f(f2b(cv[j] * rn))));
     }
 }
 
@@ -136,7 +155,7 @@ __device__ __forceinline__ void hc_tail(const bf16* xr, const float* base, const
 // to bf16, times the weight, rounded again) into h [n, D]. A block a row, 512 threads; the projection is a thread's share of the 4D columns for all 24 rows at once. Streams whose 4D the bf16 projection's
 // blocks do not divide (src/dynamic/residual.rs `split`: the layer's shape, never the call's rows, so a row's sums are its own pass's); every other width, bf16 or fp32, takes hc_proj_* and hc_fin (another
 // order of the sums).
-extern "C" __global__ void __launch_bounds__(512) hc_mix(const bf16* x, const bf16* fn, const float* base, const float* scale, const bf16* nw, bf16* h, float* hcp, int D, float eps, float hc_eps, int iters, int single) {
+extern "C" __global__ void __launch_bounds__(512) hc_mix(const bf16* x, const bf16* fn, const float* base, const float* scale, const bf16* nw, bf16* h, float* hcp, int D, float eps, float hc_eps, int iters, int single, float apart) {
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nwarps = blockDim.x >> 5;
     const int K = HC_N * D;
     const bf16* xr = x + (size_t)t * K;
@@ -169,7 +188,7 @@ extern "C" __global__ void __launch_bounds__(512) hc_mix(const bf16* x, const bf
         tot[tid] = s;
     }
     __syncthreads();
-    hc_tail(xr, base, scale, nw, h, hcp, t, D, eps, hc_eps, iters, tot, pp, single);
+    hc_tail(xr, base, scale, nw, h, hcp, t, D, eps, hc_eps, iters, tot, pp, single, apart);
 }
 
 // A projection's two adjacent weights as floats, loaded as they are stored (fp32 pairs, or bf16 pairs in one word) and converted where they are multiplied.
@@ -228,7 +247,7 @@ extern "C" __global__ void __launch_bounds__(128) hc_proj_bf16(const bf16* x, co
 
 // The rest of hc_mix for rows whose partial sums hc_proj_* wrote (KS of them a row): arguments as hc_mix's. The parts are added by warps (`warps`: a warp a sum, its lanes a part apiece, then the warp's sum; an fp32
 // projection's 4D / 256 parts) or in order by one thread a sum. A block a row, 512 threads.
-extern "C" __global__ void __launch_bounds__(512) hc_fin(const bf16* x, const float* part, int KS, const float* base, const float* scale, const bf16* nw, bf16* h, float* hcp, int D, float eps, float hc_eps, int iters, int warps, int single) {
+extern "C" __global__ void __launch_bounds__(512) hc_fin(const bf16* x, const float* part, int KS, const float* base, const float* scale, const bf16* nw, bf16* h, float* hcp, int D, float eps, float hc_eps, int iters, int warps, int single, float apart) {
     const int t = blockIdx.x, tid = threadIdx.x;
     __shared__ float tot[HC_NP + 1];
     __shared__ float pp[HC_NP];
@@ -246,7 +265,7 @@ extern "C" __global__ void __launch_bounds__(512) hc_fin(const bf16* x, const fl
         tot[tid] = v;
     }
     __syncthreads();
-    hc_tail(x + (size_t)t * HC_N * D, base, scale, nw, h, hcp, t, D, eps, hc_eps, iters, tot, pp, single);
+    hc_tail(x + (size_t)t * HC_N * D, base, scale, nw, h, hcp, t, D, eps, hc_eps, iters, tot, pp, single, apart);
 }
 
 // x [n, 4, D] in place: stream i of a row from the block's output o [n, D] and the old streams, by post and comb (hcp [n, 24]'s, fp32). `bf16r`: as transformers computes it in bf16
@@ -297,7 +316,7 @@ extern "C" __global__ void __launch_bounds__(512) hc_head(const bf16* x, const f
         }
         __syncthreads();
         if (tid < HC_N) {
-            const float rs = rsqrtf(tot[HC_NP] / (HC_N * D) + eps);
+            const float rs = hc_rs(tot[HC_NP] / (HC_N * D), eps, single);
             pre[tid] = hc_sig(tot[tid] * rs * scale[0] + base[tid]) + hc_eps;
         }
         __syncthreads();
@@ -326,7 +345,7 @@ extern "C" __global__ void __launch_bounds__(512) hc_head(const bf16* x, const f
 #pragma unroll
     for (int j = 0; j < HC_PER; j++) {
         const int d = tid + j * blockDim.x;
-        if (d < D) out[(size_t)t * D + d] = f2b(b2f(nw[d]) * (single ? cv[j] * r : b2f(f2b(cv[j] * r))));
+        if (d < D) out[(size_t)t * D + d] = f2b(b2f(nw[d]) * ((single & HC_SINGLE) ? cv[j] * r : b2f(f2b(cv[j] * r))));
     }
 }
 

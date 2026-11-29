@@ -690,6 +690,7 @@ fn dump_case(root: &Path, c: &Case, f: &Fmt, h: &Host, t: usize, xr: &[f32], xe:
         Act::Relu2 => ("relu2", None),
         Act::Situ { .. } => ("situ", None),
         Act::SwiGluAfter { limit } => ("swiglu_after", Some(limit)),
+        Act::SwiGluOai { limit, .. } => ("swiglu_oai", limit),
     };
     let shared = c.shared.map_or("null".to_string(), |(i, gate)| format!("{{\"inter\":{i},\"gate\":{gate}}}"));
     let cfg = format!(
