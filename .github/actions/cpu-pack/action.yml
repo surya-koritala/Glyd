@@ -40,7 +40,7 @@ runs:
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
       with:
         toolchain: '1.98.1'
-    - name: Build glyd-engine and glyd-gpu (no CUDA kernels: the checks, the pack and the verify are the CPU's)
+    - name: "Build glyd-engine and glyd-gpu (no CUDA kernels: the checks, the pack and the verify are the CPU's)"
       shell: bash
       run: |
         cargo build --release -p glyd-engine --bin glyd-engine -p glyd-gpu --bin glyd-gpu

@@ -191,7 +191,7 @@ jobs:
           cp include/glyd.h LICENSE README.md "$DIR/"
           tar -czf "$DIR.tar.gz" "$DIR"
           (shasum -a 256 "$DIR.tar.gz" 2> /dev/null || sha256sum "$DIR.tar.gz") > "$DIR.tar.gz.sha256"
-      - name: The PyPI wheel (cargo xtask wheel: the glyd program as the wheel's one script, no Python code)
+      - name: "The PyPI wheel (cargo xtask wheel: the glyd program as the wheel's one script, no Python code)"
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           PLATFORM: ${{ matrix.wheel }}
