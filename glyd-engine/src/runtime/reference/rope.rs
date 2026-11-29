@@ -79,21 +79,35 @@ pub fn inv_freq(r: &Rope) -> (Vec<f32>, f32) {
 
 /// Rotates one head `x` (its first `r.dim` values) to position `pos`.
 pub fn apply(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: u32) {
-    turn(r, inv, af, x, pos, |v| v)
+    turn(r, inv, af, x, |_| pos, |v| v)
 }
 
 /// `apply` in bf16 arithmetic, as transformers' eager rope of bf16 tensors: cos and sin rounded to bf16, each product rounded and their
 /// sum rounded.
 pub fn apply_bf16(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: u32) {
-    turn(r, inv, af, x, pos, super::bf16)
+    turn(r, inv, af, x, |_| pos, super::bf16)
 }
 
-fn turn(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: u32, rd: impl Fn(f32) -> f32) {
+/// Rotates one head `x` to the three positions of M-RoPE (`pos`: the temporal one, the row's and the column's; `Rope::mrope`), each angle i by the one its
+/// section takes (`Rope::mrope_axis`), as transformers' `apply_interleaved_mrope` lays the angles out before their cos and sin (Qwen3-VL's rotary, which
+/// Cosmos3-Edge's text model keeps). A text token's three positions are one, and then this is `apply` at it.
+pub fn apply_mrope(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: [u32; 3]) {
+    turn(r, inv, af, x, |i| pos[r.mrope_axis(i)], |v| v)
+}
+
+/// `apply_mrope` in bf16 arithmetic, as `apply_bf16`.
+pub fn apply_mrope_bf16(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: [u32; 3]) {
+    turn(r, inv, af, x, |i| pos[r.mrope_axis(i)], super::bf16)
+}
+
+/// The rotation of a head, angle i at the position `pos(i)`.
+fn turn(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) -> u32, rd: impl Fn(f32) -> f32) {
     let half = r.dim / 2;
     let cs: Vec<(f32, f32)> = inv
         .iter()
-        .map(|&f| {
-            let a = pos as f32 * f;
+        .enumerate()
+        .map(|(i, &f)| {
+            let a = pos(i) as f32 * f;
             (rd(((a as f64).lcos() as f32) * af), rd(((a as f64).lsin() as f32) * af))
         })
         .collect();
@@ -142,6 +156,46 @@ mod tests {
         let (inv, _) = inv_freq(&r);
         assert_eq!((inv.len(), inv.iter().filter(|&&f| f != 0.0).count()), (8, 2));
         assert_eq!(inv[1], 1.0 / 1e6f32.lpowf(2.0 / 16.0));
+    }
+
+    /// M-RoPE whose three positions are one is the plain rotary over the whole head, bit for bit, in f32 and in bf16 arithmetic: Cosmos3-Edge's rotary
+    /// (base 1e8, heads of 128, sections 24, 20 and 20 interleaved) at every position of a text, a token's (p, p, p). Where the row's and the column's
+    /// positions differ from the temporal one (an image's token), the angles of their sections turn by them and the rest as the plain rotary at the
+    /// temporal one: the head differs from the plain rotary's on those angles' pairs alone, and is the plain rotary's on the others.
+    #[test]
+    fn mrope_of_one_position_is_the_plain_rotary() {
+        use crate::runtime::reference::bf16;
+        let r = Rope { mrope: Some([24, 20, 20]), ..Rope::plain(1e8, 128) };
+        let (inv, af) = inv_freq(&r);
+        assert_eq!(inv, inv_freq(&Rope::plain(1e8, 128)).0);
+        let x: Vec<f32> = (0..128).map(|i| bf16((i as f32 * 0.37).lsin() * 2.0)).collect();
+        for p in [0u32, 1, 2, 7, 100, 4095, 131_071] {
+            let (mut plain, mut m) = (x.clone(), x.clone());
+            apply(&r, &inv, af, &mut plain, p);
+            apply_mrope(&r, &inv, af, &mut m, [p; 3]);
+            assert_eq!(plain.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), m.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "f32 at {p}");
+            let (mut plain, mut m) = (x.clone(), x.clone());
+            apply_bf16(&r, &inv, af, &mut plain, p);
+            apply_mrope_bf16(&r, &inv, af, &mut m, [p; 3]);
+            assert_eq!(plain.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), m.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "bf16 at {p}");
+        }
+        // (an image's token: (5, 9, 2). Angles 1, 4, ..., 58 turn by the row, 2, 5, ..., 59 by the column, the rest by the temporal position)
+        let (mut plain, mut m) = (x.clone(), x.clone());
+        apply(&r, &inv, af, &mut plain, 5);
+        apply_mrope(&r, &inv, af, &mut m, [5, 9, 2]);
+        for i in 0..64 {
+            let axis = if i % 3 == 1 && i < 60 {
+                1
+            } else if i % 3 == 2 && i < 60 {
+                2
+            } else {
+                0
+            };
+            assert_eq!(r.mrope_axis(i), axis, "angle {i}");
+            let same = (plain[i], plain[i + 64]) == (m[i], m[i + 64]);
+            // (an angle of the row's or the column's differs where its turn is past f32's last place: every one of the faster ones)
+            assert!(if axis == 0 { same } else { !same || i >= 24 }, "angle {i}");
+        }
     }
 
     /// The bf16 form: each pair as bf16(bf16(a c) - bf16(b s)) and bf16(bf16(b c) + bf16(a s)) with bf16 cos and sin, by hand; and not the

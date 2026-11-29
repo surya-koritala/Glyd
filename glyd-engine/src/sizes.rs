@@ -143,7 +143,9 @@ impl Table {
         Table { rows }
     }
 
-    /// The Hub repo `remote`'s safetensors files by their headers, read by ranges on up to 16 connections and kept in the cache by repo and commit.
+    /// The Hub repo `remote`'s safetensors files by their headers, read by ranges on up to 16 connections and kept in the cache by repo and commit: those at
+    /// its top, and the shards in folders its root index names (`hub::shards`: Cosmos3-Edge's text model and generator in `transformer/`, its vision
+    /// encoder in `vision_encoder/`), every tensor of each.
     pub fn from_hub(hub: &hub::Hub, remote: &hub::Remote) -> Result<Table, String> {
         Table::from_hub_in(&crate::store::cache_root(), hub, remote)
     }
@@ -153,7 +155,8 @@ impl Table {
         if let Some(t) = Table::read(&file) {
             return Ok(t);
         }
-        let shards: Vec<&hub::Entry> = remote.files.iter().filter(|e| e.path.ends_with(".safetensors") && !e.path.contains('/')).collect();
+        let index = hub.folder_index(remote).map_err(|e| format!("{}: its index of shards: {e}", remote.repo))?;
+        let shards = hub::shards(remote, index.as_deref(), &|_| true).map_err(|e| e.to_string())?;
         if shards.is_empty() {
             return Err(format!("{} has no safetensors files", remote.repo));
         }
@@ -584,6 +587,70 @@ pub(crate) mod tests {
         let before = m.log.lock().unwrap().len();
         assert_eq!(Table::from_hub_in(&root, &h, &remote).unwrap(), t);
         assert_eq!(m.log.lock().unwrap().len(), before, "the second time is the cache's");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Hub repo whose root index names shards in its folders (Cosmos3-Edge's layout: the text model and the generator's tensors beside it in
+    /// `transformer/`, the vision encoder in `vision_encoder/`, a VAE in `vae/` that the index does not name; here under a plain dense model's names) is
+    /// sized from the headers of the shards the index names, every tensor of each (a tensor of a shard that the index does not name too), by ranges; the
+    /// VAE's file is not read. A download takes the shards that hold a tensor the description reads (`store::folder_shards`): the text model's, not the
+    /// vision encoder's, whose tower the description leaves; for a model no builder takes, every shard the index names. An index that names a shard out
+    /// of the repo, or one the Hub does not list, is refused.
+    #[test]
+    fn a_hub_repo_s_index_into_folders_is_followed() {
+        // (a plain dense model's config: its description reads `model.embed_tokens.weight` and its layers', and leaves `model.visual.`)
+        let config = r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 16, "vocab_size": 64, "max_position_embeddings": 128}"#
+            .to_string();
+        let text = safetensors(&[
+            ("model.embed_tokens.weight", "BF16", &[64, 32]),
+            ("model.layers.0.self_attn.q_proj.weight", "BF16", &[32, 32]),
+            ("model.layers.0.mlp_moe_gen.up_proj.weight", "BF16", &[48, 32]),
+        ]);
+        let vision = safetensors(&[("model.visual.post_layernorm.weight", "BF16", &[32])]);
+        let vae = safetensors(&[("decoder.conv_in.weight", "BF16", &[8, 8])]);
+        let index = serde_json::json!({"metadata": {"total_size": 1}, "weight_map": {
+            "model.embed_tokens.weight": "transformer/a-00001.safetensors", "model.layers.0.self_attn.q_proj.weight": "transformer/a-00001.safetensors",
+            "model.visual.post_layernorm.weight": "vision_encoder/model.safetensors"}});
+        let (m, h, dir) = crate::hub::tests::mock_with(vec![
+            ("config.json".into(), config.clone().into_bytes()),
+            ("model.safetensors.index.json".into(), index.to_string().into_bytes()),
+            ("transformer/a-00001.safetensors".into(), text),
+            ("vae/diffusion_pytorch_model.safetensors".into(), vae),
+            ("vision_encoder/model.safetensors".into(), vision),
+        ]);
+        let remote = h.list("org/model", "main").unwrap();
+        let root = std::env::temp_dir().join(format!("glyd-sizes-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let t = Table::from_hub_in(&root, &h, &remote).unwrap();
+        let names: Vec<&str> = t.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "model.embed_tokens.weight",
+                "model.layers.0.mlp_moe_gen.up_proj.weight",
+                "model.layers.0.self_attn.q_proj.weight",
+                "model.visual.post_layernorm.weight"
+            ]
+        );
+        let read: Vec<String> = m.log.lock().unwrap().iter().filter_map(|(p, r, _)| r.as_ref().and(p.strip_prefix("/store/").map(str::to_string))).collect();
+        assert!(read.iter().all(|p| !p.starts_with("vae/")) && read.iter().any(|p| p.starts_with("vision_encoder/")), "{read:?}");
+        // (the download: the small files at the top and the shard of the text model)
+        let index_text = h.folder_index(&remote).unwrap().expect("a root index into folders");
+        let folders = crate::store::folder_shards(&remote, &index_text, Some(&config)).unwrap();
+        let want: Vec<String> = crate::hub::wanted_reading(&remote, &folders).into_iter().map(|e| e.path).collect();
+        assert_eq!(want, ["config.json", "model.safetensors.index.json", "transformer/a-00001.safetensors"]);
+        let all: Vec<&str> =
+            crate::store::folder_shards(&remote, &index_text, Some("{\"model_type\": \"other\"}")).unwrap().iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(all, ["transformer/a-00001.safetensors", "vision_encoder/model.safetensors"]);
+        assert_eq!(crate::hub::wanted(&remote).into_iter().map(|e| e.path).collect::<Vec<_>>(), ["config.json", "model.safetensors.index.json"]);
+        // (an index out of the repo, and one naming a shard the Hub does not list)
+        for (shard, words) in [("../a.safetensors", "which is not a file under the repo"), ("transformer/b.safetensors", "which the Hub does not list")] {
+            let bad = serde_json::json!({"weight_map": {"x": shard}}).to_string();
+            let e = crate::hub::shards(&remote, Some(&bad), &|_| true).unwrap_err().to_string();
+            assert!(e.contains(words), "{shard}: {e}");
+        }
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&dir);
     }

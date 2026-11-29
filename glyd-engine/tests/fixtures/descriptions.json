@@ -175,6 +175,14 @@
     "plan": "d3757f57a63ea8bf",
     "family": "Layers"
   },
+  "headers/Cosmos3-Edge.json": {
+    "blocks": 56,
+    "tensors": 227,
+    "kinds": "94534317520be017",
+    "weights": "ef00a111f6d41bb1",
+    "plan": "0dca3f86e8f1245a",
+    "family": "Layers"
+  },
   "headers/DeepSeek-V4-Flash-0731.json": {
     "blocks": 86,
     "tensors": 72317,
@@ -295,6 +303,14 @@
     "plan": "b5b110dd47de47f5",
     "family": "MistralLarge"
   },
+  "headers/Muse-Glimmer-30B.json": {
+    "blocks": 104,
+    "tensors": 627,
+    "kinds": "f0c9e311d663ecee",
+    "weights": "efd3c9653534f7cc",
+    "plan": "60460eefb9c352e5",
+    "family": "Layers"
+  },
   "headers/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json": {
     "blocks": 52,
     "tensors": 6243,
@@ -318,6 +334,14 @@
     "weights": "8220db925f51857e",
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
+  },
+  "headers/flint.json": {
+    "blocks": 98,
+    "tensors": 36734,
+    "kinds": "38391a4fa74e8312",
+    "weights": "33823caf8e1f8dfe",
+    "plan": "fe242463b5f30e13",
+    "family": "Layers"
   },
   "headers/gemma-4-12B-it.json": {
     "blocks": 96,

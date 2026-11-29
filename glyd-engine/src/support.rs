@@ -70,6 +70,14 @@ pub enum Family {
     /// (`minimax_m3_vl`, whose text model names none): as released its products are FP8 with a byte's power-of-two scale a run of 32, its routed experts
     /// NVFP4 and its routers fp32, which the dense loader dequantises to bf16 as it reads them (each router rounded to bf16, as the release's serving
     /// code holds it by default: `experts::router_bf16`); its vision tower and its draft model (a checkpoint of its own beside the release's) are not read.
+    /// Muse Glimmer is one, by its wrapper's model type (`muse_glimmer`): Gemma's four norms times (1 + w), those after a part at an eps of their own, its
+    /// embedding normed with no weight, its attention's output gated a channel by a product of its own; its vision tower is not read. Flint is one:
+    /// Qwen3-style attention with a sink a head, windowed with the rotary or over the whole context with none, and experts by sigmoid scores with no choice
+    /// bias beside a shared expert added in full.
+    /// Cosmos3-Edge is one, by its wrapper's model type (`cosmos3_edge`), its text model alone: an MLP of relu(x)^2 with no gate and the M-RoPE of a text,
+    /// the plain rotary at a token's one position (a prompt with an image is refused: no tower is described); its checkpoint is in the shards its root
+    /// index names in folders of the repo, which the reader follows and of which a download takes those holding a tensor the description reads. Its
+    /// SigLIP-2 vision encoder and its diffusion generator are left by name.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
@@ -719,6 +727,16 @@ mod tests {
         let text = mm.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "m").unwrap(), Family::Layers);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "MiniMaxAI/MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash", l).is_ok()));
+        // (Muse Glimmer by its wrapper's model type, its text model's beside a vision tower: the same)
+        let mg: Value = json::parse(&fixture("headers/Muse-Glimmer-30B.json")).unwrap();
+        let text = mg.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "m").unwrap(), Family::Layers);
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "meta-models/Muse-Glimmer-30B", "Muse-Glimmer-30B", l).is_ok()));
+        // (Cosmos3-Edge by its wrapper's model type, its text model a type of its own: a family of described layers too)
+        let cosmos: Value = json::parse(&fixture("headers/Cosmos3-Edge.json")).unwrap();
+        let text = cosmos.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "c").unwrap(), Family::Layers);
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "nvidia/Cosmos3-Edge", "Cosmos3-Edge", l).is_ok()));
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();
         assert!(

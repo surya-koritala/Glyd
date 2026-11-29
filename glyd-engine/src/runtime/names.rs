@@ -75,6 +75,11 @@ pub const GEMMA: Convention = Convention {
 pub const MUSE: Convention =
     Convention { name: "Muse Spark", unread: &["model.audio_tower.", "model.vision_tower.", "model.vision_adapter.", "model.vision_projection."], ..HF };
 
+/// Muse Glimmer's: Hugging Face's under the wrapper's `model.language_model.`, with the vision tower, its adapter and its projection into the text model's
+/// width, which the text model does not run.
+pub const MUSE_GLIMMER: Convention =
+    Convention { name: "Muse Glimmer", unread: &["model.vision_tower.", "model.vision_adapter.", "model.vision_projection."], ..HF };
+
 /// MiMo V2's: Hugging Face's, with its audio encoder, the speech codes' embeddings and the vision tower, which the text model does not run. Its draft
 /// layers (`model.mtp.layers.`) are read as draft heads.
 pub const MIMO: Convention = Convention { name: "MiMo V2", unread: &["audio_encoder.", "speech_embeddings.", "visual."], ..HF };
@@ -136,6 +141,42 @@ pub const MISTRAL: Convention = Convention {
     head: "output.weight",
     extra: &[],
     unread: &["vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter.", "mtp_dspark."],
+};
+
+/// Cosmos3-Edge's (its unified checkpoint, whose root index names shards in the folders `transformer/` and `vision_encoder/`): no prefix, the embedding,
+/// the final norm and the head under Hugging Face's own names; a layer's attention under diffusers' names and its MLP of two products
+/// (`part::COSMOS_ATTN`, `part::COSMOS_MLP`). Left unread: the SigLIP-2 vision encoder and its projector into the text model's width, and the diffusion
+/// generator the text model's shards hold beside it: a layer's own norms and MLP (`*_moe_gen`), its attention's products and norms (`add_q_proj`,
+/// `add_k_proj`, `add_v_proj`, `to_add_out`, `norm_added_q`, `norm_added_k`) and its norm of the text's keys for its own attention
+/// (`k_norm_und_for_gen`, which the text model's attention does not run: `qk_norm_for_text` is false), and its projections in and out, time embedder and
+/// action projections.
+pub const COSMOS: Convention = Convention {
+    name: "Cosmos3-Edge",
+    layers: "layers.",
+    embed: "embed_tokens.weight",
+    final_norm: "norm.weight",
+    head: "lm_head.weight",
+    extra: &[],
+    unread: &[
+        "model.visual.",
+        "model.projector.",
+        "proj_in.",
+        "proj_out.",
+        "time_embedder.",
+        "action_proj_in.",
+        "action_proj_out.",
+        "action_modality_embed",
+        "*_moe_gen.weight",
+        "*.mlp_moe_gen.up_proj.weight",
+        "*.mlp_moe_gen.down_proj.weight",
+        "*.self_attn.add_q_proj.weight",
+        "*.self_attn.add_k_proj.weight",
+        "*.self_attn.add_v_proj.weight",
+        "*.self_attn.to_add_out.weight",
+        "*.self_attn.norm_added_q.weight",
+        "*.self_attn.norm_added_k.weight",
+        "*.self_attn.k_norm_und_for_gen.weight",
+    ],
 };
 
 /// Kimi-K3's (the `kimi_linear` text model under `language_model.`), with the depth mix's output roles.
@@ -222,8 +263,23 @@ pub mod part {
     pub const MLP: Roles =
         &[("norm_in", "post_attention_layernorm.weight"), ("gate", "mlp.gate_proj.weight"), ("up", "mlp.up_proj.weight"), ("down", "mlp.down_proj.weight")];
 
+    // ---- Cosmos3-Edge: a layer's attention under diffusers' names, its MLP of two products and no gate, with no prefix (`COSMOS`)
+    /// Attention: its input norm and the q, k, v and output products (`to_q`, `to_k`, `to_v`, `to_out`).
+    pub const COSMOS_ATTN: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("q", "self_attn.to_q.weight"),
+        ("k", "self_attn.to_k.weight"),
+        ("v", "self_attn.to_v.weight"),
+        ("o", "self_attn.to_out.weight"),
+    ];
+    /// The MLP of two products after the attention's norm: `up` (transformers' `fc1`), the activation, `down` (`fc2`).
+    pub const COSMOS_MLP: Roles = &[("norm_in", "post_attention_layernorm.weight"), ("up", "mlp.up_proj.weight"), ("down", "mlp.down_proj.weight")];
+
     // ---- Granite Swash: Llama-style names, and a learned sink a head beside the attention's matrices
     pub const GRANITE_SINKS: Roles = &[("sinks", "self_attn.sinks")];
+
+    // ---- Flint: Qwen3-MoE's names, the attention's learned sink a head under the release's name
+    pub const FLINT_SINKS: Roles = &[("sinks", "self_attn.softmax_offset")];
 
     // ---- MiMo V2: the query, key and value products one matrix, a sink a head where a layer sort has them, a tensor an expert's matrix
     /// Attention with its three products fused (`attention_projection_layout` "fused_qkv"): `qkv` is cut into the kind's `q`, `k` and `v` by the builder
@@ -283,6 +339,18 @@ pub mod part {
         ("shared_gate", "block_sparse_moe.shared_experts.gate_proj.weight"),
         ("shared_up", "block_sparse_moe.shared_experts.up_proj.weight"),
         ("shared_down", "block_sparse_moe.shared_experts.down_proj.weight"),
+    ];
+
+    // ---- Muse Glimmer: Gemma's four norms around Llama-style parts, and the attention's output gate its own product
+    /// Attention between its two norms, the gate's product (`g` [heads head_dim, hidden]) beside the queries'.
+    pub const GLIMMER_ATTN: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("g", "self_attn.gate_proj.weight"),
+        ("o", "self_attn.o_proj.weight"),
+        ("norm_out", "post_attention_layernorm.weight"),
     ];
 
     // ---- Domyn Edge: Llama-style parts under its own names, a norm after each part as well as before it

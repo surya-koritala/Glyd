@@ -6416,6 +6416,48 @@ mod tests {
     /// channels' last 6 values, fp32. The plain dense kind's own models keep their row. MiMo as released (its fused q-k-v matrices FP8 with block scales
     /// that start again at every shard, its experts packed 4-bit codes: forms the loader dequantises to bf16 and packs at the level) is sized at each
     /// level as the bf16 model its description makes, not at its files' bytes, and planned where a level's weights have room.
+    /// Cosmos3-Edge as released, by its recorded header (the 7.72 GB of tensors in the shards its root index names: 3.89 GB of the text model, 0.98 GB
+    /// of the vision encoder and its projector, 2.85 GB of the diffusion generator) is a family of described layers, sized from its description as the
+    /// text model it runs: 3,892,547,584 bytes of bf16, its 227 tensors' and no more, the tower and the generator held at no level. Its weights at
+    /// penguin, kestrel, linnet and wren: 2.63, 1.59, 1.35 and 1.10 GB; no state; a token's keys and values 28 layers of 8 heads of 128, 114,688 bytes
+    /// in bf16 (87,780 in the 12-bit pages). `fit` plans it at penguin, one user over 32,768 tokens (its keys and values 3.76 GB), on the 16 and 24 GB
+    /// cards, an L4 and an H100 alike; on a laptop's RTX 4060 of 8 GB at penguin too, over 29,518 tokens.
+    #[test]
+    fn cosmos3_edge_is_planned_from_its_description_not_its_files() {
+        use crate::weights::Layout;
+        let (text, table) = recorded_release("Cosmos3-Edge");
+        assert_eq!(crate::support::family(&text, "Cosmos3-Edge").unwrap(), crate::support::Family::Layers);
+        let d = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+        let names = d.names();
+        let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name)).map(|r| r.bytes).sum();
+        let tower: u64 = table.rows.iter().filter(|r| r.name.starts_with("model.visual.") || r.name.starts_with("model.projector.")).map(|r| r.bytes).sum();
+        assert_eq!((table.total_bytes(), read, tower), (7_717_999_456, 3_892_547_584, 978_685_408));
+        let by_level: Vec<(u64, u64, u64, [u64; 2])> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv = sizing::level_of(&args(&["run", "m"]), "m", "Cosmos3-Edge", l, &mc(&text), None, None, Some(LOSSY_CTX))
+                    .unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!(
+                    (lv.kind, lv.row.name, lv.draft, lv.experts.is_none(), lv.layers.as_ref().unwrap().low.layers.len()),
+                    (Kind::Qwen3, "described layers", None, true, 28)
+                );
+                (lv.weights, lv.bf16, lv.state, [lv.per[0], lv.per[1]])
+            })
+            .collect();
+        let per = [28 * 2 * 8 * 128 * 2, 87_780];
+        assert_eq!(by_level, [(2_627_545_418, read, 0, per), (1_588_784_092, read, 0, per), (1_345_514_460, read, 0, per), (1_102_244_828, read, 0, per)]);
+        let dir = model_dir("described", "Cosmos3-Edge", &text);
+        for (machine, context) in [("rtx4080s", 32_768), ("rtx4090", 32_768), ("l4", 32_768), ("h100", 32_768), ("rtx4060-laptop", 29_518)] {
+            let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap_or_else(|e| panic!("{machine}: {e:?}"));
+            let lp = p.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{machine}: no plan"));
+            assert_eq!(
+                (lp.level, lp.kind, lp.family, lp.users, lp.context, lp.weights, lp.bf16, lp.kv),
+                ("penguin", Kind::Qwen3, "described layers", 1, context, 2_627_545_418, read, context as u64 * 114_688),
+                "{machine}"
+            );
+        }
+    }
+
     #[test]
     fn a_described_family_is_sized_from_its_description() {
         use crate::weights::Layout;
@@ -6581,6 +6623,80 @@ mod tests {
         let dir = model_dir("described", "Mellum2.1-12B-A2.5B-Instruct", &text);
         let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "a100-80g"])).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan on an A100");
         assert!(p.level == "penguin" && p.kind == Kind::Qwen3 && p.experts.is_none(), "{p:?}");
+    }
+
+    /// Muse Glimmer as released (#549), by its recorded header: a family of the described layers, sized from its description at each level (its text model's
+    /// 55.7 GB of bf16; the release's files hold 59.6 GB, its vision tower among them, which the description leaves): penguin 38.5 GB, kestrel 24.4, linnet
+    /// 21.1, wren 17.8, its 52 layers on the dense engine, no experts, a ring a layer (its 13 layers over the whole context a token's 13,312 bytes, its 39
+    /// windowed ones a sequence's). `fit` plans it where a level's weights have room: on an A100 of 80 GB lossless, on an RTX 4090 at linnet; an RTX 4080 SUPER
+    /// holds no level (wren takes about 18.8 GiB at 4,096 tokens).
+    #[test]
+    fn muse_glimmer_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "Muse-Glimmer-30B";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let sizes: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv =
+                    sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16), (Kind::Qwen3, "described layers", 0, None, 55_709_561_856), "{l:?}");
+                assert_eq!(lv.layers.as_ref().unwrap().low.layers.len(), 52, "{l:?}");
+                assert!(lv.experts.is_none() && lv.per[0] == 13 * 2 * 2 * 128 * 2 && lv.rings[0] > 0, "{l:?}: {:?} {:?}", lv.per, lv.rings);
+                lv.weights
+            })
+            .collect();
+        assert_eq!((released, sizes), (59_553_253_376, vec![38_526_346_912, 24_416_284_052, 21_111_819_668, 17_807_355_284]));
+        let dir = model_dir("described", name, &text);
+        for (machine, want) in [("a100-80g", Some("penguin")), ("rtx4090", Some("linnet")), ("rtx4080s", None)] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
+            assert_eq!(chosen.map(|p| (p.level, p.kind, p.experts.is_none())), want.map(|l| (l, Kind::Qwen3, true)), "{machine}: {chosen:?}");
+        }
+        let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap().plan;
+        let wren = plan.options.iter().find(|o| o.level == "wren").unwrap();
+        assert!(wren.why.as_deref().is_some_and(|w| w.contains("takes about 18.8 GiB of GPU memory")), "{wren:?}");
+    }
+
+    /// Flint as released (#549), by its recorded header: a family of the described layers, sized from its description at each level (its 79.6 GB of bf16,
+    /// the release's files): penguin 53.7 GB, kestrel 32.5, linnet 27.5, wren 22.6, its 49 layers on the dense engine, 47 of them 256 experts of which a
+    /// token takes 6, a ring a layer (its 14 layers over the whole context a token's 28,672 bytes, its 35 windowed ones a sequence's). `fit` plans it where a
+    /// level's weights have room: on an A100 of 80 GB lossless with every expert on the GPU; on an RTX 4090 and an RTX 4080 SUPER at kestrel, its experts in
+    /// the computer's memory with places of them on the GPU.
+    #[test]
+    fn flint_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "flint";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let sizes: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv =
+                    sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16), (Kind::Qwen3, "described layers", 0, None, released), "{l:?}");
+                assert_eq!(lv.layers.as_ref().unwrap().low.layers.len(), 49, "{l:?}");
+                let c = lv.experts.as_ref().unwrap().as_ref().unwrap_or_else(|m| panic!("its experts at {l:?}: {m}"));
+                assert_eq!((c.experts, c.top_k, c.moe.iter().filter(|x| **x).count()), (256, 6, 47), "{l:?}");
+                assert!(lv.per[0] == 14 * 2 * 4 * 128 * 2 && lv.rings[0] > 0, "{l:?}: {:?} {:?}", lv.per, lv.rings);
+                lv.weights
+            })
+            .collect();
+        assert_eq!((released, sizes), (79_570_574_912, vec![53_726_286_331, 32_504_161_148, 27_534_107_516, 22_564_053_884]));
+        let dir = model_dir("described", name, &text);
+        for (machine, want, in_ram) in [("a100-80g", "penguin", false), ("rtx4090", "kestrel", true), ("rtx4080s", "kestrel", true)] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: no plan: {plan:?}"));
+            assert_eq!((p.level, p.kind, p.spread.is_none(), p.experts.is_some()), (want, Kind::Qwen3, true, in_ram), "{machine}: {p:?}");
+            if let Some(x) = &p.experts {
+                assert_eq!((x.layers, x.experts), (47, 256), "{machine}: {p:?}");
+            }
+        }
     }
 
     /// Both formats of the keys and values are lossless, so a plan takes the 12-bit pages GLYD_KV=lossless asks for only where they reserve no more than bf16

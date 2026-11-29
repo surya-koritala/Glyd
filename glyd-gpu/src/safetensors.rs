@@ -1,8 +1,9 @@
 //! safetensors files: an 8-byte little-endian length, a JSON header naming
 //! each tensor's dtype, shape and byte range in the data after it; and a
 //! checkpoint's directory of them (model.safetensors, or shards named by
-//! model.safetensors.index.json; a consolidated checkpoint's, Mistral's, by
-//! consolidated.safetensors.index.json). Every number taken from a file is checked
+//! model.safetensors.index.json, in the directory or in folders inside it; a
+//! consolidated checkpoint's, Mistral's, by consolidated.safetensors.index.json).
+//! Every number taken from a file is checked
 //! before it is used, and a file's tensors run back to back from its data's
 //! start to its end, as the safetensors library requires to read one. A matrix
 //! is read as bf16 words ([`Checkpoint::read_bf16`]): a BF16 tensor as it is, an
@@ -180,13 +181,41 @@ pub fn holds_checkpoint(dir: &Path) -> bool {
     index_of(dir).is_some() || ONE_FILE.iter().any(|n| dir.join(n).exists())
 }
 
+/// A shard's path as an index names it, where it is one under the checkpoint's directory: relative, every part of it a plain name (no empty part, no `.`
+/// or `..`, no root, backslash or drive). Transformers' shards are files of the directory itself; a release whose index points into folders of it names
+/// them by such paths (Cosmos3-Edge's root index, whose shards are `transformer/diffusion_pytorch_model-*.safetensors` and
+/// `vision_encoder/model.safetensors`). None for any other path.
+pub fn shard_path(f: &str) -> Option<&str> {
+    let plain = |p: &str| !p.is_empty() && p != "." && p != "..";
+    (!f.contains(['\\', ':']) && f.split('/').all(plain)).then_some(f)
+}
+
+/// The file of the shard `s` (a `shard_path`) of the checkpoint in `dir`, None where it is a folder's and not there (a download that leaves out the shards
+/// no tensor the model reads is in: `Checkpoint::absent`). A folder's shard must be in a folder inside `dir` once links are followed: a folder that is a
+/// link out of the directory is refused. The file itself may be a link, as every file of the Hub's cache is (a link to its blob).
+fn shard_file(dir: &Path, s: &str) -> io::Result<Option<PathBuf>> {
+    let file = dir.join(s);
+    let Some((folder, _)) = s.rsplit_once('/') else { return Ok(Some(file)) };
+    if !file.exists() {
+        return Ok(None);
+    }
+    let (inside, root) = (dir.join(folder).canonicalize().map_err(at(&dir.join(folder)))?, dir.canonicalize().map_err(at(dir))?);
+    if !inside.starts_with(&root) {
+        return Err(bad(&file, format!("a shard in the folder {folder}, which is {} and not inside the checkpoint's directory", inside.display())));
+    }
+    Ok(Some(file))
+}
+
 /// A checkpoint's safetensors: model.safetensors, or the shards
-/// model.safetensors.index.json names (each a file of the directory); a consolidated one's (`INDEX_NAMES`, `ONE_FILE`) where there is no other.
+/// model.safetensors.index.json names (each a file of the directory, or of a folder inside it: `shard_path`); a consolidated one's (`INDEX_NAMES`,
+/// `ONE_FILE`) where there is no other.
 pub struct Checkpoint {
     pub dir: PathBuf,
     pub files: Vec<File>,
     /// The index's weight_map, where there are shards: each tensor's name and its shard's.
     pub index: Option<Vec<(String, String)>>,
+    /// The shards the index names in a folder that are not in the directory (`shard_file`): their tensors are not the checkpoint's here.
+    pub absent: Vec<String>,
     /// config.json's `quantization_config.weight_block_size`, where it gives one: the rows and columns of a block of an FP8 matrix's scales.
     pub fp8_block: Option<[usize; 2]>,
     names: HashMap<String, (usize, usize)>,
@@ -209,8 +238,10 @@ impl Checkpoint {
             let v = json::parse(&std::fs::read_to_string(&index).map_err(at(&index))?).map_err(|e| bad(&index, e))?;
             let mut m = Vec::new();
             for (name, f) in v.get("weight_map").and_then(Value::as_object).ok_or_else(|| bad(&index, "no weight_map"))? {
-                let f =
-                    f.as_str().filter(|f| !f.is_empty() && !f.contains('/') && *f != "..").ok_or_else(|| bad(&index, "a shard not a file of its directory"))?;
+                let f = f
+                    .as_str()
+                    .and_then(shard_path)
+                    .ok_or_else(|| bad(&index, format!("{name}'s shard {}, which is not a file under its directory", json::to_compact(f))))?;
                 if !shards.iter().any(|s| s == f) {
                     shards.push(f.to_string());
                 }
@@ -220,9 +251,13 @@ impl Checkpoint {
         } else {
             shards.push(ONE_FILE.iter().find(|n| dir.join(n).exists()).unwrap_or(&ONE_FILE[0]).to_string());
         }
-        let mut c = Checkpoint { dir: dir.to_path_buf(), files: Vec::new(), index: map, fp8_block: fp8_block(dir), names: HashMap::new() };
+        let mut c = Checkpoint { dir: dir.to_path_buf(), files: Vec::new(), index: map, absent: Vec::new(), fp8_block: fp8_block(dir), names: HashMap::new() };
         for s in shards {
-            let f = File::open(&dir.join(&s))?;
+            let Some(path) = shard_file(dir, &s)? else {
+                c.absent.push(s);
+                continue;
+            };
+            let f = File::open(&path)?;
             for (j, (name, _)) in f.tensors.iter().enumerate() {
                 if c.names.insert(name.clone(), (c.files.len(), j)).is_some() {
                     return Err(bad(&f.path, format!("{name}, in two of the shards")));
@@ -241,7 +276,7 @@ impl Checkpoint {
 
     /// Tensor `name`'s bytes.
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
-        let (f, t) = self.get(name).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{}: no tensor {name}", self.dir.display())))?;
+        let (f, t) = self.get(name).ok_or_else(|| self.missing(name))?;
         f.read(t)
     }
 
@@ -250,8 +285,11 @@ impl Checkpoint {
         self.files.iter().flat_map(|f| f.tensors.iter().map(|(n, _)| n.as_str()))
     }
 
+    /// No tensor `name`: where the index names it in a shard that is not in the directory (`absent`), that shard is said.
     fn missing(&self, name: &str) -> io::Error {
-        io::Error::new(io::ErrorKind::NotFound, format!("{}: no tensor {name}", self.dir.display()))
+        let shard = self.index.as_ref().and_then(|m| m.iter().find(|(n, _)| n == name)).map(|(_, s)| s).filter(|s| self.absent.contains(s));
+        let why = shard.map_or(String::new(), |s| format!(" (the index names its shard {s}, which is not in the directory)"));
+        io::Error::new(io::ErrorKind::NotFound, format!("{}: no tensor {name}{why}", self.dir.display()))
     }
 
     /// An F8_E4M3 matrix `name` (`t` its info): its blocks, and its scales' tensor `NAME_scale_inv` (so `X.weight`'s are `X.weight_scale_inv`), checked to be F32 of the grid the blocks make.
@@ -425,6 +463,87 @@ mod tests {
         let ck = Checkpoint::open(&dir).unwrap();
         assert_eq!(ck.read("tok_embeddings.weight").unwrap(), vec![9, 9]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An index whose shards are in folders of the directory (Cosmos3-Edge's: `transformer/...` and `vision_encoder/...`) is followed into them: every
+    /// tensor of each shard it names is read, those of a shard the index does not list too (the release's generator's, beside the text model's). A shard
+    /// of a folder that is not there is left out and named where a tensor of it is asked for; a path that leaves the directory is refused, by its words
+    /// (`..`, a root, an empty part, a backslash or a drive) or by a folder linked out of it, while a folder linked inside it and a shard that is a link
+    /// to a file elsewhere (the Hub's cache's blobs) are read.
+    #[test]
+    fn an_index_into_folders_is_read_inside_the_directory() {
+        let base = std::env::temp_dir().join(format!("glyd-gpu-st-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, outside) = (base.join("model"), base.join("outside"));
+        let shard = |path: &Path, tensors: &[(&str, u8)]| {
+            let mut h = String::from("{");
+            for (i, (t, _)) in tensors.iter().enumerate() {
+                h.push_str(&format!(r#"{}"{t}":{{"dtype":"U8","shape":[2],"data_offsets":[{},{}]}}"#, if i > 0 { "," } else { "" }, 2 * i, 2 * i + 2));
+            }
+            h.push('}');
+            let mut b = (h.len() as u64).to_le_bytes().to_vec();
+            b.extend(h.as_bytes());
+            tensors.iter().for_each(|(_, v)| b.extend([*v, *v]));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b).unwrap();
+        };
+        let index = |map: &[(&str, &str)]| {
+            let m: Vec<String> = map.iter().map(|(t, s)| format!("\"{t}\": \"{}\"", s.replace('\\', "\\\\"))).collect();
+            std::fs::write(dir.join("model.safetensors.index.json"), format!(r#"{{"weight_map": {{{}}}}}"#, m.join(", "))).unwrap();
+        };
+        shard(&dir.join("transformer/a-00001.safetensors"), &[("layers.0.self_attn.to_q.weight", 3), ("layers.0.mlp_moe_gen.up_proj.weight", 4)]);
+        shard(&dir.join("vision_encoder/model.safetensors"), &[("model.visual.post_layernorm.weight", 5)]);
+        index(&[
+            ("layers.0.self_attn.to_q.weight", "transformer/a-00001.safetensors"),
+            ("model.visual.post_layernorm.weight", "vision_encoder/model.safetensors"),
+        ]);
+        let ck = Checkpoint::open(&dir).unwrap();
+        assert_eq!(
+            (ck.files.len(), ck.read("layers.0.self_attn.to_q.weight").unwrap(), ck.read("model.visual.post_layernorm.weight").unwrap()),
+            (2, vec![3, 3], vec![5, 5])
+        );
+        assert_eq!((ck.read("layers.0.mlp_moe_gen.up_proj.weight").unwrap(), ck.absent.len()), (vec![4, 4], 0));
+        // (a folder's shard not downloaded: left out, and named where its tensor is asked for)
+        std::fs::remove_dir_all(dir.join("vision_encoder")).unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        assert_eq!((ck.files.len(), &ck.absent[..]), (1, &["vision_encoder/model.safetensors".to_string()][..]));
+        let e = ck.read("model.visual.post_layernorm.weight").unwrap_err().to_string();
+        assert!(e.contains("no tensor model.visual.post_layernorm.weight (the index names its shard vision_encoder/model.safetensors, which is not in"), "{e}");
+        // (a shard of the directory itself is not left out where it is missing: the checkpoint does not open)
+        index(&[("layers.0.self_attn.to_q.weight", "transformer/a-00001.safetensors"), ("lm_head.weight", "model-00002.safetensors")]);
+        assert!(Checkpoint::open(&dir).is_err());
+        // (paths that leave the directory, by their words)
+        for p in [
+            "../a.safetensors",
+            "/a.safetensors",
+            "transformer/../../a.safetensors",
+            "transformer//a.safetensors",
+            "./a.safetensors",
+            "a\\b.safetensors",
+            "C:a.safetensors",
+            "",
+        ] {
+            index(&[("x", p)]);
+            let e = Checkpoint::open(&dir).err().unwrap_or_else(|| panic!("{p:?} opened")).to_string();
+            assert!(e.contains("which is not a file under its directory"), "{p:?}: {e}");
+            assert!(shard_path(p).is_none(), "{p:?}");
+        }
+        #[cfg(unix)]
+        {
+            // (a folder linked out of the directory is refused; one linked inside it, and a shard that is a link to a file elsewhere, are read)
+            shard(&outside.join("s.safetensors"), &[("layers.1.self_attn.to_k.weight", 6)]);
+            std::os::unix::fs::symlink(&outside, dir.join("linked")).unwrap();
+            index(&[("layers.1.self_attn.to_k.weight", "linked/s.safetensors")]);
+            let e = Checkpoint::open(&dir).err().expect("a folder linked out of the directory").to_string();
+            assert!(e.contains("not inside the checkpoint's directory"), "{e}");
+            std::os::unix::fs::symlink(dir.join("transformer"), dir.join("inner")).unwrap();
+            std::os::unix::fs::symlink(outside.join("s.safetensors"), dir.join("transformer/blob.safetensors")).unwrap();
+            index(&[("layers.0.self_attn.to_q.weight", "inner/a-00001.safetensors"), ("layers.1.self_attn.to_k.weight", "transformer/blob.safetensors")]);
+            let ck = Checkpoint::open(&dir).unwrap();
+            assert_eq!((ck.read("layers.0.self_attn.to_q.weight").unwrap(), ck.read("layers.1.self_attn.to_k.weight").unwrap()), (vec![3, 3], vec![6, 6]));
+        }
+        let _ = outside;
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// An expert's rows of a tensor of experts stacked [experts, rows, cols] are its range of the file, read alone: expert 1's rows of a [3, 2, 4] bf16
