@@ -230,6 +230,10 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 /// Qwen3.5 layout's norm operations), an MLP the gpt-oss SwiGLU (its two products with `Op::GatedAct` between them), and an attention sparse by the indexer
 /// that keeps blocks by their best key, a choice a key-value head (MiniMax's: the index queries and a key a token one product, `Op::IdxMean` over pools of
 /// one token, `Op::IdxPick` of `IdxKeys::BlockMax`, and the attention over the pick's masks, `AttnOp::kept`). A
+/// sandwich's norms may be of their own (Muse Glimmer's: every block's norm times (1 + its weight), the norms after a block at an eps of theirs, the final
+/// norm times its weight): each block's output is then normed in place by its own operation (`Op::RmsNorm`) and added by the pre-norm residual's
+/// (`Op::NormAdd`); the embedding normed with no weight (its rows normed in place before the first block's norm); and an attention's output gated by a value a
+/// channel of its own product (its matrix stacked after q, k and v). A
 /// kind this lowering does not take (a bias, a rope with scaling, a norm or activation of another kind) is refused, named.
 pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     super::split::runs(d)?;
@@ -243,18 +247,36 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     let eps = m.blocks[0].norm_in.eps;
     // (the blocks' norms and the final one times (1 + w), every one of a model or none: MiniMax's, the Qwen3.5 layout's norm kernels)
     let plus1 = m.final_norm.weight == NormWeight::PlusOne;
-    let plain = |n: &crate::runtime::kinds::Norm, at: &str| -> Result<()> {
-        if n.kind != NormKind::Rms || n.weight != if plus1 { NormWeight::PlusOne } else { NormWeight::Plain } || n.eps != eps {
+    // (a norm after each block as well as before it: the sandwich residual, every layer's or none's)
+    let sandwich = m.blocks[0].norm_out.is_some();
+    // (a sandwich whose norms after a block have an eps of their own, or whose blocks' norms are all times (1 + w), the final norm times its weight or
+    // (1 + it) either way: Muse Glimmer's. Each block's output is normed by an operation of its own at its norm's eps (`Op::RmsNorm`), then added by the
+    // pre-norm residual's (`Op::NormAdd`), where the sandwich's one operation norms both at the model's eps, times a plain weight (`Op::AddNorm`))
+    let post_eps = m.blocks[0].norm_out.map_or(eps, |n| n.eps);
+    let own_post = sandwich && (m.blocks[0].norm_in.weight == NormWeight::PlusOne || post_eps != eps);
+    // (whether the blocks' norms are times (1 + w): the final norm's weight says, but in a sandwich of norms of their own, the blocks' own)
+    let bplus1 = if own_post { m.blocks[0].norm_in.weight == NormWeight::PlusOne } else { plus1 };
+    let plain = |n: &crate::runtime::kinds::Norm, at: &str, e: f32| -> Result<()> {
+        if n.kind != NormKind::Rms || n.weight != if bplus1 { NormWeight::PlusOne } else { NormWeight::Plain } || n.eps != e {
             return err(format!(
-                "{what}: {at}'s norm is {n:?}, where the executor's takes an RMS norm times its weight, or every norm of a model times (1 + its weight), eps {eps}"
+                "{what}: {at}'s norm is {n:?}, where the executor's takes an RMS norm times its weight, or every norm of a model times (1 + its weight), eps {e}"
             ));
         }
         Ok(())
     };
-    let nw = if plus1 { NormW::PlusOne } else { NormW::Plain };
-    plain(&m.final_norm, "the final norm")?;
-    if m.embed.norm.is_some() || m.embed.streams != 1 || m.embed.per_layer.is_some() {
-        return err(format!("{what}: an embedding of {:?}, where the executor's reads the rows as they are, or times a scale", m.embed));
+    let nw = if bplus1 { NormW::PlusOne } else { NormW::Plain };
+    match own_post {
+        false => plain(&m.final_norm, "the final norm", eps)?,
+        true if m.final_norm.kind != NormKind::Rms || !matches!(m.final_norm.weight, NormWeight::Plain | NormWeight::PlusOne) || m.final_norm.eps != eps => {
+            return err(format!("{what}: the final norm is {:?}, where the executor's is an RMS norm times its weight or (1 + it), eps {eps}", m.final_norm));
+        }
+        true => {}
+    }
+    // (an embedding normed with no weight before the first block's norm, Muse Glimmer's: the first operation norms its rows in place, and the first layer's
+    // own first operation is that block's norm)
+    let embed_norm = m.embed.norm.filter(|n| n.kind == NormKind::Rms && n.weight == NormWeight::None && m.embed.scale == 1.0).map(|n| n.eps);
+    if m.embed.norm.is_some() != embed_norm.is_some() || m.embed.streams != 1 || m.embed.per_layer.is_some() {
+        return err(format!("{what}: an embedding of {:?}, where the executor's reads the rows as they are, times a scale, or normed with no weight", m.embed));
     }
     if m.head.collapse != Collapse::None {
         return err(format!("{what}: a head of {:?}, where the executor's is the product, then its scale and its cap", m.head));
@@ -279,9 +301,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     let mut n_moe = 0usize;
     // (a short convolution's state a sequence, a layer: `Op::ShortConv`)
     let mut states: Vec<usize> = Vec::new();
-    // (a norm after each block as well as before it: the sandwich residual, every layer's or none's)
-    let sandwich = m.blocks[0].norm_out.is_some();
-    if plus1 && (sandwich || m.embed.scale != 1.0 || !matches!(m.blocks[0].residual, Residual::Add)) {
+    if (plus1 && !own_post && sandwich) || (bplus1 && (m.embed.scale != 1.0 || !matches!(m.blocks[0].residual, Residual::Add))) {
         return err(format!(
             "{what}: norms times (1 + their weight) with a norm after each block, a scaled add or a scaled embedding: the executor's are a plain add's alone"
         ));
@@ -306,13 +326,21 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             Some((alpha, beta))
         }
     };
-    // (the first operation: the embedding's rows times its scale where it has one, and the first block's norm)
-    let begin = |norm: usize| {
-        if m.embed.scale == 1.0 {
-            Op::RmsNorm { x: Slot::X, w: norm, y: Slot::H, weight: nw, eps }
-        } else {
-            Op::EmbedNorm { scale: bf16_round(m.embed.scale), norm }
+    // (an embedding normed with no weight: its norm's weight, a small tensor of ones the hidden width)
+    let embed_ones = embed_norm.map(|e| {
+        let at = name(&mut small, String::new());
+        forms.push((at, SmallForm::Ones(m.hidden)));
+        (at, e)
+    });
+    // (the first operation: the embedding's rows times its scale where it has one, and the first block's norm; where the embedding is normed with no weight,
+    // its rows normed in place, and the first block's norm the first layer's first operation, in `layer`)
+    let begin = |norm: usize, layer: &mut Vec<Op>| match embed_ones {
+        Some((ones, e)) => {
+            layer.push(Op::RmsNorm { x: Slot::X, w: norm, y: Slot::H, weight: nw, eps });
+            Op::RmsNorm { x: Slot::X, w: ones, y: Slot::X, weight: NormW::Plain, eps: e }
         }
+        None if m.embed.scale == 1.0 => Op::RmsNorm { x: Slot::X, w: norm, y: Slot::H, weight: nw, eps },
+        None => Op::EmbedNorm { scale: bf16_round(m.embed.scale), norm },
     };
     for l in 0..layers {
         let (ab, fb) = (&m.blocks[2 * l], &m.blocks[2 * l + 1]);
@@ -340,9 +368,9 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             }
         };
         for b in [ab, fb] {
-            plain(&b.norm_in, &format!("layer {l}"))?;
+            plain(&b.norm_in, &format!("layer {l}"), eps)?;
             if let Some(n) = &b.norm_out {
-                plain(n, &format!("layer {l}'s norm after a block"))?;
+                plain(n, &format!("layer {l}'s norm after a block"), post_eps)?;
             }
             if b.norm_out.is_some() != sandwich || b.residual != m.blocks[0].residual || (sandwich && scaled.is_some()) {
                 return err(format!(
@@ -440,6 +468,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             // (a gate of one value a head, LFM's: its matrix's rows, one a query head, stacked after q, k and v, the product's rows then padded with zero rows to
             // rows the library packs; the attention reads its rows that far apart)
             let head_gate = a.gate.is_some_and(|g| g.from == crate::runtime::kinds::GateFrom::Head);
+            // (a gate of a value a channel, its own product (Muse Glimmer's): its matrix's rows stacked after q, k and v, where the attention reads them)
+            let own_gate = a.gate.is_some_and(|g| g.from == crate::runtime::kinds::GateFrom::Own);
             // (q, k and v cut from one stored matrix's rows, MiMo's fused one: the matrix as stored, which the attention reads by its shards)
             let fused = match (role(ar, "q"), role(ar, "k"), role(ar, "v")) {
                 (Some(Source::RowsOf(w, q)), Some(Source::RowsOf(wk, k)), Some(Source::RowsOf(wv, v))) if w == wk && w == wv => Some((w, [q, k, v])),
@@ -475,6 +505,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                     attn = attn.sharded(shards).map_err(|e| e.context(&format!("{what}: layer {l}")))?;
                     it
                 }
+                (None, false) if own_gate => item(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?, one(ar, "g")?], &shape)?,
                 (None, false) => item(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?], &shape)?,
                 (None, true) => padded(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?, one(ar, "g")?], &shape, 64)?,
             };
@@ -584,8 +615,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 vec![Op::GateUpSilu { w: mlp_w, inter }, Op::Linear { w: mlp_w + 1, x: Slot::M, y, name: "MLP: down product" }]
             }
         };
-        let mut layer = Vec::with_capacity(8);
-        if sandwich {
+        let mut layer = Vec::with_capacity(10);
+        if sandwich && !own_post {
             // (each block's output normed, then added; the add leaves the next block's input normed in H: the next layer's, or the final norm's on the last)
             let (post_attn, post_mlp) = (name(&mut small, one(ar, "norm_out")?), name(&mut small, one(fr, "norm_out")?));
             let next = if l + 1 < layers {
@@ -594,7 +625,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 *final_at.insert(name(&mut small, d.final_norm.clone()))
             };
             if l == 0 {
-                first = Some(begin(norm_in));
+                first = Some(begin(norm_in, &mut layer));
             }
             layer.extend(mixer);
             layer.push(Op::AddNorm { y: Slot::O, post: post_attn, scalar: None, next: post });
@@ -607,7 +638,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         if let Some((alpha, beta)) = gate {
             // (each block: its norm of the residual, its body into O, the residual plus the scale times O; the final norm after the last, into H for the head)
             match l {
-                0 => first = Some(begin(norm_in)),
+                0 => first = Some(begin(norm_in, &mut layer)),
                 _ => layer.push(Op::RmsNorm { x: Slot::X, w: norm_in, y: Slot::H, weight: NormW::Plain, eps }),
             }
             layer.extend(mixer);
@@ -622,13 +653,24 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             (proj_w, q_w, att_w, inter_w) = (proj_w.max(stride), q_w.max(heads_w), att_w.max(out_w), inter_w.max(inter));
             continue;
         }
+        // (in a sandwich of norms of their own, each block's output normed in place at its norm's eps before the add: `own_post`)
+        let outs = match own_post {
+            true => Some((name(&mut small, one(ar, "norm_out")?), name(&mut small, one(fr, "norm_out")?))),
+            false => None,
+        };
         match l {
-            0 => first = Some(begin(norm_in)),
-            _ => layer.push(Op::NormAdd { y: Slot::D, w: norm_in, plus1 }),
+            0 => first = Some(begin(norm_in, &mut layer)),
+            _ => layer.push(Op::NormAdd { y: Slot::D, w: norm_in, plus1: bplus1 }),
         }
         layer.extend(mixer);
-        layer.push(Op::NormAdd { y: Slot::O, w: post, plus1 });
+        if let Some((post_attn, _)) = outs {
+            layer.push(Op::RmsNorm { x: Slot::O, w: post_attn, y: Slot::O, weight: nw, eps: post_eps });
+        }
+        layer.push(Op::NormAdd { y: Slot::O, w: post, plus1: bplus1 });
         layer.extend(feed(Slot::D));
+        if let Some((_, post_mlp)) = outs {
+            layer.push(Op::RmsNorm { x: Slot::D, w: post_mlp, y: Slot::D, weight: nw, eps: post_eps });
+        }
         ops.push(layer);
         (proj_w, q_w, att_w, inter_w) = (proj_w.max(stride), q_w.max(heads_w), att_w.max(out_w), inter_w.max(inter));
     }
@@ -682,7 +724,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         layers: ops,
         states,
         // (the sandwich residual's last add leaves the final norm's output in H, which the head reads)
-        final_norm: (!sandwich && scaled.is_none()).then_some((final_norm, Slot::D, plus1)),
+        final_norm: ((!sandwich || own_post) && scaled.is_none()).then_some((final_norm, Slot::D, plus1)),
         decoded: true,
         skinny: false,
         embed,
@@ -4202,6 +4244,49 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
+    /// Flint's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering
+    /// names every one of them, a matrix's member, a small tensor or its blocks of experts'; a ring a layer, the middle two a window of 8 with the rotary and the
+    /// others with no positions; a sink a head on every layer; the first layer's feed-forward the gated MLP, the others' the experts by sigmoid scores with no
+    /// choice bias beside an ungated shared expert twice their width; and it is a family the description is the whole of.
+    #[test]
+    fn the_random_flint_lowers_with_every_tensor_named() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/flint_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        // (the experts' tensors are their blocks', read apart: `experts::of_layers`)
+        let blocks: Vec<_> = super::super::experts::of_layers(&kinds, (0, 4), 2).collect();
+        let experts: std::collections::BTreeSet<String> = blocks.iter().flat_map(|(_, _, roles)| roles.iter().flat_map(|(_, s)| s.names())).collect();
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().chain(experts).collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.states.is_empty(), d.lm == d.embed + 1, d.final_norm.is_some()), (4, true, true, true));
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 2, 0), (128, 2, 8), (128, 2, 8), (128, 2, 0)]);
+        let attn: Vec<(bool, bool)> = d
+            .layers
+            .iter()
+            .map(|ops| ops.iter().find_map(|o| if let Op::Attn(a) = o { Some((a.rope.is_some(), a.sinks.is_some())) } else { None }).unwrap())
+            .collect();
+        assert_eq!(attn, [(false, true), (true, true), (true, true), (false, true)]);
+        let moe: Vec<bool> = d.layers.iter().map(|ops| ops.iter().any(|o| matches!(o, Op::Moe(_)))).collect();
+        assert_eq!(moe, [false, true, true, true]);
+        // (each block of experts as the kernels take it: the router's sigmoid scores, no choice bias, the best 2 of 8 renormalised, a shared expert of 256)
+        for (ix, m, _) in &blocks {
+            let (c, own) = super::super::experts::cfg_shared(m, 512, 128).unwrap_or_else(|e| panic!("{ix:?}: {}", e.msg));
+            assert!(own.is_none() && !m.router.bias && !m.shared_gate && m.shared.is_some(), "{ix:?}");
+            assert_eq!((c.experts, c.router.top_k, c.router.renorm, c.router.scoring), (8, 2, true, crate::moe::Scoring::Sigmoid), "{ix:?}");
+        }
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
     /// MiniMax's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering
     /// names every one of them, a matrix's member or a small tensor. Every norm is times (1 + its weight): the first operation's, each layer's two, the q and k
     /// norms', the final one's. A sparse layer is the index product (its queries' rows, then the key's), the indexer's queries and a key a token (`Op::IdxMean`
@@ -4518,6 +4603,59 @@ mod tests {
         odd.desc.blocks[3].norm_out = None;
         let e = dense(&odd, vec![2], 4096).unwrap_err().msg;
         assert!(e.contains("layer 1") && e.contains("norm after it"), "{e}");
+    }
+
+    /// Muse Glimmer's small model (the logits checks' random one) lowers by the plain dense lowering with norms of their own: the embedding's rows normed in
+    /// place with no weight (the first operation, a weight of ones the hidden width), the first layer's own first operation its first norm; each block's output
+    /// normed in place at the norms' after a block eps (1e-8) times (1 + w), then added by the pre-norm residual's (1 + w) norm (`Op::NormAdd`), no
+    /// `Op::AddNorm`; the final norm times its plain weight on the last rows, after the last block's output; the attention's gate stacked after q, k and v, and
+    /// its queries and keys normed with no weight; a rotary on the windowed layers alone; the logits times 0.707, capped at 2. Every tensor is named.
+    #[test]
+    fn muse_glimmer_lowers_with_its_norms_of_their_own() {
+        use super::super::attn::QkNorm;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/glimmer_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().collect();
+        assert_eq!(named, have);
+        let Op::RmsNorm { x: Slot::X, w, y: Slot::X, weight: NormW::Plain, eps } = d.first else { panic!("{:?}", d.first) };
+        assert_eq!((d.forms.iter().find(|f| f.0 == w).map(|f| f.1), eps), (Some(super::super::SmallForm::Ones(512)), 1e-5));
+        assert!(matches!(d.layers[0][0], Op::RmsNorm { x: Slot::X, y: Slot::H, weight: NormW::PlusOne, .. }), "{:?}", d.layers[0][0]);
+        for (l, ops) in d.layers.iter().enumerate() {
+            assert!(!ops.iter().any(|o| matches!(o, Op::AddNorm { .. })), "layer {l}");
+            let posts: Vec<(Slot, f32)> = ops
+                .iter()
+                .filter_map(|o| match o {
+                    Op::RmsNorm { x, y, weight: NormW::PlusOne, eps, .. } if x == y => Some((*x, *eps)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(posts, [(Slot::O, 1e-8), (Slot::D, 1e-8)], "layer {l}");
+            assert_eq!(ops.iter().filter(|o| matches!(o, Op::NormAdd { plus1: true, .. })).count(), if l == 0 { 1 } else { 2 }, "layer {l}");
+            let Some(Op::Attn(a)) = ops.iter().find(|o| matches!(o, Op::Attn(_))) else { panic!("layer {l}: no attention") };
+            assert_eq!(
+                (a.norm, a.rope.is_some(), a.window, a.gate.map(|g| (g.off, g.step, g.head))),
+                (QkNorm::Plain, l < 3, if l < 3 { 8 } else { 0 }, Some((1024, 128, false))),
+                "layer {l}"
+            );
+            assert!((a.scale - 3.87 / 128f32.sqrt()).abs() < 1e-6 && a.q_scale == 1.0, "layer {l}: {} {}", a.scale, a.q_scale);
+        }
+        assert_eq!(d.mats[0].members.iter().map(|m| m.rsplit('.').nth(1).unwrap()).collect::<Vec<_>>(), ["q_proj", "k_proj", "v_proj", "gate_proj"]);
+        assert_eq!((d.mats[0].rows, d.widths[Slot::Proj as usize]), (4 * 128 + 2 * 2 * 128 + 4 * 128, 1536));
+        let (fw, slot, plus1) = d.final_norm.unwrap();
+        assert!(d.small[fw].ends_with("language_model.norm.weight") && slot == Slot::D && !plus1);
+        assert_eq!((d.logit_mult, d.softcap, d.lm == d.embed), (0.70710677, 2.0, false));
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
     /// Granite Swash's small dense model (the logits checks' random one) lowers by the plain dense lowering: the embedding's rows times 12 with the first norm

@@ -75,6 +75,11 @@ pub const GEMMA: Convention = Convention {
 pub const MUSE: Convention =
     Convention { name: "Muse Spark", unread: &["model.audio_tower.", "model.vision_tower.", "model.vision_adapter.", "model.vision_projection."], ..HF };
 
+/// Muse Glimmer's: Hugging Face's under the wrapper's `model.language_model.`, with the vision tower, its adapter and its projection into the text model's
+/// width, which the text model does not run.
+pub const MUSE_GLIMMER: Convention =
+    Convention { name: "Muse Glimmer", unread: &["model.vision_tower.", "model.vision_adapter.", "model.vision_projection."], ..HF };
+
 /// MiMo V2's: Hugging Face's, with its audio encoder, the speech codes' embeddings and the vision tower, which the text model does not run. Its draft
 /// layers (`model.mtp.layers.`) are read as draft heads.
 pub const MIMO: Convention = Convention { name: "MiMo V2", unread: &["audio_encoder.", "speech_embeddings.", "visual."], ..HF };
@@ -225,6 +230,9 @@ pub mod part {
     // ---- Granite Swash: Llama-style names, and a learned sink a head beside the attention's matrices
     pub const GRANITE_SINKS: Roles = &[("sinks", "self_attn.sinks")];
 
+    // ---- Flint: Qwen3-MoE's names, the attention's learned sink a head under the release's name
+    pub const FLINT_SINKS: Roles = &[("sinks", "self_attn.softmax_offset")];
+
     // ---- MiMo V2: the query, key and value products one matrix, a sink a head where a layer sort has them, a tensor an expert's matrix
     /// Attention with its three products fused (`attention_projection_layout` "fused_qkv"): `qkv` is cut into the kind's `q`, `k` and `v` by the builder
     /// (`describe::mimo_v2`: the matrix holds them a shard at a time, not q then k then v).
@@ -283,6 +291,18 @@ pub mod part {
         ("shared_gate", "block_sparse_moe.shared_experts.gate_proj.weight"),
         ("shared_up", "block_sparse_moe.shared_experts.up_proj.weight"),
         ("shared_down", "block_sparse_moe.shared_experts.down_proj.weight"),
+    ];
+
+    // ---- Muse Glimmer: Gemma's four norms around Llama-style parts, and the attention's output gate its own product
+    /// Attention between its two norms, the gate's product (`g` [heads head_dim, hidden]) beside the queries'.
+    pub const GLIMMER_ATTN: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("g", "self_attn.gate_proj.weight"),
+        ("o", "self_attn.o_proj.weight"),
+        ("norm_out", "post_attention_layernorm.weight"),
     ];
 
     // ---- Domyn Edge: Llama-style parts under its own names, a norm after each part as well as before it

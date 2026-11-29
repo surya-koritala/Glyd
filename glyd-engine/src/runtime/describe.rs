@@ -518,8 +518,8 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 
 /// The model types of the families whose description is the whole of them (`support::Family::Layers`): each has a builder here whose blocks the dense
 /// lowering takes, and nothing else of its own in the engine. A new family of that kind adds its builder and its model type to this list (a wrapper's
-/// where its text model names none: MiniMax M3's `minimax_m3_vl`).
-pub const LAYERS: &[&str] = &["domynedge", "granite_swa", "mellum", "aion_instruct", "lfm3", "mimo_v2", "minimax_m3_vl"];
+/// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, and Muse Glimmer's `muse_glimmer`).
+pub const LAYERS: &[&str] = &["domynedge", "granite_swa", "mellum", "aion_instruct", "lfm3", "mimo_v2", "minimax_m3_vl", "muse_glimmer", "flint"];
 
 /// The description of the model whose `config.json` is `cfg`.
 pub fn describe(cfg: &Value) -> Result<Described> {
@@ -604,6 +604,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
     }
     match c.model_type.as_str() {
         "muse_spark" => return muse(c),
+        "muse_glimmer" => return muse_glimmer(c),
         "deepseek_v4" => return deepseek_v4(tc),
         "deepseek_v41" => return deepseek_v41(c),
         "nemotron_h" => return nemotron_h(tc),
@@ -624,6 +625,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "mellum" => layer_typed(tc, prefix, mt, tied_top, &MELLUM),
         "aion_instruct" => layer_typed(tc, prefix, mt, tied_top, &AION),
         "lfm3" => lfm3(tc, prefix, mt, tied_top),
+        "flint" => flint(tc, prefix, mt, tied_top),
         "mimo_v2" => mimo_v2(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "glm_moe_dsa" | "glm5_next_text" | "glm5_next" => glm(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
@@ -1185,6 +1187,171 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         rope: Some(ropes.0),
     };
     let mut out = finish(&k, desc, &names::HF, prefix, roles, mtp_layers)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    out.shapes = shapes;
+    Ok(out)
+}
+
+/// Flint (`flint`, FlintForCausalLM): a Qwen3-MoE-style decoder of attention with a learned sink a head and, past its first layers, a mixture of experts
+/// beside a shared expert added in full.
+///  - the attention's queries and keys are normed a head, each norm with a weight, before the rotation; the scores scaled by 1 / sqrt(head_dim); a learned
+///    logit a head (`softmax_type` "learnable", the checkpoint's `softmax_offset`) takes part in the softmax and attends to nothing;
+///  - `layer_types` says a layer "full_attention" or "sliding_attention", a sliding layer's query seeing `sliding_window` positions, its own among them
+///    (`use_sliding_window`: true); `no_rope_layer_indices` lists the layers with no positions, every other turning by the model's rotary (`rope_theta`);
+///  - the layers of `mlp_only_layers` are the gated MLP of `intermediate_size`; every other is `num_experts` experts of `moe_intermediate_size`: the
+///    router's sigmoid scores with no choice bias, the best `num_experts_per_tok` divided by their sum (`norm_topk_prob`), and a gated shared expert of
+///    `shared_expert_intermediate_size` added in full, with no gate (`decoder_sparse_step` 1: every layer the list does not name);
+///  - pre-norm residuals, RMS norms with a weight at `rms_norm_eps`; no biases; a head of its own.
+/// The family's two readers read the three lists otherwise where a config does not give them (transformers' class: layer i full where i < 2, i mod 4 is 1
+/// or it is the last, the first two layers dense; vLLM's: every layer full and sparse) and tell a layer's positions apart otherwise (transformers' turns the
+/// sliding layers alone, vLLM's every layer the list does not name): a config is read where it gives the three and its layers with no positions are
+/// exactly its full ones, as the release's, and refused otherwise. The other defaults are the configuration classes' (the two agree on them).
+fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+    let k = Keys::new(tc, mt);
+    let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
+    let (heads, kv) = (k.opt_usize("num_attention_heads")?.unwrap_or(32), k.opt_usize("num_key_value_heads")?.unwrap_or(4));
+    let hd = k.opt_usize("head_dim")?.unwrap_or(128);
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    k.expect("attention_bias", &Value::Bool(false))?;
+    let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
+    let inter = k.opt_usize("intermediate_size")?.unwrap_or(6144);
+    let (moe_inter, shared_inter) = (k.opt_usize("moe_intermediate_size")?.unwrap_or(512), k.opt_usize("shared_expert_intermediate_size")?.unwrap_or(1024));
+    let (experts, top_k) = (k.opt_usize("num_experts")?.unwrap_or(256), k.opt_usize("num_experts_per_tok")?.unwrap_or(6));
+    k.expect("router_score_function", &Value::from("sigmoid"))?;
+    k.expect("softmax_type", &Value::from("learnable"))?;
+    k.expect("decoder_sparse_step", &Value::from(1))?;
+    k.expect("use_sliding_window", &Value::Bool(true))?;
+    let renorm = k.bool("norm_topk_prob", true)?;
+    let window = k.opt_usize("sliding_window")?.unwrap_or(513);
+    let unsaid = |key: &str| Error(format!("{mt}: no {key}, which the family's two readers read otherwise where a config does not give it"));
+    let sliding: Vec<bool> = per_layer(&k, "layer_types", layers)?
+        .iter()
+        .enumerate()
+        .map(|(l, t)| match t.as_str() {
+            Some("full_attention") => Ok(false),
+            Some("sliding_attention") => Ok(true),
+            _ => err(format!("{mt}: layer_types[{l}] = {t} is not supported (full_attention or sliding_attention)")),
+        })
+        .collect::<Result<_>>()?;
+    // (a list of layer numbers, each a layer of the model's)
+    let layer_list = |key: &str| -> Result<BTreeSet<usize>> {
+        let v = k.raw(key).ok_or_else(|| unsaid(key))?;
+        let list = v.as_array().ok_or_else(|| Error(format!("{mt}: {key} = {v} is not a list of layers")))?;
+        list.iter()
+            .map(|x| x.as_u64().map(|l| l as usize).filter(|&l| l < layers).ok_or_else(|| Error(format!("{mt}: {key} names {x}, not one of {layers} layers"))))
+            .collect()
+    };
+    let full: BTreeSet<usize> = (0..layers).filter(|&l| !sliding[l]).collect();
+    let nope = layer_list("no_rope_layer_indices")?;
+    if nope != full {
+        return err(format!(
+            "{mt}: no_rope_layer_indices {nope:?} are not the full-attention layers {full:?}: the family's readers tell such a layer's positions apart otherwise"
+        ));
+    }
+    let dense = layer_list("mlp_only_layers")?;
+    let rope = standard_rope_of(&k, hd, max_pos, None)?;
+    let moe = Moe {
+        router: Router {
+            score: RouterScore::Sigmoid,
+            logit_scale: 1.0,
+            bias: false,
+            groups: None,
+            top_k,
+            renorm,
+            scale: 1.0,
+            hash: false,
+            routers: 1,
+            expert_scale: false,
+        },
+        experts,
+        expert: gated(act),
+        shared: Some(gated(act)),
+        shared_gate: false,
+        latent: None,
+    };
+    let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
+    for l in 0..layers {
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: sliding[l].then_some(window),
+            sinks: true,
+            rope: (!nope.contains(&l)).then(|| rope.clone()),
+            q_norm: Some(Norm::rms(eps)),
+            k_norm: Some(Norm::rms(eps)),
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+        };
+        let p = names::HF.layer(prefix, l);
+        let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
+        ar.extend(names::roles(part::FLINT_SINKS, &p, 0, all));
+        let (q, kvw) = (heads * hd, kv * hd);
+        shape_roles(
+            &mut shapes,
+            &ar,
+            &[
+                ("norm_in", vec![d]),
+                ("q", vec![q, d]),
+                ("k", vec![kvw, d]),
+                ("v", vec![kvw, d]),
+                ("o", vec![d, q]),
+                ("q_norm", vec![hd]),
+                ("k_norm", vec![hd]),
+                ("sinks", vec![heads]),
+            ],
+        );
+        blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: Residual::Add });
+        roles.push(ar);
+        if dense.contains(&l) {
+            let fr = names::roles(part::MLP, &p, 0, all);
+            shape_roles(&mut shapes, &fr, &[("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
+            blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Ffn(Ffn::Mlp(gated(act))), norm_out: None, residual: Residual::Add });
+            roles.push(fr);
+        } else {
+            let fr = names::roles(part::QWEN_MOE, &p, experts, |r| r != "shared_router");
+            shape_roles(
+                &mut shapes,
+                &fr,
+                &[
+                    ("norm_in", vec![d]),
+                    ("router", vec![experts, d]),
+                    ("experts_gate_up", vec![moe_inter, d]),
+                    ("experts_down", vec![d, moe_inter]),
+                    ("shared_gate", vec![shared_inter, d]),
+                    ("shared_up", vec![shared_inter, d]),
+                    ("shared_down", vec![d, shared_inter]),
+                ],
+            );
+            blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Ffn(Ffn::Moe(moe.clone())), norm_out: None, residual: Residual::Add });
+            roles.push(fr);
+        }
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: Norm::rms(eps),
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        mtp: Vec::new(),
+        vision: None,
+        rope: Some(rope),
+    };
+    let mut out = finish(&k, desc, &names::HF, prefix, roles, 0)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
     shapes.insert(out.final_norm.clone(), vec![d]);
     if let Some(h) = &out.head {
@@ -4703,6 +4870,147 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         rope: None,
     };
     finish(&k, desc, &names::MUSE, prefix, roles, 0)
+}
+
+/// Muse Glimmer (`muse_glimmer`, a `muse_glimmer_text` text model beside a vision tower): a dense decoder of Gemma 2's four norms around Llama-style parts.
+///  - each part has a norm before it and one after it (its output normed, then added), every one times (1 + its weight), the norms after a part at
+///    `post_norm_eps` and the others at `rms_norm_eps`; the final norm times its weight; the embedding normed with no weight;
+///  - the attention's queries and keys are normed a head with no weight, the queries then times `qk_scale_factor` on top of 1 / sqrt(head_dim); its
+///    output times the sigmoid of its own product of the block's input, a value a channel, before the output product;
+///  - `layer_types` says a layer "full_attention" or "sliding_attention" (a window of `sliding_window` positions, the query's own among them); a layer
+///    whose `layer_rope_theta` is 0 has no positions and every other turns by the model's rotary (`rope_parameters`: the family's readers turn every such
+///    layer by it, so a base a layer other than it is refused); unsaid, every fourth layer counted back from the last attends over the whole context with
+///    no positions and the others slide with them;
+///  - the gated MLP (`hidden_activation`); the logits times `output_multiplier`, then soft-capped at `final_logit_softcapping`, each operation in the
+///    model's type (both readers' heads).
+/// The defaults are transformers' configuration class's. The attention rounds as vLLM's reader does (`AttnRounding::Flash`). The vision tower, its adapter
+/// and its projection into the text model's width are left (`names::MUSE_GLIMMER`).
+fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
+    let (tc, prefix, mt) = (&c.text, c.prefix(), "muse_glimmer_text");
+    if !c.nested || c.text_type != mt {
+        return err(format!("{}: a text model of type {:?}, where Muse Glimmer's is {mt}", c.model_type, c.text_type));
+    }
+    top_keys(
+        &c.top,
+        &c.model_type,
+        &["text_config", "vision_config", "out_hidden_size", "projector_hidden_size", "projector_hidden_act", "tie_word_embeddings"],
+    )?;
+    let k = Keys::new(tc, mt);
+    let (d, layers, vocab, _, tied) = common(&k, c.top.get("tie_word_embeddings").and_then(Value::as_bool))?;
+    let num = |key: &str, unsaid: f64| -> Result<f64> { Ok(k.opt_f64(key)?.unwrap_or(unsaid)) };
+    let (eps, pe) = (num("rms_norm_eps", 1e-5)? as f32, num("post_norm_eps", 1e-8)? as f32);
+    let (heads, kv) = (k.opt_usize("num_attention_heads")?.unwrap_or(32), k.opt_usize("num_key_value_heads")?.unwrap_or(2));
+    let hd = k.opt_usize("head_dim")?.unwrap_or(128);
+    let inter = k.opt_usize("intermediate_size")?.unwrap_or(19968);
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    k.expect("attention_bias", &Value::Bool(false))?;
+    let act = act(k.str("hidden_activation")?.unwrap_or("silu"))?;
+    let window = k.opt_usize("sliding_window")?.unwrap_or(2048);
+    let (qk, out_mult, cap) = (num("qk_scale_factor", 3.87)?, num("output_multiplier", 0.19611613513818404)?, num("final_logit_softcapping", 20.0)?);
+    if cap <= 0.0 {
+        return err(format!("{mt}: final_logit_softcapping = {cap}, where the logits are soft-capped by a positive bound"));
+    }
+    // (unsaid: every fourth layer counted back from the last is over the whole context with no positions, the class's `__post_init__`)
+    let nope_by_default = |l: usize| (layers - 1 - l) % 4 == 0;
+    let sliding: Vec<bool> = match k.raw("layer_types") {
+        None => (0..layers).map(|l| !nope_by_default(l)).collect(),
+        Some(_) => per_layer(&k, "layer_types", layers)?
+            .iter()
+            .enumerate()
+            .map(|(l, t)| match t.as_str() {
+                Some("full_attention") => Ok(false),
+                Some("sliding_attention") => Ok(true),
+                _ => err(format!("{mt}: layer_types[{l}] = {t} is not supported (full_attention or sliding_attention)")),
+            })
+            .collect::<Result<_>>()?,
+    };
+    let rope = standard_rope_of(&k, hd, max_pos, None)?;
+    let positions: Vec<bool> = match k.raw("layer_rope_theta") {
+        None => (0..layers).map(|l| !nope_by_default(l)).collect(),
+        Some(_) => per_layer(&k, "layer_rope_theta", layers)?
+            .iter()
+            .enumerate()
+            .map(|(l, t)| match t.as_f64() {
+                Some(0.0) => Ok(false),
+                Some(x) if x == rope.theta => Ok(true),
+                _ => err(format!(
+                    "{mt}: layer_rope_theta[{l}] = {t}, where the family's readers turn every layer with positions by the model's rotary (rope_theta {})",
+                    rope.theta
+                )),
+            })
+            .collect::<Result<_>>()?,
+    };
+    let bare = Norm::rms_bare(eps);
+    let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
+    for l in 0..layers {
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: sliding[l].then_some(window),
+            sinks: false,
+            rope: positions[l].then(|| rope.clone()),
+            q_norm: Some(bare),
+            k_norm: Some(bare),
+            v_norm: None,
+            gate: Some(OutGate { act: Act::Sigmoid, from: GateFrom::Own, norm: None }),
+            softcap: None,
+            bias: false,
+            scale: qk as f32 / (hd as f32).sqrt(),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::Flash,
+            kv_from: None,
+            v_scale: 1.0,
+        };
+        let p = names::MUSE_GLIMMER.layer(prefix, l);
+        let (ar, fr) = (names::roles(part::GLIMMER_ATTN, &p, 0, all), names::roles(part::GEMMA_MLP, &p, 0, |r| r != "res_scale"));
+        let (q, kvw) = (heads * hd, kv * hd);
+        shape_roles(
+            &mut shapes,
+            &ar,
+            &[("norm_in", vec![d]), ("q", vec![q, d]), ("k", vec![kvw, d]), ("v", vec![kvw, d]), ("g", vec![q, d]), ("o", vec![d, q]), ("norm_out", vec![d])],
+        );
+        shape_roles(
+            &mut shapes,
+            &fr,
+            &[("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter]), ("norm_out", vec![d])],
+        );
+        blocks.push(Block {
+            norm_in: Norm::rms_plus_one(eps),
+            body: Body::Mixer(Mixer::Attention(a)),
+            norm_out: Some(Norm::rms_plus_one(pe)),
+            residual: Residual::Add,
+        });
+        roles.push(ar);
+        blocks.push(Block {
+            norm_in: Norm::rms_plus_one(eps),
+            body: Body::Ffn(Ffn::Mlp(gated(act))),
+            norm_out: Some(Norm::rms_plus_one(pe)),
+            residual: Residual::Add,
+        });
+        roles.push(fr);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: Some(bare), streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: Norm::rms(eps),
+        head: Head { tied, softcap: Some(cap as f32), scale: out_mult as f32, collapse: Collapse::None, rounding: Rounding::Twice, correction: false },
+        mtp: Vec::new(),
+        vision: None,
+        rope: Some(rope),
+    };
+    let mut out = finish(&k, desc, &names::MUSE_GLIMMER, prefix, roles, 0)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    out.shapes = shapes;
+    Ok(out)
 }
 
 /// DeepSeek-V4 (`deepseek_v4`): the compressed attention (`kinds::Comp`), MoE with hash routing in the first layers then sqrt-softplus

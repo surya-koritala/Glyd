@@ -102,7 +102,7 @@ Glyd supports model families, not individual models: any size or fine-tune of th
 | Kimi | penguin, hummingbird |
 | GLM | penguin, hummingbird |
 | DeepSeek | penguin, hummingbird |
-| Muse | penguin, hummingbird |
+| Muse | penguin, kestrel, linnet, wren, hummingbird |
 | Domyn Edge | penguin, kestrel, linnet, wren |
 | Granite | penguin, kestrel, linnet, wren |
 | Mellum | penguin, kestrel, linnet, wren |
@@ -113,6 +113,7 @@ Glyd supports model families, not individual models: any size or fine-tune of th
 | ERNIE | penguin |
 | Hunyuan | penguin |
 | Ling | penguin |
+| Flint | penguin, kestrel, linnet, wren |
 
 The engine tells a family by a model's `config.json`, not by its name.
 

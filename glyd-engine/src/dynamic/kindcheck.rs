@@ -14,7 +14,9 @@
 //!
 //! - a body's output slot against the reference's body (`RefLayer::body`) on the GPU's own input rows (H), so a body's error is its own;
 //! - after the residual's operations, the residual (X, mHC's streams S, the depth mix's partial sum and completed groups) and the next body's
-//!   input H against the reference's residual rule, advanced by the GPU's own body outputs, and its norms (the final norm after the last);
+//!   input H against the reference's residual rule, advanced by the GPU's own body outputs, and its norms (the final norm after the last); where
+//!   the head adds the last block's output (`head_adds`), after the last layer's operations the residual before that output, and the slot that holds
+//!   it against the reference's output after the block's norm;
 //! - an n-gram embedding, whose operations add its output into the streams in place (`Op::NgramAdd`), by the residual it leaves: the streams
 //!   against the reference's block on the same rows (and its own output, the streams' change, printed beside: not judged, as the streams round
 //!   it to bf16 with them).
@@ -243,6 +245,14 @@ fn residual_label(b: Option<&Block>) -> String {
 }
 
 /// Where a body's last operation writes its output.
+/// The slot the head adds to the residual on the last rows, where layer `l` is the description's last and the description adds its final norm in the head
+/// (`ModelDesc::final_norm`, `Dyn::logits_pass`: the residual plus the slot, then the final norm): the last block's output, which no operation of the layer
+/// adds. After that layer's operations the residual is the one before that output, and the slot holds the output as the head adds it (a norm after the
+/// block, Muse Glimmer's, normed in place). None for every other layer, and where the layers add every block's output themselves.
+pub(crate) fn head_adds(d: &super::ModelDesc, l: usize) -> Option<Slot> {
+    d.final_norm.filter(|_| l + 1 == d.layers.len()).map(|f| f.1)
+}
+
 fn out_slot(op: &Op) -> Result<Slot> {
     match *op {
         Op::Linear { y, .. } | Op::F8Lin { y, .. } | Op::LinearAt { y, .. } => Ok(y),
@@ -823,7 +833,21 @@ fn pass(
     if let Some((_, r)) = &next {
         seam.run(dy, Piece::Before(starts[l + 1]), Some((l + 1, r)), n, at, tok)?;
     }
-    if last_ran || next.is_some() {
+    // (the last layer of a description whose head adds its last block's output, `head_adds`: after the layer's last run the residual is the one before that
+    // output, the reference's before its rule, and the slot holds the output as the block's norm after it leaves it; the add and the final norm are the
+    // head's, judged with it below)
+    let deferred = head_adds(&dy.big.d, l);
+    if let (true, Some(y), Some((pb, o))) = (last_ran, deferred, pending.as_ref()) {
+        let blk = &m.layers[*pb];
+        let want: Vec<f32> = (0..n).flat_map(|t| blk.norm_out(o[t * d..][..d].to_vec())).collect();
+        let v = state_rel(&rows)?.max(rel(&dy.kc_get(y, n)?, &want));
+        let norm = match blk.block.norm_out {
+            Some(nm) if nm.weight == NormWeight::PlusOne => "RMS (1 + w)",
+            Some(_) => "RMS",
+            None => "no",
+        };
+        put(format!("L{l} after B{pb}"), format!("the {norm} norm after the block, its add the head's"), Class::Residual, v, Vec::new(), Vec::new());
+    } else if last_ran || next.is_some() {
         if let Some((pb, o)) = pending.take() {
             post(m, &mut rows, pb, &o)?;
         }
@@ -838,6 +862,14 @@ fn pass(
         let what = b.map_or("the final norm".to_string(), |b| format!("B{b}"));
         put(format!("L{l} before {what}"), residual_label(b.map(|b| &m.layers[b].block)), Class::Residual, v, Vec::new(), Vec::new());
     }
+    // (the residual the layer leaves, read before the head adds to its last row: with the last block's output where the head adds it, as its add rounds it)
+    let after = {
+        let x = dy.kc_get(state, n)?;
+        match deferred {
+            Some(y) => x.iter().zip(dy.kc_get(y, n)?).map(|(a, b)| bf16(a + b)).collect(),
+            None => x,
+        }
+    };
     if l + 1 == layers {
         // the head (`Piece::Head`) on the pass's last row: where the description adds the final norm in the head (`ModelDesc::final_norm`), its input against the
         // reference's final norm of the row's residual; then the logits against the reference's head on the GPU's own input. The head is one product of that input by
@@ -869,7 +901,7 @@ fn pass(
         );
         put("the head".into(), kind, Class::Mlp, rel(&logits, &want), Vec::new(), Vec::new());
     }
-    Ok((got, dy.kc_get(state, n)?))
+    Ok((got, after))
 }
 
 /// The tokens of a pass of n rows at `at` (DeepSeek-V4's hash routing and the per-layer inputs read them; `--chain` embeds them).
@@ -1056,7 +1088,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 31] = [
+    const ALL: [&str; 33] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1067,6 +1099,8 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "granite-swa",
         "mellum",
         "lfm3",
+        "muse-glimmer",
+        "flint",
         "mimo",
         "mimo-released",
         "minimax",
@@ -1163,6 +1197,92 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Muse Glimmer's residual, run by a plain reading of its lowering's residual operations on the host (the first operation, `Op::RmsNorm`, `Op::NormAdd`,
+    /// and the head's add and final norm, each in f32), is its description's residual rule on the CPU reference, given the same body outputs at random:
+    /// every body's input H, and the head's final norm. After the last layer's operations the residual has not had the last block's output added: that
+    /// output is in the slot the head adds (`head_adds`), normed by the block's norm after it, and the residual plus the slot is the reference's. kindcheck
+    /// judged the residual there with the add made (1.19 apart on an RTX 4080 SUPER, the head's final norm and the logits within their bounds); it judges
+    /// the slot and the residual before the add. A description whose layers add every output (Domyn Edge's sandwich, `Op::AddNorm`) has none for the head.
+    #[test]
+    fn the_last_output_the_head_adds_is_judged_where_it_is() {
+        use super::super::{NormW, SmallForm};
+        let dir = std::env::temp_dir().join(format!("glyd-kindcheck-head-adds-{}", std::process::id()));
+        crate::logits::muse_glimmer_random(&dir).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap();
+        let d = super::super::lower::dense(&kinds, vec![2], 64).unwrap_or_else(|e| panic!("{}", e.msg));
+        let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+        let src = described_source(&ck, &kinds);
+        let m = RefModel::load(&kinds, &src).unwrap();
+        let small: Vec<Vec<f32>> = (0..d.small.len())
+            .map(|k| match d.forms.iter().find(|f| f.0 == k) {
+                Some((_, SmallForm::Ones(w))) => vec![1.0; *w],
+                Some(f) => panic!("a small tensor of {f:?}"),
+                None => src(&d.small[k]).unwrap().1,
+            })
+            .collect();
+        let embed = m.embed_row(7);
+        std::fs::remove_dir_all(&dir).ok();
+        let h = d.hidden;
+        let norm = |x: &[f32], w: &[f32], plus1: bool, eps: f32| -> Vec<f32> {
+            let r = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + eps).sqrt();
+            x.iter().zip(w).map(|(v, w)| v * r * if plus1 { 1.0 + w } else { *w }).collect()
+        };
+        // (each slot's one row, by its number)
+        let mut slots: Vec<Vec<f32>> = vec![Vec::new(); 64];
+        let residual_op = |slots: &mut Vec<Vec<f32>>, op: &Op| match *op {
+            Op::RmsNorm { x, w, y, weight, eps } => {
+                slots[y as usize] = norm(&slots[x as usize], &small[w], weight == NormW::PlusOne, eps);
+            }
+            Op::NormAdd { y, w, plus1 } => {
+                let sum: Vec<f32> = slots[Slot::X as usize].iter().zip(&slots[y as usize]).map(|(a, b)| a + b).collect();
+                slots[Slot::H as usize] = norm(&sum, &small[w], plus1, d.eps);
+                slots[Slot::X as usize] = sum;
+            }
+            ref o => panic!("a residual operation this reading does not run: {o:?}"),
+        };
+        // (the reference's embedding row, normed as the description says; the GPU's first operation does the same)
+        let mut x_ref = crate::runtime::reference::norm::norm(&m.desc.embed.norm.unwrap(), &embed, None, None);
+        slots[Slot::X as usize] = embed;
+        residual_op(&mut slots, &d.first);
+        let mut rng = Rng(0x2026_1129_0000_0717);
+        let mut b = 0;
+        for (l, ops) in d.layers.iter().enumerate() {
+            assert_eq!(head_adds(&d, l), (l + 1 == d.layers.len()).then_some(Slot::D), "layer {l}");
+            for (run, r) in runs(ops) {
+                if run == Run::Residual {
+                    ops[r].iter().for_each(|op| residual_op(&mut slots, op));
+                    continue;
+                }
+                // (a body: its input against the reference's, then its output at random into its slot and the reference's rule)
+                let blk = &m.layers[b];
+                let want = blk.norm_in(&blk.pre(&x_ref).unwrap().0);
+                assert!(rel(&slots[Slot::H as usize], &want) < 1e-5, "B{b}'s input: {:.2e}", rel(&slots[Slot::H as usize], &want));
+                let o: Vec<f32> = rng.v(h);
+                slots[out_slot(&ops[r.end - 1]).unwrap() as usize] = o.clone();
+                blk.post(&mut x_ref, &blk.norm_out(o), None).unwrap();
+                b += 1;
+            }
+        }
+        // (after the last layer: the residual before the last output, which the slot the head adds holds; what kindcheck judged, the residual with it, is not)
+        let y = head_adds(&d, d.layers.len() - 1).unwrap();
+        let (x, last) = (&slots[Slot::X as usize], &slots[y as usize]);
+        let added: Vec<f32> = x.iter().zip(last).map(|(a, b)| a + b).collect();
+        assert!(rel(x, &x_ref) > 0.1 && rel(&added, &x_ref) < 1e-5, "{:.2e} {:.2e}", rel(x, &x_ref), rel(&added, &x_ref));
+        // (the head: the add, then the final norm by its own weight, against the reference's final norm)
+        let (fw, fy, plus1) = d.final_norm.unwrap();
+        let sum: Vec<f32> = slots[Slot::X as usize].iter().zip(&slots[fy as usize]).map(|(a, b)| a + b).collect();
+        let want = m.final_h_with(&x_ref, None, &[]).unwrap();
+        assert!(rel(&norm(&sum, &small[fw], plus1, d.eps), &want) < 1e-5);
+        // (Domyn Edge's sandwich adds every output in the layers: nothing is the head's)
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/domynedge_tiny_manifest.json")).unwrap()).unwrap();
+        let domyn = crate::runtime::describe::describe(&serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap()).unwrap();
+        let dd = super::super::lower::dense(&domyn, vec![2], 64).unwrap();
+        assert_eq!(head_adds(&dd, dd.layers.len() - 1), None);
+    }
 
     /// A value of the reference that is not a number fails the comparison, as one of the GPU's does: `f32::max` drops a NaN difference, which read as 0.
     #[test]
