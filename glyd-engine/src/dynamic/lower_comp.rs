@@ -152,13 +152,20 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage, vo: &V4Op
         }
         i = a + 2;
     }
+    // (its experts score by one router of one factor, as the release's loader reads them: `deepseek_v4::experts`)
+    for (l, &(_, _, eb)) in at.iter().enumerate() {
+        if let Body::Ffn(Ffn::Moe(e)) = &m.blocks[eb].body {
+            e.router.one_scored().map_err(|x| x.context(format!("{what}: layer {l}'s experts")))?;
+        }
+    }
     let comp = |b: usize| match &m.blocks[b].body {
         Body::Mixer(Mixer::Compressed(c)) => c,
         _ => unreachable!("checked above"),
     };
     let streams = |b: usize| -> Result<StreamsP> {
         match m.blocks[b].residual {
-            Residual::Streams(s) if s.eps_outside => err(format!("{what}: block {b}: {}", StreamsP::EPS_OUTSIDE_NOT_RUN)),
+            // (lagged streams' collapse is the weights of the block before: their norm's epsilon is the other form's alone)
+            Residual::Streams(s) if s.eps_outside && s.lagged => err(format!("{what}: block {b}: lagged {}", StreamsP::EPS_OUTSIDE_NOT_RUN)),
             Residual::Streams(s) if s.apart.is_some() => err(format!("{what}: block {b}: {}", StreamsP::APART_NOT_RUN)),
             Residual::Streams(s) => Ok(s),
             ref r => err(format!("{what}: block {b}'s residual is {r:?}, not the streams'")),
@@ -253,6 +260,8 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage, vo: &V4Op
             if s.lagged {
                 let first = std::mem::replace(&mut first_lag, false);
                 StreamsMix::HcLagged { f, base, scale, first }
+            } else if s.eps_outside {
+                StreamsMix::HcOutside { f, base, scale }
             } else {
                 StreamsMix::Hc { f, base, scale }
             }
@@ -450,7 +459,12 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage, vo: &V4Op
         let mix = match m.head.collapse {
             Collapse::Weighted { .. } => {
                 let h = [x("out_hc_fn")?, x("out_hc_base")?, x("out_hc_scale")?].map(|t| plan.small(vec![Piece::Tensor(t)]));
-                HeadMix::Weighted(h)
+                // (the hyper-head norms the streams as the model's streams do)
+                if s0.eps_outside {
+                    HeadMix::WeightedOutside(h)
+                } else {
+                    HeadMix::Weighted(h)
+                }
             }
             Collapse::LastPre if s0.lagged => HeadMix::LastPre,
             c => return err(format!("{what}: the head's collapse {c:?} on streams of {s0:?}")),
@@ -522,6 +536,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage, vo: &V4Op
         host,
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
         v4: Some(V4Dims { heads: nh, idx_heads: ih, topk: itop, window: c0.window, all_ratio, sim, o_groups: og, idx_ratio }),
     };
     Ok((desc, plan))

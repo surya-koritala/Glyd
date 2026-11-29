@@ -142,7 +142,7 @@ fn io<T>(r: std::io::Result<T>) -> Result<T> {
 }
 
 /// The rotary tables of frequencies `f` for positions 0..mp: cos and sin [mp, f.len()] fp32, the angle pos x f in fp32 and its cosine and sine in f64 (as the CPU reference).
-fn tables(f: &[f32], mp: usize) -> Result<(Buf, Buf)> {
+pub(crate) fn tables(f: &[f32], mp: usize) -> Result<(Buf, Buf)> {
     let (mut c, mut s) = (Vec::with_capacity(mp * f.len()), Vec::with_capacity(mp * f.len()));
     for p in 0..mp {
         for &fr in f {
@@ -189,7 +189,7 @@ pub fn load_stage(dir: &Path, o: &Opts, st: Stage) -> Result<Dyn> {
 }
 
 /// A rotary table's frequencies from its kind: model.py's (`freqs`), YaRN's stretch where the kind has it.
-fn freqs_of(r: &crate::runtime::kinds::Rope) -> Vec<f32> {
+pub(crate) fn freqs_of(r: &crate::runtime::kinds::Rope) -> Vec<f32> {
     let yarn = match r.scaling {
         crate::runtime::kinds::RopeScaling::Yarn { factor, original_max, beta_fast, beta_slow, .. } => {
             Some(crate::deepseek_v4::Yarn { factor, orig: original_max as usize, beta_fast, beta_slow })
@@ -696,7 +696,15 @@ fn experts(x: &ExpertsAt, ml: &MoeLoad, d: usize, pack: PackFn, dense: DenseFn) 
         router_hidden: d,
         hidden: d,
         inter: i,
-        router: Router { scoring: Scoring::SqrtSoftplus, top_k: k, renorm: m.router.renorm, scale: m.router.scale, bf16_logits: false, groups: None },
+        router: Router {
+            scoring: Scoring::SqrtSoftplus,
+            top_k: k,
+            renorm: m.router.renorm,
+            scale: m.router.scale,
+            bf16_logits: false,
+            groups: None,
+            routers: 1,
+        },
         act,
     };
     let w = MoeWeights {

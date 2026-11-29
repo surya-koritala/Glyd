@@ -12,6 +12,11 @@
 
 __device__ __forceinline__ float hc_sig(float x) { return 1.f / (1.f + expf(-x)); }
 
+#define HC_SINGLE 1   // a mixing kernel's `single`: the weight times the normed value rounded once (the release's fp32 arithmetic)
+#define HC_OUTSIDE 2  // and: the streams' weightless norm with its epsilon outside the root, 1 / (sqrt(mean x^2) + eps) (kind `StreamsP::eps_outside`)
+// The factor of the streams' weightless norm from the row's mean of squares: the epsilon inside the root, or outside it.
+__device__ __forceinline__ float hc_rs(float mean, float eps, int single) { return (single & HC_OUTSIDE) ? 1.f / (sqrtf(mean) + eps) : rsqrtf(mean + eps); }
+
 // ---- the streams -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 // x [n, ns, D] <- e [n, D] ns times: every stream starts as the token's embedding. Block (row, 256 columns).
 extern "C" __global__ void hc_streams(const bf16* e, bf16* x, int D, int ns) {
@@ -45,7 +50,7 @@ __device__ __forceinline__ void hc_tail(const bf16* xr, const float* base, const
     float r[HC_N];
     if (tid < HC_N) {
         const int i = tid;
-        const float rs = rsqrtf(tot[HC_NP] / K + eps);
+        const float rs = hc_rs(tot[HC_NP] / K, eps, single);
         pp[i] = hc_sig(tot[i] * rs * scale[0] + base[i]) + hc_eps;
         if (apart > 0.f) {
             // (streams that keep apart: the output's weight the magnitude times the sigmoid, plus hc_eps; no mixing, each stream its own value alone. base holds
@@ -139,7 +144,7 @@ __device__ __forceinline__ void hc_tail(const bf16* xr, const float* base, const
     for (int j = 0; j < HC_PER; j++) {
         const int d = u + j * NT;
         // (single: the weight times the normed value rounded once, the release's; else transformers', the normed value rounded first)
-        if (d < D) h[(size_t)t * D + d] = f2b(b2f(nw[d]) * (single ? cv[j] * rn : b2f(f2b(cv[j] * rn))));
+        if (d < D) h[(size_t)t * D + d] = f2b(b2f(nw[d]) * ((single & HC_SINGLE) ? cv[j] * rn : b2f(f2b(cv[j] * rn))));
     }
 }
 
@@ -311,7 +316,7 @@ extern "C" __global__ void __launch_bounds__(512) hc_head(const bf16* x, const f
         }
         __syncthreads();
         if (tid < HC_N) {
-            const float rs = rsqrtf(tot[HC_NP] / (HC_N * D) + eps);
+            const float rs = hc_rs(tot[HC_NP] / (HC_N * D), eps, single);
             pre[tid] = hc_sig(tot[tid] * rs * scale[0] + base[tid]) + hc_eps;
         }
         __syncthreads();
@@ -340,7 +345,7 @@ extern "C" __global__ void __launch_bounds__(512) hc_head(const bf16* x, const f
 #pragma unroll
     for (int j = 0; j < HC_PER; j++) {
         const int d = tid + j * blockDim.x;
-        if (d < D) out[(size_t)t * D + d] = f2b(b2f(nw[d]) * (single ? cv[j] * r : b2f(f2b(cv[j] * r))));
+        if (d < D) out[(size_t)t * D + d] = f2b(b2f(nw[d]) * ((single & HC_SINGLE) ? cv[j] * r : b2f(f2b(cv[j] * r))));
     }
 }
 

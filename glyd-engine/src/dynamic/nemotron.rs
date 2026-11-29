@@ -250,5 +250,6 @@ pub fn describe(c: &crate::nemotron::ConfigNemotronH, st: &Stage) -> Result<Mode
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
