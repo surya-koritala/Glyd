@@ -65,7 +65,7 @@
       "plan": "07d710af001b94085565173d55af287c7bf2883e2d1df1a334fc4b5d5e61e97a"
     },
     "qwen35 mma": {
-      "refused": "Qwen3_5ForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "Qwen3_5ForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "qwen35 i6": {
       "files": {
@@ -103,7 +103,7 @@
       "plan": "bd902dc8c0c133ce647c68ae15d87668ee233333f7b3454a472fe1c95a8c45ab"
     },
     "qwen35-wide mma": {
-      "refused": "Qwen3_5ForConditionalGeneration: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "Qwen3_5ForConditionalGeneration: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "qwen35-wide i6": {
       "files": {
@@ -141,7 +141,7 @@
       "plan": "d0bb46efcff430d096cc4c315213c7142c20064c9b30574295739b332c588fb4"
     },
     "qwen35moe mma": {
-      "refused": "Qwen3_5MoeForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "Qwen3_5MoeForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "qwen35moe i6": {
       "files": {
@@ -179,7 +179,7 @@
       "plan": "a8eb2d7c77ae3d66a94d68850bf89f3f1a1b54a0897de7cf004d5e9b2a886873"
     },
     "qwen35moe-st mma": {
-      "refused": "Qwen3_5MoeForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "Qwen3_5MoeForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "qwen35moe-st i6": {
       "files": {
@@ -303,7 +303,7 @@
       "plan": "e3b5892e8a07ffe870a3a18a786141493afeb3edcf53474a3a9df95b60ab2915"
     },
     "nemotron mma": {
-      "refused": "NemotronHForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "NemotronHForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "nemotron i6": {
       "files": {
@@ -341,7 +341,7 @@
       "plan": "e4c1ef49fa8a8b6820119af67189b9e1ef3ce50b6753360a547bb2161c61317c"
     },
     "nemotron-latent mma": {
-      "refused": "NemotronHForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "NemotronHForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "nemotron-latent i6": {
       "files": {
@@ -387,37 +387,37 @@
       "plan": "2f52cc0b8e4a0be49221e636c3e56dcf77ba7b2baadd91753d779905c547d3a5"
     },
     "glm mma": {
-      "refused": "Glm5NextForConditionalGeneration: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "Glm5NextForConditionalGeneration: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "glm-fp8 mma": {
-      "refused": "Glm5NextForConditionalGeneration: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "Glm5NextForConditionalGeneration: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "glm-dsa mma": {
-      "refused": "GlmMoeDsaForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "GlmMoeDsaForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "glm-dsa i6": {
       "refused": "glm-dsa (GLM-5.3) runs at the penguin level in this engine, not kestrel: Run it lossless: glyd run MODEL"
     },
     "kimi mma": {
-      "refused": "KimiK3ForConditionalGeneration: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "KimiK3ForConditionalGeneration: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "kimi i6": {
       "refused": "kimi (Kimi-K3) runs at the penguin and hummingbird levels in this engine, not kestrel: Run it lossless: glyd run MODEL"
     },
     "muse mma": {
-      "refused": "MuseSparkForConditionalGeneration: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "MuseSparkForConditionalGeneration: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "muse i6": {
       "refused": "muse (Muse Spark) runs at the penguin and hummingbird levels in this engine, not kestrel: Run it lossless: glyd run MODEL"
     },
     "deepseek-v4 mma": {
-      "refused": "DeepseekV4ForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "DeepseekV4ForCausalLM: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "deepseek-v4 i6": {
       "refused": "deepseek-v4 (DeepSeek-V4) runs at the penguin and hummingbird levels in this engine, not kestrel: Run it lossless: glyd run MODEL"
     },
     "qwen4x mma": {
-      "refused": "Qwen4ExpForConditionalGeneration: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); python -m glyd.gpu pack packs any"
+      "refused": "Qwen4ExpForConditionalGeneration: not a family this packer knows (Qwen3ForCausalLM, Qwen2ForCausalLM, LlamaForCausalLM, MistralForCausalLM, GraniteForCausalLM, GraniteMoeForCausalLM); glyd-engine pack MODEL OUT packs every family the engine runs"
     },
     "qwen4x i6": {
       "refused": "qwen4x (Qwen3.8-Flash-Next) runs at the penguin and hummingbird levels in this engine, not kestrel: Run it lossless: glyd run MODEL"
