@@ -6540,6 +6540,42 @@ mod tests {
             assert!(penguin.load.is_none() && penguin.why.as_deref().is_some_and(|w| w.contains("takes about 390.9 GiB of GPU memory")), "{penguin:?}");
             assert!(plan.options.iter().all(|o| o.why.as_deref().is_none_or(|w| !w.contains("stored"))), "{machine}: {plan:?}");
         }
+        // (MiniMax M3 as released, by its recorded header: its products FP8 with a byte's scale a run of 32, its routed experts NVFP4 and its routers
+        // fp32, which the loader dequantises to bf16 (the routers rounded to it) and packs at the level. Sized as the bf16 model its description makes,
+        // 852.4 GB of it, at each level's bits: penguin 575.5 GB, kestrel 348.2, linnet 295.0, wren 241.7, where the release's files hold 250.1 GB (its
+        // experts NVFP4, 4.5 bits a weight, its products FP8). 57 of its 60 layers' feed-forwards are 128 experts, 4 a token)
+        let (_, header) = recorded_release("MiniMax-M3.1-Flash");
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let sizes: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv = level("MiniMax-M3.1-Flash", l).unwrap_or_else(|e| panic!("MiniMax as released at {l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16), (Kind::Qwen3, "described layers", 0, None, 852_372_754_944), "{l:?}");
+                assert_eq!(lv.layers.as_ref().unwrap().low.layers.len(), 60, "{l:?}");
+                let c = lv.experts.as_ref().unwrap().as_ref().unwrap_or_else(|m| panic!("its experts at {l:?}: {m}"));
+                assert_eq!((c.experts, c.top_k, c.moe.iter().filter(|x| **x).count()), (128, 4, 57), "{l:?}");
+                lv.weights
+            })
+            .collect();
+        assert_eq!((released, sizes), (250_103_411_200, vec![575_534_603_442, 348_207_897_317, 294_969_793_253, 241_731_689_189]));
+        // (and `fit` plans it where a level's weights have room with its experts in the computer's memory: on a machine of H100s with 1,800 GiB of it,
+        // kestrel on one H100, its 57 layers of experts there (312.6 GiB) with 24 places a layer on the GPU. An A100 or an H100 of 80 GB with 200 GiB of
+        // memory holds no level: wren's experts alone are 222.4 GiB; nor do an RTX 4080 SUPER and an RTX 4090. Penguin, every expert on the GPU, fits none)
+        let (text, _) = recorded_release("MiniMax-M3.1-Flash");
+        let dir = model_dir("described", "MiniMax-M3.1-Flash", &text);
+        for (machine, want) in [("8xh100", Some("kestrel")), ("a100-80g", None), ("h100", None), ("rtx4090", None), ("rtx4080s", None)] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
+            assert_eq!(chosen.map(|p| p.level), want, "{machine}: {chosen:?}");
+            if let Some(p) = chosen {
+                let x = p.experts.as_ref().unwrap_or_else(|| panic!("{machine}: its experts in the computer's memory: {p:?}"));
+                assert_eq!((p.kind, p.spread.is_none(), x.layers, x.experts, x.slots, x.ram), (Kind::Qwen3, true, 57, 128, 24, 335_661_760_512), "{machine}");
+            }
+            let penguin = plan.options.iter().find(|o| o.level == "penguin").unwrap();
+            assert!(penguin.load.is_none() && penguin.why.as_deref().is_some_and(|w| w.contains("takes about 538.6 GiB of GPU memory")), "{penguin:?}");
+            assert!(plan.options.iter().all(|o| o.why.as_deref().is_none_or(|w| !w.contains("stored") && !w.contains("F32"))), "{machine}: {plan:?}");
+        }
         // (and Mellum lossless where the GPU holds it whole: an A100 of 80 GB, every expert on it, none in the computer's memory)
         let (text, _) = recorded_release("Mellum2.1-12B-A2.5B-Instruct");
         let dir = model_dir("described", "Mellum2.1-12B-A2.5B-Instruct", &text);

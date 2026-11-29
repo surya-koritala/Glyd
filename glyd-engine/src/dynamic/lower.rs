@@ -4290,9 +4290,9 @@ mod tests {
     /// MiniMax as released lowers whole from its recorded header's config (its stored formats named by the description and handed to the loader with it):
     /// 60 layers, each sparse by the block-max indexer (64 query heads over 4 of 128, 16 a key-value head: the most the warp kernels take; 4 index heads of
     /// 128 and a key a token, blocks of 128 positions of which 16 are kept), three rings a layer; the first three layers' feed-forward a dense MLP of 12,288
-    /// with the gpt-oss SwiGLU's operation, the other 57 blocks of 128 experts. The masks' room is made for every layer's shape, which is one here. The
-    /// family is in no row of what the engine runs: its release's routers are fp32, which the resident block of experts does not read
-    /// (`experts::block`).
+    /// with the gpt-oss SwiGLU's operation, the other 57 blocks of 128 experts. The masks' room is made for every layer's shape, which is one here. Its
+    /// release's fp32 routers the block of experts reads rounded to bf16 (`experts::router_bf16`): the family is one of described layers'
+    /// (`support::Family::Layers`).
     #[test]
     fn minimax_as_released_lowers_whole() {
         let (text, _) = header("MiniMax-M3.1-Flash.json");
@@ -4319,8 +4319,8 @@ mod tests {
         // (the stored formats ride with the lowering: every FP8 product's scales, every expert's codes' scales and the scales' own)
         assert!(d.stored.scales.len() > 60 * 6 && d.stored.scales.keys().any(|k| k.ends_with(".weight_packed")));
         assert_eq!(super::super::experts::of_layers(&kinds, (0, 60), 2).count(), 57);
-        // (not a family of the described layers yet)
-        assert_eq!(crate::runtime::config::ModelConfig::parse(&text).unwrap().family(), None);
+        // (a family of the described layers, by its wrapper's model type)
+        assert_eq!(crate::runtime::config::ModelConfig::parse(&text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
     /// A small config of MiMo's layout: three layers 256 wide, each a dense MLP; the first over the whole context (8 query heads over 2), the others sliding over

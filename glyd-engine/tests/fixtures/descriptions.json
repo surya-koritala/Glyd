@@ -285,7 +285,7 @@
     "kinds": "36b3d95b84f6f2eb",
     "weights": "d9a5c827b4c57721",
     "plan": "194189cdc0b77f67",
-    "family": "refused: m is a MiniMaxM3SparseForConditionalGeneration model, which this engine has no description of yet"
+    "family": "Layers"
   },
   "headers/Mistral-Large-4-1T-A52B.json": {
     "blocks": 144,

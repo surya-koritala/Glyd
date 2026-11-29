@@ -236,6 +236,56 @@ pub fn mxfp4_encode(v: &[f32], rows: usize, cols: usize) -> Result<(Vec<u8>, Vec
     Ok((codes, scales))
 }
 
+/// A matrix [rows, cols] written as FP8 with a byte's power-of-two scale a run of 32 columns of a row, as MiniMax M3 stores its products (`X.weight`
+/// E4M3, `X.weight_scale_inv` U8 [rows, ceil(cols / 32)]) and `fp8_blocks` reads it in blocks of [1, 32]: each run's scale the least power of two that
+/// holds its largest magnitude under 448 (2^ceil(log2(amax / 448))), each byte the E4M3 code nearest its value over that scale (`e4m3_code`), a row's
+/// last run short where its columns do not divide. The codes' bytes and the scales' bytes (2^(s - 127)). A random model's (src/logits.rs).
+pub fn mxfp8_encode(v: &[f32], rows: usize, cols: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    if cols == 0 || v.len() != rows * cols {
+        return err(format!("{} values for an FP8 matrix of {rows} x {cols}", v.len()));
+    }
+    let runs = cols.div_ceil(32);
+    let (mut q, mut scales) = (vec![0u8; v.len()], vec![0u8; rows * runs]);
+    for (r, row) in v.chunks_exact(cols).enumerate() {
+        for (j, run) in row.chunks(32).enumerate() {
+            let amax = run.iter().fold(0f32, |m, x| m.max(x.abs())).max(448.0 * f32::MIN_POSITIVE);
+            let s = crate::cpu_fp4::pow2_scale(amax, 1.0 / 448.0);
+            scales[r * runs + j] = (s.to_bits() >> 23) as u8;
+            for (k, x) in run.iter().enumerate() {
+                q[r * cols + j * 32 + k] = e4m3_code(x / s);
+            }
+        }
+    }
+    Ok((q, scales))
+}
+
+/// A matrix [rows, cols] written as NVFP4 (nvfp4-pack-quantized, MiniMax M3's routed experts), as `nvfp4` reads it: the scales' own scale `global` the
+/// power of two that brings the largest run's scale (its largest magnitude over 6, E2M1's largest) under 448, E4M3's largest; each run of 16's scale the
+/// E4M3 code nearest its largest magnitude over 6 times `global` (at least E4M3's least step); each value the E2M1 code nearest it over its run's scale
+/// over `global`, two codes a byte, the even column in the low four bits. With `global` a power of two every weight read back is a code's value times
+/// a power of two, which bf16 holds: a loader's bf16 of it is the reference's value. The codes' bytes [rows, cols / 2], the scales' [rows, cols / 16]
+/// and `global`. A random model's (src/logits.rs).
+pub fn nvfp4_encode(v: &[f32], rows: usize, cols: usize) -> Result<(Vec<u8>, Vec<u8>, f32)> {
+    if cols % 16 != 0 || v.len() != rows * cols {
+        return err(format!("{} values for an NVFP4 matrix of {rows} x {cols}", v.len()));
+    }
+    let amax = v.iter().fold(0f32, |m, x| m.max(x.abs())).max(6.0 * f32::MIN_POSITIVE);
+    let global = 1.0 / crate::cpu_fp4::pow2_scale(amax / 6.0, 1.0 / 448.0);
+    let (mut codes, mut scales) = (vec![0u8; v.len() / 2], Vec::with_capacity(v.len() / 16));
+    for (r, run) in v.chunks_exact(16).enumerate() {
+        let big = run.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let sc = e4m3_code(big / 6.0 * global).max(1);
+        scales.push(sc);
+        let s = glyd_gpu::fp8::e4m3(sc) / global;
+        for (j, x) in run.iter().enumerate() {
+            let q = crate::cpu_fp4::e2m1_round((x / s).clamp(-6.0, 6.0));
+            let code = E2M1[..8].iter().position(|m| *m == q.abs()).unwrap_or(0) as u8 | (((q.to_bits() >> 31) as u8) << 3);
+            codes[(r * 16 + j) / 2] |= code << (4 * (j % 2));
+        }
+    }
+    Ok((codes, scales, global))
+}
+
 /// The stored formats of a checkpoint as its description says them (`describe::Described::stored`): which tensor holds a quantized matrix's scales, and
 /// the FP8 matrices' block where the config gives one.
 #[derive(Clone, Debug, Default)]
@@ -886,6 +936,30 @@ mod tests {
         let (again, scales2) = mxfp4_encode(&back, rows, cols).unwrap();
         assert_eq!(mxfp4(&again, &scales2, rows, cols).unwrap(), back);
         assert!(mxfp4_encode(&v, rows, 40).is_err());
+        // (FP8 with a byte's power of two a run of 32, a row's last run short: read back in blocks of [1, 32] within half a step of each value, a
+        // run's largest a code under 448 times its scale; written again, the same bf16 words)
+        let odd = 72;
+        let w: Vec<f32> = v[..rows * odd].to_vec();
+        let (q, s) = mxfp8_encode(&w, rows, odd).unwrap();
+        assert_eq!((q.len(), s.len()), (rows * odd, rows * 3));
+        let back = fp8_blocks(&q, &s, rows, odd, [1, 32]).unwrap();
+        let bf = |x: u16| f32::from_bits((x as u32) << 16);
+        let worst = w.iter().zip(&back).map(|(a, b)| (a - bf(*b)).abs()).fold(0f32, f32::max);
+        assert!(worst > 0.0 && worst <= 0.125 / 14.0, "{worst}");
+        let vals: Vec<f32> = back.iter().map(|&x| bf(x)).collect();
+        let (q2, s2) = mxfp8_encode(&vals, rows, odd).unwrap();
+        assert_eq!(fp8_blocks(&q2, &s2, rows, odd, [1, 32]).unwrap(), back);
+        // (NVFP4 with its scales' own scale a power of two: read back (`nvfp4`) within half a step and a scale's rounding of each value, every weight a
+        // value bf16 holds, and written again the same values)
+        let (codes, scales, global) = nvfp4_encode(&v, rows, cols).unwrap();
+        assert_eq!((codes.len(), scales.len(), global.to_bits() & 0x7F_FFFF), (rows * cols / 2, rows * cols / 16, 0));
+        let back = nvfp4(&codes, &scales, global, rows, cols).unwrap();
+        let worst = v.iter().zip(&back).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(worst > 0.0 && worst <= 0.125 / 5.0, "{worst}");
+        assert!(back.iter().all(|x| x.to_bits() & 0xFFFF == 0), "every weight a bf16");
+        let (c2, s2, g2) = nvfp4_encode(&back, rows, cols).unwrap();
+        assert_eq!(nvfp4(&c2, &s2, g2, rows, cols).unwrap(), back);
+        assert!(nvfp4_encode(&v, rows, 40).is_err());
     }
 
     /// E2M1's definition in f64: a sign, two bits of exponent with bias 1, one of fraction; exponent 0 subnormal (0 or a half).
