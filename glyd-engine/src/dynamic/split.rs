@@ -1094,9 +1094,8 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }) {
         return Some(Indexer::GROUPED_NOT_RUN);
     }
-    if d.desc.mtp.iter().any(|h| h.dspark.as_ref().is_some_and(|x| x.after)) {
-        return Some(crate::runtime::kinds::DSpark::AFTER_NOT_RUN);
-    }
+    // (a drafter whose targets are read after their layers, ERNIE's, is the drafting's to refuse (`lower::draft_head`, `head::tap`): the model runs without
+    // it, as it is read)
     None
 }
 
@@ -1569,10 +1568,19 @@ mod tests {
             let (plain, _) = with(edit);
             assert!(super::loader(&plain).is_ok());
         }
-        // (a drafter whose targets are read after their layers)
+        // (a drafter whose targets are read after their layers: the model runs without it, as it is read, and drafting with it is refused by name where
+        // its head is lowered and where the model's taps for it are made)
         let mut d = base.clone();
         d.desc.mtp[0].dspark.as_mut().expect("a DSpark drafter").after = true;
-        refused(&d, crate::runtime::kinds::DSpark::AFTER_NOT_RUN);
+        assert_eq!(super::not_run(&d), None);
+        assert!(super::loader(&d).is_ok());
+        let mut lowered = super::lowered_described(&d, 43, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let vo = crate::dynamic::deepseek_v4::V4Opts::of(crate::weights::Layout::Tiered, 4096);
+        let e =
+            crate::dynamic::lower::draft_head(&d, vec![1], 4096, |d, e, mp| crate::dynamic::lower_comp::Lowered::of(d, e, mp, &vo)).map(|_| ()).unwrap_err();
+        assert!(e.msg.ends_with(crate::runtime::kinds::DSpark::AFTER_NOT_RUN), "{}", e.msg);
+        let e = crate::dynamic::head::tap(&mut lowered, &d).unwrap_err().msg;
+        assert!(e.ends_with(crate::runtime::kinds::DSpark::AFTER_NOT_RUN), "{e}");
         // (and by each lowering itself, whatever chose it: the dense one's, of a plain decoder with the correction)
         let plain = serde_json::json!({"architectures": ["X"], "model_type": "llama", "hidden_size": 256, "intermediate_size": 512, "num_hidden_layers": 2,
             "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 1024, "rms_norm_eps": 1e-5, "rope_theta": 10000.0,

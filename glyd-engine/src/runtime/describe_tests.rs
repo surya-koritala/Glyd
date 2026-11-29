@@ -3372,8 +3372,8 @@ fn ernie_config(keys: serde_json::Value) -> serde_json::Value {
 /// the query latent and its heads' mix; the latent ones with sinks, their window beside the indexer's picks and the indexer's own pairing), a dense
 /// feed-forward on the first layer and experts in a latent on the rest (two routers, a scale an expert), four residual streams whose norm has its
 /// epsilon outside the root, the corrected logits, a drafter of three stages whose targets are read after their layers. The counts are the config's:
-/// a model of other layers says its own, and one with no drafter's keys has none. What it still refuses is the executor's to say: each part the
-/// executor has no operation for, by its name, and no loader.
+/// a model of other layers says its own, and one with no drafter's keys has none. The executor's loader lowers it whole without the drafter, which
+/// drafting is refused with by name.
 #[test]
 fn ernie_5_5s_released_config_is_read_and_described_part_by_part() {
     use super::describe::keys_named;
@@ -3485,12 +3485,12 @@ fn ernie_5_5s_released_config_is_read_and_described_part_by_part() {
         let e = describe(&ernie_config(keys.clone())).expect_err("refused").msg;
         assert!(e.starts_with("ernie5_5_moe: ") && e.contains(want) && keys_named(&e).is_empty(), "{keys}: {e}");
     }
-    // (described, not run whole: its lowering (src/dynamic/ernie.rs) names the first part it has no operation for, its drafter's, and there is no loader)
-    let e = crate::dynamic::split::loader(&d).err().map(|e| e.msg).unwrap_or_default();
-    assert_eq!(e, super::kinds::DSpark::AFTER_NOT_RUN);
-    assert!(e.ends_with("which the executor does not run yet"));
-    let Err(e) = crate::dynamic::split::lowered_described(&d, 43, 4096) else { panic!("lowered") };
-    assert_eq!(e.msg, super::kinds::DSpark::AFTER_NOT_RUN);
+    // (run without its drafter: its lowering (src/dynamic/ernie.rs) has its loader and lowers the 43 layers whole; drafting with the drafter is refused by
+    // the part's name, `lower::draft_head`)
+    assert!(crate::dynamic::split::loader(&d).is_ok());
+    let x = crate::dynamic::split::lowered_described(&d, 43, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(x.layers.len(), 43);
+    assert!(super::kinds::DSpark::AFTER_NOT_RUN.ends_with("which the executor does not run yet"));
 }
 
 /// ERNIE-5.5-Flash-Preview's released header: the description reads every one of its 70,826 tensors, the drafter's too, each at the shape the

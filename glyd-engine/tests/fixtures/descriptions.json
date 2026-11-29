@@ -213,7 +213,7 @@
     "kinds": "060ed244d5ae39ce",
     "weights": "05dfbe8989bd1f9b",
     "plan": "7ef0a4a5f74d6ad1",
-    "family": "refused: m is a Ernie5_5_MoeForCausalLM model, which this engine has no description of yet"
+    "family": "Ernie"
   },
   "headers/GLM-5.3.json": {
     "blocks": 156,
@@ -229,7 +229,7 @@
     "kinds": "658bbcce710d68bb",
     "weights": "0e41e80411d0b762",
     "plan": "af6bdab47f07e3a8",
-    "family": "refused: m is a HYV4FlashForConditionalGeneration model, which this engine has no description of yet"
+    "family": "Hunyuan"
   },
   "headers/Kimi-K3.1-Pro.json": {
     "blocks": 186,
