@@ -7,7 +7,7 @@
 //! route, run without its drafter), Hy4 Flash (`hy_v4_flash`: described, its layers lowered to the executor and its random model a case of the checks;
 //! its release Hunyuan's family of the dynamic route), Mistral Large (`mistral_large4_text`: a row of its own, its release read by the latent route's
 //! loader by the scales' names its description gives), MiniMax M3 (`minimax_m3_vl`: a family of described layers, its release read by the dense loader
-//! in its stored forms), and the
+//! in its stored forms), Cosmos3-Edge (`cosmos3_edge`: a family of described layers, its text model alone, its checkpoint's shards in folders), and the
 //! Llama-style standard architectures (Llama, Mistral, Qwen2, Qwen3). Weight maps name the released tensors,
 //! through the tables of their naming convention (`names`); a format detail such as Kimi-K3's MXFP4 experts (`.weight_packed` for
 //! `.weight`) is the loader's. The config comes parsed once (`config::ModelConfig`).
@@ -518,8 +518,10 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 
 /// The model types of the families whose description is the whole of them (`support::Family::Layers`): each has a builder here whose blocks the dense
 /// lowering takes, and nothing else of its own in the engine. A new family of that kind adds its builder and its model type to this list (a wrapper's
-/// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, and Muse Glimmer's `muse_glimmer`).
-pub const LAYERS: &[&str] = &["domynedge", "granite_swa", "mellum", "aion_instruct", "lfm3", "mimo_v2", "minimax_m3_vl", "muse_glimmer", "flint"];
+/// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, Muse Glimmer's `muse_glimmer`, and Cosmos3-Edge's `cosmos3_edge`,
+/// whose checkpoint is the release's unified one).
+pub const LAYERS: &[&str] =
+    &["domynedge", "granite_swa", "mellum", "aion_instruct", "lfm3", "mimo_v2", "minimax_m3_vl", "muse_glimmer", "flint", "cosmos3_edge"];
 
 /// The description of the model whose `config.json` is `cfg`.
 pub fn describe(cfg: &Value) -> Result<Described> {
@@ -610,6 +612,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "nemotron_h" => return nemotron_h(tc),
         "ernie5_5_moe" => return ernie5_5(tc),
         "hy_v4_flash" => return hy4_flash(c),
+        // (Cosmos3-Edge by its wrapper's type, its checkpoint the release's unified one: the text model's names have no prefix)
+        "cosmos3_edge" => return cosmos3_edge(c),
         _ => {}
     }
     let mt = c.text_type.as_str();
@@ -1989,6 +1993,112 @@ fn minimax_quant(q: &Value, mt: &str) -> Result<MinimaxQuant> {
     };
     k.finish()?;
     Ok(MinimaxQuant { ignored })
+}
+
+/// Cosmos3-Edge (the wrapper `cosmos3_edge`, Cosmos3EdgeForConditionalGeneration, over a `cosmos3_edge_text` model), its text model alone: a pre-norm
+/// decoder of Llama's layout, as transformers' `Cosmos3EdgeTextModel` and vLLM's `cosmos3_edge.py` read it:
+///  - `num_attention_heads` query heads over `num_key_value_heads` of `head_dim`, no biases (`attention_bias` false), no q or k norm, the scores scaled
+///    by 1 / sqrt(head_dim); every layer over the whole context;
+///  - the rotary: Qwen3-VL's M-RoPE over the whole head (`rope_parameters`: `rope_type` "default" alone, base `rope_theta`, `mrope_section` [t, h, w]
+///    summing to head_dim / 2, the sections interleaved as `Rope::mrope_axis` lays them). A text token's three positions are one, and then M-RoPE is the
+///    plain rotary (`reference::rope::apply_mrope`): the dense lowering takes it so, the model reading no images (its tower is left). Unsaid, the
+///    class's default: base 1e8, sections [24, 20, 20];
+///  - the MLP: two products and no gate, `hidden_act` between them (relu(x)^2 as released: `fc1`, relu2, `fc2`, transformers' `CLIPMLP` without biases;
+///    `mlp_bias` must be false);
+///  - RMS norms of eps `rms_norm_eps` (unsaid: 1e-5), times their weight; the head its own (`tie_word_embeddings` false as released).
+/// The checkpoint is the release's unified one (`names::COSMOS`): no prefix, the attention's products under diffusers' names. Left unread, by name: the
+/// SigLIP-2 vision encoder and its projector (`vision_config`, `projector_config`, `projector_hidden_size`), and the diffusion generator whose
+/// tensors its text model's shards hold beside it (its config is the repo's `transformer/config.json`, which this reads none of).
+/// `allow_patterns_overrides` says which files of the repo its serving code downloads, nothing of the model.
+fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
+    let (top, mt, tc) = (c.model_type.as_str(), c.text_type.as_str(), &c.text);
+    if !c.nested || mt != "cosmos3_edge_text" {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is a cosmos3_edge_text model"));
+    }
+    top_keys(&c.top, top, &["text_config", "vision_config", "projector_config", "projector_hidden_size", "tie_word_embeddings", "allow_patterns_overrides"])?;
+    let k = Keys::new(tc, mt);
+    let (d, layers, vocab, _, tied) = common(&k, c.top.get("tie_word_embeddings").and_then(Value::as_bool))?;
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-5) as f32;
+    let (heads, kv) = (k.usize("num_attention_heads")?, k.usize("num_key_value_heads")?);
+    let hd = k.opt_usize("head_dim")?.unwrap_or(d / heads.max(1));
+    if heads == 0 || kv == 0 || hd == 0 || heads % kv != 0 {
+        return err(format!(
+            "{mt}: {heads} heads of {hd} over {kv} key heads (num_attention_heads, head_dim, num_key_value_heads) are not whole heads a key head"
+        ));
+    }
+    k.expect("attention_bias", &Value::Bool(false))?;
+    k.expect("mlp_bias", &Value::Bool(false))?;
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    let rp = match k.raw("rope_parameters") {
+        None => Rope { mrope: Some([24, 20, 20]), ..Rope::plain(1e8, hd) },
+        Some(Value::Object(o)) => {
+            let r = rope(o, hd, max_pos, &format!("{mt} rope_parameters"))?;
+            if o.get("rope_type").and_then(Value::as_str).unwrap_or("default") != "default" || o.contains_key("partial_rotary_factor") {
+                return err(format!("{mt}: rope_parameters {}: the release's rotary is rope_type default over the whole head", Value::Object(o.clone())));
+            }
+            r
+        }
+        Some(v) => return err(format!("{mt}: rope_parameters = {v} is not an object")),
+    };
+    match rp.mrope {
+        Some([t, h, w]) if t + h + w == hd / 2 && rp.dim == hd => {}
+        s => return err(format!("{mt}: mrope_section {s:?}: three sections summing to head_dim / 2 = {} are the release's", hd / 2)),
+    }
+    let act = act(k.str("hidden_act")?.unwrap_or("relu2"))?;
+    let inter = k.usize("intermediate_size")?;
+    let mlp = Mlp { act, gated: false, bias: false, clamp: None };
+    let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
+    for l in 0..layers {
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: None,
+            sinks: false,
+            rope: Some(rp.clone()),
+            q_norm: None,
+            k_norm: None,
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+        };
+        let p = names::COSMOS.layer("", l);
+        let (ar, fr) = (names::roles(part::COSMOS_ATTN, &p, 0, all), names::roles(part::COSMOS_MLP, &p, 0, all));
+        let (q, kvw) = (heads * hd, kv * hd);
+        shape_roles(&mut shapes, &ar, &[("norm_in", vec![d]), ("q", vec![q, d]), ("k", vec![kvw, d]), ("v", vec![kvw, d]), ("o", vec![d, q])]);
+        shape_roles(&mut shapes, &fr, &[("norm_in", vec![d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
+        blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: Residual::Add });
+        roles.push(ar);
+        blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Ffn(Ffn::Mlp(mlp)), norm_out: None, residual: Residual::Add });
+        roles.push(fr);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: Norm::rms(eps),
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        mtp: Vec::new(),
+        vision: None,
+        rope: Some(rp),
+    };
+    let mut out = finish(&k, desc, &names::COSMOS, "", roles, 0)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    out.shapes = shapes;
+    Ok(out)
 }
 
 /// MiniMax M3 (the wrapper `minimax_m3_vl`, MiniMaxM3SparseForConditionalGeneration, whose `text_config` names no model type of its own): a pre-norm decoder

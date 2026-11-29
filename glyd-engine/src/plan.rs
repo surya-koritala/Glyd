@@ -6416,6 +6416,48 @@ mod tests {
     /// channels' last 6 values, fp32. The plain dense kind's own models keep their row. MiMo as released (its fused q-k-v matrices FP8 with block scales
     /// that start again at every shard, its experts packed 4-bit codes: forms the loader dequantises to bf16 and packs at the level) is sized at each
     /// level as the bf16 model its description makes, not at its files' bytes, and planned where a level's weights have room.
+    /// Cosmos3-Edge as released, by its recorded header (the 7.72 GB of tensors in the shards its root index names: 3.89 GB of the text model, 0.98 GB
+    /// of the vision encoder and its projector, 2.85 GB of the diffusion generator) is a family of described layers, sized from its description as the
+    /// text model it runs: 3,892,547,584 bytes of bf16, its 227 tensors' and no more, the tower and the generator held at no level. Its weights at
+    /// penguin, kestrel, linnet and wren: 2.63, 1.59, 1.35 and 1.10 GB; no state; a token's keys and values 28 layers of 8 heads of 128, 114,688 bytes
+    /// in bf16 (87,780 in the 12-bit pages). `fit` plans it at penguin, one user over 32,768 tokens (its keys and values 3.76 GB), on the 16 and 24 GB
+    /// cards, an L4 and an H100 alike; on a laptop's RTX 4060 of 8 GB at penguin too, over 29,518 tokens.
+    #[test]
+    fn cosmos3_edge_is_planned_from_its_description_not_its_files() {
+        use crate::weights::Layout;
+        let (text, table) = recorded_release("Cosmos3-Edge");
+        assert_eq!(crate::support::family(&text, "Cosmos3-Edge").unwrap(), crate::support::Family::Layers);
+        let d = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+        let names = d.names();
+        let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name)).map(|r| r.bytes).sum();
+        let tower: u64 = table.rows.iter().filter(|r| r.name.starts_with("model.visual.") || r.name.starts_with("model.projector.")).map(|r| r.bytes).sum();
+        assert_eq!((table.total_bytes(), read, tower), (7_717_999_456, 3_892_547_584, 978_685_408));
+        let by_level: Vec<(u64, u64, u64, [u64; 2])> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv = sizing::level_of(&args(&["run", "m"]), "m", "Cosmos3-Edge", l, &mc(&text), None, None, Some(LOSSY_CTX))
+                    .unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!(
+                    (lv.kind, lv.row.name, lv.draft, lv.experts.is_none(), lv.layers.as_ref().unwrap().low.layers.len()),
+                    (Kind::Qwen3, "described layers", None, true, 28)
+                );
+                (lv.weights, lv.bf16, lv.state, [lv.per[0], lv.per[1]])
+            })
+            .collect();
+        let per = [28 * 2 * 8 * 128 * 2, 87_780];
+        assert_eq!(by_level, [(2_627_545_418, read, 0, per), (1_588_784_092, read, 0, per), (1_345_514_460, read, 0, per), (1_102_244_828, read, 0, per)]);
+        let dir = model_dir("described", "Cosmos3-Edge", &text);
+        for (machine, context) in [("rtx4080s", 32_768), ("rtx4090", 32_768), ("l4", 32_768), ("h100", 32_768), ("rtx4060-laptop", 29_518)] {
+            let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap_or_else(|e| panic!("{machine}: {e:?}"));
+            let lp = p.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{machine}: no plan"));
+            assert_eq!(
+                (lp.level, lp.kind, lp.family, lp.users, lp.context, lp.weights, lp.bf16, lp.kv),
+                ("penguin", Kind::Qwen3, "described layers", 1, context, 2_627_545_418, read, context as u64 * 114_688),
+                "{machine}"
+            );
+        }
+    }
+
     #[test]
     fn a_described_family_is_sized_from_its_description() {
         use crate::weights::Layout;

@@ -12,6 +12,11 @@ use crate::weights::Item;
 /// A tensor's dims by its name in the checkpoint (None: not there).
 pub type Shape<'a> = &'a dyn Fn(&str) -> Option<Vec<usize>>;
 
+/// The refusal of M-RoPE beside a vision tower on the dense lowering (`dense`): an image's tokens turn by three positions that differ (`vision::positions`).
+/// The M-RoPE of a text model, whose tokens' three positions are one, is the plain rotary over the head and lowers (Cosmos3-Edge's).
+pub const MROPE_IMAGES_NOT_RUN: &str =
+    "an image's tokens turn by three positions that differ, which the dense lowering does not take yet (a text model's M-RoPE, its three positions one, lowers)";
+
 /// `lowered`, where it is the family's own description of the same config (`own`, which the family's loader sizes its buffers by): two readings of one config.json
 /// that differ would give operations of other widths than the buffers they run on, so a model whose two readings differ is not loaded, the first difference named.
 pub fn agree(lowered: ModelDesc, own: &ModelDesc, what: &str) -> Result<ModelDesc> {
@@ -233,7 +238,10 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 /// sandwich's norms may be of their own (Muse Glimmer's: every block's norm times (1 + its weight), the norms after a block at an eps of theirs, the final
 /// norm times its weight): each block's output is then normed in place by its own operation (`Op::RmsNorm`) and added by the pre-norm residual's
 /// (`Op::NormAdd`); the embedding normed with no weight (its rows normed in place before the first block's norm); and an attention's output gated by a value a
-/// channel of its own product (its matrix stacked after q, k and v). A
+/// channel of its own product (its matrix stacked after q, k and v). An MLP may have no gate, relu(x)^2 between
+/// its two products (Cosmos3-Edge's: its up product into Gu, `Op::GatedAct` of `moe::Act::Relu2`, the experts' kernel's mode, into M, its down product),
+/// and a text model's rotary M-RoPE, which at a text token's three positions, one, is the plain rotary over the head (Cosmos3-Edge's; beside a vision
+/// tower it is refused by name, `MROPE_IMAGES_NOT_RUN`). A
 /// kind this lowering does not take (a bias, a rope with scaling, a norm or activation of another kind) is refused, named.
 pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     super::split::runs(d)?;
@@ -294,8 +302,9 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         small.push(n);
         small.len() - 1
     };
-    // (the widest first product's rows, queries, attention output (its heads the values' width) and MLP)
-    let (mut proj_w, mut q_w, mut att_w, mut inter_w, mut first) = (0, 0, 0, 0, None);
+    // (the widest first product's rows, queries, attention output (its heads the values' width) and MLP, and the MLP's first product's rows: its gate's and
+    // its up's, or its up's alone)
+    let (mut proj_w, mut q_w, mut att_w, mut inter_w, mut gu_w, mut first) = (0, 0, 0, 0, 0, None);
     // (the widest index product's rows and index queries of a sparse attention: 0 where no layer has an indexer)
     let (mut qr_w, mut iq_w) = (0, 0);
     let mut n_moe = 0usize;
@@ -351,22 +360,29 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             b => return err(format!("{what}: layer {l}'s first block is {b:?}, not attention nor a short convolution")),
         };
         // (the feed-forward: the gated SiLU MLP, or a mixture of experts, the layer's block of them in `Op::Moe`'s order: `experts::of_layers`)
-        // (`oai`: a dense MLP of the gpt-oss SwiGLU, MiniMax's: its two products with the activation's own operation between them, `Op::GatedAct`)
-        let mut oai = None;
+        // (`own_act`: a dense MLP whose activation is an operation of its own between its two products, `Op::GatedAct`: the gpt-oss SwiGLU, MiniMax's; or
+        // relu(x)^2 with no gate, Cosmos3-Edge's (up, relu^2, down: `moe::Act::Relu2`, the experts' kernel's mode that reads its first product's `inter`
+        // columns alone))
+        let mut own_act = None;
         let experts = match &fb.body {
             Body::Ffn(Ffn::Mlp(mlp)) if mlp.act == Act::Silu && mlp.gated && !mlp.bias && mlp.clamp.is_none() => false,
             Body::Ffn(Ffn::Mlp(mlp)) if mlp.not_run().is_some() => return err(format!("{what}: layer {l}'s MLP: {}", mlp.not_run().unwrap_or_default())),
             Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::SwigluOai { alpha }, gated: true, bias: false, clamp })) => {
-                oai = Some(crate::moe::Act::SwiGluOai { alpha: *alpha, limit: clamp.map(|c| c.limit()) });
+                own_act = Some(crate::moe::Act::SwiGluOai { alpha: *alpha, limit: clamp.map(|c| c.limit()) });
+                false
+            }
+            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None })) => {
+                own_act = Some(crate::moe::Act::Relu2);
                 false
             }
             Body::Ffn(Ffn::Moe(_)) => true,
             b => {
                 return err(format!(
-                    "{what}: layer {l}'s second block is {b:?}, where the executor's is the gated SiLU MLP, one of the gpt-oss SwiGLU, or a mixture of experts"
+                    "{what}: layer {l}'s second block is {b:?}, where the executor's is the gated SiLU MLP, one of the gpt-oss SwiGLU, one of relu(x)^2 with no gate, or a mixture of experts"
                 ))
             }
         };
+        let ungated = own_act.is_some_and(|a| !a.gated());
         for b in [ab, fb] {
             plain(&b.norm_in, &format!("layer {l}"), eps)?;
             if let Some(n) = &b.norm_out {
@@ -391,11 +407,18 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             }
             let table = match &a.rope {
                 None => None,
-                Some(r) if r.mrope.is_some() || r.freq_dim != r.dim || matches!(r.scaling, RopeScaling::DynamicNtk { .. } | RopeScaling::LongRope { .. }) => {
+                // (M-RoPE beside a vision tower: an image's tokens turn by three positions that differ, which this lowering's tables do not)
+                Some(r) if r.mrope.is_some() && m.vision.is_some() => {
+                    return err(format!("{what}: layer {l}'s rotary is M-RoPE of sections {:?} beside a vision tower: {MROPE_IMAGES_NOT_RUN}", r.mrope));
+                }
+                Some(r) if r.freq_dim != r.dim || matches!(r.scaling, RopeScaling::DynamicNtk { .. } | RopeScaling::LongRope { .. }) => {
                     return err(format!(
                     "{what}: layer {l}'s rope is {r:?}, where the executor's tables are the plain rotary's or one scaled the same at every length (linear, yarn, llama3)"
                 ));
                 }
+                // (M-RoPE of a text model, Cosmos3-Edge's: a text token's three positions are one, at which every angle of every section turns as the plain
+                // rotary's does (`reference::rope::apply_mrope`); the model reads no images, and a prompt with one is refused by name: its description has no
+                // tower, `Dyn::set_images`)
                 Some(r) => {
                     // (a scaled rotary: the frequencies and the factor the reference makes of the kind, a table of them)
                     let scaled = (r.scaling != RopeScaling::None).then(|| crate::runtime::reference::rope::inv_freq(r));
@@ -594,9 +617,11 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             // `experts::Held::stored`, each matrix the bf16 it stands for)
             0
         } else {
-            let gate_up = item(vec![one(fr, "gate")?, one(fr, "up")?], &shape)?;
-            let inter = gate_up.rows / 2;
-            mats.push(gate_up);
+            // (the first product: the gate's rows then the up's, or the up's alone where there is no gate)
+            let first = if ungated { item(vec![one(fr, "up")?], &shape)? } else { item(vec![one(fr, "gate")?, one(fr, "up")?], &shape)? };
+            let inter = if ungated { first.rows } else { first.rows / 2 };
+            gu_w = gu_w.max(first.rows);
+            mats.push(first);
             mats.push(item(vec![one(fr, "down")?], &shape)?);
             inter
         };
@@ -605,9 +630,10 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             if experts {
                 n_moe += 1;
                 vec![Op::Moe(MoeOp { y, ..MoeOp::of(n_moe - 1) })]
-            } else if let Some(act) = oai {
+            } else if let Some(act) = own_act {
+                let first = if ungated { "MLP: up product" } else { "MLP: gate and up product" };
                 vec![
-                    Op::Linear { w: mlp_w, x: Slot::H, y: Slot::Gu, name: "MLP: gate and up product" },
+                    Op::Linear { w: mlp_w, x: Slot::H, y: Slot::Gu, name: first },
                     Op::GatedAct { inter, act },
                     Op::Linear { w: mlp_w + 1, x: Slot::M, y, name: "MLP: down product" },
                 ]
@@ -696,7 +722,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         (Slot::Qo, q_w),
         (Slot::Att, att_w),
         (Slot::O, m.hidden),
-        (Slot::Gu, 2 * inter_w),
+        (Slot::Gu, gu_w),
         (Slot::M, inter_w),
         (Slot::D, m.hidden),
         // (a short convolution's output, which its second product reads)
@@ -4208,6 +4234,62 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
+    /// Cosmos3-Edge's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense
+    /// lowering names every one of them, a matrix's member or a small tensor. A layer is the attention's norm, its q-k-v product, the attention and its
+    /// output product, the MLP's norm, the up product into Gu, relu(x)^2 (`Op::GatedAct` of `moe::Act::Relu2`, which reads Gu at the up's width) into M and
+    /// the down product: Gu is 1,536 wide, the up's rows, not a gate's and an up's. The M-RoPE of a text model lowers as the plain rotary over the head, one
+    /// table at the release's base.
+    #[test]
+    fn the_random_cosmos_lowers_with_every_tensor_named() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/cosmos3_edge_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![11], 8192).unwrap_or_else(|e| panic!("{}", e.msg));
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.states.is_empty(), d.lm == d.embed, d.final_norm.is_some()), (4, true, false, true));
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 2, 0); 4]);
+        assert_eq!(d.ropes.iter().map(|r| (r.theta, r.dim, r.pairs, r.scaled.is_none())).collect::<Vec<_>>(), [(1e8, 128, 64, true)]);
+        assert_eq!((d.width(Slot::Proj), d.width(Slot::Gu), d.width(Slot::M)), ((4 + 2 + 2) * 128, 1536, 1536));
+        let names = |ops: &[Op]| ops.iter().map(crate::dynamic::rows::op_name).collect::<Vec<_>>();
+        for (l, ops) in d.layers.iter().enumerate() {
+            let act = ops.iter().find_map(|o| if let Op::GatedAct { inter, act } = o { Some((*inter, *act)) } else { None });
+            assert_eq!(act, Some((1536, crate::moe::Act::Relu2)), "layer {l}");
+            let mlp: Vec<&Item> = ops
+                .iter()
+                .filter_map(|o| if let Op::Linear { w, x: Slot::H | Slot::M, y: Slot::Gu | Slot::D, .. } = o { Some(&d.mats[*w]) } else { None })
+                .collect();
+            assert_eq!(mlp.iter().map(|it| (it.members.len(), it.rows)).collect::<Vec<_>>(), [(1, 1536), (1, 512)], "layer {l}: {:?}", names(ops));
+        }
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// The release's config (Cosmos3-Edge's recorded header) lowers on the dense lowering: 28 layers of the attention over the whole context of 16 query heads
+    /// over 8 of 128 and the MLP of relu(x)^2 with no gate, 9,216 wide; one rotary table, base 1e8 over the whole head; the head its own matrix.
+    #[test]
+    fn the_released_cosmos_lowers() {
+        let h: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/Cosmos3-Edge.json")).unwrap(),
+        )
+        .unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
+        let d = dense(&kinds, vec![11], 131_072).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((d.layers.len(), d.hidden, d.vocab, d.lm != d.embed), (28, 2048, 131_072, true));
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 8, 0); 28]);
+        assert_eq!(d.ropes.iter().map(|r| (r.theta, r.dim, r.pairs)).collect::<Vec<_>>(), [(1e8, 128, 64)]);
+        assert_eq!((d.width(Slot::Proj), d.width(Slot::Gu), d.width(Slot::M)), ((16 + 8 + 8) * 128, 9216, 9216));
+        assert!(d.layers.iter().all(|ops| ops.iter().any(|o| matches!(o, Op::GatedAct { inter: 9216, act: crate::moe::Act::Relu2 }))));
+    }
+
     /// MiMo's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering
     /// names every one of them, a matrix's member (a layer's fused q-k-v matrix one member, as stored) or a small tensor; a ring a layer, of heads of 192, the
     /// middle two a window of 9; three layers of experts; and it is a family the description is the whole of.
@@ -4558,6 +4640,58 @@ mod tests {
             "max_position_embeddings": 4096, "hidden_act": "silu", "tie_word_embeddings": false});
         c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         c
+    }
+
+    /// The dense lowering's MLP of two products and no gate, relu(x)^2 between them: the up product into Gu, `Op::GatedAct` of `moe::Act::Relu2` (the
+    /// experts' kernel's mode, which reads its `inter` columns of Gu alone) into M, the down product; Gu is the up's width, not twice it. A text model's
+    /// M-RoPE (sections 12, 10 and 10 of a head of 64) lowers as the plain rotary over the head, its table the same as with no sections; beside a vision
+    /// tower it is refused by name (`MROPE_IMAGES_NOT_RUN`), and an MLP of no gate and another activation is refused by name too. Every model's own gated
+    /// MLP keeps its operations and its widths.
+    #[test]
+    fn an_mlp_of_relu_squared_with_no_gate_and_a_text_s_mrope_lower() {
+        use crate::runtime::kinds::{Act, Body, Ffn, Mixer, Mlp};
+        let plain = crate::runtime::describe::describe(&dense_config("qwen3", serde_json::json!({}))).unwrap();
+        let mut d = plain.clone();
+        for b in 0..d.desc.blocks.len() {
+            match &mut d.desc.blocks[b].body {
+                Body::Mixer(Mixer::Attention(a)) => a.rope.as_mut().unwrap().mrope = Some([12, 10, 10]),
+                Body::Ffn(Ffn::Mlp(m)) => *m = Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None },
+                _ => {}
+            }
+            d.blocks[b].retain(|(r, _)| r != "gate");
+        }
+        let (low, before) = (dense(&d, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg)), dense(&plain, vec![2], 4096).unwrap());
+        assert_eq!((low.width(Slot::Gu), low.width(Slot::M), before.width(Slot::Gu), before.width(Slot::M)), (512, 512, 1024, 512));
+        assert_eq!(format!("{:?}", low.ropes), format!("{:?}", before.ropes));
+        for (l, ops) in low.layers.iter().enumerate() {
+            assert!(ops.iter().any(|o| matches!(o, Op::GatedAct { inter: 512, act: crate::moe::Act::Relu2 })), "layer {l}");
+            let up = ops.iter().find_map(|o| if let Op::Linear { w, y: Slot::Gu, name, .. } = o { Some((&low.mats[*w], *name)) } else { None }).unwrap();
+            assert_eq!((up.0.members.len(), up.0.rows, up.1), (1, 512, "MLP: up product"), "layer {l}");
+        }
+        assert!(before.layers.iter().all(|ops| ops.iter().any(|o| matches!(o, Op::GateUpSilu { inter: 512, .. }))));
+        // (beside a vision tower the text's M-RoPE is refused, by name; an MLP of no gate and another activation too)
+        let mut seen = d.clone();
+        seen.desc.vision = Some(crate::runtime::kinds::VisionDesc {
+            blocks: 1,
+            hidden: 64,
+            heads: 2,
+            inter: 128,
+            act: Act::GeluTanh,
+            channels: 3,
+            patch: 16,
+            frames: 1,
+            merge: 2,
+            out: 256,
+            table: 256,
+            theta: 1e4,
+            eps: 1e-6,
+            image_token: 19,
+        });
+        let e = dense(&seen, vec![2], 4096).unwrap_err().msg;
+        assert!(e.contains("layer 0's rotary is M-RoPE of sections Some([12, 10, 10]) beside a vision tower") && e.contains(MROPE_IMAGES_NOT_RUN), "{e}");
+        d.desc.blocks[1].body = Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: false, bias: false, clamp: None }));
+        let e = dense(&d, vec![2], 4096).unwrap_err().msg;
+        assert!(e.contains("layer 0's second block is") && e.contains("one of relu(x)^2 with no gate"), "{e}");
     }
 
     /// Domyn Edge's small model (the logits checks' random one) lowers by the plain dense lowering: every layer the sandwich residual (`Op::AddNorm` after the

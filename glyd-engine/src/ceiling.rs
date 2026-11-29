@@ -188,7 +188,8 @@ fn tensors(model: &str) -> Result<(ModelConfig, Vec<(String, String, Vec<u64>, u
     let hub = crate::hub::Hub::from_env();
     let remote = hub.list(model, "main").map_err(|e| Error(format!("{model}: {e}")))?;
     let cfg = ModelConfig::parse(&hub.text(model, &remote.commit, "config.json").map_err(|e| Error(format!("{model}: {e}")))?)?;
-    let files: Vec<_> = remote.files.iter().filter(|e| e.path.ends_with(".safetensors") && !e.path.contains('/')).collect();
+    let files = crate::hub::shards(&remote, hub.folder_index(&remote).map_err(|e| Error(format!("{model}: {e}")))?.as_deref(), &|_| true)
+        .map_err(|e| Error(format!("{model}: {e}")))?;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out = std::sync::Mutex::new(Vec::new());
     let failed = std::sync::Mutex::new(None);

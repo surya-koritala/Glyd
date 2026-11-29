@@ -2208,6 +2208,18 @@ pub fn lfm3_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/lfm3_tiny_manifest.json"), out, 0x2026_1127_0000_0051, true, "LFM model")
 }
 
+/// Cosmos3-Edge's small model, its text model alone (four layers 512 wide, each an attention over the whole context then the MLP of two products and no gate,
+/// relu(x)^2 between them, 1536 wide; 4 query and 2 key-value heads of 128 with no q or k norm, the rotary M-RoPE of sections 24, 20 and 20 at base 1e8,
+/// which a text's tokens turn by as the plain rotary; the head its own matrix, a vocabulary of 4096), in the release's layout: its one shard in the folder
+/// `transformer/` and the root index naming it, under the release's names (`names::COSMOS`). Its config is the release's wrapper with a vision tower's
+/// keys (a small one's), whose tensors it has none of: the description leaves the tower, and the model reads no images. The family's case, no release's.
+pub fn cosmos_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/cosmos3_edge_tiny_manifest.json"), out, COSMOS_SEED, true, "Cosmos3-Edge model")
+}
+
+/// The seed of `cosmos_random`'s draw.
+pub const COSMOS_SEED: u64 = 0x2026_1129_0000_0071;
+
 /// Muse Glimmer's small model (four layers 512 wide, each part between two norms times (1 + their weight), the norms after a part at an eps of 1e-8 and the
 /// others at 1e-5; the embedding normed with no weight; 4 query and 2 key-value heads of 128, the queries and keys normed with no weight, the queries times
 /// 3.87 on top of 1/sqrt(128), each channel of the attention's output gated by its own product; the first three layers windowed to 8 positions with the
@@ -3119,7 +3131,18 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         io(std::fs::write(out.join("tokenizer.json"), tok.to_string()))?;
     }
     let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), &b[..])).collect();
-    crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "pt".to_string())], &refs)?;
+    match m["shard"].as_str() {
+        None => crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "pt".to_string())], &refs)?,
+        // (the release's layout where the manifest gives one: its one shard in a folder, which the root index names for every tensor, Cosmos3-Edge's)
+        Some(shard) => {
+            let path = out.join(shard);
+            io(std::fs::create_dir_all(path.parent().unwrap_or(out)))?;
+            crate::pack::write_safetensors(&path, &[("format", "pt".to_string())], &refs)?;
+            let total: usize = tensors.iter().map(|t| t.3.len()).sum();
+            let map: serde_json::Map<String, Value> = tensors.iter().map(|t| (t.0.clone(), json!(shard))).collect();
+            io(std::fs::write(out.join("model.safetensors.index.json"), json!({"metadata": {"total_size": total}, "weight_map": map}).to_string()))?;
+        }
+    }
     println!("{}: a random {what}, {} tensors, {:.0} MB", out.display(), tensors.len(), tensors.iter().map(|t| t.3.len()).sum::<usize>() as f64 / 1e6);
     Ok(())
 }
@@ -3442,6 +3465,16 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             // (as minimax's: its routers' and index heads' choices are near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "cosmos",
+            family: "Cosmos3-Edge's text model (an MLP of relu(x)^2 with no gate, M-RoPE turned as a text's one position, shards in a folder, on the executor)",
+            weights: Weights::Random(cosmos_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
             also: None,
         },
         Case {
@@ -7077,7 +7110,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "mimo" | "mimo-released" | "minimax" | "minimax-released" => {
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "mimo" | "mimo-released" | "minimax" | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
@@ -7174,6 +7207,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "mimo-released" => mimo_released_random(dir),
         "minimax" => minimax_random(dir),
         "minimax-released" => minimax_released_random(dir),
+        "cosmos" => cosmos_random(dir),
         "ling" => ling_random(dir),
         "ling-released" => ling_released_random(dir),
         "mistral" => mistral_random(dir),
