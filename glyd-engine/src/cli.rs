@@ -1073,14 +1073,14 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
     request.params.seed = sampler::fresh_seed();
     let mut split = Splitter::new(talk.opens_thinking(&messages, &request));
     let (mut thought, mut answered, mut ended) = (false, false, true);
-    let tty_err = std::io::stderr().is_terminal();
+    let tty_err = crate::term::styled(std::io::stderr().is_terminal());
     let mut show = |parts: Vec<(Part, String)>| {
         for (part, t) in parts {
             match part {
                 Part::Reasoning => {
                     thought = true;
                     ended = t.ends_with('\n');
-                    eprint!("{}", dim(&t, tty_err));
+                    eprint!("{}", dim(&crate::ui::clean(&t), tty_err));
                 }
                 Part::Content => {
                     // (the thinking ends its line before the answer: it ran into the answer's first words where it did not end in one)
@@ -1088,7 +1088,7 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
                         eprintln!();
                     }
                     answered = true;
-                    out(&t);
+                    out(&crate::ui::clean(&t));
                 }
             }
         }
@@ -1140,55 +1140,53 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
     }
 }
 
-/// The terminal's chat: lines read, each sent to the engine's thread as a job, the pieces of the reply printed as they come (the thinking dimmed). Returns (and stops the engine's thread) at
-/// /bye or the end of input.
-fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>, tty: bool) {
+/// The terminal's chat: lines read, each sent to the engine's thread as a job, the pieces of the reply printed as they come (src/term.rs: the commands, the thinking
+/// dimmed, the text cleaned). `window`: the tokens a conversation can take. Returns (and stops the engine's thread) at /bye or the end of input.
+fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>, tty: bool, window: usize) {
+    use crate::term::{self, Line};
     let stdin = std::io::stdin();
     let mut messages: Vec<Message> = Vec::new();
     let mut input = stdin.lock();
-    'chat: loop {
-        eprint!("> ");
+    let mut read = |prompt: &str| -> Option<String> {
+        eprint!("{prompt}");
         let _ = std::io::stderr().flush();
         let mut line = String::new();
-        if input.read_line(&mut line).unwrap_or(0) == 0 {
+        (input.read_line(&mut line).unwrap_or(0) > 0).then_some(line)
+    };
+    let styled = term::styled(tty);
+    loop {
+        let Some(typed) = read("> ") else {
+            eprintln!(); // (Ctrl-D leaves the prompt's line)
             break;
-        }
-        let mut text = line.trim().to_string();
-        match text.as_str() {
-            "" => continue,
-            "/bye" => break,
-            "/clear" => {
+        };
+        let text = match term::line(&typed) {
+            Line::Empty => continue,
+            Line::Leave => break,
+            Line::Clear => {
                 messages.clear();
-                eprintln!("(a new chat)");
+                eprintln!("Started a new chat.");
                 continue;
             }
-            "/think" => {
+            Line::Think => {
                 thinking = if thinking == Some(false) { None } else { Some(false) };
-                eprintln!("thinking {}", if thinking == Some(false) { "off" } else { "on" });
+                eprintln!("Thinking {}.", if thinking == Some(false) { "off" } else { "on" });
                 continue;
             }
-            "/help" => {
-                eprintln!("  /bye           leave (or Ctrl-D)\n  /clear         start a new chat\n  /think         turn the model's thinking on or off\n  \"\"\"            start and end a message of several lines");
+            Line::Help => {
+                eprintln!("{}", term::HELP);
                 continue;
             }
-            "\"\"\"" => {
-                text.clear();
-                loop {
-                    let mut l = String::new();
-                    if input.read_line(&mut l).unwrap_or(0) == 0 {
-                        break 'chat;
-                    }
-                    if l.trim() == "\"\"\"" {
-                        break;
-                    }
-                    text.push_str(&l);
-                }
-                if text.trim().is_empty() {
-                    continue;
-                }
+            Line::Unknown(word) => {
+                eprintln!("Unknown command {word}. /? lists them.");
+                continue;
             }
-            _ => {}
-        }
+            Line::Open(first) => match term::several(&first, &mut || read(". ")) {
+                Some(t) if t.is_empty() => continue,
+                Some(t) => t,
+                None => break,
+            },
+            Line::Say(t) => t,
+        };
         messages.push(Message::new("user", &text));
         let (otx, orx) = mpsc::channel();
         let abort = Arc::new(AtomicBool::new(false));
@@ -1201,32 +1199,14 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
         }
         let t0 = Instant::now();
         let mut split = Splitter::new(false);
-        let (mut said, mut thought_now) = (String::new(), false);
+        let mut show = term::Show::new(std::io::stdout(), styled);
         let mut ended = None;
-        let show = |parts: Vec<(Part, String)>, said: &mut String, thought_now: &mut bool| {
-            for (part, t) in parts {
-                match part {
-                    Part::Reasoning => {
-                        *thought_now = true;
-                        out(&dim(&t, tty));
-                    }
-                    Part::Content => {
-                        if *thought_now {
-                            out(&format!("\n{}\n", dim("...done thinking.", tty)));
-                            *thought_now = false;
-                        }
-                        said.push_str(&t);
-                        out(&t);
-                    }
-                }
-            }
-        };
         loop {
             if sig::INTERRUPT.swap(false, Ordering::Relaxed) {
                 abort.store(true, Ordering::Relaxed);
             }
             match orx.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(Piece::Text(t)) => show(split.feed(&t), &mut said, &mut thought_now),
+                Ok(Piece::Text(t)) => split.feed(&t).into_iter().for_each(|(part, t)| show.part(part, &t)),
                 Ok(Piece::End(r)) => {
                     ended = Some(r);
                     break;
@@ -1236,8 +1216,9 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
             }
         }
         sig::BUSY.store(false, Ordering::Relaxed);
-        show(split.finish(), &mut said, &mut thought_now);
-        println!();
+        split.finish().into_iter().for_each(|(part, t)| show.part(part, &t));
+        show.end();
+        let said = std::mem::take(&mut show.answer);
         match ended {
             Some(Ok(o)) => {
                 let secs = t0.elapsed().as_secs_f64();
@@ -1247,30 +1228,22 @@ fn chat_loop(tx: mpsc::Sender<Job>, defaults: Params, mut thinking: Option<bool>
                     o.completion_tokens as f64 / secs,
                     if abort.load(Ordering::Relaxed) { ", stopped" } else { "" }
                 );
+                let (used, length) = (o.prompt_tokens + o.completion_tokens, o.finish == crate::sched::Finish::Length);
                 if said.trim().is_empty() {
                     messages.pop();
-                    eprintln!(
-                        "{}",
-                        if o.finish == crate::sched::Finish::Length {
-                            "The model was still thinking when it ran out of room: turn thinking off with /think, or start a new chat with /clear"
-                        } else {
-                            "The model sent no answer"
-                        }
-                    );
+                    // (the window is named where the conversation filled it: a reply's own limit is not the window's)
+                    let why = if length { term::still_thinking(if used >= window { window } else { 0 }) } else { "The model sent no answer".to_string() };
+                    eprintln!("{why}");
                 } else {
                     messages.push(Message::new("assistant", said.trim()));
+                    if let Some(note) = term::after(used, window, length) {
+                        eprintln!("{note}");
+                    }
                 }
             }
             Some(Err(e)) => {
                 messages.pop();
-                eprintln!(
-                    "{}",
-                    if e.contains("maximum context length") {
-                        "This conversation is longer than the model's window. Start a new chat with /clear.".to_string()
-                    } else {
-                        e
-                    }
-                );
+                eprintln!("{}", if e.contains("maximum context length") { term::full(window) } else { crate::ui::clean(&e) });
             }
             None => break,
         }
@@ -1994,11 +1967,12 @@ fn run_lossy(a: &Args, layout: Layout, ui: &RefCell<Ui>, mut prompt: Option<Stri
         profile();
         return code;
     }
-    ui.borrow_mut().line("Chat here. /bye leaves, /clear starts again, /think turns thinking on or off.");
+    ui.borrow_mut().line("Chat here. /bye leaves, /clear starts again, /think turns thinking on or off, /? for more.");
     let (tx, rx) = mpsc::channel();
     let tty = std::io::stdout().is_terminal();
     let chat_defaults = defaults.clone();
-    let t = std::thread::spawn(move || chat_loop(tx, chat_defaults, thinking, tty));
+    let window = e.capacity();
+    let t = std::thread::spawn(move || chat_loop(tx, chat_defaults, thinking, tty, window));
     work_lossy(&mut *e, &tok, chat.as_ref(), &rx);
     let _ = t.join();
     profile();

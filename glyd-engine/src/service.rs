@@ -10,10 +10,12 @@
 //! fetch a model or read a path.
 
 use crate::args::Args;
+use crate::conv::Part;
 use crate::models::{self, Manifest};
 use crate::store;
+use crate::term::{self, Line};
 use std::collections::HashSet;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1611,26 +1613,60 @@ pub fn attach(a: &Args) -> Option<i32> {
     let key = api_key();
     let mut messages: Vec<serde_json::Value> = Vec::new();
     let one_shot = a.flag("prompt").map(str::to_string);
+    let mut think = !a.has("no-think");
     let stdin = std::io::stdin();
+    let read = |prompt: &str| -> Option<String> {
+        eprint!("{prompt}");
+        let mut l = String::new();
+        matches!(stdin.lock().read_line(&mut l), Ok(n) if n > 0).then_some(l)
+    };
+    // (one answer: the thinking on stderr, the answer on stdout; the chat: both on stdout, as the chat of a run of its own shows them)
+    let styled = term::styled(if one_shot.is_some() { std::io::stderr().is_terminal() } else { std::io::stdout().is_terminal() });
     loop {
-        let line = match &one_shot {
+        let text = match &one_shot {
             Some(p) if messages.is_empty() => p.clone(),
             Some(_) => return Some(0),
             None => {
-                eprint!("> ");
-                let mut l = String::new();
-                match stdin.lock().read_line(&mut l) {
-                    Ok(0) | Err(_) => return Some(0),
-                    Ok(_) => l.trim().to_string(),
+                let Some(typed) = read("> ") else {
+                    eprintln!();
+                    return Some(0);
+                };
+                match term::line(&typed) {
+                    Line::Empty => continue,
+                    Line::Leave => return Some(0),
+                    Line::Clear => {
+                        messages.clear();
+                        eprintln!("Started a new chat.");
+                        continue;
+                    }
+                    Line::Think => {
+                        think = !think;
+                        eprintln!("Thinking {}.", if think { "on" } else { "off" });
+                        continue;
+                    }
+                    Line::Help => {
+                        eprintln!("{}", term::HELP);
+                        continue;
+                    }
+                    Line::Unknown(word) => {
+                        eprintln!("Unknown command {word}. /? lists them.");
+                        continue;
+                    }
+                    Line::Open(first) => match term::several(&first, &mut || read(". ")) {
+                        Some(t) if t.is_empty() => continue,
+                        Some(t) => t,
+                        None => return Some(0),
+                    },
+                    Line::Say(t) => t,
                 }
             }
         };
-        if line.is_empty() {
+        if text.is_empty() {
             continue;
         }
-        messages.push(serde_json::json!({"role": "user", "content": line}));
-        let mut body = serde_json::json!({"model": model, "messages": messages, "stream": true});
-        if a.has("no-think") {
+        messages.push(serde_json::json!({"role": "user", "content": text}));
+        let mut body = serde_json::json!({"model": model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}});
+        if !think {
             body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
         }
         // (proved again for each request, just before it is sent: the program on the port is the account's own service when its prompt and its key go)
@@ -1638,21 +1674,96 @@ pub fn attach(a: &Args) -> Option<i32> {
             eprintln!("glyd run: the service on port {port} is gone or is not this account's: nothing was sent to it");
             return Some(1);
         }
-        match chat_stream(port, &body.to_string(), key.as_deref()) {
-            Ok(reply) => {
-                println!();
-                messages.push(serde_json::json!({"role": "assistant", "content": reply}));
+        let mut answer = term::Show::new(std::io::stdout(), styled);
+        let mut thinking = term::Show::new(std::io::stderr(), styled);
+        let apart = one_shot.is_some();
+        let sent = chat_stream(port, &body.to_string(), key.as_deref(), &mut |part, t| match part {
+            Part::Reasoning if apart => thinking.part(part, t),
+            Part::Content if apart => {
+                thinking.close();
+                answer.part(part, t)
+            }
+            _ => answer.part(part, t),
+        });
+        thinking.close();
+        answer.end();
+        let said = std::mem::take(&mut answer.answer);
+        match sent {
+            Ok(end) if !said.trim().is_empty() => {
+                messages.push(serde_json::json!({"role": "assistant", "content": said.trim()}));
+                // (the service does not say the model's window: a cut-off answer is said, a window nearly used is not)
+                if let Some(note) = term::after(end.used, 0, end.length) {
+                    eprintln!("{note}");
+                }
+            }
+            Ok(end) => {
+                messages.pop();
+                eprintln!("{}", if end.length { term::still_thinking(0) } else { "The model sent no answer".to_string() });
+                if one_shot.is_some() {
+                    return Some(1);
+                }
+            }
+            Err(e) if one_shot.is_none() && e.contains("maximum context length") => {
+                messages.pop();
+                eprintln!("{}", term::full(0));
             }
             Err(e) => {
-                eprintln!("glyd run: {e}");
+                eprintln!("glyd run: {}", crate::ui::clean(&e));
                 return Some(1);
             }
         }
     }
 }
 
-/// The text of a streamed chat answer from the service, printed as it comes; the whole text.
-fn chat_stream(port: u16, body: &str, key: Option<&str>) -> Result<String, String> {
+/// How a streamed answer ended: at its length (`finish_reason` "length"), and the tokens of the conversation with it (0 where the server sent no usage).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StreamEnd {
+    length: bool,
+    used: usize,
+}
+
+/// The `data:` lines of a streamed chat answer (`lines`: the body, a chunked one's size lines among them), each delta's thinking (`reasoning_content`, or
+/// `reasoning`) and text given to `each` as it comes. An error where the server says one in the stream, or the stream ends before a finish reason or [DONE].
+fn read_stream(lines: &mut dyn Iterator<Item = String>, each: &mut dyn FnMut(Part, &str)) -> Result<StreamEnd, String> {
+    let (mut end, mut ended) = (StreamEnd::default(), false);
+    for line in lines {
+        // (a chunked body's size lines are skipped: the data lines are what is read)
+        let Some(data) = line.trim().strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data == "[DONE]" {
+            ended = true;
+            break;
+        }
+        let v: serde_json::Value = serde_json::from_str(data).map_err(|_| "the service's answer arrived cut in two".to_string())?;
+        if !v["error"].is_null() {
+            return Err(v["error"]["message"].as_str().map_or_else(|| v["error"].to_string(), str::to_string));
+        }
+        if let Some(n) = v["usage"]["total_tokens"].as_u64() {
+            end.used = n as usize;
+        }
+        for c in v["choices"].as_array().into_iter().flatten() {
+            let d = &c["delta"];
+            if let Some(t) = d["reasoning_content"].as_str().or(d["reasoning"].as_str()).filter(|t| !t.is_empty()) {
+                each(Part::Reasoning, t);
+            }
+            if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
+                each(Part::Content, t);
+            }
+            if let Some(f) = c["finish_reason"].as_str() {
+                ended = true;
+                end.length = f == "length";
+            }
+        }
+    }
+    if ended {
+        Ok(end)
+    } else {
+        Err("the service stopped answering in the middle of the answer".to_string())
+    }
+}
+
+/// A streamed chat answer from the service, its pieces given to `each` as they come; how it ended.
+fn chat_stream(port: u16, body: &str, key: Option<&str>, each: &mut dyn FnMut(Part, &str)) -> Result<StreamEnd, String> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     let mut req = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
@@ -1668,13 +1779,11 @@ fn chat_stream(port: u16, body: &str, key: Option<&str>) -> Result<String, Strin
     r.read_line(&mut status).map_err(|e| e.to_string())?;
     let code: u16 = status.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     // (the head, then the body)
-    let mut chunked = false;
     loop {
         let mut l = String::new();
         if r.read_line(&mut l).map_err(|e| e.to_string())? == 0 || l.trim().is_empty() {
             break;
         }
-        chunked |= l.to_ascii_lowercase().starts_with("transfer-encoding") && l.to_ascii_lowercase().contains("chunked");
     }
     if code != 200 {
         let mut rest = String::new();
@@ -1682,35 +1791,39 @@ fn chat_stream(port: u16, body: &str, key: Option<&str>) -> Result<String, Strin
         let why = serde_json::from_str::<serde_json::Value>(rest.trim()).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_string)).unwrap_or(rest);
         return Err(format!("the service answered {code}: {}", why.trim()));
     }
-    let mut out = String::new();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            break;
-        }
-        // (a chunked body's size lines are skipped: the data lines are what is read)
-        let Some(data) = line.trim().strip_prefix("data:") else { continue };
-        let data = data.trim();
-        if data == "[DONE]" {
-            break;
-        }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-            if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
-                print!("{t}");
-                let _ = std::io::stdout().flush();
-                out.push_str(t);
-            }
-        }
-    }
-    let _ = chunked;
-    Ok(out)
+    read_stream(&mut r.lines().map_while(Result::ok), each)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_streamed_answer_is_read_with_its_thinking_and_its_end() {
+        let read = |body: &str| {
+            let mut got = Vec::new();
+            let end = read_stream(&mut body.lines().map(str::to_string), &mut |p, t| got.push((p, t.to_string())));
+            (got, end)
+        };
+        let delta = |d: &str| format!("data: {{\"choices\":[{{\"delta\":{d},\"finish_reason\":null}}],\"usage\":null}}\n");
+        // (a chunked body's size lines and blank lines are among the data lines)
+        let body = format!(
+            "5a\r\n{}\r\n{}{}{}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"length\"}}]}}\ndata: {{\"choices\":[],\"usage\":{{\"total_tokens\":41}}}}\ndata: [DONE]\n",
+            delta("{\"role\":\"assistant\",\"content\":\"\"}"),
+            delta("{\"reasoning_content\":\"two and two\"}"),
+            delta("{\"content\":\"Four\"}"),
+            delta("{\"content\":\".\"}"),
+        );
+        let (got, end) = read(&body);
+        assert_eq!(got, [(Part::Reasoning, "two and two".to_string()), (Part::Content, "Four".to_string()), (Part::Content, ".".to_string())]);
+        assert_eq!(end, Ok(StreamEnd { length: true, used: 41 }));
+        // an error said in the stream is the answer's; a stream that ends with no finish did not finish
+        let (got, end) = read(&format!("{}data: {{\"error\":{{\"message\":\"the GPU is gone\",\"type\":\"server_error\"}}}}\n", delta("{\"content\":\"Fo\"}")));
+        assert_eq!((got.len(), end), (1, Err("the GPU is gone".to_string())));
+        assert!(read(&delta("{\"content\":\"Fo\"}")).1.unwrap_err().contains("in the middle of the answer"));
+        assert!(read("data: {\"choices\":[{\"delta\n").1.unwrap_err().contains("cut in two"));
+    }
 
     #[test]
     fn times_are_read_as_a_person_writes_them() {

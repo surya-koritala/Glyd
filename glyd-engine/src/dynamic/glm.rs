@@ -209,6 +209,8 @@ pub(crate) fn latent(c: &ConfigGlm) -> MlaOp {
         ring: 0,
         rot: None,
         lent: None,
+        sinks: None,
+        window: None,
         parts: Default::default(),
         indexer: Some(MlaIndexer {
             pick: IdxPick {
@@ -222,6 +224,7 @@ pub(crate) fn latent(c: &ConfigGlm) -> MlaOp {
                 keys: IdxKeys::Ring(1),
                 weighted: true,
                 cand: None,
+                own: false,
             },
             dim: ix.dim,
             q_b: 0,
@@ -232,7 +235,15 @@ pub(crate) fn latent(c: &ConfigGlm) -> MlaOp {
             ape: 0,
             gate: 0,
             key: super::KeyNorm::Layer(1e-6),
+            q_in: None,
+            q_norm: 0,
+            q_bias: 0,
+            pos_scale: false,
+            scale_s: 0,
+            scale_b: 0,
+            groups: None,
         }),
+        pos_scale: None,
     }
 }
 

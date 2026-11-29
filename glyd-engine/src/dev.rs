@@ -1267,9 +1267,11 @@ pub fn buf_check() -> Result<()> {
     let before = Dev::probe(0)?.free;
     crate::costs::probe_rates(0)?;
     let after = Dev::probe(0)?.free;
+    // (no less free after: the GPU is not this check's alone on a desktop, and another program giving memory back while the rate was measured read as a
+    // failure, 2 MiB MORE free after, on the project's RTX 4080 SUPER on 2026-11-28)
     say(
-        after == before && current_ctx()? == ctx(&b),
-        format!("a rate measured on the GPU leaves its free memory as it was: {before} bytes free before, {after} after; the thread's context the same"),
+        after >= before && current_ctx()? == ctx(&b),
+        format!("a rate measured on the GPU leaves no less of its memory free: {before} bytes free before, {after} after; the thread's context the same"),
     );
     a.make_current()?;
     // a side's stream, copied, outlives the side as a stream: an event records on it, and the next side of the context takes it; a hundred sides one after

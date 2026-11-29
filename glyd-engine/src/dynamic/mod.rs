@@ -12,6 +12,7 @@ pub mod experts;
 pub mod gemma4;
 pub mod glm;
 pub mod head;
+pub mod hunyuan;
 pub mod images;
 pub mod kimi;
 #[cfg(feature = "dev")]
@@ -499,6 +500,10 @@ pub enum StreamsMix {
     /// `down` (Hq into Mid), silu of a quarter, `up` (Mid into Cp); H the mean over the streams of sigmoid(Cp) Hq; the streams' weights 2 sigmoid(`inject` Hq / 4)
     /// (`inject`'s product into Kv) kept for StreamsPost. Four streams (kernels/qwen4x.cu's).
     Gated { down: usize, up: usize, inject: usize },
+    /// Streams that do not mix (`StreamsP::apart`, Hunyuan's): `Hc`'s collapse by the projection `f` (small, fp32 [8, 4 hidden]), `base` [8] and `scale` [2];
+    /// the weights of the block's output over the streams `magnitude` times their sigmoid plus the model's `hc` epsilon, and no mixing of the streams, which
+    /// StreamsPost reads as the identity's (kernels/residual.cu `hc_tail`). Rounded once.
+    Apart { f: usize, base: usize, scale: usize, magnitude: f32 },
 }
 
 /// How a streams kind's streams become the head's input (`Op::StreamsHead`).
@@ -632,6 +637,10 @@ pub struct Rope {
     /// A scaled rotary's own frequency a pair and its factor on cos and sin (`kinds::RopeScaling` of a form that does not change with the sequence's length:
     /// linear, yarn, llama3), as `runtime::reference::rope::inv_freq` makes them; None: theta's.
     pub scaled: Option<(Vec<f32>, f32)>,
+    /// Learned frequencies (`kinds::Mla::rope_learned`, Mistral Large's): the checkpoint's tensor [pairs] of this name, each pair's frequency of `scaled`
+    /// times the exponential of its value, in fp32 as the kind's reference takes them; the table is made from the checkpoint at load. None: the
+    /// frequencies as they are.
+    pub learned: Option<String>,
 }
 
 /// A layer's keys and values, `nk` heads of `d`: a ring of the window and a chunk where `window` > 0, else the whole context. `values` false: keys alone, in kc
@@ -889,6 +898,7 @@ impl Op {
                 MlaIn::Fused { w } => vec![w, a.q_b, a.o],
                 MlaIn::Apart { q_a, kv_a } => vec![q_a, kv_a, a.q_b, a.o],
                 MlaIn::Direct { kv_a } => vec![kv_a, a.q_b, a.o],
+                MlaIn::Borrowed { .. } => vec![a.q_b, a.o],
             },
             _ => Vec::new(),
         }
@@ -898,7 +908,7 @@ impl Op {
         match *self {
             Op::Attn(ref a) => vec![a.ring],
             Op::IdxMean { keys, pools, .. } => vec![keys, pools],
-            Op::Mla(ref a) => std::iter::once(a.ring).chain(a.indexer.as_ref().map(|_| a.ring + 1)).collect(),
+            Op::Mla(ref a) => a.ring_ids(),
             Op::CompKv { ring, .. } => vec![ring],
             Op::CompAttn { ring, cache, .. } => std::iter::once(ring).chain(cache).collect(),
             Op::Compress { cache, raw, .. } => std::iter::once(cache).chain(raw).collect(),
@@ -1124,9 +1134,12 @@ fn f8_small(d: &ModelDesc) -> Vec<usize> {
 }
 
 /// The small tensors an operation reads in fp32 (the gated delta rule's A_log; the Kimi delta rule's A_log and dt_bias; the mHC streams' mix's base and
-/// scale, and its projection where the streams round once; the hyper-head's three so; an attention's heads' mix's factors; a compressed attention's
-/// sinks and its compressor's pooling bias, a latent attention's sinks; the head's correction's ranges and factors): a bf16 one is widened.
+/// scale, and its projection where the streams round once; streams that do not mix, and the hyper-head that joins them; the hyper-head's three where the
+/// streams round once; an attention's heads' mix's factors; a compressed attention's sinks and its compressor's pooling bias; a latent attention's sinks
+/// and its indexer's groups; the head's correction's ranges and factors): a bf16 one is widened.
 fn read_f32(d: &ModelDesc) -> Vec<usize> {
+    // (streams that do not mix: their projection too, and the hyper-head's three that collapse them, each fp32 as the kernels read them rounded once)
+    let apart = d.layers.iter().flatten().any(|op| matches!(op, Op::StreamsPre { mix: StreamsMix::Apart { .. }, .. }));
     d.layers
         .iter()
         .flatten()
@@ -1141,15 +1154,16 @@ fn read_f32(d: &ModelDesc) -> Vec<usize> {
                 mix: StreamsMix::Hc { base, scale, .. } | StreamsMix::HcOutside { base, scale, .. } | StreamsMix::HcLagged { base, scale, .. },
                 ..
             } => vec![base, scale],
-            Op::StreamsHead { mix: HeadMix::Weighted([f, base, scale]) | HeadMix::WeightedOutside([f, base, scale]), round, .. } => {
-                if round == Rounding::Once {
-                    vec![f, base, scale]
-                } else {
-                    vec![base, scale]
-                }
-            }
+            Op::StreamsPre { mix: StreamsMix::Apart { f, base, scale, .. }, .. } => vec![f, base, scale],
+            Op::StreamsHead { mix: HeadMix::Weighted(w) | HeadMix::WeightedOutside(w), round, .. } if apart || round == Rounding::Once => w.to_vec(),
+            Op::StreamsHead { mix: HeadMix::Weighted([_, base, scale]) | HeadMix::WeightedOutside([_, base, scale]), .. } => vec![base, scale],
             Op::HeadMix { u, v, .. } => vec![u, v],
-            Op::Mla(ref a) => a.f32_small(),
+            // (a latent attention's sinks: a logit a head beside the scores, fp32; Hunyuan's groups' products of a key, position term and norm, fp32 as
+            // released; ERNIE's heads' mix's factors)
+            Op::Mla(ref a) => {
+                let groups = a.indexer.as_ref().and_then(|x| x.groups.map(|g| [g.value, x.gate, x.ape, g.norm]));
+                a.sinks.into_iter().chain(groups.into_iter().flatten()).chain(a.f32_small()).collect()
+            }
             Op::CompAttn { sink, .. } => vec![sink],
             Op::Compress { ape, .. } => vec![ape],
             _ => Vec::new(),
@@ -1174,7 +1188,7 @@ fn read_typed(d: &ModelDesc) -> Vec<(usize, bool)> {
 /// The values a small tensor's operation reads of it at least, where the operation says (a shorter tensor would be read past its end on the GPU; a longer one
 /// is read in its first values, as a release's A_log of more heads than the model has): the Kimi delta rule's A_log a head and dt_bias a channel, its gated
 /// norm a head's channels (a head's channels: the recurrence's state holds heads x channels x channels fp32), its convolutions' taps a channel (the row's own
-/// and the state's, bf16).
+/// and the state's, bf16); a latent attention's scales by position and the norm of the layer's input its indexer's queries read (Mistral Large's).
 fn read_at_least(d: &ModelDesc) -> Vec<(usize, usize)> {
     let mut v = Vec::new();
     for ops in &d.layers {
@@ -1191,6 +1205,15 @@ fn read_at_least(d: &ModelDesc) -> Vec<(usize, usize)> {
                 Op::KdaConv { w, state, c, .. } => v.push((w, c + d.states.get(state).map_or(0, |b| b / 2))),
                 Op::KdaOut { w, .. } => v.push((w, kd)),
                 Op::ShortConv { w, d, taps, .. } => v.push((w, d * taps)),
+                // (a latent attention's queries' scale by position, a value a head; its indexer's, a value an index head, and the weight and bias of the
+                // norm its queries read the layer's input through, as wide as the model)
+                Op::Mla(ref a) => {
+                    v.extend(a.pos_scale.into_iter().flat_map(|(s, b)| [(s, a.heads), (b, a.heads)]));
+                    if let Some(x) = &a.indexer {
+                        v.extend(x.pos_scale.then_some([(x.scale_s, x.pick.heads), (x.scale_b, x.pick.heads)]).into_iter().flatten());
+                        v.extend(x.q_in.map(|_| [(x.q_norm, d.hidden), (x.q_bias, d.hidden)]).into_iter().flatten());
+                    }
+                }
                 _ => {}
             }
         }
@@ -1239,6 +1262,19 @@ pub(crate) fn turned(v: &[f32], rows: usize) -> Option<Vec<f32>> {
     }
     let cols = v.len() / rows;
     Some((0..rows).flat_map(|i| (0..cols).map(move |j| v[j * rows + i])).collect())
+}
+
+/// A rotary's learned frequencies (`Rope::learned`): each of `inv` times the exponential of its value of the checkpoint's bf16 tensor `name`, in fp32, as
+/// the kind's reference makes them (`runtime::reference::mla::step_with`).
+fn learned_freqs(ck: &Checkpoint, name: &str, inv: &[f32]) -> Result<Vec<f32>> {
+    use crate::runtime::reference::Libm;
+    let (_, t) = ck.get(name).ok_or_else(|| Error(format!("no tensor {name}")))?;
+    let b = ck.read(name).map_err(|e| Error(format!("{name}: {e}")))?;
+    if t.dtype != "BF16" || b.len() != inv.len() * 2 {
+        return err(format!("{name}: {} of {} bytes, where a rotary of {} angles reads a bf16 factor an angle", t.dtype, b.len(), inv.len()));
+    }
+    let alpha = b.as_chunks::<2>().0.iter().map(|x| f32::from_bits((u16::from_le_bytes(*x) as u32) << 16));
+    Ok(inv.iter().zip(alpha).map(|(&f, a)| f * a.lexp()).collect())
 }
 
 /// Whether form `f` makes fp32 values (a residual gate's factors, a matrix turned), not bf16.
@@ -2277,10 +2313,12 @@ impl Dyn {
                 if let Some(own) = table(k, mp)? {
                     return Ok(own);
                 }
-                let (c, s) = match &r.scaled {
-                    Some((inv, af)) => rotary_scaled(&inv[..r.pairs.min(inv.len())], *af, mp),
-                    None if r.trig64 => rotary64(r.theta, r.dim, r.pairs, mp),
-                    None => rotary(r.theta, r.dim, r.pairs, mp),
+                let (c, s) = match (&r.scaled, &r.learned) {
+                    (Some((inv, af)), Some(name)) => rotary_scaled(&learned_freqs(&ck, name, &inv[..r.pairs.min(inv.len())])?, *af, mp),
+                    (None, Some(name)) => return err(format!("a rotary whose frequencies are learned ({name}), given none to scale")),
+                    (Some((inv, af)), None) => rotary_scaled(&inv[..r.pairs.min(inv.len())], *af, mp),
+                    (None, None) if r.trig64 => rotary64(r.theta, r.dim, r.pairs, mp),
+                    (None, None) => rotary(r.theta, r.dim, r.pairs, mp),
                 };
                 Ok((upload_bytes(crate::weights::as_bytes(&c))?, upload_bytes(crate::weights::as_bytes(&s))?))
             })
@@ -3305,13 +3343,33 @@ impl Dyn {
                 let (fp, bp, sp) = (p.small[f].ptr, p.small[base].ptr, p.small[scale].ptr);
                 let (h, nw, (hc_eps, iters)) = (p.slot(Slot::H), p.small[norm].ptr, p.d.hc);
                 let outside = matches!(mix, StreamsMix::HcOutside { .. });
-                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round, outside)?;
+                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round, None, outside)?;
+                self.mark("hyper-connections")
+            }
+            Op::StreamsPre { mix: StreamsMix::Apart { f, base, scale, magnitude }, norm, round } => {
+                let (fp, bp, sp) = (p.small[f].ptr, p.small[base].ptr, p.small[scale].ptr);
+                let (h, nw, (hc_eps, _)) = (p.slot(Slot::H), p.small[norm].ptr, p.d.hc);
+                self.kres.pre(
+                    s,
+                    p.slot(Slot::S),
+                    (fp, bp, sp),
+                    nw,
+                    h,
+                    self.hcp.ptr,
+                    self.hc_part.ptr,
+                    nu,
+                    hid,
+                    (eps, hc_eps, 0),
+                    round,
+                    Some(magnitude),
+                    false,
+                )?;
                 self.mark("hyper-connections")
             }
             Op::StreamsPre { mix: StreamsMix::HcLagged { f, base, scale, first }, norm, round } => {
                 let (fp, bp, sp) = (p.small[f].ptr, p.small[base].ptr, p.small[scale].ptr);
                 let (h, nw, (hc_eps, iters)) = (p.slot(Slot::H), p.small[norm].ptr, p.d.hc);
-                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round, false)?;
+                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round, None, false)?;
                 // (H again, from the previous lagged block's weights; this block's kept in Lag for the next)
                 self.kres.lag(s, p.slot(Slot::S), p.slot(Slot::Lag), self.hcp.ptr, nw, h, nu, hid, eps, (first, true), round)?;
                 self.mark("hyper-connections")

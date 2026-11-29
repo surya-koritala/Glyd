@@ -1371,6 +1371,11 @@ fn glm_dsa_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     boxed(crate::dynamic::glm::load_plain(dir, &dyn_opts(level_layout(level)?)))
 }
 
+/// Hunyuan's layout on the description executor (`dynamic::hunyuan`), every expert on the GPU.
+fn hunyuan_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
+    boxed(crate::dynamic::hunyuan::load(dir, &dyn_opts(level_layout(level)?)))
+}
+
 /// Gemma 4 on the description executor, as `serve` runs it (no draft model).
 fn gemma4_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     gemma4_at(dir, level_layout(level)?)
@@ -2236,6 +2241,54 @@ pub fn ling_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/ling_tiny_manifest.json"), out, seed, true, "Ling model")
 }
 
+/// Mistral Large's small model (eight layers, each a latent attention of two heads whose queries are one product, scaled by their position, over latents of
+/// 64 and a shared key part of 64 turned by YaRN's frequencies times learned factors; layers 3 and 7 with no positions, their keys the latent's alone;
+/// layer 7 attending to layer 3's latents; an indexer of four heads of 128 on the layer's input keeping 8 tokens, its queries scaled by position too,
+/// layers 2, 5 and 6 taking the picks of the layer before; the first layer's feed-forward a dense MLP, the others 16 softmax-routed experts of which 4 a
+/// token beside a shared MLP; 256 wide, the head its own and soft-capped at 30, a vocabulary of 4096): the family's case, no release's. The scales by
+/// position are drawn about s = 0 and b = 1 (transformers' initial values), a fifth of one apart, so that each head's factor moves with its position and
+/// a few change sign; the learned factors about 0, a fifth apart. Its head is drawn at half a head's width (the manifest's `head`): at a whole one the
+/// case's noise floor against fp32 (`mistral_noise_floor`) was KL mean 1.05e-5 and max 1.68e-5, past a tenth of the kind's bound (1.0e-5 and 2.5e-5); at
+/// half it is 8.3e-7 and 1.3e-6, and 7.0e-7 to 8.4e-7 on two other seeds.
+pub fn mistral_random(out: &Path) -> Result<()> {
+    mistral_draw(out, MISTRAL_SEED)
+}
+
+/// The seed of `mistral_random`'s draw.
+pub const MISTRAL_SEED: u64 = 0x2026_1128_0000_0071;
+
+/// `mistral_random` drawn from `seed` (not 0).
+pub fn mistral_draw(out: &Path, seed: u64) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/mistral_tiny_manifest.json"), out, seed, true, "Mistral Large model")
+}
+
+/// Hunyuan's small model of the Hy4 Flash layout (tests/fixtures/hunyuan_tiny_manifest.json: four layers of the latent attention from latents of 128
+/// and 64, heads of 64 + 64 and values of 64, a sink a head and each channel of the heads' output gated by a product of the block's input; the first and
+/// third its 2 heads over the tokens its indexer of groups picks (2 heads of 128, groups of 4: the best 2 closed before the query's own and its own up to
+/// it), the second and fourth 4 heads in a window of 16 tokens; each sort its own rotary on the 64 shared key channels in interleaved pairs, of which
+/// the indexer's queries and groups turn their trailing 64; on four residual streams that do not mix (a magnitude of 2), each block's output normed
+/// before the streams take it; the first layer's feed-forward a dense MLP, the others' 8 experts in a latent of 128, 2 a token by a sigmoid router with a
+/// choice bias, beside a shared MLP, the experts' SwiGLU held to 1 on the gate; the hyper-head and the logits in fp32; 256 wide, the head its own, a
+/// vocabulary of 4096): the family's case, no release's. Its n-gram memory is not in it: the executor refuses it by name. The streams' projections, the
+/// hyper-head's, the sinks, the indexer's group products, position term and norm, and the choice biases are stored fp32, as released.
+///
+/// The case is held on its routers' and its indexers' choices (`Case::on_choices`). Its seed is one of 128 tried, of the 6 whose routers are past
+/// `kindcheck::NEAR` from a tie on every row the fixture holds (1.20e-2 at the least), one of the 2 of them whose reference with free choices is within
+/// a tenth of the bound of itself held (`the_hunyuan_draw_is_far_from_a_tie_on_the_rows_it_holds`). Many groups' scores are exactly 0 (each head's
+/// relu): an exact tie, which both arithmetics break the same way, the earlier group first. With 16 experts and 4 a token no seed of 104 tried was
+/// past the router threshold (6.7e-3 at the most).
+pub fn hunyuan_random(out: &Path) -> Result<()> {
+    hunyuan_draw(out, HUNYUAN_SEED)
+}
+
+/// The seed of `hunyuan_random`'s draw.
+pub const HUNYUAN_SEED: u64 = 0x2026_1128_0000_009c;
+
+/// `hunyuan_random` drawn from `seed` (not 0).
+pub fn hunyuan_draw(out: &Path, seed: u64) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/hunyuan_tiny_manifest.json"), out, seed, true, "Hunyuan model")
+}
+
 /// A small Qwen3.5-family text model (Qwen3_5ForCausalLM: three Gated DeltaNet layers and a gated full-attention one, 1024 wide, a vocabulary of 4096): the layout of Qwen3.8-27B and the releases of its family at 0.8B's widths.
 /// Drawn by `manifest_random`'s rules, then the final norm's (1 + w) times `QWEN35_HEAD` (`head_scaled`): its head's logits that much smaller, which every row's
 /// KL from a last-place difference goes as a power of. As first drawn, the GPU against itself (each prompt served alone against all 64 at once, its sums in another
@@ -2663,26 +2716,45 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             (0..shape[0]).flat_map(|_| grid(shape[1] as usize, shape[2] as usize, &mut u01, &mut gauss)).collect()
         } else if on_grid && name.contains("shared_expert.") {
             grid(shape[0] as usize, shape[1] as usize, &mut u01, &mut gauss)
-        } else if name.ends_with(".sinks") || name.ends_with(".attention_sink_bias") {
+        } else if name.ends_with(".sinks") || name.ends_with(".attention_sink_bias") || name.ends_with(".learnable_sink_param") {
             // (a sink a head: a logit beside the keys' scores, about theirs in size)
             (0..n).map(|_| gauss(&mut u01) as f32).collect()
+        } else if name.ends_with(".hc_base") || name.ends_with(".hc_head_base") {
+            // (streams that do not mix, Hunyuan's: a weight's bias a stream beside its projection of the normed streams, which is about 1 in size)
+            (0..n).map(|_| (u01() - 0.5) as f32).collect()
+        } else if name.ends_with(".hc_scale") || name.ends_with(".hc_head_scale") {
+            // (and the projection's scales, about 1)
+            (0..n).map(|_| (u01() + 0.5) as f32).collect()
         } else if name.ends_with(".expert_bias") || name.ends_with("e_score_correction_bias") {
             // (a router's choice bias an expert: beside sigmoid scores, a tenth of their range: small enough that the scores still choose and large enough
             // to change some choices)
             (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()
-        } else if name.contains("ngram_embedding") || name.contains("embed_tokens") || name.contains("word_embeddings") {
+        } else if name.ends_with("ssmax_scaling.s") || name.ends_with("lerope.alpha") {
+            // (a query head's scale by the logarithm of its position, and a rotary angle's learned factor's logarithm: about 0, where transformers
+            // begins them, far enough from it that each changes what it scales)
+            (0..n).map(|_| (gauss(&mut u01) * 0.2) as f32).collect()
+        } else if name.ends_with("ssmax_scaling.b") {
+            // (the scale's bias a head: about 1, the first token's factor)
+            (0..n).map(|_| (1.0 + gauss(&mut u01) * 0.2) as f32).collect()
+        } else if name.ends_with("_norm.bias") {
+            // (a LayerNorm's bias: a tenth of its normed values)
+            (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()
+        } else if name.contains("ngram_embedding") || name.contains("embed_tokens") || name.contains("word_embeddings") || name.contains("tok_embeddings") {
             // (an embedding that is the head too, as Qwen3.5's tied one is, is as wide as a head's rows: else its logits are tens apart and the softmax a point)
             let std = if tied && name.contains("embed_tokens") { head / (cols as f64).sqrt() } else { 1.0 };
             (0..n).map(|_| (gauss(&mut u01) * std) as f32).collect()
         } else if shape.len() == 2 || name.contains("experts.") {
-            let s = if name == "lm_head.weight" { head } else { 1.0 } / (cols as f64).sqrt();
+            let s = if name == "lm_head.weight" || name == "output.weight" { head } else { 1.0 } / (cols as f64).sqrt();
             (0..n).map(|_| (gauss(&mut u01) * s) as f32).collect()
         } else {
             return err(format!("no rule for {name} {shape:?}"));
         };
-        // (bf16; a router's choice bias fp32 where the manifest says the release holds it so. The other manifests' fp32 tensors are drawn as bf16, as they
-        // always were: their models' fixtures are of those bytes)
-        if e[1] == "F32" && name.ends_with("e_score_correction_bias") {
+        // (bf16; a router's choice bias fp32 where the manifest says the release holds it so, and Hunyuan's streams' projections, hyper-head, sinks and its
+        // indexer's group products, position term and norm. The
+        // other manifests' fp32 tensors are drawn as bf16, as they always were: their models' fixtures are of those bytes)
+        let hunyuan_f32 =
+            name.contains(".hc_pre.") || name.starts_with("model.hc_head.") || name.ends_with(".learnable_sink_param") || name.contains(".compressed_indexer.");
+        if e[1] == "F32" && (name.ends_with("e_score_correction_bias") || hunyuan_f32) {
             tensors.push((name, "F32", shape, vals.iter().flat_map(|&x| x.to_le_bytes()).collect()));
             continue;
         }
@@ -2975,7 +3047,7 @@ pub fn cases() -> Vec<Case> {
             engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
-            // (its routers take 2 experts of 8 by sigmoid scores: near ties that a bf16 engine takes either way)
+            // (its routers take 2 experts of 8 by sigmoid scores, its indexers 2 groups: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -2986,6 +3058,27 @@ pub fn cases() -> Vec<Case> {
             engine: glm_dsa_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "mistral",
+            family: "Mistral Large (latent attention scaled by position, learned rotary frequencies, latents shared across layers, an indexer on the layer's input; a capped head)",
+            weights: Weights::Random(mistral_random),
+            engine: glm_dsa_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "hunyuan",
+            family: "Hunyuan (the latent attention with sinks, in a window or over its indexer's groups, on streams that do not mix; experts in a latent)",
+            weights: Weights::Random(hunyuan_random),
+            engine: hunyuan_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by sigmoid scores, its indexers 2 groups: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -4395,6 +4488,41 @@ mod tests {
     /// past `kindcheck::NEAR` of its largest score; and with the routers free, the reference with the storage roundings (`noise_floor`: the norms'
     /// outputs, and the FP8 values as the loader holds them dequantised) is within a tenth of the bound of the reference without them. The draw
     /// first recorded had a gap of 2.8e-3 on one such row, which a GPU took the other way: one row 3.0e-2 of KL apart.
+    /// Hunyuan's case is held on its routers' and indexers' choices, and its draw does not lean on that: on every row its fixture holds (the prompt's last
+    /// token, each decode token, the long prompt's last), each of its three routers' gap between the last expert chosen and the first left out is past
+    /// `kindcheck::NEAR` of its largest score; and with the choices free, the reference with the storage roundings (`noise_floor`: the norms' outputs) is
+    /// within a tenth of the bound of the reference without them. Both of its indexers pick on rows the fixture holds.
+    #[test]
+    fn the_hunyuan_draw_is_far_from_a_tie_on_the_rows_it_holds() {
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/hunyuan.json.gz")).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-hunyuan-margin-{}", std::process::id()));
+        hunyuan_random(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        let tenth = Bound::Kl { mean: 1e-5, max: 2.5e-5, top1: 0.85 };
+        let free = noise_floor(&dir, &fx, false, &tenth).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let held = fx.prompt.len() + fx.decode.len();
+        assert_eq!((base.routed.len(), base.picked.len()), (3, 2));
+        let mut least = f32::INFINITY;
+        for (l, rows) in base.routed.iter().enumerate() {
+            assert_eq!(rows.len(), held + fx.long.len(), "block {l}");
+            for i in (fx.prompt.len() - 1..held).chain([rows.len() - 1]) {
+                assert!(rows[i].gap > crate::dynamic::kindcheck::NEAR, "block {l}, token {i}: a gap of {:.2e}", rows[i].gap);
+                least = least.min(rows[i].gap);
+            }
+        }
+        // (the indexers pick on the rows held: their queries' closed groups are more than the 2 kept, so the picks are a choice)
+        for (l, rows) in base.picked.iter().enumerate() {
+            assert_eq!(rows.len(), held + fx.long.len(), "indexer {l}");
+            assert!(rows[fx.prompt.len() - 1..held].iter().all(|r| r.score.len() > 2), "indexer {l}");
+        }
+        println!(
+            "hunyuan: the least gap on a row it holds {least:.2e}; with free choices, noise floor KL mean {:.2e} max {:.2e}, best token {}/{}",
+            free.mean_kl, free.max_kl, free.top1.0, free.top1.1
+        );
+        assert!(free.ok, "{:?}", free.notes);
+    }
+
     #[test]
     fn the_released_cases_draw_is_far_from_a_tie_on_the_rows_it_holds() {
         let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/mimo-released.json.gz")).unwrap();
@@ -5073,6 +5201,23 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("glyd-lingfloor-{k}-{}", std::process::id()));
             ling_draw(&dir, LING_SEED ^ (k << 32)).unwrap();
             worst = worst.max(rounded_against_f32(&dir, &format!("ling seed {k}")));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(worst <= 1e-5, "a noise floor of KL {worst:.2e}, past a tenth of the bound");
+    }
+
+    /// Mistral Large's layout (the mistral case): its noise floor as `ling_noise_floor` measures Ling's (the rounding points its description gives, the
+    /// RMS norms' and the capped head's `Twice`, against every one in fp32, on the same experts and picks), on the case's model and two of other seeds, each
+    /// at most a tenth of the lossless bound. cargo test --profile ci -- --ignored mistral_noise_floor.
+    #[cfg(feature = "dev")]
+    #[test]
+    #[ignore]
+    fn mistral_noise_floor() {
+        let mut worst = 0f64;
+        for k in 0..3u64 {
+            let dir = std::env::temp_dir().join(format!("glyd-mistralfloor-{k}-{}", std::process::id()));
+            mistral_draw(&dir, MISTRAL_SEED ^ (k << 32)).unwrap();
+            worst = worst.max(rounded_against_f32(&dir, &format!("mistral seed {k}")));
             let _ = std::fs::remove_dir_all(&dir);
         }
         assert!(worst <= 1e-5, "a noise floor of KL {worst:.2e}, past a tenth of the bound");
@@ -6234,7 +6379,8 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "mimo" | "mimo-released" => crate::dynamic::dense::load(dir, o)?,
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
-        "glm-dsa" | "glm-dsa-f8" | "ling" => crate::dynamic::glm::load_plain(dir, o)?,
+        "glm-dsa" | "glm-dsa-f8" | "ling" | "mistral" => crate::dynamic::glm::load_plain(dir, o)?,
+        "hunyuan" => crate::dynamic::hunyuan::load(dir, o)?,
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
         "glm" => crate::dynamic::glm::load(dir, &DynOpts { layout: Some(Layout::Tiered), ..o.clone() }, level_layout(level)?.unwrap_or(Layout::Int6))?,
         // (its experts at the level asked: the lossless one where none is)
@@ -6322,6 +6468,8 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "mimo" => mimo_random(dir),
         "mimo-released" => mimo_released_random(dir),
         "ling" => ling_random(dir),
+        "mistral" => mistral_random(dir),
+        "hunyuan" => hunyuan_random(dir),
         "muse" => crate::muse_ref::random(dir),
         "kimi" => crate::kimi_ref::random(dir, 1, true, 8),
         "kimi-dsa" => crate::kimi_ref::random_dsa(dir),

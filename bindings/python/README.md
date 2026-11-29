@@ -7,7 +7,7 @@ Lossless AI compression: 33% less GPU memory, bit for bit.
     glyd run Qwen/Qwen3.8-27B:linnet                  # fewer bits, not lossless: :kestrel 6.5 bits per weight, :linnet 5.5
 
     pip install "glyd[gpu]"   # models on the GPU: Linux x86_64 / aarch64, an NVIDIA GPU (Ampere or later)
-    pip install "glyd[vllm]"  # and serving them: vllm serve MODEL --quantization glyd (vLLM 0.30)
+    pip install "glyd[vllm]"  # the vLLM plugin (frozen: security fixes only): vllm serve MODEL --quantization glyd (vLLM 0.30)
     pip install glyd          # the codec alone: Linux x86_64 / aarch64, macOS arm64
 
 ```python
@@ -194,6 +194,11 @@ repo id, from the files for a directory.
 `glyd pack` and `glyd verify` are the same two commands (the `glyd` program passes them to the Python tool).
 
 ### Serving with vLLM
+
+The vLLM plugin is frozen: it takes security fixes to its own code and nothing else, and stays on vLLM 0.30. `glyd run` and
+`glyd serve` as the install script sets them up are Glyd's engine, one Rust program with no Python
+([the guide](https://github.com/surya-koritala/Glyd/blob/main/docs/guide/src/install.md)); what follows is for a computer where
+the plugin was added on purpose (`GLYD_WITH_VLLM=1` in front of the script's `sh`, or the `vllm` extra).
 
 `glyd run MODEL` and `glyd serve MODEL` (installed by the script above, or by
 `pip install "glyd[vllm]"` in a virtual environment) start Glyd's own engine where it runs the model

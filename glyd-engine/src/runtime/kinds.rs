@@ -300,10 +300,11 @@ impl Indexer {
     /// The refusal of an indexer whose rotary pairs its channels otherwise than its attention's: the CPU reference computes it, the executor turns the
     /// indexer's channels by the attention's table.
     pub const ROPE_STYLE_NOT_RUN: &'static str = "an indexer's rotary of another pairing than its attention's, which the executor does not run yet";
-    /// The refusal of an indexer of the grouped form (`IndexForm::Grouped`): the CPU reference computes it, the executor's indexers pool a product of the
-    /// block's input and score every complete pool.
+    /// The refusal of an indexer of the grouped form (`IndexForm::Grouped`) beside an attention or a compressed attention, or shared by a later layer: the
+    /// CPU reference computes it, the executor runs it as a latent attention's own (`dynamic::mla::IdxGroups`).
     pub const GROUPED_NOT_RUN: &'static str =
-        "an indexer whose closed groups of tokens are each one key pooled from the tokens' normed keys, which the executor does not run yet";
+        "an indexer whose closed groups of tokens are each one key pooled from the tokens' normed keys, beside an attention that is not a latent attention \
+         or shared, which the executor does not run yet";
 }
 
 /// The derived form, with `form` said only where it is not the gated form with LayerNorm-ed keys (`IndexForm::LAYER_KEYS`), `rope` only where it
@@ -513,12 +514,10 @@ pub struct Mla {
 }
 
 impl Mla {
-    /// The refusal of a latent attention with sinks: the CPU reference computes them, the executor's latent attention has no sink.
-    pub const SINKS_NOT_RUN: &'static str = "a latent attention with sinks, which the executor does not run yet";
-    /// The refusal of a latent attention with a window (its last tokens attended beside the indexer's picks, or alone): the CPU reference computes it,
-    /// the executor's indexer picks among every token and its latent attention with no indexer reads them all.
+    /// The refusal of a latent attention with a window beside an indexer (its last tokens attended whatever the indexer picks): the CPU reference
+    /// computes it, the executor's indexer picks among every token. A window alone, with no indexer, the executor runs (`dynamic::mla::MlaOp::window`).
     pub const WINDOW_NOT_RUN: &'static str =
-        "a latent attention that reads a window of its last tokens (beside its indexer's picks, or alone), which the executor does not run yet";
+        "a latent attention that reads a window of its last tokens beside its indexer's picks, which the executor does not run yet";
 }
 
 /// The derived form, with `head_mix`, `sinks`, `window`, `pos_scale`, `kv_from` and `rope_learned` said only where they are set: the other latent
@@ -553,26 +552,17 @@ impl std::fmt::Debug for Mla {
 }
 
 impl Mla {
-    /// What of a latent attention the executor has no operation for yet (the CPU reference computes each), in words; None where it has none of them.
-    pub fn not_run(&self) -> Option<&'static str> {
-        if self.pos_scale {
-            Some(Mla::POS_SCALE_NOT_RUN)
-        } else if self.kv_from.is_some() {
-            Some(Mla::KV_FROM_NOT_RUN)
-        } else if self.rope_learned {
-            Some(Mla::ROPE_LEARNED_NOT_RUN)
-        } else if self.indexer.as_ref().is_some_and(|x| x.q_in.is_some() || x.pos_scale) {
-            Some(Mla::INDEX_INPUT_NOT_RUN)
-        } else {
-            None
-        }
+    /// Mistral Large's forms of a latent attention (`pos_scale`, `kv_from`, `rope_learned`, an indexer with `q_in` or `pos_scale`): the executor runs them
+    /// in models of plain residuals (`dynamic::lower::latent_moe`, which names their tensors and makes their rotary's table); its other lowerings of a latent
+    /// attention refuse them by this name. None where the kind has none of them.
+    pub fn plain_only(&self) -> Option<&'static str> {
+        let forms = self.pos_scale || self.kv_from.is_some() || self.rope_learned || self.indexer.as_ref().is_some_and(|x| x.q_in.is_some() || x.pos_scale);
+        forms.then_some(Mla::PLAIN_ONLY)
     }
 
-    pub const POS_SCALE_NOT_RUN: &'static str = "a latent attention whose queries are scaled by their position, which the executor does not run yet";
-    pub const KV_FROM_NOT_RUN: &'static str = "a latent attention that attends to another layer's latents, which the executor does not run yet";
-    pub const ROPE_LEARNED_NOT_RUN: &'static str = "a latent attention whose rotary's frequencies are learned, which the executor does not run yet";
-    pub const INDEX_INPUT_NOT_RUN: &'static str =
-        "a latent attention's indexer whose queries are the block's input's, scaled by their position, which the executor does not run yet";
+    pub const PLAIN_ONLY: &'static str = "a latent attention whose queries are scaled by their position, whose latents are another layer's, whose rotary's \
+                                          frequencies are learned or whose indexer reads the block's input, outside a model of plain residuals, which the \
+                                          executor does not run yet";
 }
 
 /// DeepSeek-V4's attention: one KV head of `head_dim` whose keys are its values (K = V), `heads` query heads, rope on the trailing
@@ -1119,8 +1109,10 @@ pub struct StreamsP {
 }
 
 impl StreamsP {
-    /// The refusal of streams that do not mix: the CPU reference computes them, the executor's kernels read mHC's roles and mix.
-    pub const APART_NOT_RUN: &'static str = "residual streams that do not mix with each other, which the executor does not run yet";
+    /// The refusal of streams that do not mix by a lowering whose streams are mHC's (beside the Kimi delta attention, or a compressed attention): the
+    /// CPU reference computes them, and the executor runs them around a latent attention alone (`dynamic::lower::latent_streams`).
+    pub const APART_NOT_RUN: &'static str =
+        "residual streams that do not mix with each other beside a mixer that is not a latent attention, which the executor does not run yet";
 
     /// The refusal of streams whose norm has its epsilon outside the root: the CPU reference computes it, the executor's kernels the other form.
     pub const EPS_OUTSIDE_NOT_RUN: &'static str =

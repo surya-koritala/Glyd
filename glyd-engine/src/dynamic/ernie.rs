@@ -5,8 +5,8 @@
 //! turned as it is read (`SmallForm::Turned`), the three scalars of a block's mixing scale stored apart are read as one (`SmallForm::Joined`). The compressed
 //! attention's rotary is the fp32 table its kernels read (kernels/dsv4.cu, `deepseek_v4::tables`), table 0; a latent attention's the bf16 one of the
 //! description's, table 1. The parts of the kinds this lowering runs and no other does (`split::ERNIE_RUNS`): the stored forms, the attentions' output gate
-//! from their query latent and their heads' mix, a latent attention's sinks, its window beside its indexer's picks and its indexer's rotary in halves
-//! (`MlaOp::with_parts`), the logits' correction. What it does not run is refused by name: a drafter whose targets are read after their layers.
+//! from their query latent and their heads' mix, a latent attention's window beside its indexer's picks and its indexer's rotary in halves
+//! (`MlaOp::with_parts`; its sinks are the operation's own), the logits' correction. What it does not run is refused by name: a drafter whose targets are read after their layers.
 
 use super::mla::{MlaIn, MlaOp};
 use super::{Dyn, HeadMix, ModelDesc, MoeOp, NormW, Op, Opts, Ring, Rope, Slot, SmallForm, Stage, StreamsMix, V4Dims, SLOTS};
@@ -159,7 +159,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
     let mut ropes: Vec<Rope> = Vec::new();
     if let Some(c) = &c0 {
         // (table 0: the loader's fp32 one of the compressed layers' rotary; this entry its shape alone)
-        ropes.push(Rope { theta: c.rope.theta, dim: c.rope.dim, pairs: c.rope.dim / 2, trig64: false, scaled: None });
+        ropes.push(Rope { theta: c.rope.theta, dim: c.rope.dim, pairs: c.rope.dim / 2, trig64: false, scaled: None, learned: None });
     }
     let it = |members: Vec<String>, rows: usize, cols: usize| Item { members, rows, cols };
     let (mut n_moe, mut inter, mut all_ratio) = (0usize, 0usize, 0usize);
@@ -306,7 +306,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
                 let table = match &x.rope {
                     None => None,
                     Some(r) => {
-                        let want = Rope { theta: r.theta, dim: r.dim, pairs: r.freqs, trig64: false, scaled: None };
+                        let want = Rope { theta: r.theta, dim: r.dim, pairs: r.freqs, trig64: false, scaled: None, learned: None };
                         while ropes.len() <= MLA_TABLE {
                             ropes.push(want.clone());
                         }
@@ -338,9 +338,9 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
                         small.tensor(one(a, r, ab)?);
                     }
                 }
-                // (ERNIE's parts' tensors after them, in the operation's order: the gate of the query latent, the heads' mix's U and V, the sinks)
+                // (the sinks after them, then ERNIE's parts' tensors, in the operation's order: the gate of the query latent, the heads' mix's U and V)
                 let parts = &op.parts;
-                let names = parts.gate.map(|_| "g").into_iter().chain(parts.mix.iter().flat_map(|_| ["mix_u", "mix_v"])).chain(parts.sinks.map(|_| "sinks"));
+                let names = op.sinks.map(|_| "sinks").into_iter().chain(parts.gate.map(|_| "g")).chain(parts.mix.iter().flat_map(|_| ["mix_u", "mix_v"]));
                 for r in names {
                     small.tensor(one(a, r, ab)?);
                 }
@@ -634,9 +634,9 @@ mod tests {
         let x = lower(&d, Vec::new(), 4096, &Stage::whole(3)).unwrap_or_else(|e| panic!("{}", e.msg));
         let Some(Op::Mla(op)) = x.layers[1].iter().find(|op| matches!(op, Op::Mla(_))) else { panic!("{:?}", x.layers[1]) };
         let p = &op.parts;
-        assert!(p.sinks.is_some() && p.window == 16 && p.index_half && p.gate.is_some() && p.mix.is_some_and(|m| m.2 == 1), "{p:?}");
+        assert!(op.sinks.is_some() && op.window.is_none() && p.window == 16 && p.index_half && p.gate.is_some() && p.mix.is_some_and(|m| m.2 == 1), "{op:?}");
         let name = |i: Option<usize>| x.small[i.unwrap()].clone();
-        assert!(name(p.gate).ends_with("self_attn.gate_proj.weight") && name(p.sinks).ends_with("core_attention.softmax_offset"));
+        assert!(name(p.gate).ends_with("self_attn.gate_proj.weight") && name(op.sinks).ends_with("core_attention.softmax_offset"));
         assert!(name(p.mix.map(|m| m.1)).ends_with("vha_postmix_V") && op.rot.is_some_and(|r| r.table == MLA_TABLE));
         assert_eq!((x.ropes.len(), x.ropes[MLA_TABLE].pairs), (2, 32));
         let released = {

@@ -3826,7 +3826,7 @@ fn mistral_large_describes_its_latent_attentions_their_indexers_and_its_experts(
                 assert_eq!((ix.heads, ix.head_dim, ix.top_k, ix.block, ix.form), (32, 128, 2048, 1, IndexForm::LAYER_KEYS), "layer {l}");
                 assert_eq!((ix.shared, ix.rope, ix.pos_scale), (l >= 17 && matches!(l % 4, 1 | 2), if turns { 64 } else { 0 }, true), "layer {l}");
                 assert!(matches!(ix.q_in, Some(n) if n.kind == NormKind::Layer && n.eps == 1e-6), "layer {l}");
-                assert_eq!(x.not_run(), Some(Mla::POS_SCALE_NOT_RUN));
+                assert_eq!(x.plain_only(), Some(Mla::PLAIN_ONLY));
                 (nope, lent, shared) = (nope + !turns as usize, lent + x.kv_from.is_some() as usize, shared + ix.shared as usize);
             }
             Body::Ffn(Ffn::Mlp(m)) => {
@@ -3904,9 +3904,8 @@ fn mistral_large_describes_its_latent_attentions_their_indexers_and_its_experts(
         assert!(have.contains(left) && !d.names().contains(left), "{left}");
     }
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
-    // (described, not run: the executor names what it lacks)
-    let e = crate::dynamic::split::loader(&d).err().map(|e| e.msg).unwrap_or_default();
-    assert_eq!(e, format!("its layers hold {}", Mla::POS_SCALE_NOT_RUN));
+    // (its kinds choose the loader of the latent attention with plain residuals, which lowers its layout: `dynamic::lower::latent_moe`)
+    crate::dynamic::split::loader(&d).map(|_| ()).unwrap_or_else(|e| panic!("{}", e.msg));
 }
 
 /// A small config of the Mistral Large layout in its wrapper with `keys` over its text config: eight layers, every fourth without positions, the
@@ -4077,9 +4076,10 @@ fn mistral_large_reads_its_config_as_transformers_does() {
         let e = refused(c);
         assert!(e.contains(word), "{word}: {e}");
     }
-    // (described, not run: the planner's lowering and the loader name what the executor lacks)
-    let Err(e) = crate::dynamic::split::lowered_described(&d, 8, 4096) else { panic!("a scale by position lowered") };
-    assert!(e.msg.contains("queries are scaled by their position, which the executor does not run yet"), "{}", e.msg);
+    // (the planner's lowering takes its kinds, and this config's widths are not the kernels': refused in words. A model of the kernels' widths lowers:
+    // `dynamic::lower`'s test of the random model)
+    let Err(e) = crate::dynamic::split::lowered_described(&d, 8, 4096) else { panic!("latents of 12 lowered") };
+    assert!(e.msg.contains("latents of 12 + 4") && e.msg.contains("the kernels take"), "{}", e.msg);
 }
 
 /// The Mistral Large layout on the CPU reference, a random model of the small config (every tensor of the shape its description gives). A prompt at
@@ -4809,11 +4809,12 @@ fn hy4_flashs_released_config_is_read_and_described_part_by_part() {
         let e = describe(&hy4_config(text.clone(), none())).expect_err("refused").msg;
         assert!(e.starts_with("hy_v4_flash: ") && e.contains(want) && keys_named(&e).is_empty(), "{text}: {e}");
     }
-    // (described, not run: the executor names the first part it has no operation for, and has no loader)
+    // (described, not run: the executor names the first part it has no operation for, and has no loader. The streams that do not mix, the sinks, the
+    // sliding layers' window and the indexer of groups are the executor's: `lower::latent_streams`)
     let e = crate::dynamic::split::loader(&d).err().map(|e| e.msg).unwrap_or_default();
-    assert_eq!(e, super::kinds::StreamsP::APART_NOT_RUN);
+    assert_eq!(e, super::kinds::Ngram::NORMED_NOT_RUN);
     let Err(e) = crate::dynamic::split::lowered_described(&d, 42, 4096) else { panic!("lowered") };
-    assert_eq!(e.msg, super::kinds::StreamsP::APART_NOT_RUN);
+    assert_eq!(e.msg, super::kinds::Ngram::NORMED_NOT_RUN);
     // (and each of the family's other parts, where the ones before it are taken out of the description)
     let mut rest = d.clone();
     let mut named = Vec::new();
@@ -4821,19 +4822,24 @@ fn hy4_flashs_released_config_is_read_and_described_part_by_part() {
         assert!(part.ends_with("which the executor does not run yet"), "{part}");
         named.push(part);
         for b in rest.desc.blocks.iter_mut() {
-            match (&mut b.residual, &mut b.body, part) {
-                (Residual::Streams(s), _, super::kinds::StreamsP::APART_NOT_RUN) => s.apart = None,
-                (_, Body::Mixer(Mixer::Mla(x)), super::kinds::Mla::SINKS_NOT_RUN) => x.sinks = false,
-                (_, Body::Mixer(Mixer::Mla(x)), super::kinds::Mla::WINDOW_NOT_RUN) => x.window = None,
-                (_, Body::Mixer(Mixer::Mla(x)), super::kinds::Indexer::GROUPED_NOT_RUN) => x.indexer = None,
-                (_, Body::Ngram(n), super::kinds::Ngram::NORMED_NOT_RUN) => n.form = NgramForm::Engram,
-                _ => {}
+            if let (Body::Ngram(n), super::kinds::Ngram::NORMED_NOT_RUN) = (&mut b.body, part) {
+                n.form = NgramForm::Engram;
             }
         }
-        assert!(named.len() <= 5, "{named:?}");
+        assert!(named.len() <= 1, "{named:?}");
     }
-    use super::kinds::{Indexer, Mla, Ngram, StreamsP};
-    assert_eq!(named, [StreamsP::APART_NOT_RUN, Mla::SINKS_NOT_RUN, Mla::WINDOW_NOT_RUN, Indexer::GROUPED_NOT_RUN, Ngram::NORMED_NOT_RUN]);
+    assert_eq!(named, [super::kinds::Ngram::NORMED_NOT_RUN]);
+    // (the release's layers with the indexer of groups lower: Hunyuan's without its memory blocks, whatever its experts' widths)
+    let mut bare = d.clone();
+    let memory: Vec<usize> = (0..bare.desc.blocks.len()).filter(|&b| matches!(bare.desc.blocks[b].body, Body::Ngram(_))).collect();
+    for &b in memory.iter().rev() {
+        bare.desc.blocks.remove(b);
+        bare.blocks.remove(b);
+    }
+    let low = crate::dynamic::split::lowered_described(&bare, 42, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+    let groups =
+        low.layers.iter().flatten().filter(|o| matches!(o, crate::dynamic::Op::Mla(a) if a.indexer.as_ref().is_some_and(|x| x.groups.is_some()))).count();
+    assert_eq!((low.layers.len(), groups, low.rings.len()), (42, 12, 54));
 }
 
 /// Hy4-flash's released header: the description reads every tensor of the text model, each at the shape the checkpoint stores it in (the compressed

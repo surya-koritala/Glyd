@@ -169,7 +169,15 @@ fn label(b: &Block) -> (Class, String) {
                 m.indexer.as_ref().map_or(String::new(), |i| format!(", indexer of {} of {} keeping {} (pools of {})", i.heads, i.head_dim, i.top_k, i.block));
             (
                 Class::Latent,
-                format!("latent attention: {} heads, rank {}, rope {}{}{ix}", m.heads, m.kv_lora, m.rope_dim, if m.gate.is_some() { ", gated" } else { "" }),
+                format!(
+                    "latent attention: {} heads, rank {}, rope {}{}{ix}{}{}",
+                    m.heads,
+                    m.kv_lora,
+                    m.rope_dim,
+                    if m.gate.is_some() { ", gated" } else { "" },
+                    m.window.map_or(String::new(), |w| format!(", window {w}")),
+                    if m.sinks { ", sinks" } else { "" }
+                ),
             )
         }
         Body::Mixer(Mixer::Compressed(c)) => {
@@ -226,6 +234,7 @@ fn residual_label(b: Option<&Block>) -> String {
         Residual::AddScaled(s) => format!("add times {s}"),
         Residual::AddThenScale => "add, then the layer's scalar".into(),
         Residual::Gated(_) => "gated".into(),
+        Residual::Streams(s) if s.apart.is_some() => format!("{} streams that do not mix", s.streams),
         Residual::Streams(s) => format!("mHC over {} streams", s.streams),
         Residual::GatedStreams(g) => format!("gated residuals over {} streams", g.streams),
         Residual::DepthMix(_) => "depth mix".into(),
@@ -1049,7 +1058,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 25] = [
+    const ALL: [&str; 27] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1070,6 +1079,8 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "glm-dsa",
         "glm-dsa-f8",
         "ling",
+        "mistral",
+        "hunyuan",
         "deepseek-v4",
         "deepseek-v41",
         "qwen4x",
