@@ -30,6 +30,14 @@ pub enum Family {
     /// route (src/dynamic/glm.rs `load_plain`), on one GPU or its layers cut over several, a stage's experts on its GPU or, where the GPUs do not hold them,
     /// in the expert cache as released (FP8 experts each packed on its own: src/tiering.rs).
     GlmDsa,
+    /// Mistral Large (`mistral_large4_text`, the text model of `mistral_large4` or alone: the latent attention scaled by position with learned rotary
+    /// frequencies and latents shared across layers, an indexer on the layer's input, softmax-routed experts beside a shared MLP; Mistral's consolidated
+    /// names): penguin on the dynamic route by its description (the latent attention with plain residuals: src/dynamic/glm.rs `stage_plain`), on one GPU
+    /// or its layers cut over several, a stage's experts on its GPU or in the expert cache as released. As released its products are FP8 with fp32 scales
+    /// a block of 128 under Mistral's name (`X.qscale_weight`), which the loader reads by the description's scales (`formats::Stored::block_scales`): held
+    /// as released, the indexer's query product as a small tensor's E4M3 values with its scales. Its vision encoder and its draft model (`mtp_dspark.`)
+    /// are not read.
+    MistralLarge,
     DeepSeekV4,
     /// DeepSeek-V4.1 (`deepseek_v41`: CSA2's compressed attention sharing its parts across layers, lagged mHC, Engram): penguin on the dynamic route, on one
     /// GPU or its layers cut over several (a stage begins where no layer after it reads a compressed part of a layer before: `plan::sizing::stage_starts`;
@@ -240,7 +248,7 @@ const HB: &[&str] = &["hummingbird"];
 /// else as released (src/dynamic/experts.rs `pack_into_host`).
 const FP4_PACKS: &[u32] = &[glyd_gpu::pack::FP4R_TAG, glyd_gpu::pack::FP4_TAG];
 
-pub static TABLE: [Support; 14] = [
+pub static TABLE: [Support; 15] = [
     Support {
         family: Family::Qwen3,
         name: "plain dense",
@@ -352,6 +360,20 @@ pub static TABLE: [Support; 14] = [
     Support {
         family: Family::GlmDsa,
         name: "GLM-5.3",
+        levels: PENGUIN,
+        hummingbird_packed_only: false,
+        default_ctx: Some(DEFAULT_CTX),
+        max_ctx: None,
+        split_levels: PENGUIN,
+        experts_in_ram_levels: PENGUIN,
+        drafts: false,
+        route: Route { sizing: Sizing::Dynamic, expert_cache: ExpertCache::Release, ..ONE_GPU },
+        saves: None,
+        lossy: None,
+    },
+    Support {
+        family: Family::MistralLarge,
+        name: "Mistral Large",
         levels: PENGUIN,
         hummingbird_packed_only: false,
         default_ctx: Some(DEFAULT_CTX),
@@ -767,6 +789,30 @@ mod tests {
         assert_eq!(crate::dynamic::split::family(&g), Some("GLM-5.3"), "opened by the dynamic route from its release's directory");
         let d = crate::runtime::describe::describe(&serde_json::from_str(&g).unwrap()).unwrap();
         assert!(crate::dynamic::split::loader(&d).is_ok());
+    }
+
+    /// Mistral Large (`mistral_large4`, its release's config, a wrapper over `mistral_large4_text`; and the text model's config alone) is a family of its own,
+    /// not the plain dense kind its name's `mistral` is: penguin on the dynamic route, its layers cut over GPUs there, opened by the loader of the latent
+    /// attention with plain residuals (src/dynamic/glm.rs `stage_plain`), its experts on the GPUs or in the expert cache as released.
+    #[test]
+    fn mistral_large_runs_on_the_dynamic_route() {
+        let h: Value = json::parse(&fixture("headers/Mistral-Large-4-1T-A52B.json")).unwrap();
+        let text = h.get("config").and_then(Value::as_str).unwrap();
+        let alone: Value = json::parse(&fixture("mistral_tiny_manifest.json")).unwrap();
+        for t in [text, alone.get("config").and_then(Value::as_str).unwrap()] {
+            assert_eq!(family(t, "m").unwrap(), Family::MistralLarge);
+            assert!(check(t, "mistralai/Mistral-Large-4-1T-A52B", "Mistral-Large-4-1T-A52B", "penguin").is_ok());
+            assert_eq!(crate::dynamic::split::family(t), Some("Mistral Large"), "opened by the dynamic route from its release's directory");
+            let d = crate::runtime::describe::describe(&serde_json::from_str(t).unwrap()).unwrap();
+            assert!(crate::dynamic::split::loader(&d).is_ok());
+        }
+        let r = check(text, "mistralai/Mistral-Large-4-1T-A52B", "Mistral-Large-4-1T-A52B", "kestrel").unwrap_err();
+        assert_eq!(r.what, "Mistral-Large-4-1T-A52B (Mistral Large) runs at the penguin level in this engine, not kestrel", "{r:?}");
+        let r = row(Family::MistralLarge);
+        assert_eq!(
+            (r.split_levels, r.experts_in_ram_levels, r.route.expert_cache, r.route.sizing, r.drafts),
+            (PENGUIN, PENGUIN, ExpertCache::Release, Sizing::Dynamic, false)
+        );
     }
 
     /// DeepSeek-V4.1 (`deepseek_v41`, its release's config) is a family of its own: penguin on the dynamic route, its layers cut over GPUs, its experts there or

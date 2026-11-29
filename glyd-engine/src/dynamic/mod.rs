@@ -1496,7 +1496,7 @@ fn load_part(
     if lossless && v7.is_none() {
         let ram: Vec<&[String]> =
             (0..d.mats.len()).filter(|&k| k != d.embed && want.is_none_or(|w| w[k]) && in_ram(k).is_some()).map(|k| &d.mats[k].members[..]).collect();
-        crate::dense_ram::refuse_released_f8(&ck, d.family, placing.ram.count(), &ram)?;
+        crate::dense_ram::refuse_released_f8(&ck, d.family, placing.ram.count(), &ram, &d.stored)?;
     }
     // (a matrix released in FP8 with its block scales, at a lossless level, on the GPU: held as released, the E4M3 bytes bit for bit; this GPU's whole
     // blocks of its rows where every layer is across a group of GPUs)
@@ -1506,7 +1506,7 @@ fn load_part(
     let as_f8 = |k: usize| -> Option<(usize, usize)> {
         let it = &d.mats[k];
         (matches!(level(k), Layout::Tiered | Layout::Twelve) && v7.is_none() && in_ram(k).is_none() && k != d.embed && !tables::on_host(&d, k) && !by_shard(it))
-            .then(|| crate::f8::released_shape(&ck, &it.members))
+            .then(|| crate::f8::released_shape_as(&ck, &it.members, &d.stored))
             .flatten()
     };
     let f8_rows = |k: usize, rows: usize| -> Result<(usize, usize)> {
@@ -1531,7 +1531,7 @@ fn load_part(
         match as_f8(k) {
             Some((rows, cols)) => {
                 let (r0, rn) = f8_rows(k, rows)?;
-                let (q, sc) = crate::f8::released(&ck, &d.mats[k].members, (r0, rn))?;
+                let (q, sc) = crate::f8::released_as(&ck, &d.mats[k].members, (r0, rn), &d.stored)?;
                 Ok(Read::F8 { q, sc, rows: rn, cols, whole: rows })
             }
             None => one(k).map(Read::Packed),
@@ -1605,7 +1605,7 @@ fn load_part(
                 return upload_bytes(&small_of(&ck, name, f)?);
             }
             // (released in FP8 with fp32 block scales, where its operation takes them: its E4M3 codes' values in bf16, exact, and the scales as released)
-            if let Some(sn) = form.is_none().then(|| crate::formats::scales_beside(&ck, name)).flatten() {
+            if let Some(sn) = form.is_none().then(|| d.stored.block_scales(&ck, name)).flatten() {
                 if !f8_ok.contains(&i) {
                     return err(format!("{name}: FP8 with block scales, where its operation reads bf16"));
                 }

@@ -314,6 +314,23 @@ impl Stored {
         Some((rows as usize, cols as usize * if t.dtype == "U8" { 2 } else { 1 }))
     }
 
+    /// The tensor of fp32 scales a block of 128 x 128 of the FP8 matrix `name` ([ceil(rows / 128), ceil(cols / 128)]), the form the library's FP8 takes
+    /// as released (`f8::released_shape_as`, a small tensor's E4M3 values with their scales): under the checkpoint's own name (`scales_beside`,
+    /// `X.weight_scale_inv`), else under the name the description gives them (Mistral Large's `X.qscale_weight`), where they are of that shape, the
+    /// description's block (where it gives one) is 128 and the matrix is not one whose scales start again at each of its shards (`restarts`). None for
+    /// any other matrix. The header alone is read.
+    pub fn block_scales(&self, ck: &Checkpoint, name: &str) -> Option<String> {
+        if let Some(s) = scales_beside(ck, name) {
+            return Some(s);
+        }
+        let s = self.scales.get(name)?;
+        let ((_, t), (_, st)) = (ck.get(name)?, ck.get(s)?);
+        let [rows, cols] = t.shape[..] else { return None };
+        let square = self.block.is_none_or(|b| b == 128);
+        (square && t.dtype == "F8_E4M3" && st.dtype == "F32" && st.shape == [rows.div_ceil(128), cols.div_ceil(128)] && !self.restarts(ck, name))
+            .then(|| s.clone())
+    }
+
     /// The blocks a described FP8 matrix's scales may be of, before the sizes `grid_block` tries: the description's, then the config's.
     fn given(&self, ck: &Checkpoint) -> Vec<[usize; 2]> {
         self.block.map(|b| [b, b]).into_iter().chain(ck.fp8_block).collect()
