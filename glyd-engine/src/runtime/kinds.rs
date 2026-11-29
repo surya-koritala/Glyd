@@ -1053,7 +1053,9 @@ impl Body {
     /// kind (a norm, a convolution, a router, an indexer's tensors). A block has the roles of its own (a layer that reads another's keys and values has no
     /// k or v; a shared expert without a gate no `shared_gate`): a product is those of its roles it has. A block of experts' routed experts (its
     /// `experts_*` roles) are each expert's matrices besides these. None for a kind with no products of this form (the compressed attention, the n-gram
-    /// embedding, the per-layer inputs). What a lossy save packs (src/pack.rs `walk`).
+    /// embedding, the per-layer inputs). What a lossy save packs (src/pack.rs `walk`). An attention's gate matrix of its own (`g`, LFM's: a value a
+    /// head) is in none, though the dense lowering stacks it after q, k and v with zero rows to 64: its rows are fewer than the library packs alone,
+    /// so a save keeps it as saved, and the loader packs it and joins it to the save's pack of q, k and v (src/weights.rs `read_v7_joined`).
     pub fn products(&self) -> Option<&'static [&'static [&'static str]]> {
         Some(match self {
             Body::Mixer(Mixer::Attention(_)) => &[&["q", "k", "v"], &["o"]],

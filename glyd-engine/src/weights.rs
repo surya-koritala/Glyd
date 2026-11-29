@@ -675,27 +675,73 @@ pub(crate) fn read_lossless_parts(ck: &Checkpoint, manifest: &Value, parts: &[(&
     if let [(key, rows)] = parts {
         return read_lossless(ck, manifest, key, *rows, cols);
     }
-    let i32s = |b: &[u8]| -> Vec<i32> { b.as_chunks::<4>().0.iter().map(|x| i32::from_le_bytes(*x)).collect() };
     let rows: usize = parts.iter().map(|p| p.1).sum();
-    let mut w = vec![0u16; rows * cols];
-    let mut at = 0;
+    let mut w = Vec::with_capacity(rows * cols);
     for &(key, r) in parts {
-        let p = read_lossless(ck, manifest, key, r, cols)?;
-        let out = &mut w[at..at + r * cols];
-        let ok = match p.words {
-            Words::Tiered { tiers, .. } => {
-                glyd_gpu::pack::unpack_tiered(&glyd_gpu::pack::Tiered { rows: r, cols, data: p.data, blocks: p.b1, block_base: i32s(&p.b2), tiers }, out)
-            }
-            Words::Twelve { sym, .. } => {
-                glyd_gpu::pack::unpack_twelve(&glyd_gpu::pack::Twelve { rows: r, cols, data: p.data, exc: i32s(&p.b1), exc_base: i32s(&p.b2), sym }, out)
-            }
-        };
-        if !ok {
-            return err(format!("{key}: its pack does not decode (damaged? glyd verify checks the whole save)"));
-        }
-        at += r * cols;
+        w.extend(lossless_words(ck, manifest, key, r, cols)?);
     }
     pack_words(&w, rows, cols, Layout::Tiered, &parts.iter().map(|p| p.0).collect::<Vec<_>>().join(" + "))
+}
+
+/// The bf16 words of a lossless directory's pack `key` ([rows, cols]), decoded on the CPU bit for bit.
+fn lossless_words(ck: &Checkpoint, manifest: &Value, key: &str, rows: usize, cols: usize) -> Result<Vec<u16>> {
+    let i32s = |b: &[u8]| -> Vec<i32> { b.as_chunks::<4>().0.iter().map(|x| i32::from_le_bytes(*x)).collect() };
+    let p = read_lossless(ck, manifest, key, rows, cols)?;
+    let mut out = vec![0u16; rows * cols];
+    let ok = match p.words {
+        Words::Tiered { tiers, .. } => {
+            glyd_gpu::pack::unpack_tiered(&glyd_gpu::pack::Tiered { rows, cols, data: p.data, blocks: p.b1, block_base: i32s(&p.b2), tiers }, &mut out)
+        }
+        Words::Twelve { sym, .. } => {
+            glyd_gpu::pack::unpack_twelve(&glyd_gpu::pack::Twelve { rows, cols, data: p.data, exc: i32s(&p.b1), exc_base: i32s(&p.b2), sym }, &mut out)
+        }
+    };
+    if !ok {
+        return err(format!("{key}: its pack does not decode (damaged? glyd verify checks the whole save)"));
+    }
+    Ok(out)
+}
+
+/// A matrix of a saved directory whose first `head` rows its pack `key` holds (the save's pack of the matrix's leading members) and whose other rows the
+/// save keeps as bf16 (`rest`: their words, the matrix's zero rows among them where it has them): an attention's own gate matrix after its q, k and v
+/// (LFM's: a value a head, rows the library does not pack alone, so the save keeps it apart, `pack::walk`). A block layout's pack is read as saved
+/// (`read_v7`) and the rest packed here in its layout, the two joined end to end as `read_v7` joins a matrix saved in parts (whole steps of 64 rows,
+/// one layout and the same words: the exact four-bit layout's words hold a base a matrix, Int4H, and two that differ are refused); a lossless one is
+/// decoded and the whole packed again (`read_lossless_parts`). A row layout holds one weight alone and is refused.
+pub(crate) fn read_v7_joined(ck: &Checkpoint, manifest: &Value, layout: Layout, key: &str, head: usize, rest: &[u16], cols: usize) -> Result<Packed> {
+    let tail = rest.len() / cols.max(1);
+    if cols == 0 || tail * cols != rest.len() {
+        return err(format!("{key}: {} weights after its pack, not whole rows of {cols}", rest.len()));
+    }
+    let name = format!("{key} and the {tail} rows after it");
+    if layout == Layout::Tiered {
+        let mut w = lossless_words(ck, manifest, key, head, cols)?;
+        w.extend_from_slice(rest);
+        return pack_words(&w, head + tail, cols, Layout::Tiered, &name);
+    }
+    let own = match manifest.get("packs").and_then(|p| p.get(key)).and_then(|e| e.get("layout")).and_then(Value::as_str) {
+        None => layout,
+        Some(n) => entry_layout(n)
+            .ok_or_else(|| Error(format!("glyd.json: {key}: layout {n:?}, where a glyd-v7 pack has `i6`, `i5`, `i4`, `i3`, `i6r`, `i5r` or `i4r`")))?,
+    };
+    if own.row_bits().is_some() {
+        return err(format!("glyd.json: {key}: in the {} layout, which holds one weight alone, where its matrix has {tail} rows after it", own.name()));
+    }
+    let mut p = read_v7(ck, manifest, layout, &[(key, head)], cols)?;
+    let q = pack_words(rest, tail, cols, own, &name)?;
+    let words = |w: &Words| match w {
+        Words::Tiered { tiers, .. } => Some(*tiers),
+        Words::Twelve { .. } => None,
+    };
+    if words(&p.words).is_none() || words(&p.words) != words(&q.words) {
+        return err(format!("{name}: the pack's words {:?} and the rows' {:?} differ, and the two are not joined", p.words, q.words));
+    }
+    p.data.extend(q.data);
+    p.b1.extend(q.b1);
+    // (the base is steps + 1 zeros, not read: the joined pack's has the same count)
+    p.b2.extend(&q.b2[4.min(q.b2.len())..]);
+    p.rows += tail;
+    Ok(p)
 }
 
 /// How a glyd-v7 directory holds the pack `pk`: the packs it has saved for its parts, each with its rows. A save fuses a pack's parts under the first one's name (q, k, v), or keeps a pack for each part; none where

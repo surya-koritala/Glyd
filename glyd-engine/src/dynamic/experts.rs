@@ -917,6 +917,39 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     with8(MoeLayer::new(c, MoeWeights { router, bias, escale, up, down }, shared)?, shared8)
 }
 
+/// The matrices of the block of experts `m` (its roles `roles`) at the block level `level` as `held` and `block` pack them on the host from `ck` with every
+/// expert on the GPU (a glyd-v7 directory's packs as saved, `st` the stored formats the loader reads a release by): the experts' first and second matrices,
+/// each expert's packs joined (`block_packs`), the shared expert's two and the latent's own projections (`pack_as`), each its bytes by what it is. What a
+/// save's check holds against its source's (src/pack.rs).
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn host_mats(m: &kinds::Moe, roles: &[(String, Source)], ck: &Checkpoint, level: Layout, st: &Stored) -> Result<Vec<(String, Vec<u8>)>> {
+    let v7 = crate::weights::v7_manifest(&ck.dir)?;
+    let v7 = v7.as_ref();
+    let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+    let one = |r: &str| match find(r) {
+        Some(Source::Tensor(n)) => Ok(n.clone()),
+        other => err(format!("the experts' role {r} is {other:?}, where one tensor is")),
+    };
+    let up_role = if m.expert.gated { "experts_gate_up" } else { "experts_up" };
+    let (up, down) = (Stacked::stored(find(up_role), m.experts, up_role, st)?, Stacked::stored(find("experts_down"), m.experts, "experts_down", st)?);
+    let (ju, jd) = block_packs(&up, &down, ck, v7, m.experts, level, m.expert.act)?;
+    let mut out =
+        vec![("the experts' first matrices".to_string(), [ju.data, ju.scales].concat()), ("the experts' second matrices".into(), jd.bytes().concat())];
+    let mut mats = Vec::new();
+    if m.shared.is_some() {
+        mats.push(if m.expert.gated { vec![one("shared_gate")?, one("shared_up")?] } else { vec![one("shared_up")?] });
+        mats.push(vec![one("shared_down")?]);
+    }
+    if own_latent(m).is_some() {
+        mats.extend([vec![one("latent_down")?], vec![one("latent_up")?]]);
+    }
+    for members in mats {
+        let p = pack_as(ck, v7, &members, level, st)?;
+        out.push((members.join(" + "), [p.data, p.b1, p.b2].concat()));
+    }
+    Ok(out)
+}
+
 /// A latent of the block's own projections (`kinds::Latent` with no norm): the down projection of the layer's input the experts read, the up projection of
 /// their sum back (`latent_down`, `latent_up`), which `Op::Moe` runs around the experts (src/dynamic/mod.rs `moe`). None where the kind has no latent, or
 /// one with a norm: its operations are the lowering's (`latent_normed`) or the latent block's (`latent_block`).
