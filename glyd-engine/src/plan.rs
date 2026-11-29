@@ -8093,6 +8093,31 @@ mod tests {
         }
     }
 
+    /// Ling as released, by its recorded header: its products FP8 with fp32 scales a block of 128 (`X.weight_scale_inv`), held as released; its vision tower
+    /// and its projector not the model's, nor its draft layer (the layer past its 42, which the release runs without). 129.3 GB of files (0.9 GB of them the
+    /// tower, 3.1 GB the draft layer), 248.8 GB of bf16; on the GPUs its FP8 matrices take layout H's packs, 9 bits a value on an HBM GPU, so the model
+    /// holds more than its files' bytes there (140.9 GB on eight H100s). `fit` plans its penguin on the dynamic route: on a machine of H100s its layers
+    /// cut over seven of them, every expert on the GPUs; on one A100 or H100 of 80 GB with 200 GiB of memory, its 40 layers of 512 experts (112.5 GiB) in
+    /// the computer's memory with 310 places a layer on the GPU; the cards of 16 and 24 GB with 56 GiB of memory hold none.
+    #[test]
+    fn a_ling_release_is_planned_from_its_header() {
+        use crate::sizes::Part;
+        let (text, table) = recorded_release("Ling-3.2-air");
+        assert_eq!(crate::support::family(&text, "l").unwrap(), crate::support::Family::Ling);
+        let parts = table.by_part(42);
+        assert_eq!((table.total_bytes(), parts[&Part::Vision], parts[&Part::Mtp]), (129_263_339_472, 868_497_888, 3_087_373_440));
+        let d = crate::runtime::describe::describe_config(&mc(&text)).unwrap();
+        assert_eq!((text_bf16(&d), d.desc.mtp.len(), d.mtp_layers), (248_828_423_104, 1, 1));
+        let plans = release_plans("Ling-3.2-air", &["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s"]);
+        assert_eq!(plans[0].1, Ok(("penguin", None, vec![7, 13, 19, 25, 31, 37], vec![0, 1, 2, 3, 4, 5, 6])), "{plans:?}");
+        for (m, p) in &plans[1..3] {
+            assert_eq!(p, &Ok(("penguin", Some((40, 512, 310, 120_825_446_400)), vec![], vec![0])), "{m}");
+        }
+        for (m, p) in &plans[3..] {
+            assert!(p.as_ref().is_err_and(|w| w.contains("they take 112.5 GiB")), "{m}: {p:?}");
+        }
+    }
+
     /// A model of the dynamic route whose files are here (GLM-5.3-Flash, from its real header): `fit` prints the plan `run` loads, with the layers cut over the
     /// GPUs of each machine as their room holds them (each stage's bytes and the route's work and reserve inside its GPU's free memory, every layer in exactly
     /// one stage), and refuses where `run` refuses, in its words.
@@ -8571,6 +8596,88 @@ mod tests {
         let lp = f.plan.chosen.as_ref().and_then(|c| c.load.clone()).unwrap();
         assert_eq!((lp.users, super::users_note(4, &lp)), (4, None));
         let _ = std::fs::remove_dir_all(qdir.parent().unwrap());
+    }
+
+    /// ERNIE 5.5 as released, by its recorded header (bf16: no stored form), planned as `fit` plans it from its files' headers, its DSpark drafter left
+    /// (`sizes::Part::Mtp`: `model.mtp.`): the files hold 599.6 GB, the model without the drafter's 40.0 GB is 559.6 GB of bf16, and penguin holds it in
+    /// 403.2 GB (375.5 GiB, 11.5 bits a weight), its only level. `fit` plans it on a machine of eight H100s, its 43 layers cut into stages over seven of
+    /// them, every expert on the GPUs, at the row's 8,192 tokens of context; one GPU of 16, 24 or 80 GB holds no level (the row keeps no expert in the
+    /// computer's memory: its loader takes no expert cache).
+    #[test]
+    fn ernie_as_released_is_planned_from_its_header() {
+        let name = "ERNIE-5.5-Flash-Preview-BF16";
+        let (text, table) = recorded_release(name);
+        let nl = mc(&text).num("num_hidden_layers").unwrap();
+        let drafter = |r: &&crate::sizes::Row| crate::sizes::classify(&r.name, nl) == crate::sizes::Part::Mtp;
+        assert!(table.rows.iter().filter(drafter).all(|r| r.name.starts_with("model.mtp.")));
+        assert!(table.rows.iter().all(|r| matches!(r.dtype.as_str(), "BF16" | "F32")), "bf16 as released, its small tensors fp32");
+        let files: u64 = table.rows.iter().map(|r| r.bytes).sum();
+        let draft: u64 = table.rows.iter().filter(drafter).map(|r| r.bytes).sum();
+        assert_eq!((nl, files, files - draft), (43, 599_573_371_912, 559_608_086_636));
+        let dir = model_dir("ernie-release", name, &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        for (machine, free) in [("rtx4080s", "15.2"), ("rtx4090", "23.0"), ("a100-80g", "79.0"), ("h100", "79.0")] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert!(plan.chosen.is_none() && plan.options.len() == 1 && plan.options[0].level == "penguin", "{machine}: {plan:?}");
+            let want = format!("{name} needs about 375.6 GiB of GPU memory at penguin, and the 1 GPU here have {free} GiB free");
+            assert_eq!(plan.options[0].why.as_deref(), Some(want.as_str()), "{machine}");
+        }
+        let f = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "8xh100"])).unwrap();
+        let lp = f.plan.chosen.as_ref().and_then(|c| c.load.clone()).unwrap_or_else(|| panic!("{:?}", f.refusal));
+        let sp = lp.spread.as_ref().unwrap();
+        assert_eq!((lp.kind, lp.family, lp.level, lp.context, lp.weights, lp.experts), (Kind::Dynamic, "ERNIE 5.5", "penguin", 8192, 403_158_778_464, None));
+        assert_eq!((&sp.cuts[..], &sp.devices[..], sp.host_bytes, sp.across), (&[7, 13, 19, 25, 31, 37][..], &[0, 1, 2, 3, 4, 5, 6][..], 0, false));
+        assert!(lp.gpu_total() <= lp.free, "{lp:?}");
+        let t = super::text(name, &f.shape, &f.machine, &f.plan);
+        assert!(t.contains("Plan: penguin (11.5 bits) · split over GPUs 0, 1, 2, 3, 4, 5, 6 · 8192 tokens of context"), "{t}");
+        assert!(
+            t.contains("375.5 GiB of weights on the GPU") && t.contains("stages from layer [0, 7, 13, 19, 25, 31, 37] on GPUs [0, 1, 2, 3, 4, 5, 6]"),
+            "{t}"
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Hunyuan as released (Hy4 Flash, its recorded header: bf16, no stored form), planned as `fit` plans it from its files' headers: the files hold 440.5
+    /// GB, of which the n-gram memory's four tables are 126.7 GB, held on the host (the checkpoint's files mapped, 118.0 GiB), and 311.2 GB of bf16 the
+    /// text model's rest (the vision tower's and the drafter's layers, `vit.layers.` and `model.dfly_layers.`, 2.6 GB, are not counted as its layers).
+    /// Penguin, its only level, holds that on the GPUs in 307.3 GB (286.2 GiB): its routed experts, stacked a tensor a layer, are counted at their bf16
+    /// bytes, as no matrix the planner counts packed (the loader packs them lossless). `fit` plans it on a machine of eight H100s, its 42 layers cut into
+    /// stages over seven of them, every expert on the GPUs, at the row's 8,192 tokens of context; one GPU of 16, 24 or 80 GB holds no level.
+    #[test]
+    fn hunyuan_as_released_is_planned_from_its_header() {
+        let name = "Hy4-flash";
+        let (text, table) = recorded_release(name);
+        let c = mc(&text);
+        let nl = c.num("num_hidden_layers").unwrap();
+        assert!(table.rows.iter().all(|r| matches!(r.dtype.as_str(), "BF16" | "F32" | "I32")), "bf16 as released, its small tensors fp32");
+        let files: u64 = table.rows.iter().map(|r| r.bytes).sum();
+        let (on_gpu, tables) = crate::dynamic::tables::off_gpu(&table, &c);
+        let (per, base) = on_gpu.per_layer(nl, &|_| true, &|r| r.bytes);
+        let left = |r: &&crate::sizes::Row| {
+            (r.name.starts_with("vit.") || r.name.starts_with("model.dfly_layers."))
+                && !matches!(crate::sizes::classify(&r.name, nl), crate::sizes::Part::Vision | crate::sizes::Part::Mtp)
+        };
+        let counted: u64 = table.rows.iter().filter(left).map(|r| r.bytes).sum();
+        assert_eq!((nl, files, tables, per.iter().sum::<u64>() + base, counted), (42, 440_520_833_910, 126_721_231_872, 311_174_970_452, 0));
+        let dir = model_dir("hunyuan-release", name, &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        for (machine, free) in [("rtx4080s", "15.2"), ("rtx4090", "23.0"), ("a100-80g", "79.0"), ("h100", "79.0")] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert!(plan.chosen.is_none() && plan.options.len() == 1 && plan.options[0].level == "penguin", "{machine}: {plan:?}");
+            let want = format!("{name} needs about 286.6 GiB of GPU memory at penguin, and the 1 GPU here have {free} GiB free");
+            assert_eq!(plan.options[0].why.as_deref(), Some(want.as_str()), "{machine}");
+        }
+        let f = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "8xh100"])).unwrap();
+        let lp = f.plan.chosen.as_ref().and_then(|c| c.load.clone()).unwrap_or_else(|| panic!("{:?}", f.refusal));
+        let sp = lp.spread.as_ref().unwrap();
+        assert_eq!((lp.kind, lp.family, lp.level, lp.context, lp.experts), (Kind::Dynamic, "Hunyuan", "penguin", 8192, None));
+        assert_eq!((lp.weights, lp.weights_on_gpu(), lp.weights - lp.weights_on_gpu()), (433_985_212_870, 307_263_980_998, tables));
+        assert_eq!((&sp.cuts[..], &sp.devices[..], sp.host_bytes, sp.across), (&[7, 13, 19, 25, 31, 37][..], &[0, 1, 2, 3, 4, 5, 6][..], 0, false));
+        assert!(lp.gpu_total() <= lp.free, "{lp:?}");
+        let t = super::text(name, &f.shape, &f.machine, &f.plan);
+        assert!(t.contains("Plan: penguin (15.9 bits) · split over GPUs 0, 1, 2, 3, 4, 5, 6 · 8192 tokens of context"), "{t}");
+        assert!(t.contains("286.2 GiB of weights on the GPU") && t.contains("its tables read by rows (118.0 GiB) from the checkpoint's files"), "{t}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     /// The dynamic route reads a family's row, never its name: a row of another name with GLM-5.3-Flash's fields plans GLM-5.3-Flash's checkpoint as its own

@@ -2538,6 +2538,48 @@ fn fp8_released(out: &Path, quant: Value, fp32: &[&str], what: &str) -> Result<(
     Ok(())
 }
 
+/// Ling's `quantization_config` as its release gives it, for a model of the config `cfg`'s layers: FP8 with fp32 scales a block of 128 x 128, every
+/// product of a layer but the modules it leaves out: the delta attention's beta (`b_proj`), each latent attention's head gate (`g_proj`), each sparse
+/// layer's router, the head, the embedding and the image path's modules.
+pub fn ling_quant(cfg: &Value) -> Value {
+    let (layers, group) = (cfg["num_hidden_layers"].as_u64().unwrap_or(0) as usize, cfg["layer_group_size"].as_u64().unwrap_or(1).max(1) as usize);
+    let dense = cfg["first_k_dense_replace"].as_u64().unwrap_or(0) as usize;
+    let mut keep = vec!["model.visual".to_string(), "linear_proj".into(), "lm_head".into(), "model.word_embeddings".into()];
+    for l in 0..layers {
+        let latent = (l + 1) % group == 0 || l >= layers / group * group;
+        keep.push(format!("model.layers.{l}.attention.{}", if latent { "g_proj" } else { "b_proj" }));
+        if l >= dense {
+            keep.push(format!("model.layers.{l}.mlp.gate"));
+        }
+    }
+    json!({"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8", "weight_block_size": [128, 128], "modules_to_not_convert": keep})
+}
+
+/// Ling's small model as the family releases it (the `ling-released` case): `ling_random`'s manifest drawn by the same rules from a seed of its own, its
+/// config the release's `quantization_config` (`ling_quant`), each matrix its description names scales for then E4M3 codes with fp32 scales a block of
+/// 128 x 128 under `X.weight_scale_inv` (`formats::fp8_encode`): the delta attention's q, k, v, decay, gate and output products, the latent attention's
+/// queries', key-value latent's, kv_b and output products, the dense MLP's, every expert's and the shared MLP's; the delta attention's A_log and dt_bias
+/// and the routers' choice biases fp32, as released. The weights are so the nearest codes to the draw's, not its bits: the case's reference reads the
+/// stored form by the description (`model::described_source`), as its loader does (held as released at penguin: each product as the library's FP8,
+/// kv_b a small tensor's codes with its scales, every expert and the shared MLP FP8 as released). No draft layer: the release's runs without drafting.
+///
+/// The case is held on its routers' choices, as `ling` is (`Case::on_choices`): with 16 experts, 4 a token, no draw of 60 tried is past
+/// `kindcheck::NEAR` from a tie on every row the fixture holds, and the seed is the one of them whose least router gap there is the largest, 5.2e-3
+/// (`ling_releaseds_draw_is_the_farthest_from_a_tie_of_those_tried`).
+pub fn ling_released_random(out: &Path) -> Result<()> {
+    ling_released_draw(out, LING_RELEASED_SEED)
+}
+
+/// The seed of `ling_released_random`'s draw.
+pub const LING_RELEASED_SEED: u64 = 0x2026_1128_0000_0539;
+
+/// `ling_released_random` drawn from `seed` (not 0).
+pub fn ling_released_draw(out: &Path, seed: u64) -> Result<()> {
+    ling_draw(out, seed)?;
+    let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(out.join("config.json")))?).map_err(|e| Error(e.to_string()))?;
+    fp8_released(out, ling_quant(&cfg), &[".attention.A_log", ".attention.dt_bias", ".mlp.gate.expert_bias"], "Ling's small model")
+}
+
 /// Hunyuan's small model of the Hy4 Flash layout (tests/fixtures/hunyuan_tiny_manifest.json: four layers of the latent attention from latents of 128
 /// and 64, heads of 64 + 64 and values of 64, a sink a head and each channel of the heads' output gated by a product of the block's input; the first and
 /// third its 2 heads over the tokens its indexer of groups picks (2 heads of 128, groups of 4: the best 2 closed before the query's own and its own up to
@@ -3413,6 +3455,16 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "ling-released",
+            family: "Ling as released (its products FP8 with fp32 scales a block of 128, held as released; A_log, dt_bias and the choice biases fp32)",
+            weights: Weights::Random(ling_released_random),
+            engine: glm_dsa_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
             id: "mistral",
             family: "Mistral Large (latent attention scaled by position, learned rotary frequencies, latents shared across layers, an indexer on the layer's input; a capped head)",
             weights: Weights::Random(mistral_random),
@@ -4272,10 +4324,13 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
         Some(F::GlmDsa) => "glm-dsa",
         // (the latent attention's loader, GLM-5.3's: `glm::load_plain`)
         Some(F::MistralLarge) => "mistral",
+        Some(F::Ling) => "ling",
         Some(F::DeepSeekV4) => "deepseek-v4",
         Some(F::DeepSeekV41) => "deepseek-v41",
         Some(F::Muse) => "muse",
         Some(F::FlashNext) => "qwen4x",
+        Some(F::Ernie) => "ernie",
+        Some(F::Hunyuan) => "hunyuan",
         None => return err(format!("{}: no family the engine runs", dir.display())),
     })
 }
@@ -5127,6 +5182,16 @@ mod tests {
     fn mistral_releaseds_draw_is_the_farthest_from_a_tie_of_those_tried() {
         let gap = least_router_gap("mistral-released", mistral_released_random, 7);
         assert!((3.0e-3..crate::dynamic::kindcheck::NEAR).contains(&gap), "{gap:.3e}");
+    }
+
+    /// Ling's released case is held on its routers' choices, and no draw of it is past `kindcheck::NEAR` from a tie on every row its fixture holds: with
+    /// 16 experts in 4 groups, 4 a token, of 60 draws tried (0x2026_1128_0000_0500 and after) the least router gap of the rows held was 5.2e-3 at the
+    /// most. The seed is the draw of those whose least gap is the largest. The case's noise floor on its choices is a tenth of the bound or less
+    /// (`every_case_held_to_a_reference_is_well_conditioned`).
+    #[test]
+    fn ling_releaseds_draw_is_the_farthest_from_a_tie_of_those_tried() {
+        let gap = least_router_gap("ling-released", ling_released_random, 5);
+        assert!((5.2e-3..crate::dynamic::kindcheck::NEAR).contains(&gap), "{gap:.3e}");
     }
 
     /// A block-max indexer's pick that is not the reference's own is judged by the reference's scoring of the blocks on the engine's own index query and keys
@@ -7017,7 +7082,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
-        "glm-dsa" | "glm-dsa-f8" | "ling" | "mistral" | "mistral-released" => crate::dynamic::glm::load_plain(dir, o)?,
+        "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" => crate::dynamic::glm::load_plain(dir, o)?,
         "hunyuan" => crate::dynamic::hunyuan::load(dir, o)?,
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
         "glm" => crate::dynamic::glm::load(dir, &DynOpts { layout: Some(Layout::Tiered), ..o.clone() }, level_layout(level)?.unwrap_or(Layout::Int6))?,
@@ -7110,6 +7175,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "minimax" => minimax_random(dir),
         "minimax-released" => minimax_released_random(dir),
         "ling" => ling_random(dir),
+        "ling-released" => ling_released_random(dir),
         "mistral" => mistral_random(dir),
         "mistral-released" => mistral_released_random(dir),
         "hunyuan" => hunyuan_random(dir),
