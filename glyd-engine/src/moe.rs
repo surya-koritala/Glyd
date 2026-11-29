@@ -32,6 +32,7 @@ const FLAG_SIGMOID: i32 = 1;
 const FLAG_RENORM: i32 = 2;
 const FLAG_BF16: i32 = 4;
 const FLAG_SQRTSP: i32 = 8;
+const FLAG_TWO: i32 = 16;
 const GROUPS_SHIFT: i32 = 8;
 const KEEP_SHIFT: i32 = 16;
 /// Groups a router's choice takes at most (`Router::groups`): a lane of the selection's warp a group.
@@ -71,17 +72,20 @@ pub struct Router {
     pub bf16_logits: bool,
     /// (groups, groups kept): DeepSeek-V3's n_group and topk_group, as Ling runs them (8 and 4 over 512 experts); None: the choice among every expert
     pub groups: Option<(usize, usize)>,
+    /// the routers whose scores add: 1, or 2 with sigmoid scores (ERNIE's: a token's logits are both routers', [2 experts], from fp32 weights
+    /// [2 experts, router_hidden] one above the other, `MoeLayer::route_f32`; an expert's score sigmoid(l) + sigmoid(l'))
+    pub routers: usize,
 }
 
 impl Router {
     /// Qwen3.5 and 3.6 MoE (8 of 256), Gemma 4 (8 of 128; with its per-expert scale in `MoeWeights::escale`): softmax, the k largest, renormalized.
     pub const fn softmax(top_k: usize) -> Router {
-        Router { scoring: Scoring::Softmax, top_k, renorm: true, scale: 1.0, bf16_logits: true, groups: None }
+        Router { scoring: Scoring::Softmax, top_k, renorm: true, scale: 1.0, bf16_logits: true, groups: None, routers: 1 }
     }
 
     /// DeepSeek's noaux_tc as GLM-5.3-Flash (8 of 288, `scale` 2.5) and Nemotron 3 Super (22 of 512, `scale` 5.0) run it: sigmoid scores in fp32, the selection bias in `MoeWeights::bias`, renormalized, times `scale`.
     pub const fn sigmoid(top_k: usize, scale: f32) -> Router {
-        Router { scoring: Scoring::Sigmoid, top_k, renorm: true, scale, bf16_logits: false, groups: None }
+        Router { scoring: Scoring::Sigmoid, top_k, renorm: true, scale, bf16_logits: false, groups: None, routers: 1 }
     }
 
     /// moe_select's flags.
@@ -92,6 +96,7 @@ impl Router {
             Scoring::Softmax => 0,
         }) | (if self.renorm { FLAG_RENORM } else { 0 })
             | (if self.bf16_logits { FLAG_BF16 } else { 0 })
+            | (if self.routers == 2 { FLAG_TWO } else { 0 })
             | self.groups.map_or(0, |(g, keep)| ((g as i32) << GROUPS_SHIFT) | ((keep as i32) << KEEP_SHIFT))
     }
 }
@@ -189,6 +194,11 @@ impl MoeCfg {
             if l.is_nan() || l <= 0.0 {
                 return err(format!("a SwiGLU clamp of {l}"));
             }
+        }
+        // (routers whose scores add: two, their sigmoids, the logits fp32 as they are)
+        let r = &self.router;
+        if r.routers != 1 && (r.routers != 2 || r.scoring != Scoring::Sigmoid || r.bf16_logits || r.groups.is_some()) {
+            return err(format!("{} routers of {:?}: the selection adds the sigmoid scores of two, fp32, with no groups", r.routers, r.scoring));
         }
         if let Act::SwiGluOai { alpha, .. } = self.act {
             if !alpha.is_finite() {
@@ -692,6 +702,20 @@ impl MoeKern {
             crate::dev::sync_stream(s)?;
             let (mut got, mut keys, mut b) = (vec![0i64; t * k], vec![0f32; t * e], vec![0f32; if bias != 0 { e } else { 0 }]);
             crate::dev::read_dev(ids, &mut got)?;
+            if r.routers == 2 {
+                // (two routers: a row's logits are both routers' [2 e]; its keys the two sigmoids added, the bias after)
+                let mut both = vec![0f32; t * 2 * e];
+                crate::dev::read_dev(logits, &mut both)?;
+                if bias != 0 {
+                    crate::dev::read_dev(bias, &mut b)?;
+                }
+                let sig = |l: f32| 1.0 / (1.0 + (-l).exp());
+                for (row, two) in keys.chunks_mut(e).zip(both.chunks(2 * e)) {
+                    row.iter_mut().enumerate().for_each(|(j, x)| *x = sig(two[j]) + sig(two[e + j]) + b.get(j).copied().unwrap_or(0.0));
+                }
+                seen.push(Seen { k, ids: got, keys });
+                return Ok(());
+            }
             crate::dev::read_dev(logits, &mut keys)?;
             if bias != 0 {
                 crate::dev::read_dev(bias, &mut b)?;
@@ -1573,7 +1597,38 @@ impl MoeLayer {
     /// # Safety
     /// Live device buffers of the sizes the kernels read and write; the stream is the one the layer's other calls are on.
     pub unsafe fn route(&self, sc: &MoeScratch, s: Stream, x: u64, xs: usize, t: usize) -> Result<()> {
+        // (two routers whose scores add: their fp32 weights' logits side by side, `route_f32`)
+        if self.cfg.router.routers != 1 {
+            if xs != self.cfg.router_hidden {
+                return err(format!("two routers over rows {xs} apart, where their product reads rows of {}", self.cfg.router_hidden));
+            }
+            return self.route_f32(sc, s, x, t);
+        }
         route_with(&self.cfg, &self.w.router, self.w.bias.as_ref(), self.w.escale.as_ref(), sc, s, x, xs, t)
+    }
+
+    /// `route` of a layer whose router's weights are fp32 (`MoeWeights::router` then [routers experts, router_hidden] fp32, the routers one above the
+    /// other): each router's logits of x [t, router_hidden] (rows next to each other) in fp32 (kernels/muse.cu `muse_router`), a token's side by side,
+    /// then the selection of them (two routers' sigmoid scores added, `Router::routers`), the bias and the scale an expert where the layer has them.
+    ///
+    /// # Safety
+    /// As `route`.
+    pub unsafe fn route_f32(&self, sc: &MoeScratch, s: Stream, x: u64, t: usize) -> Result<()> {
+        self.check_tokens(sc, t)?;
+        let (c, routers) = (&self.cfg, self.cfg.router.routers.max(1));
+        let all = routers * c.experts;
+        if self.w.router.bytes < all * c.router_hidden * 4 || sc.logits.bytes < t * all * 4 {
+            return err(format!(
+                "{routers} routers of fp32 weights over {} values for {} experts: {} bytes of weights and room for {} bytes of logits",
+                c.router_hidden, c.experts, self.w.router.bytes, sc.logits.bytes
+            ));
+        }
+        if t == 0 {
+            return Ok(());
+        }
+        launch!(sc.k.router_f32, [t as u32, (all as u32).div_ceil(8), 1], [256, 1, 1], s; x, self.w.router.ptr, sc.logits.ptr, all as i32, c.router_hidden as i32, 1f32)?;
+        let (bias, escale) = (self.w.bias.as_ref().map_or(0, |b| b.ptr), self.w.escale.as_ref().map_or(0, |b| b.ptr));
+        sc.k.select(s, sc.logits.ptr, bias, escale, sc.ids.ptr, sc.wts.ptr, t, c.experts, c.router.top_k, &c.router)
     }
 
     /// The experts' sum of `t` tokens into y [t, hidden]: the pairs sorted by expert, the first product (with the activation where the library applies it), the activation, the second product with the weights.
@@ -1965,6 +2020,9 @@ impl MoeLayer {
             return Ok(());
         }
         let (c, e, k) = (&self.cfg, self.cfg.experts, self.cfg.router.top_k);
+        if c.router.routers != 1 {
+            return err("normed experts with routers whose scores add: their router is one product");
+        }
         let Down::Block(down) = &self.w.down else { return err("normed experts' second matrix in a row layout") };
         launch!(sc.k.router_f32, [t as u32, (e as u32).div_ceil(8), 1], [256, 1, 1], s; h, router, sc.logits.ptr, e as i32, c.router_hidden as i32, mult)?;
         sc.k.select(s, sc.logits.ptr, self.w.bias.as_ref().map_or(0, |b| b.ptr), 0, sc.ids.ptr, sc.wts.ptr, t, e, k, &c.router)?;
@@ -2045,6 +2103,9 @@ impl MoeLayer {
             return Ok(());
         }
         let (c, e, k) = (&self.cfg, self.cfg.experts, self.cfg.router.top_k);
+        if c.router.routers != 1 {
+            return err("weighed experts with routers whose scores add: their router is one product");
+        }
         let Act::SwiGlu { limit } = c.act else { return err("weighed experts are SwiGLU") };
         if self.shared.as_ref().is_some_and(|sx| sx.act.is_some()) {
             return err("weighed experts beside a shared expert of another activation: its weighed activation is the experts'");
@@ -2268,6 +2329,12 @@ pub unsafe fn route_with(
     if t > sc.max_tokens {
         return err(format!("{t} tokens, where the scratch is made for {}", sc.max_tokens));
     }
+    if c.router.routers != 1 {
+        return err(format!(
+            "{} routers whose scores add: a layer's own fp32 product of them routes (`MoeLayer::route`), not one bf16 router",
+            c.router.routers
+        ));
+    }
     sc.k.logits(s, x, xs, router.ptr, sc.logits.ptr, t, c.experts, c.router_hidden)?;
     sc.k.select(s, sc.logits.ptr, bias.map_or(0, |b| b.ptr), escale.map_or(0, |b| b.ptr), sc.ids.ptr, sc.wts.ptr, t, c.experts, c.router.top_k, &c.router)
 }
@@ -2468,7 +2535,7 @@ impl Sizes {
             // (hummingbird's and the FP8 experts' first product writes the rows the activation's kernel reads, whatever the activation)
             let (hb, fused) = (sh.hb > 0, if sh.hb > 0 || sh.f8 { 0 } else { sh.cfg.fused() });
             let pairs = max_tokens * c.router.top_k;
-            z.logits = z.logits.max(max_tokens * c.experts * 4);
+            z.logits = z.logits.max(max_tokens * c.experts * c.router.routers.max(1) * 4);
             z.pairs = z.pairs.max(pairs);
             z.plan = z.plan.max((2 + 2 * c.experts + pairs) * 4);
             let (a, h) = pair_bytes(sh);
@@ -2892,6 +2959,7 @@ mod tests {
             ("MOE_SILU_A", ACT_SILU_A),
             ("MOE_SILU_OAI", ACT_SILU_OAI),
             ("MOE_SQRTSP", FLAG_SQRTSP),
+            ("MOE_TWO", FLAG_TWO),
             ("MOE_GROUPS_SHIFT", GROUPS_SHIFT),
             ("MOE_KEEP_SHIFT", KEEP_SHIFT),
         ] {

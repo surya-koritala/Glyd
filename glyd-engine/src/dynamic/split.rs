@@ -1008,32 +1008,45 @@ pub const STORED_FORM_NOT_RUN: &str = "its checkpoint stores a matrix transposed
 /// The first part of the description `d` that the CPU reference computes and the executor has no operation for, as its refusal; None where every part is one
 /// a lowering may take. Asked before the layer kinds choose a lowering (`lowering`), so that such a model is refused by the part's name.
 pub fn not_run(d: &crate::runtime::describe::Described) -> Option<&'static str> {
+    not_run_except(d, &[])
+}
+
+/// The parts one lowering runs and no other does (`ernie::lower`, ERNIE 5.5's layout): the stored forms, the logits' correction, the attentions' output gate
+/// from their query latent and their heads' mix, a latent attention's window beside its indexer's picks and its indexer's rotary in halves
+/// (`MlaOp::with_parts`). `not_run` refuses them for every other lowering.
+pub const ERNIE_RUNS: &[&str] = &[
+    STORED_FORM_NOT_RUN,
+    crate::runtime::kinds::Head::CORRECTION_NOT_RUN,
+    crate::runtime::kinds::GateFrom::LATENT_NOT_RUN,
+    crate::runtime::kinds::HEAD_MIX_NOT_RUN,
+    crate::runtime::kinds::Mla::WINDOW_NOT_RUN,
+    crate::runtime::kinds::Indexer::ROPE_STYLE_NOT_RUN,
+];
+
+/// `not_run` for a lowering that runs the parts `own` names (`ERNIE_RUNS`): the first other part of `d` no lowering runs. A part of a kind the lowering takes
+/// in a form it does not (a latent attention's gate from its query latent, where the lowering gates the compressed attention's) is its own refusal there.
+pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> Option<&'static str> {
     use crate::runtime::describe::Source;
+    let open = |part: &'static str| (!own.contains(&part)).then_some(part);
     let heads = d.mtp.iter().flat_map(|(blocks, own)| blocks.iter().chain(std::iter::once(own)));
     let mut roles = d.blocks.iter().chain(std::iter::once(&d.extra)).chain(heads).flatten();
     if roles.any(|(r, s)| matches!(s, Source::Transposed(_)) || (r == "hc_scale" && matches!(s, Source::Rows(_)))) {
-        return Some(STORED_FORM_NOT_RUN);
+        if let Some(p) = open(STORED_FORM_NOT_RUN) {
+            return Some(p);
+        }
     }
-    use crate::runtime::kinds::{Body, Ffn, Residual, Router, StreamsP};
+    use crate::runtime::kinds::{Body, Residual, StreamsP};
     let blocks = || d.desc.blocks.iter().chain(d.desc.mtp.iter().flat_map(|h| h.blocks.iter()));
-    if blocks().any(|b| matches!(b.residual, Residual::Streams(StreamsP { eps_outside: true, .. }))) {
-        return Some(StreamsP::EPS_OUTSIDE_NOT_RUN);
-    }
     // (streams that do not mix run around a latent attention, `lower::latent_streams`; beside another mixer no lowering takes them)
     use crate::runtime::kinds::Mixer;
     let apart = blocks().any(|b| matches!(b.residual, Residual::Streams(StreamsP { apart: Some(_), .. })));
     if apart && blocks().any(|b| matches!(&b.body, Body::Mixer(m) if !matches!(m, Mixer::Mla(_)))) {
         return Some(StreamsP::APART_NOT_RUN);
     }
-    let router = |f: &dyn Fn(&Router) -> bool| blocks().any(|b| matches!(&b.body, Body::Ffn(Ffn::Moe(m)) if f(&m.router)));
-    if router(&|r| r.routers != 1) {
-        return Some(Router::ROUTERS_NOT_RUN);
-    }
-    if router(&|r| r.expert_scale) {
-        return Some(Router::EXPERT_SCALE_NOT_RUN);
-    }
     if d.desc.head.correction {
-        return Some(crate::runtime::kinds::Head::CORRECTION_NOT_RUN);
+        if let Some(p) = open(crate::runtime::kinds::Head::CORRECTION_NOT_RUN) {
+            return Some(p);
+        }
     }
     use crate::runtime::kinds::{GateFrom, OutGate};
     let mixer = |f: &dyn Fn(&Mixer) -> bool| blocks().any(|b| matches!(&b.body, Body::Mixer(m) if f(m)));
@@ -1044,15 +1057,21 @@ pub fn not_run(d: &crate::runtime::describe::Described) -> Option<&'static str> 
         Mixer::Compressed(c) => c.gate.is_some(),
         _ => false,
     }) {
-        return Some(GateFrom::LATENT_NOT_RUN);
+        if let Some(p) = open(GateFrom::LATENT_NOT_RUN) {
+            return Some(p);
+        }
     }
     if mixer(&|m| matches!(m, Mixer::Mla(x) if x.head_mix != 0) || matches!(m, Mixer::Compressed(c) if c.head_mix != 0)) {
-        return Some(crate::runtime::kinds::HEAD_MIX_NOT_RUN);
+        if let Some(p) = open(crate::runtime::kinds::HEAD_MIX_NOT_RUN) {
+            return Some(p);
+        }
     }
     use crate::runtime::kinds::{Indexer, Mla};
-    // (a window alone is the latent attention's own, `MlaOp::window`; beside an indexer's picks it is not run)
+    // (a window alone is the latent attention's own, `MlaOp::window`; beside an indexer's picks, ERNIE's lowering's: `MlaParts::window`)
     if mixer(&|m| matches!(m, Mixer::Mla(x) if x.window.is_some() && x.indexer.is_some())) {
-        return Some(Mla::WINDOW_NOT_RUN);
+        if let Some(p) = open(Mla::WINDOW_NOT_RUN) {
+            return Some(p);
+        }
     }
     let own = |ix: &Option<Indexer>| ix.as_ref().is_some_and(|ix| ix.rope_style.is_some());
     if mixer(&|m| match m {
@@ -1061,7 +1080,9 @@ pub fn not_run(d: &crate::runtime::describe::Described) -> Option<&'static str> 
         Mixer::Compressed(c) => own(&c.indexer),
         _ => false,
     }) {
-        return Some(Indexer::ROPE_STYLE_NOT_RUN);
+        if let Some(p) = open(Indexer::ROPE_STYLE_NOT_RUN) {
+            return Some(p);
+        }
     }
     // (the indexer of groups is a latent attention's own, `MlaIndexer::groups`; beside another attention, or lent to a layer that shares it, it is not run)
     let grouped = |ix: &Option<Indexer>| ix.as_ref().is_some_and(|ix| matches!(ix.form, crate::runtime::kinds::IndexForm::Grouped { .. }));
@@ -1087,11 +1108,19 @@ pub fn runs(d: &crate::runtime::describe::Described) -> Result<()> {
     not_run(d).map_or(Ok(()), err)
 }
 
+/// `not_run_except` as a lowering that runs the parts `own` names asks it.
+pub fn runs_with(d: &crate::runtime::describe::Described, own: &[&str]) -> Result<()> {
+    not_run_except(d, own).map_or(Ok(()), err)
+}
+
 /// The layer kinds a loader of the dynamic route lowers, as a description tells them apart (`lowering`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lowering {
     /// A compressed attention (src/dynamic/lower_comp.rs; DeepSeek-V4's).
     Compressed,
+    /// The compressed attention and the latent attention on residual streams, the feed-forwards dense or experts in a latent, with the parts no other
+    /// lowering runs (`ERNIE_RUNS`; src/dynamic/ernie.rs, ERNIE 5.5's layout).
+    CompLatent,
     /// Mamba-2, attention without a positional encoding and experts, a block a layer, plain residuals (`lower::nemotron`; Nemotron-H's).
     Mamba2,
     /// The Kimi delta attention and the latent attention with residual streams (`lower::glm`; GLM-5.3-Flash's).
@@ -1122,6 +1151,14 @@ fn lowering(d: &crate::runtime::describe::Described) -> Result<Lowering> {
     let residual = |f: &dyn Fn(&Residual) -> bool| blocks.iter().any(|b| f(&b.residual));
     let linear = |k: LinearKind| mixer(&|m| matches!(m, Mixer::Linear(l) if l.kind == k));
     let plain = blocks.iter().all(|b| matches!(b.residual, Residual::Add));
+    // (the compressed attention beside the latent attention, or with a part only their lowering runs: that lowering, which refuses the others by name)
+    let comp_latent = mixer(&|m| matches!(m, Mixer::Compressed(_)))
+        && (mixer(&|m| matches!(m, Mixer::Mla(_))) || not_run(d).is_some_and(|p| ERNIE_RUNS.contains(&p)))
+        && blocks.iter().all(|b| matches!(b.residual, Residual::Streams(_)));
+    if comp_latent {
+        runs_with(d, ERNIE_RUNS)?;
+        return Ok(Lowering::CompLatent);
+    }
     // (a part the reference has and the executor no operation for: refused by its name before the kinds choose a lowering)
     if let Some(part) = not_run(d) {
         return err(part);
@@ -1167,6 +1204,7 @@ pub fn loader(d: &crate::runtime::describe::Described) -> Result<Loader> {
     Ok(match lowering(d)? {
         // (its layers and end tokens by the description: DeepSeek-V4's flat config and V4.1's nested one alike)
         Lowering::Compressed => Loader { ends: |dir, m| super::deepseek_v4::ends_of(dir, m).map(|(l, e, _)| (l, e)), stage: super::deepseek_v4::load_stage_hb },
+        Lowering::CompLatent => Loader { ends: super::ernie::ends, stage: super::ernie::stage },
         Lowering::Mamba2 => {
             Loader { ends: |dir, m| m.read_with(dir, crate::nemotron::ConfigNemotronH::of).map(|c| (c.layers, c.eos)), stage: super::nemotron::stage }
         }
@@ -1210,6 +1248,7 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
     let st = Stage::whole(nl);
     match lowering(d)? {
         Lowering::Compressed => lower::deepseek_v4(d, Vec::new(), max_pos, &st, &super::deepseek_v4::V4Opts::of(crate::weights::Layout::Tiered, max_pos)),
+        Lowering::CompLatent => super::ernie::lower(d, Vec::new(), max_pos, &st),
         Lowering::Mamba2 => lower::nemotron(d, Vec::new(), max_pos, &st),
         Lowering::DeltaStreams => lower::glm(d, Vec::new(), max_pos, &st),
         Lowering::DeltaDepth => lower::kimi(d, Vec::new(), max_pos, &st, &vec![(true, true); nl], false),
@@ -1326,13 +1365,22 @@ mod tests {
     }
 
     /// The parts the CPU reference computes and the executor has no operation for (ERNIE's) are each refused by name where a loader is chosen and where a
-    /// description is lowered for a plan, never lowered as the part they extend and never a panic; the description without them has its loader.
+    /// description is lowered for a plan, never lowered as the part they extend and never a panic; the description without them has its loader. A part
+    /// only ERNIE's lowering runs (`ERNIE_RUNS`) chooses that lowering, which refuses in words what of DeepSeek-V4's it does not take (its hash routing,
+    /// its indexers), and every other lowering refuses it by name.
     #[test]
     fn the_parts_the_executor_does_not_run_are_refused_by_name() {
         use crate::runtime::describe::{Described, Source};
         let refused = |d: &Described, part: &str| {
             assert!(part.ends_with("which the executor does not run yet"), "{part}");
             assert_eq!(super::not_run(d), Some(part));
+            if super::ERNIE_RUNS.contains(&part) {
+                assert_eq!(super::not_run_except(d, super::ERNIE_RUNS), None, "{part}");
+                assert!(super::loader(d).is_ok(), "{part}");
+                let Err(e) = super::lowered_described(d, 43, 4096) else { panic!("lowered: {part}") };
+                assert!(e.msg.starts_with(crate::dynamic::ernie::WHAT) && !e.msg.contains("which the executor does not run yet"), "{}", e.msg);
+                return;
+            }
             let Err(e) = super::loader(d).map(|_| ()) else { panic!("a loader for: {part}") };
             assert_eq!(e.msg, part);
             let Err(e) = super::lowered_described(d, 43, 4096) else { panic!("lowered: {part}") };
@@ -1352,22 +1400,33 @@ mod tests {
         let mut d = base.clone();
         d.extra.push(("out_hc_fn".into(), Source::Transposed("model.mhc_contract.hc_head_fn".into())));
         refused(&d, super::STORED_FORM_NOT_RUN);
-        // (the streams' norm with its epsilon outside the root: one block's is enough)
+        // (the streams' norm with its epsilon outside the root runs: the block's mix of them says so, and the others' do not)
         use crate::runtime::kinds::{Residual, StreamsP};
         let mut d = base.clone();
         let Residual::Streams(s) = &mut d.desc.blocks[5].residual else { panic!("no streams") };
         s.eps_outside = true;
-        refused(&d, StreamsP::EPS_OUTSIDE_NOT_RUN);
-        let Err(e) = crate::dynamic::lower::deepseek_v4(
-            &d,
-            vec![1],
-            4096,
-            &crate::dynamic::Stage::whole(43),
-            &crate::dynamic::deepseek_v4::V4Opts { exact8: true, f8_min: 16 << 20, ostack: true, sim: true, ctx: 4096 },
-        ) else {
-            panic!("lowered")
+        assert_eq!(super::not_run(&d), None);
+        assert!(super::loader(&d).is_ok());
+        let lowered = super::lowered_described(&d, 43, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let mixes = |l: usize| -> Vec<crate::dynamic::StreamsMix> {
+            lowered.layers[l].iter().filter_map(|op| if let crate::dynamic::Op::StreamsPre { mix, .. } = op { Some(*mix) } else { None }).collect()
         };
-        assert_eq!(e.msg, StreamsP::EPS_OUTSIDE_NOT_RUN);
+        assert!(matches!(mixes(2)[..], [crate::dynamic::StreamsMix::Hc { .. }, crate::dynamic::StreamsMix::HcOutside { .. }]), "{:?}", mixes(2));
+        assert!(mixes(1).iter().all(|m| matches!(m, crate::dynamic::StreamsMix::Hc { .. })));
+        // (and every block's, the hyper-head's too, where the model's streams are so; lagged streams' norm is the other form's alone, refused by its name)
+        let mut d = base.clone();
+        for b in d.desc.blocks.iter_mut() {
+            if let Residual::Streams(s) = &mut b.residual {
+                s.eps_outside = true;
+            }
+        }
+        let lowered = super::lowered_described(&d, 43, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(matches!(lowered.layers[42].last(), Some(crate::dynamic::Op::StreamsHead { mix: crate::dynamic::HeadMix::WeightedOutside(_), .. })));
+        let mut d = base.clone();
+        let Residual::Streams(s) = &mut d.desc.blocks[5].residual else { panic!("no streams") };
+        (s.eps_outside, s.lagged) = (true, true);
+        let e = super::lowered_described(&d, 43, 4096).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(StreamsP::EPS_OUTSIDE_NOT_RUN), "{e}");
         // (streams that do not mix with each other: one block's is enough, and the compressed layers' lowering asks each block's)
         let mut d = base.clone();
         let Residual::Streams(s) = &mut d.desc.blocks[5].residual else { panic!("no streams") };
@@ -1392,14 +1451,23 @@ mod tests {
             f(&mut m.router);
             m.clone()
         };
+        // (the resident experts take them: two routers of sigmoid scores, and the scale; the compressed attention's experts do not, refused by name where
+        // it is lowered)
+        let lowered = |d: &Described| super::lowered_described(d, 43, 4096).map(|_| ()).unwrap_err().msg;
         let mut d = base.clone();
         let m = moe(&mut d, 9, &|r| r.routers = 2);
-        refused(&d, Router::ROUTERS_NOT_RUN);
-        assert!(crate::dynamic::experts::cfg(&m, 4096, 2048).unwrap_err().msg.contains(Router::ROUTERS_NOT_RUN));
+        assert_eq!(super::not_run(&d), None);
+        assert!(lowered(&d).contains(Router::ROUTERS_NOT_RUN), "{}", lowered(&d));
+        assert!(crate::dynamic::experts::cfg(&m, 4096, 2048).unwrap_err().msg.contains("2 routers whose scores add"), "sqrt-softplus scores");
+        let sigmoid =
+            crate::runtime::kinds::Moe { router: Router { score: crate::runtime::kinds::RouterScore::Sigmoid, hash: false, ..m.router.clone() }, ..m };
+        let c = crate::dynamic::experts::cfg(&sigmoid, 4096, 2048).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((c.router.routers, c.router.scoring), (2, crate::moe::Scoring::Sigmoid));
         let mut d = base.clone();
         let m = moe(&mut d, 9, &|r| r.expert_scale = true);
-        refused(&d, Router::EXPERT_SCALE_NOT_RUN);
-        assert!(crate::dynamic::experts::cfg(&m, 4096, 2048).unwrap_err().msg.contains(Router::EXPERT_SCALE_NOT_RUN));
+        assert_eq!(super::not_run(&d), None);
+        assert!(lowered(&d).contains(Router::EXPERT_SCALE_NOT_RUN), "{}", lowered(&d));
+        assert!(crate::dynamic::experts::cfg(&m, 4096, 2048).is_ok());
         // (the logits' four-part correction)
         let mut d = base.clone();
         d.desc.head.correction = true;

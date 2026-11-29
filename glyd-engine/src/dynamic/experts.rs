@@ -137,7 +137,10 @@ pub fn cfg(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<MoeCfg> {
 /// (Ling's two lists of limits a layer); None where it is theirs. `moe::Shared::act` holds it.
 pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg, Option<Act>)> {
     let r = &m.router;
-    r.one_scored().map_err(|e| e.context("experts"))?;
+    // (routers whose scores add: two of sigmoid scores, as the selection adds them; a learned scale an expert is the selection's scale an expert)
+    if r.routers != 1 && (r.routers != 2 || r.score != RouterScore::Sigmoid || r.groups.is_some() || r.hash) {
+        return err(format!("experts of {m:?}: {} routers whose scores add, where the selection adds two routers' sigmoid scores with no groups", r.routers));
+    }
     if r.hash {
         return err(format!("experts of {m:?}: hash routing is not the resident block's"));
     }
@@ -199,7 +202,8 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
     };
     // (a softmax router is a bf16 product, its logits rounded before the scores; the others' scores are made in fp32)
     // (the choice within the best groups is the selection's own: `moe::Router::groups`)
-    let router = Router { scoring, top_k: r.top_k, renorm: r.renorm, scale: r.scale, bf16_logits: scoring == Scoring::Softmax, groups: r.groups };
+    let router =
+        Router { scoring, top_k: r.top_k, renorm: r.renorm, scale: r.scale, bf16_logits: scoring == Scoring::Softmax, groups: r.groups, routers: r.routers };
     if let Some((g, keep)) = r.groups {
         if g == 0
             || g > crate::moe::MAX_GROUPS
@@ -756,21 +760,28 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     // (the shared expert's matrices at the stage's layout of the block's other matrices, where it gives one)
     let dense = at.and_then(|(_, h)| h.dense).unwrap_or(level);
     let packed = |members: Vec<String>| -> Result<PackBuf> { upload_packed(pack_as(ck, v7, &members, dense, st)?) };
-    // (the normed experts' router is read by its fp32 weights, `MoeLayer::forward_normed`; another's is a bf16 product, of a router stored in fp32 too
-    // (MiniMax M3's): `router_bf16`)
-    let router = {
-        let n = one("router")?;
-        match norm {
-            Some(_) => upload_bytes(&bias_f32(&dtype(&n)?, &read(&n)?)?)?,
-            None => upload_bytes(&router_bf16(&dtype(&n)?, &read(&n)?).map_err(|e| e.context(&n))?)?,
+    // (the normed experts' router is read by its fp32 weights, `MoeLayer::forward_normed`; two routers' too, one above the other as they are stored
+    // apart or stacked (`MoeLayer::route`); another's is a bf16 product, of a router stored in fp32 too (MiniMax M3's): `router_bf16`)
+    let f32s = |names: &[String]| -> Result<Buf> {
+        let mut b = Vec::new();
+        for n in names {
+            b.extend(bias_f32(&dtype(n)?, &read(n)?)?);
+        }
+        upload_bytes(&b)
+    };
+    let router = match (find("router"), norm) {
+        (Some(Source::Rows(v)), None) if m.router.routers > 1 => f32s(v)?,
+        (_, Some(_)) => f32s(&[one("router")?])?,
+        (_, None) if m.router.routers > 1 => f32s(&[one("router")?])?,
+        (_, None) => {
+            let n = one("router")?;
+            upload_bytes(&router_bf16(&dtype(&n)?, &read(&n)?).map_err(|e| e.context(&n))?)?
         }
     };
-    let bias = if m.router.bias {
-        let n = one("choice_bias")?;
-        Some(upload_bytes(&bias_f32(&dtype(&n)?, &read(&n)?)?)?)
-    } else {
-        None
-    };
+    let bias = if m.router.bias { Some(f32s(&[one("choice_bias")?])?) } else { None };
+    // (a learned scale an expert: fp32, the selection's factor of each chosen expert's weight)
+    let escale = if m.router.expert_scale { Some(f32s(&[one("expert_scale")?])?) } else { None };
+    let scaled_elsewhere = |what: &str| err(format!("a router's learned scale an expert on {what}: the resident block's experts take it"));
     // (the experts as released in FP8, where the stage asks and the description names their scales: at the lossless level, each expert's [rows, cols] a
     // multiple of 128s; `F8`)
     let f8 = at.and_then(|(_, h)| h.f8);
@@ -832,11 +843,17 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
                 None => crate::cpu_hbg::Finish::Rotated,
             };
             if let Some(x) = crate::hbg_store::hb_layer(h.hb, ix.layer, across.is_some(), h.cache, c.act, finish, h.ordinal, c.router.top_k)? {
+                if escale.is_some() {
+                    return scaled_elsewhere("a hummingbird directory's experts");
+                }
                 return with8(x.into_layer(c, router, bias, None, shared)?, shared8);
             }
         }
         // (R12: the release's experts in the expert cache, every one in the computer's memory; places for every expert of the layer hold them all on the GPU)
         if let Some((cg, store)) = h.cache.filter(|(cg, _)| cg.places < e) {
+            if escale.is_some() {
+                return scaled_elsewhere("experts in the expert cache");
+            }
             if across.is_some() || cg.ram.is_some() {
                 return err("the release's experts in the expert cache: a layer on one GPU, every expert in the computer's memory (the disk holds hummingbird directories' experts alone)");
             }
@@ -870,6 +887,9 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     }
     // (FP8 as released, every expert on the GPU: each of the two matrices of all of them stacked and packed as one, this GPU's rows of each expert's)
     if let Some((f, u, d, (ur, uc), (dr, dc))) = f8x {
+        if escale.is_some() {
+            return scaled_elsewhere("experts held FP8 as released");
+        }
         let x = crate::f8::F8Experts { up: f.stack(ck, u, ur, uc)?, down: f.stack(ck, d, dr, dc)?, experts: e };
         return with8(MoeLayer::new_f8(c, router, bias, x, shared)?, shared8);
     }
@@ -894,7 +914,7 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         let (ju, jd) = blocks()?;
         (ExpertStack::upload(&ju)?, jd.upload()?)
     };
-    with8(MoeLayer::new(c, MoeWeights { router, bias, escale: None, up, down }, shared)?, shared8)
+    with8(MoeLayer::new(c, MoeWeights { router, bias, escale, up, down }, shared)?, shared8)
 }
 
 /// A latent of the block's own projections (`kinds::Latent` with no norm): the down projection of the layer's input the experts read, the up projection of
@@ -1461,6 +1481,64 @@ fn packed_mat(ck: &Checkpoint, names: &[String], layout: Layout) -> Result<Mat> 
     Ok(Mat::Packed(pk))
 }
 
+/// The Moe kind's block of experts in a latent with its own projections and the norm of their sum (`Latent::norm_out`), the experts as the checkpoint holds
+/// them in bf16 (ERNIE's): the core's layer held as the resident experts are (`held`: the router over the model's width, two routers' fp32 weights where it
+/// has them, the choice bias, a scale an expert), the latent's down projection with the shared expert's gate and up riding in its product, the experts on
+/// the latent, its norm of their sum (an RMS norm with a weight, the normed value rounded before the weight: `KernLatent::rms2`) and its up projection, the
+/// shared expert's down; `LatentMoe` runs it. What it does not run is refused in words: a latent with a norm of its input or of each expert's output, no norm
+/// of the sum or another, a gated shared expert.
+pub(crate) fn latent_resident(
+    m: &kinds::Moe,
+    roles: &[(String, Source)],
+    hidden: usize,
+    ck: &Checkpoint,
+    level: Layout,
+    at: (Ix, &Held),
+    k: &Rc<KernLatent>,
+) -> Result<Box<dyn MoeBlock>> {
+    let l = at.0.layer;
+    let f = format!("layer {l}'s experts");
+    let lat = m.latent.as_ref().ok_or_else(|| Error(format!("{f}: no latent, where the latent block's experts work in one")))?;
+    let eps = match lat.norm_out {
+        Some(n) if n.kind == NormKind::Rms && n.weight == NormWeight::Plain && lat.norm_in.is_none() && lat.expert_norm.is_none() && !m.shared_gate => n.eps,
+        _ => {
+            return err(format!(
+                "{f}: a latent of {lat:?} (a shared gate {}): this block norms the experts' sum alone, an RMS norm with a weight",
+                m.shared_gate
+            ))
+        }
+    };
+    let one = |r: &str| match roles.iter().find(|(n, _)| n == r).map(|(_, s)| s) {
+        Some(Source::Tensor(n)) => Ok(n.clone()),
+        x => err(format!("{f}: the role {r} is {x:?}, where one tensor is")),
+    };
+    let mut layer = held(m, roles, hidden, ck, level, Some(at))?;
+    // (the shared expert's gate and up are the down projection's product's rows: its own first matrix a shape alone)
+    if let Some(sx) = layer.shared.as_mut() {
+        let (r, c) = (sx.up.pack.rows as usize, sx.up.pack.cols as usize);
+        sx.up = PackBuf::shape_only(r, c)?;
+    }
+    let dense = at.1.dense.unwrap_or(level);
+    let first: Vec<String> = match m.shared {
+        Some(_) => vec![one("latent_down")?, one("shared_gate")?, one("shared_up")?],
+        None => vec![one("latent_down")?],
+    };
+    let small = |n: &str| -> Result<Buf> { upload_bytes(&io(ck.read(n))?) };
+    let norm = one("latent_norm_out")?;
+    if ck.get(&norm).map(|(_, t)| t.dtype.as_str()) != Some("BF16") {
+        return err(format!("{norm}: not bf16, where the latent's norm reads its weight so"));
+    }
+    Ok(Box::new(LatentMoe {
+        layer,
+        dg: packed_mat(ck, &first, dense)?,
+        up: packed_mat(ck, &[one("latent_up")?], dense)?,
+        norm: small(&norm)?,
+        latent: lat.dim,
+        eps,
+        k: k.clone(),
+    }))
+}
+
 /// What the latent block takes of its kind `m`: its latent (`kinds::Latent`) and the epsilon of the latent's norm of the experts' sum (`Latent::norm_out`, RMS
 /// with a weight and two roundings, KimiRMSNorm's). What the block does not run is refused in words: no latent, another norm of the sum or none, a norm of
 /// the latent's input or of each expert's output (the executor's latent operations and `latent_normed`'s), a gated shared expert.
@@ -1501,6 +1579,8 @@ pub(crate) fn latent_block(
 ) -> Result<Box<dyn MoeBlock>> {
     let h = hidden;
     let (lat, eps) = latent_of(m).map_err(|e| Error(format!("layer {l}'s experts: {}", e.msg)))?;
+    // (its router is one bf16 product of one factor, as the release holds it)
+    m.router.one_scored().map_err(|e| e.context(format!("layer {l}'s experts")))?;
     let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
     let one = |r: &str| match find(r) {
         Some(Source::Tensor(n)) => Ok(n.clone()),

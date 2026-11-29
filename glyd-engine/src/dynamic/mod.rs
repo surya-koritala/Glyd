@@ -7,6 +7,7 @@ mod comp;
 pub mod deepseek_v4;
 pub mod dense;
 pub(crate) mod entry;
+pub mod ernie;
 pub mod experts;
 pub mod gemma4;
 pub mod glm;
@@ -465,6 +466,25 @@ pub enum Op {
         alpha: usize,
         beta: usize,
     },
+    /// The low-rank mix of an attention's heads' outputs over the head axis, in place (`kinds::Comp::head_mix`, ERNIE's; kernels/mla.cu `head_mix`): Att's
+    /// `heads` heads of `width` channels in the grouped low rank's order (`hpg` heads a group, a group's rows of the pass then the next group's: a compressed
+    /// attention's output, `Op::CompAttn`), each channel of head h plus sum_r V[h][r] sum_g U[g][r] of head g's, by the small `u` and `v` (fp32 [heads, rank]).
+    HeadMix {
+        u: usize,
+        v: usize,
+        heads: usize,
+        rank: usize,
+        width: usize,
+        hpg: usize,
+    },
+    /// x = bf16(x bf16(sigmoid(g))) (kernels/mla.cu `mla_gate`) on the first `width` channels of a row of each: an attention's output gate of a product of its
+    /// own (a compressed attention's of its normed query latent on its grouped low-rank output: `GateFrom::Latent`), in slots that may be wider for other
+    /// operations.
+    SigmoidGate {
+        x: Slot,
+        g: Slot,
+        width: usize,
+    },
 }
 
 /// How a streams kind's block takes its input from the streams (`Op::StreamsPre`).
@@ -473,6 +493,8 @@ pub enum StreamsMix {
     /// mHC (`Residual::Streams`): the mixing weights of S by the projection `f` (small, [24, 4 hidden]: fp32 where the rounding is `Once`, else bf16), `base` and
     /// `scale`, made doubly stochastic (the model's `hc`), and the collapse normed by the op's `norm` into H.
     Hc { f: usize, base: usize, scale: usize },
+    /// `Hc` of streams whose weightless norm has its epsilon outside the root (`StreamsP::eps_outside`, ERNIE's): 1 / (sqrt(mean x^2) + eps).
+    HcOutside { f: usize, base: usize, scale: usize },
     /// Lagged mHC (`StreamsP::lagged`): `Hc`'s weights made, the collapse by the previous lagged block's input weights (one-hot on stream 0 where `first`), this block's own kept for the
     /// next (kernels/residual.cu hc_lag).
     HcLagged { f: usize, base: usize, scale: usize, first: bool },
@@ -493,6 +515,8 @@ pub enum HeadMix {
     Mean,
     /// The hyper-head's weights of them (its projection, base and scale), then the final norm (`Collapse::Weighted`).
     Weighted([usize; 3]),
+    /// `Weighted`, the hyper-head's norm of the streams with its epsilon outside the root, as the model's streams' (`StreamsP::eps_outside`).
+    WeightedOutside([usize; 3]),
     /// The gated residuals' mix of them, normed a stream at a time by the op's `norm` (`Collapse::GatedMix`): `StreamsMix::Gated` with no inject.
     Gated { down: usize, up: usize },
     /// Lagged mHC's: weighed by the last lagged block's input weights, then the final norm (`Collapse::LastPre`).
@@ -718,9 +742,12 @@ pub struct ModelDesc {
     /// matrix), where its lowering hands them to the loader (the dense lowering's): a matrix the checkpoint holds so is dequantised to bf16 as it is
     /// read (`weights::item_words_as`). Empty for a lowering whose loader reads the checkpoint by its own names.
     pub(crate) stored: crate::formats::Stored,
+    /// The logits' four-part correction (`kinds::Head::correction`, ERNIE's), small tensor fp32 [8]: its ranges then its factors, the bf16 logits
+    /// corrected after the soft-cap (kernels/engine.cu `logit_fix`); None: none.
+    pub correction: Option<usize>,
 }
 
-/// The derived form, with `host` and `context` said only where they hold something: the other descriptions read as they did before the fields (a lowering's
+/// The derived form, with `host`, `context` and `correction` said only where they hold something: the other descriptions read as they did before the fields (a lowering's
 /// recorded digest is of this text). `stored` is not said: it is how the checkpoint is read, not what the executor runs.
 impl std::fmt::Debug for ModelDesc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -757,6 +784,9 @@ impl std::fmt::Debug for ModelDesc {
         }
         if !self.context.is_empty() {
             s.field("context", &self.context);
+        }
+        if let Some(c) = self.correction {
+            s.field("correction", &c);
         }
         s.finish()
     }
@@ -810,6 +840,9 @@ pub enum SmallForm {
     /// Several tensors one after another, each as saved and all of one type: the small tensor's name lists them, `|` between them (a delta attention layer's
     /// three convolutions as the one its kernel reads).
     Joined,
+    /// A matrix of this many rows that the checkpoint stores transposed, [cols, rows] (bf16 or fp32), turned as it is read: fp32 [rows, cols], each value
+    /// its own (`describe::Source::Transposed`: ERNIE's mixing projections).
+    Turned(usize),
 }
 
 /// What the head does to the logits after the LM head's product.
@@ -854,7 +887,9 @@ impl Op {
     /// The matrix the operation multiplies by, the ring it reads or writes, the state it carries.
     fn mats(&self) -> Vec<usize> {
         match *self {
-            Op::Linear { w, .. } | Op::LinearAt { w, .. } | Op::GateUpSilu { w, .. } | Op::OGroupLora { w, in_f8: false, .. } => vec![w],
+            Op::Linear { w, .. } | Op::LinearAt { w, .. } | Op::GateUpSilu { w, .. } => vec![w],
+            // (a matrix a group, one after another)
+            Op::OGroupLora { w, in_f8: false, groups, .. } => (w..w + groups.max(1)).collect(),
             Op::MtpIn { front: MtpFront::Streams { embed, hidden }, .. } => vec![embed, hidden],
             Op::MtpIn { front: MtpFront::Joined { eh }, .. } => vec![eh],
             Op::MtpIn { front: MtpFront::Block { markov: (e, h), .. }, .. } => vec![e, h],
@@ -1101,7 +1136,9 @@ fn f8_small(d: &ModelDesc) -> Vec<usize> {
 }
 
 /// The small tensors an operation reads in fp32 (the gated delta rule's A_log; the Kimi delta rule's A_log and dt_bias; the mHC streams' mix's base and
-/// scale; streams that do not mix, and the hyper-head that joins them; a latent attention's sinks and its indexer's groups): a bf16 one is widened.
+/// scale, and its projection where the streams round once; streams that do not mix, and the hyper-head that joins them; the hyper-head's three where the
+/// streams round once; an attention's heads' mix's factors; a compressed attention's sinks and its compressor's pooling bias; a latent attention's sinks
+/// and its indexer's groups; the head's correction's ranges and factors): a bf16 one is widened.
 fn read_f32(d: &ModelDesc) -> Vec<usize> {
     // (streams that do not mix: their projection too, and the hyper-head's three that collapse them, each fp32 as the kernels read them rounded once)
     let apart = d.layers.iter().flatten().any(|op| matches!(op, Op::StreamsPre { mix: StreamsMix::Apart { .. }, .. }));
@@ -1111,17 +1148,29 @@ fn read_f32(d: &ModelDesc) -> Vec<usize> {
         .flat_map(|op| match *op {
             Op::GdnDelta { a_log, .. } => vec![a_log],
             Op::KdaDelta { a_log, dt_bias, .. } => vec![a_log, dt_bias],
-            Op::StreamsPre { mix: StreamsMix::Hc { base, scale, .. } | StreamsMix::HcLagged { base, scale, .. }, .. } => vec![base, scale],
+            // (the streams' projection too where they round once: fp32 as the release's, `KernRes::pre`; a matrix turned as it is read is fp32 already)
+            Op::StreamsPre { mix: StreamsMix::Hc { f, base, scale } | StreamsMix::HcOutside { f, base, scale }, round: Rounding::Once, .. } => {
+                vec![f, base, scale]
+            }
+            Op::StreamsPre {
+                mix: StreamsMix::Hc { base, scale, .. } | StreamsMix::HcOutside { base, scale, .. } | StreamsMix::HcLagged { base, scale, .. },
+                ..
+            } => vec![base, scale],
             Op::StreamsPre { mix: StreamsMix::Apart { f, base, scale, .. }, .. } => vec![f, base, scale],
-            Op::StreamsHead { mix: HeadMix::Weighted(w), .. } if apart => w.to_vec(),
+            Op::StreamsHead { mix: HeadMix::Weighted(w) | HeadMix::WeightedOutside(w), round, .. } if apart || round == Rounding::Once => w.to_vec(),
+            Op::StreamsHead { mix: HeadMix::Weighted([_, base, scale]) | HeadMix::WeightedOutside([_, base, scale]), .. } => vec![base, scale],
+            Op::HeadMix { u, v, .. } => vec![u, v],
             // (a latent attention's sinks: a logit a head beside the scores, fp32; Hunyuan's groups' products of a key, position term and norm, fp32 as
-            // released)
+            // released; ERNIE's heads' mix's factors)
             Op::Mla(ref a) => {
                 let groups = a.indexer.as_ref().and_then(|x| x.groups.map(|g| [g.value, x.gate, x.ape, g.norm]));
-                a.sinks.into_iter().chain(groups.into_iter().flatten()).collect()
+                a.sinks.into_iter().chain(groups.into_iter().flatten()).chain(a.f32_small()).collect()
             }
+            Op::CompAttn { sink, .. } => vec![sink],
+            Op::Compress { ape, .. } => vec![ape],
             _ => Vec::new(),
         })
+        .chain(d.correction)
         .collect()
 }
 
@@ -1208,6 +1257,15 @@ fn rotary_scaled(inv: &[f32], af: f32, max_pos: usize) -> (Vec<u16>, Vec<u16>) {
     (c, s)
 }
 
+/// A matrix stored transposed, `v` [cols, rows] by rows, turned: [rows, cols] by rows (`SmallForm::Turned`); None where `v` is not whole rows of `rows`.
+pub(crate) fn turned(v: &[f32], rows: usize) -> Option<Vec<f32>> {
+    if rows == 0 || !v.len().is_multiple_of(rows) {
+        return None;
+    }
+    let cols = v.len() / rows;
+    Some((0..rows).flat_map(|i| (0..cols).map(move |j| v[j * rows + i])).collect())
+}
+
 /// A rotary's learned frequencies (`Rope::learned`): each of `inv` times the exponential of its value of the checkpoint's bf16 tensor `name`, in fp32, as
 /// the kind's reference makes them (`runtime::reference::mla::step_with`).
 fn learned_freqs(ck: &Checkpoint, name: &str, inv: &[f32]) -> Result<Vec<f32>> {
@@ -1221,9 +1279,9 @@ fn learned_freqs(ck: &Checkpoint, name: &str, inv: &[f32]) -> Result<Vec<f32>> {
     Ok(inv.iter().zip(alpha).map(|(&f, a)| f * a.lexp()).collect())
 }
 
-/// Whether form `f` makes fp32 values (a residual gate's factors), not bf16.
+/// Whether form `f` makes fp32 values (a residual gate's factors, a matrix turned), not bf16.
 fn form_f32(f: SmallForm) -> bool {
-    matches!(f, SmallForm::GateAlpha(_) | SmallForm::GateBeta(_) | SmallForm::Const(..))
+    matches!(f, SmallForm::GateAlpha(_) | SmallForm::GateBeta(_) | SmallForm::Const(..) | SmallForm::Turned(_))
 }
 
 /// Small tensor `name` made in form `f` from its checkpoint's values (bf16; a residual gate's parameter bf16 or fp32): its bytes, bf16 words or, where the
@@ -1245,6 +1303,7 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
         SmallForm::GateAlpha(t) => crate::runtime::reference::residual_gate(&vals()?, t).0,
         SmallForm::GateBeta(t) => crate::runtime::reference::residual_gate(&vals()?, t).1,
         SmallForm::Joined => return err(format!("{name}: several tensors as one are read as saved, not made from their values")),
+        SmallForm::Turned(rows) => turned(&vals()?, rows).ok_or_else(|| Error(format!("{name}: stored transposed, and its values are not {rows} a row")))?,
     };
     let bf16: Vec<u16> = if form_f32(f) { Vec::new() } else { v.iter().map(|&x| crate::weights::bf16_bits(x)).collect() };
     Ok(if form_f32(f) { crate::weights::as_bytes(&v) } else { crate::weights::as_bytes(&bf16) }.to_vec())
@@ -2197,6 +2256,23 @@ impl Dyn {
         experts: &Experts,
         placing: &Placing,
     ) -> Result<Dyn> {
+        Dyn::new_placed_tables(dir, m, d, draft, st, o, experts, placing, &|_, _| Ok(None))
+    }
+
+    /// `new_placed`, a rotary table of the description's made by `table` where it gives one (the table's index and the positions it holds: a compressed
+    /// attention's fp32 tables, which its kernels read, beside a latent attention's bf16 one), else from the description's `ropes` as every other is.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_placed_tables(
+        dir: &Path,
+        m: &ModelConfig,
+        d: ModelDesc,
+        draft: Option<DraftSpec>,
+        st: Stage,
+        o: &Opts,
+        experts: &Experts,
+        placing: &Placing,
+        table: &dyn Fn(usize, usize) -> Result<Option<(Buf, Buf)>>,
+    ) -> Result<Dyn> {
         // (across GPUs a draft head of the model drafts on the last stage, which holds the model's last state (`head::state`) and its LM head; a draft
         // model, or a head elsewhere, is not split)
         let head_drafts = draft.as_ref().is_some_and(|x| matches!(x.desc.first, Op::MtpIn { .. }));
@@ -2238,7 +2314,11 @@ impl Dyn {
         let ropes: Vec<(Buf, Buf)> = d
             .ropes
             .iter()
-            .map(|r| {
+            .enumerate()
+            .map(|(k, r)| {
+                if let Some(own) = table(k, mp)? {
+                    return Ok(own);
+                }
                 let (c, s) = match (&r.scaled, &r.learned) {
                     (Some((inv, af)), Some(name)) => rotary_scaled(&learned_freqs(&ck, name, &inv[..r.pairs.min(inv.len())])?, *af, mp),
                     (None, Some(name)) => return err(format!("a rotary whose frequencies are learned ({name}), given none to scale")),
@@ -2452,6 +2532,12 @@ impl Dyn {
             // (and a draft head's blocks, of its own experts' shapes)
             let mut layers: Vec<&crate::moe::MoeLayer> = crate::moe::first_of_each(&keys).into_iter().map(|i| all[i]).collect();
             layers.extend(draft.iter().flat_map(|x| x.p.moe.iter()).filter_map(|b| b.resident()).map(|x| x.0));
+            let _ = moe_sc.set(crate::moe::MoeScratch::new(&dev, &lib, &layers, ch)?);
+        } else if !big.moe.is_empty() && big.moe.iter().all(|b| b.core().is_some()) {
+            // (blocks that run their own launches over cores all on the GPU (the latent block's): the scratch made here too, for a layer of each shape)
+            let all: Vec<&crate::moe::MoeLayer> = big.moe.iter().filter_map(|b| b.core()).collect();
+            let keys: Vec<_> = all.iter().map(|l| l.scratch_key()).collect();
+            let layers: Vec<&crate::moe::MoeLayer> = crate::moe::first_of_each(&keys).into_iter().map(|i| all[i]).collect();
             let _ = moe_sc.set(crate::moe::MoeScratch::new(&dev, &lib, &layers, ch)?);
         }
         // the decoded-then-dense way, as Qwen3.5's engine chooses it: the library's dense product off Ada, our own on Ampere and Ada; made where a matrix takes it at a
@@ -3262,22 +3348,37 @@ impl Dyn {
             }
             Op::Moe(ref m) => self.moe(p, m, n),
             Op::Streams => self.kres.streams(s, p.slot(Slot::X), p.slot(Slot::S), nu, hid, p.d.streams()),
-            Op::StreamsPre { mix: StreamsMix::Hc { f, base, scale }, norm, round } => {
+            Op::StreamsPre { mix: mix @ (StreamsMix::Hc { f, base, scale } | StreamsMix::HcOutside { f, base, scale }), norm, round } => {
                 let (fp, bp, sp) = (p.small[f].ptr, p.small[base].ptr, p.small[scale].ptr);
                 let (h, nw, (hc_eps, iters)) = (p.slot(Slot::H), p.small[norm].ptr, p.d.hc);
-                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round, None)?;
+                let outside = matches!(mix, StreamsMix::HcOutside { .. });
+                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round, None, outside)?;
                 self.mark("hyper-connections")
             }
             Op::StreamsPre { mix: StreamsMix::Apart { f, base, scale, magnitude }, norm, round } => {
                 let (fp, bp, sp) = (p.small[f].ptr, p.small[base].ptr, p.small[scale].ptr);
                 let (h, nw, (hc_eps, _)) = (p.slot(Slot::H), p.small[norm].ptr, p.d.hc);
-                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, 0), round, Some(magnitude))?;
+                self.kres.pre(
+                    s,
+                    p.slot(Slot::S),
+                    (fp, bp, sp),
+                    nw,
+                    h,
+                    self.hcp.ptr,
+                    self.hc_part.ptr,
+                    nu,
+                    hid,
+                    (eps, hc_eps, 0),
+                    round,
+                    Some(magnitude),
+                    false,
+                )?;
                 self.mark("hyper-connections")
             }
             Op::StreamsPre { mix: StreamsMix::HcLagged { f, base, scale, first }, norm, round } => {
                 let (fp, bp, sp) = (p.small[f].ptr, p.small[base].ptr, p.small[scale].ptr);
                 let (h, nw, (hc_eps, iters)) = (p.slot(Slot::H), p.small[norm].ptr, p.d.hc);
-                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round, None)?;
+                self.kres.pre(s, p.slot(Slot::S), (fp, bp, sp), nw, h, self.hcp.ptr, self.hc_part.ptr, nu, hid, (eps, hc_eps, iters), round, None, false)?;
                 // (H again, from the previous lagged block's weights; this block's kept in Lag for the next)
                 self.kres.lag(s, p.slot(Slot::S), p.slot(Slot::Lag), self.hcp.ptr, nw, h, nu, hid, eps, (first, true), round)?;
                 self.mark("hyper-connections")
@@ -3303,8 +3404,12 @@ impl Dyn {
                 self.mark("gated residuals")
             }
             Op::StreamsHead { mix, norm, round } => {
-                let w = if let HeadMix::Weighted([f, b, sc]) = mix { Some((p.small[f].ptr, p.small[b].ptr, p.small[sc].ptr)) } else { None };
-                self.kres.head(s, p.slot(Slot::S), w, self.hc_part.ptr, p.small[norm].ptr, p.slot(Slot::H), nu, hid, (eps, p.d.hc.0), round)?;
+                let w = match mix {
+                    HeadMix::Weighted([f, b, sc]) | HeadMix::WeightedOutside([f, b, sc]) => Some((p.small[f].ptr, p.small[b].ptr, p.small[sc].ptr)),
+                    _ => None,
+                };
+                let outside = matches!(mix, HeadMix::WeightedOutside(_));
+                self.kres.head(s, p.slot(Slot::S), w, self.hc_part.ptr, p.small[norm].ptr, p.slot(Slot::H), nu, hid, (eps, p.d.hc.0), round, outside)?;
                 self.mark("hyper-connections")
             }
             Op::IdxMean { heads, dim, block, q_norm, k_norm, rope, keys, pools } => {
@@ -3364,6 +3469,8 @@ impl Dyn {
                 Ok(())
             }
             Op::Mla(ref a) => self.mla(p, a, n, pos.0),
+            Op::HeadMix { u, v, heads, rank, width, hpg } => self.head_mix(p, (u, v), (heads, rank, width, hpg), n),
+            Op::SigmoidGate { x, g, width } => self.sigmoid_gate(p, x, g, width, n),
             Op::DepthMix(m) => {
                 let (blk, hd) = (p.slot(Slot::Blk), hid as usize);
                 let o = if m.add { p.slot(Slot::O) } else { 0 };
@@ -3720,6 +3827,10 @@ impl Dyn {
             HeadAfter::Scaled { mult, cap } => launch!(self.kmuse.softcap, [64, 1, 1], [256, 1, 1], s; p.logits.ptr, (head * p.d.vocab) as i32, mult, cap)?,
             HeadAfter::Capped(cap) => launch!(self.kg.softcap, [64, 1, 1], [256, 1, 1], s; p.logits.ptr, (head * p.d.vocab) as i32, cap)?,
             HeadAfter::Nothing => {}
+        }
+        // (the logits' four-part correction after the cap, where the head has one)
+        if let Some(c) = p.d.correction {
+            launch!(self.kmuse.fix, [64, 1, 1], [256, 1, 1], s; p.logits.ptr, (head * p.d.vocab) as i32, p.small[c].ptr)?;
         }
         self.kern.argmax_rows(s, p.logits.ptr, p.d.vocab as i32, head as u32, p.tok.ptr, p.val.ptr)?;
         self.mark("head")

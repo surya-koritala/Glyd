@@ -209,6 +209,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 
@@ -697,6 +698,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         context: Vec::new(),
         // (the stored formats the description names: its loader reads a matrix held quantized by them)
         stored: d.stored(),
+        correction: None,
     })
 }
 
@@ -999,6 +1001,7 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
         host: super::tables::held(m, embed, lm, &tables),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 
@@ -1430,6 +1433,7 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 
@@ -1598,6 +1602,7 @@ pub fn nemotron(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage)
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 
@@ -1769,6 +1774,7 @@ pub fn muse(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> 
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 
@@ -1802,12 +1808,13 @@ pub fn glm(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> R
         ));
     }
     let layers = m.blocks.len() / 2;
-    let (hc, round) = match &m.blocks[0].residual {
-        Residual::Streams(s) if s.eps_outside => return err(format!("GLM-5.3-Flash: {}", crate::runtime::kinds::StreamsP::EPS_OUTSIDE_NOT_RUN)),
+    let (hc, round, outside) = match &m.blocks[0].residual {
         Residual::Streams(s) if s.apart.is_some() => return err(format!("GLM-5.3-Flash: {}", crate::runtime::kinds::StreamsP::APART_NOT_RUN)),
-        Residual::Streams(s) if !s.lagged => ((s.eps, s.sinkhorn_iters as i32), s.rounding),
+        Residual::Streams(s) if !s.lagged => ((s.eps, s.sinkhorn_iters as i32), s.rounding, s.eps_outside),
         r => return err(format!("GLM-5.3-Flash: a residual of {r:?}, not mHC's streams")),
     };
+    // (a block's mix of the streams, its norm's epsilon outside the root where the streams' is)
+    let hc_mix = |f: usize| if outside { StreamsMix::HcOutside { f, base: f + 1, scale: f + 2 } } else { StreamsMix::Hc { f, base: f + 1, scale: f + 2 } };
     // (the executor's head: the product's output in bf16 (the release's lm_head), unscaled and uncapped)
     if m.head.rounding != crate::runtime::kinds::Rounding::Once || m.head.scale != 1.0 || m.head.softcap.is_some() {
         return err(format!("GLM-5.3-Flash: a head of {:?}, where the executor's rounds the product's output to bf16, unscaled and uncapped", m.head));
@@ -1857,7 +1864,7 @@ pub fn glm(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> R
         }
         let s = n_small;
         n_small += 5;
-        let mut ops = vec![Op::StreamsPre { mix: StreamsMix::Hc { f: s + 2, base: s + 3, scale: s + 4 }, norm: s, round }];
+        let mut ops = vec![Op::StreamsPre { mix: hc_mix(s + 2), norm: s, round }];
         let m0 = n_mats;
         let nm = per_layer(kind, moe);
         n_mats += nm;
@@ -1927,10 +1934,7 @@ pub fn glm(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> R
         }
         let hs = n_small;
         n_small += 3;
-        ops.extend([
-            Op::StreamsPost { round, gated: false },
-            Op::StreamsPre { mix: StreamsMix::Hc { f: hs, base: hs + 1, scale: hs + 2 }, norm: s + 1, round },
-        ]);
+        ops.extend([Op::StreamsPost { round, gated: false }, Op::StreamsPre { mix: hc_mix(hs), norm: s + 1, round }]);
         if moe {
             ops.push(Op::Moe(MoeOp::of(n_moe)));
             n_moe += 1;
@@ -2373,6 +2377,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 
@@ -2642,6 +2647,7 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     })
 }
 

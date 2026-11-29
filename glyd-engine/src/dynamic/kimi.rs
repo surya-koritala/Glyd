@@ -184,6 +184,7 @@ pub(crate) fn latent(c: &ConfigKimi) -> MlaOp {
         pos_scale: None,
         sinks: None,
         window: None,
+        parts: Default::default(),
     }
 }
 
@@ -450,5 +451,6 @@ pub(crate) fn kimi_desc(k: &KimiDims, ls: &[KimiLayer], starts: &[bool], st: &St
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     }
 }
