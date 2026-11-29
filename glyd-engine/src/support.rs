@@ -51,7 +51,10 @@ pub enum Family {
     /// one in its layout (queries and keys of 192 with values of 128 times a factor, the three products one matrix in shards, sliding layers with sinks,
     /// sigmoid-routed experts with a choice bias): as released its fused matrices are FP8 whose block scales start again at every shard and its experts
     /// packed 4-bit codes, two stored forms the dense loader dequantises to bf16 as it reads them, by the scales the description names
-    /// (`weights::item_words_as`), and then packs at the plan's level; its draft layers are not read.
+    /// (`weights::item_words_as`), and then packs at the plan's level; its draft layers are not read. MiniMax M3 is one, by its wrapper's model type
+    /// (`minimax_m3_vl`, whose text model names none): as released its products are FP8 with a byte's power-of-two scale a run of 32, its routed experts
+    /// NVFP4 and its routers fp32, which the dense loader dequantises to bf16 as it reads them (each router rounded to bf16, as the release's serving
+    /// code holds it by default: `experts::router_bf16`); its vision tower and its draft model (a checkpoint of its own beside the release's) are not read.
     Layers,
 }
 
@@ -626,6 +629,11 @@ mod tests {
         assert_eq!(family(&fixture("glm5_next_config.json"), "g").unwrap(), Family::Glm);
         assert_eq!(family(&fixture("qwen4x_config.json"), "x").unwrap(), Family::FlashNext);
         assert_eq!(family(r#"{"model_type": "deepseek_v4", "architectures": ["DeepseekV4ForCausalLM"]}"#, "d").unwrap(), Family::DeepSeekV4);
+        // (MiniMax M3 by its wrapper's model type, its text model naming none: a family of described layers, every level of that row)
+        let mm: Value = json::parse(&fixture("headers/MiniMax-M3.1-Flash.json")).unwrap();
+        let text = mm.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "m").unwrap(), Family::Layers);
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "MiniMaxAI/MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash", l).is_ok()));
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();
         assert!(r.what == "other is a OtherForCausalLM model, which this engine has no description of yet" && r.code == crate::ui::CANNOT, "{r:?}");

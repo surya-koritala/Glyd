@@ -678,6 +678,17 @@ pub(crate) fn bias_f32(dtype: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// A router's matrix as the bf16 bytes its product takes: a bf16 one as it is; one stored in fp32 (MiniMax M3's `gate.weight`, [experts, hidden]) each
+/// weight rounded to the bf16 nearest it (ties to even), as the release's serving code holds it by default (its router's product bf16 by bf16 with an
+/// fp32 result: SGLang's bf16 router GEMM, on unless turned off). The product's sums are fp32 either way; only the weights' last bits differ from fp32's.
+pub(crate) fn router_bf16(dtype: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    match dtype {
+        "BF16" => Ok(bytes.to_vec()),
+        "F32" => Ok(bytes.as_chunks::<4>().0.iter().flat_map(|b| crate::weights::bf16_bits(f32::from_le_bytes(*b)).to_le_bytes()).collect()),
+        other => err(format!("a router of {other}, where BF16 or F32 is read")),
+    }
+}
+
 /// The block of the kind `m` whose tensors `roles` names, read from `ck`, its experts and shared expert at `level`, every expert on the GPU.
 pub fn resident(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Checkpoint, level: Layout) -> Result<MoeLayer> {
     held(m, roles, hidden, ck, level, None)
@@ -745,12 +756,13 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     // (the shared expert's matrices at the stage's layout of the block's other matrices, where it gives one)
     let dense = at.and_then(|(_, h)| h.dense).unwrap_or(level);
     let packed = |members: Vec<String>| -> Result<PackBuf> { upload_packed(pack_as(ck, v7, &members, dense, st)?) };
-    // (the normed experts' router is read by its fp32 weights, `MoeLayer::forward_normed`; another's is a bf16 product)
+    // (the normed experts' router is read by its fp32 weights, `MoeLayer::forward_normed`; another's is a bf16 product, of a router stored in fp32 too
+    // (MiniMax M3's): `router_bf16`)
     let router = {
         let n = one("router")?;
         match norm {
             Some(_) => upload_bytes(&bias_f32(&dtype(&n)?, &read(&n)?)?)?,
-            None => upload_bytes(&bf16(&n)?)?,
+            None => upload_bytes(&router_bf16(&dtype(&n)?, &read(&n)?).map_err(|e| e.context(&n))?)?,
         }
     };
     let bias = if m.router.bias {
@@ -2273,6 +2285,146 @@ mod tests {
         let said = crate::pack::level_plan(&released, Layout::Int5, Some(&config), None).unwrap_err().msg;
         assert!(said.contains("a stored form the packer does not save from yet") && said.contains("is stored"), "{said}");
         assert!(crate::pack::level_plan(&plain, Layout::Int5, Some(&config), None).unwrap().is_some());
+        for dir in [plain, released] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The tensors `names` of the checkpoint in `dir` rewritten as fp32, each the same values (a bf16 one widened exactly), the others as they are: the
+    /// routers and choice biases a release stores in fp32.
+    fn as_fp32(dir: &std::path::Path, names: &std::collections::BTreeSet<String>) {
+        let ck = glyd_gpu::safetensors::Checkpoint::open(dir).unwrap();
+        let mut tensors: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
+        for n in ck.names() {
+            let (_, t) = ck.get(n).unwrap();
+            let (dtype, shape, bytes) = (t.dtype.clone(), t.shape.clone(), ck.read(n).unwrap());
+            let dt: &str = match dtype.as_str() {
+                "BF16" if names.contains(n) => {
+                    tensors.push((n.to_string(), "F32", shape, super::bias_f32("BF16", &bytes).unwrap()));
+                    continue;
+                }
+                "BF16" => "BF16",
+                "F32" => "F32",
+                "U8" => "U8",
+                "F8_E4M3" => "F8_E4M3",
+                other => panic!("{n}: {other}"),
+            };
+            tensors.push((n.to_string(), dt, shape, bytes));
+        }
+        drop(ck);
+        let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), &b[..])).collect();
+        crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &refs).unwrap();
+    }
+
+    /// MiniMax M3 as released loads as its bf16 twin, on the host, up to the upload: the logits case's small model (256 wide, 8 experts of 128 in each
+    /// of its three sparse layers, a shared expert) written twice, once every matrix bf16 and once as the family releases it: every product (the
+    /// attention's, the indexer's, the dense MLP's and the shared expert's) FP8 with a byte's power-of-two scale a run of 32 under `X.weight_scale_inv`,
+    /// every routed expert's matrix NVFP4 (its codes `X.weight_packed`, an E4M3 scale a run of 16 `X.weight_scale`, their own scale
+    /// `X.weight_global_scale`), the routers and choice biases fp32. Through the loader's own readers with the stored formats the dense lowering carries
+    /// (`ModelDesc::stored`, `Held::stored`): every matrix's words and its pack at each level, every expert's words, the experts' one lossless pack at
+    /// penguin and their joined packs at kestrel, linnet and wren are the bf16 twin's, to the byte, and each fp32 router's bf16 (`router_bf16`) is the
+    /// twin's router. No product is held as the library's FP8 (its scales are not fp32 blocks). A save of the release is refused by name.
+    #[test]
+    fn a_minimax_release_loads_as_its_bf16_twin() {
+        use super::Stacked;
+        use crate::moe_rows::DownHost;
+        use crate::runtime::describe::Source;
+        use crate::runtime::describe_tests::{fp8_runs, nvfp4_runs, twins};
+        use crate::weights::{item_words, item_words_as, pack_item_as, pack_item_map, Layout, Packed};
+        use glyd_gpu::safetensors::Checkpoint;
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/minimax_tiny_manifest.json")).unwrap();
+        let mut cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+        cfg["quantization_config"] = crate::logits::minimax_quant(&cfg);
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        let st = kinds.stored();
+        let (plain, released) = twins("minimax-load", &cfg, &kinds, &|n, s, shape, next| match n.strip_suffix(".weight_packed") {
+            Some(_) => Some(nvfp4_runs(n, s, &kinds.scales[s], shape, next)),
+            None => Some(fp8_runs(n, s, shape, next)),
+        });
+        let routers: std::collections::BTreeSet<String> = super::of_layers(&kinds, (0, 4), 2)
+            .flat_map(|(_, _, roles)| roles.iter().filter(|(r, _)| r == "router" || r == "choice_bias").flat_map(|(_, s)| s.names()).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(routers.len(), 2 * 3);
+        as_fp32(&released, &routers);
+        let (cp, cr) = (Checkpoint::open(&plain).unwrap(), Checkpoint::open(&released).unwrap());
+        let d = super::super::lower::dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let same = |a: &Packed, b: &Packed| {
+            a.data == b.data && a.b1 == b.b1 && a.b2 == b.b2 && (a.rows, a.cols) == (b.rows, b.cols) && format!("{:?}", a.words) == format!("{:?}", b.words)
+        };
+        // the dense matrices, as `load_part` reads each: held as saved or packed at the level, none as the library's FP8
+        let rows_of = |n: &str| cr.get(n).map(|(_, t)| t.shape[0] as usize);
+        let (mut quantized, mut packed) = (0, 0);
+        for (k, it) in d.mats.iter().enumerate() {
+            let name = it.members.join(" + ");
+            let held = it.members.iter().filter(|m| st.quantized(&cr, m)).count();
+            assert!(held == 0 || held == it.members.len(), "{name}");
+            assert!(crate::f8::released_shape(&cr, &it.members).is_none(), "{name}: the library's FP8 takes fp32 blocks of 128");
+            quantized += (held > 0) as usize;
+            let want = item_words(&cp, it).unwrap();
+            assert!(item_words_as(&cr, it, &d.stored).unwrap_or_else(|e| panic!("{name}: {}", e.msg)) == want, "{name}: the words");
+            if super::super::held_as_saved(&d, k, &rows_of) {
+                continue;
+            }
+            packed += 1;
+            for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+                let (got, want) = (pack_item_as(&cr, it, level, &d.stored).unwrap(), pack_item_map(&cp, it, level, &|_| {}).unwrap());
+                assert!(same(&got, &want), "{name} at {}", level.name());
+            }
+        }
+        // (four layers' q-k-v and o, three sparse layers' index q and k, the first layer's two MLP products: all FP8 but the embedding and the head)
+        assert_eq!((d.mats.len(), quantized, packed), (15, 13, 15));
+        // the experts and routers, as `held` reads them with the stage's stored formats
+        let (mut blocks, mut experts) = (0, 0);
+        for (_, m, roles) in super::of_layers(&kinds, (0, 4), 2) {
+            let e = m.experts;
+            let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+            let (up, down) = (Stacked::stored(find("experts_gate_up"), e, "up", &st).unwrap(), Stacked::stored(find("experts_down"), e, "down", &st).unwrap());
+            let (pu, pd) = (Stacked::of(find("experts_gate_up"), e, "up").unwrap(), Stacked::of(find("experts_down"), e, "down").unwrap());
+            for (r, p, shape) in [(&up, &pu, (256, 256)), (&down, &pd, (256, 128))] {
+                let (rows, cols) = r.dims(&cr, None, e).unwrap();
+                assert_eq!(((rows, cols), p.dims(&cp, None, e).unwrap()), (shape, shape));
+                for x in 0..e {
+                    assert!(r.expert(&cr, x, rows, cols).unwrap() == p.expert(&cp, x, rows, cols).unwrap(), "{}", r.name_of(x));
+                    experts += 1;
+                }
+                assert!(same(&r.lossless(&cr, e, Layout::Tiered).unwrap(), &p.lossless(&cp, e, Layout::Tiered).unwrap()), "{}: penguin", r.name());
+                assert_ne!(p.dims(&cr, None, e).unwrap(), shape, "by the checkpoint's names alone, the codes' bytes");
+            }
+            for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+                let (ju, jd) = super::block_packs(&up, &down, &cr, None, e, level, m.expert.act).unwrap();
+                let (wu, wd) = super::block_packs(&pu, &pd, &cp, None, e, level, m.expert.act).unwrap();
+                assert!(ju.data == wu.data && ju.scales == wu.scales && (ju.tag, ju.experts, ju.rows, ju.cols) == (wu.tag, e, 256, 256), "{level:?}: up");
+                let (DownHost::Block(a), DownHost::Block(b)) = (&jd, &wd) else { panic!("{level:?}: SwiGLU experts' second matrices are in the block layout") };
+                assert!(a.data == b.data && a.scales == b.scales && (a.tag, a.experts, a.rows, a.cols) == (b.tag, e, 256, 128), "{level:?}: down");
+            }
+            // (the shared expert's three products, FP8 as the others, at each level)
+            for r in ["shared_gate", "shared_up", "shared_down"] {
+                let Some(Source::Tensor(n)) = find(r) else { panic!("{r}") };
+                assert!(st.quantized(&cr, n), "{n}");
+                for level in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+                    assert!(
+                        same(
+                            &super::pack_as(&cr, None, std::slice::from_ref(n), level, &st).unwrap(),
+                            &super::pack_of(&cp, None, std::slice::from_ref(n), level).unwrap()
+                        ),
+                        "{n}"
+                    );
+                }
+            }
+            // (the router, stored fp32: its bf16 is the twin's)
+            let Some(Source::Tensor(n)) = find("router") else { panic!("a router") };
+            let ((_, tr), (_, tp)) = (cr.get(n).unwrap(), cp.get(n).unwrap());
+            assert_eq!((tr.dtype.as_str(), tp.dtype.as_str()), ("F32", "BF16"));
+            assert!(super::router_bf16("F32", &cr.read(n).unwrap()).unwrap() == cp.read(n).unwrap(), "{n}");
+            blocks += 1;
+        }
+        assert_eq!((blocks, experts), (3, 3 * 2 * 8));
+        assert!(super::router_bf16("F16", &[0, 0]).unwrap_err().msg.contains("BF16 or F32"));
+        // a save of the release: refused by name before anything is written
+        let config = crate::runtime::config::ModelConfig::load(&released).unwrap();
+        let said = crate::pack::level_plan(&released, Layout::Int5, Some(&config), None).unwrap_err().msg;
+        assert!(said.contains("a stored form the packer does not save from yet") && said.contains("is stored"), "{said}");
+        drop((cp, cr));
         for dir in [plain, released] {
             std::fs::remove_dir_all(dir).unwrap();
         }

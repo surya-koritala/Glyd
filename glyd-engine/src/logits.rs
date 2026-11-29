@@ -2301,6 +2301,19 @@ pub fn minimax_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/minimax_tiny_manifest.json"), out, seed, true, "MiniMax model")
 }
 
+/// MiniMax M3's `quantization_config` as its release gives it, for a model of the config `cfg`'s layers: its products FP8 with a byte's power-of-two
+/// scale a run of 32 (mxfp8, blocks of [1, 32]), its routed experts NVFP4 (nvfp4-pack-quantized, runs of 16), and left out the sparse layers' routers,
+/// the head, the embedding and the image path's modules.
+pub fn minimax_quant(cfg: &Value) -> Value {
+    let t = &cfg["text_config"];
+    let layers = t["num_hidden_layers"].as_u64().unwrap_or(0) as usize;
+    let sparse = |l: usize| t["moe_layer_freq"].as_array().is_none_or(|f| f.get(l).and_then(Value::as_u64).is_some_and(|x| x != 0));
+    let mut ignored: Vec<String> = (0..layers).filter(|&l| sparse(l)).map(|l| format!("language_model.model.layers.{l}.block_sparse_moe.gate")).collect();
+    ignored.extend(["lm_head", "model.embed_tokens", "multi_modal_projector", "patch_merge_mlp", "vision_tower"].map(String::from));
+    json!({"quant_method": "mxfp8", "activation_scheme": "dynamic", "weight_block_size": [1, 32], "group_size": 16, "moe_quant_algo": "NVFP4",
+        "moe_quant_format": "nvfp4-pack-quantized", "ignored_layers": ignored})
+}
+
 /// Ling's small model (six layers in groups of three: two of the Kimi delta attention, two heads of 128 with each of q, k and v through its own convolution
 /// of 4 taps, the bounded decay a key channel, and a latent attention closing each group, its queries one product, its rotary on the 64 shared key
 /// channels, each head's output gated by one value; the first layer's feed-forward a dense MLP, the others 16 experts in 4 groups of which the best 2 are
