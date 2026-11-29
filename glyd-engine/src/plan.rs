@@ -8019,6 +8019,31 @@ mod tests {
         }
     }
 
+    /// Ling as released, by its recorded header: its products FP8 with fp32 scales a block of 128 (`X.weight_scale_inv`), held as released; its vision tower
+    /// and its projector not the model's, nor its draft layer (the layer past its 42, which the release runs without). 129.3 GB of files (0.9 GB of them the
+    /// tower, 3.1 GB the draft layer), 248.8 GB of bf16; on the GPUs its FP8 matrices take layout H's packs, 9 bits a value on an HBM GPU, so the model
+    /// holds more than its files' bytes there (140.9 GB on eight H100s). `fit` plans its penguin on the dynamic route: on a machine of H100s its layers
+    /// cut over seven of them, every expert on the GPUs; on one A100 or H100 of 80 GB with 200 GiB of memory, its 40 layers of 512 experts (112.5 GiB) in
+    /// the computer's memory with 310 places a layer on the GPU; the cards of 16 and 24 GB with 56 GiB of memory hold none.
+    #[test]
+    fn a_ling_release_is_planned_from_its_header() {
+        use crate::sizes::Part;
+        let (text, table) = recorded_release("Ling-3.2-air");
+        assert_eq!(crate::support::family(&text, "l").unwrap(), crate::support::Family::Ling);
+        let parts = table.by_part(42);
+        assert_eq!((table.total_bytes(), parts[&Part::Vision], parts[&Part::Mtp]), (129_263_339_472, 868_497_888, 3_087_373_440));
+        let d = crate::runtime::describe::describe_config(&mc(&text)).unwrap();
+        assert_eq!((text_bf16(&d), d.desc.mtp.len(), d.mtp_layers), (248_828_423_104, 1, 1));
+        let plans = release_plans("Ling-3.2-air", &["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s"]);
+        assert_eq!(plans[0].1, Ok(("penguin", None, vec![7, 13, 19, 25, 31, 37], vec![0, 1, 2, 3, 4, 5, 6])), "{plans:?}");
+        for (m, p) in &plans[1..3] {
+            assert_eq!(p, &Ok(("penguin", Some((40, 512, 310, 120_825_446_400)), vec![], vec![0])), "{m}");
+        }
+        for (m, p) in &plans[3..] {
+            assert!(p.as_ref().is_err_and(|w| w.contains("they take 112.5 GiB")), "{m}: {p:?}");
+        }
+    }
+
     /// A model of the dynamic route whose files are here (GLM-5.3-Flash, from its real header): `fit` prints the plan `run` loads, with the layers cut over the
     /// GPUs of each machine as their room holds them (each stage's bytes and the route's work and reserve inside its GPU's free memory, every layer in exactly
     /// one stage), and refuses where `run` refuses, in its words.

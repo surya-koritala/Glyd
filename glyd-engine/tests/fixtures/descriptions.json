@@ -261,7 +261,7 @@
     "kinds": "995adda943adc6aa",
     "weights": "18dfad69171b7fdb",
     "plan": "03d3237e670e8a1c",
-    "family": "refused: m is a BailingMoeV3VLForConditionalGeneration model, which this engine has no description of yet"
+    "family": "Ling"
   },
   "headers/Mellum2.1-12B-A2.5B-Instruct.json": {
     "blocks": 56,
