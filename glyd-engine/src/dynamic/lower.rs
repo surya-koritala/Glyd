@@ -4221,6 +4221,49 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
+    /// Flint's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering
+    /// names every one of them, a matrix's member, a small tensor or its blocks of experts'; a ring a layer, the middle two a window of 8 with the rotary and the
+    /// others with no positions; a sink a head on every layer; the first layer's feed-forward the gated MLP, the others' the experts by sigmoid scores with no
+    /// choice bias beside an ungated shared expert twice their width; and it is a family the description is the whole of.
+    #[test]
+    fn the_random_flint_lowers_with_every_tensor_named() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/flint_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        // (the experts' tensors are their blocks', read apart: `experts::of_layers`)
+        let blocks: Vec<_> = super::super::experts::of_layers(&kinds, (0, 4), 2).collect();
+        let experts: std::collections::BTreeSet<String> = blocks.iter().flat_map(|(_, _, roles)| roles.iter().flat_map(|(_, s)| s.names())).collect();
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().chain(experts).collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.states.is_empty(), d.lm == d.embed + 1, d.final_norm.is_some()), (4, true, true, true));
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 2, 0), (128, 2, 8), (128, 2, 8), (128, 2, 0)]);
+        let attn: Vec<(bool, bool)> = d
+            .layers
+            .iter()
+            .map(|ops| ops.iter().find_map(|o| if let Op::Attn(a) = o { Some((a.rope.is_some(), a.sinks.is_some())) } else { None }).unwrap())
+            .collect();
+        assert_eq!(attn, [(false, true), (true, true), (true, true), (false, true)]);
+        let moe: Vec<bool> = d.layers.iter().map(|ops| ops.iter().any(|o| matches!(o, Op::Moe(_)))).collect();
+        assert_eq!(moe, [false, true, true, true]);
+        // (each block of experts as the kernels take it: the router's sigmoid scores, no choice bias, the best 2 of 8 renormalised, a shared expert of 256)
+        for (ix, m, _) in &blocks {
+            let (c, own) = super::super::experts::cfg_shared(m, 512, 128).unwrap_or_else(|e| panic!("{ix:?}: {}", e.msg));
+            assert!(own.is_none() && !m.router.bias && !m.shared_gate && m.shared.is_some(), "{ix:?}");
+            assert_eq!((c.experts, c.router.top_k, c.router.renorm, c.router.scoring), (8, 2, true, crate::moe::Scoring::Sigmoid), "{ix:?}");
+        }
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
     /// MiniMax's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering
     /// names every one of them, a matrix's member or a small tensor. Every norm is times (1 + its weight): the first operation's, each layer's two, the q and k
     /// norms', the final one's. A sparse layer is the index product (its queries' rows, then the key's), the indexer's queries and a key a token (`Op::IdxMean`
