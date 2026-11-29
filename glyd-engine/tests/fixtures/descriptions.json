@@ -327,6 +327,14 @@
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
   },
+  "headers/flint.json": {
+    "blocks": 98,
+    "tensors": 36734,
+    "kinds": "38391a4fa74e8312",
+    "weights": "33823caf8e1f8dfe",
+    "plan": "fe242463b5f30e13",
+    "family": "Layers"
+  },
   "headers/gemma-4-12B-it.json": {
     "blocks": 96,
     "tensors": 666,

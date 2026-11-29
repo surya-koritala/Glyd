@@ -230,6 +230,9 @@ pub mod part {
     // ---- Granite Swash: Llama-style names, and a learned sink a head beside the attention's matrices
     pub const GRANITE_SINKS: Roles = &[("sinks", "self_attn.sinks")];
 
+    // ---- Flint: Qwen3-MoE's names, the attention's learned sink a head under the release's name
+    pub const FLINT_SINKS: Roles = &[("sinks", "self_attn.softmax_offset")];
+
     // ---- MiMo V2: the query, key and value products one matrix, a sink a head where a layer sort has them, a tensor an expert's matrix
     /// Attention with its three products fused (`attention_projection_layout` "fused_qkv"): `qkv` is cut into the kind's `q`, `k` and `v` by the builder
     /// (`describe::mimo_v2`: the matrix holds them a shard at a time, not q then k then v).

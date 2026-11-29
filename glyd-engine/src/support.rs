@@ -64,7 +64,9 @@ pub enum Family {
     /// NVFP4 and its routers fp32, which the dense loader dequantises to bf16 as it reads them (each router rounded to bf16, as the release's serving
     /// code holds it by default: `experts::router_bf16`); its vision tower and its draft model (a checkpoint of its own beside the release's) are not read.
     /// Muse Glimmer is one, by its wrapper's model type (`muse_glimmer`): Gemma's four norms times (1 + w), those after a part at an eps of their own, its
-    /// embedding normed with no weight, its attention's output gated a channel by a product of its own; its vision tower is not read.
+    /// embedding normed with no weight, its attention's output gated a channel by a product of its own; its vision tower is not read. Flint is one:
+    /// Qwen3-style attention with a sink a head, windowed with the rotary or over the whole context with none, and experts by sigmoid scores with no choice
+    /// bias beside a shared expert added in full.
     Layers,
 }
 
