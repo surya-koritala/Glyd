@@ -86,6 +86,12 @@ fn gated(a: &Act, g: f32, u: f32) -> f32 {
         Act::Situ { beta, linear } => beta * (g / beta).tanh() / (1.0 + (-g).exp()) * linear * (u / linear).tanh(),
         // (the limit on the activated gate)
         Act::SwiGluAfter { limit: l } => silu(g).min(l) * u.min(l).max(-l),
+        // (the gpt-oss SwiGLU: the gate held to the limit before its sharpened sigmoid, the up clamped and then shifted by 1)
+        Act::SwiGluOai { alpha, limit } => {
+            let l = limit.unwrap_or(f32::INFINITY);
+            let g = g.min(l);
+            g / (1.0 + (-alpha * g).exp()) * (u.min(l).max(-l) + 1.0)
+        }
     }
 }
 
@@ -379,6 +385,11 @@ mod tests {
         // (the limit on the activated gate: silu(5) held to 1, where the gate's own limit gives silu(1))
         let after = Act::SwiGluAfter { limit: 1.0 };
         assert_eq!((gated(&after, 5.0, 3.0), gated(&after, -5.0, -3.0), gated(&after, 0.5, 0.25)), (1.0, -silu(-5.0), silu(0.5) * 0.25));
+        // (the gpt-oss SwiGLU: the gate held to the limit before its sharpened sigmoid, the up clamped and then shifted by 1)
+        let oai = Act::SwiGluOai { alpha: 2.0, limit: Some(1.0) };
+        let sharp = |g: f32| g / (1.0 + (-2.0 * g).exp());
+        assert_eq!((gated(&oai, 5.0, 3.0), gated(&oai, -5.0, -3.0), gated(&oai, 0.5, 0.25)), (sharp(1.0) * 2.0, 0.0, sharp(0.5) * 1.25));
+        assert_eq!(gated(&Act::SwiGluOai { alpha: 1.0, limit: None }, 5.0, 3.0), silu(5.0) * 4.0);
         let lc = RefLayer { cfg: &clamped, ..l };
         assert_ne!(lc.token(&x, &[e], &[w]), want);
     }

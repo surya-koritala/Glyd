@@ -1056,7 +1056,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 27] = [
+    const ALL: [&str; 28] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1069,6 +1069,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "lfm3",
         "mimo",
         "mimo-released",
+        "minimax",
         "nemotron-h",
         "muse",
         "kimi",

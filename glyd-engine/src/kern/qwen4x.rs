@@ -26,6 +26,8 @@ pub(crate) struct KernQx {
     ngram_lead: crate::kt::qx_ngram_rows_lead,
     ix_prep: crate::kt::qx_ix_prep,
     ix_cmp: crate::kt::qx_ix_cmp,
+    /// (the block-max indexer's pick: a mask of the blocks each row's key-value heads attend to)
+    ix_max: crate::kt::qx_ix_max,
     attn_sel: crate::kt::qx_attn_sel,
     /// (the gated merge of a split attention's parts: the attention kind's, src/dynamic/attn.rs)
     merge: crate::kt::attn_merge,
@@ -64,6 +66,7 @@ impl KernQx {
             ngram_lead: dev.typed()?,
             ix_prep: dev.typed()?,
             ix_cmp: dev.typed()?,
+            ix_max: dev.typed()?,
             attn_sel: dev.typed()?,
             merge: dev.typed()?,
         })
@@ -318,6 +321,37 @@ impl KernQx {
         index_fits(dim, block)?;
         launch!(self.ix_cmp, [(n as u32).div_ceil(block as u32) + 1, rows as u32, 1], [dim as u32, 1, 1], s;
             ik.0, ik.1, ik.2 as i64, wk, cs, sn, half as i32, pos, rope3.0, rope3.1, pk.0, pk.1, pk.2 as i64, n as i32, eps, dim as i32, block as i32)
+    }
+
+    /// The block-max indexer's pick of `n` rows at `pos` (kernels/qwen4x.cu qx_ix_max): for each row and each of the `ih` index heads of `dim`, the blocks of `block`
+    /// positions kept (`keep` at most, the row's own and the `local` - 1 before it among them), a bit a block in `mask` [n, ih, `words`], from the queries `iq`
+    /// [n, ih dim] and the tokens' keys `pk` (their ring, its block table and, for a step's rows that decode, the entries from a row's table to the next's: 0, one
+    /// sequence's rows); `scores` [n, ih, `nb`] fp32 its room. The room is for a context of `nb` blocks: a row past it keeps nothing, and the caller refuses it.
+    ///
+    /// # Safety
+    /// As `hc_norm`; `mask` and `scores` hold n rows of the sizes above; the table names a block for every position a row sees.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn ix_max_at(
+        &self,
+        s: Stream,
+        iq: u64,
+        pk: (u64, u64, usize),
+        pos: u64,
+        scores: u64,
+        mask: u64,
+        n: usize,
+        (ih, dim): (usize, usize),
+        (block, keep, local): (usize, usize, usize),
+        (nb, words): (usize, usize),
+    ) -> Result<()> {
+        index_fits(dim, block)?;
+        if ih == 0 || keep == 0 || local == 0 || local > keep || nb == 0 || nb > 32 * words {
+            return err(format!(
+                "a block-max indexer of {ih} heads keeping {keep} blocks ({local} of them the query's own and those before it) of {nb} in a mask of {words} words"
+            ));
+        }
+        launch!(self.ix_max, [n as u32, ih as u32, 1], [256, 1, 1], s;
+            iq, pk.0, pk.1, pk.2 as i64, pos, scores, mask, ih as i32, dim as i32, block as i32, keep as i32, local as i32, nb as i32, words as i32)
     }
 
     /// The gated attention of the n rows over the tokens sel/cnt picked (in `splits` parts merged by attn_merge where more than one: `part` holds n nq splits 258

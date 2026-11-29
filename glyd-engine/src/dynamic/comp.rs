@@ -345,6 +345,7 @@ impl Dyn {
         let f = |v: &[u16]| v.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect::<Vec<f32>>();
         let rec = super::mla::PickTrace {
             layer: l,
+            head: 0,
             pos: at.iter().map(|&x| ((x as usize + 1) / ratio).saturating_sub(1)).collect(),
             picks,
             q: q.chunks(ih * 128).map(f).collect(),

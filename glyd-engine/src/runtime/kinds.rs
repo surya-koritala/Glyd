@@ -198,17 +198,18 @@ pub enum Act {
     },
     /// The SwiGLU of gpt-oss, the gate's sigmoid sharpened and the up shifted: a gated pair's act(g, u) = g sigmoid(alpha g) (u + 1); as a single
     /// activation, its gate factor g sigmoid(alpha g) (alpha 1: SiLU). With an MLP's `Clamp::Gate(l)` the gate is min(g, l) and the up clamp(u, -l, l)
-    /// before both, so the shifted up is within 1 - l and 1 + l (MiniMax M3's `hidden_act` "swigluoai" with `swiglu_alpha` and `swiglu_limit`). In `Ref`.
+    /// before both, so the shifted up is within 1 - l and 1 + l (MiniMax M3's `hidden_act` "swigluoai" with `swiglu_alpha` and `swiglu_limit`).
     SwigluOai {
         alpha: f32,
     },
 }
 
 impl Act {
-    /// The refusal of the gpt-oss SwiGLU: the CPU reference computes it (`reference::gated`), the executor's activations have no sharpened sigmoid and no
-    /// shifted up.
+    /// The refusal of the forms of the gpt-oss SwiGLU no kernel has: the executor's activation runs it gated, its limit on the gate before the activation
+    /// (`Clamp::Gate`) or none (kernels/moe.cu MOE_SILU_OAI: the experts', a shared expert's and a dense MLP's); the CPU reference computes the others too
+    /// (`reference::gated`).
     pub const SWIGLU_OAI_NOT_RUN: &'static str =
-        "the SwiGLU whose gate is g sigmoid(alpha g) and whose up is shifted by 1 (swigluoai), which the executor does not run yet";
+        "the SwiGLU whose gate is g sigmoid(alpha g) and whose up is shifted by 1 (swigluoai) with no gate or with its limit on the activated gate, which the executor does not run yet";
 
     /// The name transformers' configs give the activation (`hidden_act`, `output_gate_type`).
     pub fn name(&self) -> &'static str {
@@ -373,15 +374,13 @@ pub enum IndexForm {
     /// up to `top_k / block` blocks in all. Each index head chooses for one KV head (`heads` is the attention's `kv_heads`): the query heads of KV head h
     /// attend to the tokens of the blocks index head h kept, and to no other. While the blocks number no more than `top_k / block`, every token is
     /// attended to. The indexer has no values and adds nothing to the output. Equal scores keep the earlier block.
+    ///
+    /// On the executor: `dynamic::lower::dense`'s sparse attention (kernels/qwen4x.cu `qx_ix_max`, a mask of the blocks an index head keeps, which the
+    /// attention kind's warp kernels read).
     Max { norm: Norm, local: usize },
 }
 
 impl IndexForm {
-    /// The refusal of an attention whose indexer keeps blocks by their best key, a choice an index head: the CPU reference computes it (`reference::attention`),
-    /// the executor's sparse attention is the mean-pooled one.
-    pub const MAX_NOT_RUN: &'static str =
-        "a sparse attention whose indexer keeps blocks by their best key, a choice a KV head (the block-max indexer), which the executor does not run yet";
-
     /// The gated form whose keys are LayerNorm-ed with a bias at 1e-6 (GLM-5.3-Flash's and the full-size GLM's).
     pub const LAYER_KEYS: IndexForm = IndexForm::Gated { key: Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps: 1e-6, rounding: Rounding::F32 } };
 }
@@ -767,9 +766,10 @@ pub struct Mlp {
 }
 
 impl Mlp {
-    /// What of an MLP the executor has no operation for yet (the CPU reference computes it), in words; None where it has none of them.
+    /// What of an MLP the executor has no operation for yet (the CPU reference computes it), in words; None where it has none of them: the gpt-oss SwiGLU
+    /// with no gate, or with its limit on the activated gate.
     pub fn not_run(&self) -> Option<&'static str> {
-        matches!(self.act, Act::SwigluOai { .. }).then_some(Act::SWIGLU_OAI_NOT_RUN)
+        (matches!(self.act, Act::SwigluOai { .. }) && (!self.gated || matches!(self.clamp, Some(Clamp::Activated(_))))).then_some(Act::SWIGLU_OAI_NOT_RUN)
     }
 }
 

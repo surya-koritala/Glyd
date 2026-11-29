@@ -147,7 +147,7 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
     if r.logit_scale != 1.0 && normed(m).is_none() {
         return err(format!("experts of {m:?}: a logit scale is the router's of experts whose outputs are normed"));
     }
-    // (the gpt-oss SwiGLU, the experts' or the shared expert's: refused by its name)
+    // (the forms of the gpt-oss SwiGLU no kernel has, the experts' or the shared expert's: refused by their name)
     if let Some(why) = m.expert.not_run().or(m.shared.and_then(|s| s.not_run())) {
         return err(format!("experts of {:?}: {why}", m.expert));
     }
@@ -196,7 +196,9 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
         (kinds::Act::GeluTanh, true, None) if m.expert.clamp.is_none() => Act::GeGlu,
         (kinds::Act::Relu2, false, None) if m.expert.clamp.is_none() => Act::Relu2,
         (kinds::Act::Situ { beta, linear }, true, None) if m.expert.clamp.is_none() => Act::Situ { beta, linear },
-        _ => return err(format!("experts of {:?}: the kernels take SwiGLU, GeGLU, relu squared and SiTU", m.expert)),
+        // (the gpt-oss SwiGLU, its limit on the gate before the activation or none: `not_run` has refused the other forms)
+        (kinds::Act::SwigluOai { alpha }, true, None) if !after => Act::SwiGluOai { alpha, limit },
+        _ => return err(format!("experts of {:?}: the kernels take SwiGLU (the gpt-oss form too), GeGLU, relu squared and SiTU", m.expert)),
     };
     // (a softmax router is a bf16 product, its logits rounded before the scores; the others' scores are made in fp32)
     // (the choice within the best groups is the selection's own: `moe::Router::groups`)
@@ -2112,14 +2114,24 @@ mod tests {
             },
             "SwiGLU",
         );
+        // (the gpt-oss SwiGLU with its limit on the activated gate: no kernel's; on the gate before it, the activation's own mode, the shared expert's too)
         refused(
             &|m| {
                 m.expert.act = kinds::Act::SwigluOai { alpha: 1.702 };
-                m.expert.clamp = Some(kinds::Clamp::Gate(7.0));
+                m.expert.clamp = Some(kinds::Clamp::Activated(7.0));
                 m.shared = Some(m.expert);
             },
             kinds::Act::SWIGLU_OAI_NOT_RUN,
         );
+        let mut oai = qwen();
+        oai.expert.act = kinds::Act::SwigluOai { alpha: 1.702 };
+        oai.expert.clamp = Some(kinds::Clamp::Gate(7.0));
+        oai.shared = Some(oai.expert);
+        let (c, own) = super::cfg_shared(&oai, 1024, 256).unwrap();
+        assert_eq!((c.act, own, c.fused()), (Act::SwiGluOai { alpha: 1.702, limit: Some(7.0) }, None, 0));
+        oai.expert.clamp = None;
+        oai.shared = Some(oai.expert);
+        assert_eq!(super::cfg(&oai, 1024, 256).unwrap().act, Act::SwiGluOai { alpha: 1.702, limit: None });
     }
 
     /// A model of one mixture-of-experts layer with a latent (8 experts of 3 a token, a latent of 64, a model width of 128), small enough to pack in a test and
