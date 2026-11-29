@@ -1,8 +1,8 @@
 //! Hunyuan's layout (Hy4 Flash, `hy_v4_flash`) on the executor: the latent attention with its sinks, over the tokens its indexer of groups picks or, on a
 //! sliding layer, in its window, on four residual streams that do not mix (`lower::latent_streams`), the feed-forward a dense MLP or a block of experts in
-//! a latent of its own projections (`experts::block`), every expert on the GPU; the hyper-head and the final norm. The part of the family the executor
-//! does not run yet is refused by name before anything is read (`split::not_run`): the n-gram memory. The drafter and the vision tower are the
-//! description's to leave: it has neither.
+//! a latent of its own projections (`experts::block`), every expert on the GPU; the n-gram memory before the layers that have one, its tables on the host
+//! where its kind holds them (`tables`), its compressed vocabulary the checkpoint's int32 tensor and its other small tensors read as stored into fp32; the
+//! hyper-head and the final norm. The drafter and the vision tower are the description's to leave: it has neither.
 
 use super::{Dyn, ModelDesc, Opts, Placing, Stage};
 use crate::ffi::{err, Error, Result};
@@ -29,10 +29,11 @@ fn config(dir: &Path, cfg: &ModelConfig) -> Result<(Described, String, Vec<i64>,
     Ok((kinds, label, eos, max_pos))
 }
 
-/// The layers and end tokens of the model in `dir` (the dynamic route's `Loader::ends`): a layer is an attention block and a feed-forward block.
+/// The layers and end tokens of the model in `dir` (the dynamic route's `Loader::ends`): a layer is an attention block and a feed-forward block, an n-gram
+/// memory before some: a layer a feed-forward block.
 pub fn ends(dir: &Path, m: &ModelConfig) -> Result<(usize, Vec<i64>)> {
     let (kinds, _, eos, _) = config(dir, m)?;
-    Ok((kinds.desc.blocks.len() / 2, eos))
+    Ok((kinds.desc.blocks.iter().filter(|b| matches!(b.body, crate::runtime::kinds::Body::Ffn(_))).count(), eos))
 }
 
 /// The description of the model in `dir` lowered for stage `st` (`lower::latent_streams`).
@@ -48,7 +49,7 @@ pub fn lowered(dir: &Path, m: &ModelConfig, st: &Stage) -> Result<ModelDesc> {
 pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
     let (kinds, label, eos, max_pos) = config(dir, m)?;
     let d = super::lower::latent_streams(&kinds, eos, max_pos, &st).map_err(|e| e.context(&label))?;
-    if caching.is_some() && super::experts::of_layers(&kinds, st.layers, 2).next().is_none() {
+    if caching.is_some() && super::experts::of_ffn_layers(&kinds, st.layers).next().is_none() {
         return err(format!("{label}: it has no experts to keep in the expert cache"));
     }
     let store = caching.map(crate::hbg_store::store_for);
@@ -66,7 +67,7 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
     };
     let hidden = kinds.desc.hidden;
     let experts = |ck: &glyd_gpu::safetensors::Checkpoint, level: crate::weights::Layout| -> Result<Vec<Box<dyn super::experts::MoeBlock>>> {
-        super::experts::of_layers(&kinds, st.layers, 2)
+        super::experts::of_ffn_layers(&kinds, st.layers)
             .map(|(ix, moe, roles)| {
                 crate::status::STATUS.beat(); // (a block of experts takes seconds to read)
                 super::experts::block(moe, roles, hidden, ck, level, (ix, &held))

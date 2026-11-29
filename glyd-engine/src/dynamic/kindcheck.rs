@@ -1,6 +1,6 @@
 //! `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR | --dir MODEL] [--chain | --sequence [--tokens T,T,...]]` (R2, #135): every layer kind the families' descriptions hold, run by the executor's CUDA
 //! kernels against its CPU f32 reference (`runtime::reference`), kind by kind, on each logits case's random model (Gemma 4, the Qwen3.5 layout,
-//! the plain dense block, the Mamba-2 layout, Muse Spark, Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, DeepSeek-V4.1, Qwen3.8-Flash-Next) at the lossless level.
+//! the plain dense block, the Mamba-2 layout, Muse Spark, Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, DeepSeek-V4.1, Qwen3.8-Flash-Next, ERNIE 5.5) at the lossless level.
 //! With lagged mHC (DeepSeek-V4.1's) each layer's pass is given the weights its first block takes as well (the first layer's one-hot, another's at
 //! random), on both sides; an indexer that picks for itself (a latent attention's, a compressed attention's index source) is traced and its picks taken
 //! by the reference, so that a layer reading another's picks reads the same ones.
@@ -381,8 +381,6 @@ fn head_weights(
     at: usize,
     (l, b): (usize, usize),
 ) -> Result<Vec<String>> {
-    use crate::runtime::reference::mla::choose_among;
-    let blk = ix.block.max(1);
     let (mut worst, mut alike, mut flips, mut bad) = (0f32, 0usize, 0usize, Vec::new());
     for (t, r) in rows.iter().enumerate() {
         let w = p.prod("indexer_weights", &h[t * d..][..d])?;
@@ -391,10 +389,10 @@ fn head_weights(
             return Err(Error(format!("L{l} B{b}: {} head weights traced, the reference has {}", r.w.len(), w.len())));
         }
         worst = worst.max(w.iter().zip(&r.w).fold(0f32, |m, (a, e)| m.max((a - e).abs())) / top);
-        let (keys, seen) = (&r.keys[..((r.pos + 1) / blk).min(r.keys.len())], (0..=r.pos).collect::<Vec<usize>>());
-        let want = choose_among(ix, &r.q, &w, keys, &seen, r.inside.as_deref());
+        // (among the row's candidates: with a window beside the picks, the positions before it alone, `PickRow::candidates`)
+        let want = crate::logits::pick_on(ix, r, &w);
         let rounded: Vec<f32> = w.iter().map(|&x| bf16(x)).collect();
-        flips += (choose_among(ix, &r.q, &rounded, keys, &seen, r.inside.as_deref()).own != want.own) as usize;
+        flips += (crate::logits::pick_on(ix, r, &rounded).own != want.own) as usize;
         if r.picks == want.own {
             alike += 1;
             continue;
@@ -751,13 +749,13 @@ fn pass(
             traced
                 .into_iter()
                 .flat_map(|t| {
-                    let keys = std::rc::Rc::new(t.keys);
+                    let (keys, window) = (std::rc::Rc::new(t.keys), t.window);
                     t.pos
                         .into_iter()
                         .zip(t.picks)
                         .zip(t.q.into_iter().zip(t.w))
                         .zip(t.inside)
-                        .map(move |(((pos, picks), (q, w)), inside)| crate::logits::PickRow { pos, picks, q, w, keys: keys.clone(), inside })
+                        .map(move |(((pos, picks), (q, w)), inside)| crate::logits::PickRow { pos, picks, q, w, keys: keys.clone(), inside, window })
                 })
                 .collect();
         if ix.is_some() {
@@ -864,9 +862,10 @@ fn pass(
         let h = &m.desc.head;
         let want: Vec<f32> = m.logits_of(&hin)?;
         let kind = format!(
-            "head: the LM head{}{}",
+            "head: the LM head{}{}{}",
             if h.scale != 1.0 { format!(", times {}", h.scale) } else { String::new() },
-            h.softcap.map_or(String::new(), |c| format!(", soft-capped at {c}"))
+            h.softcap.map_or(String::new(), |c| format!(", soft-capped at {c}")),
+            if h.correction { ", corrected in four parts" } else { "" }
         );
         put("the head".into(), kind, Class::Mlp, rel(&logits, &want), Vec::new(), Vec::new());
     }
@@ -1057,7 +1056,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 30] = [
+    const ALL: [&str; 31] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1088,6 +1087,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "deepseek-v41",
         "qwen4x",
         "qwen4x-s2",
+        "ernie",
     ];
     let want: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
     if let Some(w) = want.iter().find(|w| !ALL.contains(w)) {
@@ -1229,8 +1229,8 @@ mod tests {
     #[test]
     fn runs_end_where_their_kind_changes_or_an_n_gram_embedding_adds() {
         use super::super::ngram::{NgramAdd, NgramRows};
-        let rows = Op::NgramRows(NgramRows { table: 0, hash: [0; 3], hist: 0, per: 1, row: 1, eos: 0, order: 3, map: None, segments: true });
-        let add = Op::NgramAdd(NgramAdd { q: 0, k: 0, conv: None, plus_one: true, eps: 1e-6 });
+        let rows = Op::NgramRows(NgramRows { table: 0, hash: [0; 3], hist: 0, per: 1, row: 1, eos: 0, order: 3, map: None, segments: true, norm: None });
+        let add = Op::NgramAdd(NgramAdd { q: 0, k: 0, conv: None, plus_one: true, eps: 1e-6, normed: None });
         let lin = Op::Linear { w: 0, x: Slot::In, y: Slot::Gu, name: "" };
         let ops = [rows.clone(), lin.clone(), add.clone(), rows, lin.clone(), add, Op::Nop, Op::Nop, lin];
         let got: Vec<(Run, usize)> = runs(&ops).into_iter().map(|(k, r)| (k, r.len())).collect();

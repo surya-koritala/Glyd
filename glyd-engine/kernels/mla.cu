@@ -137,14 +137,16 @@ extern "C" __global__ void scatter_rows(const bf16* src, int ss, bf16* dst, int 
 // off + 2j and off + 2j + 1 (pair j < pairs) of x's row (rows xs apart, heads hs apart) turned by pair j's angle at that position, (a, b) -> (a cos - b sin, b cos + a sin)
 // in fp32 and rounded once; cos and sin bf16 [positions, pairs] (the executor's rotary tables, transformers' bf16 cos and sin). The latent attention's queries and shared
 // key part, and its indexer's queries and keys, before they are cached or scored. Grid (rows, heads), a thread a pair; a row at a negative position (a graph's padding row) is left.
-extern "C" __global__ void mla_rope(bf16* x, int xs, int hs, int off, const int* pos, const bf16* cs, const bf16* sn, int pairs) {
+// `half`: pair j is channels off + j and off + j + pairs instead, the same angle (the halves' pairing: ERNIE's indexer's, `kinds::Indexer::rope_style`).
+extern "C" __global__ void mla_rope(bf16* x, int xs, int hs, int off, const int* pos, const bf16* cs, const bf16* sn, int pairs, int half) {
     const int j = threadIdx.x;
     if (j >= pairs || pos[blockIdx.x] < 0) return;
-    bf16* p = x + (size_t)blockIdx.x * xs + (size_t)blockIdx.y * hs + off + 2 * j;
+    bf16* p = x + (size_t)blockIdx.x * xs + (size_t)blockIdx.y * hs + off + (half ? j : 2 * j);
+    bf16* q = p + (half ? pairs : 1);
     const size_t t = (size_t)pos[blockIdx.x] * pairs + j;
-    const float c = b2f(cs[t]), s = b2f(sn[t]), a = b2f(p[0]), b = b2f(p[1]);
+    const float c = b2f(cs[t]), s = b2f(sn[t]), a = b2f(p[0]), b = b2f(q[0]);
     p[0] = f2b(a * c - b * s);
-    p[1] = f2b(b * c + a * s);
+    q[0] = f2b(b * c + a * s);
 }
 
 // qa [n, NH, KR] fp32 = for each row and head, Wk_h^T q_h: qa[i][h][j] = sum over d < nope of q[i][h nope + d] * wkv[h (nope + vd) + d][j] (wkv = kv_b_proj, bf16 [NH (nope + vd), KR]). A block a head and GM_RB rows (grid NH x
@@ -371,10 +373,14 @@ __device__ __forceinline__ unsigned gm_key(float f) {  // (the order of the floa
 // where `tail` the (pos + 1) % ratio tokens of the incomplete entry after them; sel [n, sk] int32, their count into cnt [n]. The k-th largest key found bit by bit (32 counts over the row), then the larger ones and
 // the equal ones up to k taken in order by a scan. Block a row, 1,024 threads. `nent` (where not null): each row's entries, in place of its complete ones (the candidate blocks' pick, idx_blocks'); `masked`: the
 // entries of score -inf are none of the row's candidates (idx_inside's), so a row of no more than k others takes those alone. `own` (Hunyuan's groups): the entries before the query's own,
-// pos / ratio of them, and with `tail` its own entry's pos % ratio + 1 tokens up to the query, whole or not, whatever it scores.
-extern "C" __global__ void __launch_bounds__(1024) idx_pick(const float* scores, int emax, const int* pos, int ratio, int k, int expand, int tail, int* sel, int sk, int* cnt, const int* nent, int masked, int own) {
-    const int t = blockIdx.x, tid = threadIdx.x, P = own ? pos[t] / ratio : (pos[t] + 1) / ratio, ne = nent ? min(nent[t], emax) : min(P, emax);
-    const int tl = tail ? (own ? pos[t] % ratio + 1 : (pos[t] + 1) % ratio) : 0;
+// pos / ratio of them, and with `tail` its own entry's pos % ratio + 1 tokens up to the query, whole or not, whatever it scores. `win` (0: none): the row's last min(win, pos + 1)
+// tokens are its window, read whatever is picked (`MlaParts::window`, ERNIE's latent layers): the pick is among the `front` tokens before them, and the window's tokens follow the
+// picks (after an open entry's tokens, where `tail`), so a row reads at most k expand + win of them.
+extern "C" __global__ void __launch_bounds__(1024) idx_pick(const float* scores, int emax, const int* pos, int ratio, int k, int expand, int tail, int* sel, int sk, int* cnt, const int* nent, int masked, int own,
+                                                            int win) {
+    const int last = win > 0 ? min(win, pos[blockIdx.x] + 1) : 0, front = pos[blockIdx.x] + 1 - last;
+    const int t = blockIdx.x, tid = threadIdx.x, P = own ? pos[t] / ratio : front / ratio, ne = nent ? min(nent[t], emax) : min(P, emax);
+    const int tl = (tail ? (own ? pos[t] % ratio + 1 : front % ratio) : 0) + last;
     const float* sr = scores + (size_t)t * emax;
     int* out = sel + (size_t)t * sk;
     __shared__ int warp_n[32];
@@ -781,4 +787,26 @@ extern "C" __global__ void ml_pages(const int* tab, const int* pos, int maxp, in
 extern "C" __global__ void mla_dense_cnt(const int* pos, int* cnt, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) cnt[i] = pos[i] + 1;
+}
+
+// The low-rank mix of an attention's heads' outputs over the head axis, in place (`kinds::Comp::head_mix`, ERNIE's): for row t and channel c, low_r =
+// sum_g U[g][r] o[t][g][c] (r < R), then o[t][h][c] + sum_r V[h][r] low_r, fp32 sums of the bf16 outputs, one rounding (`runtime::reference::head_mix`, in
+// f64 there). Head h of row t at (h / hpg) gs + t rs + (h % hpg) hs + c: a compressed attention's grouped order (a group's rows of the pass, then the next
+// group's: gs n hpg W, rs hpg W, hs W), or heads side by side (hpg NH, gs 0, rs NH W, hs W). U and V fp32 [NH, R]. A thread a channel of a row (grid
+// ceil(W / 256) x n), every head's value of it in registers: NH at most 64, R at most 16.
+extern "C" __global__ void head_mix(bf16* o, const float* U, const float* V, int NH, int R, int W, int hpg, long long gs, long long rs, int hs, int n) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (c >= W || t >= n) return;
+    float x[64], low[16];
+    for (int h = 0; h < NH; h++) x[h] = b2f(o[(size_t)(h / hpg) * gs + (size_t)t * rs + (size_t)(h % hpg) * hs + c]);
+    for (int r = 0; r < R; r++) {
+        float s = 0.f;
+        for (int g = 0; g < NH; g++) s = fmaf(U[g * R + r], x[g], s);
+        low[r] = s;
+    }
+    for (int h = 0; h < NH; h++) {
+        float a = 0.f;
+        for (int r = 0; r < R; r++) a = fmaf(V[h * R + r], low[r], a);
+        o[(size_t)(h / hpg) * gs + (size_t)t * rs + (size_t)(h % hpg) * hs + c] = f2b(x[h] + a);
+    }
 }

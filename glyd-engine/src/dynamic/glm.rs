@@ -223,6 +223,7 @@ pub(crate) fn latent(c: &ConfigGlm) -> MlaOp {
         lent: None,
         sinks: None,
         window: None,
+        parts: Default::default(),
         indexer: Some(MlaIndexer {
             pick: IdxPick {
                 heads: ix.heads,
@@ -428,5 +429,6 @@ pub(crate) fn glm_desc(
         host: Vec::new(),
         context: Vec::new(),
         stored: Default::default(),
+        correction: None,
     }
 }

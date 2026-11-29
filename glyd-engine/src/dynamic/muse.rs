@@ -20,11 +20,13 @@ use std::path::Path;
 /// kernels/muse.cu's kernel the executor launches for the head (the experts' are moe.rs's, the attention's the attention kind's, the norms' and residual gates' the residual kinds').
 pub struct KernMuse {
     pub(crate) softcap: crate::kt::muse_softcap,
+    /// the logits' four-part correction (`ModelDesc::correction`), the head's other pointwise step after its product
+    pub(crate) fix: crate::kt::logit_fix,
 }
 
 impl KernMuse {
     pub fn load(dev: &Dev) -> Result<KernMuse> {
-        Ok(KernMuse { softcap: dev.typed()? })
+        Ok(KernMuse { softcap: dev.typed()?, fix: dev.typed()? })
     }
 }
 
