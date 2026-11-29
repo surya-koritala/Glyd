@@ -673,6 +673,7 @@ fn ngram(
         order: g.order,
         map,
         segments: g.form == NgramForm::Segmented,
+        norm: None,
     })];
     if fp8 > 0 {
         if g.dim % fp8 != 0 {
@@ -682,7 +683,7 @@ fn ngram(
     }
     ops.extend([
         kv.op(Slot::In, Slot::Gu, "n-gram block: key and value product"),
-        Op::NgramAdd(NgramAdd { q, k, conv, plus_one: g.norm.weight == NormWeight::PlusOne, eps: g.norm.eps }),
+        Op::NgramAdd(NgramAdd { q, k, conv, plus_one: g.norm.weight == NormWeight::PlusOne, eps: g.norm.eps, normed: None }),
     ]);
     Ok(ops)
 }

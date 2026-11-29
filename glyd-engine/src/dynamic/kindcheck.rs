@@ -1225,8 +1225,8 @@ mod tests {
     #[test]
     fn runs_end_where_their_kind_changes_or_an_n_gram_embedding_adds() {
         use super::super::ngram::{NgramAdd, NgramRows};
-        let rows = Op::NgramRows(NgramRows { table: 0, hash: [0; 3], hist: 0, per: 1, row: 1, eos: 0, order: 3, map: None, segments: true });
-        let add = Op::NgramAdd(NgramAdd { q: 0, k: 0, conv: None, plus_one: true, eps: 1e-6 });
+        let rows = Op::NgramRows(NgramRows { table: 0, hash: [0; 3], hist: 0, per: 1, row: 1, eos: 0, order: 3, map: None, segments: true, norm: None });
+        let add = Op::NgramAdd(NgramAdd { q: 0, k: 0, conv: None, plus_one: true, eps: 1e-6, normed: None });
         let lin = Op::Linear { w: 0, x: Slot::In, y: Slot::Gu, name: "" };
         let ops = [rows.clone(), lin.clone(), add.clone(), rows, lin.clone(), add, Op::Nop, Op::Nop, lin];
         let got: Vec<(Run, usize)> = runs(&ops).into_iter().map(|(k, r)| (k, r.len())).collect();

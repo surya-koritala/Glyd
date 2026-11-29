@@ -10,6 +10,17 @@ use crate::launch;
 const QX_KB: u32 = 32;
 const QX_KS: u32 = 129;
 
+/// What Hunyuan's form of the n-gram gate reads besides Engram's (`KernQx::ple_gate`): the keys' and the value's biases (fp32 [5 d]), the value's weight
+/// (fp32 [d]), each stream's scale (fp32 [4 d]), the rows' tokens (int32 [n]) and the pad token, whose rows add nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct GateNormed {
+    pub bias: u64,
+    pub gamma: u64,
+    pub scale: u64,
+    pub tok: u64,
+    pub pad: u32,
+}
+
 /// The kernels of kernels/qwen4x.cu the executor launches.
 pub(crate) struct KernQx {
     hc_norm: crate::kt::qx_hc_norm,
@@ -24,6 +35,8 @@ pub(crate) struct KernQx {
     ngram_rows: crate::kt::qx_ngram_rows,
     ngram_hist: crate::kt::qx_ngram_hist,
     ngram_lead: crate::kt::qx_ngram_rows_lead,
+    /// (Hunyuan's: each table's row normed with its weights)
+    ngram_norm: crate::kt::qx_ngram_norm,
     ix_prep: crate::kt::qx_ix_prep,
     ix_cmp: crate::kt::qx_ix_cmp,
     attn_sel: crate::kt::qx_attn_sel,
@@ -62,6 +75,7 @@ impl KernQx {
             ngram_rows: dev.typed()?,
             ngram_hist: dev.typed()?,
             ngram_lead: dev.typed()?,
+            ngram_norm: dev.typed()?,
             ix_prep: dev.typed()?,
             ix_cmp: dev.typed()?,
             attn_sel: dev.typed()?,
@@ -125,7 +139,9 @@ impl KernQx {
     }
 
     /// The n-gram embedding's gate from the key and value products kv [n, 5 d] and the streams x: Ibis's form (`engram` false: gv and gvn [n, 4 d] for
-    /// `ple_conv`), or Engram's (`engram`: the gated value added into x, the weights wk and wq fp32; wc unread).
+    /// `ple_conv`), or Engram's (`engram`: the gated value added into x, the weights wk and wq fp32; wc unread), or with `normed` Hunyuan's (Engram's with
+    /// the products' biases, the value's norm and weight and each stream's scale beside its gate, all fp32, and a row whose token is the pad left as it is:
+    /// `normed`'s bias [5 d], gamma [d], scale [4 d], the rows' tokens tok (int32 [n]) and the pad).
     ///
     /// # Safety
     /// As `hc_norm`.
@@ -144,11 +160,22 @@ impl KernQx {
         d: usize,
         eps: f32,
         engram: bool,
+        normed: Option<GateNormed>,
     ) -> Result<()> {
         if d > 32 * 256 {
             return err(format!("streams of {d}: the n-gram embedding's gate takes up to 8,192"));
         }
-        launch!(self.ple_gate, [n as u32, 1, 1], [1024, 1, 1], s; kv, x, wk, wq, wc, gv, gvn, d as i32, eps, engram as i32)
+        let form = if normed.is_some() { 2 } else { engram as i32 };
+        let GateNormed { bias, gamma, scale, tok, pad } = normed.unwrap_or_default();
+        launch!(self.ple_gate, [n as u32, 1, 1], [1024, 1, 1], s; kv, x, wk, wq, wc, gv, gvn, d as i32, eps, form, bias, gamma, scale, tok, pad as i32)
+    }
+
+    /// Hunyuan's n-gram memory's rows e [n, h row] normed in place, each table's row with its weights w (fp32 [h row]) at f32's epsilon (`qx_ngram_norm`).
+    ///
+    /// # Safety
+    /// As `hc_norm`.
+    pub(crate) unsafe fn ngram_norm(&self, s: Stream, e: u64, w: u64, n: usize, h: usize, row: usize) -> Result<()> {
+        launch!(self.ngram_norm, [n as u32, 1, 1], [256, 1, 1], s; e, w, h as i32, row as i32)
     }
 
     /// PLE's dilated convolution of `taps` taps `dilation` rows apart over the n rows (state st [(taps - 1) dilation, c]) and its sum into the streams x.
