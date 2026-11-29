@@ -351,6 +351,7 @@ impl Dyn {
             w: w.chunks(ih).map(f).collect(),
             keys: keys.iter().map(|k| f(k)).collect(),
             inside,
+            window: 0,
         };
         if let Some(t) = self.pick_trace.borrow_mut().as_mut() {
             t.push(rec);

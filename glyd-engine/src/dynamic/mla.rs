@@ -997,7 +997,7 @@ pub(crate) struct PickAt {
 }
 
 /// One latent attention's indexer in a pass `Dyn::trace_picks` traced: its layer, each row's position and picks (the positions its query attends to, in order;
-/// beside a window, `MlaParts::window`, the last position before the window and the picks among the positions up to it),
+/// beside a window of the row's last `window` positions, `MlaParts::window`, the picks among the positions before it alone, the window's left out),
 /// and the indexer's inputs as the GPU held them: each row's queries [heads dim] (bf16) and head weights' product [heads] (before heads^-0.5; fp32 where the GPU
 /// holds it so, a latent attention's, else bf16), and the key of
 /// each complete entry the pass's last row sees, in order (a pool's as pooled; a token's own where an entry is a token); and where a row picks inside a
@@ -1012,6 +1012,8 @@ pub struct PickTrace {
     pub w: Vec<Vec<f32>>,
     pub keys: Vec<Vec<f32>>,
     pub inside: Vec<Option<Vec<usize>>>,
+    /// The window beside the picks of each row (`MlaParts::window`; 0: none): a row's candidates are its positions before its last `window` ones.
+    pub window: usize,
 }
 
 /// Where a pick's candidate blocks are (`IdxPick::cand`; all 0 without them).
@@ -1087,14 +1089,18 @@ impl Dyn {
             if c < 0 || c as usize > tmax || got.iter().any(|&e| e < 0) {
                 return err(format!("layer {l} row {t}: {c} picks of at most {tmax}, or one below 0"));
             }
-            // (a window beside the picks: its tokens, the row's last, after them; the picks alone are the indexer's)
-            let last = a.parts.window.min(at[t] as usize + 1).min(got.len());
-            picks.push(got[..got.len() - last].iter().map(|&e| e as usize).collect());
+            // (a window beside the picks: its tokens, the row's last, after them, each the one it is; the picks alone are the indexer's)
+            let (pos, last) = (at[t] as usize, a.parts.window.min(at[t] as usize + 1));
+            let (own, window) = got.split_at(got.len().saturating_sub(last));
+            if window.len() != last || window.iter().zip(pos + 1 - last..=pos).any(|(&e, p)| e as usize != p) {
+                return err(format!("layer {l} row {t} at {pos}: picks {got:?}, where its window's {last} positions follow the indexer's picks"));
+            }
+            picks.push(own.iter().map(|&e| e as usize).collect());
         }
-        // (a row's last position the indexer picks among: its own, or with a window the last one before it)
         let rec = PickTrace {
             layer: l,
-            pos: at.iter().map(|&x| (x as usize).saturating_sub(a.parts.window)).collect(),
+            pos: at.iter().map(|&x| x as usize).collect(),
+            window: a.parts.window,
             inside: vec![None; picks.len()],
             picks,
             q: q.chunks(ih * id).map(f).collect(),

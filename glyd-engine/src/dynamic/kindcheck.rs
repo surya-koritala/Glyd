@@ -381,8 +381,6 @@ fn head_weights(
     at: usize,
     (l, b): (usize, usize),
 ) -> Result<Vec<String>> {
-    use crate::runtime::reference::mla::choose_among;
-    let blk = ix.block.max(1);
     let (mut worst, mut alike, mut flips, mut bad) = (0f32, 0usize, 0usize, Vec::new());
     for (t, r) in rows.iter().enumerate() {
         let w = p.prod("indexer_weights", &h[t * d..][..d])?;
@@ -391,10 +389,10 @@ fn head_weights(
             return Err(Error(format!("L{l} B{b}: {} head weights traced, the reference has {}", r.w.len(), w.len())));
         }
         worst = worst.max(w.iter().zip(&r.w).fold(0f32, |m, (a, e)| m.max((a - e).abs())) / top);
-        let (keys, seen) = (&r.keys[..((r.pos + 1) / blk).min(r.keys.len())], (0..=r.pos).collect::<Vec<usize>>());
-        let want = choose_among(ix, &r.q, &w, keys, &seen, r.inside.as_deref());
+        // (among the row's candidates: with a window beside the picks, the positions before it alone, `PickRow::candidates`)
+        let want = crate::logits::pick_on(ix, r, &w);
         let rounded: Vec<f32> = w.iter().map(|&x| bf16(x)).collect();
-        flips += (choose_among(ix, &r.q, &rounded, keys, &seen, r.inside.as_deref()).own != want.own) as usize;
+        flips += (crate::logits::pick_on(ix, r, &rounded).own != want.own) as usize;
         if r.picks == want.own {
             alike += 1;
             continue;
@@ -751,13 +749,13 @@ fn pass(
             traced
                 .into_iter()
                 .flat_map(|t| {
-                    let keys = std::rc::Rc::new(t.keys);
+                    let (keys, window) = (std::rc::Rc::new(t.keys), t.window);
                     t.pos
                         .into_iter()
                         .zip(t.picks)
                         .zip(t.q.into_iter().zip(t.w))
                         .zip(t.inside)
-                        .map(move |(((pos, picks), (q, w)), inside)| crate::logits::PickRow { pos, picks, q, w, keys: keys.clone(), inside })
+                        .map(move |(((pos, picks), (q, w)), inside)| crate::logits::PickRow { pos, picks, q, w, keys: keys.clone(), inside, window })
                 })
                 .collect();
         if ix.is_some() {

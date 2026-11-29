@@ -490,7 +490,8 @@ pub trait Run {
 /// One row of an engine's indexer in a traced pass (`dynamic::PickTrace`): its position, its picks (the positions its query attends to, in order), and the
 /// inputs they were made from as the engine held them: its queries [heads dim], its head weights' product [heads], and the keys of the complete entries
 /// its pass's last row sees (its own the first (position + 1) / block of them); where it picks inside a candidate source's published blocks, the entries
-/// they hold (`inside`).
+/// they hold (`inside`). Beside a window of its last `window` positions (`dynamic::mla::MlaParts::window`; 0: none) its candidates are the positions before
+/// the window, and its picks are among them alone: the window's, which the row reads whatever is picked, are on neither side of a judge's comparison.
 pub struct PickRow {
     pub pos: usize,
     pub picks: Vec<usize>,
@@ -498,6 +499,23 @@ pub struct PickRow {
     pub w: Vec<f32>,
     pub keys: std::rc::Rc<Vec<Vec<f32>>>,
     pub inside: Option<Vec<usize>>,
+    pub window: usize,
+}
+
+impl PickRow {
+    /// The positions the row's indexer picks among (those before its window; none while its window holds every position it sees) and the keys of the
+    /// complete entries of `block` they make: what a judge runs the reference's choice on.
+    pub fn candidates(&self, block: usize) -> (&[Vec<f32>], Vec<usize>) {
+        let n = self.pos + 1 - self.window.min(self.pos + 1);
+        (&self.keys[..(n / block.max(1)).min(self.keys.len())], (0..n).collect())
+    }
+}
+
+/// The reference's choice (`mla::choose_among`) on the row's own queries and keys with the head weights `w` (the engine's traced ones, or the reference's
+/// product of the row's input), among the row's candidates (`PickRow::candidates`): what the engine's picks are judged against.
+pub fn pick_on(ix: &crate::runtime::kinds::Indexer, r: &PickRow, w: &[f32]) -> crate::runtime::reference::mla::Picked {
+    let (keys, seen) = r.candidates(ix.block);
+    crate::runtime::reference::mla::choose_among(ix, &r.q, w, keys, &seen, r.inside.as_deref())
 }
 
 /// An engine's picks: for each latent attention with an indexer, in the model's order, its rows in the order they ran.
@@ -507,9 +525,9 @@ pub type Picks = Vec<Vec<PickRow>>;
 fn picks_of(traces: Vec<crate::dynamic::PickTrace>) -> Picks {
     let mut by: BTreeMap<usize, Vec<PickRow>> = BTreeMap::new();
     for t in traces {
-        let keys = std::rc::Rc::new(t.keys);
+        let (keys, window) = (std::rc::Rc::new(t.keys), t.window);
         let rows = t.pos.into_iter().zip(t.picks).zip(t.q.into_iter().zip(t.w)).zip(t.inside);
-        by.entry(t.layer).or_default().extend(rows.map(|(((pos, picks), (q, w)), inside)| PickRow { pos, picks, q, w, keys: keys.clone(), inside }));
+        by.entry(t.layer).or_default().extend(rows.map(|(((pos, picks), (q, w)), inside)| PickRow { pos, picks, q, w, keys: keys.clone(), inside, window }));
     }
     by.into_values().collect()
 }
@@ -530,7 +548,6 @@ pub struct PickApart {
 /// Where the engine's `picks` are not the reference's own choices `picked` (each layer's records, a token at a time, of the reference run that took the
 /// engine's picks), each judged by the reference's indexer on the engine's own inputs (`PickApart`); `kinds` the layers' indexers.
 pub fn picks_apart(picked: &[Vec<crate::runtime::reference::mla::Picked>], picks: &Picks, kinds: &[crate::runtime::kinds::Indexer]) -> Vec<PickApart> {
-    use crate::runtime::reference::mla::choose_among;
     let mut v = Vec::new();
     for (l, ((r, e), ix)) in picked.iter().zip(picks).zip(kinds).enumerate() {
         let b = ix.block.max(1);
@@ -538,7 +555,7 @@ pub fn picks_apart(picked: &[Vec<crate::runtime::reference::mla::Picked>], picks
             if r.own == e.picks {
                 continue;
             }
-            let on = choose_among(ix, &e.q, &e.w, &e.keys[..((e.pos + 1) / b).min(e.keys.len())], &(0..=e.pos).collect::<Vec<usize>>(), e.inside.as_deref());
+            let on = pick_on(ix, e, &e.w);
             let pools = |a: &[usize], z: &[usize]| {
                 let n = r.score.len().max(on.score.len());
                 let mut p: Vec<usize> = a.iter().filter(|x| !z.contains(x) && **x < n * b).map(|x| x / b).collect();
@@ -4431,13 +4448,68 @@ mod tests {
             base.picked
                 .iter()
                 .map(|l| {
-                    l.iter().map(|r| PickRow { pos: 0, picks: r.picks.clone(), q: Vec::new(), w: Vec::new(), keys: Default::default(), inside: None }).collect()
+                    l.iter()
+                        .map(|r| PickRow { pos: 0, picks: r.picks.clone(), q: Vec::new(), w: Vec::new(), keys: Default::default(), inside: None, window: 0 })
+                        .collect()
                 })
                 .collect()
         });
         let rounded = ref_drive_by(dir, fx, take.as_ref(), picks.as_ref(), load)?;
         let own = Fixture { rows: base.rows.iter().map(|r| Row::from_logits(r)).collect::<Result<_>>()?, ..fx.clone() };
         Ok(compare(&own, bound, &rounded.rows))
+    }
+
+    /// The judges of an engine's picks (`pick_on`, kindcheck's and `picks_apart`) beside a window of the row's last positions (ERNIE's latent layers): a
+    /// row's candidates are its positions before the window alone, and its traced picks are among them, so a row at position 0, one inside its first
+    /// window and one that sees no more candidates than its indexer keeps take every candidate and are 0 from the reference's choice, as a row past them
+    /// that picks the reference's own is; a pick of another set is its margin, a finite one. Judged as the rows were before the window was known (every
+    /// position a candidate), the row at position 0 was NaN from the reference's choice, as the GPU's kindcheck had it.
+    #[test]
+    fn picks_beside_a_window_are_judged_among_the_positions_before_it() {
+        use crate::runtime::kinds::{IndexForm, Indexer};
+        let ix = Indexer {
+            heads: 2,
+            head_dim: 4,
+            top_k: 3,
+            block: 1,
+            shared: false,
+            form: IndexForm::LAYER_KEYS,
+            rope: 0,
+            rope_style: None,
+            q_in: None,
+            pos_scale: false,
+        };
+        let keys: Vec<Vec<f32>> = (0..13).map(|t| (0..4).map(|c| (((t * 7 + c * 3) % 11) as f32 - 5.0) * 0.25).collect()).collect();
+        let keys = std::rc::Rc::new(keys);
+        let (q, w) = (vec![0.5, -0.25, 1.0, 0.75, -0.5, 0.25, 0.5, 1.0], vec![1.0, 0.5]);
+        let row = |pos: usize, picks: Vec<usize>, window: usize| PickRow { pos, picks, q: q.clone(), w: w.clone(), keys: keys.clone(), inside: None, window };
+        // (a window of 4: position 0 and 2 see no candidate, 5 sees two (fewer than the 3 kept), 12 nine)
+        for (pos, n) in [(0usize, 0usize), (2, 0), (5, 2), (12, 9)] {
+            let probe = row(pos, Vec::new(), 4);
+            let (k, seen) = probe.candidates(ix.block);
+            assert_eq!((k.len(), seen), (n, (0..n).collect::<Vec<usize>>()), "position {pos}");
+            let own = pick_on(&ix, &probe, &w).own;
+            assert_eq!(own.len(), n.min(ix.top_k), "position {pos}");
+            let r = row(pos, own.clone(), 4);
+            let on = pick_on(&ix, &r, &r.w);
+            assert_eq!(on.margin_between(&r.picks), 0.0, "position {pos}: the reference's own picks are 0 from its choice");
+            // (the reference's run on the same rows: nothing apart)
+            let picked = vec![vec![on.clone()]];
+            assert!(picks_apart(&picked, &vec![vec![r]], std::slice::from_ref(&ix)).is_empty(), "position {pos}");
+        }
+        // (past the window, another set: its margin from the reference's choice, finite, and the judges name it)
+        let best = pick_on(&ix, &row(12, Vec::new(), 4), &w);
+        let out = (0..9).find(|e| !best.own.contains(e)).unwrap();
+        let mut other: Vec<usize> = best.own[1..].iter().copied().chain([out]).collect();
+        other.sort_unstable();
+        assert_ne!(other, best.own);
+        let m = best.margin_between(&other);
+        assert!(m.is_finite() && m > 0.0, "{m}");
+        let apart = picks_apart(&[vec![best.clone()]], &vec![vec![row(12, other.clone(), 4)]], std::slice::from_ref(&ix));
+        assert!(apart.len() == 1 && apart[0].margin.is_finite() && apart[0].margin > 0.0, "{:?}", apart.first().map(|a| a.margin));
+        // (judged with every position a candidate, as before: the row at 0 that picks none of its window is NaN from the reference's choice)
+        let blind = row(0, Vec::new(), 0);
+        assert!(pick_on(&ix, &blind, &w).margin_between(&blind.picks).is_nan());
     }
 
     /// ERNIE's case is held on its routers' and its indexer's choices, and its draw does not lean on that: on every row its fixture holds (the prompt's
@@ -4964,7 +5036,9 @@ mod tests {
                 .picked
                 .iter()
                 .map(|l| {
-                    l.iter().map(|r| PickRow { pos: 0, picks: r.picks.clone(), q: Vec::new(), w: Vec::new(), keys: Default::default(), inside: None }).collect()
+                    l.iter()
+                        .map(|r| PickRow { pos: 0, picks: r.picks.clone(), q: Vec::new(), w: Vec::new(), keys: Default::default(), inside: None, window: 0 })
+                        .collect()
                 })
                 .collect();
             crate::dsv4_ref::PLAIN.with(|p| p.set(true));
@@ -5314,7 +5388,7 @@ mod tests {
                 .map(|(l, v)| {
                     v.iter()
                         .enumerate()
-                        .map(|(t, r)| PickRow { pos: 0, picks: f(l, t, r), q: Vec::new(), w: Vec::new(), keys: Default::default(), inside: None })
+                        .map(|(t, r)| PickRow { pos: 0, picks: f(l, t, r), q: Vec::new(), w: Vec::new(), keys: Default::default(), inside: None, window: 0 })
                         .collect()
                 })
                 .collect()
@@ -5365,7 +5439,7 @@ mod tests {
         let row = |near: bool, picks: Vec<usize>| {
             let s = [0.1f32, 0.2, if near { 0.6999 } else { 0.3 }, 0.7, 0.9];
             let keys: Vec<Vec<f32>> = s.iter().map(|&x| vec![x, 0.0, 0.0, 0.0]).collect();
-            PickRow { pos: 4, picks, q: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], w: vec![1.0, 1.0], keys: std::rc::Rc::new(keys), inside: None }
+            PickRow { pos: 4, picks, q: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], w: vec![1.0, 1.0], keys: std::rc::Rc::new(keys), inside: None, window: 0 }
         };
         let seen: Vec<usize> = (0..5).collect();
         let own = |keys: &[Vec<f32>]| choose(&ix, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], &[1.0, 1.0], keys, &seen);
