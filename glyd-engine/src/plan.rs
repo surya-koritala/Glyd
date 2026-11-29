@@ -5543,8 +5543,16 @@ pub mod sizing {
         users: usize,
     ) -> Done<LoadPlan> {
         // (the sequences' keys, values and states: the description's lowered as the loader lowers it, at the context, for the users. A description the executor does
-        // not lower (a shape its kernels do not take, which its loader refuses) is sized by the config's estimate of one sequence, `Shape`, a layer its share)
-        let low = crate::dynamic::split::lowered_of(c, ctx + DYN_CHUNK + 16).ok();
+        // not lower (a shape its kernels do not take) is one its loader refuses: refused here in the same words, not planned by an estimate)
+        let low = match crate::dynamic::split::lowered_of(c, ctx + DYN_CHUNK + 16) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                return Err(Refusal::unsupported(
+                    format!("{name}: {}", e.msg),
+                    "The engine does not run this form yet: glyd supports MODEL says what it runs",
+                ))
+            }
+        };
         let bf16 = low.as_ref().map(|l| crate::dynamic::SeqRoom::of(l, ctx, DYN_CHUNK));
         let held = |seq: Option<crate::dynamic::SeqRoom>, pages: bool| {
             size_dynamic_held(a, name, table, dir, c, row, devs, host, reach, ctx, users, low.as_ref(), seq, pages)
