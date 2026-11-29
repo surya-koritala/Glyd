@@ -2442,6 +2442,75 @@ pub fn mistral_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/mistral_tiny_manifest.json"), out, seed, true, "Mistral Large model")
 }
 
+/// Mistral Large's `quantization_config` as its release gives it: FP8 with fp32 scales a block of 128 x 128, every product but the modules it leaves out
+/// (the image path, the head, the key-value latent's two products, the indexer's key product and head weights).
+pub fn mistral_quant() -> Value {
+    json!({"activation_scheme": "dynamic", "quant_method": "fp8", "weight_block_size": [128, 128], "modules_to_not_convert": ["model.vision_tower",
+        "model.multi_modal_projector", "lm_head", "kv_b_proj", "indexer.wk", "indexer.weights_proj", "kv_a_proj_with_mqa"]})
+}
+
+/// Mistral Large's small model as the family releases it (the `mistral-released` case): `mistral_random`'s manifest drawn by the same rules from a seed
+/// of its own, its config the release's `quantization_config` (`mistral_quant`), each matrix its description names scales for then written as released:
+/// E4M3 codes with fp32 scales a block of 128 x 128 under Mistral's name, `X.qscale_weight` (`formats::fp8_encode`): the queries' and output products,
+/// the indexer's query product, the dense MLP's, every expert's and the shared MLP's. The weights are so the nearest codes to the draw's, not its bits:
+/// the case's reference reads the stored form by the description (`model::described_source`), as its loader does (held as released at penguin, the
+/// indexer's query product a small tensor's codes with its scales).
+///
+/// The case is held on its routers' choices and its indexers' picks, as `mistral` is (`Case::on_choices`): with 16 experts, 4 a token, no draw of 56
+/// tried is past `kindcheck::NEAR` from a tie on every row the fixture holds, and the seed is the one of them whose least router gap there is the
+/// largest, 3.0e-3 (`mistral_releaseds_draw_is_the_farthest_from_a_tie_of_those_tried`).
+pub fn mistral_released_random(out: &Path) -> Result<()> {
+    mistral_released_draw(out, MISTRAL_RELEASED_SEED)
+}
+
+/// The seed of `mistral_released_random`'s draw.
+pub const MISTRAL_RELEASED_SEED: u64 = 0x2026_1128_0000_052b;
+
+/// `mistral_released_random` drawn from `seed` (not 0).
+pub fn mistral_released_draw(out: &Path, seed: u64) -> Result<()> {
+    mistral_draw(out, seed)?;
+    fp8_released(out, mistral_quant(), &[], "Mistral Large's small model")
+}
+
+/// The random model in `out` (a manifest's draw, every tensor bf16 or fp32) written as a release in FP8 with fp32 scales a block of 128 x 128 stores
+/// it: its config given `quant`, its `quantization_config`; each matrix its description then names scales for its E4M3 codes (`formats::fp8_encode`)
+/// and its scales under the name the description gives them; each tensor whose name ends with one of `fp32` as fp32 (the draw's bf16 widened); every
+/// other tensor as it is.
+fn fp8_released(out: &Path, quant: Value, fp32: &[&str], what: &str) -> Result<()> {
+    let path = out.join("config.json");
+    let mut cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(&path))?).map_err(|e| Error(e.to_string()))?;
+    cfg["quantization_config"] = quant;
+    let d = crate::runtime::describe::describe(&cfg)?;
+    let ck = glyd_gpu::safetensors::Checkpoint::open(out).map_err(|e| Error(e.to_string()))?;
+    let mut tensors: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
+    for name in ck.names() {
+        let (t, bytes) = (ck.get(name).map(|x| x.1.clone()).ok_or_else(|| Error(format!("no tensor {name}")))?, io(ck.read(name))?);
+        let dtype = match t.dtype.as_str() {
+            "BF16" => "BF16",
+            "F32" => "F32",
+            other => return err(format!("{name}: {other}, where {what} holds bf16 and fp32")),
+        };
+        let v = || -> Vec<f32> { bytes.chunks_exact(2).map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect() };
+        match (d.scales.get(name), dtype, &t.shape[..]) {
+            (Some(scales), "BF16", &[rows, cols]) => {
+                let (codes, s) = crate::formats::fp8_encode(&v(), rows as usize, cols as usize, [128, 128]);
+                tensors.push((name.to_string(), "F8_E4M3", t.shape.clone(), codes));
+                tensors.push((scales.clone(), "F32", vec![rows.div_ceil(128), cols.div_ceil(128)], s.iter().flat_map(|x| x.to_le_bytes()).collect()));
+            }
+            (None, "BF16", _) if fp32.iter().any(|f| name.ends_with(f)) => {
+                tensors.push((name.to_string(), "F32", t.shape.clone(), v().iter().flat_map(|x| x.to_le_bytes()).collect()))
+            }
+            _ => tensors.push((name.to_string(), dtype, t.shape.clone(), bytes)),
+        }
+    }
+    drop(ck);
+    io(std::fs::write(&path, cfg.to_string()))?;
+    let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), &b[..])).collect();
+    crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "pt".to_string())], &refs)?;
+    println!("{}: as released, {} tensors, {:.0} MB", out.display(), tensors.len(), tensors.iter().map(|t| t.3.len()).sum::<usize>() as f64 / 1e6);
+    Ok(())
+}
+
 /// Hunyuan's small model of the Hy4 Flash layout (tests/fixtures/hunyuan_tiny_manifest.json: four layers of the latent attention from latents of 128
 /// and 64, heads of 64 + 64 and values of 64, a sink a head and each channel of the heads' output gated by a product of the block's input; the first and
 /// third its 2 heads over the tokens its indexer of groups picks (2 heads of 128, groups of 4: the best 2 closed before the query's own and its own up to
@@ -3302,6 +3371,16 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "mistral-released",
+            family: "Mistral Large as released (its products FP8 with fp32 scales a block of 128 under Mistral's name: held as released by the description's scales)",
+            weights: Weights::Random(mistral_released_random),
+            engine: glm_dsa_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
             id: "hunyuan",
             family: "Hunyuan (the latent attention with sinks, in a window or over its indexer's groups, on streams that do not mix; an n-gram memory; experts in a latent)",
             weights: Weights::Random(hunyuan_random),
@@ -4139,6 +4218,8 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
         Some(F::Kimi) => "kimi",
         Some(F::Glm) => "glm",
         Some(F::GlmDsa) => "glm-dsa",
+        // (the latent attention's loader, GLM-5.3's: `glm::load_plain`)
+        Some(F::MistralLarge) => "mistral",
         Some(F::DeepSeekV4) => "deepseek-v4",
         Some(F::DeepSeekV41) => "deepseek-v41",
         Some(F::Muse) => "muse",
@@ -4931,6 +5012,38 @@ mod tests {
         }
         assert_eq!(picked, 6 * (fx.decode.len() + 1));
         println!("minimax-released: on the rows its fixture holds, the least router gap {router:.3e} and the least index head's {pick:.3e} ({picked} picks)");
+    }
+
+    /// The least gap of a released case's routers on the rows its fixture holds (the prompt's last token, each decode token, the long prompt's last):
+    /// between the last expert chosen and the first left out, over the largest score, on the reference's own run of its draw (`make`), each of its
+    /// `blocks` blocks of experts choosing on every row.
+    fn least_router_gap(case: &str, make: fn(&Path) -> Result<()>, blocks: usize) -> f32 {
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/logits/{case}.json.gz"))).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-{case}-margin-{}", std::process::id()));
+        make(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let held = fx.prompt.len() + fx.decode.len();
+        assert_eq!(base.routed.len(), blocks, "{case}");
+        let mut gap = f32::INFINITY;
+        for (l, rows) in base.routed.iter().enumerate() {
+            assert_eq!(rows.len(), held + fx.long.len(), "{case}: block {l}");
+            for i in (fx.prompt.len() - 1..held).chain([rows.len() - 1]) {
+                gap = gap.min(rows[i].gap);
+            }
+        }
+        println!("{case}: the least router gap on a row its fixture holds {gap:.3e}");
+        gap
+    }
+
+    /// Mistral Large's released case is held on its routers' choices and its indexers' picks, and no draw of it is past `kindcheck::NEAR` from a tie on
+    /// every row its fixture holds: with 16 experts, 4 a token, of 56 draws tried (0x2026_1128_0000_0500 and after) the least router gap of the rows held
+    /// was 3.0e-3 at the most (as no draw of Hunyuan's at 16 and 4 was past it, `hunyuan_random`). The seed is the draw of those whose least gap is the
+    /// largest. The case's noise floor on its choices is a tenth of the bound or less (`every_case_held_to_a_reference_is_well_conditioned`).
+    #[test]
+    fn mistral_releaseds_draw_is_the_farthest_from_a_tie_of_those_tried() {
+        let gap = least_router_gap("mistral-released", mistral_released_random, 7);
+        assert!((3.0e-3..crate::dynamic::kindcheck::NEAR).contains(&gap), "{gap:.3e}");
     }
 
     /// A block-max indexer's pick that is not the reference's own is judged by the reference's scoring of the blocks on the engine's own index query and keys
@@ -6821,7 +6934,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
-        "glm-dsa" | "glm-dsa-f8" | "ling" | "mistral" => crate::dynamic::glm::load_plain(dir, o)?,
+        "glm-dsa" | "glm-dsa-f8" | "ling" | "mistral" | "mistral-released" => crate::dynamic::glm::load_plain(dir, o)?,
         "hunyuan" => crate::dynamic::hunyuan::load(dir, o)?,
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
         "glm" => crate::dynamic::glm::load(dir, &DynOpts { layout: Some(Layout::Tiered), ..o.clone() }, level_layout(level)?.unwrap_or(Layout::Int6))?,
@@ -6913,6 +7026,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "minimax-released" => minimax_released_random(dir),
         "ling" => ling_random(dir),
         "mistral" => mistral_random(dir),
+        "mistral-released" => mistral_released_random(dir),
         "hunyuan" => hunyuan_random(dir),
         "muse" => crate::muse_ref::random(dir),
         "kimi" => crate::kimi_ref::random(dir, 1, true, 8),

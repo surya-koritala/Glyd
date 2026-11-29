@@ -36,9 +36,15 @@ impl Placer {
 
 /// A stage's layers in the computer's memory keep each matrix packed from the bf16 that a matrix released in FP8 dequantises to, where the model on the GPU holds it as
 /// released (the E4M3 values with their block scales, `f8::released_shape`): another product, so a matrix of the layers kept there (`ram`: the tensors of each) that is so
-/// released is refused, of whichever family. `layers` of the stage `family` are to be there.
-pub fn refuse_released_f8(ck: &glyd_gpu::safetensors::Checkpoint, family: &str, layers: usize, ram: &[&[String]]) -> Result<()> {
-    if ram.iter().any(|members| crate::f8::released_shape(ck, members).is_some()) {
+/// released is refused, of whichever family. `layers` of the stage `family` are to be there; `stored`: the description's stored formats (its scales' names).
+pub fn refuse_released_f8(
+    ck: &glyd_gpu::safetensors::Checkpoint,
+    family: &str,
+    layers: usize,
+    ram: &[&[String]],
+    stored: &crate::formats::Stored,
+) -> Result<()> {
+    if ram.iter().any(|members| crate::f8::released_shape_as(ck, members, stored).is_some()) {
         return err(format!(
             "{family}'s layers keep their matrices on the GPU: {layers} layers of them in the computer's memory would be packed from the bf16 its FP8 matrices dequantise to"
         ));
@@ -177,10 +183,10 @@ mod tests {
         let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
         let m = |n: &str| vec![n.to_string()];
         let (f8, no_scales, bf16) = (m("f.weight"), m("n.weight"), m("b.weight"));
-        assert!(refuse_released_f8(&ck, "Any family", 2, &[&bf16, &no_scales]).is_ok());
-        let e = refuse_released_f8(&ck, "GLM-5.3", 2, &[&bf16, &f8]).unwrap_err().msg;
+        assert!(refuse_released_f8(&ck, "Any family", 2, &[&bf16, &no_scales], &Default::default()).is_ok());
+        let e = refuse_released_f8(&ck, "GLM-5.3", 2, &[&bf16, &f8], &Default::default()).unwrap_err().msg;
         assert_eq!(e, "GLM-5.3's layers keep their matrices on the GPU: 2 layers of them in the computer's memory would be packed from the bf16 its FP8 matrices dequantise to");
-        assert!(refuse_released_f8(&ck, "Another", 1, &[&f8]).is_err());
+        assert!(refuse_released_f8(&ck, "Another", 1, &[&f8], &Default::default()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

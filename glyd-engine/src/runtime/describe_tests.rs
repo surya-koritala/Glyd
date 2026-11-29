@@ -5286,7 +5286,7 @@ fn twins_agree(d: &super::describe::Described, plain: &std::path::Path, released
 
 /// An FP8 matrix with fp32 scales a block of `block` under the name `scales`, as `twins` stores one: codes below 2 and a power of two from 1/8 to 1/2
 /// a block, so each weight (its code's value times its block's scale, here in f64) is one bf16 holds.
-fn fp8_grid(n: &str, scales: &str, shape: &[usize], block: usize, next: &mut dyn FnMut() -> u64) -> (Vec<Written>, Vec<f32>) {
+pub(crate) fn fp8_grid(n: &str, scales: &str, shape: &[usize], block: usize, next: &mut dyn FnMut() -> u64) -> (Vec<Written>, Vec<f32>) {
     let (rows, cols) = (shape[0], shape[1]);
     let (gr, gc) = (rows.div_ceil(block), cols.div_ceil(block));
     let q = small_codes(next, rows * cols);
