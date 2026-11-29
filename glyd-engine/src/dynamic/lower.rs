@@ -3798,9 +3798,12 @@ mod tests {
     /// stream's own add of it, the same around the feed-forward; the last layer's hyper-head and final norm. The first and third layers' latent attention
     /// picks by its indexer of groups (groups of 4, the best 2 closed before the query's own, then its own up to it; its products of each normed key, its
     /// position term and its norm after the latent's small tensors, its keys a ring of their own, its queries' and groups' trailing 64 channels turned by
-    /// the layer's rotary, of 10,000,000); the second and fourth read a window of 16, no indexer. The streams' projections, the hyper-head's, the sinks and
-    /// the groups' four are read in fp32, as the kernels read them; the experts' latent is the slots' width. Refused by name: a window beside an indexer's
-    /// picks, an indexer of groups a later layer shares, streams rounded as transformers' bf16.
+    /// the layer's rotary, of 10,000,000); the second and fourth read a window of 16, no indexer. The second and third layers' n-gram memory before their
+    /// attention: its rows through the checkpoint's compressed vocabulary (made the vocabulary's length, its hash's numbers made from it), each table's row
+    /// normed, its keys' and value's product into Gu and its normed add, the pad token's rows adding nothing; a state of its last two ids, its table on the
+    /// host. The streams' projections, the hyper-head's, the sinks, the groups' four and the memory's six are read in fp32, as the kernels read them; the
+    /// experts' latent and the memory's products are the slots' widths. Refused by name: a window beside an indexer's picks, an indexer of groups a later
+    /// layer shares, streams rounded as transformers' bf16, an n-gram embedding of another form.
     #[test]
     fn the_random_hunyuan_lowers_with_every_tensor_named() {
         use super::super::mla::{IdxKeys, KeyNorm, MlaIn};
@@ -3811,19 +3814,29 @@ mod tests {
         let kinds = hunyuan_tiny(serde_json::json!({}));
         let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
         kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        // (the compressed vocabulary's length is the checkpoint's own: the description gives it no shape)
         for t in manifest["tensors"].as_array().unwrap() {
             let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
-            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+            let want = (!t[0].as_str().unwrap().ends_with("lookup_table")).then_some(&shape);
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), want, "{}", t[0]);
         }
         let d = super::super::split::lowered_described(&kinds, 4, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((d.family, super::super::unnamed(&d)), ("Hunyuan", None));
-        let named: std::collections::BTreeSet<String> =
-            d.mats.iter().flat_map(|it| it.members.iter()).filter(|m| *m != crate::weights::ZERO_ROWS).cloned().chain(d.small.iter().cloned()).collect();
+        // (a small tensor's name: its tensors joined, or none for one made of no tensor's values)
+        let named: std::collections::BTreeSet<String> = d
+            .mats
+            .iter()
+            .flat_map(|it| it.members.iter())
+            .filter(|m| *m != crate::weights::ZERO_ROWS)
+            .cloned()
+            .chain(d.small.iter().flat_map(|s| s.split('|')).filter(|s| !s.is_empty()).map(String::from))
+            .collect();
         // (a block of experts reads its own tensors: the router, its choice bias, the latent's projections, the experts' and the shared MLP's matrices)
         let own: std::collections::BTreeSet<String> =
             have.iter().filter(|n| n.contains(".mlp.") && !n.ends_with("norm.weight") && !n.contains(".layers.0.")).cloned().collect();
         assert!(named.is_disjoint(&own) && named.union(&own).cloned().collect::<std::collections::BTreeSet<_>>() == have);
-        assert_eq!((d.states.len(), d.rings.len(), d.ropes.len(), d.lm, matches!(d.first, Op::Streams)), (0, 6, 2, d.embed + 1, true));
+        assert_eq!((d.states.clone(), d.rings.len(), d.ropes.len(), d.lm, matches!(d.first, Op::Streams)), (vec![8, 8], 6, 2, d.embed + 1, true));
+        assert!(d.host.len() == 2 && d.host.iter().all(|&k| d.mats[k].members[0].ends_with("engram_layer.multi_head_embedding.embedding.weight")));
         // (a layer's operations: the streams around each block, the attention's and the feed-forward's post-norms in place)
         let kind = |o: &Op| match o {
             Op::StreamsPre { mix: StreamsMix::Apart { magnitude, .. }, .. } => format!("pre {magnitude}"),
@@ -3834,12 +3847,45 @@ mod tests {
             Op::Linear { .. } => "linear".into(),
             Op::GatedAct { .. } => "act".into(),
             Op::Moe(_) => "moe".into(),
+            Op::NgramRows(_) => "rows".into(),
+            Op::NgramAdd(_) => "add".into(),
             o => format!("{o:?}"),
         };
         let ops = |l: usize| d.layers[l].iter().map(kind).collect::<Vec<_>>().join(", ");
         assert_eq!(ops(0), "pre 2, mla, norm, post, pre 2, linear, act, linear, norm, post");
-        assert_eq!(ops(1), "pre 2, mla, norm, post, pre 2, moe, norm, post");
+        assert_eq!(ops(1), "rows, linear, add, pre 2, mla, norm, post, pre 2, moe, norm, post");
+        assert_eq!(ops(2), ops(1));
         assert_eq!(ops(3), "pre 2, mla, norm, post, pre 2, moe, norm, post, head");
+        // (the memory: its small tensors first in its layer, the compressed vocabulary made the model's vocabulary's length and the hash's numbers from it,
+        // its table and its keys' and value's product the layer's first matrices; its order, tables and pad the config's)
+        for l in [1, 2] {
+            let p = format!("model.layers.{l}.engram_layer");
+            let (Op::NgramRows(r), Op::Linear { w: kv, .. }, Op::NgramAdd(a)) = (&d.layers[l][0], &d.layers[l][1], &d.layers[l][2]) else {
+                panic!("layer {l}")
+            };
+            let form = |i: usize| d.forms.iter().find(|f| f.0 == i).map(|f| f.1);
+            let (m, nm) = (r.map.unwrap(), a.normed.unwrap());
+            assert_eq!((r.order, r.per, r.row, r.eos, r.segments, r.hash, r.norm), (3, 2, 32, 418, false, [m + 1, m + 2, m + 3], Some(m + 4)), "layer {l}");
+            assert_eq!(
+                (form(m), d.small[m].clone(), d.small[m + 1].clone()),
+                (Some(super::super::SmallForm::TokenMap(4096)), format!("{p}.lookup_table"), format!("{p}.lookup_table"))
+            );
+            assert!((1..4).all(|k| matches!(form(m + k), Some(super::super::SmallForm::NgramHash(_, part)) if part == k - 1)), "layer {l}");
+            assert_eq!(
+                (a.q, a.k, nm.bias, nm.gamma, nm.scale, nm.pad, a.eps, a.plus_one, a.conv),
+                (m + 5, m + 6, m + 7, m + 8, m + 9, 418, 0.0078125, false, None)
+            );
+            let joined = |i: usize| (d.small[i].split('|').count(), form(i));
+            let j = Some(super::super::SmallForm::Joined);
+            assert_eq!(
+                [joined(m + 4), joined(m + 5), joined(m + 6), joined(m + 7), joined(m + 8), joined(m + 9)],
+                [(4, j), (4, j), (4, j), (5, j), (1, None), (4, j)]
+            );
+            assert_eq!(
+                (d.mats[r.table].rows, d.mats[r.table].cols, d.mats[*kv].rows, d.mats[*kv].cols, *kv),
+                (if l == 1 { 4062 } else { 4152 }, 32, 5 * 256, 128, r.table + 1)
+            );
+        }
         // (the latent attention: its sinks fp32 after the latent's and the indexer's small tensors, its gate a channel in the fused product padded to 512
         // rows; the layers with the indexer of groups, and the sliding ones with their window, each sort its rotary's table)
         let mut f32s = Vec::new();
@@ -3881,16 +3927,21 @@ mod tests {
                     }
                     Op::StreamsPre { mix: StreamsMix::Apart { f, base, scale, .. }, .. } => f32s.extend([*f, *base, *scale]),
                     Op::StreamsHead { mix: HeadMix::Weighted(w), .. } => f32s.extend(w),
+                    Op::NgramRows(r) => f32s.extend(r.norm),
+                    Op::NgramAdd(a) => f32s.extend(a.normed.map(|nm| [a.q, a.k, nm.bias, nm.gamma, nm.scale]).into_iter().flatten()),
                     _ => {}
                 }
             }
         }
-        assert_eq!(f32s.len(), 4 * 7 + 2 * 4 + 3);
+        assert_eq!(f32s.len(), 4 * 7 + 2 * 4 + 3 + 2 * 6);
         assert!(f32s.iter().all(|&i| super::super::small_f32(&d, i)), "{f32s:?}");
         assert!(d.small.iter().enumerate().filter(|(i, _)| super::super::small_f32(&d, *i)).all(|(i, _)| f32s.contains(&i)));
-        assert_eq!((d.width(Slot::S), d.width(Slot::Mix), d.width(Slot::Xc), d.width(Slot::Gu), d.hc), (4 * 256, 128, 128, 1024, (1e-6, 0)));
+        assert_eq!(
+            (d.width(Slot::S), d.width(Slot::Mix), d.width(Slot::Xc), d.width(Slot::Gu), d.width(Slot::In), d.hc),
+            (4 * 256, 128, 128, 5 * 256, 128, (1e-6, 0))
+        );
         // (the blocks of experts: 2 of 8 by a sigmoid router, on a latent of 128, the experts' SwiGLU held to 1 on the gate, the shared MLP's not)
-        let blocks: Vec<_> = super::super::experts::of_layers(&kinds, (0, 4), 2)
+        let blocks: Vec<_> = super::super::experts::of_ffn_layers(&kinds, (0, 4))
             .map(|(ix, m, _)| {
                 let (c, shared) = super::super::experts::cfg_shared(m, 256, 128).unwrap_or_else(|e| panic!("{}", e.msg));
                 c.check().unwrap_or_else(|e| panic!("{}", e.msg));
@@ -3904,8 +3955,8 @@ mod tests {
         // (a split's second stage: its layers' rings alone, the hyper-head with the last)
         let tail = latent_streams(&kinds, vec![2], 4096, &Stage { layers: (2, 4), first: false, last: true }).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!(
-            (tail.rings.len(), tail.layers[..2].iter().all(Vec::is_empty), tail.lm, tail.embed + 1),
-            (3, true, tail.mats.len() - 1, tail.mats.len() - 1)
+            (tail.rings.len(), tail.layers[..2].iter().all(Vec::is_empty), tail.lm, tail.embed + 1, tail.states.len(), tail.host.len()),
+            (3, true, tail.mats.len() - 1, tail.mats.len() - 1, 1, 1)
         );
         // (what the executor does not run, by name)
         let refused = |edit: &dyn Fn(&mut crate::runtime::kinds::Mla), what: &str| {
@@ -3932,6 +3983,20 @@ mod tests {
         }
         let e = latent_streams(&twice, vec![2], 4096, &Stage::whole(4)).unwrap_err().msg;
         assert!(e.contains("the kernels take them rounded once"), "{e}");
+        // (an n-gram embedding of another form, or Hunyuan's with a convolution: refused in words)
+        for (form, conv, what) in [
+            (crate::runtime::kinds::NgramForm::Engram, 0, "takes Hunyuan's n-gram memory alone"),
+            (crate::runtime::kinds::NgramForm::EngramNormed, 4, "no convolution"),
+        ] {
+            let mut k = kinds.clone();
+            for b in k.desc.blocks.iter_mut() {
+                if let Body::Ngram(n) = &mut b.body {
+                    (n.form, n.conv) = (form, conv);
+                }
+            }
+            let e = latent_streams(&k, vec![2], 4096, &Stage::whole(4)).unwrap_err().msg;
+            assert!(e.contains(what), "{what}: {e}");
+        }
     }
 
     /// LFM's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering
