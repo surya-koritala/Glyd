@@ -2247,6 +2247,13 @@ pub fn flint_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/flint_tiny_manifest.json"), out, seed, true, "Flint model")
 }
 
+/// Apertus 1.5's small model, in its wrapper (four layers 512 wide, an embedding of 4608 rows and a head of the first 4096, its own; 4 query and 2
+/// key-value heads of 128, the queries and keys normed with a weight, the release's llama3 rotary; the MLP up, xIELU, down, its four numbers each layer's
+/// own): the family's case, no release's. Its tokenizers' configs are the wrapper's, their tensors none.
+pub fn apertus_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/apertus_tiny_manifest.json"), out, 0x2026_1130_0000_0200, true, "Apertus 1.5 model")
+}
+
 /// Kolibri-1's small model (four layers 512 wide, a vocabulary of 4096, a head of its own; 4 query and 2 key-value heads of 128, the queries and keys normed
 /// with a weight, each part between two norms: the first and third layers windowed to 8 positions with the plain rotary, the second and fourth over the
 /// whole context with no positions; every layer's feed-forward 8 experts of 128 chosen by the router's logits plus a choice bias, the best 2 weighed by
@@ -3095,6 +3102,13 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name.ends_with(".hc_scale") || name.ends_with(".hc_head_scale") {
             // (and the projection's scales, about 1)
             (0..n).map(|_| (u01() + 0.5) as f32).collect()
+        } else if name.ends_with(".act_fn.alpha_p") || name.ends_with(".act_fn.alpha_n") {
+            // (an xIELU's two learned numbers, Apertus's: about the class's first ones, softplus^-1 of 0.8 and of 0.8 - beta, a fifth either way)
+            let at = if name.ends_with("alpha_p") { (0.8f64.exp() - 1.0).ln() } else { (0.3f64.exp() - 1.0).ln() };
+            (0..n).map(|_| (at + gauss(&mut u01) * 0.2) as f32).collect()
+        } else if name.ends_with(".act_fn.beta") || name.ends_with(".act_fn.eps") {
+            // (and its two fixed ones, the class's: 0.5 and -1e-6)
+            vec![if name.ends_with("beta") { 0.5 } else { -1e-6 }; n]
         } else if name.ends_with(".expert_bias") || name.ends_with("e_score_correction_bias") {
             // (a router's choice bias an expert: beside sigmoid scores, a tenth of their range: small enough that the scores still choose and large enough
             // to change some choices)
@@ -3439,6 +3453,17 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             // (its routers take 2 experts of 8 by sigmoid scores: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "apertus",
+            family: "Apertus 1.5 (Llama-style attention with queries and keys normed, the MLP's xIELU of learned numbers, a head of the vocabulary's first rows)",
+            weights: Weights::Random(apertus_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (no router and no indexer: no choice to keep from a tie)
+            on_choices: None,
             also: None,
         },
         Case {
@@ -7171,8 +7196,8 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "kolibri" | "mimo" | "mimo-released" | "minimax" | "minimax-released"
-        | "cosmos" => {
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "kolibri" | "apertus" | "mimo" | "mimo-released" | "minimax"
+        | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
@@ -7266,6 +7291,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "muse-glimmer" => muse_glimmer_random(dir),
         "flint" => flint_random(dir),
         "kolibri" => kolibri_random(dir),
+        "apertus" => apertus_random(dir),
         "mimo" => mimo_random(dir),
         "mimo-released" => mimo_released_random(dir),
         "minimax" => minimax_random(dir),

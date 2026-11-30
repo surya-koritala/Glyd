@@ -4385,6 +4385,38 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
+    /// Apertus 1.5's small model (the logits checks' random one), in its wrapper: the description reads every tensor of its manifest at the manifest's
+    /// shape, its embedding of more rows than its head, and the dense lowering names every one of them, a matrix's member or a small tensor: each layer's
+    /// MLP the up product into Gu, `Op::Xielu` of its four numbers (one small tensor, the four joined as stored) into M, the down product; the logits the
+    /// head's 4096; and it is a family the description is the whole of.
+    #[test]
+    fn the_random_apertus_lowers_with_every_tensor_named() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/apertus_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).flat_map(|n| n.split('|')).filter(|n| !n.is_empty()).map(str::to_string).collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.vocab, d.mats[d.embed].rows, d.mats[d.lm].rows), (4, 4096, 4608, 4096));
+        for (l, ops) in d.layers.iter().enumerate() {
+            let numbers =
+                ops.iter().find_map(|o| if let Op::Xielu { inter: 1024, numbers } = o { Some(*numbers) } else { None }).unwrap_or_else(|| panic!("{l}"));
+            let p = format!("model.language_model.layers.{l}.mlp.act_fn.");
+            assert_eq!(d.small[numbers], ["alpha_p", "alpha_n", "beta", "eps"].map(|x| format!("{p}{x}")).join("|"));
+            assert!(d.forms.contains(&(numbers, super::super::SmallForm::Joined)), "{l}");
+        }
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
     /// Kolibri-1's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense
     /// lowering names every one of them, a matrix's member, a small tensor or its blocks of experts'; a ring a layer, the first and third a window of 8 with
     /// the rotary and the others over the whole context with no positions; each part between two norms (`Op::AddNorm` after each, the last one's next norm
