@@ -398,6 +398,7 @@ pub(super) fn row_wise(op: &Op) -> bool {
             | Op::GeluMul { .. }
             | Op::Norm { .. }
             | Op::RmsNorm { .. }
+            | Op::LayerNorm { .. }
             | Op::NormAdd { .. }
             | Op::GatedNorm { .. }
             | Op::GateUpSilu { .. }

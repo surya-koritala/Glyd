@@ -203,6 +203,15 @@ pub enum Op {
         weight: NormW,
         eps: f32,
     },
+    /// The LayerNorm kind (`Norm` of `NormKind::Layer`): y = bf16((x - mean) / sqrt(var + eps) w + b), the row's mean and its biased variance fp32, one rounding
+    /// (kernels/mla.cu `layernorm_wide`, any width); `b` the bias, a small tensor of zeros where the norm has none (`SmallForm::Zeros`: Cohere's).
+    LayerNorm {
+        x: Slot,
+        w: usize,
+        b: usize,
+        y: Slot,
+        eps: f32,
+    },
     /// The pre-norm residual: x += y, h = bf16(rmsnorm(x) w), times (1 + w) where `plus1` (Qwen3.5's).
     NormAdd {
         y: Slot,
@@ -835,6 +844,8 @@ pub struct Opts {
 pub enum SmallForm {
     /// `n` ones, no tensor read (a weightless norm's weight).
     Ones(usize),
+    /// `n` zeros, bf16, no tensor read (a LayerNorm's bias where it has none: `Op::LayerNorm`).
+    Zeros(usize),
     /// `n` times the value, fp32, no tensor read (a scaled residual's two factors as a gated residual's: `Op::GatedResidual` of 1 and the scale).
     Const(f32, usize),
     /// 1 + w (a centered norm's factors, as transformers adds them: `muse::plus_one`).
@@ -1336,6 +1347,7 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
     };
     let v = match f {
         SmallForm::Ones(n) => vec![1.0; n],
+        SmallForm::Zeros(n) => vec![0.0; n],
         SmallForm::Const(c, n) => vec![c; n],
         SmallForm::PlusOne => crate::muse::plus_one(&vals()?),
         SmallForm::GateAlpha(t) => crate::runtime::reference::residual_gate(&vals()?, t).0,
@@ -3338,6 +3350,12 @@ impl Dyn {
                     NormW::Input => self.kres.rms_in(s, x, w, y, nu, k, eps)?,
                     NormW::Rounded => launch!(self.km.rms2_512, [nu, 1, 1], [512, 1, 1], s; x, k, w, y, k, k, eps)?,
                 }
+                self.mark("norms")
+            }
+            Op::LayerNorm { x, w, b, y, eps } => {
+                // (the slot's own width)
+                let k = p.d.width(x) as i32;
+                launch!(self.km.layernorm_wide, [nu, 1, 1], [256, 1, 1], s; p.slot(x), k, p.small[w].ptr, p.small[b].ptr, p.slot(y), k, k, eps)?;
                 self.mark("norms")
             }
             Op::NormAdd { y, w, plus1 } => {

@@ -333,6 +333,18 @@ pub mod part {
         ("norm_out", "post_ffn_norm.weight"),
     ];
 
+    // ---- Cohere2 MoE (Command A+): Hugging Face's names; a parallel block's feed-forward has no norm of its own (the dense ones: `MLP_BODY`)
+    /// A block of experts on the attention's normed input: the router, each expert's three matrices, and the shared experts (`num_shared_experts` of them,
+    /// one MLP of their widths together) under transformers' `shared_experts`.
+    pub const COHERE_MOE: Roles = &[
+        ("router", "mlp.gate.weight"),
+        ("experts_gate_up", "mlp.experts.{E}.gate_proj.weight|mlp.experts.{E}.up_proj.weight"),
+        ("experts_down", "mlp.experts.{E}.down_proj.weight"),
+        ("shared_gate", "mlp.shared_experts.gate_proj.weight"),
+        ("shared_up", "mlp.shared_experts.up_proj.weight"),
+        ("shared_down", "mlp.shared_experts.down_proj.weight"),
+    ];
+
     // ---- MiMo V2: the query, key and value products one matrix, a sink a head where a layer sort has them, a tensor an expert's matrix
     /// Attention with its three products fused (`attention_projection_layout` "fused_qkv"): `qkv` is cut into the kind's `q`, `k` and `v` by the builder
     /// (`describe::mimo_v2`: the matrix holds them a shard at a time, not q then k then v).

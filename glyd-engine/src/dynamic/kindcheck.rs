@@ -241,6 +241,7 @@ fn residual_label(b: Option<&Block>) -> String {
         Residual::Streams(s) => format!("mHC over {} streams", s.streams),
         Residual::GatedStreams(g) => format!("gated residuals over {} streams", g.streams),
         Residual::DepthMix(_) => "depth mix".into(),
+        Residual::Parallel => "add, the next block on this one's normed input: a parallel block".into(),
     };
     format!("residual ({rule}) and the {norm} norm{}", if b.norm_out.is_some() { ", with the block's post-norm" } else { "" })
 }
@@ -280,12 +281,14 @@ impl Rng {
 }
 
 /// A token's residual on the reference: its stream(s), or the depth mix's state; the mHC weights its block's `pre` gave its `post`; and with lagged mHC
-/// (`StreamsP::lagged`) the weights the next block's input is weighed by (the block before's own).
+/// (`StreamsP::lagged`) the weights the next block's input is weighed by (the block before's own); after a parallel block's input (`Residual::Parallel`), that
+/// normed input, which the next block reads.
 struct Row {
     x: Vec<f32>,
     depth: Option<Depth>,
     hc: Option<Hc>,
     lag: Option<Vec<f32>>,
+    normed: Option<Vec<f32>>,
 }
 
 impl Dyn {
@@ -579,16 +582,21 @@ fn pass(
         let x = x0[t * sw..][..sw].to_vec();
         let dp = depth.then(|| Depth { sources: (0..nb).map(|j| blk[t * bw + j * d..][..d].to_vec()).collect(), partial: Some(x.clone()) });
         let lw = lag.as_ref().map(|w| w[t * 4..][..4].to_vec());
-        rows.push(Row { x, depth: dp, hc: None, lag: lw });
+        rows.push(Row { x, depth: dp, hc: None, lag: lw, normed: None });
     }
     let mut got: Got = Vec::new();
     let mut put = |at: String, kind: String, class: Class, v: f32, near: Vec<String>, apart: Vec<String>| got.push((at, kind, class, v, near, apart));
-    // the reference's input to block b (or the final norm's, b = None), from each row's residual: H as the reference makes it
+    // the reference's input to block b (or the final norm's, b = None), from each row's residual: H as the reference makes it (after a parallel block, the
+    // normed input that block's norm made of the residual before its add, which the reference's model hands on: `RefModel::forward_seen`)
     let pre = |m: &RefModel, rows: &mut Vec<Row>, b: Option<usize>| -> Result<Vec<f32>> {
         let mut h = Vec::with_capacity(n * d);
         for r in rows.iter_mut() {
             match b {
                 None => h.extend(m.final_h_with(&r.x, r.depth.as_ref(), r.lag.as_deref().unwrap_or(&[]))?),
+                Some(b) if b > 0 && m.layers[b - 1].block.residual == Residual::Parallel => {
+                    let held = r.normed.take().ok_or_else(|| Error(format!("block {b}: after a parallel block, with no normed input of it")))?;
+                    h.extend(m.layers[b].norm_in(&held));
+                }
                 Some(b) => {
                     let blk = &m.layers[b];
                     let input = match (&blk.block.residual, r.depth.as_mut()) {
@@ -606,7 +614,11 @@ fn pass(
                             input
                         }
                     };
-                    h.extend(blk.norm_in(&input));
+                    let normed = blk.norm_in(&input);
+                    if blk.block.residual == Residual::Parallel {
+                        r.normed = Some(normed.clone());
+                    }
+                    h.extend(normed);
                 }
             }
         }
@@ -658,7 +670,7 @@ fn pass(
             }
             let x: Vec<f32> = (0..sw / d).flat_map(|_| row.iter().copied()).collect();
             let dp = depth.then(|| Depth { sources: Vec::new(), partial: Some(row.clone()) });
-            er.push(Row { x, depth: dp, hc: None, lag: lag.as_ref().map(|w| w[t * 4..][..4].to_vec()) });
+            er.push(Row { x, depth: dp, hc: None, lag: lag.as_ref().map(|w| w[t * 4..][..4].to_vec()), normed: None });
         }
         reset(&vec![0.0; n * sw], &vec![0.0; blk.len()])?;
         seam.run(dy, Piece::Embed, None, n, at, tok)?;
@@ -1089,7 +1101,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 36] = [
+    const ALL: [&str; 38] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1102,6 +1114,8 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "lfm3",
         "muse-glimmer",
         "flint",
+        "cohere2-moe",
+        "north",
         "kolibri",
         "apertus",
         "mimo",

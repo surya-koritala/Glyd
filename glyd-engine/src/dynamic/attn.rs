@@ -117,12 +117,26 @@ pub enum QkNorm {
 }
 
 /// The rotary of a layer: rotary table `table` (bf16 cos and sin [positions, pairs]), the pairs (i, i + span / 2) of a head's first `span` dims, the first
-/// `pairs` of them turned.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// `pairs` of them turned; with `inter`, the pairs (2i, 2i + 1) (`kinds::RopeStyle::Interleaved`: GPT-J's, Cohere's), at the same angles.
+#[derive(Clone, Copy, PartialEq)]
 pub struct RopeAt {
     pub table: usize,
     pub span: usize,
     pub pairs: usize,
+    pub inter: bool,
+}
+
+/// The derived form, with `inter` said only where it is set: the other attentions' operations read as they did before the field (a lowering's digest is of
+/// this text: `lower_comp`'s).
+impl std::fmt::Debug for RopeAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("RopeAt");
+        s.field("table", &self.table).field("span", &self.span).field("pairs", &self.pairs);
+        if self.inter {
+            s.field("inter", &self.inter);
+        }
+        s.finish()
+    }
 }
 
 /// An output gate o = norm(o) sigmoid(g): head h's gate values at column `off` + h `step` of the projection's rows; the head's weightless norm first where `norm`.
@@ -252,10 +266,10 @@ impl AttnOp {
         }
         let rope = match (&a.rope, table) {
             (None, _) => None,
-            (Some(r), Some(table)) if r.style == kinds::RopeStyle::Half && r.dim <= d && r.freqs <= r.dim / 2 => {
-                Some(RopeAt { table, span: r.dim, pairs: r.freqs })
+            (Some(r), Some(table)) if r.dim <= d && r.freqs <= r.dim / 2 => {
+                Some(RopeAt { table, span: r.dim, pairs: r.freqs, inter: r.style == kinds::RopeStyle::Interleaved })
             }
-            (Some(r), t) => return err(format!("a rotary of {r:?} (table {t:?}): the kernels turn pairs (i, i + dim / 2) of a table's")),
+            (Some(r), t) => return err(format!("a rotary of {r:?} (table {t:?}): the kernels turn the pairs of a table's within a head")),
         };
         use kinds::AttnRounding::*;
         let (round, sbf16, prescale) = match a.rounding {
@@ -401,6 +415,7 @@ impl AttnOp {
             v_norm: self.v_norm as i32,
             span: self.rope.map_or(0, |r| r.span as i32),
             pairs: self.rope.map_or(0, |r| r.pairs as i32),
+            inter: self.rope.is_some_and(|r| r.inter) as i32,
             n: n as i32,
             nq: self.nq as i32,
             nk: self.nk as i32,
@@ -525,6 +540,8 @@ pub(crate) struct AttnArgs {
     pub softcap: f32,
     /// The values' factor as the cache takes them (`AttnOp::v_scale`); 0 or 1: none.
     pub v_scale: f32,
+    /// The rotary turns the pairs (2i, 2i + 1) (`RopeAt::inter`); 0: (i, i + span / 2).
+    pub inter: i32,
 }
 
 /// kernels/attn.cu's kernels, each by its type (`crate::kt`).
@@ -1383,7 +1400,7 @@ mod tests {
         assert_eq!((q.q_step, q.k_off, q.v_off, q.stride), (512, 8 * 512, Some(8 * 512 + 2 * 256), 8 * 512 + 4 * 256));
         assert_eq!(q.gate, Some(GateAt { off: 256, step: 512, norm: false, head: false }));
         assert_eq!(q.norm, QkNorm::Plus1 { q: 2, k: 3 });
-        assert_eq!(q.rope, Some(RopeAt { table: 0, span: 64, pairs: 32 }));
+        assert_eq!(q.rope, Some(RopeAt { table: 0, span: 64, pairs: 32, inter: false }));
         let m = AttnOp::of(&Attn { rounding: AttnRounding::Sdpa, ..kind(64, Some(GateFrom::Own)) }, Slot::Mix, 0, Some(0), Some((2, 3))).unwrap();
         assert_eq!((m.q_step, m.k_off, m.v_off, m.stride), (64, 8 * 64, Some(10 * 64), 20 * 64));
         assert_eq!(m.gate, Some(GateAt { off: 12 * 64, step: 64, norm: false, head: false }));
@@ -1469,7 +1486,8 @@ mod tests {
     /// kernels/attn.cu's AttnArgs: 16 pointers, a long long, an unsigned long long and a pointer more, 26 ints, 6 floats, no padding.
     #[test]
     fn the_arguments_are_the_kernels_struct() {
-        assert_eq!(std::mem::size_of::<AttnArgs>(), 19 * 8 + 32 * 4);
+        // (the rotary's pairing after the values' factor, then the struct's padding to its pointers' 8 bytes)
+        assert_eq!((std::mem::offset_of!(AttnArgs, inter), std::mem::size_of::<AttnArgs>()), (19 * 8 + 32 * 4, 19 * 8 + 34 * 4));
         assert_eq!(
             (
                 std::mem::offset_of!(AttnArgs, gnorm),
@@ -1512,5 +1530,6 @@ mod tests {
         let at = |n: &str| body.find(n).unwrap_or_else(|| panic!("{n}"));
         assert!(at("unsigned long long rax;") < at("const unsigned* pick;") && at("const unsigned* pick;") < at("int d, stride, q_step, k_off, v_off;"));
         assert!(at("int shards;") < at("int pblock, pwords;") && at("int pblock, pwords;") < at("int round, sbf16, S;"));
+        assert!(at("float v_scale;") < at("int inter;"));
     }
 }

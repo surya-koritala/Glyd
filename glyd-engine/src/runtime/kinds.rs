@@ -1,5 +1,6 @@
 //! Layer kinds as data (`docs/design/runtime.md` §3). A model description is a list of blocks; a block is a pre-norm, a body (a mixer
-//! or a feed-forward), an optional post-norm and a residual rule. Every family-specific part is a kind with parameters, not a pipeline.
+//! or a feed-forward), an optional post-norm and a residual rule. Every family-specific part is a kind with parameters, not a pipeline. A parallel block
+//! (attention and the feed-forward on one normed input, both outputs added in one step) is two blocks, the mixer's of the rule `Residual::Parallel`.
 //!
 //! Weights are named by their role in the kind (`q`, `k`, `o`, `conv`, ...), not by the checkpoint's names; the description builder
 //! (R3a) maps one to the other. Each kind's roles and shapes are listed on its type. A product role `x` may also be given as a
@@ -70,6 +71,10 @@ impl Norm {
     }
     pub const fn rms_bare(eps: f32) -> Norm {
         Norm { kind: NormKind::Rms, weight: NormWeight::None, eps, rounding: Rounding::F32 }
+    }
+    /// No norm and no weight: the value as it is (the block after a parallel block's, `Residual::Parallel`).
+    pub const fn identity() -> Norm {
+        Norm { kind: NormKind::Identity, weight: NormWeight::None, eps: 0.0, rounding: Rounding::F32 }
     }
 }
 
@@ -845,6 +850,10 @@ pub enum RouterScore {
     Sigmoid,
     /// sqrt(softplus(x)) (DeepSeek-V4)
     SqrtSoftplus,
+    /// The top k of the raw logits chosen, each chosen expert's weight the softmax over those k logits alone (Cohere2 MoE's `expert_selection_fn`
+    /// "softmax": `torch.topk` of the logits, then `softmax` of the k). The softmax over every expert divided by the chosen ones' sum is the same function,
+    /// rounded otherwise. No choice bias; `renorm` divides the weights, which sum to 1 already, by their sum again.
+    SoftmaxChosen,
 }
 
 /// How a MoE layer picks a token's experts and weighs them. Roles `router` [experts, hidden] ([routers experts, hidden] with several routers, each
@@ -936,7 +945,7 @@ pub struct Latent {
 /// A mixture of experts. Roles: the router's; `experts_gate_up` [experts, 2 inter, in] (or `experts_up` [experts, inter, in] when the
 /// expert MLP is not gated), `experts_down` [experts, out, inter]; the shared expert's `shared_*`; with `shared_gate`, `shared_router`
 /// [1, hidden] (the shared output times sigmoid of it: Qwen3.5/3.8 MoE, Ibis).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Moe {
     pub router: Router,
     pub experts: usize,
@@ -944,6 +953,23 @@ pub struct Moe {
     pub shared: Option<Mlp>,
     pub shared_gate: bool,
     pub latent: Option<Latent>,
+    /// The routed experts' sum and the shared expert's output averaged, (routed + shared) / 2, where they are otherwise added (Cohere2 MoE's
+    /// `shared_expert_combination_strategy` "average"). Only with a shared expert.
+    pub shared_average: bool,
+}
+
+/// The derived form, with `shared_average` said only where it is set: the other blocks of experts' descriptions read as they did before the field (the
+/// digests of tests/fixtures/descriptions.json are of this text).
+impl std::fmt::Debug for Moe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("Moe");
+        s.field("router", &self.router).field("experts", &self.experts).field("expert", &self.expert).field("shared", &self.shared);
+        s.field("shared_gate", &self.shared_gate).field("latent", &self.latent);
+        if self.shared_average {
+            s.field("shared_average", &self.shared_average);
+        }
+        s.finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1221,13 +1247,24 @@ pub enum Residual {
     DepthMix(DepthMixP),
     /// x = (x + o) s with the scalar of role `res_scale` [1]: gemma-4's per-layer scalar after the feed-forward block.
     AddThenScale,
+    /// The parallel block (Cohere's: Command A+'s and North's): this block's body and the next block's both read the input this block's norm makes of the
+    /// residual as it was before either of them, and the residual adds both outputs, this block's first, x + o + o' (transformers' `residual +
+    /// hidden_states_attention + hidden_states_mlp`, summed left to right). The next block has no norm of its own: its `norm_in` is `Norm::identity` (no
+    /// role) and it takes this block's normed input as it is; its rule is the plain add. A mixer's block, the next a feed-forward's; no norm after either.
+    Parallel,
 }
 
 impl Residual {
+    /// The refusal of a parallel block (`Residual::Parallel`) by a lowering that does not run one: the CPU reference computes it, and the executor runs it in a
+    /// model of plain residuals, one attention and one feed-forward a layer (`dynamic::lower::dense`).
+    pub const PARALLEL_NOT_RUN: &'static str =
+        "a parallel block (attention and the feed-forward on one normed input, both added in one step) outside a model of \
+                                                 plain residuals of one attention and one feed-forward a layer, which the executor does not run yet";
+
     /// The roles the residual reads around its block's body (the block's norms `norm_in` and `norm_out` beside them).
     pub fn roles(&self) -> &'static [&'static str] {
         match self {
-            Residual::Add | Residual::AddScaled(_) => &[],
+            Residual::Add | Residual::AddScaled(_) | Residual::Parallel => &[],
             Residual::Gated(_) => &["res_gate"],
             Residual::Streams(_) => &["hc_fn", "hc_base", "hc_scale"],
             Residual::GatedStreams(_) => &["mix_down", "mix_up", "inject"],

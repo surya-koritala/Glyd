@@ -77,6 +77,13 @@ pub enum Family {
     /// Cosmos3-Edge is one, by its wrapper's model type (`cosmos3_edge`), its text model alone: an MLP of relu(x)^2 with no gate and the M-RoPE of a text,
     /// the plain rotary at a token's one position (a prompt with an image is refused: no tower is described); its checkpoint is in the shards its root
     /// index names in folders of the repo, which the reader follows and of which a download takes those holding a tensor the description reads. Its
+    /// SigLIP-2 vision encoder and its diffusion generator are left by name.
+    /// Command A+ (Cohere2 MoE, `cohere2_moe`) is one: each layer a parallel block (attention and the feed-forward on one normed input, both added in one
+    /// step), its rotary's pairs interleaved, on the sliding layers and the dense prefix, none on the other full ones; the experts weighed by the softmax
+    /// of the chosen logits or by their sigmoids, a shared expert averaged with them or added.
+    /// North (`cohere_compass`) is one, by its wrapper's model type, its text model alone: Cohere2's parallel blocks on LayerNorms with no bias, the rotary
+    /// a layer type's own (M-RoPE, the plain rotary at a text token's one position) or none; its vision tower and the deepstack features it adds to the
+    /// text are left by name, and a prompt with an image is refused (no tower is described).
     /// SigLIP-2 vision encoder and its diffusion generator are left by name. Kolibri-1 is one: Qwen3-style attention windowed with the rotary or over the
     /// whole context with none, each part between two norms, and experts chosen by their logits plus a choice bias and weighed by their sigmoid scores,
     /// beside a shared expert added in full; as released its products and experts are FP8 with fp32 scales a block, dequantised to bf16 as they are read.

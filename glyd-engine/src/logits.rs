@@ -2247,6 +2247,36 @@ pub fn flint_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/flint_tiny_manifest.json"), out, seed, true, "Flint model")
 }
 
+/// Command A+'s small model, Cohere2 MoE's layout (four layers 512 wide, each a parallel block: one RMS norm, the attention and the feed-forward on its
+/// output, both added; 4 query and 2 key-value heads of 128, no biases, the rotary's pairs interleaved at base 50,000; the first layer full and turned (the
+/// dense prefix's), the middle two windowed to 9 positions with their own and turned, the last full with no positions; the first feed-forward the gated MLP
+/// of 1024, the others 8 experts of 128 weighed by the softmax over the best 2 logits alone, beside a shared expert of 128 averaged with them; the head the
+/// embedding, its logits times 0.5; a vocabulary of 4096). The release's router (sigmoid scores, no shared expert) is a form other cases hold; this one holds
+/// the family's other two, the class's defaults. The family's case, no release's. Its seed is `COHERE2_MOE_SEED`.
+pub fn cohere2_moe_random(out: &Path) -> Result<()> {
+    cohere2_moe_draw(out, COHERE2_MOE_SEED)
+}
+
+/// The seed of `cohere2_moe_random`'s draw.
+pub const COHERE2_MOE_SEED: u64 = 0x2026_1129_0000_0227;
+
+/// `cohere2_moe_random` drawn from `seed` (not 0).
+pub fn cohere2_moe_draw(out: &Path, seed: u64) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/cohere2_moe_tiny_manifest.json"), out, seed, true, "Cohere2 MoE model")
+}
+
+/// North's small model, its text model alone (four layers 512 wide, each a parallel block: one LayerNorm with no bias, the attention and the gated MLP of
+/// 1024 on its output, both added; 4 query and 2 key-value heads of 128, no biases; the first three layers windowed to 8 positions with their own and turned
+/// by M-RoPE of sections 24, 20 and 20 at base 50,000, which a text's tokens turn by as the plain rotary, pairs (i, i + 64); the last full with no positions;
+/// the head the embedding, its logits times 0.25; a vocabulary of 4096). Its config is the release's wrapper with a vision tower's keys (a small one's), whose
+/// tensors it has none of: the description leaves the tower, and the model reads no images. The family's case, no release's.
+pub fn north_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/north_tiny_manifest.json"), out, NORTH_SEED, true, "North model")
+}
+
+/// The seed of `north_random`'s draw.
+pub const NORTH_SEED: u64 = 0x2026_1129_0000_0300;
+
 /// Apertus 1.5's small model, in its wrapper (four layers 512 wide, an embedding of 4608 rows and a head of the first 4096, its own; 4 query and 2
 /// key-value heads of 128, the queries and keys normed with a weight, the release's llama3 rotary; the MLP up, xIELU, down, its four numbers each layer's
 /// own): the family's case, no release's. Its tokenizers' configs are the wrapper's, their tensors none.
@@ -2270,7 +2300,6 @@ pub const KOLIBRI_SEED: u64 = 0x2026_1130_0000_0116;
 pub fn kolibri_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/kolibri_tiny_manifest.json"), out, seed, true, "Kolibri-1 model")
 }
-
 /// MiMo's small model (four layers 512 wide, a vocabulary of 4096, the head its own matrix; queries and keys of 192 with their first 64 channels turned,
 /// values of 128 times 0.707, the three products one matrix stored in 2 shards: the first and last layers attend over the whole context, 8 query heads over
 /// 2, the rotary's base 1e7; the middle two slide over 8 positions and the query's own, 8 over 4, a sink a head, base 1e4; the first layer's feed-forward a
@@ -3085,7 +3114,7 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             // (a convolution's taps a channel: a linear attention's, Mamba-2's, the gated short convolution's)
             (0..n).map(|_| (gauss(&mut u01) * 0.4) as f32).collect()
         } else if on_grid && shape.len() == 3 && (name.contains("experts.gate_up_proj") || name.contains("experts.down_proj")) {
-            // (the experts stacked, [experts, rows, cols]: not a shared expert's matrix, `shared_experts.down_proj`, whose name holds the same words)
+            // (experts stacked in one tensor; a shared expert's matrix under `shared_experts.`, Cohere's, is a matrix of its own)
             (0..shape[0]).flat_map(|_| grid(shape[1] as usize, shape[2] as usize, &mut u01, &mut gauss)).collect()
         } else if on_grid && name.contains("shared_expert.") {
             grid(shape[0] as usize, shape[1] as usize, &mut u01, &mut gauss)
@@ -3475,6 +3504,27 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             // (its routers take 2 experts of 8 by their logits plus a bias: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "cohere2-moe",
+            family: "Command A+ (Cohere2 MoE: parallel blocks, the rotary's pairs interleaved, experts by the softmax of the chosen logits beside an averaged shared expert)",
+            weights: Weights::Random(cohere2_moe_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by their logits: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "north",
+            family: "North's text model (Cohere2's parallel blocks on LayerNorms with no bias, M-RoPE turned as a text's one position on windowed layers, no positions on full ones)",
+            weights: Weights::Random(north_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
             also: None,
         },
         Case {
@@ -4731,11 +4781,18 @@ fn git_sha() -> String {
 /// `logitsrecord CASE --from cpu|engine --out FILE|DIR [--level L] [--bound bits|kl:MEAN:MAX:TOP1] [--note TEXT] [--scratch DIR]`: a fixture from the CPU reference of src/*_ref.rs, or from this engine
 /// (a release's own, where the family has no reference: say so in --note). The levels the fixture bounds: --bound gives the first's (the lossless one), `--levels kestrel=kl:1e-3:5e-3:0.9,...` more.
 /// The engine's is a pin of this GPU's kernel set (`pin_key`); --out DIR names the file `fixture_name` (CASE.KEY.json.gz, CASE.KEY.LEVEL.json.gz past penguin).
+/// A case's random model is drawn anew for the record, in --scratch DIR too (its case's folder made again), never taken from an earlier draw.
 pub fn record(a: &crate::args::Args) -> Result<()> {
     let c = find_case(a.need(1, "CASE")?)?;
     let from = a.flag("from").unwrap_or("engine");
     let scratch = Scratch::new(a)?;
     let dir = model_dir(&c, &scratch.dir)?;
+    // (a random model drawn anew where the scratch directory is one given, which may hold an earlier draw of the case: a fixture is of the weights the case's
+    // generator draws now, its seed as it is today, not of a draw left there by a run before a seed changed)
+    if let (Weights::Random(make), false) = (&c.weights, scratch.own) {
+        io(std::fs::remove_dir_all(&dir))?;
+        make(&dir)?;
+    }
     let (prompt, decode, long) = match a.flag("tokens") {
         Some(f) => {
             let v: Value = serde_json::from_str(&io(std::fs::read_to_string(f))?).map_err(|e| Error(format!("{f}: {e}")))?;
@@ -4998,6 +5055,37 @@ mod tests {
         // (judged with every position a candidate, as before: the row at 0 that picks none of its window is NaN from the reference's choice)
         let blind = row(0, Vec::new(), 0);
         assert!(pick_on(&ix, &blind, &w).margin_between(&blind.picks).is_nan());
+    }
+
+    /// Command A+'s case is held on its routers' choices, and its draw does not lean on that: on every row its fixture holds (the prompt's last token, each
+    /// decode token, the long prompt's last) each of its three blocks of experts' gap between the last expert chosen and the first left out is past
+    /// `kindcheck::NEAR` of the largest logit; and on those choices the reference with the storage roundings (`noise_floor`) is within a tenth of the bound
+    /// of the reference without them. The seed is the one of 48 tried (0x2026_1129_0000_0200 and the 47 after it) whose least gap on those rows is past it,
+    /// 2.05e-2; the others' were 2.9e-5 to 1.8e-2.
+    #[test]
+    fn cohere2_moes_draw_is_far_from_a_tie_on_the_rows_it_holds() {
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/cohere2-moe.json.gz")).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-cohere2-moe-margin-{}", std::process::id()));
+        cohere2_moe_random(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        let tenth = Bound::Kl { mean: 1e-5, max: 2.5e-5, top1: 0.85 };
+        let floor = noise_floor(&dir, &fx, true, &tenth).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let held = fx.prompt.len() + fx.decode.len();
+        assert_eq!(base.routed.len(), 3);
+        let mut least = f32::INFINITY;
+        for (l, r) in base.routed.iter().enumerate() {
+            assert_eq!(r.len(), held + fx.long.len(), "block {l}");
+            for i in (fx.prompt.len() - 1..held).chain([r.len() - 1]) {
+                assert!(r[i].gap > crate::dynamic::kindcheck::NEAR, "block {l}, token {i}: a gap of {:.2e}", r[i].gap);
+                least = least.min(r[i].gap);
+            }
+        }
+        println!(
+            "cohere2-moe: the least gap on a row it holds {least:.2e}; on its choices, noise floor KL mean {:.2e} max {:.2e}, best token {}/{}",
+            floor.mean_kl, floor.max_kl, floor.top1.0, floor.top1.1
+        );
+        assert!(floor.ok, "{:?}", floor.notes);
     }
 
     /// Flint's case is held on its routers' choices, and its draw does not lean on that: on every row its fixture holds (the prompt's last token, each
@@ -7107,6 +7195,7 @@ mod tests {
             expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
             shared: None,
             shared_gate: false,
+            shared_average: false,
             latent: None,
         };
         // (a router of 2 experts on inputs of 2: the logits are the input's two values)
@@ -7196,7 +7285,8 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "kolibri" | "apertus" | "mimo" | "mimo-released" | "minimax"
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "mimo"
+        | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
         }
@@ -7290,6 +7380,8 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "lfm3" => lfm3_random(dir),
         "muse-glimmer" => muse_glimmer_random(dir),
         "flint" => flint_random(dir),
+        "cohere2-moe" => cohere2_moe_random(dir),
+        "north" => north_random(dir),
         "kolibri" => kolibri_random(dir),
         "apertus" => apertus_random(dir),
         "mimo" => mimo_random(dir),

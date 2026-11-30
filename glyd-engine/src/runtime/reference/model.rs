@@ -301,6 +301,8 @@ impl RefModel {
         let mut depth: Vec<Depth> = x.chunks(n * d).map(|r| Depth { sources: Vec::new(), partial: Some(r[..d].to_vec()) }).collect();
         // (lagged mHC: each token's input weights from the last lagged block; one-hot on stream 0 before the first)
         let mut lag: Vec<Vec<f32>> = vec![(0..n).map(|j| (j == 0) as u32 as f32).collect(); tokens.len()];
+        // (a parallel block's normed input, each token's, which the next block reads: `Residual::Parallel`)
+        let mut parallel: Option<Vec<Vec<f32>>> = None;
         for b in 0..self.layers.len() {
             seen(&mut x);
             if let Some(SeqState::Mla(c)) = self.layers[b].seqs.get_mut(&0) {
@@ -321,6 +323,31 @@ impl RefModel {
                     let input = &ple[t][pl.layer * ple_dim..][..ple_dim];
                     let o = l.norm_out(super::ffn::per_layer(&pl, &l.p, xt, input)?);
                     l.post(xt, &o, None)?;
+                }
+                continue;
+            }
+            // (a parallel block: each token's input normed by its norm, its body's output added at once, the normed input kept for the next block; that
+            // block's input is it, its own norm the identity: both bodies read the residual as it was before either, and x + o + o' is summed left to right)
+            if l.block.residual == Residual::Parallel || parallel.is_some() {
+                if n != 1 || parallel.is_some() == (l.block.residual == Residual::Parallel) || (parallel.is_some() && l.block.residual != Residual::Add) {
+                    return err(format!("block {b}: a parallel block on one residual stream, before a block of the plain add that reads its normed input"));
+                }
+                let held = parallel.take();
+                let mut normed = Vec::with_capacity(tokens.len());
+                for (t, xt) in x.chunks_mut(d).enumerate() {
+                    let h = match &held {
+                        Some(h) => l.norm_in(&h[t]),
+                        None => l.norm_in(xt),
+                    };
+                    let o = l.body_with(store, seqs[t], pos[t], tokens[t], &h)?;
+                    let o = l.norm_out(o);
+                    l.post(xt, &o, None)?;
+                    normed.push(h);
+                }
+                if held.is_none() {
+                    parallel = Some(normed);
+                } else if let Some(r) = self.record.as_mut() {
+                    r.push(x.clone());
                 }
                 continue;
             }
@@ -349,6 +376,9 @@ impl RefModel {
                 let o = l.output(seqs[t], pos[t], tokens[t], &input)?;
                 dt.add(&o);
             }
+        }
+        if parallel.is_some() {
+            return err("the last block is a parallel block, whose normed input no block after it reads");
         }
         seen(&mut x);
         let mut out = Vec::with_capacity(tokens.len());
@@ -635,6 +665,106 @@ mod tests {
         let w = [0.4f32, 0.3, 0.2, 0.1];
         let folded: Vec<f32> = (0..D).map(|i| bf16((0..N).map(|j| w[j] * x[j * D + i]).sum::<f32>())).collect();
         assert_eq!(m.final_h_with(&x, None, &w).unwrap(), norm(&m.desc.final_norm, &folded, Some(&m.final_norm), None));
+    }
+
+    /// Two layers of attention and a gated MLP, as parallel blocks (`parallel`: the attention's block of `Residual::Parallel`, the MLP's of no norm of its
+    /// own) or one block after another (the MLP's own norm, of the attention's weight, of the residual after the attention's add).
+    fn parallel_model(parallel: bool) -> RefModel {
+        use crate::runtime::kinds::{Attn, AttnRounding, Mixer, Rope};
+        let attn = Attn {
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 4,
+            v_head_dim: 4,
+            window: None,
+            sinks: false,
+            rope: Some(Rope::plain(1e4, 4)),
+            q_norm: None,
+            k_norm: None,
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: 0.5,
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+        };
+        let mut layers = Vec::new();
+        for k in 0..2 {
+            let mut p = Params::new();
+            for (role, shape) in [("q", [8, D]), ("k", [4, D]), ("v", [4, D]), ("o", [D, 8])] {
+                p.put(role, &shape, fill(&format!("par{k}.{role}"), shape[0] * shape[1], -0.5, 0.5));
+            }
+            let w = fill(&format!("par{k}.norm"), D, 0.5, 1.5);
+            p.put("norm_in", &[D], w.clone());
+            let residual = if parallel { Residual::Parallel } else { Residual::Add };
+            layers.push(RefLayer::new(Block { norm_in: Norm::rms(1e-6), body: Body::Mixer(Mixer::Attention(attn.clone())), norm_out: None, residual }, D, p));
+            let mut f = Params::new();
+            for (role, shape) in [("gate", [12, D]), ("up", [12, D]), ("down", [D, 12])] {
+                f.put(role, &shape, fill(&format!("par{k}.{role}"), shape[0] * shape[1], -0.5, 0.5));
+            }
+            let norm = match parallel {
+                true => Norm::identity(),
+                false => {
+                    f.put("norm_in", &[D], w);
+                    Norm::rms(1e-6)
+                }
+            };
+            layers.push(RefLayer::new(Block { norm_in: norm, body: Body::Ffn(Ffn::Mlp(mlp())), norm_out: None, residual: Residual::Add }, D, f));
+        }
+        let desc = ModelDesc {
+            hidden: D,
+            vocab: 16,
+            embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+            blocks: layers.iter().map(|l| l.block.clone()).collect(),
+            final_norm: Norm::rms(1e-6),
+            head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+            mtp: Vec::new(),
+            vision: None,
+            rope: None,
+        };
+        RefModel {
+            desc,
+            embed: Held::new(vec![16, D], fill("par.embed", 16 * D, -1.0, 1.0)),
+            final_norm: fill("par.fn", D, 0.5, 1.5),
+            head: Some(Held::new(vec![16, D], fill("par.head", 16 * D, -0.5, 0.5))),
+            layers,
+            p: Params::new(),
+            record: None,
+        }
+    }
+
+    /// A parallel block (`Residual::Parallel`, Cohere's): the attention and the MLP both read the attention's norm of the residual as it was before either,
+    /// and the residual takes both outputs, the attention's first, x + a + f; by hand, token by token, against the model's logits over three tokens of two
+    /// layers, to the bit. The same blocks one after another (the MLP on its own norm of the residual after the attention's add) give other logits; a
+    /// parallel block last, whose normed input no block reads, is refused, and so is one run alone (`RefLayer::forward`).
+    #[test]
+    fn a_parallel_block_reads_one_normed_input_and_adds_both() {
+        let tokens = [3u32, 7, 1];
+        let got = parallel_model(true).forward(&tokens, 0).unwrap();
+        let mut hand = parallel_model(true);
+        let rms = Norm::rms(1e-6);
+        for (t, &id) in tokens.iter().enumerate() {
+            let mut x = hand.embed_row(id as usize);
+            for l in 0..2 {
+                let h = norm(&rms, &x, hand.layers[2 * l].p.opt("norm_in"), None);
+                let a = hand.layers[2 * l].body(0, t as u32, id, &h).unwrap();
+                let f = ffn::mlp(&mlp(), &hand.layers[2 * l + 1].p, "", &h).unwrap();
+                x.iter_mut().zip(a.iter().zip(&f)).for_each(|(x, (a, f))| *x = *x + a + f);
+            }
+            assert_eq!(got[t], matvec_w(hand.head_w(), D, &norm(&rms, &x, Some(&hand.final_norm), None)), "token {t}");
+        }
+        let one_after_another = parallel_model(false).forward(&tokens, 0).unwrap();
+        assert!(one_after_another.iter().zip(&got).all(|(a, b)| a != b));
+        let mut last = parallel_model(true);
+        last.layers.pop();
+        last.desc.blocks.pop();
+        assert!(last.forward(&tokens, 0).is_err());
+        // (and a parallel block alone, whose next block would read the residual after its add)
+        assert!(parallel_model(true).layers[0].forward(&[0], &[0], &[3], &mut vec![0.5; D]).is_err());
     }
 
     /// Lagged mHC (DeepSeek-V4.1): a block's input is the streams weighed by the previous block's own input weights, the first block's by

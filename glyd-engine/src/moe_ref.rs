@@ -31,6 +31,11 @@ pub fn scores(r: &Router, logits: &[f32]) -> Vec<f32> {
             let z: f32 = e.iter().sum();
             e.iter().map(|&x| x / z).collect()
         }
+        // (exp(l - max) undivided: the chosen ones' sum divides them, the softmax over the chosen logits, kernels/moe.cu MOE_CHOSEN)
+        Scoring::SoftmaxChosen => {
+            let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            l.iter().map(|&x| (x - m).exp()).collect()
+        }
     }
 }
 
@@ -38,11 +43,12 @@ pub fn scores(r: &Router, logits: &[f32]) -> Vec<f32> {
 /// the chosen expert and `r.scale`.
 pub fn route(r: &Router, logits: &[f32], bias: Option<&[f32]>, escale: Option<&[f32]>) -> (Vec<usize>, Vec<f32>) {
     let s = scores(r, logits);
-    // (the rank: the score plus the bias; with the bias on the logits (kernels/moe.cu MOE_LBIAS), the logit, rounded where the gate's are, plus the bias)
+    // (the rank: the score plus the bias where the scores are not a softmax; with the bias on the logits (kernels/moe.cu MOE_LBIAS), the logit, rounded
+    // where the gate's are, plus the bias)
     let mut rank: Vec<f32> = (0..s.len())
         .map(|e| match r.bias_on_logits {
             true => (if r.bf16_logits { bf16(logits[e]) } else { logits[e] }) + bias.map_or(0.0, |b| b[e]),
-            false if r.scoring != Scoring::Softmax => s[e] + bias.map_or(0.0, |b| b[e]),
+            false if !matches!(r.scoring, Scoring::Softmax | Scoring::SoftmaxChosen) => s[e] + bias.map_or(0.0, |b| b[e]),
             false => s[e],
         })
         .collect();
@@ -69,7 +75,8 @@ pub fn route(r: &Router, logits: &[f32], bias: Option<&[f32]>, escale: Option<&[
         .iter()
         .map(|&e| {
             let mut w = s[e];
-            if r.renorm {
+            // (a softmax over the chosen logits: divided by their sum whatever `renorm` says, as the kernel's flags make it)
+            if r.renorm || r.scoring == Scoring::SoftmaxChosen {
                 w /= tot + 1e-20;
             }
             if let Some(es) = escale {

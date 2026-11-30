@@ -164,7 +164,7 @@ pub(crate) fn attention(d: usize, nq: usize, nk: usize, rotary: usize, qk: (usiz
         window: 0,
         norm: QkNorm::Plus1 { q: qk.0, k: qk.1 },
         v_norm: false,
-        rope: Some(RopeAt { table: 0, span: rotary, pairs: rotary / 2 }),
+        rope: Some(RopeAt { table: 0, span: rotary, pairs: rotary / 2, inter: false }),
         q_scale: 1.0,
         scale: (d as f32).powf(-0.5),
         softcap: 0.0,

@@ -7,8 +7,9 @@
 //! route, run without its drafter), Hy4 Flash (`hy_v4_flash`: described, its layers lowered to the executor and its random model a case of the checks;
 //! its release Hunyuan's family of the dynamic route), Mistral Large (`mistral_large4_text`: a row of its own, its release read by the latent route's
 //! loader by the scales' names its description gives), MiniMax M3 (`minimax_m3_vl`: a family of described layers, its release read by the dense loader
-//! in its stored forms), Cosmos3-Edge (`cosmos3_edge`: a family of described layers, its text model alone, its checkpoint's shards in folders), and the
-//! Llama-style standard architectures (Llama, Mistral, Qwen2, Qwen3). Weight maps name the released tensors,
+//! in its stored forms), Cosmos3-Edge (`cosmos3_edge`: a family of described layers, its text model alone, its checkpoint's shards in folders), Command A+
+//! (`cohere2_moe`: a family of described layers, its layers parallel blocks), North (`cohere_compass`: a family of described layers, its text model alone,
+//! parallel blocks on LayerNorms), and the Llama-style standard architectures (Llama, Mistral, Qwen2, Qwen3). Weight maps name the released tensors,
 //! through the tables of their naming convention (`names`); a format detail such as Kimi-K3's MXFP4 experts (`.weight_packed` for
 //! `.weight`) is the loader's. The config comes parsed once (`config::ModelConfig`).
 //!
@@ -518,8 +519,8 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 
 /// The model types of the families whose description is the whole of them (`support::Family::Layers`): each has a builder here whose blocks the dense
 /// lowering takes, and nothing else of its own in the engine. A new family of that kind adds its builder and its model type to this list (a wrapper's
-/// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, Muse Glimmer's `muse_glimmer`, and Cosmos3-Edge's `cosmos3_edge`,
-/// whose checkpoint is the release's unified one).
+/// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, Muse Glimmer's `muse_glimmer`, Cosmos3-Edge's `cosmos3_edge`,
+/// whose checkpoint is the release's unified one, North's `cohere_compass` and Apertus 1.5's `apertus1p5`).
 pub const LAYERS: &[&str] = &[
     "domynedge",
     "granite_swa",
@@ -531,6 +532,8 @@ pub const LAYERS: &[&str] = &[
     "muse_glimmer",
     "flint",
     "cosmos3_edge",
+    "cohere2_moe",
+    "cohere_compass",
     "kolibri1",
     "apertus1p5",
 ];
@@ -626,6 +629,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "hy_v4_flash" => return hy4_flash(c),
         // (Cosmos3-Edge by its wrapper's type, its checkpoint the release's unified one: the text model's names have no prefix)
         "cosmos3_edge" => return cosmos3_edge(c),
+        // (North by its wrapper's type, its text model Cohere2's: `cohere_compass_text`)
+        "cohere_compass" => return cohere_compass(c),
         // (Apertus 1.5 by its wrapper's type, its text model's alone too)
         "apertus1p5" | "apertus1p5_text" => return apertus1p5(c),
         _ => {}
@@ -644,6 +649,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "aion_instruct" => layer_typed(tc, prefix, mt, tied_top, &AION),
         "lfm3" => lfm3(tc, prefix, mt, tied_top),
         "flint" => flint(tc, prefix, mt, tied_top),
+        "cohere2_moe" => cohere2_moe(tc, prefix, mt, tied_top),
         "kolibri1" => kolibri1(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "mimo_v2" => mimo_v2(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "glm_moe_dsa" | "glm5_next_text" | "glm5_next" => glm(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
@@ -1094,6 +1100,7 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         expert: gated(act),
         shared: None,
         shared_gate: false,
+        shared_average: false,
         latent: None,
     };
     let window = k.opt_usize("sliding_window")?.unwrap_or(f.window);
@@ -1292,6 +1299,7 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
         expert: gated(act),
         shared: Some(gated(act)),
         shared_gate: false,
+        shared_average: false,
         latent: None,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
@@ -1368,6 +1376,209 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
         blocks,
         final_norm: Norm::rms(eps),
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        mtp: Vec::new(),
+        vision: None,
+        rope: Some(rope),
+    };
+    let mut out = finish(&k, desc, &names::HF, prefix, roles, 0)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    out.shapes = shapes;
+    Ok(out)
+}
+
+/// Cohere2 MoE (`cohere2_moe`, Cohere2MoeForCausalLM: Command A+), as transformers' `Cohere2MoeConfig` and its modelling read it, held to vLLM's and SGLang's
+/// `cohere2_moe.py` where they read it otherwise:
+///  - each layer a parallel block (`Residual::Parallel`): one input norm, the attention and the feed-forward both on its output, both added to the residual;
+///    the norm RMS times its weight where `rms_norm_eps` is given, else Cohere's LayerNorm, times its weight and with no bias, at `layer_norm_eps`; the
+///    final norm so too. `use_parallel_block`, `use_gated_activation`, `use_qk_norm` and `use_parallel_embedding` (the release's own keys, which no reader
+///    reads) must say the form the readers build: true, true, false; the last is how a serving engine cuts its embedding, nothing of the model;
+///  - `num_attention_heads` query heads over `num_key_value_heads` (unsaid: as many) of `head_dim` (unsaid: 128), no biases (`attention_bias` false), no q
+///    or k norm, the scores scaled by 1 / sqrt(head_dim); the rotary of `rope_theta` (and `rope_scaling`) over the whole head, its pairs interleaved, (2i,
+///    2i + 1) (Cohere's `rotate_half`; `is_neox_style` false in the serving readers);
+///  - `layer_types` says a layer "sliding_attention" or "full_attention" (unsaid: the first `first_k_dense_replace` layers by `prefix_dense_sliding_window_pattern`,
+///    the rest by `sliding_window_pattern`, a layer full where its number plus one is a multiple of the pattern); a sliding layer turns by the rotary and sees
+///    `sliding_window` positions before its own, the window `sliding_window` + 1 with its own (the serving readers' window, [pos - window, pos], the
+///    training's by vLLM's word; transformers' mask sees `sliding_window` with its own); a full layer has no positions (NoPE), but for a layer of the dense
+///    prefix where `prefix_dense_sliding_window_pattern` is 1, which turns as a sliding one does (`force_rope`);
+///  - `mlp_layer_types` says a layer "dense" or "sparse" (unsaid: the first `first_k_dense_replace` dense): a dense layer the gated MLP of
+///    `prefix_dense_intermediate_size` (unsaid: `intermediate_size`), its activation `hidden_act`; a sparse one `num_experts` experts of `intermediate_size`
+///    (the gated MLP), the router's best `num_experts_per_tok` of the raw logits: weighed by the softmax over those alone (`expert_selection_fn` "softmax",
+///    `RouterScore::SoftmaxChosen`), or by their sigmoids, divided by their sum where `norm_topk_prob` (`expert_selection_fn` "sigmoid"); with
+///    `num_shared_experts` a shared MLP of `intermediate_size` x `num_shared_experts`, averaged with the routed sum (`shared_expert_combination_strategy`
+///    "average", `Moe::shared_average`) or added ("sum");
+///  - the logits times `logit_scale`; the head the embedding unless `tie_word_embeddings` says not.
+/// Refused by name where the readers read a config two ways: a dense layer after a sparse one (vLLM's rotary of the dense prefix counts the layers before the
+/// first sparse one, transformers' every dense layer), the softmax with `norm_topk_prob` false (transformers' softmax of the chosen whatever it says, vLLM's
+/// softmax over every expert unnormalised), and shared experts with no `shared_expert_combination_strategy` (transformers' class averages, vLLM's adds). The
+/// other defaults are the configuration class's. The checkpoint holds each expert's matrices on their own (the release's form).
+fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+    let k = Keys::new(tc, mt);
+    let d = k.opt_usize("hidden_size")?.unwrap_or(8192);
+    let layers = k.opt_usize("num_hidden_layers")?.unwrap_or(40);
+    let vocab = k.opt_usize("vocab_size")?.unwrap_or(256_000);
+    let tied = k.bool("tie_word_embeddings", tied_top.unwrap_or(true))?;
+    let norm = match (k.opt_f64("rms_norm_eps")?, k.opt_f64("layer_norm_eps")?) {
+        (Some(e), _) => Norm::rms(e as f32),
+        (None, e) => Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps: e.unwrap_or(1e-5) as f32, rounding: Rounding::F32 },
+    };
+    let heads = k.opt_usize("num_attention_heads")?.unwrap_or(64);
+    let kv = k.opt_usize("num_key_value_heads")?.unwrap_or(heads);
+    let hd = k.opt_usize("head_dim")?.unwrap_or(128);
+    if heads == 0 || kv == 0 || hd == 0 || heads % kv != 0 {
+        return err(format!(
+            "{mt}: {heads} heads of {hd} over {kv} key heads (num_attention_heads, head_dim, num_key_value_heads) are not whole heads a key head"
+        ));
+    }
+    k.expect("attention_bias", &Value::Bool(false))?;
+    for (key, want) in [("use_parallel_block", true), ("use_gated_activation", true), ("use_qk_norm", false)] {
+        k.expect(key, &Value::Bool(want))?;
+    }
+    k.bool("use_parallel_embedding", false)?;
+    let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
+    let inter = k.opt_usize("intermediate_size")?.unwrap_or(22528);
+    let dense_inter = k.opt_usize("prefix_dense_intermediate_size")?.unwrap_or(inter);
+    let (experts, top_k) = (k.opt_usize("num_experts")?.unwrap_or(8), k.opt_usize("num_experts_per_tok")?.unwrap_or(2));
+    let shared_n = k.opt_usize("num_shared_experts")?.unwrap_or(0);
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    let window = k.opt_usize("sliding_window")?.unwrap_or(4096);
+    let first_dense = k.opt_usize("first_k_dense_replace")?.unwrap_or(0);
+    let (pattern, prefix_pattern) = (k.opt_usize("sliding_window_pattern")?.unwrap_or(4), k.opt_usize("prefix_dense_sliding_window_pattern")?.unwrap_or(1));
+    if pattern == 0 || prefix_pattern == 0 || first_dense > layers {
+        return err(format!("{mt}: sliding_window_pattern {pattern}, prefix_dense_sliding_window_pattern {prefix_pattern} and first_k_dense_replace {first_dense} of {layers} layers"));
+    }
+    // (a list of strings a layer, given, or as the class makes it)
+    let list = |key: &str, made: &dyn Fn(usize) -> &'static str, of: &[&str]| -> Result<Vec<String>> {
+        let v: Vec<String> = match k.raw(key) {
+            None => (0..layers).map(|l| made(l).to_string()).collect(),
+            Some(_) => per_layer(&k, key, layers)?.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect(),
+        };
+        match v.iter().enumerate().find(|(_, t)| !of.contains(&t.as_str())) {
+            Some((l, t)) => err(format!("{mt}: {key}[{l}] = {t:?} is not supported ({})", of.join(" or "))),
+            None => Ok(v),
+        }
+    };
+    let full = |i: usize, p: usize| if (i + 1) % p == 0 { "full_attention" } else { "sliding_attention" };
+    let types = list(
+        "layer_types",
+        &|l| if l < first_dense { full(l, prefix_pattern) } else { full(l - first_dense, pattern) },
+        &["sliding_attention", "full_attention"],
+    )?;
+    let mlps = list("mlp_layer_types", &|l| if l < first_dense { "dense" } else { "sparse" }, &["dense", "sparse"])?;
+    // (the dense prefix: the layers before the first sparse one; a dense layer after a sparse one the readers turn otherwise)
+    let prefix_end = mlps.iter().position(|t| t == "sparse").unwrap_or(layers);
+    if let Some(l) = (prefix_end..layers).find(|&l| mlps[l] == "dense") {
+        return err(format!("{mt}: mlp_layer_types[{l}] is dense after a sparse layer: the family's readers turn such a layer's positions otherwise"));
+    }
+    let (score, renorm) = match k.str("expert_selection_fn")?.unwrap_or("softmax") {
+        "softmax" if !k.bool("norm_topk_prob", true)? => {
+            return err(format!("{mt}: expert_selection_fn softmax with norm_topk_prob false, which the family's readers read two ways"))
+        }
+        "softmax" => (RouterScore::SoftmaxChosen, false),
+        "sigmoid" => (RouterScore::Sigmoid, k.bool("norm_topk_prob", true)?),
+        f => return err(format!("{mt}: expert_selection_fn {f} is not supported (softmax or sigmoid)")),
+    };
+    let average = match (shared_n, k.str("shared_expert_combination_strategy")?) {
+        (0, _) => false,
+        (_, Some("average")) => true,
+        (_, Some("sum")) => false,
+        (_, Some(s)) => return err(format!("{mt}: shared_expert_combination_strategy {s} is not supported (average or sum)")),
+        (_, None) => return err(format!("{mt}: shared experts and no shared_expert_combination_strategy, which the family's readers read two ways")),
+    };
+    let rope = Rope { style: RopeStyle::Interleaved, ..standard_rope_of(&k, hd, max_pos, None)? };
+    let moe = Moe {
+        router: Router {
+            score,
+            logit_scale: 1.0,
+            bias: false,
+            groups: None,
+            top_k,
+            renorm,
+            scale: 1.0,
+            hash: false,
+            routers: 1,
+            expert_scale: false,
+            bias_on_logits: false,
+        },
+        experts,
+        expert: gated(act),
+        shared: (shared_n > 0).then(|| gated(act)),
+        shared_gate: false,
+        latent: None,
+        shared_average: average,
+    };
+    let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
+    for l in 0..layers {
+        let sliding = types[l] == "sliding_attention";
+        let turns = sliding || (l < prefix_end && prefix_pattern == 1);
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: sliding.then_some(window + 1),
+            sinks: false,
+            rope: turns.then(|| rope.clone()),
+            q_norm: None,
+            k_norm: None,
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+        };
+        let p = names::HF.layer(prefix, l);
+        let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
+        let (q, kvw) = (heads * hd, kv * hd);
+        shape_roles(&mut shapes, &ar, &[("norm_in", vec![d]), ("q", vec![q, d]), ("k", vec![kvw, d]), ("v", vec![kvw, d]), ("o", vec![d, q])]);
+        blocks.push(Block { norm_in: norm, body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: Residual::Parallel });
+        roles.push(ar);
+        let (body, fr) = if l < prefix_end {
+            let fr = names::roles(part::MLP_BODY, &p, 0, all);
+            shape_roles(&mut shapes, &fr, &[("gate", vec![dense_inter, d]), ("up", vec![dense_inter, d]), ("down", vec![d, dense_inter])]);
+            (Ffn::Mlp(gated(act)), fr)
+        } else {
+            let fr = names::roles(part::COHERE_MOE, &p, experts, |r| shared_n > 0 || !r.starts_with("shared_"));
+            let si = inter * shared_n;
+            shape_roles(
+                &mut shapes,
+                &fr,
+                &[
+                    ("router", vec![experts, d]),
+                    ("experts_gate_up", vec![inter, d]),
+                    ("experts_down", vec![d, inter]),
+                    ("shared_gate", vec![si, d]),
+                    ("shared_up", vec![si, d]),
+                    ("shared_down", vec![d, si]),
+                ],
+            );
+            (Ffn::Moe(moe.clone()), fr)
+        };
+        blocks.push(Block { norm_in: Norm::identity(), body: Body::Ffn(body), norm_out: None, residual: Residual::Add });
+        roles.push(fr);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: norm,
+        head: Head {
+            tied,
+            softcap: None,
+            scale: k.opt_f64("logit_scale")?.unwrap_or(0.0625) as f32,
+            collapse: Collapse::None,
+            rounding: Rounding::F32,
+            correction: false,
+        },
         mtp: Vec::new(),
         vision: None,
         rope: Some(rope),
@@ -1593,6 +1804,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         shared: Some(gated(act)),
         shared_gate: false,
         latent: None,
+        shared_average: false,
     };
     let n = Norm::rms(eps);
     let (mut blocks, mut roles, mut shapes, mut scales) = (Vec::new(), Vec::new(), BTreeMap::new(), BTreeMap::new());
@@ -2137,6 +2349,7 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
         expert: gated(Act::Silu),
         shared: None,
         shared_gate: false,
+        shared_average: false,
         latent: None,
     };
     k.raw("quantization_config");
@@ -2428,6 +2641,158 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
     Ok(out)
 }
 
+/// North (the wrapper `cohere_compass`, CohereCompassForConditionalGeneration: Cohere's vision-language model), its text model alone (`cohere_compass_text`),
+/// as transformers' `CohereCompassTextModel` and vLLM's `cohere_compass.py` read it:
+///  - Cohere2's layers, each a parallel block (`Residual::Parallel`): one LayerNorm of `layer_norm_eps` (unsaid: 1e-5) times its weight with no bias, the
+///    attention and the gated MLP (`intermediate_size`, `hidden_act`) both on its output, both added to the residual; the final norm the same LayerNorm;
+///  - `num_attention_heads` query heads over `num_key_value_heads` (unsaid: as many) of hidden / heads (the class's width, whatever `head_dim` says: one that
+///    says another is refused), no biases (`attention_bias` false), no q or k norm, the scores scaled by 1 / sqrt(head width);
+///  - `layer_types` (unsaid: every layer full) says a layer "sliding_attention", seeing `sliding_window` positions with its own (the two readers' mask), or
+///    "full_attention"; the rotary is the layer type's own, `rope_parameters` keyed by the type: an object of `rope_type` "default", `rope_theta`, over the
+///    whole head, its pairs (i, i + head / 2) (Qwen3-VL's `rotate_half`; `is_neox_style` true), M-RoPE of sections `mrope_section` (unsaid: [24, 20, 20],
+///    the class's) interleaved; null: no positions (NoPE). A text token's three positions are one, at which M-RoPE is the plain rotary. A `rope_theta` or a
+///    `rope_type` beside the types' entries is the release's dangling key, which transformers drops and vLLM never reads;
+///  - the logits times `logit_scale` (unsaid: 1); the head the embedding unless `tie_word_embeddings` says not (true as released).
+/// `score_shift_a` and `score_shift_b` must be null: no reader reads them. `pooling` is the sequence classifier's choice of rows (bos, eos, mean), nothing of
+/// the language model: not read. Left unread, by name: the vision tower (`vision_config`: Qwen3-VL's, its patch embedding, blocks and merger, and the
+/// deepstack mergers whose outputs the release adds to the text residual of an image's tokens after layers 8, 16 and 24), how it fuses its patches
+/// (`fusion_config`) and the image and video tokens; the description has no tower, so a prompt with an image is refused by name.
+fn cohere_compass(c: &ModelConfig) -> Result<Described> {
+    let (top, mt, tc, prefix) = (c.model_type.as_str(), c.text_type.as_str(), &c.text, c.prefix());
+    if !c.nested || mt != "cohere_compass_text" {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is a cohere_compass_text model"));
+    }
+    top_keys(&c.top, top, &["text_config", "vision_config", "fusion_config", "tie_word_embeddings"])?;
+    let k = Keys::new(tc, mt);
+    let (d, layers, vocab) = (k.usize("hidden_size")?, k.usize("num_hidden_layers")?, k.usize("vocab_size")?);
+    let tied = k.bool("tie_word_embeddings", c.top.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(true))?;
+    let norm = Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps: k.opt_f64("layer_norm_eps")?.unwrap_or(1e-5) as f32, rounding: Rounding::F32 };
+    let heads = k.usize("num_attention_heads")?;
+    let kv = k.opt_usize("num_key_value_heads")?.unwrap_or(heads);
+    // (the class sets its head width to hidden_size / num_attention_heads whatever the config says, and vLLM reads the class's: a config that says another is
+    // refused)
+    let hd = d / heads.max(1);
+    if let Some(h) = k.opt_usize("head_dim")?.filter(|&h| h != hd) {
+        return err(format!("{mt}: head_dim {h}, where the family's readers take hidden_size / num_attention_heads = {hd}"));
+    }
+    if heads == 0 || kv == 0 || hd == 0 || heads % kv != 0 || hd * heads != d {
+        return err(format!("{mt}: {heads} heads of {hd} over {kv} key heads (num_attention_heads, num_key_value_heads) are not whole heads a key head"));
+    }
+    k.expect("attention_bias", &Value::Bool(false))?;
+    for key in ["score_shift_a", "score_shift_b"] {
+        if let Some(v) = k.raw(key) {
+            return err(format!("{mt}: {key} = {v}, which no reader of the family reads (null as released)"));
+        }
+    }
+    k.raw("pooling");
+    let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
+    let inter = k.usize("intermediate_size")?;
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    let window = k.opt_usize("sliding_window")?.unwrap_or(4096);
+    let types: Vec<String> = match k.raw("layer_types") {
+        None => vec!["full_attention".to_string(); layers],
+        Some(_) => per_layer(&k, "layer_types", layers)?.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect(),
+    };
+    if let Some((l, t)) = types.iter().enumerate().find(|(_, t)| !matches!(t.as_str(), "sliding_attention" | "full_attention")) {
+        return err(format!("{mt}: layer_types[{l}] = {t:?} is not supported (full_attention or sliding_attention)"));
+    }
+    // (the rotary of each layer type: its entry's, or none where the entry is null)
+    let params = match k.raw("rope_parameters") {
+        Some(Value::Object(o)) => o.clone(),
+        None => Map::new(),
+        Some(v) => return err(format!("{mt}: rope_parameters = {v} is not an object")),
+    };
+    if let Some(key) = params.keys().find(|key| !matches!(key.as_str(), "sliding_attention" | "full_attention" | "rope_theta" | "rope_type")) {
+        return err(format!("{mt}: rope_parameters names {key}, where an entry is a layer type's"));
+    }
+    let mut ropes: BTreeMap<String, Option<Rope>> = BTreeMap::new();
+    for t in types.iter().collect::<BTreeSet<_>>() {
+        let r = match params.get(t.as_str()) {
+            Some(Value::Null) => None,
+            Some(Value::Object(o)) => {
+                if o.get("rope_type").and_then(Value::as_str).unwrap_or("default") != "default" || o.contains_key("partial_rotary_factor") {
+                    return err(format!(
+                        "{mt}: rope_parameters.{t} {}: the release's rotary is rope_type default over the whole head",
+                        Value::Object(o.clone())
+                    ));
+                }
+                let r = rope(o, hd, max_pos, &format!("{mt} rope_parameters.{t}"))?;
+                Some(Rope { mrope: r.mrope.or(Some([24, 20, 20])), ..r })
+            }
+            _ => return err(format!("{mt}: rope_parameters has no entry for the layer type {t}, which both readers look up")),
+        };
+        if let Some(Some([a, b, w])) = r.as_ref().map(|r| r.mrope) {
+            if a + b + w != hd / 2 {
+                return err(format!(
+                    "{mt}: mrope_section [{a}, {b}, {w}] of the {t} layers: three sections summing to head_dim / 2 = {} are the release's",
+                    hd / 2
+                ));
+            }
+        }
+        ropes.insert(t.clone(), r);
+    }
+    let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
+    for (l, t) in types.iter().enumerate() {
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: (t == "sliding_attention").then_some(window),
+            sinks: false,
+            rope: ropes[t].clone(),
+            q_norm: None,
+            k_norm: None,
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+        };
+        let p = names::HF.layer(prefix, l);
+        let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
+        let fr = names::roles(part::MLP_BODY, &p, 0, all);
+        let (q, kvw) = (heads * hd, kv * hd);
+        shape_roles(&mut shapes, &ar, &[("norm_in", vec![d]), ("q", vec![q, d]), ("k", vec![kvw, d]), ("v", vec![kvw, d]), ("o", vec![d, q])]);
+        shape_roles(&mut shapes, &fr, &[("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
+        blocks.push(Block { norm_in: norm, body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: Residual::Parallel });
+        roles.push(ar);
+        blocks.push(Block { norm_in: Norm::identity(), body: Body::Ffn(Ffn::Mlp(gated(act))), norm_out: None, residual: Residual::Add });
+        roles.push(fr);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: norm,
+        head: Head {
+            tied,
+            softcap: None,
+            scale: k.opt_f64("logit_scale")?.unwrap_or(1.0) as f32,
+            collapse: Collapse::None,
+            rounding: Rounding::F32,
+            correction: false,
+        },
+        mtp: Vec::new(),
+        vision: None,
+        rope: ropes.values().flatten().next().cloned(),
+    };
+    let mut out = finish(&k, desc, &names::HF, prefix, roles, 0)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    out.shapes = shapes;
+    Ok(out)
+}
+
 /// MiniMax M3 (the wrapper `minimax_m3_vl`, MiniMaxM3SparseForConditionalGeneration, whose `text_config` names no model type of its own): a pre-norm decoder
 /// of one grouped-query attention and, a layer, a dense gated MLP or a mixture of experts, read as the release's own serving code reads its config (SGLang's
 /// `minimax_m3.py`, of which the release's `configuration_minimax_m3_vl.py` says it is the mirror) and held to transformers' `minimax_m3_vl` and llama.cpp's
@@ -2638,6 +3003,7 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
         expert: mlp,
         shared: (n_shared > 0).then_some(mlp),
         shared_gate: false,
+        shared_average: false,
         latent: None,
     };
     k.raw("quantization_config");
@@ -2827,6 +3193,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             expert: gated(act),
             shared: shared.then(|| gated(act)),
             shared_gate: shared,
+            shared_average: false,
             latent: None,
         })
     } else {
@@ -3041,6 +3408,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         expert: gated(act),
         shared: (shared_inter > 0).then(|| gated(act)),
         shared_gate: shared_inter > 0,
+        shared_average: false,
         latent: None,
     };
     let (hc, rank) = (k.opt_usize("hc_count")?.unwrap_or(4), k.opt_usize("hc_lowrank")?.unwrap_or(320));
@@ -3848,6 +4216,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
         expert: mlp,
         shared: (k.opt_usize("n_shared_experts")?.unwrap_or(0) > 0).then_some(mlp),
         shared_gate: false,
+        shared_average: false,
         latent: None,
     };
     let shared_inter = moe_inter * k.opt_usize("n_shared_experts")?.unwrap_or(0);
@@ -4266,6 +4635,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         expert: mlp,
         shared: shared.then_some(mlp),
         shared_gate: false,
+        shared_average: false,
         latent: Some(Latent { dim: lat, norm_in: None, expert_norm: None, norm_out: Some(twice(eps)) }),
     };
     let group = k.usize("attn_res_block_size")?;
@@ -4739,6 +5109,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
                 expert: silu(limit(&expert_limits)),
                 shared: Some(silu(limit(&shared_limits))),
                 shared_gate: false,
+                shared_average: false,
                 latent: None,
             })
         } else {
@@ -5142,7 +5513,7 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
                     ("shared_down", vec![d, shared_inter]),
                 ],
             );
-            Ffn::Moe(Moe { router: router.clone(), experts: ne, expert: silu, shared: Some(silu), shared_gate: false, latent: None })
+            Ffn::Moe(Moe { router: router.clone(), experts: ne, expert: silu, shared: Some(silu), shared_gate: false, latent: None, shared_average: false })
         } else {
             fr.extend(names::roles(part::MISTRAL_MLP, &p, 0, all));
             shape_roles(&mut shapes, &fr, &[("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
@@ -5249,6 +5620,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
         shared: None,
         shared_gate: false,
+        shared_average: false,
         latent: Some(Latent {
             dim: lat,
             norm_in: Some(Norm::rms_plus_one(eps)),
@@ -5664,6 +6036,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
             expert: mlp,
             shared: Some(mlp),
             shared_gate: false,
+            shared_average: false,
             latent: None,
         };
         moe_template = Some(moe.clone());
@@ -6057,6 +6430,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
             expert: mlp,
             shared: Some(mlp),
             shared_gate: false,
+            shared_average: false,
             latent: None,
         };
         moe_template = Some(moe.clone());
@@ -6492,6 +6866,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         expert: situ,
         shared: Some(situ),
         shared_gate: false,
+        shared_average: false,
         latent: Some(Latent { dim: latent, norm_in: None, expert_norm: None, norm_out: Some(norm) }),
     };
     // each block's roles, and every tensor's shape as the checkpoint stores it
@@ -7172,6 +7547,7 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
         expert: Mlp { clamp: limit.map(|l| Clamp::Gate(l as f32)), ..dense_mlp },
         shared: (shared > 0).then_some(dense_mlp),
         shared_gate: false,
+        shared_average: false,
         latent: latent.map(|dim| Latent { dim, norm_in: None, expert_norm: None, norm_out: None }),
     };
     // each block's roles, and every tensor's shape as the checkpoint stores it (the compressed vocabulary's length is the checkpoint's own: no shape)
@@ -7461,6 +7837,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             expert: mlp,
             shared: Some(mlp),
             shared_gate: false,
+            shared_average: false,
             latent: k.opt_usize("moe_latent_size")?.filter(|&l| l > 0).map(|dim| Latent { dim, norm_in: None, expert_norm: None, norm_out: None }),
         })
     } else {

@@ -375,9 +375,14 @@ fn upload(c: &Case, b: Built, lossless: bool) -> Result<(MoeLayer, Host)> {
         },
     };
     let shared = match (c.shared, &b.shared) {
-        (Some((si, _)), Some((u, d))) => {
-            Some(Shared { inter: si, up: upload_tiered(u)?, down: upload_tiered(d)?, gate: h.s_gate.as_ref().map(|g| up_bf(g)).transpose()?, act: None })
-        }
+        (Some((si, _)), Some((u, d))) => Some(Shared {
+            inter: si,
+            up: upload_tiered(u)?,
+            down: upload_tiered(d)?,
+            gate: h.s_gate.as_ref().map(|g| up_bf(g)).transpose()?,
+            act: None,
+            scale: 1.0,
+        }),
         _ => None,
     };
     Ok((MoeLayer::new(c.cfg, w, shared)?, b.host))
@@ -912,6 +917,7 @@ fn speed_one(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Result<(
                 down: arbitrary_pack(f.tag, out_w, si)?,
                 gate: gate.then(|| Buf::zeroed(hr * 2)).transpose()?,
                 act: None,
+                scale: 1.0,
             })
         }
         None => None,
@@ -1019,7 +1025,11 @@ fn speed_sparse(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Resul
             down,
         };
         let (si, _) = p.shared.expect("the preset has a shared expert");
-        MoeLayer::new(*c, w, Some(Shared { inter: si, up: arbitrary_pack(f.tag, si, hr)?, down: arbitrary_pack(f.tag, hr, si)?, gate: None, act: None }))
+        MoeLayer::new(
+            *c,
+            w,
+            Some(Shared { inter: si, up: arbitrary_pack(f.tag, si, hr)?, down: arbitrary_pack(f.tag, hr, si)?, gate: None, act: None, scale: 1.0 }),
+        )
     };
     let (dense, sparse) = (make(Down::Block(arbitrary_stack(dev, f.tag, e, h, i)?))?, make(Down::Rows(arbitrary_rows(dev, f.bits, e, i, h)?))?);
     let sc = MoeScratch::new(dev, lib, &[&dense, &sparse], *counts.last().expect("counts"))?;

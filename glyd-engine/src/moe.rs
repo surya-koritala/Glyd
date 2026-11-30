@@ -33,6 +33,7 @@ const FLAG_RENORM: i32 = 2;
 const FLAG_BF16: i32 = 4;
 const FLAG_SQRTSP: i32 = 8;
 const FLAG_TWO: i32 = 16;
+const FLAG_CHOSEN: i32 = 32;
 const FLAG_LBIAS: i32 = 64;
 const GROUPS_SHIFT: i32 = 8;
 const KEEP_SHIFT: i32 = 16;
@@ -55,6 +56,9 @@ pub enum Scoring {
     Sigmoid,
     /// sqrt(softplus) of each expert's logit (DeepSeek-V4's noaux_tc)
     SqrtSoftplus,
+    /// the top k of the logits, weighed by the softmax over those k alone (Cohere2 MoE's): the scores exp(l - the largest), not divided by their sum over
+    /// every expert, the chosen ones' sum dividing them whatever `renorm` says (`kinds::RouterScore::SoftmaxChosen`)
+    SoftmaxChosen,
 }
 
 /// What turns a token's router logits into its k experts and their weights (`moe_select`): the k largest scores (the bias added to a sigmoid's, to pick and not to weigh), the chosen scores divided by their
@@ -98,6 +102,7 @@ impl Router {
             Scoring::Sigmoid => FLAG_SIGMOID,
             Scoring::SqrtSoftplus => FLAG_SQRTSP,
             Scoring::Softmax => 0,
+            Scoring::SoftmaxChosen => FLAG_CHOSEN | FLAG_RENORM,
         }) | (if self.renorm { FLAG_RENORM } else { 0 })
             | (if self.bf16_logits { FLAG_BF16 } else { 0 })
             | (if self.routers == 2 { FLAG_TWO } else { 0 })
@@ -522,6 +527,9 @@ pub struct Shared {
     /// Its own activation where it is not the routed experts' (Ling's shared MLP, whose SwiGLU limit a layer is another list's than its experts'): gated
     /// as theirs is. None: the layer's.
     pub act: Option<Act>,
+    /// Its output's factor as it is added to the routed sum (times its gate where it has one): 1, or 1/2 where the two are averaged (Cohere2 MoE's
+    /// `shared_expert_combination_strategy` "average", the routed weights halved by the router's scale: `kinds::Moe::shared_average`).
+    pub scale: f32,
 }
 
 impl Shared {
@@ -751,6 +759,11 @@ impl MoeKern {
                         let z: f32 = row.iter().sum();
                         row.iter_mut().for_each(|l| *l /= z);
                     }
+                    // (the logits' order: exp(l - the largest), not divided)
+                    Scoring::SoftmaxChosen => {
+                        let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        row.iter_mut().for_each(|l| *l = (*l - mx).exp());
+                    }
                 }
                 row.iter_mut().zip(&b).for_each(|(l, b)| *l += b);
                 // (the choice within the best groups: an expert of a group that is not kept is out of it)
@@ -868,7 +881,7 @@ impl MoeKern {
         launch!(self.add_f32, [(n as u32).div_ceil(256), 1, 1], [256, 1, 1], s; y, x, n as i64)
     }
 
-    pub unsafe fn add(&self, s: Stream, y: u64, sh: u64, gate: u64, rows: usize, h: usize) -> Result<()> {
+    pub unsafe fn add(&self, s: Stream, y: u64, sh: u64, gate: u64, f: f32, rows: usize, h: usize) -> Result<()> {
         if !h.is_multiple_of(8) {
             return err(format!("width {h}: not divisible by 8"));
         }
@@ -877,7 +890,7 @@ impl MoeKern {
         if rows == 0 {
             return Ok(());
         }
-        launch!(self.add, [rows as u32, (h as u32 / 8).div_ceil(256), 1], [256, 1, 1], s; y, sh, gate, h as i32)
+        launch!(self.add, [rows as u32, (h as u32 / 8).div_ceil(256), 1], [256, 1, 1], s; y, sh, gate, f, h as i32)
     }
 }
 
@@ -980,7 +993,7 @@ impl MoeLayer {
         {
             return err("the router's weights, bias or per-expert scale are smaller than the layer's experts take");
         }
-        if cfg.router.scoring == Scoring::Softmax && w.bias.is_some() {
+        if matches!(cfg.router.scoring, Scoring::Softmax | Scoring::SoftmaxChosen) && w.bias.is_some() {
             return err("a selection bias with softmax scores: only the sigmoid scores take one");
         }
         if let Some(sx) = &shared {
@@ -2199,10 +2212,10 @@ impl MoeLayer {
             }
         }
         crate::tmark!(s, "moe: down");
-        if let Some((_, b)) = beside {
+        if let Some((sx, b)) = beside {
             b.join.wait(s)?;
             crate::tmark!(s, "moe: shared joined");
-            sc.k.add(s, y, sc.so.ptr, 0, t, c.hidden)?;
+            sc.k.add(s, y, sc.so.ptr, 0, sx.scale, t, c.hidden)?;
             crate::tmark!(s, "moe: add");
             return Ok(());
         }
@@ -2213,7 +2226,7 @@ impl MoeLayer {
         crate::tmark!(s, "moe: shared act");
         self.shared_lin(lib, sc, s, false, sc.sh.ptr, t, sc.so.ptr)?;
         crate::tmark!(s, "moe: shared down");
-        sc.k.add(s, y, sc.so.ptr, 0, t, c.hidden)?;
+        sc.k.add(s, y, sc.so.ptr, 0, sx.scale, t, c.hidden)?;
         crate::tmark!(s, "moe: add");
         Ok(())
     }
@@ -2435,7 +2448,7 @@ pub unsafe fn shared_add_with(shared: Option<&Shared>, sc: &MoeScratch, s: Strea
     if t == 0 {
         return Ok(());
     }
-    sc.k.add(s, y, sc.so.ptr, sx.gate.as_ref().map_or(0, |_| sc.gate.ptr), t, sx.down.whole_rows())
+    sc.k.add(s, y, sc.so.ptr, sx.gate.as_ref().map_or(0, |_| sc.gate.ptr), sx.scale, t, sx.down.whole_rows())
 }
 
 /// The buffers the layers' calls work in, for up to `max_tokens` tokens a call: one set for all the layers of a model (a layer's calls follow each other on the stream), sized by the largest of them, with the kernels
@@ -2994,6 +3007,7 @@ mod tests {
             ("MOE_SILU_OAI", ACT_SILU_OAI),
             ("MOE_SQRTSP", FLAG_SQRTSP),
             ("MOE_TWO", FLAG_TWO),
+            ("MOE_CHOSEN", FLAG_CHOSEN),
             ("MOE_LBIAS", FLAG_LBIAS),
             ("MOE_GROUPS_SHIFT", GROUPS_SHIFT),
             ("MOE_KEEP_SHIFT", KEEP_SHIFT),
