@@ -5,7 +5,7 @@
 //! `gemma4:12b:wren`); a tag of letters only is a level (levels.rs), so `:27b` and `:35b-a3b` are sizes. NAME and SIZE are matched without case, and NAME without
 //! its `-` and `_`. Where SIZE is left out, `run`, `serve`, `fit` and `pull` choose it by the plan for this computer (src/choose.rs); the manifest's default is the size where a command does not plan (`names`, `ls`, `rm`).
 //!
-//! The copies of a model are in the Hub's cache (hub.rs; `$HF_HUB_CACHE`) as huggingface_hub keeps them, so what vLLM or the Python tool downloaded is here too,
+//! The copies of a model are in the Hub's cache (hub.rs; `$HF_HUB_CACHE`) as huggingface_hub keeps them, so what another program (transformers, vLLM) downloaded is here too,
 //! and in the engine's cache of packed copies (store.rs, `$GLYD_CACHE`): `glyd rm` takes a model out of both.
 
 use crate::args::Args;

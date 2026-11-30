@@ -4,7 +4,7 @@ Notes for a program that starts `glyd serve` (or `glyd-engine serve`) on its own
 Glyd-Compute's service adapter does. `glyd-serve/1` is what `GET /v1/glyd/info` says in `api`; a change that breaks a
 client of this page gets a new number. The numbers below are from one run on an RTX 4080 SUPER with Qwen3.5-9B at the
 linnet level: [benchmarks/gpu/rtx4080s-serve-probe-2026-10-19](../benchmarks/gpu/rtx4080s-serve-probe-2026-10-19/README.md).
-The contract tests are in glyd-engine/src/server.rs and cli.rs (the `#[test]`s named below) and glyd-gpu-py/tests/test_onboard.py.
+The contract tests are in glyd-engine/src/server.rs and cli.rs (the `#[test]`s named below).
 
 ## Start, ready, stop
 
@@ -21,10 +21,8 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   which steps would take it there and what each costs, and the start is refused (exit 3) unless `--yes` (or `GLYD_DEGRADE=yes`) takes them; a lower level, or a step that
   costs more than 30% of the speed, is such a step (`glyd run` at a terminal asks instead). Two steps are taken and said in those lines, with no word asked: a shorter
   context than the one asked for, and the experts or the dense layers of a large model kept in the computer's memory where that costs no more than 30%.
-- `glyd serve` is the engine's: the release's install has no Python and no vLLM. Only on a computer where the frozen vLLM path was added
-  (`GLYD_WITH_VLLM=1`, or `pip install "glyd[vllm]"`: security fixes only, [the guide's install page](guide/src/install.md)) does it differ:
-  there `glyd serve` of a level, of a Gemma 4 model, of a glyd-v7 directory or of a glyd/ repo vLLM cannot read goes to the engine, and
-  `glyd serve` of any other lossless model is vLLM's unless GLYD_ENGINE=1. `glyd-engine serve` is the engine everywhere.
+- `glyd serve` is the engine's on every computer (and `glyd-engine serve`, the same program under that name). The vLLM path of the releases
+  before v0.36.0 was removed in v0.36.0 ([the guide's install page](guide/src/install.md)).
 - A Hub name with a level reads the base model's config.json (the cache, else the Hub) and loads glyd/NAME-LEVEL from the
   cache (else downloads it). Offline, give the snapshot directory: nothing else is read.
 - The address is 127.0.0.1:8000, or the next free port up to 8020; `--port N` is that port or a refusal. `--host H`
@@ -386,7 +384,7 @@ data: [DONE]
 Errors before a reply:
 
 ```
-400 {"error":{"message":"use_beam_search is not supported by this engine yet (GLYD_ENGINE=0 runs vLLM, which has it)","type":"invalid_request_error","param":null,"code":null}}
+400 {"error":{"message":"use_beam_search is not supported by this engine yet","type":"invalid_request_error","param":null,"code":null}}
 400 {"error":{"message":"This prompt has 15 tokens and asks for up to 5000 more, 5015 in all: longer than the model's context of 4096 tokens: maximum context length (a longer one: --context N)","type":"invalid_request_error","param":null,"code":"context_length_exceeded"}}
 401 {"error":{"message":"Incorrect API key provided: the server's key is needed as `Authorization: Bearer <key>`.","type":"authentication_error","param":null,"code":"invalid_api_key"}}
 404 {"error":{"message":"no request has this id (the last 64 that ended are kept)","type":"invalid_request_error","param":null,"code":null}}

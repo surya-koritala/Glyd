@@ -83,17 +83,6 @@
 |## Where it stands (v0.36.0, 2031-02-03)
 |
 |Text that says (v0.35.0, 2026-11-20) again, not as the heading.
---- OUT bindings/python/glyd/__init__.py
-|"""glyd"""
-|__version__ = "0.36.0"
---- OUT bindings/python/pyproject.toml
-|[project]
-|name = "glyd"
-|version = "0.36.0"
-|
-|[project.optional-dependencies]
-|gpu = ["glyd-gpu[gpu]==0.36.0"]
-|vllm = ["glyd-gpu[vllm]==0.36.0"]
 --- GONE changelog.d/a-thing.md
 --- GONE changelog.d/b-other.md
 --- GONE changelog.d/c-multi.md
@@ -110,12 +99,6 @@
 |
 |[dependencies]
 |  version = "9.9.9"
---- OUT glyd-gpu-py/glyd_gpu/__init__.py
-|__version__ = "0.36.0"
---- OUT glyd-gpu-py/pyproject.toml
-|[project]
-|name = "glyd-gpu"
-|version = "0.36.0"
 --- OUT glyd-gpu/Cargo.toml
 |[package]
 |name = "glyd-gpu"
@@ -135,7 +118,7 @@
 |GLYD_VERSION="${GLYD_VERSION:-0.36.0}"
 |echo "$GLYD_VERSION"
 --- STDOUT
-|20 files set to 0.36.0 (Cargo), 0.36.0 (Python): Cargo.toml, glyd-store/Cargo.toml, glyd-gpu/Cargo.toml, glyd-engine/Cargo.toml, Cargo.lock, bindings/python/pyproject.toml, bindings/python/glyd/__init__.py, glyd-gpu-py/pyproject.toml, glyd-gpu-py/glyd_gpu/__init__.py, scripts/install.sh, scripts/install.ps1, ROADMAP.md, docs/index.html, CHANGELOG.md, changelog.d/a-thing.md, changelog.d/f-nonl.md, changelog.d/b-other.md, changelog.d/c-multi.md, changelog.d/d-empty.md, changelog.d/e-space.md
+|16 files set to 0.36.0 (Cargo), 0.36.0 (Python): Cargo.toml, glyd-store/Cargo.toml, glyd-gpu/Cargo.toml, glyd-engine/Cargo.toml, Cargo.lock, scripts/install.sh, scripts/install.ps1, ROADMAP.md, docs/index.html, CHANGELOG.md, changelog.d/a-thing.md, changelog.d/f-nonl.md, changelog.d/b-other.md, changelog.d/c-multi.md, changelog.d/d-empty.md, changelog.d/e-space.md
 |the docs and the CHANGELOG heading name it; once the release is up: python3 scripts/bump_formula.py 0.36.0
 --- STDERR
 --- EXIT

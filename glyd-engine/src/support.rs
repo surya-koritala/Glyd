@@ -631,14 +631,10 @@ pub fn family_in(c: &ModelConfig, name: &str) -> Result<Family, Refusal> {
             format!("{name}: its config.json does not say what kind of model it is"),
             "Run a model whose config.json names its architecture, as google/gemma-4-12B-it's does",
         )),
-        // (what is missing is said, not a list of what runs: the description of this architecture's layers. The Python tool hands the model to vLLM on this
-        // refusal's status and prints its first line as it is)
+        // (what is missing is said, not a list of what runs: the description of this architecture's layers)
         _ => Err(Refusal::unsupported(
-            format!("{name} is a {arch} model, which this engine has no description of yet"),
-            crate::machine::instead(
-                "Other models run with the vLLM-based glyd, which is installed here",
-                &format!("Pick a model of a family this engine runs (glyd run Qwen/Qwen3.8-27B), or {}", crate::machine::FULL_TOOL),
-            ),
+            format!("{name} is a {arch} model, which this engine does not support yet: it has no description of it"),
+            crate::machine::ANOTHER_MODEL,
         )),
     }
 }
@@ -656,7 +652,7 @@ pub fn check_in(c: &ModelConfig, model: &str, name: &str, level: &str) -> Result
 }
 
 /// The refusal `run` gives on `m`'s GPU with the most free memory (the one a run uses), or None where it runs there:
-/// the same conditions as `machine::gpu_refusal` for a run that was asked for, and the vendors and the CPU-only machine
+/// the same conditions as `machine::gpu_refusal`, and the vendors and the CPU-only machine
 /// this build has no backend for.
 pub fn machine(m: &Machine) -> Option<Refusal> {
     let Some(d) = m.devices.iter().max_by_key(|d| (d.free, std::cmp::Reverse(d.name.len()))) else {
@@ -743,8 +739,11 @@ mod tests {
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "nvidia/Cosmos3-Edge", "Cosmos3-Edge", l).is_ok()));
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();
-        assert!(r.what == "other is a OtherForCausalLM model, which this engine has no description of yet" && r.code == crate::ui::CANNOT, "{r:?}");
-        assert!(!r.fix.contains("Qwen3 model") && !r.fix.contains("Qwen3-"), "{r:?}");
+        assert!(
+            r.what == "other is a OtherForCausalLM model, which this engine does not support yet: it has no description of it" && r.code == crate::ui::CANNOT,
+            "{r:?}"
+        );
+        assert!(!r.fix.contains("Qwen3 model") && !r.fix.contains("Qwen3-") && r.fix.contains("glyd supports MODEL") && !r.fix.contains("vLLM"), "{r:?}");
         let r = family("{}", "nameless").unwrap_err();
         assert!(r.what.contains("does not say what kind of model it is") && !r.fix.contains("Qwen3"), "{r:?}");
     }

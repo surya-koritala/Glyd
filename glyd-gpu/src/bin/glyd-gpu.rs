@@ -1,5 +1,5 @@
-//! glyd-gpu: a model's weights packed for Glyd's GPU layouts on the CPU, and a saved one checked:
-//! `python -m glyd.gpu pack` and `verify` without Python. The glyd CLI runs it for `glyd pack` and `glyd verify`.
+//! glyd-gpu: a model's weights packed for Glyd's GPU layouts on the CPU, and a saved one checked
+//! (the saves the Python package of the releases before v0.36.0 made, byte for byte). The glyd CLI runs it for `glyd pack` and `glyd verify`.
 
 use glyd_gpu::{cuda, save, Library};
 use std::path::Path;
@@ -9,8 +9,8 @@ const USAGE: &str = "usage:
   glyd pack MODEL OUT [--no-merge] [--layout mma|mma12|a|i6|i5|i4|i3] [--plan PLAN.json [--codes DIR]] [--shard-bytes N] [--threads N]
       MODEL (a directory, or a Hugging Face repo id in the local cache) packed on the CPU, each pack
       checked against its weights, and saved in OUT as glyd-v4 (each matrix in the smaller of its
-      two layouts), as python -m glyd.gpu pack saves it, byte for byte (Qwen3, Qwen2, Llama,
-      Mistral, Granite, GraniteMoe; other families: python -m glyd.gpu pack)
+      two layouts) (Qwen3, Qwen2, Llama, Mistral, Granite, GraniteMoe; every family the engine
+      runs: glyd-engine pack MODEL OUT, its plan made from the model's description)
       --no-merge      q, k, v and gate, up saved as packs of their own
       --layout mma    the tiered layout, lossless (the default; the level penguin, also --layout penguin)
       --layout mma12  the 12-bit layout (glyd-v3), which an A10, A100 or H100 loads without packing again
@@ -20,9 +20,9 @@ const USAGE: &str = "usage:
       --layout i5     five-bit block codes, lossy (glyd-v7; the level linnet, 5.53 bits a weight); linnet is the same
       --layout i4     four-bit block codes, lossy (glyd-v7; the level wren, 4.53 bits a weight); wren is the same
       --layout i3     three-bit block codes, lossy (glyd-v7; no level, 3.53 bits a weight: too coarse for a model alone)
-      --plan PLAN     what to save, in order, as huggingface/plan.py writes it for the model transformers builds
-                      (any family it plans; --no-merge is the plan's; for --layout i6|i5|i4|i3 make it with plan.py --lossy,
-                      which packs the embedding too; with those, a linear's \"layout\": i6, i5, i4 or i3 puts that
+      --plan PLAN     what to save, in order, as JSON: the form glyd-engine pack's plans take (src/pack.rs; --no-merge
+                      is the plan's; for --layout i6|i5|i4|i3 a plan that packs the embedding too; with those,
+                      a linear's \"layout\": i6, i5, i4 or i3 puts that
                       pack in another block layout than the save's, its entry in glyd.json naming it; i6r, i5r or i4r
                       put one weight's transpose in the row layout of those bits, each row one input's weights, for a
                       kernel that reads only the rows it needs (an experts' down matrix after relu squared); verify

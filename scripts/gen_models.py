@@ -313,14 +313,6 @@ def main():
     archs = array(mach, "ARCHS")
     arch_list = [s for a, b in archs[2] for s in strings(archs[1].text[a:b])]
     (v13, s13), cuda12 = drivers(mach)
-    gpus = array(mach, "GPUS")
-    gpu_list = []
-    for a, b in gpus[2]:
-        tup = gpus[1].text[a:b]
-        m = re.fullmatch(r'\s*\(\s*"([^"]+)"\s*,\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)\s*,\s*&\[([^\]]*)\]\s*\)\s*', tup)
-        if not m:
-            die(f"cannot read the line of GPUS `{tup.strip()}`")
-        gpu_list.append((m.group(1), m.group(2), m.group(3), strings(m.group(4))))
 
     llama = str_consts(read("runtime/describe.rs")).get("LLAMA")
     told = parse_family_by(read("runtime/config.rs"), llama or [])
@@ -385,13 +377,7 @@ def main():
         f"CUDA {blackwell[0] // 1000}.{blackwell[0] % 1000 // 10} (driver {blackwell[1]})."
     )
     o.append("- Computer architecture: " + ", ".join(arch_list) + ".")
-    o.append(
-        "- Where vLLM is installed, `glyd run` hands a model to the engine by default only on the GPUs below, which are the (GPU, model family) pairs the engine was measured on against vLLM "
-        "(`machine.rs`, `GPUS`; the lossy levels are the engine's wherever it runs). With the Rust install alone, or when the engine is asked for by name, it runs on every GPU "
-        "that fits the first rule."
-    )
-    for name, a, b, fams in gpu_list:
-        o.append(f"  - {name} (compute capability {a}.{b}): " + ", ".join(fams) + " models")
+    o.append("- Every GPU that meets the first rule runs the engine, whether or not it was measured on; a slice of a GPU (MIG) is refused.")
     o.append("- AMD GPUs run in development builds only (`GLYD_HIP=1`). Apple GPUs and a machine with no GPU are refused with the reason. Windows x86_64 is a preview ([Install](install.md)).")
     o.append("")
     text = "\n".join(o) + "\n"

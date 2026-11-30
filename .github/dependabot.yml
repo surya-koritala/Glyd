@@ -3,7 +3,6 @@
 # are not on this schedule: GitHub opens them as soon as an advisory is published (a repository setting).
 #
 #   cargo          the root workspace (glyd, glyd-store, glyd-gpu, glyd-engine and Starlings' crates, one Cargo.lock) and the two fuzz workspaces that have a lock file of their own
-#   pip            the two Python packages (bindings/python, glyd-gpu-py)
 #   gomod          the Go binding
 #   github-actions the workflows and the composite actions in .github/actions
 #
@@ -17,19 +16,6 @@ updates:
     open-pull-requests-limit: 2
     groups:
       cargo:
-        update-types: ["minor", "patch"]
-  - package-ecosystem: pip
-    directories: ["/bindings/python", "/glyd-gpu-py"]
-    schedule:
-      interval: monthly
-    open-pull-requests-limit: 2
-    # The Python path is frozen and retires in M3 (F7): the ranges of vllm and huggingface-hub in glyd-gpu-py stay as they are (the bumps failed the Python jobs, and nothing in
-    # the Rust engine depends on them).
-    ignore:
-      - dependency-name: "vllm"
-      - dependency-name: "huggingface-hub"
-    groups:
-      pip:
         update-types: ["minor", "patch"]
   - package-ecosystem: gomod
     directory: "/bindings/go"

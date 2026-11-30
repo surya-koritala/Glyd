@@ -1,10 +1,12 @@
 name: CPU pack
-# A Hugging Face bf16 checkpoint planned (huggingface/plan.py: the model transformers builds, glyd's rules) and, with
-# mode=pack, downloaded, packed on the CPU by glyd-gpu pack --plan, and verified (.github/actions/cpu-pack). No secrets.
+# A Hugging Face bf16 checkpoint checked against the engine's description of it (glyd-engine intake: its headers read by ranges, no weights) and,
+# with mode=pack, downloaded, packed on the CPU by glyd-engine pack (the plan made from the model's description) and verified by glyd-gpu verify
+# (.github/actions/cpu-pack). No secrets.
 on:
   pull_request:
     paths:
-      - 'huggingface/plan.py'
+      - 'glyd-engine/src/intake.rs'
+      - 'glyd-engine/src/pack.rs'
       - 'glyd-gpu/src/save.rs'
       - 'glyd-gpu/src/bin/glyd-gpu.rs'
       - '.github/actions/cpu-pack/**'
@@ -20,10 +22,15 @@ on:
         type: string
         default: "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
       mode:
-        description: "plan: the plan only (no weights downloaded); pack: download, pack and verify"
+        description: "plan: the check of the checkpoint against the description only (no weights downloaded); pack: download, pack and verify"
         type: choice
         options: [plan, pack]
         default: plan
+      layout:
+        description: "pack: the level (penguin where the engine saves the family's penguin: Gemma 4, the plain dense kind; a dynamic-route family's penguin is its release's own files)"
+        type: choice
+        options: [penguin, kestrel, linnet, wren]
+        default: kestrel
 permissions:
   contents: read
 concurrency:
@@ -42,6 +49,7 @@ jobs:
           model: ${{ inputs.model || 'Qwen/Qwen3.5-9B' }}
           revision: ${{ inputs.revision || 'c202236235762e1c871ad0ccb60c8ee5ba337b9a' }}
           mode: ${{ inputs.mode || 'plan' }}
+          layout: ${{ inputs.layout || 'kestrel' }}
       - uses: actions/upload-artifact@v7
         with:
           name: cpu-pack

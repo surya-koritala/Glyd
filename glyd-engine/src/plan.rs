@@ -5965,7 +5965,7 @@ pub mod sizing {
             let small = qwen3_fit(&c, "dense-36l", "NVIDIA L4", 13 << 30, Layout::Tiered, None, 1, true).unwrap();
             assert!(small.context >= CTX_MIN, "{small:?}");
             assert!(small.gpu_total() < 13 << 30, "{small:?}");
-            // too small altogether: a refusal that hands the model to vLLM
+            // too small altogether: refused, status 3
             assert_eq!(qwen3_fit(&c, "dense-36l", "NVIDIA L4", 8 << 30, Layout::Tiered, None, 1, true).unwrap_err().code, crate::ui::CANNOT);
             // more than the model's own context
             assert!(qwen3_fit(&Config { max_pos: 2048, ..dense_36l() }, "tiny", "NVIDIA L4", 22 << 30, Layout::Tiered, Some(4096), 1, true).is_err());

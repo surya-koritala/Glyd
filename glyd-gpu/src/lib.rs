@@ -429,7 +429,7 @@ pub struct Moe {
 }
 
 /// Attention for one new token a sequence over a KV cache in the tiered
-/// layout (gpu/kv.py): q and out [pairs G, head_dim]; the keys P pages of
+/// layout (glyd_gpu.h describes it): q and out [pairs G, head_dim]; the keys P pages of
 /// [pairs 64 tokens, head_dim], the values [pairs head_dim, 64 tokens], then
 /// a tail of `tail` (0-63) tokens as they are, `tail_keys` and `tail_values`
 /// [pairs, tail, head_dim].
@@ -1160,13 +1160,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("glyd_gpu.h has no {name}"))
         };
         assert_eq!(define("GLYD_GPU_API_VERSION"), API_VERSION, "GLYD_GPU_API_VERSION is not API_VERSION");
-        // (the header the Python package installs: its functions are a part of these, its number the library's; the wheel's install check holds the two to each other)
-        let public =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../glyd-gpu-py/include/glyd_gpu.h")).expect("glyd-gpu-py/include/glyd_gpu.h");
-        assert!(
-            public.contains(&format!("#define GLYD_GPU_API_VERSION {API_VERSION}\n")),
-            "glyd-gpu-py/include/glyd_gpu.h's GLYD_GPU_API_VERSION is not API_VERSION ({API_VERSION})"
-        );
         for (name, r) in [
             ("DECODE", Route::Decode),
             ("GEMM", Route::Gemm),

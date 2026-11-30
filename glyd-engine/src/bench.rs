@@ -11,8 +11,8 @@
 //!       (the standard error of two medians) and, where DIR holds earlier results on the same machine, of the medians from one session to another. Exit 0 within the band, 1 a regression, 2 not
 //!       decided (a result taken while the GPU was busy). --synthetic F: CAND's speeds scaled by F first (the gate's own test: 0.9 is a 10% slowdown).
 //!   glyd-engine bench --bar ENGINE.json[,MORE] OTHER.json[,MORE] [--gpu-name NAME --cc M.m] [--family NAME] [--released DATE] [--stale-ok] [--noise 0.03]
-//!       the speed bar of src/machine.rs (`GPUS`): at every load the first server's decode tokens/s (a user and in all) and its time to first token at least the second's (within the noise), its peak
-//!       memory lower; a pass prints the line for `GPUS` (per (GPU, family): `--family`, default the file's, else Qwen3). The model measured must have been released within 6 months (`--released`, or the file's):
+//!       the speed bar: at every load the first server's decode tokens/s (a user and in all) and its time to first token at least the second's (within the noise), its peak
+//!       memory lower; a pass says so for the GPU and the family (`--family`, default the file's, else Qwen3). The model measured must have been released within 6 months (`--released`, or the file's):
 //!       exit 2 for an older one, unless `--stale-ok`. Exit 0, 1 or 2 (docs/adding-a-gpu.md).
 
 use crate::args::Args;
@@ -1357,8 +1357,7 @@ pub fn bar(a: &Args) -> Result<i32> {
     let name = a.flag("gpu-name").map(str::to_string).or_else(|| e["machine"]["gpu"].as_str().map(str::to_string)).unwrap_or_default();
     let cc =
         a.flag("cc").map(str::to_string).or_else(|| e["machine"]["compute_capability"].as_str().map(str::to_string)).ok_or_else(|| Error("--cc M.m".into()))?;
-    let family =
-        a.flag("family").map(str::to_string).or_else(|| e["model"]["family"].as_str().map(str::to_string)).unwrap_or_else(|| crate::machine::QWEN3.to_string());
+    let family = a.flag("family").map(str::to_string).or_else(|| e["model"]["family"].as_str().map(str::to_string)).unwrap_or_else(|| "Qwen3".to_string());
     let released = a.flag("released").map(str::to_string).or_else(|| e["model"]["released"].as_str().map(str::to_string));
     let model = e["model"]["id"].as_str().map(str::to_string);
     let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64 / 86_400);
@@ -1409,14 +1408,14 @@ pub fn bar(a: &Args) -> Result<i32> {
         return Ok(1);
     }
     if old && !a.has("stale-ok") {
-        println!("\nPasses the bar, but its model is older than {MAX_MODEL_AGE_DAYS} days (6 months): no line. --stale-ok keeps it, for a family with no newer model.");
+        println!("\nPasses the bar, but its model is older than {MAX_MODEL_AGE_DAYS} days (6 months): not counted. --stale-ok counts it, for a family with no newer model.");
         return Ok(2);
     }
     if old {
         println!("\nNOTE: --stale-ok: the model is older than 6 months (or its date is not given); the family has no newer one.");
     }
     let (major, minor) = cc.split_once('.').unwrap_or((&cc, "0"));
-    println!("\nPASSES the bar for {family} models. For GPUS in glyd-engine/src/machine.rs (a GPU already there: add the family to its line):\n    (\"{}\", ({major}, {minor}), &[\"{family}\"]),", gpu_word(&name));
+    println!("\nPASSES the bar for {family} models on the {} (compute capability {major}.{minor}).", gpu_word(&name));
     Ok(0)
 }
 

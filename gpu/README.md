@@ -12,7 +12,7 @@ Two layouts, chosen with `layout` (`--format` in the scripts):
 | `mma12` | Less memory off. The faster one on an A100 and an H100, and on an A10 at many sequences. |                       25% |
 | `auto`  | The default: the layout for this GPU.                                                    |                           |
 
-`fast` and `huffman` are earlier layouts, kept in `e2e.py` for comparison. No lossless coding takes more
+`fast` and `huffman` are earlier layouts, kept in the earlier releases' `e2e.py` for comparison. No lossless coding takes more
 than about 34% off bf16 weights: the floor measured is about 10.6 bits a weight.
 
 ## Requirements
@@ -27,33 +27,24 @@ than about 34% off bf16 weights: the floor measured is about 10.6 bits a weight.
 
 ## Install
 
-```bash
-curl -LsSf https://getglyd.com/install.sh | sh   # Glyd, vLLM 0.30 and PyTorch as one tool: Linux, an NVIDIA GPU, driver 580 or newer
-pip install "glyd[gpu]"                          # models on the GPU (glyd.from_pretrained)
-pip install "glyd[vllm]"                         # and serving them: vllm serve MODEL --quantization glyd (vLLM 0.30)
-```
+The Python package these scripts import (`glyd_gpu`, the PyPI package `glyd-gpu` with its `gpu` and `vllm` extras) and the vLLM
+plugin were removed in v0.36.0: the scripts here that import it do not run from this tree since. Glyd's engine (`glyd run`, no
+Python) is what runs a model: `curl -LsSf https://getglyd.com/install.sh | sh`.
 
-The wheels carry the prebuilt library, for PyTorch's CUDA 12 or 13. From a checkout, `bash build_lib.sh`
-builds it (it needs nvcc) next to `glyd_gpu_dev.py`; without it the scripts here build the extension on first
-import. `GLYD_GPU_LIB` names another library.
+From a checkout, `bash build_lib.sh`
+builds the library (it needs nvcc). `GLYD_GPU_LIB` names another library.
 
 ## Use
 
-```python
-import glyd
-model = glyd.from_pretrained("Qwen/Qwen3.5-9B")               # packed on the GPU as it loads
-model = glyd.from_pretrained("Qwen/Qwen3.5-9B", exact=True)   # logits bit for bit bf16's
-```
-
 ```bash
-glyd pack Qwen/Qwen3.5-9B qwen3.5-9b-glyd   # a model saved packed
+glyd pack Qwen/Qwen3.5-9B qwen3.5-9b-glyd   # a model saved packed (the families glyd-gpu pack lists; glyd-engine pack: every family the engine runs)
 glyd verify qwen3.5-9b-glyd                 # every pack and tensor checked
-glyd run Qwen/Qwen3.5-9B                    # downloads it, starts it packed with vLLM, and chats
+glyd run Qwen/Qwen3.5-9B                    # Glyd's engine: downloads it and chats
 ```
 
-- Serving with vLLM, `vllm serve MODEL --quantization glyd`: [vllm/README.md](vllm/README.md).
-- Every option of the Python API: [bindings/python/README.md](../bindings/python/README.md#on-the-gpu-a-models-weights-held-compressed-bit-for-bit).
 - C, C++ and Rust: [the library](#the-library).
+- The Python API (`glyd.from_pretrained`) and the vLLM plugin (`vllm serve MODEL --quantization glyd`) this page described were
+  removed in v0.36.0; the options and measurements below are theirs, kept as a record (the pages at v0.35.1 have the rest).
 
 ## Options and environment variables
 
@@ -77,7 +68,7 @@ glyd run Qwen/Qwen3.5-9B                    # downloads it, starts it packed wit
 | `GLYD_AHEAD_WARPS`, `GLYD_AHEAD_RATE`, `GLYD_AHEAD_FLOPS` | Tune that path; the defaults are the measured ones. |
 | `GLYD_SPLIT_MIN`, `GLYD_SPLIT_MAX` | Raise or lower the token counts where the extra long-prompt path of an A100 SXM, a GH200 and an H100 SXM starts and stops ([below](#long-prompts-on-an-a100-a-gh200-and-an-h100-sxm)). `GLYD_SPLIT_MIN=-1` turns it off. |
 | `GLYD_SPLIT_SMS` | Tunes that path (0 or unset: the GPU's own). |
-| `GLYD_MOE_DECODE_MIN` | Raises or lowers the token count a step where a mixture of experts' layer takes its other path (-1: never): [vllm/README.md](vllm/README.md). |
+| `GLYD_MOE_DECODE_MIN` | Raises or lowers the token count a step where a mixture of experts' layer takes its other path (-1: never). |
 
 The route variables are read once a process, at the library's first route: set them in the environment
 before the first model is loaded. The glyd package refuses a value that is not a whole number at import; the C
@@ -208,10 +199,9 @@ token 34.73 / 51.42 / 84.52 ms at 1 / 8 / 32 sequences against 40.21 / 50.60 / 8
 ## The KV cache
 
 The keys and values a model keeps for the tokens it has seen are bf16 like its weights, and Glyd holds them
-compressed too. `kv.py` holds a Hugging Face model's cache that way: `GlydKVCache(config)`. With `fused=True`
+compressed too. The Python package's `kv.py` (removed in v0.36.0) held a Hugging Face model's cache that way: `GlydKVCache(config)`. With `fused=True`
 and `use_fused_attention(model)`, a step of one new token a sequence reads the compressed cache directly. Other
-steps (a prompt) get the keys and values back exactly. Not measured on a 2026 model yet. Under vLLM:
-[vllm/README.md](vllm/README.md#the-kv-cache-in-12-bits).
+steps (a prompt) get the keys and values back exactly. Not measured on a 2026 model yet. Under vLLM: gpu/vllm/README.md at v0.35.1.
 
 ## Where it is slower
 
@@ -221,23 +211,15 @@ Measured on 2026 models, in the tables above:
 - **Each token at full load:** Qwen3.8-27B on an H100 1.43x as long as bf16's (the first token 0.84x as late,
   the requests a second 1.07x), and at 1 request a second the first token 227 ms against 199.
 - **A token at 8 sequences:** Qwen3.8-27B on an H100 PCIe, 51.42 ms against bf16's 50.60.
-- **With vLLM:** [vllm/README.md](vllm/README.md#measured).
+- **With vLLM:** measured on the vLLM plugin of the releases before v0.36.0 (gpu/vllm/README.md at v0.35.1).
 - **Not measured on a 2026 model:** speed on an A10, an L4, an L40S, an A100 and a GH200, the long-prompt path,
   prompts alone, and many sequences without vLLM.
 
 ## Reproduce
 
-```
-python check_capi.py [LIBRARY]            # every entry point of the library, bit for bit
-python check_api.py [MODEL ...]           # glyd.from_pretrained, compress, save_pretrained, verify: against bf16, bit for bit where exact
-python check.py model.safetensors         # every tensor packed, unpacked, compared; speeds
-python shapes.py MODEL_DIR                # one layer's matrices against bf16, at one token
-python gemm.py MODEL_DIR 1,16,64          # several tokens: one layer's matrices against bf16
-python e2e.py MODEL_DIR --format mma --fused --baseline [--batch 1,8,32] [--compile] [--prefill 16,64] [--ppl TEXT] [--mmlu 1000] [--kv 1024,4096]
-python kv.py                              # the KV cache packed and unpacked bit for bit; attention against SDPA
-python sizes.py MODEL_DIR ...             # every Linear's matrix in both layouts, bit for bit: bits a weight, GB
-python vllm/check_vllm.py [MODEL ...]     # vllm serve --quantization glyd against vLLM's own bf16 (glyd[vllm])
-```
+The Python scripts that made these measurements (check_capi.py, check_api.py, check.py, shapes.py, gemm.py, e2e.py, kv.py,
+sizes.py) ran on the Python package `glyd_gpu`, which was removed in v0.36.0, and went with it; they are in the releases before it.
+The engine's own checks of the same kernels are `glyd-engine foldcheck` and `glyd-engine packcheck --gpu` (glyd-engine/REFERENCE.md).
 
 ## The library
 
@@ -285,7 +267,7 @@ toolkit from pip, as setup_env.sh's):
     bash build_lib.sh .
     gcc -O2 -I . -I $CUDA_HOME/include examples/unpack.c -o unpack \
         -L . -lglyd_gpu_cuda13 -L $CUDA_HOME/lib64 -lcudart -Wl,-rpath,$PWD:$CUDA_HOME/lib64:$CUDA_HOME/lib
-    python -m glyd_gpu pack Qwen/Qwen3.5-0.8B qwen3.5-0.8b-glyd
+    glyd-engine pack Qwen/Qwen3.5-0.8B qwen3.5-0.8b-glyd --layout mma
 
 It prints each pack's name, shape and bits a weight, and for each tensor in it whether the GPU decoded the
 checkpoint's bits (a bit flipped in the checkpoint is found); a pack's name after the checkpoint decodes that
@@ -302,9 +284,8 @@ this GPU takes:
 
 (These three were run on Qwen3 saves; not yet on a 2026 model's.)
 
-And the saved model itself comes from Rust too, on the CPU, byte for byte as `python -m glyd_gpu pack` saves
-it (the architectures `glyd-gpu pack` lists: no 2026 model's yet, which `python -m glyd_gpu pack` saves on a GPU; the
-glyd-gpu command):
+And the saved model itself comes from Rust, on the CPU (the architectures `glyd-gpu pack` lists; every family the
+engine runs through `glyd-engine pack`, its plan made from the model's description; the glyd-gpu command):
 
     glyd-gpu pack MODEL OUT
     glyd-gpu verify OUT [--device cuda:0]

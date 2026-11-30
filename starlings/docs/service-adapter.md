@@ -151,8 +151,8 @@ on completion/cancel, and no reservation, catalog pin or quarantine is released.
 Qualified GPU admission still requires separately approved physical-device/pool,
 package/dependency/assets, overhead, budget and native completion/cleanup evidence.
 
-The public [Glyd CLI](https://github.com/surya-koritala/Glyd/blob/main/bindings/python/glyd/cli.py)
-delegates serving to an installed GPU package. Its public wrapper alone does not
+The public [Glyd CLI](https://github.com/surya-koritala/Glyd/blob/main/src/bin/glyd.rs)
+passes serving to Glyd's engine (linked into it, or a glyd-engine beside it or on PATH). Its public wrapper alone does not
 prove offline model identity, precision or this exact readiness/stream/drain contract.
 Do not claim a qualified Glyd native/lossless path until its installed version and
 native direct/proxied records satisfy those gates. Private code was not copied.
