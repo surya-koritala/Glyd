@@ -80,6 +80,9 @@ pub enum Family {
     /// SigLIP-2 vision encoder and its diffusion generator are left by name. Kolibri-1 is one: Qwen3-style attention windowed with the rotary or over the
     /// whole context with none, each part between two norms, and experts chosen by their logits plus a choice bias and weighed by their sigmoid scores,
     /// beside a shared expert added in full; as released its products and experts are FP8 with fp32 scales a block, dequantised to bf16 as they are read.
+    /// Apertus 1.5 is one, by its wrapper's model type (`apertus1p5`), its text model alone: Llama-style attention with its queries and keys normed and an
+    /// MLP of no gate whose activation is the xIELU, its four numbers each layer's own (`Op::Xielu`); its head holds the text's rows of the vocabulary alone
+    /// (a token past them, an image's or an audio's code, is refused), and its image and audio tokenizers are not read.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its

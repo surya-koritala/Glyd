@@ -80,6 +80,10 @@ pub const MUSE: Convention =
 pub const MUSE_GLIMMER: Convention =
     Convention { name: "Muse Glimmer", unread: &["model.vision_tower.", "model.vision_adapter.", "model.vision_projection."], ..HF };
 
+/// Apertus 1.5's (its wrapper `apertus1p5`): Hugging Face's, the text model under `model.language_model.`, with its VQ image tokenizer and its audio
+/// tokenizer (the codes' encoders and decoders), which the text model does not run.
+pub const APERTUS: Convention = Convention { name: "Apertus 1.5", unread: &["model.vision_tokenizer.", "model.audio_tokenizer."], ..HF };
+
 /// MiMo V2's: Hugging Face's, with its audio encoder, the speech codes' embeddings and the vision tower, which the text model does not run. Its draft
 /// layers (`model.mtp.layers.`) are read as draft heads.
 pub const MIMO: Convention = Convention { name: "MiMo V2", unread: &["audio_encoder.", "speech_embeddings.", "visual."], ..HF };
@@ -280,6 +284,28 @@ pub mod part {
 
     // ---- Flint: Qwen3-MoE's names, the attention's learned sink a head under the release's name
     pub const FLINT_SINKS: Roles = &[("sinks", "self_attn.softmax_offset")];
+
+    // ---- Apertus: Llama-style parts under its own norms' names, the MLP of no gate and its xIELU's four numbers
+    /// Attention with normed queries and keys after its norm `attention_layernorm`.
+    pub const APERTUS_ATTN: Roles = &[
+        ("norm_in", "attention_layernorm.weight"),
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("o", "self_attn.o_proj.weight"),
+        ("q_norm", "self_attn.q_norm.weight"),
+        ("k_norm", "self_attn.k_norm.weight"),
+    ];
+    /// The MLP up, xIELU, down after its norm `feedforward_layernorm`, the activation's numbers its module's parameters and buffers.
+    pub const APERTUS_MLP: Roles = &[
+        ("norm_in", "feedforward_layernorm.weight"),
+        ("up", "mlp.up_proj.weight"),
+        ("down", "mlp.down_proj.weight"),
+        ("act_alpha_p", "mlp.act_fn.alpha_p"),
+        ("act_alpha_n", "mlp.act_fn.alpha_n"),
+        ("act_beta", "mlp.act_fn.beta"),
+        ("act_eps", "mlp.act_fn.eps"),
+    ];
 
     // ---- Kolibri-1: Qwen3-style attention and DeepSeek-V3's block of experts, each between two norms, under the release's names (transformers renames the
     // norms after each part `post_self_attn_layernorm` and `post_mlp_layernorm`, and the choice bias `mlp.gate.e_score_correction_bias`, as it loads them)

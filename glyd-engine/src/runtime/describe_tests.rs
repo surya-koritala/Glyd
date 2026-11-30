@@ -5715,3 +5715,66 @@ fn kolibri1_reads_its_config_as_the_class_does() {
     refused(tiny(serde_json::json!({"layer_types": vec!["chunked_attention"; 10]})), "layer_types[0]");
     refused(tiny(serde_json::json!({"zz": 1})), "config key zz is not understood");
 }
+
+/// The Apertus 1.5 builder reads its wrapper's config as transformers' classes do, the release's (`swiss-ai/Apertus-v1.5-8B`'s, as published beside its
+/// processor) and a small one: 32 layers of 4,096, 32 query heads over 8 of 128 with normed queries and keys, the llama3 rotary at a base of 4e6 (factor 32
+/// over 8,192), the MLP up, xIELU, down of 21,504 with its four numbers a layer, the embedding of 266,752 rows and the head of the first 131,072; and what
+/// it does not take is refused in words that name it.
+#[test]
+fn apertus1p5_reads_its_config_as_the_classes_do() {
+    use super::kinds::{Act, Body, Ffn, Mixer, Mlp, RopeScaling};
+    let c: serde_json::Value = serde_json::json!({
+        "architectures": ["Apertus1p5ForConditionalGeneration"], "model_type": "apertus1p5", "dtype": "bfloat16", "audio_token_id": 131085,
+        "audio_token_offset": 262344, "image_token_id": 131079, "image_token_offset": 131272, "tie_word_embeddings": false,
+        "audio_config": {"model_type": "wavtokenizer_encoder"}, "vision_config": {"model_type": "apertus1p5_vision_tokenizer"},
+        "text_config": {"attention_bias": false, "attention_dropout": 0.0, "bos_token_id": 1, "dtype": "bfloat16", "eos_token_id": [2, 68, 72],
+            "hidden_act": "xielu", "hidden_dropout": 0.0, "hidden_size": 4096, "initializer_range": 0.02, "intermediate_size": 21504,
+            "max_position_embeddings": 262144, "mlp_bias": false, "model_type": "apertus1p5_text", "num_attention_heads": 32, "num_hidden_layers": 32,
+            "num_key_value_heads": 8, "output_vocab_size": 131072, "pad_token_id": 3, "post_norm": false, "qk_norm": true, "rms_norm_eps": 1e-05,
+            "rope_parameters": {"factor": 32.0, "high_freq_factor": 4.0, "low_freq_factor": 1.0, "original_max_position_embeddings": 8192,
+                "rope_theta": 4000000, "rope_type": "llama3"},
+            "tie_word_embeddings": false, "use_cache": true, "vocab_size": 266752}
+    });
+    let d = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.head.tied, d.convention), (64, 4096, 131_072, false, "Apertus 1.5"));
+    assert_eq!((d.shapes[&d.embed].clone(), d.shapes[d.head.as_ref().unwrap()].clone()), (vec![266_752, 4096], vec![131_072, 4096]));
+    assert_eq!(d.embed, "model.language_model.embed_tokens.weight");
+    assert!(d.unread.iter().any(|u| u == "model.vision_tokenizer.") && d.unread.iter().any(|u| u == "model.audio_tokenizer."));
+    match (&d.desc.blocks[0].body, &d.desc.blocks[1].body) {
+        (Body::Mixer(Mixer::Attention(a)), Body::Ffn(Ffn::Mlp(m))) => {
+            assert_eq!((a.heads, a.kv_heads, a.head_dim, a.q_norm.is_some(), a.k_norm.is_some(), a.window), (32, 8, 128, true, true, None));
+            let r = a.rope.as_ref().unwrap();
+            assert!(r.theta == 4e6 && r.dim == 128 && matches!(r.scaling, RopeScaling::Llama3 { factor, original_max: 8192, .. } if factor == 32.0), "{r:?}");
+            assert_eq!(*m, Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None });
+        }
+        other => panic!("{other:?}"),
+    }
+    let roles: Vec<&str> = d.blocks[1].iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(roles, ["norm_in", "up", "down", "act_alpha_p", "act_alpha_n", "act_beta", "act_eps"]);
+    assert_eq!(d.shapes["model.language_model.layers.31.mlp.act_fn.eps"], Vec::<usize>::new());
+    assert_eq!(crate::runtime::config::ModelConfig::parse(&c.to_string()).unwrap().family(), Some(crate::support::Family::Layers));
+    // (unsaid: the class's rotary, llama3 at 1.2e7, factor 8; a head of the whole vocabulary)
+    let mut unsaid = c.clone();
+    for k in ["rope_parameters", "output_vocab_size"] {
+        unsaid["text_config"].as_object_mut().unwrap().remove(k);
+    }
+    let u = describe(&unsaid).unwrap_or_else(|e| panic!("{}", e.msg));
+    let Body::Mixer(Mixer::Attention(a)) = &u.desc.blocks[0].body else { panic!() };
+    assert!(matches!(a.rope.as_ref().unwrap().scaling, RopeScaling::Llama3 { factor, .. } if factor == 8.0) && a.rope.as_ref().unwrap().theta == 1.2e7);
+    assert_eq!(u.desc.vocab, 266_752);
+    let refused = |keys: serde_json::Value, words: &str| {
+        let mut x = c.clone();
+        x["text_config"].as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        let e = describe(&x).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(serde_json::json!({"hidden_act": "silu"}), "hidden_act");
+    refused(serde_json::json!({"post_norm": true}), "post_norm");
+    refused(serde_json::json!({"qk_norm": false}), "qk_norm");
+    refused(serde_json::json!({"output_vocab_size": 300000}), "output_vocab_size 300000");
+    refused(serde_json::json!({"tie_word_embeddings": true}), "tie_word_embeddings true");
+    refused(serde_json::json!({"zz": 1}), "config key zz is not understood");
+    let mut top = c.clone();
+    top["zz_top"] = 1.into();
+    assert!(describe(&top).unwrap_err().msg.contains("apertus1p5: config key zz_top is not understood"));
+}

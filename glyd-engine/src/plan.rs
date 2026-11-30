@@ -6749,6 +6749,47 @@ mod tests {
         }
     }
 
+    /// Apertus 1.5's 8B layout (#555), by the config its release publishes beside its processor (its weights are gated, so no header of them is recorded): a
+    /// family of the described layers, sized from its description as the bf16 model it makes, 17.2 GB (its embedding of 266,752 rows, its head of the
+    /// first 131,072): penguin 11.6 GB, kestrel 7.0, linnet 6.0, wren 4.9; its 32 layers on the dense engine, a token's keys and values 32 layers of 8
+    /// heads of 128 (131,072 bytes in bf16). `fit` plans it at penguin over 32,768 tokens on an A100 of 80 GB, an H100, an RTX 4090 and an L4, over 19,462
+    /// on an RTX 4080 SUPER; on a laptop's RTX 4060 at wren over 8,679.
+    #[test]
+    fn apertus_is_sized_and_planned_from_its_config() {
+        use crate::weights::Layout;
+        let name = "Apertus-v1.5-8B";
+        let text = fixture("apertus1p5_config.json");
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let sizes: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv =
+                    sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16), (Kind::Qwen3, "described layers", 0, None, 17_218_167_040), "{l:?}");
+                assert_eq!((lv.layers.as_ref().unwrap().low.layers.len(), lv.experts.is_none(), lv.per[0]), (32, true, 32 * 2 * 8 * 128 * 2), "{l:?}");
+                lv.weights
+            })
+            .collect();
+        assert_eq!(sizes, [11_622_441_158, 7_027_489_359, 5_951_388_239, 4_875_287_119]);
+        let dir = model_dir("described", name, &text);
+        for (machine, level, context) in [
+            ("a100-80g", "penguin", 32_768),
+            ("h100", "penguin", 32_768),
+            ("rtx4090", "penguin", 32_768),
+            ("l4", "penguin", 32_768),
+            ("rtx4080s", "penguin", 19_462),
+            ("rtx4060-laptop", "wren", 8_679),
+        ] {
+            let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap_or_else(|e| panic!("{machine}: {e:?}"));
+            let lp = p.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{machine}: no plan"));
+            assert_eq!(
+                (lp.level, lp.kind, lp.family, lp.users, lp.context, lp.bf16, lp.kv),
+                (level, Kind::Qwen3, "described layers", 1, context, 17_218_167_040, context as u64 * 131_072),
+                "{machine}"
+            );
+        }
+    }
+
     /// Both formats of the keys and values are lossless, so a plan takes the 12-bit pages GLYD_KV=lossless asks for only where they reserve no more than bf16
     /// (`sizing::one_gpu_pages`). One user at gemma-4-12B's whole context (262,144 tokens) reserves more in them than in bf16 (their worst case beside the tokens:
     /// a raw slab for every page of the sequence and the rows a pass unpacks): on an L4 and an RTX 4080 SUPER the plan is bf16's, its level bf16's (penguin on

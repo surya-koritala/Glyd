@@ -520,8 +520,20 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 /// lowering takes, and nothing else of its own in the engine. A new family of that kind adds its builder and its model type to this list (a wrapper's
 /// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, Muse Glimmer's `muse_glimmer`, and Cosmos3-Edge's `cosmos3_edge`,
 /// whose checkpoint is the release's unified one).
-pub const LAYERS: &[&str] =
-    &["domynedge", "granite_swa", "mellum", "aion_instruct", "lfm3", "mimo_v2", "minimax_m3_vl", "muse_glimmer", "flint", "cosmos3_edge", "kolibri1"];
+pub const LAYERS: &[&str] = &[
+    "domynedge",
+    "granite_swa",
+    "mellum",
+    "aion_instruct",
+    "lfm3",
+    "mimo_v2",
+    "minimax_m3_vl",
+    "muse_glimmer",
+    "flint",
+    "cosmos3_edge",
+    "kolibri1",
+    "apertus1p5",
+];
 
 /// The description of the model whose `config.json` is `cfg`.
 pub fn describe(cfg: &Value) -> Result<Described> {
@@ -614,6 +626,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "hy_v4_flash" => return hy4_flash(c),
         // (Cosmos3-Edge by its wrapper's type, its checkpoint the release's unified one: the text model's names have no prefix)
         "cosmos3_edge" => return cosmos3_edge(c),
+        // (Apertus 1.5 by its wrapper's type, its text model's alone too)
+        "apertus1p5" | "apertus1p5_text" => return apertus1p5(c),
         _ => {}
     }
     let mt = c.text_type.as_str();
@@ -1366,6 +1380,144 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
     }
     out.shapes = shapes;
     Ok(out)
+}
+
+/// Apertus 1.5 (`apertus1p5`, Apertus1p5ForConditionalGeneration, over an `apertus1p5_text` model; or that text model alone): Apertus's decoder, a text
+/// model whose vocabulary holds the image and audio codes too.
+///  - pre-norm residuals, RMS norms with a weight at `rms_norm_eps` (the attention's `attention_layernorm`, the MLP's `feedforward_layernorm`);
+///  - attention of `num_attention_heads` over `num_key_value_heads` (all of them unsaid) of hidden / heads, queries and keys normed a head with a weight
+///    before the rotary (`qk_norm`, which the class does not read, must be true), the scores scaled by 1 / sqrt(head_dim), no biases; the rotary of
+///    `rope_parameters` over the whole head (the class's where unsaid: llama3, base 1.2e7, factor 8 over 8,192 positions);
+///  - the MLP up, xIELU, down (`hidden_act` "xielu", `Act::Xielu`: its four numbers each layer's `mlp.act_fn` parameters and buffers), no gate, no biases;
+///    `post_norm`, which the class does not read, must be false;
+///  - the head its own, of `output_vocab_size` rows (the vocabulary's first, the text's: the head is pruned of the codes' rows), or of the vocabulary's
+///    where unsaid; the embedding of the whole vocabulary. The description's vocabulary is the head's: a token past it (an image's or an audio's code) is
+///    refused.
+/// The VQ image tokenizer and the audio tokenizer (`vision_config`, `audio_config`; the checkpoint's `model.vision_tokenizer.`, `model.audio_tokenizer.`) are
+/// left by name: the text model reads and writes the codes as tokens, which only a prompt of images or audio has. The defaults are transformers' classes'.
+fn apertus1p5(c: &ModelConfig) -> Result<Described> {
+    let (top, mt, tc) = (c.model_type.as_str(), c.text_type.as_str(), &c.text);
+    if mt != "apertus1p5_text" {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is an apertus1p5_text model"));
+    }
+    if c.nested {
+        top_keys(&c.top, top, &["text_config", "vision_config", "audio_config", "image_token_offset", "audio_token_offset", "tie_word_embeddings"])?;
+    }
+    let k = Keys::new(tc, mt);
+    let (d, layers) = (k.opt_usize("hidden_size")?.unwrap_or(4096), k.opt_usize("num_hidden_layers")?.unwrap_or(32));
+    let vocab = k.opt_usize("vocab_size")?.unwrap_or(266_752);
+    let out = k.opt_usize("output_vocab_size")?.unwrap_or(vocab);
+    if out == 0 || out > vocab {
+        return err(format!("{mt}: output_vocab_size {out} of a vocabulary of {vocab}: the head's rows are the vocabulary's first"));
+    }
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-5) as f32;
+    let tied = k.bool("tie_word_embeddings", c.top.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false))?;
+    if tied {
+        return err(format!("{mt}: tie_word_embeddings true: the releases' head is its own, pruned to the text's rows"));
+    }
+    let heads = k.opt_usize("num_attention_heads")?.unwrap_or(32);
+    let kv = k.opt_usize("num_key_value_heads")?.unwrap_or(heads);
+    let hd = k.opt_usize("head_dim")?.unwrap_or(d / heads.max(1));
+    if heads == 0 || kv == 0 || hd == 0 || heads % kv != 0 {
+        return err(format!("{mt}: {heads} heads of {hd} over {kv} key heads are not whole heads a key head"));
+    }
+    k.expect("attention_bias", &Value::Bool(false))?;
+    k.expect("mlp_bias", &Value::Bool(false))?;
+    k.expect("qk_norm", &Value::Bool(true))?;
+    k.expect("post_norm", &Value::Bool(false))?;
+    k.expect("hidden_act", &Value::from("xielu"))?;
+    let inter = k.opt_usize("intermediate_size")?.unwrap_or(14_336);
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    for key in ["rope_scaling", "rope_parameters", "rope_theta"] {
+        k.raw(key);
+    }
+    // (the class's rotary where the config gives none: llama3 at a base of 1.2e7)
+    let mut rp = standard_rope(k.m, None);
+    if !tc.contains_key("rope_scaling") && !tc.get("rope_parameters").is_some_and(|v| v.as_object().is_some_and(|o| !o.is_empty())) {
+        rp = Map::from_iter(
+            [
+                ("rope_type", Value::from("llama3")),
+                ("rope_theta", tc.get("rope_theta").cloned().unwrap_or(Value::from(12_000_000.0))),
+                ("factor", Value::from(8.0)),
+                ("original_max_position_embeddings", Value::from(8192)),
+                ("low_freq_factor", Value::from(1.0)),
+                ("high_freq_factor", Value::from(4.0)),
+            ]
+            .map(|(a, b)| (a.to_string(), b)),
+        );
+    }
+    let rope = self::rope(&rp, hd, max_pos, &format!("{mt} rope_parameters"))?;
+    let (n, mlp) = (Norm::rms(eps), Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None });
+    let cv = if c.nested { &names::APERTUS } else { &names::HF };
+    let prefix = c.prefix();
+    let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
+    for l in 0..layers {
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: None,
+            sinks: false,
+            rope: Some(rope.clone()),
+            q_norm: Some(n),
+            k_norm: Some(n),
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+        };
+        let p = cv.layer(prefix, l);
+        let (ar, fr) = (names::roles(part::APERTUS_ATTN, &p, 0, all), names::roles(part::APERTUS_MLP, &p, 0, all));
+        let (q, kvw) = (heads * hd, kv * hd);
+        shape_roles(
+            &mut shapes,
+            &ar,
+            &[("norm_in", vec![d]), ("q", vec![q, d]), ("k", vec![kvw, d]), ("v", vec![kvw, d]), ("o", vec![d, q]), ("q_norm", vec![hd]), ("k_norm", vec![hd])],
+        );
+        // (the xIELU's numbers: alpha_p and alpha_n of one value, beta and eps scalars, as the class holds them)
+        shape_roles(
+            &mut shapes,
+            &fr,
+            &[
+                ("norm_in", vec![d]),
+                ("up", vec![inter, d]),
+                ("down", vec![d, inter]),
+                ("act_alpha_p", vec![1]),
+                ("act_alpha_n", vec![1]),
+                ("act_beta", vec![]),
+                ("act_eps", vec![]),
+            ],
+        );
+        blocks.push(Block { norm_in: n, body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: Residual::Add });
+        blocks.push(Block { norm_in: n, body: Body::Ffn(Ffn::Mlp(mlp)), norm_out: None, residual: Residual::Add });
+        roles.extend([ar, fr]);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab: out,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: n,
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        mtp: Vec::new(),
+        vision: None,
+        rope: Some(rope),
+    };
+    let mut o = finish(&k, desc, cv, prefix, roles, 0)?;
+    shapes.insert(o.embed.clone(), vec![vocab, d]);
+    shapes.insert(o.final_norm.clone(), vec![d]);
+    if let Some(h) = &o.head {
+        shapes.insert(h.clone(), vec![out, d]);
+    }
+    o.shapes = shapes;
+    Ok(o)
 }
 
 /// Kolibri-1 (`kolibri1`, Kolibri1ForCausalLM): EXAONE-4's attention and DeepSeek-V3's block of experts, each part between two norms (GLM-4's sandwich:

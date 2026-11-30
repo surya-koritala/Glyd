@@ -1,4 +1,12 @@
 {
+  "apertus1p5_config.json": {
+    "blocks": 64,
+    "tensors": 451,
+    "kinds": "f5eb2044adbc399a",
+    "weights": "a1f86eaa4bbb2737",
+    "plan": "f0e965a6bcb9a8bd",
+    "family": "Layers"
+  },
   "deepseek_v41_config.json": {
     "blocks": 82,
     "tensors": 95776,
