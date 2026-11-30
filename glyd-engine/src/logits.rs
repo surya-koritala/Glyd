@@ -4729,11 +4729,18 @@ fn git_sha() -> String {
 /// `logitsrecord CASE --from cpu|engine --out FILE|DIR [--level L] [--bound bits|kl:MEAN:MAX:TOP1] [--note TEXT] [--scratch DIR]`: a fixture from the CPU reference of src/*_ref.rs, or from this engine
 /// (a release's own, where the family has no reference: say so in --note). The levels the fixture bounds: --bound gives the first's (the lossless one), `--levels kestrel=kl:1e-3:5e-3:0.9,...` more.
 /// The engine's is a pin of this GPU's kernel set (`pin_key`); --out DIR names the file `fixture_name` (CASE.KEY.json.gz, CASE.KEY.LEVEL.json.gz past penguin).
+/// A case's random model is drawn anew for the record, in --scratch DIR too (its case's folder made again), never taken from an earlier draw.
 pub fn record(a: &crate::args::Args) -> Result<()> {
     let c = find_case(a.need(1, "CASE")?)?;
     let from = a.flag("from").unwrap_or("engine");
     let scratch = Scratch::new(a)?;
     let dir = model_dir(&c, &scratch.dir)?;
+    // (a random model drawn anew where the scratch directory is one given, which may hold an earlier draw of the case: a fixture is of the weights the case's
+    // generator draws now, its seed as it is today, not of a draw left there by a run before a seed changed)
+    if let (Weights::Random(make), false) = (&c.weights, scratch.own) {
+        io(std::fs::remove_dir_all(&dir))?;
+        make(&dir)?;
+    }
     let (prompt, decode, long) = match a.flag("tokens") {
         Some(f) => {
             let v: Value = serde_json::from_str(&io(std::fs::read_to_string(f))?).map_err(|e| Error(format!("{f}: {e}")))?;
