@@ -885,6 +885,11 @@ pub struct Router {
     /// logits). The scores' order is the logits' (a sigmoid's is), but the bias moves the two differently, so this is another choice. Only with `bias`, one
     /// router and no groups.
     pub bias_on_logits: bool,
+    /// The experts of the groups not kept rank 0 in the choice and are not out of it (A.X-K2's router, `masked_fill(~score_mask, 0.0)` on the scores plus the
+    /// bias): where fewer than `top_k` experts of the kept groups rank above 0, experts of the other groups are chosen, the smaller expert first among them, each
+    /// weighed by its own score as any chosen one. Only with `groups`. Where every kept expert ranks above 0 (a sigmoid's scores beside a small bias) the
+    /// choice is the one without it.
+    pub groups_zero: bool,
 }
 
 impl Router {
@@ -909,7 +914,7 @@ impl Router {
     }
 }
 
-/// The derived form, with `routers` said only where there are several, and `expert_scale` and `bias_on_logits` only where they are set: the other routers'
+/// The derived form, with `routers` said only where there are several, and `expert_scale`, `bias_on_logits` and `groups_zero` only where they are set: the other routers'
 /// descriptions read as they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Router {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -924,6 +929,9 @@ impl std::fmt::Debug for Router {
         }
         if self.bias_on_logits {
             s.field("bias_on_logits", &self.bias_on_logits);
+        }
+        if self.groups_zero {
+            s.field("groups_zero", &self.groups_zero);
         }
         s.finish()
     }

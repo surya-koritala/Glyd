@@ -7190,6 +7190,7 @@ mod tests {
                 routers: 1,
                 expert_scale: false,
                 bias_on_logits: false,
+                groups_zero: false,
             },
             experts: 2,
             expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
