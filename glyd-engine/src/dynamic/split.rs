@@ -1632,8 +1632,8 @@ mod tests {
             ops.iter().enumerate().filter_map(|(i, o)| if let crate::dynamic::Op::NormGate { rank, .. } = o { Some((i, *rank)) } else { None }).collect()
         };
         for (j, ops) in low.layers.iter().enumerate() {
-            // (after the layer's first norm: the layer's first operation in the model's first layer, whose norm is the description's first)
-            let want = if j == l { vec![(if l == 0 { 0 } else { 2 }, 16)] } else { Vec::new() };
+            // (after the layer's first norm: the model's first layer's is then the layer's own first operation, not the description's)
+            let want = if j == l { vec![(if l == 0 { 1 } else { 2 }, 16)] } else { Vec::new() };
             assert_eq!(gates(ops), want, "layer {j}");
         }
         let crate::dynamic::Op::NormGate { x, down, up, .. } = low.layers[l][gates(&low.layers[l])[0].0] else { panic!() };

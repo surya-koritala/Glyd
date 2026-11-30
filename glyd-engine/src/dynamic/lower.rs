@@ -2540,7 +2540,13 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         let (gate_a, gate_f) = (gate(gate_a), gate(gate_f));
         let mut ops = Vec::new();
         if l == st.layers.0 && st.first {
-            first = Some(rounded(s0));
+            // (the model's first norm: the description's first operation; where it is gated, the layer's own first operation with its gate after it, so
+            // that the layer's residual run makes the block's input from the residual whichever residual it is given: a run of the gate alone would
+            // gate whatever H held, which a check that hands the layer a residual of its own reads as another input)
+            match gate_a {
+                Some(_) => ops.push(rounded(s0)),
+                None => first = Some(rounded(s0)),
+            }
         } else {
             ops.extend([Op::Add { x: Slot::D }, rounded(s0)]);
         }
@@ -4852,7 +4858,7 @@ mod tests {
 
     /// A.X-K2's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the lowering
     /// of the latent attention on plain residuals names every one of them, a matrix's member, a small tensor or its blocks of experts'. Each layer: its
-    /// first norm's gate (the model's first layer's after the description's first operation), the latent attention with its gate in the queries' product
+    /// first norm and its gate (the model's first layer's too: its operations, not the description's first), the latent attention with its gate in the queries' product
     /// of the normed and the raw latent (q_b [2 (128 + 64), 2 x 64]) and its indexer turning in halves, a ring of latents and one of the indexer's keys;
     /// then the first layer's MLP after a plain norm, the others' experts after a gated one, chosen in the best group of two with the other at a rank of 0
     /// (the selection's MOE_GZERO). It is a family of the GLM-5.3 row.
@@ -4876,7 +4882,8 @@ mod tests {
         assert_eq!(named, have);
         assert_eq!((d.layers.len(), d.states.is_empty(), d.lm == d.embed + 1, d.family, d.softcap), (4, true, true, LATENT, 0.0));
         assert_eq!((d.width(Slot::Mid), d.width(Slot::Hq), d.ropes.len(), d.rings.len()), (16, 256, 1, 8));
-        assert!(matches!(d.first, Op::RmsNorm { x: Slot::X, y: Slot::H, weight: NormW::Rounded, .. }));
+        // (the first layer's norm is gated: the layer's own first operation, not the description's, so that its run makes H from the residual)
+        assert!(matches!(d.first, Op::Nop) && matches!(d.layers[0][0], Op::RmsNorm { x: Slot::X, y: Slot::H, weight: NormW::Rounded, .. }));
         for (l, ops) in d.layers.iter().enumerate() {
             let gates: Vec<usize> = ops.iter().enumerate().filter_map(|(i, o)| matches!(o, Op::NormGate { x: Slot::H, rank: 16, .. }).then_some(i)).collect();
             let at = ops.iter().position(|o| matches!(o, Op::Mla(_))).unwrap();
