@@ -1048,6 +1048,12 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
+    // (a parallel block is the dense lowering's alone, `lower::dense`)
+    if blocks().any(|b| b.residual == Residual::Parallel) {
+        if let Some(p) = open(Residual::PARALLEL_NOT_RUN) {
+            return Some(p);
+        }
+    }
     use crate::runtime::kinds::{GateFrom, OutGate};
     let mixer = |f: &dyn Fn(&Mixer) -> bool| blocks().any(|b| matches!(&b.body, Body::Mixer(m) if f(m)));
     let latent = |g: &Option<OutGate>| g.is_some_and(|g| g.from == GateFrom::Latent);

@@ -935,7 +935,9 @@ impl RefLayer {
     pub fn post(&self, xt: &mut [f32], o: &[f32], hc: Option<Hc>) -> Result<()> {
         let d = self.hidden;
         match &self.block.residual {
-            Residual::Add => xt.iter_mut().zip(o).for_each(|(x, &o)| *x += o),
+            // (a parallel block's output is added as a plain add's; the next block reads this block's normed input, not the residual after it: the model's
+            // executor hands it on, `RefModel::forward_seen`)
+            Residual::Add | Residual::Parallel => xt.iter_mut().zip(o).for_each(|(x, &o)| *x += o),
             Residual::AddScaled(s) => xt.iter_mut().zip(o).for_each(|(x, &o)| *x += s * o),
             Residual::AddThenScale => {
                 let s = self.p.vec("res_scale")?[0];
@@ -991,6 +993,10 @@ impl RefLayer {
 
     /// `forward`, with the block whose keys and values the attention shares (`body_with`).
     pub fn forward_with(&mut self, store: Option<&RefLayer>, positions: &[u32], seqs: &[u32], tokens: &[u32], x: &mut [f32]) -> Result<()> {
+        // (a parallel block alone would leave the next block the residual after its add: the model's executor hands that block its normed input)
+        if self.block.residual == Residual::Parallel {
+            return err("a parallel block runs in the model's executor (`RefModel::forward_seen`), which hands the next block its normed input");
+        }
         if seqs.len() != positions.len() {
             return err(format!("{} sequence slots for {} tokens", seqs.len(), positions.len()));
         }

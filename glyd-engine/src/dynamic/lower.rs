@@ -241,17 +241,22 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 /// channel of its own product (its matrix stacked after q, k and v). An MLP may have no gate, relu(x)^2 between
 /// its two products (Cosmos3-Edge's: its up product into Gu, `Op::GatedAct` of `moe::Act::Relu2`, the experts' kernel's mode, into M, its down product),
 /// and a text model's rotary M-RoPE, which at a text token's three positions, one, is the plain rotary over the head (Cosmos3-Edge's; beside a vision
-/// tower it is refused by name, `MROPE_IMAGES_NOT_RUN`). A
+/// tower it is refused by name, `MROPE_IMAGES_NOT_RUN`). A layer may be a parallel block (`Residual::Parallel`, Cohere's: every layer's or none's): one
+/// norm, the attention's, into H; the attention into O and the feed-forward into D, both from H; O added to the residual at once (`Op::Add`) and D by the
+/// next layer's first operation (`Op::NormAdd`) or, after the last, by the head: X = bf16(bf16(X + O) + D), the release's sum of the two outputs left to
+/// right, on the operations a layer of one block after another has. A
 /// kind this lowering does not take (a bias, a rope with scaling, a norm or activation of another kind) is refused, named.
 pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
-    super::split::runs(d)?;
     use super::SmallForm;
     use crate::runtime::kinds::{Act, Collapse, IndexForm, NormKind, NormWeight, Residual, RopeScaling};
+    super::split::runs_with(d, &[Residual::PARALLEL_NOT_RUN])?;
     let m = &d.desc;
     let what = super::dense::FAMILY;
     if m.blocks.len() % 2 != 0 || m.blocks.is_empty() {
         return err(format!("{what}: {} blocks, where each layer is an attention block and an MLP block", m.blocks.len()));
     }
+    // (a parallel block a layer: the attention's block of the parallel rule, the feed-forward's on its normed input, every layer's or none's)
+    let parallel = m.blocks[0].residual == Residual::Parallel;
     let eps = m.blocks[0].norm_in.eps;
     // (the blocks' norms and the final one times (1 + w), every one of a model or none: MiniMax's, the Qwen3.5 layout's norm kernels)
     let plus1 = m.final_norm.weight == NormWeight::PlusOne;
@@ -317,7 +322,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     }
     // (a block's output times a scale before it is added, Granite's: the gated residual x = 1 x + scale y, its two factors made once, fp32 a column)
     let scaled = match m.blocks[0].residual {
-        Residual::Add => None,
+        Residual::Add | Residual::Parallel => None,
         Residual::AddScaled(s) => Some(s),
         ref r => return err(format!("{what}: a residual of {r:?}, where the executor's dense layer adds its output, or its output times a scale")),
     };
@@ -383,19 +388,39 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             }
         };
         let ungated = own_act.is_some_and(|a| !a.gated());
-        for b in [ab, fb] {
-            plain(&b.norm_in, &format!("layer {l}"), eps)?;
-            if let Some(n) = &b.norm_out {
-                plain(n, &format!("layer {l}'s norm after a block"), post_eps)?;
-            }
-            if b.norm_out.is_some() != sandwich || b.residual != m.blocks[0].residual || (sandwich && scaled.is_some()) {
+        if parallel {
+            plain(&ab.norm_in, &format!("layer {l}"), eps)?;
+            if ab.residual != Residual::Parallel
+                || fb.residual != Residual::Add
+                || fb.norm_in.kind != NormKind::Identity
+                || fb.norm_in.weight != NormWeight::None
+                || ab.norm_out.is_some()
+                || fb.norm_out.is_some()
+                || a.is_none()
+            {
                 return err(format!(
-                    "{what}: layer {l}'s block has a residual of {:?} or a norm after it, where every block of a model has the first one's (a plain add, a scaled add, or a norm after each block with a plain add)",
-                    b.residual
+                    "{what}: layer {l}: a parallel block of {:?} and {:?} (the feed-forward's norm {:?}), where the executor's is an attention's block of the parallel \
+                     rule and a feed-forward's of the plain add on its normed input, with no norm after either, in every layer",
+                    ab.residual, fb.residual, fb.norm_in
                 ));
             }
+        } else {
+            for b in [ab, fb] {
+                plain(&b.norm_in, &format!("layer {l}"), eps)?;
+                if let Some(n) = &b.norm_out {
+                    plain(n, &format!("layer {l}'s norm after a block"), post_eps)?;
+                }
+                if b.norm_out.is_some() != sandwich || b.residual != m.blocks[0].residual || (sandwich && scaled.is_some()) {
+                    return err(format!(
+                        "{what}: layer {l}'s block has a residual of {:?} or a norm after it, where every block of a model has the first one's (a plain add, a scaled add, or a norm after each block with a plain add)",
+                        b.residual
+                    ));
+                }
+            }
         }
-        let (norm_in, post) = (name(&mut small, one(ar, "norm_in")?), name(&mut small, one(fr, "norm_in")?));
+        // (a parallel block's feed-forward has no norm of its own: it reads the attention's normed input)
+        let norm_in = name(&mut small, one(ar, "norm_in")?);
+        let post = if parallel { None } else { Some(name(&mut small, one(fr, "norm_in")?)) };
         let w = mats.len();
         // (a sparse attention's index queries' heads and width: `Slot::Qr` and `Slot::Iq`)
         let mut index_w = (0, 0);
@@ -642,6 +667,21 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             }
         };
         let mut layer = Vec::with_capacity(10);
+        if parallel {
+            // (one norm a layer, into H, which the attention and the feed-forward both read; the attention's output added at once, the feed-forward's by the
+            // next layer's first operation, or by the head after the last: the residual plus the one, then the other, as the release sums them)
+            match l {
+                0 => first = Some(begin(norm_in, &mut layer)),
+                _ => layer.push(Op::NormAdd { y: Slot::D, w: norm_in, plus1: false }),
+            }
+            layer.extend(mixer);
+            layer.push(Op::Add { x: Slot::O });
+            layer.extend(feed(Slot::D));
+            ops.push(layer);
+            (proj_w, q_w, att_w, inter_w) = (proj_w.max(stride), q_w.max(heads_w), att_w.max(out_w), inter_w.max(inter));
+            continue;
+        }
+        let Some(post) = post else { unreachable!("a layer of one block after another names its feed-forward's norm") };
         if sandwich && !own_post {
             // (each block's output normed, then added; the add leaves the next block's input normed in H: the next layer's, or the final norm's on the last)
             let (post_attn, post_mlp) = (name(&mut small, one(ar, "norm_out")?), name(&mut small, one(fr, "norm_out")?));
@@ -4324,6 +4364,52 @@ mod tests {
         let moe: Vec<bool> = d.layers.iter().map(|ops| ops.iter().any(|o| matches!(o, Op::Moe(_)))).collect();
         assert_eq!(moe, [false, true, true, true]);
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// A parallel block a layer (`Residual::Parallel`): a Llama-style description made parallel (the attention's block of the rule, the MLP's of no norm and no
+    /// norm role of its own) lowers to one norm a layer into H, the attention into O and the MLP into D both from H, O added at once (`Op::Add`) and D by the
+    /// next layer's first operation (`Op::NormAdd`) or, after the last, by the head (`ModelDesc::final_norm`); a layer's norm named once. A model whose layers
+    /// are not all parallel blocks, and a parallel block on another lowering, are refused by name.
+    #[test]
+    fn a_parallel_block_lowers_to_one_norm_and_two_adds() {
+        use crate::runtime::kinds::{Norm, Residual};
+        let cfg = serde_json::json!({
+            "model_type": "llama", "hidden_size": 256, "num_hidden_layers": 3, "vocab_size": 512, "num_attention_heads": 2, "num_key_value_heads": 1,
+            "head_dim": 128, "intermediate_size": 512, "rms_norm_eps": 1e-5, "tie_word_embeddings": true
+        });
+        let mut d = crate::runtime::describe::describe(&cfg).unwrap();
+        for l in 0..3 {
+            d.desc.blocks[2 * l].residual = Residual::Parallel;
+            d.desc.blocks[2 * l + 1].norm_in = Norm::identity();
+            d.blocks[2 * l + 1].retain(|(r, _)| r != "norm_in");
+        }
+        let low = dense(&d, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(matches!(low.first, Op::RmsNorm { x: Slot::X, y: Slot::H, .. }));
+        for (l, ops) in low.layers.iter().enumerate() {
+            let got: Vec<String> = ops
+                .iter()
+                .map(|o| match o {
+                    Op::NormAdd { y, plus1: false, .. } => format!("add {y:?}, norm"),
+                    Op::Linear { x, y, .. } => format!("{x:?} to {y:?}"),
+                    Op::Attn(_) => "attention".into(),
+                    Op::Add { x } => format!("add {x:?}"),
+                    Op::GateUpSilu { .. } => "gate and up".into(),
+                    o => format!("{o:?}"),
+                })
+                .collect();
+            let mut want = vec!["H to Proj", "attention", "Att to O", "add O", "gate and up", "M to D"];
+            if l > 0 {
+                want.insert(0, "add D, norm");
+            }
+            assert_eq!(got, want, "layer {l}");
+        }
+        assert_eq!(low.final_norm.map(|f| (f.1, f.2)), Some((Slot::D, false)));
+        let norms: Vec<&String> = low.small.iter().filter(|n| n.contains("layernorm")).collect();
+        assert_eq!(norms, (0..3).map(|l| format!("model.layers.{l}.input_layernorm.weight")).collect::<Vec<_>>().iter().collect::<Vec<_>>());
+        let mut mixed = d.clone();
+        mixed.desc.blocks[2].residual = Residual::Add;
+        assert!(dense(&mixed, vec![2], 4096).unwrap_err().msg.contains("a parallel block of Add"));
+        assert!(super::super::split::runs(&d).unwrap_err().msg.contains(Residual::PARALLEL_NOT_RUN));
     }
 
     /// Flint's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering

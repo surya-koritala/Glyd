@@ -1,5 +1,6 @@
 //! Layer kinds as data (`docs/design/runtime.md` §3). A model description is a list of blocks; a block is a pre-norm, a body (a mixer
-//! or a feed-forward), an optional post-norm and a residual rule. Every family-specific part is a kind with parameters, not a pipeline.
+//! or a feed-forward), an optional post-norm and a residual rule. Every family-specific part is a kind with parameters, not a pipeline. A parallel block
+//! (attention and the feed-forward on one normed input, both outputs added in one step) is two blocks, the mixer's of the rule `Residual::Parallel`.
 //!
 //! Weights are named by their role in the kind (`q`, `k`, `o`, `conv`, ...), not by the checkpoint's names; the description builder
 //! (R3a) maps one to the other. Each kind's roles and shapes are listed on its type. A product role `x` may also be given as a
@@ -59,6 +60,10 @@ impl Norm {
     }
     pub const fn rms_bare(eps: f32) -> Norm {
         Norm { kind: NormKind::Rms, weight: NormWeight::None, eps, rounding: Rounding::F32 }
+    }
+    /// No norm and no weight: the value as it is (the block after a parallel block's, `Residual::Parallel`).
+    pub const fn identity() -> Norm {
+        Norm { kind: NormKind::Identity, weight: NormWeight::None, eps: 0.0, rounding: Rounding::F32 }
     }
 }
 
@@ -1186,13 +1191,24 @@ pub enum Residual {
     DepthMix(DepthMixP),
     /// x = (x + o) s with the scalar of role `res_scale` [1]: gemma-4's per-layer scalar after the feed-forward block.
     AddThenScale,
+    /// The parallel block (Cohere's: Command A+'s and North's): this block's body and the next block's both read the input this block's norm makes of the
+    /// residual as it was before either of them, and the residual adds both outputs, this block's first, x + o + o' (transformers' `residual +
+    /// hidden_states_attention + hidden_states_mlp`, summed left to right). The next block has no norm of its own: its `norm_in` is `Norm::identity` (no
+    /// role) and it takes this block's normed input as it is; its rule is the plain add. A mixer's block, the next a feed-forward's; no norm after either.
+    Parallel,
 }
 
 impl Residual {
+    /// The refusal of a parallel block (`Residual::Parallel`) by a lowering that does not run one: the CPU reference computes it, and the executor runs it in a
+    /// model of plain residuals, one attention and one feed-forward a layer (`dynamic::lower::dense`).
+    pub const PARALLEL_NOT_RUN: &'static str =
+        "a parallel block (attention and the feed-forward on one normed input, both added in one step) outside a model of \
+                                                 plain residuals of one attention and one feed-forward a layer, which the executor does not run yet";
+
     /// The roles the residual reads around its block's body (the block's norms `norm_in` and `norm_out` beside them).
     pub fn roles(&self) -> &'static [&'static str] {
         match self {
-            Residual::Add | Residual::AddScaled(_) => &[],
+            Residual::Add | Residual::AddScaled(_) | Residual::Parallel => &[],
             Residual::Gated(_) => &["res_gate"],
             Residual::Streams(_) => &["hc_fn", "hc_base", "hc_scale"],
             Residual::GatedStreams(_) => &["mix_down", "mix_up", "inject"],
