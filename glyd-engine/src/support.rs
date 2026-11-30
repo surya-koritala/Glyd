@@ -78,6 +78,9 @@ pub enum Family {
     /// the plain rotary at a token's one position (a prompt with an image is refused: no tower is described); its checkpoint is in the shards its root
     /// index names in folders of the repo, which the reader follows and of which a download takes those holding a tensor the description reads. Its
     /// SigLIP-2 vision encoder and its diffusion generator are left by name.
+    /// Command A+ (Cohere2 MoE, `cohere2_moe`) is one: each layer a parallel block (attention and the feed-forward on one normed input, both added in one
+    /// step), its rotary's pairs interleaved, on the sliding layers and the dense prefix, none on the other full ones; the experts weighed by the softmax
+    /// of the chosen logits or by their sigmoids, a shared expert averaged with them or added.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its

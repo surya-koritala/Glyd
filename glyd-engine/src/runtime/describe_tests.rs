@@ -5638,3 +5638,108 @@ fn cosmos3_edge_reads_its_config_as_the_releases_code_does() {
     other["text_config"]["model_type"] = "qwen3".into();
     refused(other, "where its text_config is a cosmos3_edge_text model");
 }
+
+/// Command A+ (Cohere2 MoE): North-Mini-Code-1.0 as released (its recorded header: 18,730 tensors) describes as 49 parallel blocks, each the attention's block
+/// of the parallel rule on an RMS norm at 1e-6 and the feed-forward's on its normed input, with no norm of its own: 32 query heads over 4 of 128, no biases, no
+/// q or k norm; the first layer full and turned (the dense prefix's forced rotary), then three sliding layers turned and windowed to 4,097 positions with their
+/// own (the serving readers' window of `sliding_window` 4,096 before it) to a full one with no positions; the rotary's pairs interleaved, base 50,000; the
+/// first feed-forward the gated SiLU MLP of 3,072, the others 128 experts of 768 of which a token takes the best 8 by their sigmoids, not renormalised, with
+/// no shared expert; the head the embedding, its logits times 1. Every tensor is read at the checkpoint's shape, and its family is one of described layers.
+#[test]
+fn cohere2_moe_describes_its_release_as_parallel_blocks() {
+    use super::kinds::*;
+    let h = fixture("headers/North-Mini-Code-1.0.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.head.scale, d.desc.hidden, d.desc.vocab), (98, true, 1.0, 2048, 262_144));
+    assert!(d.head.is_none() && d.desc.final_norm == Norm::rms(1e-6) && d.desc.vision.is_none() && d.desc.mtp.is_empty() && d.scales.is_empty());
+    let rope = Rope { style: RopeStyle::Interleaved, ..Rope::plain(50_000.0, 128) };
+    for l in 0..49 {
+        let (a, f) = (&d.desc.blocks[2 * l], &d.desc.blocks[2 * l + 1]);
+        assert_eq!((a.norm_in, &a.residual, f.norm_in, &f.residual), (Norm::rms(1e-6), &Residual::Parallel, Norm::identity(), &Residual::Add), "layer {l}");
+        assert!(a.norm_out.is_none() && f.norm_out.is_none(), "layer {l}");
+        let Body::Mixer(Mixer::Attention(at)) = &a.body else { panic!("layer {l}: {:?}", a.body) };
+        let full = l % 4 == 0;
+        assert_eq!((at.heads, at.kv_heads, at.head_dim, at.window, at.bias, at.sinks), (32, 4, 128, (!full).then_some(4097), false, false), "layer {l}");
+        assert!(at.q_norm.is_none() && at.k_norm.is_none() && at.gate.is_none() && at.scale == 128f32.powf(-0.5), "layer {l}");
+        assert_eq!(at.rope.as_ref(), (l == 0 || !full).then_some(&rope), "layer {l}");
+        match &f.body {
+            Body::Ffn(Ffn::Mlp(m)) => assert!(l == 0 && *m == Mlp { act: Act::Silu, gated: true, bias: false, clamp: None }, "layer {l}"),
+            Body::Ffn(Ffn::Moe(m)) => {
+                let r = &m.router;
+                assert!(l > 0 && m.shared.is_none() && !m.shared_average && !m.shared_gate && m.latent.is_none(), "layer {l}");
+                assert_eq!((m.experts, r.top_k, r.score, r.renorm, r.bias, r.scale, r.logit_scale), (128, 8, RouterScore::Sigmoid, false, false, 1.0, 1.0));
+            }
+            b => panic!("layer {l}: {b:?}"),
+        }
+    }
+    assert_eq!(d.blocks[1].iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["gate", "up", "down"]);
+    assert_eq!(d.blocks[3].iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["router", "experts_gate_up", "experts_down"]);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let have = header_names(&h);
+    assert_eq!((d.names().len(), have.len()), (18_730, 18_730));
+    for n in d.names().iter().filter(|n| !n.contains(".experts.") || n.contains(".experts.0.")) {
+        let r = table.rows.iter().find(|r| &r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+}
+
+/// A small config of Cohere2 MoE: heads of 128 (2 over 1), 256 wide, four layers of which the first is dense, and `keys` over it.
+fn cohere2_moe_tiny(keys: serde_json::Value) -> serde_json::Value {
+    let mut c = serde_json::json!({
+        "architectures": ["Cohere2MoeForCausalLM"], "model_type": "cohere2_moe", "hidden_size": 256, "num_hidden_layers": 4, "vocab_size": 64,
+        "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "intermediate_size": 128, "prefix_dense_intermediate_size": 512,
+        "num_experts": 4, "num_experts_per_tok": 2, "first_k_dense_replace": 1, "sliding_window": 8
+    });
+    c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+    c
+}
+
+/// The Cohere2 MoE builder reads a config as transformers' class does where its readers agree: with nothing said, LayerNorms with no bias at 1e-5 (no
+/// `rms_norm_eps`), the softmax over the chosen logits, the logits times 0.0625, the head the embedding, the layers' types from the two patterns (the dense
+/// prefix's of 1 a full layer turned; the rest a full layer every 4, with no positions); a shared expert averaged or added as the strategy says. Where its
+/// readers read a config two ways it is refused in words that name it (the softmax with `norm_topk_prob` false, shared experts with no strategy, a dense
+/// layer after a sparse one), and so is what no reader builds (a q or k norm, biases, no parallel block, a selection of another name, a key no code reads).
+#[test]
+fn cohere2_moe_reads_its_config_as_its_readers_do() {
+    use super::kinds::*;
+    let d = describe(&cohere2_moe_tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    let layer_norm = Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps: 1e-5, rounding: Rounding::F32 };
+    assert_eq!((d.desc.blocks[0].norm_in, d.desc.final_norm, d.desc.head.scale, d.desc.head.tied), (layer_norm, layer_norm, 0.0625, true));
+    let attn = |d: &super::describe::Described, l: usize| match &d.desc.blocks[2 * l].body {
+        Body::Mixer(Mixer::Attention(a)) => (a.window, a.rope.is_some()),
+        b => panic!("{b:?}"),
+    };
+    assert_eq!((0..4).map(|l| attn(&d, l)).collect::<Vec<_>>(), [(None, true), (Some(9), true), (Some(9), true), (Some(9), true)]);
+    let moe = |d: &super::describe::Described| match &d.desc.blocks[3].body {
+        Body::Ffn(Ffn::Moe(m)) => m.clone(),
+        b => panic!("{b:?}"),
+    };
+    let m = moe(&d);
+    assert_eq!((m.router.score, m.router.renorm, m.shared, m.shared_average), (RouterScore::SoftmaxChosen, false, None, false));
+    let five = describe(&cohere2_moe_tiny(serde_json::json!({"num_hidden_layers": 6}))).unwrap();
+    assert_eq!((0..6).map(|l| attn(&five, l)).collect::<Vec<_>>()[4..], [(None, false), (Some(9), true)]);
+    let unturned = describe(&cohere2_moe_tiny(serde_json::json!({"prefix_dense_sliding_window_pattern": 2}))).unwrap();
+    assert_eq!(attn(&unturned, 0), (Some(9), true));
+    let avg = describe(&cohere2_moe_tiny(serde_json::json!({"num_shared_experts": 2, "shared_expert_combination_strategy": "average"}))).unwrap();
+    assert!(moe(&avg).shared_average && moe(&avg).shared.is_some() && avg.shapes["model.layers.1.mlp.shared_experts.up_proj.weight"] == [256, 256]);
+    let sum = describe(&cohere2_moe_tiny(serde_json::json!({"num_shared_experts": 1, "shared_expert_combination_strategy": "sum"}))).unwrap();
+    assert!(!moe(&sum).shared_average && moe(&sum).shared.is_some());
+    let sig = describe(&cohere2_moe_tiny(serde_json::json!({"expert_selection_fn": "sigmoid", "norm_topk_prob": false, "rms_norm_eps": 1e-6}))).unwrap();
+    assert_eq!((moe(&sig).router.score, moe(&sig).router.renorm, sig.desc.final_norm), (RouterScore::Sigmoid, false, Norm::rms(1e-6)));
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(cohere2_moe_tiny(serde_json::json!({"norm_topk_prob": false})), "which the family's readers read two ways");
+    refused(cohere2_moe_tiny(serde_json::json!({"num_shared_experts": 1})), "no shared_expert_combination_strategy");
+    refused(cohere2_moe_tiny(serde_json::json!({"mlp_layer_types": ["dense", "sparse", "dense", "sparse"]})), "dense after a sparse layer");
+    refused(cohere2_moe_tiny(serde_json::json!({"use_qk_norm": true})), "use_qk_norm = true is not supported");
+    refused(cohere2_moe_tiny(serde_json::json!({"use_parallel_block": false})), "use_parallel_block = false is not supported");
+    refused(cohere2_moe_tiny(serde_json::json!({"attention_bias": true})), "attention_bias = true is not supported");
+    refused(cohere2_moe_tiny(serde_json::json!({"expert_selection_fn": "relu"})), "expert_selection_fn relu is not supported");
+    refused(cohere2_moe_tiny(serde_json::json!({"shared_expert_combination_strategy": "max", "num_shared_experts": 1})), "max is not supported");
+    refused(cohere2_moe_tiny(serde_json::json!({"zz_new": 1})), "config key zz_new is not understood");
+}

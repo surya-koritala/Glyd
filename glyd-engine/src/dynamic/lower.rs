@@ -4412,6 +4412,49 @@ mod tests {
         assert!(super::super::split::runs(&d).unwrap_err().msg.contains(Residual::PARALLEL_NOT_RUN));
     }
 
+    /// Command A+'s small model (the logits checks' random one, Cohere2 MoE's layout): the description reads every tensor of its manifest at the manifest's shape,
+    /// and the dense lowering names every one of them, a matrix's member, a small tensor or its blocks of experts'; each layer one norm into H, the attention into
+    /// O and the feed-forward into D from it, O added at once and D by the next layer's first operation (the head's after the last); a ring a layer, the middle two
+    /// a window of 9 positions; the first three turned by the interleaved rotary, the last with no positions; the first feed-forward the gated MLP, the others'
+    /// experts by the softmax of the chosen logits beside a shared expert averaged with them (the routed weights halved by the router's scale); a family the
+    /// description is the whole of.
+    #[test]
+    fn the_random_cohere2_moe_lowers_with_every_tensor_named() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/cohere2_moe_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![3], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let blocks: Vec<_> = super::super::experts::of_layers(&kinds, (0, 4), 2).collect();
+        let experts: std::collections::BTreeSet<String> = blocks.iter().flat_map(|(_, _, roles)| roles.iter().flat_map(|(_, s)| s.names())).collect();
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().chain(experts).collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.states.is_empty(), d.lm == d.embed, d.final_norm.map(|f| f.1), d.logit_mult), (4, true, true, Some(Slot::D), 0.5));
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 2, 0), (128, 2, 9), (128, 2, 9), (128, 2, 0)]);
+        for (l, ops) in d.layers.iter().enumerate() {
+            let at = |i: usize| &ops[i + (l > 0) as usize];
+            assert_eq!(l > 0, matches!(ops[0], Op::NormAdd { y: Slot::D, plus1: false, .. }), "layer {l}");
+            let Op::Attn(a) = at(1) else { panic!("layer {l}: {:?}", at(1)) };
+            assert_eq!(a.rope.map(|r| (r.span, r.pairs, r.inter)), (l < 3).then_some((128, 64, true)), "layer {l}");
+            assert!(matches!(at(3), Op::Add { x: Slot::O }), "layer {l}: {:?}", at(3));
+            assert_eq!(matches!(at(4), Op::Moe(m) if m.y == Slot::D), l > 0, "layer {l}");
+        }
+        for (ix, m, _) in &blocks {
+            let (c, own) = super::super::experts::cfg_shared(m, 512, 128).unwrap_or_else(|e| panic!("{ix:?}: {}", e.msg));
+            assert!(own.is_none() && m.shared.is_some() && m.shared_average && !m.shared_gate, "{ix:?}");
+            assert_eq!((c.experts, c.router.top_k, c.router.scale, c.router.scoring), (8, 2, 0.5, crate::moe::Scoring::SoftmaxChosen), "{ix:?}");
+        }
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
     /// Flint's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering
     /// names every one of them, a matrix's member, a small tensor or its blocks of experts'; a ring a layer, the middle two a window of 8 with the rotary and the
     /// others with no positions; a sink a head on every layer; the first layer's feed-forward the gated MLP, the others' the experts by sigmoid scores with no
@@ -5026,7 +5069,7 @@ mod tests {
                 );
                 assert_eq!(
                     (a.rope, a.scale, a.q_scale, a.softcap, a.gate, a.round, a.sbf16),
-                    (Some(RopeAt { table: 0, span: hd, pairs: hd / 2 }), (hd as f32).powf(-0.5), 1.0, 0.0, None, false, false)
+                    (Some(RopeAt { table: 0, span: hd, pairs: hd / 2, inter: false }), (hd as f32).powf(-0.5), 1.0, 0.0, None, false, false)
                 );
                 assert_eq!((d.rings[l].d, d.rings[l].nk, d.rings[l].window), (hd, kv, window));
                 let at = format!("{p}self_attn.");

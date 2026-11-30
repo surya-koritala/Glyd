@@ -319,6 +319,14 @@
     "plan": "177571f6bb9e5f4d",
     "family": "NemotronH"
   },
+  "headers/North-Mini-Code-1.0.json": {
+    "blocks": 98,
+    "tensors": 18730,
+    "kinds": "285630dc139de117",
+    "weights": "bac79140d29cffa8",
+    "plan": "604ac5bbbfd95465",
+    "family": "Layers"
+  },
   "headers/Qwen3.8-2.4T-A95B.json": {
     "blocks": 184,
     "tensors": 142718,
