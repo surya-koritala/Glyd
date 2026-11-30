@@ -128,7 +128,7 @@ install_cli() {
     Linux-x86_64) plat=linux-x86_64 ;;
     Linux-aarch64 | Linux-arm64) plat=linux-aarch64 ;;
     Darwin-arm64) plat=macos-arm64 ;;
-    *) die "there is no prebuilt compression program for $os on $arch. Homebrew builds one (brew install surya-koritala/glyd/glyd), or: cargo install --git $REPO glyd glyd-store" ;;
+    *) die "there is no prebuilt compression program for $os on $arch. Homebrew builds one (brew trust --formula surya-koritala/glyd/glyd, then brew install surya-koritala/glyd/glyd), or: cargo install --git $REPO glyd glyd-store" ;;
   esac
   bin=${XDG_BIN_HOME:-$HOME/.local/bin}
   cli=${XDG_DATA_HOME:-$HOME/.local/share}/glyd/cli

@@ -405,6 +405,7 @@ million a year at list price; the percentages above are what to multiply.
 ## Quick start
 
 ```bash
+brew trust --formula surya-koritala/glyd/glyd  # Homebrew 6 and newer: a third-party tap's formula is trusted first
 brew install surya-koritala/glyd/glyd        # macOS / Linux: the glyd and glyd-store CLIs, glyd.h
 pip install glyd                             # the codec's Python binding: Linux x86_64 / aarch64, macOS arm64 (PyPI)
 pip install "glyd[gpu]"                      # the Python GPU package (frozen: security fixes only; the engine is glyd run, no Python)
