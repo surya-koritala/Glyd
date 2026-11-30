@@ -4715,6 +4715,66 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
+    /// A.X-K2's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the lowering
+    /// of the latent attention on plain residuals names every one of them, a matrix's member, a small tensor or its blocks of experts'. Each layer: its
+    /// first norm's gate (the model's first layer's after the description's first operation), the latent attention with its gate in the queries' product
+    /// of the normed and the raw latent (q_b [2 (128 + 64), 2 x 64]) and its indexer turning in halves, a ring of latents and one of the indexer's keys;
+    /// then the first layer's MLP after a plain norm, the others' experts after a gated one, chosen in the best group of two with the other at a rank of 0
+    /// (the selection's MOE_GZERO). It is a family of the GLM-5.3 row.
+    #[test]
+    fn the_random_axk2_lowers_with_every_tensor_named() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/axk2_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = latent_moe(&kinds, vec![2], 4096, &super::super::Stage::whole(4)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let blocks: Vec<_> = super::super::experts::of_layers(&kinds, (0, 4), 2).collect();
+        let experts: std::collections::BTreeSet<String> = blocks.iter().flat_map(|(_, _, roles)| roles.iter().flat_map(|(_, s)| s.names())).collect();
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().chain(experts).collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.states.is_empty(), d.lm == d.embed + 1, d.family, d.softcap), (4, true, true, LATENT, 0.0));
+        assert_eq!((d.width(Slot::Mid), d.width(Slot::Hq), d.ropes.len(), d.rings.len()), (16, 256, 1, 8));
+        assert!(matches!(d.first, Op::RmsNorm { x: Slot::X, y: Slot::H, weight: NormW::Rounded, .. }));
+        for (l, ops) in d.layers.iter().enumerate() {
+            let gates: Vec<usize> = ops.iter().enumerate().filter_map(|(i, o)| matches!(o, Op::NormGate { x: Slot::H, rank: 16, .. }).then_some(i)).collect();
+            let at = ops.iter().position(|o| matches!(o, Op::Mla(_))).unwrap();
+            // (the attention's norm's gate just before the attention; the experts' norm's just before them; the first layer's MLP has none)
+            assert_eq!(gates.first(), Some(&(at - 1)), "layer {l}: {ops:?}");
+            match ops.iter().position(|o| matches!(o, Op::Moe(_))) {
+                Some(moe) => assert_eq!((l > 0, gates.len(), gates[1]), (true, 2, moe - 1), "layer {l}"),
+                None => assert_eq!((l, gates.len()), (0, 1)),
+            }
+            let Op::Mla(a) = &ops[at] else { unreachable!() };
+            assert!(a.q_raw && a.q_gate && a.parts.index_half && !a.gate && a.head_gate.is_none(), "layer {l}");
+            assert_eq!((a.q_head(), a.q_in(), d.mats[a.q_b].rows, d.mats[a.q_b].cols), (192, 128, 384, 128), "layer {l}");
+            let x = a.indexer.as_ref().unwrap();
+            assert_eq!((x.pick.top_k, x.pick.ratio, x.dim, a.rot.map(|r| r.index)), (48, 1, 128, Some(64)), "layer {l}");
+            for op in ops {
+                if let Op::NormGate { down, up, .. } = op {
+                    assert!(d.small[*down].ends_with("W_down.weight") && d.small[*up].ends_with("W_up.weight"), "layer {l}");
+                }
+            }
+        }
+        for (ix, m, _) in &blocks {
+            let (c, own) = super::super::experts::cfg_shared(m, 256, 128).unwrap_or_else(|e| panic!("{ix:?}: {}", e.msg));
+            assert!(own.is_none() && m.router.bias && !m.shared_gate && m.shared.is_some(), "{ix:?}");
+            assert_eq!(
+                (c.experts, c.router.top_k, c.router.renorm, c.router.scoring, c.router.groups, c.router.groups_zero, c.router.scale),
+                (8, 2, true, crate::moe::Scoring::Sigmoid, Some((2, 1)), true, 2.5),
+                "{ix:?}"
+            );
+            assert_eq!(c.router.flags(), 128 | 1 | 2 | (2 << 8) | (1 << 16), "{ix:?}");
+        }
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::GlmDsa));
+    }
+
     /// MiniMax's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering
     /// names every one of them, a matrix's member or a small tensor. Every norm is times (1 + its weight): the first operation's, each layer's two, the q and k
     /// norms', the final one's. A sparse layer is the index product (its queries' rows, then the key's), the indexer's queries and a key a token (`Op::IdxMean`
