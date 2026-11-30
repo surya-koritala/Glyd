@@ -653,6 +653,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "kolibri1" => kolibri1(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "mimo_v2" => mimo_v2(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "glm_moe_dsa" | "glm5_next_text" | "glm5_next" => glm(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
+        "axk2" => axk2(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
         "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c),
         "" if c.nested && !c.model_type.is_empty() => err(format!("model_type {} has no description builder yet", c.model_type)),
@@ -4448,6 +4449,300 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
     out.unread.extend((drafts..mtp_layers).map(|i| format!("{}.", names::HF.layer(prefix, layers + i))));
     out.mtp = mtp_roles;
     let _ = fp8.map(|f| f.block);
+    Ok(out)
+}
+
+/// The roles whose matrices an A.X-K2 release holds in FP8 where its `quantization_config` does not leave their module out: the products of the latent
+/// attention, of its indexer and of the feed-forward (as released the indexer's head weights, `weights_proj`, and the gated norms' two products are left
+/// out by name, and the head); not the routers (bf16 parameters), the norms or the embedding.
+const AXK2_FP8: &[&str] = &[
+    "q_a",
+    "q_b",
+    "kv_a",
+    "kv_b",
+    "o",
+    "indexer_wq_b",
+    "indexer_wk",
+    "indexer_weights",
+    "gate",
+    "up",
+    "down",
+    "shared_gate",
+    "shared_up",
+    "shared_down",
+    "experts_gate_up",
+    "experts_down",
+];
+
+/// A.X-K2 (`axk2`): DeepSeek-V3.2's decoder on a plain residual, every layer a latent attention with a sparse indexer, then a gated SiLU MLP or a mixture of
+/// experts, read as transformers' `axk2` reads the config (`AXK2Config`, `AXK2Attention`, `AXK2GatedRMSNorm`, `AXK2TopkRouter`), with these of its own:
+///  - the norm before every layer's attention, and before the experts of a layer that has them, is a gated RMS norm (`NormKind::GatedRms`): the RMS norm
+///    with its weight, then times the sigmoid of a low-rank product pair of the normed value, rank `gated_norm_rank` (16 where unsaid); a dense layer's
+///    norm before its MLP, and the final norm, are plain. `gated_norm` must be true or unsaid.
+///  - the latent attention (`Mla`): the query latent of `q_lora_rank` (required), RMS-normed; ONE product of the normed and the raw latent side by side
+///    (`Mla::q_raw`: the release's `q_b_proj`, [heads (qk + v), 2 q_lora_rank]) gives, a head, the queries of `qk_nope_head_dim + qk_rope_head_dim` and
+///    then `v_head_dim` gate values (`GateFrom::InQuery`): each channel of the heads' outputs times the sigmoid, in f32, of its gate value before the
+///    output product. `attention_output_gate` and `attn_gate_fused` must be true or unsaid: no other form is read. The key-value latent of
+///    `kv_lora_rank`, RMS-normed, with `qk_rope_head_dim` shared key channels beside it; the queries' last `qk_rope_head_dim` channels and the shared key
+///    part turned in interleaved pairs; the scores times 1 / sqrt(qk_nope_head_dim + qk_rope_head_dim), times the square of YaRN's `mscale_all_dim`
+///    factor where the rotary has one. The latents' two norms are at 1e-6, the norm class's own, whatever `rms_norm_eps` is.
+///  - the rotary: `rope_parameters`, its frequencies over `qk_rope_head_dim` (the config class sets `head_dim` to it).
+///  - the indexer, every layer its own (`layer_types`, where said, every one "indexed_attention"): `index_n_heads` heads (16 where unsaid) of
+///    `index_head_dim` (128), the best `index_topk` tokens (2048) kept, a key a token; its queries a product of the normed query latent, its keys of the
+///    layer's input LayerNorm-ed at 1e-6 with a bias; the first `qk_rope_head_dim` channels of each query head and of each key turned in HALVES (j, j +
+///    qk_rope_head_dim / 2) by the attention's angles (`Indexer::rope_style`), where the attention's own are interleaved pairs; a token's score sum_h
+///    w_h relu(q_h . k / sqrt(index_head_dim)), w the weights' product of the input over sqrt(heads).
+///  - `mlp_layer_types` a layer, "dense" (a gated MLP of `intermediate_size`) or "sparse" (the experts); without it layer i is sparse where i >=
+///    `first_k_dense_replace` (1 where unsaid) and i is a multiple of `moe_layer_freq` (1). The experts: `n_routed_experts` of `moe_intermediate_size`,
+///    the sigmoid of the router's fp32 logits, the choice among the scores plus the choice bias; with `n_group` and `topk_group` (both or neither), inside
+///    the best groups (a group's score the sum of its two best), the other groups' experts at a rank of 0 and not out of the choice
+///    (`Router::groups_zero`: the release fills their scores with 0.0); the best `num_experts_per_tok` kept, their own scores divided by their sum plus
+///    1e-20 (`norm_topk_prob`, true where unsaid) and times `routed_scaling_factor` (2.5); and one shared MLP of `moe_intermediate_size` x
+///    `n_shared_experts` (1), added.
+///  - the head is its own matrix unless the config ties it; the logits the product's bf16 output.
+/// The norms are RMS norms computed in fp32, cast, then times the weight (`Rounding::Twice`); a gated norm's gate is bf16 products around a bf16 SiLU.
+/// Stored formats (`quantization_config`): FP8 E4M3 matrices in square blocks, each with its scales (`weight_scale_inv`), every product of a layer but the
+/// modules of `modules_to_not_convert` (as released: the head, the gated norms' two products and the indexer's head weights); the routers, the norms and
+/// the embedding are bf16. `num_nextn_predict_layers` must be 0 or unsaid: the release has no draft layers.
+fn axk2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, quant: Option<&Value>) -> Result<Described> {
+    let k = Keys::new(tc, mt);
+    let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    k.expect("hidden_act", &Value::from("silu"))?;
+    for x in ["attention_bias", "mlp_bias"] {
+        k.expect(x, &Value::Bool(false))?;
+    }
+    // (the forms the release's keys name, the one the class has: a gated norm, the output gate, in the queries' product)
+    for x in ["gated_norm", "attention_output_gate", "attn_gate_fused"] {
+        k.expect(x, &Value::Bool(true))?;
+    }
+    k.expect("num_nextn_predict_layers", &Value::from(0))?;
+    k.expect("scoring_func", &Value::from("sigmoid"))?;
+    k.expect("topk_method", &Value::from("noaux_tc"))?;
+    if let Some(v) = k.raw("layer_types") {
+        let ok = v.as_array().is_some_and(|a| a.len() >= layers && a.iter().all(|x| x.as_str() == Some("indexed_attention")));
+        if !ok {
+            return err(format!("{mt}: layer_types is not {layers} layers of indexed_attention: no other sort of layer is supported"));
+        }
+    }
+    let rank = k.opt_usize("gated_norm_rank")?.unwrap_or(16);
+    if rank == 0 {
+        return err(format!("{mt}: gated_norm_rank = 0 is not a rank"));
+    }
+    // the latent attention
+    let heads = k.usize("num_attention_heads")?;
+    // (the latent attention has one shared key part and a latent, not key heads: a ratio of the two counts other than 1 is not this layout)
+    k.expect("num_key_value_heads", &Value::from(heads))?;
+    let (nope, rd, vd, kvl) = (k.usize("qk_nope_head_dim")?, k.usize("qk_rope_head_dim")?, k.usize("v_head_dim")?, k.usize("kv_lora_rank")?);
+    if rd == 0 || rd % 2 != 0 {
+        return err(format!("{mt}: qk_rope_head_dim = {rd} is not a rotary's pairs"));
+    }
+    // (both overwritten by the config class: head_dim is qk_rope_head_dim, which the rotary's frequencies are over; qk_head_dim the two widths' sum)
+    k.opt_usize("head_dim")?;
+    k.opt_usize("qk_head_dim")?;
+    let ql = match k.opt_usize("q_lora_rank")? {
+        Some(r) if r > 0 => r,
+        r => return err(format!("{mt}: q_lora_rank = {r:?}: the layout's indexer and its output gate read the query latent, which it must have")),
+    };
+    let rope = match k.raw("rope_parameters") {
+        Some(Value::Object(o)) => rope(o, rd, max_pos, &format!("{mt} rope_parameters"))?,
+        _ => legacy_rope(&k, rd, max_pos)?,
+    };
+    let rope = Rope { style: RopeStyle::Interleaved, ..rope };
+    let mut scale = ((nope + rd) as f32).powf(-0.5);
+    if let Rope { scaling: RopeScaling::Yarn { factor, mscale_all_dim: Some(m), .. }, .. } = &rope {
+        let ms = if *factor <= 1.0 || *m == 0.0 { 1.0 } else { 0.1 * m * factor.ln() + 1.0 };
+        scale *= (ms * ms) as f32;
+    }
+    // the indexer
+    let (ih, idim, itop) =
+        (k.opt_usize("index_n_heads")?.unwrap_or(16), k.opt_usize("index_head_dim")?.unwrap_or(128), k.opt_usize("index_topk")?.unwrap_or(2048));
+    if ih == 0 || idim < rd || itop == 0 {
+        return err(format!("{mt}: an indexer of {ih} heads of {idim} keeping {itop} tokens, under a rotary of {rd} channels"));
+    }
+    let twice = |e: f32| Norm { rounding: Rounding::Twice, ..Norm::rms(e) };
+    let mla = Mla {
+        heads,
+        q_lora: Some(ql),
+        kv_lora: kvl,
+        nope,
+        rope_dim: rd,
+        v_dim: vd,
+        rope: Some(rope.clone()),
+        // (the latents' norms take the norm class's own epsilon, not the config's)
+        q_norm: twice(1e-6),
+        kv_norm: twice(1e-6),
+        gate: Some(OutGate { act: Act::Sigmoid, from: GateFrom::InQuery, norm: None }),
+        scale,
+        absorbed: true,
+        indexer: Some(Indexer {
+            heads: ih,
+            head_dim: idim,
+            top_k: itop,
+            block: 1,
+            shared: false,
+            form: IndexForm::LAYER_KEYS,
+            rope: rd,
+            // (the indexer turns its channels in halves, where its attention's rotary is interleaved pairs)
+            rope_style: Some(RopeStyle::Half),
+            q_in: None,
+            pos_scale: false,
+        }),
+        head_mix: 0,
+        sinks: false,
+        window: None,
+        pos_scale: false,
+        kv_from: None,
+        rope_learned: false,
+        q_raw: true,
+    };
+    // the feed-forward
+    let (first_dense, freq) = (k.opt_usize("first_k_dense_replace")?.unwrap_or(1), k.opt_usize("moe_layer_freq")?.unwrap_or(1));
+    if freq == 0 {
+        return err(format!("{mt}: moe_layer_freq = 0 is not an interval of layers"));
+    }
+    let sparse: Vec<bool> = match k.raw("mlp_layer_types") {
+        None | Some(Value::Null) => (0..layers).map(|l| l >= first_dense && l % freq == 0).collect(),
+        Some(Value::Array(a)) if a.len() >= layers => a[..layers]
+            .iter()
+            .enumerate()
+            .map(|(l, x)| match x.as_str() {
+                Some("dense") => Ok(false),
+                Some("sparse") => Ok(true),
+                _ => err(format!("{mt}: mlp_layer_types[{l}] = {x} is not dense or sparse")),
+            })
+            .collect::<Result<_>>()?,
+        Some(v) => return err(format!("{mt}: mlp_layer_types = {v} is not a sort a layer for {layers} layers")),
+    };
+    let inter = k.usize("intermediate_size")?;
+    let (ne, top_k, moe_inter) = (k.usize("n_routed_experts")?, k.usize("num_experts_per_tok")?, k.usize("moe_intermediate_size")?);
+    let n_shared = k.opt_usize("n_shared_experts")?.unwrap_or(1);
+    if n_shared == 0 {
+        return err(format!("{mt}: n_shared_experts = 0 is not supported: the layout's mixture has a shared MLP"));
+    }
+    let shared_inter = moe_inter * n_shared;
+    if top_k == 0 || top_k > ne {
+        return err(format!("{mt}: num_experts_per_tok = {top_k} of {ne} experts"));
+    }
+    // (groups: both keys or neither, as the config class holds them; the Light releases route with none)
+    let groups = match (k.opt_usize("n_group")?, k.opt_usize("topk_group")?) {
+        (None, None) => None,
+        (Some(ng), Some(tg)) if ng > 0 && ne % ng == 0 && tg > 0 && tg <= ng => Some((ng, tg)),
+        (ng, tg) => {
+            return err(format!(
+                "{mt}: n_group = {ng:?} and topk_group = {tg:?} for {ne} experts: both or neither, the experts in whole groups of which no more are kept"
+            ))
+        }
+    };
+    let router = Router {
+        score: RouterScore::Sigmoid,
+        logit_scale: 1.0,
+        bias: true,
+        groups,
+        top_k,
+        renorm: k.bool("norm_topk_prob", true)?,
+        scale: k.opt_f64("routed_scaling_factor")?.unwrap_or(2.5) as f32,
+        hash: false,
+        routers: 1,
+        expert_scale: false,
+        bias_on_logits: false,
+        // (the groups not kept: their scores filled with 0.0, not left out)
+        groups_zero: groups.is_some(),
+    };
+    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+    k.raw("quantization_config");
+    let fp8 = Fp8::parse(quant, mt)?;
+    let held = |w: &str| fp8.as_ref().is_some_and(|f| f.holds(w));
+    let n = twice(eps);
+    let gated = Norm { kind: NormKind::GatedRms, ..n };
+    let gate_shapes = [("norm_in", vec![d]), ("norm_in_gate_down", vec![rank, d]), ("norm_in_gate_up", vec![d, rank])];
+    let (mut shapes, mut scales) = (BTreeMap::new(), BTreeMap::new());
+    let (mut blocks, mut roles) = (Vec::new(), Vec::new());
+    for (l, &is_sparse) in sparse.iter().enumerate() {
+        let p = names::HF.layer(prefix, l);
+        let mut ar = names::roles(part::AXK2_NORM_IN, &p, 0, all);
+        ar.extend(but(part::MLA, &p, 0, &["q", "g"]));
+        ar.extend(but(part::MLA_INDEXER, &p, 0, &["indexer_pool_ape", "indexer_pool_gate"]));
+        shape_roles(&mut shapes, &ar, &gate_shapes);
+        shape_roles(
+            &mut shapes,
+            &ar,
+            &[
+                ("q_a", vec![ql, d]),
+                ("q_a_norm", vec![ql]),
+                ("q_b", vec![heads * (nope + rd + vd), 2 * ql]),
+                ("kv_a", vec![kvl + rd, d]),
+                ("kv_a_norm", vec![kvl]),
+                ("kv_b", vec![heads * (nope + vd), kvl]),
+                ("o", vec![d, heads * vd]),
+                ("indexer_wq_b", vec![ih * idim, ql]),
+                ("indexer_wk", vec![idim, d]),
+                ("indexer_k_norm", vec![idim]),
+                ("indexer_k_norm_bias", vec![idim]),
+                ("indexer_weights", vec![ih, d]),
+            ],
+        );
+        let (fr, body) = if is_sparse {
+            let mut fr = names::roles(part::AXK2_NORM_POST, &p, 0, all);
+            fr.extend(names::roles(part::MOE, &p, ne, all));
+            shape_roles(&mut shapes, &fr, &gate_shapes);
+            shape_roles(
+                &mut shapes,
+                &fr,
+                &[
+                    ("router", vec![ne, d]),
+                    ("choice_bias", vec![ne]),
+                    ("experts_gate_up", vec![moe_inter, d]),
+                    ("experts_down", vec![d, moe_inter]),
+                    ("shared_gate", vec![shared_inter, d]),
+                    ("shared_up", vec![shared_inter, d]),
+                    ("shared_down", vec![d, shared_inter]),
+                ],
+            );
+            let moe = Moe { router: router.clone(), experts: ne, expert: silu, shared: Some(silu), shared_gate: false, latent: None, shared_average: false };
+            (fr, Ffn::Moe(moe))
+        } else {
+            let mut fr = names::roles(part::NORM_POST, &p, 0, all);
+            fr.extend(names::roles(part::MLP_BODY, &p, 0, all));
+            shape_roles(&mut shapes, &fr, &[("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
+            (fr, Ffn::Mlp(silu))
+        };
+        // (the stored formats: a product the quantization_config does not leave out is FP8 with its scales; a layer's experts as its first expert's)
+        for (_, src) in ar.iter().chain(&fr).filter(|(role, _)| AXK2_FP8.contains(&role.as_str())) {
+            let fp8 = match src {
+                Source::Tensor(w) => held(w),
+                Source::Experts(e) => e.first().and_then(|x| x.first()).is_some_and(|w| held(w)),
+                _ => false,
+            };
+            if fp8 {
+                scales.extend(src.names().into_iter().map(|w| (w.clone(), format!("{w}_scale_inv"))));
+            }
+        }
+        blocks.push(Block { norm_in: gated, body: Body::Mixer(Mixer::Mla(mla.clone())), norm_out: None, residual: Residual::Add });
+        blocks.push(Block { norm_in: if is_sparse { gated } else { n }, body: Body::Ffn(body), norm_out: None, residual: Residual::Add });
+        roles.push(ar);
+        roles.push(fr);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: n,
+        // (the logits in bf16: the release's lm_head is a bf16 product, its output the logits)
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::Once, correction: false },
+        mtp: Vec::new(),
+        vision: None,
+        rope: Some(rope),
+    };
+    let mut out = finish(&k, desc, &names::HF, prefix, roles, 0)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    (out.shapes, out.scales) = (shapes, scales);
+    out.fp8_block = fp8.map(|f| f.block);
     Ok(out)
 }
 

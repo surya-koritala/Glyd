@@ -8325,6 +8325,25 @@ mod tests {
         }
     }
 
+    /// A.X-K2 as released, by its recorded header: its products FP8 with fp32 scales a block of 128 (`X.weight_scale_inv`), held as released; the gated
+    /// norms' two products, the indexer's head weights, the routers, the embedding and the head bf16. 694.4 GB of files, 1,383.4 GB of bf16; no draft
+    /// layer and no tower. `fit` plans its penguin (the row's one level) on the dynamic route: on a machine of H100s with 1,800 GiB of memory its 61
+    /// layers cut over the eight GPUs, its 60 layers of 256 experts (630.2 GiB) in the computer's memory with 214 places a layer on the GPUs; one A100 or
+    /// H100 of 80 GB with 200 GiB of memory, an A6000, two RTX 3090s and the cards of 16 and 24 GB hold none: the experts take 630.2 GiB.
+    #[test]
+    fn an_axk2_release_is_planned_from_its_header() {
+        let (text, table) = recorded_release("A.X-K2");
+        assert_eq!(crate::support::family(&text, "a").unwrap(), crate::support::Family::GlmDsa);
+        let d = crate::runtime::describe::describe_config(&mc(&text)).unwrap();
+        assert_eq!((table.total_bytes(), text_bf16(&d), d.desc.mtp.len(), d.mtp_layers), (694_374_210_752, 1_383_380_462_080, 0, 0));
+        let plans = release_plans("A.X-K2", &["8xh100", "h100", "a100-80g", "a6000", "2x3090", "rtx4090", "rtx4080s", "l4"]);
+        let cuts = vec![8, 16, 24, 32, 40, 48, 56];
+        assert_eq!(plans[0].1, Ok(("penguin", Some((60, 256, 214, 676_622_499_840)), cuts, (0..8).collect())), "{plans:?}");
+        for (m, p) in &plans[1..] {
+            assert!(p.as_ref().is_err_and(|w| w.contains("they take 630.2 GiB")), "{m}: {p:?}");
+        }
+    }
+
     /// A model of the dynamic route whose files are here (GLM-5.3-Flash, from its real header): `fit` prints the plan `run` loads, with the layers cut over the
     /// GPUs of each machine as their room holds them (each stage's bytes and the route's work and reserve inside its GPU's free memory, every layer in exactly
     /// one stage), and refuses where `run` refuses, in its words.

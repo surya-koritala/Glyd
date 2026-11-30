@@ -175,6 +175,14 @@
     "plan": "f9d4f83870b03b00",
     "family": "FlashNext"
   },
+  "headers/A.X-K2.json": {
+    "blocks": 122,
+    "tensors": 94172,
+    "kinds": "72a39e73458ed779",
+    "weights": "1034951b75751dba",
+    "plan": "a76949f7c8fd1314",
+    "family": "GlmDsa"
+  },
   "headers/Aion-1.0-Instruct-2.3B.json": {
     "blocks": 56,
     "tensors": 310,

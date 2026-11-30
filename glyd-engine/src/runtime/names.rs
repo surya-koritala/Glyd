@@ -345,6 +345,22 @@ pub mod part {
         ("shared_down", "mlp.shared_experts.down_proj.weight"),
     ];
 
+    // ---- A.X-K2: DeepSeek-V3.2's names (`MLA`, `MLA_INDEXER`, `MOE`, `MLP_BODY`), a gated norm's RMS norm under `.norm` and its gate's two products beside
+    // it (the release's `W_down` and `W_up`; transformers renames them `mlp.fc1` and `mlp.fc2`, and the queries' and gate's product `q_gate_proj`, as it
+    // loads them)
+    /// A layer's gated norm before its attention.
+    pub const AXK2_NORM_IN: Roles = &[
+        ("norm_in", "input_layernorm.norm.weight"),
+        ("norm_in_gate_down", "input_layernorm.W_down.weight"),
+        ("norm_in_gate_up", "input_layernorm.W_up.weight"),
+    ];
+    /// A layer's gated norm before its experts (a dense layer's is the plain norm, `NORM_POST`).
+    pub const AXK2_NORM_POST: Roles = &[
+        ("norm_in", "post_attention_layernorm.norm.weight"),
+        ("norm_in_gate_down", "post_attention_layernorm.W_down.weight"),
+        ("norm_in_gate_up", "post_attention_layernorm.W_up.weight"),
+    ];
+
     // ---- MiMo V2: the query, key and value products one matrix, a sink a head where a layer sort has them, a tensor an expert's matrix
     /// Attention with its three products fused (`attention_projection_layout` "fused_qkv"): `qkv` is cut into the kind's `q`, `k` and `v` by the builder
     /// (`describe::mimo_v2`: the matrix holds them a shard at a time, not q then k then v).

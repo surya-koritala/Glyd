@@ -2305,7 +2305,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                         (MlaIn::Borrowed { from }, m0, m0 + 1)
                     }
                 };
-                one_product |= x.q_lora.is_none() && qd == 0;
+                // (nor is a layout whose queries' product reads the raw latent or holds the gate's rows: A.X-K2's)
+                one_product |= (x.q_lora.is_none() && qd == 0) || x.q_raw || x.gate.is_some_and(|g| g.from == crate::runtime::kinds::GateFrom::InQuery);
                 // (an indexer's rotary in halves is taken: DeepSeek-V3.2's indexer, A.X-K2's)
                 let mut op = MlaOp::of_halves(x, input, q_b, o, n_small + 2, rings.len(), tail, table)?;
                 // (a shared indexer's picks are the ones the latent attention before it made, of the same pick (its keys the lender's ring), in this stage)
@@ -2555,10 +2556,10 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         }
     }
     Ok(ModelDesc {
-        // (GLM-5.3's layout: every layer a latent attention whose queries have a latent of their own)
+        // (GLM-5.3's layout: every layer a latent attention whose queries have a latent of their own, its norms plain)
         family: if qd > 0 {
             "a delta and latent attention model"
-        } else if one_product {
+        } else if one_product || gate_rank > 0 {
             LATENT
         } else {
             "GLM-5.3"

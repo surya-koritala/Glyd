@@ -28,7 +28,9 @@ pub enum Family {
     Glm,
     /// GLM-5.3 (`glm_moe_dsa`: the latent attention on every layer, its indexer its own or shared, plain residuals; FP8 as released): penguin on the dynamic
     /// route (src/dynamic/glm.rs `load_plain`), on one GPU or its layers cut over several, a stage's experts on its GPU or, where the GPUs do not hold them,
-    /// in the expert cache as released (FP8 experts each packed on its own: src/tiering.rs).
+    /// in the expert cache as released (FP8 experts each packed on its own: src/tiering.rs). A.X-K2 (`axk2`) is in this row: the same layers by its
+    /// description, each norm before a part an RMS norm times a low-rank gate of its value, the queries and a gate a channel of the attention's output
+    /// one product of the normed and the raw query latent, the indexer's rotary in halves, and the experts of the groups not kept at a rank of 0.
     GlmDsa,
     /// Mistral Large (`mistral_large4_text`, the text model of `mistral_large4` or alone: the latent attention scaled by position with learned rotary
     /// frequencies and latents shared across layers, an indexer on the layer's input, softmax-routed experts beside a shared MLP; Mistral's consolidated
@@ -843,6 +845,15 @@ mod tests {
         assert_eq!((row(Family::GlmDsa).split_levels, row(Family::GlmDsa).route.sizing), (PENGUIN, Sizing::Dynamic));
         assert_eq!(crate::dynamic::split::family(&g), Some("GLM-5.3"), "opened by the dynamic route from its release's directory");
         let d = crate::runtime::describe::describe(&serde_json::from_str(&g).unwrap()).unwrap();
+        assert!(crate::dynamic::split::loader(&d).is_ok());
+        // (A.X-K2 by its model type, in the same row: DeepSeek-V3.2's layers with a gated norm and the queries and their gate in one product, which the
+        // same loader's lowering runs)
+        let a: Value = json::parse(&fixture("headers/A.X-K2.json")).unwrap();
+        let text = a.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "a").unwrap(), Family::GlmDsa);
+        assert!(check(text, "skt/A.X-K2", "A.X-K2", "penguin").is_ok() && check(text, "skt/A.X-K2", "A.X-K2", "kestrel").is_err());
+        assert_eq!(crate::dynamic::split::family(text), Some("GLM-5.3"));
+        let d = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap();
         assert!(crate::dynamic::split::loader(&d).is_ok());
     }
 
