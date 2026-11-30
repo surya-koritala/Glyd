@@ -4365,6 +4365,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
                 pos_scale: false,
                 kv_from: None,
                 rope_learned: false,
+                q_raw: false,
             })
         };
         mark(&r, &mut fp8set);
@@ -4567,6 +4568,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         pos_scale: false,
         kv_from: None,
         rope_learned: false,
+        q_raw: false,
     };
     // Kimi-K3.1's sparse attention (`dsa_config`): on the latent attention layers it names (1-based), the sparse attention's indexer of a key a token, the
     // gated form, its keys RMS-normed at the model's eps or LayerNorm-ed with a bias (`index_k_norm_type`); the indexer's query from the q latent
@@ -4984,6 +4986,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
         pos_scale: false,
         kv_from: None,
         rope_learned: false,
+        q_raw: false,
     };
     // the feed-forward
     let dense =
@@ -5506,6 +5509,7 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
             // (a layer's mixer is its first block: layer j's is block 2 j)
             kv_from: (!own).then_some(2 * sources[l]),
             rope_learned: turns,
+            q_raw: false,
             head_mix: 0,
             sinks: false,
             window: None,
@@ -6861,6 +6865,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         pos_scale: false,
         kv_from: None,
         rope_learned: false,
+        q_raw: false,
     };
     let situ = Mlp { act: Act::Situ { beta: beta as f32, linear: linear as f32 }, gated: true, bias: false, clamp: None };
     let moe = Moe {
@@ -7070,6 +7075,7 @@ fn hy4_mla(w: (usize, usize, usize, usize), lora: (usize, usize), rope: Rope, ep
         pos_scale: false,
         kv_from: None,
         rope_learned: false,
+        q_raw: false,
     }
 }
 

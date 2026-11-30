@@ -2186,7 +2186,7 @@ pub(crate) fn split_apart_latents(l: usize, j: usize) -> String {
 /// description gives them (Mistral Large's `X.qscale_weight` as GLM-5.3's `X.weight_scale_inv`) is held as released at penguin, a small tensor's E4M3
 /// values with their scales where its operation takes them so (the indexer's query product), and dequantised to bf16 at a block level.
 pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> Result<ModelDesc> {
-    super::split::runs(d)?;
+    super::split::runs_with(d, super::split::PLAIN_RUNS)?;
     use super::mla::{MlaIn, MlaOp};
     use crate::kern::GM_D;
     use crate::moe::Act;
@@ -2209,9 +2209,14 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             m.head
         ));
     }
+    // (a block's norm may be gated, `NormKind::GatedRms`: the RMS norm's operation, then its gate's, `Op::NormGate`; the final norm is not)
     let norms = m.blocks.iter().map(|b| &b.norm_in).chain([&m.final_norm]);
-    if let Some(n) = norms.clone().find(|n| n.kind != NormKind::Rms || n.weight != NormWeight::Plain || n.rounding != Rounding::Twice) {
+    let rms = |n: &crate::runtime::kinds::Norm| matches!(n.kind, NormKind::Rms | NormKind::GatedRms);
+    if let Some(n) = norms.clone().find(|n| !rms(n) || n.weight != NormWeight::Plain || n.rounding != Rounding::Twice) {
         return err(format!("{what}: a norm of {n:?}, where the executor's plain residual norms are RMS norms with a weight, rounded as transformers' bf16"));
+    }
+    if m.final_norm.kind != NormKind::Rms {
+        return err(format!("{what}: a final norm of {:?}, where the executor's is the RMS norm with a weight", m.final_norm));
     }
     let eps = m.final_norm.eps;
     if norms.clone().any(|n| n.eps != eps) {
@@ -2237,6 +2242,19 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     let mut made: Vec<Option<(usize, usize, usize)>> = vec![None; layers];
     // (whether a latent attention's queries are one product of the layer's input: not GLM-5.3's layout, whose name the description then does not take)
     let mut one_product = false;
+    // (the gated norms' low rank, the widest: the slot their gates' first product writes)
+    let mut gate_rank = 0;
+    // (a block's gated norm: its two products' names and their rank, from the first one's shape [rank, hidden])
+    let gate_of = |l: usize, roles: &[(String, Source)], n: &crate::runtime::kinds::Norm| -> Result<Option<(String, String, usize)>> {
+        if n.kind != NormKind::GatedRms {
+            return Ok(None);
+        }
+        let (down, up) = (one(roles, "norm_in_gate_down")?, one(roles, "norm_in_gate_up")?);
+        match (d.shapes.get(&down), d.shapes.get(&up)) {
+            (Some(a), Some(b)) if a.len() == 2 && a[1] == h && a[0] > 0 && b[..] == [h, a[0]] => Ok(Some((down, up, a[0]))),
+            (a, b) => err(format!("{what}: layer {l}'s gated norm's products of {a:?} and {b:?}, where they are [rank, {h}] and [{h}, rank]")),
+        }
+    };
     for l in 0..layers {
         let (ab, fb) = (&m.blocks[2 * l], &m.blocks[2 * l + 1]);
         if ab.residual != Residual::Add || fb.residual != Residual::Add || ab.norm_out.is_some() || fb.norm_out.is_some() {
@@ -2288,7 +2306,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                     }
                 };
                 one_product |= x.q_lora.is_none() && qd == 0;
-                let mut op = MlaOp::of(x, input, q_b, o, n_small + 2, rings.len(), tail, table)?;
+                // (an indexer's rotary in halves is taken: DeepSeek-V3.2's indexer, A.X-K2's)
+                let mut op = MlaOp::of_halves(x, input, q_b, o, n_small + 2, rings.len(), tail, table)?;
                 // (a shared indexer's picks are the ones the latent attention before it made, of the same pick (its keys the lender's ring), in this stage)
                 if let (Some(p), Some((q, _))) = (op.lent.as_mut(), &lender) {
                     p.keys = q.keys;
@@ -2370,6 +2389,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             }
             b => return err(format!("{what}: layer {l}'s feed-forward is {b:?}")),
         };
+        let (gate_a, gate_f) = (gate_of(l, a, &ab.norm_in)?, gate_of(l, f, &fb.norm_in)?);
+        gate_rank = gate_rank.max(gate_a.as_ref().map_or(0, |g| g.2)).max(gate_f.as_ref().map_or(0, |g| g.2));
         if !mine {
             ops_all.push(Vec::new());
             continue;
@@ -2383,7 +2404,9 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             let qw = x.heads * (x.nope + x.rope_dim);
             match x.q_lora {
                 Some(q_rank) => {
-                    mats.extend([it(vec![one(a, "q_a")?], q_rank, h), it(vec![one(a, "q_b")?], qw, q_rank)]);
+                    // (q's product of the latent: with the gate's rows a head after its queries', and of the normed and the raw latent side by side,
+                    // where the kind says so: A.X-K2's)
+                    mats.extend([it(vec![one(a, "q_a")?], q_rank, h), it(vec![one(a, "q_b")?], x.heads * op.q_head(), op.q_in())]);
                     small.push(one(a, "q_a_norm")?);
                 }
                 None => mats.push(it(vec![one(a, "q")?], qw, h)),
@@ -2461,14 +2484,25 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             ]);
         }
         let rounded = |w: usize| Op::RmsNorm { x: Slot::X, w, y: Slot::H, weight: NormW::Rounded, eps };
+        // (a gated norm's gate on H, after its norm: its two products small tensors, named after the mixer's, the attention block's then the
+        // feed-forward's)
+        let mut gate = |g: Option<(String, String, usize)>| -> Option<Op> {
+            let (down, up, rank) = g?;
+            small.extend([down, up]);
+            n_small += 2;
+            Some(Op::NormGate { x: Slot::H, down: n_small - 2, up: n_small - 1, rank })
+        };
+        let (gate_a, gate_f) = (gate(gate_a), gate(gate_f));
         let mut ops = Vec::new();
         if l == st.layers.0 && st.first {
             first = Some(rounded(s0));
         } else {
             ops.extend([Op::Add { x: Slot::D }, rounded(s0)]);
         }
+        ops.extend(gate_a);
         ops.extend(mixer);
         ops.extend([Op::Add { x: Slot::O }, rounded(s0 + 1)]);
+        ops.extend(gate_f);
         if let Some(act) = mlp_act {
             mats.extend([it(vec![one(f, "gate")?, one(f, "up")?], 2 * inter, h), it(vec![one(f, "down")?], h, inter)]);
             ops.extend([
@@ -2508,6 +2542,10 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     let mut widths = [0usize; SLOTS];
     for (s, w) in [(Slot::X, h), (Slot::H, h), (Slot::O, h), (Slot::D, h), (Slot::Gu, 2 * inter), (Slot::M, inter), (Slot::Hlast, h)] {
         widths[s as usize] = w;
+    }
+    // (the gated norms' slots: their low rank and their gate's values)
+    if gate_rank > 0 {
+        (widths[Slot::Mid as usize], widths[Slot::Hq as usize]) = (gate_rank, h);
     }
     // (the delta attention's slots, where a layer of the stage or another has it: q, k and v and their convolution's output, the decay's and the output gate's
     // products, beta's a head, the rule's output and its gated norm)

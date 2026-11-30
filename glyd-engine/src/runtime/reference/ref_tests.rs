@@ -104,6 +104,7 @@ fn kimi_k3_mixers_against_kimi_ref() {
         pos_scale: false,
         kv_from: None,
         rope_learned: false,
+        q_raw: false,
     };
     for l in [0usize, 3] {
         let a = format!("language_model.model.layers.{l}.self_attn");

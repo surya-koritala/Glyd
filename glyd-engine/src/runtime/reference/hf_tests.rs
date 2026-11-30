@@ -201,6 +201,7 @@ fn glm53_latent_attention() {
         pos_scale: false,
         kv_from: None,
         rope_learned: false,
+        q_raw: false,
     };
     let p = params(
         &f,
@@ -426,6 +427,7 @@ fn glm53_mtp_head() {
         pos_scale: false,
         kv_from: None,
         rope_learned: false,
+        q_raw: false,
     };
     let moe_kind = Moe {
         router: Router {

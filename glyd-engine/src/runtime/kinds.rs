@@ -37,8 +37,10 @@ pub enum NormKind {
 }
 
 impl NormKind {
-    /// The refusal of a gated RMS norm (`NormKind::GatedRms`): the CPU reference computes it, the executor's norms are a norm and a weight.
-    pub const GATED_NOT_RUN: &'static str = "an RMS norm times a low-rank sigmoid gate of the normed value, which the executor does not run yet";
+    /// The refusal of a gated RMS norm (`NormKind::GatedRms`) by a lowering that does not run one: the CPU reference computes it, and the executor runs it
+    /// before a block of a model of the latent attention on plain residuals (`dynamic::lower::latent_moe`, `Op::NormGate`).
+    pub const GATED_NOT_RUN: &'static str = "an RMS norm times a low-rank sigmoid gate of the normed value, after a block or outside a model of the latent \
+                                             attention on plain residuals, which the executor does not run yet";
 }
 
 /// How a norm's weight (role `w`, [dim]) scales the normed value.
@@ -255,7 +257,10 @@ impl Act {
 pub enum GateFrom {
     /// Its own product, role `g` [heads * v_head_dim, hidden] (Muse, Kimi-K3's MLA).
     Own,
-    /// Interleaved with the queries in `q`: per head, head_dim query rows then head_dim gate rows (Qwen3.5/3.8 `q_proj`).
+    /// Interleaved with the queries in `q`: per head, head_dim query rows then head_dim gate rows (Qwen3.5/3.8 `q_proj`). On a latent attention, in
+    /// the queries' product of the query latent, `q_b` [heads (nope + rope_dim + v_dim), its input]: per head, the head's nope + rope_dim query rows then
+    /// its v_dim gate rows, a value a channel of the head's output (A.X-K2's fused `q_gate_proj`); the gate's activation in f32 and its product with the
+    /// output rounded once, where the model's tensors are bf16.
     InQuery,
     /// Its own product of one value a head, role `g` [heads, hidden]: every channel of a head's output times the head's one gate (LFM's
     /// `self_attn.gate_proj` on plain attention, Ling's `attention.g_proj` on the latent attention: its "head_wise" gate).
@@ -489,7 +494,8 @@ impl std::fmt::Debug for Attn {
 ///
 /// Roles: `q` [heads * (nope + rope_dim), hidden] or with `q_lora` `q_a` [q_lora, hidden], `q_a_norm` [q_lora], `q_b` [heads * (nope +
 /// rope_dim), q_lora]; `kv_a` [kv_lora + rope_dim, hidden], `kv_a_norm` [kv_lora], `kv_b` [heads * (nope + v_dim), kv_lora], `o` [hidden,
-/// heads * v_dim]; `g` [heads * v_dim, hidden] with a gate ([heads, hidden] with a `Head` one, [heads * v_dim, q_lora] with a `Latent` one).
+/// heads * v_dim]; `g` [heads * v_dim, hidden] with a gate ([heads, hidden] with a `Head` one, [heads * v_dim, q_lora] with a `Latent` one; none with
+/// an `InQuery` one, whose rows are `q_b`'s: [heads * (nope + rope_dim + v_dim), q_lora]). With `q_raw`, `q_b` has 2 q_lora columns.
 /// The cache holds per token the normed latent and the
 /// shared key part (kv_lora + rope_dim values); `absorbed` names how a backend computes it (the same function). With a `head_mix`, `mix_u` and `mix_v`
 /// [heads, head_mix]; with `sinks`, `sinks` [heads].
@@ -535,6 +541,10 @@ pub struct Mla {
     /// Learned rotary frequencies (Mistral Large's LeRoPE): angle i's inverse frequency, as the rotary's scaling makes it, times exp(`rope_alpha`[i])
     /// (role [rope_dim / 2], one tensor of the model that every rotating layer reads; the indexer's rotary is the attention's and turns by them too).
     pub rope_learned: bool,
+    /// The queries' product reads the normed query latent and the raw one side by side: `q_b` [.., 2 q_lora] multiplies [norm(`q_a` x) | `q_a` x], the
+    /// normed latent's columns first (A.X-K2's `q_gate_proj(cat[q_resid, q_compressed])`). An indexer's queries, and a gate of the query latent, read the
+    /// normed latent alone, as without it. Only with a query latent (`q_lora`).
+    pub q_raw: bool,
 }
 
 impl Mla {
@@ -544,7 +554,7 @@ impl Mla {
         "a latent attention that reads a window of its last tokens beside its indexer's picks, which the executor does not run yet";
 }
 
-/// The derived form, with `head_mix`, `sinks`, `window`, `pos_scale`, `kv_from` and `rope_learned` said only where they are set: the other latent
+/// The derived form, with `head_mix`, `sinks`, `window`, `pos_scale`, `kv_from`, `rope_learned` and `q_raw` said only where they are set: the other latent
 /// attentions' descriptions read as they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Mla {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -571,6 +581,9 @@ impl std::fmt::Debug for Mla {
         if self.rope_learned {
             s.field("rope_learned", &self.rope_learned);
         }
+        if self.q_raw {
+            s.field("q_raw", &self.q_raw);
+        }
         s.finish()
     }
 }
@@ -578,11 +591,19 @@ impl std::fmt::Debug for Mla {
 impl Mla {
     /// Mistral Large's forms of a latent attention (`pos_scale`, `kv_from`, `rope_learned`, an indexer with `q_in` or `pos_scale`): the executor runs them
     /// in models of plain residuals (`dynamic::lower::latent_moe`, which names their tensors and makes their rotary's table); its other lowerings of a latent
-    /// attention refuse them by this name. None where the kind has none of them.
+    /// attention refuse them by this name. A.X-K2's (`q_raw`, a gate in the queries' product) likewise, by their own name. None where the kind has none of
+    /// them.
     pub fn plain_only(&self) -> Option<&'static str> {
         let forms = self.pos_scale || self.kv_from.is_some() || self.rope_learned || self.indexer.as_ref().is_some_and(|x| x.q_in.is_some() || x.pos_scale);
-        forms.then_some(Mla::PLAIN_ONLY)
+        // (A.X-K2's: the queries' product of the normed and the raw latent, the gate's rows in it)
+        let fused = self.q_raw || self.gate.is_some_and(|g| g.from == GateFrom::InQuery);
+        forms.then_some(Mla::PLAIN_ONLY).or(fused.then_some(Mla::FUSED_PLAIN_ONLY))
     }
+
+    /// The refusal of A.X-K2's forms of a latent attention (`q_raw`, a gate `GateFrom::InQuery`) by a lowering that names their matrix otherwise: the
+    /// executor runs them in models of plain residuals (`dynamic::lower::latent_moe`).
+    pub const FUSED_PLAIN_ONLY: &'static str = "a latent attention whose queries' product reads the raw query latent beside the normed one or holds its \
+                                                output gate's rows, outside a model of plain residuals, which the executor does not run yet";
 
     pub const PLAIN_ONLY: &'static str = "a latent attention whose queries are scaled by their position, whose latents are another layer's, whose rotary's \
                                           frequencies are learned or whose indexer reads the block's input, outside a model of plain residuals, which the \
