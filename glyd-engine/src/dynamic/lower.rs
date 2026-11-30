@@ -4759,6 +4759,56 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
+    /// Beam's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense
+    /// lowering names every one of them, a matrix's member, a small tensor or its blocks of experts'; a ring a layer, layers 0, 1, 3 and 4 a window of 8
+    /// with the rotary and layers 2 and 5 over the whole context with no positions, their queries scaled by position (2048 and 0.1); every attention's
+    /// gate a value a channel, its rows stacked after q, k and v, with its bias a head a small tensor; each block's output normed in place and added by
+    /// the gated residual of its own two factors; the head capped at 30; the last three layers' experts chosen inside the best of two groups, with no
+    /// shared expert; and it is a family the description is the whole of.
+    #[test]
+    fn the_random_beam_lowers_with_every_tensor_named() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/beam_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let blocks: Vec<_> = super::super::experts::of_layers(&kinds, (0, 6), 2).collect();
+        let experts: std::collections::BTreeSet<String> = blocks.iter().flat_map(|(_, _, roles)| roles.iter().flat_map(|(_, s)| s.names())).collect();
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().chain(experts).collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.states.is_empty(), d.lm == d.embed + 1, d.final_norm.is_none(), d.softcap), (6, true, true, true, 30.0));
+        let windows = [8, 8, 0, 8, 8, 0];
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), windows.map(|w| (128, 2, w)).to_vec());
+        for (l, ops) in d.layers.iter().enumerate() {
+            let a = ops.iter().find_map(|o| if let Op::Attn(a) = o { Some(a) } else { None }).unwrap();
+            let full = windows[l] == 0;
+            assert_eq!((a.rope.is_some(), a.q_pos_scale, a.stride), (!full, full.then_some((2048.0, 0.1)), 512 + 256 + 256 + 512), "layer {l}");
+            let g = a.gate.unwrap();
+            assert_eq!((g.off, g.step, g.head, g.norm), (1024, 128, false, false), "layer {l}");
+            assert_eq!(a.gate_bias.map(|i| d.small[i].clone()), Some(format!("model.layers.{l}.self_attn.gate_bias")), "layer {l}");
+            assert_eq!(ops.iter().filter(|o| matches!(o, Op::GatedResidual { .. })).count(), 2, "layer {l}");
+            assert_eq!(ops.iter().filter(|o| matches!(o, Op::RmsNorm { x: Slot::O, y: Slot::O, .. })).count(), 2, "layer {l}");
+            assert_eq!(ops.iter().any(|o| matches!(o, Op::Moe(_))), l >= 3, "layer {l}");
+        }
+        for (ix, m, _) in &blocks {
+            let (c, own) = super::super::experts::cfg_shared(m, 256, 128).unwrap_or_else(|e| panic!("{ix:?}: {}", e.msg));
+            assert!(own.is_none() && m.router.bias && m.shared.is_none(), "{ix:?}");
+            assert_eq!(
+                (c.experts, c.router.top_k, c.router.renorm, c.router.scoring, c.router.groups, c.router.groups_zero, c.router.scale),
+                (8, 2, true, crate::moe::Scoring::Sigmoid, Some((2, 1)), false, 2.5),
+                "{ix:?}"
+            );
+        }
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
     /// A residual of two factors a block (`Residual::Mixed`, Beam's) on the dense lowering, in a model whose parts are each between two norms (Kolibri-1's
     /// small one, its rule changed): each block's output normed in place, then the gated residual of the block's own two constants (`SmallForm::Const`,
     /// a column each, read from no tensor), then the next block's norm of the residual into H; the final norm the last layer's last operation, so the
