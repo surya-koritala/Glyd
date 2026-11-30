@@ -9,6 +9,7 @@
 #define MOE_BF16 4     // the logits rounded to bf16 first (the gate is a bf16 Linear)
 #define MOE_SQRTSP 8   // the scores by sqrt(softplus) (DeepSeek-V4; softplus is the logit itself past 20, as torch's)
 #define MOE_TWO 16     // with MOE_SIGMOID: two routers' logits a token, [2 E], an expert's score sigmoid(l) + sigmoid(l') (ERNIE's)
+#define MOE_CHOSEN 32  // with softmax scores and MOE_RENORM: the softmax over the chosen logits alone, the scores exp(l - max) not divided by their sum (Cohere2 MoE's)
 #define MOE_GROUPS_SHIFT 8  // the flags' bits 8 to 15: the experts' groups, the choice made inside the best of them (0: no groups); at most 32
 #define MOE_KEEP_SHIFT 16   // bits 16 to 23: the groups kept
 #define MOE_SILU 0     // moe_act's modes: silu(gate) up, gelu_tanh(gate) up, relu(x)^2 without a gate
@@ -77,7 +78,8 @@ extern "C" __global__ void __launch_bounds__(256) moe_logits(const bf16* x, int 
     }
 }
 
-// A token's experts and their weights from its logits [E]: a warp a token, a lane's experts lane + 32 i in registers (N * 32 >= E). The scores: softmax over the experts, or sigmoid; the k largest of the
+// A token's experts and their weights from its logits [E]: a warp a token, a lane's experts lane + 32 i in registers (N * 32 >= E). The scores: softmax over the experts (with MOE_CHOSEN
+// exp(l - max) undivided, the softmax over the chosen ones once RENORM divides them), or sigmoid; the k largest of the
 // scores (+ bias [E] where there is one: the bias picks, the score weighs; with softmax scores it is the expert cache's -1e30 for an expert a pack left out), largest first, equal ones by the smaller expert; their scores divided by their sum + 1e-20 (RENORM),
 // times escale[expert] (Gemma 4's per-expert scale) where there is one, times scale (routed_scaling_factor). ids [T, k] are int64, as glyd_gpu_moe_way reads them (-1: no expert, if k > E); wts [T, k] fp32.
 // With MOE_TWO the row holds two routers' logits [2 E] and an expert's score is the sum of its two sigmoids (ERNIE's two routers; the bias, the choice and
@@ -131,6 +133,8 @@ __device__ __forceinline__ void moe_select_row(const float* row, const float* bi
             z += s[i];
         }
         z = warp_sum(z);
+        // (MOE_CHOSEN: the scores as they are, which the chosen ones' sum divides below: exp(l - max) over that sum, the softmax of the chosen logits)
+        if (flags & MOE_CHOSEN) z = 1.f;
 #pragma unroll
         for (int i = 0; i < N; i++) s[i] = lane + 32 * i < E ? s[i] / z : -INFINITY;
     }
@@ -386,13 +390,14 @@ extern "C" __global__ void moe_f8_rebase(unsigned* heads, long long n, long long
     if (i < n) heads[i * 8] = (unsigned)((long long)heads[i * 8] % vmax + i / per * vmax);
 }
 
-// y [rows, H] += g * sh [rows, H], g = sigmoid(gate[row]) where gate (fp32 [rows], moe_logits' with E = 1) is given, else 1: the shared expert's output added to the routed experts' sum, one rounding.
-// H a multiple of 8; block (row, chunk of 256 threads' columns).
-extern "C" __global__ void moe_add(bf16* y, const bf16* sh, const float* gate, int H) {
+// y [rows, H] += g * sh [rows, H], g = f sigmoid(gate[row]) where gate (fp32 [rows], moe_logits' with E = 1) is given, else f: the shared expert's output added to the routed experts' sum, one
+// rounding. f is 1, or 1/2 where the two are averaged (the routed weights halved by the router's scale: (routed + shared) / 2, exact as a power of two). H a multiple of 8; block (row, chunk
+// of 256 threads' columns).
+extern "C" __global__ void moe_add(bf16* y, const bf16* sh, const float* gate, float f, int H) {
     const int i = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
     if (i >= H) return;
     const size_t at = (size_t)blockIdx.x * H + i;
-    const float g = gate ? 1.f / (1.f + expf(-gate[blockIdx.x])) : 1.f;
+    const float g = (gate ? 1.f / (1.f + expf(-gate[blockIdx.x])) : 1.f) * f;
     const uint4 av = *reinterpret_cast<const uint4*>(y + at), bv = *reinterpret_cast<const uint4*>(sh + at);
     const bf16* ap = reinterpret_cast<const bf16*>(&av);
     const bf16* bp = reinterpret_cast<const bf16*>(&bv);

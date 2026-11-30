@@ -31,6 +31,11 @@ pub fn scores(r: &Router, logits: &[f32]) -> Vec<f32> {
             let z: f32 = e.iter().sum();
             e.iter().map(|&x| x / z).collect()
         }
+        // (exp(l - max) undivided: the chosen ones' sum divides them, the softmax over the chosen logits, kernels/moe.cu MOE_CHOSEN)
+        Scoring::SoftmaxChosen => {
+            let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            l.iter().map(|&x| (x - m).exp()).collect()
+        }
     }
 }
 
@@ -38,7 +43,8 @@ pub fn scores(r: &Router, logits: &[f32]) -> Vec<f32> {
 /// the chosen expert and `r.scale`.
 pub fn route(r: &Router, logits: &[f32], bias: Option<&[f32]>, escale: Option<&[f32]>) -> (Vec<usize>, Vec<f32>) {
     let s = scores(r, logits);
-    let mut rank: Vec<f32> = (0..s.len()).map(|e| if r.scoring != Scoring::Softmax { s[e] + bias.map_or(0.0, |b| b[e]) } else { s[e] }).collect();
+    let mut rank: Vec<f32> =
+        (0..s.len()).map(|e| if !matches!(r.scoring, Scoring::Softmax | Scoring::SoftmaxChosen) { s[e] + bias.map_or(0.0, |b| b[e]) } else { s[e] }).collect();
     // (the choice within the best groups: a group's score the sum of its two largest ranks, equal sums the smaller group; the other groups' experts out)
     if let Some((groups, keep)) = r.groups {
         let per = s.len() / groups.max(1);
@@ -62,7 +68,8 @@ pub fn route(r: &Router, logits: &[f32], bias: Option<&[f32]>, escale: Option<&[
         .iter()
         .map(|&e| {
             let mut w = s[e];
-            if r.renorm {
+            // (a softmax over the chosen logits: divided by their sum whatever `renorm` says, as the kernel's flags make it)
+            if r.renorm || r.scoring == Scoring::SoftmaxChosen {
                 w /= tot + 1e-20;
             }
             if let Some(es) = escale {

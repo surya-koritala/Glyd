@@ -281,6 +281,7 @@ fn kimi_k3_ffns_against_kimi_ref() {
         expert: situ,
         shared: Some(situ),
         shared_gate: false,
+        shared_average: false,
         latent: Some(Latent { dim: lat, norm_in: None, expert_norm: None, norm_out: Some(Norm { rounding: Rounding::Twice, ..Norm::rms(c.eps) }) }),
     };
     let (mut want, mut got, mut want_m, mut got_m) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -358,6 +359,7 @@ fn muse_moe_against_muse_ref() {
         expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
         shared: None,
         shared_gate: false,
+        shared_average: false,
         latent: Some(Latent {
             dim: lat,
             norm_in: Some(Norm::rms_plus_one(c.eps)),

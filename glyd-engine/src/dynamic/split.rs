@@ -1048,6 +1048,12 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
+    // (a parallel block is the dense lowering's alone, `lower::dense`)
+    if blocks().any(|b| b.residual == Residual::Parallel) {
+        if let Some(p) = open(Residual::PARALLEL_NOT_RUN) {
+            return Some(p);
+        }
+    }
     use crate::runtime::kinds::{GateFrom, OutGate};
     let mixer = |f: &dyn Fn(&Mixer) -> bool| blocks().any(|b| matches!(&b.body, Body::Mixer(m) if f(m)));
     let latent = |g: &Option<OutGate>| g.is_some_and(|g| g.from == GateFrom::Latent);
@@ -1236,12 +1242,12 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
     if d.desc.blocks.iter().any(|b| matches!(b.residual, crate::runtime::kinds::Residual::AddThenScale)) {
         return lower::gemma4(d, &|n: &str| d.shapes.get(n).cloned(), Vec::new(), max_pos);
     }
-    // (layers of plain attention, or of the gated short convolution in its place, with a plain or a scaled add: the dense lowering, the one-GPU route's too:
-    // `support::Family::Layers`)
+    // (layers of plain attention, or of the gated short convolution in its place, with a plain or a scaled add, or parallel blocks: the dense lowering, the
+    // one-GPU route's too: `support::Family::Layers`)
     use crate::runtime::kinds::{Body, Mixer, Residual};
     let plain_attention =
         |b: &crate::runtime::kinds::Block| !matches!(b.body, Body::Mixer(_)) || matches!(b.body, Body::Mixer(Mixer::Attention(_) | Mixer::ShortConv(_)));
-    if d.desc.blocks.iter().all(|b| plain_attention(b) && matches!(b.residual, Residual::Add | Residual::AddScaled(_))) {
+    if d.desc.blocks.iter().all(|b| plain_attention(b) && matches!(b.residual, Residual::Add | Residual::AddScaled(_) | Residual::Parallel)) {
         return lower::dense(d, Vec::new(), max_pos);
     }
     let st = Stage::whole(nl);

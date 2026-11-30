@@ -362,7 +362,14 @@ mod tests {
     /// names in its folders, the text model's, its vision encoder's and its generator's, the two left by name.
     #[test]
     fn a_supported_release_is_read_whole() {
-        for name in ["gemma-4-12B-it.json", "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json", "Qwen3.8-27B.json", "Cosmos3-Edge.json"] {
+        for name in [
+            "gemma-4-12B-it.json",
+            "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json",
+            "Qwen3.8-27B.json",
+            "Cosmos3-Edge.json",
+            "North-Mini-Code-1.0.json",
+            "North-Micro-Vision-Instruct.json",
+        ] {
             let (config, table) = record(name);
             let r = inspect(&config, &table).unwrap();
             assert!(r.ok(), "{name}: {:?} {:?} {:?}", r.refusal, r.not_read, r.missing);

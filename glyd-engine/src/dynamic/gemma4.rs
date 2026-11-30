@@ -28,7 +28,7 @@ pub(crate) fn attention(c: &ConfigG4, kind: KindG4, nq: usize, q_norm: usize, k_
         window: if sliding { c.window } else { 0 },
         norm: QkNorm::Weight { q: q_norm, k: k_norm },
         v_norm: writes,
-        rope: Some(RopeAt { table: if sliding { 0 } else { 1 }, span: d, pairs: if sliding { c.head_dim / 2 } else { c.global_rot } }),
+        rope: Some(RopeAt { table: if sliding { 0 } else { 1 }, span: d, pairs: if sliding { c.head_dim / 2 } else { c.global_rot }, inter: false }),
         q_scale: 1.0,
         scale: 1.0,
         softcap: 0.0,

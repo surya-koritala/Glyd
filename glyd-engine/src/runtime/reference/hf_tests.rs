@@ -265,6 +265,7 @@ fn glm53_moe() {
         expert: silu_mlp(None),
         shared: Some(silu_mlp(None)),
         shared_gate: false,
+        shared_average: false,
         latent: None,
     };
     let p = moe_params(&f, "shared_experts", &[("choice_bias", "gate.e_score_correction_bias")]);
@@ -297,6 +298,7 @@ fn deepseek_v4_moe() {
             expert: silu_mlp(Some(1.0)),
             shared: Some(silu_mlp(Some(1.0))),
             shared_gate: false,
+            shared_average: false,
             latent: None,
         };
         let mut p = moe_params(&f, "shared_experts", if hash { &[] } else { &[("choice_bias", "gate.e_score_correction_bias")] });
@@ -330,6 +332,7 @@ fn qwen38_moe() {
         expert: silu_mlp(None),
         shared: Some(silu_mlp(None)),
         shared_gate: true,
+        shared_average: false,
         latent: None,
     };
     let p = moe_params(&f, "shared_expert", &[("shared_router", "shared_expert_gate.weight")]);
@@ -435,6 +438,7 @@ fn glm53_mtp_head() {
         expert: silu_mlp(None),
         shared: Some(silu_mlp(None)),
         shared_gate: false,
+        shared_average: false,
         latent: None,
     };
     let block = |body: Body| Block { norm_in: Norm::rms(1e-5), body, norm_out: None, residual: Residual::Add };

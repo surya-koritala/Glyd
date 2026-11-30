@@ -49,6 +49,7 @@ struct AttnArgs {
     int round, sbf16, S;
     float q_scale, eps, scale, sl2, softcap;
     float v_scale;     // the values times this as the cache takes them (`kinds::Attn::v_scale`); 0 or 1: as they are
+    int inter;         // the rotary's pairs (2i, 2i + 1) of the first span dims (`kinds::RopeStyle::Interleaved`: GPT-J's, Cohere's), at the same angles; 0: (i, i + span / 2)
 };
 
 // A key's place: through the block table where the sequence has one (src/dynamic/pages.rs), else the ring's slot p % cap.
@@ -98,7 +99,8 @@ __device__ __forceinline__ int at_head(const AttnArgs& a, int j, int heads, int 
 
 // ---- the preparation --------------------------------------------------------------------------------------------------------------------------------------------------
 // Row r's head hh (a query head below nq, else key head hh - nq with its values): the norm (one block sum), the queries' scale, the rotary (value j < span with
-// its pair j +- span / 2, angle j mod span / 2 where that is below `pairs`; an M-RoPE row's angle k from the table's row of the position its section turns by),
+// its pair j +- span / 2, angle j mod span / 2 where that is below `pairs`; with `inter` its pair j ^ 1, angle j / 2; an M-RoPE row's angle k from the table's
+// row of the position its section turns by),
 // the query to qo, the key and the value (normed or as it is, then times `v_scale` where the kind has one) to the ring at the row's position; a value head of dv < d
 // is its dv values and zeros to d. Block (row, head), d / 2 threads: thread t holds t and t + d / 2.
 // Grid y: nq + nk heads, or nq where no keys are written (a draft model's). blockIdx.z above 0: `pf`'s prefetch of the next product. A padding row (a negative
@@ -106,12 +108,13 @@ __device__ __forceinline__ int at_head(const AttnArgs& a, int j, int heads, int 
 __device__ __forceinline__ float at_rot(const AttnArgs& a, const float* xs, int j, float v, int p, int r) {
     const int half = a.span >> 1;
     if (j >= a.span) return v;
-    const bool lo = j < half;
-    const int k = lo ? j : j - half;
+    // (pair k: values k and k + span / 2, or with `inter` values 2k and 2k + 1; the pair's first value takes - o sin, its second + o sin)
+    const bool lo = a.inter ? (j & 1) == 0 : j < half;
+    const int k = a.inter ? j >> 1 : (lo ? j : j - half);
     if (k >= a.pairs) return v;
     if (a.rpos) p = a.rpos[6 * r + (int)((a.rax >> (2 * k)) & 3)];
     const float c = b2f(a.cs[(size_t)p * a.pairs + k]), sv = b2f(a.sn[(size_t)p * a.pairs + k]);
-    const float o = xs[lo ? j + half : j - half];
+    const float o = xs[a.inter ? (j ^ 1) : (lo ? j + half : j - half)];
     if (a.round) return lo ? b2f(f2b(b2f(f2b(v * c)) - b2f(f2b(o * sv)))) : b2f(f2b(b2f(f2b(v * c)) + b2f(f2b(o * sv))));
     return lo ? v * c - o * sv : v * c + o * sv;
 }

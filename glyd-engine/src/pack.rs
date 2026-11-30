@@ -1469,7 +1469,7 @@ mod tests {
         use crate::runtime::kinds::{Body, Ffn};
         let root = std::env::temp_dir().join(format!("glyd-pack-loads-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let cases = ["dense", "domynedge", "granite-swa", "mellum", "lfm3", "muse-glimmer", "flint", "mimo", "minimax", "cosmos"];
+        let cases = ["dense", "domynedge", "granite-swa", "mellum", "lfm3", "muse-glimmer", "flint", "mimo", "minimax", "cosmos", "cohere2-moe", "north"];
         let (mut differ, mut types, mut refused, mut joined) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for case in cases {
             let src = root.join(case);
