@@ -409,6 +409,7 @@ pub(super) fn row_wise(op: &Op) -> bool {
             | Op::Add { .. }
             | Op::MoeEarly { .. }
             | Op::GatedAct { .. }
+            | Op::Xielu { .. }
             | Op::Moe(_)
             | Op::Streams
             | Op::StreamsPre { .. }

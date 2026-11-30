@@ -213,6 +213,11 @@ pub enum Act {
     SwigluOai {
         alpha: f32,
     },
+    /// The xIELU of Apertus (`hidden_act` "xielu"), an MLP's with no gate: x > 0, a_p x^2 + beta x; else (expm1(min(x, eps)) - x) a_n + beta x, with a_p =
+    /// softplus(alpha_p) and a_n = beta + softplus(alpha_n). Its four numbers are learned a layer and stored beside the MLP's products: the MLP's roles
+    /// `act_alpha_p`, `act_alpha_n` ([1]), `act_beta` and `act_eps` ([] or [1]), read as f32; the activation in f32 (llama.cpp's `op_xielu`; transformers'
+    /// and vLLM's Python form computes it in the model's bf16).
+    Xielu,
 }
 
 impl Act {
@@ -221,6 +226,9 @@ impl Act {
     /// (`reference::gated`).
     pub const SWIGLU_OAI_NOT_RUN: &'static str =
         "the SwiGLU whose gate is g sigmoid(alpha g) and whose up is shifted by 1 (swigluoai) with no gate or with its limit on the activated gate, which the executor does not run yet";
+
+    /// The refusal of the xIELU in a form neither the reference nor the executor takes: with a gate, biases or a limit (Apertus's MLP has none of them).
+    pub const XIELU_NOT_RUN: &'static str = "the xIELU activation with a gate, biases or a limit, which the executor does not run yet";
 
     /// The name transformers' configs give the activation (`hidden_act`, `output_gate_type`).
     pub fn name(&self) -> &'static str {
@@ -232,6 +240,7 @@ impl Act {
             Act::Relu2 => "relu2",
             Act::Situ { .. } => "situ",
             Act::SwigluOai { .. } => "swigluoai",
+            Act::Xielu => "xielu",
         }
     }
 }
@@ -778,8 +787,11 @@ pub struct Mlp {
 
 impl Mlp {
     /// What of an MLP the executor has no operation for yet (the CPU reference computes it), in words; None where it has none of them: the gpt-oss SwiGLU
-    /// with no gate, or with its limit on the activated gate.
+    /// with no gate, or with its limit on the activated gate; the xIELU with a gate, a bias or a limit.
     pub fn not_run(&self) -> Option<&'static str> {
+        if self.act == Act::Xielu && (self.gated || self.bias || self.clamp.is_some()) {
+            return Some(Act::XIELU_NOT_RUN);
+        }
         (matches!(self.act, Act::SwigluOai { .. }) && (!self.gated || matches!(self.clamp, Some(Clamp::Activated(_))))).then_some(Act::SWIGLU_OAI_NOT_RUN)
     }
 }

@@ -185,6 +185,20 @@ pub fn act(a: Act, x: f32) -> f32 {
         }
         Act::Situ { beta, .. } => beta * (x / beta).ltanh() * sigmoid(x),
         Act::SwigluOai { alpha } => x * sigmoid(alpha * x),
+        // (its numbers are its MLP's roles: `xielu`, which `ffn::mlp` gives them)
+        Act::Xielu => panic!("the xIELU's four numbers are its MLP's roles: reference::xielu"),
+    }
+}
+
+/// The xIELU (`Act::Xielu`) of `x` by its four numbers as stored, [alpha_p, alpha_n, beta, eps]: a_p = softplus(alpha_p), a_n = beta + softplus(alpha_n);
+/// x > 0, a_p x x + beta x; else (expm1(min(x, eps)) - x) a_n + beta x, in f32 (llama.cpp's `op_xielu`, its factors made in f32 of the stored numbers).
+pub fn xielu(p: [f32; 4], x: f32) -> f32 {
+    let [ap, an, beta, eps] = p;
+    let (ap, an) = (softplus(ap), beta + softplus(an));
+    if x > 0.0 {
+        ap * x * x + beta * x
+    } else {
+        (libm::expm1f(x.min(eps)) - x) * an + beta * x
     }
 }
 
@@ -598,6 +612,11 @@ fn roles(b: &Block) -> Vec<String> {
         "mix_u",
         "mix_v",
         "expert_scale",
+        // (the xIELU's four numbers, `Act::Xielu`, of an MLP's activation)
+        "act_alpha_p",
+        "act_alpha_n",
+        "act_beta",
+        "act_eps",
         // (a gated norm's two products, `NormKind::GatedRms`, of a block's norm before or after it)
         "norm_in_gate_down",
         "norm_in_gate_up",

@@ -614,6 +614,8 @@ pub struct MoeKern {
     logits: crate::kt::moe_logits,
     select: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_select8>>; 3],
     act: crate::kt::moe_act,
+    // an MLP's xIELU, its four numbers a small tensor of the model's (Apertus's)
+    xielu: crate::kt::moe_xielu,
     add: crate::kt::moe_add,
     add_f32: crate::kt::moe_add_f32,
     // a block layout's routed sum, each token's pairs' weighted rows in the order of its choices, rounded once, as the product's own sum adds them, and the host's sums by token where given
@@ -660,6 +662,7 @@ impl MoeKern {
             logits: dev.typed()?,
             select: [dev.by_args::<crate::kt::moe_select8>()?, dev.by_args::<crate::kt::moe_select16>()?, dev.by_args::<crate::kt::moe_select32>()?],
             act: dev.typed()?,
+            xielu: dev.typed()?,
             add: dev.typed()?,
             add_f32: dev.typed()?,
             sum_host: dev.typed()?,
@@ -796,6 +799,23 @@ impl MoeKern {
         }
         let (mode, lim, lin) = a.kernel();
         launch!(self.act, [rows as u32, (inter as u32 / 8).div_ceil(256), 1], [256, 1, 1], s; gu, out, inter as i32, mode, lim, lin, plan, e as i32)
+    }
+
+    /// out [rows, inter] = the xIELU of x [rows, inter] by its four numbers `p` (bf16 [4]: alpha_p, alpha_n, beta, eps, a small tensor of the model's: `kinds::Act::Xielu`).
+    /// inter a multiple of 8.
+    ///
+    /// # Safety
+    /// As `logits`; `p` a live device buffer of 4 bf16.
+    pub unsafe fn xielu(&self, s: Stream, x: u64, out: u64, p: u64, rows: usize, inter: usize) -> Result<()> {
+        if !inter.is_multiple_of(8) {
+            return err(format!("intermediate size {inter}: not divisible by 8"));
+        }
+        aligned(x, "the activation's input")?;
+        aligned(out, "the activation's output")?;
+        if rows == 0 {
+            return Ok(());
+        }
+        launch!(self.xielu, [rows as u32, (inter as u32 / 8).div_ceil(256), 1], [256, 1, 1], s; x, out, inter as i32, p)
     }
 
     /// `act`'s SwiGLU as transformers computes it on bf16 tensors: out = bf16(bf16(silu(gate)) up), no clamp (the normed experts').
@@ -2952,7 +2972,7 @@ mod tests {
     /// What the Rust side names in the kernels' source is there: each kernel, and the flags and modes it passes (a name a kernel lost, or a constant that moved, would show on the GPU alone).
     #[test]
     fn kernels_and_constants_are_in_the_source() {
-        for name in ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_act", "moe_add", "moe_add_f32", "moe_sum_host"] {
+        for name in ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_act", "moe_xielu", "moe_add", "moe_add_f32", "moe_sum_host"] {
             assert!(
                 SRC.contains(&format!("extern \"C\" __global__ void {name}(")) || SRC.contains(&format!(") {name}(")),
                 "no kernel {name} in kernels/moe.cu"

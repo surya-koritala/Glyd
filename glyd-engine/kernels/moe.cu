@@ -291,6 +291,28 @@ __device__ __forceinline__ float moe_situ(float g, float u, float lim, float lin
     return __fmul_rn(__fmul_rn(a, lin), moe_tanh(__fdiv_rn(u, lin)));
 }
 
+// out [rows, I] = the xIELU of x [rows, I] (an MLP's up product, Apertus's; kinds::Act::Xielu): with its four numbers p (bf16 [4], as the checkpoint stores
+// them: alpha_p, alpha_n, beta, eps), a_p = softplus(alpha_p), a_n = beta + softplus(alpha_n) (softplus the value itself past 20, as torch's); x > 0, a_p x x
+// + beta x, else (expm1(min(x, eps)) - x) a_n + beta x; fp32, one rounding (llama.cpp's op_xielu). I a multiple of 8; block (row, chunk of 256 threads'
+// columns).
+extern "C" __global__ void moe_xielu(const bf16* x, bf16* out, int I, const bf16* p) {
+    const int i = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
+    if (i >= I) return;
+    const size_t r = blockIdx.x;
+    const float ap0 = b2f(p[0]), an0 = b2f(p[1]), beta = b2f(p[2]), eps = b2f(p[3]);
+    const float ap = ap0 > 20.f ? ap0 : log1pf(expf(ap0)), an = beta + (an0 > 20.f ? an0 : log1pf(expf(an0)));
+    const uint4 xv = *reinterpret_cast<const uint4*>(x + r * I + i);
+    const bf16* xp = reinterpret_cast<const bf16*>(&xv);
+    uint4 ov;
+    bf16* op = reinterpret_cast<bf16*>(&ov);
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const float v = b2f(xp[k]);
+        op[k] = f2b(v > 0.f ? ap * v * v + beta * v : (expm1f(fminf(v, eps)) - v) * an + beta * v);
+    }
+    *reinterpret_cast<uint4*>(out + r * I + i) = ov;
+}
+
 // out [rows, I]: MOE_SILU or MOE_GELU (tanh): act(min(g, lim)) * clamp(u, -lim, lim) of gu [rows, 2 I] (the gate in the first I columns, the up in the next I; lim = INFINITY: no clamp, GLM-5.x's is 10);
 // MOE_SITU: lim tanh(g / lim) sigmoid(g) x lin tanh(u / lin) of the same halves (moe_situ: the host's to the bit); MOE_RELU2: relu(x)^2 of gu [rows, I] (in place where out = gu). One rounding (MOE_SILU_R: silu(g) rounded before the
 // product too; MOE_SILU_A: min(silu(g), lim) * clamp(u, -lim, lim), the limit on the activated gate; MOE_SILU_OAI: g sigmoid(lin g) (u + 1) of g = min(gate, lim) and

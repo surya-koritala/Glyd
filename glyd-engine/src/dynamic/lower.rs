@@ -364,6 +364,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         // relu(x)^2 with no gate, Cosmos3-Edge's (up, relu^2, down: `moe::Act::Relu2`, the experts' kernel's mode that reads its first product's `inter`
         // columns alone))
         let mut own_act = None;
+        // (an MLP's xIELU with no gate, Apertus's: its up product into Gu, `Op::Xielu` of its four numbers into M, its down product)
+        let mut xielu = None;
         let experts = match &fb.body {
             Body::Ffn(Ffn::Mlp(mlp)) if mlp.act == Act::Silu && mlp.gated && !mlp.bias && mlp.clamp.is_none() => false,
             Body::Ffn(Ffn::Mlp(mlp)) if mlp.not_run().is_some() => return err(format!("{what}: layer {l}'s MLP: {}", mlp.not_run().unwrap_or_default())),
@@ -375,14 +377,22 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 own_act = Some(crate::moe::Act::Relu2);
                 false
             }
+            // (its four numbers one small tensor, the four as stored one after another: `SmallForm::Joined`)
+            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None })) => {
+                let numbers = ["act_alpha_p", "act_alpha_n", "act_beta", "act_eps"].map(|r| one(fr, r)).into_iter().collect::<Result<Vec<_>>>()?;
+                let at = name(&mut small, numbers.join("|"));
+                forms.push((at, SmallForm::Joined));
+                xielu = Some(at);
+                false
+            }
             Body::Ffn(Ffn::Moe(_)) => true,
             b => {
                 return err(format!(
-                    "{what}: layer {l}'s second block is {b:?}, where the executor's is the gated SiLU MLP, one of the gpt-oss SwiGLU, one of relu(x)^2 with no gate, or a mixture of experts"
+                    "{what}: layer {l}'s second block is {b:?}, where the executor's is the gated SiLU MLP, one of the gpt-oss SwiGLU, one of relu(x)^2 with no gate, one of the xIELU with no gate, or a mixture of experts"
                 ))
             }
         };
-        let ungated = own_act.is_some_and(|a| !a.gated());
+        let ungated = own_act.is_some_and(|a| !a.gated()) || xielu.is_some();
         for b in [ab, fb] {
             plain(&b.norm_in, &format!("layer {l}"), eps)?;
             if let Some(n) = &b.norm_out {
@@ -630,6 +640,12 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             if experts {
                 n_moe += 1;
                 vec![Op::Moe(MoeOp { y, ..MoeOp::of(n_moe - 1) })]
+            } else if let Some(numbers) = xielu {
+                vec![
+                    Op::Linear { w: mlp_w, x: Slot::H, y: Slot::Gu, name: "MLP: up product" },
+                    Op::Xielu { inter, numbers },
+                    Op::Linear { w: mlp_w + 1, x: Slot::M, y, name: "MLP: down product" },
+                ]
             } else if let Some(act) = own_act {
                 let first = if ungated { "MLP: up product" } else { "MLP: gate and up product" };
                 vec![

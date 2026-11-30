@@ -37,7 +37,28 @@ pub fn mlp(m: &Mlp, p: &Params, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
     } else {
         p.prod(&format!("{prefix}up"), x)?
     };
+    // (the xIELU: its four numbers its own roles, an MLP of no gate, bias or limit)
+    if m.act == crate::runtime::kinds::Act::Xielu {
+        if let Some(why) = m.not_run() {
+            return err(format!("an MLP of {m:?}: {why}"));
+        }
+        let x = xielu_numbers(p, prefix)?;
+        let h: Vec<f32> = first.iter().map(|&u| super::xielu(x, u)).collect();
+        return p.prod(&format!("{prefix}down"), &h);
+    }
     finish(m, &first, |h| p.prod(&format!("{prefix}down"), h))
+}
+
+/// An xIELU's four numbers as its MLP's roles hold them (`kinds::Act::Xielu`): [alpha_p, alpha_n, beta, eps], each one value.
+pub fn xielu_numbers(p: &Params, prefix: &str) -> Result<[f32; 4]> {
+    let mut x = [0f32; 4];
+    for (v, r) in x.iter_mut().zip(["act_alpha_p", "act_alpha_n", "act_beta", "act_eps"]) {
+        match p.vec(&format!("{prefix}{r}"))? {
+            [one] => *v = *one,
+            other => return err(format!("an xIELU's {prefix}{r} of {} values, where it is one", other.len())),
+        }
+    }
+    Ok(x)
 }
 
 /// A per-layer input's gated branch (`kinds::PerLayer`) on one token's residual `x` and its layer's input `input`: proj(act(gate x) input).
@@ -479,6 +500,35 @@ mod tests {
         assert!(route_taking(&rt, &l, None, None, Some(&[1])).is_err());
         assert!(route_taking(&rt, &l, None, None, Some(&[1, 1])).is_err());
         assert!(route_taking(&rt, &l, None, None, Some(&[1, 3])).is_err());
+    }
+
+    /// The xIELU (Apertus's): by hand at the release's initial numbers (alpha_p = softplus^-1(0.8), alpha_n = softplus^-1(0.3), beta 0.5, eps -1e-6), on
+    /// both sides of 0 and past eps; an MLP of it reads its four numbers as roles, and is refused gated or without them.
+    #[test]
+    fn the_xielu() {
+        use crate::runtime::reference::xielu;
+        let inv = |y: f32| (y.lexp() - 1.0).lln();
+        let x = [inv(0.8), inv(0.3), 0.5, -1e-6];
+        for (v, want) in [(2.0f32, 0.8 * 4.0 + 1.0), (0.5, 0.8 * 0.25 + 0.25), (0.0, 0.0), (-1.0, ((-1.0f32).lexp() - 1.0 + 1.0) * 0.8 - 0.5)] {
+            let got = xielu(x, v);
+            assert!((got - want).abs() < 1e-5, "{v}: {got}, by hand {want}");
+        }
+        // (past eps the exponential's argument is held at eps: expm1(-1e-6) - x, for a small x near 0 from below)
+        assert!((xielu(x, -1e-8) - ((libm::expm1f(-1e-6) + 1e-8) * 0.8 - 0.5e-8)).abs() < 1e-9);
+        let m = Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None };
+        let mut p = Params::new();
+        p.put("up", &[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        p.put("down", &[2, 3], vec![1.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+        for (r, v) in ["act_alpha_p", "act_alpha_n", "act_beta", "act_eps"].iter().zip(x) {
+            p.put(r, &[1], vec![v]);
+        }
+        let y = mlp(&m, &p, "", &[2.0, -1.0]).unwrap();
+        assert_eq!(y[0], xielu(x, 2.0));
+        assert_eq!(y[1], (xielu(x, -1.0) as f64 + xielu(x, 1.0) as f64) as f32);
+        assert!(mlp(&Mlp { gated: true, ..m }, &p, "", &[2.0, -1.0]).is_err());
+        p.t.remove("act_eps");
+        assert!(mlp(&m, &p, "", &[2.0, -1.0]).is_err());
+        assert_eq!((m.act.name(), m.not_run(), Mlp { gated: true, ..m }.not_run()), ("xielu", None, Some(Act::XIELU_NOT_RUN)));
     }
 
     #[test]
