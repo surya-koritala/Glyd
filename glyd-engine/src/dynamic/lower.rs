@@ -388,6 +388,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         // relu(x)^2 with no gate, Cosmos3-Edge's (up, relu^2, down: `moe::Act::Relu2`, the experts' kernel's mode that reads its first product's `inter`
         // columns alone))
         let mut own_act = None;
+        // (an MLP's xIELU with no gate, Apertus's: its up product into Gu, `Op::Xielu` of its four numbers into M, its down product)
+        let mut xielu = None;
         let experts = match &fb.body {
             Body::Ffn(Ffn::Mlp(mlp)) if mlp.act == Act::Silu && mlp.gated && !mlp.bias && mlp.clamp.is_none() => false,
             Body::Ffn(Ffn::Mlp(mlp)) if mlp.not_run().is_some() => return err(format!("{what}: layer {l}'s MLP: {}", mlp.not_run().unwrap_or_default())),
@@ -399,14 +401,22 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 own_act = Some(crate::moe::Act::Relu2);
                 false
             }
+            // (its four numbers one small tensor, the four as stored one after another: `SmallForm::Joined`)
+            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None })) => {
+                let numbers = ["act_alpha_p", "act_alpha_n", "act_beta", "act_eps"].map(|r| one(fr, r)).into_iter().collect::<Result<Vec<_>>>()?;
+                let at = name(&mut small, numbers.join("|"));
+                forms.push((at, SmallForm::Joined));
+                xielu = Some(at);
+                false
+            }
             Body::Ffn(Ffn::Moe(_)) => true,
             b => {
                 return err(format!(
-                    "{what}: layer {l}'s second block is {b:?}, where the executor's is the gated SiLU MLP, one of the gpt-oss SwiGLU, one of relu(x)^2 with no gate, or a mixture of experts"
+                    "{what}: layer {l}'s second block is {b:?}, where the executor's is the gated SiLU MLP, one of the gpt-oss SwiGLU, one of relu(x)^2 with no gate, one of the xIELU with no gate, or a mixture of experts"
                 ))
             }
         };
-        let ungated = own_act.is_some_and(|a| !a.gated());
+        let ungated = own_act.is_some_and(|a| !a.gated()) || xielu.is_some();
         if parallel {
             plain(&ab.norm_in, &format!("layer {l}"), eps)?;
             if ab.residual != Residual::Parallel
@@ -677,6 +687,12 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             if experts {
                 n_moe += 1;
                 vec![Op::Moe(MoeOp { y, ..MoeOp::of(n_moe - 1) })]
+            } else if let Some(numbers) = xielu {
+                vec![
+                    Op::Linear { w: mlp_w, x: Slot::H, y: Slot::Gu, name: "MLP: up product" },
+                    Op::Xielu { inter, numbers },
+                    Op::Linear { w: mlp_w + 1, x: Slot::M, y, name: "MLP: down product" },
+                ]
             } else if let Some(act) = own_act {
                 let first = if ungated { "MLP: up product" } else { "MLP: gate and up product" };
                 vec![
@@ -4576,6 +4592,86 @@ mod tests {
             let (c, own) = super::super::experts::cfg_shared(m, 512, 128).unwrap_or_else(|e| panic!("{ix:?}: {}", e.msg));
             assert!(own.is_none() && !m.router.bias && !m.shared_gate && m.shared.is_some(), "{ix:?}");
             assert_eq!((c.experts, c.router.top_k, c.router.renorm, c.router.scoring), (8, 2, true, crate::moe::Scoring::Sigmoid), "{ix:?}");
+        }
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// Apertus 1.5's small model (the logits checks' random one), in its wrapper: the description reads every tensor of its manifest at the manifest's
+    /// shape, its embedding of more rows than its head, and the dense lowering names every one of them, a matrix's member or a small tensor: each layer's
+    /// MLP the up product into Gu, `Op::Xielu` of its four numbers (one small tensor, the four joined as stored) into M, the down product; the logits the
+    /// head's 4096; and it is a family the description is the whole of.
+    #[test]
+    fn the_random_apertus_lowers_with_every_tensor_named() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/apertus_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).flat_map(|n| n.split('|')).filter(|n| !n.is_empty()).map(str::to_string).collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.vocab, d.mats[d.embed].rows, d.mats[d.lm].rows), (4, 4096, 4608, 4096));
+        for (l, ops) in d.layers.iter().enumerate() {
+            let numbers =
+                ops.iter().find_map(|o| if let Op::Xielu { inter: 1024, numbers } = o { Some(*numbers) } else { None }).unwrap_or_else(|| panic!("{l}"));
+            let p = format!("model.language_model.layers.{l}.mlp.act_fn.");
+            assert_eq!(d.small[numbers], ["alpha_p", "alpha_n", "beta", "eps"].map(|x| format!("{p}{x}")).join("|"));
+            assert!(d.forms.contains(&(numbers, super::super::SmallForm::Joined)), "{l}");
+        }
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// Kolibri-1's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense
+    /// lowering names every one of them, a matrix's member, a small tensor or its blocks of experts'; a ring a layer, the first and third a window of 8 with
+    /// the rotary and the others over the whole context with no positions; each part between two norms (`Op::AddNorm` after each, the last one's next norm
+    /// the final norm); every layer's feed-forward the experts chosen by their logits plus the choice bias (the selection's MOE_LBIAS) beside a shared
+    /// expert; and it is a family the description is the whole of.
+    #[test]
+    fn the_random_kolibri_lowers_with_every_tensor_named() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/kolibri_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let blocks: Vec<_> = super::super::experts::of_layers(&kinds, (0, 4), 2).collect();
+        let experts: std::collections::BTreeSet<String> = blocks.iter().flat_map(|(_, _, roles)| roles.iter().flat_map(|(_, s)| s.names())).collect();
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().chain(experts).collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.states.is_empty(), d.lm == d.embed + 1, d.final_norm.is_none()), (4, true, true, true));
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 2, 8), (128, 2, 0), (128, 2, 8), (128, 2, 0)]);
+        let attn: Vec<(bool, bool)> = d
+            .layers
+            .iter()
+            .map(|ops| ops.iter().find_map(|o| if let Op::Attn(a) = o { Some((a.rope.is_some(), a.sinks.is_some())) } else { None }).unwrap())
+            .collect();
+        assert_eq!(attn, [(true, false), (false, false), (true, false), (false, false)]);
+        for ops in &d.layers {
+            assert!(ops.iter().any(|o| matches!(o, Op::Moe(_))) && ops.iter().filter(|o| matches!(o, Op::AddNorm { .. })).count() == 2, "{ops:?}");
+        }
+        // (each block of experts as the kernels take it: the router's sigmoid scores, the bias on the logits, the best 2 of 8 not renormalised, a shared expert)
+        for (ix, m, _) in &blocks {
+            let (c, own) = super::super::experts::cfg_shared(m, 512, 128).unwrap_or_else(|e| panic!("{ix:?}: {}", e.msg));
+            assert!(own.is_none() && m.router.bias && !m.shared_gate && m.shared.is_some(), "{ix:?}");
+            assert_eq!(
+                (c.experts, c.router.top_k, c.router.renorm, c.router.scoring, c.router.bias_on_logits, c.router.flags()),
+                (8, 2, false, crate::moe::Scoring::Sigmoid, true, 64 | 1),
+                "{ix:?}"
+            );
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }

@@ -785,6 +785,7 @@ mod tests {
             hash: false,
             routers: 1,
             expert_scale: false,
+            bias_on_logits: false,
         };
         let m = Moe { router, experts: 512, expert: mlp, shared: Some(mlp), shared_gate: true, latent: None, shared_average: false };
         let c = cfg_of(&m, 2560, 640).unwrap();

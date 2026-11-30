@@ -28,6 +28,17 @@ pub enum NormKind {
     L2,
     /// No norm: the value itself (a branch that reads the residual as it is, as the per-layer input's does).
     Identity,
+    /// The RMS norm (and its weight) times a low-rank sigmoid gate of the normed value (A.X-K2's `GatedRMSNorm`, Megatron's `GatedNormWrapper`): y =
+    /// rms(x) w, then y sigmoid(`gate_up` silu(`gate_down` y)), the gate's products of no bias, a channel each. A block's norm (`norm_in` or `norm_out`)
+    /// alone: its roles `{norm}_gate_down` [rank, dim] and `{norm}_gate_up` [dim, rank] beside the weight. Where the norm rounds (`Rounding::Twice`), as
+    /// the release's bf16 module does: the normed value and its product by the weight, each product of the gate and its SiLU rounded to bf16, the sigmoid
+    /// f32, and y times it rounded once.
+    GatedRms,
+}
+
+impl NormKind {
+    /// The refusal of a gated RMS norm (`NormKind::GatedRms`): the CPU reference computes it, the executor's norms are a norm and a weight.
+    pub const GATED_NOT_RUN: &'static str = "an RMS norm times a low-rank sigmoid gate of the normed value, which the executor does not run yet";
 }
 
 /// How a norm's weight (role `w`, [dim]) scales the normed value.
@@ -207,6 +218,11 @@ pub enum Act {
     SwigluOai {
         alpha: f32,
     },
+    /// The xIELU of Apertus (`hidden_act` "xielu"), an MLP's with no gate: x > 0, a_p x^2 + beta x; else (expm1(min(x, eps)) - x) a_n + beta x, with a_p =
+    /// softplus(alpha_p) and a_n = beta + softplus(alpha_n). Its four numbers are learned a layer and stored beside the MLP's products: the MLP's roles
+    /// `act_alpha_p`, `act_alpha_n` ([1]), `act_beta` and `act_eps` ([] or [1]), read as f32; the activation in f32 (llama.cpp's `op_xielu`; transformers'
+    /// and vLLM's Python form computes it in the model's bf16).
+    Xielu,
 }
 
 impl Act {
@@ -215,6 +231,9 @@ impl Act {
     /// (`reference::gated`).
     pub const SWIGLU_OAI_NOT_RUN: &'static str =
         "the SwiGLU whose gate is g sigmoid(alpha g) and whose up is shifted by 1 (swigluoai) with no gate or with its limit on the activated gate, which the executor does not run yet";
+
+    /// The refusal of the xIELU in a form neither the reference nor the executor takes: with a gate, biases or a limit (Apertus's MLP has none of them).
+    pub const XIELU_NOT_RUN: &'static str = "the xIELU activation with a gate, biases or a limit, which the executor does not run yet";
 
     /// The name transformers' configs give the activation (`hidden_act`, `output_gate_type`).
     pub fn name(&self) -> &'static str {
@@ -226,6 +245,7 @@ impl Act {
             Act::Relu2 => "relu2",
             Act::Situ { .. } => "situ",
             Act::SwigluOai { .. } => "swigluoai",
+            Act::Xielu => "xielu",
         }
     }
 }
@@ -772,8 +792,11 @@ pub struct Mlp {
 
 impl Mlp {
     /// What of an MLP the executor has no operation for yet (the CPU reference computes it), in words; None where it has none of them: the gpt-oss SwiGLU
-    /// with no gate, or with its limit on the activated gate.
+    /// with no gate, or with its limit on the activated gate; the xIELU with a gate, a bias or a limit.
     pub fn not_run(&self) -> Option<&'static str> {
+        if self.act == Act::Xielu && (self.gated || self.bias || self.clamp.is_some()) {
+            return Some(Act::XIELU_NOT_RUN);
+        }
         (matches!(self.act, Act::SwigluOai { .. }) && (!self.gated || matches!(self.clamp, Some(Clamp::Activated(_))))).then_some(Act::SWIGLU_OAI_NOT_RUN)
     }
 }
@@ -841,7 +864,7 @@ pub struct Router {
     pub score: RouterScore,
     /// The logits' factor before the score (Muse: its output multiplier).
     pub logit_scale: f32,
-    /// A per-expert bias added to the scores for the choice only (sigmoid and sqrt-softplus routers).
+    /// A per-expert bias added to the scores for the choice only (sigmoid and sqrt-softplus routers); to the logits with `bias_on_logits`.
     pub bias: bool,
     /// (groups, groups kept): a group's score is the sum of its two best (biased) scores; experts of the other groups are not chosen.
     pub groups: Option<(usize, usize)>,
@@ -857,6 +880,11 @@ pub struct Router {
     /// A learned factor an expert (role `expert_scale`): each chosen expert's weight times its own, after the chosen scores are divided by their sum
     /// (ERNIE's `gate.routed_scaling_factor_param`, where the others' weights take the one `scale`).
     pub expert_scale: bool,
+    /// The choice bias (`bias`) added to the logits (times `logit_scale`) and not to the scores: the experts chosen are the `top_k` largest of logit +
+    /// bias, and each is weighed by its score of the logit alone (Kolibri-1's `e_score_correction_bias`: topk(logits + bias), then sigmoid of the chosen
+    /// logits). The scores' order is the logits' (a sigmoid's is), but the bias moves the two differently, so this is another choice. Only with `bias`, one
+    /// router and no groups.
+    pub bias_on_logits: bool,
 }
 
 impl Router {
@@ -864,6 +892,10 @@ impl Router {
     pub const ROUTERS_NOT_RUN: &'static str = "routers whose scores of the same experts add, which the executor does not run yet";
     /// The refusal of a learned scale an expert: the CPU reference computes it, the executor's routers weigh by one factor.
     pub const EXPERT_SCALE_NOT_RUN: &'static str = "a router's learned scale an expert, which the executor does not run yet";
+    /// The refusal of a choice bias on the logits beside a softmax or a sqrt-softplus score: the CPU reference computes it, the executor's selection adds
+    /// a bias on the logits beside sigmoid scores alone (kernels/moe.cu `MOE_LBIAS`).
+    pub const BIAS_ON_LOGITS_NOT_RUN: &'static str =
+        "a choice bias added to the router's logits beside scores that are not their sigmoid, which the executor does not run yet";
 
     /// The router as the executor's operations take one (one product's scores, one factor), or the refusal of the form they do not run, by its name.
     pub fn one_scored(&self) -> crate::ffi::Result<()> {
@@ -877,8 +909,8 @@ impl Router {
     }
 }
 
-/// The derived form, with `routers` said only where there are several and `expert_scale` only where it is set: the other routers' descriptions read as
-/// they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
+/// The derived form, with `routers` said only where there are several, and `expert_scale` and `bias_on_logits` only where they are set: the other routers'
+/// descriptions read as they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Router {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Router");
@@ -889,6 +921,9 @@ impl std::fmt::Debug for Router {
         }
         if self.expert_scale {
             s.field("expert_scale", &self.expert_scale);
+        }
+        if self.bias_on_logits {
+            s.field("bias_on_logits", &self.bias_on_logits);
         }
         s.finish()
     }

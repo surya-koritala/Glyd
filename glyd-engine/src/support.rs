@@ -84,6 +84,12 @@ pub enum Family {
     /// North (`cohere_compass`) is one, by its wrapper's model type, its text model alone: Cohere2's parallel blocks on LayerNorms with no bias, the rotary
     /// a layer type's own (M-RoPE, the plain rotary at a text token's one position) or none; its vision tower and the deepstack features it adds to the
     /// text are left by name, and a prompt with an image is refused (no tower is described).
+    /// SigLIP-2 vision encoder and its diffusion generator are left by name. Kolibri-1 is one: Qwen3-style attention windowed with the rotary or over the
+    /// whole context with none, each part between two norms, and experts chosen by their logits plus a choice bias and weighed by their sigmoid scores,
+    /// beside a shared expert added in full; as released its products and experts are FP8 with fp32 scales a block, dequantised to bf16 as they are read.
+    /// Apertus 1.5 is one, by its wrapper's model type (`apertus1p5`), its text model alone: Llama-style attention with its queries and keys normed and an
+    /// MLP of no gate whose activation is the xIELU, its four numbers each layer's own (`Op::Xielu`); its head holds the text's rows of the vocabulary alone
+    /// (a token past them, an image's or an audio's code, is refused), and its image and audio tokenizers are not read.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
@@ -743,6 +749,11 @@ mod tests {
         let text = cosmos.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "c").unwrap(), Family::Layers);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "nvidia/Cosmos3-Edge", "Cosmos3-Edge", l).is_ok()));
+        // (Kolibri-1 by its model type, its products FP8 as released: a family of described layers too)
+        let kolibri: Value = json::parse(&fixture("headers/Kolibri-1.json")).unwrap();
+        let text = kolibri.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "k").unwrap(), Family::Layers);
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Kolibri-1", "Kolibri-1", l).is_ok()));
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();
         assert!(

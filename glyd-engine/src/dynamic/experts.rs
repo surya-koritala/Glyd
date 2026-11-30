@@ -180,6 +180,10 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
     if r.bias && matches!(scoring, Scoring::Softmax | Scoring::SoftmaxChosen) {
         return err("a softmax router with a choice bias: the kernels add the bias to sigmoid and sqrt-softplus scores");
     }
+    // (a choice bias on the logits, Kolibri-1's: the selection's MOE_LBIAS, beside one router's sigmoid scores with no groups)
+    if r.bias_on_logits && (scoring != Scoring::Sigmoid || !r.bias || r.groups.is_some()) {
+        return err(format!("experts of {m:?}: {}", kinds::Router::BIAS_ON_LOGITS_NOT_RUN));
+    }
     // (a shared expert averaged with the routed sum, (routed + shared) / 2: the routed weights times 1/2 here, the shared expert's output as it is added
     // (`moe::Shared::scale`); both halvings exact, so the sum is the release's sum halved)
     if m.shared_average && m.shared.is_none() {
@@ -210,7 +214,8 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
     // (the choice within the best groups is the selection's own: `moe::Router::groups`)
     let soft = matches!(scoring, Scoring::Softmax | Scoring::SoftmaxChosen);
     let scale = if m.shared_average { r.scale * 0.5 } else { r.scale };
-    let router = Router { scoring, top_k: r.top_k, renorm: r.renorm, scale, bf16_logits: soft, groups: r.groups, routers: r.routers };
+    let router =
+        Router { scoring, top_k: r.top_k, renorm: r.renorm, scale, bf16_logits: soft, groups: r.groups, routers: r.routers, bias_on_logits: r.bias_on_logits };
     if let Some((g, keep)) = r.groups {
         if g == 0
             || g > crate::moe::MAX_GROUPS
@@ -1882,6 +1887,7 @@ mod tests {
                 hash: false,
                 routers: 1,
                 expert_scale: false,
+                bias_on_logits: false,
             },
             experts: 512,
             expert: mlp,
@@ -2057,6 +2063,26 @@ mod tests {
         (g.expert.clamp, g.shared, g.shared_gate) = (Some(kinds::Clamp::Gate(10.0)), None, false);
         let c = super::cfg(&g, 4096, 2048).unwrap();
         assert_eq!((c.router.scoring, c.router.scale, c.router.bf16_logits, c.act), (Scoring::Sigmoid, 2.5, false, Act::SwiGlu { limit: Some(10.0) }));
+    }
+
+    /// A choice bias on the logits (Kolibri-1's) as the core's layer takes it: the selection's MOE_LBIAS beside sigmoid scores in fp32. Beside softmax
+    /// scores, groups or no bias it is refused by name.
+    #[test]
+    fn a_bias_on_the_logits_becomes_the_core_layers() {
+        let mut m = qwen();
+        m.router = Router { score: RouterScore::Sigmoid, bias: true, renorm: false, top_k: 6, bias_on_logits: true, ..m.router };
+        (m.shared_gate, m.experts) = (false, 384);
+        let c = super::cfg(&m, 2560, 512).unwrap();
+        assert_eq!((c.router.scoring, c.router.bias_on_logits, c.router.bf16_logits, c.router.flags()), (Scoring::Sigmoid, true, false, 64 | 1));
+        c.check().unwrap();
+        for bad in [
+            Router { score: RouterScore::Softmax, ..m.router.clone() },
+            Router { groups: Some((8, 4)), ..m.router.clone() },
+            Router { bias: false, ..m.router.clone() },
+        ] {
+            let e = super::cfg(&Moe { router: bad, ..m.clone() }, 2560, 512).unwrap_err();
+            assert!(e.msg.contains(kinds::Router::BIAS_ON_LOGITS_NOT_RUN) || e.msg.contains("choice bias"), "{}", e.msg);
+        }
     }
 
     /// Cohere2 MoE's two options as the core's layer takes them: a softmax over the chosen logits alone (the selection's MOE_CHOSEN with its division by

@@ -34,6 +34,7 @@ const FLAG_BF16: i32 = 4;
 const FLAG_SQRTSP: i32 = 8;
 const FLAG_TWO: i32 = 16;
 const FLAG_CHOSEN: i32 = 32;
+const FLAG_LBIAS: i32 = 64;
 const GROUPS_SHIFT: i32 = 8;
 const KEEP_SHIFT: i32 = 16;
 /// Groups a router's choice takes at most (`Router::groups`): a lane of the selection's warp a group.
@@ -79,17 +80,20 @@ pub struct Router {
     /// the routers whose scores add: 1, or 2 with sigmoid scores (ERNIE's: a token's logits are both routers', [2 experts], from fp32 weights
     /// [2 experts, router_hidden] one above the other, `MoeLayer::route_f32`; an expert's score sigmoid(l) + sigmoid(l'))
     pub routers: usize,
+    /// the bias added to the logits for the choice, not to the scores (Kolibri-1's: the k largest of logit + bias, each weighed by its sigmoid score):
+    /// with sigmoid scores and one router (`kinds::Router::bias_on_logits`)
+    pub bias_on_logits: bool,
 }
 
 impl Router {
     /// Qwen3.5 and 3.6 MoE (8 of 256), Gemma 4 (8 of 128; with its per-expert scale in `MoeWeights::escale`): softmax, the k largest, renormalized.
     pub const fn softmax(top_k: usize) -> Router {
-        Router { scoring: Scoring::Softmax, top_k, renorm: true, scale: 1.0, bf16_logits: true, groups: None, routers: 1 }
+        Router { scoring: Scoring::Softmax, top_k, renorm: true, scale: 1.0, bf16_logits: true, groups: None, routers: 1, bias_on_logits: false }
     }
 
     /// DeepSeek's noaux_tc as GLM-5.3-Flash (8 of 288, `scale` 2.5) and Nemotron 3 Super (22 of 512, `scale` 5.0) run it: sigmoid scores in fp32, the selection bias in `MoeWeights::bias`, renormalized, times `scale`.
     pub const fn sigmoid(top_k: usize, scale: f32) -> Router {
-        Router { scoring: Scoring::Sigmoid, top_k, renorm: true, scale, bf16_logits: false, groups: None, routers: 1 }
+        Router { scoring: Scoring::Sigmoid, top_k, renorm: true, scale, bf16_logits: false, groups: None, routers: 1, bias_on_logits: false }
     }
 
     /// moe_select's flags.
@@ -102,6 +106,7 @@ impl Router {
         }) | (if self.renorm { FLAG_RENORM } else { 0 })
             | (if self.bf16_logits { FLAG_BF16 } else { 0 })
             | (if self.routers == 2 { FLAG_TWO } else { 0 })
+            | (if self.bias_on_logits { FLAG_LBIAS } else { 0 })
             | self.groups.map_or(0, |(g, keep)| ((g as i32) << GROUPS_SHIFT) | ((keep as i32) << KEEP_SHIFT))
     }
 }
@@ -204,6 +209,13 @@ impl MoeCfg {
         let r = &self.router;
         if r.routers != 1 && (r.routers != 2 || r.scoring != Scoring::Sigmoid || r.bf16_logits || r.groups.is_some()) {
             return err(format!("{} routers of {:?}: the selection adds the sigmoid scores of two, fp32, with no groups", r.routers, r.scoring));
+        }
+        // (a bias on the logits: one router's sigmoid scores, no groups)
+        if r.bias_on_logits && (r.routers != 1 || r.scoring != Scoring::Sigmoid || r.groups.is_some()) {
+            return err(format!(
+                "a choice bias on the logits of {} routers of {:?}, groups {:?}: the selection adds it to one router's beside sigmoid scores",
+                r.routers, r.scoring, r.groups
+            ));
         }
         if let Act::SwiGluOai { alpha, .. } = self.act {
             if !alpha.is_finite() {
@@ -610,6 +622,8 @@ pub struct MoeKern {
     logits: crate::kt::moe_logits,
     select: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_select8>>; 3],
     act: crate::kt::moe_act,
+    // an MLP's xIELU, its four numbers a small tensor of the model's (Apertus's)
+    xielu: crate::kt::moe_xielu,
     add: crate::kt::moe_add,
     add_f32: crate::kt::moe_add_f32,
     // a block layout's routed sum, each token's pairs' weighted rows in the order of its choices, rounded once, as the product's own sum adds them, and the host's sums by token where given
@@ -656,6 +670,7 @@ impl MoeKern {
             logits: dev.typed()?,
             select: [dev.by_args::<crate::kt::moe_select8>()?, dev.by_args::<crate::kt::moe_select16>()?, dev.by_args::<crate::kt::moe_select32>()?],
             act: dev.typed()?,
+            xielu: dev.typed()?,
             add: dev.typed()?,
             add_f32: dev.typed()?,
             sum_host: dev.typed()?,
@@ -728,12 +743,14 @@ impl MoeKern {
             if bias != 0 {
                 crate::dev::read_dev(bias, &mut b)?;
             }
-            // (the kernel's keys: the logits (rounded to bf16 where the router's are), their scores, the bias added)
+            // (the kernel's keys: the logits (rounded to bf16 where the router's are), their scores, the bias added; with the bias on the logits, the
+            // logits and the bias)
             for row in keys.chunks_mut(e) {
                 if r.bf16_logits {
                     row.iter_mut().for_each(|l| *l = f32::from_bits(((l.to_bits() + 0x7fff + ((l.to_bits() >> 16) & 1)) >> 16) << 16));
                 }
                 match r.scoring {
+                    _ if r.bias_on_logits => {}
                     Scoring::SqrtSoftplus => row.iter_mut().for_each(|l| *l = (if *l > 20.0 { *l } else { l.exp().ln_1p() }).sqrt()),
                     Scoring::Sigmoid => row.iter_mut().for_each(|l| *l = 1.0 / (1.0 + (-*l).exp())),
                     Scoring::Softmax => {
@@ -795,6 +812,23 @@ impl MoeKern {
         }
         let (mode, lim, lin) = a.kernel();
         launch!(self.act, [rows as u32, (inter as u32 / 8).div_ceil(256), 1], [256, 1, 1], s; gu, out, inter as i32, mode, lim, lin, plan, e as i32)
+    }
+
+    /// out [rows, inter] = the xIELU of x [rows, inter] by its four numbers `p` (bf16 [4]: alpha_p, alpha_n, beta, eps, a small tensor of the model's: `kinds::Act::Xielu`).
+    /// inter a multiple of 8.
+    ///
+    /// # Safety
+    /// As `logits`; `p` a live device buffer of 4 bf16.
+    pub unsafe fn xielu(&self, s: Stream, x: u64, out: u64, p: u64, rows: usize, inter: usize) -> Result<()> {
+        if !inter.is_multiple_of(8) {
+            return err(format!("intermediate size {inter}: not divisible by 8"));
+        }
+        aligned(x, "the activation's input")?;
+        aligned(out, "the activation's output")?;
+        if rows == 0 {
+            return Ok(());
+        }
+        launch!(self.xielu, [rows as u32, (inter as u32 / 8).div_ceil(256), 1], [256, 1, 1], s; x, out, inter as i32, p)
     }
 
     /// `act`'s SwiGLU as transformers computes it on bf16 tensors: out = bf16(bf16(silu(gate)) up), no clamp (the normed experts').
@@ -2951,7 +2985,7 @@ mod tests {
     /// What the Rust side names in the kernels' source is there: each kernel, and the flags and modes it passes (a name a kernel lost, or a constant that moved, would show on the GPU alone).
     #[test]
     fn kernels_and_constants_are_in_the_source() {
-        for name in ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_act", "moe_add", "moe_add_f32", "moe_sum_host"] {
+        for name in ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_act", "moe_xielu", "moe_add", "moe_add_f32", "moe_sum_host"] {
             assert!(
                 SRC.contains(&format!("extern \"C\" __global__ void {name}(")) || SRC.contains(&format!(") {name}(")),
                 "no kernel {name} in kernels/moe.cu"
@@ -2974,6 +3008,7 @@ mod tests {
             ("MOE_SQRTSP", FLAG_SQRTSP),
             ("MOE_TWO", FLAG_TWO),
             ("MOE_CHOSEN", FLAG_CHOSEN),
+            ("MOE_LBIAS", FLAG_LBIAS),
             ("MOE_GROUPS_SHIFT", GROUPS_SHIFT),
             ("MOE_KEEP_SHIFT", KEEP_SHIFT),
         ] {

@@ -43,8 +43,15 @@ pub fn scores(r: &Router, logits: &[f32]) -> Vec<f32> {
 /// the chosen expert and `r.scale`.
 pub fn route(r: &Router, logits: &[f32], bias: Option<&[f32]>, escale: Option<&[f32]>) -> (Vec<usize>, Vec<f32>) {
     let s = scores(r, logits);
-    let mut rank: Vec<f32> =
-        (0..s.len()).map(|e| if !matches!(r.scoring, Scoring::Softmax | Scoring::SoftmaxChosen) { s[e] + bias.map_or(0.0, |b| b[e]) } else { s[e] }).collect();
+    // (the rank: the score plus the bias where the scores are not a softmax; with the bias on the logits (kernels/moe.cu MOE_LBIAS), the logit, rounded
+    // where the gate's are, plus the bias)
+    let mut rank: Vec<f32> = (0..s.len())
+        .map(|e| match r.bias_on_logits {
+            true => (if r.bf16_logits { bf16(logits[e]) } else { logits[e] }) + bias.map_or(0.0, |b| b[e]),
+            false if !matches!(r.scoring, Scoring::Softmax | Scoring::SoftmaxChosen) => s[e] + bias.map_or(0.0, |b| b[e]),
+            false => s[e],
+        })
+        .collect();
     // (the choice within the best groups: a group's score the sum of its two largest ranks, equal sums the smaller group; the other groups' experts out)
     if let Some((groups, keep)) = r.groups {
         let per = s.len() / groups.max(1);
@@ -322,6 +329,7 @@ mod tests {
             hash: false,
             routers: 2,
             expert_scale: true,
+            bias_on_logits: false,
         };
         let r = Router { routers: 2, ..Router::sigmoid(3, 1.0) };
         let logits: Vec<f32> = (0..16).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.37).collect();
@@ -332,6 +340,34 @@ mod tests {
         assert!(w.iter().zip(&want.w).all(|(a, b)| close(*a, *b)), "{w:?} {:?}", want.w);
         // (each score the sum of the two: one router's alone chooses otherwise here)
         assert_ne!(route(&Router::sigmoid(3, 1.0), &logits[..8], Some(&bias), Some(&scale)).0, ids);
+    }
+
+    /// A choice bias on the logits (kernels/moe.cu MOE_LBIAS, Kolibri-1's): the kinds' reference's choice and weights on the same logits, which the same bias
+    /// on the scores does not make; and the flag the selection is given.
+    #[test]
+    fn a_bias_on_the_logits_is_the_kinds() {
+        use crate::runtime::kinds::{Router as Kind, RouterScore};
+        let kind = Kind {
+            score: RouterScore::Sigmoid,
+            logit_scale: 1.0,
+            bias: true,
+            groups: None,
+            top_k: 3,
+            renorm: false,
+            scale: 1.0,
+            hash: false,
+            routers: 1,
+            expert_scale: false,
+            bias_on_logits: true,
+        };
+        let r = Router { renorm: false, bias_on_logits: true, ..Router::sigmoid(3, 1.0) };
+        let logits: Vec<f32> = (0..8).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.61).collect();
+        let bias: Vec<f32> = (0..8).map(|i| (i % 4) as f32 * 0.9).collect();
+        let (ids, w) = route(&r, &logits, Some(&bias), None);
+        let want = crate::runtime::reference::ffn::route_scaled(&kind, &logits, Some(&bias), None, None, None).unwrap();
+        assert_eq!((&ids, &w), (&want.ids, &want.w));
+        assert_ne!(route(&Router { bias_on_logits: false, ..r }, &logits, Some(&bias), None).0, ids);
+        assert_eq!(r.flags(), 64 | 1);
     }
 
     /// Equal scores: the smaller expert first, whatever the scoring; and bf16 logits that round to the same value are equal.

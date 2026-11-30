@@ -194,7 +194,10 @@ impl RefModel {
     pub fn load(d: &Described, src: Tensors) -> Result<RefModel> {
         let desc = d.desc.clone();
         let (es, embed) = get(src, &d.embed)?;
-        if es != [desc.vocab, desc.hidden] {
+        // (an embedding of more rows than the vocabulary where the head is its own and holds the vocabulary's first rows alone: Apertus 1.5's head, pruned
+        // to the text's rows; a token past the vocabulary is refused, so the rows past it are never read)
+        let wider = d.head.is_some() && es.len() == 2 && es[0] > desc.vocab && es[1] == desc.hidden;
+        if es != [desc.vocab, desc.hidden] && !wider {
             return err(format!("{}: {es:?}, not [{}, {}]", d.embed, desc.vocab, desc.hidden));
         }
         let embed = Held::new(es, embed);

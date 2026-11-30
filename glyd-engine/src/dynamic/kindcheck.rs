@@ -230,6 +230,7 @@ fn residual_label(b: Option<&Block>) -> String {
         (NormKind::Layer, _) => "LayerNorm",
         (NormKind::L2, _) => "l2",
         (NormKind::Identity, _) => "none",
+        (NormKind::GatedRms, _) => "gated RMS",
     };
     let rule = match &b.residual {
         Residual::Add => "add".to_string(),
@@ -1100,7 +1101,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 36] = [
+    const ALL: [&str; 38] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1115,6 +1116,8 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "flint",
         "cohere2-moe",
         "north",
+        "kolibri",
+        "apertus",
         "mimo",
         "mimo-released",
         "minimax",

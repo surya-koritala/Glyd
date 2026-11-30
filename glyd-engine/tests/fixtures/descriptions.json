@@ -1,4 +1,12 @@
 {
+  "apertus1p5_config.json": {
+    "blocks": 64,
+    "tensors": 451,
+    "kinds": "f5eb2044adbc399a",
+    "weights": "a1f86eaa4bbb2737",
+    "plan": "f0e965a6bcb9a8bd",
+    "family": "Layers"
+  },
   "deepseek_v41_config.json": {
     "blocks": 82,
     "tensors": 95776,
@@ -254,6 +262,14 @@
     "weights": "a3da0b1d8d0d3966",
     "plan": "68b0d4fcd7227af7",
     "family": "Kimi"
+  },
+  "headers/Kolibri-1.json": {
+    "blocks": 100,
+    "tensors": 116303,
+    "kinds": "288638c3f37e02f3",
+    "weights": "57e78fde90eb3332",
+    "plan": "e573993f87371fd6",
+    "family": "Layers"
   },
   "headers/LFM3-1.7B.json": {
     "blocks": 48,

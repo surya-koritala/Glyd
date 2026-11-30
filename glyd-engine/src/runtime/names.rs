@@ -80,6 +80,10 @@ pub const MUSE: Convention =
 pub const MUSE_GLIMMER: Convention =
     Convention { name: "Muse Glimmer", unread: &["model.vision_tower.", "model.vision_adapter.", "model.vision_projection."], ..HF };
 
+/// Apertus 1.5's (its wrapper `apertus1p5`): Hugging Face's, the text model under `model.language_model.`, with its VQ image tokenizer and its audio
+/// tokenizer (the codes' encoders and decoders), which the text model does not run.
+pub const APERTUS: Convention = Convention { name: "Apertus 1.5", unread: &["model.vision_tokenizer.", "model.audio_tokenizer."], ..HF };
+
 /// MiMo V2's: Hugging Face's, with its audio encoder, the speech codes' embeddings and the vision tower, which the text model does not run. Its draft
 /// layers (`model.mtp.layers.`) are read as draft heads.
 pub const MIMO: Convention = Convention { name: "MiMo V2", unread: &["audio_encoder.", "speech_embeddings.", "visual."], ..HF };
@@ -280,6 +284,54 @@ pub mod part {
 
     // ---- Flint: Qwen3-MoE's names, the attention's learned sink a head under the release's name
     pub const FLINT_SINKS: Roles = &[("sinks", "self_attn.softmax_offset")];
+
+    // ---- Apertus: Llama-style parts under its own norms' names, the MLP of no gate and its xIELU's four numbers
+    /// Attention with normed queries and keys after its norm `attention_layernorm`.
+    pub const APERTUS_ATTN: Roles = &[
+        ("norm_in", "attention_layernorm.weight"),
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("o", "self_attn.o_proj.weight"),
+        ("q_norm", "self_attn.q_norm.weight"),
+        ("k_norm", "self_attn.k_norm.weight"),
+    ];
+    /// The MLP up, xIELU, down after its norm `feedforward_layernorm`, the activation's numbers its module's parameters and buffers.
+    pub const APERTUS_MLP: Roles = &[
+        ("norm_in", "feedforward_layernorm.weight"),
+        ("up", "mlp.up_proj.weight"),
+        ("down", "mlp.down_proj.weight"),
+        ("act_alpha_p", "mlp.act_fn.alpha_p"),
+        ("act_alpha_n", "mlp.act_fn.alpha_n"),
+        ("act_beta", "mlp.act_fn.beta"),
+        ("act_eps", "mlp.act_fn.eps"),
+    ];
+
+    // ---- Kolibri-1: Qwen3-style attention and DeepSeek-V3's block of experts, each between two norms, under the release's names (transformers renames the
+    // norms after each part `post_self_attn_layernorm` and `post_mlp_layernorm`, and the choice bias `mlp.gate.e_score_correction_bias`, as it loads them)
+    /// Attention with normed queries and keys, its norm after it `post_attn_norm`.
+    pub const KOLIBRI_ATTN: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("o", "self_attn.o_proj.weight"),
+        ("q_norm", "self_attn.q_norm.weight"),
+        ("k_norm", "self_attn.k_norm.weight"),
+        ("norm_out", "post_attn_norm.weight"),
+    ];
+    /// Sigmoid-routed experts with the choice bias (`moe.router.expert_bias`, added to the logits) and a shared expert, its norm after it `post_ffn_norm`.
+    pub const KOLIBRI_MOE: Roles = &[
+        ("norm_in", "post_attention_layernorm.weight"),
+        ("router", "mlp.gate.weight"),
+        ("choice_bias", "moe.router.expert_bias"),
+        ("experts_gate_up", "mlp.experts.{E}.gate_proj.weight|mlp.experts.{E}.up_proj.weight"),
+        ("experts_down", "mlp.experts.{E}.down_proj.weight"),
+        ("shared_gate", "mlp.shared_experts.gate_proj.weight"),
+        ("shared_up", "mlp.shared_experts.up_proj.weight"),
+        ("shared_down", "mlp.shared_experts.down_proj.weight"),
+        ("norm_out", "post_ffn_norm.weight"),
+    ];
 
     // ---- Cohere2 MoE (Command A+): Hugging Face's names; a parallel block's feed-forward has no norm of its own (the dense ones: `MLP_BODY`)
     /// A block of experts on the attention's normed input: the router, each expert's three matrices, and the shared experts (`num_shared_experts` of them,

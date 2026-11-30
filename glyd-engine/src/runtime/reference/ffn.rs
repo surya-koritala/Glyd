@@ -37,7 +37,28 @@ pub fn mlp(m: &Mlp, p: &Params, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
     } else {
         p.prod(&format!("{prefix}up"), x)?
     };
+    // (the xIELU: its four numbers its own roles, an MLP of no gate, bias or limit)
+    if m.act == crate::runtime::kinds::Act::Xielu {
+        if let Some(why) = m.not_run() {
+            return err(format!("an MLP of {m:?}: {why}"));
+        }
+        let x = xielu_numbers(p, prefix)?;
+        let h: Vec<f32> = first.iter().map(|&u| super::xielu(x, u)).collect();
+        return p.prod(&format!("{prefix}down"), &h);
+    }
     finish(m, &first, |h| p.prod(&format!("{prefix}down"), h))
+}
+
+/// An xIELU's four numbers as its MLP's roles hold them (`kinds::Act::Xielu`): [alpha_p, alpha_n, beta, eps], each one value.
+pub fn xielu_numbers(p: &Params, prefix: &str) -> Result<[f32; 4]> {
+    let mut x = [0f32; 4];
+    for (v, r) in x.iter_mut().zip(["act_alpha_p", "act_alpha_n", "act_beta", "act_eps"]) {
+        match p.vec(&format!("{prefix}{r}"))? {
+            [one] => *v = *one,
+            other => return err(format!("an xIELU's {prefix}{r} of {} values, where it is one", other.len())),
+        }
+    }
+    Ok(x)
 }
 
 /// A per-layer input's gated branch (`kinds::PerLayer`) on one token's residual `x` and its layer's input `input`: proj(act(gate x) input).
@@ -102,7 +123,8 @@ pub fn route_taking(r: &Router, logits: &[f32], choice_bias: Option<&[f32]>, has
 
 /// `route_taking` with the learned scale an expert `expert_scale` where the router has one (`Router::expert_scale`: each chosen expert's weight times its
 /// own, after the sum's division). `logits`: every router's of the experts, a router after another (`Router::routers`): each router's scores are made
-/// alone (a softmax over its own logits) and an expert's score is their sum, added in the routers' order.
+/// alone (a softmax over its own logits) and an expert's score is their sum, added in the routers' order. With `Router::bias_on_logits` an expert's rank
+/// is its logit times the logit scale plus its bias (Kolibri-1's), its weight its score as without it.
 pub fn route_scaled(
     r: &Router,
     logits: &[f32],
@@ -119,6 +141,14 @@ pub fn route_scaled(
             logits.len(),
             expert_scale.map(<[f32]>::len),
             r.expert_scale
+        ));
+    }
+    // (a bias on the logits: one router's, with its bias, and no groups: the choice is of logits there)
+    if r.bias_on_logits && (routers != 1 || !r.bias || r.groups.is_some() || choice_bias.is_none_or(|b| b.len() != n)) {
+        return err(format!(
+            "a choice bias on the logits of {routers} routers with {:?} bias values and groups {:?}: one router's, with a bias an expert and no groups",
+            choice_bias.map(<[f32]>::len),
+            r.groups
         ));
     }
     let mut gap = f32::INFINITY;
@@ -139,7 +169,11 @@ pub fn route_scaled(
     let mut ids: Vec<usize> = if let Some(h) = hash {
         h.iter().map(|&e| e as usize).collect()
     } else {
-        rank = (0..n).map(|e| s[e] + choice_bias.map_or(0.0, |b| b[e])).collect();
+        // (the rank: the score plus the bias, or with the bias on the logits the scaled logit plus the bias)
+        rank = match r.bias_on_logits {
+            false => (0..n).map(|e| s[e] + choice_bias.map_or(0.0, |b| b[e])).collect(),
+            true => (0..n).map(|e| logits[e] * r.logit_scale + choice_bias.map_or(0.0, |b| b[e])).collect(),
+        };
         if let Some((groups, keep)) = r.groups {
             if n % groups != 0 || keep > groups {
                 return err(format!("a router of {n} experts in {groups} groups, keeping {keep}"));
@@ -300,7 +334,19 @@ mod tests {
     use crate::runtime::reference::Libm;
 
     fn r(score: RouterScore, top_k: usize) -> Router {
-        Router { score, logit_scale: 1.0, bias: false, groups: None, top_k, renorm: true, scale: 1.0, hash: false, routers: 1, expert_scale: false }
+        Router {
+            score,
+            logit_scale: 1.0,
+            bias: false,
+            groups: None,
+            top_k,
+            renorm: true,
+            scale: 1.0,
+            hash: false,
+            routers: 1,
+            expert_scale: false,
+            bias_on_logits: false,
+        }
     }
 
     #[test]
@@ -366,6 +412,33 @@ mod tests {
         assert!(route_scaled(&plain, &a, Some(&bias), None, None, Some(&scale)).is_err());
         // (said in a description's text only where set)
         assert!(!format!("{plain:?}").contains("routers") && format!("{two:?}").ends_with("hash: false, routers: 2, expert_scale: true }"));
+    }
+
+    /// A choice bias on the logits (Kolibri-1's): the experts are the largest logits plus their bias, each weighed by the sigmoid of its logit alone. By
+    /// hand, where the same bias on the scores chooses otherwise: logits [2, 0, -1] and a bias [0, 1.5, 3] rank 2, 1.5 and 2 on the logits (expert 0 then 2,
+    /// the smaller first of equal ones) and 0.88, 2.0 and 3.27 on the scores (2 then 1). Not renormed, the weights are the chosen sigmoids; renormed, over
+    /// their sum. Refused beside several routers, groups or no bias; said in a description's text only where set.
+    #[test]
+    fn a_choice_bias_on_the_logits() {
+        let on = Router { bias: true, renorm: false, bias_on_logits: true, ..r(RouterScore::Sigmoid, 2) };
+        let (l, b) = ([2.0f32, 0.0, -1.0], [0.0f32, 1.5, 3.0]);
+        let got = route_scaled(&on, &l, Some(&b), None, None, None).unwrap();
+        assert_eq!((&got.ids, &got.w, &got.rank), (&vec![0, 2], &vec![sigmoid(2.0), sigmoid(-1.0)], &vec![2.0, 1.5, 2.0]));
+        assert_eq!(got.gap, 0.25);
+        let scores = route_scaled(&Router { bias_on_logits: false, ..on.clone() }, &l, Some(&b), None, None, None).unwrap();
+        assert_eq!(scores.ids, [2, 1]);
+        let renormed = route_scaled(&Router { renorm: true, ..on.clone() }, &l, Some(&b), None, None, None).unwrap();
+        let sum = sigmoid(2.0) + sigmoid(-1.0);
+        assert_eq!(renormed.w, [sigmoid(2.0) / (sum + 1e-20), sigmoid(-1.0) / (sum + 1e-20)]);
+        // (the logits' factor scales the logit the bias is added to: at 2, logits [4, 0, -2] rank 4, 1.5 and 1)
+        let scaled = route_scaled(&Router { logit_scale: 2.0, ..on.clone() }, &l, Some(&b), None, None, None).unwrap();
+        assert_eq!(scaled.ids, [0, 1]);
+        for bad in [Router { routers: 2, ..on.clone() }, Router { groups: Some((1, 1)), ..on.clone() }, Router { bias: false, ..on.clone() }] {
+            assert!(route_scaled(&bad, &[l, l].concat(), Some(&b), None, None, None).is_err() && route_scaled(&bad, &l, Some(&b), None, None, None).is_err());
+        }
+        assert!(route_scaled(&on, &l, None, None, None, None).is_err());
+        let plain = Router { bias_on_logits: false, ..on.clone() };
+        assert!(!format!("{plain:?}").contains("bias_on_logits") && format!("{on:?}").ends_with("hash: false, bias_on_logits: true }"));
     }
 
     /// The experts' block reads the two routers as one stacked product and the scale as its role: the block's output is the hand-made sum of the chosen
@@ -506,6 +579,35 @@ mod tests {
         assert!(route_taking(&rt, &l, None, None, Some(&[1])).is_err());
         assert!(route_taking(&rt, &l, None, None, Some(&[1, 1])).is_err());
         assert!(route_taking(&rt, &l, None, None, Some(&[1, 3])).is_err());
+    }
+
+    /// The xIELU (Apertus's): by hand at the release's initial numbers (alpha_p = softplus^-1(0.8), alpha_n = softplus^-1(0.3), beta 0.5, eps -1e-6), on
+    /// both sides of 0 and past eps; an MLP of it reads its four numbers as roles, and is refused gated or without them.
+    #[test]
+    fn the_xielu() {
+        use crate::runtime::reference::xielu;
+        let inv = |y: f32| (y.lexp() - 1.0).lln();
+        let x = [inv(0.8), inv(0.3), 0.5, -1e-6];
+        for (v, want) in [(2.0f32, 0.8 * 4.0 + 1.0), (0.5, 0.8 * 0.25 + 0.25), (0.0, 0.0), (-1.0, ((-1.0f32).lexp() - 1.0 + 1.0) * 0.8 - 0.5)] {
+            let got = xielu(x, v);
+            assert!((got - want).abs() < 1e-5, "{v}: {got}, by hand {want}");
+        }
+        // (past eps the exponential's argument is held at eps: expm1(-1e-6) - x, for a small x near 0 from below)
+        assert!((xielu(x, -1e-8) - ((libm::expm1f(-1e-6) + 1e-8) * 0.8 - 0.5e-8)).abs() < 1e-9);
+        let m = Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None };
+        let mut p = Params::new();
+        p.put("up", &[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        p.put("down", &[2, 3], vec![1.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+        for (r, v) in ["act_alpha_p", "act_alpha_n", "act_beta", "act_eps"].iter().zip(x) {
+            p.put(r, &[1], vec![v]);
+        }
+        let y = mlp(&m, &p, "", &[2.0, -1.0]).unwrap();
+        assert_eq!(y[0], xielu(x, 2.0));
+        assert_eq!(y[1], (xielu(x, -1.0) as f64 + xielu(x, 1.0) as f64) as f32);
+        assert!(mlp(&Mlp { gated: true, ..m }, &p, "", &[2.0, -1.0]).is_err());
+        p.t.remove("act_eps");
+        assert!(mlp(&m, &p, "", &[2.0, -1.0]).is_err());
+        assert_eq!((m.act.name(), m.not_run(), Mlp { gated: true, ..m }.not_run()), ("xielu", None, Some(Act::XIELU_NOT_RUN)));
     }
 
     #[test]

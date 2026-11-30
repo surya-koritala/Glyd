@@ -2277,6 +2277,29 @@ pub fn north_random(out: &Path) -> Result<()> {
 /// The seed of `north_random`'s draw.
 pub const NORTH_SEED: u64 = 0x2026_1129_0000_0300;
 
+/// Apertus 1.5's small model, in its wrapper (four layers 512 wide, an embedding of 4608 rows and a head of the first 4096, its own; 4 query and 2
+/// key-value heads of 128, the queries and keys normed with a weight, the release's llama3 rotary; the MLP up, xIELU, down, its four numbers each layer's
+/// own): the family's case, no release's. Its tokenizers' configs are the wrapper's, their tensors none.
+pub fn apertus_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/apertus_tiny_manifest.json"), out, 0x2026_1130_0000_0200, true, "Apertus 1.5 model")
+}
+
+/// Kolibri-1's small model (four layers 512 wide, a vocabulary of 4096, a head of its own; 4 query and 2 key-value heads of 128, the queries and keys normed
+/// with a weight, each part between two norms: the first and third layers windowed to 8 positions with the plain rotary, the second and fourth over the
+/// whole context with no positions; every layer's feed-forward 8 experts of 128 chosen by the router's logits plus a choice bias, the best 2 weighed by
+/// their sigmoid scores, not divided by their sum, beside a shared expert of 256 added in full): the family's case, no release's. Its seed is
+/// `KOLIBRI_SEED`.
+pub fn kolibri_random(out: &Path) -> Result<()> {
+    kolibri_draw(out, KOLIBRI_SEED)
+}
+
+/// The seed of `kolibri_random`'s draw.
+pub const KOLIBRI_SEED: u64 = 0x2026_1130_0000_0116;
+
+/// `kolibri_random` drawn from `seed` (not 0).
+pub fn kolibri_draw(out: &Path, seed: u64) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/kolibri_tiny_manifest.json"), out, seed, true, "Kolibri-1 model")
+}
 /// MiMo's small model (four layers 512 wide, a vocabulary of 4096, the head its own matrix; queries and keys of 192 with their first 64 channels turned,
 /// values of 128 times 0.707, the three products one matrix stored in 2 shards: the first and last layers attend over the whole context, 8 query heads over
 /// 2, the rotary's base 1e7; the middle two slide over 8 positions and the query's own, 8 over 4, a sink a head, base 1e4; the first layer's feed-forward a
@@ -3108,6 +3131,13 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name.ends_with(".hc_scale") || name.ends_with(".hc_head_scale") {
             // (and the projection's scales, about 1)
             (0..n).map(|_| (u01() + 0.5) as f32).collect()
+        } else if name.ends_with(".act_fn.alpha_p") || name.ends_with(".act_fn.alpha_n") {
+            // (an xIELU's two learned numbers, Apertus's: about the class's first ones, softplus^-1 of 0.8 and of 0.8 - beta, a fifth either way)
+            let at = if name.ends_with("alpha_p") { (0.8f64.exp() - 1.0).ln() } else { (0.3f64.exp() - 1.0).ln() };
+            (0..n).map(|_| (at + gauss(&mut u01) * 0.2) as f32).collect()
+        } else if name.ends_with(".act_fn.beta") || name.ends_with(".act_fn.eps") {
+            // (and its two fixed ones, the class's: 0.5 and -1e-6)
+            vec![if name.ends_with("beta") { 0.5 } else { -1e-6 }; n]
         } else if name.ends_with(".expert_bias") || name.ends_with("e_score_correction_bias") {
             // (a router's choice bias an expert: beside sigmoid scores, a tenth of their range: small enough that the scores still choose and large enough
             // to change some choices)
@@ -3451,6 +3481,28 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 2 experts of 8 by sigmoid scores: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "apertus",
+            family: "Apertus 1.5 (Llama-style attention with queries and keys normed, the MLP's xIELU of learned numbers, a head of the vocabulary's first rows)",
+            weights: Weights::Random(apertus_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (no router and no indexer: no choice to keep from a tie)
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "kolibri",
+            family: "Kolibri-1 (Qwen3-style attention windowed or with no positions, each part between two norms, experts chosen by their logits plus a choice bias beside a shared expert)",
+            weights: Weights::Random(kolibri_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by their logits plus a bias: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -5062,6 +5114,37 @@ mod tests {
         }
         println!(
             "flint: the least gap on a row it holds {least:.2e}; on its choices, noise floor KL mean {:.2e} max {:.2e}, best token {}/{}",
+            floor.mean_kl, floor.max_kl, floor.top1.0, floor.top1.1
+        );
+        assert!(floor.ok, "{:?}", floor.notes);
+    }
+
+    /// Kolibri-1's case is held on its routers' choices, and its draw does not lean on that: on every row its fixture holds (the prompt's last token, each
+    /// decode token, the long prompt's last) each of its four blocks of experts' gap between the last expert chosen and the first left out (by the logits
+    /// plus the choice bias) is past `kindcheck::NEAR` of the largest rank; and on those choices the reference with the storage roundings (`noise_floor`)
+    /// is within a tenth of the bound of the reference without them. The seed is the one of 48 tried (0x2026_1130_0000_0100 and the 47 after it) whose
+    /// least gap on those rows is the largest, 1.96e-2 (seven others past it, 1.02e-2 to 1.73e-2; the rest 4.6e-6 to 9.9e-3).
+    #[test]
+    fn kolibris_draw_is_far_from_a_tie_on_the_rows_it_holds() {
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/kolibri.json.gz")).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-kolibri-margin-{}", std::process::id()));
+        kolibri_random(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        let tenth = Bound::Kl { mean: 1e-5, max: 2.5e-5, top1: 0.85 };
+        let floor = noise_floor(&dir, &fx, true, &tenth).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let held = fx.prompt.len() + fx.decode.len();
+        assert_eq!(base.routed.len(), 4);
+        let mut least = f32::INFINITY;
+        for (l, r) in base.routed.iter().enumerate() {
+            assert_eq!(r.len(), held + fx.long.len(), "block {l}");
+            for i in (fx.prompt.len() - 1..held).chain([r.len() - 1]) {
+                assert!(r[i].gap > crate::dynamic::kindcheck::NEAR, "block {l}, token {i}: a gap of {:.2e}", r[i].gap);
+                least = least.min(r[i].gap);
+            }
+        }
+        println!(
+            "kolibri: the least gap on a row it holds {least:.2e}; on its choices, noise floor KL mean {:.2e} max {:.2e}, best token {}/{}",
             floor.mean_kl, floor.max_kl, floor.top1.0, floor.top1.1
         );
         assert!(floor.ok, "{:?}", floor.notes);
@@ -7106,6 +7189,7 @@ mod tests {
                 hash: false,
                 routers: 1,
                 expert_scale: false,
+                bias_on_logits: false,
             },
             experts: 2,
             expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
@@ -7201,7 +7285,8 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "mimo" | "mimo-released" | "minimax"
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "mimo"
+        | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
         }
@@ -7297,6 +7382,8 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "flint" => flint_random(dir),
         "cohere2-moe" => cohere2_moe_random(dir),
         "north" => north_random(dir),
+        "kolibri" => kolibri_random(dir),
+        "apertus" => apertus_random(dir),
         "mimo" => mimo_random(dir),
         "mimo-released" => mimo_released_random(dir),
         "minimax" => minimax_random(dir),

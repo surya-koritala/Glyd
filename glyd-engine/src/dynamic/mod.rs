@@ -467,6 +467,12 @@ pub enum Op {
         inter: usize,
         act: crate::moe::Act,
     },
+    /// An MLP's xIELU with no gate (`kinds::Act::Xielu`, Apertus's): M = xielu(x) of Gu's `inter` columns, its four numbers the small tensor `numbers`
+    /// (bf16 [4], the MLP's alpha_p, alpha_n, beta and eps as stored, joined: `SmallForm::Joined`), fp32, rounded once (kernels/moe.cu `moe_xielu`).
+    Xielu {
+        inter: usize,
+        numbers: usize,
+    },
     /// Nothing (a model whose first operation is none)
     Nop,
     /// The gated residual kind (`Residual::Gated`): X = bf16(alpha X + beta O), the factors small `alpha`, `beta` (fp32), the products and their sum fp32,
@@ -3623,6 +3629,10 @@ impl Dyn {
             Op::GatedAct { inter, act } => {
                 self.kmoe.act(s, p.slot(Slot::Gu), p.slot(Slot::M), n, inter, &act)?;
                 self.mark("MLP: activation")
+            }
+            Op::Xielu { inter, numbers } => {
+                self.kmoe.xielu(s, p.slot(Slot::Gu), p.slot(Slot::M), p.small[numbers].ptr, n, inter)?;
+                self.mark("MLP: xIELU")
             }
             Op::Nop => Ok(()),
             Op::GatedResidual { alpha, beta } => {
