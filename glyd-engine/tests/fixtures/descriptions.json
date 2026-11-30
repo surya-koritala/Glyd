@@ -319,6 +319,14 @@
     "plan": "177571f6bb9e5f4d",
     "family": "NemotronH"
   },
+  "headers/North-Micro-Vision-Instruct.json": {
+    "blocks": 56,
+    "tensors": 226,
+    "kinds": "fe9ad7824b40d267",
+    "weights": "c64541d8c5efe3d6",
+    "plan": "3015c64f3de50e7d",
+    "family": "Layers"
+  },
   "headers/North-Mini-Code-1.0.json": {
     "blocks": 98,
     "tensors": 18730,

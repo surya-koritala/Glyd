@@ -2265,6 +2265,18 @@ pub fn cohere2_moe_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/cohere2_moe_tiny_manifest.json"), out, seed, true, "Cohere2 MoE model")
 }
 
+/// North's small model, its text model alone (four layers 512 wide, each a parallel block: one LayerNorm with no bias, the attention and the gated MLP of
+/// 1024 on its output, both added; 4 query and 2 key-value heads of 128, no biases; the first three layers windowed to 8 positions with their own and turned
+/// by M-RoPE of sections 24, 20 and 20 at base 50,000, which a text's tokens turn by as the plain rotary, pairs (i, i + 64); the last full with no positions;
+/// the head the embedding, its logits times 0.25; a vocabulary of 4096). Its config is the release's wrapper with a vision tower's keys (a small one's), whose
+/// tensors it has none of: the description leaves the tower, and the model reads no images. The family's case, no release's.
+pub fn north_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/north_tiny_manifest.json"), out, NORTH_SEED, true, "North model")
+}
+
+/// The seed of `north_random`'s draw.
+pub const NORTH_SEED: u64 = 0x2026_1129_0000_0300;
+
 /// MiMo's small model (four layers 512 wide, a vocabulary of 4096, the head its own matrix; queries and keys of 192 with their first 64 channels turned,
 /// values of 128 times 0.707, the three products one matrix stored in 2 shards: the first and last layers attend over the whole context, 8 query heads over
 /// 2, the rotary's base 1e7; the middle two slide over 8 positions and the query's own, 8 over 4, a sink a head, base 1e4; the first layer's feed-forward a
@@ -3451,6 +3463,16 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             // (its routers take 2 experts of 8 by their logits: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "north",
+            family: "North's text model (Cohere2's parallel blocks on LayerNorms with no bias, M-RoPE turned as a text's one position on windowed layers, no positions on full ones)",
+            weights: Weights::Random(north_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
             also: None,
         },
         Case {
@@ -7172,8 +7194,8 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "mimo" | "mimo-released" | "minimax" | "minimax-released"
-        | "cosmos" => {
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "mimo" | "mimo-released" | "minimax"
+        | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
@@ -7267,6 +7289,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "muse-glimmer" => muse_glimmer_random(dir),
         "flint" => flint_random(dir),
         "cohere2-moe" => cohere2_moe_random(dir),
+        "north" => north_random(dir),
         "mimo" => mimo_random(dir),
         "mimo-released" => mimo_released_random(dir),
         "minimax" => minimax_random(dir),

@@ -81,6 +81,9 @@ pub enum Family {
     /// Command A+ (Cohere2 MoE, `cohere2_moe`) is one: each layer a parallel block (attention and the feed-forward on one normed input, both added in one
     /// step), its rotary's pairs interleaved, on the sliding layers and the dense prefix, none on the other full ones; the experts weighed by the softmax
     /// of the chosen logits or by their sigmoids, a shared expert averaged with them or added.
+    /// North (`cohere_compass`) is one, by its wrapper's model type, its text model alone: Cohere2's parallel blocks on LayerNorms with no bias, the rotary
+    /// a layer type's own (M-RoPE, the plain rotary at a text token's one position) or none; its vision tower and the deepstack features it adds to the
+    /// text are left by name, and a prompt with an image is refused (no tower is described).
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its

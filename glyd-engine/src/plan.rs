@@ -6739,6 +6739,40 @@ mod tests {
         }
     }
 
+    /// North as released (#556), North-Micro-Vision-Instruct by its recorded header: a family of the described layers, sized from its description as the text
+    /// model it runs, 3.89 GB of bf16 of the 4.97 GB its file holds (the vision tower's beside it): penguin 2.63 GB, kestrel 1.59, linnet 1.35, wren 1.10, its
+    /// 28 layers parallel blocks on the dense engine, a ring a layer (its 7 full layers a token's 8 x 128 keys and values, its 21 windowed ones a sequence's).
+    /// `fit` plans penguin over 32,768 tokens on a laptop's RTX 4060, an RTX 4080 SUPER, an RTX 4090, an L4 and an H100.
+    #[test]
+    fn north_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "North-Micro-Vision-Instruct";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let sizes: Vec<(u64, u64)> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv =
+                    sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft), (Kind::Qwen3, "described layers", 0, None), "{l:?}");
+                assert_eq!(lv.layers.as_ref().unwrap().low.layers.len(), 28, "{l:?}");
+                assert!(lv.experts.is_none(), "{l:?}");
+                assert!(lv.per[0] == 7 * 2 * 8 * 128 * 2 && lv.rings[0] > 0, "{l:?}: {:?} {:?}", lv.per, lv.rings);
+                (lv.weights, lv.bf16)
+            })
+            .collect();
+        let bf16 = 3_892_432_896;
+        assert_eq!((released, sizes), (4_969_695_712, vec![(2_627_430_759, bf16), (1_588_669_405, bf16), (1_345_399_773, bf16), (1_102_130_141, bf16)]));
+        let dir = model_dir("described", name, &text);
+        for machine in ["rtx4060-laptop", "rtx4080s", "rtx4090", "l4", "h100"] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: no plan: {plan:?}"));
+            assert_eq!((p.level, p.kind, p.spread.is_none(), p.experts.is_none(), p.context), ("penguin", Kind::Qwen3, true, true, 32_768), "{machine}: {p:?}");
+        }
+    }
+
     /// Both formats of the keys and values are lossless, so a plan takes the 12-bit pages GLYD_KV=lossless asks for only where they reserve no more than bf16
     /// (`sizing::one_gpu_pages`). One user at gemma-4-12B's whole context (262,144 tokens) reserves more in them than in bf16 (their worst case beside the tokens:
     /// a raw slab for every page of the sequence and the rows a pass unpacks): on an L4 and an RTX 4080 SUPER the plan is bf16's, its level bf16's (penguin on

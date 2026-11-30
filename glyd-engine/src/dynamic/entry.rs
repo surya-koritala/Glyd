@@ -13,7 +13,7 @@ use std::ops::Range;
 pub(crate) fn residual_op(op: &Op) -> bool {
     match *op {
         Op::AddNorm { .. } | Op::NormAdd { .. } | Op::EmbedNorm { .. } | Op::GatedResidual { .. } | Op::Nop => true,
-        Op::RmsNorm { x, y, .. } => x == Slot::X || x == y,
+        Op::RmsNorm { x, y, .. } | Op::LayerNorm { x, y, .. } => x == Slot::X || x == y,
         Op::Streams | Op::StreamsPre { .. } | Op::StreamsPost { .. } | Op::StreamsHead { .. } => true,
         Op::DepthMix(_) | Op::Add { .. } | Op::MoeEarly { .. } => true,
         _ => false,

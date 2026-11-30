@@ -5743,3 +5743,121 @@ fn cohere2_moe_reads_its_config_as_its_readers_do() {
     refused(cohere2_moe_tiny(serde_json::json!({"shared_expert_combination_strategy": "max", "num_shared_experts": 1})), "max is not supported");
     refused(cohere2_moe_tiny(serde_json::json!({"zz_new": 1})), "config key zz_new is not understood");
 }
+
+/// North: North-Micro-Vision-Instruct as released (its recorded header: 577 tensors) describes its text model alone, 28 parallel blocks, each the attention's
+/// block of the parallel rule on a LayerNorm at 1e-5 times its weight with no bias and the gated SiLU MLP of 6,144 on its normed input, with no norm of its
+/// own: 16 query heads over 8 of 128, no biases, no q or k norm; three sliding layers windowed to 4,096 positions with their own and turned by M-RoPE of
+/// sections 24, 20 and 20 at base 50,000, the pairs (i, i + 64), to a full one with no positions; the final norm the same LayerNorm; the head the embedding,
+/// its logits times 0.25. Its 226 tensors are read at the checkpoint's shapes, and the checkpoint is read whole but the vision tower (its 351 tensors under
+/// `model.visual.`, the deepstack mergers among them), left by name. No tower is described: the model reads no images. Its family is one of described layers.
+#[test]
+fn north_describes_its_text_model_as_parallel_blocks_and_leaves_its_tower() {
+    use super::kinds::*;
+    let h = fixture("headers/North-Micro-Vision-Instruct.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    let ln = Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps: 1e-5, rounding: Rounding::F32 };
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.head.scale, d.desc.hidden, d.desc.vocab, d.desc.final_norm), (56, true, 0.25, 2048, 262_144, ln));
+    assert_eq!(
+        (d.embed.as_str(), d.final_norm.as_str(), d.head.as_deref()),
+        ("model.language_model.embed_tokens.weight", "model.language_model.norm.weight", None)
+    );
+    assert!(d.desc.vision.is_none() && d.vision.is_none() && d.desc.mtp.is_empty() && d.scales.is_empty());
+    let rope = Rope { mrope: Some([24, 20, 20]), ..Rope::plain(50_000.0, 128) };
+    for l in 0..28 {
+        let (a, f) = (&d.desc.blocks[2 * l], &d.desc.blocks[2 * l + 1]);
+        assert_eq!((a.norm_in, &a.residual, f.norm_in, &f.residual), (ln, &Residual::Parallel, Norm::identity(), &Residual::Add), "layer {l}");
+        let Body::Mixer(Mixer::Attention(at)) = &a.body else { panic!("layer {l}: {:?}", a.body) };
+        let full = l % 4 == 3;
+        assert_eq!((at.heads, at.kv_heads, at.head_dim, at.window, at.bias, at.sinks), (16, 8, 128, (!full).then_some(4096), false, false), "layer {l}");
+        assert!(at.q_norm.is_none() && at.k_norm.is_none() && at.gate.is_none() && at.scale == 128f32.powf(-0.5), "layer {l}");
+        assert_eq!(at.rope.as_ref(), (!full).then_some(&rope), "layer {l}");
+        assert_eq!(f.body, Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: true, bias: false, clamp: None })), "layer {l}");
+    }
+    assert_eq!(d.blocks[0].iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["norm_in", "q", "k", "v", "o"]);
+    assert_eq!(d.blocks[1].iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["gate", "up", "down"]);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let have = header_names(&h);
+    assert_eq!((d.names().len(), have.len()), (226, 577));
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let names = d.names();
+    let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
+    assert!(left.len() == 351 && left.iter().all(|n| n.starts_with("model.visual.")), "{left:?}");
+    assert_eq!(left.iter().filter(|n| n.contains(".deepstack_merger_list.")).count(), 18);
+    assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+}
+
+/// A small config of North's wrapper: heads of 128 (2 over 1), a text model 256 wide, and `keys` over its text config.
+fn north_tiny(keys: serde_json::Value) -> serde_json::Value {
+    let mut c = serde_json::json!({
+        "architectures": ["CohereCompassForConditionalGeneration"], "model_type": "cohere_compass", "image_token_id": 60, "video_token_id": 61,
+        "vision_start_token_id": 62, "vision_end_token_id": 63, "tie_word_embeddings": true, "fusion_config": {"patch_embeddings": true},
+        "vision_config": {"hidden_size": 32, "model_type": "cohere_compass_vision", "deepstack_visual_indexes": [0]},
+        "text_config": {"model_type": "cohere_compass_text", "hidden_size": 256, "num_hidden_layers": 4, "vocab_size": 64, "num_attention_heads": 2,
+            "num_key_value_heads": 1, "head_dim": 128, "intermediate_size": 512, "sliding_window": 8, "pooling": null, "score_shift_a": null,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "rope_parameters": {"sliding_attention": {"rope_type": "default", "rope_theta": 50000, "mrope_section": [24, 20, 20], "mrope_interleaved": true},
+                "full_attention": null}},
+    });
+    c["text_config"].as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+    c
+}
+
+/// The North builder reads its config as transformers' and vLLM's classes do: a text config that leaves its layers' types unsaid has every layer full, with
+/// the full layers' rotary its entry's; the LayerNorms' eps 1e-5 and the logits' scale 1 where unsaid; a rotary entry's sections the class's where unsaid;
+/// a dangling `rope_theta` beside the types' entries read by neither and dropped; as many key-value heads as query heads where unsaid; and what it does
+/// not take is refused in words that name it: a rotary of another type or of part of the head, a layer type with no entry, sections that are not the
+/// head's angles, a score shift, biases, a head width other than the class's, a key no code reads, a top key of the wrapper no code reads, and another text
+/// model under the wrapper.
+#[test]
+fn north_reads_its_config_as_its_readers_do() {
+    use super::kinds::*;
+    let rope_of = |d: &super::describe::Described, l: usize| match &d.desc.blocks[2 * l].body {
+        Body::Mixer(Mixer::Attention(a)) => (a.window, a.rope.clone()),
+        other => panic!("{other:?}"),
+    };
+    let base = describe(&north_tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    let rope = Rope { mrope: Some([24, 20, 20]), ..Rope::plain(50_000.0, 128) };
+    assert_eq!((rope_of(&base, 0), rope_of(&base, 3)), ((Some(8), Some(rope.clone())), (None, None)));
+    assert_eq!((base.desc.final_norm.eps, base.desc.head.scale, base.desc.final_norm.kind), (1e-5, 1.0, NormKind::Layer));
+    let mut unsaid = north_tiny(serde_json::json!({"rope_parameters": {"full_attention": {"rope_type": "default", "rope_theta": 10000}}}));
+    unsaid["text_config"].as_object_mut().unwrap().remove("layer_types");
+    let d = describe(&unsaid).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!((0..4).all(|l| rope_of(&d, l) == (None, Some(Rope { mrope: Some([24, 20, 20]), ..Rope::plain(10_000.0, 128) }))));
+    let dangling =
+        north_tiny(serde_json::json!({"rope_parameters": {"sliding_attention": {"rope_type": "default", "rope_theta": 50000, "mrope_section": [24, 20, 20],
+        "mrope_interleaved": true}, "full_attention": null, "rope_theta": 1.0, "rope_type": "default"}}));
+    assert_eq!(rope_of(&describe(&dangling).unwrap(), 0), rope_of(&base, 0));
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(
+        north_tiny(
+            serde_json::json!({"rope_parameters": {"sliding_attention": {"rope_type": "linear", "factor": 2.0, "rope_theta": 50000}, "full_attention": null}}),
+        ),
+        "rope_type default over the whole head",
+    );
+    refused(north_tiny(serde_json::json!({"rope_parameters": {"sliding_attention": {"rope_theta": 50000}}})), "no entry for the layer type full_attention");
+    refused(
+        north_tiny(serde_json::json!({"rope_parameters": {"sliding_attention": {"rope_theta": 50000, "mrope_section": [16, 16, 16]}, "full_attention": null}})),
+        "mrope_section [16, 16, 16]",
+    );
+    refused(north_tiny(serde_json::json!({"score_shift_a": 0.5})), "score_shift_a = 0.5, which no reader of the family reads");
+    refused(north_tiny(serde_json::json!({"attention_bias": true})), "attention_bias = true is not supported");
+    refused(north_tiny(serde_json::json!({"head_dim": 64})), "head_dim 64, where the family's readers take hidden_size / num_attention_heads = 128");
+    let mut no_kv = north_tiny(serde_json::json!({"num_attention_heads": 2}));
+    no_kv["text_config"].as_object_mut().unwrap().remove("num_key_value_heads");
+    assert!(matches!(&describe(&no_kv).unwrap().desc.blocks[0].body, Body::Mixer(Mixer::Attention(a)) if a.kv_heads == 2));
+    refused(north_tiny(serde_json::json!({"zz_new": 1})), "config key zz_new is not understood");
+    let mut top = north_tiny(serde_json::json!({}));
+    top["zz_top"] = 1.into();
+    refused(top, "cohere_compass: config key zz_top is not understood");
+    let mut other = north_tiny(serde_json::json!({}));
+    other["text_config"]["model_type"] = "cohere2".into();
+    refused(other, "where its text_config is a cohere_compass_text model");
+}

@@ -783,7 +783,7 @@ pub(crate) struct KernMla {
     rms2: crate::kt::rms2_rows,
     pub(super) rms2_512: crate::kt::rms2_rows512,
     layernorm: crate::kt::layernorm_rows,
-    layernorm_wide: crate::kt::layernorm_wide,
+    pub(super) layernorm_wide: crate::kt::layernorm_wide,
     pos_scale: crate::kt::mla_pos_scale,
     scatter: crate::kt::scatter_rows,
     small: crate::kt::small_linear,

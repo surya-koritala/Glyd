@@ -8,7 +8,8 @@
 //! its release Hunyuan's family of the dynamic route), Mistral Large (`mistral_large4_text`: a row of its own, its release read by the latent route's
 //! loader by the scales' names its description gives), MiniMax M3 (`minimax_m3_vl`: a family of described layers, its release read by the dense loader
 //! in its stored forms), Cosmos3-Edge (`cosmos3_edge`: a family of described layers, its text model alone, its checkpoint's shards in folders), Command A+
-//! (`cohere2_moe`: a family of described layers, its layers parallel blocks), and the Llama-style standard architectures (Llama, Mistral, Qwen2, Qwen3). Weight maps name the released tensors,
+//! (`cohere2_moe`: a family of described layers, its layers parallel blocks), North (`cohere_compass`: a family of described layers, its text model alone,
+//! parallel blocks on LayerNorms), and the Llama-style standard architectures (Llama, Mistral, Qwen2, Qwen3). Weight maps name the released tensors,
 //! through the tables of their naming convention (`names`); a format detail such as Kimi-K3's MXFP4 experts (`.weight_packed` for
 //! `.weight`) is the loader's. The config comes parsed once (`config::ModelConfig`).
 //!
@@ -518,10 +519,22 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 
 /// The model types of the families whose description is the whole of them (`support::Family::Layers`): each has a builder here whose blocks the dense
 /// lowering takes, and nothing else of its own in the engine. A new family of that kind adds its builder and its model type to this list (a wrapper's
-/// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, Muse Glimmer's `muse_glimmer`, and Cosmos3-Edge's `cosmos3_edge`,
-/// whose checkpoint is the release's unified one).
-pub const LAYERS: &[&str] =
-    &["domynedge", "granite_swa", "mellum", "aion_instruct", "lfm3", "mimo_v2", "minimax_m3_vl", "muse_glimmer", "flint", "cosmos3_edge", "cohere2_moe"];
+/// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, Muse Glimmer's `muse_glimmer`, Cosmos3-Edge's `cosmos3_edge`,
+/// whose checkpoint is the release's unified one, and North's `cohere_compass`).
+pub const LAYERS: &[&str] = &[
+    "domynedge",
+    "granite_swa",
+    "mellum",
+    "aion_instruct",
+    "lfm3",
+    "mimo_v2",
+    "minimax_m3_vl",
+    "muse_glimmer",
+    "flint",
+    "cosmos3_edge",
+    "cohere2_moe",
+    "cohere_compass",
+];
 
 /// The description of the model whose `config.json` is `cfg`.
 pub fn describe(cfg: &Value) -> Result<Described> {
@@ -614,6 +627,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "hy_v4_flash" => return hy4_flash(c),
         // (Cosmos3-Edge by its wrapper's type, its checkpoint the release's unified one: the text model's names have no prefix)
         "cosmos3_edge" => return cosmos3_edge(c),
+        // (North by its wrapper's type, its text model Cohere2's: `cohere_compass_text`)
+        "cohere_compass" => return cohere_compass(c),
         _ => {}
     }
     let mt = c.text_type.as_str();
@@ -2287,6 +2302,158 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
         rope: Some(rp),
     };
     let mut out = finish(&k, desc, &names::COSMOS, "", roles, 0)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    out.shapes = shapes;
+    Ok(out)
+}
+
+/// North (the wrapper `cohere_compass`, CohereCompassForConditionalGeneration: Cohere's vision-language model), its text model alone (`cohere_compass_text`),
+/// as transformers' `CohereCompassTextModel` and vLLM's `cohere_compass.py` read it:
+///  - Cohere2's layers, each a parallel block (`Residual::Parallel`): one LayerNorm of `layer_norm_eps` (unsaid: 1e-5) times its weight with no bias, the
+///    attention and the gated MLP (`intermediate_size`, `hidden_act`) both on its output, both added to the residual; the final norm the same LayerNorm;
+///  - `num_attention_heads` query heads over `num_key_value_heads` (unsaid: as many) of hidden / heads (the class's width, whatever `head_dim` says: one that
+///    says another is refused), no biases (`attention_bias` false), no q or k norm, the scores scaled by 1 / sqrt(head width);
+///  - `layer_types` (unsaid: every layer full) says a layer "sliding_attention", seeing `sliding_window` positions with its own (the two readers' mask), or
+///    "full_attention"; the rotary is the layer type's own, `rope_parameters` keyed by the type: an object of `rope_type` "default", `rope_theta`, over the
+///    whole head, its pairs (i, i + head / 2) (Qwen3-VL's `rotate_half`; `is_neox_style` true), M-RoPE of sections `mrope_section` (unsaid: [24, 20, 20],
+///    the class's) interleaved; null: no positions (NoPE). A text token's three positions are one, at which M-RoPE is the plain rotary. A `rope_theta` or a
+///    `rope_type` beside the types' entries is the release's dangling key, which transformers drops and vLLM never reads;
+///  - the logits times `logit_scale` (unsaid: 1); the head the embedding unless `tie_word_embeddings` says not (true as released).
+/// `score_shift_a` and `score_shift_b` must be null: no reader reads them. `pooling` is the sequence classifier's choice of rows (bos, eos, mean), nothing of
+/// the language model: not read. Left unread, by name: the vision tower (`vision_config`: Qwen3-VL's, its patch embedding, blocks and merger, and the
+/// deepstack mergers whose outputs the release adds to the text residual of an image's tokens after layers 8, 16 and 24), how it fuses its patches
+/// (`fusion_config`) and the image and video tokens; the description has no tower, so a prompt with an image is refused by name.
+fn cohere_compass(c: &ModelConfig) -> Result<Described> {
+    let (top, mt, tc, prefix) = (c.model_type.as_str(), c.text_type.as_str(), &c.text, c.prefix());
+    if !c.nested || mt != "cohere_compass_text" {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is a cohere_compass_text model"));
+    }
+    top_keys(&c.top, top, &["text_config", "vision_config", "fusion_config", "tie_word_embeddings"])?;
+    let k = Keys::new(tc, mt);
+    let (d, layers, vocab) = (k.usize("hidden_size")?, k.usize("num_hidden_layers")?, k.usize("vocab_size")?);
+    let tied = k.bool("tie_word_embeddings", c.top.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(true))?;
+    let norm = Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps: k.opt_f64("layer_norm_eps")?.unwrap_or(1e-5) as f32, rounding: Rounding::F32 };
+    let heads = k.usize("num_attention_heads")?;
+    let kv = k.opt_usize("num_key_value_heads")?.unwrap_or(heads);
+    // (the class sets its head width to hidden_size / num_attention_heads whatever the config says, and vLLM reads the class's: a config that says another is
+    // refused)
+    let hd = d / heads.max(1);
+    if let Some(h) = k.opt_usize("head_dim")?.filter(|&h| h != hd) {
+        return err(format!("{mt}: head_dim {h}, where the family's readers take hidden_size / num_attention_heads = {hd}"));
+    }
+    if heads == 0 || kv == 0 || hd == 0 || heads % kv != 0 || hd * heads != d {
+        return err(format!("{mt}: {heads} heads of {hd} over {kv} key heads (num_attention_heads, num_key_value_heads) are not whole heads a key head"));
+    }
+    k.expect("attention_bias", &Value::Bool(false))?;
+    for key in ["score_shift_a", "score_shift_b"] {
+        if let Some(v) = k.raw(key) {
+            return err(format!("{mt}: {key} = {v}, which no reader of the family reads (null as released)"));
+        }
+    }
+    k.raw("pooling");
+    let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
+    let inter = k.usize("intermediate_size")?;
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    let window = k.opt_usize("sliding_window")?.unwrap_or(4096);
+    let types: Vec<String> = match k.raw("layer_types") {
+        None => vec!["full_attention".to_string(); layers],
+        Some(_) => per_layer(&k, "layer_types", layers)?.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect(),
+    };
+    if let Some((l, t)) = types.iter().enumerate().find(|(_, t)| !matches!(t.as_str(), "sliding_attention" | "full_attention")) {
+        return err(format!("{mt}: layer_types[{l}] = {t:?} is not supported (full_attention or sliding_attention)"));
+    }
+    // (the rotary of each layer type: its entry's, or none where the entry is null)
+    let params = match k.raw("rope_parameters") {
+        Some(Value::Object(o)) => o.clone(),
+        None => Map::new(),
+        Some(v) => return err(format!("{mt}: rope_parameters = {v} is not an object")),
+    };
+    if let Some(key) = params.keys().find(|key| !matches!(key.as_str(), "sliding_attention" | "full_attention" | "rope_theta" | "rope_type")) {
+        return err(format!("{mt}: rope_parameters names {key}, where an entry is a layer type's"));
+    }
+    let mut ropes: BTreeMap<String, Option<Rope>> = BTreeMap::new();
+    for t in types.iter().collect::<BTreeSet<_>>() {
+        let r = match params.get(t.as_str()) {
+            Some(Value::Null) => None,
+            Some(Value::Object(o)) => {
+                if o.get("rope_type").and_then(Value::as_str).unwrap_or("default") != "default" || o.contains_key("partial_rotary_factor") {
+                    return err(format!(
+                        "{mt}: rope_parameters.{t} {}: the release's rotary is rope_type default over the whole head",
+                        Value::Object(o.clone())
+                    ));
+                }
+                let r = rope(o, hd, max_pos, &format!("{mt} rope_parameters.{t}"))?;
+                Some(Rope { mrope: r.mrope.or(Some([24, 20, 20])), ..r })
+            }
+            _ => return err(format!("{mt}: rope_parameters has no entry for the layer type {t}, which both readers look up")),
+        };
+        if let Some(Some([a, b, w])) = r.as_ref().map(|r| r.mrope) {
+            if a + b + w != hd / 2 {
+                return err(format!(
+                    "{mt}: mrope_section [{a}, {b}, {w}] of the {t} layers: three sections summing to head_dim / 2 = {} are the release's",
+                    hd / 2
+                ));
+            }
+        }
+        ropes.insert(t.clone(), r);
+    }
+    let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
+    for (l, t) in types.iter().enumerate() {
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: (t == "sliding_attention").then_some(window),
+            sinks: false,
+            rope: ropes[t].clone(),
+            q_norm: None,
+            k_norm: None,
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+        };
+        let p = names::HF.layer(prefix, l);
+        let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
+        let fr = names::roles(part::MLP_BODY, &p, 0, all);
+        let (q, kvw) = (heads * hd, kv * hd);
+        shape_roles(&mut shapes, &ar, &[("norm_in", vec![d]), ("q", vec![q, d]), ("k", vec![kvw, d]), ("v", vec![kvw, d]), ("o", vec![d, q])]);
+        shape_roles(&mut shapes, &fr, &[("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
+        blocks.push(Block { norm_in: norm, body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: Residual::Parallel });
+        roles.push(ar);
+        blocks.push(Block { norm_in: Norm::identity(), body: Body::Ffn(Ffn::Mlp(gated(act))), norm_out: None, residual: Residual::Add });
+        roles.push(fr);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: norm,
+        head: Head {
+            tied,
+            softcap: None,
+            scale: k.opt_f64("logit_scale")?.unwrap_or(1.0) as f32,
+            collapse: Collapse::None,
+            rounding: Rounding::F32,
+            correction: false,
+        },
+        mtp: Vec::new(),
+        vision: None,
+        rope: ropes.values().flatten().next().cloned(),
+    };
+    let mut out = finish(&k, desc, &names::HF, prefix, roles, 0)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
     shapes.insert(out.final_norm.clone(), vec![d]);
     if let Some(h) = &out.head {
