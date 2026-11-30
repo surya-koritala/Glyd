@@ -118,7 +118,7 @@ check("bad JSON is refused", s == 400, d)
 for what, extra in (("a JSON object", {"response_format": {"type": "json_object"}}), ("a JSON schema", {"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}}), ("a guided regex", {"guided_regex": "a+"}), ("bad words", {"bad_words": ["x"]}), ("the prompt's log-probabilities", {"prompt_logprobs": 1})):
     s, d, t = post("/v1/chat/completions", dict(q, **extra))
     msg = d.get("error", {}).get("message", "") if isinstance(d, dict) else ""
-    check(f"a request for {what} is refused, not ignored, and says the way to vLLM", s == 400 and "not supported" in msg and "GLYD_ENGINE=0" in msg, msg or d)
+    check(f"a request for {what} is refused, not ignored", s == 400 and "not supported" in msg, msg or d)
 # (tool calls, several choices, log-probabilities and a logit bias are served: api_features_check.py is their check)
 
 # two at once: one engine, so one after the other

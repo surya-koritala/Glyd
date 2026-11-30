@@ -52,17 +52,6 @@
 |## Where it stands (v0.35.0, 2026-11-20)
 |
 |Text that says (v0.35.0, 2026-11-20) again, not as the heading.
---- IN bindings/python/glyd/__init__.py
-|"""glyd"""
-|__version__ = "0.36.0rc1"
---- IN bindings/python/pyproject.toml
-|[project]
-|name = "glyd"
-|version = "0.36.0rc1"
-|
-|[project.optional-dependencies]
-|gpu = ["glyd-gpu[gpu]==0.36.0rc1"]
-|vllm = ["glyd-gpu[vllm]==0.36.0rc1"]
 --- IN changelog.d/README.md
 |how
 --- IN docs/index.html
@@ -75,12 +64,6 @@
 |
 |[dependencies]
 |  version = "9.9.9"
---- IN glyd-gpu-py/glyd_gpu/__init__.py
-|__version__ = "0.36.0rc1"
---- IN glyd-gpu-py/pyproject.toml
-|[project]
-|name = "glyd-gpu"
-|version = "0.36.0rc1"
 --- IN glyd-gpu/Cargo.toml
 |[package]
 |name = "glyd-gpu"
@@ -112,12 +95,6 @@
 |  Cargo.lock: 0.36.0-rc.1, expected 0.36.0-rc.2
 |  Cargo.lock: 0.36.0-rc.1, expected 0.36.0-rc.2
 |  Cargo.lock: 0.36.0-rc.1, expected 0.36.0-rc.2
-|  bindings/python/pyproject.toml: 0.36.0rc1, expected 0.36.0rc2
-|  bindings/python/pyproject.toml: 0.36.0rc1, expected 0.36.0rc2
-|  bindings/python/pyproject.toml: 0.36.0rc1, expected 0.36.0rc2
-|  bindings/python/glyd/__init__.py: 0.36.0rc1, expected 0.36.0rc2
-|  glyd-gpu-py/pyproject.toml: 0.36.0rc1, expected 0.36.0rc2
-|  glyd-gpu-py/glyd_gpu/__init__.py: 0.36.0rc1, expected 0.36.0rc2
 |  scripts/install.sh: 0.36.0rc1, expected 0.36.0rc2
 |  scripts/install.ps1: 0.36.0rc1, expected 0.36.0rc2
 |(python3 scripts/bump_version.py VERSION sets them all)

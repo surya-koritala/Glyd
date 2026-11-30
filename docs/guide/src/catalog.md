@@ -6,8 +6,8 @@ What is listed, who owns it, what a model needs before it is listed, and how a c
 
 - The families the engine runs and the levels each runs at: `glyd-engine/src/support.rs`, shown on the [Models](models.md) page.
 - Each level's definition: `glyd-engine/src/levels.rs`.
-- The cards: `cards/NAME-LEVEL.json`, the measured numbers a model's Hugging Face card is made from
-  (`huggingface/model_card.py`), and the pre-packed repos `glyd/NAME-LEVEL` on the Hub.
+- The cards: `cards/NAME-LEVEL.json`, the quality cards of the levels (src/quality.rs reads them); a repo's Hugging Face card is
+  written by `glyd-engine ship` (glyd-engine/src/ship.rs, from ship_card.md.j2 and what it measured), and the pre-packed repos `glyd/NAME-LEVEL` on the Hub.
 - The manifest of short names to Hub repos and sizes, `glyd-engine/models.json` (P4, [#153](https://github.com/surya-koritala/Glyd/issues/153)).
 
 The engine tells a family apart by its `config.json`, so a new size of a listed family runs without a catalog entry. An entry

@@ -17,7 +17,7 @@ What holds today:
 - `glyd-engine run` refuses with one line and a fix where it cannot run a model (`machine.rs`, `support.rs`).
 - Every choice can be overridden: `MODEL:level`, `--context`, `--split`, `--devices`, `--users`.
 - At run time the engine needs only the GPU driver, which it opens itself (`glyd-engine/src/ffi.rs`); building it needs
-  nvcc, or hipcc for AMD. `install.sh` (from v0.33.0) installs the engine without Python, and no documented command starts Python there. The vLLM path (the Python tool: `GLYD_WITH_VLLM=1`) is frozen, security fixes only; where a user has added it, `glyd run` goes through it only for a plain dense model at penguin on a GPU the engine is not the default on: every other family and level is the engine's.
+  nvcc, or hipcc for AMD. `install.sh` (from v0.33.0) installs the engine without Python, and no documented command starts Python there. `glyd run` and `glyd serve` are the engine's on every computer: the vLLM path (a Python tool) was removed in v0.36.0.
 
 What is planned:
 
@@ -207,10 +207,10 @@ sequenceDiagram
 | Path | What |
 | :--- | :--- |
 | `glyd-engine/` | engine: `src/` (Rust), `kernels/` (CUDA/HIP), `docs/design/` |
-| `gpu/` | GPU library (C API), vLLM plugin sources (`gpu/vllm/`, frozen) |
+| `gpu/` | GPU library (C API) and its development scripts |
 | `glyd-gpu/` | packer and verifier |
 | `src/`, `glyd-store/` | codec and store |
 | `starlings/` | cluster: own Cargo workspace, `rust-toolchain.toml` |
 | `ibis/` | MoE-on-one-GPU setup scripts, chat app, benchmarks |
-| `bindings/`, `glyd-gpu-py/` | Python/Go bindings, Python GPU package (frozen) |
+| `bindings/` | Go binding |
 | `benchmarks/`, `research/` | measured results and research records |

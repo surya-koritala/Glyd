@@ -1,11 +1,10 @@
 name: CI
 
 # The tests that need no GPU, on every push to main and every pull request (and by hand: gh workflow run ci.yml --ref BRANCH):
-# the version files, glyd_gpu's tests as Python sources and as the compiled wheel it ships (the same tests: Cython changes what a
-# module is), the vLLM plugin's with vLLM installed, the Rust crate, and the engine's (its tests as a development build and as the release build, the strings
-# of the release build's sources, the Rust glyd's hand-off), and the Rust workspace compiled and unit-tested on Windows x86_64 and macOS arm64 (no
-# kernels, no GPU; on a pull request only when it changes code near something that differs between systems, and the engine's release build there on main only). The wheels' own build, with the CUDA libraries and the engine, and their
-# publishing are release.yml's. A newer push to a pull request stops its older run.
+# the version files, the Rust crates, and the engine's (its tests as a development build and as the release build, the strings of the release build's
+# sources, the Rust glyd's routing of the model commands), and the Rust workspace compiled and unit-tested on Windows x86_64 and macOS arm64 (no
+# kernels, no GPU; on a pull request only when it changes code near something that differs between systems, and the engine's release build there on main only). The
+# release's builds, the PyPI wheel among them, and their publishing are release.yml's and release-gpu.yml's. A newer push to a pull request stops its older run.
 # The Rust jobs build with `--profile ci` (Cargo.toml: the release build's code without fat LTO). On GitHub's machines they keep their build in Swatinem/rust-cache, saved from
 # main's runs; on the PC (CI_RUNNER) in a build directory of the runner's own (.github/actions/pc-job), so GitHub's 10 GB cache holds the Windows, macOS and arm builds.
 # A run on main or by hand always runs to the end, each in its own group: release.yml needs CI's success on a release's exact commit.
@@ -30,10 +29,6 @@ permissions:
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
-
-env:
-  # the build tools the wheels are made with (release.yml has the same)
-  BUILD_TOOLS: "build==1.6.1 wheel==0.48.0 setuptools==84.0.0 Cython==3.3.0"
 
 jobs:
   # The codec and store (the root crate and glyd-store): their tests, the regression floors, the C ABI and a CLI round trip.
@@ -139,8 +134,8 @@ jobs:
           echo "code=$code" >> "$GITHUB_OUTPUT"
           # (a workflow file or an action: actionlint reads them all)
           if grep -Eq '^\.github/(workflows|actions)/' "$RUNNER_TEMP/changed"; then echo "workflows=true" >> "$GITHUB_OUTPUT"; else echo "workflows=false" >> "$GITHUB_OUTPUT"; fi
-          # (the Versions agree job also runs tools/report/report.py's self-test)
-          if [ "$code" = true ] || grep -Eq '^tools/report/' "$RUNNER_TEMP/changed"; then
+          # (the Versions agree job also runs tools/autotune/test_tables.py, the route tables' check)
+          if [ "$code" = true ] || grep -Eq '^tools/autotune/' "$RUNNER_TEMP/changed"; then
             echo "versions=true" >> "$GITHUB_OUTPUT"
           else
             echo "versions=false" >> "$GITHUB_OUTPUT"
@@ -434,10 +429,9 @@ jobs:
           toolchain: "1.97.1"
       # One version in Cargo's spelling (0.27.0-rc.1) and Python's (0.27.0rc1), in every file that has it
       - run: |
-          bash -n gpu/vllm/acceptance.sh
           cargo xtask bump-version --check
           cargo test --locked -p xtask
-          python3 tools/report/report.py --selftest
+          python3 tools/autotune/test_tables.py  # (the route tables: gpu/route_tables.h against its record, compiled by g++ where there is one)
           bash scripts/check_install_verify.sh
 
   rust:
@@ -466,8 +460,8 @@ jobs:
 
   engine:
     # glyd-engine (glyd-engine/) as a development build (the default features; the release build is the next job): its host-side tests, with no nvcc (the crate
-    # is built without its kernels); and the Rust glyd's hand-off of glyd run and glyd serve to the engine or the Python tool.
-    name: The Rust engine (tests, the Rust glyd's hand-off)
+    # is built without its kernels); and the Rust glyd's routing of glyd run and glyd serve to the engine.
+    name: The Rust engine (tests, the Rust glyd's routing)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
@@ -499,8 +493,8 @@ jobs:
       # logits against the digest recorded for it in glyd-engine/tests/packs; the unit test above holds the same, this prints a line for each format)
       - name: Every pack format loads to its recorded logits on the CPU (src/packcheck.rs)
         run: cargo run --profile ci -q -p glyd-engine -- packcheck
-      - name: The Rust glyd's hand-off (the engine, the Python tool, GLYD_ENGINE=0)
-        run: cargo test --profile ci -p glyd --test cli_python_tool
+      - name: The Rust glyd's routing of the model commands to the engine
+        run: cargo test --profile ci -p glyd --test cli_engine_program
 
   # The engine's release build (--no-default-features), in a job of its own so that the two builds of the crate run side by side.
   engine-release:

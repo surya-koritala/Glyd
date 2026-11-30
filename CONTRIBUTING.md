@@ -14,7 +14,7 @@ help with using Glyd go in [Discussions](https://github.com/surya-koritala/Glyd/
 cargo build --release --workspace                      # codec, store, packer, engine (no nvcc: engine without CUDA kernels), Starlings
 NVCC=/usr/local/cuda/bin/nvcc GLYD_ENGINE_ARCHS="89" \
   cargo build --release -p glyd-engine                 # engine with kernels for one GPU arch (CUDA 12.8+)
-bash gpu/build_lib.sh target/gpu                       # GPU library (libglyd_gpu_cudaN.so): the Python package's, and what `foldcheck` compares the engine's kernels with (GLYD_GPU_LIB=PATH); a CUDA build of the engine loads none
+bash gpu/build_lib.sh target/gpu                       # GPU library (libglyd_gpu_cudaN.so): what `foldcheck` compares the engine's kernels with (GLYD_GPU_LIB=PATH); a CUDA build of the engine loads none
 GLYD_HIP=1 cargo build --release -p glyd-engine        # AMD RDNA 3/4 (ROCm hipcc)
 cargo build --release -p starlings-cli                  # cluster: target/release/starlings (Starlings is in the workspace; edition 2024, rustfmt defaults)
 ```
@@ -35,7 +35,7 @@ On every pull request and push to main (`.github/workflows/`):
 
 - `ci.yml` on every pull request and push to main. Its `changes` job lists the files a pull request touches; a pull request that changes
   only docs, benchmarks, research, ibis, starlings, cards, tools or other workflows skips the code jobs below, so it reports in seconds; it still runs the
-  Starlings job (tests, lint, dependency policy) where it changes `starlings/`, actionlint where it changes a workflow or an action, and Versions agree where it changes `tools/report/`.
+  Starlings job (tests, lint, dependency policy) where it changes `starlings/`, actionlint where it changes a workflow or an action, and Versions agree (which also runs the route tables' check) where it changes `tools/autotune/`.
   The jobs: Build & Test (the codec and store tests, regression floors, C ABI, a CLI round trip), Lint (`cargo fmt --check`,
   `cargo clippy -D warnings` over the workspace and the engine's release feature set, cargo-deny), Versions agree, the `glyd-gpu`
   crate's tests, and the engine's host tests as a development build and as the release build, with no nvcc and no GPU. When Rust
@@ -49,7 +49,7 @@ On every pull request and push to main (`.github/workflows/`):
   `gh pr merge <N> --merge --auto`: it lands when the required checks pass, with no need to bring the branch up to date first. If main breaks after a merge,
   fixing it comes first. (`ci.yml`, `tree.yml` and `dco.yml` also run for a GitHub merge queue, `merge_group`, which main would use if the repository moved to an
   organization; a queue needs one.)
-- Only when their paths change: `python.yml` (the Python GPU package and vLLM plugin), `kernels.yml` (the engine's kernels
+- Only when their paths change: `kernels.yml` (the engine's kernels
   compile with nvcc 13 for sm_80 to sm_120, no GPU), `starlings-ci.yml` (the full matrix, macOS and Windows included: nightly, by hand, and on a pull request labeled `full-ci`; the Linux run of a pull request or push is a job of `ci.yml`), `ibis-ci.yml`, `cpu-pack.yml`.
 - Always: `tree.yml` (no large data files, `scripts/check_tree.sh`) and `dco.yml` (sign-off on every commit).
 

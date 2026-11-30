@@ -1011,7 +1011,7 @@ impl Lib {
     }
 
     /// Rows `ids` of W (int64 on the device, `n` of them) into `out` [n, cols] bf16, bit for bit the rows `unpack` gives: an embedding's lookup of tokens the GPU holds, one launch
-    /// whatever they are (an id outside W's rows: a row of zeros). The library's `mma_rows` (glyd-gpu-py's tests and the vLLM plugin's embedding use it).
+    /// whatever they are (an id outside W's rows: a row of zeros). The library's `mma_rows`.
     ///
     /// # Safety
     /// As `linear`; `ids` holds n int64 on the device, `out` room for n rows.

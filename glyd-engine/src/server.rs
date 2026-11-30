@@ -485,7 +485,6 @@ pub fn jstr(s: &str) -> String {
 /// An error as OpenAI's API writes it: `{"error": {"message", "type", "param", "code"}}`, the type by the status (a client's own mistake `invalid_request_error`, a refused key `authentication_error`, the
 /// server's `server_error`) and the code where there is one a client can act on (`invalid_api_key`, `context_length_exceeded`), else null.
 fn error_body(msg: &str, code: u16) -> String {
-    let msg = said(msg);
     let kind = match code {
         401 => "authentication_error",
         403 => "permission_error",
@@ -499,33 +498,12 @@ fn error_body(msg: &str, code: u16) -> String {
         _ => "",
     };
     let slug = if slug.is_empty() { "null".to_string() } else { jstr(slug) };
-    format!("{{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"param\":null,\"code\":{slug}}}}}", jstr(&msg))
+    format!("{{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"param\":null,\"code\":{slug}}}}}", jstr(msg))
 }
 
-/// The server runs alone (qwenserve): no vLLM behind it for a refusal to point at, `tool_choice: "none"` keeps the tools out of the prompt (the model would write calls that are not read), and a call
+/// The server runs alone (qwenserve): `tool_choice: "none"` keeps the tools out of the prompt (the model would write calls that are not read), and a call
 /// required of one tool is a call of that tool.
 pub static STANDALONE: AtomicBool = AtomicBool::new(false);
-
-/// A refusal's words; where the server runs alone, without the notes that point at vLLM.
-fn said(msg: &str) -> String {
-    if STANDALONE.load(Ordering::Relaxed) {
-        without_vllm(msg)
-    } else {
-        msg.to_string()
-    }
-}
-
-/// A message without its notes in brackets that point at vLLM (`GLYD_ENGINE=0 ...`).
-fn without_vllm(msg: &str) -> String {
-    let mut m = msg.to_string();
-    loop {
-        let Some(i) = m.find("GLYD_ENGINE=0") else { break };
-        let (Some(a), Some(b)) = (m[..i].rfind('('), m[i..].find(')')) else { break };
-        let a = if m[..a].ends_with(' ') { a - 1 } else { a };
-        m.replace_range(a..=i + b, "");
-    }
-    m
-}
 
 /// The instruction for JSON mode where the request asks for it (`response_format` json_object, or json_schema with its schema; vLLM's `guided_json` and `structured_outputs` json): the grammar
 /// (`constraint_spec`) holds the reply to it, and the prompt says what it is, so that the model writes toward it.
@@ -774,7 +752,7 @@ fn asked(v: &Value, name: &str, default: &str) -> bool {
 
 /// What a request asks for that this server does not do, said instead of ignored (a client that asks for a JSON schema, a beam search or the prompt's log-probabilities and gets none of them would go on as if it had).
 pub fn unsupported(v: &Value) -> Option<String> {
-    let yet = "is not supported by this engine yet (GLYD_ENGINE=0 runs vLLM, which has it)";
+    let yet = "is not supported by this engine yet";
     // (the grammars are done, on every model: what is wrong with one is said)
     if let Err(why) = constraint_spec(v) {
         return Some(why);
@@ -1051,7 +1029,7 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
         return Err("Stream options can only be defined when `stream=True`.".to_string());
     }
     if options.and_then(|o| o.get("continuous_usage_stats")).and_then(Value::as_bool) == Some(true) {
-        return Err("stream_options.continuous_usage_stats is not supported by this server (GLYD_ENGINE=0 runs vLLM, which has it)".to_string());
+        return Err("stream_options.continuous_usage_stats is not supported by this server".to_string());
     }
     let n = int_field(v, "n")?.unwrap_or(1);
     if n < 1 {
@@ -1064,12 +1042,10 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
     }
     check_values(v, vocab)?;
     if chat && v.get("echo").and_then(Value::as_bool) == Some(true) {
-        return Err("echo of a chat reply is not supported by this engine yet (GLYD_ENGINE=0 runs vLLM, which has it)".to_string());
+        return Err("echo of a chat reply is not supported by this engine yet".to_string());
     }
     if !chat && v.get("echo").and_then(Value::as_bool) == Some(true) && logprobs_asked(v, false, vocab)?.is_some() {
-        return Err(
-            "logprobs with echo (the prompt's log-probabilities too) is not supported by this engine yet (GLYD_ENGINE=0 runs vLLM, which has it)".to_string()
-        );
+        return Err("logprobs with echo (the prompt's log-probabilities too) is not supported by this engine yet".to_string());
     }
     let hide_reasoning = v.get("include_reasoning").and_then(Value::as_bool) == Some(false);
     let logprobs = logprobs_asked(v, chat, vocab)?;
@@ -1185,9 +1161,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     let Some(c) = sh.chat.as_ref() else {
         // (a model with no template: lines of `role: text`)
         if api.tools.is_some() {
-            return err(
-                "this model has no chat template, so it has no way to be told of tools (GLYD_ENGINE=0 runs vLLM, which answers the request without them)",
-            );
+            return err("this model has no chat template, so it has no way to be told of tools");
         }
         let mut t = messages
             .iter()
@@ -1204,7 +1178,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     let mut xtml_call: Option<Option<String>> = None;
     if let Some(t) = api.tools.as_ref().filter(|t| !(standalone && t.choice == ToolChoice::None)) {
         if !(c.mentions("tools") && (c.is_xtml() || c.is_gemma() || c.mentions(Format::of(c).open()))) {
-            return err("this model's chat template has no tools, or no tool-call format for them: a request with tools cannot be served here (GLYD_ENGINE=0 runs vLLM, which answers it without them)");
+            return err("this model's chat template has no tools, or no tool-call format for them: a request with tools cannot be served here");
         }
         o.tools = Some(t.list.clone());
         // (a call required of one tool is a call of that tool: else the model may name one it was not given)
@@ -2785,16 +2759,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_standalone_servers_words() {
-        assert_eq!(
-            without_vllm("echo of a chat reply is not supported by this engine yet (GLYD_ENGINE=0 runs vLLM, which has it)"),
-            "echo of a chat reply is not supported by this engine yet"
-        );
-        assert_eq!(
-            without_vllm("n must be at most 8, got 9. (This engine runs up to 8 sequences at once; GLYD_ENGINE=0 runs vLLM, which takes more.)"),
-            "n must be at most 8, got 9."
-        );
-        assert_eq!(without_vllm("a (b) c"), "a (b) c");
+    fn the_json_rule_of_a_request() {
         let v = |t: &str| json::parse(t).unwrap();
         assert!(json_rule(&v(r#"{"response_format":{"type":"json_object"}}"#)).unwrap().starts_with("Reply with one JSON object"));
         assert!(json_rule(&v(r#"{"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object"}}}}"#))
@@ -3292,7 +3257,7 @@ pub(crate) mod tests {
         (head.split_whitespace().nth(1).unwrap().parse().unwrap(), head.to_lowercase(), body.to_string())
     }
 
-    /// The server on this computer's own address, as the Python server's page guard was (glyd-gpu-py/glyd_gpu/page.py, its test in test_onboard.py): the Host must be localhost, 127.0.0.1 or [::1] (421 for another name:
+    /// The server on this computer's own address, as the Python server's page guard was (glyd_gpu/page.py of the releases before v0.36.0): the Host must be localhost, 127.0.0.1 or [::1] (421 for another name:
     /// a page whose DNS points at this computer, the page too), the Origin the server's own, `http://` and the Host (403, another page's script, a preflight too); programs that send no Origin and an address as
     /// their Host (curl, the OpenAI libraries, Open WebUI's server) are answered, and so is the server's own page.
     #[test]
@@ -5556,7 +5521,7 @@ pub(crate) mod tests {
             (",\"guided_whitespace_pattern\":\"x\"", "guided_whitespace_pattern (constrained decoding) is not supported"),
             (",\"guided_choice\":[]", "guided_choice must be a list of strings"),
             (",\"response_format\":{\"type\":\"xml\"}", "response_format of type xml is not supported"),
-            (",\"bad_words\":[\"x\"]", "bad_words is not supported by this engine yet (GLYD_ENGINE=0 runs vLLM, which has it)"),
+            (",\"bad_words\":[\"x\"]", "bad_words is not supported by this engine yet"),
             (",\"prompt_logprobs\":1", "prompt_logprobs is not supported"),
             (",\"suffix\":\"x\"", "no fill-in-the-middle tokens"),
             (",\"best_of\":3", "best_of more than n is not supported"),

@@ -182,7 +182,7 @@ pub(super) fn anthropic_body(code: u16, msg: &str) -> String {
         503 | 529 => "overloaded_error",
         _ => "api_error",
     };
-    format!("{{\"type\":\"error\",\"error\":{{\"type\":\"{kind}\",\"message\":{}}}}}", jstr(&said(msg)))
+    format!("{{\"type\":\"error\",\"error\":{{\"type\":\"{kind}\",\"message\":{}}}}}", jstr(msg))
 }
 
 fn fail(s: &mut dyn Conn, cors: &str, code: u16, msg: &str) {
