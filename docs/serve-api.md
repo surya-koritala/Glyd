@@ -69,7 +69,7 @@ driver's again when the process is gone (the record: 2,223 MiB used before the s
 
 ## The key and the address checks
 
-- With a key, every path under `/v1` needs `Authorization: Bearer KEY` (the scheme in any case), else
+- With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names) needs `Authorization: Bearer KEY` (the scheme in any case), else
   `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready` and `/stats` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
 - On this computer's own address (the default, and a loopback `--host`): a Host that is not localhost, 127.0.0.1, [::1], a container's name for this computer (`host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `host.containers.internal`, `host.lima.internal`, `host.minikube.internal`) or a name in `--allowed-hosts` is 421. On every address an Origin that is not the server's own (`http://` and the Host; `https://` too where the server is open to the network, for a proxy that ends TLS) or one in `--allowed-origins` is 403 (a CORS preflight too). A program that sends no Origin (curl, the OpenAI libraries) is answered.
 - Limits: a body of 16 MiB (413), a header block of 64 KiB or 256 headers (431), 50,000 open connections and 8,192 requests in flight (503), the request line and headers within 30 s and the body within 120 s (408), a write to a client that reads nothing 60 s.
@@ -118,7 +118,9 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /v1/responses` | yes | OpenAI's Responses API, stateless: JSON or SSE (see below) |
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/embed` and the model-making calls answer 501 |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | yes | Anthropic's Messages API, JSON or SSE (see below; not tracked by id) |
-| `POST /v1/glyd/tokenize` | yes | a request's prompt counted, nothing run |
+| `POST /v1/glyd/tokenize`, `/tokenize` | yes | a request's prompt counted and, where asked for, its token ids listed, nothing run (see Counting a prompt) |
+| `POST /apply-template` | yes | a chat's rendered prompt with its ids: the same answer, for a body with `messages` |
+| `POST /v1/glyd/detokenize`, `/detokenize` | yes | token ids as text |
 | `GET /v1/glyd/info` | yes | what the server is and holds |
 | `GET /v1/glyd/requests/ID` | yes | how a request stands |
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
@@ -325,7 +327,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 - Thinking: Qwen3.5's template thinks unless `"chat_template_kwargs":{"enable_thinking":false}` or
   `"reasoning_effort":"none"`. `"include_reasoning":false` leaves the thinking out of the reply (it is still made and counted).
 
-### Counting a prompt
+### Counting a prompt, its ids and its text
 
 ```
 curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/json' http://127.0.0.1:8238/v1/glyd/tokenize \
@@ -334,9 +336,52 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
 ```
 
 The body is the request's (`messages`: a chat's; else `prompt`: a plain completion's), read by the same code as the
-request: the tokenizer, the chat template, the special tokens and the thinking setting are the reply's. It refuses what the
-request would be refused for, runs nothing, and its count is the reply's `usage.prompt_tokens` (17 and 17 in the record).
-It does not wait for the replies that run: the count is made on the request's own thread, not in the scheduler's.
+request: the tokenizer, the chat template with its arguments and tools, the special tokens and the thinking setting are the
+reply's. It refuses what the request would be refused for, runs nothing, and its count is the reply's `usage.prompt_tokens`
+(17 and 17 in the record). It does not wait for the replies that run: the answer is made on the request's own thread, not in
+the scheduler's.
+
+That answer, the count alone, is what a body gets that asks for no more: a client that reads those two keys and no others
+reads it as before. With `"return_tokens": true` the answer has the ids and, for a chat, the text:
+
+```
+curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/json' http://127.0.0.1:8238/v1/glyd/tokenize \
+  -d '{"messages":[{"role":"user","content":"Name three primary colors."}],"chat_template_kwargs":{"enable_thinking":false},"return_tokens":true}'
+{"prompt_tokens":17,"count":17,"max_model_len":4096,"tokens":[248045,846,198,...],"token_strs":null,
+ "prompt":"<|im_start|>user\nName three primary colors.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"}
+```
+
+(The ids and the text in this sample are an illustration of the shape, not from the record.)
+
+| field | |
+| :--- | :--- |
+| `prompt_tokens`, `count` | how many tokens the prompt is (`count` is vLLM's name for it) |
+| `max_model_len` | the context |
+| `tokens` | the ids the engine runs for this request, in order. A plain completion with several prompts has a list for each, and the count is all of them |
+| `token_strs` | with `"return_token_strs": true`, each token as the vocabulary names it; else null |
+| `prompt` | a chat's only: the text its template made, a forced call's opening at its end where the request has one |
+
+- `POST /tokenize` is the same endpoint under the name vLLM's and llama.cpp's clients ask for, and always answers with the
+  ids. `"return_token_strs": true` and `"with_pieces": true` ask for the ids too.
+- The ids are the ones a chat request with the same body runs: a router that holds the cache's events (below) computes a
+  prompt's block names from `tokens` and finds the server that holds its start. The tests
+  `the_ids_of_a_tokenize_are_the_ids_the_engine_runs` (each family's chat template on a made-up model: the usage, the events'
+  tokens and the names against the events) and `detokenize_of_tokenize_is_the_text` hold this.
+- A model that reads images has each image's place in `tokens` as long as its tokens; `prompt` is the text before that.
+- A prompt longer than the context is counted and listed, not refused: the request it stands for would be.
+- llama.cpp's body is read too: `{"content": "text"}` is a plain prompt with no special tokens added unless `"add_special": true`,
+  and `"with_pieces": true` gives `tokens` as `[{"id", "piece"}]`.
+- `POST /apply-template` (llama.cpp's name) takes a body with `messages` and gives the same answer, the `prompt` in it.
+
+```
+curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/json' http://127.0.0.1:8238/v1/glyd/detokenize \
+  -d '{"tokens":[248045,846,198]}'
+{"prompt":"<|im_start|>user\n","content":"<|im_start|>user\n"}
+```
+
+`POST /v1/glyd/detokenize` (and `/detokenize`) gives the text of `tokens`, a list of ids of the vocabulary, with the special
+tokens in it unless `"skip_special_tokens": true`. The text is under `prompt` (vLLM's name) and `content` (llama.cpp's). A
+body that is not JSON, has no list, or has an id the vocabulary does not hold is 400.
 
 ### Usage
 

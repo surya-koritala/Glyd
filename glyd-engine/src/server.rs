@@ -1498,15 +1498,21 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
     Ok(Started { h: told(sh, salt, h), cfg, prompt_tokens: pr.ids.len(), api })
 }
 
-/// One completions request on `s`: chat (messages) or plain (a prompt); or, at /v1/glyd/tokenize, the count of its prompt's tokens alone (a chat's where it has messages), made as its reply's would be.
+/// One completions request on `s`: chat (messages) or plain (a prompt); or, at /v1/glyd/tokenize (`counts`), its prompt's tokens alone, counted and, where asked for, listed (a chat's where it has
+/// messages), made as its reply's would be.
 fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, chat: bool, id: u64) {
     let bad = |s: &mut dyn Conn, msg: &str| respond_with(s, 400, "application/json", &req.cors, error_body(msg, 400).as_bytes());
-    let v = match std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok()) {
+    let mut v = match std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok()) {
         Some(v) => v,
         None => return bad(s, "the body is not JSON"),
     };
-    let count = req.path.split('?').next() == Some("/v1/glyd/tokenize");
+    let path = req.path.split('?').next().unwrap_or("");
+    let count = counts(path);
+    let form = if count { token_form(&mut v) } else { TokenForm::default() };
     let chat = if count { v.get("messages").is_some() } else { chat };
+    if path == "/apply-template" && !chat {
+        return bad(s, "`messages` is needed: the conversation the chat template is to write");
+    }
     warn_unknown(&v, chat);
     let not_here = || sh.refused.iter().find(|(n, d)| asked(&v, n, d)).map(|(n, _)| format!("{n} is not supported by the engine this model runs on yet"));
     if let Some(why) = unsupported(&v).or_else(not_here).or_else(|| invalid(&v, chat, sh.vocab)) {
@@ -1535,8 +1541,13 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Err(e) => return bad(s, &e.to_string()),
     };
     if count {
-        let n: usize = prompts.iter().map(|p| p.ids.len()).sum();
-        return respond_with(s, 200, "application/json", &req.cors, format!("{{\"prompt_tokens\":{n},\"max_model_len\":{}}}", sh.window).as_bytes());
+        // (the count alone at /v1/glyd/tokenize unless the body asks for the ids: a client that reads that answer strictly, as Glyd-Compute's adapter does, reads it as before)
+        let body = if path == "/v1/glyd/tokenize" && !(form.ids || form.strs || form.pieces) {
+            format!("{{\"prompt_tokens\":{},\"max_model_len\":{}}}", prompts.iter().map(|p| p.ids.len()).sum::<usize>(), sh.window)
+        } else {
+            tokenized(sh, &prompts, chat, &form)
+        };
+        return respond_with(s, 200, "application/json", &req.cors, body.as_bytes());
     }
     if let Some(p) = prompts.iter().find(|p| p.ids.len() + 1 > sh.window) {
         return bad(
@@ -1772,6 +1783,81 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         wire::usage_with(prompt_tokens, completion_tokens, cached_tokens(&found))
     );
     respond_with(s, 200, "application/json", &req.cors, body.as_bytes());
+}
+
+/// What a request for a prompt's tokens asks of the answer besides the prompt: the ids (`return_tokens`), each token's own string beside them (vLLM's
+/// `return_token_strs`), or the ids with their strings as llama.cpp writes them (`with_pieces`).
+#[derive(Default)]
+struct TokenForm {
+    /// The ids are asked for (`return_tokens`): without it `/v1/glyd/tokenize` answers the count alone, as it did before it had ids to give.
+    ids: bool,
+    strs: bool,
+    pieces: bool,
+}
+
+/// The form of a tokens request read off its body and its own fields taken out, so that the rest is read as the request it stands for is. llama.cpp's body is a plain
+/// prompt under other names: `content` is the `prompt`, and `add_special` (off unless set, as there) is `add_special_tokens`.
+fn token_form(v: &mut Value) -> TokenForm {
+    let Value::Object(m) = v else { return TokenForm::default() };
+    let mut take = |k: &str| m.iter().position(|(n, _)| n == k).map(|i| m.remove(i).1);
+    let form = TokenForm {
+        ids: take("return_tokens").and_then(|x| x.as_bool()) == Some(true),
+        strs: take("return_token_strs").and_then(|x| x.as_bool()) == Some(true),
+        pieces: take("with_pieces").and_then(|x| x.as_bool()) == Some(true),
+    };
+    let (content, special) = (take("content"), take("add_special"));
+    take("parse_special");
+    if let (Some(text), false) = (content, m.iter().any(|(n, _)| n == "prompt" || n == "messages")) {
+        m.push(("prompt".to_string(), text));
+        if !m.iter().any(|(n, _)| n == "add_special_tokens") {
+            m.push(("add_special_tokens".to_string(), Value::Bool(special.and_then(|x| x.as_bool()) == Some(true))));
+        }
+    }
+    form
+}
+
+/// The answer to a request for a prompt's tokens: the count (`prompt_tokens`, and `count` as vLLM names it), the context, the ids the engine would run (`tokens`; of several
+/// prompts, a list each), each token's string where asked for (`token_strs`, else null), and, for a chat, the text its template made (`prompt`).
+fn tokenized(sh: &Shared, prompts: &[Prompt], chat: bool, form: &TokenForm) -> String {
+    let piece = |id: u32| jstr(&sh.tok.piece(id).unwrap_or_default());
+    let ids = |p: &Prompt| {
+        let l: Vec<String> = match form.pieces {
+            true => p.ids.iter().map(|&id| format!("{{\"id\":{id},\"piece\":{}}}", piece(id))).collect(),
+            false => p.ids.iter().map(u32::to_string).collect(),
+        };
+        format!("[{}]", l.join(","))
+    };
+    let strs = |p: &Prompt| format!("[{}]", p.ids.iter().map(|&id| piece(id)).collect::<Vec<_>>().join(","));
+    // (one prompt: its list; several, as a plain completion may have: a list of theirs)
+    let each = |f: &dyn Fn(&Prompt) -> String| match prompts {
+        [one] => f(one),
+        many => format!("[{}]", many.iter().map(f).collect::<Vec<_>>().join(",")),
+    };
+    let n: usize = prompts.iter().map(|p| p.ids.len()).sum();
+    let token_strs = if form.strs { each(&strs) } else { "null".to_string() };
+    let prompt = if chat { format!(",\"prompt\":{}", each(&|p| jstr(&p.text))) } else { String::new() };
+    format!("{{\"prompt_tokens\":{n},\"count\":{n},\"max_model_len\":{},\"tokens\":{},\"token_strs\":{token_strs}{prompt}}}", sh.window, each(&ids))
+}
+
+/// `POST /v1/glyd/detokenize` (and `/detokenize`): the text of `tokens`, a list of the vocabulary's ids, as the tokenizer writes them together, the special tokens with them
+/// unless `skip_special_tokens` is true. The text is in `prompt` (vLLM's name) and in `content` (llama.cpp's).
+fn detokenize(sh: &Shared, s: &mut dyn Conn, req: &Req) {
+    let bad = |s: &mut dyn Conn, msg: &str| respond_with(s, 400, "application/json", &req.cors, error_body(msg, 400).as_bytes());
+    let Some(v) = std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok()) else {
+        return bad(s, "the body is not JSON");
+    };
+    let Some(list) = v.get("tokens").and_then(Value::as_array) else {
+        return bad(s, "`tokens` must be a list of token ids");
+    };
+    let ids: Option<Vec<u32>> = list.iter().map(|x| x.as_u64().filter(|&t| (t as usize) < sh.vocab).map(|t| t as u32)).collect();
+    let Some(ids) = ids else {
+        return bad(s, &format!("`tokens` has one that is not a token of the vocabulary (size {})", sh.vocab));
+    };
+    let skip = v.get("skip_special_tokens").and_then(Value::as_bool) == Some(true);
+    match sh.tok.decode_with(&ids, skip) {
+        Ok(text) => respond_with(s, 200, "application/json", &req.cors, format!("{{\"prompt\":{0},\"content\":{0}}}", jstr(&text)).as_bytes()),
+        Err(e) => bad(s, &e.to_string()),
+    }
 }
 
 /// The fields a request may carry that this server reads (a value of some is refused, in words: `unsupported`, `invalid`), with NO_EFFECT's, NOT_DONE's and CONSTRAINED's the ones it knows: another is said once on the
@@ -2044,6 +2130,25 @@ impl Default for Times {
     }
 }
 
+/// The token endpoints under the names other servers' clients ask for (vLLM's and llama.cpp's `/tokenize` and `/detokenize`, llama.cpp's `/apply-template`), beside
+/// `/v1/glyd/tokenize` and `/v1/glyd/detokenize`.
+const TOKEN_PATHS: [&str; 3] = ["/tokenize", "/detokenize", "/apply-template"];
+
+/// Whether the key guards `path` where the server has one: everything under `/v1` and `/api/`, the metrics, and the paths outside `/v1` that say what a prompt is.
+fn guarded(path: &str) -> bool {
+    path.starts_with("/v1") || path.starts_with("/api/") || path == "/metrics" || TOKEN_PATHS.contains(&path)
+}
+
+/// Whether `path` asks for a prompt's tokens and runs nothing: the count, the ids and the rendered prompt (`tokenized`).
+fn counts(path: &str) -> bool {
+    matches!(path, "/v1/glyd/tokenize" | "/tokenize" | "/apply-template")
+}
+
+/// Whether `path` asks for the text of token ids (`detokenize`).
+fn decodes(path: &str) -> bool {
+    matches!(path, "/v1/glyd/detokenize" | "/detokenize")
+}
+
 /// The job sent to the engine's thread, and where it fails to go (the engine is not running) the connection given back, to say so.
 fn send_job(tx: &Sender<Job>, job: Job) -> std::result::Result<(), Box<dyn Conn>> {
     tx.send(job).map_err(|e| match e.0 {
@@ -2068,10 +2173,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     let path = req.path.split('?').next().unwrap_or("").to_string();
     let cors = req.cors.clone();
     // the API wants the key where there is one (the page and the health check do not; nor does an OPTIONS)
-    if (path.starts_with("/v1") || path.starts_with("/api/") || path == "/metrics")
-        && req.method != "OPTIONS"
-        && key.as_ref().is_some_and(|k| !key_matches(k, req.auth.as_deref()))
-    {
+    if guarded(&path) && req.method != "OPTIONS" && key.as_ref().is_some_and(|k| !key_matches(k, req.auth.as_deref())) {
         // (the Messages API's clients, the Anthropic SDKs and Claude Code, read Anthropic's error: it says `invalid x-api-key`, and the key is `x-api-key` or a bearer token)
         let body = if path.starts_with("/v1/messages") {
             anthropic::anthropic_body(401, "invalid x-api-key: the server's key is needed as `x-api-key: <key>` or `Authorization: Bearer <key>`")
@@ -2201,7 +2303,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 format!("{{\"object\":\"list\",\"data\":[{}],\"has_more\":false,\"first_id\":{1},\"last_id\":{1}}}", model_json(name, window), jstr(name));
             respond_with(&mut *s, 200, "application/json", &cors, body.as_bytes());
         }
-        ("POST", p @ ("/v1/chat/completions" | "/v1/completions" | "/v1/glyd/tokenize")) => {
+        ("POST", p) if matches!(p, "/v1/chat/completions" | "/v1/completions") || counts(p) || decodes(p) => {
             let chat = p == "/v1/chat/completions";
             if let Err(mut s) = send_job(tx, Job::Http { s, req, chat, id }) {
                 respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
@@ -2236,9 +2338,10 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         (_, "/v1/messages" | "/v1/messages/count_tokens") => {
             respond_with(&mut *s, 405, "application/json", &cors, anthropic::anthropic_body(405, "method not allowed").as_bytes())
         }
-        (_, "/v1/chat/completions") | (_, "/v1/completions") | (_, "/v1/models") | (_, "/v1/responses") | (_, "/v1/glyd/tokenize") | (_, "/v1/glyd/info") => {
+        (_, "/v1/chat/completions") | (_, "/v1/completions") | (_, "/v1/models") | (_, "/v1/responses") | (_, "/v1/glyd/info") => {
             respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
         }
+        (_, p) if counts(p) || decodes(p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
         _ => respond_with(&mut *s, 404, "application/json", &cors, error_body(&format!("Invalid URL ({} {path})", req.method), 404).as_bytes()),
     }
 }
@@ -2275,7 +2378,7 @@ pub struct Info {
     pub started: f64,
 }
 
-/// The version of what /v1/glyd/info, /v1/glyd/requests/ID and /v1/glyd/tokenize say (docs/serve-api.md).
+/// The version of what /v1/glyd/info, /v1/glyd/requests/ID, /v1/glyd/tokenize and /v1/glyd/detokenize say (docs/serve-api.md).
 pub const API: &str = "glyd-serve/1";
 
 fn names<'a>(l: impl Iterator<Item = &'a str>) -> Value {
@@ -2485,7 +2588,10 @@ fn spawn_handler(s: Box<dyn Conn>, run: impl FnOnce(&mut dyn Conn) + Send + 'sta
 pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
     let (sh, tx) = (shared.clone(), tx.clone());
     match job {
-        Job::Http { s, req, chat, id } => spawn_handler(s, move |s| handle_completion(&sh, &tx, s, &req, chat, id)),
+        Job::Http { s, req, chat, id } => spawn_handler(s, move |s| match req.path.split('?').next() {
+            Some(p) if decodes(p) => detokenize(&sh, s, &req),
+            _ => handle_completion(&sh, &tx, s, &req, chat, id),
+        }),
         Job::Messages { s, req, count, id } => spawn_handler(s, move |s| anthropic::handle(&sh, &tx, s, &req, count, id)),
         Job::Api { s, req, kind, id } => spawn_handler(s, move |s| match kind {
             Endpoint::Responses => responses::handle(&sh, &tx, s, &req, id),
@@ -5888,6 +5994,225 @@ pub(crate) mod tests {
         }
         let (st, body) = chat(&format!(",\"max_tokens\":{}", window - used));
         assert_eq!(st, 200, "{body}");
+    }
+
+    /// A server on the made-up step `step` with the tokenizer `tok` and the chat template `chat`, as the model of the context `rt`: what a client sees of a model whose
+    /// tokens are real ones.
+    pub(crate) fn serve_step<B: ModelStep + Send + 'static>(
+        step: B,
+        users: usize,
+        tok: Tok,
+        chat: Option<Chat>,
+        key: Option<&str>,
+        rt: Arc<crate::runtime::context::Context>,
+    ) -> std::net::SocketAddr {
+        let window = step.window();
+        let shared = Arc::new(Shared {
+            vocab: tok.vocab_size().max(2048),
+            tok,
+            chat,
+            name: "fake".to_string(),
+            defaults: Params { temperature: 1.0, ..Params::default() },
+            window,
+            thinking: None,
+            refused: &[],
+            rt: rt.clone(),
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let life = crate::ops::Life::global();
+        let addr = listen_in("127.0.0.1:0", "fake", window, key.map(str::to_string), false, tx.clone(), Arc::new(AtomicBool::new(false)), life, rt).unwrap();
+        std::thread::spawn(move || work_with(&mut Sched::new(step, users), shared, &rx, &tx));
+        addr
+    }
+
+    fn u32s(v: &Value) -> Vec<u32> {
+        v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect()
+    }
+
+    /// #561: /v1/glyd/tokenize with `return_tokens` (and /tokenize always) lists a prompt's ids beside its count, each token's string where asked for (vLLM's `return_token_strs`, llama.cpp's
+    /// `with_pieces`), and a chat's rendered prompt; llama.cpp's `content` is a plain prompt; several prompts are a list each; /apply-template is a chat's alone.
+    /// /v1/glyd/detokenize (and /detokenize) gives ids back as text and refuses what is not a list of the vocabulary's ids. All of them are behind the key, take POST
+    /// alone, and answer errors in OpenAI's shape.
+    #[test]
+    fn a_prompts_tokens_are_listed_and_ids_are_read_back() {
+        let words = ["user", "assistant", ":", "hello", "there", "<|end|>"];
+        let addr = serve_step(Fake::new(64, 32), 2, crate::tok::tests::toy(&words), None, Some("k"), crate::runtime::context::Context::new());
+        let post = |path: &str, body: &str| {
+            let h = [("Host", "x"), ("Authorization", "Bearer k"), ("Content-Type", "application/json"), ("Content-Length", &body.len().to_string())];
+            let mut c = TcpStream::connect(addr).unwrap();
+            let head: String = h.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+            c.write_all(format!("POST {path} HTTP/1.1\r\n{head}Connection: close\r\n\r\n{body}").as_bytes()).unwrap();
+            let mut raw = String::new();
+            c.read_to_string(&mut raw).unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            (head.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap(), json::parse(body).unwrap_or(Value::Null))
+        };
+        let chat = |extra: &str| format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"hello there\"}}]{extra}}}");
+        // the count alone where the ids are not asked for: the answer a client of the count reads, key for key
+        let (st, d) = post("/v1/glyd/tokenize", &chat(""));
+        assert_eq!((st, json::to_compact(&d)), (200, format!("{{\"prompt_tokens\":6,\"max_model_len\":{}}}", 64 * crate::kv::PAGE)));
+        for (path, extra) in [("/v1/glyd/tokenize", ",\"return_tokens\":true"), ("/tokenize", ""), ("/apply-template", "")] {
+            let (st, d) = post(path, &chat(extra));
+            assert_eq!(st, 200, "{path}: {d:?}");
+            // (no template: lines of `role: text`, the assistant's opened)
+            assert_eq!(at(&d, &["prompt"]).as_str(), Some("user: hello there\nassistant:"), "{path}");
+            assert_eq!(u32s(at(&d, &["tokens"])), [1, 3, 4, 5, 2, 3], "{path}");
+            assert_eq!(
+                (f64_of(at(&d, &["prompt_tokens"])), f64_of(at(&d, &["count"])), f64_of(at(&d, &["max_model_len"]))),
+                (6.0, 6.0, (64 * crate::kv::PAGE) as f64)
+            );
+            assert_eq!(at(&d, &["token_strs"]), &Value::Null);
+        }
+        // each token's own string, as vLLM gives them and as llama.cpp does
+        let (_, d) = post("/tokenize", r#"{"prompt":"hello there <|end|>","return_token_strs":true}"#);
+        let strs: Vec<&str> = at(&d, &["token_strs"]).as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!((u32s(at(&d, &["tokens"])), strs, d.get("prompt")), (vec![4, 5, 6], vec!["hello", "there", "<|end|>"], None));
+        let (_, d) = post("/tokenize", r#"{"content":"hello there","with_pieces":true}"#);
+        assert_eq!((f64_of(at(&d, &["tokens", "1", "id"])), at(&d, &["tokens", "1", "piece"]).as_str(), f64_of(at(&d, &["count"]))), (5.0, Some("there"), 2.0));
+        // several prompts: a list each, the count all of them
+        let (_, d) = post("/v1/glyd/tokenize", r#"{"prompt":["hello there","user"],"return_token_strs":true}"#);
+        assert_eq!(f64_of(at(&d, &["count"])), 3.0);
+        assert_eq!((u32s(at(&d, &["tokens", "0"])), u32s(at(&d, &["tokens", "1"])), f64_of(at(&d, &["prompt_tokens"]))), (vec![4, 5], vec![1], 3.0));
+        assert_eq!(at(&d, &["token_strs", "1", "0"]).as_str(), Some("user"));
+        let (st, d) = post("/apply-template", r#"{"prompt":"hello"}"#);
+        assert!(st == 400 && at(&d, &["error", "type"]).as_str() == Some("invalid_request_error"), "{d:?}");
+        // ids back to text, under vLLM's name and llama.cpp's
+        for path in ["/v1/glyd/detokenize", "/detokenize"] {
+            let (st, d) = post(path, r#"{"tokens":[4,5,6]}"#);
+            assert_eq!(
+                (st, at(&d, &["prompt"]).as_str(), at(&d, &["content"]).as_str()),
+                (200, Some("hellothere<|end|>"), Some("hellothere<|end|>")),
+                "{path}"
+            );
+            let (_, d) = post(path, r#"{"tokens":[4,5,6],"skip_special_tokens":true}"#);
+            assert_eq!(at(&d, &["prompt"]).as_str(), Some("hellothere"));
+            assert_eq!(post(path, r#"{"tokens":[]}"#).1.get("prompt").and_then(Value::as_str), Some(""));
+            for (bad, why) in [
+                ("nope", "not JSON"),
+                (r#"{"prompt":"hello"}"#, "`tokens` must be a list"),
+                (r#"{"tokens":[4,"x"]}"#, "not a token of the vocabulary"),
+                (r#"{"tokens":[4,-1]}"#, "not a token of the vocabulary"),
+                (r#"{"tokens":[4,2048]}"#, "not a token of the vocabulary (size 2048)"),
+            ] {
+                let (st, d) = post(path, bad);
+                let e = at(&d, &["error"]);
+                assert!(
+                    st == 400 && at(e, &["message"]).as_str().unwrap().contains(why) && at(e, &["type"]).as_str() == Some("invalid_request_error"),
+                    "{bad}: {d:?}"
+                );
+            }
+        }
+        // behind the key, as /v1 is; POST alone
+        for path in ["/v1/glyd/tokenize", "/tokenize", "/apply-template", "/v1/glyd/detokenize", "/detokenize"] {
+            let (st, head, body) = ask(addr, "POST", path, &[("Host", "x"), ("Content-Length", "0")]);
+            assert!(st == 401 && head.contains("www-authenticate: bearer") && body.contains("invalid_api_key"), "{path}: {st} {body}");
+            assert_eq!(ask(addr, "GET", path, &[("Host", "x"), ("Authorization", "Bearer k")]).0, 405, "{path}");
+        }
+    }
+
+    /// The directory of a servable random model's tokenizer (one token a character, the chat markers one each) with `template` as its chat template.
+    #[cfg(feature = "dev")]
+    fn serving_dir(tag: &str, template: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("glyd-tokens-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::logits::write_serving_files(&dir, template).unwrap();
+        dir
+    }
+
+    /// #561: on a tokenizer whose tokens are real ones (a character each, the chat markers one each), the text of a prompt's ids is the prompt, on a fixed set of
+    /// texts: plain ones, ones with the markers in them, a chat's rendered prompt.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn detokenize_of_tokenize_is_the_text() {
+        let dir = serving_dir("round", &qwen3_template());
+        let (tok, chat) = (Tok::load(&dir).unwrap(), Chat::load(&dir).unwrap());
+        let addr = serve_step(Fake::new(64, 32), 2, tok, chat, None, crate::runtime::context::Context::new());
+        let back = |tokens: &Value| {
+            let (st, body) = call(addr, "/v1/glyd/detokenize", &format!("{{\"tokens\":{}}}", json::to_compact(tokens)));
+            assert_eq!(st, 200, "{body}");
+            at(&json::parse(&body).unwrap(), &["prompt"]).as_str().unwrap().to_string()
+        };
+        for text in [
+            "Hello, world!",
+            "  two  spaces\tand a tab\nand a line  ",
+            "{\"a\": [1, 2.5, true], \"b\": null}",
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            "fn main() { println!(\"{}\", 1 + 2); } // ~`^|\\",
+        ] {
+            let (st, body) = call(addr, "/v1/glyd/tokenize", &format!("{{\"prompt\":{},\"add_special_tokens\":false,\"return_tokens\":true}}", jstr(text)));
+            assert_eq!(st, 200, "{body}");
+            let d = json::parse(&body).unwrap();
+            assert!(!u32s(at(&d, &["tokens"])).contains(&0), "{text}: a character the tokenizer does not know");
+            assert_eq!(back(at(&d, &["tokens"])), text);
+        }
+        let (_, body) = call(addr, "/tokenize", r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Name a color."}]}"#);
+        let d = json::parse(&body).unwrap();
+        let prompt = at(&d, &["prompt"]).as_str().unwrap();
+        assert!(prompt.starts_with("<|im_start|>system\nBe brief.<|im_end|>") && prompt.ends_with("<|im_start|>assistant\n"), "{prompt}");
+        assert_eq!(back(at(&d, &["tokens"])), prompt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #561: the ids /v1/glyd/tokenize returns are the ids the engine runs for the same chat request, for each family's own chat template, with tools: the request's
+    /// usage counts as many, the cache's events (`GET /v1/glyd/kv/events`) hold the prompt's full blocks with those tokens, and the blocks' names computed from the
+    /// returned ids (`kv::block_names` from the scope's root) are the names the events give. A `cache_salt` changes the names and not the ids.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_ids_of_a_tokenize_are_the_ids_the_engine_runs() {
+        use crate::sched::tests::SlotFake;
+        let families: Vec<(&str, String)> = vec![
+            ("qwen3", qwen3_template()),
+            ("qwen35", qwen35_template().to_string()),
+            ("qwen38", include_str!("../tests/fixtures/chat_qwen38_tools.jinja").to_string()),
+            ("nemotron3", include_str!("../tests/fixtures/chat_nemotron3_tools.jinja").to_string()),
+            ("glm53", include_str!("../tests/fixtures/chat_glm53_tools.jinja").to_string()),
+            ("deepseek-v4", crate::chat::DSV4_CHAT.to_string()),
+            ("gemma4", gemma_template().to_string()),
+            ("muse", muse_template().to_string()),
+        ];
+        for (name, template) in families {
+            let dir = serving_dir(name, &template);
+            let (tok, chat) = (Tok::load(&dir).unwrap(), Chat::load(&dir).unwrap());
+            let rt = crate::runtime::context::Context::with_kv_events();
+            let mut f = SlotFake::new(2, 16384, 256);
+            f.keeps = true;
+            let addr = serve_step(f, 2, tok, chat, None, rt.clone());
+            for salt in ["", ",\"cache_salt\":\"tenant-7\""] {
+                let body = chat_body(&format!(",\"temperature\":0{salt}")).replace("\"max_tokens\":200", "\"max_tokens\":2");
+                let (st, t) = call(addr, "/v1/glyd/tokenize", &body.replacen('{', "{\"return_tokens\":true,", 1));
+                assert_eq!(st, 200, "{name}: {t}");
+                let t = json::parse(&t).unwrap();
+                let ids = u32s(at(&t, &["tokens"]));
+                assert!(ids.len() > 4 * crate::kv::PAGE && at(&t, &["prompt"]).as_str().unwrap().contains("get_weather"), "{name}: {t:?}");
+                let before = rt.kv_events.as_ref().unwrap().since(0, Duration::ZERO).2;
+                let (st, reply) = call(addr, "/v1/chat/completions", &body);
+                assert_eq!(st, 200, "{name}: {reply}");
+                assert_eq!(f64_of(at(&json::parse(&reply).unwrap(), &["usage", "prompt_tokens"])) as usize, ids.len(), "{name}");
+                // the events as a router reads them, over HTTP
+                let full = ids.len() / crate::kv::PAGE;
+                let (mut names, mut tokens): (Vec<String>, Vec<u32>) = (Vec::new(), Vec::new());
+                for _ in 0..100 {
+                    let ev = json::parse(&ask(addr, "GET", &format!("/v1/glyd/kv/events?after={before}"), &[("Host", "x")]).2).unwrap();
+                    (names, tokens) = (Vec::new(), Vec::new());
+                    for b in at(&ev, &["batches"]).as_array().unwrap() {
+                        for e in at(b, &["events"]).as_array().unwrap().iter().filter(|e| at(e, &["type"]).as_str() == Some("stored")) {
+                            names.extend(at(e, &["blocks"]).as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()));
+                            tokens.extend(u32s(at(e, &["tokens"])));
+                        }
+                    }
+                    if names.len() >= full {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(names.len() >= full, "{name}: {} blocks stored of the prompt's {full}", names.len());
+                assert_eq!(&tokens[..full * crate::kv::PAGE], &ids[..full * crate::kv::PAGE], "{name}: the tokens the engine ran");
+                let want: Vec<String> =
+                    crate::kv::block_names(crate::kv::block_root(salt_of(&json::parse(&body).unwrap())), &ids).iter().map(|k| format!("{k:032x}")).collect();
+                assert_eq!((want.len(), &names[..full]), (full, &want[..]), "{name}: the blocks' names");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 

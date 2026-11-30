@@ -40,7 +40,7 @@ The service loads only models already pulled, and `glyd run` chats through it wh
 GLYD_API_KEY=secret glyd serve google/gemma-4-12B-it
 ```
 
-With a key, every path under `/v1` needs `Authorization: Bearer secret`. `/`, `/health` and `/stats` stay open. Put the key in
+With a key, every path under `/v1` needs `Authorization: Bearer secret`, and so do `/tokenize`, `/detokenize` and `/apply-template`. `/`, `/health` and `/stats` stay open. Put the key in
 the environment: a `--api-key` flag shows in `ps`. With `--host` set to an address other than this computer's, anyone who
 can reach it can use the model, and the traffic is plain HTTP: use a key and an SSH tunnel or a VPN.
 
@@ -54,6 +54,7 @@ can reach it can use the model, and the traffic is plain HTTP: use a key and an 
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic's Messages API, for the Anthropic SDKs and Claude Code: thinking blocks, tools, streaming. |
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version` | Ollama's API, for programs that talk to Ollama. `--ollama-port N` listens on Ollama's port too, where it is free. |
 | `GET /v1/models`, `/v1/models/ID` | The one model. `id` is the name you started it with. |
+| `POST /v1/glyd/tokenize`, `/v1/glyd/detokenize` | A request's prompt counted and, with `"return_tokens": true`, its token ids and a chat's rendered text; ids back to text. Nothing runs. Also at `/tokenize`, `/detokenize` and `/apply-template`. |
 | `GET /health` | `{"status":"ok"}`, no key needed. |
 | `GET /v1/glyd/info` | What the server is and holds: model, level, precision, device, limits, memory. |
 | `GET /stats` | The scheduler's counts. |

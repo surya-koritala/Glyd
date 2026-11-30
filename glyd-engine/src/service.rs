@@ -920,7 +920,9 @@ impl Server {
         if let Some((code, why)) = crate::server::refusal(req.header("host").unwrap_or(""), req.header("origin").unwrap_or(""), self.local_only) {
             return error(&mut s, code, &why);
         }
-        let is_api = path.starts_with("/v1/") || path == "/metrics";
+        // (the token endpoints under other servers' names are a model's own, as /v1's are: behind the key, and passed to the model the body names)
+        let tokens = matches!(path.as_str(), "/tokenize" | "/detokenize" | "/apply-template");
+        let is_api = path.starts_with("/v1/") || path == "/metrics" || tokens;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
             return error(&mut s, 401, "an API key is needed: Authorization: Bearer KEY");
         }
@@ -963,7 +965,7 @@ impl Server {
                 respond(&mut s, 200, "application/json", "{\"stopping\":true}");
                 self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            ("POST", p) if p.starts_with("/v1/") => {
+            ("POST", p) if p.starts_with("/v1/") || tokens => {
                 // (a request for a model is in flight until its answer ends, and is not taken while the service drains)
                 crate::ops::request(p);
                 let Some(_inflight) = self.life.enter() else {
@@ -2229,6 +2231,12 @@ mod tests {
         assert!(c == 404 && b.contains("is not downloaded: glyd pull b/nothere"), "{b}");
         assert_eq!(f.starts.load(Ordering::SeqCst), 0, "nothing was loaded for a refusal");
         assert_eq!(http(addr, "GET", "/nothing", &[], "").0, 404);
+        // the token endpoints under other servers' names: behind the key, and the model's own to answer (the body names it)
+        for path in ["/tokenize", "/detokenize", "/apply-template"] {
+            assert_eq!(http(addr, "POST", path, &[], "{\"model\":\"a/x\"}").0, 401, "{path}");
+            let (c, b) = http(addr, "POST", path, &auth, "{\"model\":\"a/x\",\"tokens\":[1]}");
+            assert!(c == 200 && b.contains("\"id\":\"a/x\"") && b.contains("tokens"), "{path}: {c} {b}");
+        }
         assert_eq!(
             http(addr, "POST", "/v1/glyd/unload", &[("Authorization", "Bearer k"), ("X-Glyd-Auth", &auth_for(addr, "/v1/glyd/unload", "{}"))], "{}").0,
             400
