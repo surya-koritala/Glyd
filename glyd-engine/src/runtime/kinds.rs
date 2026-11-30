@@ -257,6 +257,9 @@ impl Act {
 pub enum GateFrom {
     /// Its own product, role `g` [heads * v_head_dim, hidden] (Muse, Kimi-K3's MLA).
     Own,
+    /// Its own product plus a bias a head, roles `g` [heads * v_head_dim, hidden] and `g_head_bias` [heads]: each channel of head h's output times the
+    /// activation of its value plus the head's bias (Beam's `self_attn.gate_proj` and `gate_bias`), the sum rounded where the attention rounds.
+    OwnBias,
     /// Interleaved with the queries in `q`: per head, head_dim query rows then head_dim gate rows (Qwen3.5/3.8 `q_proj`). On a latent attention, in
     /// the queries' product of the query latent, `q_b` [heads (nope + rope_dim + v_dim), its input]: per head, the head's nope + rope_dim query rows then
     /// its v_dim gate rows, a value a channel of the head's output (A.X-K2's fused `q_gate_proj`); the gate's activation in f32 and its product with the
@@ -438,7 +441,7 @@ pub enum AttnRounding {
 /// Roles: `q` [heads * head_dim (x2 with an `InQuery` gate), hidden], `k` [kv_heads * head_dim, hidden], `v` [kv_heads * v_head_dim,
 /// hidden] (absent with `k_eq_v`), `o` [hidden, heads * v_head_dim]; `q_bias`, `k_bias`, `v_bias` with `bias`; `q_norm`, `k_norm`
 /// [head_dim] where those norms have a weight; `g` with an `Own` gate ([heads, hidden] with a `Head` one); `sinks` [heads] with `sinks`. With
-/// `kv_from` no `k`, `v`, `k_norm`.
+/// `kv_from` no `k`, `v`, `k_norm`. With an `OwnBias` gate, `g` and `g_head_bias` [heads] (not `g_bias`, which is a bias a row of the product `g`).
 #[derive(Clone, PartialEq)]
 pub struct Attn {
     pub heads: usize,
@@ -469,9 +472,14 @@ pub struct Attn {
     pub kv_from: Option<usize>,
     /// The values' factor: each value times it after its product, before it is cached and weighed (MiMo V2's `attention_value_scale`); 1 elsewhere.
     pub v_scale: f32,
+    /// The queries scaled by their position, (`base`, `power`): each query value times (1 + (pos + 1) / base)^power, pos the query's own position (the first
+    /// token's 0), after its norm and its rotary, computed exp(power log1p((pos + 1) / base)) in f32 and the product rounded where the attention rounds
+    /// (Beam's layers with no rotary: 2048 and 0.1, its "scalable softmax" factor). The keys are not scaled: every score of the query moves by the one
+    /// factor. No state: a prompt's rows and a step's are the same. None elsewhere.
+    pub q_pos_scale: Option<(f32, f32)>,
 }
 
-/// The derived form, with `kv_from` said only where it is set and `v_scale` only where it is not 1: the other attentions' descriptions read as
+/// The derived form, with `kv_from` and `q_pos_scale` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
 /// they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Attn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -485,6 +493,9 @@ impl std::fmt::Debug for Attn {
         }
         if self.v_scale != 1.0 {
             s.field("v_scale", &self.v_scale);
+        }
+        if let Some(ps) = &self.q_pos_scale {
+            s.field("q_pos_scale", ps);
         }
         s.finish()
     }
@@ -1276,6 +1287,13 @@ pub enum Residual {
     DepthMix(DepthMixP),
     /// x = (x + o) s with the scalar of role `res_scale` [1]: gemma-4's per-layer scalar after the feed-forward block.
     AddThenScale,
+    /// Both terms times a constant: x = `keep` x + `add` o (Beam's depth-scaled residual: its add number i, counted from 2 at the first layer's attention,
+    /// keeps the residual times sqrt((i - 1) / i) and adds the block's output times 1 / sqrt(i), so every add leaves the residual's scale as it was). The
+    /// constants are the builder's, in fp32 (a Python number beside a bf16 tensor on a GPU: the number in fp32, the product rounded to bf16).
+    Mixed {
+        keep: f32,
+        add: f32,
+    },
     /// The parallel block (Cohere's: Command A+'s and North's): this block's body and the next block's both read the input this block's norm makes of the
     /// residual as it was before either of them, and the residual adds both outputs, this block's first, x + o + o' (transformers' `residual +
     /// hidden_states_attention + hidden_states_mlp`, summed left to right). The next block has no norm of its own: its `norm_in` is `Norm::identity` (no
@@ -1293,7 +1311,7 @@ impl Residual {
     /// The roles the residual reads around its block's body (the block's norms `norm_in` and `norm_out` beside them).
     pub fn roles(&self) -> &'static [&'static str] {
         match self {
-            Residual::Add | Residual::AddScaled(_) | Residual::Parallel => &[],
+            Residual::Add | Residual::AddScaled(_) | Residual::Mixed { .. } | Residual::Parallel => &[],
             Residual::Gated(_) => &["res_gate"],
             Residual::Streams(_) => &["hc_fn", "hc_base", "hc_scale"],
             Residual::GatedStreams(_) => &["mix_down", "mix_up", "inject"],

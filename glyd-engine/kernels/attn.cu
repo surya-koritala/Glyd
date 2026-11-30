@@ -50,6 +50,8 @@ struct AttnArgs {
     float q_scale, eps, scale, sl2, softcap;
     float v_scale;     // the values times this as the cache takes them (`kinds::Attn::v_scale`); 0 or 1: as they are
     int inter;         // the rotary's pairs (2i, 2i + 1) of the first span dims (`kinds::RopeStyle::Interleaved`: GPT-J's, Cohere's), at the same angles; 0: (i, i + span / 2)
+    float pos_pow, pos_base; // the queries times (1 + (position + 1) / pos_base)^pos_pow after their norm and rotary (`kinds::Attn::q_pos_scale`, Beam's layers of no rotary); pos_pow 0: none
+    const bf16* gbias; // a bias a query head [nq] added to each of the head's gate values, the sum rounded to bf16, before the sigmoid (`kinds::GateFrom::OwnBias`); null: none
 };
 
 // A key's place: through the block table where the sequence has one (src/dynamic/pages.rs), else the ring's slot p % cap.
@@ -156,6 +158,12 @@ __device__ __forceinline__ void attn_prep_t(const AttnArgs& a) {
         __syncthreads();
         v0 = at_rot(a, xs, t, v0, p, r);
         v1 = at_rot(a, xs, t + H, v1, p, r);
+    }
+    // (the queries' scale by position, after their norm and rotary: exp(pos_pow log1p((p + 1) / pos_base)) in fp32, each value as bf16 holds it times it)
+    if (isq && a.pos_pow != 0.f) {
+        const float f = expf(a.pos_pow * log1pf((float)(p + 1) / a.pos_base));
+        v0 = b2f(f2b(v0)) * f;
+        v1 = b2f(f2b(v1)) * f;
     }
     const size_t slot = a.cap < 0 ? (size_t)r : at_place(a.tab ? a.tab + (size_t)r * a.tstride : nullptr, p, a.cap);
     bf16* o = isq ? a.qo + (size_t)r * a.nq * D + hh * D : a.kc + (slot * a.nk + kh) * D;
@@ -338,7 +346,8 @@ extern "C" __global__ void __launch_bounds__(512) attn_parts512(AttnArgs a) { at
 // (one rounding where `round`), times sigmoid(gate) (the sigmoid rounded first where `round`); the gate's value the dim's own, or the head's one (`g_head`).
 __device__ __forceinline__ float at_gated(const AttnArgs& a, float o, int t, int h, int d) {
     if (a.gnorm) o = at_r(o * at_rs(block_sum(o * o), a.d, a.eps, a.round), a.round);
-    const float g = b2f(a.gate[(size_t)t * a.gs + (size_t)h * a.g_step + (a.g_head ? 0 : d)]);
+    float g = b2f(a.gate[(size_t)t * a.gs + (size_t)h * a.g_step + (a.g_head ? 0 : d)]);
+    if (a.gbias) g = b2f(f2b(g + b2f(a.gbias[h])));
     return a.round ? o * b2f(f2b(1.f / (1.f + expf(-g)))) : o / (1.f + expf(-g));
 }
 

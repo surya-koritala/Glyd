@@ -235,6 +235,7 @@ fn residual_label(b: Option<&Block>) -> String {
     let rule = match &b.residual {
         Residual::Add => "add".to_string(),
         Residual::AddScaled(s) => format!("add times {s}"),
+        Residual::Mixed { keep, add } => format!("{keep} times the residual plus {add} times the output"),
         Residual::AddThenScale => "add, then the layer's scalar".into(),
         Residual::Gated(_) => "gated".into(),
         Residual::Streams(s) if s.apart.is_some() => format!("{} streams that do not mix", s.streams),

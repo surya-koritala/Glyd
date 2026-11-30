@@ -1268,7 +1268,11 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
     use crate::runtime::kinds::{Body, Mixer, Residual};
     let plain_attention =
         |b: &crate::runtime::kinds::Block| !matches!(b.body, Body::Mixer(_)) || matches!(b.body, Body::Mixer(Mixer::Attention(_) | Mixer::ShortConv(_)));
-    if d.desc.blocks.iter().all(|b| plain_attention(b) && matches!(b.residual, Residual::Add | Residual::AddScaled(_) | Residual::Parallel)) {
+    if d.desc
+        .blocks
+        .iter()
+        .all(|b| plain_attention(b) && matches!(b.residual, Residual::Add | Residual::AddScaled(_) | Residual::Mixed { .. } | Residual::Parallel))
+    {
         return lower::dense(d, Vec::new(), max_pos);
     }
     let st = Stage::whole(nl);

@@ -738,6 +738,7 @@ fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = names::HF.layer(prefix, l);
         let (ar, fr) = (
@@ -867,6 +868,7 @@ fn domyn_edge(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = names::HF.layer(prefix, l);
         let (ar, fr) = (names::roles(part::DOMYN_ATTN, &p, 0, all), names::roles(part::DOMYN_MLP, &p, 0, all));
@@ -1004,6 +1006,7 @@ fn granite_swa(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -1177,6 +1180,7 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -1327,6 +1331,7 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -1538,6 +1543,7 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -1687,6 +1693,7 @@ fn apertus1p5(c: &ModelConfig) -> Result<Described> {
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = cv.layer(prefix, l);
         let (ar, fr) = (names::roles(part::APERTUS_ATTN, &p, 0, all), names::roles(part::APERTUS_MLP, &p, 0, all));
@@ -1835,6 +1842,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::KOLIBRI_ATTN, &p, 0, all);
@@ -2072,6 +2080,7 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
                     rounding: AttnRounding::F32,
                     kv_from: None,
                     v_scale: 1.0,
+                    q_pos_scale: None,
                 };
                 first_rope = first_rope.or(a.rope.clone());
                 let r = names::roles(part::LFM_ATTN, &p, 0, |r| (gate || r != "g") && (sandwich || r != "norm_out"));
@@ -2392,6 +2401,7 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale,
+            q_pos_scale: None,
         };
         let (q, kw, vw) = (s.heads * s.hd, s.kv * s.hd, s.kv * s.vd);
         let mut ar = Vec::new();
@@ -2615,6 +2625,7 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = names::COSMOS.layer("", l);
         let (ar, fr) = (names::roles(part::COSMOS_ATTN, &p, 0, all), names::roles(part::COSMOS_MLP, &p, 0, all));
@@ -2759,6 +2770,7 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -3040,6 +3052,7 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let ar = names::roles(part::MINIMAX_ATTN, &p, 0, |r| indexed[l] || !r.starts_with("index_"));
         shape_roles(
@@ -3256,6 +3269,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                     rounding: AttnRounding::Flash,
                     kv_from: None,
                     v_scale: 1.0,
+                    q_pos_scale: None,
                 };
                 let sh = vec![
                     ("q", vec![heads * hd * if gate { 2 } else { 1 }, d]),
@@ -3529,6 +3543,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             rounding: AttnRounding::Flash,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
             indexer: Some(ix.clone()),
         };
         let mut r = names::roles(part::ATTN, p, 0, |r| r != "norm_in" && !r.ends_with("_bias"));
@@ -3904,6 +3919,7 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             rounding: AttnRounding::Eager,
             kv_from,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = names::GEMMA.layer(prefix, l);
         let own_kv = kv_from.is_none();
@@ -5968,6 +5984,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
             rounding: AttnRounding::Sdpa,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = names::MUSE.layer(prefix, l);
         blocks.push(Block {
@@ -6092,6 +6109,7 @@ fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
             rounding: AttnRounding::Flash,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let p = names::MUSE_GLIMMER.layer(prefix, l);
         let (ar, fr) = (names::roles(part::GLIMMER_ATTN, &p, 0, all), names::roles(part::GEMMA_MLP, &p, 0, |r| r != "res_scale"));
@@ -8121,6 +8139,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             rounding: AttnRounding::Flash,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         }
     };
     let moe_keys =

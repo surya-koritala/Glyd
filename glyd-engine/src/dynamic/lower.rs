@@ -334,8 +334,10 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         ));
     }
     // (a block's output times a scale before it is added, Granite's: the gated residual x = 1 x + scale y, its two factors made once, fp32 a column)
+    // (both terms times a constant a block, Beam's depth-scaled residual: the gated residual of each block's own two factors, `Residual::Mixed`)
+    let mixed = matches!(m.blocks[0].residual, Residual::Mixed { .. });
     let scaled = match m.blocks[0].residual {
-        Residual::Add | Residual::Parallel => None,
+        Residual::Add | Residual::Parallel | Residual::Mixed { .. } => None,
         Residual::AddScaled(s) => Some(s),
         ref r => return err(format!("{what}: a residual of {r:?}, where the executor's dense layer adds its output, or its output times a scale")),
     };
@@ -439,7 +441,9 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 if let Some(n) = &b.norm_out {
                     plain(n, &format!("layer {l}'s norm after a block"), post_eps)?;
                 }
-                if b.norm_out.is_some() != sandwich || b.residual != m.blocks[0].residual || (sandwich && scaled.is_some()) {
+                // (every block the first one's rule: the same residual, or with `Residual::Mixed` its own two factors)
+                let same = if mixed { matches!(b.residual, Residual::Mixed { .. }) } else { b.residual == m.blocks[0].residual };
+                if b.norm_out.is_some() != sandwich || !same || (sandwich && scaled.is_some()) {
                     return err(format!(
                         "{what}: layer {l}'s block has a residual of {:?} or a norm after it, where every block of a model has the first one's (a plain add, a scaled add, or a norm after each block with a plain add)",
                         b.residual
@@ -549,7 +553,11 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             // rows the library packs; the attention reads its rows that far apart)
             let head_gate = a.gate.is_some_and(|g| g.from == crate::runtime::kinds::GateFrom::Head);
             // (a gate of a value a channel, its own product (Muse Glimmer's): its matrix's rows stacked after q, k and v, where the attention reads them)
-            let own_gate = a.gate.is_some_and(|g| g.from == crate::runtime::kinds::GateFrom::Own);
+            let own_gate = a.gate.is_some_and(|g| matches!(g.from, crate::runtime::kinds::GateFrom::Own | crate::runtime::kinds::GateFrom::OwnBias));
+            // (the gate's bias a head, Beam's: a small tensor, a value a query head, which the gate adds to the head's values)
+            if a.gate.is_some_and(|g| g.from == crate::runtime::kinds::GateFrom::OwnBias) {
+                attn = attn.with_gate_bias(name(&mut small, one(ar, "g_head_bias")?)).map_err(|e| e.context(&format!("{what}: layer {l}")))?;
+            }
             // (q, k and v cut from one stored matrix's rows, MiMo's fused one: the matrix as stored, which the attention reads by its shards)
             let fused = match (role(ar, "q"), role(ar, "k"), role(ar, "v")) {
                 (Some(Source::RowsOf(w, q)), Some(Source::RowsOf(wk, k)), Some(Source::RowsOf(wv, v))) if w == wk && w == wv => Some((w, [q, k, v])),
@@ -739,6 +747,42 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             continue;
         }
         let Some(post) = post else { unreachable!("a layer of one block after another names its feed-forward's norm") };
+        if mixed {
+            // (each block: its norm of the residual into H, its body into O, O normed in place where the block has a norm after it, then the residual
+            // times the block's one factor plus O times its other, `Op::GatedResidual` of two constants a column; the final norm after the last, into H)
+            let mut factors = |r: &Residual| -> Result<(usize, usize)> {
+                let Residual::Mixed { keep, add } = *r else { return err(format!("{what}: layer {l}'s residual is {r:?} beside blocks of two factors")) };
+                let (alpha, beta) = (name(&mut small, String::new()), name(&mut small, String::new()));
+                forms.extend([(alpha, SmallForm::Const(keep, m.hidden)), (beta, SmallForm::Const(add, m.hidden))]);
+                Ok((alpha, beta))
+            };
+            let ((ka, aa), (kf, af)) = (factors(&ab.residual)?, factors(&fb.residual)?);
+            let outs = match sandwich {
+                true => Some((name(&mut small, one(ar, "norm_out")?), name(&mut small, one(fr, "norm_out")?))),
+                false => None,
+            };
+            match l {
+                0 => first = Some(begin(norm_in, &mut layer)),
+                _ => layer.push(Op::RmsNorm { x: Slot::X, w: norm_in, y: Slot::H, weight: nw, eps }),
+            }
+            layer.extend(mixer);
+            if let Some((post_attn, _)) = outs {
+                layer.push(Op::RmsNorm { x: Slot::O, w: post_attn, y: Slot::O, weight: nw, eps: post_eps });
+            }
+            layer.extend([Op::GatedResidual { alpha: ka, beta: aa }, Op::RmsNorm { x: Slot::X, w: post, y: Slot::H, weight: nw, eps }]);
+            layer.extend(feed(Slot::O));
+            if let Some((_, post_mlp)) = outs {
+                layer.push(Op::RmsNorm { x: Slot::O, w: post_mlp, y: Slot::O, weight: nw, eps: post_eps });
+            }
+            layer.push(Op::GatedResidual { alpha: kf, beta: af });
+            if l + 1 == layers {
+                let w = *final_at.insert(name(&mut small, d.final_norm.clone()));
+                layer.push(Op::RmsNorm { x: Slot::X, w, y: Slot::H, weight: nw, eps });
+            }
+            ops.push(layer);
+            (proj_w, q_w, att_w, inter_w) = (proj_w.max(stride), q_w.max(heads_w), att_w.max(out_w), inter_w.max(inter));
+            continue;
+        }
         if sandwich && !own_post {
             // (each block's output normed, then added; the add leaves the next block's input normed in H: the next layer's, or the final norm's on the last)
             let (post_attn, post_mlp) = (name(&mut small, one(ar, "norm_out")?), name(&mut small, one(fr, "norm_out")?));
@@ -848,7 +892,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         states,
         // (the sandwich residual's last add leaves the final norm's output in H, which the head reads)
         // (and LayerNorms' last one in H too, after the last layer's adds)
-        final_norm: ((!sandwich || own_post) && scaled.is_none() && !layer_norm).then_some((final_norm, Slot::D, plus1)),
+        final_norm: ((!sandwich || own_post) && scaled.is_none() && !mixed && !layer_norm).then_some((final_norm, Slot::D, plus1)),
         decoded: true,
         skinny: false,
         embed,
@@ -4713,6 +4757,47 @@ mod tests {
             );
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// A residual of two factors a block (`Residual::Mixed`, Beam's) on the dense lowering, in a model whose parts are each between two norms (Kolibri-1's
+    /// small one, its rule changed): each block's output normed in place, then the gated residual of the block's own two constants (`SmallForm::Const`,
+    /// a column each, read from no tensor), then the next block's norm of the residual into H; the final norm the last layer's last operation, so the
+    /// head adds nothing. One block of another rule is refused.
+    #[test]
+    fn a_residual_of_two_factors_a_block_lowers_to_the_gated_residual() {
+        use super::super::SmallForm::Const;
+        use crate::runtime::kinds::Residual;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/kolibri_tiny_manifest.json")).unwrap()).unwrap();
+        let mut kinds = crate::runtime::describe::describe(&serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap()).unwrap();
+        let factors = |i: usize| (((i as f32 - 1.0) / i as f32).sqrt(), (1.0 / i as f32).sqrt());
+        for (b, block) in kinds.desc.blocks.iter_mut().enumerate() {
+            let (keep, add) = factors(b + 2);
+            block.residual = Residual::Mixed { keep, add };
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(d.final_norm.is_none() && matches!(d.first, Op::RmsNorm { x: Slot::X, y: Slot::H, .. }));
+        let form = |i: usize| d.forms.iter().find(|f| f.0 == i).map(|f| f.1);
+        for (l, ops) in d.layers.iter().enumerate() {
+            let gated: Vec<(usize, usize, usize)> =
+                ops.iter().enumerate().filter_map(|(i, o)| if let Op::GatedResidual { alpha, beta } = o { Some((i, *alpha, *beta)) } else { None }).collect();
+            assert_eq!(gated.len(), 2, "layer {l}: {ops:?}");
+            for (j, &(i, alpha, beta)) in gated.iter().enumerate() {
+                let (keep, add) = factors(2 * l + j + 2);
+                assert!(matches!((form(alpha), form(beta)), (Some(Const(a, 512)), Some(Const(b, 512))) if a == keep && b == add), "layer {l} block {j}");
+                assert!((d.small[alpha].as_str(), d.small[beta].as_str()) == ("", ""), "layer {l}: the factors read no tensor");
+                assert!(matches!(ops[i - 1], Op::RmsNorm { x: Slot::O, y: Slot::O, .. }), "layer {l} block {j}: its output normed before the add");
+                // (then the next norm of the residual into H: the feed-forward's, the final one after the last layer, or the next layer's first operation)
+                let next = matches!(ops.get(i + 1), Some(Op::RmsNorm { x: Slot::X, y: Slot::H, .. }));
+                assert_eq!(next, j == 0 || l + 1 == d.layers.len(), "layer {l} block {j}");
+                assert!(l == 0 || matches!(ops[0], Op::RmsNorm { x: Slot::X, y: Slot::H, .. }), "layer {l}");
+            }
+            assert!(!ops.iter().any(|o| matches!(o, Op::AddNorm { .. } | Op::NormAdd { .. } | Op::Add { .. })), "layer {l}");
+            assert_eq!(matches!(ops.last(), Some(Op::RmsNorm { x: Slot::X, y: Slot::H, .. })), l + 1 == d.layers.len(), "layer {l}");
+        }
+        kinds.desc.blocks[3].residual = Residual::Add;
+        assert!(dense(&kinds, vec![2], 4096).is_err());
     }
 
     /// A.X-K2's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the lowering
