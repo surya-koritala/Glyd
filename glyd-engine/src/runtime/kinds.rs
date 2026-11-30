@@ -827,6 +827,10 @@ pub enum RouterScore {
     Sigmoid,
     /// sqrt(softplus(x)) (DeepSeek-V4)
     SqrtSoftplus,
+    /// The top k of the raw logits chosen, each chosen expert's weight the softmax over those k logits alone (Cohere2 MoE's `expert_selection_fn`
+    /// "softmax": `torch.topk` of the logits, then `softmax` of the k). The softmax over every expert divided by the chosen ones' sum is the same function,
+    /// rounded otherwise. No choice bias; `renorm` divides the weights, which sum to 1 already, by their sum again.
+    SoftmaxChosen,
 }
 
 /// How a MoE layer picks a token's experts and weighs them. Roles `router` [experts, hidden] ([routers experts, hidden] with several routers, each
@@ -906,7 +910,7 @@ pub struct Latent {
 /// A mixture of experts. Roles: the router's; `experts_gate_up` [experts, 2 inter, in] (or `experts_up` [experts, inter, in] when the
 /// expert MLP is not gated), `experts_down` [experts, out, inter]; the shared expert's `shared_*`; with `shared_gate`, `shared_router`
 /// [1, hidden] (the shared output times sigmoid of it: Qwen3.5/3.8 MoE, Ibis).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Moe {
     pub router: Router,
     pub experts: usize,
@@ -914,6 +918,23 @@ pub struct Moe {
     pub shared: Option<Mlp>,
     pub shared_gate: bool,
     pub latent: Option<Latent>,
+    /// The routed experts' sum and the shared expert's output averaged, (routed + shared) / 2, where they are otherwise added (Cohere2 MoE's
+    /// `shared_expert_combination_strategy` "average"). Only with a shared expert.
+    pub shared_average: bool,
+}
+
+/// The derived form, with `shared_average` said only where it is set: the other blocks of experts' descriptions read as they did before the field (the
+/// digests of tests/fixtures/descriptions.json are of this text).
+impl std::fmt::Debug for Moe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("Moe");
+        s.field("router", &self.router).field("experts", &self.experts).field("expert", &self.expert).field("shared", &self.shared);
+        s.field("shared_gate", &self.shared_gate).field("latent", &self.latent);
+        if self.shared_average {
+            s.field("shared_average", &self.shared_average);
+        }
+        s.finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

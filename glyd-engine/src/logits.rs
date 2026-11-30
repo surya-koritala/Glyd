@@ -7021,6 +7021,7 @@ mod tests {
             expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
             shared: None,
             shared_gate: false,
+            shared_average: false,
             latent: None,
         };
         // (a router of 2 experts on inputs of 2: the logits are the input's two values)

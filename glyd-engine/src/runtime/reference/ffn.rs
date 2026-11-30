@@ -130,6 +130,9 @@ pub fn route_scaled(
             RouterScore::Softmax => softmax(&mut t),
             RouterScore::Sigmoid => t.iter_mut().for_each(|v| *v = sigmoid(*v)),
             RouterScore::SqrtSoftplus => t.iter_mut().for_each(|v| *v = softplus(*v).sqrt()),
+            // (the raw logits rank the experts; the chosen ones' softmax weighs them, below)
+            RouterScore::SoftmaxChosen if routers == 1 && choice_bias.is_none() && hash.is_none() => {}
+            RouterScore::SoftmaxChosen => return err("a softmax over the chosen logits with several routers, a choice bias or hash routing"),
         }
         s.iter_mut().zip(&t).for_each(|(a, b)| *a += b);
     }
@@ -174,6 +177,18 @@ pub fn route_scaled(
             ids.sort_by(|&a, &b| rank[b].total_cmp(&rank[a]).then(a.cmp(&b)));
         }
     }
+    // (a softmax over the chosen logits alone: each chosen expert's score exp(l - the largest of them), which the sum below divides)
+    let s = match r.score {
+        RouterScore::SoftmaxChosen => {
+            let top = ids.iter().map(|&e| s[e]).fold(f32::NEG_INFINITY, f32::max);
+            let mut e = vec![0f32; n];
+            ids.iter().for_each(|&i| e[i] = (s[i] - top).exp());
+            let z: f32 = ids.iter().map(|&i| e[i]).sum();
+            ids.iter().for_each(|&i| e[i] /= z);
+            e
+        }
+        _ => s,
+    };
     let sum: f32 = ids.iter().map(|&e| s[e]).sum();
     let w = ids.iter().map(|&e| if r.renorm { s[e] / (sum + 1e-20) } else { s[e] } * r.scale * expert_scale.map_or(1.0, |x| x[e])).collect();
     Ok(Routed { ids, w, own, gap, rank })
@@ -267,6 +282,12 @@ pub fn moe_taking(m: &Moe, p: &Params, x: &[f32], token: u32, take: Option<&[usi
             so.iter_mut().for_each(|v| *v *= g);
         }
         y.iter_mut().zip(&so).for_each(|(a, &b)| *a += b);
+        // (averaged: (routed + shared) / 2, the sum halved)
+        if m.shared_average {
+            y.iter_mut().for_each(|a| *a /= 2.0);
+        }
+    } else if m.shared_average {
+        return err("a shared expert averaged with the routed sum, where the block has none");
     }
     Ok((y, c))
 }
@@ -358,6 +379,7 @@ mod tests {
             expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
             shared: None,
             shared_gate: false,
+            shared_average: false,
             latent: None,
         };
         let mut p = Params::new();
@@ -387,6 +409,62 @@ mod tests {
         q = p.clone();
         q.put("router", &[ne, d], fill("two.router", ne * d, -1.0, 1.0));
         assert!(moe_taking(&m, &q, &x, 0, None).is_err());
+    }
+
+    /// A softmax over the chosen logits alone (`RouterScore::SoftmaxChosen`, Cohere2 MoE's): the top k of the raw logits, weighed by exp(l - the largest)
+    /// over the chosen ones' sum, by hand; the softmax over every expert renormalised over the chosen is the same weights within f32's rounding, and not
+    /// renormalised is another function; the margin is of the raw logits. A choice bias, hash routing or two routers are refused.
+    #[test]
+    fn a_softmax_over_the_chosen_logits_alone() {
+        let l = [0.5f32, 2.0, -1.0, 1.25, 1.0];
+        let chosen = Router { renorm: false, ..r(RouterScore::SoftmaxChosen, 3) };
+        let got = route_taking(&chosen, &l, None, None, None).unwrap();
+        assert_eq!(got.ids, [1, 3, 4]);
+        let e = [0.0f32, -0.75, -1.0].map(|x| x.lexp());
+        let z: f32 = e.iter().sum();
+        assert_eq!(got.w, e.iter().map(|v| v / z).collect::<Vec<_>>());
+        let again = route_taking(&r(RouterScore::SoftmaxChosen, 3), &l, None, None, None).unwrap();
+        assert!(again.w.iter().zip(&got.w).all(|(a, b)| (a - b).abs() < 1e-6) && (got.w.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        let all = route_taking(&r(RouterScore::Softmax, 3), &l, None, None, None).unwrap();
+        assert!(all.ids == got.ids && all.w.iter().zip(&got.w).all(|(a, b)| (a - b).abs() < 1e-6));
+        let raw = route_taking(&Router { renorm: false, ..r(RouterScore::Softmax, 3) }, &l, None, None, None).unwrap();
+        assert!(raw.w.iter().zip(&got.w).all(|(a, b)| a < b));
+        assert_eq!((got.rank, got.gap), (l.to_vec(), margin(&l, 3)));
+        assert!(route(&r(RouterScore::SoftmaxChosen, 1), &l, Some(&[0.0; 5]), None).is_err());
+        assert!(route(&Router { hash: true, ..r(RouterScore::SoftmaxChosen, 1) }, &l, None, Some(&[0.0])).is_err());
+        assert!(route(&Router { routers: 2, ..r(RouterScore::SoftmaxChosen, 1) }, &[l, l].concat(), None, None).is_err());
+    }
+
+    /// A shared expert averaged with the routed sum (`Moe::shared_average`, Cohere2 MoE's "average"): the block's output is (routed + shared) / 2, half the
+    /// block that adds them; said in the description's text only where set, and refused where the block has no shared expert.
+    #[test]
+    fn a_shared_expert_averaged_with_the_routed_sum() {
+        use crate::runtime::reference::testing::fill;
+        let (d, inter, ne) = (6, 4, 4);
+        let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+        let sum = Moe {
+            router: r(RouterScore::SoftmaxChosen, 2),
+            experts: ne,
+            expert: silu,
+            shared: Some(silu),
+            shared_gate: false,
+            shared_average: false,
+            latent: None,
+        };
+        let avg = Moe { shared_average: true, ..sum.clone() };
+        let mut p = Params::new();
+        p.put("router", &[ne, d], fill("avg.router", ne * d, -1.0, 1.0));
+        p.put("experts_gate_up", &[ne, 2 * inter, d], fill("avg.gu", ne * 2 * inter * d, -0.5, 0.5));
+        p.put("experts_down", &[ne, d, inter], fill("avg.down", ne * d * inter, -0.5, 0.5));
+        for (role, shape) in [("shared_gate", [inter, d]), ("shared_up", [inter, d]), ("shared_down", [d, inter])] {
+            p.put(role, &shape, fill(&format!("avg.{role}"), shape[0] * shape[1], -0.5, 0.5));
+        }
+        let x = fill("avg.x", d, -1.0, 1.0);
+        let (added, _) = moe_taking(&sum, &p, &x, 0, None).unwrap();
+        let (averaged, _) = moe_taking(&avg, &p, &x, 0, None).unwrap();
+        assert_eq!(averaged, added.iter().map(|v| v / 2.0).collect::<Vec<_>>());
+        assert!(!format!("{sum:?}").contains("shared_average") && format!("{avg:?}").ends_with("shared_average: true }"));
+        assert!(moe_taking(&Moe { shared: None, ..avg }, &p, &x, 0, None).is_err());
     }
 
     #[test]

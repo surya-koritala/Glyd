@@ -1078,6 +1078,7 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         expert: gated(act),
         shared: None,
         shared_gate: false,
+        shared_average: false,
         latent: None,
     };
     let window = k.opt_usize("sliding_window")?.unwrap_or(f.window);
@@ -1275,6 +1276,7 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
         expert: gated(act),
         shared: Some(gated(act)),
         shared_gate: false,
+        shared_average: false,
         latent: None,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
@@ -1810,6 +1812,7 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
         expert: gated(Act::Silu),
         shared: None,
         shared_gate: false,
+        shared_average: false,
         latent: None,
     };
     k.raw("quantization_config");
@@ -2310,6 +2313,7 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
         expert: mlp,
         shared: (n_shared > 0).then_some(mlp),
         shared_gate: false,
+        shared_average: false,
         latent: None,
     };
     k.raw("quantization_config");
@@ -2498,6 +2502,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             expert: gated(act),
             shared: shared.then(|| gated(act)),
             shared_gate: shared,
+            shared_average: false,
             latent: None,
         })
     } else {
@@ -2711,6 +2716,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         expert: gated(act),
         shared: (shared_inter > 0).then(|| gated(act)),
         shared_gate: shared_inter > 0,
+        shared_average: false,
         latent: None,
     };
     let (hc, rank) = (k.opt_usize("hc_count")?.unwrap_or(4), k.opt_usize("hc_lowrank")?.unwrap_or(320));
@@ -3517,6 +3523,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
         expert: mlp,
         shared: (k.opt_usize("n_shared_experts")?.unwrap_or(0) > 0).then_some(mlp),
         shared_gate: false,
+        shared_average: false,
         latent: None,
     };
     let shared_inter = moe_inter * k.opt_usize("n_shared_experts")?.unwrap_or(0);
@@ -3934,6 +3941,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         expert: mlp,
         shared: shared.then_some(mlp),
         shared_gate: false,
+        shared_average: false,
         latent: Some(Latent { dim: lat, norm_in: None, expert_norm: None, norm_out: Some(twice(eps)) }),
     };
     let group = k.usize("attn_res_block_size")?;
@@ -4406,6 +4414,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
                 expert: silu(limit(&expert_limits)),
                 shared: Some(silu(limit(&shared_limits))),
                 shared_gate: false,
+                shared_average: false,
                 latent: None,
             })
         } else {
@@ -4808,7 +4817,7 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
                     ("shared_down", vec![d, shared_inter]),
                 ],
             );
-            Ffn::Moe(Moe { router: router.clone(), experts: ne, expert: silu, shared: Some(silu), shared_gate: false, latent: None })
+            Ffn::Moe(Moe { router: router.clone(), experts: ne, expert: silu, shared: Some(silu), shared_gate: false, latent: None, shared_average: false })
         } else {
             fr.extend(names::roles(part::MISTRAL_MLP, &p, 0, all));
             shape_roles(&mut shapes, &fr, &[("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
@@ -4914,6 +4923,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
         shared: None,
         shared_gate: false,
+        shared_average: false,
         latent: Some(Latent {
             dim: lat,
             norm_in: Some(Norm::rms_plus_one(eps)),
@@ -5328,6 +5338,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
             expert: mlp,
             shared: Some(mlp),
             shared_gate: false,
+            shared_average: false,
             latent: None,
         };
         moe_template = Some(moe.clone());
@@ -5720,6 +5731,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
             expert: mlp,
             shared: Some(mlp),
             shared_gate: false,
+            shared_average: false,
             latent: None,
         };
         moe_template = Some(moe.clone());
@@ -6154,6 +6166,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         expert: situ,
         shared: Some(situ),
         shared_gate: false,
+        shared_average: false,
         latent: Some(Latent { dim: latent, norm_in: None, expert_norm: None, norm_out: Some(norm) }),
     };
     // each block's roles, and every tensor's shape as the checkpoint stores it
@@ -6833,6 +6846,7 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
         expert: Mlp { clamp: limit.map(|l| Clamp::Gate(l as f32)), ..dense_mlp },
         shared: (shared > 0).then_some(dense_mlp),
         shared_gate: false,
+        shared_average: false,
         latent: latent.map(|dim| Latent { dim, norm_in: None, expert_norm: None, norm_out: None }),
     };
     // each block's roles, and every tensor's shape as the checkpoint stores it (the compressed vocabulary's length is the checkpoint's own: no shape)
@@ -7121,6 +7135,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             expert: mlp,
             shared: Some(mlp),
             shared_gate: false,
+            shared_average: false,
             latent: k.opt_usize("moe_latent_size")?.filter(|&l| l > 0).map(|dim| Latent { dim, norm_in: None, expert_norm: None, norm_out: None }),
         })
     } else {

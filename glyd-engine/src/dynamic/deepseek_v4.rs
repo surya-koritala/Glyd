@@ -673,7 +673,7 @@ fn experts(x: &ExpertsAt, ml: &MoeLoad, d: usize, pack: PackFn, dense: DenseFn) 
         None
     };
     let shared = match &shared8 {
-        Some(_) => Shared { inter: i, up: PackBuf::shape_only(2 * i, d)?, down: PackBuf::shape_only(d, i)?, gate: None, act: None },
+        Some(_) => Shared { inter: i, up: PackBuf::shape_only(2 * i, d)?, down: PackBuf::shape_only(d, i)?, gate: None, act: None, scale: 1.0 },
         None => {
             let su = [dense(&sg, 0, i)?, dense(&su, 0, i)?].concat();
             let packed = |w: &[u16], rows: usize, cols: usize, name: &str| -> Result<PackBuf> {
@@ -688,6 +688,7 @@ fn experts(x: &ExpertsAt, ml: &MoeLoad, d: usize, pack: PackFn, dense: DenseFn) 
                 down: packed(&dense(&sd, 0, d)?, d, i, sd.trim_end_matches(".weight"))?,
                 gate: None,
                 act: None,
+                scale: 1.0,
             }
         }
     };
