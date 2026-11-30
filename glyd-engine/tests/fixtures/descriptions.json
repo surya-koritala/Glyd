@@ -191,6 +191,14 @@
     "plan": "d3757f57a63ea8bf",
     "family": "Layers"
   },
+  "headers/Beam-1.0-501B-A23B.json": {
+    "blocks": 104,
+    "tensors": 38366,
+    "kinds": "5611c24bee4d6ddf",
+    "weights": "f4acb3595c1a994f",
+    "plan": "734633de4db01699",
+    "family": "Layers"
+  },
   "headers/Cosmos3-Edge.json": {
     "blocks": 56,
     "tensors": 227,

@@ -372,6 +372,7 @@ mod tests {
             "North-Micro-Vision-Instruct.json",
             "Kolibri-1.json",
             "A.X-K2.json",
+            "Beam-1.0-501B-A23B.json",
         ] {
             let (config, table) = record(name);
             let r = inspect(&config, &table).unwrap();

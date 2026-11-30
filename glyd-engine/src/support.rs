@@ -92,6 +92,9 @@ pub enum Family {
     /// Apertus 1.5 is one, by its wrapper's model type (`apertus1p5`), its text model alone: Llama-style attention with its queries and keys normed and an
     /// MLP of no gate whose activation is the xIELU, its four numbers each layer's own (`Op::Xielu`); its head holds the text's rows of the vocabulary alone
     /// (a token past them, an image's or an audio's code, is refused), and its image and audio tokenizers are not read.
+    /// Beam is one: sliding layers with the rotary and full layers with none, whose queries are scaled by their position; the attention's output gated
+    /// a channel with a bias a head; each part between two norms and added by a residual of two factors of its depth; experts in groups with no shared
+    /// expert, and a soft-capped head. Its routers, fp32 as released, are held as bf16.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
@@ -756,6 +759,11 @@ mod tests {
         let text = kolibri.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "k").unwrap(), Family::Layers);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Kolibri-1", "Kolibri-1", l).is_ok()));
+        // (Beam by its model type: a family of described layers too)
+        let beam: Value = json::parse(&fixture("headers/Beam-1.0-501B-A23B.json")).unwrap();
+        let text = beam.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "b").unwrap(), Family::Layers);
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "reflection/Beam-1.0-501B-A23B", "Beam-1.0-501B-A23B", l).is_ok()));
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();
         assert!(
