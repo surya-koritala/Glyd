@@ -6699,6 +6699,56 @@ mod tests {
         }
     }
 
+    /// Kolibri-1 as released (#555), by its recorded header: a family of the described layers, its products and experts FP8 with fp32 scales a block of 128
+    /// (78.8 GB of files), which the loader dequantises to bf16 and packs at the level. Sized from its description as the bf16 model it makes, 156.2 GB:
+    /// penguin 105.5 GB, kestrel 63.8, linnet 54.1, wren 44.3; its 50 layers on the dense engine, every one 384 experts of which a token takes 6 (by the
+    /// logits plus the choice bias), a ring a layer (its 10 layers over the whole context a token's 20,480 bytes, its 40 windowed ones a sequence's). `fit`
+    /// plans it where a level's weights have room: on an A100 of 80 GB and an H100 at kestrel with every expert on the GPU; on an RTX 4090 and an RTX 4080
+    /// SUPER at linnet, its experts in the computer's memory with places of them on the GPU; an L4 and a laptop's RTX 4060 (the machines' 14 and 24 GiB of
+    /// memory free) none.
+    #[test]
+    fn kolibri_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "Kolibri-1";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let sizes: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv =
+                    sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16), (Kind::Qwen3, "described layers", 0, None, 156_206_187_520), "{l:?}");
+                assert_eq!(lv.layers.as_ref().unwrap().low.layers.len(), 50, "{l:?}");
+                let c = lv.experts.as_ref().unwrap().as_ref().unwrap_or_else(|m| panic!("its experts at {l:?}: {m}"));
+                assert_eq!((c.experts, c.top_k, c.moe.iter().filter(|x| **x).count()), (384, 6, 50), "{l:?}");
+                assert!(lv.per[0] == 10 * 2 * 4 * 128 * 2 && lv.rings[0] > 0, "{l:?}: {:?} {:?}", lv.per, lv.rings);
+                lv.weights
+            })
+            .collect();
+        assert_eq!((released, sizes), (78_827_029_120, vec![105_471_493_120, 63_810_492_070, 54_053_820_070, 44_297_148_070]));
+        let dir = model_dir("described", name, &text);
+        for (machine, want, in_ram) in [
+            ("a100-80g", Some("kestrel"), false),
+            ("h100", Some("kestrel"), false),
+            ("rtx4090", Some("linnet"), true),
+            ("rtx4080s", Some("linnet"), true),
+            ("l4", None, false),
+            ("rtx4060-laptop", None, false),
+        ] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
+            assert_eq!(p.map(|p| (p.level, p.kind, p.spread.is_none(), p.experts.is_some())), want.map(|w| (w, Kind::Qwen3, true, in_ram)), "{machine}: {p:?}");
+            if let Some(x) = p.and_then(|p| p.experts.as_ref()) {
+                assert_eq!((x.layers, x.experts), (50, 384), "{machine}: {p:?}");
+            }
+            if want.is_none() {
+                assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+            }
+        }
+    }
+
     /// Both formats of the keys and values are lossless, so a plan takes the 12-bit pages GLYD_KV=lossless asks for only where they reserve no more than bf16
     /// (`sizing::one_gpu_pages`). One user at gemma-4-12B's whole context (262,144 tokens) reserves more in them than in bf16 (their worst case beside the tokens:
     /// a raw slab for every page of the sequence and the rows a pass unpacks): on an L4 and an RTX 4080 SUPER the plan is bf16's, its level bf16's (penguin on

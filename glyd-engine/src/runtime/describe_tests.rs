@@ -5638,3 +5638,80 @@ fn cosmos3_edge_reads_its_config_as_the_releases_code_does() {
     other["text_config"]["model_type"] = "qwen3".into();
     refused(other, "where its text_config is a cosmos3_edge_text model");
 }
+
+/// Kolibri-1 as released (its recorded header): 50 layers of 2,560, each an attention and a block of experts between two norms; the attention 48 query heads
+/// over 4 of 128 with normed queries and keys, its sliding layers (four of every five) windowed to 513 positions with the rotary and every fifth over the
+/// whole context with none; 384 experts of 512, 6 a token by the logits plus the choice bias, weighed by their sigmoid scores and not divided by their sum,
+/// beside a shared expert of 512 added in full; the products and experts FP8 with their block scales, the routers, norms, embedding and head bf16. Every
+/// tensor of the checkpoint is read at its shape.
+#[test]
+fn kolibri1_describes_its_release() {
+    use super::kinds::{Body, Ffn, Mixer, Norm, Rope};
+    let h = fixture("headers/Kolibri-1.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.fp8_block), (100, false, 2560, 128_000, Some(128)));
+    let n = Norm::rms(1e-6);
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        assert!(b.norm_in == n && b.norm_out == Some(n), "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => {
+                let sliding = (i / 2 + 1) % 5 != 0;
+                assert_eq!((a.heads, a.kv_heads, a.head_dim, a.sinks, a.window), (48, 4, 128, false, sliding.then_some(513)), "block {i}");
+                assert_eq!((a.q_norm, a.k_norm, a.rope.clone()), (Some(n), Some(n), sliding.then(|| Rope::plain(10_000.0, 128))), "block {i}");
+            }
+            Body::Ffn(Ffn::Moe(m)) => {
+                let r = &m.router;
+                assert_eq!(
+                    (m.experts, r.top_k, r.bias, r.bias_on_logits, r.renorm, r.scale, m.shared.is_some(), m.shared_gate),
+                    (384, 6, true, true, false, 1.0, true, false)
+                );
+            }
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names().iter().filter(|n| !n.ends_with("_scale_inv")) {
+        let r = table.rows.iter().find(|r| &r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(d.names().len(), have.len());
+    // (FP8 with its scales: the attention's four products, each expert's three and the shared expert's three; the router is bf16)
+    assert_eq!(d.scales.len(), 50 * (4 + 384 * 3 + 3));
+    assert!(d.scales.contains_key("model.layers.7.mlp.experts.300.up_proj.weight") && !d.scales.contains_key("model.layers.7.mlp.gate.weight"));
+    assert_eq!(d.blocks[1].iter().find(|(r, _)| r == "choice_bias").map(|(_, s)| s.names()), Some(vec!["model.layers.0.moe.router.expert_bias".to_string()]));
+}
+
+/// The Kolibri-1 builder reads a config as transformers' class does: unsaid, layer i is full where i + 1 is a multiple of 5, the window 513, the choice not
+/// renormalised; a null window leaves every layer over the whole context with the rotary; what it does not take is refused in words that name it.
+#[test]
+fn kolibri1_reads_its_config_as_the_class_does() {
+    use super::kinds::{Body, Ffn, Mixer};
+    let tiny = |keys: serde_json::Value| {
+        let mut c = serde_json::json!({"architectures": ["Kolibri1ForCausalLM"], "model_type": "kolibri1", "hidden_size": 512, "num_hidden_layers": 10,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 128, "vocab_size": 64, "num_experts": 8, "num_experts_per_tok": 2,
+            "moe_intermediate_size": 128, "shared_expert_intermediate_size": 256, "rope_theta": 10000.0});
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        c
+    };
+    let attn = |d: &super::describe::Described| -> Vec<(Option<usize>, bool)> {
+        d.desc.blocks.iter().filter_map(|b| if let Body::Mixer(Mixer::Attention(a)) = &b.body { Some((a.window, a.rope.is_some())) } else { None }).collect()
+    };
+    let d = describe(&tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    let want: Vec<(Option<usize>, bool)> = (0..10).map(|l| if (l + 1) % 5 == 0 { (None, false) } else { (Some(513), true) }).collect();
+    assert_eq!(attn(&d), want);
+    assert!(matches!(&d.desc.blocks[1].body, Body::Ffn(Ffn::Moe(m)) if !m.router.renorm && m.router.bias_on_logits) && d.scales.is_empty());
+    let none = describe(&tiny(serde_json::json!({"sliding_window": null, "layer_types": vec!["full_attention"; 10]}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(attn(&none), vec![(None, true); 10]);
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(tiny(serde_json::json!({"sliding_window": null})), "sliding_window is null");
+    refused(tiny(serde_json::json!({"attention_bias": true})), "attention_bias = true is not supported");
+    refused(tiny(serde_json::json!({"head_dtype": "bfloat16"})), "head_dtype");
+    refused(tiny(serde_json::json!({"layer_types": vec!["chunked_attention"; 10]})), "layer_types[0]");
+    refused(tiny(serde_json::json!({"zz": 1})), "config key zz is not understood");
+}

@@ -77,7 +77,9 @@ pub enum Family {
     /// Cosmos3-Edge is one, by its wrapper's model type (`cosmos3_edge`), its text model alone: an MLP of relu(x)^2 with no gate and the M-RoPE of a text,
     /// the plain rotary at a token's one position (a prompt with an image is refused: no tower is described); its checkpoint is in the shards its root
     /// index names in folders of the repo, which the reader follows and of which a download takes those holding a tensor the description reads. Its
-    /// SigLIP-2 vision encoder and its diffusion generator are left by name.
+    /// SigLIP-2 vision encoder and its diffusion generator are left by name. Kolibri-1 is one: Qwen3-style attention windowed with the rotary or over the
+    /// whole context with none, each part between two norms, and experts chosen by their logits plus a choice bias and weighed by their sigmoid scores,
+    /// beside a shared expert added in full; as released its products and experts are FP8 with fp32 scales a block, dequantised to bf16 as they are read.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
@@ -737,6 +739,11 @@ mod tests {
         let text = cosmos.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "c").unwrap(), Family::Layers);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "nvidia/Cosmos3-Edge", "Cosmos3-Edge", l).is_ok()));
+        // (Kolibri-1 by its model type, its products FP8 as released: a family of described layers too)
+        let kolibri: Value = json::parse(&fixture("headers/Kolibri-1.json")).unwrap();
+        let text = kolibri.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "k").unwrap(), Family::Layers);
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Kolibri-1", "Kolibri-1", l).is_ok()));
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();
         assert!(

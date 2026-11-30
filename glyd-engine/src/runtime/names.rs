@@ -281,6 +281,32 @@ pub mod part {
     // ---- Flint: Qwen3-MoE's names, the attention's learned sink a head under the release's name
     pub const FLINT_SINKS: Roles = &[("sinks", "self_attn.softmax_offset")];
 
+    // ---- Kolibri-1: Qwen3-style attention and DeepSeek-V3's block of experts, each between two norms, under the release's names (transformers renames the
+    // norms after each part `post_self_attn_layernorm` and `post_mlp_layernorm`, and the choice bias `mlp.gate.e_score_correction_bias`, as it loads them)
+    /// Attention with normed queries and keys, its norm after it `post_attn_norm`.
+    pub const KOLIBRI_ATTN: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("o", "self_attn.o_proj.weight"),
+        ("q_norm", "self_attn.q_norm.weight"),
+        ("k_norm", "self_attn.k_norm.weight"),
+        ("norm_out", "post_attn_norm.weight"),
+    ];
+    /// Sigmoid-routed experts with the choice bias (`moe.router.expert_bias`, added to the logits) and a shared expert, its norm after it `post_ffn_norm`.
+    pub const KOLIBRI_MOE: Roles = &[
+        ("norm_in", "post_attention_layernorm.weight"),
+        ("router", "mlp.gate.weight"),
+        ("choice_bias", "moe.router.expert_bias"),
+        ("experts_gate_up", "mlp.experts.{E}.gate_proj.weight|mlp.experts.{E}.up_proj.weight"),
+        ("experts_down", "mlp.experts.{E}.down_proj.weight"),
+        ("shared_gate", "mlp.shared_experts.gate_proj.weight"),
+        ("shared_up", "mlp.shared_experts.up_proj.weight"),
+        ("shared_down", "mlp.shared_experts.down_proj.weight"),
+        ("norm_out", "post_ffn_norm.weight"),
+    ];
+
     // ---- MiMo V2: the query, key and value products one matrix, a sink a head where a layer sort has them, a tensor an expert's matrix
     /// Attention with its three products fused (`attention_projection_layout` "fused_qkv"): `qkv` is cut into the kind's `q`, `k` and `v` by the builder
     /// (`describe::mimo_v2`: the matrix holds them a shard at a time, not q then k then v).

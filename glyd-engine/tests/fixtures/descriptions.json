@@ -255,6 +255,14 @@
     "plan": "68b0d4fcd7227af7",
     "family": "Kimi"
   },
+  "headers/Kolibri-1.json": {
+    "blocks": 100,
+    "tensors": 116303,
+    "kinds": "288638c3f37e02f3",
+    "weights": "57e78fde90eb3332",
+    "plan": "e573993f87371fd6",
+    "family": "Layers"
+  },
   "headers/LFM3-1.7B.json": {
     "blocks": 48,
     "tensors": 286,

@@ -521,7 +521,7 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 /// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, Muse Glimmer's `muse_glimmer`, and Cosmos3-Edge's `cosmos3_edge`,
 /// whose checkpoint is the release's unified one).
 pub const LAYERS: &[&str] =
-    &["domynedge", "granite_swa", "mellum", "aion_instruct", "lfm3", "mimo_v2", "minimax_m3_vl", "muse_glimmer", "flint", "cosmos3_edge"];
+    &["domynedge", "granite_swa", "mellum", "aion_instruct", "lfm3", "mimo_v2", "minimax_m3_vl", "muse_glimmer", "flint", "cosmos3_edge", "kolibri1"];
 
 /// The description of the model whose `config.json` is `cfg`.
 pub fn describe(cfg: &Value) -> Result<Described> {
@@ -630,6 +630,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "aion_instruct" => layer_typed(tc, prefix, mt, tied_top, &AION),
         "lfm3" => lfm3(tc, prefix, mt, tied_top),
         "flint" => flint(tc, prefix, mt, tied_top),
+        "kolibri1" => kolibri1(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "mimo_v2" => mimo_v2(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "glm_moe_dsa" | "glm5_next_text" | "glm5_next" => glm(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
@@ -1364,6 +1365,177 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
         shapes.insert(h.clone(), vec![vocab, d]);
     }
     out.shapes = shapes;
+    Ok(out)
+}
+
+/// Kolibri-1 (`kolibri1`, Kolibri1ForCausalLM): EXAONE-4's attention and DeepSeek-V3's block of experts, each part between two norms (GLM-4's sandwich:
+/// `x + norm_after(part(norm_before(x)))`), every layer a mixture of experts.
+///  - the attention's queries and keys are normed a head, each norm with a weight, before the rotation; the scores scaled by 1 / sqrt(head_dim);
+///    `layer_types` says a layer "sliding_attention" (its query sees `sliding_window` positions, its own among them, and turns by the rotary) or
+///    "full_attention" (over the whole context with no positions); unsaid, layer i is full where i + 1 is a multiple of 5. A `sliding_window` of null
+///    leaves every layer over the whole context, turning by the rotary (the class's reading); `use_sliding_window`, an earlier class's key the release
+///    still writes, selects nothing;
+///  - `num_experts` experts of `moe_intermediate_size` and a gated shared expert of `shared_expert_intermediate_size` added in full: the router's logits
+///    fp32 of its bf16 product, the best `num_experts_per_tok` of the logits plus the choice bias (`Router::bias_on_logits`: the bias on the logits, not
+///    on the scores), each weighed by the sigmoid of its logit and, with `norm_topk_prob` (false unsaid), divided by their sum; the experts' sum not
+///    scaled;
+///  - RMS norms with a weight at `rms_norm_eps`; no biases; a head of its own (`head_dtype` "float32": vLLM's head of fp32 logits, the description's).
+/// Stored formats: `quantization_config` FP8 E4M3 with fp32 scales a block of `weight_block_size` (`weight_scale_inv`) for every product but the modules of
+/// `modules_to_not_convert` (as released: the head and the routers). The defaults are transformers' configuration class's.
+fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, quant: Option<&Value>) -> Result<Described> {
+    let k = Keys::new(tc, mt);
+    let (d, layers, vocab) =
+        (k.opt_usize("hidden_size")?.unwrap_or(2560), k.opt_usize("num_hidden_layers")?.unwrap_or(50), k.opt_usize("vocab_size")?.unwrap_or(128_000));
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-6) as f32;
+    let tied = k.bool("tie_word_embeddings", tied_top.unwrap_or(false))?;
+    let (heads, kv) = (k.opt_usize("num_attention_heads")?.unwrap_or(48), k.opt_usize("num_key_value_heads")?.unwrap_or(4));
+    let hd = k.opt_usize("head_dim")?.unwrap_or(128);
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    k.expect("attention_bias", &Value::Bool(false))?;
+    let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
+    let (moe_inter, shared_inter) = (k.opt_usize("moe_intermediate_size")?.unwrap_or(512), k.opt_usize("shared_expert_intermediate_size")?.unwrap_or(512));
+    let (experts, top_k) = (k.opt_usize("num_experts")?.unwrap_or(384), k.opt_usize("num_experts_per_tok")?.unwrap_or(6));
+    let renorm = k.bool("norm_topk_prob", false)?;
+    // (null: no window, every layer over the whole context; unsaid: the class's 513)
+    let window = match k.m.get("sliding_window") {
+        Some(Value::Null) => k.raw("sliding_window").and(None),
+        _ => Some(k.opt_usize("sliding_window")?.unwrap_or(513)),
+    };
+    k.raw("use_sliding_window");
+    // (the release's own head: vLLM's logits in fp32 of the bf16 product, which the description's head is)
+    k.expect("head_dtype", &Value::from("float32"))?;
+    let sliding: Vec<bool> = match k.raw("layer_types") {
+        None => (0..layers).map(|l| (l + 1) % 5 != 0).collect(),
+        Some(_) => per_layer(&k, "layer_types", layers)?
+            .iter()
+            .enumerate()
+            .map(|(l, t)| match t.as_str() {
+                Some("full_attention") => Ok(false),
+                Some("sliding_attention") => Ok(true),
+                _ => err(format!("{mt}: layer_types[{l}] = {t} is not supported (full_attention or sliding_attention)")),
+            })
+            .collect::<Result<_>>()?,
+    };
+    if window.is_none() && sliding.iter().any(|s| *s) {
+        return err(format!("{mt}: sliding_window is null, where layer_types names sliding layers: the class refuses such a config"));
+    }
+    let rope = standard_rope_of(&k, hd, max_pos, None)?;
+    k.raw("quantization_config");
+    let fp8 = Fp8::parse(quant, mt)?;
+    let moe = Moe {
+        router: Router {
+            score: RouterScore::Sigmoid,
+            logit_scale: 1.0,
+            bias: true,
+            groups: None,
+            top_k,
+            renorm,
+            scale: 1.0,
+            hash: false,
+            routers: 1,
+            expert_scale: false,
+            bias_on_logits: true,
+        },
+        experts,
+        expert: gated(act),
+        shared: Some(gated(act)),
+        shared_gate: false,
+        latent: None,
+    };
+    let n = Norm::rms(eps);
+    let (mut blocks, mut roles, mut shapes, mut scales) = (Vec::new(), Vec::new(), BTreeMap::new(), BTreeMap::new());
+    for l in 0..layers {
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: window.filter(|_| sliding[l]),
+            sinks: false,
+            // (EXAONE-4's: no positions on a full layer where the model has sliding ones)
+            rope: (window.is_none() || sliding[l]).then(|| rope.clone()),
+            q_norm: Some(n),
+            k_norm: Some(n),
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+        };
+        let p = names::HF.layer(prefix, l);
+        let ar = names::roles(part::KOLIBRI_ATTN, &p, 0, all);
+        let (q, kvw) = (heads * hd, kv * hd);
+        shape_roles(
+            &mut shapes,
+            &ar,
+            &[
+                ("norm_in", vec![d]),
+                ("q", vec![q, d]),
+                ("k", vec![kvw, d]),
+                ("v", vec![kvw, d]),
+                ("o", vec![d, q]),
+                ("q_norm", vec![hd]),
+                ("k_norm", vec![hd]),
+                ("norm_out", vec![d]),
+            ],
+        );
+        let fr = names::roles(part::KOLIBRI_MOE, &p, experts, all);
+        shape_roles(
+            &mut shapes,
+            &fr,
+            &[
+                ("norm_in", vec![d]),
+                ("router", vec![experts, d]),
+                ("choice_bias", vec![experts]),
+                ("experts_gate_up", vec![moe_inter, d]),
+                ("experts_down", vec![d, moe_inter]),
+                ("shared_gate", vec![shared_inter, d]),
+                ("shared_up", vec![shared_inter, d]),
+                ("shared_down", vec![d, shared_inter]),
+                ("norm_out", vec![d]),
+            ],
+        );
+        // (the stored formats: each product FP8 with its block scales, but the modules the config leaves in bf16)
+        if let Some(f) = &fp8 {
+            for (role, src) in ar.iter().chain(&fr) {
+                let products = ["q", "k", "v", "o", "router", "shared_gate", "shared_up", "shared_down"];
+                match src {
+                    Source::Tensor(w) if products.contains(&role.as_str()) && f.holds(w) => {
+                        scales.insert(w.clone(), format!("{w}_scale_inv"));
+                    }
+                    Source::Experts(e) => scales.extend(e.iter().flatten().filter(|w| f.holds(w)).map(|w| (w.clone(), format!("{w}_scale_inv")))),
+                    _ => {}
+                }
+            }
+        }
+        blocks.push(Block { norm_in: n, body: Body::Mixer(Mixer::Attention(a)), norm_out: Some(n), residual: Residual::Add });
+        blocks.push(Block { norm_in: n, body: Body::Ffn(Ffn::Moe(moe.clone())), norm_out: Some(n), residual: Residual::Add });
+        roles.extend([ar, fr]);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: n,
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        mtp: Vec::new(),
+        vision: None,
+        rope: Some(rope),
+    };
+    let mut out = finish(&k, desc, &names::HF, prefix, roles, 0)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    (out.shapes, out.scales) = (shapes, scales);
+    out.fp8_block = fp8.map(|f| f.block);
     Ok(out)
 }
 
