@@ -7016,6 +7016,7 @@ mod tests {
                 hash: false,
                 routers: 1,
                 expert_scale: false,
+                bias_on_logits: false,
             },
             experts: 2,
             expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },

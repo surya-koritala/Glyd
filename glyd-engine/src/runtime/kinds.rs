@@ -832,7 +832,7 @@ pub struct Router {
     pub score: RouterScore,
     /// The logits' factor before the score (Muse: its output multiplier).
     pub logit_scale: f32,
-    /// A per-expert bias added to the scores for the choice only (sigmoid and sqrt-softplus routers).
+    /// A per-expert bias added to the scores for the choice only (sigmoid and sqrt-softplus routers); to the logits with `bias_on_logits`.
     pub bias: bool,
     /// (groups, groups kept): a group's score is the sum of its two best (biased) scores; experts of the other groups are not chosen.
     pub groups: Option<(usize, usize)>,
@@ -848,6 +848,11 @@ pub struct Router {
     /// A learned factor an expert (role `expert_scale`): each chosen expert's weight times its own, after the chosen scores are divided by their sum
     /// (ERNIE's `gate.routed_scaling_factor_param`, where the others' weights take the one `scale`).
     pub expert_scale: bool,
+    /// The choice bias (`bias`) added to the logits (times `logit_scale`) and not to the scores: the experts chosen are the `top_k` largest of logit +
+    /// bias, and each is weighed by its score of the logit alone (Kolibri-1's `e_score_correction_bias`: topk(logits + bias), then sigmoid of the chosen
+    /// logits). The scores' order is the logits' (a sigmoid's is), but the bias moves the two differently, so this is another choice. Only with `bias`, one
+    /// router and no groups.
+    pub bias_on_logits: bool,
 }
 
 impl Router {
@@ -855,6 +860,10 @@ impl Router {
     pub const ROUTERS_NOT_RUN: &'static str = "routers whose scores of the same experts add, which the executor does not run yet";
     /// The refusal of a learned scale an expert: the CPU reference computes it, the executor's routers weigh by one factor.
     pub const EXPERT_SCALE_NOT_RUN: &'static str = "a router's learned scale an expert, which the executor does not run yet";
+    /// The refusal of a choice bias on the logits beside a softmax or a sqrt-softplus score: the CPU reference computes it, the executor's selection adds
+    /// a bias on the logits beside sigmoid scores alone (kernels/moe.cu `MOE_LBIAS`).
+    pub const BIAS_ON_LOGITS_NOT_RUN: &'static str =
+        "a choice bias added to the router's logits beside scores that are not their sigmoid, which the executor does not run yet";
 
     /// The router as the executor's operations take one (one product's scores, one factor), or the refusal of the form they do not run, by its name.
     pub fn one_scored(&self) -> crate::ffi::Result<()> {
@@ -868,8 +877,8 @@ impl Router {
     }
 }
 
-/// The derived form, with `routers` said only where there are several and `expert_scale` only where it is set: the other routers' descriptions read as
-/// they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
+/// The derived form, with `routers` said only where there are several, and `expert_scale` and `bias_on_logits` only where they are set: the other routers'
+/// descriptions read as they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Router {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Router");
@@ -880,6 +889,9 @@ impl std::fmt::Debug for Router {
         }
         if self.expert_scale {
             s.field("expert_scale", &self.expert_scale);
+        }
+        if self.bias_on_logits {
+            s.field("bias_on_logits", &self.bias_on_logits);
         }
         s.finish()
     }

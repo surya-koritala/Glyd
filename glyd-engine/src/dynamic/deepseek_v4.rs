@@ -704,6 +704,7 @@ fn experts(x: &ExpertsAt, ml: &MoeLoad, d: usize, pack: PackFn, dense: DenseFn) 
             bf16_logits: false,
             groups: None,
             routers: 1,
+            bias_on_logits: false,
         },
         act,
     };

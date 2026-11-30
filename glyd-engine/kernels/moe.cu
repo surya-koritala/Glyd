@@ -9,6 +9,7 @@
 #define MOE_BF16 4     // the logits rounded to bf16 first (the gate is a bf16 Linear)
 #define MOE_SQRTSP 8   // the scores by sqrt(softplus) (DeepSeek-V4; softplus is the logit itself past 20, as torch's)
 #define MOE_TWO 16     // with MOE_SIGMOID: two routers' logits a token, [2 E], an expert's score sigmoid(l) + sigmoid(l') (ERNIE's)
+#define MOE_LBIAS 64   // with MOE_SIGMOID: the bias added to the logits for the choice, not to the scores: the k largest of l + bias, weighed by sigmoid(l) (Kolibri-1's)
 #define MOE_GROUPS_SHIFT 8  // the flags' bits 8 to 15: the experts' groups, the choice made inside the best of them (0: no groups); at most 32
 #define MOE_KEEP_SHIFT 16   // bits 16 to 23: the groups kept
 #define MOE_SILU 0     // moe_act's modes: silu(gate) up, gelu_tanh(gate) up, relu(x)^2 without a gate
@@ -81,7 +82,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_logits(const bf16* x, int 
 // scores (+ bias [E] where there is one: the bias picks, the score weighs; with softmax scores it is the expert cache's -1e30 for an expert a pack left out), largest first, equal ones by the smaller expert; their scores divided by their sum + 1e-20 (RENORM),
 // times escale[expert] (Gemma 4's per-expert scale) where there is one, times scale (routed_scaling_factor). ids [T, k] are int64, as glyd_gpu_moe_way reads them (-1: no expert, if k > E); wts [T, k] fp32.
 // With MOE_TWO the row holds two routers' logits [2 E] and an expert's score is the sum of its two sigmoids (ERNIE's two routers; the bias, the choice and
-// the weights as with one).
+// the weights as with one). With MOE_LBIAS an expert's choice score is its logit (rounded where MOE_BF16 rounds it) plus its bias, its weight its score.
 // k at most 32. With groups in the flags (MOE_GROUPS_SHIFT: G groups of E / G experts one after another, at most 32; MOE_KEEP_SHIFT: how many are kept) the
 // choice is made inside the best groups: a group's score is the sum of its two largest choice scores (the scores + bias), the groups of the largest sums are
 // kept (equal sums: the smaller group), and an expert of another group is never chosen (DeepSeek-V3's noaux_tc with n_group and topk_group, as Ling runs it);
@@ -108,6 +109,8 @@ __device__ __forceinline__ void moe_select_row(const float* row, const float* bi
         float l = lane + 32 * i < E ? row[lane + 32 * i] : -INFINITY;
         if (flags & MOE_BF16) l = b2f(f2b(l));
         s[i] = l;
+        // (MOE_LBIAS: the choice score is the logit plus the bias, made before the logit becomes its score)
+        c[i] = lane + 32 * i < E ? (bias ? l + bias[lane + 32 * i] : l) : -INFINITY;
         mx = fmaxf(mx, l);
     }
     if (flags & MOE_SQRTSP) {
@@ -134,8 +137,10 @@ __device__ __forceinline__ void moe_select_row(const float* row, const float* bi
 #pragma unroll
         for (int i = 0; i < N; i++) s[i] = lane + 32 * i < E ? s[i] / z : -INFINITY;
     }
+    if (!(flags & MOE_LBIAS)) {
 #pragma unroll
-    for (int i = 0; i < N; i++) c[i] = lane + 32 * i < E ? (bias ? s[i] + bias[lane + 32 * i] : s[i]) : -INFINITY;
+        for (int i = 0; i < N; i++) c[i] = lane + 32 * i < E ? (bias ? s[i] + bias[lane + 32 * i] : s[i]) : -INFINITY;
+    }
     const int ng = (flags >> MOE_GROUPS_SHIFT) & 0xff, keep = (flags >> MOE_KEEP_SHIFT) & 0xff;
     if (ng > 0) {
         // (the choice within the best groups: lane g keeps group g's score, the sum of the two largest choice scores of its experts g per .. g per + per - 1)
