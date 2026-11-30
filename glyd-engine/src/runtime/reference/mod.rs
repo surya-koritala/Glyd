@@ -598,6 +598,11 @@ fn roles(b: &Block) -> Vec<String> {
         "mix_u",
         "mix_v",
         "expert_scale",
+        // (a gated norm's two products, `NormKind::GatedRms`, of a block's norm before or after it)
+        "norm_in_gate_down",
+        "norm_in_gate_up",
+        "norm_out_gate_down",
+        "norm_out_gate_up",
     ];
     let mut r: Vec<String> = Vec::new();
     for p in prods {
@@ -1032,14 +1037,24 @@ impl RefLayer {
         match (&self.block.residual, &self.block.body) {
             (Residual::GatedStreams(_), _) => input.to_vec(),
             (_, Body::Ngram(_)) => norm_groups(&self.block.norm_in, input, self.p.opt("norm_in"), self.hidden),
-            _ => norm::norm(&self.block.norm_in, input, self.p.opt("norm_in"), self.p.opt("norm_in_bias")),
+            _ => self.gate_of("norm_in", &self.block.norm_in, norm::norm(&self.block.norm_in, input, self.p.opt("norm_in"), self.p.opt("norm_in_bias"))),
         }
+    }
+
+    /// A block's normed value `y` of its norm `n` (role `role`), times its gate where the norm is gated (`NormKind::GatedRms`: roles `{role}_gate_down` and
+    /// `{role}_gate_up`); as it is otherwise. A gate whose products are not given, or not of the norm's width, is a model the reference cannot run.
+    fn gate_of(&self, role: &str, n: &crate::runtime::kinds::Norm, y: Vec<f32>) -> Vec<f32> {
+        if n.kind != crate::runtime::kinds::NormKind::GatedRms {
+            return y;
+        }
+        let (down, up) = (format!("{role}_gate_down"), format!("{role}_gate_up"));
+        norm::gated(n, &y, |v| self.p.prod(&down, v), |v| self.p.prod(&up, v)).unwrap_or_else(|e| panic!("a gated norm {role}: {}", e.msg))
     }
 
     /// The block's post-norm of its body's output, where it has one.
     pub fn norm_out(&self, o: Vec<f32>) -> Vec<f32> {
         match self.block.norm_out {
-            Some(n) => norm::norm(&n, &o, self.p.opt("norm_out"), self.p.opt("norm_out_bias")),
+            Some(n) => self.gate_of("norm_out", &n, norm::norm(&n, &o, self.p.opt("norm_out"), self.p.opt("norm_out_bias"))),
             None => o,
         }
     }
@@ -1236,6 +1251,37 @@ mod tests {
             }
             assert_eq!(bits(matvec(&w, cols, &x)), want, "{rows} x {cols} (+{extra}) as matvec splits it");
         }
+    }
+
+    /// A block whose norms are gated (`NormKind::GatedRms`, A.X-K2's): its norm before it and after it each the RMS norm times the gate of its own two
+    /// products (`norm_in_gate_down`, `norm_in_gate_up`; `norm_out_*`), as `norm::gated` makes it; an ungated norm reads no such role.
+    #[test]
+    fn a_block_whose_norms_are_gated() {
+        use crate::runtime::kinds::{Mlp, NormKind};
+        use crate::runtime::reference::testing::fill;
+        let (d, rank) = (8, 2);
+        let g = Norm { kind: NormKind::GatedRms, ..Norm::rms(1e-6) };
+        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+        let mut p = Params::new();
+        for (role, shape) in [("norm_in", vec![d]), ("norm_out", vec![d]), ("gate", vec![4, d]), ("up", vec![4, d]), ("down", vec![d, 4])] {
+            let n = shape.iter().product();
+            p.put(role, &shape, fill(&format!("gated.{role}"), n, -1.0, 1.0));
+        }
+        for role in ["norm_in", "norm_out"] {
+            p.put(&format!("{role}_gate_down"), &[rank, d], fill(&format!("gated.{role}.down"), rank * d, -1.0, 1.0));
+            p.put(&format!("{role}_gate_up"), &[d, rank], fill(&format!("gated.{role}.up"), d * rank, -1.0, 1.0));
+        }
+        let l = RefLayer::new(Block { norm_in: g, body: Body::Ffn(Ffn::Mlp(mlp)), norm_out: Some(g), residual: Residual::Add }, d, p.clone());
+        let x = fill("gated.x", d, -2.0, 2.0);
+        let by_hand = |role: &str, v: &[f32]| {
+            let y = norm::norm(&g, v, p.opt(role), None);
+            norm::gated(&g, &y, |v| p.prod(&format!("{role}_gate_down"), v), |v| p.prod(&format!("{role}_gate_up"), v)).unwrap()
+        };
+        assert_eq!(l.norm_in(&x), by_hand("norm_in", &x));
+        assert_eq!(l.norm_out(x.clone()), by_hand("norm_out", &x));
+        assert_ne!(l.norm_in(&x), norm::norm(&g, &x, p.opt("norm_in"), None));
+        let plain = RefLayer::new(Block { norm_in: Norm::rms(1e-6), body: Body::Ffn(Ffn::Mlp(mlp)), norm_out: None, residual: Residual::Add }, d, p.clone());
+        assert_eq!(plain.norm_in(&x), norm::norm(&Norm::rms(1e-6), &x, p.opt("norm_in"), None));
     }
 
     /// A block built through the backend seam: two sequences interleaved in one flat batch give what each gives alone, and the backend

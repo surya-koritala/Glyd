@@ -230,6 +230,7 @@ fn residual_label(b: Option<&Block>) -> String {
         (NormKind::Layer, _) => "LayerNorm",
         (NormKind::L2, _) => "l2",
         (NormKind::Identity, _) => "none",
+        (NormKind::GatedRms, _) => "gated RMS",
     };
     let rule = match &b.residual {
         Residual::Add => "add".to_string(),

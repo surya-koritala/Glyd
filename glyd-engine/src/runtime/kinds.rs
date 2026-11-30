@@ -27,6 +27,17 @@ pub enum NormKind {
     L2,
     /// No norm: the value itself (a branch that reads the residual as it is, as the per-layer input's does).
     Identity,
+    /// The RMS norm (and its weight) times a low-rank sigmoid gate of the normed value (A.X-K2's `GatedRMSNorm`, Megatron's `GatedNormWrapper`): y =
+    /// rms(x) w, then y sigmoid(`gate_up` silu(`gate_down` y)), the gate's products of no bias, a channel each. A block's norm (`norm_in` or `norm_out`)
+    /// alone: its roles `{norm}_gate_down` [rank, dim] and `{norm}_gate_up` [dim, rank] beside the weight. Where the norm rounds (`Rounding::Twice`), as
+    /// the release's bf16 module does: the normed value and its product by the weight, each product of the gate and its SiLU rounded to bf16, the sigmoid
+    /// f32, and y times it rounded once.
+    GatedRms,
+}
+
+impl NormKind {
+    /// The refusal of a gated RMS norm (`NormKind::GatedRms`): the CPU reference computes it, the executor's norms are a norm and a weight.
+    pub const GATED_NOT_RUN: &'static str = "an RMS norm times a low-rank sigmoid gate of the normed value, which the executor does not run yet";
 }
 
 /// How a norm's weight (role `w`, [dim]) scales the normed value.

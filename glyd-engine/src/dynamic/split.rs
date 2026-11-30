@@ -1094,6 +1094,11 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }) {
         return Some(Indexer::GROUPED_NOT_RUN);
     }
+    // (a block's norm times a low-rank gate of its normed value, A.X-K2's: no lowering runs it)
+    let gated = |n: &crate::runtime::kinds::Norm| n.kind == crate::runtime::kinds::NormKind::GatedRms;
+    if blocks().any(|b| gated(&b.norm_in) || b.norm_out.as_ref().is_some_and(gated)) {
+        return Some(crate::runtime::kinds::NormKind::GATED_NOT_RUN);
+    }
     // (a drafter whose targets are read after their layers, ERNIE's, is the drafting's to refuse (`lower::draft_head`, `head::tap`): the model runs without
     // it, as it is read)
     None
@@ -1399,6 +1404,10 @@ mod tests {
         let mut d = base.clone();
         d.extra.push(("out_hc_fn".into(), Source::Transposed("model.mhc_contract.hc_head_fn".into())));
         refused(&d, super::STORED_FORM_NOT_RUN);
+        // (a block's norm times a low-rank gate of its normed value, A.X-K2's)
+        let mut d = base.clone();
+        d.desc.blocks[3].norm_in.kind = crate::runtime::kinds::NormKind::GatedRms;
+        refused(&d, crate::runtime::kinds::NormKind::GATED_NOT_RUN);
         // (the streams' norm with its epsilon outside the root runs: the block's mix of them says so, and the others' do not)
         use crate::runtime::kinds::{Residual, StreamsP};
         let mut d = base.clone();
