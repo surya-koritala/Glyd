@@ -384,6 +384,7 @@ million a year at list price; the percentages above are what to multiply.
 ## Quick start
 
 ```bash
+brew trust --formula surya-koritala/glyd/glyd  # Homebrew 6 and newer: a third-party tap's formula is trusted first
 brew install surya-koritala/glyd/glyd        # macOS / Linux: the glyd and glyd-store CLIs, glyd.h
 pip install glyd                             # the glyd program as a wheel (PyPI, v0.36.0 on): Linux x86_64 / aarch64, macOS arm64; no engine in it
 cargo install --git https://github.com/surya-koritala/Glyd glyd glyd-store   # from source

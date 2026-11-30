@@ -227,6 +227,8 @@ jobs:
         run: |
           set -e
           brew tap surya-koritala/glyd
+          # (Homebrew 6 loads a third-party tap's formula only once it is trusted, as a user does; an older Homebrew has no brew trust)
+          if brew trust --help >/dev/null 2>&1; then brew trust --formula surya-koritala/glyd/glyd; fi
           got=""
           ok=0
           for i in $(seq 1 80); do
