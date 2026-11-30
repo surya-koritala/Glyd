@@ -1,7 +1,7 @@
 //! Feed-forward kinds: the dense MLP (`kinds::Mlp`) and the mixture of experts (`kinds::Moe`) with its router variants, shared experts
 //! and latent projection. The routed sum is over the chosen experts in the router's order; equal scores pick the smaller expert.
 
-use super::{gated, matvec_w, norm::norm, sigmoid, softmax, softplus, Params};
+use super::{gated, matvec_w, norm::norm, sigmoid, softmax, softplus, Libm, Params};
 use crate::ffi::{err, Result};
 use crate::runtime::kinds::{Clamp, Mlp, Moe, Router, RouterScore};
 
@@ -177,12 +177,13 @@ pub fn route_scaled(
             ids.sort_by(|&a, &b| rank[b].total_cmp(&rank[a]).then(a.cmp(&b)));
         }
     }
-    // (a softmax over the chosen logits alone: each chosen expert's score exp(l - the largest of them), which the sum below divides)
+    // (a softmax over the chosen logits alone: each chosen expert's score exp(l - the largest of them), which the sum below divides; the exp the `libm`
+    // crate's, as every function of the reference is, so that every computer computes the same bits: `Libm`)
     let s = match r.score {
         RouterScore::SoftmaxChosen => {
             let top = ids.iter().map(|&e| s[e]).fold(f32::NEG_INFINITY, f32::max);
             let mut e = vec![0f32; n];
-            ids.iter().for_each(|&i| e[i] = (s[i] - top).exp());
+            ids.iter().for_each(|&i| e[i] = (s[i] - top).lexp());
             let z: f32 = ids.iter().map(|&i| e[i]).sum();
             ids.iter().for_each(|&i| e[i] /= z);
             e
