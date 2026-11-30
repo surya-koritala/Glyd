@@ -479,6 +479,16 @@ impl Chat {
         Ok(Chat { env, src: src.to_string(), tokens: Vec::new() })
     }
 
+    /// The template's own text.
+    pub fn source(&self) -> &str {
+        &self.src
+    }
+
+    /// The special tokens the template may name (`bos_token` ...), as the tokenizer's configuration sets them.
+    pub fn tokens(&self) -> &[(&'static str, String)] {
+        &self.tokens
+    }
+
     /// Whether the template's text says `word` (a variable it reads: `tools`, `enable_thinking`).
     pub fn mentions(&self, word: &str) -> bool {
         self.src.contains(word)

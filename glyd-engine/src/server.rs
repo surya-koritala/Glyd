@@ -1595,7 +1595,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     // the whole of a reply, where it is not streamed: each choice's log-probabilities, and how it ended with its thinking and its text
     let mut acc: Vec<Whole> = (0..api.total).map(|_| Whole::default()).collect();
     let (kind, stream_kind) = if chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
-    let head = format!("{{\"id\":\"{ident}\",\"object\":\"{stream_kind}\",\"created\":{created},\"model\":{}", jstr(name));
+    let fp = fingerprint(sh);
+    let head = format!("{{\"id\":\"{ident}\",\"object\":\"{stream_kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}", jstr(name), jstr(fp));
     let (mut started, mut gone) = (false, false);
     let mut offsets = vec![0usize; api.total];
     let mut completion_tokens = 0usize;
@@ -1777,8 +1778,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         })
         .collect();
     let body = format!(
-        "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"choices\":[{}],\"usage\":{}}}",
+        "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{},\"choices\":[{}],\"usage\":{}}}",
         jstr(name),
+        jstr(fp),
         choices.join(","),
         wire::usage_with(prompt_tokens, completion_tokens, cached_tokens(&found))
     );
@@ -2278,6 +2280,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             respond_with(&mut *s, 200, crate::ops::CONTENT_TYPE, &cors, text.as_bytes())
         }
         ("GET", "/stats") => respond_with(&mut *s, 200, "application/json", &cors, crate::sched::stats_json_of(&ctx.rt).as_bytes()),
+        // (the build's version, with no key, as /health is: what a script asks before it knows the key; vLLM's route)
+        ("GET" | "HEAD", "/version") => respond_with(&mut *s, 200, "application/json", &cors, version_json().as_bytes()),
         // (a development build's GLYD_PROF=1: the executor's GPU time by operation and its steps' host time (src/dynamic/prof.rs); ?reset=1 starts the figures again)
         ("GET", "/v1/glyd/prof") if crate::dynamic::prof::on() => {
             let reset = req.path.split_once('?').is_some_and(|(_, q)| q.split('&').any(|kv| kv == "reset=1"));
@@ -2381,6 +2385,87 @@ pub struct Info {
 /// The version of what /v1/glyd/info, /v1/glyd/requests/ID, /v1/glyd/tokenize and /v1/glyd/detokenize say (docs/serve-api.md).
 pub const API: &str = "glyd-serve/1";
 
+/// `GET /version`'s answer: the build's version (`version`, the key vLLM's route has), the commit it was built from where the build was given one, and the API's version.
+pub fn version_json() -> String {
+    let commit = option_env!("GLYD_SOURCE_COMMIT").filter(|c| !c.is_empty()).map_or("null".to_string(), jstr);
+    format!("{{\"version\":\"{}\",\"commit\":{commit},\"api\":\"{API}\"}}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The kernels the build carries: AMD's code objects, or NVIDIA's for a CUDA 12 driver or a newer one (build.rs).
+const KERNELS: &str = if cfg!(glyd_hip) {
+    "hip"
+} else if crate::machine::KERNELS12 {
+    "cuda12"
+} else {
+    "cuda"
+};
+
+/// The `system_fingerprint` of the server's replies: the same for every reply of a server, the same again after a restart with the same build, model and settings, and
+/// another when one of them changes (`fingerprint_of`). Made at the first reply and kept (the model's runtime context).
+pub(crate) fn fingerprint(sh: &Shared) -> &str {
+    sh.rt.fingerprint.get_or_init(|| fingerprint_of(sh, sh.rt.info.get()))
+}
+
+/// `glyd-VERSION-HASH`, as vLLM writes its own (the version, then eight hexadecimal digits of a SHA-256): the hash is over the build (version, commit, whether a
+/// development build, the kernels' build), the model (its repository, revision, source, maker and files with their digests, as /v1/glyd/info has them; its name where the
+/// server has no description), the level, the precision (the keys' and values' format with it), the device and its driver, the context, the chat template's text and the
+/// special tokens it names, the default sampling, the default for thinking and GLYD_ENGINE_BATCH_PREFILL. Nothing of a run is in it: no time, port, name or tag the model was started under, or GPU ordinal.
+fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let mut put = |k: &str, v: &str| {
+        // (each part with its length: no two lists of parts read as the same bytes)
+        h.update(format!("{k}\0{}\0", v.len()));
+        h.update(v);
+    };
+    put("version", env!("CARGO_PKG_VERSION"));
+    put("commit", option_env!("GLYD_SOURCE_COMMIT").unwrap_or(""));
+    put("development", if cfg!(feature = "dev") { "1" } else { "0" });
+    put("kernels", KERNELS);
+    // (a description's parts without what names this run of it: the name typed, the level's tag as typed, the GPU's ordinal)
+    let without = |v: &Value, drop: &str| match v {
+        Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| k != drop).cloned().collect()),
+        other => other.clone(),
+    };
+    match info {
+        Some(i) => {
+            for (k, v) in &i.about {
+                let v = match *k {
+                    "model" => without(v, "id"),
+                    "level" => without(v, "requested"),
+                    "device" => without(v, "ordinal"),
+                    _ => v.clone(),
+                };
+                put(k, &json::to_compact(&v));
+            }
+        }
+        None => put("name", &sh.name),
+    }
+    put("context", &sh.window.to_string());
+    match &sh.chat {
+        Some(c) => {
+            put("template", c.source());
+            for (name, token) in c.tokens() {
+                put(name, token);
+            }
+        }
+        None => put("no template", ""),
+    }
+    let d = &sh.defaults;
+    put(
+        "sampling",
+        &format!(
+            "{} {} {} {} {} {} {} {}",
+            d.temperature, d.top_k, d.top_p, d.min_p, d.repetition_penalty, d.presence_penalty, d.frequency_penalty, d.min_tokens
+        ),
+    );
+    put("thinking", &format!("{:?}", sh.thinking));
+    // (prompts one a pass and decode steps a sequence each where it is 0: another reply in the last bits)
+    put("batch prefill", &std::env::var("GLYD_ENGINE_BATCH_PREFILL").unwrap_or_default());
+    let digest: [u8; 32] = h.finalize().into();
+    format!("glyd-{}-{:08x}", env!("CARGO_PKG_VERSION"), u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]))
+}
+
 fn names<'a>(l: impl Iterator<Item = &'a str>) -> Value {
     Value::Array(l.map(Value::from).collect())
 }
@@ -2409,6 +2494,8 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("development", Value::Bool(cfg!(feature = "dev"))),
         ]),
     ));
+    // (the replies' `system_fingerprint`, once a request or the engine's thread has made it)
+    o.push(("system_fingerprint", rt.fingerprint.get().map_or(Value::Null, |f| Value::from(f.as_str()))));
     o.extend(i.about.iter().cloned());
     o.push((
         "limits",
@@ -2616,6 +2703,8 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
     // (the scheduler's figures and its sequences' counts go where the server's own do: the model's runtime context)
     let rt = shared.rt.clone();
     sched.set_context(rt.clone());
+    // (made before the first request: /v1/glyd/info has it from the start)
+    fingerprint(&shared);
     // A thread of its own takes the jobs off the queue as they come: the requests' threads (which parse, tokenize and apply the chat template) start at once, and not at the end of the prompt pass or decode
     // step the scheduler is in (20 ms of every first token with eight requests at once), and the sequences they make are passed on; the scheduler takes them in at its next round.
     let (wtx, wrx) = std::sync::mpsc::channel::<Job>();
@@ -6213,6 +6302,138 @@ pub(crate) mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A made-up server's `Shared` over the words `user` and `hi`, with `template` and the default `temperature`, and a description that says `level`.
+    fn described(template: Option<&str>, temperature: f32, window: usize, level: &str) -> (Shared, Info) {
+        let sh = Shared {
+            tok: crate::tok::tests::toy(&["user", "hi"]),
+            chat: template.map(|t| Chat::from_template(t).unwrap()),
+            name: "fake".to_string(),
+            defaults: Params { temperature, ..Params::default() },
+            window,
+            vocab: 2048,
+            thinking: None,
+            refused: &[],
+            rt: crate::runtime::context::Context::new(),
+        };
+        let about = vec![
+            ("model", tools::obj(vec![("id", Value::from("org/m:linnet")), ("revision", Value::from("073a2132"))])),
+            ("level", tools::obj(vec![("requested", Value::from(level)), ("effective", Value::from(level)), ("lossless", Value::Bool(level == "penguin"))])),
+            ("device", tools::obj(vec![("ordinal", Value::from(0u64)), ("name", Value::from("a GPU"))])),
+        ];
+        (sh, Info { about, gpu: None, held: None, concurrency: 2, window, refused: &[], started: 0.0 })
+    }
+
+    /// #575: the fingerprint is `glyd-VERSION-` and eight hexadecimal digits; the same for a server started again with the same build, model and settings (whatever
+    /// name it is started under and whichever GPU it is given); another when the level, the model's revision, the chat template, a sampling default, the thinking
+    /// default or the context changes.
+    #[test]
+    fn the_fingerprint_is_the_builds_the_models_and_the_settings() {
+        const T: &str = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}";
+        let of = |template: Option<&str>, temperature: f32, window: usize, level: &str| {
+            let (sh, info) = described(template, temperature, window, level);
+            fingerprint_of(&sh, Some(&info))
+        };
+        let base = of(Some(T), 1.0, 4096, "linnet");
+        let (head, hash) = base.rsplit_once('-').unwrap();
+        assert_eq!(head, format!("glyd-{}", env!("CARGO_PKG_VERSION")));
+        assert!(hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "{base}");
+        assert_eq!(of(Some(T), 1.0, 4096, "linnet"), base, "a restart with the same build and settings");
+        for (what, other) in [
+            ("the level", of(Some(T), 1.0, 4096, "kestrel")),
+            ("the template", of(Some(&T.replace(": ", " says ")), 1.0, 4096, "linnet")),
+            ("no template", of(None, 1.0, 4096, "linnet")),
+            ("a sampling default", of(Some(T), 0.7, 4096, "linnet")),
+            ("the context", of(Some(T), 1.0, 8192, "linnet")),
+        ] {
+            assert_ne!(other, base, "{what}");
+        }
+        let (sh, mut info) = described(Some(T), 1.0, 4096, "linnet");
+        info.about[2] = ("device", tools::obj(vec![("ordinal", Value::from(0u64)), ("name", Value::from("another GPU"))]));
+        assert_ne!(fingerprint_of(&sh, Some(&info)), base, "the device");
+        let (mut sh, mut info) = described(Some(T), 1.0, 4096, "linnet");
+        sh.thinking = Some(false);
+        assert_ne!(fingerprint_of(&sh, Some(&info)), base, "the thinking default");
+        sh.thinking = None;
+        sh.defaults.top_p = 0.9;
+        assert_ne!(fingerprint_of(&sh, Some(&info)), base, "top_p");
+        sh.defaults.top_p = 1.0;
+        // what names a run and not what serves: the name typed, the level's tag as typed, the GPU's ordinal
+        sh.name = "another name".to_string();
+        info.about[0] = ("model", tools::obj(vec![("id", Value::from("/a/path")), ("revision", Value::from("073a2132"))]));
+        info.about[1] = ("level", tools::obj(vec![("requested", Value::Null), ("effective", Value::from("linnet")), ("lossless", Value::Bool(false))]));
+        info.about[2] = ("device", tools::obj(vec![("ordinal", Value::from(3u64)), ("name", Value::from("a GPU"))]));
+        assert_eq!(fingerprint_of(&sh, Some(&info)), base);
+        info.about[0] = ("model", tools::obj(vec![("id", Value::from("/a/path")), ("revision", Value::from("c2022362"))]));
+        assert_ne!(fingerprint_of(&sh, Some(&info)), base, "the model's revision");
+        // a server with no description: its name stands for the model
+        assert_ne!(fingerprint_of(&sh, None), fingerprint_of(&Shared { name: "fake".to_string(), ..sh }, None));
+    }
+
+    /// #575: every chat, completion and Responses reply carries the server's `system_fingerprint`, whole and in each chunk of a stream (the usage chunk too), the
+    /// same one, which /v1/glyd/info says as well; and `GET /version` answers the build's version with no key.
+    #[test]
+    fn every_reply_carries_the_fingerprint_and_the_version_is_open() {
+        let rt = crate::runtime::context::Context::new();
+        let (_, info) = described(None, 1.0, 64 * crate::kv::PAGE, "linnet");
+        assert!(rt.info.set(info).is_ok());
+        let addr = serve_fake_in(Fake::new(64, 32), None, 2, false, Some("k"), &[], rt.clone());
+        let post = |path: &str, body: &str| -> String {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut raw = String::new();
+            c.read_to_string(&mut raw).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 200"), "{path}: {raw}");
+            raw
+        };
+        let whole = |path: &str, body: &str| json::parse(post(path, body).split_once("\r\n\r\n").unwrap().1).unwrap();
+        // (a stream's events: each `data:` line that is JSON)
+        let stream = |path: &str, body: &str| -> Vec<Value> {
+            post(path, body).lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]").map(|d| json::parse(d).unwrap()).collect()
+        };
+        let info = whole_get(addr, "/v1/glyd/info");
+        let fp = at(&info, &["system_fingerprint"]).as_str().unwrap().to_string();
+        assert!(fp.starts_with(&format!("glyd-{}-", env!("CARGO_PKG_VERSION"))) && Some(fp.as_str()) == rt.fingerprint.get().map(String::as_str), "{fp}");
+        let chat = |extra: &str| format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"hello there\"}}],\"max_tokens\":3,\"temperature\":0{extra}}}");
+        let plain = |extra: &str| format!("{{\"prompt\":\"hello there\",\"max_tokens\":3,\"temperature\":0{extra}}}");
+        assert_eq!(at(&whole("/v1/chat/completions", &chat("")), &["system_fingerprint"]).as_str(), Some(fp.as_str()));
+        assert_eq!(at(&whole("/v1/completions", &plain("")), &["system_fingerprint"]).as_str(), Some(fp.as_str()));
+        let streamed = ",\"stream\":true,\"stream_options\":{\"include_usage\":true}";
+        for (path, body) in [("/v1/chat/completions", chat(streamed)), ("/v1/completions", plain(streamed))] {
+            let events = stream(path, &body);
+            assert!(events.len() >= 3 && events.last().unwrap().get("usage").is_some_and(|u| *u != Value::Null), "{path}: {events:?}");
+            for e in &events {
+                assert_eq!(at(e, &["system_fingerprint"]).as_str(), Some(fp.as_str()), "{path}: {e:?}");
+            }
+        }
+        let responses = |extra: &str| format!("{{\"input\":\"hello there\",\"max_output_tokens\":3,\"temperature\":0{extra}}}");
+        assert_eq!(at(&whole("/v1/responses", &responses("")), &["system_fingerprint"]).as_str(), Some(fp.as_str()));
+        let events = stream("/v1/responses", &responses(",\"stream\":true"));
+        let carried: Vec<&Value> = events.iter().filter_map(|e| e.get("response")).collect();
+        assert!(carried.len() >= 3, "created, in progress and the end: {events:?}");
+        for r in carried {
+            assert_eq!(at(r, &["system_fingerprint"]).as_str(), Some(fp.as_str()), "{r:?}");
+        }
+        // the version: open, as /health is; the build's
+        let (st, _, body) = ask(addr, "GET", "/version", &[("Host", "x")]);
+        let v = json::parse(&body).unwrap();
+        assert_eq!((st, at(&v, &["version"]).as_str(), at(&v, &["api"]).as_str()), (200, Some(env!("CARGO_PKG_VERSION")), Some(API)));
+        assert!(v.get("commit").is_some());
+    }
+
+    /// A GET with the test server's key `k`, its body as JSON.
+    fn whole_get(addr: std::net::SocketAddr, path: &str) -> Value {
+        let (st, _, body) = ask(addr, "GET", path, &[("Host", "x"), ("Authorization", "Bearer k")]);
+        assert_eq!(st, 200, "{path}: {body}");
+        json::parse(&body).unwrap()
     }
 }
 

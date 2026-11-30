@@ -937,6 +937,8 @@ impl Server {
                 respond(&mut s, 200, "application/json", &serde_json::json!({"status": "ok", "service": "glyd", "proof": proof}).to_string());
             }
             ("GET", "/") => respond(&mut s, 200, "text/html; charset=utf-8", PAGE),
+            // (the build's version, with no key: the service's own, which is the build of every model it starts)
+            ("GET", "/version") => respond(&mut s, 200, "application/json", &crate::server::version_json()),
             // (ready: the service takes requests, it loads a model when one asks; not while it drains)
             ("GET" | "HEAD", "/ready") if self.life.draining() => respond(&mut s, 503, "application/json", "{\"status\":\"draining\"}"),
             ("GET" | "HEAD", "/ready") => respond(&mut s, 200, "application/json", "{\"status\":\"ready\"}"),
@@ -2212,6 +2214,9 @@ mod tests {
         let (addr, _sv) = live_service(&f, None, Some("k"), true);
         assert_eq!(http(addr, "GET", "/health", &[], "").0, 200);
         assert_eq!(http(addr, "GET", "/", &[], "").0, 200);
+        // the build's version: open, as /health is
+        let (c, b) = http(addr, "GET", "/version", &[], "");
+        assert!(c == 200 && b.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))), "{b}");
         // v1 needs the key; the page and the health check do not
         assert_eq!(http(addr, "GET", "/v1/models", &[], "").0, 401);
         let auth = [("Authorization", "Bearer k")];

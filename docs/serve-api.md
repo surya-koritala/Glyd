@@ -70,7 +70,7 @@ driver's again when the process is gone (the record: 2,223 MiB used before the s
 ## The key and the address checks
 
 - With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names) needs `Authorization: Bearer KEY` (the scheme in any case), else
-  `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready` and `/stats` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
+  `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready`, `/version` and `/stats` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
 - On this computer's own address (the default, and a loopback `--host`): a Host that is not localhost, 127.0.0.1, [::1], a container's name for this computer (`host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `host.containers.internal`, `host.lima.internal`, `host.minikube.internal`) or a name in `--allowed-hosts` is 421. On every address an Origin that is not the server's own (`http://` and the Host; `https://` too where the server is open to the network, for a proxy that ends TLS) or one in `--allowed-origins` is 403 (a CORS preflight too). A program that sends no Origin (curl, the OpenAI libraries) is answered.
 - Limits: a body of 16 MiB (413), a header block of 64 KiB or 256 headers (431), 50,000 open connections and 8,192 requests in flight (503), the request line and headers within 30 s and the body within 120 s (408), a write to a client that reads nothing 60 s.
 
@@ -111,6 +111,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | :--- | :--- | :--- |
 | `GET /health` | no | `{"status":"ok"}`: the process is up (a load balancer's liveness probe) |
 | `GET /ready` | no | `{"status":"ready"}` where the model is loaded and the server takes requests; 503 `{"status":"loading"}` while it loads (`qwenserve`, which listens while it loads; `serve` binds its port after the load), 503 `{"status":"draining"}` after SIGTERM (readiness probe) |
+| `GET /version` | no | `{"version", "commit", "api"}`: the build's version (vLLM's route and key), the commit it was built from (null where the build was given none) and the API's version |
 | `GET /metrics` | with a key | Prometheus text (version 0.0.4): see Operations |
 | `GET /v1/models`, `GET /v1/models/ID` | yes | the one model: `id` is MODEL as typed (with its tag, or the directory's path), `max_model_len` the context; another id is 404 |
 | `POST /v1/chat/completions` | yes | a chat, JSON or SSE |
@@ -260,6 +261,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
+- `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
 - `model.repo` and `revision` are read from the Hub cache's layout (`models--ORG--NAME/snapshots/REV`); null for another directory.
   `source` and `made_by` are glyd.json's: the model the level was made from, at its revision, and the Glyd that made it.
@@ -434,6 +436,47 @@ Errors before a reply:
 401 {"error":{"message":"Incorrect API key provided: the server's key is needed as `Authorization: Bearer <key>`.","type":"authentication_error","param":null,"code":"invalid_api_key"}}
 404 {"error":{"message":"no request has this id (the last 64 that ended are kept)","type":"invalid_request_error","param":null,"code":null}}
 421, 403: {"error":{"message":"...","type":"Forbidden","code":421}}     431: a header block past 64 KiB or 256 headers     503: past 50,000 open connections or 8,192 requests in flight
+```
+
+## The fingerprint
+
+Every chat, completion and Responses reply has `system_fingerprint`, and so has each chunk of a stream (the usage chunk
+too; in a Responses stream, each event that carries the response object). It is OpenAI's field, written as vLLM writes its
+own: `glyd-VERSION-HASH`, the build's version and eight hexadecimal digits of a SHA-256. `/v1/glyd/info` says the same
+string. The recorded replies above are from before it was added.
+
+```
+{"id":"chatcmpl-8","object":"chat.completion","created":1792451404,"model":"DIR","system_fingerprint":"glyd-0.35.1-5d0c2f9a","choices":[...],"usage":{...}}
+```
+
+The hash is over what serves and can change a reply:
+
+- the build: its version, the commit it was built from, whether it is a development build, and which kernels it carries
+  (NVIDIA's for a CUDA 12 driver or a newer one, or AMD's);
+- the model: its repository, revision, source, the Glyd that made it and its files with their sizes and digests, as
+  `/v1/glyd/info` has them in `model`; the level loaded and whether it is lossless; the precision (the keys' and values'
+  format with it);
+- the backend: the GPU's name, compute capability, CUDA version and driver;
+- the settings: the context, the chat template's text and the special tokens it names, the default sampling (temperature,
+  top_k, top_p, min_p, the penalties, the least length), the default for thinking, and `GLYD_ENGINE_BATCH_PREFILL`.
+
+Nothing of one run is in it: no time, no port, not the name or tag the model was started under, not the GPU's ordinal. So a
+server started again with the same build, model, GPU and settings says the same fingerprint, and a change of level, of
+template or of a default says another (`the_fingerprint_is_the_builds_the_models_and_the_settings`). `--users` is not in
+it. `glyd service` passes each model's replies through as they are, so a reply through the service carries its model's
+fingerprint.
+
+What it promises: two replies with the same fingerprint came from the same build, model and settings. It does not promise
+that the same request and `seed` give the same bytes: a reply may depend in its last bits on what ran beside it (Requests,
+above: `GLYD_ENGINE_BATCH_PREFILL=0`, and the models whose expert cache computes on the host). The deterministic mode
+(issue 206) is to state what a fingerprint and a seed promise together; until then the fingerprint tells a client when a
+difference between two replies can be the server's doing, and no more.
+
+`GET /version` answers the build's version with no key, as `/health` does:
+
+```
+curl -s http://127.0.0.1:8238/version
+{"version":"0.35.1","commit":null,"api":"glyd-serve/1"}
 ```
 
 ## A request by its id: status and cancel
