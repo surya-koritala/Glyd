@@ -547,6 +547,101 @@ fn every_family_token_by_token() {
     }
 }
 
+// ---- marks that are special tokens, read by their ids ----
+
+/// GLM-5.3-Flash's marks as special tokens of its tokenizer (a tokenizer may have its calls' and thinking's marks so: vLLM matches them by their ids).
+const GLM_SPECIALS: [&str; 8] = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"];
+
+/// `reply` as tokens: each special token of `specials` one token, the text between in tokens of `n` characters.
+fn special_pieces(reply: &str, specials: &[&str], n: usize) -> Vec<String> {
+    let (mut out, mut text, mut rest) = (Vec::new(), String::new(), reply);
+    let flush = |text: &mut String, out: &mut Vec<String>| {
+        let chars: Vec<char> = std::mem::take(text).chars().collect();
+        out.extend(chars.chunks(n).map(|c| c.iter().collect::<String>()));
+    };
+    'next: while let Some(c) = rest.chars().next() {
+        for s in specials {
+            if let Some(r) = rest.strip_prefix(s) {
+                flush(&mut text, &mut out);
+                out.push(s.to_string());
+                rest = r;
+                continue 'next;
+            }
+        }
+        text.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    flush(&mut text, &mut out);
+    out
+}
+
+/// What a client is sent of `pieces` (tokens) through the choice of a GLM reply whose marks are special tokens read by their ids: the reasoning, the content, the calls
+/// (streamed ones made whole), the finish.
+fn glm_by_id(pieces: &[String], stream: bool, skip: bool) -> (String, String, Vec<Call>, &'static str) {
+    use crate::choice::{Cfg, Choice, ToolsCfg};
+    let mut words: Vec<&str> = GLM_SPECIALS.to_vec();
+    for p in pieces {
+        if !words.contains(&p.as_str()) {
+            words.push(p);
+        }
+    }
+    let tok = crate::tok::tests::toy_with(&words, &GLM_SPECIALS);
+    let row = Chat::from_template(GLM53).unwrap().row().clone();
+    let by_id = tools::Marks::of(&row, tok.special_tokens());
+    assert_eq!(by_id.ids().len(), GLM_SPECIALS.len(), "{by_id:?}");
+    let t = ToolsCfg { choice: tools::ToolChoice::Auto, parallel: true, row: row.clone(), list: tools(), prefix: String::new(), stream };
+    let mut c = Choice::new(Cfg { chat: true, in_thinking: true, tools: Some(t), skip_special: skip, marks: Some(row.split_marks()), by_id, ..Cfg::default() });
+    let mut calls: Vec<Call> = Vec::new();
+    let take = |d: crate::choice::Delta, calls: &mut Vec<Call>| {
+        for e in d.calls {
+            match e {
+                ToolEv::Start { name, .. } => calls.push(Call { name, arguments: String::new() }),
+                ToolEv::Args { index, args } => calls[index].arguments.push_str(&args),
+                ToolEv::Content(_) => {}
+            }
+        }
+    };
+    for p in pieces {
+        let d = c.token(&tok, words.iter().position(|w| w == p).unwrap() as u32 + 1).unwrap();
+        take(d, &mut calls);
+    }
+    let (d, done) = c.end(&tok, crate::sched::Finish::Stop).unwrap();
+    take(d, &mut calls);
+    let calls = if stream { calls } else { done.calls.clone() };
+    (c.reasoning.clone(), done.content.clone().unwrap_or_default(), calls, done.finish_reason)
+}
+
+/// A family whose tokenizer has its marks as special tokens (GLM-5.3-Flash's template, its marks special tokens of a tokenizer made for the test): the reply's marks are
+/// read by their ids, streamed and whole, whether or not the text leaves out the special tokens: the reasoning, the call, and no mark in the content. The same
+/// characters written as text are no mark: a reply that writes `<tool_call>` in its answer is that answer, no call; a mark's token outside a call is sent as its name,
+/// or as nothing where the special tokens are skipped.
+#[test]
+fn marks_that_are_special_tokens_are_read_by_their_ids() {
+    let (_, _, _, reply) = recorded("glm");
+    for n in [1, 3, 1000] {
+        let pieces = special_pieces(&reply, &GLM_SPECIALS, n);
+        assert!(pieces.iter().filter(|p| GLM_SPECIALS.contains(&p.as_str())).count() >= 10, "{pieces:?}");
+        for (stream, skip) in [(true, true), (false, true), (true, false), (false, false)] {
+            let (think, content, calls, finish) = glm_by_id(&pieces, stream, skip);
+            assert_eq!((think.trim(), content.trim(), finish), (THOUGHT, "", "tool_calls"), "tokens of {n}, stream {stream}, skip {skip}");
+            assert_eq!(calls.len(), 1, "tokens of {n}, stream {stream}, skip {skip}: {calls:?}");
+            assert_eq!(calls[0].name, "plan_trip");
+            same_json(&calls[0].arguments, ARGS);
+        }
+    }
+    // (the characters of a mark written as text: the answer, no call; without the ids, GLM's reader would take ` to call.` for a function's name)
+    let answer = format!("{THOUGHT}</think>Write <tool_call> to call.");
+    for stream in [true, false] {
+        let pieces = special_pieces(&answer, &["</think>"], 1);
+        let (think, content, calls, finish) = glm_by_id(&pieces, stream, true);
+        assert_eq!((think.as_str(), content.as_str(), calls.len(), finish), (THOUGHT, "Write <tool_call> to call.", 0, "stop"), "stream {stream}");
+    }
+    // (a mark's token where no call is: its name in the text, or nothing where the special tokens are skipped)
+    let stray = special_pieces(&format!("{THOUGHT}</think>a</arg_key>b"), &GLM_SPECIALS, 1);
+    assert_eq!(glm_by_id(&stray, true, false).1, "a</arg_key>b");
+    assert_eq!(glm_by_id(&stray, true, true).1, "ab");
+}
+
 // ---- rows derived from the templates (#559) ----
 
 /// Each family's template, a row derived from it (`Chat::derive_row`: rendered with a call and without, the difference read for its marks), and the written row of the

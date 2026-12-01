@@ -276,6 +276,14 @@ a sentence that says why, and `/v1/glyd/info` says it in `tool_calls.refused`.
 | Gemma 4 | `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>` (`reader::Gemma`) | `<|channel>thought\n...<channel|>` | the prompt opens the call |
 | Muse | ATEM `<atem:function_calls>` blocks in a message to the tool (`reader::Muse`), typed by the schema | a message to `self` | grammar of the block; the prompt opens the message and the block |
 
+A mark that is a special token of the model's tokenizer (a family whose tokenizer has `<tool_call>`, `<arg_key>` or `</think>` as one) is read by its id, as vLLM's
+token-id terminals are: the mark is the token the model writes, not the same characters written as text (a reply that writes `<tool_call>` in its answer is that
+answer, no call), and it is read whether or not the reply's text leaves out the special tokens, so a thinking whose closing mark is a special token is split from the
+answer with `skip_special_tokens` on. Where such a token comes outside a call or a thinking, the client is sent its name, or nothing where the special tokens are
+skipped; a stop string that names one stops at its token. The grammar of a call writes such a mark as its token and the calls' grammar starts at the opening
+mark's token (Calls held to their schemas, below). `/v1/glyd/info` lists them in `tool_calls.by_id`. Gemma 4's, Muse's and Kimi-K3's readers read their markup as
+text, as before.
+
 Qwen3.8-27B and Qwen3.8-Flash-Next ship the same chat template. A family's test (`glyd-engine/src/families.rs`) renders a conversation with a call and a reasoning through its real chat template and reads both back, whole and in pieces of every size, and again token by token through the server's reader, reasoning split and tool parser with the deltas a client sees; the GPU job serves Gemma 4 at kestrel and runs the client checks against it. Where a call is forced by the prompt alone (Gemma 4), the
 model's own arguments are not held to the tool's schema by a grammar.
 
@@ -284,8 +292,9 @@ model's own arguments are not held to the tool's schema by a grammar.
 A grammar made from the family's row holds a call's arguments to the tool's JSON schema: the function is one of the request's tools (several tools make one grammar
 that is the choice among them), a text value is text up to its closing mark, any other value is JSON of the property's schema. A forced call's grammar goes on from
 the opening the prompt ends with. A call the model makes of its own accord is held from its opening mark: the reply's free text has no mask, the grammar starts at the
-call's opening mark (whatever token writes it), and lets go of the reply at the call's closing mark, so the model may write more text or call again (each call held
-anew); a mark inside the thinking starts nothing. Muse's and Kimi-K3's calls are held this way, forced or not: the grammar lets go after the ATEM block or the tools'
+call's opening mark (whatever token writes it; a mark that is a special token, its token alone), and lets go of the reply at the call's closing mark, so the model may
+write more text or call again (each call held anew); a mark inside the thinking starts nothing. A mark that is a special token of the model's is written by the grammar as
+that token (llguidance's `<[ID]>`), and a text value that a special token ends is any text up to it. Muse's and Kimi-K3's calls are held this way, forced or not: the grammar lets go after the ATEM block or the tools'
 tags, where the family ends its message with tokens of its own (Kimi-K3's grammar is of its tags as the model writes them, each call's `index` written as 1). Gemma 4's
 calls, inside its markup of its own, have no grammar yet.
 
@@ -334,12 +343,12 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 7. Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 8. Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
   version 6 whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` leaves
-  `refused`; version 7 how the weights were read and held (`load`, below). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+  `refused`; version 7 how the weights were read and held (`load`, below); version 8 the marks found by their ids (`tool_calls.by_id`). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
 - `load` (version 7): the load mode (`mode`: `auto`, `mmap`, `lock`, `direct`; Load modes, above) and what it chose (`uncached`: the GPU's weights read past the page
   cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now) and `lock_refused_bytes` (what a lock was not taken
   for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the driver's, page-locked whatever the mode),
@@ -370,7 +379,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 
 ### Server properties
 
-How the model is served, so that a client does not have to guess it (`info_version` 2, the operator's defaults 3, the samplers' order 4, the tool calls' row 5; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
+How the model is served, so that a client does not have to guess it (`info_version` 2, the operator's defaults 3, the samplers' order 4, the tool calls' row 5, the marks found by their ids 8; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
 
 ```json
 {"chat_template":{"text":"{%- if tools %}...","source":"model","bos_token":null,"eos_token":"<|im_end|>","tools":true,"thinking":true,"system_role":true},
@@ -378,7 +387,7 @@ How the model is served, so that a client does not have to guess it (`info_versi
  "modalities":{"input":["text"],"output":["text"]},
  "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,"samplers":["top_n_sigma","top_k","temperature","typical_p","top_p","min_p","xtc"],
              "max_tokens":null,"completions_max_tokens":16,"thinking":null,"chat_template_kwargs":{},"reasoning_effort_map":{},"reasoning_budget":null},
- "tool_calls":{"reader":"hermes","forced":"grammar","row":"written","refused":null,"strict":"forced"},
+ "tool_calls":{"reader":"hermes","forced":"grammar","row":"written","refused":null,"strict":"forced","by_id":[]},
  "reply_forms":["json_object","json_schema","regex","choice","grammar","gbnf"]}
 ```
 
@@ -401,7 +410,9 @@ How the model is served, so that a client does not have to guess it (`info_versi
   tools is refused with, where the template takes tools and writes no call the server can read (`capabilities` then has no `tools`); else null. `strict` is the
   server's strict level (`off`, `forced`, `all`: Calls held to their schemas, above). `forced` says how a call that `tool_choice` asks for is
   held: `grammar` (the function is one of the request's and the arguments follow its schema) or `prompt` (the prompt opens the call and the model's own arguments
-  are not held to the schema: Gemma 4, and every family at the strict level `off`).
+  are not held to the schema: Gemma 4, and every family at the strict level `off`). `by_id` (`info_version` 8) lists the marks of the calls and the thinking that
+  are special tokens of the model's tokenizer, which the reader, the sampler and the grammar find by their ids (Tool calls and thinking by family, above); `[]` where
+  none is.
 - `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, vLLM's `regex`, `choice` and `grammar`, and llama.cpp's
   `gbnf`, since `info_version` 4).
 

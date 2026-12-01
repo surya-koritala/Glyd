@@ -74,6 +74,8 @@ pub struct Stream {
     /// A family's markup read as the other models' replies are (`reader::Reader`: Kimi-K3's tags, Gemma 4's), and what a forced call's opening read as.
     reader: Option<Box<dyn crate::reader::Reader>>,
     primed: String,
+    /// The marks read by their ids (`tools::Marks`): each token and the character it is written as, whether or not the text leaves out the special tokens.
+    marks: Vec<(u32, char)>,
 }
 
 impl Default for Stream {
@@ -84,7 +86,14 @@ impl Default for Stream {
 
 impl Stream {
     pub fn new() -> Stream {
-        Stream { ids: Vec::new(), prefix: 0, read: 0, skip: false, reader: None, primed: String::new() }
+        Stream { ids: Vec::new(), prefix: 0, read: 0, skip: false, reader: None, primed: String::new(), marks: Vec::new() }
+    }
+
+    /// The marks read by their ids: a token of `marks` is written as its character (`tools::Marks::hide`), and a character of theirs that the text itself holds as U+FFFD,
+    /// so that the reader finds a mark where the model wrote its token and nowhere else.
+    pub fn with_marks(mut self, marks: Vec<(u32, char)>) -> Stream {
+        self.marks = marks;
+        self
     }
 
     /// The reply read through the reader `k` names, where one is.
@@ -112,11 +121,26 @@ impl Stream {
 
     /// The text `token` completes, if any (empty where it ends in the middle of a character).
     pub fn push(&mut self, tok: &Tok, token: u32) -> Result<String> {
+        if let Some(&(_, c)) = self.marks.iter().find(|m| m.0 == token) {
+            // (a mark read by its id: what the tokens before it left (half a character as it decodes), then its character; the text after it is decoded with the
+            // mark first, as the tokens around a special token are)
+            let before = tok.decode_with(&self.ids[self.prefix..self.read], self.skip)?;
+            let now = tok.decode_with(&self.ids[self.prefix..], self.skip)?;
+            let mut out = self.plain(now.get(before.len()..).unwrap_or(""));
+            out.push(c);
+            self.ids.push(token);
+            self.prefix = self.ids.len() - 1;
+            self.read = self.ids.len();
+            return Ok(match &mut self.reader {
+                Some(r) => r.feed(&out),
+                None => out,
+            });
+        }
         self.ids.push(token);
         let before = tok.decode_with(&self.ids[self.prefix..self.read], self.skip)?;
         let now = tok.decode_with(&self.ids[self.prefix..], self.skip)?;
         if now.len() > before.len() && !now.ends_with('\u{FFFD}') {
-            let out = now[before.len()..].to_string();
+            let out = self.plain(now.get(before.len()..).unwrap_or(""));
             self.prefix = self.read;
             self.read = self.ids.len();
             Ok(match &mut self.reader {
@@ -128,11 +152,19 @@ impl Stream {
         }
     }
 
+    /// Text the model wrote as text: where marks are read by their ids, a character of theirs in it is U+FFFD (the reader finds no mark that is not its token).
+    fn plain(&self, text: &str) -> String {
+        if self.marks.is_empty() {
+            return text.to_string();
+        }
+        text.chars().map(|c| if self.marks.iter().any(|m| m.1 == c) { '\u{FFFD}' } else { c }).collect()
+    }
+
     /// What is left where the reply ended (a character that never finished comes out as it decodes).
     pub fn finish(&mut self, tok: &Tok) -> Result<String> {
         let before = tok.decode_with(&self.ids[self.prefix..self.read], self.skip)?;
         let now = tok.decode_with(&self.ids[self.prefix..], self.skip)?;
-        let tail = now.get(before.len()..).unwrap_or("").to_string();
+        let tail = self.plain(now.get(before.len()..).unwrap_or(""));
         Ok(match &mut self.reader {
             Some(r) => r.feed(&tail) + &r.finish(),
             None => tail,
