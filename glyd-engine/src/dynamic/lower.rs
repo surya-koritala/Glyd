@@ -4530,7 +4530,8 @@ mod tests {
         for (l, ops) in d.layers.iter().enumerate() {
             let s0 = 3 * l;
             let (stride, k_off) = if l % 2 == 0 { (576, 256) } else { (448, 256) };
-            let mixer = if l == 0 { &ops[1..6] } else { &ops[1..6] };
+            // (every layer's first operation its norm of the residual: the embedding's own norm is the description's first, layer 0's its block's)
+            let mixer = &ops[1..6];
             let [Op::Linear { w: qkv, x: Slot::H, y: Slot::Proj, .. }, Op::ConvRes { x: Slot::Proj, row, at, d: ch, w: kvw, state, taps: 4 }, Op::Attn(a), Op::Linear { x: Slot::Att, y: Slot::O, .. }, Op::ConvRes { x: Slot::O, row: 256, at: 0, d: 256, w: ow, state: so, taps: 4 }] =
                 mixer
             else {
