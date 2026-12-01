@@ -814,6 +814,17 @@ pub struct RefLayer {
 }
 
 impl RefLayer {
+    /// The depth mix's norm weight and projection of a block whose input is the mix (`Residual::DepthMix`). A block with neither reads the embedding
+    /// as it is before any group closes (AliceAI's first attention): `open` says no group has closed for any row this block runs, and the two are then
+    /// empty, which `Depth::input` never reads. With one of the two alone, or with neither after a group closed, the block is refused.
+    pub fn mix_weights(&self, open: bool) -> Result<(Vec<f32>, Vec<f32>)> {
+        match (self.p.opt("mix_norm"), self.p.opt("mix_proj")) {
+            (Some(n), Some(p)) => Ok((n.to_vec(), p.to_vec())),
+            (None, None) if open => Ok((Vec::new(), Vec::new())),
+            _ => err("a depth mix with no norm weight or projection, after a group of layers closed"),
+        }
+    }
+
     pub fn new(block: Block, hidden: usize, p: Params) -> RefLayer {
         RefLayer { block, hidden, p, seqs: HashMap::new(), routes: None, margin: f32::INFINITY, take: Default::default(), routed: None, v0: Default::default() }
     }
