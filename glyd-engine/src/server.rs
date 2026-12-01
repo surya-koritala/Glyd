@@ -49,8 +49,11 @@ pub struct Req {
     preflight: Option<(String, Option<String>)>,
     /// The headers that go with an answer for a browser's script (CORS), as the server's rules allow them for this request's Origin.
     cors: String,
-    /// The request's place in the server's count of requests in flight, for as long as it is answered (it goes with the request to the thread that answers it): a drain waits for these.
+    /// The request.s place in the server.s count of requests in flight, for as long as it is answered (it goes with the request to the thread that answers it): a drain waits for these.
     inflight: Option<crate::ops::Inflight>,
+    /// The body's media type and its coding, as the head said them (`body_of`, `json_type`).
+    ctype: String,
+    coding: String,
 }
 
 /// What the engine's thread is asked to do.
@@ -105,6 +108,9 @@ pub struct Head {
     origin: String,
     ask_method: Option<String>,
     ask_headers: Option<String>,
+    /// The body's media type (`Content-Type`) and its coding (`Content-Encoding`, or SGLang's `x-body-compressed`), as they came.
+    ctype: String,
+    coding: String,
 }
 
 /// One line of the header block read into `buf` within what is left of `budget` (a line past it is refused where it is, never read to its end); false at the end of the input.
@@ -137,6 +143,8 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
         origin: String::new(),
         ask_method: None,
         ask_headers: None,
+        ctype: String::new(),
+        coding: String::new(),
     };
     let (mut headers, mut length_seen) = (0, false);
     while head_line(r, &mut budget, &mut buf)? && buf != b"\r\n" && buf != b"\n" {
@@ -157,6 +165,10 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
             h.len = v.parse().map_err(|_| (413, format!("the request's body is over {} MiB", MAX_BODY >> 20)))?;
         } else if low.starts_with("transfer-encoding:") {
             return Err((400, "a request body with a Transfer-Encoding is not taken: send it with a Content-Length".to_string()));
+        } else if low.starts_with("content-type:") {
+            h.ctype = value;
+        } else if low.starts_with("content-encoding:") || low.starts_with("x-body-compressed:") {
+            h.coding = value.to_ascii_lowercase();
         } else if low.starts_with("authorization:") {
             h.auth = Some(value);
         } else if low.starts_with("x-api-key:") {
@@ -205,7 +217,55 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
     let preflight = if h.method == "OPTIONS" && !h.origin.is_empty() { h.ask_method.map(|m| (m, h.ask_headers)) } else { None };
     // (the key as `x-api-key` is the same key as a bearer token: the Authorization header, where both come, is the one read)
     let auth = h.auth.or(h.x_api_key.map(|k| format!("Bearer {k}")));
-    Req { method: h.method, path: h.path, body, auth, host: h.host, origin: h.origin, preflight, cors: String::new(), inflight: None }
+    Req {
+        method: h.method,
+        path: h.path,
+        body,
+        auth,
+        host: h.host,
+        origin: h.origin,
+        preflight,
+        cors: String::new(),
+        inflight: None,
+        ctype: h.ctype,
+        coding: h.coding,
+    }
+}
+
+/// A request's body as its handler reads it: inflated where it came compressed (`Content-Encoding` or SGLang's `x-body-compressed`: gzip, or deflate, zlib's),
+/// never past MAX_BODY once inflated (no more than that is ever made of it, so a small body that inflates to much is refused, not held); an error in words, with
+/// its status, for a coding this server does not read (415), a body that does not inflate (400), or one past the bound (413).
+fn body_of(req: &Req) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Refused> {
+    let mut out = Vec::new();
+    let most = MAX_BODY as u64 + 1;
+    let read = match req.coding.trim() {
+        "" | "identity" => return Ok(std::borrow::Cow::Borrowed(&req.body)),
+        "gzip" | "x-gzip" => flate2::read::GzDecoder::new(&req.body[..]).take(most).read_to_end(&mut out),
+        "deflate" => flate2::read::ZlibDecoder::new(&req.body[..]).take(most).read_to_end(&mut out),
+        other => return Err((415, format!("a body in the coding {other:?} is not read here: send it as gzip or deflate, or as it is"))),
+    };
+    if read.is_err() {
+        return Err((400, format!("the body does not inflate as {} says", req.coding.trim())));
+    }
+    if out.len() > MAX_BODY {
+        return Err((413, format!("the request's body is over {} MiB once inflated", MAX_BODY >> 20)));
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+/// Where a JSON request gives a Content-Type, it is JSON's (`application/json`, its parameters aside), as vLLM's endpoints hold it: else it is refused in vLLM's
+/// words. A request that gives none is read as JSON, as it always was.
+fn json_type(req: &Req) -> Option<String> {
+    let t = req.ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    (!t.is_empty() && t != "application/json").then(|| "Unsupported Media Type: Only 'application/json' is allowed".to_string())
+}
+
+/// A JSON request's body, read as `body_of` and `json_type` say: the bytes, or the status and the words it is refused with.
+fn json_body(req: &Req) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Refused> {
+    if let Some(m) = json_type(req) {
+        return Err((400, m));
+    }
+    body_of(req)
 }
 
 fn status_text(code: u16) -> &'static str {
@@ -218,6 +278,7 @@ fn status_text(code: u16) -> &'static str {
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         421 => "Misdirected Request",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
@@ -1351,6 +1412,11 @@ fn check_samplers(v: &Value) -> std::result::Result<(), String> {
     samplers_of(v).map(|_| ())
 }
 
+/// The most stop strings a request may name (vLLM's bound is 4, OpenAI's too: this server takes more, for the stop words of a variant's or an Ollama client's
+/// requests), and the most stop tokens (vLLM's).
+const MAX_STOPS: usize = 64;
+const MAX_STOP_IDS: usize = 128;
+
 /// The ranges and types of the sampling fields, in vLLM's words (SamplingParams' own checks).
 fn check_values(v: &Value, vocab: usize) -> std::result::Result<(), String> {
     if let Some(t) = float_field(v, "temperature")? {
@@ -1413,6 +1479,21 @@ fn check_values(v: &Value, vocab: usize) -> std::result::Result<(), String> {
         Some(Value::Array(a)) if a.iter().all(|x| matches!(x, Value::String(s) if !s.is_empty())) => {}
         Some(Value::String(_)) | Some(Value::Array(_)) => return Err("stop cannot contain an empty string.".to_string()),
         Some(_) => return Err("`stop` must be a string or a list of strings.".to_string()),
+    }
+    // (the stop strings and stop tokens a request may name, each counted once, in vLLM's words: its stop tokens' bound; its stop strings' bound is 4, this server's
+    // more, for the stop words a variant's or an Ollama client's requests carry)
+    for (k, most, name) in [("stop", MAX_STOPS, "stop strings"), ("stop_token_ids", MAX_STOP_IDS, "stop_token_ids")] {
+        if let Some(Value::Array(a)) = v.get(k) {
+            let mut once: Vec<&Value> = Vec::new();
+            for x in a {
+                if !once.contains(&x) {
+                    once.push(x);
+                }
+            }
+            if once.len() > most {
+                return Err(format!("Too many {name}: {}. The max number is {most}.", once.len()));
+            }
+        }
     }
     for k in ["stop_token_ids", "allowed_token_ids"] {
         match v.get(k) {
@@ -2266,7 +2347,11 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
 /// messages), made as its reply's would be.
 fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, chat: bool, id: u64) {
     let bad = |s: &mut dyn Conn, msg: &str| respond_with(s, 400, "application/json", &req.cors, error_body(msg, 400).as_bytes());
-    let mut v = match std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok()) {
+    let body = match json_body(req) {
+        Ok(b) => b,
+        Err((code, m)) => return respond_with(s, code, "application/json", &req.cors, error_body(&m, code).as_bytes()),
+    };
+    let mut v = match std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()) {
         Some(v) => v,
         None => return bad(s, "the body is not JSON"),
     };
@@ -2313,6 +2398,10 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Err(e) => return bad(s, &e.to_string()),
     };
     if count {
+        // (a prompt's tokens are counted and listed past the context, up to vLLM's bound: `max_tokenize_tokens`)
+        if let Some(p) = prompts.iter().find(|p| p.ids.len() > max_tokenize(sh)) {
+            return bad(s, &format!("This prompt has {} tokens, more than the {} a request for its tokens takes (twice the context, at least 131072)", p.ids.len(), max_tokenize(sh)));
+        }
         // (the count alone at /v1/glyd/tokenize unless the body asks for the ids: a client that reads that answer strictly, as Glyd-Compute's adapter does, reads it as before)
         let body = if path == "/v1/glyd/tokenize" && !(form.ids || form.strs || form.pieces) {
             format!("{{\"prompt_tokens\":{},\"max_model_len\":{}}}", prompts.iter().map(|p| p.ids.len()).sum::<usize>(), sh.window)
@@ -2702,16 +2791,28 @@ fn tokenized(sh: &Shared, prompts: &[Prompt], chat: bool, form: &TokenForm) -> S
     format!("{{\"prompt_tokens\":{n},\"count\":{n},\"max_model_len\":{},\"tokens\":{},\"token_strs\":{token_strs}{prompt}}}", sh.window, each(&ids))
 }
 
+/// The most tokens a request for a prompt's tokens or for their text takes: twice the context, at least 131,072 (vLLM's `max_tokenize_tokens` where it is not set).
+fn max_tokenize(sh: &Shared) -> usize {
+    (2 * sh.window).max(131_072)
+}
+
 /// `POST /v1/glyd/detokenize` (and `/detokenize`): the text of `tokens`, a list of the vocabulary's ids, as the tokenizer writes them together, the special tokens with them
 /// unless `skip_special_tokens` is true. The text is in `prompt` (vLLM's name) and in `content` (llama.cpp's).
 fn detokenize(sh: &Shared, s: &mut dyn Conn, req: &Req) {
     let bad = |s: &mut dyn Conn, msg: &str| respond_with(s, 400, "application/json", &req.cors, error_body(msg, 400).as_bytes());
-    let Some(v) = std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok()) else {
+    let body = match json_body(req) {
+        Ok(b) => b,
+        Err((code, m)) => return respond_with(s, code, "application/json", &req.cors, error_body(&m, code).as_bytes()),
+    };
+    let Some(v) = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()) else {
         return bad(s, "the body is not JSON");
     };
     let Some(list) = v.get("tokens").and_then(Value::as_array) else {
         return bad(s, "`tokens` must be a list of token ids");
     };
+    if list.len() > max_tokenize(sh) {
+        return bad(s, &format!("`tokens` has {} ids, more than the {} a request for their text takes (twice the context, at least 131072)", list.len(), max_tokenize(sh)));
+    }
     let ids: Option<Vec<u32>> = list.iter().map(|x| x.as_u64().filter(|&t| (t as usize) < sh.vocab).map(|t| t as u32)).collect();
     let Some(ids) = ids else {
         return bad(s, &format!("`tokens` has one that is not a token of the vocabulary (size {})", sh.vocab));
@@ -3095,6 +3196,10 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     }
     // a variant served (`glyd serve NAME`, src/variant.rs): its system prompt, its messages and its sampling defaults go into each request that does not set them
     if let (Some(v), "POST") = (crate::variant::served(), req.method.as_str()) {
+        // (a compressed body inflated first, so that the variant's settings go into it: what does not inflate is the handler's to refuse)
+        if let Some(b) = body_of(&req).ok().filter(|b| matches!(b, std::borrow::Cow::Owned(_))).map(std::borrow::Cow::into_owned) {
+            (req.body, req.coding) = (b, String::new());
+        }
         req.body = v.apply(&path, &req.body);
     }
     // a request for an API that goes to the engine is counted as in flight until its answer ends, and is not taken while the server drains (a 503 that says so: the load balancer's next try goes elsewhere)
@@ -4524,6 +4629,70 @@ pub(crate) mod tests {
             Ok(i) => &v.as_array().unwrap_or_else(|| panic!("no list at {k} in {v:?}"))[i],
             Err(_) => v.get(k).unwrap_or_else(|| panic!("no {k} in {v:?}")),
         })
+    }
+
+    /// A body that comes compressed (gzip, deflate) is read as the same body uncompressed, and one that inflates past the body's bound is refused, not held; a
+    /// coding the server does not read is 415; a Content-Type that is not JSON's is refused in vLLM's words (none is JSON's); the stop strings and stop tokens a
+    /// request may name are bounded, and so are the tokens a request for a prompt's tokens or for their text takes, in words.
+    #[test]
+    fn a_body_compressed_its_type_and_the_caps_on_a_request() {
+        let addr = serve_fake(Fake::new(64, 32), None, 2);
+        let post = |path: &str, headers: &str, body: &[u8]| -> (u16, String) {
+            let mut c = TcpStream::connect(addr).unwrap();
+            let mut raw = format!("POST {path} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+            raw.extend_from_slice(body);
+            c.write_all(&raw).unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            let (head, rest) = out.split_once("\r\n\r\n").unwrap();
+            (head.split_whitespace().nth(1).unwrap().parse().unwrap(), rest.to_string())
+        };
+        let packed = |b: &[u8], gzip: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            if gzip {
+                let mut z = flate2::write::GzEncoder::new(&mut out, flate2::Compression::default());
+                z.write_all(b).unwrap();
+                z.finish().unwrap();
+            } else {
+                let mut z = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::default());
+                z.write_all(b).unwrap();
+                z.finish().unwrap();
+            }
+            out
+        };
+        let chat = br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0}"#;
+        let text = |(st, body): (u16, String)| {
+            assert_eq!(st, 200, "{body}");
+            at(&json::parse(&body).unwrap(), &["choices", "0", "message", "content"]).as_str().unwrap().to_string()
+        };
+        let plain = text(post("/v1/chat/completions", "", chat));
+        assert_eq!(text(post("/v1/chat/completions", "Content-Encoding: gzip\r\nContent-Type: application/json; charset=utf-8\r\n", &packed(chat, true))), plain);
+        assert_eq!(text(post("/v1/chat/completions", "Content-Encoding: deflate\r\n", &packed(chat, false))), plain);
+        for (headers, body, code, said) in [
+            ("x-body-compressed: zstd\r\n", chat.to_vec(), 415, "\\\"zstd\\\" is not read here"),
+            ("Content-Encoding: gzip\r\n", packed(&vec![b' '; MAX_BODY + 1], true), 413, "over 16 MiB once inflated"),
+            ("Content-Encoding: gzip\r\n", chat.to_vec(), 400, "does not inflate"),
+            ("Content-Type: text/plain\r\n", chat.to_vec(), 400, "Unsupported Media Type: Only 'application/json' is allowed"),
+        ] {
+            let (st, got) = post("/v1/chat/completions", headers, &body);
+            assert!(st == code && got.contains(said), "{headers}: {st} {got}");
+        }
+        let (st, got) = post("/api/chat", "Content-Type: application/x-www-form-urlencoded\r\nContent-Encoding: gzip\r\n", &packed(br#"{"model":"fake","stream":false,"messages":[{"role":"user","content":"hi"}],"options":{"num_predict":2}}"#, true));
+        assert_eq!(st, 200, "Ollama's takes any Content-Type: {got}");
+        let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(",");
+        for (extra, said) in [
+            (format!(r#","stop":[{}]"#, list(65, &|i| format!("\"s{i}\""))), "Too many stop strings: 65. The max number is 64."),
+            (format!(r#","stop_token_ids":[{}]"#, list(129, &|i| i.to_string())), "Too many stop_token_ids: 129. The max number is 128."),
+        ] {
+            let (st, got) = call(addr, "/v1/completions", &format!(r#"{{"prompt":"hi"{extra}}}"#));
+            assert!(st == 400 && got.contains(said), "{st} {got}");
+        }
+        assert_eq!(call(addr, "/v1/completions", &format!(r#"{{"prompt":"hi","max_tokens":2,"stop":[{}]}}"#, list(80, &|_| "\"s\"".to_string()))).0, 200);
+        let words = vec!["w"; 131_073].join(" ");
+        let (st, got) = call(addr, "/tokenize", &format!(r#"{{"prompt":"{words}"}}"#));
+        assert!(st == 400 && got.contains("This prompt has 131073 tokens, more than the 131072"), "{st} {}", &got[..got.len().min(300)]);
+        let (st, got) = call(addr, "/detokenize", &format!(r#"{{"tokens":[{}]}}"#, list(131_073, &|_| "1".to_string())));
+        assert!(st == 400 && got.contains("131073 ids, more than the 131072"), "{st} {got}");
     }
 
     /// vLLM's `stream_interval`: a streamed reply's deltas every N tokens (the first token's at once, then each N, the rest with the end), the text the same as a

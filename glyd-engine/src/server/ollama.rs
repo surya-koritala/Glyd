@@ -8,10 +8,12 @@ use tools::obj;
 
 /// A body of one JSON object, as Ollama's server reads it.
 fn parse_body(req: &Req) -> std::result::Result<Value, String> {
-    let v = std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok());
+    // (a compressed body inflated, as the other APIs'; any Content-Type, as Ollama takes it)
+    let body = super::body_of(req).map_err(|e| e.1)?;
+    let v = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok());
     match v {
         Some(v @ Value::Object(_)) => Ok(v),
-        _ if req.body.iter().all(u8::is_ascii_whitespace) => Ok(Value::Object(vec![])),
+        _ if body.iter().all(u8::is_ascii_whitespace) => Ok(Value::Object(vec![])),
         _ => Err("invalid JSON".to_string()),
     }
 }

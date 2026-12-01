@@ -1000,6 +1000,17 @@ the tokens it would have had if they had never left (`a_conversation_whose_pages
 A body of 16 MiB; a header block of 64 KiB and 256 headers (431 past them, read no further); 50,000 open connections and 8,192 requests in flight (503
 past them); the request's head is read within 30 s and its body within 120 s. No time limit on a reply: cancel it, or close the connection.
 
+- A body may come compressed: `Content-Encoding: gzip` or `deflate` (SGLang's `x-body-compressed` header is read as the same). It is read as the body it
+  inflates to, never past 16 MiB once inflated (413 past it: a small body that inflates to much is refused, not held); another coding is 415, a body that does
+  not inflate 400. Through `glyd service` a compressed body is passed on, but the service does not read it for the model's name or a variant's settings.
+- A JSON request (chat, completions, Responses, Messages, the token endpoints) that gives a Content-Type gives JSON's (`application/json`, its parameters
+  aside), as vLLM holds it; another is refused, 400, in vLLM's words (`Unsupported Media Type: Only 'application/json' is allowed`). One that gives none is
+  read as JSON. Ollama's API takes any, as Ollama does.
+- At most 64 stop strings and 128 stop tokens a request, each counted once (`Too many stop strings: 65. The max number is 64.`, vLLM's words; vLLM's own
+  bound on stop strings is 4, which the stop words of a variant's or an Ollama client's requests can pass).
+- A request for a prompt's tokens (`/tokenize`, `/v1/glyd/tokenize`, `/apply-template`) or for their text (`/detokenize`) takes at most twice the context,
+  and at least 131,072 tokens (vLLM's `max_tokenize_tokens` where it is not set); more is refused in words. A prompt for a reply is held to the context.
+
 ## Differences from Glyd-Compute's service adapter
 
 What an adapter written for a vLLM-like server must do on purpose here (the adapter's own contract is

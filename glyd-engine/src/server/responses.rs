@@ -546,7 +546,11 @@ impl Events<'_> {
 /// One Responses request on `s`.
 pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, id: u64) {
     let cors = req.cors.as_str();
-    let Some(v) = std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_))) else {
+    let body = match super::json_body(req) {
+        Ok(b) => b,
+        Err((code, m)) => return fail(s, cors, code, &m),
+    };
+    let Some(v) = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_))) else {
         return fail(s, cors, 400, "the body is not a JSON object");
     };
     let o = match chat_of(&v) {
