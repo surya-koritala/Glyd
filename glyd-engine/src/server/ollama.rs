@@ -300,17 +300,34 @@ fn set_options(o: &mut Vec<(&'static str, Value)>, opts: Option<&Value>) -> std:
         ("dry_allowed_length", "dry_allowed_length"),
         ("dry_penalty_last_n", "dry_penalty_last_n"),
         ("dry_sequence_breakers", "dry_sequence_breakers"),
+        ("dynatemp_range", "dynatemp_range"),
+        ("dynatemp_exponent", "dynatemp_exponent"),
+        ("adaptive_target", "adaptive_target"),
+        ("adaptive_decay", "adaptive_decay"),
         ("samplers", "samplers"),
     ] {
         if let Some(x) = opts.get(from).filter(|x| **x != Value::Null) {
             o.push((to, x.clone()));
         }
     }
-    // (`num_predict`: -1 is no limit and -2 fills the context; 0 is no limit here too; `num_ctx` is the server's own, set with --context)
+    // (`num_predict`: -1 is no limit and -2 fills the context; 0 is no limit here too)
     if let Some(n) = opts.get("num_predict").and_then(Value::as_i64).filter(|&n| n > 0) {
         o.push(("max_tokens", Value::from(n as u64)));
     }
+    // (`num_ctx`: the context the request is held to, up to the server's own (`server::window_of`); the model is not loaded again for it)
+    if let Some(n) = opts.get("num_ctx").and_then(Value::as_i64) {
+        o.push(("num_ctx", Value::Number(n.to_string())));
+    }
     Ok(())
+}
+
+/// What the reply says of a `num_ctx` past the server's context (`,"num_ctx":{"asked":A,"used":C}`): the model is not loaded again for it, as Ollama's would be,
+/// and the request had the server's context. Nothing where the request asked for none, or for one the server's holds.
+fn wider(sh: &Shared, o: &Value) -> String {
+    match super::num_ctx_of(o).filter(|&n| n > sh.window) {
+        Some(n) => format!(",\"num_ctx\":{{\"asked\":{n},\"used\":{}}}", sh.window),
+        None => String::new(),
+    }
 }
 
 /// `format` as a response format: `"json"` any JSON object, a JSON schema that schema; an empty one nothing.
@@ -541,11 +558,13 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
         m.push(("stream".to_string(), Value::Bool(live)));
     }
     let begun = std::time::Instant::now();
-    let Started { h, cfg, prompt_tokens, api, truncated, again } = match start_as(sh, tx, &o, as_chat, false) {
+    let Started { h, cfg, prompt_tokens, api, truncated, again, window } = match start_as(sh, tx, &o, as_chat, false) {
         Ok(st) => st,
         Err((code, m)) => return fail(s, cors, if code == 500 { 500 } else { 400 }, &m),
     };
     let abort = h.abort.clone();
+    // (a stream's head: the CORS headers, a proxy told not to hold the lines back, and the timings known as it begins)
+    let lines_cors = format!("{cors}{}", super::stream_headers(req, prompt_tokens));
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Out>();
     // (the tokens a shift dropped, and those it read again that the cache did not hold: the reply and its prompt count say them)
     let (shifted, ran) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
@@ -557,7 +576,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
     std::thread::scope(|sc| {
         let (tok, whole) = (&sh.tok, !api.stream);
         let counts = (&shifted, &ran);
-        let remote = Remote { tx: tx.clone(), window: sh.window };
+        let remote = Remote { tx: tx.clone(), window };
         sc.spawn(move || match again {
             Some(a) => super::overflow::drive_shifting(h, Choice::new(cfg), tok, whole, out_tx, a, remote, counts),
             None => drive(0, h, Choice::new(cfg), tok, whole, out_tx, None),
@@ -573,7 +592,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                 // (how far the prompt is read, where the request asked: a line with no words and `prompt_progress`)
                 Ok(Out::Progress(_, p)) => {
                     if live {
-                        started = started || start_lines(s, cors);
+                        started = started || start_lines(s, &lines_cors);
                         let piece = shape.piece("", "", &[], None);
                         if !(started && line(s, &format!("{piece},\"prompt_progress\":{}}}", super::progress_json(0, &p, begun)))) {
                             abort.store(true, Ordering::Relaxed);
@@ -584,7 +603,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                 Ok(Out::Delta(_, d)) => {
                     first.get_or_insert_with(|| begun.elapsed());
                     if live {
-                        started = started || start_lines(s, cors);
+                        started = started || start_lines(s, &lines_cors);
                         if !(started
                             && (d.content.is_empty() && d.reasoning.is_empty() || line(s, &format!("{}}}", shape.piece(&d.content, &d.reasoning, &[], None)))))
                         {
@@ -596,9 +615,9 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                 Ok(Out::Done { last, done, thinking, .. }) => {
                     // (the prompt's tokens as they ran, those a shift read again among them, and what was dropped)
                     let (prompt_tokens, cut) = report(prompt_tokens);
-                    let end = stats(&done, prompt_tokens, begun, first) + &cut;
+                    let end = stats(&done, prompt_tokens, begun, first) + &cut + &wider(sh, &o);
                     if live {
-                        started = started || start_lines(s, cors);
+                        started = started || start_lines(s, &lines_cors);
                         let more = last.content.is_empty() && last.reasoning.is_empty()
                             || line(s, &format!("{}}}", shape.piece(&last.content, &last.reasoning, &[], None)));
                         let _ = started && more && line(s, &format!("{}}}", shape.piece("", "", &[], Some(&end)))) && s.write_all(b"0\r\n\r\n").is_ok();
@@ -611,7 +630,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                     let think = thinking.unwrap_or_default();
                     if stream {
                         // (a stream with tools: the reply in one line, then the end)
-                        let _ = start_lines(s, cors)
+                        let _ = start_lines(s, &lines_cors)
                             && line(s, &format!("{}}}", shape.piece(text, &think, &calls, None)))
                             && line(s, &format!("{}}}", shape.piece("", "", &[], Some(&end))))
                             && s.write_all(b"0\r\n\r\n").is_ok();
@@ -811,7 +830,7 @@ mod tests {
             (None, Some(40), Some(7), Some(50))
         );
         assert_eq!((g(&["repetition_penalty"]).as_u64(), g(&["stop", "0"]).as_str()), (None, Some("END")));
-        assert!(o.get("num_ctx").is_none() && o.get("keep_alive").is_none() && o.get("model").is_none());
+        assert!(g(&["num_ctx"]).as_u64() == Some(8192) && o.get("keep_alive").is_none() && o.get("model").is_none());
         // (#571: the later samplers' options reach the request as its fields of the same names)
         assert_eq!(g(&["mirostat"]).as_u64(), Some(2));
         assert_eq!(g(&["response_format", "type"]).as_str(), Some("json_object"));

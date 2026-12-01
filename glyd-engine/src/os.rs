@@ -81,6 +81,185 @@ pub fn meminfo() -> Option<String> {
     std::fs::read_to_string("/proc/meminfo").ok()
 }
 
+// ---- memory locked in RAM, and the page cache (#577: --load-mode) --------------------------------------------------------------------------------------------------------------
+
+/// How much memory this process may lock in RAM, as the system says: `bytes` None where it sets no bound (an unlimited RLIMIT_MEMLOCK, CAP_IPC_LOCK on Linux;
+/// Windows, whose working set is raised for each lock), and what sets it, in words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockLimit {
+    pub bytes: Option<u64>,
+    pub what: String,
+}
+
+/// The limit of memory locked in RAM (`LockLimit`).
+pub fn lock_limit() -> LockLimit {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // (CAP_IPC_LOCK, bit 14 of the effective capabilities, lifts the limit: root's, or a unit's AmbientCapabilities)
+        #[cfg(target_os = "linux")]
+        if std::fs::read_to_string("/proc/self/status").is_ok_and(|s| cap_ipc_lock(&s)) {
+            return LockLimit { bytes: None, what: "none: the process has CAP_IPC_LOCK".into() };
+        }
+        let r = unix::memlock();
+        // (macOS also caps the memory all programs wire at vm.user_wire_limit)
+        #[cfg(target_os = "macos")]
+        let wire = unix::user_wire_limit();
+        #[cfg(not(target_os = "macos"))]
+        let wire: Option<u64> = None;
+        match (r, wire) {
+            (Some(Some(b)), Some(w)) if w < b => LockLimit { bytes: Some(w), what: "sysctl vm.user_wire_limit".into() },
+            (Some(Some(b)), _) => LockLimit { bytes: Some(b), what: "RLIMIT_MEMLOCK (ulimit -l)".into() },
+            (Some(None), Some(w)) => LockLimit { bytes: Some(w), what: "sysctl vm.user_wire_limit".into() },
+            (Some(None), None) => LockLimit { bytes: None, what: "none: RLIMIT_MEMLOCK is unlimited".into() },
+            (None, _) => LockLimit { bytes: None, what: "unknown: the system did not say".into() },
+        }
+    }
+    #[cfg(windows)]
+    {
+        LockLimit { bytes: None, what: "the working set's minimum, raised for each lock (SetProcessWorkingSetSize)".into() }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        LockLimit { bytes: None, what: "unknown on this system".into() }
+    }
+}
+
+/// Whether /proc/self/status's text gives the process CAP_IPC_LOCK among its effective capabilities (`CapEff`, hexadecimal; the capability is bit 14).
+pub fn cap_ipc_lock(status: &str) -> bool {
+    status.lines().find_map(|l| l.strip_prefix("CapEff:")).and_then(|h| u64::from_str_radix(h.trim(), 16).ok()).is_some_and(|c| c & (1 << 14) != 0)
+}
+
+/// What raises the limit of memory locked in RAM on this system, in one line.
+pub fn lock_fix() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "raise it with `ulimit -l unlimited` in the shell that starts glyd (as root, or with a memlock line in /etc/security/limits.conf), or LimitMEMLOCK=infinity in the service's systemd unit"
+    } else if cfg!(target_os = "macos") {
+        "raise it with `ulimit -l unlimited` in the shell that starts glyd; macOS also caps wired memory at sysctl vm.user_wire_limit"
+    } else if cfg!(windows) {
+        "Windows raises the process's working set for each lock: one that is refused needs memory the system can spare, or a smaller host tier"
+    } else {
+        "this system's limit of locked memory"
+    }
+}
+
+/// `len` bytes from `ptr` locked in RAM (mlock; VirtualLock on Windows, the working set's minimum raised by them first): the system's refusal where it refuses.
+/// The range is widened to whole pages.
+///
+/// # Safety
+/// `ptr..ptr + len` lies in memory this process has mapped (a lock changes no byte, but a range that is not mapped is the caller's error to the system).
+pub unsafe fn lock_memory(ptr: *const u8, len: usize) -> std::io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let (start, bytes) = unix::pages(ptr, len);
+        // SAFETY: whole pages of a range the caller has mapped; a lock reads the pages in and changes no byte.
+        if unsafe { unix::mlock(start, bytes) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: the caller's range, mapped.
+        unsafe { win::lock(ptr, len) }
+    }
+}
+
+/// The lock of `lock_memory` taken off the same range (munlock; VirtualUnlock): the pages may be paged out again.
+///
+/// # Safety
+/// As `lock_memory`: the range is mapped, and was locked by it.
+pub unsafe fn unlock_memory(ptr: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let (start, bytes) = unix::pages(ptr, len);
+        // SAFETY: the pages `lock_memory` locked; an unlock changes no byte.
+        unsafe { unix::munlock(start, bytes) };
+    }
+    // SAFETY: the range `lock_memory` locked.
+    #[cfg(windows)]
+    unsafe {
+        win::unlock(ptr, len)
+    };
+}
+
+/// The pages of `len` bytes of `f` from `offset` dropped from the page cache, where the system takes the advice (Linux's posix_fadvise DONTNEED: clean pages
+/// no process maps). `len` 0 is to the file's end. macOS and Windows take no such advice of a file: their reads past the cache are made so from the start
+/// (F_NOCACHE, FILE_FLAG_NO_BUFFERING: src/disk.rs).
+pub fn drop_cached(f: &std::fs::File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: an open descriptor; POSIX_FADV_DONTNEED is 4; an advice changes no byte, and a failure leaves the pages where they are.
+        unsafe { unix::posix_fadvise(f.as_raw_fd(), offset as i64, len as i64, 4) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (f, offset, len);
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::ffi::c_void;
+
+    extern "C" {
+        pub fn mlock(addr: *const c_void, len: usize) -> i32;
+        pub fn munlock(addr: *const c_void, len: usize) -> i32;
+        fn getpagesize() -> i32;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        fn getrlimit(resource: i32, r: *mut Rlimit) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        #[cfg(target_os = "macos")]
+        fn sysctlbyname(name: *const std::ffi::c_char, old: *mut c_void, oldlen: *mut usize, new: *const c_void, newlen: usize) -> i32;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[repr(C)]
+    struct Rlimit {
+        cur: u64,
+        max: u64,
+    }
+
+    /// The whole pages that hold `len` bytes from `ptr`: their first address and their bytes.
+    pub fn pages(ptr: *const u8, len: usize) -> (*const c_void, usize) {
+        // SAFETY: getpagesize reads a constant of the system.
+        let page = (unsafe { getpagesize() }).max(4096) as usize;
+        let start = ptr as usize / page * page;
+        let end = (ptr as usize + len).next_multiple_of(page);
+        (start as *const c_void, end - start)
+    }
+
+    /// RLIMIT_MEMLOCK's soft limit: Some(None) unlimited, None where the system did not say.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn memlock() -> Option<Option<u64>> {
+        #[cfg(target_os = "linux")]
+        const MEMLOCK: i32 = 8;
+        #[cfg(target_os = "macos")]
+        const MEMLOCK: i32 = 6;
+        let mut r = Rlimit { cur: 0, max: 0 };
+        // SAFETY: getrlimit fills the struct, which has struct rlimit's layout (two 64-bit counts) on the 64-bit Linux and macOS this builds for.
+        if unsafe { getrlimit(MEMLOCK, &mut r) } != 0 {
+            return None;
+        }
+        // (RLIM_INFINITY is all ones on Linux, 2^63 - 1 on macOS)
+        Some((r.cur < 1 << 62).then_some(r.cur))
+    }
+
+    /// macOS's cap on the memory programs wire (sysctl vm.user_wire_limit), where it says.
+    #[cfg(target_os = "macos")]
+    pub fn user_wire_limit() -> Option<u64> {
+        let (mut v, mut n) = (0u64, std::mem::size_of::<u64>());
+        // SAFETY: the name is a NUL-terminated string; the call writes at most `n` bytes into `v`, which has them, and sets nothing (no new value).
+        let ok = unsafe { sysctlbyname(c"vm.user_wire_limit".as_ptr(), &mut v as *mut u64 as *mut c_void, &mut n, std::ptr::null(), 0) } == 0;
+        (ok && (n == 4 || n == 8)).then_some(if n == 4 { v & 0xffff_ffff } else { v })
+    }
+}
+
 #[cfg(windows)]
 #[allow(non_snake_case, clippy::upper_case_acronyms)]
 pub mod win {
@@ -129,6 +308,38 @@ pub mod win {
             overlapped: *mut c_void,
         ) -> i32;
         fn K32GetProcessMemoryInfo(process: *mut c_void, counters: *mut [usize; 10], bytes: u32) -> i32;
+        fn VirtualLock(address: *const c_void, bytes: usize) -> i32;
+        fn VirtualUnlock(address: *const c_void, bytes: usize) -> i32;
+        fn GetProcessWorkingSetSize(process: *mut c_void, min: *mut usize, max: *mut usize) -> i32;
+        fn SetProcessWorkingSetSize(process: *mut c_void, min: usize, max: usize) -> i32;
+    }
+
+    /// `bytes` from `address` locked in RAM: the working set's minimum (which bounds what VirtualLock holds) raised by them first, its maximum with it where
+    /// it would be below; the system's refusal where it refuses.
+    ///
+    /// # Safety
+    /// The range lies in memory this process has mapped.
+    pub unsafe fn lock(address: *const u8, bytes: usize) -> std::io::Result<()> {
+        let (mut min, mut max) = (0usize, 0usize);
+        let me = GetCurrentProcess();
+        if GetProcessWorkingSetSize(me, &mut min, &mut max) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // (a page more for the ends of a range that is not whole pages)
+        let want = min.saturating_add(bytes).saturating_add(2 << 16);
+        if SetProcessWorkingSetSize(me, want, max.max(want)) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if VirtualLock(address as *const c_void, bytes) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// The range was locked by `lock`.
+    pub unsafe fn unlock(address: *const u8, bytes: usize) {
+        VirtualUnlock(address as *const c_void, bytes);
     }
 
     /// The process's peak working set in bytes (PROCESS_MEMORY_COUNTERS on 64-bit Windows: cb and a count as the first word, then eight SIZE_Ts, the peak first).

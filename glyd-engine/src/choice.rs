@@ -30,6 +30,9 @@ pub struct Cfg {
     pub reader: Option<crate::reader::ReaderKind>,
     /// The marks of the thinking the split reads (the row's: `tools::Row::split_marks`); None: `<think>` and `</think>`.
     pub marks: Option<(String, String)>,
+    /// The marks that are special tokens of the model's, read by their ids (`tools::Marks`): the reader, the thinking's split and the stop strings take each as a
+    /// character of its own, which the client is sent as the mark's name (or as nothing, where the text leaves out the special tokens).
+    pub by_id: tools::Marks,
 }
 
 /// How the answer is read for tool calls.
@@ -96,28 +99,32 @@ pub struct Choice {
     opening: Vec<ToolEv>,
     /// The answer's first text, sent with the first delta.
     lead: String,
+    /// The answer as the reader takes it, its marks read by their ids as their characters (`Cfg::by_id`): what a reply that is not streamed is read for calls.
+    said: String,
 }
 
 impl Choice {
     pub fn new(cfg: Cfg) -> Choice {
         let (mut tool, mut opening) = (None, Vec::new());
-        let mut stream = if cfg.skip_special { Stream::skipping() } else { Stream::new() }.with_reader(cfg.reader);
+        let mut stream = if cfg.skip_special { Stream::skipping() } else { Stream::new() }.with_reader(cfg.reader).with_marks(cfg.by_id.chars());
         // (a forced opening is the family's own markup: its reader is primed with it. Kimi-K3's writes a call when the call closes, so the opening reads as nothing and the call it writes is the parser's whole; Gemma 4's
         // opening reads as the hermes call's beginning, which the tool parser starts from)
         if let Some(t) = cfg.tools.as_ref().filter(|t| cfg.reader.is_some() && !t.prefix.is_empty()) {
             stream.prime(&t.prefix);
         }
-        let lead_in = |t: &ToolsCfg| if cfg.reader.is_some() { stream.primed().to_string() } else { t.prefix.clone() };
+        let lead_in = |t: &ToolsCfg| if cfg.reader.is_some() { stream.primed().to_string() } else { cfg.by_id.hide(&t.prefix) };
         if let Some(t) = cfg.tools.as_ref().filter(|t| t.stream) {
-            let mut ts = ToolStream::new(&t.row, &t.list);
+            let mut ts = ToolStream::new(&cfg.by_id.row(&t.row), &t.list);
             opening = ts.feed(&lead_in(t));
             tool = Some(ts);
         }
+        let hide = |t: &str| cfg.by_id.hide(t);
+        let stops: Vec<String> = cfg.stops.iter().map(|s| hide(s)).collect();
         let mut c = Choice {
             stream,
-            stops: Stops::new(&cfg.stops).including(cfg.include_stop),
+            stops: Stops::new(&stops).including(cfg.include_stop),
             split: match &cfg.marks {
-                Some((open, close)) => Splitter::with_marks(cfg.in_thinking, open, close),
+                Some((open, close)) => Splitter::with_marks(cfg.in_thinking, &hide(open), &hide(close)),
                 None => Splitter::new(cfg.in_thinking),
             },
             pending: Vec::new(),
@@ -127,6 +134,7 @@ impl Choice {
             tool,
             opening: Vec::new(),
             lead: cfg.lead.clone(),
+            said: hide(&cfg.lead),
             cfg,
         };
         // (what the forced opening of the reply says is sent with the first delta)
@@ -138,15 +146,22 @@ impl Choice {
         c
     }
 
+    /// Text of the reader's (its marks read by their ids as their characters) as the client is sent it.
+    fn shown(&self, t: &str) -> String {
+        self.cfg.by_id.show(t, !self.cfg.skip_special)
+    }
+
     /// An event of the tool stream into a delta: text is content, a call is a call (the first only, where the request has no parallel calls).
     fn tool_event(&mut self, ev: ToolEv, d: &mut Delta) {
         match ev {
             ToolEv::Content(t) => {
+                let t = self.shown(&t);
                 self.content.push_str(&t);
                 d.content.push_str(&t);
             }
             ToolEv::Start { index, .. } | ToolEv::Args { index, .. } if index > 0 && !self.cfg.tools.as_ref().is_some_and(|t| t.parallel) => {}
-            call => d.calls.push(call),
+            ToolEv::Start { index, id, name } => d.calls.push(ToolEv::Start { index, id, name: self.shown(&name) }),
+            ToolEv::Args { index, args } => d.calls.push(ToolEv::Args { index, args: self.shown(&args) }),
         }
     }
 
@@ -170,8 +185,10 @@ impl Choice {
             return;
         }
         if !self.cfg.chat {
-            self.content.push_str(text);
-            d.content.push_str(text);
+            let shown = self.shown(text);
+            self.said.push_str(text);
+            self.content.push_str(&shown);
+            d.content.push_str(&shown);
             return;
         }
         for (part, t) in self.split.feed(text) {
@@ -182,9 +199,10 @@ impl Choice {
     fn show(&mut self, part: Part, t: &str, d: &mut Delta) {
         match part {
             Part::Reasoning => {
-                self.reasoning.push_str(t);
+                let t = self.shown(t);
+                self.reasoning.push_str(&t);
                 if !self.cfg.hide_reasoning {
-                    d.reasoning.push_str(t);
+                    d.reasoning.push_str(&t);
                 }
             }
             Part::Content => match self.tool.as_mut() {
@@ -194,8 +212,10 @@ impl Choice {
                     }
                 }
                 None => {
-                    self.content.push_str(t);
-                    d.content.push_str(t);
+                    let shown = self.shown(t);
+                    self.said.push_str(t);
+                    self.content.push_str(&shown);
+                    d.content.push_str(&shown);
                 }
             },
         }
@@ -248,8 +268,9 @@ impl Choice {
                     finish_reason = "tool_calls";
                 }
             } else {
-                let lead_in = if self.cfg.reader.is_some() { self.stream.primed() } else { t.prefix.as_str() };
-                let mut ex = tools::extract(&(lead_in.to_string() + &self.content), &t.row, &t.list);
+                let by_id = &self.cfg.by_id;
+                let lead_in = if self.cfg.reader.is_some() { self.stream.primed().to_string() } else { by_id.hide(&t.prefix) };
+                let mut ex = tools::extract(&(lead_in + &self.said), &by_id.row(&t.row), &t.list);
                 if ex.called {
                     if !t.parallel {
                         ex.calls.truncate(1);
@@ -257,14 +278,16 @@ impl Choice {
                     if !named && (t.choice == ToolChoice::Auto || finish_reason == "stop") {
                         finish_reason = "tool_calls";
                     }
-                    content = if t.choice == ToolChoice::Auto { ex.content } else { Some(ex.content.unwrap_or_default()) };
-                    calls = ex.calls;
+                    let shown = |x: String| self.shown(&x);
+                    content = if t.choice == ToolChoice::Auto { ex.content.map(shown) } else { Some(shown(ex.content.unwrap_or_default())) };
+                    calls = ex.calls.into_iter().map(|c| Call { name: self.shown(&c.name), arguments: self.shown(&c.arguments) }).collect();
                 }
             }
         }
         // the end-of-sequence token is not in the reply's text and is one of its tokens
         let tokens = self.tokens + (finish == Finish::Stop && !self.stops.hit) as usize;
-        Ok((d, Done { finish_reason, tokens, calls, content, stop: self.stops.matched.clone() }))
+        let stop = self.stops.matched.as_deref().map(|s| self.cfg.by_id.show(s, true));
+        Ok((d, Done { finish_reason, tokens, calls, content, stop }))
     }
 }
 

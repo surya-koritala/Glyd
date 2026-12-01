@@ -254,6 +254,20 @@ pub trait ModelStep {
     }
     /// The host's copy of `ticket` let go: its request ended while it was swapped, or it runs again from its tokens.
     fn swap_drop(&mut self, _ticket: u64) {}
+    /// The bytes a block takes in the host tier of KV pages (src/kv_host.rs, #569), where the step copies its blocks to the host and back (`host_block`,
+    /// `load_host_block`). None where it does not: its blocks that leave the GPU are let go as before, and the tier is off with `kv_host::NO_HOST_COPY`'s words.
+    fn host_block_bytes(&self) -> Option<usize> {
+        None
+    }
+    /// The block in page `page` (a cached page no one holds, about to be taken for another use) copied to the host in the form it is held: bf16 pages as their bytes,
+    /// lossless 12-bit pages as they are, with a recurrent model's states where it marks the block. None where it cannot be had.
+    fn host_block(&mut self, _page: i32) -> Result<Option<crate::kv_host::HostBlock>> {
+        Ok(None)
+    }
+    /// A block the host holds copied into page `page` (taken for it, empty): false where it cannot be.
+    fn load_host_block(&mut self, _page: i32, _block: &crate::kv_host::HostBlock) -> Result<bool> {
+        Ok(false)
+    }
     /// A slot step that can keep a finished sequence in its slot for a request that begins with its tokens (`resume`): a conversation's next turn, which sends the turns before it again.
     /// False: a finished sequence's slot is emptied at once.
     fn keeps(&self) -> bool {
@@ -531,7 +545,7 @@ pub enum SwapMode {
 
 /// The scheduler's figures as the last round left them (one scheduler runs in a process), for the server's /stats.
 /// How many figures a scheduler leaves each round (`Sched::gauges`): the length of a context's `sched`.
-pub const FIGURES: usize = 30;
+pub const FIGURES: usize = 34;
 
 /// The figures as JSON: prompt tokens run or found in the cache, those found, sequences sent back to wait for pages, steps, rows in them, sequences running and waiting.
 pub fn stats_json() -> String {
@@ -549,6 +563,8 @@ pub fn stats_json_of(rt: &Context) -> String {
     };
     // (the expert cache's layers since the process started, where a model has experts in one: src/offload.rs `stats_field`)
     let experts = crate::offload::stats_field();
+    // (the host tier of KV pages, where it was asked for: on with its figures, or off with why; src/kv_host.rs)
+    let experts = format!("{experts}{}", rt.figures.kv_host.stats_field());
     // a development build's figures are all of them; a release build's are the counts a user reads
     if cfg!(feature = "dev") {
         format!(
@@ -597,6 +613,15 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn swap_drop(&mut self, ticket: u64) {
         (**self).swap_drop(ticket)
+    }
+    fn host_block_bytes(&self) -> Option<usize> {
+        (**self).host_block_bytes()
+    }
+    fn host_block(&mut self, page: i32) -> Result<Option<crate::kv_host::HostBlock>> {
+        (**self).host_block(page)
+    }
+    fn load_host_block(&mut self, page: i32, block: &crate::kv_host::HostBlock) -> Result<bool> {
+        (**self).load_host_block(page, block)
     }
     fn keeps(&self) -> bool {
         (**self).keeps()
@@ -1073,6 +1098,27 @@ pub struct Sched<B: ModelStep> {
     forced: Option<(u64, Vec<VecDeque<u32>>)>,
     overlap: bool,
     relanded: bool,
+    /// The host tier of KV pages (`host_tier`; None: off).
+    host: Option<HostTier>,
+}
+
+/// The scheduler's host tier of KV pages: the store, the bytes a block takes there, and the bytes copied back and their seconds (the rate a copy back is priced at).
+struct HostTier {
+    store: crate::kv_host::HostPages,
+    bytes: usize,
+    copied: f64,
+    secs: f64,
+}
+
+impl HostTier {
+    /// The copies' rate in bytes a second: measured on those so far, the planner's link before any (`plan::LINK_GBS`).
+    fn rate(&self) -> f64 {
+        if self.secs > 0.0 {
+            self.copied / self.secs
+        } else {
+            crate::plan::LINK_GBS * 1e9
+        }
+    }
 }
 
 impl<B: ModelStep> Sched<B> {
@@ -1128,7 +1174,35 @@ impl<B: ModelStep> Sched<B> {
             forced: None,
             overlap,
             relanded: false,
+            host: None,
         }
+    }
+
+    /// The host tier of KV pages (src/kv_host.rs, #569), of `limit` bytes (0: off): the blocks of the cached pages taken for other uses kept in the computer's memory by
+    /// name, and copied back for a prompt that begins with them where that costs less than running their tokens again. A step that does not copy its blocks to the
+    /// host (`ModelStep::host_block_bytes`), or keeps its sequences in slots, has it off, and /stats says why (`kv_host::Gauges::off`).
+    pub fn host_tier(mut self, limit: u64) -> Sched<B> {
+        self.host = None;
+        let g = &self.rt.figures.kv_host;
+        if limit == 0 {
+            return self;
+        }
+        let why = match (self.free.is_some(), self.be.host_block_bytes()) {
+            (_, None) => crate::kv_host::NO_HOST_COPY,
+            (true, Some(_)) => crate::kv_host::SLOTS_NOT_YET,
+            (false, Some(bytes)) => {
+                self.host = Some(HostTier { store: crate::kv_host::HostPages::new(limit), bytes, copied: 0.0, secs: 0.0 });
+                g.limit.store(limit, Relaxed);
+                return self;
+            }
+        };
+        let _ = g.off.set(why.to_string());
+        self
+    }
+
+    /// Whether the host tier of KV pages is on, and why it is off where it was asked for and is not.
+    pub fn host_tier_state(&self) -> (bool, Option<&str>) {
+        (self.host.is_some(), self.rt.figures.kv_host.off.get().map(String::as_str))
     }
 
     /// The scheduler recording each token chosen with its sample's logit (`chosen`), or not.
@@ -1380,7 +1454,14 @@ impl<B: ModelStep> Sched<B> {
     pub fn clear_cache(&mut self) -> Result<()> {
         self.be.make_current()?;
         while self.drop_kept()? {}
-        let clear = self.pager.drop_cache();
+        // (their blocks kept on the host first, where the tier is on: an idle server's cache goes to the computer's memory, not away)
+        let mut clear = Vec::new();
+        for (p, spill) in self.pager.drop_cache_spill() {
+            if let Some(sp) = spill {
+                self.spill(p, sp)?;
+            }
+            clear.push(p);
+        }
         if clear.is_empty() {
             return Ok(());
         }
@@ -1406,6 +1487,8 @@ impl<B: ModelStep> Sched<B> {
         let prompt_len = prompt.len();
         // (a prompt with images finds in the cache, and leaves there, only what prompts with the same images do: its scope is its images' too)
         let salt = image_scope(s.salt, &s.images);
+        // (the span of the caller's its request came under, where traces are on and it carried one: its spans go under it)
+        let caller = crate::otel::adopted(&s.abort);
         self.waiting.push_back(Seq {
             scoring,
             id: self.next_id,
@@ -1437,7 +1520,7 @@ impl<B: ModelStep> Sched<B> {
             swapped: None,
             began: std::time::Instant::now(),
             last_token: None,
-            trace: crate::otel::Clock::new(prompt_len),
+            trace: crate::otel::Clock::new(prompt_len).under(caller),
         });
         self.gauges();
     }
@@ -1448,6 +1531,9 @@ impl<B: ModelStep> Sched<B> {
         let pages = self.be.slots().unwrap_or_else(|| self.pager.pages());
         self.rt.figures.kv_pages.store(pages as u64, Relaxed);
         self.rt.figures.kv_pages_held.store(pages.saturating_sub(self.available()) as u64, Relaxed);
+        if let Some(h) = &self.host {
+            self.rt.figures.kv_host.set(&h.store);
+        }
         for (a, v) in self.rt.sched.iter().zip([
             st.prompt,
             st.hit,
@@ -1479,6 +1565,13 @@ impl<B: ModelStep> Sched<B> {
             st.prefill_rounds,
             st.both,
             st.swapped,
+            // (what a router compares engines by: the prompt tokens still to run before their first tokens, of the sequences waiting and of those whose prompt is
+            // being read (a start the prefix cache holds is counted until it is found), the tokens the running sequences hold in the cache, and the rate prompts
+            // have run at, the queue's time from it)
+            self.waiting.iter().chain(self.active.iter().filter(|s| s.prefilling)).map(|s| s.tokens.len().saturating_sub(s.done) as u64).sum(),
+            self.active.iter().map(|s| s.done as u64).sum(),
+            st.pass_tokens,
+            st.pass_ns,
         ]) {
             a.store(v, Relaxed);
         }
@@ -1698,7 +1791,12 @@ impl<B: ModelStep> Sched<B> {
             s.trace.admit();
             // the pages of an earlier sequence with the same first tokens (at least the last token is run, for the logits)
             let root = block_root(s.salt);
-            let hit = self.pager.lookup_in(root, &s.tokens, s.tokens.len().saturating_sub(1) / PAGE);
+            let most = s.tokens.len().saturating_sub(1) / PAGE;
+            let mut hit = self.pager.lookup_in(root, &s.tokens, most);
+            // (and after them, the blocks the host tier holds of it, copied back where that costs less than their recompute)
+            if hit.len() < most && self.host.is_some() {
+                self.copy_back(&s, root, most, &mut hit)?;
+            }
             s.chain = block_names(root, &s.tokens[..hit.len() * PAGE]).last().copied().unwrap_or(root);
             s.published = hit.len();
             s.done = hit.len() * PAGE;
@@ -1711,6 +1809,63 @@ impl<B: ModelStep> Sched<B> {
             self.active.push(s);
             self.tell(self.active.len() - 1);
         }
+        Ok(())
+    }
+
+    /// The block in the cached page `page`, which the GPU still holds and is about to be written again (`sp`: its name, the name before it, its tokens), kept in the
+    /// host tier where it is on and does not hold it already (a block it holds is touched). A block the step cannot copy, or the store refuses, is let go as before.
+    fn spill(&mut self, page: i32, sp: crate::kv::Spill) -> Result<()> {
+        let Some(h) = self.host.as_mut() else { return Ok(()) };
+        if h.store.contains(sp.key) {
+            h.store.touch(sp.key);
+            return Ok(());
+        }
+        let Some(block) = self.be.host_block(page)? else { return Ok(()) };
+        let part = if sp.reply { crate::kv_host::Part::Reply } else { crate::kv_host::Part::Prompt };
+        let h = self.host.as_mut().expect("on");
+        if h.store.put(sp.key, sp.parent, part, block).unwrap_or(false) {
+            if self.rt.kv_events.is_some() {
+                let medium = crate::kv_events::Medium::Cpu;
+                self.kv_out.push(crate::kv_events::Event::Stored { blocks: vec![sp.key], parent: sp.parent, tokens: sp.toks.to_vec(), medium });
+            }
+        }
+        Ok(())
+    }
+
+    /// The blocks of `s`'s prompt after the `pages` the GPU's cache gave it (of its first `most`, in the scope whose chains begin at `root`) that the host tier holds,
+    /// copied back into pages of their own and given to the cache, where copying them costs less than running their tokens again (`kv_host::pays`): the pages are
+    /// added to `pages`. The admission's check left room for the whole prompt.
+    fn copy_back(&mut self, s: &Seq, root: u128, most: usize, pages: &mut Vec<i32>) -> Result<()> {
+        let names = block_names(root, &s.tokens[..most * PAGE]);
+        let have = pages.len();
+        let h = self.host.as_mut().expect("on");
+        h.store.tick();
+        let n = h.store.resume(&names[have..], false);
+        if n == 0 || !crate::kv_host::pays(n, h.bytes, h.rate(), self.stats.pass_tokens, self.stats.pass_ns) {
+            return Ok(());
+        }
+        let blocks = h.store.take(&names[have..have + n]);
+        let mut loaded = 0;
+        for (j, b) in blocks.iter().enumerate() {
+            let k = have + j;
+            let Some((p, spill)) = self.pager.alloc_spill() else { break };
+            if let Some(sp) = spill {
+                self.spill(p, sp)?;
+            }
+            let t = std::time::Instant::now();
+            if !self.be.load_host_block(p, b)? {
+                let freed = self.pager.release(&[p]);
+                self.be.release(&freed)?;
+                break;
+            }
+            let h = self.host.as_mut().expect("on");
+            (h.copied, h.secs) = (h.copied + b.size() as f64, h.secs + t.elapsed().as_secs_f64());
+            let prev = if k == 0 { root } else { names[k - 1] };
+            self.pager.publish_in(p, prev, &s.tokens[k * PAGE..(k + 1) * PAGE], k == 0, (k + 1) * PAGE > s.prompt);
+            pages.push(p);
+            loaded += 1;
+        }
+        self.host.as_mut().expect("on").store.unreturned(blocks.len() - loaded);
         Ok(())
     }
 
@@ -1863,8 +2018,14 @@ impl<B: ModelStep> Sched<B> {
             if self.active[i].pages.len() >= upto.div_ceil(PAGE) {
                 return Ok(true);
             }
-            match self.pager.alloc() {
-                Some(p) => self.active[i].pages.push(p),
+            match self.pager.alloc_spill() {
+                Some((p, spill)) => {
+                    // (a cached page's block kept on the host before it is written again)
+                    if let Some(sp) = spill {
+                        self.spill(p, sp)?;
+                    }
+                    self.active[i].pages.push(p)
+                }
                 None => {
                     let victim = self.active.iter().enumerate().max_by_key(|(_, s)| s.id).map(|(v, _)| v).expect("an active sequence");
                     self.preempt(victim, true)?;
@@ -2048,7 +2209,7 @@ impl<B: ModelStep> Sched<B> {
         }
         while (s.published + 1) * PAGE <= s.done {
             let k = s.published;
-            s.chain = self.pager.publish(s.pages[k], s.chain, &s.tokens[k * PAGE..(k + 1) * PAGE]);
+            s.chain = self.pager.publish_in(s.pages[k], s.chain, &s.tokens[k * PAGE..(k + 1) * PAGE], k == 0, (k + 1) * PAGE > s.prompt);
             s.published += 1;
         }
         self.be.verify(&s.pages[..(s.done / PAGE).min(s.pages.len())])?;
@@ -2119,7 +2280,12 @@ impl<B: ModelStep> Sched<B> {
             (false, &[slot]) => {
                 be.name(slot, first, &keys)?;
                 if let Some(out) = out {
-                    out.push(crate::kv_events::Event::Stored { blocks: keys, parent, tokens: s.tokens[first * PAGE..s.published * PAGE].to_vec() });
+                    out.push(crate::kv_events::Event::Stored {
+                        blocks: keys,
+                        parent,
+                        tokens: s.tokens[first * PAGE..s.published * PAGE].to_vec(),
+                        medium: crate::kv_events::Medium::Gpu,
+                    });
                 }
                 Ok(())
             }
@@ -2131,10 +2297,15 @@ impl<B: ModelStep> Sched<B> {
     /// the step ran), then those named.
     fn kv_flush(&mut self) {
         let removed = self.be.take_removed();
+        // (the host tier's blocks evicted for room: no longer found on the host)
+        let off_host = self.host.as_mut().map_or(Vec::new(), |h| h.store.take_removed());
         if let Some(log) = &self.rt.kv_events {
-            let mut ev = Vec::with_capacity(self.kv_out.len() + 1);
+            let mut ev = Vec::with_capacity(self.kv_out.len() + 2);
             if !removed.is_empty() {
-                ev.push(crate::kv_events::Event::Removed { blocks: removed });
+                ev.push(crate::kv_events::Event::Removed { blocks: removed, medium: crate::kv_events::Medium::Gpu });
+            }
+            if !off_host.is_empty() {
+                ev.push(crate::kv_events::Event::Removed { blocks: off_host, medium: crate::kv_events::Medium::Cpu });
             }
             ev.append(&mut self.kv_out);
             log.push(ev);
@@ -2153,7 +2324,7 @@ impl<B: ModelStep> Sched<B> {
         let s = &mut self.active[i];
         while (s.published + 1) * PAGE <= s.done {
             let k = s.published;
-            s.chain = self.pager.publish(s.pages[k], s.chain, &s.tokens[k * PAGE..(k + 1) * PAGE]);
+            s.chain = self.pager.publish_in(s.pages[k], s.chain, &s.tokens[k * PAGE..(k + 1) * PAGE], k == 0, (k + 1) * PAGE > s.prompt);
             s.published += 1;
         }
         Ok(())
@@ -3012,6 +3183,29 @@ pub(crate) mod tests {
         fn lost(&mut self) -> Lost {
             std::mem::take(&mut self.pending)
         }
+        // (the host tier: a page's tokens are its keys and values, copied as their bytes; a void page has nothing to copy)
+        fn host_block_bytes(&self) -> Option<usize> {
+            Some(4 * PAGE)
+        }
+        fn host_block(&mut self, page: i32) -> Result<Option<crate::kv_host::HostBlock>> {
+            let p = page as usize;
+            Ok((self.state[p] != 2).then(|| crate::kv_host::HostBlock {
+                form: crate::kv_host::Form::Bf16,
+                bytes: self.store[p].iter().flat_map(|t| t.to_le_bytes()).collect(),
+                states: None,
+            }))
+        }
+        fn load_host_block(&mut self, page: i32, b: &crate::kv_host::HostBlock) -> Result<bool> {
+            let p = page as usize;
+            if b.bytes.len() != 4 * PAGE {
+                return Ok(false);
+            }
+            self.clear(p);
+            for (k, c) in b.bytes.chunks_exact(4).enumerate() {
+                self.store[p][k] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            Ok(true)
+        }
     }
 
     /// What the model says after `prompt`, `n` tokens (it stops at `eos` unless told to go on).
@@ -3044,6 +3238,25 @@ pub(crate) mod tests {
             images: Vec::new(),
         });
         (rx, abort)
+    }
+
+    /// What a router reads of the scheduler each round (the metrics' `glyd_queue_prompt_tokens`, `glyd_batch_tokens` and the prefill rate the queue's time is
+    /// estimated from): the prompt tokens still to run of the sequences waiting, and the tokens the running ones hold, as sequences are taken in and end.
+    #[test]
+    fn the_queues_prompt_tokens_and_the_batchs_tokens_are_left_each_round() {
+        let mut s = Sched::new(Fake::new(64, 32), 1);
+        let rt = Context::new();
+        s.set_context(rt.clone());
+        let fig = |i: usize| rt.sched[i].load(Relaxed);
+        let rx: Vec<_> = [20usize, 30, 40].iter().map(|&n| add(&mut s, (1..=n as u32).collect(), 4).0).collect();
+        assert_eq!((fig(30), fig(31)), (90, 0), "three prompts waiting, none running");
+        s.tick().unwrap();
+        // (one is taken in and its prompt runs: the queue is the others', the batch holds its prompt)
+        assert!(fig(30) == 70 && fig(31) >= 20, "{} {}", fig(30), fig(31));
+        assert!(fig(32) >= 20 && fig(33) > 0, "the prompts' rate");
+        run(&mut s);
+        assert_eq!((fig(30), fig(31)), (0, 0));
+        drop(rx);
     }
 
     /// The tokens a request got and how its sequence ended.
@@ -5234,7 +5447,7 @@ pub(crate) mod tests {
             .iter()
             .flat_map(|b| b.events.iter())
             .filter_map(|e| match e {
-                Event::Stored { blocks, parent, tokens } => Some((blocks.clone(), *parent, tokens.clone())),
+                Event::Stored { blocks, parent, tokens, .. } => Some((blocks.clone(), *parent, tokens.clone())),
                 _ => None,
             })
             .collect();
@@ -5252,7 +5465,7 @@ pub(crate) mod tests {
         turn(&mut s, &prompt(2, 40), 8);
         let (batches, _, _) = log.since(before, std::time::Duration::ZERO);
         let with = batches.iter().find(|b| b.events.iter().any(|e| matches!(e, Event::Removed { .. }))).expect("a batch with the removed blocks");
-        assert_eq!(with.events[0], Event::Removed { blocks: vec![9, 7] });
+        assert_eq!(with.events[0], Event::Removed { blocks: vec![9, 7], medium: crate::kv_events::Medium::Gpu });
         // a context that does not keep them: nothing kept
         let mut f = SlotFake::new(2, 512, 16);
         f.keeps = true;
@@ -5412,6 +5625,109 @@ pub(crate) mod tests {
         ask(&mut s, &edit);
         assert_eq!((s.be.resumed.last(), s.be.emptied, s.kept()), (Some(&(1, 50, 0)), 1, 3));
         assert!(s.kept.iter().any(|k| k.slot == 1 && k.tokens[..50] == pb[..50] && k.tokens[50] != pb[50]), "the slot of the sequence that refused, taken");
+    }
+
+    /// A request of `n` tokens after `prompt` in the scope `salt`, run to its end: its tokens, and the prompt tokens it found in the cache.
+    fn ask_in<B: ModelStep>(s: &mut Sched<B>, prompt: &[u32], n: usize, salt: u64) -> (Vec<u32>, u32) {
+        let (tx, rx) = channel();
+        let cached = Arc::new(AtomicU32::new(0));
+        s.submit(Submit {
+            prompt: prompt.to_vec(),
+            reply: reply(n),
+            out: tx,
+            abort: Arc::new(AtomicBool::new(false)),
+            resumed: Default::default(),
+            cached: cached.clone(),
+            created: Default::default(),
+            salt,
+            pin: 0,
+            images: Vec::new(),
+        });
+        run(s);
+        (collect(&rx).0, cached.load(Relaxed))
+    }
+
+    /// #569: a conversation whose pages the GPU's cache gave to another request has its blocks kept in the host tier, and its next turn has them copied back where that
+    /// costs less than running them again: it goes on with the same tokens as the turn whose pages never left (they come back bit for bit) and runs only the tokens after
+    /// them. A request of another scope finds none of them. The cache's events say the blocks are on the host (`medium` "cpu").
+    #[test]
+    fn a_conversation_whose_pages_left_the_gpu_comes_back_from_the_host() {
+        use crate::kv_events::{Event, Medium};
+        let (p, other) = (prompt(1, 64), prompt(2, 200));
+        let rt = Context::with_kv_events();
+        let mut s = Sched::new(Fake::new(14, 32), 1).in_context(rt.clone()).host_tier(1 << 20);
+        assert_eq!(s.host_tier_state(), (true, None));
+        let (r, _) = ask_in(&mut s, &p, 20, 0);
+        assert_eq!(r, reference(&p, 20));
+        // the other request takes every page: the conversation's five full blocks (its prompt and the reply's first 16 tokens) go to the host
+        assert_eq!(ask_in(&mut s, &other, 20, 0).0, reference(&other, 20));
+        let kept = crate::kv::block_names(crate::kv::block_root(0), &[&p[..], &r[..16]].concat());
+        assert_eq!((s.host.as_ref().unwrap().store.run(&kept), s.host.as_ref().unwrap().store.stats.stored), (5, 5));
+        // the next turn: the five blocks copied back, the tokens after them run (prompts priced at 1,000 tokens a second: the copy pays)
+        let next: Vec<u32> = [&p[..], &r[..], &prompt(3, 10)[..]].concat();
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        let ran = s.be.prefilled.load(Relaxed);
+        assert_eq!(ask_in(&mut s, &next, 12, 0), (reference(&next, 12), 5 * PAGE as u32));
+        assert_eq!((s.be.prefilled.load(Relaxed) - ran, s.host.as_ref().unwrap().store.stats.returned), (next.len() - 5 * PAGE, 5));
+        // the same turn where the pages never left: the same tokens
+        let mut never = Sched::new(Fake::new(64, 32), 1);
+        assert_eq!(ask_in(&mut never, &p, 20, 0).0, r);
+        ask_in(&mut never, &other, 20, 0);
+        assert_eq!(ask_in(&mut never, &next, 12, 0), (reference(&next, 12), 5 * PAGE as u32));
+        // another scope: the same tokens find nothing, on the GPU or the host
+        assert_eq!(ask_in(&mut s, &next, 12, 9), (reference(&next, 12), 0));
+        // the events: each block stored on the host as it left the GPU, the first with no parent
+        let (batches, _, _) = rt.kv_events.as_ref().unwrap().since(0, std::time::Duration::ZERO);
+        let on_host: Vec<(u128, Option<u128>)> = batches
+            .iter()
+            .flat_map(|b| b.events.iter())
+            .filter_map(|e| match e {
+                Event::Stored { blocks, parent, medium: Medium::Cpu, .. } => Some((blocks[0], *parent)),
+                _ => None,
+            })
+            .collect();
+        for (i, k) in kept.iter().enumerate() {
+            assert!(on_host.contains(&(*k, (i > 0).then(|| kept[i - 1]))), "block {i} stored on the host: {on_host:?}");
+        }
+        // the figures /stats and /metrics read: the bytes held, the blocks returned, the evictions
+        s.gauges();
+        let stats: serde_json::Value = serde_json::from_str(&stats_json_of(&rt)).unwrap();
+        let h = &stats["kv_host"];
+        assert_eq!(
+            (h["state"].as_str(), h["returned"].as_u64(), h["limit_bytes"].as_u64(), h["evicted"].as_u64()),
+            (Some("on"), Some(5), Some(1 << 20), Some(0))
+        );
+        assert_eq!(h["held_bytes"].as_u64(), Some(s.host.as_ref().unwrap().store.held()));
+        let life = crate::ops::Life::default();
+        let m = crate::ops::render_of(&rt, &crate::ops::State { model: "m", ready: true, life: &life, engine: true });
+        for line in ["glyd_kv_host_blocks_returned_total 5", "glyd_kv_host_evictions_total 0", "glyd_kv_host_limit_bytes 1048576", "glyd_kv_host_bytes "] {
+            assert!(m.contains(line), "{line} in {m}");
+        }
+    }
+
+    /// #569: the host tier holds no more than its limit: the conversation's blocks come to it from the end of its chain back, and where three fit, the three that begin it
+    /// stay (the tail goes first); its next turn has those three copied back and the same tokens. A step that keeps its sequences in slots (the description executor's)
+    /// does not copy its blocks to the host yet: the tier is off, and /stats says why.
+    #[test]
+    fn the_host_tier_keeps_a_chains_start_within_its_limit() {
+        let (p, other) = (prompt(1, 64), prompt(2, 200));
+        let mut s = Sched::new(Fake::new(14, 32), 1).in_context(Context::new()).host_tier(3 * 4 * PAGE as u64);
+        let (r, _) = ask_in(&mut s, &p, 20, 0);
+        ask_in(&mut s, &other, 20, 0);
+        let h = &s.host.as_ref().unwrap().store;
+        assert!(h.held() <= h.limit() && h.blocks() == 3 && h.stats.evicted == 2, "{} held, {} blocks, {} evicted", h.held(), h.blocks(), h.stats.evicted);
+        let next: Vec<u32> = [&p[..], &r[..], &prompt(3, 10)[..]].concat();
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        assert_eq!(ask_in(&mut s, &next, 12, 0), (reference(&next, 12), 3 * PAGE as u32));
+        // slots: off, with why
+        let rt = Context::new();
+        let mut f = SlotFake::new(2, 512, 16);
+        f.keeps = true;
+        let slots = Sched::new(f, 2).in_context(rt.clone()).host_tier(1 << 30);
+        assert_eq!(slots.host_tier_state(), (false, Some(crate::kv_host::NO_HOST_COPY)));
+        assert!(rt.figures.kv_host.stats_field().contains("\"state\":\"off\""));
+        // none asked for: nothing said
+        assert_eq!(Sched::new(Fake::new(12, 32), 1).in_context(Context::new()).host_tier(0).host_tier_state(), (false, None));
     }
 
     /// A kept sequence is its scope's (`Submit::salt`): a request of another scope that begins with its very tokens runs from its first token in another slot, and is told
