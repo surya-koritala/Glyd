@@ -2284,6 +2284,14 @@ pub fn apertus_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/apertus_tiny_manifest.json"), out, 0x2026_1130_0000_0200, true, "Apertus 1.5 model")
 }
 
+/// Ricursive's small model (four layers 512 wide, each an attention and a gated MLP of 1024 between two norms; 8 query heads over 2 of 128, twice the
+/// hidden width, the queries and keys normed with a weight, an output gate of a value a channel and a value residual; the first and third layers windowed
+/// to 8 positions with the plain rotary, the second and fourth over the whole context with no positions; the MLP's gate and up held to 1.5, which its
+/// values pass; the embedding times 5.657 as bf16 holds it; a head of its own, a vocabulary of 4096): the family's case, no release's.
+pub fn ricursive_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/ricursive_tiny_manifest.json"), out, 0x2026_1130_0000_0300, true, "Ricursive model")
+}
+
 /// Kolibri-1's small model (four layers 512 wide, a vocabulary of 4096, a head of its own; 4 query and 2 key-value heads of 128, the queries and keys normed
 /// with a weight, each part between two norms: the first and third layers windowed to 8 positions with the plain rotary, the second and fourth over the
 /// whole context with no positions; every layer's feed-forward 8 experts of 128 chosen by the router's logits plus a choice bias, the best 2 weighed by
@@ -3138,6 +3146,9 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name.ends_with(".act_fn.beta") || name.ends_with(".act_fn.eps") {
             // (and its two fixed ones, the class's: 0.5 and -1e-6)
             vec![if name.ends_with("beta") { 0.5 } else { -1e-6 }; n]
+        } else if name.ends_with(".value_res_lambda") {
+            // (a value residual's number a layer, Ricursive's: about 0, where the class begins it, its sigmoid from a quarter to three quarters)
+            (0..n).map(|_| gauss(&mut u01) as f32).collect()
         } else if name.ends_with(".expert_bias") || name.ends_with("e_score_correction_bias") {
             // (a router's choice bias an expert: beside sigmoid scores, a tenth of their range: small enough that the scores still choose and large enough
             // to change some choices)
@@ -3488,6 +3499,17 @@ pub fn cases() -> Vec<Case> {
             id: "apertus",
             family: "Apertus 1.5 (Llama-style attention with queries and keys normed, the MLP's xIELU of learned numbers, a head of the vocabulary's first rows)",
             weights: Weights::Random(apertus_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (no router and no indexer: no choice to keep from a tie)
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "ricursive",
+            family: "Ricursive (attention between two norms with a gate a channel and a value residual, windowed with the rotary or whole with no positions, an MLP held to a limit)",
+            weights: Weights::Random(ricursive_random),
             engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -7285,7 +7307,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
@@ -7384,6 +7406,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "north" => north_random(dir),
         "kolibri" => kolibri_random(dir),
         "apertus" => apertus_random(dir),
+        "ricursive" => ricursive_random(dir),
         "mimo" => mimo_random(dir),
         "mimo-released" => mimo_released_random(dir),
         "minimax" => minimax_random(dir),

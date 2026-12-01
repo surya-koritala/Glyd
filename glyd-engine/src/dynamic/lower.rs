@@ -4670,6 +4670,105 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
+    /// Ricursive's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense
+    /// lowering names every one of them, a matrix's member or a small tensor. The first operation keeps the scaled embedding beside the first norm
+    /// (`Op::EmbedKeep`, the scale the bf16 of the config's). Each layer: its queries', keys' and gate's product of the block's input into Mix, laid at the
+    /// front of the attention's rows; the block's input blended in place with the value source by the layer's number's two factors (one small tensor,
+    /// `SmallForm::Blend`); the values' product, its own matrix, of the blend, laid after the gate's rows, where the attention reads them (`values_last`);
+    /// the attention, windowed with the rotary or whole with none; the output product; the norm after it and the add; the MLP's two products with its
+    /// limit's activation between them. A cut between two layers hands the value source on with the residual. Without the value residual the lowering
+    /// is the one a sandwich always had: q, k, v and the gate one product. A value residual outside such a model is refused by its name.
+    #[test]
+    fn the_random_ricursive_lowers_with_every_tensor_named() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/ricursive_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let named: Vec<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).flat_map(|n| n.split('|')).filter(|n| !n.is_empty()).map(str::to_string).collect();
+        assert_eq!(named.iter().cloned().collect::<std::collections::BTreeSet<_>>(), have);
+        // (a layer's number is named once: its two factors are one small tensor)
+        assert_eq!(named.iter().filter(|n| n.ends_with("value_res_lambda")).count(), 4);
+        assert!(matches!(d.first, Op::EmbedKeep { scale: 5.65625, .. }), "{:?}", d.first);
+        let (q, k, v, g) = (8 * 128, 2 * 128, 2 * 128, 8 * 128);
+        let w = |s: Slot| d.widths[s as usize];
+        assert_eq!((w(Slot::Mix), w(Slot::Kv), w(Slot::Proj), w(Slot::Blk), w(Slot::Qo), w(Slot::Att)), (q + k + g, v, q + k + g + v, 512, q, q));
+        assert_eq!((d.layers.len(), d.rings.len(), d.ropes.len(), d.final_norm), (4, 4, 1, None));
+        for (l, ops) in d.layers.iter().enumerate() {
+            let kind = |o: &Op| match o {
+                Op::Linear { name, .. } => name.to_string(),
+                o => format!("{o:?}").split([' ', '(', '{']).next().unwrap_or("").to_string(),
+            };
+            assert_eq!(
+                ops.iter().map(kind).collect::<Vec<_>>(),
+                [
+                    "attention: q, k and gate product",
+                    "Rows",
+                    "Blend",
+                    "attention: v product",
+                    "Rows",
+                    "Attn",
+                    "attention: o product",
+                    "AddNorm",
+                    "MLP: gate and up product",
+                    "GatedAct",
+                    "MLP: down product",
+                    "AddNorm"
+                ],
+                "layer {l}"
+            );
+            let p = format!("model.layers.{l}.self_attn.");
+            let (Op::Linear { w: own, x: Slot::H, y: Slot::Mix, .. }, Op::Linear { w: values, x: Slot::H, y: Slot::Kv, .. }) = (&ops[0], &ops[3]) else {
+                panic!("layer {l}: {:?} {:?}", ops[0], ops[3])
+            };
+            assert_eq!(d.mats[*own].members, ["q_proj", "k_proj", "g_proj"].map(|x| format!("{p}{x}.weight")));
+            assert_eq!((d.mats[*values].members.clone(), d.mats[*values].rows), (vec![format!("{p}v_proj.weight")], v));
+            assert!(matches!(ops[1], Op::Rows { x: Slot::Mix, from: 2304, y: Slot::Proj, to: 2560, at: 0, width: 2304 }), "layer {l}: {:?}", ops[1]);
+            assert!(matches!(ops[4], Op::Rows { x: Slot::Kv, from: 256, y: Slot::Proj, to: 2560, at: 2304, width: 256 }), "layer {l}: {:?}", ops[4]);
+            let Op::Blend { x: Slot::H, y: Slot::Blk, factors, width: 512 } = ops[2] else { panic!("layer {l}: {:?}", ops[2]) };
+            assert_eq!(d.small[factors], format!("{p}value_res_lambda"));
+            assert!(d.forms.contains(&(factors, super::super::SmallForm::Blend(512))), "layer {l}");
+            let Op::Attn(a) = &ops[5] else { panic!("layer {l}") };
+            let gate = a.gate.unwrap();
+            assert_eq!(
+                (a.src, a.stride, a.q_step, a.k_off, gate.off, gate.step, a.v_off),
+                (Slot::Proj, 2560, 128, q, q + k, 128, Some(q + k + g)),
+                "layer {l}"
+            );
+            assert_eq!((a.window, a.rope.is_some(), a.nq, a.nk, a.d, a.dv), (if l % 2 == 0 { 8 } else { 0 }, l % 2 == 0, 8, 2, 128, 128), "layer {l}");
+            assert!(ops.iter().any(|o| matches!(o, Op::GatedAct { inter: 1024, act: crate::moe::Act::SwiGlu { limit: Some(1.5) } })), "layer {l}");
+        }
+        assert!(super::super::handed_over(&d).contains(&(Slot::Blk, 512)));
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+        // (without the value residual: the sandwich's one product of q, k, v and the gate, no value source, nothing more handed on)
+        let mut plain: serde_json::Value = serde_json::from_str(text).unwrap();
+        plain["use_valres"] = false.into();
+        let pk = crate::runtime::describe::describe(&plain).unwrap();
+        let pd = dense(&pk, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(matches!(pd.first, Op::EmbedNorm { scale: 5.65625, .. }) && pd.widths[Slot::Blk as usize] == 0 && pd.widths[Slot::Mix as usize] == 0);
+        assert!(pd.layers[0].iter().all(|o| !matches!(o, Op::Rows { .. } | Op::Blend { .. })) && pd.mats[0].members.len() == 4);
+        assert!(!super::super::handed_over(&pd).iter().any(|(s, _)| *s == Slot::Blk));
+        // (a value residual in a model with no norm after each block, or in some layers alone, is refused by its name)
+        let mut bare = kinds.clone();
+        bare.desc.blocks.iter_mut().for_each(|b| b.norm_out = None);
+        let e = dense(&bare, vec![2], 4096).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(crate::runtime::kinds::Attn::V_RES_NOT_RUN), "{e}");
+        let mut some = kinds.clone();
+        if let Body::Mixer(Mixer::Attention(a)) = &mut some.desc.blocks[2].body {
+            a.v_res = false;
+        }
+        let e = dense(&some, vec![2], 4096).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("in every layer or in none"), "{e}");
+    }
+
     /// Apertus 1.5's small model (the logits checks' random one), in its wrapper: the description reads every tensor of its manifest at the manifest's
     /// shape, its embedding of more rows than its head, and the dense lowering names every one of them, a matrix's member or a small tensor: each layer's
     /// MLP the up product into Gu, `Op::Xielu` of its four numbers (one small tensor, the four joined as stored) into M, the down product; the logits the
