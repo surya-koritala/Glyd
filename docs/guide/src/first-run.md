@@ -27,6 +27,19 @@ glyd rm gemma4:12b   # take it out of the cache
 
 Short names offer models released in the last six months. An older model still works by its Hub id.
 
+## GGUF files
+
+A GGUF file runs where it holds 16-bit weights: BF16, or F16 and F32 where every value is a bf16 value. The model can be the file, any part of a
+split file, a directory of GGUF files (the BF16 one is taken) or a Hub repo of them. The families read from GGUF are Qwen (Qwen3 and the Qwen3.5
+layout, dense and with experts), Llama and Mistral's dense decoders, Gemma 4, Granite, Domyn Edge, Mellum, Nanbeige, Ricursive, Beam, Flint,
+Kolibri and LFM. The file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's
+converter changed undone, so the engine describes and runs the file as it does the release. Where the converter stored a decay as -exp(A_log)
+(the Qwen3.5 layout), that tensor is read back within an ulp of the release's, and the run says so.
+
+A GGUF of another family is refused with the reason: Kimi, DeepSeek, Muse Spark and Mistral Large's GGUFs hold values the converter changed past
+undoing; the other families' GGUF forms are not read yet. Run their Hugging Face checkpoints instead. A quantized GGUF (Q4_K_M, Q8_0, ...) is
+refused, naming its types: the engine has no kernels for quantized GGUF types yet.
+
 ## doctor
 
 `doctor` prints one line for each thing the engine needs and ends with "Everything glyd run needs is here." (exit 0) or

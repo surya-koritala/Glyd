@@ -909,10 +909,23 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
     (&["glm-dsa"], "GLM-5.3", "its latent attention (kv_b stored as k_b and v_b) and indexer are not mapped from GGUF yet"),
     (&["nemotron_h", "nemotron_h_moe"], "Nemotron 3", "its Mamba-2 layers are not mapped from GGUF yet"),
     (&["bailingmoe3"], "Ling", "its delta attention and latent attention are not mapped from GGUF yet"),
-    (&["muse-glimmer"], "Muse Glimmer", "its GGUF form is not mapped yet"),
+    (
+        &["muse-glimmer"],
+        "Muse Glimmer",
+        "its GGUF form is not mapped yet: the converter writes neither its post-norm epsilon nor which of its layers have no rotary (layer_rope_theta)",
+    ),
     (&["cohere2moe"], "Cohere", "its GGUF form is not mapped yet"),
-    (&["dots3note"], "dots", "its GGUF form is not mapped yet"),
-    (&["mimo2"], "MiMo", "its GGUF form is not mapped yet"),
+    (
+        &["dots3note"],
+        "dots",
+        "the converter scales the latent attention's norms where the release's config asks it and does not record that it did, so the file does not say \
+         which norms are the release's",
+    ),
+    (
+        &["mimo2"],
+        "MiMo",
+        "the converter writes neither the routed experts' scaling factor nor whether their weights are renormalized, which its description reads",
+    ),
     (&["minimax-m3"], "MiniMax", "its GGUF form is not mapped yet"),
 ];
 
