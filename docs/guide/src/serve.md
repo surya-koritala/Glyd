@@ -38,6 +38,27 @@ The service loads only models already pulled, and `glyd run` chats through it wh
 | `--reasoning-effort-map JSON` | What the template is given for a request's `reasoning_effort`: another effort (`'{"xhigh": "high"}'`) or template arguments (`'{"low": {"enable_thinking": false}}'`). |
 | `MODEL:LEVEL` | A level: [Choosing a level](levels.md). |
 
+The sampling a request gets where it names none is the model's own (`generation_config.json`), or the server's: `--temperature X`, `--top-p X`,
+`--top-k N`, `--min-p X`, `--repetition-penalty X`, `--presence-penalty X`, `--frequency-penalty X`.
+
+## The config file and the environment
+
+Every flag above can also be an environment variable, `GLYD_` and the flag's name in capitals (`GLYD_CONTEXT=8192`, `GLYD_NO_THINK=1`), or a key of one
+config file that `glyd serve` and `glyd service` both read, with a section for each model:
+
+```toml
+[global]
+context = 8192
+
+[model."gemma4:12b"]
+level = "wren"
+temperature = 0.7
+chat_template_kwargs = { enable_thinking = false }
+```
+
+A flag goes over the environment, the environment over the file, the file over the default. `glyd config show serve MODEL` prints the merged settings and where
+each came from. [The config file](config.md) has every key, the file's place and the shell completion (`glyd completion bash`).
+
 ## The key
 
 ```bash

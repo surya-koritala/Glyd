@@ -30,6 +30,8 @@ llguidance = { version = "1.9.1", default-features = false, features = ["lark", 
 toktrie = "1.9.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# the config file of `glyd serve` and `glyd service` (src/config.rs): TOML, its tables in the order they are written
+toml = { version = "1.1", default-features = false, features = ["std", "parse", "serde", "preserve_order"] }
 # the front end of the server (src/frontend.rs): the connections, their keep-alive and their timeouts are tasks; the handlers of the answers stay on threads of their own
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 

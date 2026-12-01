@@ -55,6 +55,13 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   does not parse or render is refused with the file and the line (exit 1). `--chat-template-kwargs JSON` (`--default-chat-template-kwargs`, vLLM's name) sets default
   template arguments, `--no-think` is the one argument `enable_thinking: false`, and `--reasoning-effort-map JSON` says what the template is given for each
   `reasoning_effort` (Requests, below: The chat template's arguments).
+- Every flag the command table gives `serve` (`glyd help serve`) is read in one order: the flag, then its environment variable (`GLYD_` and the flag's name in
+  capitals, `_` for `-`: `GLYD_CONTEXT`, `GLYD_CHAT_TEMPLATE_KWARGS`), then the config file (the served model's section, then `[global]`), then the default.
+  [docs/config.md](config.md) has the file, its keys and its place; `glyd config show serve MODEL` prints the merged settings with where each came from. The three
+  ways give the same server: the same `/v1/glyd/info`, the same `system_fingerprint` (`flags_the_environment_and_the_file_give_the_same_info`). A key the file
+  does not have, or a value of the wrong kind, stops the start (exit 1) with the file, the section and the key.
+- The sampling of a request that names none is the model's `generation_config.json`'s, else 1 and no cut; `--temperature X` (`--temp`), `--top-p X`, `--top-k N`,
+  `--min-p X`, `--repetition-penalty X`, `--presence-penalty X` and `--frequency-penalty X` set the server's own (`defaults` of `/v1/glyd/info` says them).
 - The environment it reads: GLYD_API_KEY (or VLLM_API_KEY; `--api-key` works but `ps` shows it), HF_HUB_CACHE or HF_HOME
   for a Hub name, HF_HUB_OFFLINE=1. A directory needs nothing else: a CUDA build loads no GPU library (its kernels are its own),
   so there is none to find (`GLYD_GPU_LIB=PATH` loads Glyd's library for the checks that compare with it; an AMD build looks for

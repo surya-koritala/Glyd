@@ -1,0 +1,154 @@
+<!-- Generated from the table of flags (src/cmdtable.rs) by `glyd config page`: edit the table, then run  cargo run -p glyd --bin glyd -- config page > docs/config.md -->
+
+# The config file
+
+`glyd serve` and `glyd service` read one TOML file: a `[global]` section, and a section for each model. Everything in it can also be given as a flag or as an
+environment variable, and the file is never needed: with none, the commands start as they always have.
+
+```toml
+[global]
+host = "127.0.0.1"
+keep_alive = "10m"
+max_loaded = 2
+context = 8192
+
+[model."gemma4:12b"]
+level = "wren"                      # glyd serve gemma4:12b, and a request for gemma4:12b, mean gemma4:12b:wren
+context = 16384
+users = 2
+keep_alive = "1h"
+pin = true
+temperature = 0.7
+top_p = 0.9
+chat_template = "templates/gemma.jinja"
+chat_template_kwargs = { enable_thinking = false }
+
+[model."gemma4:12b".reasoning_effort_map]
+xhigh = "high"
+low = { enable_thinking = false }
+```
+
+## Where it is
+
+`--config FILE` (or `GLYD_CONFIG=FILE`) names it. Without that, the file is `glyd/config.toml` in `$XDG_CONFIG_HOME`, else in `~/.config`; on Windows,
+`%APPDATA%\glyd\config.toml`. A default file that is not there is no file; one named with `--config` that is not there is an error. `--config none` reads no
+file. `glyd config path` prints the place.
+
+## Which value holds
+
+One order, for every setting: a flag, then the flag's environment variable, then the file (a model's section, then `[global]`), then the default.
+
+- The environment variable of a flag is `GLYD_` and the flag's name in capitals with `_` for `-`: `--keep-alive` is `GLYD_KEEP_ALIVE`. A switch is on for `1`,
+  `true`, `yes` or `on` and off for `0`, `false`, `no` or `off`.
+- The key of a flag is its name with `_` for `-`: `--keep-alive` is `keep_alive`. A switch is `true` or `false`.
+- A key the file does not have a meaning for stops the start, and the message names it, with its section. So does a value of the wrong kind.
+- `glyd config show` prints the merged settings and where each came from: `glyd config show service`, `glyd config show serve MODEL`, with `--json` for a program.
+  Flags after the words are read as the command's own, so `glyd config show serve MODEL --context 4096` shows what that command line would start with.
+
+```
+$ GLYD_USERS=2 glyd config show serve gemma4:12b
+config file: /home/me/.config/glyd/config.toml
+glyd serve gemma4:12b:wren
+  context               16384                   file [model."gemma4:12b"]
+  users                 2                       environment GLYD_USERS
+  host                  127.0.0.1               file [global]
+  top-k                 the model's generation_config.json, else 0 default
+  ...
+```
+
+## A model's section
+
+`[model."NAME"]` is for the model a command or a request names NAME: a short name (`gemma4:12b`), a Hub id (`google/gemma-4-12B-it`), or either with a level
+(`gemma4:12b:wren`), which is then for that level alone. A short name and the Hub id it stands for are the same model: either finds the section. Where two
+sections fit, the one that names the level goes over the one that does not.
+
+- `glyd serve MODEL` reads MODEL's section over `[global]`.
+- `glyd service` reads `[global]` for itself, and starts each model's server with that model's section over `[global]`. A flag or an environment variable of the
+  service goes over both, for every model: `glyd service --context 4096` serves every model with 4,096 tokens whatever the file says.
+- `keep_alive` and `pin` in a model's section are the service's: how long that model stays loaded when idle, and whether it is kept until `glyd stop` names it.
+
+## The keys of `[global]`
+
+Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`. A command reads the keys of the flags it takes and leaves the rest.
+
+| Key | Flag | Environment | Holds | Where nothing sets it | What |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `context` | `--context N` | `GLYD_CONTEXT` | an integer | what fits the GPU's memory | The context window in tokens |
+| `users` | `--users N` | `GLYD_USERS` | an integer | 4 | How many users the server holds at once |
+| `devices` | `--devices LIST` | `GLYD_DEVICES` | a string, or a list | the GPU with the most free memory | The GPUs to use, as the driver numbers them (0,1) |
+| `port` | `--port N` | `GLYD_PORT` | an integer | 8000 for glyd serve, 11434 for glyd service | The port (a port in use is an error, not a move, where it is the service's) |
+| `host` | `--host ADDRESS` | `GLYD_HOST` | a string | 127.0.0.1 | The address to listen on (127.0.0.1 unless said; another address opens it to the network) |
+| `keep_alive` | `--keep-alive TIME` | `GLYD_KEEP_ALIVE` | a string (`"5m"`), or seconds | 5m | How long an idle model stays loaded: 90s, 5m, 2h, 0, never |
+| `max_loaded` | `--max-loaded N` | `GLYD_MAX_LOADED` | an integer | 16 where the GPU's memory can be read, else 2 | How many models the service holds at once |
+| `chat_template` | `--chat-template FILE` | `GLYD_CHAT_TEMPLATE` | a path (from the file's directory where not absolute) | the model's own template | A chat template file (Jinja) in place of the model's own, or for a model that has none |
+| `chat_template_kwargs` | `--chat-template-kwargs JSON` | `GLYD_CHAT_TEMPLATE_KWARGS` | a table (or its JSON as a string) | none | Default arguments for the chat template, a JSON object ({"enable_thinking": false}); a request's chat_template_kwargs go over them key by key |
+| `reasoning_effort_map` | `--reasoning-effort-map JSON` | `GLYD_REASONING_EFFORT_MAP` | a table (or its JSON as a string) | none | What the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({"xhigh": "high"}) or template arguments ({"low": {"enable_thinking": false}}) |
+| `no_think` | `--no-think` | `GLYD_NO_THINK` | true or false | the template's own default | Thinking off unless a request turns it on (the default argument enable_thinking false) |
+| `temperature` | `--temperature X` | `GLYD_TEMPERATURE` | a number | the model's generation_config.json, else 1 | The default sampling temperature of a request that names none |
+| `top_p` | `--top-p X` | `GLYD_TOP_P` | a number | the model's generation_config.json, else 1 | The default top_p of a request that names none |
+| `top_k` | `--top-k N` | `GLYD_TOP_K` | an integer | the model's generation_config.json, else 0 | The default top_k of a request that names none (0: no cut) |
+| `min_p` | `--min-p X` | `GLYD_MIN_P` | a number | 0 | The default min_p of a request that names none |
+| `repetition_penalty` | `--repetition-penalty X` | `GLYD_REPETITION_PENALTY` | a number | the model's generation_config.json, else 1 | The default repetition_penalty of a request that names none |
+| `presence_penalty` | `--presence-penalty X` | `GLYD_PRESENCE_PENALTY` | a number | 0 | The default presence_penalty of a request that names none |
+| `frequency_penalty` | `--frequency-penalty X` | `GLYD_FREQUENCY_PENALTY` | a number | 0 | The default frequency_penalty of a request that names none |
+| `allowed_origins` | `--allowed-origins LIST` | `GLYD_ALLOWED_ORIGINS` | a string, or a list | none | The pages whose scripts may call the API (CORS answers for exactly these origins) |
+| `allowed_hosts` | `--allowed-hosts LIST` | `GLYD_ALLOWED_HOSTS` | a string, or a list | none | Names the Host header may be, beside this computer's own |
+| `insecure_no_auth` | `--insecure-no-auth` | `GLYD_INSECURE_NO_AUTH` | true or false | off | Serve an address that is not this computer's own with no API key |
+| `ollama_port` | `--ollama-port N` | `GLYD_OLLAMA_PORT` | an integer | none | Also listen on this port, where it is free (Ollama's own is 11434) |
+| `drain_timeout` | `--drain-timeout SECS` | `GLYD_DRAIN_TIMEOUT` | an integer | 30 | How long a SIGTERM waits for the requests in flight |
+| `host_memory` | `--host-memory GIB` | `GLYD_HOST_MEMORY` | a number | what the plan finds free | The computer's memory a mixture of experts may use for its experts |
+| `yes` | `--yes` | `GLYD_YES` | true or false | off | Take the steps a level that does not load as asked needs, without asking |
+
+## The keys of a model's section
+
+`[model."NAME"]` takes these, each over `[global]`'s for that model; the others are the server's own and stay in `[global]`.
+
+| Key | Holds | What |
+| :--- | :--- | :--- |
+| `level` | a string | The level the model is served at where its name gives none: penguin, kestrel, linnet, wren or hummingbird |
+| `pin` | true or false | The service keeps the model once it is loaded: it is not unloaded when idle, nor to make room for another (glyd stop still unloads it) |
+| `context` | an integer | The context window in tokens |
+| `users` | an integer | How many users the server holds at once |
+| `keep_alive` | a string (`"5m"`), or seconds | How long an idle model stays loaded: 90s, 5m, 2h, 0, never |
+| `chat_template` | a path (from the file's directory where not absolute) | A chat template file (Jinja) in place of the model's own, or for a model that has none |
+| `chat_template_kwargs` | a table (or its JSON as a string) | Default arguments for the chat template, a JSON object ({"enable_thinking": false}); a request's chat_template_kwargs go over them key by key |
+| `reasoning_effort_map` | a table (or its JSON as a string) | What the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({"xhigh": "high"}) or template arguments ({"low": {"enable_thinking": false}}) |
+| `no_think` | true or false | Thinking off unless a request turns it on (the default argument enable_thinking false) |
+| `temperature` | a number | The default sampling temperature of a request that names none |
+| `top_p` | a number | The default top_p of a request that names none |
+| `top_k` | an integer | The default top_k of a request that names none (0: no cut) |
+| `min_p` | a number | The default min_p of a request that names none |
+| `repetition_penalty` | a number | The default repetition_penalty of a request that names none |
+| `presence_penalty` | a number | The default presence_penalty of a request that names none |
+| `frequency_penalty` | a number | The default frequency_penalty of a request that names none |
+
+## Flags that the file does not set
+
+These are a command line's or the environment's alone.
+
+| Flag | Environment | What |
+| :--- | :--- | :--- |
+| `--config FILE` | `GLYD_CONFIG` | The config file to read in place of the default one (docs/config.md); none reads no file |
+| `--api-key KEY` | `GLYD_API_KEY` | The API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps) |
+| `--status-file FILE` | `GLYD_STATUS_FILE` | A file the start writes its state to: ready, or the reason of a refusal |
+
+## The schema
+
+[docs/config.schema.json](config.schema.json) is the file's JSON schema (`glyd config schema` prints it), made from the same table as this page. It is marked
+unstable: keys may still change before 1.0, which freezes it.
+
+## Shell completion
+
+`glyd completion bash | zsh | fish | powershell` prints a completion script made from the same table: the commands, each command's flags, and the words some
+commands take.
+
+```
+source <(glyd completion bash)                                  # bash, in ~/.bashrc
+glyd completion zsh > ~/.zfunc/_glyd                             # zsh: a directory of $fpath, before compinit
+glyd completion fish > ~/.config/fish/completions/glyd.fish     # fish
+glyd completion powershell | Out-String | Invoke-Expression     # PowerShell, in $PROFILE
+```
+
+## See also
+
+[The API reference](serve-api.md) for what each setting does to a request, [the background service](service.md) for the service's own flags.

@@ -798,8 +798,39 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, intera
     Ok((args, layout))
 }
 
+/// The operator's sampling defaults over the model's own (generation_config.json's): what a request that names none is sampled with. `--temperature X` (`--temp`
+/// is the same), `--top-p X`, `--top-k N`, `--min-p X`, `--repetition-penalty X`, `--presence-penalty X` and `--frequency-penalty X`; a value that is not a number is a refusal.
+pub fn sampling_defaults(a: &Args, d: &mut Params) -> Done<()> {
+    let number = |names: &[&str]| -> Done<Option<f32>> {
+        let Some((name, t)) = names.iter().find_map(|n| a.flag(n).map(|t| (*n, t))) else { return Ok(None) };
+        t.parse::<f32>().ok().filter(|x| x.is_finite()).map(Some).ok_or_else(|| Refusal::new(format!("--{name} {t}: not a number"), ""))
+    };
+    if let Some(x) = number(&["temperature", "temp"])? {
+        d.temperature = x;
+    }
+    if let Some(x) = number(&["top-p"])? {
+        d.top_p = x;
+    }
+    if let Some(x) = number(&["top-k"])? {
+        d.top_k = x.max(0.0) as usize;
+    }
+    if let Some(x) = number(&["min-p"])? {
+        d.min_p = x;
+    }
+    if let Some(x) = number(&["repetition-penalty"])? {
+        d.repetition_penalty = x;
+    }
+    if let Some(x) = number(&["presence-penalty"])? {
+        d.presence_penalty = x;
+    }
+    if let Some(x) = number(&["frequency-penalty"])? {
+        d.frequency_penalty = x;
+    }
+    Ok(())
+}
+
 /// The operator's chat template file (`--chat-template FILE`; `--chat-template-file` is llama.cpp's name for the same).
-fn template_file(a: &Args) -> Option<&Path> {
+pub(crate) fn template_file(a: &Args) -> Option<&Path> {
     a.flag("chat-template").or(a.flag("chat-template-file")).filter(|p| !p.is_empty()).map(Path::new)
 }
 
@@ -844,6 +875,7 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
     if let Some(f) = template_file(a) {
         Chat::from_file(f, None).map_err(|e| Refusal::new(e.msg, "Fix the template, or leave the flag out to serve the model's own"))?;
     }
+    sampling_defaults(a, &mut Params::default())?;
     operator_of(a).map(|_| ())
 }
 
@@ -1473,9 +1505,7 @@ fn load_lossy(
     let tok = Tok::load_with(&dir, &c).map_err(cannot)?;
     let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
     let mut defaults = sampler::generation_defaults(&dir);
-    if let Some(t) = a.flag("temp") {
-        defaults.temperature = t.parse().map_err(|_| Refusal::new(format!("--temp {t}: not a number"), ""))?;
-    }
+    sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
     let distinct = used.iter().map(|g| g.ordinal).collect::<std::collections::BTreeSet<_>>().len();
     let on = if distinct > 1 { format!("{distinct} GPUs") } else { format!("the {}", used.first().map_or(gpu.name.as_str(), |g| g.name.as_str())) };
@@ -1968,9 +1998,7 @@ fn load_dynamic(
     };
     let chat = Chat::serving(&dir, own, template_file(a)).map_err(cannot)?;
     let mut defaults = sampler::generation_defaults(&dir);
-    if let Some(t) = a.flag("temp") {
-        defaults.temperature = t.parse().map_err(|_| Refusal::new(format!("--temp {t}: not a number"), ""))?;
-    }
+    sampling_defaults(a, &mut defaults)?;
     let distinct = devices.iter().collect::<std::collections::BTreeSet<_>>().len();
     let on = if distinct == 1 { format!("the {}", gpu_name(devices[0])) } else { format!("{distinct} GPUs") };
     // (served, the users it holds are said once its step is made: `serve_lossy`)

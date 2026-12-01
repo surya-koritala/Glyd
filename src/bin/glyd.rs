@@ -126,7 +126,7 @@ fn is_model_command(cmd: &str) -> bool {
 /// The engine's other commands: they are the engine's wherever one is here (linked, beside this program or on PATH).
 /// `pull`, `ls` and `rm` are the models in the cache (glyd-engine/src/models.rs); a file of one of these names (./fit) is still compressed where there is no engine.
 fn is_engine_command(cmd: &str) -> bool {
-    matches!(cmd, "fit" | "pull" | "ls" | "rm" | "service" | "ps" | "stop" | "connect" | "bench" | "names" | "rangeworker")
+    matches!(cmd, "fit" | "pull" | "ls" | "rm" | "service" | "ps" | "stop" | "connect" | "bench" | "names" | "rangeworker" | "config")
 }
 
 /// Whether the engine is linked into this program (the `engine` feature: the release tarballs' glyd).
@@ -343,6 +343,22 @@ fn main() -> io::Result<()> {
                 }
             },
         }
+        return Ok(());
+    }
+    // `glyd completion SHELL` is a shell's completion script, and `glyd config schema` and `glyd config page` the config file's schema and page, all three made
+    // from the same table with no engine; a file named completion or config is ./completion
+    if args[1] == "completion" && !Path::new(&args[1]).exists() {
+        match args.get(2).and_then(|s| glyd::cmdtable::completion(s)) {
+            Some(script) => print!("{script}"),
+            None => {
+                eprintln!("glyd completion: one of {}", glyd::cmdtable::SHELLS.join(", "));
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if args[1] == "config" && !Path::new(&args[1]).exists() && matches!(args.get(2).map(String::as_str), Some("schema" | "page")) {
+        print!("{}", if args[2] == "schema" { glyd::cmdtable::config_schema() } else { glyd::cmdtable::config_page() });
         return Ok(());
     }
     match route(&args[1], &Facts::read(&args[1])) {

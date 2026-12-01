@@ -278,6 +278,79 @@ pub struct Spec {
     pub arg: String,
     /// The name `glyd ps` shows.
     pub name: String,
+    /// What is this model's own (the config file's section for it, under the service's flags): how its server is started and how the service holds it.
+    pub own: Own,
+}
+
+/// What one model has of its own in the service: the flags its `glyd serve` is started with beside the model and the port, how long it stays loaded when idle where
+/// its section says (None: the service's `--keep-alive`), and whether it is kept until it is named to `glyd stop` (`pin`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Own {
+    pub flags: Vec<(String, Option<String>)>,
+    pub keep_alive: Option<Option<Duration>>,
+    pub pin: bool,
+}
+
+/// What the service was started with for its models: the config file (its sections for the models) and the flags a command line or the environment set for every
+/// model, which go over the file's.
+#[derive(Default)]
+pub struct Models {
+    pub file: crate::config::File,
+    /// The flags of every model's server that a flag or an environment variable of the service set.
+    pub fixed: Vec<(String, Option<String>)>,
+    /// Whether a flag or the environment set the service's keep-alive (it then holds for every model, over a section's).
+    pub keep_alive_fixed: bool,
+}
+
+impl Models {
+    /// From the service's settings as they were merged at its start (`config::resolve`); with none (a test's service), from the flags of `a` alone.
+    pub fn of(merged: Option<&crate::config::Resolved>, a: &Args) -> Models {
+        match merged {
+            None => Models { file: crate::config::File::default(), fixed: worker_flags(a), keep_alive_fixed: a.has("keep-alive") },
+            Some(r) => Models {
+                file: r.file.clone(),
+                fixed: worker_table()
+                    .filter_map(|f| {
+                        r.fixed(f.name).filter(|s| s.value.is_some()).map(|s| (f.name.to_string(), if f.value.is_empty() { None } else { s.value.clone() }))
+                    })
+                    .collect(),
+                keep_alive_fixed: r.fixed("keep-alive").is_some(),
+            },
+        }
+    }
+
+    /// The model a request names, as the service can serve it (`spec_of`), at the level its section of the config file gives it where the name gives none, and
+    /// with what is its own.
+    pub fn spec(&self, name: &str, manifest: &Manifest, local: &[models::Local], ident: crate::config::Ident) -> Result<Spec, (u16, String)> {
+        let name = if name.is_empty() { String::new() } else { self.file.with_level(name, ident) };
+        let mut spec = spec_of(&name, manifest, local)?;
+        spec.own = self.own(&name, ident);
+        Ok(spec)
+    }
+
+    /// What `model` (as a request names it) has of its own: each of its server's flags from the service's command line or environment, else from its section of
+    /// the file, else from `[global]`; its keep-alive from its section, unless the service's was set by a flag or the environment; `pin` from its section.
+    pub fn own(&self, model: &str, ident: crate::config::Ident) -> Own {
+        let mut own = Own { pin: self.file.pinned(model, ident), ..Own::default() };
+        for f in worker_table() {
+            if let Some((_, v)) = self.fixed.iter().find(|(n, _)| n == f.name) {
+                own.flags.push((f.name.to_string(), v.clone()));
+            } else if let Some((Some(v), _)) = self.file.value(f, Some(model), ident) {
+                own.flags.push((f.name.to_string(), if f.value.is_empty() { None } else { Some(v) }));
+            }
+        }
+        if !self.keep_alive_fixed {
+            let keep = crate::cmdtable::flag("keep-alive").and_then(|f| self.file.value(f, Some(model), ident));
+            // (a section's alone: `[global]`'s is the service's own, read at its start)
+            if let Some((Some(v), section)) = keep.filter(|(_, section)| section != "[global]") {
+                match parse_duration(&v) {
+                    Ok(k) => own.keep_alive = Some(k),
+                    Err(e) => eprintln!("glyd service: {section} keep_alive {e}: the service's own holds for this model"),
+                }
+            }
+        }
+        own
+    }
 }
 
 /// The model a request names, as the service can serve it: a short name or a Hub id that is downloaded. Err: (status, message) for the client.
@@ -317,7 +390,7 @@ pub fn spec_of(name: &str, manifest: &Manifest, local: &[models::Local]) -> Resu
     } else {
         return Err(not_found(format!("{name} is not downloaded: glyd pull {name}")));
     };
-    Ok(Spec { arg, name: shown })
+    Ok(Spec { arg, name: shown, own: Own::default() })
 }
 
 // ---- the workers -----------------------------------------------------------------------------------------------------------------------------------------------
@@ -336,26 +409,32 @@ pub trait Launcher: Send + Sync {
     fn start(&self, spec: &Spec) -> Result<Box<dyn Handle>, String>;
 }
 
-/// The flags of `glyd service` that are each model's `glyd serve`'s: the context, the users, and what the operator sets for the chat template (the template file, the
-/// default template arguments, thinking off by default, the table from a reasoning effort). The service passes them on as they were given.
-pub const WORKER_FLAGS: &[&str] =
-    &["context", "users", "chat-template", "chat-template-file", "chat-template-kwargs", "default-chat-template-kwargs", "reasoning-effort-map", "no-think"];
+/// The flags of `glyd service` that are each model's `glyd serve`'s: the table's flags that `serve` takes and a model's section of the config file may set (the
+/// context, the users, the chat template's file and defaults, the sampling defaults), but the keep-alive, which is the service's own.
+pub fn worker_table() -> impl Iterator<Item = &'static crate::cmdtable::Flag> {
+    let serve = crate::cmdtable::cmd("serve").map_or(&[][..], |c| c.flags);
+    crate::cmdtable::file_flags(true).filter(move |f| serve.contains(&f.name))
+}
 
-/// The flags of `a` that each model's `glyd serve` is started with (`WORKER_FLAGS`): a name, and its value where it takes one.
+/// The flags of `a` that each model's `glyd serve` is started with (`worker_table`, under any of a flag's names): the flag's name, and its value where it takes one.
 pub fn worker_flags(a: &Args) -> Vec<(String, Option<String>)> {
-    WORKER_FLAGS.iter().filter(|f| a.has(f)).map(|f| (f.to_string(), if *f == "no-think" { None } else { a.flag(f).map(str::to_string) })).collect()
+    worker_table()
+        .filter_map(|f| {
+            let given = std::iter::once(f.name).chain(f.also.iter().copied()).find(|n| a.has(n))?;
+            Some((f.name.to_string(), if f.value.is_empty() { None } else { a.flag(given).map(str::to_string) }))
+        })
+        .collect()
 }
 
-/// `glyd serve MODEL` as a child process, with the flags the service passes on to every model's (`worker_flags`).
-pub struct Processes {
-    pub flags: Vec<(String, Option<String>)>,
-}
+/// `glyd serve MODEL` as a child process, started with what is the model's own (`Own::flags`).
+pub struct Processes;
 
 impl Processes {
-    /// The words after `glyd` that start the model `arg`'s server: `serve MODEL --port 0` and the flags passed on.
-    pub fn words(&self, arg: &str) -> Vec<String> {
-        let mut w = vec!["serve".to_string(), arg.to_string(), "--port".to_string(), "0".to_string()];
-        for (flag, v) in &self.flags {
+    /// The words after `glyd` that start a model's server: `serve MODEL --port 0`, no config file (the service has read it: what it gives this model is in the
+    /// flags), and the model's own flags.
+    pub fn words(spec: &Spec) -> Vec<String> {
+        let mut w: Vec<String> = ["serve", &spec.arg, "--port", "0", "--config", "none"].map(String::from).to_vec();
+        for (flag, v) in &spec.own.flags {
             w.push(format!("--{flag}"));
             w.extend(v.clone());
         }
@@ -409,7 +488,12 @@ impl Launcher for Processes {
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         let out = o.open(&log).map_err(|e| format!("{}: {e}", log.display()))?;
         let mut cmd = std::process::Command::new(&exe);
-        cmd.args(self.words(&spec.arg));
+        cmd.args(Processes::words(spec));
+        // (and no setting from the service's environment: the service has read the variables, and what they set for a model is in the flags; its own address
+        // and port are not a model's)
+        for f in crate::cmdtable::FLAGS.iter().filter(|f| f.name != "api-key") {
+            cmd.env_remove(f.env());
+        }
         // (the worker never attaches to a service, or starts one)
         // (the worker downloads nothing: what a request may load is what `glyd pull` fetched)
         cmd.env("GLYD_SERVICE", "0")
@@ -524,6 +608,11 @@ fn victim(entries: &[(Instant, usize)]) -> Option<usize> {
     entries.iter().enumerate().filter(|(_, (_, in_flight))| *in_flight == 0).min_by_key(|(_, (t, _))| *t).map(|(i, _)| i)
 }
 
+/// The loaded models as `victim` reads them: when each was last used and the requests it runs; a pinned model reads as one in use, so it is never the one unloaded.
+fn view(entries: &[Entry]) -> Vec<(Instant, usize)> {
+    entries.iter().map(|e| (e.last_used, if e.spec.own.pin { e.in_flight.max(1) } else { e.in_flight })).collect()
+}
+
 impl Pool {
     pub fn new(launcher: Box<dyn Launcher>, probe: Box<dyn Probe>, cfg: Config) -> Pool {
         Pool { launcher, probe, state: Mutex::new(State::default()), changed: Condvar::new(), cfg, started: Instant::now() }
@@ -561,7 +650,7 @@ impl Pool {
         let wait_until = Instant::now() + self.cfg.wait_for_room;
         // (models being loaded count too: two different models that arrive together must not both pass for the last place)
         while st.entries.len() + st.loading.len() > self.cfg.max_loaded.max(1) {
-            let view: Vec<(Instant, usize)> = st.entries.iter().map(|e| (e.last_used, e.in_flight)).collect();
+            let view = view(&st.entries);
             match victim(&view) {
                 Some(i) => stopped.push(st.entries.remove(i)),
                 // (every place is a model in use or one that is loading: wait for one to be done, then look again, for a while)
@@ -580,7 +669,7 @@ impl Pool {
         if let (Some(need), Some(free)) = (st.footprints.get(&key).copied(), free_before) {
             let mut projected = free;
             while projected < need + self.cfg.margin {
-                let view: Vec<(Instant, usize)> = st.entries.iter().map(|e| (e.last_used, e.in_flight)).collect();
+                let view = view(&st.entries);
                 let Some(i) = victim(&view) else { break };
                 let e = st.entries.remove(i);
                 projected += st.footprints.get(&e.spec.arg).copied().unwrap_or(0);
@@ -600,7 +689,7 @@ impl Pool {
             let idle: Vec<Entry> = {
                 let mut st = self.lock();
                 let mut out = Vec::new();
-                while let Some(i) = victim(&st.entries.iter().map(|e| (e.last_used, e.in_flight)).collect::<Vec<_>>()) {
+                while let Some(i) = victim(&view(&st.entries)) {
                     out.push(st.entries.remove(i));
                 }
                 out
@@ -647,12 +736,14 @@ impl Pool {
 
     /// The models idle for the keep-alive are unloaded; how many.
     pub fn reap(&self) -> usize {
-        let Some(keep) = self.cfg.keep_alive else { return 0 };
         let gone: Vec<Entry> = {
             let mut st = self.lock();
             let now = Instant::now();
-            let (gone, kept): (Vec<Entry>, Vec<Entry>) =
-                std::mem::take(&mut st.entries).into_iter().partition(|e| e.in_flight == 0 && now.duration_since(e.last_used) >= keep);
+            // (each model by its own keep-alive where its section of the config file gives one, else the service's; a pinned model stays)
+            let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut st.entries).into_iter().partition(|e| {
+                let keep = if e.spec.own.pin { None } else { e.spec.own.keep_alive.unwrap_or(self.cfg.keep_alive) };
+                keep.is_some_and(|keep| e.in_flight == 0 && now.duration_since(e.last_used) >= keep)
+            });
             st.entries = kept;
             gone
         };
@@ -698,7 +789,9 @@ impl Pool {
                 serde_json::json!({
                     "name": e.spec.name, "model": e.spec.arg, "loaded_secs": now.duration_since(e.started).as_secs(), "idle_secs": idle.as_secs(),
                     "in_flight": e.in_flight, "requests": e.requests, "gpu_bytes": st.footprints.get(&e.spec.arg),
-                    "unload_in_secs": self.cfg.keep_alive.filter(|_| e.in_flight == 0).map(|k| k.saturating_sub(idle).as_secs()),
+                    "unload_in_secs": (if e.spec.own.pin { None } else { e.spec.own.keep_alive.unwrap_or(self.cfg.keep_alive) })
+                        .filter(|_| e.in_flight == 0)
+                        .map(|k| k.saturating_sub(idle).as_secs()),
                 })
             })
             .collect();
@@ -867,6 +960,8 @@ struct Server {
     /// The models downloaded (the Hub's cache; a test's are given).
     local: Box<dyn Fn() -> Vec<models::Local> + Send + Sync>,
     key: Option<String>,
+    /// What the service was started with for its models: the config file's sections, under its own flags.
+    models: Models,
     /// This account's secret: what proves the service, and what a command to stop or unload carries.
     secret: String,
     local_only: bool,
@@ -1011,7 +1106,7 @@ impl Server {
                 };
                 let name = model_of(&req.body).unwrap_or_default();
                 let local = (self.local)();
-                let spec = match spec_of(&name, &self.manifest, &local) {
+                let spec = match self.models.spec(&name, &self.manifest, &local, &crate::config::ident) {
                     Ok(sp) => sp,
                     Err((code, why)) => return error(&mut s, code, &why),
                 };
@@ -1029,7 +1124,7 @@ impl Server {
                 let named = query.split('&').find_map(|kv| kv.strip_prefix("model=")).filter(|m| !m.is_empty()).map(unescape);
                 if let Some(name) = named {
                     let local = (self.local)();
-                    return match spec_of(&name, &self.manifest, &local).and_then(|sp| self.pool.acquire(&sp)) {
+                    return match self.models.spec(&name, &self.manifest, &local, &crate::config::ident).and_then(|sp| self.pool.acquire(&sp)) {
                         Ok(lease) => {
                             forward(&mut s, &req, lease.port);
                             self.pool.release(lease);
@@ -1098,11 +1193,12 @@ fn serve(
     key: Option<String>,
     secret: String,
     local_only: bool,
+    models: Models,
 ) -> Result<(SocketAddr, Arc<std::sync::atomic::AtomicBool>, Arc<Server>), std::io::Error> {
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sv = Arc::new(Server { pool, manifest, local, key, secret, local_only, port: bound.port(), stop: stop.clone(), life: Arc::default() });
+    let sv = Arc::new(Server { pool, manifest, local, key, models, secret, local_only, port: bound.port(), stop: stop.clone(), life: Arc::default() });
     let accept = sv.clone();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
@@ -1123,13 +1219,17 @@ fn serve(
 
 // ---- the commands ----------------------------------------------------------------------------------------------------------------------------------------------
 
-/// The port the service commands look at: --port, else GLYD_SERVICE_PORT, else the default.
+/// The port the service commands look at: --port, else GLYD_SERVICE_PORT, else the config file's (`[global]`'s `port`, which the service starts on), else the default.
 fn port_of(a: &Args) -> Result<u16, String> {
+    let env = |k: &str| std::env::var(k).ok();
     match a.flag("port") {
         Some(p) => p.parse().map_err(|_| format!("--port {p}: not a port")),
         None => match std::env::var("GLYD_SERVICE_PORT").ok().filter(|v| !v.is_empty()) {
             Some(p) => p.parse().map_err(|_| format!("GLYD_SERVICE_PORT={p}: not a port")),
-            None => Ok(DEFAULT_PORT),
+            None => match crate::config::File::load(a, &env)?.global.iter().rev().find(|(n, _)| *n == "port") {
+                Some((_, Some(p))) => p.parse().map_err(|_| format!("the config file's port, {p}: not a port")),
+                _ => Ok(DEFAULT_PORT),
+            },
         },
     }
 }
@@ -1200,11 +1300,8 @@ pub fn run(a: &Args) -> i32 {
         eprintln!("glyd service: {}{}", r.what, if r.fix.is_empty() { String::new() } else { format!(". {}", r.fix) });
         return 1;
     }
-    let pool = Pool::new(
-        Box::new(Processes { flags: worker_flags(a) }),
-        Box::new(NvidiaSmi),
-        Config { keep_alive, max_loaded, margin: DEFAULT_MARGIN, wait_for_room: DEFAULT_WAIT_FOR_ROOM },
-    );
+    let pool =
+        Pool::new(Box::new(Processes), Box::new(NvidiaSmi), Config { keep_alive, max_loaded, margin: DEFAULT_MARGIN, wait_for_room: DEFAULT_WAIT_FOR_ROOM });
     let secret = match ensure_secret() {
         Ok(s) => s,
         Err(e) => {
@@ -1215,7 +1312,8 @@ pub fn run(a: &Args) -> i32 {
     let manifest = Manifest::load();
     let scan_with = manifest.clone();
     let local = Box::new(move || models::scan(&crate::hub::hub_cache(), &scan_with));
-    let (bound, stop, sv) = match serve(&format!("{host}:{port}"), pool, manifest, local, key.clone(), secret, local_only) {
+    let models = Models::of(crate::config::current(), a);
+    let (bound, stop, sv) = match serve(&format!("{host}:{port}"), pool, manifest, local, key.clone(), secret, local_only, models) {
         Ok(x) => x,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
             let who = port_owner(port).map_or("another program".to_string(), |w| w);
@@ -1538,11 +1636,18 @@ fn service_flags(a: &Args) -> Vec<String> {
             v.push(x.to_string());
         }
     }
+    // (a config file named here is the unit's too, by its whole path; the default one is found by the unit itself)
+    if let Some(c) = a.flag("config") {
+        v.extend([
+            "--config".to_string(),
+            if c == "none" { c.to_string() } else { std::path::absolute(c).map_or(c.to_string(), |p| p.to_string_lossy().into_owned()) },
+        ]);
+    }
     // (and what it passes on to each model's server)
     for (f, x) in worker_flags(a) {
         v.push(format!("--{f}"));
         // (a file's path as the unit finds it: the unit does not start in this directory)
-        let file = f.starts_with("chat-template") && !f.ends_with("kwargs");
+        let file = f == "chat-template";
         v.extend(x.map(|x| if file { std::path::absolute(&x).map_or(x.clone(), |p| p.to_string_lossy().into_owned()) } else { x }));
     }
     v
@@ -1953,7 +2058,7 @@ mod tests {
         };
         let have = local(&["Qwen/Qwen3-8B", "glyd/Qwen3-8B-linnet", "someone/else"]);
         let ok = |n: &str| spec_of(n, &m, &have).unwrap();
-        assert_eq!(ok("qwen3"), Spec { arg: "Qwen/Qwen3-8B".into(), name: "qwen3:8b".into() });
+        assert_eq!(ok("qwen3"), Spec { arg: "Qwen/Qwen3-8B".into(), name: "qwen3:8b".into(), own: Own::default() });
         assert_eq!(ok("qwen3:8b:linnet").arg, "Qwen/Qwen3-8B:linnet");
         assert_eq!(ok("Qwen/Qwen3-8B").arg, "Qwen/Qwen3-8B");
         assert_eq!(ok("someone/else").arg, "someone/else");
@@ -2110,14 +2215,18 @@ mod tests {
             ]
             .map(String::from),
         );
-        let p = Processes { flags: worker_flags(&a) };
+        // (the service's own flags go to every model's server, by the flag's first name whichever it was given under; the config file is the service's to read)
+        let models = Models::of(None, &a);
+        let none = |n: &str| (n.to_string(), None);
         assert_eq!(
-            p.words("org/m:wren"),
+            Processes::words(&Spec { own: models.own("org/m:wren", &none), ..spec("org/m:wren") }),
             [
                 "serve",
                 "org/m:wren",
                 "--port",
                 "0",
+                "--config",
+                "none",
                 "--context",
                 "4096",
                 "--chat-template",
@@ -2127,7 +2236,7 @@ mod tests {
                 "--no-think"
             ]
         );
-        assert_eq!(Processes { flags: worker_flags(&Args::from(["service".to_string()])) }.words("m"), ["serve", "m", "--port", "0"]);
+        assert_eq!(Processes::words(&spec("m")), ["serve", "m", "--port", "0", "--config", "none"]);
         // (the unit of `glyd service install` carries them too)
         let unit = service_flags(&a);
         assert!(
@@ -2137,7 +2246,78 @@ mod tests {
     }
 
     fn spec(arg: &str) -> Spec {
-        Spec { arg: arg.into(), name: arg.into() }
+        Spec { arg: arg.into(), name: arg.into(), own: Own::default() }
+    }
+
+    /// #566: the service starts each model with its section of the config file over `[global]`, and a flag or an environment variable of the service over both; a
+    /// model's `level` is the one a request that names none gets, its `keep_alive` and `pin` how the service holds it.
+    #[test]
+    fn each_model_is_started_with_its_section_of_the_config_file() {
+        let text = "[global]\ncontext = 8192\nkeep_alive = \"10m\"\nno_think = true\n\n[model.\"a/x\"]\nlevel = \"wren\"\ncontext = 16384\nusers = 2\nkeep_alive = \"1h\"\npin = true\n\
+                    no_think = false\ntemperature = 0.7\nchat_template_kwargs = { lang = \"fr\" }\n\n[model.\"a/y\"]\nkeep_alive = 0\n";
+        let file = crate::config::File::parse(text, Path::new("/c/config.toml")).unwrap();
+        let id = |n: &str| {
+            let (rest, tag) = crate::levels::split_tag(n);
+            (rest.to_string(), tag)
+        };
+        let models = Models { file: file.clone(), ..Models::default() };
+        let x = models.own("a/x:wren", &id);
+        assert_eq!(
+            Processes::words(&Spec { own: x.clone(), ..spec("a/x:wren") })[6..],
+            ["--context", "16384", "--users", "2", "--chat-template-kwargs", r#"{"lang":"fr"}"#, "--temperature", "0.7"]
+        );
+        assert_eq!((x.keep_alive, x.pin), (Some(Some(Duration::from_secs(3600))), true));
+        // a model with a section of two keys, and one with none: `[global]`'s for the rest (its keep-alive is the service's own, read at its start)
+        let y = models.own("a/y", &id);
+        assert_eq!(
+            (y.flags.clone(), y.keep_alive, y.pin),
+            (vec![("context".to_string(), Some("8192".to_string())), ("no-think".to_string(), None)], Some(Some(Duration::ZERO)), false)
+        );
+        assert_eq!(models.own("a/z", &id), Own { flags: y.flags, ..Own::default() });
+        // the service's own flag, or its variable, goes over the file for every model
+        let fixed = Models { file, fixed: vec![("context".to_string(), Some("4096".to_string()))], keep_alive_fixed: true };
+        let x = fixed.own("a/x:wren", &id);
+        assert_eq!((x.flags[0].clone(), x.keep_alive, x.pin), (("context".to_string(), Some("4096".to_string())), None, true));
+        // a request that names no level is for the level its section gives; one that names a level keeps it
+        let have = [models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None }];
+        let m = Manifest::load();
+        assert_eq!(models.spec("a/x", &m, &have, &id).map(|s| (s.arg, s.own.pin)), Ok(("a/x:wren".to_string(), true)));
+        assert_eq!(models.spec("a/x:linnet", &m, &have, &id).map(|s| s.arg), Ok("a/x:linnet".to_string()));
+        assert_eq!(Models::default().spec("a/x", &m, &have, &id).map(|s| (s.arg, s.own)), Ok(("a/x".to_string(), Own::default())));
+        assert_eq!(models.spec("", &m, &have, &id).unwrap_err().0, 404);
+    }
+
+    /// #566: a model with a keep-alive of its own is unloaded by it and not by the service's, and a pinned model is not unloaded when idle nor to make room for
+    /// another; `glyd stop` still unloads it.
+    #[test]
+    fn a_models_own_keep_alive_and_a_pinned_model() {
+        let f = Fakes::new();
+        let p = pool(&f, Some(Duration::from_millis(100)), 2);
+        let own = |keep_alive, pin| Own { keep_alive, pin, ..Own::default() };
+        let long = Spec { own: own(Some(Some(Duration::from_secs(60))), false), ..spec("a/long") };
+        let pinned = Spec { own: own(None, true), ..spec("a/pinned") };
+        for sp in [&long, &pinned] {
+            let l = p.acquire(sp).unwrap();
+            p.release(l);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!((p.reap(), p.loaded()), (0, vec!["a/long".to_string(), "a/pinned".to_string()]), "neither goes by the service's keep-alive");
+        let st: serde_json::Value = serde_json::from_str(&p.status_json(1)).unwrap();
+        assert_eq!((st["models"][0]["unload_in_secs"].as_u64().map(|s| s > 50), st["models"][1]["unload_in_secs"].is_null()), (Some(true), true));
+        // a third model: the pool holds two, and the one that goes is not the pinned one, though it was used first
+        let l = p.acquire(&long).unwrap();
+        p.release(l);
+        let l = p.acquire(&spec("a/third")).unwrap();
+        p.release(l);
+        assert_eq!(p.loaded(), ["a/pinned", "a/third"]);
+        // a model whose own keep-alive is 0 goes at once, whatever the service's
+        let now = Spec { own: own(Some(Some(Duration::ZERO)), false), ..spec("a/now") };
+        assert_eq!(p.unload(Some("a/third")), 1);
+        let l = p.acquire(&now).unwrap();
+        p.release(l);
+        assert_eq!((p.reap(), p.loaded()), (1, vec!["a/pinned".to_string()]));
+        assert_eq!((p.unload(Some("a/pinned")), p.loaded().len()), (1, 0), "named to glyd stop, a pinned model is unloaded");
+        p.shutdown();
     }
 
     fn pool(f: &Arc<Fakes>, keep: Option<Duration>, max: usize) -> Pool {
@@ -2307,8 +2487,17 @@ mod tests {
     /// A service on a free loopback port, with fake workers and `a/x` and `a/y` downloaded.
     fn live_service(f: &Arc<Fakes>, keep: Option<Duration>, key: Option<&str>, local_only: bool) -> (SocketAddr, Arc<Server>) {
         let have = || ["a/x", "a/y", "a/z"].iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None }).collect();
-        let (addr, _stop, sv) =
-            serve("127.0.0.1:0", pool(f, keep, 2), Manifest::load(), Box::new(have), key.map(str::to_string), SECRET.to_string(), local_only).unwrap();
+        let (addr, _stop, sv) = serve(
+            "127.0.0.1:0",
+            pool(f, keep, 2),
+            Manifest::load(),
+            Box::new(have),
+            key.map(str::to_string),
+            SECRET.to_string(),
+            local_only,
+            Models::default(),
+        )
+        .unwrap();
         (addr, sv)
     }
 

@@ -6913,6 +6913,137 @@ pub(crate) mod tests {
         assert_eq!(fingerprint_of(&sh, Some(&info)), base);
     }
 
+    /// #566: the same settings given as flags, as environment variables or in the config file give the same /v1/glyd/info: each way is merged to the arguments
+    /// `serve` reads (`config::resolve_with`), a server is made of them as `serve` makes it (the template file, the operator's defaults, the sampling defaults),
+    /// and the three servers say the same template, defaults and fingerprint; a server with another setting says another.
+    #[test]
+    fn flags_the_environment_and_the_file_give_the_same_info() {
+        use crate::args::Args;
+        use crate::config::{resolve_with, File};
+        let dir = std::env::temp_dir().join(format!("glyd-three-ways-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("says.jinja"), SAYS).unwrap();
+        let template = dir.join("says.jinja").to_string_lossy().into_owned();
+        let (kwargs, map) = (r#"{"lang":"fr"}"#, r#"{"xhigh":"high"}"#);
+        let id = |n: &str| {
+            let (rest, tag) = crate::levels::split_tag(n);
+            (rest.to_string(), tag)
+        };
+        let none = |_: &str| None;
+        let words = |w: &[&str]| Args::from(w.iter().map(|x| x.to_string()));
+        let by_flag = words(&[
+            "serve",
+            "org/m:wren",
+            "--chat-template",
+            &template,
+            "--chat-template-kwargs",
+            kwargs,
+            "--reasoning-effort-map",
+            map,
+            "--no-think",
+            "--temperature",
+            "0.7",
+            "--top-p",
+            "0.9",
+            "--top-k",
+            "40",
+            "--context",
+            "4096",
+            "--users",
+            "2",
+        ]);
+        let vars: Vec<(&str, String)> = vec![
+            ("GLYD_CHAT_TEMPLATE", template.clone()),
+            ("GLYD_CHAT_TEMPLATE_KWARGS", kwargs.to_string()),
+            ("GLYD_REASONING_EFFORT_MAP", map.to_string()),
+            ("GLYD_NO_THINK", "1".to_string()),
+            ("GLYD_TEMPERATURE", "0.7".to_string()),
+            ("GLYD_TOP_P", "0.9".to_string()),
+            ("GLYD_TOP_K", "40".to_string()),
+            ("GLYD_CONTEXT", "4096".to_string()),
+            ("GLYD_USERS", "2".to_string()),
+        ];
+        let env = move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        let text = "[model.\"org/m\"]\nlevel = \"wren\"\nchat_template = \"says.jinja\"\nchat_template_kwargs = { lang = \"fr\" }\nreasoning_effort_map = { xhigh = \"high\" }\n\
+                    no_think = true\ntemperature = 0.7\ntop_p = 0.9\ntop_k = 40\ncontext = 4096\nusers = 2\n";
+        let file = File::parse(text, &dir.join("config.toml")).unwrap();
+        let three = [
+            resolve_with(&by_flag, File::default(), &none, &id),
+            resolve_with(&words(&["serve", "org/m:wren"]), File::default(), &env, &id),
+            resolve_with(&words(&["serve", "org/m"]), file, &none, &id),
+        ]
+        .map(|r| r.ok().unwrap().args);
+        // a server of the arguments, as `serve` makes it once the model is loaded
+        let info_of = |a: &Args| {
+            let mut defaults = Params { temperature: 1.0, ..Params::default() };
+            assert!(crate::cli::sampling_defaults(a, &mut defaults).is_ok());
+            let rt = crate::runtime::context::Context::new();
+            let window: usize = a.either("context", "ctx", 0).unwrap();
+            let (_, info) = described(None, 1.0, window, "wren");
+            assert!(rt.info.set(Info { concurrency: a.num("users", 4).unwrap(), ..info }).is_ok());
+            let shared = Arc::new(Shared {
+                tok: crate::tok::tests::toy(&["hi"]),
+                chat: Chat::serving(&dir, None, crate::cli::template_file(a)).unwrap(),
+                name: a.pos[1].clone(),
+                defaults,
+                window,
+                vocab: 2048,
+                operator: crate::cli::operator_of(a).ok().unwrap(),
+                refused: &[],
+                rt: rt.clone(),
+            });
+            describe(&shared);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let addr = listen_in(
+                "127.0.0.1:0",
+                &shared.name,
+                window,
+                Some("k".to_string()),
+                false,
+                tx.clone(),
+                Arc::new(AtomicBool::new(false)),
+                crate::ops::Life::global(),
+                rt,
+            )
+            .unwrap();
+            std::thread::spawn(move || work_with(&mut Sched::new(Fake::new(8, 32), 2), shared, &rx, &tx));
+            let d = whole_get(addr, "/v1/glyd/info");
+            let said: Vec<String> =
+                ["chat_template", "defaults", "limits", "capabilities", "system_fingerprint"].iter().map(|k| json::to_compact(at(&d, &[k]))).collect();
+            (said, at(&whole_get(addr, "/v1/models"), &["data", "0", "id"]).as_str().unwrap().to_string())
+        };
+        let (flag, env, file) = (info_of(&three[0]), info_of(&three[1]), info_of(&three[2]));
+        assert_eq!((&env, &file), (&flag, &flag));
+        assert_eq!(flag.1, "org/m:wren");
+        let d = json::parse(&flag.0[1]).unwrap();
+        assert_eq!(
+            (
+                f64_of(at(&d, &["temperature"])),
+                f64_of(at(&d, &["top_p"])),
+                f64_of(at(&d, &["top_k"])),
+                at(&d, &["thinking"]),
+                json::to_compact(at(&d, &["chat_template_kwargs"])).as_str()
+            ),
+            (0.7, 0.9, 40.0, &Value::Bool(false), r#"{"lang":"fr","enable_thinking":false}"#)
+        );
+        assert!(
+            flag.0[0].contains("\"source\":\"operator\"") && flag.0[2].contains("\"context_tokens\":4096") && flag.0[2].contains("\"concurrency\":2"),
+            "{:?}",
+            flag.0
+        );
+        // (and another setting, another answer)
+        let other =
+            resolve_with(&words(&["serve", "org/m:wren", "--top-k", "20"]), File::default(), &env_of(&[("GLYD_CONTEXT", "4096")]), &id).ok().unwrap().args;
+        assert_ne!(info_of(&other).0, flag.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An environment of the variables given, for `config::resolve_with`.
+    fn env_of(vars: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        let vars = vars.to_vec();
+        move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
     /// #574: each family's own template says its reader and how a forced call is held, and a template Glyd gives a release that ships none says it is Glyd's.
     #[test]
     fn each_familys_template_names_its_reader() {

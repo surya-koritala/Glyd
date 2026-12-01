@@ -30,6 +30,8 @@ pub const COMMANDS: &[&str] = &[
     "rates",
     "fit",
     "rangeworker",
+    "config",
+    "completion",
 ];
 
 /// glibc's allocator told to keep freed buffers up to 32 MB (its largest such setting) in the heap and not hand freed memory back: a load's threads (one a GPU,
@@ -66,6 +68,17 @@ pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
 }
 
 pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
+    // `serve` and the service read their settings in one order: a flag, then its environment variable, then the config file, then the default (src/config.rs). From
+    // here on the arguments carry what the environment and the file set, as flags
+    if matches!((a.pos.first().map(String::as_str), a.pos.len()), (Some("serve"), _) | (Some("service"), 1)) && !a.has("help") {
+        match crate::config::resolve(&a) {
+            Ok(merged) => a = merged,
+            Err(e) => {
+                eprintln!("{prog}: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     // a model given by its short name (qwen3.5:27b) is its Hub repo from here on (src/models.rs)
     if let Err(e) = crate::models::resolve_args(&mut a) {
         eprintln!("{prog}: {e}");
@@ -121,6 +134,16 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         // the background service: models loaded on request and unloaded when idle; what it holds; a model unloaded (src/service.rs)
         Some("service") => std::process::exit(crate::service::run(&a)),
         Some("ps") => std::process::exit(crate::service::ps(&a)),
+        // the merged settings of `serve` and the service with where each comes from, the config file's place, schema and page (src/config.rs)
+        Some("config") => std::process::exit(crate::config::cmd(&a)),
+        // a shell's completion script, from the table of commands and flags (src/cmdtable.rs)
+        Some("completion") => match a.pos.get(1).and_then(|s| crate::cmdtable::completion(s)) {
+            Some(script) => {
+                print!("{script}");
+                return Ok(());
+            }
+            None => return err(format!("completion: one of {}", crate::cmdtable::SHELLS.join(", "))),
+        },
         Some("stop") => std::process::exit(crate::service::stop(&a)),
         Some("verify") => std::process::exit(crate::cli::verify(&a)),
         // one benchmark harness over HTTP, its regression gate and the speed bar (docs/bench.md)
