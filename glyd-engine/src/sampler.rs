@@ -168,6 +168,8 @@ pub struct Params {
     pub min_tokens: usize,
     /// A grammar the answer must follow (a JSON schema, a regular expression ...): the tokens it does not allow are taken out of each row, as `allowed` does (constrain.rs).
     pub constraint: Option<std::sync::Arc<crate::constrain::Constraint>>,
+    /// A grammar that holds the reply's tool calls alone (`constrain::Calls`): its free text is not masked, each call is (#560).
+    pub calls: Option<std::sync::Arc<crate::constrain::Calls>>,
     /// The reply's thinking as the scheduler follows it (`sched::Thinking`: its marks, its budget, its count); None for a reply with no thinking to follow.
     pub thinking: Option<crate::sched::Thinking>,
     pub seed: u64,
@@ -205,6 +207,7 @@ impl Default for Params {
             allowed: Vec::new(),
             min_tokens: 0,
             constraint: None,
+            calls: None,
             thinking: None,
             seed: 0,
             repeat_last_n: None,
@@ -232,6 +235,7 @@ impl Params {
             && self.allowed.is_empty()
             && self.min_tokens == 0
             && self.constraint.is_none()
+            && self.calls.is_none()
             && self.dry.is_none()
             // (a thinking with a budget: the token that closes it may stand for a step's sample, which the next step must not have read on the GPU)
             && self.thinking.as_ref().is_none_or(|t| t.budget.is_none())
@@ -726,6 +730,20 @@ struct Gate {
     tail: Vec<u32>,
 }
 
+/// Where a reply is among its tool calls (`Params::calls`): the reply's last bytes (as many as a mark needs), whether it is inside its thinking, and whether inside a call
+/// (whose grammar is then `Sampler::gram`).
+struct CallState {
+    calls: std::sync::Arc<crate::constrain::Calls>,
+    tail: Vec<u8>,
+    thinking: bool,
+    inside: bool,
+}
+
+/// Where `mark` first is in `hay`.
+fn find(hay: &[u8], mark: &[u8]) -> Option<usize> {
+    (!mark.is_empty()).then(|| hay.windows(mark.len()).position(|w| w == mark)).flatten()
+}
+
 pub struct Sampler {
     p: Params,
     rng: Rng,
@@ -742,6 +760,8 @@ pub struct Sampler {
     /// A grammar that waits for the reply's thinking to close: none of its masks while the model thinks (`gram` is None), and it starts at the token after the
     /// closing mark (#568).
     gate: Option<Gate>,
+    /// The reply's tool calls, where they alone are held to a grammar.
+    calls: Option<CallState>,
     /// The allowed list for a GPU (`Proc`), ascending, each once.
     allowed: Option<std::sync::Arc<Vec<u32>>>,
     /// The tokens whose logits the penalties and the bias change (a token the bias names twice: its last bias), kept as the answer grows (`note`), and where each is.
@@ -878,7 +898,13 @@ impl Sampler {
             (Some(c), Some(t)) if t.inside && !t.close.is_empty() => Some(Gate { constraint: c.clone(), close: t.close.clone(), tail: Vec::new() }),
             _ => None,
         };
-        let gram = if gate.is_some() { None } else { p.constraint.as_ref().map(|c| c.start()) };
+        let calls =
+            p.calls.as_ref().map(|c| CallState { calls: c.clone(), tail: Vec::new(), thinking: c.think.as_ref().is_some_and(|t| t.2), inside: c.started });
+        let gram = match &calls {
+            Some(c) if c.inside => Some(c.calls.grammar.start()),
+            _ if gate.is_some() => None,
+            _ => p.constraint.as_ref().map(|c| c.start()),
+        };
         let allowed = (!p.allowed.is_empty()).then(|| {
             let mut a = p.allowed.clone();
             a.sort_unstable();
@@ -895,6 +921,7 @@ impl Sampler {
             mask: Vec::new(),
             gram,
             gate,
+            calls,
             allowed,
             entries: Vec::new(),
             entry_at: std::collections::HashMap::new(),
@@ -992,7 +1019,9 @@ impl Sampler {
 
     /// The token chosen, held by the answer (the penalties' counts).
     fn note(&mut self, tok: u32) {
-        if let Some(g) = &mut self.gram {
+        if self.calls.is_some() {
+            self.note_call(tok);
+        } else if let Some(g) = &mut self.gram {
             g.consume(tok);
         } else if let Some(gate) = &mut self.gate {
             // (the thinking's closing mark, the last of the reply's tokens: the grammar holds from the next token on)
@@ -1042,6 +1071,62 @@ impl Sampler {
             if let Some(n) = d.last_n.filter(|&n| self.history.len() > 2 * n.max(1)) {
                 self.history.drain(..self.history.len() - n);
             }
+        }
+    }
+
+    /// The token chosen, where the reply's calls alone are held to a grammar: inside a call the grammar takes it, and is let go where it ends the call's closing mark; outside
+    /// one (and outside the thinking) a token that ends a call's opening mark starts the grammar, given the white space after the mark in the same token (other text there:
+    /// the call goes without the grammar).
+    fn note_call(&mut self, tok: u32) {
+        let Some(cs) = &mut self.calls else { return };
+        let bytes = cs.calls.bytes(tok);
+        cs.tail.extend_from_slice(&bytes);
+        if cs.inside {
+            if cs.tail.ends_with(&cs.calls.close) {
+                self.gram = None;
+                cs.inside = false;
+                cs.tail.clear();
+            } else if let Some(g) = &mut self.gram {
+                g.consume(tok);
+            }
+        } else {
+            loop {
+                let think = cs.calls.think.as_ref();
+                if cs.thinking {
+                    match think.and_then(|t| find(&cs.tail, &t.1).map(|i| i + t.1.len())) {
+                        Some(end) => {
+                            cs.tail.drain(..end);
+                            cs.thinking = false;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                let call = find(&cs.tail, &cs.calls.open);
+                let opens = think.and_then(|t| find(&cs.tail, &t.0));
+                match (call, opens) {
+                    (Some(c), o) if o.is_none_or(|o| c < o) => {
+                        let rest = cs.tail[c + cs.calls.open.len()..].to_vec();
+                        if rest.iter().all(u8::is_ascii_whitespace) {
+                            self.gram = Some(cs.calls.grammar.start_with(if rest.is_empty() { Vec::new() } else { cs.calls.tokens(&rest) }));
+                            cs.inside = true;
+                            cs.tail.clear();
+                            break;
+                        }
+                        cs.tail = rest;
+                    }
+                    (_, Some(o)) => {
+                        cs.tail.drain(..o + think.map_or(0, |t| t.0.len()));
+                        cs.thinking = true;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        // (the bytes a mark that ends in a later token may begin with)
+        let keep = [cs.calls.open.len(), cs.calls.close.len()].into_iter().chain(cs.calls.think.iter().flat_map(|t| [t.0.len(), t.1.len()])).max().unwrap_or(0);
+        if cs.tail.len() > keep {
+            cs.tail.drain(..cs.tail.len() - keep);
         }
     }
 

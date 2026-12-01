@@ -625,3 +625,46 @@ fn a_made_up_template_gets_its_calls_read() {
         }
     }
 }
+
+// ---- the grammar of every family's calls (#560) ----
+
+/// Every family's calls have a grammar in its own markup, Muse's among them (its calls' grammar lets go of the reply after the block, where Muse ends its message with tokens of
+/// its own): the forced call's grammar, from the opening the prompt ends with, and the grammar of a call the model opens itself, from the call's opening mark, take the call as
+/// the family's template writes it, a byte at a time, whole at its end; and a value of the wrong type is refused where it begins (the tool's `days` is an integer). Gemma 4's
+/// and Kimi-K3's calls, inside their markup of their own, have no grammar yet: their forced calls are opened by the prompt, their other calls go free.
+#[test]
+fn every_family_has_a_grammar_of_its_calls() {
+    use crate::constrain::{auto_grammar, forced_grammar, Grammars, Spec};
+    let g = Grammars::new((0..=255u8).map(|b| vec![b]).chain([[&[toktrie::TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat()]).collect(), &[256], 300)
+        .unwrap();
+    // (the bytes of `text` the grammar takes from its start, and whether it is whole there)
+    let takes = |lark: &str, text: &str| {
+        let mut gram = g.compile(&Spec::Grammar(lark.to_string())).unwrap_or_else(|e| panic!("{e}\n{lark}")).start();
+        for (i, &b) in text.as_bytes().iter().enumerate() {
+            if !gram.allowed()[b as usize] {
+                return (i, false);
+            }
+            gram.consume(b as u32);
+        }
+        (text.len(), gram.accepting())
+    };
+    for (family, src) in [("Qwen3.8", QWEN38), ("GLM-5.3", GLM53), ("DeepSeek-V4", crate::chat::DSV4_CHAT), ("Muse", MUSE)] {
+        let chat = Chat::from_template(src).unwrap();
+        let row = chat.row();
+        let block = cut(&rendered(src, vec![]), row.call.open(), row.call.close()).to_string();
+        let after_open = &block[row.call.open().len()..];
+        let auto = auto_grammar(&tools(), row).unwrap();
+        assert_eq!(takes(&auto, after_open), (after_open.len(), true), "{family}: {after_open:?}\n{auto}");
+        let opening = row.forced(&tools::ToolChoice::Named("plan_trip".into())).unwrap();
+        let rest = block.strip_prefix(&opening[row.gap.len()..]).unwrap_or_else(|| panic!("{family}: {block:?} does not begin with {opening:?}"));
+        let forced = forced_grammar(&tools(), Some("plan_trip"), row, &opening).unwrap();
+        assert_eq!(takes(&forced, rest), (rest.len(), true), "{family}: {rest:?}\n{forced}");
+        // (the integer's value: `days`, then its 3)
+        let at = after_open.find("days").unwrap();
+        let three = at + after_open[at..].find('3').unwrap();
+        assert_eq!(takes(&auto, &format!("{}three", &after_open[..three])).0, three, "{family}: an integer is not text");
+    }
+    for src in [GEMMA4, crate::chat::KIMI_CHAT] {
+        assert!(Chat::from_template(src).unwrap().row().turn.is_some());
+    }
+}

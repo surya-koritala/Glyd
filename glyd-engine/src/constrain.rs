@@ -94,6 +94,18 @@ impl Grammars {
         Ok(Grammars { factory, ends, vocab: bytes.len(), kept: Mutex::new(Vec::new()), compiles: Default::default() })
     }
 
+    /// The grammar of a reply's tool calls in auto mode (`Calls`): `lark`, one call's block after its opening mark (`auto_grammar`), held from `open` to `close`.
+    pub fn calls(&self, lark: &str, open: &str, close: &str) -> Result<Calls, String> {
+        Ok(Calls {
+            grammar: self.compile(&Spec::Grammar(lark.to_string()))?,
+            open: open.as_bytes().to_vec(),
+            close: close.as_bytes().to_vec(),
+            env: self.factory.tok_env().clone(),
+            think: None,
+            started: false,
+        })
+    }
+
     /// The grammar `spec` compiled; an error in words where it cannot be (a schema with a feature llguidance does not do, a regular expression that does not parse).
     /// A grammar asked for again is found in the cache, compiled or failed, and is not compiled again.
     pub fn compile(&self, spec: &Spec) -> Result<Arc<Constraint>, String> {
@@ -164,9 +176,48 @@ impl std::fmt::Debug for Constraint {
 impl Constraint {
     /// A matcher at the start of the grammar, independent of the others; a worker makes it, and the first mask, at once (the prompt's prefill runs meanwhile).
     pub fn start(self: &Arc<Self>) -> Gram {
+        self.start_with(Vec::new())
+    }
+
+    /// `start`, the grammar having taken `toks` first (the text after a call's opening mark in the token that wrote the mark: `Calls`).
+    pub fn start_with(self: &Arc<Self>, toks: Vec<u32>) -> Gram {
         let mut g = Gram { m: None, cell: None, current: None, ends: self.ends.clone(), vocab: self.vocab, masks: 0 };
-        g.hand_over(Src::Start(self.clone()), None);
+        g.hand_over(Src::Start(self.clone()), toks);
         g
+    }
+}
+
+/// A reply's tool calls held to their grammar and nothing else of it (auto mode, #560; vLLM's structural tags, llama.cpp's lazy grammar): its free text is not masked; the
+/// grammar starts after a call's opening mark (`open`, the text the model writes, a special token's or not) and is let go after its closing mark (`close`), and starts again at
+/// the next opening (parallel calls). Masks are made for the rows inside a call alone, on the mask threads. A thinking (`think`: its marks) is not looked at for calls.
+#[derive(Clone)]
+pub struct Calls {
+    pub grammar: Arc<Constraint>,
+    pub open: Vec<u8>,
+    pub close: Vec<u8>,
+    /// The model's tokens as bytes, and its tokenization (the text after an opening mark in the token that ended it is given to the grammar as tokens).
+    env: TokEnv,
+    /// The marks of the thinking, and whether the reply begins inside it (`with_thinking`).
+    pub think: Option<(Vec<u8>, Vec<u8>, bool)>,
+    /// The reply begins inside a call (a forced call whose opening the prompt holds): its grammar is held from the first token, and let go after its close.
+    pub started: bool,
+}
+
+impl std::fmt::Debug for Calls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Calls({:?} .. {:?})", String::from_utf8_lossy(&self.open), String::from_utf8_lossy(&self.close))
+    }
+}
+
+impl Calls {
+    /// A token's text, a special token's too.
+    pub fn bytes(&self, tok: u32) -> Vec<u8> {
+        self.env.tok_trie().decode_ext(&[tok], true)
+    }
+
+    /// Text as the model's tokens.
+    pub fn tokens(&self, text: &[u8]) -> Vec<u32> {
+        self.env.tokenize_bytes(text)
     }
 }
 
@@ -179,7 +230,7 @@ enum Src {
 /// A matcher with the token it is to take, where its next mask goes, and what the mask is made of.
 struct Job {
     m: Src,
-    tok: Option<u32>,
+    toks: Vec<u32>,
     out: Arc<MaskCell>,
     ends: Vec<u32>,
     vocab: usize,
@@ -273,13 +324,13 @@ fn workers() -> &'static std::sync::mpsc::Sender<Job> {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("glyd-mask-{i}")).spawn(move || loop {
                 let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok(Job { m, tok, out, ends, vocab }) = job else { return };
+                let Ok(Job { m, toks, out, ends, vocab }) = job else { return };
                 let mut leave = Leave(out, false);
                 let mut m = match m {
                     Src::Matcher(m) => m,
                     Src::Start(c) => c.matcher.lock().unwrap_or_else(|e| e.into_inner()).deep_clone(),
                 };
-                if let Some(t) = tok {
+                for t in toks {
                     let _ = m.consume_token(t);
                 }
                 let made = if m.is_stopped() { None } else { m.compute_mask().ok() };
@@ -306,9 +357,9 @@ pub struct Gram {
 
 impl Gram {
     /// Sends the matcher to a worker with the token it takes (if any); the mask it makes is then in the cell, when `settle` has the matcher back. Where no worker can be had the matcher stays and the mask is made at the draw.
-    fn hand_over(&mut self, m: Src, tok: Option<u32>) {
+    fn hand_over(&mut self, m: Src, toks: Vec<u32>) {
         let out = MaskCell::new();
-        if workers().send(Job { m, tok, out: out.clone(), ends: self.ends.clone(), vocab: self.vocab }).is_ok() {
+        if workers().send(Job { m, toks, out: out.clone(), ends: self.ends.clone(), vocab: self.vocab }).is_ok() {
             self.cell = Some(out);
         }
     }
@@ -388,7 +439,7 @@ impl Gram {
         self.settle();
         self.current = None;
         if let Some(m) = self.m.take() {
-            self.hand_over(Src::Matcher(m), Some(tok));
+            self.hand_over(Src::Matcher(m), vec![tok]);
         }
     }
 
@@ -514,6 +565,16 @@ fn lark_of(pieces: &[Piece]) -> String {
 /// property's schema else, the tool's parameters in any order and any number; a block of the reply's calls together has one or more. `named`: the function, where the call is of one
 /// (else the reply names it, among `tools`). None where the tool is not among them, or `written` is not how the row's call begins.
 pub fn call_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate::tools::Row, written: &str) -> Option<String> {
+    grammar_of(tools, named, row, written, false)
+}
+
+/// The grammar of a call the model opens itself, from its block's opening mark on (auto mode, `Calls`): `call_grammar` with any white space first, in the place of what the
+/// template writes there (the token that ends the mark may hold some of it).
+pub fn auto_grammar(tools: &[glyd_gpu::json::Value], row: &crate::tools::Row) -> Option<String> {
+    grammar_of(tools, None, row, "", true)
+}
+
+fn grammar_of(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate::tools::Row, written: &str, auto: bool) -> Option<String> {
     use crate::chat::py_dumps;
     use crate::tools::{Shape, Typing};
     use glyd_gpu::json::Value;
@@ -546,7 +607,9 @@ pub fn call_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &
     };
     // (a text value limited to its values, each one a literal)
     let one_of = |values: &[String]| format!("({})", values.iter().map(|v| lark_str(v)).collect::<Vec<_>>().join(" | "));
-    // (the lazy rules of text values, one for each text that ends them: the end of the value and the new line the templates write after it, which a token may run past)
+    // (the lazy rules of text values, one for each text that ends them: the end of the value and what the template writes after it (the row's `sep`, a new line or nothing),
+    // which a token may run past)
+    let sep = row.sep.as_str();
     let mut stops: Vec<String> = Vec::new();
     let mut text_rule = |stop: String| {
         let i = stops.iter().position(|s| *s == stop).unwrap_or_else(|| {
@@ -558,10 +621,9 @@ pub fn call_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &
     // (a parameter: its head, and its value up to and with its end)
     let mut param = |head: String, end: &str, string: bool, schema: &str, values: Option<Vec<String>>| match (string, values) {
         (true, Some(vs)) => format!("{} {} {} ws", lark_str(&head), one_of(&vs), lark_str(end)),
-        (true, None) => format!("{} {} ws", lark_str(&head), text_rule(format!("{end}\n"))),
+        (true, None) => format!("{} {} ws", lark_str(&head), text_rule(format!("{end}{sep}"))),
         (false, _) => format!("{} %json{schema} {} ws", lark_str(&head), lark_str(end)),
     };
-    let sep = row.sep.as_str();
     let mut rules = Vec::new();
     let mut alts: Vec<Vec<Piece>> = Vec::new();
     let text = |t: &str| Text(t.to_string());
@@ -623,6 +685,14 @@ pub fn call_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &
                 let rule = format!("params{i}");
                 rules.push(if params.is_empty() { format!("{rule}: \"\"") } else { format!("{rule}: ({})*", params.join(" | ")) });
                 alts.push(vec![text(sep), text(name_of(t)?), Rule(rule), Ws, text(close)]);
+            }
+        }
+    }
+    if auto {
+        for a in &mut alts {
+            match a.first() {
+                Some(Text(t)) if t == sep => a[0] = Ws,
+                _ => a.insert(0, Ws),
             }
         }
     }
@@ -1346,6 +1416,68 @@ mod tests {
             let e = read(&ToolChoice::Required, &required_text);
             assert!(e.called && e.calls[0].name == "get_weather" && e.calls[0].arguments.contains("Paris"), "{}: {e:?}", format.name);
         }
+    }
+
+    /// #560: a reply's calls alone held to their grammar (auto mode). Before a call's opening mark the sampler makes no mask and draws what it draws without the grammar, seed
+    /// for seed; the mark starts the grammar, which takes a call of the tool's schema and refuses what is not (a function the request has not, a value of another type); after the
+    /// call's close the reply is free again, and the next call is held again.
+    #[test]
+    fn calls_alone_are_held_to_their_grammar() {
+        use crate::sampler::{Params, Sampler};
+        let tools = glyd_gpu::json::parse(
+            r#"[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}}]"#,
+        )
+        .unwrap();
+        let tools = tools.as_array().unwrap();
+        let g =
+            Grammars::new((0..=255u8).map(|b| vec![b]).chain([[&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat()]).collect(), &[256], 300).unwrap();
+        let row = crate::tools::Row::xml();
+        let calls = Arc::new(g.calls(&auto_grammar(tools, &row).unwrap(), "<tool_call>", "</tool_call>").unwrap());
+        // (free text: no mask, and the same draws as with no grammar)
+        for seed in 0..4u64 {
+            let p = Params { temperature: 0.9, seed, ..Params::default() };
+            let (mut with, mut without) = (Sampler::new(Params { calls: Some(calls.clone()), ..p.clone() }, &[]), Sampler::new(p, &[]));
+            for step in 0..64usize {
+                let l: Vec<f32> = (0..300usize).map(|t| ((t * 7919 + step * 31 + seed as usize) % 97) as f32 / 10.0).collect();
+                assert!(with.proc().is_none(), "seed {seed} step {step}: a mask outside a call");
+                assert_eq!(with.sample(&l), without.sample(&l), "seed {seed} step {step}");
+            }
+        }
+        // (the model's wish, a byte at a time: whether the grammar lets it, and what is written)
+        let lets = |s: &mut Sampler, b: u8| {
+            let mut l = vec![0.0f32; 300];
+            l[b as usize] = 10.0;
+            s.processed(&l)[b as usize] > f32::NEG_INFINITY
+        };
+        let write = |s: &mut Sampler, text: &str| {
+            let mut out = Vec::new();
+            for &b in text.as_bytes() {
+                let mut l = vec![0.0f32; 300];
+                l[b as usize] = 10.0;
+                out.push(s.sample(&l) as u8);
+            }
+            String::from_utf8(out).unwrap()
+        };
+        let mut s = Sampler::new(Params { calls: Some(calls.clone()), ..Params::default() }, &[]);
+        assert_eq!(write(&mut s, "Sure. <tool_call>"), "Sure. <tool_call>");
+        assert!(s.proc().is_some() && !lets(&mut s, b'x'), "the call's grammar holds from its opening mark");
+        assert_eq!(write(&mut s, "\n<function="), "\n<function=");
+        assert!(!lets(&mut s, b'p'), "a function the request has not");
+        assert_eq!(
+            write(&mut s, "get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n"),
+            "get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n"
+        );
+        assert!(!lets(&mut s, b't'), "an integer's value is not text");
+        assert_eq!(write(&mut s, "3\n</parameter>\n</function>\n</tool_call>"), "3\n</parameter>\n</function>\n</tool_call>");
+        // (free again after the call, and the next call held again)
+        assert!(s.proc().is_none() && lets(&mut s, b'x'));
+        assert_eq!(write(&mut s, "x\n<tool_call>\n<function="), "x\n<tool_call>\n<function=");
+        assert!(!lets(&mut s, b'p') && lets(&mut s, b'g'));
+        // (a thinking is not read for calls: the mark in it starts no grammar)
+        let think = Arc::new(Calls { think: Some((b"<think>".to_vec(), b"</think>".to_vec(), true)), ..(*calls).clone() });
+        let mut s = Sampler::new(Params { calls: Some(think), ..Params::default() }, &[]);
+        assert_eq!(write(&mut s, "I could write <tool_call> here.</think><tool_call>"), "I could write <tool_call> here.</think><tool_call>");
+        assert!(!lets(&mut s, b'x'), "the call after the thinking is held");
     }
 
     /// A parameter limited by an `enum` and given no `type` (as clients write them) is text to the readers of the XML, GLM, DSML and Atem calls: the grammar lets a model write one
