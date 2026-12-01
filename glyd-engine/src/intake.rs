@@ -12,7 +12,11 @@
 //!   - signs of the layer kinds it needs (`SIGNS`: words in its config keys and tensor names), each with whether the engine has the kind. A sign is a name's
 //!     word, not a reading of the release's code: it says where to look.
 //!
-//! `--record DIR` writes the recorded header DIR/NAME.json (a Hub repo's alone), the fixture the family's tests hold its description to.
+//!   - where it describes, how much it reads (the tensors its description reads of the checkpoint's, by its names' convention, and the parts it leaves by
+//!     name) and whether a row of the support table runs it (`support::family`): the row and its levels, or the refusal `run` would give.
+//!
+//! `--record DIR` writes the recorded header DIR/NAME.json (a Hub repo's alone), the fixture the family's tests hold its description to, and says the
+//! next step (`glyd-engine addfamily`: its description recorded, and what the family still lacks).
 //! It ends 0 where the model describes and its checkpoint is read whole, 3 where it does not (the page docs/guide/src/adding-a-family.md says what comes next).
 
 use crate::args::Args;
@@ -104,6 +108,13 @@ pub struct Report {
     pub groups: Vec<Named>,
     /// The signs found: the word, where (a config key or a tensor's masked name), the kind, whether the engine has it.
     pub signs: Vec<(String, String, String, bool)>,
+    /// Described models: the tensors the description reads of the checkpoint's, its names' convention, and each part it leaves by name (a prefix, or a
+    /// suffix after `*`) with the tensors of the checkpoint under it.
+    pub read: usize,
+    pub convention: String,
+    pub left: Vec<(String, usize)>,
+    /// Described models: the row of the support table that runs it and its levels, or the refusal `run` gives it.
+    pub runs: Option<std::result::Result<(String, Vec<String>), String>>,
 }
 
 impl Report {
@@ -214,6 +225,17 @@ pub fn inspect(config: &str, table: &Table) -> Result<Report> {
             r.kinds = kinds_of(&d);
             r.not_read = group_names(have.iter().filter(|n| !names.contains(*n) && !left(n)).cloned(), table);
             r.missing = group_names(names.iter().filter(|n| !have.contains(*n)).cloned(), table);
+            r.read = have.iter().filter(|n| names.contains(*n)).count();
+            r.convention = d.convention.to_string();
+            let under = |p: &str, n: &str| p.strip_prefix('*').map_or(n.starts_with(p), |sfx| n.ends_with(sfx));
+            r.left = d.unread.iter().map(|p| (p.clone(), have.iter().filter(|n| !names.contains(*n) && under(p, n)).count())).filter(|(_, n)| *n > 0).collect();
+            r.runs = Some(match crate::support::family(config, "the model") {
+                Ok(f) => {
+                    let row = crate::support::row(f);
+                    Ok((row.name.to_string(), row.levels.iter().map(|l| l.to_string()).collect()))
+                }
+                Err(e) => Err(e.what),
+            });
         }
         Err(e) => {
             r.no_builder = e.msg.contains("has no description builder yet");
@@ -264,6 +286,21 @@ pub fn render(name: &str, r: &Report) -> String {
         None => {
             let kinds: Vec<String> = r.kinds.iter().map(|(k, n)| format!("{n} {k}")).collect();
             s.push_str(&format!("Describes. Blocks: {}\n", kinds.join(", ")));
+            let left: Vec<String> = r.left.iter().map(|(p, n)| format!("{p} ({n})")).collect();
+            s.push_str(&format!(
+                "Reads {} of its {} tensors, by the {} names{}\n",
+                r.read,
+                r.tensors,
+                r.convention,
+                if left.is_empty() { String::new() } else { format!("; leaves by name {}", left.join(", ")) }
+            ));
+            match &r.runs {
+                Some(Ok((row, levels))) => s.push_str(&format!("Runs: the support table's row {row:?}, at {}\n", levels.join(", "))),
+                Some(Err(why)) => s.push_str(&format!(
+                    "No row of the support table runs it: {why} (a family a description is the whole of joins by its model type in runtime::describe::LAYERS)\n"
+                )),
+                None => {}
+            }
             if r.ok() {
                 s.push_str("Every tensor of the checkpoint is read, or is a part its description leaves; every tensor it reads is there.\n");
             }
@@ -337,18 +374,27 @@ fn revision_of(a: &Args) -> &str {
 /// `glyd-engine intake MODEL [--revision R] [--record DIR]`: prints the report; whether the model describes and its checkpoint is read whole.
 pub fn run(a: &Args) -> Result<bool> {
     let model = a.need(1, "MODEL (a Hub repo, a directory, or a recorded header's file)")?;
-    let (name, config, table, record) = read(model, revision_of(a))?;
+    let record = match a.flag("record") {
+        Some("") => return err("--record DIR: the folder to write the record into (glyd-engine/tests/fixtures/headers)"),
+        Some(dir) => Some(Path::new(dir)),
+        None => None,
+    };
+    take_in(model, revision_of(a), record)
+}
+
+/// MODEL taken in at `revision`: the report printed and, with `record`, its header recorded there (a Hub repo's alone) and the next step said; whether the
+/// model describes and its checkpoint is read whole.
+pub fn take_in(model: &str, revision: &str, record: Option<&Path>) -> Result<bool> {
+    let (name, config, table, header) = read(model, revision)?;
     let r = inspect(&config, &table)?;
     print!("{}", render(&name, &r));
-    if let Some(dir) = a.flag("record") {
-        if dir.is_empty() {
-            return err("--record DIR: the folder to write the record into (glyd-engine/tests/fixtures/headers)");
-        }
-        let Some(v) = record else { return err("--record takes a Hub repo: a directory's or a record's header is already here") };
-        let file = Path::new(dir).join(format!("{}.json", name.rsplit('/').next().unwrap_or(&name)));
-        std::fs::create_dir_all(dir).map_err(|e| Error(format!("{dir}: {e}")))?;
+    if let Some(dir) = record {
+        let Some(v) = header else { return err("--record takes a Hub repo: a directory's or a record's header is already here") };
+        let file = dir.join(format!("{}.json", name.rsplit('/').next().unwrap_or(&name)));
+        std::fs::create_dir_all(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
         std::fs::write(&file, serde_json::to_string(&v).map_err(|e| Error(e.to_string()))?).map_err(|e| Error(format!("{}: {e}", file.display())))?;
         println!("Recorded {}", file.display());
+        println!("Next: `glyd-engine addfamily` records its description (tests/fixtures/descriptions.json) and says what the family still lacks (docs/guide/src/adding-a-family.md)");
     }
     Ok(r.ok())
 }
@@ -389,6 +435,23 @@ mod tests {
             assert!(!r.kinds.is_empty() && r.tensors == table.rows.len(), "{name}");
             assert!(render(name, &r).contains("Describes. Blocks: "), "{name}");
         }
+    }
+
+    /// A release that describes says how much of it is read and by which names, each part it leaves by name with its tensors, and the row that runs it:
+    /// Granite Vision 5.0 4B reads its text model's 362 of 1,083 tensors and leaves its tower, its image-newline vector and its two kinds of projector,
+    /// and the described layers' row runs it at its four levels.
+    #[test]
+    fn a_described_release_says_what_it_reads_and_what_runs_it() {
+        let name = "granite-vision-5.0-4b.json";
+        let (config, table) = record(name);
+        let r = inspect(&config, &table).unwrap();
+        assert!(r.ok(), "{:?} {:?} {:?}", r.refusal, r.not_read, r.missing);
+        assert_eq!((r.read, r.tensors, r.convention.as_str()), (362, 1083, "Granite Vision"));
+        let left: Vec<(&str, usize)> = r.left.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+        assert_eq!(left, [("model.vision_tower.", 448), ("model.image_newline", 1), ("model.layerwise_projectors.", 136), ("model.spatial_projectors.", 136)]);
+        let page = render(name, &r);
+        assert!(page.contains("Reads 362 of its 1083 tensors, by the Granite Vision names; leaves by name model.vision_tower. (448), "), "{page}");
+        assert!(page.contains("Runs: the support table's row \"described layers\", at penguin, kestrel, linnet, wren\n"), "{page}");
     }
 
     /// A release with looped depth (Nanbeige4.2's recorded header) describes and is read whole, each tensor once; the line of its blocks says the passes

@@ -7911,7 +7911,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "granite-vision" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" | "alpamayo-edge" | "alpamayo-super" => {
             crate::dynamic::dense::load(dir, o)?
@@ -7931,9 +7931,13 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         "qwen4x" | "qwen4x-s2" => crate::dynamic::qwen4x::load(dir, o)?,
         "qwen4x-cb" | "qwen4x-rel" => qwen4x_cb_load(dir, o)?,
         "ernie" => crate::dynamic::ernie::load(dir, o)?,
+        // (a family a description is the whole of, by its model's config: the dense loader runs every one, so a new case of one needs no line here)
+        _ if crate::runtime::config::ModelConfig::load(dir).ok().and_then(|c| c.family()) == Some(crate::support::Family::Layers) => {
+            crate::dynamic::dense::load(dir, o)?
+        }
         other => {
             return err(format!(
-                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel or ernie"
+                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, ernie or a family of described layers"
             ))
         }
     })
@@ -8009,7 +8013,6 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "granite" => granite_random(dir),
         "granite-speech" => granite_speech_random(dir),
         "granite-docling" => granite_docling_random(dir),
-        "granite-vision" => granite_vision_random(dir),
         "mellum" => mellum_random(dir),
         "lfm3" => lfm3_random(dir),
         "muse-glimmer" => muse_glimmer_random(dir),
@@ -8054,9 +8057,13 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "qwen4x-cb" => qwen4x_cb_random(dir),
         "qwen4x-rel" => qwen4x_release_random(dir),
         "ernie" => ernie_random(dir),
-        other => err(format!(
-            "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel or ernie (each + q4: its tables on the host at 4 bits)"
-        )),
+        // (any other case of the table by its own random model: a new case needs no line here)
+        other => match cases().into_iter().find(|c| c.id == other).map(|c| c.weights) {
+            Some(Weights::Random(make)) => make(dir),
+            _ => err(format!(
+                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, ernie or another random case of `cases` (each + q4: its tables on the host at 4 bits)"
+            )),
+        },
     }
 }
 
