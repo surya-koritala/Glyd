@@ -713,7 +713,13 @@ are gone from its context, and it answers from what is left. The last line says 
 counts the tokens read again that the cache did not hold. A reply held to a grammar, or with images, is not shifted (it ends at the context's end, `length`), and a
 thinking's budget (above) is counted again from a shift.
 
-The tests: `a_chat_longer_than_the_context_loses_its_oldest_turns_where_it_asks`, `a_reply_shifted_past_the_context_goes_on`, `a_chat_is_cut_by_whole_turns`
+What a shift keeps and drops can be said as llama.cpp's request says it: `n_keep` (Ollama's `options.num_keep`; llama.cpp's name at the top of the request
+goes over it) keeps the prompt's first N tokens in place of the system prompt, the BOS token beside them where the prompt begins with the template's, -1 the
+whole prompt, at most the context less 4; `n_discard` drops N tokens a shift in place of half of what is not kept: at least two blocks' worth (32 tokens, what the context needs to
+read the rest again and go on: Glyd reads it again where llama.cpp moves its cache), at most all of them but one. Below -1 and
+below 0 they are refused in words. Ollama's own default `num_keep` of 4 is not taken where a request names none: the system prompt is kept, as before.
+
+The tests: `a_chat_longer_than_the_context_loses_its_oldest_turns_where_it_asks`, `a_reply_shifted_past_the_context_goes_on`, `a_chat_is_cut_by_whole_turns`, `a_shift_keeps_and_drops_what_the_request_says`
 (`glyd-engine/src/server/overflow.rs`).
 
 ### Counting a prompt, its ids and its text

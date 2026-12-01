@@ -2177,6 +2177,7 @@ fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) ->
 
 /// `start_chat` for a chat or, where `chat` is false, a plain prompt.
 fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
+    overflow::shift_fields(o).map_err(|m| (400, m))?;
     let Prepared { pr, r, api, truncated, window } = prepare_as(sh, o, chat)?;
     let reading = api.tools.as_ref().filter(|t| t.choice != ToolChoice::None);
     let tools_cfg = reading.map(|t| ToolsCfg {
@@ -2231,7 +2232,8 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
             .filter(|&n| n > 0)
             .map_or(10 * window, |n| n as usize),
         scope: (salt, pin_of(o)),
-        keep: if chat { overflow::kept_head(sh, o, &r, &pr.ids) } else { 0 },
+        keep: overflow::kept(sh, o, &r, &pr.ids, chat, window),
+        discard: int_field(o, "n_discard").ok().flatten().filter(|&n| n > 0).map(|n| n as usize),
         tell: salt != 0 || sh.rt.tell_cached.load(Ordering::Relaxed),
     });
     let h = (Remote { tx: tx.clone(), window }).start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(o))).map_err(|e| (500, e.to_string()))?;

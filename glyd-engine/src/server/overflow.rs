@@ -179,15 +179,44 @@ pub(super) fn kept_head(sh: &Shared, v: &Value, r: &Request, ids: &[u32]) -> usi
     }
 }
 
+/// The tokens of a prompt `ids` a shift keeps at its start: llama.cpp's `n_keep` (Ollama's `num_keep`) where the request gives one, -1 the whole prompt, and the
+/// BOS token beside them where the prompt begins with the template's, as llama.cpp counts it; at most the context less 4, as llama.cpp holds it. Where the request
+/// gives none, a chat's system prompt (`kept_head`), and nothing of a plain prompt.
+pub(super) fn kept(sh: &Shared, v: &Value, r: &Request, ids: &[u32], chat: bool, window: usize) -> usize {
+    let bos = || {
+        let t = sh.chat.as_ref()?.tokens().iter().find(|(k, _)| *k == "bos_token")?.1.clone();
+        sh.tok.encode_with(&t, false).ok().filter(|b| b.len() == 1 && ids.first() == Some(&b[0]))
+    };
+    let most = window.saturating_sub(4);
+    match int_field(v, "n_keep").ok().flatten() {
+        Some(n) if n < 0 => ids.len().min(most),
+        Some(n) => (n as usize + bos().is_some() as usize).min(most),
+        None if chat => kept_head(sh, v, r, ids),
+        None => 0,
+    }
+}
+
+/// What a request's `n_keep` and `n_discard` (llama.cpp's fields) are refused for, in words: `n_keep` below -1, `n_discard` below 0, either not a whole number.
+pub(super) fn shift_fields(v: &Value) -> std::result::Result<(), String> {
+    if int_field(v, "n_keep")?.is_some_and(|n| n < -1) {
+        return Err("`n_keep` must be -1 (the whole prompt) or the prompt's tokens a shift keeps, 0 or more".to_string());
+    }
+    if int_field(v, "n_discard")?.is_some_and(|n| n < 0) {
+        return Err("`n_discard` must be 0 (half of what is not kept) or the tokens a shift drops".to_string());
+    }
+    Ok(())
+}
+
 /// What a reply that may go on past the context's end needs to go on: its prompt as it ran, the reply asked for (its length the request's own, not the room the
-/// context had), the cache scope, and the tokens a shift keeps (`kept_head`). None for a reply that is not shifted: one held to a grammar (its place in the grammar is
-/// not read again) or one with images.
+/// context had), the cache scope, the tokens a shift keeps (`kept`), and those it drops (llama.cpp's `n_discard`; None: half of what is not kept). None for a reply
+/// that is not shifted: one held to a grammar (its place in the grammar is not read again) or one with images.
 pub(super) struct Again {
     pub ids: Vec<u32>,
     pub reply: Reply,
     pub want: usize,
     pub scope: (u64, u32),
     pub keep: usize,
+    pub discard: Option<usize>,
     /// What the cache held of a prompt read again may be told (`told`): else its tokens are all counted as run.
     pub tell: bool,
 }
@@ -252,9 +281,12 @@ pub(super) fn drive_shifting(
             }
             // (a reply that ends by its length before the length it asked for ended for the context's room)
             Ok(Ev::End(Ok(Finish::Length))) if made < again.want && all.len() + 1 >= remote.window => {
-                // the context is full and the reply goes on: the oldest half past the head is dropped, and the rest is read again
+                // the context is full and the reply goes on: the oldest half past the head is dropped (or the tokens the request's `n_discard` names: at least what
+                // leaves the context two blocks to read the rest again and go on, at most all but one of them, as llama.cpp holds it), and the rest is read again
                 let keep = again.keep.min(all.len());
-                let drop = (all.len() - keep) / 2;
+                let left = all.len() - keep;
+                let least = all.len().saturating_sub(remote.window.saturating_sub(2 * crate::kv::PAGE));
+                let drop = again.discard.map_or(left / 2, |n| n.max(least).min(left.saturating_sub(1)));
                 let next: Vec<u32> = all[..keep].iter().chain(&all[keep + drop..]).copied().collect();
                 if drop == 0 || next.len() + 1 >= remote.window {
                     Ok(Some(Finish::Length))
@@ -434,6 +466,47 @@ mod tests {
         // (past the server's: its context, and the reply says what was asked)
         let d = short(r#","num_ctx":100000"#, false);
         assert_eq!((made(&d), at(&d, &["num_ctx", "asked"]).as_u64(), at(&d, &["num_ctx", "used"]).as_u64()), (128, Some(100000), Some(128)), "{d:?}");
+    }
+
+    /// llama.cpp's `n_keep` (Ollama's `options.num_keep`) and `n_discard` in a shift: the prompt's first `n_keep` tokens kept, the BOS token beside them where the
+    /// prompt begins with the template's, -1 the whole prompt, at most the context less 4, the system prompt where none is given; each shift drops `n_discard`
+    /// tokens and the reply goes on to its length; what is not a count is refused in words.
+    #[test]
+    fn a_shift_keeps_and_drops_what_the_request_says() {
+        use crate::server::tests::{at, call, serve_fake, Fake};
+        let sh = Shared {
+            tok: crate::tok::tests::toy_with(&["<s>", "a"], &["<s>"]),
+            chat: Some(Chat::from_template("{{ bos_token }}").unwrap().with_tokens(vec![("bos_token", "<s>".to_string())])),
+            name: "fake".to_string(),
+            defaults: Params::default(),
+            window: 128,
+            vocab: 2048,
+            operator: Operator::default(),
+            refused: &[],
+            rt: crate::runtime::context::Context::new(),
+        };
+        let v = |t: &str| json::parse(t).unwrap();
+        let (r, ids) = (Request::default(), [1u32, 2, 2, 2, 2, 2]);
+        let keep = |t: &str, ids: &[u32], chat: bool| kept(&sh, &v(t), &r, ids, chat, 128);
+        assert_eq!(
+            (keep(r#"{"n_keep":2}"#, &ids, true), keep(r#"{"n_keep":2}"#, &ids[1..], true), keep(r#"{"n_keep":-1}"#, &ids, true)),
+            (3, 2, 6)
+        );
+        assert_eq!((keep(r#"{"n_keep":500}"#, &ids, true), keep("{}", &ids, false)), (124, 0));
+        assert!(shift_fields(&v(r#"{"n_keep":-2}"#)).unwrap_err().contains("n_keep"));
+        assert!(shift_fields(&v(r#"{"n_discard":-1}"#)).unwrap_err().contains("n_discard"));
+        let addr = serve_fake(Fake::new(8, 32), None, 2);
+        let ask = |options: &str, top: &str| {
+            let q = format!(
+                r#"{{"model":"fake","stream":false,"shift":true{top},"messages":[{{"role":"system","content":"be brief"}},{{"role":"user","content":"go on"}}],"options":{{"num_predict":300{options}}}}}"#
+            );
+            call(addr, "/api/chat", &q)
+        };
+        let d = json::parse(&ask(r#","num_keep":-1"#, r#","n_discard":40"#).1).unwrap();
+        let shifted = at(&d, &["truncated", "shifted_tokens"]).as_u64().unwrap();
+        assert!(at(&d, &["eval_count"]).as_u64() == Some(300) && shifted > 0 && shifted % 40 == 0, "{d:?}");
+        let (st, body) = ask(r#","num_keep":-5"#, "");
+        assert!(st == 400 && body.contains("`n_keep` must be -1"), "{body}");
     }
 
     /// #562: a reply that goes on past the context's end with Ollama's `shift`: asked for 300 tokens on a context of 128, it has them all, and says how many

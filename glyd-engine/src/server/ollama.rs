@@ -305,6 +305,8 @@ fn set_options(o: &mut Vec<(&'static str, Value)>, opts: Option<&Value>) -> std:
         ("adaptive_target", "adaptive_target"),
         ("adaptive_decay", "adaptive_decay"),
         ("samplers", "samplers"),
+        // (the prompt's tokens a shift keeps: llama.cpp's `n_keep`, `overflow::kept`)
+        ("num_keep", "n_keep"),
     ] {
         if let Some(x) = opts.get(from).filter(|x| **x != Value::Null) {
             o.push((to, x.clone()));
@@ -366,6 +368,13 @@ fn set_overflow(o: &mut Vec<(&'static str, Value)>, v: &Value) {
     // (not Ollama's: llama.cpp's `return_progress`, a line with `prompt_progress` while the prompt is read)
     if let Some(x) = v.get("return_progress") {
         o.push(("return_progress", x.clone()));
+    }
+    // (not Ollama's either: llama.cpp's `n_keep` and `n_discard`, what a shift keeps and drops; `options.num_keep` is Ollama's `n_keep`)
+    for k in ["n_keep", "n_discard"] {
+        if let Some(x) = v.get(k).filter(|x| **x != Value::Null) {
+            o.retain(|(n, _)| *n != k);
+            o.push((k, x.clone()));
+        }
     }
 }
 
