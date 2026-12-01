@@ -680,6 +680,20 @@ impl Shape {
         }
         sh.expert_width = expert_width as usize;
         sh.mtp = s.mtp_layers() > 0;
+        // (looped depth, where the config's description has it (`kinds::Looped`; asked of a config with a key that says a loop): the run's layers hold
+        // keys and values a pass, so a token's are the layers' once and the run's again for each later pass; the weights are the layers' once. The
+        // parameters a step reads are left a model with no loop's: its speed here is the estimate of one pass)
+        if c.text.keys().any(|k| k.contains("loop")) {
+            let looped = crate::runtime::describe::describe_config(c).ok().and_then(|d| d.looped.map(|l| (l, d.desc.blocks.len())));
+            if let Some((l, blocks)) = looped.filter(|(l, blocks)| l.held_by(*blocks).is_ok()) {
+                let more = (l.passes - 1) as f64 * (l.blocks.1 - l.blocks.0) as f64 / blocks as f64;
+                for kv in [&mut sh.kv_full, &mut sh.kv_sliding, &mut sh.kv12_full, &mut sh.kv12_sliding] {
+                    *kv *= 1.0 + more;
+                }
+                let again: Vec<_> = sh.kv12_rings.iter().cycle().take((sh.kv12_rings.len() as f64 * more).round() as usize).cloned().collect();
+                sh.kv12_rings.extend(again);
+            }
+        }
         Ok(sh)
     }
 
@@ -6193,6 +6207,8 @@ mod tests {
         let qwen35: serde_json::Value = serde_json::from_str(&fixture("qwen35_tiny_manifest.json")).unwrap();
         let q35 = qwen35["config"].as_str().unwrap().to_string();
         let glm = fixture("glm5_next_toy_config.json");
+        // (a manifest's config: the text its `config` holds)
+        let fixture_config = |f: &str| serde_json::from_str::<serde_json::Value>(&fixture(f)).unwrap()["config"].as_str().unwrap().to_string();
         let cases: Vec<(&str, String, crate::dynamic::ModelDesc)> = vec![
             ("plain and sliding attention", crate::logits::GEMMA4_RANDOM_CONFIG.to_string(), {
                 crate::dynamic::gemma4::describe(&crate::gemma4::ConfigG4::parse(crate::logits::GEMMA4_RANDOM_CONFIG, None, false).unwrap())
@@ -6204,6 +6220,11 @@ mod tests {
             ("latent attention and its indexer's keys", glm.clone(), {
                 let c = crate::glm::ConfigGlm::parse(&glm, "GLM-5.3-Flash", None).unwrap();
                 crate::dynamic::glm::describe(&c, &Stage::whole(c.layers)).unwrap()
+            }),
+            ("plain attention in layers run twice (looped depth)", fixture_config("nanbeige_tiny_manifest.json"), {
+                let text = fixture_config("nanbeige_tiny_manifest.json");
+                let kinds = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+                crate::dynamic::lower::dense(&kinds, vec![2], 4096).unwrap()
             }),
             ("compressed entries, a window and an indexer", crate::dsv4_ref::SMALL_CONFIG.to_string(), {
                 let c = crate::deepseek_v4::ConfigV4::parse(crate::dsv4_ref::SMALL_CONFIG, "random", None).unwrap();
@@ -6909,6 +6930,54 @@ mod tests {
                 (level, Kind::Qwen3, "described layers", 1, context, 17_218_167_040, context as u64 * 131_072),
                 "{machine}"
             );
+        }
+    }
+
+    /// Nanbeige4.2 as released (#552), by its recorded header: a family of the described layers with looped depth, its 22 layers run twice over the same
+    /// weights; bf16 as released (8.3 GB of files). Sized from its description as that bf16 model, the weights counted once: penguin 5.6 GB, kestrel 3.4,
+    /// linnet 2.9, wren 2.4. On the dense engine it is 44 layers that run, a ring each: a token's keys and values are 180,224 bytes (two passes of 22
+    /// layers of 8 key heads of 128, keys and values, bf16), twice a model of its layers with no loop. `fit` plans penguin over 32,768 tokens (5.9 GB of
+    /// keys and values) on an A100 of 80 GB, an H100, an RTX 4090, an RTX 4080 SUPER and an L4, and kestrel over 14,477 tokens on a laptop's RTX 4060.
+    #[test]
+    fn nanbeige_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "Nanbeige4.2-3B";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let sizes: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv =
+                    sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16), (Kind::Qwen3, "described layers", 0, None, 8_339_601_408), "{l:?}");
+                // (the layers that run, and the rings: a pass's each)
+                let low = &lv.layers.as_ref().unwrap().low;
+                assert_eq!((low.layers.len(), low.rings.len(), low.mats.len(), lv.experts.is_none()), (44, 44, 22 * 4 + 2, true), "{l:?}");
+                assert!(lv.per[0] == 2 * 22 * 2 * 8 * 128 * 2 && lv.rings[0] == 0, "{l:?}: {:?} {:?}", lv.per, lv.rings);
+                lv.weights
+            })
+            .collect();
+        assert_eq!((released, sizes), (8_339_601_408, vec![5_629_320_752, 3_403_763_424, 2_882_555_616, 2_361_347_808]));
+        let dir = model_dir("described", name, &text);
+        for (machine, level, context, kv) in [
+            ("a100-80g", "penguin", 32_768, 5_905_580_032u64),
+            ("h100", "penguin", 32_768, 5_905_580_032),
+            ("rtx4090", "penguin", 32_768, 5_905_580_032),
+            ("rtx4080s", "penguin", 32_768, 5_905_580_032),
+            ("l4", "penguin", 32_768, 5_905_580_032),
+            ("rtx4060-laptop", "kestrel", 14_477, 2_609_102_848),
+        ] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
+            assert_eq!(
+                p.map(|p| (p.level, p.kind, p.family, p.users, p.context, p.bf16, p.kv, p.spread.is_none(), p.experts.is_none())),
+                Some((level, Kind::Qwen3, "described layers", 1, context, 8_339_601_408, kv, true, true)),
+                "{machine}: {p:?}"
+            );
+            // (a token's keys and values, the passes counted: the plan's bytes over its context)
+            assert_eq!(kv, context as u64 * 180_224, "{machine}");
         }
     }
 

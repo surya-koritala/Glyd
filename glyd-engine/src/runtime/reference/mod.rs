@@ -371,7 +371,8 @@ impl<'a> W<'a> {
 #[derive(Clone, Debug)]
 pub struct Held {
     pub shape: Vec<usize>,
-    vals: Vals,
+    /// (shared by its clones: a looped run's passes hold one copy of a block's weights, `RefModel::load`)
+    vals: std::sync::Arc<Vals>,
     wide: std::sync::OnceLock<Vec<f32>>,
 }
 
@@ -392,12 +393,12 @@ impl Held {
         } else {
             Vals::F32(data)
         };
-        Held { shape, vals, wide: std::sync::OnceLock::new() }
+        Held { shape, vals: std::sync::Arc::new(vals), wide: std::sync::OnceLock::new() }
     }
 
     /// The values as a product reads them.
     pub fn w(&self) -> W<'_> {
-        match &self.vals {
+        match &*self.vals {
             Vals::F32(v) => W::F32(v),
             Vals::Bf16(v) => W::Bf16(v),
         }
@@ -405,7 +406,7 @@ impl Held {
 
     /// The values as f32 (a bf16 tensor's widened once, then kept).
     pub fn f32s(&self) -> &[f32] {
-        match &self.vals {
+        match &*self.vals {
             Vals::F32(v) => v,
             Vals::Bf16(v) => self.wide.get_or_init(|| v.iter().map(|&h| h.f()).collect()),
         }
@@ -422,12 +423,12 @@ impl Held {
     /// The same values held in f32 (a check's: what a bf16 tensor is held to).
     #[cfg(test)]
     pub fn widened(&self) -> Held {
-        Held { shape: self.shape.clone(), vals: Vals::F32(self.f32s().to_vec()), wide: std::sync::OnceLock::new() }
+        Held { shape: self.shape.clone(), vals: std::sync::Arc::new(Vals::F32(self.f32s().to_vec())), wide: std::sync::OnceLock::new() }
     }
 
     /// The bytes it holds: its values, and their f32 copy where one was made.
     pub fn bytes(&self) -> usize {
-        let held = match &self.vals {
+        let held = match &*self.vals {
             Vals::F32(v) => 4 * v.len(),
             Vals::Bf16(v) => 2 * v.len(),
         };
@@ -811,6 +812,12 @@ pub struct RefLayer {
     /// The value source of each token to come, in turn, of an attention with a value residual (`Attn::v_res`): the model's, which holds the embedding
     /// (`RefModel::value_source`), puts a token's before the block's body runs on it. Empty elsewhere.
     pub v0: std::collections::VecDeque<Vec<f32>>,
+    /// The pass of a looped run this layer is (`kinds::Looped`; 0 outside one, and for the first): a later pass's layer holds its block's weights
+    /// with the first's (`Held`'s clone) and a sequence's cache or state of its own.
+    pub pass: usize,
+    /// Where the block ends a pass of a looped run that is not the last, and the loop norms the residual between passes (`kinds::Between::FinalNorm`):
+    /// the model's final norm and its weight, which `post` takes the residual through in place once the block's rule has run. None elsewhere.
+    pub after: Option<(crate::runtime::kinds::Norm, Vec<f32>)>,
 }
 
 impl RefLayer {
@@ -826,7 +833,24 @@ impl RefLayer {
     }
 
     pub fn new(block: Block, hidden: usize, p: Params) -> RefLayer {
-        RefLayer { block, hidden, p, seqs: HashMap::new(), routes: None, margin: f32::INFINITY, take: Default::default(), routed: None, v0: Default::default() }
+        RefLayer {
+            block,
+            hidden,
+            p,
+            seqs: HashMap::new(),
+            routes: None,
+            margin: f32::INFINITY,
+            take: Default::default(),
+            routed: None,
+            v0: Default::default(),
+            pass: 0,
+            after: None,
+        }
+    }
+
+    /// The layer of pass `pass` of this one's block in a looped run: the block, its weights shared with this one, and nothing of a sequence.
+    pub fn again(&self, pass: usize) -> RefLayer {
+        RefLayer { pass, ..RefLayer::new(self.block.clone(), self.hidden, self.p.clone()) }
     }
 
     /// Whether the block is an attention with a value residual (`Attn::v_res`), whose body reads a token's value source (`v0`).
@@ -991,8 +1015,22 @@ impl RefLayer {
         })
     }
 
-    /// The residual rule: the block's output `o` (after its post-norm) into the token's residual `xt`, with what `pre` gave for mHC.
+    /// The residual rule: the block's output `o` (after its post-norm) into the token's residual `xt`, with what `pre` gave for mHC; then, where the
+    /// block ends a pass of a looped run that norms the residual between passes (`after`), that norm of the residual in place.
     pub fn post(&self, xt: &mut [f32], o: &[f32], hc: Option<Hc>) -> Result<()> {
+        self.rule(xt, o, hc)?;
+        if let Some((nm, w)) = &self.after {
+            if xt.len() != self.hidden {
+                return err(format!("a looped run's norm between passes on a residual of {} values, where one stream is {}", xt.len(), self.hidden));
+            }
+            let normed = norm::norm(nm, xt, Some(w), None);
+            xt.copy_from_slice(&normed);
+        }
+        Ok(())
+    }
+
+    /// The block's own residual rule (`post`, before a looped run's norm between passes).
+    fn rule(&self, xt: &mut [f32], o: &[f32], hc: Option<Hc>) -> Result<()> {
         let d = self.hidden;
         match &self.block.residual {
             // (a parallel block's output is added as a plain add's; the next block reads this block's normed input, not the residual after it: the model's

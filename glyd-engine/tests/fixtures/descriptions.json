@@ -367,6 +367,14 @@
     "plan": "177571f6bb9e5f4d",
     "family": "NemotronH"
   },
+  "headers/Nanbeige4.2-3B.json": {
+    "blocks": 44,
+    "tensors": 201,
+    "kinds": "0c2a667a989c10f5",
+    "weights": "c43da3d4371a30c5",
+    "plan": "6770121e19128043",
+    "family": "Layers"
+  },
   "headers/North-Micro-Vision-Instruct.json": {
     "blocks": 56,
     "tensors": 226,

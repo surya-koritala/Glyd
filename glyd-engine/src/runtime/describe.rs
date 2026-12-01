@@ -83,6 +83,9 @@ pub struct Described {
     pub mtp: Vec<(Vec<Vec<(String, Source)>>, Vec<(String, Source)>)>,
     /// The vision tower's roles (`desc.vision`), where the description reads one.
     pub vision: Option<VisionRoles>,
+    /// Looped depth (`kinds::Looped`): the run of `desc.blocks` (and of `blocks`, their roles) that runs more than once over the same tensors, where the
+    /// model has one. The blocks and the weight map name each block once; `order` is what runs.
+    pub looped: Option<crate::runtime::kinds::Looped>,
 }
 
 /// A vision tower's roles (`kinds::VisionDesc`): its own (`names::part::VISION`: the patch product, the position table, the merger), then each block's
@@ -108,6 +111,22 @@ impl VisionRoles {
 }
 
 impl Described {
+    /// The description's blocks in the order they run, each with its pass: block i once where the model has no loop, else `kinds::Looped::order`.
+    pub fn order(&self) -> Vec<(usize, usize)> {
+        let n = self.desc.blocks.len();
+        self.looped.map_or_else(|| (0..n).map(|i| (i, 0)).collect(), |l| l.order(n))
+    }
+
+    /// The layers whose weights the description names, of a model the executor runs as `run` layers: `run` itself where the model has no loop, else
+    /// the layers once, however many passes run them (a save's layers, and a plan's: `pack::walk`).
+    pub fn named_layers(&self, run: usize) -> usize {
+        let n = self.desc.blocks.len();
+        match self.looped {
+            Some(l) if l.run(n) > 0 => run * n / l.run(n),
+            _ => run,
+        }
+    }
+
     /// Every checkpoint tensor the description reads.
     pub fn names(&self) -> BTreeSet<String> {
         let mut s: BTreeSet<String> = [self.embed.clone(), self.final_norm.clone()].into_iter().chain(self.head.clone()).collect();
@@ -538,6 +557,7 @@ pub const LAYERS: &[&str] = &[
     "apertus1p5",
     "ricursive",
     "beam",
+    "nanbeige",
 ];
 
 /// The description of the model whose `config.json` is `cfg`.
@@ -660,6 +680,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "glm_moe_dsa" | "glm5_next_text" | "glm5_next" => glm(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "axk2" => axk2(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "beam" => beam(tc, prefix, mt, tied_top),
+        "nanbeige" => nanbeige(tc, prefix, mt, tied_top),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
         "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c),
         "" if c.nested && !c.model_type.is_empty() => err(format!("model_type {} has no description builder yet", c.model_type)),
@@ -694,6 +715,7 @@ fn finish(k: &Keys, desc: ModelDesc, cv: &Convention, prefix: &str, blocks: Vec<
         unread: cv.unread(),
         mtp: Vec::new(),
         vision: None,
+        looped: None,
     })
 }
 
@@ -794,6 +816,73 @@ fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
         shapes.insert(h.clone(), vec![vocab, d]);
     }
     out.shapes = shapes;
+    Ok(out)
+}
+
+/// Nanbeige (`nanbeige`, NanbeigeForCausalLM; Nanbeige4.2): a Llama decoder whose whole layer stack runs `num_loops` times over the same weights
+/// (`kinds::Looped`, K4). A layer is `llama`'s: an attention and a gated SiLU MLP, each after an RMS norm, a plain add; the plain rotary over heads of
+/// `head_dim` whatever the hidden width (Nanbeige4.2's 48 heads of 128 are twice its 3,072) with grouped keys; no bias. The Llama keys are read by
+/// `llama`, with the release's configuration class's values for the ones a config leaves unsaid. Of its own:
+///  - `num_loops` (unsaid: 2): the passes over the layers. Each pass's attention has keys and values of its own; 1 is a model with no loop;
+///  - `skip_loop_final_norm` (unsaid: false): unless it is set, the hidden state goes through the model's final norm after every pass
+///    (`Between::FinalNorm`: the last pass's is the final norm before the head); set, the one norm follows the last pass alone (`Between::AsIs`);
+///  - `loop_loss_weights`: training's, a loss a pass. Where a checkpoint lists them they must be one fewer than the passes: one reader of the family
+///    counts its passes from them and the others from `num_loops`, so a config in which the two differ is another model to each, and is refused;
+///  - `loop_share_kv`, `enable_double_loop_split`, `enable_depth_attention`: forms of the class with no tensors of their own that no release sets;
+///    true is refused by name;
+///  - `kv_channels`, which a release writes and no reader takes: held to the head's width, which it restates.
+fn nanbeige(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+    use crate::runtime::kinds::{Between, Looped};
+    const OWN: [&str; 7] =
+        ["num_loops", "skip_loop_final_norm", "loop_loss_weights", "loop_share_kv", "enable_double_loop_split", "enable_depth_attention", "kv_channels"];
+    let k = Keys::new(tc, mt);
+    let passes = k.opt_usize("num_loops")?.unwrap_or(2);
+    if passes == 0 {
+        return err(format!("{mt}: num_loops = 0, where the layers run once or more"));
+    }
+    let skip = k.bool("skip_loop_final_norm", false)?;
+    if let Some(w) = k.raw("loop_loss_weights") {
+        let n = w.as_array().map(Vec::len).ok_or_else(|| Error(format!("{mt}: loop_loss_weights is not a list")))?;
+        if n != 0 && n + 1 != passes {
+            return err(format!("{mt}: {n} loop_loss_weights beside num_loops = {passes}, where a loss a pass after the first is {} of them", passes - 1));
+        }
+    }
+    for key in ["loop_share_kv", "enable_double_loop_split", "enable_depth_attention"] {
+        k.expect(key, &Value::Bool(false))?;
+    }
+    k.expect("hidden_act", &Value::from("silu"))?;
+    // (the Llama keys, the class's values where the config says none)
+    let mut plain = tc.clone();
+    OWN.iter().for_each(|key| {
+        plain.remove(*key);
+    });
+    for (key, v) in [
+        ("vocab_size", Value::from(166_144)),
+        ("hidden_size", Value::from(3072)),
+        ("intermediate_size", Value::from(10_752)),
+        ("num_hidden_layers", Value::from(22)),
+        ("num_attention_heads", Value::from(48)),
+        ("max_position_embeddings", Value::from(4096)),
+        ("rms_norm_eps", Value::from(1e-5)),
+        ("rope_theta", Value::from(50_000.0)),
+    ] {
+        if plain.get(key).is_none_or(Value::is_null) {
+            plain.insert(key.to_string(), v);
+        }
+    }
+    let mut out = llama(&plain, prefix, mt, tied_top)?;
+    let hd = out.desc.blocks.iter().find_map(|b| match &b.body {
+        Body::Mixer(Mixer::Attention(a)) => Some(a.head_dim),
+        _ => None,
+    });
+    if let (Some(c), Some(hd)) = (k.opt_usize("kv_channels")?, hd) {
+        if c != hd {
+            return err(format!("{mt}: kv_channels = {c} beside heads of {hd}: no reader of the family takes it, and it is read here as the head's width"));
+        }
+    }
+    if passes > 1 && !out.desc.blocks.is_empty() {
+        out.looped = Some(Looped::whole(out.desc.blocks.len(), passes, if skip { Between::AsIs } else { Between::FinalNorm }));
+    }
     Ok(out)
 }
 

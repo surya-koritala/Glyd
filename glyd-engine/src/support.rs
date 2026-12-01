@@ -104,6 +104,8 @@ pub enum Family {
     /// Beam is one: sliding layers with the rotary and full layers with none, whose queries are scaled by their position; the attention's output gated
     /// a channel with a bias a head; each part between two norms and added by a residual of two factors of its depth; experts in groups with no shared
     /// expert, and a soft-capped head. Its routers, fp32 as released, are held as bf16.
+    /// Nanbeige is one (`nanbeige`): Llama layers run more than once over the same weights (looped depth, `kinds::Looped`), each pass's attention with
+    /// keys and values of its own and the residual through the final norm between passes; its weights are held once and its keys and values a pass.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
@@ -778,6 +780,11 @@ mod tests {
         let text = beam.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "b").unwrap(), Family::Layers);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "reflection/Beam-1.0-501B-A23B", "Beam-1.0-501B-A23B", l).is_ok()));
+        // (Nanbeige by its model type, its layers looped: a family of described layers too)
+        let nanbeige: Value = json::parse(&fixture("headers/Nanbeige4.2-3B.json")).unwrap();
+        let text = nanbeige.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "n").unwrap(), Family::Layers);
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Nanbeige/Nanbeige4.2-3B", "Nanbeige4.2-3B", l).is_ok()));
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();
         assert!(

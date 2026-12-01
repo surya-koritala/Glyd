@@ -2297,6 +2297,13 @@ pub fn ricursive_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/ricursive_tiny_manifest.json"), out, 0x2026_1130_0000_0300, true, "Ricursive model")
 }
 
+/// Nanbeige's small model (three layers 512 wide run twice over the same weights, the residual through the final norm between the passes: looped depth,
+/// `kinds::Looped`; each layer a Llama one, 8 query heads over 2 of 128, twice the hidden width, the plain rotary of the release's base, a gated SiLU MLP
+/// of 1024; a head of its own, a vocabulary of 4096): the family's case, no release's.
+pub fn nanbeige_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/nanbeige_tiny_manifest.json"), out, 0x2026_1130_0000_0552, true, "Nanbeige model")
+}
+
 /// Kolibri-1's small model (four layers 512 wide, a vocabulary of 4096, a head of its own; 4 query and 2 key-value heads of 128, the queries and keys normed
 /// with a weight, each part between two norms: the first and third layers windowed to 8 positions with the plain rotary, the second and fourth over the
 /// whole context with no positions; every layer's feed-forward 8 experts of 128 chosen by the router's logits plus a choice bias, the best 2 weighed by
@@ -3713,6 +3720,17 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "nanbeige",
+            family: "Nanbeige (looped depth: its Llama layers run twice over the same weights, keys and values a pass, the final norm between the passes)",
+            weights: Weights::Random(nanbeige_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (no router and no indexer: no choice to keep from a tie)
+            on_choices: None,
             also: None,
         },
         Case {
@@ -7516,7 +7534,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
@@ -7629,6 +7647,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "alice" => alice_random(dir),
         "axk2" => axk2_random(dir),
         "beam" => beam_random(dir),
+        "nanbeige" => nanbeige_random(dir),
         "hunyuan" => hunyuan_random(dir),
         "muse" => crate::muse_ref::random(dir),
         "kimi" => crate::kimi_ref::random(dir, 1, true, 8),

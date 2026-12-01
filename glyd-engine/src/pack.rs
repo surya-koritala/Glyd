@@ -65,7 +65,8 @@ type Rows = std::collections::BTreeMap<String, (String, usize, usize)>;
 pub(crate) fn described(d: &Described, lowered: &ModelDesc) -> Result<(Vec<Pack35>, Vec<Tensor35>)> {
     let small: std::collections::HashMap<&str, usize> = lowered.small.iter().enumerate().flat_map(|(i, s)| s.split('|').map(move |n| (n, i))).collect();
     let f32 = |n: &str, role: &str| small.get(n).map_or(role == "choice_bias", |&i| crate::dynamic::small_f32(lowered, i));
-    let groups = walk(d, lowered.layers.len(), &|n: &str| d.shapes.get(n).cloned(), false, &f32)?;
+    // (the layers whose weights the description names: a looped run's once, however many passes the executor's layers run them in)
+    let groups = walk(d, d.named_layers(lowered.layers.len()), &|n: &str| d.shapes.get(n).cloned(), false, &f32)?;
     let packs = groups.iter().flat_map(|g| g.packs.iter().map(|(p, _)| p.clone())).collect();
     Ok((packs, groups.into_iter().flat_map(|g| g.kept).collect()))
 }
@@ -1487,6 +1488,7 @@ mod tests {
             "apertus",
             "ricursive",
             "beam",
+            "nanbeige",
         ];
         let (mut differ, mut types, mut refused, mut joined) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for case in cases {

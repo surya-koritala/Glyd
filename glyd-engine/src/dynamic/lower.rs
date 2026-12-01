@@ -251,7 +251,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     use super::SmallForm;
     use crate::runtime::kinds::{Act, Collapse, IndexForm, NormKind, NormWeight, Residual, RopeScaling};
-    super::split::runs_with(d, &[Residual::PARALLEL_NOT_RUN, crate::runtime::kinds::Attn::V_RES_NOT_RUN])?;
+    super::split::runs_with(d, &[Residual::PARALLEL_NOT_RUN, crate::runtime::kinds::Attn::V_RES_NOT_RUN, crate::runtime::kinds::Looped::NOT_RUN])?;
     let m = &d.desc;
     let what = super::dense::FAMILY;
     if m.blocks.len() % 2 != 0 || m.blocks.is_empty() {
@@ -355,6 +355,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         Residual::AddScaled(s) => Some(s),
         ref r => return err(format!("{what}: a residual of {r:?}, where the executor's dense layer adds its output, or its output times a scale")),
     };
+    // (each layer's first norm's weight, by layer: a looped run's later passes enter the run's first layer by it)
+    let mut norm_ins: Vec<usize> = Vec::with_capacity(layers);
     // (a weightless norm's weight: a small tensor of ones a head width, made once a width)
     let mut forms: Vec<(usize, super::SmallForm)> = Vec::new();
     let mut ones: Vec<(usize, usize)> = Vec::new();
@@ -481,6 +483,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             return err(format!("{what}: layer {l}'s norm has a bias, which the executor's dense layers do not take yet"));
         }
         let norm_in = name(&mut small, one(ar, "norm_in")?);
+        norm_ins.push(norm_in);
         let post = if parallel { None } else { Some(name(&mut small, one(fr, "norm_in")?)) };
         let w = mats.len();
         // (a sparse attention's index queries' heads and width: `Slot::Qr` and `Slot::Iq`)
@@ -915,6 +918,84 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         Some(at) => at,
         None => name(&mut small, d.final_norm.clone()),
     };
+    // (looped depth, `kinds::Looped`: the run's layers listed again for each later pass, after the first pass's, over the same matrices and small
+    // tensors; a pass's attention with a ring of its own, so a position's keys and values are held a pass. The layers above are the first pass's and
+    // the layers outside the run, as a model with no loop has them. Between passes: where the loop norms the residual (`Between::FinalNorm`), the last
+    // layer of each pass but the last adds its feed-forward's output to the residual (`Op::Add`, the add a next layer's first operation does) and
+    // norms the residual in place by the final norm's weight (`Op::RmsNorm` X to X), and the next pass's first layer begins with its norm of the
+    // residual alone (`Op::RmsNorm` X to H: its own first run makes its input from the residual it is given, with nothing left to add); where it does
+    // not (`Between::AsIs`), the next pass's first layer adds and norms as any layer after another does (`Op::NormAdd`). In a model of plain pre-norm
+    // layers with a plain add, whose last add and final norm are the head's)
+    if let Some(lp) = &d.looped {
+        use crate::runtime::kinds::{Between, Looped};
+        lp.held_by(m.blocks.len()).map_err(|e| e.context(what))?;
+        if let Some(why) = lp.unbuilt() {
+            return err(format!("{what}: {why}"));
+        }
+        let plain = !(parallel || sandwich || mixed || scaled.is_some() || v_res || layer_norm || embed_ones.is_some());
+        if !plain || lp.blocks.0 % 2 != 0 || lp.blocks.1 % 2 != 0 {
+            return err(format!(
+                "{what}: {}: here blocks {}..{} of a model whose first block's residual is {:?}, a norm after each block {sandwich}, an embedding of {:?}",
+                Looped::NOT_RUN,
+                lp.blocks.0,
+                lp.blocks.1,
+                m.blocks[0].residual,
+                m.embed
+            ));
+        }
+        let (la, lb) = (lp.blocks.0 / 2, lp.blocks.1 / 2);
+        let enter = norm_ins[la];
+        let mut run: Vec<Vec<Op>> = Vec::with_capacity((lp.passes - 1) * (lb - la));
+        for _pass in 1..lp.passes {
+            for l in la..lb {
+                let mut layer = Vec::with_capacity(ops[l].len() + 1);
+                for op in &ops[l] {
+                    layer.push(match op {
+                        // (the pass's own keys and values: the first pass's ring's shape, a ring of its own)
+                        Op::Attn(a) if a.writes && !a.picked && a.kept.is_none() => {
+                            let ring = rings.len();
+                            rings.push(rings[a.ring].clone());
+                            Op::Attn(AttnOp { ring, ..a.clone() })
+                        }
+                        op if op.rings().is_empty() && op.states().is_empty() && !matches!(op, Op::Moe(_)) => op.clone(),
+                        op => {
+                            return err(format!(
+                                "{what}: looped depth over layer {l}'s {op:?}: a pass of its own of an indexer's rings, a mixer's state or a block of \
+                                 experts is not run yet (a pass's attention has a ring of its own)"
+                            ))
+                        }
+                    });
+                }
+                if l == la {
+                    // (the run's first layer in a later pass: after the layer before it in a model with no loop it adds that layer's output and norms,
+                    // `Op::NormAdd`, where it is not the model's first; here it follows the run's last layer)
+                    let first = match lp.between {
+                        Between::FinalNorm => Op::RmsNorm { x: Slot::X, w: enter, y: Slot::H, weight: nw, eps },
+                        _ => Op::NormAdd { y: Slot::D, w: enter, plus1: bplus1 },
+                    };
+                    match la {
+                        0 => layer.insert(0, first),
+                        _ => layer[0] = first,
+                    }
+                }
+                run.push(layer);
+            }
+        }
+        if lp.between == Between::FinalNorm {
+            // (the last layer of each pass but the last: the first pass's, `ops[lb - 1]`, and every later pass's but the last pass's)
+            let between = [Op::Add { x: Slot::D }, Op::RmsNorm { x: Slot::X, w: final_norm, y: Slot::X, weight: nw, eps }];
+            ops[lb - 1].extend(between.clone());
+            let per = lb - la;
+            for pass in 1..lp.passes - 1 {
+                run[pass * per - 1].extend(between.clone());
+            }
+        }
+        // (the run's later passes after its first; then the layers after the run, the first of which adds the last pass's last output as it would the
+        // first's)
+        let after = ops.split_off(lb);
+        ops.extend(run);
+        ops.extend(after);
+    }
     let embed = mats.len();
     mats.push(item(vec![d.embed.clone()], &shape)?);
     let lm = match (&d.head, m.head.tied) {
@@ -5349,6 +5430,131 @@ mod tests {
             );
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// Nanbeige's small model (the logits checks' random one): looped depth on the executor (`kinds::Looped`, K4). The description names its three
+    /// layers' blocks and tensors once, with the loop over them all, two passes and the final norm between; the dense lowering lists six layers: the three,
+    /// then the three again over the same matrices and small tensors (the lowering's matrices and small tensors are the model with no loop's, each
+    /// tensor named once), each of the six attentions with a ring of its own, the first pass's ring's shape. The third layer, the first pass's last,
+    /// ends by adding its MLP's output and norming the residual in place by the final norm's weight; the fourth, the second pass's first, begins with
+    /// its norm of the residual alone, by the first layer's weight; the sixth's last add and the final norm are the head's, as the last layer's of a
+    /// model with no loop. Every block that runs is a piece of the executor's (`entry::pieces`): twelve. With `skip_loop_final_norm` the fourth layer
+    /// adds and norms as a layer after another does and the third ends as it did; `num_loops` 1 is the model with no loop. A run of the middle layer
+    /// alone, three times, is that layer thrice between the other two. Refused by name: the forms not run yet, a run that is not whole layers, a loop
+    /// in a model whose add is scaled, and every other lowering.
+    #[test]
+    fn the_random_nanbeige_lowers_its_layers_again_over_the_same_matrices() {
+        use crate::runtime::kinds::{Between, Looped, PassCache};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/nanbeige_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        assert_eq!((kinds.desc.blocks.len(), kinds.looped), (6, Some(Looped::whole(6, 2, Between::FinalNorm))));
+        assert_eq!(kinds.order().len(), 12);
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let once = Described { looped: None, ..kinds.clone() };
+        let plain = dense(&once, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let text_of = |ops: &[Op]| ops.iter().map(|o| format!("{o:?}")).collect::<Vec<_>>();
+        // (the weights once: the matrices and the small tensors of the model with no loop, every tensor of the checkpoint among them once)
+        let members = |x: &ModelDesc| x.mats.iter().map(|it| (it.members.clone(), it.rows, it.cols)).collect::<Vec<_>>();
+        assert!(members(&d) == members(&plain) && d.small == plain.small && format!("{:?}", d.forms) == format!("{:?}", plain.forms));
+        let named: Vec<String> = d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().collect();
+        assert_eq!(named.len(), have.len());
+        assert_eq!(named.into_iter().collect::<std::collections::BTreeSet<_>>(), have);
+        assert_eq!((d.layers.len(), plain.layers.len(), d.rings.len(), plain.rings.len(), d.states.len()), (6, 3, 6, 3, 0));
+        assert!(format!("{:?}", d.first) == format!("{:?}", plain.first) && d.widths == plain.widths && d.ropes.len() == 1);
+        assert!(d.rings.iter().all(|r| (r.d, r.nk, r.window, r.token_bytes()) == (128, 2, 0, 2 * 2 * 128 * 2)));
+        // (a ring a layer that runs, in the order they run)
+        let ring = |ops: &[Op]| ops.iter().find_map(|o| if let Op::Attn(a) = o { Some(a.ring) } else { None });
+        assert_eq!(d.layers.iter().map(|l| ring(l)).collect::<Vec<_>>(), (0..6).map(Some).collect::<Vec<_>>());
+        // (a later pass's layer: the first pass's operations, its attention on the pass's ring)
+        let on_ring = |ops: &[Op], r: usize| -> Vec<Op> {
+            ops.iter()
+                .map(|o| match o {
+                    Op::Attn(a) => Op::Attn(AttnOp { ring: r, ..a.clone() }),
+                    o => o.clone(),
+                })
+                .collect()
+        };
+        let final_w = d.final_norm.map(|f| f.0).unwrap();
+        assert_eq!((d.small[final_w].as_str(), d.final_norm.map(|f| (f.1, f.2))), ("model.norm.weight", Some((Slot::D, false))));
+        let between = [Op::Add { x: Slot::D }, Op::RmsNorm { x: Slot::X, w: final_w, y: Slot::X, weight: NormW::Plain, eps: 1e-5 }];
+        assert_eq!(text_of(&d.layers[0]), text_of(&plain.layers[0]));
+        assert_eq!(text_of(&d.layers[1]), text_of(&plain.layers[1]));
+        assert_eq!(text_of(&d.layers[2]), [text_of(&plain.layers[2]), text_of(&between)].concat());
+        let Op::RmsNorm { x: Slot::X, w: enter, y: Slot::H, weight: NormW::Plain, .. } = d.layers[3][0] else { panic!("{:?}", d.layers[3][0]) };
+        assert_eq!(d.small[enter], "model.layers.0.input_layernorm.weight");
+        assert!(matches!(plain.first, Op::RmsNorm { x: Slot::X, w, y: Slot::H, .. } if w == enter), "{:?}", plain.first);
+        assert_eq!(text_of(&d.layers[3][1..]), text_of(&on_ring(&plain.layers[0], 3)));
+        assert_eq!(text_of(&d.layers[4]), text_of(&on_ring(&plain.layers[1], 4)));
+        assert_eq!(text_of(&d.layers[5]), text_of(&on_ring(&plain.layers[2], 5)));
+        assert!(matches!(d.layers[4][0], Op::NormAdd { y: Slot::D, plus1: false, .. }));
+        // (a layer's first run makes its input from the residual: every layer but the model's first begins with a norm of X into H, and no layer's first
+        // run norms the residual in place)
+        for (l, ops) in d.layers.iter().enumerate().skip(1) {
+            let (run, r) = super::super::entry::runs(ops).into_iter().next().unwrap();
+            assert_eq!(run, super::super::entry::Run::Residual, "layer {l}");
+            assert!(ops[r.clone()].iter().any(|o| matches!(o, Op::RmsNorm { x: Slot::X, y: Slot::H, .. } | Op::NormAdd { .. })), "layer {l}");
+            assert!(!ops[r].iter().any(|o| matches!(o, Op::RmsNorm { x: Slot::X, y: Slot::X, .. })), "layer {l}");
+        }
+        // (the blocks that run are the executor's pieces, a body each; the cut between two layers hands the residual and the output to add)
+        assert_eq!(super::super::entry::pieces(&d.layers).unwrap().body.len(), 12);
+        assert_eq!(super::super::handed_over(&d), [(Slot::X, 512), (Slot::D, 512)]);
+        assert_eq!(kinds.named_layers(d.layers.len()), 3);
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+        // (with nothing between the passes: the second pass's first layer adds the first pass's last output and norms, as a layer after another)
+        let as_is = Described { looped: Some(Looped::whole(6, 2, Between::AsIs)), ..kinds.clone() };
+        let a = dense(&as_is, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(text_of(&a.layers[2]), text_of(&plain.layers[2]));
+        assert!(matches!(a.layers[3][0], Op::NormAdd { y: Slot::D, w, plus1: false } if w == enter), "{:?}", a.layers[3][0]);
+        assert_eq!(text_of(&a.layers[3][1..]), text_of(&on_ring(&plain.layers[0], 3)));
+        let mut skip: serde_json::Value = serde_json::from_str(text).unwrap();
+        skip["skip_loop_final_norm"] = true.into();
+        assert_eq!(crate::runtime::describe::describe(&skip).unwrap().looped, as_is.looped);
+        // (one pass: the model with no loop)
+        let mut one: serde_json::Value = serde_json::from_str(text).unwrap();
+        one["num_loops"] = 1.into();
+        let one = crate::runtime::describe::describe(&one).unwrap();
+        assert!(one.looped.is_none() && format!("{:?}", dense(&one, vec![2], 4096).unwrap()) == format!("{plain:?}"));
+        // (a run of the middle layer alone, three times: that layer thrice between the other two, the norm between its passes and none after the last)
+        let middle = Described { looped: Some(Looped { blocks: (2, 4), passes: 3, between: Between::FinalNorm, cache: PassCache::Own }), ..kinds.clone() };
+        let s = dense(&middle, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((s.layers.len(), s.rings.len(), members(&s) == members(&plain)), (5, 5, true));
+        assert_eq!(s.layers.iter().map(|l| ring(l)).collect::<Vec<_>>(), [Some(0), Some(1), Some(3), Some(4), Some(2)]);
+        assert_eq!(text_of(&s.layers[1]), [text_of(&plain.layers[1]), text_of(&between)].concat());
+        let again = |r: usize| {
+            let mut ops = on_ring(&plain.layers[1], r);
+            let Op::NormAdd { w, .. } = ops[0] else { panic!("{:?}", ops[0]) };
+            ops[0] = Op::RmsNorm { x: Slot::X, w, y: Slot::H, weight: NormW::Plain, eps: 1e-5 };
+            ops
+        };
+        assert_eq!(text_of(&s.layers[2]), [text_of(&again(3)), text_of(&between)].concat());
+        assert_eq!(text_of(&s.layers[3]), text_of(&again(4)));
+        assert_eq!(text_of(&s.layers[4]), text_of(&plain.layers[2]));
+        // (refused by name)
+        let refused = |d: &Described, words: &str| {
+            let e = dense(d, vec![2], 4096).map(|_| ()).unwrap_err().msg;
+            assert!(e.contains(words), "{words}: {e}");
+        };
+        refused(&Described { looped: Some(Looped::whole(6, 2, Between::FinalNormPlusEntry)), ..kinds.clone() }, Looped::PLUS_ENTRY_NOT_RUN);
+        refused(
+            &Described { looped: Some(Looped { cache: PassCache::Last, ..Looped::whole(6, 2, Between::FinalNorm) }), ..kinds.clone() },
+            Looped::LAST_CACHE_NOT_RUN,
+        );
+        refused(&Described { looped: Some(Looped { blocks: (1, 3), ..Looped::whole(6, 2, Between::AsIs) }), ..kinds.clone() }, Looped::NOT_RUN);
+        refused(&Described { looped: Some(Looped { blocks: (0, 8), ..Looped::whole(6, 2, Between::AsIs) }), ..kinds.clone() }, "blocks 0..8 of a model of 6");
+        let mut scaled = kinds.clone();
+        scaled.desc.blocks.iter_mut().for_each(|b| b.residual = crate::runtime::kinds::Residual::AddScaled(0.5));
+        refused(&scaled, Looped::NOT_RUN);
+        assert!(super::super::split::runs(&kinds).unwrap_err().msg.contains(Looped::NOT_RUN));
+        assert!(super::super::split::runs(&once).is_ok());
     }
 
     /// Beam's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense

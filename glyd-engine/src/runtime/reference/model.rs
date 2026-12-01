@@ -222,7 +222,60 @@ impl RefModel {
             let (shape, v) = load(src, role, s)?;
             p.put(role, &shape, v);
         }
-        Ok(RefModel { final_norm: get(src, &d.final_norm)?.1, embed, head, layers, desc, p, record: None })
+        let final_norm = get(src, &d.final_norm)?.1;
+        let layers = match &d.looped {
+            Some(lp) => Self::passes(lp, layers, &desc, &final_norm)?,
+            None => layers,
+        };
+        Ok(RefModel { final_norm, embed, head, layers, desc, p, record: None })
+    }
+
+    /// The layers of a model with looped depth (`kinds::Looped`) as they run: `layers`, a block's each, in the loop's order (`Looped::order`), a later
+    /// pass's layer its block again (`RefLayer::again`: the first pass's weights, shared, and a cache or a state of its own, so that each pass of an
+    /// attention attends over what that pass wrote); where the loop norms the residual between passes (`Between::FinalNorm`), the last layer of each
+    /// pass but the last takes the residual through the model's final norm after its rule (`RefLayer::after`). `forward` then runs them one after
+    /// another, as it runs a model with no loop. `RefModel::desc` stays the description as given, its blocks once. Refused in words: a loop that is
+    /// not one of this model (`Looped::held_by`), a form that is not run yet (`Looped::unbuilt`), and a run with a block that names another by its
+    /// place (keys and values shared from a block, a compressed attention's shared parts, an indexer's shared picks), with residual streams, or with a
+    /// depth mix, whose rules span blocks.
+    fn passes(lp: &crate::runtime::kinds::Looped, layers: Vec<RefLayer>, desc: &ModelDesc, final_norm: &[f32]) -> Result<Vec<RefLayer>> {
+        use crate::runtime::kinds::{Between, Comp, Indexer};
+        lp.held_by(layers.len())?;
+        if let Some(why) = lp.unbuilt() {
+            return err(why);
+        }
+        for (b, l) in layers.iter().enumerate().take(lp.blocks.1).skip(lp.blocks.0) {
+            let by_place = l.kv_from().is_some()
+                || matches!(&l.block.body, Body::Mixer(Mixer::Compressed(Comp { share: Some(_), .. })))
+                || matches!(&l.block.body, Body::Mixer(Mixer::Mla(Mla { indexer: Some(Indexer { shared: true, .. }), .. })));
+            if by_place || l.width() != l.hidden || matches!(l.block.residual, Residual::DepthMix(_) | Residual::Parallel) {
+                return err(format!(
+                    "looped depth over block {b} ({:?}, {:?}): a block that reads another's by its place, residual streams, a depth mix or a parallel \
+                     block in a looped run is not run yet",
+                    l.block.body, l.block.residual
+                ));
+            }
+        }
+        let order = lp.order(layers.len());
+        let last = lp.passes - 1;
+        let mut out: Vec<RefLayer> = Vec::with_capacity(order.len());
+        let mut first: Vec<Option<RefLayer>> = layers.into_iter().map(Some).collect();
+        for &(b, pass) in &order {
+            let mut l = match pass {
+                0 => first[b].take().ok_or_else(|| Error(format!("looped depth: block {b} runs twice in its first pass")))?,
+                _ => Self::first_of(&out, &order, b)?.again(pass),
+            };
+            if lp.between == Between::FinalNorm && b + 1 == lp.blocks.1 && pass < last {
+                l.after = Some((desc.final_norm, final_norm.to_vec()));
+            }
+            out.push(l);
+        }
+        Ok(out)
+    }
+
+    /// The first pass's layer of block `b` among `out`, the layers made so far in `order`.
+    fn first_of<'a>(out: &'a [RefLayer], order: &[(usize, usize)], b: usize) -> Result<&'a RefLayer> {
+        order.iter().position(|&x| x == (b, 0)).and_then(|i| out.get(i)).ok_or_else(|| Error(format!("looped depth: block {b}'s first pass has not run")))
     }
 
     /// Token `t`'s row of the embedding, as f32.
@@ -259,9 +312,10 @@ impl RefModel {
         self.head = self.head.as_ref().map(Held::widened);
     }
 
-    /// The bytes the model's weights hold (`Held::bytes`): every block's, the model's own roles, the embedding and the head once.
+    /// The bytes the model's weights hold (`Held::bytes`): every block's (once, however many passes of a looped run share them), the model's own roles,
+    /// the embedding and the head once.
     pub fn bytes(&self) -> usize {
-        self.layers.iter().map(|l| l.p.bytes()).sum::<usize>()
+        self.layers.iter().filter(|l| l.pass == 0).map(|l| l.p.bytes()).sum::<usize>()
             + self.p.bytes()
             + self.embed.bytes()
             + self.head.as_ref().map_or(0, Held::bytes)
@@ -276,7 +330,9 @@ impl RefModel {
         if block != 32 {
             return err(format!("the kinds' reference simulates a release's quantizations of FP8 blocks of 32, not of {block}"));
         }
-        for (l, roles) in self.layers.iter_mut().zip(&d.blocks) {
+        // (a layer's roles are its block's: in a looped run, every pass's)
+        for (l, (b, _)) in self.layers.iter_mut().zip(d.order()) {
+            let roles = &d.blocks[b];
             l.p.sim = block;
             l.p.quantized = roles.iter().filter(|(_, s)| s.names().iter().any(|n| d.scales.contains_key(n))).map(|(r, _)| r.clone()).collect();
         }
@@ -849,6 +905,86 @@ mod tests {
         let without = with(false).forward(&tokens, 0).unwrap();
         assert!(without.iter().zip(&got).all(|(a, b)| a != b));
         assert!(with(true).layers[0].forward(&[0], &[0], &[3], &mut vec![0.5; D]).is_err());
+    }
+
+    /// Looped depth (`kinds::Looped`, K4): a run of blocks runs again, pass after pass, over the same weights, each pass's attention with keys and values
+    /// of its own, the residual through the model's final norm between passes where the loop says so. By hand, token by token, with a cache a pass and a
+    /// layer, against the model's logits over four tokens, to the bit: the whole stack of two layers three times with the norm between passes (Nanbeige's
+    /// rule), the same with nothing between, and the second layer alone twice (a section). A sequence fed a token at a time gives the same logits as
+    /// the whole prompt (each pass reads its own cache of the positions before). The looped model's logits are not the model's with no loop, nor the
+    /// other rule's. Its weights are held once (`bytes`). A loop that is not the model's, one of a single pass, a form not run yet and a run with a
+    /// block that names another by its place are refused in words.
+    #[test]
+    fn a_looped_run_runs_its_blocks_again_with_a_cache_a_pass() {
+        use super::super::attention::{step_valued, KvCache};
+        use crate::runtime::kinds::{Between, Looped, PassCache};
+        let looped = |lp: Looped| -> Result<RefModel> {
+            let mut m = parallel_model(false);
+            m.layers = RefModel::passes(&lp, std::mem::take(&mut m.layers), &m.desc, &m.final_norm)?;
+            Ok(m)
+        };
+        let rms = Norm::rms(1e-6);
+        let tokens = [3u32, 7, 1, 5];
+        let plain = parallel_model(false).forward(&tokens, 0).unwrap();
+        let mut all = Vec::new();
+        for lp in [
+            Looped::whole(4, 3, Between::FinalNorm),
+            Looped::whole(4, 3, Between::AsIs),
+            Looped { blocks: (2, 4), passes: 2, between: Between::FinalNorm, cache: PassCache::Own },
+        ] {
+            let mut m = looped(lp).unwrap_or_else(|e| panic!("{lp:?}: {}", e.msg));
+            assert_eq!(m.layers.len(), lp.run(4), "{lp:?}");
+            assert_eq!(m.bytes(), parallel_model(false).bytes(), "{lp:?}: the weights once");
+            let got = m.forward(&tokens, 0).unwrap();
+            // (by hand: the model's four blocks, a cache a pass and a layer)
+            let hand = parallel_model(false);
+            let mut caches: Vec<Vec<KvCache>> = (0..lp.passes).map(|_| vec![KvCache::default(), KvCache::default()]).collect();
+            let (first, last) = (lp.blocks.0 / 2, lp.blocks.1 / 2);
+            for (t, &id) in tokens.iter().enumerate() {
+                let mut x = hand.embed_row(id as usize);
+                let mut layer = |x: &mut Vec<f32>, l: usize, pass: usize| {
+                    let (ab, fb) = (&hand.layers[2 * l], &hand.layers[2 * l + 1]);
+                    let Body::Mixer(Mixer::Attention(a)) = &ab.block.body else { unreachable!() };
+                    let h = norm(&rms, x, ab.p.opt("norm_in"), None);
+                    let o = step_valued(a, &ab.p, &mut caches[pass][l], None, &h, None, t as u32).unwrap();
+                    x.iter_mut().zip(&o).for_each(|(x, o)| *x += o);
+                    let f = ffn::mlp(&mlp(), &fb.p, "", &norm(&rms, x, fb.p.opt("norm_in"), None)).unwrap();
+                    x.iter_mut().zip(&f).for_each(|(x, f)| *x += f);
+                };
+                (0..first).for_each(|l| layer(&mut x, l, 0));
+                for pass in 0..lp.passes {
+                    (first..last).for_each(|l| layer(&mut x, l, pass));
+                    if lp.between == Between::FinalNorm && pass + 1 < lp.passes {
+                        x = norm(&rms, &x, Some(&hand.final_norm), None);
+                    }
+                }
+                (last..2).for_each(|l| layer(&mut x, l, 0));
+                assert_eq!(got[t], matvec_w(hand.head_w(), D, &norm(&rms, &x, Some(&hand.final_norm), None)), "{lp:?}: token {t}");
+            }
+            // (a token at a time: each pass's cache carried from call to call)
+            let mut stepped = looped(lp).unwrap();
+            for (t, &id) in tokens.iter().enumerate() {
+                assert_eq!(stepped.forward(&[id], t as u32).unwrap()[0], got[t], "{lp:?}: token {t} alone");
+            }
+            assert!(got.iter().zip(&plain).all(|(a, b)| a != b), "{lp:?}: the model with no loop");
+            all.push(got);
+        }
+        assert!(all[0].iter().zip(&all[1]).all(|(a, b)| a != b), "the norm between passes changes the logits");
+        let refused = |lp: Looped, words: &str| {
+            let e = looped(lp).map(|_| ()).unwrap_err().msg;
+            assert!(e.contains(words), "{words}: {e}");
+        };
+        refused(Looped { blocks: (2, 6), ..Looped::whole(4, 2, Between::AsIs) }, "blocks 2..6 of a model of 4");
+        refused(Looped::whole(4, 1, Between::AsIs), "two or more");
+        refused(Looped::whole(4, 2, Between::FinalNormPlusEntry), Looped::PLUS_ENTRY_NOT_RUN);
+        refused(Looped { cache: PassCache::Last, ..Looped::whole(4, 2, Between::FinalNorm) }, Looped::LAST_CACHE_NOT_RUN);
+        let mut shares = parallel_model(false);
+        if let Body::Mixer(Mixer::Attention(a)) = &mut shares.layers[2].block.body {
+            a.kv_from = Some(0);
+        }
+        let e = RefModel::passes(&Looped::whole(4, 2, Between::AsIs), shares.layers, &shares.desc, &shares.final_norm).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("reads another's by its place"), "{e}");
+        assert_eq!(Looped { blocks: (2, 4), ..Looped::whole(6, 2, Between::AsIs) }.order(6), [(0, 0), (1, 0), (2, 0), (3, 0), (2, 1), (3, 1), (4, 0), (5, 0)]);
     }
 
     /// Lagged mHC (DeepSeek-V4.1): a block's input is the streams weighed by the previous block's own input weights, the first block's by

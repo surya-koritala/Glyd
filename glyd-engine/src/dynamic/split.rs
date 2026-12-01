@@ -1105,6 +1105,12 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }) {
         return Some(Indexer::GROUPED_NOT_RUN);
     }
+    // (looped depth is the dense lowering's alone, `lower::dense`)
+    if d.looped.is_some() {
+        if let Some(p) = open(crate::runtime::kinds::Looped::NOT_RUN) {
+            return Some(p);
+        }
+    }
     // (a value residual is the dense lowering's alone, `lower::dense`)
     if mixer(&|m| matches!(m, Mixer::Attention(a) if a.v_res)) {
         if let Some(p) = open(crate::runtime::kinds::Attn::V_RES_NOT_RUN) {

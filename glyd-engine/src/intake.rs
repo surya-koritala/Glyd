@@ -49,8 +49,8 @@ const SIGNS: &[(&str, &str, bool)] = &[
     ("ssmax", "queries scaled by their position (Mla's pos_scale)", true),
     ("lerope", "learned rotary frequencies (Mla's rope_learned)", true),
     ("kv_source", "latents shared across layers (Mla's kv_from)", true),
-    ("num_loops", "looped depth: no kind yet", false),
-    ("loop", "looped depth: no kind yet", false),
+    ("num_loops", "looped depth (Looped): check which layers loop, and what is done between passes, against the kind's", true),
+    ("loop", "looped depth (Looped): check which layers loop, and what is done between passes, against the kind's", true),
     ("value_residual", "a value residual (Attn's v_res): check whose input is blended, and with what, against the kind's", true),
     ("valres", "a value residual (Attn's v_res): check whose input is blended, and with what, against the kind's", true),
     ("rel_pos", "relative-position attention scores: no option yet", false),
@@ -148,6 +148,10 @@ fn kinds_of(d: &Described) -> Vec<(String, usize)> {
     let mut out: Vec<(String, usize)> = n.into_iter().map(|(k, c)| (k.to_string(), c)).collect();
     if !d.desc.mtp.is_empty() {
         out.push(("draft head (MtpHead)".to_string(), d.desc.mtp.len()));
+    }
+    // (looped depth: how many passes run the run's blocks, the count the line gives)
+    if let Some(l) = d.looped {
+        out.push((format!("passes over blocks {} to {} (Looped)", l.blocks.0, l.blocks.1), l.passes));
     }
     out
 }
@@ -387,6 +391,19 @@ mod tests {
         }
     }
 
+    /// A release with looped depth (Nanbeige4.2's recorded header) describes and is read whole, each tensor once; the line of its blocks says the passes
+    /// that run them, and its `num_loops` is a sign of a kind the engine has.
+    #[test]
+    fn a_looped_release_says_its_passes() {
+        let name = "Nanbeige4.2-3B.json";
+        let (config, table) = record(name);
+        let r = inspect(&config, &table).unwrap();
+        assert!(r.ok() && r.tensors == table.rows.len(), "{:?} {:?} {:?}", r.refusal, r.not_read, r.missing);
+        assert_eq!(r.kinds, [("Attention".to_string(), 22), ("Mlp".to_string(), 22), ("passes over blocks 0 to 44 (Looped)".to_string(), 2)]);
+        assert!(render(name, &r).contains("Describes. Blocks: "));
+        assert!(r.signs.iter().any(|(word, _, kind, has)| word == "num_loops" && kind.starts_with("looped depth (Looped)") && *has), "{:?}", r.signs);
+    }
+
     /// A release of a family the engine has whose config grew keys: every one of them is named at once, and a tensor the checkpoint gained or lost is named by
     /// its masked name with how many layers have it.
     #[test]
@@ -424,7 +441,7 @@ mod tests {
     fn a_new_family_gets_its_keys_groups_and_signs() {
         let config = serde_json::json!({
             "architectures": ["NewThingForCausalLM"], "model_type": "new_thing", "hidden_size": 64, "num_hidden_layers": 2, "vocab_size": 100,
-            "num_local_experts": 8, "conv_kernel": 3, "num_loops": 2, "bos_token_id": 1, "transformers_version": "5.0"
+            "num_local_experts": 8, "conv_kernel": 3, "num_loops": 2, "rel_pos_extent": 16, "bos_token_id": 1, "transformers_version": "5.0"
         })
         .to_string();
         let row = |name: &str, shape: &[u64]| sizes::Row {
@@ -445,7 +462,7 @@ mod tests {
         let r = inspect(&config, &Table { rows }).unwrap();
         assert!(!r.ok() && r.no_builder, "{:?}", r.refusal);
         // (in the config's own order, the inert ones left out)
-        assert_eq!(r.keys, ["hidden_size", "num_hidden_layers", "vocab_size", "num_local_experts", "conv_kernel", "num_loops"]);
+        assert_eq!(r.keys, ["hidden_size", "num_hidden_layers", "vocab_size", "num_local_experts", "conv_kernel", "num_loops", "rel_pos_extent"]);
         let groups: Vec<(&str, usize)> = r.groups.iter().map(|g| (g.mask.as_str(), g.tensors)).collect();
         assert_eq!(
             groups,
@@ -459,11 +476,12 @@ mod tests {
         assert_eq!((&r.groups[1].shape[..], &r.groups[2].shape[..], &r.groups[3].shape[..]), (&[64, 1, 3][..], &[64, 1, 5][..], &[128, 64][..]));
         assert_eq!(r.values[3], "8");
         let has: Vec<(&str, bool)> = r.signs.iter().map(|(w, _, _, h)| (w.as_str(), *h)).collect();
-        assert_eq!(has, [("expert", true), ("conv", true), ("num_loops", false)], "{:?}", r.signs);
+        assert_eq!(has, [("expert", true), ("conv", true), ("num_loops", true), ("rel_pos", false)], "{:?}", r.signs);
         let page = render("org/new", &r);
         assert!(
             page.contains("a new family")
-                && page.contains("LACKS looped depth")
+                && page.contains("LACKS relative-position attention scores")
+                && page.contains("has   looped depth")
                 && page.contains("has   a short convolution")
                 && page.contains("has   a mixture of experts"),
             "{page}"
