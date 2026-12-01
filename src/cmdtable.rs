@@ -199,6 +199,43 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("limit-mm-per-prompt", "JSON", "the most images a prompt may carry, as vLLM's flag gives it: {\"image\": 4}").model("{\"image\": 16}"),
     Flag::new("image-fetch-timeout", "SECS", "the most seconds an image URL's fetch may take, its redirects with it").model("30"),
     Flag::new("max-image-fetch-size", "N", "the most bytes an image may be, fetched or in a data: URL (TGI's flag)").model("67108864 (64 MiB)"),
+    Flag::new(
+        "max-in-flight",
+        "N",
+        "the most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry-After",
+    )
+    .model("8192"),
+    Flag::new(
+        "max-concurrent-requests",
+        "N",
+        "the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits",
+    )
+    .model("none (TGI's is 128)"),
+    Flag::new(
+        "max-queued-requests",
+        "N",
+        "the most sequences waiting for their turn (SGLang's flag): a request for a reply that finds that many waiting is answered 503, `The request queue is full.`",
+    )
+    .model("none"),
+    Flag::new(
+        "max-queued-tokens",
+        "N",
+        "the most prompt tokens waiting to run before their first tokens (vLLM's flag, a bound of the time to a first token): a request for a reply that finds that many is answered 503",
+    )
+    .also(&["max-num-queued-tokens"])
+    .model("none"),
+    Flag::new(
+        "waiting-timeout",
+        "SECS",
+        "a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none",
+    )
+    .model("0 (none)"),
+    Flag::new(
+        "running-timeout",
+        "SECS",
+        "a sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none",
+    )
+    .model("0 (none)"),
     Flag::new("allowed-origins", "LIST", "the pages whose scripts may call the API (CORS answers for exactly these origins)").global("none"),
     Flag::new("allowed-hosts", "LIST", "names the Host header may be, beside this computer's own").global("none"),
     Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off"),
@@ -283,6 +320,12 @@ pub const CMDS: &[Cmd] = &[
             "limit-mm-per-prompt",
             "image-fetch-timeout",
             "max-image-fetch-size",
+            "max-in-flight",
+            "max-concurrent-requests",
+            "max-queued-requests",
+            "max-queued-tokens",
+            "waiting-timeout",
+            "running-timeout",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
@@ -377,6 +420,12 @@ pub const CMDS: &[Cmd] = &[
             "limit-mm-per-prompt",
             "image-fetch-timeout",
             "max-image-fetch-size",
+            "max-in-flight",
+            "max-concurrent-requests",
+            "max-queued-requests",
+            "max-queued-tokens",
+            "waiting-timeout",
+            "running-timeout",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",

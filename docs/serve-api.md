@@ -111,7 +111,7 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 - With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names, `/props`, `/v1/glyd/info`'s other names, and `/invocations`, `/load`, `/health_generate`, `/tokenizer_info`, `/chat_tokenize`, `/abort_request`, `/parse_function_call` and `/separate_reasoning`) needs `Authorization: Bearer KEY` (the scheme in any case), else
   `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready`, `/version`, `/stats`, `/ping` and KServe's `/v2`, `/v2/health/live` and `/v2/health/ready` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
 - On this computer's own address (the default, and a loopback `--host`): a Host that is not localhost, 127.0.0.1, [::1], a container's name for this computer (`host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `host.containers.internal`, `host.lima.internal`, `host.minikube.internal`) or a name in `--allowed-hosts` is 421. On every address an Origin that is not the server's own (`http://` and the Host; `https://` too where the server is open to the network, for a proxy that ends TLS) or one in `--allowed-origins` is 403 (a CORS preflight too). A program that sends no Origin (curl, the OpenAI libraries) is answered.
-- Limits: a body of 16 MiB (413), a header block of 64 KiB or 256 headers (431), 50,000 open connections and 8,192 requests in flight (503), the request line and headers within 30 s and the body within 120 s (408), a write to a client that reads nothing 60 s.
+- Limits: a body of 16 MiB (413), a header block of 64 KiB or 256 headers (431), 50,000 open connections and 8,192 requests in flight (503; `--max-in-flight N` sets another), the request line and headers within 30 s and the body within 120 s (408), a write to a client that reads nothing 60 s. The operator's bounds of the queue and of concurrent requests are in Limits, below.
 
 ## Operations: metrics, readiness and drain
 
@@ -120,7 +120,7 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | metric | kind | what |
 |---|---|---|
 | `glyd_requests_total{api}` | counter | requests taken for `chat_completions`, `completions`, `messages`, `responses`, `ollama` |
-| `glyd_requests_refused_total{code,reason}` | counter | requests refused before any work, by status and why: `key` (401), `origin` (403), `secret` (403: a management request without the account's secret), `host` (421), `timeout` (408), `body_size` (413), `header_size` (431), `malformed` (400), and the 503s by their limit: `draining`, `in_flight` (8,192 requests), `connections` (50,000), `bodies` (the bodies' 1 GiB), `threads` (no thread to answer on) |
+| `glyd_requests_refused_total{code,reason}` | counter | requests refused before any work, by status and why: `key` (401), `origin` (403), `secret` (403: a management request without the account's secret), `host` (421), `timeout` (408), `body_size` (413), `header_size` (431), `malformed` (400), and the 503s by their limit: `draining`, `in_flight` (8,192 requests, or `--max-in-flight`), `connections` (50,000), `bodies` (the bodies' 1 GiB), `threads` (no thread to answer on), `queue_full` (`--max-queued-requests`), `queued_tokens` (`--max-queued-tokens`); `concurrency` (429: `--max-concurrent-requests`); and the sequences an operator's bound ended, 503: `waiting_timeout`, `running_timeout` (a request of `n` choices counts each) |
 | `glyd_requests_in_flight` | gauge | requests taken and not yet answered to their end |
 | `glyd_prompt_tokens_total`, `glyd_prefix_cache_hit_tokens_total`, `glyd_generated_tokens_total` | counter | prompt tokens run or found in the prefix cache, those found, tokens written |
 | `glyd_sequences_finished_total{reason}` | counter | `stop`, `length`, `stopped` (the client left or cancelled), `error` |
@@ -399,7 +399,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 9 (9: `instance_id` and `limits.max_connections`). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 10 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -416,6 +416,8 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   has one): a client or a router that sees another knows the server started again rather than that it reconnected to the same one.
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `limits.max_connections` is 50,000, the front end's cap on open connections (Connections, below); the record's null is of a build that said it had none.
+- The operator's bounds of the requests (version 10; Limits, below): `limits.max_in_flight` (8,192 unless `--max-in-flight` says), `max_concurrent_requests`,
+  `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds` and `running_timeout_seconds`, each null where there is none (the default).
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
 - `model.repo` and `revision` are read from the Hub cache's layout (`models--ORG--NAME/snapshots/REV`); null for another directory.
   `source` and `made_by` are glyd.json's: the model the level was made from, at its revision, and the Glyd that made it.
@@ -909,6 +911,7 @@ Errors before a reply:
 401 {"error":{"message":"Incorrect API key provided: the server's key is needed as `Authorization: Bearer <key>`.","type":"authentication_error","param":null,"code":"invalid_api_key"}}
 404 {"error":{"message":"no request has this id (the last 64 that ended are kept)","type":"invalid_request_error","param":null,"code":null}}
 421, 403: {"error":{"message":"...","type":"Forbidden","code":421}}     431: a header block past 64 KiB or 256 headers     503: past 50,000 open connections or 8,192 requests in flight
+429 {"error":{"message":"Model is overloaded","type":"rate_limit_error","param":null,"code":null}}     (past --max-concurrent-requests; 503s past the queue's bounds: Limits)
 ```
 
 ## The fingerprint
@@ -1050,7 +1053,26 @@ the tokens it would have had if they had never left (`a_conversation_whose_pages
 ## Limits
 
 A body of 16 MiB; a header block of 64 KiB and 256 headers (431 past them, read no further); 50,000 open connections and 8,192 requests in flight (503
-past them); the request's head is read within 30 s and its body within 120 s. No time limit on a reply: cancel it, or close the connection.
+past them); the request's head is read within 30 s and its body within 120 s. No time limit on a reply unless the operator sets one (below): cancel it, or close the connection.
+
+- The operator's bounds of the requests (each a flag, its `GLYD_` variable and its config key; a model's section may set them, and `glyd service` passes them to
+  each model's server). A request for a reply (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, Ollama's `/api/chat` and
+  `/api/generate`) past one is refused before any work, with `Retry-After: 1`, in the shape of its API (Anthropic's `rate_limit_error` or `overloaded_error`,
+  Ollama's `{"error": ...}`), and counted in `glyd_requests_refused_total` by its reason; a count of tokens, a model list and the like are not held to them.
+  - `--max-in-flight N`: the requests for the engine in flight at once, waiting or running, every API's (8,192 where not set): past it 503 (`in_flight`).
+  - `--max-concurrent-requests N` (TGI's): the requests for a reply in flight at once, this one among them; past it 429 at once, `Model is overloaded`
+    (`concurrency`). None where not set (TGI's own default is 128).
+  - `--max-queued-requests N` (SGLang's): the sequences waiting for their turn (`glyd_queue_depth`); a request that finds N waiting is 503, `The request queue
+    is full.` (`queue_full`). None where not set.
+  - `--max-queued-tokens N` (vLLM's `--max-num-queued-tokens`, the same flag): the prompt tokens still to run before their first tokens
+    (`glyd_queue_prompt_tokens`; vLLM counts a whole prompt until its first token, Glyd what is left of it); a request that finds N is 503, `The engine has
+    reached its prefill token backlog limit. Please try again later or on a different instance.` (`queued_tokens`). Set it to the time to a first token you
+    want times the prompt tokens a second the server reads. None where not set.
+  - `--waiting-timeout SECS` and `--running-timeout SECS` (SGLang's `SGLANG_REQ_WAITING_TIMEOUT` and `SGLANG_REQ_RUNNING_TIMEOUT`): a sequence that has waited
+    that long since it came and has not run, or has run that long since it was first let in (sent back to wait or not), is ended, and its request answered 503
+    `Request waiting timeout reached.` or `Request running timeout reached.` where its reply has not begun, else with the stream's error event (a stream's head
+    goes out after a second of waiting); counted as `waiting_timeout` or `running_timeout`. 0, the default, is none.
+  - The counts are read as the scheduler's last round left them, so requests that come together may pass a bound by a few, as vLLM's and SGLang's may.
 
 - A body may come compressed: `Content-Encoding: gzip` or `deflate` (SGLang's `x-body-compressed` header is read as the same). It is read as the body it
   inflates to, never past 16 MiB once inflated (413 past it: a small body that inflates to much is refused, not held); another coding is 415, a body that does

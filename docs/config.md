@@ -102,6 +102,12 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `limit_mm_per_prompt` | `--limit-mm-per-prompt JSON` | `GLYD_LIMIT_MM_PER_PROMPT` | a table (or its JSON as a string) | {"image": 16} | The most images a prompt may carry, as vLLM's flag gives it: {"image": 4} |
 | `image_fetch_timeout` | `--image-fetch-timeout SECS` | `GLYD_IMAGE_FETCH_TIMEOUT` | an integer | 30 | The most seconds an image URL's fetch may take, its redirects with it |
 | `max_image_fetch_size` | `--max-image-fetch-size N` | `GLYD_MAX_IMAGE_FETCH_SIZE` | an integer | 67108864 (64 MiB) | The most bytes an image may be, fetched or in a data: URL (TGI's flag) |
+| `max_in_flight` | `--max-in-flight N` | `GLYD_MAX_IN_FLIGHT` | an integer | 8192 | The most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry-After |
+| `max_concurrent_requests` | `--max-concurrent-requests N` | `GLYD_MAX_CONCURRENT_REQUESTS` | an integer | none (TGI's is 128) | The most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits |
+| `max_queued_requests` | `--max-queued-requests N` | `GLYD_MAX_QUEUED_REQUESTS` | an integer | none | The most sequences waiting for their turn (SGLang's flag): a request for a reply that finds that many waiting is answered 503, `The request queue is full.` |
+| `max_queued_tokens` | `--max-queued-tokens N` | `GLYD_MAX_QUEUED_TOKENS` | an integer | none | The most prompt tokens waiting to run before their first tokens (vLLM's flag, a bound of the time to a first token): a request for a reply that finds that many is answered 503 |
+| `waiting_timeout` | `--waiting-timeout SECS` | `GLYD_WAITING_TIMEOUT` | an integer | 0 (none) | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
+| `running_timeout` | `--running-timeout SECS` | `GLYD_RUNNING_TIMEOUT` | an integer | 0 (none) | A sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none |
 | `allowed_origins` | `--allowed-origins LIST` | `GLYD_ALLOWED_ORIGINS` | a string, or a list | none | The pages whose scripts may call the API (CORS answers for exactly these origins) |
 | `allowed_hosts` | `--allowed-hosts LIST` | `GLYD_ALLOWED_HOSTS` | a string, or a list | none | Names the Host header may be, beside this computer's own |
 | `insecure_no_auth` | `--insecure-no-auth` | `GLYD_INSECURE_NO_AUTH` | true or false | off | Serve an address that is not this computer's own with no API key |
@@ -147,6 +153,12 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `limit_mm_per_prompt` | a table (or its JSON as a string) | The most images a prompt may carry, as vLLM's flag gives it: {"image": 4} |
 | `image_fetch_timeout` | an integer | The most seconds an image URL's fetch may take, its redirects with it |
 | `max_image_fetch_size` | an integer | The most bytes an image may be, fetched or in a data: URL (TGI's flag) |
+| `max_in_flight` | an integer | The most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry-After |
+| `max_concurrent_requests` | an integer | The most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits |
+| `max_queued_requests` | an integer | The most sequences waiting for their turn (SGLang's flag): a request for a reply that finds that many waiting is answered 503, `The request queue is full.` |
+| `max_queued_tokens` | an integer | The most prompt tokens waiting to run before their first tokens (vLLM's flag, a bound of the time to a first token): a request for a reply that finds that many is answered 503 |
+| `waiting_timeout` | an integer | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
+| `running_timeout` | an integer | A sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none |
 | `load_mode` | a string | How the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct |
 | `kv_host_memory` | a number | The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) |
 

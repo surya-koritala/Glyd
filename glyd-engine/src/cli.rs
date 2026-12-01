@@ -908,7 +908,43 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
     }
     sampling_defaults(a, &mut Params::default())?;
     max_logprobs_of(a)?;
+    admission_of(a)?;
     operator_of(a).map(|_| ())
+}
+
+/// What the operator bounds the requests by (`ops::Admission`): `--max-in-flight N` (8,192 where not given), TGI's `--max-concurrent-requests N` (429), SGLang's
+/// `--max-queued-requests N`, vLLM's `--max-queued-tokens N` (its own name, `--max-num-queued-tokens`, too), and SGLang's waiting and running bounds as
+/// `--waiting-timeout SECS` and `--running-timeout SECS` (0: none, as SGLang's -1). Each but the first has no bound where it is not given. A value that is not a
+/// number of its kind is a refusal, before the model loads.
+pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
+    let mut b = crate::ops::Admission::default();
+    let count = |names: &[&str], what: &str| -> Done<Option<u64>> {
+        let Some((name, t)) = names.iter().find_map(|n| a.flag(n).map(|t| (*n, t))) else { return Ok(None) };
+        match t.trim().parse::<u64>() {
+            Ok(n) if n >= 1 => Ok(Some(n)),
+            _ => Err(Refusal::new(
+                format!("--{name} {t}: not a number of {what}"),
+                format!("Give the most {what}, 1 or more, or leave the flag out for no bound"),
+            )),
+        }
+    };
+    let secs = |name: &str| -> Done<Option<std::time::Duration>> {
+        let Some(t) = a.flag(name) else { return Ok(None) };
+        match t.trim().parse::<u64>() {
+            Ok(0) => Ok(None),
+            Ok(n) => Ok(Some(std::time::Duration::from_secs(n))),
+            Err(_) => Err(Refusal::new(format!("--{name} {t}: not a number of seconds"), "Give whole seconds, or 0 for no bound")),
+        }
+    };
+    if let Some(n) = count(&["max-in-flight"], "requests in flight")? {
+        b.max_in_flight = n as usize;
+    }
+    b.max_concurrent = count(&["max-concurrent-requests"], "concurrent requests")?.map(|n| n as usize);
+    b.max_queued = count(&["max-queued-requests"], "requests waiting")?.map(|n| n as usize);
+    b.max_queued_tokens = count(&["max-queued-tokens", "max-num-queued-tokens"], "prompt tokens waiting")?;
+    b.waiting_timeout = secs("waiting-timeout")?;
+    b.running_timeout = secs("running-timeout")?;
+    Ok(b)
 }
 
 /// `--max-logprobs N`: the most likeliest tokens a request's log-probabilities may list at a place (20 where not given, vLLM's default). -1, vLLM's word for the whole
@@ -1105,6 +1141,13 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         Ok(o) => o,
         Err(r) => return fail(ui, &r),
     };
+    // (the operator's bounds of the requests: this model's, its server's and its scheduler's)
+    match admission_of(a) {
+        Ok(b) => {
+            let _ = crate::runtime::context::Context::current().admission.set(b);
+        }
+        Err(r) => return fail(ui, &r),
+    }
     let (mut e, tok, chat, defaults, vocab, line, mut info) = match load_lossy(a, layout, &name, ui) {
         Ok(x) => x,
         Err(r) => return fail(ui, &r),
@@ -2679,6 +2722,32 @@ mod tests {
             (["--max-image-fetch-size", "big"], "not a number of bytes"),
         ] {
             assert!(media_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
+        }
+        // the operator's bounds of the requests: none but the requests in flight unless said; vLLM's name of the tokens' bound too; 0 seconds is no bound
+        assert_eq!(admission_of(&args(&[])).ok(), Some(crate::ops::Admission::default()));
+        let b = admission_of(&args(&[
+            "--max-in-flight",
+            "64",
+            "--max-concurrent-requests",
+            "8",
+            "--max-queued-requests",
+            "16",
+            "--max-num-queued-tokens",
+            "40000",
+            "--waiting-timeout",
+            "30",
+            "--running-timeout",
+            "0",
+        ]))
+        .ok()
+        .unwrap();
+        assert_eq!(
+            (b.max_in_flight, b.max_concurrent, b.max_queued, b.max_queued_tokens, b.waiting_timeout, b.running_timeout),
+            (64, Some(8), Some(16), Some(40_000), Some(std::time::Duration::from_secs(30)), None)
+        );
+        for (words, said) in [(["--max-queued-requests", "0"], "not a number of requests waiting"), (["--waiting-timeout", "soon"], "not a number of seconds")]
+        {
+            assert!(admission_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
         }
         // (vLLM's other two levels are refused with why: they hold some calls otherwise than the nearest of Glyd's)
         for (l, nearest) in [("auto", "forced"), ("parameter", "all")] {

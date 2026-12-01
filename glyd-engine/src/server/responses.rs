@@ -648,9 +648,9 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         ctx.response(status, reason, &output, Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought())), None);
                     return respond_with(s, 200, "application/json", cors, body.as_bytes());
                 }
-                Ok(Out::Failed(e, server)) => {
+                Ok(Out::Failed(e, status)) => {
                     tracked.failed(&e);
-                    return fail(s, cors, if server { 500 } else { 400 }, &e);
+                    return fail(s, cors, status, &e);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     tracked.failed("the engine stopped");

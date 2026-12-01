@@ -344,6 +344,44 @@ impl Life {
 /// The time a drain waits for the requests in flight by default (`--drain-timeout SECS` says another); a request that is still running then is ended with the process.
 pub const DRAIN_SECONDS: u64 = 30;
 
+/// The requests for the engine that may be in flight at once where the operator says no other number (`--max-in-flight`): each holds a thread while its reply is made.
+pub const MAX_IN_FLIGHT: usize = 8192;
+
+/// What the operator bounds a model's requests by (src/cli.rs `admission_of`; a runtime context's, `Context::admission`): the server refuses a request for a reply past
+/// the first four before any work, and the scheduler ends a sequence past the two times. None: no bound (the default of each but `max_in_flight`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admission {
+    /// Requests for the engine in flight (`--max-in-flight`): past it 503 with `Retry-After`, `in_flight`.
+    pub max_in_flight: usize,
+    /// Requests for a reply in flight (TGI's `--max-concurrent-requests`): past it 429 at once, `concurrency`.
+    pub max_concurrent: Option<usize>,
+    /// Sequences waiting for room in the scheduler (SGLang's `--max-queued-requests`): at it 503, `queue_full`.
+    pub max_queued: Option<usize>,
+    /// Prompt tokens still to run before their first tokens (vLLM's `--max-num-queued-tokens`, `glyd_queue_prompt_tokens`): at it 503, `queued_tokens`.
+    pub max_queued_tokens: Option<u64>,
+    /// A sequence that has waited this long and not run is ended 503 (SGLang's `SGLANG_REQ_WAITING_TIMEOUT`), `waiting_timeout`.
+    pub waiting_timeout: Option<Duration>,
+    /// A sequence that has run this long since it was first let in is ended 503 (SGLang's `SGLANG_REQ_RUNNING_TIMEOUT`), `running_timeout`.
+    pub running_timeout: Option<Duration>,
+}
+
+impl Default for Admission {
+    fn default() -> Admission {
+        Admission {
+            max_in_flight: MAX_IN_FLIGHT,
+            max_concurrent: None,
+            max_queued: None,
+            max_queued_tokens: None,
+            waiting_timeout: None,
+            running_timeout: None,
+        }
+    }
+}
+
+/// The words SGLang ends a sequence with at its waiting and running bounds (`Admission::waiting_timeout`, `running_timeout`), answered 503.
+pub const WAITING_TIMEOUT: &str = "Request waiting timeout reached.";
+pub const RUNNING_TIMEOUT: &str = "Request running timeout reached.";
+
 static SIGNALS: AtomicUsize = AtomicUsize::new(0);
 
 mod sig {
@@ -464,7 +502,7 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         &mut o,
         "glyd_requests_refused_total",
         "counter",
-        "Requests refused before any work, by status and why: key, origin, host, secret, timeout, body_size, header_size, malformed, draining, in_flight, connections, bodies, threads, unavailable.",
+        "Requests refused before any work, by status and why: key, origin, host, secret, timeout, body_size, header_size, malformed, draining, in_flight, connections, bodies, threads, unavailable, concurrency, queue_full, queued_tokens; and sequences an operator's bound ended: waiting_timeout, running_timeout.",
         &refused,
     );
     let ends: Vec<_> = ENDS.iter().zip(&f.ended).map(|(r, c)| (format!("{{reason=\"{r}\"}}"), c.load(Relaxed).to_string())).collect();

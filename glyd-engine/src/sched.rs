@@ -807,6 +807,8 @@ struct Seq {
     /// When it was sent to the scheduler and when its last token was written (the metrics' first-token and between-token times).
     began: std::time::Instant,
     last_token: Option<std::time::Instant>,
+    /// When it was first let in to run (None: it has not run yet): the operator's running bound is from here, the waiting bound from `began` until then.
+    ran: Option<std::time::Instant>,
     /// The sequence's clock for its trace (queue, prompt pass, decode).
     trace: crate::otel::Clock,
     /// The prompt's tokens still to be read a step at a time where the request asks for the prompt's log-probabilities (`Params::prompt_logprobs`, #576): its
@@ -1520,6 +1522,7 @@ impl<B: ModelStep> Sched<B> {
             swapped: None,
             began: std::time::Instant::now(),
             last_token: None,
+            ran: None,
             trace: crate::otel::Clock::new(prompt_len).under(caller),
         });
         self.gauges();
@@ -1674,6 +1677,7 @@ impl<B: ModelStep> Sched<B> {
     }
 
     fn reap(&mut self) -> Result<()> {
+        self.time_out()?;
         let mut i = 0;
         while i < self.active.len() {
             if self.active[i].abort.load(Relaxed) {
@@ -1703,6 +1707,69 @@ impl<B: ModelStep> Sched<B> {
                 self.rt.figures.finished("stopped", s.began, &s.trace, s.generated);
                 self.pending.push((s.out.clone(), Ev::End(Ok(Finish::Stopped))));
             }
+        }
+        Ok(())
+    }
+
+    /// The sequences past the operator's bounds ended (`ops::Admission`, SGLang's waiting and running timeouts): one that has waited `waiting_timeout` since it
+    /// came and has not run, and one that has run `running_timeout` since it was first let in (running, being copied back, or sent back to wait), each with an
+    /// error of the kind answered 503 in SGLang's words, counted by its bound (`glyd_requests_refused_total`).
+    fn time_out(&mut self) -> Result<()> {
+        let (wait, run) = {
+            let a = self.rt.admission();
+            (a.waiting_timeout, a.running_timeout)
+        };
+        if wait.is_none() && run.is_none() {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        let over = |s: &Seq| -> Option<(&'static str, &'static str)> {
+            match s.ran {
+                Some(t) => run.filter(|&r| now.duration_since(t) >= r).map(|_| ("running_timeout", crate::ops::RUNNING_TIMEOUT)),
+                None => wait.filter(|&w| now.duration_since(s.began) >= w).map(|_| ("waiting_timeout", crate::ops::WAITING_TIMEOUT)),
+            }
+        };
+        let mut ended = Vec::new();
+        let mut i = 0;
+        while i < self.active.len() {
+            match over(&self.active[i]) {
+                Some(why) => {
+                    let mut s = self.unrun(i);
+                    self.give_back(&mut s)?;
+                    ended.push((s, why));
+                }
+                None => i += 1,
+            }
+        }
+        let mut i = 0;
+        while i < self.loading.len() {
+            match over(&self.loading[i]) {
+                Some(why) => {
+                    let mut s = self.loading.remove(i);
+                    self.give_back(&mut s)?;
+                    ended.push((s, why));
+                }
+                None => i += 1,
+            }
+        }
+        let mut i = 0;
+        while i < self.waiting.len() {
+            match over(&self.waiting[i]) {
+                Some(why) => {
+                    let s = self.waiting.remove(i).expect("a waiting sequence");
+                    // (one swapped to the host lets its copy go)
+                    if let Some(t) = s.swapped {
+                        self.be.swap_drop(t);
+                    }
+                    ended.push((s, why));
+                }
+                None => i += 1,
+            }
+        }
+        for (s, (reason, words)) in ended {
+            self.rt.figures.refused_for(503, reason);
+            self.rt.figures.finished("error", s.began, &s.trace, s.generated);
+            self.pending.push((s.out.clone(), Ev::End(Err(Error::of(Kind::Busy, words)))));
         }
         Ok(())
     }
@@ -1789,6 +1856,7 @@ impl<B: ModelStep> Sched<B> {
                 continue;
             }
             s.trace.admit();
+            s.ran.get_or_insert_with(std::time::Instant::now);
             // the pages of an earlier sequence with the same first tokens (at least the last token is run, for the logits)
             let root = block_root(s.salt);
             let most = s.tokens.len().saturating_sub(1) / PAGE;
@@ -1921,6 +1989,7 @@ impl<B: ModelStep> Sched<B> {
             return Ok(true);
         }
         s.trace.admit();
+        s.ran.get_or_insert_with(std::time::Instant::now);
         s.pages = vec![slot];
         // (what it holds in full blocks has its names already: they are the names of these tokens)
         s.published = if self.names() { held / PAGE } else { 0 };
@@ -1972,6 +2041,7 @@ impl<B: ModelStep> Sched<B> {
         // (its images told to the step again, in this slot: the rows it has not run yet read them, all turn by their positions)
         self.be.images(slot, &s.tokens[..s.prompt], &s.images)?;
         s.trace.admit();
+        s.ran.get_or_insert_with(std::time::Instant::now);
         s.pages = vec![slot];
         s.swapped = None;
         s.after.clear();
@@ -4053,6 +4123,58 @@ pub(crate) mod tests {
         // (the request's own doing: a server answers it 400, not 500)
         assert!(matches!(big.recv().unwrap(), Ev::End(Err(e)) if e.kind == Kind::Request));
         assert_eq!(collect(&ok).0, reference(&prompt(2, 10), 5));
+    }
+
+    /// The operator's bounds of a sequence's time (`ops::Admission`, SGLang's waiting and running timeouts): one that has waited past its bound and not run ends
+    /// with an error of the kind a server answers 503, in SGLang's words, while the one that runs goes on to its end; one that has run past its bound ends so too;
+    /// each is counted by its bound. (The sleeps are longer than the bounds: what they wait for is sure, not a race.)
+    #[test]
+    fn a_sequence_past_the_operators_waiting_or_running_bound_ends_as_busy() {
+        let busy = |rx: &Receiver<Ev>| loop {
+            match rx.recv().expect("the sequence ends") {
+                Ev::End(Err(e)) => return (e.kind, e.msg),
+                Ev::End(Ok(f)) => panic!("ended {f:?}"),
+                _ => {}
+            }
+        };
+        let counted = |rt: &Context, reason: &str| {
+            let life = crate::ops::Life::default();
+            let text = crate::ops::render_of(rt, &crate::ops::State { model: "m", ready: true, life: &life, engine: true });
+            text.contains(&format!("glyd_requests_refused_total{{code=\"503\",reason=\"{reason}\"}} 1\n"))
+        };
+        let bound = |wait: Option<u64>, run: Option<u64>| {
+            let rt = Context::new();
+            let bounds = crate::ops::Admission {
+                waiting_timeout: wait.map(std::time::Duration::from_millis),
+                running_timeout: run.map(std::time::Duration::from_millis),
+                ..Default::default()
+            };
+            rt.admission.set(bounds).unwrap();
+            rt
+        };
+        // waiting: one user, so the second waits while the first runs
+        let rt = bound(Some(500), None);
+        let mut s = Sched::new(Fake::new(64, 32), 1);
+        s.set_context(rt.clone());
+        let (first, _) = add(&mut s, prompt(1, 20), 30);
+        s.tick().unwrap();
+        let (second, _) = add(&mut s, prompt(2, 20), 30);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        s.tick().unwrap();
+        assert_eq!(busy(&second), (Kind::Busy, crate::ops::WAITING_TIMEOUT.to_string()));
+        run(&mut s);
+        assert_eq!(collect(&first), (reference(&prompt(1, 20), 30), Finish::Length), "the one that runs is not the waiting bound's");
+        assert!(counted(&rt, "waiting_timeout"));
+        // running: from the time it was let in
+        let rt = bound(None, Some(1));
+        let mut s = Sched::new(Fake::new(64, 32), 1);
+        s.set_context(rt.clone());
+        let (long, _) = add(&mut s, prompt(3, 20), 1000);
+        s.tick().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        s.tick().unwrap();
+        assert_eq!(busy(&long), (Kind::Busy, crate::ops::RUNNING_TIMEOUT.to_string()));
+        assert!(s.idle() && counted(&rt, "running_timeout"));
     }
     /// The figures of /stats are one JSON object: a development build's name what the cache lost, a release build's are the counts a user reads and no more.
     #[test]

@@ -32,8 +32,6 @@ mod responses;
 
 const PAGE: &str = include_str!("../data/chat.html");
 const MAX_BODY: usize = 16 << 20;
-/// The requests for the engine that may be in flight at once (a thread each); the next is answered 503 with `Retry-After`.
-const MAX_IN_FLIGHT: usize = 8192;
 /// The sequences one request may make (its prompts times `n`).
 const MAX_CHOICES: usize = 64;
 
@@ -621,6 +619,16 @@ fn error_body(msg: &str, code: u16) -> String {
     };
     let slug = if slug.is_empty() { "null".to_string() } else { jstr(slug) };
     format!("{{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"param\":null,\"code\":{slug}}}}}", jstr(msg))
+}
+
+/// The status a sequence's error is answered with where the reply has not begun: 400 the request's own doing (`Kind::Request`), 503 a bound the operator set
+/// ended it (`Kind::Busy`: it waited or ran too long), 500 the server's.
+pub(crate) fn failure_status(e: &Error) -> u16 {
+    match e.kind {
+        crate::ffi::Kind::Request => 400,
+        crate::ffi::Kind::Busy => 503,
+        _ => 500,
+    }
 }
 
 /// The server runs alone (qwenserve): `tool_choice: "none"` keeps the tools out of the prompt (the model would write calls that are not read), and a call
@@ -2075,8 +2083,9 @@ enum Out {
         done: Done,
         thinking: Option<String>,
     },
-    /// The request cannot go on: why, and whether it is the server's doing (the model's step failed, the engine stopped) and not the request's own (a prompt the cache does not hold).
-    Failed(String, bool),
+    /// The request cannot go on: why, and the status that says whose doing it is (`failure_status`): 400 the request's own (a prompt the cache does not hold), 500
+    /// the server's (the model's step failed, the engine stopped), 503 a bound the operator set (it waited or ran too long).
+    Failed(String, u16),
     /// How far choice i's prompt has been read (`sched::Ev::Progress`), where the request asked (`return_progress`).
     Progress(usize, crate::sched::Progress),
 }
@@ -2172,7 +2181,7 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<
             let _ = f.send(());
         }
         let ended = matches!(ev, Ok(Ev::End(_)) | Err(_));
-        let step: std::result::Result<Option<Finish>, (String, bool)> = match ev {
+        let step: std::result::Result<Option<Finish>, (String, u16)> = match ev {
             // (the prompt's own come first, where they were asked for: kept apart from the reply's)
             Ok(Ev::Lp(lp)) => {
                 match h.prompt_lps.as_ref().map(|(n, kept)| (n, kept.lock().unwrap_or_else(|e| e.into_inner()))) {
@@ -2196,11 +2205,11 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<
                         Ok(None)
                     }
                 }
-                Err(e) => Err((e.to_string(), false)),
+                Err(e) => Err((e.to_string(), 400)),
             },
             Ok(Ev::End(Ok(f))) => Ok(Some(f)),
-            Ok(Ev::End(Err(e))) => Err((e.msg, e.kind != crate::ffi::Kind::Request)),
-            Err(_) => Err(("the engine stopped".to_string(), true)),
+            Ok(Ev::End(Err(e))) => Err((e.msg.clone(), failure_status(&e))),
+            Err(_) => Err(("the engine stopped".to_string(), 500)),
         };
         match step {
             Ok(None) => continue,
@@ -2219,11 +2228,11 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<
                         }
                         out.send(Out::Done { i, last, done, thinking: pace.whole.then(|| c.reasoning.clone()) })
                     }
-                    Err(e) => out.send(Out::Failed(e.to_string(), false)),
+                    Err(e) => out.send(Out::Failed(e.to_string(), 400)),
                 };
             }
-            Err((e, server)) => {
-                let _ = out.send(Out::Failed(e, server));
+            Err((e, status)) => {
+                let _ = out.send(Out::Failed(e, status));
             }
         }
         if !ended {
@@ -2543,8 +2552,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     // (each prompt's first token and its other tokens' log-probabilities as they come, where the request asks for them: `prompt_logprobs`, #576)
     let mut prompt_lps: Vec<(u32, Option<Arc<std::sync::Mutex<Vec<Lp>>>>)> = Vec::new();
     let mut failure: Option<String> = None;
-    // (whether the failure is the server's doing: answered 500, where a request's own is 400)
-    let mut server_fault = false;
+    // (the status that says whose doing the failure is: `failure_status`)
+    let mut fault = 400;
     let (name, tok) = (sh.name.as_str(), &sh.tok);
     // the whole of a reply, where it is not streamed: each choice's log-probabilities, and how it ended with its thinking and its text
     let mut acc: Vec<Whole> = (0..api.total).map(|_| Whole::default()).collect();
@@ -2670,9 +2679,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             match out {
-                Out::Failed(e, server) => {
+                Out::Failed(e, status) => {
                     failure = Some(e);
-                    server_fault = server;
+                    fault = status;
                 }
                 // (how far a prompt is read, where the request asked: a chunk of no choices, as the usage's, with `prompt_progress`)
                 Out::Progress(i, p) => {
@@ -2749,8 +2758,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             let _ = sse(s, &format!("{{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}", jstr(&msg)));
             let _ = sse(s, "[DONE]");
             let _ = s.write_all(b"0\r\n\r\n");
-        } else if server_fault {
-            respond_with(s, 500, "application/json", &req.cors, error_body(&msg, 500).as_bytes())
+        } else if fault != 400 {
+            respond_with(s, fault, "application/json", &req.cors, error_body(&msg, fault).as_bytes())
         } else {
             bad(s, &msg)
         };
@@ -3585,6 +3594,49 @@ fn decodes(path: &str) -> bool {
     matches!(path, "/v1/glyd/detokenize" | "/detokenize")
 }
 
+/// Whether a request asks for a reply (a sequence of the scheduler's): what the operator's bounds of the queue and of concurrent requests hold (`over_bounds`); a
+/// count of a prompt's tokens, Ollama's list of models and the like do not.
+fn generates(method: &str, path: &str) -> bool {
+    method == "POST" && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate")
+}
+
+/// The bound a request for a reply is past (`ops::Admission`), where it is: (status, the refusal's reason, its words). `inflight`: the requests in flight, this one
+/// among them. TGI's `--max-concurrent-requests` first (429 at once, TGI's `Model is overloaded`), then SGLang's `--max-queued-requests` (the sequences waiting:
+/// 503 in its words) and vLLM's `--max-num-queued-tokens` (the prompt tokens still to run: 503 in its words).
+fn over_bounds(
+    method: &str,
+    path: &str,
+    bounds: &crate::ops::Admission,
+    inflight: usize,
+    rt: &crate::runtime::context::Context,
+) -> Option<(u16, &'static str, &'static str)> {
+    if !generates(method, path) {
+        return None;
+    }
+    if bounds.max_concurrent.is_some_and(|n| inflight > n) {
+        return Some((429, "concurrency", "Model is overloaded"));
+    }
+    let figure = |i: usize| rt.sched[i].load(Ordering::Relaxed);
+    if bounds.max_queued.is_some_and(|n| figure(6) >= n as u64) {
+        return Some((503, "queue_full", "The request queue is full."));
+    }
+    if bounds.max_queued_tokens.is_some_and(|n| figure(30) >= n) {
+        return Some((503, "queued_tokens", "The engine has reached its prefill token backlog limit. Please try again later or on a different instance."));
+    }
+    None
+}
+
+/// A refusal's body in the shape of the API `path` is: Anthropic's for the Messages API, Ollama's `{"error": ...}` for its own, OpenAI's for the rest.
+fn refusal_body(path: &str, code: u16, why: &str) -> String {
+    if path.starts_with("/v1/messages") {
+        anthropic::anthropic_body(code, why)
+    } else if path.starts_with("/api/") {
+        format!("{{\"error\":{}}}", jstr(why))
+    } else {
+        error_body(why, code)
+    }
+}
+
 /// The job sent to the engine's thread, and where it fails to go (the engine is not running) the connection given back, to say so.
 fn send_job(tx: &Sender<Job>, job: Job) -> std::result::Result<(), Box<dyn Conn>> {
     tx.send(job).map_err(|e| match e.0 {
@@ -3647,8 +3699,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         || (req.method == "GET" && path == "/health_generate");
     if to_engine {
         ctx.rt.figures.request(&path);
-        // (requests being answered are bounded as the connections are: each holds a thread of its own while the engine makes its reply)
-        if life.inflight() >= MAX_IN_FLIGHT {
+        let bounds = ctx.rt.admission();
+        // (requests being answered are bounded as the connections are: each holds a thread of its own while the engine makes its reply; `--max-in-flight`)
+        if life.inflight() >= bounds.max_in_flight {
             ctx.rt.figures.refused_for(503, "in_flight");
             let body = error_body("the server is answering as many requests as it takes: try again", 503);
             return respond_with(&mut *s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), body.as_bytes());
@@ -3660,6 +3713,11 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 let body = error_body("the server is shutting down: it takes no new requests", 503);
                 return respond_with(&mut *s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), body.as_bytes());
             }
+        }
+        // (a request for a reply past the operator's bounds: refused before any work, in the words and status the reference servers' clients read)
+        if let Some((code, reason, why)) = over_bounds(&req.method, &path, bounds, life.inflight(), &ctx.rt) {
+            ctx.rt.figures.refused_for(code, reason);
+            return respond_with(&mut *s, code, "application/json", &format!("{cors}Retry-After: 1\r\n"), refusal_body(&path, code, why).as_bytes());
         }
     }
     match (req.method.as_str(), path.as_str()) {
@@ -3895,8 +3953,9 @@ pub const API: &str = "glyd-serve/1";
 /// 6: whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` taken (#576).
 /// 7: how the weights were read and held (`load`: the load mode, its choice, the bytes locked in RAM and pinned, the system's limit of locked memory; #577).
 /// 8: the marks of the calls and the thinking that are special tokens, found by their ids (`tool_calls.by_id`), and the cap on a place's log-probabilities
-/// (`defaults.max_logprobs`). 9: the process's own id (`instance_id`), and the cap on open connections said (`limits.max_connections`).
-pub const INFO_VERSION: usize = 9;
+/// (`defaults.max_logprobs`). 9: the process's own id (`instance_id`), and the cap on open connections said (`limits.max_connections`). 10: the operator's bounds of
+/// the requests (`limits.max_in_flight`, `max_concurrent_requests`, `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds`, `running_timeout_seconds`).
+pub const INFO_VERSION: usize = 10;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -4215,6 +4274,7 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
     let (running, cancelling) = track_counts(rt);
     let here: Vec<&str> = i.refused.iter().map(|(n, _)| *n).collect();
     let held = |f: fn(&crate::dev::Held) -> u64| i.held.as_ref().map_or(Value::Null, |h| Value::from(f(h)));
+    let bounds = rt.admission();
     let mut o = vec![("object", Value::from("glyd.info")), ("api", Value::from(API)), ("info_version", num(INFO_VERSION))];
     // (this process's own: a client or a router that sees another knows the server started again, not that it reconnected)
     o.push(("instance_id", Value::from(instance_id())));
@@ -4243,6 +4303,13 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             // (the front end's tasks, up to its cap)
             ("max_connections", num(frontend::MAX_OPEN)),
             ("read_timeout_seconds", num(30)),
+            // (the operator's bounds of the requests: null where there is none)
+            ("max_in_flight", num(bounds.max_in_flight)),
+            ("max_concurrent_requests", bounds.max_concurrent.map_or(Value::Null, num)),
+            ("max_queued_requests", bounds.max_queued.map_or(Value::Null, num)),
+            ("max_queued_tokens", bounds.max_queued_tokens.map_or(Value::Null, Value::from)),
+            ("waiting_timeout_seconds", bounds.waiting_timeout.map_or(Value::Null, |t| Value::from(t.as_secs()))),
+            ("running_timeout_seconds", bounds.running_timeout.map_or(Value::Null, |t| Value::from(t.as_secs()))),
         ]),
     ));
     o.push((
@@ -6405,6 +6472,91 @@ pub(crate) mod tests {
         drop(c);
     }
 
+    /// The operator's bounds of the requests (`ops::Admission`), each refused before any work in the status and words of the server whose flag it is, with
+    /// `Retry-After`, in the shape of the API asked, and counted by its reason: TGI's concurrent requests (429 `Model is overloaded`), SGLang's waiting queue and
+    /// vLLM's waiting prompt tokens (503), and the requests in flight (503). A request that asks for no reply (a count of tokens) is not held to the queue's bounds.
+    /// And a sequence past its running bound is answered 503 in SGLang's words where its reply has not begun.
+    #[test]
+    fn the_operators_bounds_refuse_a_request_as_the_reference_servers_do() {
+        let rt = crate::runtime::context::Context::new();
+        let bounds = crate::ops::Admission { max_concurrent: Some(1), max_queued: Some(3), max_queued_tokens: Some(500), ..Default::default() };
+        rt.admission.set(bounds).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let life = Arc::new(crate::ops::Life::default());
+        let addr = listen_in("127.0.0.1:0", "m", 4096, None, true, tx, Arc::new(AtomicBool::new(false)), life.clone(), rt.clone()).unwrap();
+        let send = |path: &str, body: &str| {
+            let mut c = TcpStream::connect(addr).unwrap();
+            let head = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            c.write_all(head.as_bytes()).unwrap();
+            c
+        };
+        let answer = |path: &str, body: &str| {
+            let mut c = send(path, body);
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            let (head, body) = out.split_once("\r\n\r\n").unwrap();
+            (head.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap(), head.to_ascii_lowercase(), body.to_string())
+        };
+        let chat = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        // (the scheduler's figures as a round leaves them: the sequences waiting, then the prompt tokens still to run)
+        rt.sched[6].store(3, Relaxed);
+        let (st, head, b) = answer("/v1/chat/completions", chat);
+        assert!(st == 503 && head.contains("retry-after: 1") && b.contains("The request queue is full.") && b.contains("server_error"), "{st} {b}");
+        let (st, _, b) = answer("/api/chat", r#"{"model":"m","messages":[]}"#);
+        assert_eq!((st, b.as_str()), (503, "{\"error\":\"The request queue is full.\"}"));
+        rt.sched[6].store(2, Relaxed);
+        rt.sched[30].store(500, Relaxed);
+        let (st, _, b) = answer("/v1/completions", r#"{"prompt":"hi"}"#);
+        assert!(st == 503 && b.contains("prefill token backlog limit"), "{st} {b}");
+        rt.sched[30].store(0, Relaxed);
+        // one request for a reply in flight (it waits in the engine's queue: nobody runs it here), and the next is 429 at once, in the Messages API's shape there
+        let _held = send("/v1/chat/completions", chat);
+        let t = std::time::Instant::now();
+        while life.inflight() == 0 {
+            assert!(t.elapsed() < Duration::from_secs(5), "the request was not taken");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (st, head, b) = answer("/v1/chat/completions", chat);
+        assert!(st == 429 && head.contains("retry-after: 1") && b.contains("Model is overloaded") && b.contains("rate_limit_error"), "{st} {b}");
+        let (st, _, b) = answer("/v1/messages", r#"{"max_tokens":5,"messages":[]}"#);
+        assert!(st == 429 && b.starts_with("{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\""), "{st} {b}");
+        // (a count of a prompt's tokens asks for no reply: not held to these bounds, it goes to the engine's queue)
+        rt.sched[6].store(3, Relaxed);
+        let _count = send("/v1/messages/count_tokens", r#"{"messages":[]}"#);
+        let t = std::time::Instant::now();
+        while life.inflight() < 2 {
+            assert!(t.elapsed() < Duration::from_secs(5), "the count was not taken");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let metrics = ask(addr, "GET", "/metrics", &[]).2;
+        for (code, reason, n) in [(503, "queue_full", 2), (503, "queued_tokens", 1), (429, "concurrency", 2)] {
+            assert!(metrics.contains(&format!("glyd_requests_refused_total{{code=\"{code}\",reason=\"{reason}\"}} {n}\n")), "{reason}: {metrics}");
+        }
+        // the requests in flight: the bound is the operator's
+        let rt2 = crate::runtime::context::Context::new();
+        rt2.admission.set(crate::ops::Admission { max_in_flight: 1, ..Default::default() }).unwrap();
+        let (tx2, _rx2) = std::sync::mpsc::channel();
+        let life2 = Arc::new(crate::ops::Life::default());
+        let addr2 = listen_in("127.0.0.1:0", "m", 4096, None, true, tx2, Arc::new(AtomicBool::new(false)), life2.clone(), rt2).unwrap();
+        let mut held2 = TcpStream::connect(addr2).unwrap();
+        held2.write_all(b"POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        let t = std::time::Instant::now();
+        while life2.inflight() == 0 {
+            assert!(t.elapsed() < Duration::from_secs(5), "the request was not taken");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (st, head, b) = ask(addr2, "POST", "/v1/completions", &[("Content-Length", "0")]);
+        assert!(st == 503 && head.contains("retry-after: 1") && b.contains("as many requests as it takes"), "{st} {b}");
+        // a sequence past its running bound, its reply not begun: 503 in SGLang's words (the made-up model takes 20 ms a token, the bound 50 ms)
+        let rt3 = crate::runtime::context::Context::new();
+        rt3.admission.set(crate::ops::Admission { running_timeout: Some(Duration::from_millis(50)), ..Default::default() }).unwrap();
+        let mut f = Fake::new(64, 32);
+        f.decode_delay = Duration::from_millis(20);
+        let addr3 = serve_fake_in(f, None, 2, false, None, &[], rt3);
+        let (st, b) = call(addr3, "/v1/completions", r#"{"prompt":"hi","max_tokens":64,"temperature":0}"#);
+        assert!(st == 503 && b.contains("Request running timeout reached.") && b.contains("server_error"), "{st} {b}");
+    }
+
     /// The API key as vLLM's middleware checks it: `Authorization: Bearer KEY` (the scheme in any case; the token is what follows the first space), by the digests of both in constant time; for every path of /v1, and
     /// not for an OPTIONS, the page, /health or /stats; the Host and Origin checks come before it.
     #[test]
@@ -8311,6 +8463,8 @@ pub(crate) mod tests {
         assert!(iid.len() == 36 && iid.as_bytes()[14] == b'4' && "89ab".contains(&iid[19..20]) && iid.split('-').count() == 5, "{iid}");
         assert_eq!(at(&info(), &["instance_id"]).as_str(), Some(iid.as_str()));
         assert_eq!((f64_of(at(&d, &["limits", "context_tokens"])), f64_of(at(&d, &["limits", "concurrency"]))), (4096.0, 1.0));
+        // (the operator's bounds of the requests: the defaults, none but the requests in flight)
+        assert_eq!((f64_of(at(&d, &["limits", "max_in_flight"])), at(&d, &["limits", "max_queued_requests"])), (8192.0, &Value::Null));
         let list = |k: &str| at(&d, &["fields", k]).as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>();
         for f in ["logprobs", "min_tokens", "guided_whitespace_pattern", "use_beam_search"] {
             assert!(list("refused").contains(&f.to_string()), "{f}");
