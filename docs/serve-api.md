@@ -131,7 +131,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /v1/chat/completions` | yes | a chat, JSON or SSE |
 | `POST /v1/completions` | yes | a plain completion, JSON or SSE; `suffix` makes it a fill in the middle (see below) |
 | `POST /v1/responses` | yes | OpenAI's Responses API, stateless: JSON or SSE (see below) |
-| `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/embed` and the model-making calls answer 501 |
+| `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/embed`, `/api/push`, `/api/create` and `/api/copy` answer 501 (`glyd service` takes the last two, with the account's secret) |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | yes | Anthropic's Messages API, JSON or SSE (see below; not tracked by id) |
 | `POST /v1/glyd/tokenize`, `/tokenize` | yes | a request's prompt counted and, where asked for, its token ids listed, nothing run (see Counting a prompt) |
 | `POST /apply-template` | yes | a chat's rendered prompt with its ids: the same answer, for a body with `messages` |
@@ -222,7 +222,12 @@ and `tool` messages by `tool_name`), `prompt`, `system`, `suffix` (fill in the m
 `truncate` and `shift` (a chat too long for the context loses its oldest turns unless `truncate` is false; `shift` lets a reply go on past the context: A prompt longer than the context, below), and `options`: `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `num_predict`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, and the later samplers' (`repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta` and the rest: The samplers and their order, below) (`num_ctx` is the server's `--context`; the others have no effect).
 `keep_alive` and `model` are read and ignored by `glyd serve`: it holds one model and every request is answered by it (`glyd service` honours `keep_alive` for each model it holds, and an empty prompt loads or unloads a model there: [the service's page](service.md)); `/api/tags` and `/api/ps` list it by its short name in the model manifest, as Ollama writes one (`qwen3:8b`; the names `glyd pull` takes), or as `REPO:latest` where the manifest has none, (a GGUF served as a checkpoint is named by its file and its quantization, `qwen3:8b-bf16` or `my-model:f16`, and answers to the same names without the tag) and `/api/pull`, `/api/show` and `/api/delete` take those names and `/api/show` says its `capabilities`
 (`completion`, `tools`, `thinking`, `vision`, `insert`: the list `/v1/glyd/info` has), its `context_length`, the server's defaults as `parameters` (`num_ctx`, `temperature`, `top_p`, `repeat_penalty`, and `top_k` and `min_p` where set, a line each) and the chat template's own text in `model_info` under `tokenizer.chat_template`, where a GGUF's metadata has it (`template` stays `{{ .Prompt }}`: the server has no Go template, a prompt is written by the model's own). `/api/pull` of that model says `success`, of another is 404 with what to run; `/api/delete` of the served model is refused.
-Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`.
+Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`. `glyd service` pulls a model with its progress and deletes one through `/api/pull` and `/api/delete`
+(with the account's secret, and a pull where the operator turned pulls on), and loads one and follows every change of state over `/v1/glyd/load` and
+`/v1/glyd/events`: [the service's page](service.md), Managing the models over HTTP. A variant (a name over a model with a system prompt, sampling defaults and a
+template: the service's page, Variants) is made with `glyd create` or `glyd cp`, or through `glyd service`'s `/api/create` and `/api/copy` with the account's secret;
+`glyd serve`, which has no such secret, writes nothing in the store, and answers `/api/create` and `/api/copy` with 501 and where to make one. `glyd serve NAME` of a
+variant serves its base with its settings, its defaults written into each request that does not set them, and `/api/show` says its Modelfile.
 
 ## Tool calls and thinking by family
 
@@ -302,10 +307,12 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 5. Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 6. Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
-  version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+  version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
+  version 6 whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` leaves
+  `refused`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
@@ -418,6 +425,14 @@ model's (it is loaded if it is not), and without a name a loaded model's.
   some misses (Kimi-K3 at penguin, a Ibis codes pack). There, which pairs the host computes follows the copy link's timing. Such a
   reply holds within the kind's bound from one run to the next, not to the bit (docs/design/runtime.md, the expert cache's
   "Run to run").
+- The prompt's log-probabilities (`prompt_logprobs: N`, 0 to 20, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
+  token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token outside the N
+  likeliest is ranked N + 1, the least its rank can be) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
+  own `prompt_logprobs`. A plain completion's `echo` with `logprobs` takes the same path: its `logprobs` list the prompt's tokens first, the first with `null`.
+  Such a prompt is read whole and a token a step, since a block found in the cache holds no logits: it costs a decode step for each of its tokens, and its first
+  choice reads it for all of a prompt's choices. A streamed request that asks for them is refused (400). Each token is named `token_id:N` where the request says
+  `return_tokens_as_token_ids`, or where the server was started with `--return-tokens-as-token-ids` and the request does not say otherwise
+  (`defaults.return_tokens_as_token_ids` in /v1/glyd/info): every token is then had back from its id, a piece of a character too.
 - A field this server does not know is answered without it, and said once on stderr.
 - `model` is not checked: one model is served, and the reply names it.
 - The context holds the prompt and the reply. A prompt of the context's size or more is refused, unless the request asks for its oldest turns to be dropped

@@ -103,8 +103,12 @@ pub fn hub_plan_as(model: &str, ui: &RefCell<Ui>, exact: bool) -> Done<(Hub, Rem
     if hub::offline() {
         return Err(Refusal::new(format!("{model} is not downloaded, and HF_HUB_OFFLINE is set"), "Unset HF_HUB_OFFLINE to download it"));
     }
-    let hub = Hub::from_env();
     ui.borrow_mut().status("Reading the model's details...");
+    plan_on(Hub::from_env(), model, exact)
+}
+
+/// `hub_plan_as` on `hub` (the environment's, or a test's): the repo `model` (a Hub id) listed, the files a download takes, its weights counted by dtype.
+pub fn plan_on(hub: Hub, model: &str, exact: bool) -> Done<(Hub, Remote, Vec<Entry>)> {
     let remote = match hub.list(model, "main") {
         Ok(r) => r,
         Err(HubError::Denied(_)) => return Err(hub_refusal(model)),
@@ -160,8 +164,12 @@ pub fn hub_plan_packed(repo: &str, level: &str, ui: &RefCell<Ui>) -> Done<Option
     if !looks_like_repo(repo) || hub::offline() {
         return Ok(None);
     }
-    let hub = Hub::from_env();
     ui.borrow_mut().status("Looking for a pre-packed download...");
+    packed_plan_on(Hub::from_env(), repo, level)
+}
+
+/// `hub_plan_packed` on `hub` (the environment's, or a test's).
+pub fn packed_plan_on(hub: Hub, repo: &str, level: &str) -> Done<Option<(Hub, Remote, Vec<Entry>)>> {
     let remote = match hub.list(repo, "main") {
         Ok(r) => r,
         Err(HubError::Denied(_)) => return Ok(None),

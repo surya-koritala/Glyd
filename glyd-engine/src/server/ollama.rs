@@ -665,7 +665,8 @@ fn pull(sh: &Shared, s: &mut dyn Conn, req: &Req) {
     let _ = start_lines(s, cors) && line(s, "{\"status\":\"pulling manifest\"}") && line(s, "{\"status\":\"success\"}") && s.write_all(b"0\r\n\r\n").is_ok();
 }
 
-/// `/api/delete`: a model that is served is not removed under its server.
+/// `/api/delete`: a model that is served is not removed under its server, and no other is (this server writes nothing in the store: `glyd rm`, or the service
+/// with the account's secret).
 fn delete(sh: &Shared, s: &mut dyn Conn, req: &Req) {
     let cors = req.cors.as_str();
     let v = match parse_body(req) {
@@ -680,6 +681,21 @@ fn delete(sh: &Shared, s: &mut dyn Conn, req: &Req) {
     } else {
         fail(s, cors, 404, &format!("model '{asked}' not found"));
     }
+}
+
+/// What `/api/create` and `/api/copy` answer here: `glyd serve` has no account secret to hold a request that writes the store to (the service's management
+/// requests carry one), so the variants are made with `glyd create` and `glyd cp`, or through `glyd service`.
+const NO_STORE: &str = "glyd serve writes nothing in the model store: make a variant with `glyd create NAME -f Modelfile` or `glyd cp SOURCE DEST`, or through glyd service (POST /api/create and /api/copy, which carry the account's secret: docs/service.md)";
+
+/// `show`'s answer of a variant this server serves (`glyd serve NAME`): its Modelfile, its parameters, its system prompt and its base as `parent_model`.
+fn show_served(text: String) -> String {
+    let Some(v) = crate::variant::served() else { return text };
+    let Ok(mut j) = serde_json::from_str::<serde_json::Value>(&text) else { return text };
+    j["modelfile"] = v.modelfile().into();
+    j["parameters"] = v.parameters_text().into();
+    j["system"] = v.system.clone().into();
+    j["details"]["parent_model"] = v.from.clone().into();
+    j.to_string()
 }
 
 /// The Ollama version the API follows (what the clients check against): its own, and Glyd's in `glyd_version`.
@@ -708,16 +724,20 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         ("POST", "/api/show") => match parse_body(req) {
             Ok(v) => match v.get("model").or_else(|| v.get("name")).and_then(Value::as_str) {
                 Some(m) if !m.is_empty() && !is_served(m, &sh.name) => fail(s, cors, 404, &format!("model '{m}' not found")),
-                _ => ok(s, cors, &show(sh)),
+                _ => ok(s, cors, &show_served(show(sh))),
             },
             Err(m) => fail(s, cors, 400, &m),
         },
         ("POST", "/api/pull") => pull(sh, s, req),
         ("DELETE", "/api/delete") => delete(sh, s, req),
+        ("POST", "/api/create" | "/api/copy") => fail(s, cors, 501, NO_STORE),
         ("POST", "/api/embed" | "/api/embeddings") => fail(s, cors, 501, "embeddings are not served yet (F2b, issue 175): this API answers chat and generate"),
-        ("POST", "/api/create" | "/api/copy" | "/api/push") | ("HEAD", "/api/blobs") => {
-            fail(s, cors, 501, "this server runs the model it was started with: `glyd pull`, `glyd ls` and `glyd rm` manage the models")
-        }
+        ("POST", "/api/push") | ("HEAD", "/api/blobs") => fail(
+            s,
+            cors,
+            501,
+            "this server runs the model it was started with: `glyd pull`, `glyd ls` and `glyd rm` manage the models, `glyd create` the variants",
+        ),
         (
             _,
             "/api/chat" | "/api/generate" | "/api/tags" | "/api/ps" | "/api/version" | "/api/show" | "/api/pull" | "/api/delete" | "/api/embed"
@@ -1070,6 +1090,11 @@ mod tests {
         assert_eq!(st, 404);
         let (st, _, b) = post(addr, "/api/embed", r#"{"model":"fake","input":"x"}"#);
         assert!(st == 501 && at(&parse(&b), &["error"]).as_str().is_some(), "{b}");
+        // (#565) glyd serve writes nothing in the store (it has no account secret): a variant is made with glyd create, or through the service
+        for (p, body) in [("/api/create", r#"{"model":"mine","from":"fake"}"#), ("/api/copy", r#"{"source":"fake","destination":"mine"}"#)] {
+            let (st, _, b) = post(addr, p, body);
+            assert!(st == 501 && b.contains("glyd create"), "{p}: {b}");
+        }
         let (st, _, _) = http(addr, "GET", "/api/chat", "", "");
         assert_eq!(st, 405);
         let (st, _, _) = http(addr, "GET", "/api/nothing", "", "");

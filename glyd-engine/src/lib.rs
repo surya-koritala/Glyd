@@ -172,6 +172,7 @@ pub mod tok;
 pub mod tools;
 pub mod trace;
 pub mod ui;
+pub mod variant;
 pub mod vision;
 #[cfg(feature = "dev")]
 pub mod vision_check;
