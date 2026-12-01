@@ -7400,7 +7400,7 @@ mod tests {
     /// reference and no reference fixture fails. Run by the gate on the Mac's fixtures on an x86 machine, it is the proof that each fixture holds there; a
     /// change of the reference's arithmetic fails it until the fixtures it moves are recorded again (a last place moved through the releases' bf16 rounding
     /// points can flip a near tie of a router and so a row by 1e-3 of KL, as the `libm` functions did to four fixtures, unseen, 2026-11-26). Seconds a case,
-    /// the cases at once.
+    /// a few cases at once.
     #[test]
     #[ignore]
     fn every_reference_holds_its_fixture() {
@@ -7408,53 +7408,64 @@ mod tests {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
         let held: Vec<Case> = cases().into_iter().filter(|c| c.cpu.is_some()).collect();
         assert!(!held.is_empty(), "no case with a CPU reference");
-        let lines: Vec<(bool, String)> = std::thread::scope(|s| {
-            let jobs: Vec<_> = held
-                .iter()
-                .map(|c| {
-                    let fixtures = &fixtures;
-                    s.spawn(move || -> Vec<(bool, String)> {
-                        let Weights::Random(make) = &c.weights else {
-                            return vec![(true, format!("{}: a Hub model, not held here (no download in a test)", c.id))];
-                        };
-                        let dir = std::env::temp_dir().join(format!("glyd-refheld-{}-{}", c.id, std::process::id()));
-                        let out = (|| -> Result<Vec<(bool, String)>> {
-                            make(&dir)?;
-                            let mut v = Vec::new();
-                            for path in fixture_files(fixtures, c.id)? {
-                                let fx = Fixture::read(&path)?;
-                                let Some(lb) = fx.bounds.iter().find(|b| fx.gpu.is_none() && b.level == "penguin") else { continue };
-                                let mut run = (c.cpu.expect("a CPU reference"))(&dir)?;
-                                let got = drive(run.as_mut(), &fx.prompt, &fx.decode, &fx.long)?;
-                                let own = run.describe() == KINDS_REF && fx.provenance.get("source").is_some_and(|s| s.starts_with(KINDS_REF));
-                                let verdict = compare(&fx, &lb.bound, &got);
-                                let ok = if own { verdict.identical == verdict.rows } else { verdict.ok };
-                                v.push((
-                                    ok,
-                                    format!(
-                                        "{} {:12} {} rows: bits-equal {}, KL mean {:.2e} max {:.2e} [{}]",
-                                        if ok { "PASS" } else { "FAIL" },
-                                        c.id,
-                                        verdict.rows,
-                                        verdict.identical,
-                                        verdict.mean_kl,
-                                        verdict.max_kl,
-                                        if own { "the layer kinds' reference's own rows: every one to the bit".to_string() } else { bound_words(&lb.bound) }
-                                    ),
-                                ));
-                            }
-                            if v.is_empty() {
-                                v.push((false, format!("FAIL {:12} has a CPU reference and no reference fixture in {}", c.id, fixtures.display())));
-                            }
-                            Ok(v)
-                        })();
-                        let _ = std::fs::remove_dir_all(&dir);
-                        out.unwrap_or_else(|e| vec![(false, format!("FAIL {:12} {}", c.id, e.msg))])
-                    })
+        // (a few cases at once: every case at once held each one's model and rows in memory together, 9 GiB by the fiftieth family, which is a CI runner's whole room)
+        const AT_ONCE: usize = 16;
+        let lines: Vec<(bool, String)> = held
+            .chunks(AT_ONCE)
+            .flat_map(|part| {
+                std::thread::scope(|s| {
+                    let jobs: Vec<_> = part
+                        .iter()
+                        .map(|c| {
+                            let fixtures = &fixtures;
+                            s.spawn(move || -> Vec<(bool, String)> {
+                                let Weights::Random(make) = &c.weights else {
+                                    return vec![(true, format!("{}: a Hub model, not held here (no download in a test)", c.id))];
+                                };
+                                let dir = std::env::temp_dir().join(format!("glyd-refheld-{}-{}", c.id, std::process::id()));
+                                let out = (|| -> Result<Vec<(bool, String)>> {
+                                    make(&dir)?;
+                                    let mut v = Vec::new();
+                                    for path in fixture_files(fixtures, c.id)? {
+                                        let fx = Fixture::read(&path)?;
+                                        let Some(lb) = fx.bounds.iter().find(|b| fx.gpu.is_none() && b.level == "penguin") else { continue };
+                                        let mut run = (c.cpu.expect("a CPU reference"))(&dir)?;
+                                        let got = drive(run.as_mut(), &fx.prompt, &fx.decode, &fx.long)?;
+                                        let own = run.describe() == KINDS_REF && fx.provenance.get("source").is_some_and(|s| s.starts_with(KINDS_REF));
+                                        let verdict = compare(&fx, &lb.bound, &got);
+                                        let ok = if own { verdict.identical == verdict.rows } else { verdict.ok };
+                                        v.push((
+                                            ok,
+                                            format!(
+                                                "{} {:12} {} rows: bits-equal {}, KL mean {:.2e} max {:.2e} [{}]",
+                                                if ok { "PASS" } else { "FAIL" },
+                                                c.id,
+                                                verdict.rows,
+                                                verdict.identical,
+                                                verdict.mean_kl,
+                                                verdict.max_kl,
+                                                if own {
+                                                    "the layer kinds' reference's own rows: every one to the bit".to_string()
+                                                } else {
+                                                    bound_words(&lb.bound)
+                                                }
+                                            ),
+                                        ));
+                                    }
+                                    if v.is_empty() {
+                                        v.push((false, format!("FAIL {:12} has a CPU reference and no reference fixture in {}", c.id, fixtures.display())));
+                                    }
+                                    Ok(v)
+                                })();
+                                let _ = std::fs::remove_dir_all(&dir);
+                                out.unwrap_or_else(|e| vec![(false, format!("FAIL {:12} {}", c.id, e.msg))])
+                            })
+                        })
+                        .collect();
+                    jobs.into_iter().flat_map(|j| j.join().expect("a case's thread")).collect::<Vec<_>>()
                 })
-                .collect();
-            jobs.into_iter().flat_map(|j| j.join().expect("a case's thread")).collect()
-        });
+            })
+            .collect();
         lines.iter().for_each(|(_, l)| println!("{l}"));
         let bad: Vec<&String> = lines.iter().filter(|(ok, _)| !ok).map(|(_, l)| l).collect();
         assert!(

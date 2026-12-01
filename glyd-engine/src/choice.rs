@@ -33,6 +33,8 @@ pub struct Cfg {
     /// The marks that are special tokens of the model's, read by their ids (`tools::Marks`): the reader, the thinking's split and the stop strings take each as a
     /// character of its own, which the client is sent as the mark's name (or as nothing, where the text leaves out the special tokens).
     pub by_id: tools::Marks,
+    /// Each delta carries its tokens' ids (`Delta::ids`; vLLM's `return_token_ids`).
+    pub ids: bool,
 }
 
 /// How the answer is read for tool calls.
@@ -60,15 +62,51 @@ pub struct Delta {
     /// Tool calls begun or continued (a streamed reply's: `ToolEv::Start` and `ToolEv::Args`).
     pub calls: Vec<ToolEv>,
     pub lps: Vec<Lp>,
+    /// The reply's tokens so far, where the delta was made (the end's: all of them, the end token counted): what a streamed chunk's usage says where a request asks
+    /// for it in every chunk (vLLM's `continuous_usage_stats`).
+    pub made: usize,
+    /// The ids of the reply's tokens since the last delta, where the request asks for them (`Cfg::ids`; vLLM's `return_token_ids`): a token whose text is held back
+    /// has its id sent all the same.
+    pub ids: Vec<u32>,
 }
 
 impl Delta {
     pub fn is_empty(&self) -> bool {
-        !self.has_text() && self.lps.is_empty()
+        !self.has_text() && self.lps.is_empty() && self.ids.is_empty()
     }
 
     fn has_text(&self) -> bool {
         !self.reasoning.is_empty() || !self.content.is_empty() || !self.calls.is_empty()
+    }
+
+    /// The parts the delta has, in the order a reply writes them (its thinking 0, its answer 1, its calls 2): the first and the last of them; None where it has none.
+    fn parts(&self) -> Option<(u8, u8)> {
+        let has = [!self.reasoning.is_empty(), !self.content.is_empty(), !self.calls.is_empty()];
+        let first = has.iter().position(|&h| h)? as u8;
+        Some((first, has.iter().rposition(|&h| h)? as u8))
+    }
+
+    /// `d` added after this delta, where one delta can say both in their order (this one's last part comes no later than `d`'s first: a writer sends a delta's
+    /// thinking, then its answer, then its calls): the text joined, the calls and the log-probabilities appended, a call's arguments that go on from this
+    /// delta's last call joined to them: None. `d` back, and nothing changed, where it cannot.
+    pub fn join(&mut self, d: Delta) -> Option<Delta> {
+        if let (Some((_, last)), Some((first, _))) = (self.parts(), d.parts()) {
+            if last > first {
+                return Some(d);
+            }
+        }
+        self.reasoning.push_str(&d.reasoning);
+        self.content.push_str(&d.content);
+        for c in d.calls {
+            match (self.calls.last_mut(), c) {
+                (Some(ToolEv::Args { index, args }), ToolEv::Args { index: i, args: more }) if *index == i => args.push_str(&more),
+                (_, c) => self.calls.push(c),
+            }
+        }
+        self.lps.extend(d.lps);
+        self.made = self.made.max(d.made);
+        self.ids.extend(d.ids);
+        None
     }
 }
 
@@ -226,8 +264,11 @@ impl Choice {
         self.tokens += 1;
         let piece = self.stream.push(tok, id)?;
         let shown = self.stops.feed(&piece);
-        let mut d = Delta { calls: std::mem::take(&mut self.opening), content: std::mem::take(&mut self.lead), ..Delta::default() };
+        let mut d = Delta { calls: std::mem::take(&mut self.opening), content: std::mem::take(&mut self.lead), made: self.tokens, ..Delta::default() };
         self.route(&shown, &mut d);
+        if self.cfg.ids {
+            d.ids.push(id);
+        }
         if d.has_text() {
             d.lps = std::mem::take(&mut self.pending);
         }
@@ -287,6 +328,7 @@ impl Choice {
         // the end-of-sequence token is not in the reply's text and is one of its tokens
         let tokens = self.tokens + (finish == Finish::Stop && !self.stops.hit) as usize;
         let stop = self.stops.matched.as_deref().map(|s| self.cfg.by_id.show(s, true));
+        d.made = tokens;
         Ok((d, Done { finish_reason, tokens, calls, content, stop }))
     }
 }

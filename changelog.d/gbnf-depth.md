@@ -1,0 +1,1 @@
+- A GBNF grammar whose groups are nested more than 64 deep is refused in words: a request with some thousands of `(` ended the server (found by the grammar fuzzer).

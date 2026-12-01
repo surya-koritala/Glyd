@@ -926,6 +926,46 @@ pub(crate) fn max_logprobs_of(a: &Args) -> Done<i64> {
     }
 }
 
+/// What the operator lets an image in a request fetch and how many a prompt may carry (`vision::Media`): `--allowed-media-domains`, `--media-allow-private-urls`,
+/// `--limit-mm-per-prompt` (vLLM's JSON, `{"image": N}`; another modality is refused, the server reads images alone), `--image-fetch-timeout` and
+/// `--max-image-fetch-size`. Where none is given, the safe side (`Media::default`).
+pub(crate) fn media_of(a: &Args) -> Done<crate::vision::Media> {
+    let mut m = crate::vision::Media::default();
+    if let Some(l) = a.flag("allowed-media-domains") {
+        m.domains = l.split(',').map(|d| d.trim().to_ascii_lowercase()).filter(|d| !d.is_empty()).collect();
+    }
+    m.allow_private = a.has("media-allow-private-urls");
+    if let Some(t) = a.flag("limit-mm-per-prompt") {
+        let fix = "Give the most images a prompt may carry as vLLM's flag does: {\"image\": 4}";
+        let v = glyd_gpu::json::parse(t).map_err(|e| Refusal::new(format!("--limit-mm-per-prompt {t}: not JSON ({e})"), fix))?;
+        let Some(o) = v.as_object() else { return Err(Refusal::new(format!("--limit-mm-per-prompt {t}: not a JSON object"), fix)) };
+        for (k, x) in o {
+            // (vLLM's count, alone or as `{"count": N}` beside its size hints)
+            let n = x.as_u64().or_else(|| x.get("count").and_then(glyd_gpu::json::Value::as_u64));
+            match (k.as_str(), n) {
+                ("image", Some(n)) => m.per_prompt = n as usize,
+                ("image", None) => return Err(Refusal::new(format!("--limit-mm-per-prompt {t}: the image count is not a number"), fix)),
+                (other, _) => return Err(Refusal::new(format!("--limit-mm-per-prompt {t}: {other} is not read by this server (it reads images alone)"), fix)),
+            }
+        }
+    }
+    if let Some(t) = a.flag("image-fetch-timeout") {
+        let n = t.trim().parse::<u64>().ok().filter(|&n| n >= 1);
+        m.timeout = std::time::Duration::from_secs(n.ok_or_else(|| {
+            Refusal::new(
+                format!("--image-fetch-timeout {t}: not a number of seconds"),
+                "Give the most seconds an image's fetch may take, 1 or more (30 by default)",
+            )
+        })?);
+    }
+    if let Some(t) = a.flag("max-image-fetch-size") {
+        m.max_bytes = t.trim().parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+            Refusal::new(format!("--max-image-fetch-size {t}: not a number of bytes"), "Give the most bytes an image may be, 1 or more (64 MiB by default)")
+        })?;
+    }
+    Ok(m)
+}
+
 pub fn serve(a: &Args) -> i32 {
     // (log-probabilities name their tokens by id where a request does not say, and list at most so many at a place: the operator's word)
     crate::server::set_token_ids(a.has("return-tokens-as-token-ids"));
@@ -933,6 +973,11 @@ pub fn serve(a: &Args) -> i32 {
     crate::server::set_access_log(a.has("access-log"));
     match max_logprobs_of(a) {
         Ok(n) => crate::server::set_max_logprobs(n),
+        Err(r) => return fail(&RefCell::new(Ui::new()), &r),
+    }
+    // (what an image in a request may fetch, and how many a prompt may carry: the operator's word, the safe side where none is given)
+    match media_of(a) {
+        Ok(m) => crate::vision::set_media(m),
         Err(r) => return fail(&RefCell::new(Ui::new()), &r),
     }
     if let Some(with) = a.flag("with") {
@@ -2610,6 +2655,33 @@ mod tests {
         assert_eq!((max_logprobs_of(&args(&[])).ok(), max_logprobs_of(&args(&["--max-logprobs", "100"])).ok()), (Some(20), Some(100)));
         assert!(max_logprobs_of(&args(&["--max-logprobs", "-1"])).err().unwrap().what.contains("whole vocabulary"));
         assert!(max_logprobs_of(&args(&["--max-logprobs", "many"])).err().unwrap().what.contains("not a number"));
+        // what an image may fetch and how many a prompt may carry: the safe side unless said
+        assert_eq!(media_of(&args(&[])).ok(), Some(crate::vision::Media::default()));
+        let m = media_of(&args(&[
+            "--allowed-media-domains",
+            "Images.Example.org, cdn.example.org",
+            "--media-allow-private-urls",
+            "--limit-mm-per-prompt",
+            r#"{"image": {"count": 3}}"#,
+            "--image-fetch-timeout",
+            "5",
+            "--max-image-fetch-size",
+            "1000",
+        ]))
+        .ok()
+        .unwrap();
+        assert_eq!(
+            (m.domains, m.allow_private, m.per_prompt, m.timeout.as_secs(), m.max_bytes),
+            (vec!["images.example.org".to_string(), "cdn.example.org".to_string()], true, 3, 5, 1000)
+        );
+        for (words, said) in [
+            (["--limit-mm-per-prompt", r#"{"video": 1}"#], "video is not read"),
+            (["--limit-mm-per-prompt", "4"], "not a JSON object"),
+            (["--image-fetch-timeout", "0"], "not a number of seconds"),
+            (["--max-image-fetch-size", "big"], "not a number of bytes"),
+        ] {
+            assert!(media_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
+        }
         // (vLLM's other two levels are refused with why: they hold some calls otherwise than the nearest of Glyd's)
         for (l, nearest) in [("auto", "forced"), ("parameter", "all")] {
             let what = operator_of(&args(&["--tool-strict", l])).err().unwrap().what;

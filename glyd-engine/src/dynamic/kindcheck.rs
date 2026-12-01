@@ -320,6 +320,13 @@ fn three_inputs(m: &RefModel, b: usize) -> bool {
     matches!(&m.layers[b].block.body, Body::Mixer(crate::runtime::kinds::Mixer::Attention(a)) if a.kv_in)
 }
 
+/// Row `t` of block `b`'s input `h` as `Dyn::kc_input` lays the pass's rows out (each `d` values, or three times that for an attention of three inputs:
+/// `three_inputs`), the slice the reference's body reads.
+fn row_input<'a>(m: &RefModel, b: usize, h: &'a [f32], t: usize, d: usize) -> &'a [f32] {
+    let w = if three_inputs(m, b) { 3 * d } else { d };
+    &h[t * w..][..w]
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -921,7 +928,7 @@ fn pass(
             if let Some(p) = lend.as_ref().filter(|_| shared) {
                 latent_cache(&mut m.layers[b], 0)?.lent = std::iter::once(p[t].clone()).collect();
             }
-            want.extend(m.body(b, 0, (at + t) as u32, tok[t], &h[t * d..][..d])?);
+            want.extend(m.body(b, 0, (at + t) as u32, tok[t], row_input(m, b, &h, t, d))?);
             // (a row on the engine's own picks is compared whatever the reference's own margin: none is left out as near a tie)
             margin.push(if ix.is_some() { f32::INFINITY } else { m.layers[b].margin });
         }
@@ -1410,6 +1417,59 @@ mod tests {
         let has = |b: usize, r: &str| rel.blocks[b].iter().any(|(x, _)| x == r);
         let bare: Vec<usize> = (0..rel.blocks.len()).filter(|&b| !has(b, "mix_norm") || !has(b, "mix_proj")).collect();
         assert_eq!((rel.blocks.len(), bare), (96, vec![0]));
+    }
+
+    /// Inkling 2's small model as kindcheck judges it, without a GPU: each block's input made from a row's residual and sources by the normed depth mix
+    /// (`depth_input`), normed, laid out over two rows as the engine's slots hold it (`Dyn::kc_input`: a full layer's attention three inputs side by side),
+    /// and each row's slice (`row_input`) through the reference's body. A GPU's kindcheck once read a full layer's row at the hidden width and refused the case
+    /// ("keys and values of inputs of their own from 256 values") before judging a layer. And every lowered attention's kernel arguments (`AttnOp::args`): a
+    /// sink a row at its column of the projection's rows, the rows `stride` apart.
+    #[test]
+    fn inkling2s_blocks_take_their_inputs_as_kindcheck_lays_them_out() {
+        let dir = std::env::temp_dir().join(format!("glyd-kindcheck-inkling2-{}", std::process::id()));
+        crate::logits::inkling2_random(&dir).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap();
+        let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+        let mut m = RefModel::load(&kinds, &described_source(&ck, &kinds)).unwrap();
+        let d = m.desc.hidden;
+        let mut rng = Rng(0x2026_1201_0000_2553);
+        let mut wide = Vec::new();
+        for l in 0..m.layers.len() / 2 {
+            let first = 2 * l;
+            let nb = m.layers[..first].iter().filter(|b| matches!(b.block.residual, Residual::DepthMix(dm) if dm.starts)).count();
+            let mut rows: Vec<Depth> = (0..2).map(|_| Depth { sources: (0..nb).map(|_| rng.v(d)).collect(), partial: Some(rng.v(d)) }).collect();
+            for b in first..first + 2 {
+                let Residual::DepthMix(dm) = m.layers[b].block.residual else { panic!("block {b}: not on the depth mix") };
+                let h: Vec<f32> = rows
+                    .iter_mut()
+                    .flat_map(|dp| {
+                        let input = depth_input(&m.layers[b], b, dm, dp).unwrap_or_else(|e| panic!("block {b}: {}", e.msg));
+                        m.layers[b].norm_in(&input)
+                    })
+                    .collect();
+                let w = if three_inputs(&m, b) { 3 * d } else { d };
+                assert_eq!(h.len(), 2 * w, "block {b}");
+                if w > d {
+                    wide.push(b);
+                }
+                for (t, dp) in rows.iter_mut().enumerate() {
+                    let row = row_input(&m, b, &h, t, d);
+                    assert_eq!(row, &h[t * w..(t + 1) * w], "block {b} row {t}");
+                    let o = m.body(b, 0, t as u32, 5, row).unwrap_or_else(|e| panic!("block {b} row {t}: {}", e.msg));
+                    dp.add(&m.layers[b].norm_out(o));
+                }
+            }
+        }
+        assert_eq!(wide, [2, 6], "the full layers' attentions read three inputs");
+        let low = super::super::split::lowered_of(&crate::runtime::config::ModelConfig::from_value(&cfg).unwrap(), 4096).unwrap();
+        for (l, ops) in low.layers.iter().enumerate() {
+            let a = ops.iter().find_map(|o| if let Op::Attn(a) = o { Some(a) } else { None }).unwrap_or_else(|| panic!("layer {l}: no attention"));
+            let x = a.args(2, 1e-6);
+            assert_eq!((x.sink_rs, x.stride as usize, a.sink_col.map(|c| c + a.nq)), (a.stride as i64, a.stride, Some(a.stride)), "layer {l}");
+            assert!(x.drel > 0 && x.v_norm == 1 && x.norm == 0, "layer {l}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A layer's residual operations before its first body make that body's input from the residual as it stands, the model's first layer's too: kindcheck
