@@ -28,6 +28,47 @@ const MAX_HEAD: usize = 80;
 /// Bytes an image's file may be (its pixels: `pixels::MAX_PIXELS`).
 const MAX_BYTES: usize = 64 << 20;
 
+/// What the operator lets an image URL fetch (`--allowed-media-domains`, `--media-allow-private-urls`, `--image-fetch-timeout`, `--max-image-fetch-size`) and how
+/// many images a prompt may carry (`--limit-mm-per-prompt`): the safe side where nothing is set (any public host, no address of this computer or its network,
+/// 30 s, 64 MiB, 16 images).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Media {
+    /// The hosts an image URL may name, lower case (vLLM's `--allowed-media-domains`); empty: any public host.
+    pub domains: Vec<String>,
+    /// Hosts on this computer or its network are fetched too (llama.cpp's `--media-allow-private-urls`).
+    pub allow_private: bool,
+    pub timeout: std::time::Duration,
+    pub max_bytes: usize,
+    /// The most images a prompt may carry (vLLM's `--limit-mm-per-prompt`).
+    pub per_prompt: usize,
+}
+
+impl Default for Media {
+    fn default() -> Media {
+        Media { domains: Vec::new(), allow_private: false, timeout: std::time::Duration::from_secs(30), max_bytes: MAX_BYTES, per_prompt: 16 }
+    }
+}
+
+static MEDIA: OnceLock<Media> = OnceLock::new();
+
+/// The operator's media settings for this process (`Media`): set once, at the start.
+pub fn set_media(m: Media) {
+    let _ = MEDIA.set(m);
+}
+
+/// This process's media settings: the operator's, else the defaults.
+pub fn media() -> Media {
+    MEDIA.get().cloned().unwrap_or_default()
+}
+
+/// A prompt's images within the operator's cap (`Media::per_prompt`), else refused in vLLM's words.
+pub fn within(images: usize, m: &Media) -> Result<()> {
+    if images > m.per_prompt {
+        return err(format!("At most {} image(s) may be provided in one prompt.", m.per_prompt));
+    }
+    Ok(())
+}
+
 /// How images are read (preprocessor_config.json's bounds, `--image-pixels` lowering the top) and the text's image token; set by a server whose model has a vision tower.
 pub static PREP: OnceLock<Prep> = OnceLock::new();
 
@@ -144,17 +185,27 @@ fn bf16(x: f32) -> u16 {
 
 // ---- the bytes of an image ------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-/// The bytes an image URL names: a data: URL's (base64), or an http(s) URL's body (30 s, 64 MB at most, up to 5 redirects). Other schemes (a file on
-/// this computer) are refused, and so is any host that is not a public address (this computer, the LAN, link-local, a cloud's metadata service): any
-/// client of the API names the URL, and the server must not fetch on its behalf what the client could not reach itself.
+/// The bytes an image URL names: a data: URL's (base64), or an http(s) URL's body (up to 5 redirects), as the operator's media settings let it (`media`). Other
+/// schemes (a file on this computer) are refused, and so is any host that is not a public address (this computer, the LAN, link-local, a cloud's metadata
+/// service) unless the operator lets them in: any client of the API names the URL, and the server must not fetch on its behalf what the client could not reach
+/// itself.
 pub fn fetch(url: &str) -> Result<Vec<u8>> {
+    fetch_with(url, &media())
+}
+
+/// `fetch` with the media settings `m`: its hosts (each hop's), its private addresses, its time for the whole fetch and its bytes.
+pub fn fetch_with(url: &str, m: &Media) -> Result<Vec<u8>> {
     let url = url.trim();
     if let Some(rest) = url.strip_prefix("data:") {
         let (meta, data) = rest.split_once(',').ok_or_else(|| Error("a data URL with no data".into()))?;
         if !meta.ends_with(";base64") {
             return err("a data URL that is not base64");
         }
-        return base64(data);
+        let b = base64(data)?;
+        if b.len() > m.max_bytes {
+            return err(format!("Image size {} bytes exceeds maximum allowed size of {} bytes", b.len(), m.max_bytes));
+        }
+        return Ok(b);
     }
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         let shown: String = url.chars().take(40).collect();
@@ -162,18 +213,24 @@ pub fn fetch(url: &str) -> Result<Vec<u8>> {
     }
     // (redirects followed here, one at a time, so that every hop's host is checked)
     // (the addresses a name resolves to are checked where the connection is made, not in an earlier lookup: a name whose DNS answers a public address to the check and a private one to the connection (DNS rebinding) is not let through)
-    let agent = ureq::Agent::with_parts(
-        ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(30)))
-            .max_redirects(0)
-            .user_agent(concat!("glyd-engine/", env!("CARGO_PKG_VERSION")))
-            .build(),
-        ureq::unversioned::transport::DefaultConnector::new(),
-        PublicOnly(ureq::unversioned::resolver::DefaultResolver::default()),
-    );
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(m.timeout))
+        .max_redirects(0)
+        .user_agent(concat!("glyd-engine/", env!("CARGO_PKG_VERSION")))
+        .build();
+    let connector = ureq::unversioned::transport::DefaultConnector::new();
+    let resolver = ureq::unversioned::resolver::DefaultResolver::default();
+    let agent = if m.allow_private { ureq::Agent::with_parts(config, connector, resolver) } else { ureq::Agent::with_parts(config, connector, PublicOnly(resolver)) };
     let mut at = url.to_string();
     for _ in 0..6 {
-        public_host(&at)?;
+        let host = host_of(&at)?.0.to_ascii_lowercase();
+        // (vLLM's allow-list of hosts, in its words: each hop's, so that a redirect does not leave it)
+        if !m.domains.is_empty() && !m.domains.contains(&host) {
+            return err(format!("The URL must be from one of the allowed domains: {:?}. Input URL domain: {host}", m.domains));
+        }
+        if !m.allow_private {
+            public_host(&at)?;
+        }
         let mut r = agent.get(&at).call().map_err(|e| Error(format!("the image at {at}: {e}")))?;
         if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             let to = r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -183,7 +240,12 @@ pub fn fetch(url: &str) -> Result<Vec<u8>> {
             at = to.to_string();
             continue;
         }
-        return r.body_mut().with_config().limit(MAX_BYTES as u64).read_to_vec().map_err(|e| Error(format!("the image at {at}: {e}")));
+        // (one byte past the bound read, so that an image past it is said as such)
+        let b = r.body_mut().with_config().limit(m.max_bytes as u64 + 1).read_to_vec().map_err(|e| Error(format!("the image at {at}: {e}")))?;
+        if b.len() > m.max_bytes {
+            return err(format!("the image at {at}: Image size exceeds maximum allowed size of {} bytes", m.max_bytes));
+        }
+        return Ok(b);
     }
     err(format!("the image at {url}: more than 5 redirects"))
 }
@@ -210,8 +272,8 @@ impl<R: ureq::unversioned::resolver::Resolver> ureq::unversioned::resolver::Reso
     }
 }
 
-/// Refuses an http(s) URL unless every address its host resolves to is public (`public_ip`).
-fn public_host(url: &str) -> Result<()> {
+/// The host of an http(s) URL (an IPv6 address without its brackets) and its port (the scheme's where it names none); an error in words where it has none.
+fn host_of(url: &str) -> Result<(&str, u16)> {
     let https = url.starts_with("https://");
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -228,6 +290,12 @@ fn public_host(url: &str) -> Result<()> {
     if host.is_empty() {
         return err(format!("no host in {url}"));
     }
+    Ok((host, port))
+}
+
+/// Refuses an http(s) URL unless every address its host resolves to is public (`public_ip`).
+fn public_host(url: &str) -> Result<()> {
+    let (host, port) = host_of(url)?;
     let addrs: Vec<IpAddr> = (host, port).to_socket_addrs().map_err(|e| Error(format!("the host of {url}: {e}")))?.map(|a| a.ip()).collect();
     if addrs.is_empty() || addrs.iter().any(|&ip| !public_ip(ip)) {
         return err(format!("the image at {url}: a host on this computer or its network (only public addresses are fetched)"));
@@ -884,6 +952,45 @@ mod tests {
         {
             assert!(fetch(url).is_err(), "{url}");
         }
+    }
+
+    /// The operator's media settings (`Media`): a host off the allow-list is refused in vLLM's words before anything is fetched; a host on this computer is refused
+    /// unless the operator lets it in, and then fetched within the bytes and the time set; a data: URL past the bytes is refused; a prompt's images within the cap.
+    #[test]
+    fn the_operators_media_settings_hold_a_fetch() {
+        use std::io::{Read as _, Write as _};
+        use std::time::{Duration, Instant};
+        // (a server on this computer's own address that answers `body`, or holds the request and says nothing)
+        let serve = |body: &'static [u8], answer: bool| -> String {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = format!("http://127.0.0.1:{}/a.png", l.local_addr().unwrap().port());
+            std::thread::spawn(move || {
+                if let Ok((mut c, _)) = l.accept() {
+                    let _ = c.read(&mut [0u8; 4096]);
+                    if answer {
+                        let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+                        let _ = c.write_all(body);
+                    } else {
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
+                }
+            });
+            at
+        };
+        let m = Media::default();
+        assert!(fetch_with("http://127.0.0.1:9/a.png", &m).unwrap_err().to_string().contains("only public addresses"));
+        let open = Media { allow_private: true, ..Media::default() };
+        assert_eq!(fetch_with(&serve(b"png", true), &open).unwrap(), b"png");
+        let small = Media { allow_private: true, max_bytes: 2, ..Media::default() };
+        assert!(fetch_with(&serve(b"png", true), &small).unwrap_err().to_string().contains("maximum allowed size of 2 bytes"));
+        let quick = Media { allow_private: true, timeout: Duration::from_secs(1), ..Media::default() };
+        let t0 = Instant::now();
+        assert!(fetch_with(&serve(b"", false), &quick).is_err() && t0.elapsed() < Duration::from_secs(4));
+        let listed = Media { domains: vec!["images.example.org".into()], ..Media::default() };
+        let e = fetch_with("https://example.com/a.png", &listed).unwrap_err().to_string();
+        assert!(e.contains("The URL must be from one of the allowed domains: [\"images.example.org\"]. Input URL domain: example.com"), "{e}");
+        assert!(fetch_with("data:image/png;base64,aGVsbG8=", &small).unwrap_err().to_string().contains("exceeds maximum allowed size of 2 bytes"));
+        assert!(within(16, &m).is_ok() && within(17, &m).unwrap_err().to_string().contains("At most 16 image(s) may be provided in one prompt."));
     }
 
     #[test]

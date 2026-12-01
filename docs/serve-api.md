@@ -1010,6 +1010,13 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   bound on stop strings is 4, which the stop words of a variant's or an Ollama client's requests can pass).
 - A request for a prompt's tokens (`/tokenize`, `/v1/glyd/tokenize`, `/apply-template`) or for their text (`/detokenize`) takes at most twice the context,
   and at least 131,072 tokens (vLLM's `max_tokenize_tokens` where it is not set); more is refused in words. A prompt for a reply is held to the context.
+- The images of a model that reads them (an `image_url` part, an Anthropic `image` block, Ollama's `images`): an http(s) URL is fetched within 30 s and 64
+  MiB, its redirects one at a time, each hop's host checked; a host on this computer or its network is never fetched, nor a file; a prompt carries at most 16.
+  The operator sets them (each a flag, its `GLYD_` variable and its config key, as the table has them): `--allowed-media-domains a.org,b.org` (vLLM's:
+  only these hosts, else `The URL must be from one of the allowed domains: [...]. Input URL domain: ...`), `--media-allow-private-urls` (llama.cpp's: hosts
+  on this computer or its network too), `--limit-mm-per-prompt '{"image": 4}'` (vLLM's: `At most 4 image(s) may be provided in one prompt.`; another
+  modality is refused at the start), `--image-fetch-timeout SECS`, `--max-image-fetch-size BYTES` (a data: URL's image too). A model with no vision tower
+  leaves a request's images out, as before, and fetches none.
 
 ## Differences from Glyd-Compute's service adapter
 

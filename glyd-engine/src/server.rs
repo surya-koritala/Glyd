@@ -1712,7 +1712,10 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
         // (the images read here, on the request's thread: each one's place made as long as its tokens)
         let mut images = Vec::new();
         if let (Some(prep), false) = (crate::vision::PREP.get(), urls.is_empty()) {
-            images = urls.iter().map(|u| prep.image(&crate::vision::fetch(u)?).map(Arc::new)).collect::<Result<Vec<_>>>()?;
+            // (as many as the operator lets a prompt carry, `--limit-mm-per-prompt`, fetched as it lets them be)
+            let media = crate::vision::media();
+            crate::vision::within(urls.len(), &media)?;
+            images = urls.iter().map(|u| prep.image(&crate::vision::fetch_with(u, &media)?).map(Arc::new)).collect::<Result<Vec<_>>>()?;
             ids = crate::vision::expand(&ids, prep.image_token, &images)?;
         }
         return Ok(vec![Prompt { ids, text, in_thinking, prefix, images }]);
