@@ -150,7 +150,8 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Given<T> {
 /// A config.json, parsed once.
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
-    /// The top level, and the text model's keys (`text_config`; the top level's where there is none).
+    /// The top level, and the text model's keys (`text_config`; a policy's vision-language model's, `vlm_config`'s `text_config`, where the top level has
+    /// none: Alpamayo 2's; the top level's where there is none).
     pub top: Map<String, Value>,
     pub text: Map<String, Value>,
     /// Whether the text model is a `text_config` (a multimodal release).
@@ -198,10 +199,14 @@ impl ModelConfig {
 
     pub fn from_value(v: &Value) -> Result<ModelConfig> {
         let top = v.as_object().ok_or_else(|| Error("config.json is not an object".into()))?.clone();
-        let (text, nested) = match top.get("text_config") {
-            Some(Value::Object(t)) => (t.clone(), true),
-            Some(_) => return err("config.json: text_config is not an object"),
-            None => (top.clone(), false),
+        // (a driving policy's vision-language model, Alpamayo 2's: its text model the `text_config` of its `vlm_config`, beside an action expert of its own)
+        let vlm_text = top.get("vlm_config").and_then(|v| v.get("text_config"));
+        let (text, nested) = match (top.get("text_config"), vlm_text) {
+            (Some(Value::Object(t)), _) => (t.clone(), true),
+            (Some(_), _) => return err("config.json: text_config is not an object"),
+            (None, Some(Value::Object(t))) => (t.clone(), true),
+            (None, Some(_)) => return err("config.json: vlm_config's text_config is not an object"),
+            (None, None) => (top.clone(), false),
         };
         let s = |m: &Map<String, Value>, k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let arch = top.get("architectures").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str).unwrap_or("").to_string();
@@ -224,12 +229,13 @@ impl ModelConfig {
         Ok(ModelConfig { arch, model_type: s(&top, "model_type"), text_type: s(&text, "model_type"), shared, top, text, nested })
     }
 
-    /// The text model's tensor names' prefix as transformers saves the model: `model.language_model.` under a `text_config`, else `model.`.
+    /// The text model's tensor names' prefix as transformers saves the model: `model.language_model.` under a `text_config`, `vlm.model.language_model.`
+    /// under a policy's `vlm_config` (Alpamayo 2's), else `model.`.
     pub fn prefix(&self) -> &'static str {
-        if self.nested {
-            "model.language_model."
-        } else {
-            "model."
+        match (self.nested, self.top.contains_key("text_config")) {
+            (true, false) => "vlm.model.language_model.",
+            (true, true) => "model.language_model.",
+            (false, _) => "model.",
         }
     }
 
@@ -316,6 +322,8 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         _ if crate::runtime::describe::LAYERS.contains(&m) => Family::Layers,
         // (Intern-S2-Mobius by its text model's type: the Qwen3.5 layout with its routed experts in banks several layers read)
         _ if nested == Some("interns2_mobius_text") => Family::Qwen35,
+        // (MiniCPM-V by its wrapper's model type: its text model the Qwen3.5 layout's, dense or with experts)
+        _ if crate::runtime::describe::MINICPM_V.contains(&m) => Family::Qwen35,
         // (the Qwen3.5 layout, dense or with experts: one family, its loader the one for both, src/dynamic/qwen35.rs)
         _ if matches!(a, "Qwen3_5ForCausalLM" | "Qwen3_5ForConditionalGeneration" | "Qwen3_5MoeForCausalLM" | "Qwen3_5MoeForConditionalGeneration") => {
             Family::Qwen35
