@@ -1379,8 +1379,12 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     // (Kimi-K3's forced call: its opening, written after the template, by where the prompt ends)
     let mut xtml_call: Option<Option<String>> = None;
     if let Some(t) = api.tools.as_ref().filter(|t| !(standalone && t.choice == ToolChoice::None)) {
-        if !(c.mentions("tools") && (c.row().turn.is_some() || c.mentions(c.row().call.open()))) {
+        if !c.mentions("tools") {
             return err("this model's chat template has no tools, or no tool-call format for them: a request with tools cannot be served here");
+        }
+        // (a template with no row of the table, whose markup could not be derived: refused with the reason, not guessed)
+        if let Some(why) = c.tools_refused() {
+            return err(why);
         }
         o.tools = Some(t.list.clone());
         let (choice, opening) = forced_of(c.row(), t, standalone);
@@ -1446,7 +1450,9 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     }
     let kept = wait.then(|| messages.clone());
     let mut text = c.render_json(&Value::Array(messages), &o)?;
-    let mut in_thinking = text.trim_end().ends_with("<think>");
+    // (the row's marks of the thinking: `<think>`, or what a row derived from the template found)
+    let (think_open, think_close) = c.row().split_marks();
+    let mut in_thinking = text.trim_end().ends_with(think_open.as_str());
     if let Some(messages) = kept {
         use crate::reader::ReaderKind;
         let left_open = matches!(ReaderKind::of(c.row(), &text), Some(ReaderKind::Kimi { in_think: true } | ReaderKind::Gemma { in_think: true }));
@@ -1458,7 +1464,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
             } else {
                 close_thinking(&mut o);
                 text = c.render_json(&Value::Array(messages), &o)?;
-                in_thinking = text.trim_end().ends_with("<think>");
+                in_thinking = text.trim_end().ends_with(think_open.as_str());
                 wait = false;
             }
         }
@@ -1466,7 +1472,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     // (a reply that must begin with a call or a JSON object, where the template has no switch for the thinking and opens it, as GLM-5.3-Flash's: closed
     // empty, as the template writes a turn without reasoning)
     if in_thinking && (!prefix.is_empty() || (grammar_reply && !wait)) && xtml_call.is_none() {
-        text.push_str("</think>");
+        text.push_str(&think_close);
         in_thinking = false;
     }
     if let Some(name) = xtml_call {
@@ -1758,6 +1764,7 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         tools: tools_cfg,
         lead: if reading.is_none() { pr.prefix.clone() } else { String::new() },
         reader: reader_kind,
+        marks: sh.chat.as_ref().map(|c| c.row().split_marks()),
     };
     let reply = Reply {
         params: Params { thinking: thinking_of(sh, chat, &pr, &r), ..r.params.clone() },
@@ -1929,6 +1936,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 tools: tools_cfg,
                 lead,
                 reader: reader_kind,
+                marks: sh.chat.as_ref().map(|c| c.row().split_marks()),
             };
             for i in 0..api.n {
                 let idx = pi * api.n + i;
@@ -2741,8 +2749,9 @@ pub const API: &str = "glyd-serve/1";
 /// The version of /v1/glyd/info's answer within `API` (`info_version`): raised when the answer gains fields, which breaks no client of the fields before. 2: the
 /// fingerprint, the chat template, the capabilities, the modalities, the defaults, the tool calls' reader and the forms of a reply (an answer without the key is 1). 3: the
 /// operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), `operator` among the template's sources, and the
-/// default budget of a reply's thinking (`defaults.reasoning_budget`). 4: the order the samplers run in (`defaults.samplers`).
-pub const INFO_VERSION: usize = 4;
+/// default budget of a reply's thinking (`defaults.reasoning_budget`). 4: the order the samplers run in (`defaults.samplers`). 5: whose row reads the tool calls
+/// (`tool_calls.row`: the table's or one derived from the template) and why a request with tools is refused (`tool_calls.refused`).
+pub const INFO_VERSION: usize = 5;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -2764,9 +2773,10 @@ fn takes_system(c: &Chat) -> bool {
     c.render(&messages, true, None).is_ok_and(|t| t.contains(MARK))
 }
 
-/// The reader of the model's tool calls by the markup its template writes (docs/serve-api.md, "Tool calls and thinking by family"): its row's name, None where the template has no tools.
+/// The reader of the model's tool calls by the markup its template writes (docs/serve-api.md, "Tool calls and thinking by family"): its row's name, None where the template has no tools
+/// or its calls are refused (no row of the table fits, and none could be derived from it).
 fn call_reader(c: &Chat) -> Option<&str> {
-    c.mentions("tools").then(|| c.row().name.as_str())
+    (c.mentions("tools") && c.tools_refused().is_none()).then(|| c.row().name.as_str())
 }
 
 /// The choice of a request's tools as the server makes it (where it runs alone, a call required of one tool is a call of that tool: else the model may name one it was not
@@ -2835,7 +2845,22 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                 ("reasoning_budget", sh.operator.reasoning_budget.map_or(Value::Null, |b| Value::from(b as u64))),
             ]),
         ),
-        ("tool_calls", obj(vec![("reader", reader.map_or(Value::Null, Value::from)), ("forced", forced.map_or(Value::Null, Value::from))])),
+        (
+            "tool_calls",
+            obj(vec![
+                ("reader", reader.map_or(Value::Null, Value::from)),
+                ("forced", forced.map_or(Value::Null, Value::from)),
+                // (whose row reads the calls: the table's, or one derived from the template; and why a request with tools is refused, where it is)
+                (
+                    "row",
+                    sh.chat
+                        .as_ref()
+                        .filter(|c| call_reader(c).is_some())
+                        .map_or(Value::Null, |c| Value::from(if c.row().derived { "derived" } else { "written" })),
+                ),
+                ("refused", sh.chat.as_ref().filter(|c| c.mentions("tools")).and_then(|c| c.tools_refused()).map_or(Value::Null, Value::from)),
+            ]),
+        ),
         ("reply_forms", names(REPLY_FORMS.into_iter())),
     ]
 }
@@ -7094,6 +7119,7 @@ pub(crate) mod tests {
         );
         assert_eq!((at(defaults, &["thinking"]), f64_of(at(defaults, &["repetition_penalty"]))), (&Value::Null, 1.0));
         assert_eq!((at(&d, &["tool_calls", "reader"]).as_str(), at(&d, &["tool_calls", "forced"]).as_str()), (Some("hermes"), Some("grammar")));
+        assert_eq!((at(&d, &["tool_calls", "row"]).as_str(), at(&d, &["tool_calls", "refused"])), (Some("written"), &Value::Null));
         assert!(strs(at(&d, &["reply_forms"])).contains(&"json_schema") && strs(at(&d, &["reply_forms"])).contains(&"regex"));
         // a client's own render of the template the info gave is the server's rendered prompt
         let messages = [crate::chat::Message::new("system", "Be brief."), crate::chat::Message::new("user", "Name a color.")];
@@ -7145,9 +7171,13 @@ pub(crate) mod tests {
             (at(caps, &["supports_tools"]), at(caps, &["supports_tool_calls"]), at(caps, &["supports_system_role"])),
             (&Value::Bool(false), &Value::Bool(false), &Value::Bool(false))
         );
-        // tools and no thinking, thinking and no tools: each says its own
+        // tools and no thinking, thinking and no tools: each says its own (the tools' template writes its calls as `<call>` and a JSON object, a markup it has no row for, so
+        // its row is derived from it)
         for (template, want) in [
-            ("{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}", vec!["completion", "tools"]),
+            (
+                "{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}{{ m.content }}{% for c in m.tool_calls or [] %}<call>{{ c.function | tojson }}</call>{% endfor %}{% endfor %}",
+                vec!["completion", "tools"],
+            ),
             ("{% for m in messages %}{{ m.content }}{% endfor %}{% if enable_thinking %}<think>{% endif %}", vec!["completion", "thinking"]),
         ] {
             let addr = serve_described(Some(template));
@@ -7156,7 +7186,19 @@ pub(crate) mod tests {
             assert_eq!(strs(at(&post_k(addr, "/api/show", r#"{"model":"fake"}"#), &["capabilities"])), want);
             let t = at(&d, &["chat_template"]);
             assert_eq!((at(t, &["tools"]), at(t, &["thinking"])), (&Value::Bool(want.contains(&"tools")), &Value::Bool(want.contains(&"thinking"))));
+            if want.contains(&"tools") {
+                assert_eq!((at(&d, &["tool_calls", "reader"]).as_str(), at(&d, &["tool_calls", "row"]).as_str()), (Some("derived"), Some("derived")));
+            }
         }
+        // a template that takes tools and writes no call: no tools, and why, and a request with tools refused with the reason
+        let addr = serve_described(Some("{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}"));
+        let d = whole_get(addr, "/v1/glyd/info");
+        assert_eq!(strs(at(&d, &["capabilities"])), ["completion"]);
+        let why = at(&d, &["tool_calls", "refused"]).as_str().unwrap().to_string();
+        assert!(why.contains("writes no tool call") && at(&d, &["tool_calls", "reader"]) == &Value::Null, "{why}");
+        let (status, r) =
+            ask_k(addr, "/v1/chat/completions", r#"{"messages":[{"role":"user","content":"Hi"}],"tools":[{"type":"function","function":{"name":"f"}}]}"#);
+        assert_eq!((status, at(&json::parse(&r).unwrap(), &["error", "message"]).as_str()), (400, Some(why.as_str())), "{r}");
         // no template: none to say, and no chat ability beyond the plain lines
         let addr = serve_described(None);
         let d = whole_get(addr, "/v1/glyd/info");
@@ -7815,7 +7857,6 @@ pub(crate) mod tests {
     }
 
     /// A POST with the test server's key `k`: the status and the body (a chunked one put together).
-    #[cfg(feature = "dev")]
     fn ask_k(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(

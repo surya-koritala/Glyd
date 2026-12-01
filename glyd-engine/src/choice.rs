@@ -28,6 +28,8 @@ pub struct Cfg {
     pub lead: String,
     /// A family's own markup (Kimi-K3's tags, Gemma 4's), read as the other models' replies are (`reader::Reader`).
     pub reader: Option<crate::reader::ReaderKind>,
+    /// The marks of the thinking the split reads (the row's: `tools::Row::split_marks`); None: `<think>` and `</think>`.
+    pub marks: Option<(String, String)>,
 }
 
 /// How the answer is read for tool calls.
@@ -114,7 +116,10 @@ impl Choice {
         let mut c = Choice {
             stream,
             stops: Stops::new(&cfg.stops).including(cfg.include_stop),
-            split: Splitter::new(cfg.in_thinking),
+            split: match &cfg.marks {
+                Some((open, close)) => Splitter::with_marks(cfg.in_thinking, open, close),
+                None => Splitter::new(cfg.in_thinking),
+            },
             pending: Vec::new(),
             reasoning: String::new(),
             content: cfg.lead.clone(),

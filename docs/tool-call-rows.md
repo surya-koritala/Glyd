@@ -43,3 +43,17 @@ A call has one of three shapes:
 
 A family whose replies are channels, messages or tags around the calls needs a reader as well (`glyd-engine/src/reader.rs`). The reader writes the
 thinking as `<think>` ... `</think>` and passes the calls on in the row's shape.
+
+## Rows derived from a template
+
+A template that no row of the table fits gets a row derived from it (`Chat::derive_row` in `glyd-engine/src/chat.rs`), as llama.cpp works out a
+template's markup. The server renders a conversation with a call in the assistant's turn and the same conversation without it. The difference is the
+call as the template writes it. The probe's function name, its text and integer parameters and their values set apart the marks. The shape follows
+from them: a JSON object between marks; functions of parameters, their values typed by the schema or by a flag that differs between the text and the
+integer; or keys and values. A second call tells whether a block holds one call. The thinking's marks are those around a probe thinking, else the
+mark the generation prompt ends with.
+
+`/v1/glyd/info` says `tool_calls.row: "derived"` for such a row. A template that writes no call the server can read gets no row, and a request with
+tools is refused with the reason. `families::rows_derived_from_the_templates_are_the_written_ones` derives a row from each family's template and holds it
+equal to the written one, or lists the difference: Gemma 4, Muse and Kimi-K3 write their calls inside a markup of their own, which only their readers
+read. The renders are bounded as every render is, and a call of more than 64 KiB is not read.

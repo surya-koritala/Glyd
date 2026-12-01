@@ -546,3 +546,82 @@ fn every_family_token_by_token() {
         }
     }
 }
+
+// ---- rows derived from the templates (#559) ----
+
+/// Each family's template, a row derived from it (`Chat::derive_row`: rendered with a call and without, the difference read for its marks), and the written row of the
+/// table. Where they differ the difference is listed: Gemma 4, Muse and Kimi-K3 write their calls inside a markup of their own (channels, messages to a recipient, tags), which
+/// their readers read; no call block in the text is derived from it, and the derivation says so.
+#[test]
+fn rows_derived_from_the_templates_are_the_written_ones() {
+    let same = |a: &Row, b: &Row| (&a.reasoning, &a.call, &a.sep, &a.gap, a.turn) == (&b.reasoning, &b.call, &b.sep, &b.gap, b.turn);
+    for (family, src) in [("Qwen3.8", QWEN38), ("GLM-5.3", GLM53), ("DeepSeek-V4", crate::chat::DSV4_CHAT)] {
+        let chat = Chat::from_template(src).unwrap();
+        let derived = chat.derive_row().unwrap_or_else(|e| panic!("{family}: {e}"));
+        assert!(derived.derived && !chat.row().derived, "{family}");
+        assert!(same(&derived, chat.row()), "{family}:\n{derived:?}\n{:?}", chat.row());
+    }
+    // (the families with a reader: listed, not derived)
+    for (family, src, why) in [("Gemma 4", GEMMA4, "not in order"), ("Muse", MUSE, "no marks between"), ("Kimi-K3", crate::chat::KIMI_CHAT, "no marks between")]
+    {
+        let chat = Chat::from_template(src).unwrap();
+        let e = chat.derive_row().map(|r| format!("{r:?}")).unwrap_err();
+        assert!(e.contains(why) && chat.row().turn.is_some() && chat.tools_refused().is_none(), "{family}: {e}");
+    }
+}
+
+/// A template no row of the table fits, made up for this test: its calls are `[CALL] {"fn": NAME, "input": ARGS} [/CALL]` and its thinking `<reason>` ... `</reason>`. A row is
+/// derived from it, and the calls of a reply in its markup are read, whole and streamed, token by token, with no code of their own.
+#[test]
+fn a_made_up_template_gets_its_calls_read() {
+    const MADE_UP: &str = "{%- if tools %}TOOLS {{ tools | tojson }}\n{% endif -%}
+{%- for m in messages -%}
+{%- if m.role == 'assistant' -%}BOT: {% if m.reasoning_content %}<reason>{{ m.reasoning_content }}</reason> {% endif %}{{ m.content }}
+{%- for c in m.tool_calls or [] %} [CALL] {\"fn\": {{ c.function.name | tojson }}, \"input\": {{ c.function.arguments | tojson }}} [/CALL]{% endfor %}
+{% else %}{{ m.role | upper }}: {{ m.content }}
+{% endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt %}BOT: <reason>{% endif -%}";
+    let chat = Chat::from_template(MADE_UP).unwrap();
+    let row = chat.row();
+    assert!(row.derived && chat.tools_refused().is_none(), "{row:?} {:?}", chat.tools_refused());
+    assert_eq!(row.call, tools::Shape::Json { open: "[CALL]".into(), close: "[/CALL]".into(), name: "fn".into(), args: "input".into() });
+    assert_eq!(row.reasoning, Some(("<reason>".into(), "</reason>".into())));
+    let reply = format!("{THOUGHT}</reason> Let me plan. [CALL] {{\"fn\": \"plan_trip\", \"input\": {ARGS}}} [/CALL]");
+    for stream in [true, false] {
+        for n in [1, 4, 1000] {
+            use crate::choice::{Cfg, Choice, ToolsCfg};
+            let chars: Vec<char> = reply.chars().collect();
+            let pieces: Vec<String> = chars.chunks(n).map(|c| c.iter().collect()).collect();
+            let mut words: Vec<&str> = Vec::new();
+            for p in &pieces {
+                if !words.contains(&p.as_str()) {
+                    words.push(p);
+                }
+            }
+            let tok = crate::tok::tests::toy(&words);
+            let t = ToolsCfg { choice: tools::ToolChoice::Auto, parallel: true, row: row.clone(), list: tools(), prefix: String::new(), stream };
+            let mut c = Choice::new(Cfg { chat: true, in_thinking: true, tools: Some(t), marks: Some(row.split_marks()), ..Cfg::default() });
+            let mut calls: Vec<Call> = Vec::new();
+            let mut take = |d: crate::choice::Delta| {
+                for e in d.calls {
+                    match e {
+                        ToolEv::Start { name, .. } => calls.push(Call { name, arguments: String::new() }),
+                        ToolEv::Args { index, args } => calls[index].arguments.push_str(&args),
+                        ToolEv::Content(_) => {}
+                    }
+                }
+            };
+            for p in &pieces {
+                take(c.token(&tok, words.iter().position(|w| w == p).unwrap() as u32 + 1).unwrap());
+            }
+            let (d, done) = c.end(&tok, crate::sched::Finish::Stop).unwrap();
+            take(d);
+            let calls = if stream { calls } else { done.calls.clone() };
+            assert_eq!((c.reasoning.trim(), done.finish_reason, calls.len()), (THOUGHT, "tool_calls", 1), "stream {stream}, pieces of {n}");
+            assert_eq!(calls[0].name, "plan_trip");
+            same_json(&calls[0].arguments, ARGS);
+            assert_eq!(done.content.as_deref().map(str::trim), Some("Let me plan."), "stream {stream}, pieces of {n}");
+        }
+    }
+}

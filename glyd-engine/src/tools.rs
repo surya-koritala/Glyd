@@ -202,9 +202,10 @@ impl Row {
         ]
     }
 
-    /// The row of a chat template: Kimi-K3's and Gemma 4's markup are read by their readers, which write their calls as hermes ones; else the first row of the table whose
-    /// marks the template names, else hermes. With the marks of the family's thinking (`reasoning_of`).
-    pub fn of(template: &Chat) -> Row {
+    /// The row of a chat template, and why its tool calls are refused where they are: Kimi-K3's and Gemma 4's markup are read by their readers, which write their calls as
+    /// hermes ones; else the first row of the table whose marks the template names; else, for a template that takes tools, the row derived from it (`Chat::derive_row`), or
+    /// none, the reason said; else hermes. With the marks of the family's thinking (`reasoning_of`, or those the derivation found).
+    pub fn of(template: &Chat) -> (Row, Option<String>) {
         let turn = if template.is_xtml() {
             Some(Turn::Kimi)
         } else if template.is_gemma() {
@@ -214,9 +215,17 @@ impl Row {
         } else {
             None
         };
-        let mut row = match turn {
-            Some(Turn::Kimi | Turn::Gemma) => Row::hermes(),
-            _ => Row::table().into_iter().find(|(marks, _)| marks.iter().all(|m| template.mentions(m))).map_or_else(Row::hermes, |(_, r)| r),
+        let written = match turn {
+            Some(Turn::Kimi | Turn::Gemma) => Some(Row::hermes()),
+            _ => Row::table().into_iter().find(|(marks, _)| marks.iter().all(|m| template.mentions(m))).map(|(_, r)| r),
+        };
+        let (mut row, refused) = match written {
+            Some(r) => (r, None),
+            None if template.mentions("tools") => match template.derive_row() {
+                Ok(r) => (r, None),
+                Err(why) => (Row::hermes(), Some(why)),
+            },
+            None => (Row::hermes(), None),
         };
         match turn {
             Some(Turn::Kimi) => row.name = s("xtml"),
@@ -224,8 +233,10 @@ impl Row {
             _ => {}
         }
         row.turn = turn;
-        row.reasoning = reasoning_of(template, turn);
-        row
+        if !row.derived || row.reasoning.is_none() {
+            row.reasoning = reasoning_of(template, turn);
+        }
+        (row, refused)
     }
 
     /// What the prompt gets after the generation prompt where the reply must be a call: the block's opening and, for a named function, the call's name and where its
@@ -1243,7 +1254,7 @@ pub(crate) mod tests {
     /// for Qwen3's, which writes `<function-name>` and a JSON object.
     #[test]
     fn the_format_is_the_templates() {
-        let of = |src: &str| Row::of(&Chat::from_template(src).unwrap()).call;
+        let of = |src: &str| Row::of(&Chat::from_template(src).unwrap()).0.call;
         assert_eq!(of(include_str!("../tests/fixtures/chat_qwen35_tools.jinja")), Row::xml().call);
         assert_eq!(of(include_str!("../tests/fixtures/chat_nemotron3_tools.jinja")), Row::xml().call);
         let qwen3 = v(include_str!("../tests/fixtures/chat_qwen3.json"));
@@ -1661,7 +1672,7 @@ pub(crate) mod tests {
 
     #[test]
     fn dsml_calls_read_from_a_whole_reply() {
-        assert_eq!(Row::of(&Chat::from_template(crate::chat::DSV4_CHAT).unwrap()).call, Row::dsml().call);
+        assert_eq!(Row::of(&Chat::from_template(crate::chat::DSV4_CHAT).unwrap()).0.call, Row::dsml().call);
         let want = vec![
             call("lookup", r#"{"word": "glyph", "limit": 2}"#),
             call("lookup", r#"{"opts": {"deep": true, "tags": ["a"]}, "n": "not json"}"#),
@@ -1754,6 +1765,6 @@ pub(crate) mod tests {
         assert_eq!(Row::glm().forced(&ToolChoice::Required).as_deref(), Some("<tool_call>"));
         assert_eq!(Row::glm().forced(&ToolChoice::Named("lookup".into())).as_deref(), Some("<tool_call>lookup"));
         let t = Chat::from_template("{% if tools %}<tool_call>{name}<arg_key>{key}</arg_key><arg_value>{value}</arg_value></tool_call>{% endif %}").unwrap();
-        assert_eq!(Row::of(&t).call, Row::glm().call);
+        assert_eq!(Row::of(&t).0.call, Row::glm().call);
     }
 }

@@ -18,8 +18,8 @@ pub struct Chat {
     tokens: Vec<(&'static str, String)>,
     /// Whose the template is (`origin`).
     origin: &'static str,
-    /// The row of the table of tool-call and reasoning parsers its markup is read by (`row`), made once.
-    row: std::sync::OnceLock<crate::tools::Row>,
+    /// The row of the table of tool-call and reasoning parsers its markup is read by, and why its tool calls are refused where they are (`row`), made once.
+    row: std::sync::OnceLock<(crate::tools::Row, Option<String>)>,
 }
 
 /// One turn of a conversation: its role (system, user, assistant) and its text.
@@ -541,7 +541,12 @@ impl Chat {
 
     /// The row of the table of tool-call and reasoning parsers that reads the model's replies (`tools::Row::of`), made the first time it is asked for.
     pub fn row(&self) -> &crate::tools::Row {
-        self.row.get_or_init(|| crate::tools::Row::of(self))
+        &self.row.get_or_init(|| crate::tools::Row::of(self)).0
+    }
+
+    /// Why a request with tools is refused for this template (it writes no call the server can read: `tools::Row::of`), None where its calls are read.
+    pub fn tools_refused(&self) -> Option<&str> {
+        self.row.get_or_init(|| crate::tools::Row::of(self)).1.as_deref()
     }
 
     /// Whether the template writes Kimi-K3's tag format (its replies are read through `xtml::Xtml`).
@@ -621,6 +626,294 @@ impl Chat {
             ctx.insert(k.clone(), to_value(v));
         }
         self.env.get_template("chat")?.render(Value::from(ctx))
+    }
+}
+
+// ---- a row of the table of tool-call and reasoning parsers, derived from the template (#559) ----
+
+/// The probe the template is rendered with: a function's name, a text parameter and its value, an integer parameter and its value, a thinking.
+const PROBE_FN: &str = "glyd_probe_fn";
+const PROBE_TEXT: (&str, &str) = ("glyd_probe_text", "glyd_probe_value");
+const PROBE_COUNT: (&str, i64) = ("glyd_probe_count", 7311);
+const PROBE_THOUGHT: &str = "glyd_probe_thought";
+
+/// The most text a call of the probe may be in a template's render: a template that writes more is not read.
+const PROBE_MAX: usize = 1 << 16;
+
+/// Where a mark may begin or end: the text before `i` ends one (white space, or a closing `>`, `]`, `}`), or the text at `i` begins one (`<`, `[`).
+fn at_edge(t: &str, i: usize) -> bool {
+    i == 0 || i >= t.len() || t[..i].ends_with(|c: char| c.is_whitespace() || ">]}".contains(c)) || t[i..].starts_with(['<', '['])
+}
+
+/// The text of `with` that `without` does not have: between their longest common start and end, both moved out to where a mark may begin or end.
+fn difference<'a>(with: &'a str, without: &str) -> &'a str {
+    let mut a = with.bytes().zip(without.bytes()).take_while(|(x, y)| x == y).count();
+    while a > 0 && !(with.is_char_boundary(a) && at_edge(with, a)) {
+        a -= 1;
+    }
+    let most = with.len().min(without.len()) - a;
+    let mut b = with.len() - with.bytes().rev().zip(without.bytes().rev()).take(most).take_while(|(x, y)| x == y).count();
+    while b < with.len() && !(with.is_char_boundary(b) && at_edge(with, b)) {
+        b += 1;
+    }
+    &with[a..b.max(a)]
+}
+
+/// The longest end `a` and `b` share, from where a mark may begin: at its last `<` or `[`, else after its last white space.
+fn shared_mark(a: &str, b: &str) -> String {
+    let mut k = a.len() - a.bytes().rev().zip(b.bytes().rev()).take_while(|(x, y)| x == y).count();
+    while !a.is_char_boundary(k) {
+        k += 1;
+    }
+    let end = &a[k..];
+    match (end.rfind(['<', '[']), end.rfind(char::is_whitespace)) {
+        (Some(i), _) => end[i..].to_string(),
+        (None, Some(i)) => end[i + end[i..].chars().next().map_or(1, char::len_utf8)..].to_string(),
+        (None, None) => end.to_string(),
+    }
+}
+
+/// The marks of a text: split at white space between marks (after a `>`, `]` or `}`, or before a `<` or `[`), not at white space within one (`<｜DSML｜invoke name="`).
+fn marks(t: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = None;
+    let b = t.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
+            let j = i + b[i..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+            let split = start.is_none() || (i > 0 && b"]>}".contains(&b[i - 1])) || (j < b.len() && b"<[".contains(&b[j]));
+            if split {
+                if let Some(s) = start.take() {
+                    out.push(&t[s..i]);
+                }
+            }
+            i = j;
+            continue;
+        }
+        start.get_or_insert(i);
+        i += 1;
+    }
+    if let Some(s) = start {
+        out.push(&t[s..]);
+    }
+    out
+}
+
+/// Two texts' common start and end, each up to where a word does not run on (`attr="` and `">` of `attr="true">` and `attr="false">`), and what is between in each.
+fn flag_of(a: &str, b: &str) -> Option<(String, String, String, String)> {
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut p = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    while p > 0 && word(a.as_bytes()[p - 1]) {
+        p -= 1;
+    }
+    let mut q = a.bytes().rev().zip(b.bytes().rev()).take_while(|(x, y)| x == y).count().min(a.len() - p).min(b.len() - p);
+    while q > 0 && word(a.as_bytes()[a.len() - q]) {
+        q -= 1;
+    }
+    if ![a.is_char_boundary(p), a.is_char_boundary(a.len() - q), b.is_char_boundary(p), b.is_char_boundary(b.len() - q)].iter().all(|&x| x) {
+        return None;
+    }
+    let (ma, mb) = (&a[p..a.len() - q], &b[p..b.len() - q]);
+    (!ma.is_empty() && !mb.is_empty()).then(|| (a[..p].to_string(), a[a.len() - q..].to_string(), ma.to_string(), mb.to_string()))
+}
+
+/// The JSON object that holds `name` as a value in `t`: where it begins and ends, the key of the name, and the key of the object of the arguments (which holds `key`).
+fn json_call(t: &str, name: &str, key: &str) -> Option<(usize, usize, String, String)> {
+    let at = t.find(&format!("\"{name}\""))?;
+    // (the nearest few openings before the name: a call's object is one of them, and a text of nothing but openings is not read for long)
+    for start in t[..at].rmatch_indices('{').map(|(i, _)| i).take(8) {
+        let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+        for (j, c) in t[start..].char_indices() {
+            match c {
+                _ if esc => esc = false,
+                '\\' if in_str => esc = true,
+                '"' => in_str = !in_str,
+                '{' | '[' if !in_str => depth += 1,
+                '}' | ']' if !in_str => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                let end = start + j + 1;
+                if let Ok(Json::Object(pairs)) = json::parse(&t[start..end]) {
+                    let name_key = pairs.iter().find(|(_, v)| v.as_str() == Some(name)).map(|(k, _)| k.clone());
+                    let args_key = pairs.iter().find(|(_, v)| v.get(key).is_some()).map(|(k, _)| k.clone());
+                    if let (Some(n), Some(a)) = (name_key, args_key) {
+                        return Some((start, end, n, a));
+                    }
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
+impl Chat {
+    /// The probe conversation: the user's question, the assistant's turn (its calls of the probe function, each with its two parameters, the first's text in `calls`; its
+    /// thinking; its answer), and, where `next`, the user's next question.
+    fn probe(&self, calls: &[&str], thought: Option<&str>, answer: &str, next: bool) -> std::result::Result<String, String> {
+        let call = |i: usize, text: &str| {
+            format!(
+                r#"{{"id":"call_{i}","type":"function","function":{{"name":"{PROBE_FN}","arguments":{{"{}":"{text}","{}":{}}}}}}}"#,
+                PROBE_TEXT.0, PROBE_COUNT.0, PROBE_COUNT.1
+            )
+        };
+        let list: Vec<String> = calls.iter().enumerate().map(|(i, t)| call(i + 1, t)).collect();
+        let mut msgs = vec![r#"{"role":"user","content":"glyd_probe_question"}"#.to_string()];
+        let reasoning = thought.map_or(String::new(), |t| format!(r#","reasoning":"{t}","reasoning_content":"{t}""#));
+        let tool_calls = if list.is_empty() { String::new() } else { format!(r#","tool_calls":[{}]"#, list.join(",")) };
+        msgs.push(format!(r#"{{"role":"assistant","content":"{answer}"{reasoning}{tool_calls}}}"#));
+        // (a turn of the user's after it, the same with a call and without, so that the renders differ in the assistant's turn alone)
+        if next {
+            msgs.push(r#"{"role":"user","content":"glyd_probe_next"}"#.to_string());
+        }
+        let messages = json::parse(&format!("[{}]", msgs.join(","))).map_err(|e| e.to_string())?;
+        let tool = json::parse(&format!(
+            r#"{{"type":"function","function":{{"name":"{PROBE_FN}","description":"A probe.","parameters":{{"type":"object","properties":{{"{}":{{"type":"string"}},"{}":{{"type":"integer"}}}},"required":["{}"]}}}}}}"#,
+            PROBE_TEXT.0, PROBE_COUNT.0, PROBE_TEXT.0
+        ))
+        .map_err(|e| e.to_string())?;
+        let o = Options { tools: Some(vec![tool]), ..Options::new(false) };
+        self.render_json(&messages, &o).map_err(|e| e.to_string())
+    }
+
+    /// A row of the table of tool-call and reasoning parsers made from the template itself, as llama.cpp works out a template's markup: the template is rendered with a call in
+    /// the assistant's turn and without it, and the difference is the call as the template writes it; the probe's name, keys and values in it set apart the call's marks and
+    /// its shape (a JSON object; functions of parameters, their values typed by the tool's schema or by a flag that differs between a text and a number; keys and values), and a
+    /// second call says whether a block holds one call or the reply's calls. The thinking's marks are those around the probe's thinking (else what the generation prompt ends
+    /// with). The error, where nothing can be derived, says why in a sentence. The renders are the template's bounded ones (`TEMPLATE_FUEL`), and a call of more than
+    /// `PROBE_MAX` bytes is not read.
+    pub fn derive_row(&self) -> std::result::Result<crate::tools::Row, String> {
+        use crate::tools::{Row, Shape, Tagged, Typing};
+        let no = |why: &str| Err(format!("this model's chat template {why}, so its tool calls cannot be read: a request with tools cannot be served here"));
+        let with = self.probe(&[PROBE_TEXT.1], None, "", true).map_err(|e| format!("this model's chat template does not render a tool call: {e}"))?;
+        let without = self.probe(&[], None, "", true).map_err(|e| format!("this model's chat template does not render an assistant's turn: {e}"))?;
+        let d = difference(&with, &without);
+        if d.len() > PROBE_MAX {
+            return no("writes a call longer than the server reads");
+        }
+        if !d.contains(PROBE_FN) {
+            return no("writes no tool call in an assistant's turn");
+        }
+        let gap: String = d.chars().take_while(|c| c.is_whitespace()).collect();
+        let t = &d[gap.len()..];
+        let reasoning = self.derive_reasoning();
+        let row = |name: &str, call: Shape, sep: &str| Row {
+            name: name.to_string(),
+            derived: true,
+            reasoning: reasoning.clone(),
+            call,
+            sep: sep.to_string(),
+            gap: gap.clone(),
+            turn: None,
+        };
+        // (a JSON object of the name and the arguments, between marks)
+        if let Some((start, end, name, args)) = json_call(t, PROBE_FN, PROBE_TEXT.0) {
+            let open = t[..start].trim_end();
+            let (sep, close) = (&t[open.len()..start], t[end..].trim());
+            if open.is_empty() || close.is_empty() || marks(open).len() != 1 || marks(close).len() != 1 {
+                return no("writes a call as JSON that is not between marks of its own");
+            }
+            return Ok(row("derived", Shape::Json { open: open.to_string(), close: close.to_string(), name, args }, sep));
+        }
+        // (the probe's words in the call, in order: the name, the text key and value, the count key and value)
+        let count = PROBE_COUNT.1.to_string();
+        let mut at = Vec::new();
+        let mut from = 0;
+        for w in [PROBE_FN, PROBE_TEXT.0, PROBE_TEXT.1, PROBE_COUNT.0, count.as_str()] {
+            let Some(i) = t[from..].find(w) else { return no("writes a call whose name, keys and values are not in order") };
+            at.push((from + i, from + i + w.len()));
+            from += i + w.len();
+        }
+        let piece = |i: usize| &t[at[i - 1].1..at[i].0];
+        let (p0, p1, p2, p3, p4, p5) = (&t[..at[0].0], piece(1), piece(2), piece(3), piece(4), &t[at[4].1..]);
+        let param = shared_mark(p1, p3);
+        let (Some(p1), Some(p3)) = (p1.strip_suffix(param.as_str()), p3.strip_suffix(param.as_str())) else { return no("writes no mark before a parameter") };
+        if param.is_empty() {
+            return no("writes no mark before a parameter");
+        }
+        let value_end = p3.trim();
+        let Some(tail) = p5.trim_start().strip_prefix(value_end) else { return no("ends a call's last value in another way than the others") };
+        let head = marks(p0);
+        match head.as_slice() {
+            // (keys and values: the name follows the block's opening)
+            [open] => {
+                let sep = &p0[open.len()..];
+                let (key_end, value) = match marks(p2).as_slice() {
+                    [k, v] => (k.to_string(), v.to_string()),
+                    [kv] => match kv.find("><") {
+                        Some(i) => (kv[..=i].to_string(), kv[i + 1..].to_string()),
+                        None => return no("writes a key and its value with no marks between"),
+                    },
+                    _ => return no("writes a key and its value with no marks between"),
+                };
+                let close = tail.trim();
+                if close.is_empty() || !p1.trim().is_empty() || p4.trim() != p2.trim() {
+                    return no("writes keys and values in a way the server does not read");
+                }
+                let call = Shape::Pairs { open: open.to_string(), close: close.to_string(), key: param, key_end, value, value_end: value_end.to_string() };
+                Ok(row("derived", call, sep))
+            }
+            // (functions of parameters: the block's opening, then the function's)
+            [.., func] => {
+                let p0 = p0.trim();
+                let open = p0[..p0.len() - func.len()].trim_end();
+                let sep = &p0[open.len()..p0.len() - func.len()];
+                let typing = if p2 == p4 {
+                    Typing::Schema { key_end: p2.trim().to_string(), trim: p2.ends_with('\n') && p3.starts_with('\n') }
+                } else {
+                    let Some((attr, end, text, json)) = flag_of(p2, p4) else { return no("writes a parameter's type in a way the server does not read") };
+                    Typing::Flag { attr, end, json, text }
+                };
+                let ends = marks(tail);
+                let (Some(func_end), Some(close)) = (ends.first(), ends.last()) else { return no("writes no mark that ends a call") };
+                if ends.len() != 2 || matches!(&typing, Typing::Schema { key_end, .. } if key_end.is_empty()) {
+                    return no("writes a call's end in a way the server does not read");
+                }
+                // (a second call: a block of its own, or the same block)
+                let two = self
+                    .probe(&[PROBE_TEXT.1, "glyd_probe_again"], None, "", true)
+                    .map_err(|e| format!("this model's chat template does not render two tool calls: {e}"))?;
+                let one_per_block = difference(&two, &without).matches(open).count() > 1;
+                let call = Shape::Tagged(Tagged {
+                    open: open.to_string(),
+                    close: close.to_string(),
+                    func: func.to_string(),
+                    name_end: p1.trim().to_string(),
+                    func_end: func_end.to_string(),
+                    param,
+                    param_end: value_end.to_string(),
+                    typing,
+                    one_per_block,
+                });
+                Ok(row("derived", call, sep))
+            }
+            [] => no("writes a call with no mark before it"),
+        }
+    }
+
+    /// The marks of the thinking as the template writes them: the mark before the probe's thinking and the one after it in an assistant's turn; else, where the template
+    /// writes no thinking of a turn, the mark the generation prompt ends with and its closing (`<think>`, `</think>`). None where neither is a mark.
+    fn derive_reasoning(&self) -> Option<(String, String)> {
+        let is_mark = |m: &str| m.contains(['<', '[', '|']);
+        if let Ok(t) = self.probe(&[], Some(PROBE_THOUGHT), "glyd_probe_answer", false) {
+            if let Some(i) = t.find(PROBE_THOUGHT) {
+                let open = marks(&t[..i]).last().map(|m| m.to_string());
+                let close = marks(&t[i + PROBE_THOUGHT.len()..]).first().map(|m| m.to_string());
+                if let (Some(o), Some(c)) = (open, close) {
+                    if is_mark(&o) && is_mark(&c) && o != c && !c.contains("glyd_probe") {
+                        return Some((o, c));
+                    }
+                }
+            }
+        }
+        let messages = json::parse(r#"[{"role":"user","content":"glyd_probe_question"}]"#).ok()?;
+        let prompt = self.render_json(&messages, &Options::new(true).thinking(Some(true))).ok()?;
+        let prompt = prompt.trim_end();
+        let name = prompt.strip_suffix('>')?;
+        let name = &name[name.rfind('<')? + 1..];
+        (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| (format!("<{name}>"), format!("</{name}>")))
     }
 }
 

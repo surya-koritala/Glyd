@@ -224,6 +224,9 @@ pub struct Splitter {
     phase: Phase,
     buf: String,
     fresh: bool,
+    /// The marks of the thinking (`<think>`, `</think>`; a row derived from a template may have others: `tools::Row::split_marks`).
+    open: String,
+    close: String,
 }
 
 const OPEN: &str = "<think>";
@@ -232,7 +235,18 @@ const CLOSE: &str = "</think>";
 impl Splitter {
     /// `in_thinking`: the prompt ended inside the thinking (a template that opens `<think>` itself).
     pub fn new(in_thinking: bool) -> Splitter {
-        Splitter { phase: if in_thinking { Phase::Thinking } else { Phase::Start }, buf: String::new(), fresh: in_thinking }
+        Splitter::with_marks(in_thinking, OPEN, CLOSE)
+    }
+
+    /// A splitter of a thinking between `open` and `close`.
+    pub fn with_marks(in_thinking: bool, open: &str, close: &str) -> Splitter {
+        Splitter {
+            phase: if in_thinking { Phase::Thinking } else { Phase::Start },
+            buf: String::new(),
+            fresh: in_thinking,
+            open: open.to_string(),
+            close: close.to_string(),
+        }
     }
 
     /// Whether the reply is inside its thinking now.
@@ -241,7 +255,7 @@ impl Splitter {
     }
 
     fn held_tag(buf: &str, tag: &str) -> usize {
-        (1..tag.len()).rev().find(|&k| buf.ends_with(&tag[..k])).unwrap_or(0)
+        (1..tag.len()).rev().find(|&k| tag.is_char_boundary(k) && buf.ends_with(&tag[..k])).unwrap_or(0)
     }
 
     pub fn feed(&mut self, text: &str) -> Vec<(Part, String)> {
@@ -254,11 +268,11 @@ impl Splitter {
                     if t.is_empty() {
                         break;
                     }
-                    if let Some(rest) = t.strip_prefix(OPEN) {
+                    if let Some(rest) = t.strip_prefix(self.open.as_str()) {
                         self.buf = rest.to_string();
                         self.phase = Phase::Thinking;
                         self.fresh = true;
-                    } else if OPEN.starts_with(t) {
+                    } else if self.open.starts_with(t) {
                         break;
                     } else {
                         self.phase = Phase::Answer;
@@ -273,18 +287,18 @@ impl Splitter {
                         }
                         self.fresh = false;
                     }
-                    if let Some(i) = self.buf.find(CLOSE) {
+                    if let Some(i) = self.buf.find(self.close.as_str()) {
                         let r = self.buf[..i].trim_end_matches(['\n', ' ']).to_string();
                         if !r.is_empty() {
                             out.push((Part::Reasoning, r));
                         }
-                        self.buf = self.buf[i + CLOSE.len()..].to_string();
+                        self.buf = self.buf[i + self.close.len()..].to_string();
                         self.phase = Phase::After;
                         continue;
                     }
                     // what may still be the closing tag, and the whitespace before it (which is not text if it is), is held
                     let body = self.buf.trim_end_matches(['\n', ' ', '\t']);
-                    let tag_at = body.len() - Self::held_tag(body, CLOSE);
+                    let tag_at = body.len() - Self::held_tag(body, &self.close);
                     let cut = body[..tag_at].trim_end_matches(['\n', ' ', '\t']).len();
                     if cut > 0 {
                         out.push((Part::Reasoning, self.buf[..cut].to_string()));
