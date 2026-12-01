@@ -7,7 +7,7 @@
 use super::Libm;
 use super::{act, bf16, dot, norm::norm, rope, softmax, Params};
 use crate::ffi::{err, Result};
-use crate::runtime::kinds::{Attn, AttnRounding, GateFrom, IndexForm, Indexer, Norm, Rope};
+use crate::runtime::kinds::{Attn, AttnRounding, GateFrom, IndexForm, Indexer, L2Clip, Norm, Rope};
 
 /// A sequence's keys and values in one layer, each after its norm and rope, with their positions; with an indexer, each token's indexer key (Ibis's:
 /// raw; the block-max indexer's: normed and rotated at the token's position), and how near the last query's picks were to another (`ffn::margin`).
@@ -198,7 +198,23 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     let r16 = |v: f32| if a.rounding == F32 { v } else { bf16(v) };
     let (rope16, score16, probs16, prescale) =
         (matches!(a.rounding, Eager | Sdpa), a.rounding == Eager, matches!(a.rounding, Flash | Eager), a.rounding == Sdpa);
-    let prod = |role: &str| -> Result<Vec<f32>> { Ok(p.prod(role, h)?.into_iter().map(r16).collect()) };
+    // (keys and values of inputs of their own, Inkling 2's full layers: `h` is the queries', the keys' and the values' normed inputs side by side)
+    let (h, hk, hv) = match a.kv_in {
+        true if h.len() % 3 == 0 && store.is_none() && !a.v_res && !a.k_eq_v => {
+            let w = h.len() / 3;
+            (&h[..w], &h[w..2 * w], &h[2 * w..])
+        }
+        true => return err(format!("attention: keys and values of inputs of their own from {} values, a store or a value residual", h.len())),
+        false => (h, h, h),
+    };
+    if a.kv_dyn && (a.conv.is_none() || store.is_some()) {
+        return err("attention: dynamic convolutions on the keys and values with no convolution of its own, or another block's keys and values");
+    }
+    if a.clip.is_some() && (a.q_norm.is_some() || a.k_norm.is_some() || a.rope.is_some()) {
+        return err("attention: queries and keys clipped to an L2 length beside a q or k norm or a rotary, which the clip takes the place of");
+    }
+    let prod_of = |role: &str, x: &[f32]| -> Result<Vec<f32>> { Ok(p.prod(role, x)?.into_iter().map(r16).collect()) };
+    let prod = |role: &str| prod_of(role, h);
     let raw_q = prod("q")?;
     if a.indexer.as_ref().is_some_and(|ix| ix.rope_style.is_some()) {
         return err("attention: its indexer turns as the attention does: a pairing of its own is a latent attention's indexer's");
@@ -256,12 +272,12 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     if let Some(g) = gate.as_ref().filter(|g| g.len() != if per_head { nh } else { nh * vd }) {
         return err(format!("attention: an output gate of {} values for {nh} heads of {vd} ({:?})", g.len(), a.gate.map(|g| g.from)));
     }
-    let raw_k = if store.is_some() { vec![0.0; nk * hd] } else { prod("k")? };
+    let raw_k = if store.is_some() { vec![0.0; nk * hd] } else { prod_of("k", hk)? };
     let mut v = match x0.filter(|_| a.v_res) {
         // (the value residual: the values' product of the blend of the block's input and the value source)
         Some(x0) => p.prod("v", &value_input(h, x0, p.vec("v_res")?[0], a.rounding != F32))?.into_iter().map(r16).collect(),
         None if a.k_eq_v || store.is_some() => raw_k.clone(),
-        None => prod("v")?,
+        None => prod_of("v", hv)?,
     };
     let mut k = raw_k;
     if q.len() != nh * hd || k.len() != nk * hd || v.len() != nk * vd {
@@ -273,13 +289,32 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         if store.is_some() || a.k_eq_v || a.v_res {
             return err("attention: a short convolution on keys and values of their own products (not another block's, the keys', or a value residual's)");
         }
-        k = super::short_conv::residual_step(cv, p.vec("k_conv")?, &mut c.kconv, &k)?.into_iter().map(r16).collect();
-        v = super::short_conv::residual_step(cv, p.vec("v_conv")?, &mut c.vconv, &v)?.into_iter().map(r16).collect();
+        if a.kv_dyn {
+            // (Inkling 2's full layers: each token's own taps, a product of the keys' (the values') input, beside the static ones; f32, then rounded)
+            let (dk, dv) = (prod_of("k_dconv_proj", hk)?, prod_of("v_dconv_proj", hv)?);
+            k = super::short_conv::dynamic_step(cv, p.vec("k_dconv")?, &dk, nk, &mut c.kconv, &k)?.into_iter().map(r16).collect();
+            v = super::short_conv::dynamic_step(cv, p.vec("v_dconv")?, &dv, nk, &mut c.vconv, &v)?.into_iter().map(r16).collect();
+        } else {
+            k = super::short_conv::residual_step(cv, p.vec("k_conv")?, &mut c.kconv, &k)?.into_iter().map(r16).collect();
+            v = super::short_conv::residual_step(cv, p.vec("v_conv")?, &mut c.vconv, &v)?.into_iter().map(r16).collect();
+        }
     }
-    // (relative-position logits, Inkling's: the token's own product of the block's input, `dim` values a head, rounded as a product is; the bank by distance)
+    // (relative-position logits, Inkling's: the token's own product of the block's input, `dim` values a head, rounded as a product is; the bank by distance.
+    // Inkling 2's: each head's states times their scale and clipped to an L2 length, in f32, then rounded as the product is)
     let rel = match &a.rel {
         Some(r) => {
-            let (s, table) = (prod("rel")?, p.vec("rel_table")?);
+            let (mut s, table) = (prod("rel")?, p.vec("rel_table")?);
+            if let Some(cl) = &a.clip {
+                let sc = p.vec("rel_scale")?;
+                if sc.len() != s.len() {
+                    return err(format!("attention: a relative states' scale of {} values for {} states", sc.len(), s.len()));
+                }
+                for (head, w) in s.chunks_mut(r.dim.max(1)).zip(sc.chunks(r.dim.max(1))) {
+                    head.iter_mut().zip(w).for_each(|(x, &w)| *x *= w);
+                    L2Clip::clip(head, cl.rel);
+                    head.iter_mut().for_each(|x| *x = r16(*x));
+                }
+            }
             if s.len() != nh * r.dim || table.len() != r.dim * r.extent {
                 return err(format!(
                     "attention: relative logits of {} values and a bank of {} for {nh} heads of {} over {} distances",
@@ -317,6 +352,18 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     };
     let scale = if prescale { 1.0 } else { a.scale };
     prep(&mut q, &a.q_norm, "q_norm", hd, true, if prescale { a.scale } else { 1.0 });
+    // (Inkling 2's clips: each query head times its scale, then clipped to an L2 length, in f32, rounded where the attention rounds; the keys below)
+    if let Some(cl) = &a.clip {
+        let sc = p.vec("q_scale")?;
+        if sc.len() != q.len() {
+            return err(format!("attention: a query scale of {} values for {} query values", sc.len(), q.len()));
+        }
+        for (head, w) in q.chunks_mut(hd).zip(sc.chunks(hd)) {
+            head.iter_mut().zip(w).for_each(|(x, &w)| *x *= w);
+            L2Clip::clip(head, cl.qk);
+            head.iter_mut().for_each(|x| *x = r16(*x));
+        }
+    }
     // (the queries' scale by position, after their norm and rotary: (1 + (pos + 1) / base)^power as the release computes it, exp(power log1p(.)) in f32)
     if let Some((base, power)) = a.q_pos_scale {
         let f = (power * ((pos + 1) as f32 / base).lln_1p()).lexp();
@@ -341,6 +388,12 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     }
     if store.is_none() {
         prep(&mut k, &a.k_norm, "k_norm", hd, true, 1.0);
+        if let Some(cl) = &a.clip {
+            for head in k.chunks_mut(hd) {
+                L2Clip::clip(head, cl.qk);
+                head.iter_mut().for_each(|x| *x = r16(*x));
+            }
+        }
         prep(&mut v, &a.v_norm, "v_norm", vd, false, 1.0);
         // (the values' factor, on the values the cache holds)
         if a.v_scale != 1.0 {
@@ -443,7 +496,12 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         }
         (None, None) => (vec![seen], f32::INFINITY),
     };
-    let sinks = if a.sinks { Some(p.vec("sinks")?) } else { None };
+    // (a learned logit a head, or Inkling 2's: each token's own product of the queries' input, rounded as a product is)
+    let own_sinks = if a.token_sinks { Some(prod("sink_proj")?) } else { None };
+    if own_sinks.as_ref().is_some_and(|z| z.len() != nh) || (a.token_sinks && a.sinks) {
+        return err(format!("attention: a sink a token of {:?} values for {nh} heads, beside a learned one {}", own_sinks.as_ref().map(Vec::len), a.sinks));
+    }
+    let sinks = if a.sinks { Some(p.vec("sinks")?) } else { own_sinks.as_deref() };
     // (eager: the score the bf16 of the product, then of its scale, then of the cap)
     let r_score = |v: f32| if score16 { bf16(v) } else { v };
     let r_prob = |v: f32| if probs16 { bf16(v) } else { v };
@@ -559,6 +617,10 @@ mod tests {
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let mut p = Params::new();
         let bfv = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<_>>();
@@ -1020,7 +1082,7 @@ mod tests {
         (a.rope, a.v_norm) = (None, None);
         let plain = run(&a, &p, hidden, tokens);
         // (the convolutions: no taps, then the current token's tap alone at 1)
-        let conv = Attn { conv: Some(ConvRes { taps: 3 }), ..a.clone() };
+        let conv = Attn { conv: Some(ConvRes::plain(3)), ..a.clone() };
         let taps = |w: [f32; 3], n: usize| (0..n).flat_map(|_| w).collect::<Vec<f32>>();
         for (role, n) in [("k_conv", nk * hd), ("v_conv", nk * hd), ("o_conv", hidden)] {
             p.put(role, &[n, 3], taps([0.0, 0.0, 0.0], n));
@@ -1058,6 +1120,85 @@ mod tests {
         assert!(rel(&got[(tokens - 1) * hidden..], &last) < 1e-5);
         assert!(!format!("{a:?}").contains("rel") && format!("{t:?}").ends_with("log_scale: (0.5, 3.0) }"));
         assert!(format!("{conv:?}").ends_with("conv: ConvRes { taps: 3 } }") && format!("{r:?}").ends_with("rel: RelPos { dim: 2, extent: 3 } }"));
+    }
+
+    /// Inkling 2's options by hand, each on an attention of no norms and no rotary. The L2 clip (`L2Clip::clip`): [3, 4] clipped at 2.5 is [1.5, 2] (its
+    /// length 5, times 2.5 / (5 + 1e-6)), [0.3, 0.4] is left as it is. On the attention (`Attn::clip`): a threshold past every length with the queries'
+    /// scale at 2 is the attention of twice the scores' factor; a threshold below every length makes each query and key head its L2 norm times the
+    /// threshold t, the attention of L2-normed queries and keys whose scores are times t^2; the relative states so too (a threshold past them, their scale
+    /// 1: the plain relative logits, bit for bit). A sink a token (`Attn::token_sinks`): the product of each token's input, which a learned sink of the
+    /// same values gives step by step, bit for bit (zeros: the learned sinks of zeros). Keys and values of inputs of their own (`Attn::kv_in`): the
+    /// attention of the three inputs side by side whose products read their own third (zeros elsewhere in their rows), bit for bit. Each is said in the
+    /// description only where set.
+    #[test]
+    fn inkling2s_attention_options_by_hand() {
+        use crate::runtime::kinds::{NormKind, NormWeight, RelPos};
+        let mut v = [3.0f32, 4.0];
+        L2Clip::clip(&mut v, 2.5);
+        assert_eq!(v, [3.0 * (2.5 / (5.0 + 1e-6)), 4.0 * (2.5 / (5.0 + 1e-6))]);
+        let mut short = [0.3f32, 0.4];
+        L2Clip::clip(&mut short, 2.5);
+        assert_eq!(short, [0.3, 0.4]);
+        let (hidden, tokens, nh, nk, hd) = (32, 6, 2, 1, 64);
+        let (mut a, mut p) = layer(nh, nk, hd, hidden);
+        (a.rope, a.q_norm, a.k_norm, a.v_norm) = (None, None, None, None);
+        let plain = run(&a, &p, hidden, tokens);
+        // (a threshold past every length, the queries' scale 2: twice the scores' factor)
+        let far = Attn { clip: Some(L2Clip { qk: 1e9, rel: 1e9 }), ..a.clone() };
+        p.put("q_scale", &[nh, hd], vec![2.0; nh * hd]);
+        assert!(rel(&run(&far, &p, hidden, tokens), &run(&Attn { scale: 2.0 * a.scale, ..a.clone() }, &p, hidden, tokens)) < 1e-6);
+        // (below every length: L2-normed queries and keys, the scores times t^2)
+        p.put("q_scale", &[nh, hd], vec![1.0; nh * hd]);
+        let t = 0.1;
+        let near = Attn { clip: Some(L2Clip { qk: t, rel: 1e9 }), ..a.clone() };
+        let l2 = Norm { kind: NormKind::L2, weight: NormWeight::None, eps: 0.0, rounding: crate::runtime::kinds::Rounding::F32 };
+        let normed = Attn { q_norm: Some(l2), k_norm: Some(l2), scale: a.scale * t * t, ..a.clone() };
+        assert!(rel(&run(&near, &p, hidden, tokens), &run(&normed, &p, hidden, tokens)) < 1e-4);
+        // (the relative states: past their threshold at a scale of 1, the plain relative logits)
+        let r = Attn { rel: Some(RelPos { dim: 2, extent: 3 }), ..a.clone() };
+        p.put("rel", &[nh * 2, hidden], fill("attn.rel", nh * 2 * hidden, -0.5, 0.5));
+        p.put("rel_table", &[2, 3], fill("attn.rel_table", 6, -1.0, 1.0));
+        p.put("rel_scale", &[nh, 2], vec![1.0; nh * 2]);
+        let with_rel = run(&r, &p, hidden, tokens);
+        assert_ne!(with_rel, plain);
+        assert_eq!(run(&Attn { clip: Some(L2Clip { qk: 1e9, rel: 1e9 }), ..r.clone() }, &p, hidden, tokens), with_rel);
+        assert_ne!(run(&Attn { clip: Some(L2Clip { qk: 1e9, rel: 1e-3 }), ..r.clone() }, &p, hidden, tokens), with_rel, "a small threshold moves the bias");
+        // (a sink a token: step by step, the learned sinks of the token's product)
+        let own = Attn { token_sinks: true, ..a.clone() };
+        p.put("sink_proj", &[nh, hidden], vec![0.0; nh * hidden]);
+        p.put("sinks", &[nh], vec![0.0; nh]);
+        assert_eq!(run(&own, &p, hidden, tokens), run(&Attn { sinks: true, ..a.clone() }, &p, hidden, tokens), "zeros: the learned sinks of zeros");
+        p.put("sink_proj", &[nh, hidden], fill("attn.sink_proj", nh * hidden, -1.0, 1.0));
+        let x = fill("attn.input", tokens * hidden, -1.0, 1.0);
+        let (mut c1, mut c2, mut learned) = (KvCache::default(), KvCache::default(), p.clone());
+        for i in 0..tokens {
+            let h = &x[i * hidden..][..hidden];
+            learned.put("sinks", &[nh], p.prod("sink_proj", h).unwrap());
+            let want = step(&Attn { sinks: true, ..a.clone() }, &learned, &mut c2, h, i as u32).unwrap();
+            assert_eq!(step(&own, &p, &mut c1, h, i as u32).unwrap(), want, "token {i}");
+        }
+        // (keys and values of their own inputs: the three side by side, each product reading its own third)
+        let three = Attn { kv_in: true, ..a.clone() };
+        let x3 = fill("attn.three", tokens * 3 * hidden, -1.0, 1.0);
+        let mut wide = Params::new();
+        for (role, rows, third) in [("q", nh * hd, 0), ("k", nk * hd, 1), ("v", nk * hd, 2)] {
+            let w = p.vec(role).unwrap();
+            let mut m = vec![0.0; rows * 3 * hidden];
+            for r in 0..rows {
+                m[r * 3 * hidden + third * hidden..][..hidden].copy_from_slice(&w[r * hidden..][..hidden]);
+            }
+            wide.put(role, &[rows, 3 * hidden], m);
+        }
+        wide.put("o", &[hidden, nh * hd], p.vec("o").unwrap().to_vec());
+        let (mut c1, mut c2) = (KvCache::default(), KvCache::default());
+        for i in 0..tokens {
+            let h = &x3[i * 3 * hidden..][..3 * hidden];
+            assert_eq!(step(&three, &p, &mut c1, h, i as u32).unwrap(), step(&a, &wide, &mut c2, h, i as u32).unwrap(), "token {i}");
+        }
+        assert!(step(&three, &p, &mut KvCache::default(), &x3[..hidden], 0).is_err(), "one input where three are read");
+        assert!(!format!("{a:?}").contains("clip") && !format!("{a:?}").contains("kv_in") && !format!("{a:?}").contains("token_sinks"));
+        assert!(format!("{near:?}").ends_with("clip: L2Clip { qk: 0.1, rel: 1000000000.0 } }"));
+        assert!(format!("{own:?}").ends_with("token_sinks: true }") && format!("{three:?}").ends_with("kv_in: true }"));
     }
 
     /// A gate of one value a head (`GateFrom::Head`, LFM's): each head's output times sigmoid of the head's row of `g` on the layer's input. It moves the

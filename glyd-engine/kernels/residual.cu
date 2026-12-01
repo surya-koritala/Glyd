@@ -427,6 +427,8 @@ extern "C" __global__ void __launch_bounds__(256) rmsnorm_in(const bf16* x, cons
 // t's eight-value chunks t and t + 512 (16-byte loads), the sources read four at a time with every source's sums in registers, each sum a warp's butterfly
 // and then the warps' in order. One kernel where four ran before (the add, the mix on one SM reading a source at a time, the push, the norm): a launch
 // and a pass over the rows in place of four. D a multiple of 8, up to 8,192.
+// With `normed` (Inkling 2's block attention residuals, `DepthMixP::normed`; 0: Kimi-K3's form above): each score times 1 / sqrt(D) as well, and where there is a
+// source (nb > 0) each source and the partial sum weighed normed, its value times its RMS's factor (the same eps) in the mix; with none the mix is the partial sum.
 #define DM_SOURCES 16  // a depth mix's sources at most (Kimi-K3: 9)
 #define DM_T 512
 #define DM_CH 2
@@ -450,7 +452,7 @@ __device__ __forceinline__ void dm_store(bf16* r, int t, int D, int j, const flo
     *(uint4*)(r + c) = q;
 }
 extern "C" __global__ void __launch_bounds__(DM_T) depth_mix(const bf16* blk, long long rs, int nb, bf16* x, const bf16* o, const bf16* wn, const bf16* wp, bf16* push, const bf16* w, bf16* y, int ys, int D, float eps,
-                                                              int plus1) {
+                                                              int plus1, int normed) {
     const size_t i = blockIdx.x;
     const int tid = threadIdx.x, wi = tid >> 5, lane = tid & 31;
     __shared__ float red[DM_T / 32][2 * DM_SOURCES];
@@ -525,14 +527,19 @@ extern "C" __global__ void __launch_bounds__(DM_T) depth_mix(const bf16* blk, lo
     }
     __syncthreads();
     float a[DM_SOURCES], m = -INFINITY, z = 0.f;
+    const float sc = normed ? rsqrtf((float)D) : 1.f;
 #pragma unroll
     for (int s = 0; s < DM_SOURCES; s++)
-        if (s <= nb) m = fmaxf(m, tot[2 * s] * rsqrtf(tot[2 * s + 1] / D + eps));
+        if (s <= nb) m = fmaxf(m, tot[2 * s] * rsqrtf(tot[2 * s + 1] / D + eps) * sc);
 #pragma unroll
     for (int s = 0; s < DM_SOURCES; s++) {
-        a[s] = s <= nb ? expf(tot[2 * s] * rsqrtf(tot[2 * s + 1] / D + eps) - m) : 0.f;
+        a[s] = s <= nb ? expf(tot[2 * s] * rsqrtf(tot[2 * s + 1] / D + eps) * sc - m) : 0.f;
         z += a[s];
     }
+    // (the normed form's weights of the values: each source's share times its RMS's factor; Kimi-K3's, and the normed form with no source, the share alone)
+    float aw[DM_SOURCES];
+#pragma unroll
+    for (int s = 0; s < DM_SOURCES; s++) aw[s] = normed && nb > 0 && s <= nb ? a[s] * rsqrtf(tot[2 * s + 1] / D + eps) : a[s];
     float acc[DM_CH][8];
 #pragma unroll
     for (int j = 0; j < DM_CH; j++)
@@ -550,13 +557,13 @@ extern "C" __global__ void __launch_bounds__(DM_T) depth_mix(const bf16* blk, lo
 #pragma unroll
                     for (int j = 0; j < DM_CH; j++)
 #pragma unroll
-                        for (int e = 0; e < 8; e++) acc[j][e] = fmaf(a[g + q], v[q][j][e], acc[j][e]);
+                        for (int e = 0; e < 8; e++) acc[j][e] = fmaf(aw[g + q], v[q][j][e], acc[j][e]);
         }
     }
-    float an = 0.f;  // (the partial sum's weight, a[nb] read without an index into the registers)
+    float an = 0.f;  // (the partial sum's weight, aw[nb] read without an index into the registers)
 #pragma unroll
     for (int s = 0; s < DM_SOURCES; s++)
-        if (s == nb) an = a[s];
+        if (s == nb) an = aw[s];
     float ss = 0.f;
 #pragma unroll
     for (int j = 0; j < DM_CH; j++) {

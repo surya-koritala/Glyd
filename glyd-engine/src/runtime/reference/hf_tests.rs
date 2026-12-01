@@ -54,6 +54,10 @@ fn attn(heads: usize, kv_heads: usize, head_dim: usize, rope: Option<Rope>) -> A
         rel: None,
         log_scale: None,
         conv: None,
+        clip: None,
+        kv_dyn: false,
+        token_sinks: false,
+        kv_in: false,
     }
 }
 

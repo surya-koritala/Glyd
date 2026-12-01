@@ -125,6 +125,7 @@ pub(super) fn rows_state(op: &Op) -> bool {
             | Op::MambaScan { .. }
             | Op::ShortConv { .. }
             | Op::ConvRes { .. }
+            | Op::ConvDyn { .. }
     )
 }
 
@@ -408,6 +409,10 @@ pub(super) fn row_wise(op: &Op) -> bool {
             | Op::LinearAt { .. }
             | Op::Parts { .. }
             | Op::DepthMix(_)
+            // (Inkling 2's: another mix of the rows' sources, a head's clip, columns copied within a row)
+            | Op::DepthMixInto { .. }
+            | Op::HeadClip { .. }
+            | Op::Cols { .. }
             | Op::Add { .. }
             | Op::MoeEarly { .. }
             | Op::GatedAct { .. }
@@ -758,6 +763,7 @@ fn by_sequence(op: &Op) -> bool {
             | Op::MambaScan { .. }
             | Op::ShortConv { .. }
             | Op::ConvRes { .. }
+            | Op::ConvDyn { .. }
             | Op::CompKv { .. }
             | Op::Compress { .. }
             | Op::IdxKeys { .. }
@@ -892,10 +898,16 @@ impl Dyn {
                 self.kconv.conv_rows(s, p.slot(Slot::Proj), row as i32, p.small[w].ptr, sts(state), ss, p.slot(Slot::Xc), ru, d as i32, taps as i32)?;
                 self.mark("short convolution")
             }
-            Op::ConvRes { x, row, at, d, w, state, taps } => {
+            Op::ConvRes { x, row, at, d, w, state, taps, div } => {
                 let xs = p.slot(x) + (2 * at) as u64;
-                self.kconv.res_rows(s, xs, row as i32, p.small[w].ptr, sts(state), ss, ru, d as i32, taps as i32)?;
+                self.kconv.res_rows(s, xs, row as i32, p.small[w].ptr, sts(state), ss, ru, d as i32, taps as i32, div)?;
                 self.mark("short convolution with its residual")
+            }
+            Op::ConvDyn { x, row, at, d, heads, w, dy, dy_row, dy_at, state, taps, div } => {
+                let (xs, ys) = (p.slot(x) + (2 * at) as u64, p.slot(dy) + (2 * dy_at) as u64);
+                let shape = (d as i32, heads as i32);
+                self.kconv.dyn_conv_rows(s, xs, row as i32, p.small[w].ptr, (ys, dy_row as i32), (sts(state), ss), ru, shape, taps as i32, div)?;
+                self.mark("dynamic short convolution with its residual")
             }
             Op::KdaConv { w, state, c, row, w32 } => {
                 self.kglm.conv_rows(s, p.slot(Slot::Mix), row as i32, p.small[w].ptr, w32, (sts(state), rt.nst), p.slot(Slot::Xc), ru, c as i32)?;

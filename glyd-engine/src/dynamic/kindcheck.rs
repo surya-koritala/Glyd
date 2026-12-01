@@ -306,9 +306,25 @@ fn out_slot(op: &Op) -> Result<Slot> {
 /// The reference's input of block `b` on the depth mix, from a row's sources and partial sum `dp` (and the partial sum closed into a source where the
 /// block `starts` a group). A block with no mix of its own (AliceAI's first attention) reads the row's embedding as it is, before any group closes:
 /// its two weights are not asked for by role (`RefLayer::mix_weights`).
-fn depth_input(blk: &crate::runtime::reference::RefLayer, b: usize, starts: bool, dp: &mut Depth) -> Result<Vec<f32>> {
+fn depth_input(blk: &crate::runtime::reference::RefLayer, b: usize, dm: crate::runtime::kinds::DepthMixP, dp: &mut Depth) -> Result<Vec<f32>> {
     let (wn, wp) = blk.mix_weights(dp.sources.is_empty() && dp.partial.is_some()).map_err(|e| e.context(format!("block {b}")))?;
-    Ok(dp.input(starts, &wn, &wp, blk.block.norm_in.eps))
+    // (Inkling 2's normed mix: a mix a query of the block's, side by side)
+    Ok(match dm.normed {
+        true => dp.input_normed(dm.starts, &wn, blk.mix_queries(), blk.hidden),
+        false => dp.input(dm.starts, &wn, &wp, blk.block.norm_in.eps),
+    })
+}
+
+/// Whether block `b` of the reference is an attention whose keys and values read inputs of their own (`kinds::Attn::kv_in`): its input is three slots.
+fn three_inputs(m: &RefModel, b: usize) -> bool {
+    matches!(&m.layers[b].block.body, Body::Mixer(crate::runtime::kinds::Mixer::Attention(a)) if a.kv_in)
+}
+
+/// Row `t` of block `b`'s input `h` as `Dyn::kc_input` lays the pass's rows out (each `d` values, or three times that for an attention of three inputs:
+/// `three_inputs`), the slice the reference's body reads.
+fn row_input<'a>(m: &RefModel, b: usize, h: &'a [f32], t: usize, d: usize) -> &'a [f32] {
+    let w = if three_inputs(m, b) { 3 * d } else { d };
+    &h[t * w..][..w]
 }
 
 struct Rng(u64);
@@ -368,6 +384,30 @@ impl Dyn {
         let mut w = vec![0u16; n * self.kc_width(s)];
         self.big.slots[s as usize].read(0, &mut w)?;
         Ok(w.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect())
+    }
+
+    /// A block's input on the GPU, its rows as the reference's are: the slot `s`'s, or for an attention whose keys and values read inputs of their own
+    /// (`kinds::Attn::kv_in`, Inkling 2's: `inkling2::lower`'s H, Hq and Kv) each row's three side by side.
+    fn kc_input(&self, s: Slot, three: bool, n: usize) -> Result<Vec<f32>> {
+        if !three {
+            return self.kc_get(s, n);
+        }
+        let parts = [self.kc_get(s, n)?, self.kc_get(Slot::Hq, n)?, self.kc_get(Slot::Kv, n)?];
+        let d = self.kc_width(s);
+        Ok((0..n).flat_map(|t| parts.iter().flat_map(move |p| p[t * d..][..d].iter().copied())).collect())
+    }
+
+    /// `kc_input`'s inverse: each row's input (three side by side where `three`) into the block's input slots.
+    fn kc_put_input(&self, s: Slot, three: bool, n: usize, v: &[f32]) -> Result<()> {
+        if !three {
+            return self.kc_put(s, v);
+        }
+        let d = self.kc_width(s);
+        for (k, slot) in [s, Slot::Hq, Slot::Kv].into_iter().enumerate() {
+            let part: Vec<f32> = (0..n).flat_map(|t| v[(3 * t + k) * d..][..d].iter().copied()).collect();
+            self.kc_put(slot, &part)?;
+        }
+        Ok(())
     }
 
     /// Lagged mHC's weights for the rows of the next pass (`Slot::Lag` [rows, 4] fp32, which the first lagged block of a layer reads).
@@ -686,7 +726,7 @@ fn pass(
                     // (a looped pass's start: the residual the final norm of itself plus the entry's, as the executor's first run makes it)
                     blk.enter(&mut r.x, &mut r.entry)?;
                     let input = match (&blk.block.residual, r.depth.as_mut()) {
-                        (Residual::DepthMix(dm), Some(dp)) => depth_input(blk, b, dm.starts, dp)?,
+                        (Residual::DepthMix(dm), Some(dp)) => depth_input(blk, b, *dm, dp)?,
                         // (lagged mHC: weighed by the block before's weights, this block's own kept for the next)
                         (Residual::Streams(s @ StreamsP { lagged: true, .. }), _) => {
                             let (own, post, comb) = hc_weights(s, &blk.p, &r.x)?;
@@ -770,7 +810,7 @@ fn pass(
             state_rel(&er)?
         } else {
             let h = pre(m, &mut er, Some(first))?;
-            state_rel(&er)?.max(rel(&dy.kc_get(in_slot[first], n)?, &h))
+            state_rel(&er)?.max(rel(&dy.kc_input(in_slot[first], three_inputs(m, first), n)?, &h))
         };
         let kind = format!(
             "embedding: scale {}{}, {} streams, and the {}",
@@ -804,7 +844,7 @@ fn pass(
                 state_rel(&rows)?
             } else {
                 let h = pre(m, &mut rows, Some(b))?;
-                state_rel(&rows)?.max(rel(&dy.kc_get(in_slot[b], n)?, &h))
+                state_rel(&rows)?.max(rel(&dy.kc_input(in_slot[b], three_inputs(m, b), n)?, &h))
             };
             put(format!("L{l} before B{b}"), residual_label(Some(&m.layers[b].block)), Class::Residual, v, Vec::new(), Vec::new());
             continue;
@@ -842,9 +882,9 @@ fn pass(
         if k == 0 {
             // (a layer that begins with a body reads the H the layer before made: the reference's, rounded as a slot holds it)
             let h = pre(m, &mut rows, Some(b))?;
-            dy.kc_put(in_slot[b], &h)?;
+            dy.kc_put_input(in_slot[b], three_inputs(m, b), n, &h)?;
         }
-        let h = dy.kc_get(in_slot[b], n)?;
+        let h = dy.kc_input(in_slot[b], three_inputs(m, b), n)?;
         // (a latent attention with an indexer of its own: the engine's picks traced with the inputs it made them from, and the reference taking them, so
         // that each row is compared on the engine's choice and each choice apart is judged on the engine's own input: `indexer_apart`)
         let ix = own_indexer(&m.layers[b]);
@@ -888,7 +928,7 @@ fn pass(
             if let Some(p) = lend.as_ref().filter(|_| shared) {
                 latent_cache(&mut m.layers[b], 0)?.lent = std::iter::once(p[t].clone()).collect();
             }
-            want.extend(m.body(b, 0, (at + t) as u32, tok[t], &h[t * d..][..d])?);
+            want.extend(m.body(b, 0, (at + t) as u32, tok[t], row_input(m, b, &h, t, d))?);
             // (a row on the engine's own picks is compared whatever the reference's own margin: none is left out as near a tie)
             margin.push(if ix.is_some() { f32::INFINITY } else { m.layers[b].margin });
         }
@@ -958,7 +998,7 @@ fn pass(
             Some(b) if ngram(m, b) => state_rel(&rows)?,
             _ => {
                 let h = pre(m, &mut rows, b)?;
-                state_rel(&rows)?.max(rel(&dy.kc_get(b.map_or(Slot::H, |b| in_slot[b]), n)?, &h))
+                state_rel(&rows)?.max(rel(&dy.kc_input(b.map_or(Slot::H, |b| in_slot[b]), b.is_some_and(|b| three_inputs(m, b)), n)?, &h))
             }
         };
         let what = b.map_or("the final norm".to_string(), |b| format!("B{b}"));
@@ -1191,7 +1231,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 51] = [
+    const ALL: [&str; 52] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1234,6 +1274,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "mistral",
         "mistral-released",
         "alice",
+        "inkling2",
         "axk2",
         "dots3",
         "longcat",
@@ -1343,7 +1384,7 @@ mod tests {
             let mut dp = Depth { sources: (0..nb).map(|_| rng.v(d)).collect(), partial: Some(x.clone()) };
             for b in first..first + 2 {
                 let Residual::DepthMix(dm) = m.layers[b].block.residual else { panic!("block {b}: not on the depth mix") };
-                let input = depth_input(&m.layers[b], b, dm.starts, &mut dp).unwrap_or_else(|e| panic!("{}", e.msg));
+                let input = depth_input(&m.layers[b], b, dm, &mut dp).unwrap_or_else(|e| panic!("{}", e.msg));
                 assert_eq!(input.len(), d, "block {b}");
                 if b == 0 {
                     assert_eq!(input, x, "the first attention's input is the row's state");
@@ -1360,7 +1401,7 @@ mod tests {
         }
         // (a block with no mix after a group closed is refused by name, not by role)
         let mut closed = Depth { sources: vec![rng.v(d)], partial: Some(rng.v(d)) };
-        let e = depth_input(&m.layers[0], 0, true, &mut closed).unwrap_err().msg;
+        let e = depth_input(&m.layers[0], 0, crate::runtime::kinds::DepthMixP::kimi(true), &mut closed).unwrap_err().msg;
         assert_eq!(e, "block 0: a depth mix with no norm weight or projection, after a group of layers closed");
         let _ = std::fs::remove_dir_all(&dir);
         // (the release's description, by its recorded header: the same roles, its first attention alone with no mix)
@@ -1373,6 +1414,59 @@ mod tests {
         let has = |b: usize, r: &str| rel.blocks[b].iter().any(|(x, _)| x == r);
         let bare: Vec<usize> = (0..rel.blocks.len()).filter(|&b| !has(b, "mix_norm") || !has(b, "mix_proj")).collect();
         assert_eq!((rel.blocks.len(), bare), (96, vec![0]));
+    }
+
+    /// Inkling 2's small model as kindcheck judges it, without a GPU: each block's input made from a row's residual and sources by the normed depth mix
+    /// (`depth_input`), normed, laid out over two rows as the engine's slots hold it (`Dyn::kc_input`: a full layer's attention three inputs side by side),
+    /// and each row's slice (`row_input`) through the reference's body. A GPU's kindcheck once read a full layer's row at the hidden width and refused the case
+    /// ("keys and values of inputs of their own from 256 values") before judging a layer. And every lowered attention's kernel arguments (`AttnOp::args`): a
+    /// sink a row at its column of the projection's rows, the rows `stride` apart.
+    #[test]
+    fn inkling2s_blocks_take_their_inputs_as_kindcheck_lays_them_out() {
+        let dir = std::env::temp_dir().join(format!("glyd-kindcheck-inkling2-{}", std::process::id()));
+        crate::logits::inkling2_random(&dir).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap();
+        let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+        let mut m = RefModel::load(&kinds, &described_source(&ck, &kinds)).unwrap();
+        let d = m.desc.hidden;
+        let mut rng = Rng(0x2026_1201_0000_2553);
+        let mut wide = Vec::new();
+        for l in 0..m.layers.len() / 2 {
+            let first = 2 * l;
+            let nb = m.layers[..first].iter().filter(|b| matches!(b.block.residual, Residual::DepthMix(dm) if dm.starts)).count();
+            let mut rows: Vec<Depth> = (0..2).map(|_| Depth { sources: (0..nb).map(|_| rng.v(d)).collect(), partial: Some(rng.v(d)) }).collect();
+            for b in first..first + 2 {
+                let Residual::DepthMix(dm) = m.layers[b].block.residual else { panic!("block {b}: not on the depth mix") };
+                let h: Vec<f32> = rows
+                    .iter_mut()
+                    .flat_map(|dp| {
+                        let input = depth_input(&m.layers[b], b, dm, dp).unwrap_or_else(|e| panic!("block {b}: {}", e.msg));
+                        m.layers[b].norm_in(&input)
+                    })
+                    .collect();
+                let w = if three_inputs(&m, b) { 3 * d } else { d };
+                assert_eq!(h.len(), 2 * w, "block {b}");
+                if w > d {
+                    wide.push(b);
+                }
+                for (t, dp) in rows.iter_mut().enumerate() {
+                    let row = row_input(&m, b, &h, t, d);
+                    assert_eq!(row, &h[t * w..(t + 1) * w], "block {b} row {t}");
+                    let o = m.body(b, 0, t as u32, 5, row).unwrap_or_else(|e| panic!("block {b} row {t}: {}", e.msg));
+                    dp.add(&m.layers[b].norm_out(o));
+                }
+            }
+        }
+        assert_eq!(wide, [2, 6], "the full layers' attentions read three inputs");
+        let low = super::super::split::lowered_of(&crate::runtime::config::ModelConfig::from_value(&cfg).unwrap(), 4096).unwrap();
+        for (l, ops) in low.layers.iter().enumerate() {
+            let a = ops.iter().find_map(|o| if let Op::Attn(a) = o { Some(a) } else { None }).unwrap_or_else(|| panic!("layer {l}: no attention"));
+            let x = a.args(2, 1e-6);
+            assert_eq!((x.sink_rs, x.stride as usize, a.sink_col.map(|c| c + a.nq)), (a.stride as i64, a.stride, Some(a.stride)), "layer {l}");
+            assert!(x.drel > 0 && x.v_norm == 1 && x.norm == 0, "layer {l}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A layer's residual operations before its first body make that body's input from the residual as it stands, the model's first layer's too: kindcheck

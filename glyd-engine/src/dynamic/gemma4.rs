@@ -45,6 +45,7 @@ pub(crate) fn attention(c: &ConfigG4, kind: KindG4, nq: usize, q_norm: usize, k_
         q_chan: None,
         rel: None,
         log_scale: None,
+        sink_col: None,
     })
 }
 

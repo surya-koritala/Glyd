@@ -307,6 +307,9 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         _ if nested.unwrap_or(m) == "bailing_hybrid" => Family::Ling,
         // (AliceAI beside it: groups of layers of the Kimi delta attention closed by an attention, with experts, penguin on the dynamic route by its description)
         _ if m == "alice_ai" => Family::Ling,
+        // (Inkling 2 beside them: an attention and experts on the normed depth mix, its block attention residuals, penguin on the dynamic route by its
+        // description; its Mini size, `inkling2_loop`, is no family: its description refuses its looped layers)
+        _ if m == "inkling2" || m == "inkling2_text" => Family::Ling,
         // (LongCat-Flash by its architecture: its configs name no model type; its Lite releases' architectures describe no layers and are no family)
         _ if a == "LongcatFlashForCausalLM" => Family::LongCat,
         _ if a == "NemotronHForCausalLM" => Family::NemotronH,

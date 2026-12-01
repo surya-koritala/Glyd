@@ -15,6 +15,7 @@ pub mod glm;
 pub mod head;
 pub mod hunyuan;
 pub mod images;
+pub mod inkling2;
 pub mod kimi;
 #[cfg(feature = "dev")]
 pub mod kindcheck;
@@ -289,7 +290,7 @@ pub enum Op {
     /// The short convolution with its residual (`kinds::ConvRes`: Inkling's on an attention's keys and values in Proj, its output in O, a feed-forward's output;
     /// kernels/short_conv.cu `sc_res`), in place on `x`'s rows `row` wide (the operation's own width, not the slot's), their `d` columns from `at`: each channel
     /// through its `taps` taps (small tensor `w`, bf16 [d, taps], the oldest first) over the sequence's state `state` (fp32 [d, taps - 1]: the channel's last inputs,
-    /// which it then takes), plus its input, fp32, rounded once.
+    /// which it then takes), plus its input, fp32, rounded once; with `div` above 0 (Inkling 2's, `kinds::ConvRes::scaled`) the sum divided by it (0: none).
     ConvRes {
         x: Slot,
         row: usize,
@@ -298,6 +299,46 @@ pub enum Op {
         w: usize,
         state: usize,
         taps: usize,
+        div: f32,
+    },
+    /// Inkling 2's dynamic convolution with its residual (`kinds::Attn::kv_dyn`; kernels/short_conv.cu `sc_dyn`), in place on `x`'s rows `row` wide, their `d`
+    /// columns from `at` (`heads` heads): tap j of channel c the static w[j][c] (small tensor `w`, bf16 [taps, d], the token's own first) plus the row's own
+    /// taps, `taps` a head together at column `dy_at` of `dy`'s rows `dy_row` wide; over the sequence's state `state` (fp32 [d, taps - 1]); (sum + u) / `div`.
+    ConvDyn {
+        x: Slot,
+        row: usize,
+        at: usize,
+        d: usize,
+        heads: usize,
+        w: usize,
+        dy: Slot,
+        dy_row: usize,
+        dy_at: usize,
+        state: usize,
+        taps: usize,
+        div: f32,
+    },
+    /// Inkling 2's L2 clips (`kinds::L2Clip`; kernels/short_conv.cu `head_clip`), in place on `x`'s rows `row` wide: `heads` heads of `dim` values from column
+    /// `at`, each times its scale (small tensor `w`, bf16 [heads, dim]; None: none), then clipped to the length `t`, fp32, rounded once.
+    HeadClip {
+        x: Slot,
+        row: usize,
+        at: usize,
+        heads: usize,
+        dim: usize,
+        w: Option<usize>,
+        t: f32,
+    },
+    /// Columns copied between rows: `width` values of each row of `from` (rows `from_row` wide, from column `from_at`) into `to` (rows `to_row` wide, at column
+    /// `to_at`): a product of another input put in its place in the projection's row (Inkling 2's full layers' keys and values).
+    Cols {
+        from: Slot,
+        from_row: usize,
+        from_at: usize,
+        to: Slot,
+        to_row: usize,
+        to_at: usize,
+        width: usize,
     },
     /// The mixture-of-experts kind (`Ffn::Moe`), the part's block's: see `MoeOp`.
     Moe(MoeOp),
@@ -467,6 +508,12 @@ pub enum Op {
     Mla(MlaOp),
     /// The depth mix kind (`Residual::DepthMix`, `Collapse::DepthMix`): see `DepthMixOp`.
     DepthMix(DepthMixOp),
+    /// Another mix of the same sources by another query, into `y` (rows its width apart) in the place of H, with no add: Inkling 2's full layers' keys' and
+    /// values' inputs (`kinds::Attn::kv_in`), after the block's first mix (which adds); the last of them closes the group where the block opens one (`push`).
+    DepthMixInto {
+        mix: DepthMixOp,
+        y: Slot,
+    },
     /// The plain residual (`Residual::Add`): X = bf16(X + x).
     Add {
         x: Slot,
@@ -677,7 +724,8 @@ impl MoeBlock for ResidentMoe {
 /// and X, by its norm weight `w_n` and projection `w_p` (small), each source scored normed by its RMS with `eps` (the model's: vLLM's score norm's); X into
 /// source `push` of Blk, then X = 0, where given (the next group's partial sum starts empty); the norm of the mix by `w` (`eps`, the normed value rounded,
 /// times the weight, rounded again) into H. With `plus1` the norm's weight is added to one: the normed value times (1 + w) in fp32, rounded once (AliceAI's
-/// norms, as the Qwen3.5 layout's).
+/// norms, as the Qwen3.5 layout's). With `normed`, Inkling 2's form (`kinds::DepthMixP::normed`): the scores times 1 / sqrt(hidden) too and, where there is
+/// a source, the sources and X weighed normed (`w_n` the block's query, `w_p` a tensor of ones); the mix into `y` (`H`, or with three inputs another slot).
 #[derive(Clone, Copy, PartialEq)]
 pub struct DepthMixOp {
     pub add: bool,
@@ -688,9 +736,10 @@ pub struct DepthMixOp {
     pub w: usize,
     pub eps: f32,
     pub plus1: bool,
+    pub normed: bool,
 }
 
-/// The derived form, with `plus1` said only where it is set: Kimi-K3's operations read as they did before the field.
+/// The derived form, with `plus1` and `normed` said only where they are set: Kimi-K3's operations read as they did before the fields.
 impl std::fmt::Debug for DepthMixOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("DepthMixOp");
@@ -698,6 +747,9 @@ impl std::fmt::Debug for DepthMixOp {
         s.field("w", &self.w).field("eps", &self.eps);
         if self.plus1 {
             s.field("plus1", &self.plus1);
+        }
+        if self.normed {
+            s.field("normed", &self.normed);
         }
         s.finish()
     }
@@ -975,6 +1027,9 @@ pub enum SmallForm {
     /// A learned scalar (a tensor of one value, bf16 or fp32 as stored) as `Op::Blend` reads a value's factors with itself: fp32 [2 n], the value n times, then
     /// n zeros (Inkling's dense MLP's `global_scale` on its output: `kinds::Mlp::out_scale`).
     Scalar(usize),
+    /// Row `row` of a tensor of rows of `n` values (bf16 or fp32 as stored), as bf16: one of a block's queries of the normed depth mix (Inkling 2's
+    /// `attn_res` queries, fp32 [3, hidden] on a full layer: `kinds::DepthMixP::queries`).
+    Row(usize, usize),
 }
 
 /// What the head does to the logits after the LM head's product.
@@ -1059,7 +1114,8 @@ impl Op {
             | Op::MambaConv { state, .. }
             | Op::MambaScan { state, .. }
             | Op::ShortConv { state, .. }
-            | Op::ConvRes { state, .. } => vec![state],
+            | Op::ConvRes { state, .. }
+            | Op::ConvDyn { state, .. } => vec![state],
             Op::Compress { state, .. } => vec![state, state + 1],
             Op::KdaConv { state, .. } | Op::KdaDelta { state, .. } => vec![state],
             Op::NgramRows(x) => vec![x.hist],
@@ -1344,7 +1400,8 @@ fn read_at_least(d: &ModelDesc) -> Vec<(usize, usize)> {
                 Op::KdaConv { w, state, c, .. } => v.push((w, c + d.states.get(state).map_or(0, |b| b / 2))),
                 Op::KdaOut { w, .. } => v.push((w, kd)),
                 Op::ShortConv { w, d, taps, .. } => v.push((w, d * taps)),
-                Op::ConvRes { w, d, taps, .. } => v.push((w, d * taps)),
+                Op::ConvRes { w, d, taps, .. } | Op::ConvDyn { w, d, taps, .. } => v.push((w, d * taps)),
+                Op::HeadClip { w: Some(w), heads, dim, .. } => v.push((w, heads * dim)),
                 // (a latent attention's queries' scale by position, a value a head; its indexer's, a value an index head, and the weight and bias of the
                 // norm its queries read the layer's input through, as wide as the model)
                 Op::Mla(ref a) => {
@@ -1462,7 +1519,7 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
         let b = ck.read(name).map_err(|e| Error(format!("{name}: {e}")))?;
         match t.dtype.as_str() {
             "BF16" => Ok(b.as_chunks::<2>().0.iter().map(|x| f32::from_bits((u16::from_le_bytes(*x) as u32) << 16)).collect()),
-            "F32" if form_f32(f) => Ok(b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect()),
+            "F32" if form_f32(f) || matches!(f, SmallForm::Row(..)) => Ok(b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect()),
             d => err(format!("{name}: {d}, where {} is read", if form_f32(f) { "bf16 or fp32" } else { "bf16" })),
         }
     };
@@ -1506,6 +1563,13 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
             [v] => [vec![v; n], vec![0.0; n]].concat(),
             ref v => return err(format!("{name}: {} values, where a learned scalar is one", v.len())),
         },
+        SmallForm::Row(row, n) => {
+            let v = vals()?;
+            if n == 0 || v.len() % n != 0 || row >= v.len() / n {
+                return err(format!("{name}: {} values, where row {row} of rows of {n} is read", v.len()));
+            }
+            v[row * n..(row + 1) * n].to_vec()
+        }
     };
     let bf16: Vec<u16> = if form_f32(f) { Vec::new() } else { v.iter().map(|&x| crate::weights::bf16_bits(x)).collect() };
     Ok(if form_f32(f) { crate::weights::as_bytes(&v) } else { crate::weights::as_bytes(&bf16) }.to_vec())
@@ -3624,11 +3688,32 @@ impl Dyn {
                 self.kconv.conv(s, x, row as i32, p.small[w].ptr, self.state(state), y, n as i32, d as i32, taps as i32)?;
                 self.mark("short convolution")
             }
-            Op::ConvRes { x, row, at, d, w, state, taps } => {
+            Op::ConvRes { x, row, at, d, w, state, taps, div } => {
                 // (in a pass over several sequences: this sequence's rows, from the operation's first column)
                 let xs = p.slot(x) + self.rows_before(row) + (2 * at) as u64;
-                self.kconv.res(s, xs, row as i32, p.small[w].ptr, self.state(state), n as i32, d as i32, taps as i32)?;
+                self.kconv.res(s, xs, row as i32, p.small[w].ptr, self.state(state), n as i32, d as i32, taps as i32, div)?;
                 self.mark("short convolution with its residual")
+            }
+            Op::ConvDyn { x, row, at, d, heads, w, dy, dy_row, dy_at, state, taps, div } => {
+                // (in a pass over several sequences: this sequence's rows of both slots, from the operation's columns)
+                let xs = p.slot(x) + self.rows_before(row) + (2 * at) as u64;
+                let ys = p.slot(dy) + self.rows_before(dy_row) + (2 * dy_at) as u64;
+                let shape = (d as i32, heads as i32);
+                self.kconv.dyn_conv(s, xs, row as i32, p.small[w].ptr, (ys, dy_row as i32), self.state(state), n as i32, shape, taps as i32, div)?;
+                self.mark("dynamic short convolution with its residual")
+            }
+            Op::HeadClip { x, row, at, heads, dim, w, t } => {
+                // (each row alone: every row of the pass at once)
+                let xs = p.slot(x) + (2 * at) as u64;
+                let wp = w.map_or(0, |i| p.small[i].ptr);
+                self.kconv.head_clip(s, xs, row as i32, wp, nu, heads as u32, dim as u32, t)?;
+                self.mark("L2 clips of heads")
+            }
+            Op::Cols { from, from_row, from_at, to, to_row, to_at, width } => {
+                let src = p.slot(from) + (2 * from_at) as u64;
+                let dst = p.slot(to) + (2 * to_at) as u64;
+                self.kern.parts_rows(s, src, from_row, dst, to_row, width, n)?;
+                self.mark("columns copied")
             }
             Op::Moe(ref m) => self.moe(p, m, n),
             Op::Streams => self.kres.streams(s, p.slot(Slot::X), p.slot(Slot::S), nu, hid, p.d.streams()),
@@ -3775,10 +3860,37 @@ impl Dyn {
                     p.d.width(Slot::H),
                     hd,
                     m.eps,
-                    m.plus1,
+                    (m.plus1, m.normed),
                     nu,
                 )?;
                 self.mark("depth mix and norm")
+            }
+            Op::DepthMixInto { mix: m, y } => {
+                // (a mix of the same sources by another query into a slot of its own: an attention's keys' or values' input, Inkling 2's; no add, no push)
+                let (blk, hd) = (p.slot(Slot::Blk), hid as usize);
+                let (wn, wp, w) = (p.small[m.w_n].ptr, p.small[m.w_p].ptr, p.small[m.w].ptr);
+                if m.add {
+                    return err("a depth mix into a slot of its own that adds the block's output: the first mix of a block does");
+                }
+                let at = m.push.map_or(0, |b| blk + (b * hd * 2) as u64);
+                self.kres.depth_mix(
+                    s,
+                    blk,
+                    p.d.width(Slot::Blk),
+                    m.nb,
+                    p.slot(Slot::X),
+                    0,
+                    (wn, wp),
+                    at,
+                    w,
+                    p.slot(y),
+                    p.d.width(y),
+                    hd,
+                    m.eps,
+                    (m.plus1, m.normed),
+                    nu,
+                )?;
+                self.mark("depth mix and norm into a slot")
             }
             Op::Add { x } => {
                 self.kres.add(s, p.slot(Slot::X), p.slot(x), n * hid as usize)?;
@@ -3790,7 +3902,23 @@ impl Dyn {
                 }
                 let (h, hd) = (p.slot(Slot::Att), hid as usize);
                 let (wn, wp, w) = (p.small[m.w_n].ptr, p.small[m.w_p].ptr, p.small[m.w].ptr);
-                self.kres.depth_mix(s, p.slot(Slot::Blk), p.d.width(Slot::Blk), m.nb, p.slot(Slot::X), 0, (wn, wp), 0, w, h, hd, hd, m.eps, m.plus1, 1)?;
+                self.kres.depth_mix(
+                    s,
+                    p.slot(Slot::Blk),
+                    p.d.width(Slot::Blk),
+                    m.nb,
+                    p.slot(Slot::X),
+                    0,
+                    (wn, wp),
+                    0,
+                    w,
+                    h,
+                    hd,
+                    hd,
+                    m.eps,
+                    (m.plus1, m.normed),
+                    1,
+                )?;
                 p.moe[block].early(self, h)?;
                 self.mark("experts: the early guess")
             }

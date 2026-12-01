@@ -780,8 +780,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                     let o = name(&mut small, one(ar, "o_conv")?);
                     states.extend([c.state(kw + vw) * 4, c.state(m.hidden) * 4]);
                     let s0 = states.len() - 2;
-                    ops.push(Op::ConvRes { x: Slot::Proj, row: stride, at: attn.k_off, d: kw + vw, w: kv, state: s0, taps: c.taps });
-                    Some(Op::ConvRes { x: Slot::O, row: m.hidden, at: 0, d: m.hidden, w: o, state: s0 + 1, taps: c.taps })
+                    ops.push(Op::ConvRes { x: Slot::Proj, row: stride, at: attn.k_off, d: kw + vw, w: kv, state: s0, taps: c.taps, div: 0.0 });
+                    Some(Op::ConvRes { x: Slot::O, row: m.hidden, at: 0, d: m.hidden, w: o, state: s0 + 1, taps: c.taps, div: 0.0 })
                 }
             };
             ops.extend([Op::Attn(attn), Op::Linear { w: w + 1, x: Slot::Att, y: Slot::O, name: "attention: o product" }]);
@@ -899,7 +899,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 ops.push(Op::Blend { x: y, y, factors, width: m.hidden });
             }
             if let Some((w, state, taps)) = out_conv {
-                ops.push(Op::ConvRes { x: y, row: m.hidden, at: 0, d: m.hidden, w, state, taps });
+                ops.push(Op::ConvRes { x: y, row: m.hidden, at: 0, d: m.hidden, w, state, taps, div: 0.0 });
             }
             ops
         };
@@ -3758,8 +3758,9 @@ pub fn depth_gated(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Sta
         let (mn, mp) = (small.len(), small.len() + 1);
         small.extend([one(f, "mix_norm")?, one(f, "mix_proj")?]);
         let nb = before + usize::from(starts[l]);
-        let mix =
-            |add: bool, nb: usize, w_n: usize, w_p: usize, push: Option<usize>, w: usize| Op::DepthMix(DepthMixOp { add, nb, w_n, w_p, push, w, eps, plus1 });
+        let mix = |add: bool, nb: usize, w_n: usize, w_p: usize, push: Option<usize>, w: usize| {
+            Op::DepthMix(DepthMixOp { add, nb, w_n, w_p, push, w, eps, plus1, normed: false })
+        };
         let mut ops = vec![mix(l > st.layers.0, before, an, ap, starts[l].then_some(before), in_n)];
         let m0 = mats.len();
         match &m.blocks[2 * l].body {
@@ -3818,7 +3819,7 @@ pub fn depth_gated(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Sta
         let n = small.len();
         small.extend([one(&d.extra, "out_mix_norm")?, one(&d.extra, "out_mix_proj")?, d.final_norm.clone()]);
         let last = ops_all.last_mut().ok_or_else(|| Error(format!("{what}: no layers")))?;
-        last.push(Op::DepthMix(DepthMixOp { add: st.layers.1 > st.layers.0, nb: groups, w_n: n, w_p: n + 1, push: None, w: n + 2, eps, plus1 }));
+        last.push(Op::DepthMix(DepthMixOp { add: st.layers.1 > st.layers.0, nb: groups, w_n: n, w_p: n + 1, push: None, w: n + 2, eps, plus1, normed: false }));
     }
     let e = mats.len();
     mats.push(item(vec![d.embed.clone()], &shape)?);
@@ -4570,7 +4571,7 @@ mod tests {
             let (stride, k_off) = if l % 2 == 0 { (576, 256) } else { (448, 256) };
             // (every layer's first operation its norm of the residual: the embedding's own norm is the description's first, layer 0's its block's)
             let mixer = &ops[1..6];
-            let [Op::Linear { w: qkv, x: Slot::H, y: Slot::Proj, .. }, Op::ConvRes { x: Slot::Proj, row, at, d: ch, w: kvw, state, taps: 4 }, Op::Attn(a), Op::Linear { x: Slot::Att, y: Slot::O, .. }, Op::ConvRes { x: Slot::O, row: 256, at: 0, d: 256, w: ow, state: so, taps: 4 }] =
+            let [Op::Linear { w: qkv, x: Slot::H, y: Slot::Proj, .. }, Op::ConvRes { x: Slot::Proj, row, at, d: ch, w: kvw, state, taps: 4, .. }, Op::Attn(a), Op::Linear { x: Slot::Att, y: Slot::O, .. }, Op::ConvRes { x: Slot::O, row: 256, at: 0, d: 256, w: ow, state: so, taps: 4, .. }] =
                 mixer
             else {
                 panic!("layer {l}: {ops:?}")

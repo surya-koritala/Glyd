@@ -512,6 +512,46 @@ pub struct Attn {
     /// the attention rounds. Roles `k_conv` and `v_conv` [kv_heads head_dim, taps], `o_conv` [hidden, taps] (each channel's taps, the oldest first). A
     /// sequence's state: each convolution's last taps - 1 inputs a channel (`ConvRes`). None elsewhere.
     pub conv: Option<ConvRes>,
+    /// Queries, keys and relative states clipped to an L2 length (Inkling 2's, `L2Clip`), in the place of the queries' and the keys' norms (none with it).
+    /// None elsewhere.
+    pub clip: Option<L2Clip>,
+    /// The keys' and the values' convolutions dynamic (Inkling 2's full layers' `DynamicShortConvolution`): channel c of KV head h takes the token j back
+    /// (j = 0 the token itself, up to taps - 1) times w[j][c] + p[h][j], w the static taps (roles `k_dconv`, `v_dconv` [taps, kv_heads head_dim], the
+    /// token's own tap first) and p [kv_heads, taps] the token's own product of the keys' (the values') input (roles `k_dconv_proj`, `v_dconv_proj`
+    /// [kv_heads taps, hidden], a head's taps together); the output (sum_j + u) / sqrt(2 taps + 1), in f32, then the keys' clip and the values' norm. The
+    /// taps and the state are `conv`'s, whose `k_conv` and `v_conv` roles it has not; the output's convolution is `conv`'s own. Only with `conv`. False
+    /// elsewhere.
+    pub kv_dyn: bool,
+    /// The sink logit a token's own (Inkling 2's `attn_sink_proj`): head h's sink, beside the scaled scores in its softmax and attending to nothing, is
+    /// value h of the token's own product of the block's (the queries') input, role `sink_proj` [heads, hidden], rounded where the attention's products
+    /// are; not times the temperature. With it `sinks` is false (no learned logit a head). False elsewhere.
+    pub token_sinks: bool,
+    /// The keys and the values read inputs of their own (Inkling 2's full layers' `q_input_layernorm`, `k_input_layernorm`, `v_input_layernorm`): the
+    /// block's residual rule makes three inputs, the queries', the keys' and the values' (`DepthMixP::queries` 3), each normed by its own weight of the
+    /// block's norm kind (the block's `norm_in`, then roles `k_in_norm` and `v_in_norm` [hidden]); the keys' product and its dynamic taps (`kv_dyn`) read
+    /// the keys' input, the values' the values', and every other product (the queries, the relative states, the sink, the output gate) the queries'.
+    /// False elsewhere.
+    pub kv_in: bool,
+}
+
+/// Inkling 2's L2 clips (`Inkling2L2Clip`, `Inkling2ScaledL2Clip`): a vector v becomes v min(1, t / (|v| + 1e-6)), |v| its L2 length, in f32, the
+/// result rounded where the attention rounds. Each query head's values times their learned scale first (role `q_scale` [heads, head_dim]), then clipped
+/// at `qk`, then times the log-scaled temperature where the attention has one (`Attn::log_scale`); each key head clipped at `qk` after its convolution,
+/// with no scale; each head's relative states (`Attn::rel`) times their scale (role `rel_scale` [heads, dim]), then clipped at `rel`. A long vector is
+/// shortened to the threshold, a short one left as it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct L2Clip {
+    pub qk: f32,
+    pub rel: f32,
+}
+
+impl L2Clip {
+    /// `v` clipped to the L2 length `t` in place: v min(1, t / (|v| + 1e-6)), its length summed in f64 and the factor f32.
+    pub fn clip(v: &mut [f32], t: f32) {
+        let n = v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt() as f32;
+        let f = (t / (n + 1e-6)).min(1.0);
+        v.iter_mut().for_each(|x| *x *= f);
+    }
 }
 
 /// Relative-position logits (Inkling's `rel_logits_proj`): head h's bias of the score of the key at distance r = (the query's position) - (the key's) is
@@ -528,13 +568,42 @@ pub struct RelPos {
 /// A causal depthwise short convolution with its residual (Inkling's `InklingShortConvolution`), an option of a kind on one of its activations
 /// (`Attn::conv`, `Mlp::conv`, `Moe::conv`): u [channels] each token, y = conv(u) + u, a channel's convolution its `taps` taps over the token's u and the
 /// taps - 1 before it (zeros before the sequence's first), the oldest tap first, no bias and no activation, in f32. A sequence's state: the last taps - 1
-/// inputs a channel, zeros at its start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// inputs a channel, zeros at its start. With `scaled` (Inkling 2's `Inkling2ShortConvolution`), y = (conv(u) + u) / sqrt(taps + 1), the division in f32.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ConvRes {
     pub taps: usize,
+    pub scaled: bool,
+}
+
+/// The derived form, with `scaled` said only where it is set: Inkling's descriptions read as they did before the field (the digests of
+/// tests/fixtures/descriptions.json are of this text).
+impl std::fmt::Debug for ConvRes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("ConvRes");
+        s.field("taps", &self.taps);
+        if self.scaled {
+            s.field("scaled", &self.scaled);
+        }
+        s.finish()
+    }
 }
 
 impl ConvRes {
+    /// A convolution of `taps` taps with its plain residual, y = conv(u) + u (Inkling's).
+    pub const fn plain(taps: usize) -> ConvRes {
+        ConvRes { taps, scaled: false }
+    }
+
+    /// The factor of the sum (conv(u) + u): 1, or with `scaled` 1 / sqrt(taps + 1) (and for a dynamic convolution, `Attn::kv_dyn`, 1 / sqrt(2 taps + 1)),
+    /// the root in f64 and the factor's divisor f32, as a Python float divides an f32 tensor.
+    pub fn divisor(&self, dynamic: bool) -> f32 {
+        match (self.scaled, dynamic) {
+            (_, true) => ((2 * self.taps + 1) as f64).sqrt() as f32,
+            (true, false) => ((self.taps + 1) as f64).sqrt() as f32,
+            (false, false) => 1.0,
+        }
+    }
+
     /// The values a sequence's state holds over `channels` channels: the last taps - 1 inputs of each.
     pub fn state(&self, channels: usize) -> usize {
         channels * self.taps.saturating_sub(1)
@@ -564,9 +633,25 @@ impl Attn {
     /// The refusal of a log-scaled temperature (`Attn::log_scale`) by a lowering that does not run one: the CPU reference computes it.
     pub const LOG_SCALE_NOT_RUN: &'static str =
         "an attention whose queries and relative bias are scaled by a log of their position (a log-scaled temperature), which the executor does not run yet";
+
+    /// The refusal of queries, keys and relative states clipped to an L2 length (`Attn::clip`) by a lowering that does not run them: the CPU reference
+    /// computes them.
+    pub const CLIP_NOT_RUN: &'static str =
+        "an attention whose queries, keys and relative states are clipped to an L2 length after a learned scale, which the executor does not run yet";
+
+    /// The refusal of dynamic convolutions on the keys and the values (`Attn::kv_dyn`) by a lowering that does not run them: the CPU reference computes them.
+    pub const KV_DYN_NOT_RUN: &'static str = "short convolutions on an attention's keys and values whose taps are each token's own product plus static \
+                                              ones, divided by sqrt(2 taps + 1), which the executor does not run yet";
+
+    /// The refusal of a sink logit a token's own (`Attn::token_sinks`) by a lowering that does not run one: the CPU reference computes it.
+    pub const TOKEN_SINKS_NOT_RUN: &'static str = "an attention sink of each token's own product of its input, which the executor does not run yet";
+
+    /// The refusal of keys and values that read inputs of their own (`Attn::kv_in`) by a lowering that does not run them: the CPU reference computes them.
+    pub const KV_IN_NOT_RUN: &'static str = "an attention whose queries, keys and values read three inputs, each its own mix of the residual and its own \
+                                             norm, which the executor does not run yet";
 }
 
-/// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale`, `o_norm`, `rel`, `log_scale` and `conv` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
+/// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale`, `o_norm`, `rel`, `log_scale`, `conv`, `clip`, `kv_dyn`, `token_sinks` and `kv_in` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
 /// they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Attn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -604,6 +689,18 @@ impl std::fmt::Debug for Attn {
         }
         if let Some(c) = &self.conv {
             s.field("conv", c);
+        }
+        if let Some(c) = &self.clip {
+            s.field("clip", c);
+        }
+        if self.kv_dyn {
+            s.field("kv_dyn", &self.kv_dyn);
+        }
+        if self.token_sinks {
+            s.field("token_sinks", &self.token_sinks);
+        }
+        if self.kv_in {
+            s.field("kv_in", &self.kv_in);
         }
         s.finish()
     }
@@ -1412,6 +1509,11 @@ impl Body {
             Body::Mixer(Mixer::Attention(a)) if a.v_res => &[&["q", "k", "g"], &["v"], &["o"]],
             // (a gate scaled a channel before its activation, Dory's: its own product, which the lowering multiplies apart from q, k and v)
             Body::Mixer(Mixer::Attention(a)) if a.gate_scale.is_some() => &[&["q", "k", "v"], &["g"], &["o"]],
+            // (keys and values of inputs of their own, Inkling 2's full layers: the queries' input's products together, the keys' and the values' each with
+            // its dynamic taps' product)
+            Body::Mixer(Mixer::Attention(a)) if a.kv_in => &[&["q", "rel", "g", "sink_proj"], &["k", "k_dconv_proj"], &["v", "v_dconv_proj"], &["o"]],
+            // (Inkling 2's sliding layers: every product of the one input together)
+            Body::Mixer(Mixer::Attention(a)) if a.rel.is_some() && a.token_sinks => &[&["q", "k", "v", "rel", "g", "sink_proj"], &["o"]],
             // (relative-position logits, Inkling's: their product of the block's input stacked after q, k and v, where the lowering reads it)
             Body::Mixer(Mixer::Attention(a)) if a.rel.is_some() => &[&["q", "k", "v", "rel"], &["o"]],
             Body::Mixer(Mixer::Attention(_)) => &[&["q", "k", "v"], &["o"]],
@@ -1515,9 +1617,47 @@ impl std::fmt::Debug for StreamsP {
 /// sum) and the current group's partial sum, scored by the query `mix_norm` * `mix_proj` (roles, [hidden]) against each source's RMS
 /// norm; the block's output adds to the partial sum. The executor keeps the sources: a block that `starts` a group first closes the
 /// partial sum into a source.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// Inkling 2's block attention residuals are this rule in another form (`normed`): each source (and the partial sum) normed by its RMS with no weight
+/// (eps `NORMED_MIX_EPS`, in f32), scored q . n / sqrt(hidden) by a learned query q (role `mix_query` [queries, hidden], fp32), and the softmax of the
+/// scores weighing the NORMED sources' sum. Its groups are of `n_layers_per_attn_res_block` layers; the first layer's attention, which no group precedes,
+/// reads the embedding as it is (no `mix_query`). With `queries` 3 the block reads three mixes of the same sources, each by its own query (the rows of
+/// `mix_query` in turn): its attention's queries', keys' and values' inputs (`Attn::kv_in`).
+#[derive(Clone, Copy, PartialEq)]
 pub struct DepthMixP {
     pub starts: bool,
+    pub normed: bool,
+    pub queries: usize,
+}
+
+/// The weightless RMS norm's epsilon of the normed depth mix (`DepthMixP::normed`): Inkling 2's `Inkling2UnweightedRMSNorm()` default, whatever the model's.
+pub const NORMED_MIX_EPS: f32 = 1e-6;
+
+impl DepthMixP {
+    /// Kimi-K3's depth mix (one query, the sources as they are weighed), the block opening a group of layers where it `starts` one.
+    pub const fn kimi(starts: bool) -> DepthMixP {
+        DepthMixP { starts, normed: false, queries: 1 }
+    }
+
+    /// The refusal of the normed depth mix (`normed`, Inkling 2's block attention residuals) by a lowering that does not run it: the CPU reference computes it.
+    pub const NORMED_NOT_RUN: &'static str = "residuals mixed by attention over blocks of layers, each source normed and the mix of the normed sources \
+                                              (block attention residuals), which the executor does not run yet";
+}
+
+/// The derived form, with `normed` and `queries` said only where they are set: Kimi-K3's descriptions read as they did before the fields (the digests of
+/// tests/fixtures/descriptions.json are of this text).
+impl std::fmt::Debug for DepthMixP {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("DepthMixP");
+        s.field("starts", &self.starts);
+        if self.normed {
+            s.field("normed", &self.normed);
+        }
+        if self.queries != 1 {
+            s.field("queries", &self.queries);
+        }
+        s.finish()
+    }
 }
 
 /// Ibis's gated residuals (Qwen3.8-Flash-Next's `GatedResidual`): `streams` copies of the hidden width, flattened. The block's `norm_in`
@@ -1583,6 +1723,7 @@ impl Residual {
             Residual::Gated(_) => &["res_gate"],
             Residual::Streams(_) => &["hc_fn", "hc_base", "hc_scale"],
             Residual::GatedStreams(_) => &["mix_down", "mix_up", "inject"],
+            Residual::DepthMix(p) if p.normed => &["mix_query"],
             Residual::DepthMix(_) => &["mix_norm", "mix_proj"],
             Residual::AddThenScale => &["res_scale"],
         }
@@ -1690,6 +1831,8 @@ pub enum Collapse {
     Mean,
     /// The depth mix of every source with the model's roles `out_mix_norm`, `out_mix_proj` (Kimi-K3).
     DepthMix,
+    /// The normed depth mix (`DepthMixP::normed`) of every source by the model's role `out_mix_query` [hidden] (Inkling 2's `final_input`).
+    NormedMix,
     /// DeepSeek-V4's hyper-head: a weighted sum of the streams, the weights sigmoid(`out_hc_fn` rms(streams) `out_hc_scale` +
     /// `out_hc_base`) + eps (roles [n, n hidden], [1], [n]); rms the weightless norm of the flattened streams at `norm_eps`, its epsilon where the model's
     /// streams have theirs (`StreamsP::eps_outside`). Over streams that keep apart (`StreamsP::apart`) the product is of the streams as they are and the

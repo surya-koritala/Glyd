@@ -384,6 +384,10 @@ mod tests {
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let block = Block {
             norm_in: Norm::rms_plus_one(1e-6),

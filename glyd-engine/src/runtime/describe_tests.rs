@@ -6312,7 +6312,7 @@ fn dory_reads_its_config_as_its_readers_agree() {
 #[test]
 fn inkling_describes_its_releases() {
     use super::kinds::{Act, Attn, Body, ConvRes, Ffn, Mixer, Mlp, Norm, RelPos, Rounding};
-    let conv = Some(ConvRes { taps: 4 });
+    let conv = Some(ConvRes::plain(4));
     for (name, layers, hidden, full, sliding, mup, (inter, moe_inter), names) in
         [("Inkling", 66, 6144, (64, 8), (64, 16), 24.0f32, (24_576, 3072), 1_382), ("Inkling-Small", 42, 4096, (32, 8), (32, 8), 16.0, (16_384, 2048), 878)]
     {
@@ -6369,6 +6369,196 @@ fn inkling_describes_its_releases() {
         d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
         assert_eq!(d.names().len(), names, "{name}");
     }
+}
+
+/// Inkling 2 as released (its recorded header, Inkling-2-Small-MXFP8; its wrapper `inkling2`): 48 layers of 4,608, each an attention and 384 experts,
+/// every block of the block attention residuals (the normed mix by a query of the block's own over the groups of 6 layers before it and the open
+/// group's partial sum; a group closes at each sixth layer, 0, 6, ...; the first attention reads the embedding, the final norm the mix by the model's
+/// query). Every sixth layer from the sixth (5, 11, ...) attends over the whole context (48 query heads over 8 of 128, its query, key and value inputs
+/// three mixes each normed by its own weight, its keys' and values' convolutions dynamic, the log-scaled temperature from position 8,192 at 0.1), the
+/// others over a window of 1,024 (48 over 8); no rotary: relative logits of 16 values a head over 1,024 positions, queries, keys and relative states
+/// clipped at 22.63 and 8 after their scales, the values normed with no weight, scores times 1/sqrt(128), a sink a token, a sigmoid output gate, scaled
+/// convolutions of 4 taps on the keys, values and output. The experts: 384 of 2,304, situ (4, 25), 8 a token by sigmoid scores and the choice bias,
+/// renormalized, times 8; the block's output through a scaled convolution. The embedding normed by its weight, the head its own, the logits capped at 30.
+/// The experts stored FP8 with a byte's scale a run of 32 (each stack's `_scale` beside it); every tensor of the checkpoint read at its shape, each once,
+/// but the vision tower and the 5 draft layers, left by name.
+#[test]
+fn inkling2_describes_its_release() {
+    use super::kinds::{Act, Attn, Body, Collapse, ConvRes, DepthMixP, Ffn, L2Clip, Mixer, Mlp, Norm, RelPos, Residual, Rounding};
+    let conv = Some(ConvRes { taps: 4, scaled: true });
+    let h = fixture("headers/Inkling-2-Small-MXFP8.json");
+    let d = describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.head.tied, d.mtp_layers, d.looped), (96, 4608, 201_024, false, 5, None));
+    assert_eq!(
+        (d.desc.head.softcap, d.desc.head.scale, d.desc.head.rounding, d.desc.head.collapse, d.desc.embed.norm, d.desc.final_norm),
+        (Some(30.0), 1.0, Rounding::Once, Collapse::NormedMix, Some(Norm::rms(1e-6)), Norm::rms(1e-6))
+    );
+    let extra: Vec<(&str, Vec<String>)> = d.extra.iter().map(|(r, s)| (r.as_str(), s.names())).collect();
+    assert_eq!(
+        extra,
+        [("embed_norm", vec!["model.llm.embed_norm.weight".to_string()]), ("out_mix_query", vec!["model.llm.attn_res.output_query".to_string()])]
+    );
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        let l = i / 2;
+        let sl = (l + 1) % 6 != 0;
+        assert_eq!(b.norm_in, Norm::rms(1e-6), "block {i}");
+        let query = |r: &str| d.blocks[i].iter().find(|(x, _)| x == "mix_query").map(|(_, s)| s.names()).unwrap_or_default().concat().contains(r);
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => {
+                assert_eq!(b.residual, Residual::DepthMix(DepthMixP { starts: l % 6 == 0, normed: true, queries: if sl { 1 } else { 3 } }), "block {i}");
+                assert!(if l == 0 { !query("attn_queries") } else { query(&format!("attn_queries.{}", l - 1)) }, "block {i}");
+                let nq = 48;
+                let Attn {
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    window,
+                    rope,
+                    q_norm,
+                    k_norm,
+                    v_norm,
+                    scale,
+                    rel,
+                    log_scale,
+                    conv: c,
+                    clip,
+                    kv_dyn,
+                    token_sinks,
+                    kv_in,
+                    ..
+                } = a.clone();
+                assert_eq!(
+                    (heads, kv_heads, head_dim, window, rope, q_norm, k_norm, v_norm, scale),
+                    (nq, 8, 128, sl.then_some(1024), None, None, None, Some(Norm::rms_bare(1e-6)), 1.0 / 128f32.sqrt()),
+                    "block {i}"
+                );
+                assert_eq!(
+                    (rel, log_scale, c, clip, kv_dyn, token_sinks, kv_in, a.gate.map(|g| g.act)),
+                    (
+                        Some(RelPos { dim: 16, extent: 1024 }),
+                        (!sl).then_some((0.1, 8192.0)),
+                        conv,
+                        Some(L2Clip { qk: 22.627_417, rel: 8.0 }),
+                        !sl,
+                        true,
+                        !sl,
+                        Some(Act::Sigmoid)
+                    ),
+                    "block {i}"
+                );
+            }
+            Body::Ffn(Ffn::Moe(m)) => {
+                assert_eq!(b.residual, Residual::DepthMix(DepthMixP { starts: false, normed: true, queries: 1 }), "block {i}");
+                assert!(query(&format!("mlp_queries.{l}")), "block {i}");
+                let r = &m.router;
+                assert_eq!(m.expert, Mlp::gated(Act::Situ { beta: 4.0, linear: 25.0 }), "block {i}");
+                assert_eq!(
+                    (m.experts, m.sink, m.conv, m.shared.is_none(), r.top_k, r.scale, r.bias, r.renorm, r.learned_scale),
+                    (384, 0, conv, true, 8, 8.0, true, true, false),
+                    "block {i}"
+                );
+            }
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    // (the experts' FP8 stacks, each with its scales)
+    assert_eq!(d.scales.len(), 2 * 48);
+    assert_eq!(d.scales.get("model.llm.layers.7.mlp.experts.w13_weight").map(String::as_str), Some("model.llm.layers.7.mlp.experts.w13_weight_scale"));
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let left: Vec<&String> = have.iter().filter(|n| !d.names().contains(*n)).collect();
+    assert!(left.iter().all(|n| n.starts_with("model.visual.") || !n.starts_with("model.")), "{left:?}");
+    assert_eq!(d.names().len(), 1694 - left.len());
+}
+
+/// The Inkling 2 builder reads a config as transformers' reader does (its small model's, tests/fixtures/inkling2_tiny_manifest.json): the sliding layers by
+/// `layer_types`, else `local_layer_ids`, else every layer but each sixth; the groups of the residuals' mix by `n_layers_per_attn_res_block`; the experts'
+/// width by `intermediate_size` or its other name; the first layer's attention reads the embedding (no query), a full layer three mixes, every other block
+/// one; the clips, the temperature's floor and the caps as given. It refuses in words a part transformers builds whatever its key says turned off, shared
+/// experts, a tied head, a key it does not know, the experts' width by two names that differ, and another stored format than the release's; and the Mini
+/// size by its looped layers.
+#[test]
+fn inkling2_reads_its_config_as_transformers_does() {
+    use super::kinds::{Body, DepthMixP, L2Clip, Mixer, Residual};
+    let m: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/inkling2_tiny_manifest.json")).unwrap();
+    let base: serde_json::Value = serde_json::from_str(m["config"].as_str().unwrap()).unwrap();
+    let with = |keys: serde_json::Value| {
+        let mut c = base.clone();
+        for (k, v) in keys.as_object().unwrap() {
+            let t = c["text_config"].as_object_mut().unwrap();
+            match v {
+                serde_json::Value::Null => t.remove(k),
+                v => t.insert(k.clone(), v.clone()),
+            };
+        }
+        c
+    };
+    // (each attention's heads, window, temperature and mixes; each block's group start)
+    let attn = |d: &super::describe::Described| -> Vec<(usize, Option<usize>, Option<(f32, f32)>, usize)> {
+        d.desc
+            .blocks
+            .iter()
+            .filter_map(|b| match (&b.body, &b.residual) {
+                (Body::Mixer(Mixer::Attention(a)), Residual::DepthMix(r)) => Some((a.heads, a.window, a.log_scale, r.queries)),
+                _ => None,
+            })
+            .collect()
+    };
+    let starts = |d: &super::describe::Described| -> Vec<bool> {
+        d.desc.blocks.iter().map(|b| matches!(b.residual, Residual::DepthMix(DepthMixP { starts: true, normed: true, .. }))).collect()
+    };
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let tensors: std::collections::BTreeSet<String> = m["tensors"].as_array().unwrap().iter().map(|e| e[0].as_str().unwrap().to_string()).collect();
+    d.check(&tensors, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let (sl, fl) = ((4, Some(16), None, 1), (4, None, Some((0.5, 8.0)), 3));
+    assert_eq!(attn(&d), [sl, fl, sl, fl]);
+    assert_eq!(starts(&d), [true, false, false, false, false, false, true, false]);
+    assert!(!d.blocks[0].iter().any(|(r, _)| r == "mix_query") && d.blocks[2].iter().any(|(r, _)| r == "mix_query"));
+    let Body::Mixer(Mixer::Attention(a)) = &d.desc.blocks[2].body else { panic!() };
+    assert_eq!((a.clip, a.rel.map(|r| r.extent), a.conv.map(|c| (c.taps, c.scaled))), (Some(L2Clip { qk: 3.0, rel: 3.0 }), Some(32), Some((4, true))));
+    assert_eq!(d.shapes.get("model.llm.layers.1.mlp.experts.w13_weight"), Some(&vec![8, 256, 256]));
+    assert_eq!(d.shapes.get("model.llm.attn_res.attn_queries.0"), Some(&vec![3, 256]));
+    // (`layer_types` over `local_layer_ids`; neither: each sixth layer full; groups of 2)
+    let typed = describe(&with(serde_json::json!({"layer_types": ["hybrid", "hybrid_sliding", "hybrid", "hybrid"]}))).unwrap();
+    assert_eq!(attn(&typed), [fl, sl, fl, fl], "a full first layer: three inputs, each the embedding as it is");
+    assert_eq!(attn(&describe(&with(serde_json::json!({"local_layer_ids": null}))).unwrap()), [sl, sl, sl, sl]);
+    let two = describe(&with(serde_json::json!({"n_layers_per_attn_res_block": 2}))).unwrap();
+    assert_eq!(starts(&two), [true, false, false, false, true, false, false, false]);
+    // (the experts' width by its other name; the two names agreeing)
+    let other = describe(&with(serde_json::json!({"intermediate_size": null, "moe_intermediate_size": 64}))).unwrap();
+    assert_eq!(other.shapes.get("model.llm.layers.0.mlp.experts.w2_weight"), Some(&vec![8, 256, 64]));
+    assert!(describe(&with(serde_json::json!({"moe_intermediate_size": 128}))).is_ok());
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    for (key, v) in [("attn_res_normalize_values", false), ("use_value_norm_no_gamma", false), ("use_gate_bias", false), ("final_norm_pre_affine", true)] {
+        refused(with(serde_json::json!({ key: v })), &format!("{key} = {v}"));
+    }
+    refused(with(serde_json::json!({"n_shared_experts": 2})), "n_shared_experts");
+    refused(with(serde_json::json!({"moe_intermediate_size": 64})), "two names of the experts' width");
+    refused(with(serde_json::json!({"tie_word_embeddings": true})), "tied");
+    refused(with(serde_json::json!({"qk_l2_clip_threshold": 0.0})), "each above 0");
+    refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
+    let mut q = base.clone();
+    q["quantization_config"] = serde_json::json!({"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128], "scale_fmt": "ue8m0",
+        "modules_to_not_convert": ["model.llm.unembed", "model.llm.layers.*.attn.*"]});
+    refused(q.clone(), "weight_block_size");
+    q["quantization_config"]["weight_block_size"] = serde_json::json!([1, 32]);
+    let fp8 = describe(&q).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(fp8.scales.get("model.llm.layers.3.mlp.experts.w2_weight").map(String::as_str), Some("model.llm.layers.3.mlp.experts.w2_weight_scale"));
+    q["quantization_config"]["modules_to_not_convert"] = serde_json::json!(["model.llm.unembed"]);
+    refused(q, "the release's FP8 matrices are its experts' alone");
+    // (the Mini size, by its wrapper's type and its text model's: refused by its looped layers)
+    let mut mini = base.clone();
+    mini["model_type"] = "inkling2_loop".into();
+    mini["text_config"]["model_type"] = "inkling2_loop_text".into();
+    refused(mini, super::describe::INKLING2_LOOP_NOT_DESCRIBED);
 }
 
 /// The Inkling builder reads a config as transformers' reader does: the sliding layers by `layer_types`, else `local_layer_ids`, else every layer but each
@@ -6451,15 +6641,11 @@ fn inkling_reads_its_config_as_transformers_does() {
     refused(with(serde_json::json!({"tie_word_embeddings": true})), "tied");
     refused(with(serde_json::json!({"hidden_act": "gelu"})), "hidden_act");
     refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
-    // (Inkling 2, its two sizes by their wrappers' types and their text models' (Inkling-2-Mini's names one): refused by the parts no kind holds)
-    for (top, text) in [("inkling2", None), ("inkling2_loop", Some("inkling2_loop_text"))] {
-        let mut c = with(serde_json::json!({"final_logit_softcapping": 30.0, "qk_l2_clip_threshold": 22.63}));
-        c["model_type"] = top.into();
-        if let Some(t) = text {
-            c["text_config"]["model_type"] = t.into();
-        }
-        refused(c, super::describe::INKLING2_NOT_DESCRIBED);
-    }
+    // (Inkling 2's Mini size, by its wrapper's type and its text model's: refused by its looped layers)
+    let mut c = with(serde_json::json!({"final_logit_softcapping": 30.0, "qk_l2_clip_threshold": 22.63}));
+    c["model_type"] = "inkling2_loop".into();
+    c["text_config"]["model_type"] = "inkling2_loop_text".into();
+    refused(c, super::describe::INKLING2_LOOP_NOT_DESCRIBED);
 }
 
 /// LongCat-Flash-Chat as released (its recorded header; its config names no model type, its architecture `LongcatFlashForCausalLM` does): 28 layers of
@@ -6695,7 +6881,7 @@ fn alice_ai_describes_its_release() {
     for (i, b) in d.desc.blocks.iter().enumerate() {
         let l = i / 2;
         assert!(b.norm_in == Norm::rms_plus_one(1e-6) && b.norm_out.is_none(), "block {i}");
-        assert_eq!(b.residual, Residual::DepthMix(DepthMixP { starts: i % 2 == 0 && l % 4 == 0 }), "block {i}");
+        assert_eq!(b.residual, Residual::DepthMix(DepthMixP::kimi(i % 2 == 0 && l % 4 == 0)), "block {i}");
         // (the first layer's attention reads the embedding: no mix of its own)
         assert_eq!(d.blocks[i].iter().any(|(r, _)| r == "mix_norm" || r == "mix_proj"), i != 0, "block {i}");
         match &b.body {

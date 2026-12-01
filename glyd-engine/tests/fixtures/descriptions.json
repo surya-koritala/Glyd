@@ -287,6 +287,14 @@
     "plan": "af6bdab47f07e3a8",
     "family": "Hunyuan"
   },
+  "headers/Inkling-2-Small-MXFP8.json": {
+    "blocks": 96,
+    "tensors": 1188,
+    "kinds": "4a0e783461a4aea8",
+    "weights": "ac8187cc06fb6b1b",
+    "plan": "e04e5ef4dcab2879",
+    "family": "Ling"
+  },
   "headers/Inkling-Small.json": {
     "blocks": 84,
     "tensors": 878,

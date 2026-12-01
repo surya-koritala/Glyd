@@ -288,6 +288,19 @@ pub const INKLING: Convention = Convention {
     unread: &["model.visual.", "model.audio.", "model.mtp."],
 };
 
+/// Inkling 2's (`inkling2`, `inkling2_loop`): Inkling's names (the text model under `model.llm.`, its embedding normed by a weight of the model's, its head
+/// `unembed`), the final mix's query `attn_res.output_query` (the block attention residuals' queries are a layer's roles, under `model.llm.attn_res.`);
+/// the vision tower and the draft layers (`layers.`, `markov_head.`, `fuse_weight`, `mask_embed`, `norm.weight`, at the top) not read.
+pub const INKLING2: Convention = Convention {
+    name: "Inkling 2",
+    layers: "model.llm.layers.",
+    embed: "model.llm.embed.weight",
+    final_norm: "model.llm.norm.weight",
+    head: "model.llm.unembed.weight",
+    extra: &[("embed_norm", "model.llm.embed_norm.weight"), ("out_mix_query", "model.llm.attn_res.output_query")],
+    unread: &["model.visual.", "layers.", "markov_head.", "fuse_weight", "mask_embed", "norm.weight"],
+};
+
 /// The parts' tables.
 pub mod part {
     use super::Roles;
@@ -496,6 +509,59 @@ pub mod part {
         ("experts_down", "mlp.experts.w2_weight"),
         ("sink_gate_up", "~mlp.shared_experts.shared_w13_weight"),
         ("sink_down", "mlp.shared_experts.shared_w2_weight"),
+        ("out_conv", "mlp_sconv.weight"),
+    ];
+
+    // ---- Inkling 2 (`names::INKLING2`): Inkling's names, the clips' scales, the output gate, the sink's product; the full layers' three input norms and
+    // their keys' and values' dynamic convolutions (`static_w`, `weight_proj`); the experts' gate and up interleaved (`~`), no shared experts. The block
+    // attention residuals' queries are not under the layer (`model.llm.attn_res.`): the builder names them.
+    /// A sliding layer's attention block: its norm, the q, k, v, relative-state, output gate, sink and o products, the clips' scales, the keys' and values'
+    /// convolutions, the bank of biases by distance, the output's convolution.
+    pub const INKLING2_ATTN: Roles = &[
+        ("norm_in", "attn_norm.weight"),
+        ("q", "attn.wq_du.weight"),
+        ("k", "attn.wk_dv.weight"),
+        ("v", "attn.wv_dv.weight"),
+        ("rel", "attn.wr_du.weight"),
+        ("g", "attn.gate_attn.weight"),
+        ("sink_proj", "attn.attn_sink_proj.weight"),
+        ("o", "attn.wo_ud.weight"),
+        ("q_scale", "attn.q_l2_clip.scale"),
+        ("rel_scale", "attn.rel_l2_clip.scale"),
+        ("k_conv", "attn.k_sconv.weight"),
+        ("v_conv", "attn.v_sconv.weight"),
+        ("rel_table", "attn.rel_logits_proj.proj"),
+        ("o_conv", "attn_sconv.weight"),
+    ];
+    /// A full layer's attention block: the three input norms (the queries' as the block's `norm_in`), the products and scales of a sliding layer's, the
+    /// keys' and values' dynamic convolutions (their static taps and their taps' product).
+    pub const INKLING2_FULL: Roles = &[
+        ("norm_in", "q_input_norm.weight"),
+        ("k_in_norm", "k_input_norm.weight"),
+        ("v_in_norm", "v_input_norm.weight"),
+        ("q", "attn.wq_du.weight"),
+        ("k", "attn.wk_dv.weight"),
+        ("v", "attn.wv_dv.weight"),
+        ("rel", "attn.wr_du.weight"),
+        ("g", "attn.gate_attn.weight"),
+        ("sink_proj", "attn.attn_sink_proj.weight"),
+        ("o", "attn.wo_ud.weight"),
+        ("q_scale", "attn.q_l2_clip.scale"),
+        ("rel_scale", "attn.rel_l2_clip.scale"),
+        ("k_dconv", "attn.k_sconv.static_w"),
+        ("k_dconv_proj", "attn.k_sconv.weight_proj"),
+        ("v_dconv", "attn.v_sconv.static_w"),
+        ("v_dconv_proj", "attn.v_sconv.weight_proj"),
+        ("rel_table", "attn.rel_logits_proj.proj"),
+        ("o_conv", "attn_sconv.weight"),
+    ];
+    /// A block of experts: its norm, the router with its choice bias, the routed experts stacked (gate and up interleaved), the output's convolution.
+    pub const INKLING2_MOE: Roles = &[
+        ("norm_in", "mlp_norm.weight"),
+        ("router", "mlp.gate.weight"),
+        ("choice_bias", "mlp.gate.bias"),
+        ("experts_gate_up", "~mlp.experts.w13_weight"),
+        ("experts_down", "mlp.experts.w2_weight"),
         ("out_conv", "mlp_sconv.weight"),
     ];
 
