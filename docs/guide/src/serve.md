@@ -32,6 +32,10 @@ The service loads only models already pulled, and `glyd run` chats through it wh
 | `--users N` | How many requests run at once, 4 by default: 1 to 64 for a model on one GPU, as many as its memory holds (the server says how many). A model with a draft model, a model split across GPUs, or one with an operation that takes one sequence runs one request at a time, and the rest wait in order. |
 | `--with MODEL2` | A second model served by the same process on the same GPU, on `--with-port N` (else the next free port after the first's). Each has its own server; the first loads and takes up to half of the memory left for its sequences, then the second loads in the rest. |
 | `--host-memory GIB` | The computer's memory a mixture of experts may use for its experts. |
+| `--chat-template FILE` | A chat template file (Jinja) in place of the model's own, or for a model that ships none. A file that does not parse stops the start, with its line. |
+| `--chat-template-kwargs JSON` | Default arguments for the chat template, as `'{"enable_thinking": false}'`. A request's `chat_template_kwargs` go over them key by key. |
+| `--no-think` | Thinking off unless a request turns it on: the default argument `enable_thinking` false. |
+| `--reasoning-effort-map JSON` | What the template is given for a request's `reasoning_effort`: another effort (`'{"xhigh": "high"}'`) or template arguments (`'{"low": {"enable_thinking": false}}'`). |
 | `MODEL:LEVEL` | A level: [Choosing a level](levels.md). |
 
 ## The key
@@ -71,7 +75,8 @@ Every reply has a `system_fingerprint` (`glyd-VERSION-HASH`): the same for as lo
 settings that can change a reply are the same, across restarts too. [The API reference](api.md) says what it covers.
 
 A thinking model thinks before it answers. To turn that off for a request, send
-`"chat_template_kwargs": {"enable_thinking": false}`; `run` takes `--no-think`.
+`"chat_template_kwargs": {"enable_thinking": false}`; `run` and `serve` take `--no-think`, which turns it off for every
+request that does not ask for it.
 
 Errors are OpenAI's shape: `{"error": {"message", "type", "param", "code"}}`. A prompt past the context is 400 with the code
 `context_length_exceeded`; a wrong key is 401 `invalid_api_key`.

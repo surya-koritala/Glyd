@@ -50,6 +50,11 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   Qwen3.8-Flash-Next (penguin, `glyd run`, `serve` and `fit`) is cut over the GPUs too, the same way: one GPU where one holds it, its layers split where
   not (`--split CUTS --devices GPUS` chooses); Ibis's `qwenserve CKPT PACK --gpus 0,1` cuts the layers over those cards with each part's experts in a cache
   of its own (one request at a time across GPUs, as the release did).
+- The chat template is the model's own unless `--chat-template FILE` (`--chat-template-file`, llama.cpp's name, is the same) gives a Jinja file in its place, which
+  also gives a model that ships none its template. The file is parsed and rendered once, for a conversation of one user message, before the model loads: one that
+  does not parse or render is refused with the file and the line (exit 1). `--chat-template-kwargs JSON` (`--default-chat-template-kwargs`, vLLM's name) sets default
+  template arguments, `--no-think` is the one argument `enable_thinking: false`, and `--reasoning-effort-map JSON` says what the template is given for each
+  `reasoning_effort` (Requests, below: The chat template's arguments).
 - The environment it reads: GLYD_API_KEY (or VLLM_API_KEY; `--api-key` works but `ps` shows it), HF_HUB_CACHE or HF_HOME
   for a Hub name, HF_HUB_OFFLINE=1. A directory needs nothing else: a CUDA build loads no GPU library (its kernels are its own),
   so there is none to find (`GLYD_GPU_LIB=PATH` loads Glyd's library for the checks that compare with it; an AMD build looks for
@@ -262,8 +267,9 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 2: the answer has the fields of Server properties, below, and
-  `system_fingerprint`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+- `info_version` (not in the record above; an answer without it is version 1) is 3. Version 2 gave the answer the fields of Server properties, below, and
+  `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`) and `operator`
+  among the values of `chat_template.source`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
@@ -289,35 +295,36 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 
 ### Server properties
 
-How the model is served, so that a client does not have to guess it (`info_version` 2; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
+How the model is served, so that a client does not have to guess it (`info_version` 2, the operator's defaults 3; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
 
 ```json
 {"chat_template":{"text":"{%- if tools %}...","source":"model","bos_token":null,"eos_token":"<|im_end|>","tools":true,"thinking":true,"system_role":true},
  "capabilities":["completion","tools","thinking"],
  "modalities":{"input":["text"],"output":["text"]},
  "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,
-             "max_tokens":null,"completions_max_tokens":16,"thinking":null},
+             "max_tokens":null,"completions_max_tokens":16,"thinking":null,"chat_template_kwargs":{},"reasoning_effort_map":{}},
  "tool_calls":{"reader":"hermes","forced":"grammar"},
  "reply_forms":["json_object","json_schema","regex","choice","grammar"]}
 ```
 
 - `chat_template`: the template's `text` as the server renders it (a client that renders a conversation with it, the special tokens given as `bos_token` and
-  `eos_token`, gets the `prompt` that `/tokenize` answers for the same messages); `source` is `model` (the model's own files give it) or `builtin` (Glyd's, for a
-  release whose files give none); `tools`, `thinking` and `system_role` say whether the template takes tools, has a thinking to turn on or show, and writes a system
+  `eos_token`, gets the `prompt` that `/tokenize` answers for the same messages); `source` is `model` (the model's own files give it), `builtin` (Glyd's, for a
+  release whose files give none) or `operator` (the file given at the start with `--chat-template`); `tools`, `thinking` and `system_role` say whether the template takes tools, has a thinking to turn on or show, and writes a system
   message (a conversation that begins with one renders, and its text is in the prompt). Null where the model has no template: a chat is then lines of `role: text`.
 - `capabilities`: `completion`, and `tools`, `thinking`, `vision` (the model reads images) and `insert` (it has fill-in-the-middle tokens) where so. The list is
   `/api/show`'s. A model with no tools or no thinking has no such entry, and `chat_template.tools` or `.thinking` is false
   (`a_model_with_no_tools_or_no_thinking_says_so`).
 - `modalities`: what a request may carry (`text`, and `image` where the model reads images) and what a reply is.
 - `defaults`: what a request that sets none gets: the sampling; `max_tokens` null (a chat runs to the context's end; a plain completion stops at
-  `completions_max_tokens`); `thinking` null where the template's own default holds, else the server's. The context is `limits.context_tokens`.
+  `completions_max_tokens`); `thinking` null where the template's own default holds, else the operator's (`--no-think`, or `enable_thinking` among the default
+  arguments); `chat_template_kwargs`, the operator's default template arguments as they were given, and `reasoning_effort_map`, the operator's table from a
+  `reasoning_effort` to an effort or to template arguments (both `{}` where none was set: Requests, The chat template's arguments). The context is `limits.context_tokens`.
 - `tool_calls.reader`: which reader takes the model's calls, by the markup its template writes (the table in Tool calls and thinking by family): `hermes`, `xml`,
   `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's); null where the template has no tools. `forced` says how a call that `tool_choice` asks for is
   held: `grammar` (the function is one of the request's and the arguments follow its schema) or `prompt` (the prompt opens the call and the model's own arguments
   are not held to the schema).
 - `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, and vLLM's `regex`, `choice` and `grammar`).
-- Not there yet: a `source` of `operator` and the operator's default template arguments (the server takes no template file yet), and a strict level for tool calls
-  (the server has none yet).
+- Not there yet: a strict level for tool calls (the server has none yet).
 
 `GET /props` answers the same in the shape llama.cpp's clients read, behind the key:
 
@@ -376,7 +383,32 @@ model's (it is loaded if it is not), and without a name a loaded model's.
 - Sampling: temperature 0 is greedy; seed, top_p, top_k, min_p, the penalties, logit_bias, allowed_token_ids, stop,
   stop_token_ids, ignore_eos as vLLM takes them.
 - Thinking: Qwen3.5's template thinks unless `"chat_template_kwargs":{"enable_thinking":false}` or
-  `"reasoning_effort":"none"`. `"include_reasoning":false` leaves the thinking out of the reply (it is still made and counted).
+  `"reasoning_effort":"none"`, or the server was started with `--no-think` and the request names neither. `"include_reasoning":false` leaves the thinking out of the reply (it is still made and counted).
+
+### The chat template's arguments
+
+A chat's prompt is the template's rendering of the messages with the arguments it is given. They come from three places, the later over the earlier, key by key:
+
+1. the operator's defaults, set at the start: `--chat-template-kwargs '{"enable_thinking": false}'` (any JSON object; `--no-think` is that one argument);
+2. what the operator's table gives the request's `reasoning_effort`: `--reasoning-effort-map '{"xhigh": "high", "low": {"enable_thinking": false}}'`. A string
+   is the effort the template is told in the request's place (vLLM's map, for a template that knows fewer efforts than clients send); an object is template arguments
+   given for that effort, and `reasoning_effort` itself is then not passed. The keys are the efforts a request may name (none, minimal, low, medium, high, xhigh,
+   max); an effort the table does not list reaches the template as it is;
+3. the request's own `chat_template_kwargs`.
+
+`reasoning_effort` as a string (the request's, or the one the table names) also turns thinking on, or off for `none`, where neither the request's
+`chat_template_kwargs` nor the table's arguments name `enable_thinking`: so a request that asks for an effort thinks on a server started with `--no-think`. The
+Anthropic endpoint always names `enable_thinking` (from the request's `thinking`), so the default does not reach it.
+
+```
+glyd serve MODEL --chat-template-kwargs '{"enable_thinking": false, "lang": "fr"}' --reasoning-effort-map '{"xhigh": "high"}'
+{"messages": [...]}                                                    the template gets enable_thinking false, lang "fr"
+{"messages": [...], "chat_template_kwargs": {"lang": "de"}}            enable_thinking false, lang "de"
+{"messages": [...], "reasoning_effort": "xhigh"}                       enable_thinking true, lang "fr", reasoning_effort "high"
+```
+
+`/v1/glyd/info` lists what the operator set (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`) and whose the template is
+(`chat_template.source`). The tests: `the_operators_defaults_and_effort_table_reach_the_template`, `the_operators_template_and_defaults_are_said`.
 
 ### Counting a prompt, its ids and its text
 
@@ -506,8 +538,9 @@ The hash is over what serves and can change a reply:
   `/v1/glyd/info` has them in `model`; the level loaded and whether it is lossless; the precision (the keys' and values'
   format with it);
 - the backend: the GPU's name, compute capability, CUDA version and driver;
-- the settings: the context, the chat template's text and the special tokens it names, the default sampling (temperature,
-  top_k, top_p, min_p, the penalties, the least length), the default for thinking, and `GLYD_ENGINE_BATCH_PREFILL`.
+- the settings: the context, the chat template's text (the operator's file's, where one is given) and the special tokens it
+  names, the default sampling (temperature, top_k, top_p, min_p, the penalties, the least length), the operator's defaults for
+  the chat template (thinking, the other default arguments, the table from a reasoning effort), and `GLYD_ENGINE_BATCH_PREFILL`.
 
 Nothing of one run is in it: no time, no port, not the name or tag the model was started under, not the GPU's ordinal. So a
 server started again with the same build, model, GPU and settings says the same fingerprint, and a change of level, of

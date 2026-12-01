@@ -33,6 +33,18 @@ pub const FLAGS: &[Flag] = &[
     Flag { name: "all", value: "", text: "everything, not only what is downloaded or loaded" },
     Flag { name: "keep-alive", value: "TIME", text: "how long an idle model stays loaded: 90s, 5m, 2h, 0, never" },
     Flag { name: "max-loaded", value: "N", text: "how many models the service holds at once" },
+    Flag { name: "chat-template", value: "FILE", text: "a chat template file (Jinja) in place of the model's own, or for a model that has none" },
+    Flag {
+        name: "chat-template-kwargs",
+        value: "JSON",
+        text: "default arguments for the chat template, a JSON object ({\"enable_thinking\": false}); a request's chat_template_kwargs go over them key by key",
+    },
+    Flag {
+        name: "reasoning-effort-map",
+        value: "JSON",
+        text: "what the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({\"xhigh\": \"high\"}) or template arguments ({\"low\": {\"enable_thinking\": false}})",
+    },
+    Flag { name: "no-think", value: "", text: "thinking off unless a request turns it on (the default argument enable_thinking false)" },
 ];
 
 pub const CMDS: &[Cmd] = &[
@@ -49,7 +61,7 @@ pub const CMDS: &[Cmd] = &[
         args: "MODEL[:LEVEL]",
         summary: "the OpenAI-compatible API and the chat page",
         detail: "Also the Anthropic and Ollama request shapes (docs/serve-api.md). GLYD_API_KEY, in the environment, guards /v1.",
-        flags: &["context", "users", "devices", "port", "host"],
+        flags: &["context", "users", "devices", "port", "host", "chat-template", "chat-template-kwargs", "reasoning-effort-map", "no-think"],
     },
     Cmd {
         name: "pull",
@@ -80,7 +92,7 @@ pub const CMDS: &[Cmd] = &[
         args: "[install | uninstall | status | stop]",
         summary: "the background service: models load on request and unload when idle",
         detail: "With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md.",
-        flags: &["port", "host", "keep-alive", "max-loaded", "context", "users", "json"],
+        flags: &["port", "host", "keep-alive", "max-loaded", "context", "users", "chat-template", "chat-template-kwargs", "reasoning-effort-map", "no-think", "json"],
     },
     Cmd {
         name: "fit",

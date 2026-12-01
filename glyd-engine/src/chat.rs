@@ -481,12 +481,48 @@ impl Chat {
         Ok(Chat { env, src: src.to_string(), tokens: Vec::new(), origin: "model" })
     }
 
+    /// The operator's template, read from `file` at the start (`--chat-template FILE`): it stands in the place of the model's own, or gives a model that has none
+    /// its template. `dir`: the model's directory, for the special tokens its tokenizer names. A file that does not parse is an error that names its line; so is one
+    /// that does not render a conversation of one user message, the least a server is asked.
+    pub fn from_file(file: &Path, dir: Option<&Path>) -> Result<Chat> {
+        let src = std::fs::read_to_string(file).map_err(|e| Error(format!("--chat-template {}: {e}", file.display())))?;
+        let at = |line: Option<usize>, what: &str| {
+            Error(format!("--chat-template {}: {}{what}", file.display(), line.map_or(String::new(), |l| format!("line {l}: "))))
+        };
+        // (parsed apart first, for the error's line: `from_template` gives the same template its functions and filters)
+        let mut probe = Environment::new();
+        probe.set_syntax(minijinja::syntax::SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build().map_err(|e| Error(e.to_string()))?);
+        if let Err(e) = probe.add_template_owned("chat", generation_plain(&src)) {
+            return Err(at(e.line(), &format!("the template does not parse: {}", e.detail().map_or_else(|| e.kind().to_string(), str::to_string))));
+        }
+        let tokens = dir
+            .and_then(|d| std::fs::read_to_string(d.join("tokenizer_config.json")).ok())
+            .and_then(|t| json::parse(&t).ok())
+            .map_or_else(Vec::new, |cfg| tokens_of(&cfg));
+        let chat = Chat { origin: "operator", ..Chat::from_template(&src)?.with_tokens(tokens) };
+        let one = Json::Array(vec![Json::Object(vec![("role".to_string(), Json::from("user")), ("content".to_string(), Json::from("hi"))])]);
+        if let Err(e) = chat.try_render(&one, &Options::new(true)) {
+            let why = e.detail().map_or_else(|| e.kind().to_string(), str::to_string);
+            return Err(at(e.line(), &format!("the template does not render a conversation of one user message: {why}")));
+        }
+        Ok(chat)
+    }
+
+    /// The template a model is served with: the operator's file where one is given (`from_file`), else the model's own (`load_or`).
+    pub fn serving(dir: &Path, fallback: Option<&str>, file: Option<&Path>) -> Result<Option<Chat>> {
+        match file {
+            Some(f) => Chat::from_file(f, Some(dir)).map(Some),
+            None => Chat::load_or(dir, fallback),
+        }
+    }
+
     /// The template's own text.
     pub fn source(&self) -> &str {
         &self.src
     }
 
-    /// Whose the template is: `model` (the model's own files give it) or `builtin` (Glyd's, for a release whose files give none).
+    /// Whose the template is: `model` (the model's own files give it), `builtin` (Glyd's, for a release whose files give none) or `operator` (a file given at
+    /// the start: `from_file`).
     pub fn origin(&self) -> &'static str {
         self.origin
     }
@@ -561,6 +597,11 @@ impl Chat {
 
     /// The conversation given as the JSON messages of an API request (a message may carry `tool_calls`, a `tool_call_id` ...): what the template reads of them it reads as transformers' does.
     pub fn render_json(&self, messages: &Json, o: &Options) -> Result<String> {
+        self.try_render(messages, o).map_err(|e| Error(format!("the chat template: {e}")))
+    }
+
+    /// `render_json` with the template engine's own error (its line, for the check of an operator's file).
+    fn try_render(&self, messages: &Json, o: &Options) -> std::result::Result<String, minijinja::Error> {
         let mut ctx: BTreeMap<String, Value> = BTreeMap::new();
         for (k, v) in &self.tokens {
             ctx.insert((*k).to_string(), Value::from(v.as_str()));
@@ -572,8 +613,7 @@ impl Chat {
         for (k, v) in &o.kwargs {
             ctx.insert(k.clone(), to_value(v));
         }
-        let t = self.env.get_template("chat").map_err(|e| Error(e.to_string()))?;
-        t.render(Value::from(ctx)).map_err(|e| Error(format!("the chat template: {e}")))
+        self.env.get_template("chat")?.render(Value::from(ctx))
     }
 }
 
@@ -835,6 +875,43 @@ mod tests {
         let o = Options::new(false).thinking(Some(false));
         let o = Options { kwargs: [o.kwargs, vec![("reasoning_effort".to_string(), Json::from("low")), ("n".to_string(), Json::from(41u64))]].concat(), ..o };
         assert_eq!(c.render_with(&[], &o).unwrap(), "low|42|True");
+    }
+
+    /// #567: the operator's template file stands in the place of the model's own and gives a model that has none its template, with the tokenizer's special tokens;
+    /// a file that does not parse, or that does not render one user message, is an error that names the file and the line.
+    #[test]
+    fn the_operators_template_file() {
+        let dir = std::env::temp_dir().join(format!("glyd-chat-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // a model with no template of its own: none, until the operator gives one
+        std::fs::write(dir.join("tokenizer_config.json"), r#"{"bos_token": "<s>", "eos_token": {"content": "</s>"}}"#).unwrap();
+        assert!(Chat::serving(&dir, None, None).unwrap().is_none());
+        let file = dir.join("mine.jinja");
+        std::fs::write(
+            &file,
+            "{{ bos_token }}{% for m in messages %}[{{ m.role }}] {{ m.content }}\n{% endfor %}{% if add_generation_prompt %}[assistant]{% endif %}",
+        )
+        .unwrap();
+        let c = Chat::serving(&dir, None, Some(&file)).unwrap().unwrap();
+        assert_eq!((c.origin(), c.render(&[Message::new("user", "hi")], true, None).unwrap().as_str()), ("operator", "<s>[user] hi\n[assistant]"));
+        // a model with one: the operator's is the one that renders
+        std::fs::write(dir.join("chat_template.jinja"), "the model's").unwrap();
+        assert_eq!(Chat::serving(&dir, None, None).unwrap().unwrap().origin(), "model");
+        assert_eq!(Chat::serving(&dir, Some("ours"), Some(&file)).unwrap().unwrap().source(), c.source());
+        // a file that does not parse: the line is named
+        std::fs::write(&file, "line one\n{% for m in messages %}\n{{ m.content }\n{% endfor %}").unwrap();
+        let e = Chat::from_file(&file, None).err().unwrap().to_string();
+        assert!(e.contains("mine.jinja") && e.contains("line 3: the template does not parse"), "{e}");
+        // one that parses and cannot render a conversation: its line too
+        std::fs::write(&file, "ok\n{{ messages | nosuchfilter }}").unwrap();
+        let e = Chat::from_file(&file, None).err().unwrap().to_string();
+        assert!(e.contains("line 2: ") && e.contains("does not"), "{e}");
+        std::fs::write(&file, "{{ raise_exception('only pairs of turns') }}").unwrap();
+        let e = Chat::from_file(&file, None).err().unwrap().to_string();
+        assert!(e.contains("line 1: the template does not render a conversation of one user message: only pairs of turns"), "{e}");
+        // a file that is not there
+        assert!(Chat::from_file(&dir.join("none.jinja"), None).err().unwrap().to_string().contains("none.jinja"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `tojson` as Python's json.dumps(ensure_ascii=False): ", " and ": " between items, the order of the keys kept, non-ASCII as it is, < > & ' not escaped; `indent=4` as json.dumps(indent=4).

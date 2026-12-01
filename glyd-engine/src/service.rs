@@ -336,10 +336,31 @@ pub trait Launcher: Send + Sync {
     fn start(&self, spec: &Spec) -> Result<Box<dyn Handle>, String>;
 }
 
-/// `glyd serve MODEL` as a child process.
+/// The flags of `glyd service` that are each model's `glyd serve`'s: the context, the users, and what the operator sets for the chat template (the template file, the
+/// default template arguments, thinking off by default, the table from a reasoning effort). The service passes them on as they were given.
+pub const WORKER_FLAGS: &[&str] =
+    &["context", "users", "chat-template", "chat-template-file", "chat-template-kwargs", "default-chat-template-kwargs", "reasoning-effort-map", "no-think"];
+
+/// The flags of `a` that each model's `glyd serve` is started with (`WORKER_FLAGS`): a name, and its value where it takes one.
+pub fn worker_flags(a: &Args) -> Vec<(String, Option<String>)> {
+    WORKER_FLAGS.iter().filter(|f| a.has(f)).map(|f| (f.to_string(), if *f == "no-think" { None } else { a.flag(f).map(str::to_string) })).collect()
+}
+
+/// `glyd serve MODEL` as a child process, with the flags the service passes on to every model's (`worker_flags`).
 pub struct Processes {
-    pub context: Option<String>,
-    pub users: Option<String>,
+    pub flags: Vec<(String, Option<String>)>,
+}
+
+impl Processes {
+    /// The words after `glyd` that start the model `arg`'s server: `serve MODEL --port 0` and the flags passed on.
+    pub fn words(&self, arg: &str) -> Vec<String> {
+        let mut w = vec!["serve".to_string(), arg.to_string(), "--port".to_string(), "0".to_string()];
+        for (flag, v) in &self.flags {
+            w.push(format!("--{flag}"));
+            w.extend(v.clone());
+        }
+        w
+    }
 }
 
 struct Child {
@@ -388,12 +409,7 @@ impl Launcher for Processes {
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         let out = o.open(&log).map_err(|e| format!("{}: {e}", log.display()))?;
         let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("serve").arg(&spec.arg).arg("--port").arg("0");
-        for (flag, v) in [("--context", &self.context), ("--users", &self.users)] {
-            if let Some(v) = v {
-                cmd.arg(flag).arg(v);
-            }
-        }
+        cmd.args(self.words(&spec.arg));
         // (the worker never attaches to a service, or starts one)
         // (the worker downloads nothing: what a request may load is what `glyd pull` fetched)
         cmd.env("GLYD_SERVICE", "0")
@@ -1179,8 +1195,13 @@ pub fn run(a: &Args) -> i32 {
             return 1;
         }
     }
+    // (what every model's server would refuse at its start is refused here, once: a chat template file that does not parse, a default for it that is not one)
+    if let Err(r) = crate::cli::template_check(a) {
+        eprintln!("glyd service: {}{}", r.what, if r.fix.is_empty() { String::new() } else { format!(". {}", r.fix) });
+        return 1;
+    }
     let pool = Pool::new(
-        Box::new(Processes { context: a.flag("context").map(str::to_string), users: a.flag("users").map(str::to_string) }),
+        Box::new(Processes { flags: worker_flags(a) }),
         Box::new(NvidiaSmi),
         Config { keep_alive, max_loaded, margin: DEFAULT_MARGIN, wait_for_room: DEFAULT_WAIT_FOR_ROOM },
     );
@@ -1511,11 +1532,18 @@ fn service_flags(a: &Args) -> Vec<String> {
             }
         }
     }
-    for f in ["port", "host", "keep-alive", "max-loaded", "context", "users"] {
+    for f in ["port", "host", "keep-alive", "max-loaded"] {
         if let Some(x) = a.flag(f) {
             v.push(format!("--{f}"));
             v.push(x.to_string());
         }
+    }
+    // (and what it passes on to each model's server)
+    for (f, x) in worker_flags(a) {
+        v.push(format!("--{f}"));
+        // (a file's path as the unit finds it: the unit does not start in this directory)
+        let file = f.starts_with("chat-template") && !f.ends_with("kwargs");
+        v.extend(x.map(|x| if file { std::path::absolute(&x).map_or(x.clone(), |p| p.to_string_lossy().into_owned()) } else { x }));
     }
     v
 }
@@ -1622,7 +1650,22 @@ fn uninstall() -> i32 {
 // ---- `glyd run` attached to the service ------------------------------------------------------------------------------------------------------------------------
 
 /// The flags of `glyd run` that are one process's own (its context, its GPU, its address): a run with one of them is not the service's.
-const OWN_FLAGS: [&str; 9] = ["context", "ctx", "users", "host", "port", "layout", "expert-cache", "host-memory", "cpu-threads"];
+const OWN_FLAGS: [&str; 14] = [
+    "context",
+    "ctx",
+    "users",
+    "host",
+    "port",
+    "layout",
+    "expert-cache",
+    "host-memory",
+    "cpu-threads",
+    "chat-template",
+    "chat-template-file",
+    "chat-template-kwargs",
+    "default-chat-template-kwargs",
+    "reasoning-effort-map",
+];
 
 /// Whether this account's glyd service answers on `port`.
 pub fn running(port: u16) -> bool {
@@ -2044,6 +2087,53 @@ mod tests {
             });
             Ok(Box::new(Fake { port, up, name: spec.arg.clone(), log: self.log.clone(), live: self.live.clone() }))
         }
+    }
+
+    /// #567: what the operator sets for the chat template is each model's server's: the service starts every model with the flags it was given for it, beside the
+    /// context and the users, and with none where it was given none.
+    #[test]
+    fn the_service_passes_the_template_settings_to_each_model() {
+        let a = Args::from(
+            [
+                "service",
+                "--port",
+                "9",
+                "--context",
+                "4096",
+                "--chat-template",
+                "/t/x.jinja",
+                "--chat-template-kwargs",
+                r#"{"lang":"fr"}"#,
+                "--no-think",
+                "--keep-alive",
+                "5m",
+            ]
+            .map(String::from),
+        );
+        let p = Processes { flags: worker_flags(&a) };
+        assert_eq!(
+            p.words("org/m:wren"),
+            [
+                "serve",
+                "org/m:wren",
+                "--port",
+                "0",
+                "--context",
+                "4096",
+                "--chat-template",
+                "/t/x.jinja",
+                "--chat-template-kwargs",
+                r#"{"lang":"fr"}"#,
+                "--no-think"
+            ]
+        );
+        assert_eq!(Processes { flags: worker_flags(&Args::from(["service".to_string()])) }.words("m"), ["serve", "m", "--port", "0"]);
+        // (the unit of `glyd service install` carries them too)
+        let unit = service_flags(&a);
+        assert!(
+            unit.windows(2).any(|w| w == ["--chat-template", "/t/x.jinja"]) && unit.contains(&"--no-think".to_string()) && unit.contains(&"5m".to_string()),
+            "{unit:?}"
+        );
     }
 
     fn spec(arg: &str) -> Spec {

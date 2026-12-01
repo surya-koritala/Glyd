@@ -590,8 +590,48 @@ fn num(v: &Value, k: &str) -> Option<f64> {
     }
 }
 
-/// The request's sampling and limits (the OpenAI names, and vLLM's top_k, min_p and repetition_penalty).
+/// The request's sampling and limits (the OpenAI names, and vLLM's top_k, min_p and repetition_penalty), on a server whose operator set no default for the chat template.
 pub fn request_of(v: &Value, window: usize, defaults: &Params) -> Request {
+    request_with(v, window, defaults, &Operator::default())
+}
+
+/// The efforts a request's `reasoning_effort` may name (and the keys of the operator's table from them to template arguments).
+pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// What the operator set at the start for every request's chat template (`--chat-template-kwargs`, `--no-think`, `--reasoning-effort-map`; the config file's keys of the
+/// same names): the defaults a request's own values go over.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Operator {
+    /// The default template arguments, as vLLM's `--default-chat-template-kwargs` and llama.cpp's `--chat-template-kwargs` give them: a request's
+    /// `chat_template_kwargs` override them key by key. `--no-think` is `enable_thinking: false` here.
+    pub template_kwargs: Vec<(String, Value)>,
+    /// The table from a request's `reasoning_effort` to what the template is given for it: a string is the effort the template is told in its place (vLLM's
+    /// `--reasoning-effort-map`, for a template that knows fewer efforts), an object is template arguments given for it. An effort it does not list goes to the
+    /// template as it is.
+    pub effort_map: Vec<(String, Value)>,
+}
+
+impl Operator {
+    /// The operator's default for thinking (`enable_thinking` among the default arguments): None where the template's own default holds.
+    pub fn thinking(&self) -> Option<bool> {
+        self.template_kwargs.iter().rev().find(|(k, _)| k == "enable_thinking").and_then(|(_, x)| x.as_bool())
+    }
+
+    /// Thinking off unless a request turns it on (`--no-think`).
+    pub fn no_think() -> Operator {
+        Operator { template_kwargs: vec![("enable_thinking".to_string(), Value::Bool(false))], ..Operator::default() }
+    }
+
+    /// The default arguments as a JSON object, and the table (for /v1/glyd/info and the fingerprint).
+    fn json(&self) -> (Value, Value) {
+        (Value::Object(self.template_kwargs.clone()), Value::Object(self.effort_map.clone()))
+    }
+}
+
+/// `request_of` on a server with the operator's defaults `op` for the chat template. The template's arguments, the later over the earlier: the operator's defaults, the
+/// arguments the operator's table gives the request's `reasoning_effort`, the request's own `chat_template_kwargs`, then `reasoning_effort` itself (the effort the
+/// table names for it, where it names one) and `documents`.
+pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) -> Request {
     let mut r = Request { max_new: window, ..Request::default() };
     let p = &mut r.params;
     *p = defaults.clone();
@@ -638,6 +678,25 @@ pub fn request_of(v: &Value, window: usize, defaults: &Params) -> Request {
     r.skip_special = v.get("skip_special_tokens").and_then(Value::as_bool) != Some(false);
     p.min_tokens = num(v, "min_tokens").map_or(0, |x| x.max(0.0) as usize);
     p.allowed = ids_of(v, "allowed_token_ids");
+    // the operator's default arguments first: whatever the request gives goes over them (`enable_thinking` is the engine's own flag, as below)
+    let mut by_default = None;
+    for (k, x) in &op.template_kwargs {
+        match (k.as_str(), x.as_bool()) {
+            ("enable_thinking", Some(b)) => by_default = Some(b),
+            _ => r.template_kwargs.push((k.clone(), x.clone())),
+        }
+    }
+    // what the operator's table gives the request's effort: arguments (an object), or the effort the template is told in its place (a string)
+    let effort = v.get("reasoning_effort").and_then(Value::as_str);
+    let mapped = effort.and_then(|e| op.effort_map.iter().find(|(k, _)| k == e).map(|(_, x)| x));
+    if let Some(Value::Object(args)) = mapped {
+        for (k, x) in args {
+            match (k.as_str(), x.as_bool()) {
+                ("enable_thinking", Some(b)) => by_default = Some(b),
+                _ => r.template_kwargs.push((k.clone(), x.clone())),
+            }
+        }
+    }
     // `chat_template_kwargs` as vLLM takes them: each key a variable of the template (`enable_thinking` also sets the engine's own flag)
     if let Some(kw) = v.get("chat_template_kwargs").and_then(Value::as_object) {
         for (k, x) in kw {
@@ -648,12 +707,14 @@ pub fn request_of(v: &Value, window: usize, defaults: &Params) -> Request {
         }
     }
     // vLLM gives the template `reasoning_effort` and, where `enable_thinking` is not given, thinking on unless the effort is none; `documents` go to the template as they are
-    if let Some(e) = v.get("reasoning_effort").and_then(Value::as_str) {
+    if let Some(e) = effort.filter(|_| !matches!(mapped, Some(Value::Object(_)))) {
+        let e = mapped.and_then(Value::as_str).unwrap_or(e);
         r.template_kwargs.push(("reasoning_effort".to_string(), Value::from(e)));
         if r.thinking.is_none() {
             r.thinking = Some(e != "none");
         }
     }
+    r.thinking = r.thinking.or(by_default);
     if let Some(d @ Value::Array(_)) = v.get("documents") {
         r.template_kwargs.push(("documents".to_string(), d.clone()));
     }
@@ -1437,8 +1498,7 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
     if let Some(why) = unsupported(o).or_else(not_here).or_else(|| invalid(o, chat, sh.vocab)) {
         return Err(bad(why));
     }
-    let mut r = request_of(o, sh.window, &sh.defaults);
-    r.thinking = r.thinking.or(sh.thinking);
+    let mut r = request_with(o, sh.window, &sh.defaults, &sh.operator);
     r.params.logit_bias = logit_bias_of(o, sh.vocab).unwrap_or_default();
     let api = api_of(o, chat, sh.vocab).map_err(bad)?;
     r.params.constraint = constraint_of(sh, o, &api).map_err(bad)?;
@@ -1518,8 +1578,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     if let Some(why) = unsupported(&v).or_else(not_here).or_else(|| invalid(&v, chat, sh.vocab)) {
         return bad(s, &why);
     }
-    let mut r = request_of(&v, sh.window, &sh.defaults);
-    r.thinking = r.thinking.or(sh.thinking);
+    let mut r = request_with(&v, sh.window, &sh.defaults, &sh.operator);
     // (the whole row is read for a draw with a bias: its tokens are the vocabulary's, which the engine's logits are as wide as)
     r.params.logit_bias = logit_bias_of(&v, sh.vocab).unwrap_or_default();
     if !chat && int_field(&v, "max_tokens").ok().flatten().is_none() {
@@ -2367,8 +2426,8 @@ pub struct Shared {
     pub window: usize,
     /// The tokens the model has a logit for (the width of a row of logits).
     pub vocab: usize,
-    /// Thinking where a request does not say (None: the template's own default).
-    pub thinking: Option<bool>,
+    /// What the operator set for the chat template of every request (none: the template's own defaults hold).
+    pub operator: Operator,
     /// The fields the engine does not do besides NOT_DONE's (none: every engine is a scheduler's step, which does them): refused, in words, where a request sets one.
     pub refused: &'static [(&'static str, &'static str)],
     /// The model's runtime context (src/runtime/context.rs): its figures, its engine's first failure, what /v1/glyd/info says of it. The process's own where one model is served.
@@ -2394,8 +2453,9 @@ pub struct Info {
 pub const API: &str = "glyd-serve/1";
 
 /// The version of /v1/glyd/info's answer within `API` (`info_version`): raised when the answer gains fields, which breaks no client of the fields before. 2: the
-/// fingerprint, the chat template, the capabilities, the modalities, the defaults, the tool calls' reader and the forms of a reply (an answer without the key is 1).
-pub const INFO_VERSION: usize = 2;
+/// fingerprint, the chat template, the capabilities, the modalities, the defaults, the tool calls' reader and the forms of a reply (an answer without the key is 1). 3: the
+/// operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), and `operator` among the template's sources.
+pub const INFO_VERSION: usize = 3;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, and vLLM's `structured_outputs` and `guided_*`.
 const REPLY_FORMS: [&str; 5] = ["json_object", "json_schema", "regex", "choice", "grammar"];
@@ -2477,7 +2537,10 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                 // (a chat with no `max_tokens` may run to the context's end; a plain completion stops at 16)
                 ("max_tokens", Value::Null),
                 ("completions_max_tokens", Value::from(16u64)),
-                ("thinking", sh.thinking.map_or(Value::Null, Value::Bool)),
+                ("thinking", sh.operator.thinking().map_or(Value::Null, Value::Bool)),
+                // (the operator's: the template arguments a request that names none gets, and what its table gives each `reasoning_effort`)
+                ("chat_template_kwargs", sh.operator.json().0),
+                ("reasoning_effort_map", sh.operator.json().1),
             ]),
         ),
         ("tool_calls", obj(vec![("reader", reader.map_or(Value::Null, Value::from)), ("forced", forced.map_or(Value::Null, Value::from))])),
@@ -2558,7 +2621,8 @@ pub(crate) fn fingerprint(sh: &Shared) -> &str {
 /// `glyd-VERSION-HASH`, as vLLM writes its own (the version, then eight hexadecimal digits of a SHA-256): the hash is over the build (version, commit, whether a
 /// development build, the kernels' build), the model (its repository, revision, source, maker and files with their digests, as /v1/glyd/info has them; its name where the
 /// server has no description), the level, the precision (the keys' and values' format with it), the device and its driver, the context, the chat template's text and the
-/// special tokens it names, the default sampling, the default for thinking and GLYD_ENGINE_BATCH_PREFILL. Nothing of a run is in it: no time, port, name or tag the model was started under, or GPU ordinal.
+/// special tokens it names, the default sampling, the operator's defaults for the chat template (thinking, the other template arguments, the table from an effort to
+/// arguments) and GLYD_ENGINE_BATCH_PREFILL. Nothing of a run is in it: no time, port, name or tag the model was started under, or GPU ordinal.
 fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -2608,7 +2672,16 @@ fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
             d.temperature, d.top_k, d.top_p, d.min_p, d.repetition_penalty, d.presence_penalty, d.frequency_penalty, d.min_tokens
         ),
     );
-    put("thinking", &format!("{:?}", sh.thinking));
+    put("thinking", &format!("{:?}", sh.operator.thinking()));
+    // (the operator's other default arguments and the table from an effort to arguments: said only where set, so a server with none says what it said before)
+    let others: Vec<(String, Value)> =
+        sh.operator.template_kwargs.iter().filter(|(k, x)| !(k == "enable_thinking" && x.as_bool().is_some())).cloned().collect();
+    if !others.is_empty() {
+        put("template arguments", &json::to_compact(&Value::Object(others)));
+    }
+    if !sh.operator.effort_map.is_empty() {
+        put("effort map", &json::to_compact(&sh.operator.json().1));
+    }
     // (prompts one a pass and decode steps a sequence each where it is 0: another reply in the last bits)
     put("batch prefill", &std::env::var("GLYD_ENGINE_BATCH_PREFILL").unwrap_or_default());
     let digest: [u8; 32] = h.finalize().into();
@@ -3325,10 +3398,24 @@ pub(crate) mod tests {
         refused: &'static [(&'static str, &'static str)],
         rt: Arc<crate::runtime::context::Context>,
     ) -> std::net::SocketAddr {
+        serve_fake_as(f, template.map(|t| Chat::from_template(t).unwrap()), Operator::default(), users, local_only, key, refused, rt)
+    }
+
+    /// `serve_fake_in` with the chat template as it was loaded (an operator's file's) and what the operator set for it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn serve_fake_as(
+        f: Fake,
+        chat: Option<Chat>,
+        operator: Operator,
+        users: usize,
+        local_only: bool,
+        key: Option<&str>,
+        refused: &'static [(&'static str, &'static str)],
+        rt: Arc<crate::runtime::context::Context>,
+    ) -> std::net::SocketAddr {
         let words: Vec<String> = (1..=1100).map(|i| format!(" w{i}")).collect();
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         let window = f.store.len() * crate::kv::PAGE;
-        let chat = template.map(|t| Chat::from_template(t).unwrap());
         let shared = Arc::new(Shared {
             tok: crate::tok::tests::toy(&refs),
             chat,
@@ -3336,7 +3423,7 @@ pub(crate) mod tests {
             defaults: Params { temperature: 1.0, ..Params::default() },
             window,
             vocab: 2048,
-            thinking: None,
+            operator,
             refused,
             rt: rt.clone(),
         });
@@ -4597,7 +4684,7 @@ pub(crate) mod tests {
             defaults: Params::default(),
             window: 4096,
             vocab: 2048,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: crate::runtime::context::Context::process().clone(),
         };
@@ -4638,7 +4725,7 @@ pub(crate) mod tests {
             defaults: Params::default(),
             window: 4096,
             vocab: 2048,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: crate::runtime::context::Context::process().clone(),
         };
@@ -4690,7 +4777,7 @@ pub(crate) mod tests {
             defaults: Params::default(),
             window: 4096,
             vocab: 2048,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: crate::runtime::context::Context::process().clone(),
         };
@@ -4721,7 +4808,7 @@ pub(crate) mod tests {
             defaults: Params::default(),
             window: 4096,
             vocab: 2048,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: crate::runtime::context::Context::process().clone(),
         };
@@ -4773,7 +4860,7 @@ pub(crate) mod tests {
             defaults: Params { temperature: 0.0, ..Params::default() },
             window,
             vocab: 2048,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: crate::runtime::context::Context::process().clone(),
         });
@@ -4873,7 +4960,7 @@ pub(crate) mod tests {
             defaults: Params::default(),
             window: 4096,
             vocab: 2048,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: crate::runtime::context::Context::process().clone(),
         };
@@ -5219,7 +5306,7 @@ pub(crate) mod tests {
             defaults: Params::default(),
             window: 4096,
             vocab: 2048,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: crate::runtime::context::Context::process().clone(),
         };
@@ -5335,7 +5422,7 @@ pub(crate) mod tests {
             defaults: Params::default(),
             window: 4096,
             vocab: 2048,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: crate::runtime::context::Context::process().clone(),
         };
@@ -5506,7 +5593,7 @@ pub(crate) mod tests {
             defaults: Params::default(),
             window: 4096,
             vocab: 4096,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: crate::runtime::context::Context::process().clone(),
         };
@@ -5546,7 +5633,7 @@ pub(crate) mod tests {
             defaults: Params::default(),
             window: 4096,
             vocab: 2048,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: crate::runtime::context::Context::process().clone(),
         };
@@ -6025,7 +6112,7 @@ pub(crate) mod tests {
             defaults: Params::default(),
             window: 4096,
             vocab: 2048,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: crate::runtime::context::Context::process().clone(),
         };
@@ -6257,7 +6344,7 @@ pub(crate) mod tests {
             name: "fake".to_string(),
             defaults: Params { temperature: 1.0, ..Params::default() },
             window,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: rt.clone(),
         });
@@ -6467,7 +6554,7 @@ pub(crate) mod tests {
             defaults: Params { temperature, ..Params::default() },
             window,
             vocab: 2048,
-            thinking: None,
+            operator: Operator::default(),
             refused: &[],
             rt: crate::runtime::context::Context::new(),
         };
@@ -6507,9 +6594,9 @@ pub(crate) mod tests {
         info.about[2] = ("device", tools::obj(vec![("ordinal", Value::from(0u64)), ("name", Value::from("another GPU"))]));
         assert_ne!(fingerprint_of(&sh, Some(&info)), base, "the device");
         let (mut sh, mut info) = described(Some(T), 1.0, 4096, "linnet");
-        sh.thinking = Some(false);
+        sh.operator = Operator::no_think();
         assert_ne!(fingerprint_of(&sh, Some(&info)), base, "the thinking default");
-        sh.thinking = None;
+        sh.operator = Operator::default();
         sh.defaults.top_p = 0.9;
         assert_ne!(fingerprint_of(&sh, Some(&info)), base, "top_p");
         sh.defaults.top_p = 1.0;
@@ -6710,6 +6797,120 @@ pub(crate) mod tests {
         let p = whole_get(addr, "/props");
         assert_eq!((at(&p, &["chat_template"]).as_str(), at(&p, &["bos_token"]).as_str()), (Some(""), Some("")));
         assert!(post_k(addr, "/api/show", r#"{"model":"fake"}"#).get("model_info").is_some_and(|m| m.get("tokenizer.chat_template").is_none()));
+    }
+
+    /// A template that writes what it is given: the turns' text, then `enable_thinking` (on, off or nothing where it is not given), `reasoning_effort`, `lang` and
+    /// `thinking_budget` as they reach it.
+    const SAYS: &str = "{% for m in messages %}{{ m.content }}{% endfor %}|think={% if enable_thinking is defined %}{{ 'on' if enable_thinking else 'off' }}{% endif %}|effort={{ reasoning_effort }}|lang={{ lang }}|budget={{ thinking_budget }}";
+
+    /// What the operator of the #567 tests set: thinking off and `lang` by default, and a table that tells the template `high` for `xhigh`, gives `low` arguments
+    /// of its own and leaves the other efforts as they are.
+    fn operator_567() -> Operator {
+        let kwargs = json::parse(r#"{"enable_thinking":false,"lang":"fr"}"#).unwrap();
+        let map = json::parse(r#"{"xhigh":"high","low":{"enable_thinking":true,"thinking_budget":256}}"#).unwrap();
+        Operator { template_kwargs: kwargs.as_object().unwrap().to_vec(), effort_map: map.as_object().unwrap().to_vec() }
+    }
+
+    /// A made-up server (key `k`, described) with the chat template `chat` and what the operator set for it.
+    fn serve_operator(chat: Option<Chat>, operator: Operator) -> std::net::SocketAddr {
+        let rt = crate::runtime::context::Context::new();
+        let (_, info) = described(None, 1.0, 64 * crate::kv::PAGE, "linnet");
+        assert!(rt.info.set(info).is_ok());
+        serve_fake_as(Fake::new(64, 32), chat, operator, 2, false, Some("k"), &[], rt)
+    }
+
+    /// #567: a default template argument applies to a request that does not set it, and a request that sets it wins, key by key; each `reasoning_effort` reaches the
+    /// template as the operator's table says (another effort in its place, or arguments of its own; an effort the table does not list as it is); the request's own
+    /// `chat_template_kwargs` go over the table's. Through the server: the prompt `/apply-template` answers is the one a chat with the same body runs.
+    #[test]
+    fn the_operators_defaults_and_effort_table_reach_the_template() {
+        let addr = serve_operator(Some(Chat::from_template(SAYS).unwrap()), operator_567());
+        let prompt = |extra: &str| {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#);
+            at(&post_k(addr, "/apply-template", &body), &["prompt"]).as_str().unwrap().to_string()
+        };
+        for (extra, want) in [
+            // the defaults, for a request that sets nothing
+            ("", "hi|think=off|effort=|lang=fr|budget="),
+            // a request's own argument wins, and the other default still holds
+            (r#","chat_template_kwargs":{"lang":"de"}"#, "hi|think=off|effort=|lang=de|budget="),
+            (r#","chat_template_kwargs":{"enable_thinking":true}"#, "hi|think=on|effort=|lang=fr|budget="),
+            // an effort the table rewrites, one it gives arguments, one it does not list, and none
+            (r#","reasoning_effort":"xhigh""#, "hi|think=on|effort=high|lang=fr|budget="),
+            (r#","reasoning_effort":"low""#, "hi|think=on|effort=|lang=fr|budget=256"),
+            (r#","reasoning_effort":"medium""#, "hi|think=on|effort=medium|lang=fr|budget="),
+            (r#","reasoning_effort":"none""#, "hi|think=off|effort=none|lang=fr|budget="),
+            // the request's own arguments over the table's
+            (r#","reasoning_effort":"low","chat_template_kwargs":{"thinking_budget":9,"enable_thinking":false}"#, "hi|think=off|effort=|lang=fr|budget=9"),
+        ] {
+            assert_eq!(prompt(extra), want, "{extra}");
+        }
+        // a chat runs with them (the usage counts the prompt the defaults made)
+        let n = |extra: &str| {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#);
+            f64_of(at(&post_k(addr, "/tokenize", &body), &["count"]))
+        };
+        let reply = post_k(addr, "/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#);
+        assert_eq!(f64_of(at(&reply, &["usage", "prompt_tokens"])), n(""));
+        // a server whose operator set nothing gives the template nothing: the template's own defaults hold
+        let plain = serve_operator(Some(Chat::from_template(SAYS).unwrap()), Operator::default());
+        let body = r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"xhigh"}"#;
+        assert_eq!(at(&post_k(plain, "/apply-template", body), &["prompt"]).as_str(), Some("hi|think=on|effort=xhigh|lang=|budget="));
+        assert_eq!(
+            at(&post_k(plain, "/apply-template", r#"{"messages":[{"role":"user","content":"hi"}]}"#), &["prompt"]).as_str(),
+            Some("hi|think=|effort=|lang=|budget=")
+        );
+    }
+
+    /// #567 and #574: a model with no chat template serves chat with the operator's file, and /v1/glyd/info says the template is the operator's and lists the
+    /// operator's defaults; a server with the model's own template says `model` and empty defaults. The fingerprint is another when a default argument or the table
+    /// changes, since they change replies.
+    #[test]
+    fn the_operators_template_and_defaults_are_said() {
+        let dir = std::env::temp_dir().join(format!("glyd-operator-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("says.jinja");
+        std::fs::write(&file, SAYS).unwrap();
+        // (the model's directory has no template: none is loaded but the operator's)
+        assert!(Chat::serving(&dir, None, None).unwrap().is_none());
+        let chat = Chat::serving(&dir, None, Some(&file)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let body = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#;
+        // without the file: the plain lines of a model with no template
+        let none = serve_operator(None, Operator::default());
+        assert_eq!(at(&post_k(none, "/apply-template", body), &["prompt"]).as_str(), Some("user: hi\nassistant:"));
+        assert_eq!(at(&whole_get(none, "/v1/glyd/info"), &["chat_template"]), &Value::Null);
+        // with it: the file's rendering, and a chat is answered
+        let addr = serve_operator(chat, operator_567());
+        assert_eq!(at(&post_k(addr, "/apply-template", body), &["prompt"]).as_str(), Some("hi|think=off|effort=|lang=fr|budget="));
+        assert_eq!(at(&post_k(addr, "/v1/chat/completions", body), &["object"]).as_str(), Some("chat.completion"));
+        let d = whole_get(addr, "/v1/glyd/info");
+        assert_eq!(f64_of(at(&d, &["info_version"])), 3.0);
+        assert_eq!((at(&d, &["chat_template", "source"]).as_str(), at(&d, &["chat_template", "text"]).as_str()), (Some("operator"), Some(SAYS)));
+        assert_eq!(at(&d, &["defaults", "thinking"]), &Value::Bool(false));
+        assert_eq!(json::to_compact(at(&d, &["defaults", "chat_template_kwargs"])), r#"{"enable_thinking":false,"lang":"fr"}"#);
+        assert_eq!(json::to_compact(at(&d, &["defaults", "reasoning_effort_map"])), r#"{"xhigh":"high","low":{"enable_thinking":true,"thinking_budget":256}}"#);
+        // the model's own template, nothing set: `model`, and the defaults empty
+        let own = whole_get(serve_operator(Some(Chat::from_template(SAYS).unwrap()), Operator::default()), "/v1/glyd/info");
+        assert_eq!((at(&own, &["chat_template", "source"]).as_str(), at(&own, &["defaults", "thinking"])), (Some("model"), &Value::Null));
+        assert_eq!(
+            (
+                json::to_compact(at(&own, &["defaults", "chat_template_kwargs"])).as_str(),
+                json::to_compact(at(&own, &["defaults", "reasoning_effort_map"])).as_str()
+            ),
+            ("{}", "{}")
+        );
+        // the fingerprint: another for another default argument, and for another table
+        let (mut sh, info) = described(Some(SAYS), 1.0, 4096, "linnet");
+        let base = fingerprint_of(&sh, Some(&info));
+        sh.operator = Operator { template_kwargs: vec![("lang".to_string(), Value::from("fr"))], ..Operator::default() };
+        let with_lang = fingerprint_of(&sh, Some(&info));
+        sh.operator.template_kwargs[0].1 = Value::from("de");
+        assert!(with_lang != base && fingerprint_of(&sh, Some(&info)) != with_lang, "a default argument");
+        sh.operator = Operator { effort_map: vec![("xhigh".to_string(), Value::from("high"))], ..Operator::default() };
+        assert_ne!(fingerprint_of(&sh, Some(&info)), base, "the effort table");
+        sh.operator = Operator::default();
+        assert_eq!(fingerprint_of(&sh, Some(&info)), base);
     }
 
     /// #574: each family's own template says its reader and how a forced call is held, and a template Glyd gives a release that ships none says it is Glyd's.

@@ -798,6 +798,55 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, intera
     Ok((args, layout))
 }
 
+/// The operator's chat template file (`--chat-template FILE`; `--chat-template-file` is llama.cpp's name for the same).
+fn template_file(a: &Args) -> Option<&Path> {
+    a.flag("chat-template").or(a.flag("chat-template-file")).filter(|p| !p.is_empty()).map(Path::new)
+}
+
+/// A flag whose value is a JSON object (`--chat-template-kwargs '{"enable_thinking": false}'`): its keys and values in their order; None where the flag is not given.
+fn json_object(a: &Args, names: &[&str]) -> Done<Option<Vec<(String, Value)>>> {
+    let Some((name, text)) = names.iter().find_map(|n| a.flag(n).map(|t| (*n, t))) else { return Ok(None) };
+    match json::parse(text) {
+        Ok(Value::Object(o)) => Ok(Some(o)),
+        Ok(_) => Err(Refusal::new(format!("--{name} {text}: not a JSON object"), format!("Give one, as --{name} '{{\"enable_thinking\": false}}'"))),
+        Err(e) => Err(Refusal::new(format!("--{name} {text}: not JSON ({e})"), format!("Give a JSON object, as --{name} '{{\"enable_thinking\": false}}'"))),
+    }
+}
+
+/// What the operator set for the chat template of every request (`server::Operator`): the default template arguments (`--chat-template-kwargs JSON`, llama.cpp's name;
+/// `--default-chat-template-kwargs`, vLLM's, is the same), thinking off by default (`--no-think`: `enable_thinking` false among them) and the table from a request's
+/// `reasoning_effort` to an effort or to template arguments (`--reasoning-effort-map JSON`). A value that is not what the flag takes is a refusal, before the model loads.
+pub fn operator_of(a: &Args) -> Done<server::Operator> {
+    let mut op = server::Operator {
+        template_kwargs: json_object(a, &["chat-template-kwargs", "default-chat-template-kwargs"])?.unwrap_or_default(),
+        ..Default::default()
+    };
+    if a.has("no-think") {
+        op.template_kwargs.retain(|(k, _)| k != "enable_thinking");
+        op.template_kwargs.push(("enable_thinking".to_string(), Value::Bool(false)));
+    }
+    op.effort_map = json_object(a, &["reasoning-effort-map"])?.unwrap_or_default();
+    for (effort, to) in &op.effort_map {
+        let fix = "Each key is an effort a request may name, each value an effort or an object of template arguments: --reasoning-effort-map '{\"xhigh\": \"high\", \"low\": {\"enable_thinking\": false}}'";
+        if !server::EFFORTS.contains(&effort.as_str()) {
+            return Err(Refusal::new(format!("--reasoning-effort-map: {effort} is not a reasoning effort ({})", server::EFFORTS.join(", ")), fix));
+        }
+        if !matches!(to, Value::String(_) | Value::Object(_)) {
+            return Err(Refusal::new(format!("--reasoning-effort-map: the value of {effort} is neither an effort nor an object of template arguments"), fix));
+        }
+    }
+    Ok(op)
+}
+
+/// What a server is told for its chat template, checked before the GPU is looked at and the model is read: the operator's template file parses and renders (a file
+/// that does not stops the start with its line named), and the default arguments and the effort table are what their flags take.
+pub(crate) fn template_check(a: &Args) -> Done<()> {
+    if let Some(f) = template_file(a) {
+        Chat::from_file(f, None).map_err(|e| Refusal::new(e.msg, "Fix the template, or leave the flag out to serve the model's own"))?;
+    }
+    operator_of(a).map(|_| ())
+}
+
 pub fn serve(a: &Args) -> i32 {
     if let Some(with) = a.flag("with") {
         return serve_two(a, with.to_string());
@@ -806,6 +855,10 @@ pub fn serve(a: &Args) -> i32 {
     status_file(a);
     // (before the GPU is looked at and the model is read: an address that may not be served is refused first)
     if let Err(r) = access_check(a) {
+        return fail(&ui, &r);
+    }
+    // (and a chat template file that does not parse, or a default for it that is not one)
+    if let Err(r) = template_check(a) {
         return fail(&ui, &r);
     }
     // (and a number of sequences it cannot serve: said here, as the earlier releases said it, not after the driver and the plan)
@@ -864,6 +917,9 @@ fn serve_two(a: &Args, with: String) -> i32 {
     if let Err(r) = access_check(a) {
         return fail(&ui, &r);
     }
+    if let Err(r) = template_check(a) {
+        return fail(&ui, &r);
+    }
     let mut b = a.clone();
     if b.pos.len() < 2 {
         return fail(&ui, &Refusal::new("serve --with: the first model is not named", "glyd serve MODEL --with MODEL2"));
@@ -909,6 +965,10 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             return fail(ui, &gone("did not load"));
         }
     }
+    let operator = match operator_of(a) {
+        Ok(o) => o,
+        Err(r) => return fail(ui, &r),
+    };
     let (mut e, tok, chat, defaults, vocab, line, mut info) = match load_lossy(a, layout, &name, ui) {
         Ok(x) => x,
         Err(r) => return fail(ui, &r),
@@ -966,7 +1026,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         name: name.clone(),
         defaults,
         window,
-        thinking: None,
+        operator,
         refused: &[],
         rt: crate::runtime::context::Context::current(),
     });
@@ -1411,7 +1471,7 @@ fn load_lossy(
     // (the model's first load on this GPU: a reply timed, its speeds measured here from then on)
     crate::plan::first_use(&mut *e, vocab);
     let tok = Tok::load_with(&dir, &c).map_err(cannot)?;
-    let chat = Chat::load(&dir).map_err(cannot)?;
+    let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
     let mut defaults = sampler::generation_defaults(&dir);
     if let Some(t) = a.flag("temp") {
         defaults.temperature = t.parse().map_err(|_| Refusal::new(format!("--temp {t}: not a number"), ""))?;
@@ -1906,7 +1966,7 @@ fn load_dynamic(
         "Kimi-K3" => Some(crate::chat::KIMI_CHAT),
         _ => None,
     };
-    let chat = Chat::load_or(&dir, own).map_err(cannot)?;
+    let chat = Chat::serving(&dir, own, template_file(a)).map_err(cannot)?;
     let mut defaults = sampler::generation_defaults(&dir);
     if let Some(t) = a.flag("temp") {
         defaults.temperature = t.parse().map_err(|_| Refusal::new(format!("--temp {t}: not a number"), ""))?;
@@ -2387,6 +2447,50 @@ mod tests {
     use crate::plan::sizing::{expert_cache, expert_cache_for, hb_dir_experts, held_in_memory, lossy_plan, lossy_plan_with, release_experts};
     use crate::plan::{GEMMA_CHUNK, LOSSY_MIN_CTX, LOSSY_WORK};
     use crate::runtime::config::mc;
+
+    /// #567: what the operator sets for the chat template is read from the flags (llama.cpp's and vLLM's names for the default arguments, `--no-think` as the one
+    /// argument it is, the table from an effort), and a value a flag does not take, or a template file that does not parse, stops the start in words before the model loads.
+    #[test]
+    fn the_operators_flags_for_the_chat_template() {
+        let args = |words: &[&str]| Args::from(["serve", "m:wren"].iter().chain(words).map(|w| w.to_string()));
+        assert_eq!(operator_of(&args(&[])).ok().unwrap(), server::Operator::default());
+        let op = operator_of(&args(&["--chat-template-kwargs", r#"{"lang":"fr","enable_thinking":true}"#, "--no-think"])).ok().unwrap();
+        assert_eq!(
+            (json::to_compact(&Value::Object(op.template_kwargs.clone())).as_str(), op.thinking()),
+            (r#"{"lang":"fr","enable_thinking":false}"#, Some(false))
+        );
+        assert_eq!(operator_of(&args(&["--no-think"])).ok().unwrap(), server::Operator::no_think());
+        // (vLLM's name for the default arguments, and its table)
+        let op = operator_of(&args(&[
+            "--default-chat-template-kwargs",
+            r#"{"n":3}"#,
+            "--reasoning-effort-map",
+            r#"{"xhigh":"high","low":{"enable_thinking":false}}"#,
+        ]))
+        .ok()
+        .unwrap();
+        assert_eq!((op.template_kwargs.len(), op.effort_map.len(), op.thinking()), (1, 2, None));
+        for (bad, says) in [
+            (vec!["--chat-template-kwargs", "[1]"], "not a JSON object"),
+            (vec!["--chat-template-kwargs", "{lang}"], "not JSON"),
+            (vec!["--reasoning-effort-map", r#"{"extreme":"high"}"#], "extreme is not a reasoning effort"),
+            (vec!["--reasoning-effort-map", r#"{"high":3}"#], "the value of high"),
+        ] {
+            let r = operator_of(&args(&bad)).err().unwrap();
+            assert!(r.what.contains(says), "{bad:?}: {}", r.what);
+        }
+        // the template file: checked before anything is loaded, its line named
+        let file = std::env::temp_dir().join(format!("glyd-cli-template-{}.jinja", std::process::id()));
+        std::fs::write(&file, "{% for m in messages %}{{ m.content }}{% endfor %}").unwrap();
+        let path = file.to_str().unwrap();
+        assert!(template_check(&args(&["--chat-template", path])).is_ok());
+        assert_eq!(template_file(&args(&["--chat-template-file", path])), Some(file.as_path()));
+        std::fs::write(&file, "one\ntwo {% if %}\n").unwrap();
+        let r = template_check(&args(&["--chat-template", path])).err().unwrap();
+        assert!(r.what.contains(path) && r.what.contains("line 2: the template does not parse"), "{}", r.what);
+        let _ = std::fs::remove_file(&file);
+        assert!(template_check(&args(&["--chat-template", path])).is_err(), "a file that is not there");
+    }
 
     /// `serve --with`'s two models in step: what one tells the other arrives in order, and a model that fails (its thread ended, its end of the pair gone) ends the other's wait at
     /// once (None) instead of leaving it waiting for a model that is not coming.
