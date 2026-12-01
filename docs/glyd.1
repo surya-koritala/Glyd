@@ -288,7 +288,7 @@ a file the start writes its state to: ready, or the reason of a refusal
 the computer's memory a mixture of experts may use for its experts
 .TP
 .B \-\-load\-mode MODE
-how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache)
+how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct
 .TP
 .B \-\-kv\-host\-memory GIB
 the computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off)

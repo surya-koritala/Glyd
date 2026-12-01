@@ -41,21 +41,29 @@ impl Mode {
         }
     }
 
+    /// A mode by its name, or by llama.cpp's for the same thing (`ALIASES`), in any case.
     pub fn parse(s: &str) -> Option<Mode> {
-        Mode::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(s.trim()))
+        let s = s.trim();
+        Mode::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(s)).or_else(|| ALIASES.iter().find(|(a, _)| a.eq_ignore_ascii_case(s)).map(|&(_, m)| m))
     }
 }
 
-/// `--load-mode` of `a` (auto where it is not given); a word that is none of the modes is refused.
+/// llama.cpp's names of its load modes that are one of ours (its `--load-mode`): `mlock` and `mmap+mlock` lock the weights the computer's memory keeps, `dio`
+/// reads past the page cache. Its `none` (a plain read, no mapping) is not one: the host tier's tables and experts are read through a mapping (`of` refuses it).
+pub const ALIASES: [(&str, Mode); 3] = [("mlock", Mode::Lock), ("mmap+mlock", Mode::Lock), ("dio", Mode::Direct)];
+
+/// `--load-mode` of `a` (auto where it is not given); a word that is none of the modes, nor llama.cpp's name of one, is refused.
 pub fn of(a: &Args) -> Done<Mode> {
+    const FIX: &str = "One of auto (the default), mmap, lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache); \
+                       llama.cpp's mlock and mmap+mlock are taken as lock, dio as direct";
     match a.flag("load-mode") {
         None => Ok(Mode::Auto),
-        Some(v) => Mode::parse(v).ok_or_else(|| {
-            Refusal::new(
-                format!("--load-mode {v}: not a load mode"),
-                "One of auto (the default), mmap, lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache)",
-            )
-        }),
+        Some(v) if v.trim().eq_ignore_ascii_case("none") => Err(Refusal::new(
+            "--load-mode none: a plain read with no mapping (llama.cpp's none) is not a load mode here: the weights the computer's memory keeps (tables read by \
+             rows, the experts a codes pack leaves mapped) are read through a mapping",
+            "Give mmap for reads through the page cache, or direct for the GPU's weights read past it",
+        )),
+        Some(v) => Mode::parse(v).ok_or_else(|| Refusal::new(format!("--load-mode {v}: not a load mode"), FIX)),
     }
 }
 
@@ -296,6 +304,12 @@ mod tests {
         assert_eq!(given(Some("lock")).unwrap(), Mode::Lock);
         let r = given(Some("pinned")).unwrap_err();
         assert!(r.what.contains("--load-mode pinned") && ["auto", "mmap", "lock", "direct"].iter().all(|m| r.fix.contains(m)), "{r}");
+        // llama.cpp's names of the same modes, so that its users' configs work; its plain read with no mapping is refused in words
+        assert_eq!(given(Some("mlock")).unwrap(), Mode::Lock);
+        assert_eq!(given(Some("mmap+mlock")).unwrap(), Mode::Lock);
+        assert_eq!(given(Some("DIO")).unwrap(), Mode::Direct);
+        let none = given(Some("none")).unwrap_err();
+        assert!(none.what.contains("no mapping") && none.fix.contains("mmap") && none.fix.contains("direct"), "{none}");
     }
 
     /// Each mode's choice: auto reads the GPU's weights past the page cache only where the plan keeps weights in the computer's memory, and locks nothing; lock

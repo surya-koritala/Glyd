@@ -200,7 +200,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new(
         "load-mode",
         "MODE",
-        "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache)",
+        "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct",
     )
     .model("auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory"),
     Flag::new(

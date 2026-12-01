@@ -10,3 +10,5 @@
   `info_version` 7.
 - Windows reads the experts of the disk tier past the system's cache as Linux and macOS do (FILE_FLAG_NO_BUFFERING).
 - No GPU has run a load in each mode yet: the load times and the time a token in each mode on an RTX 4080 SUPER are still to be measured.
+- `--load-mode` takes llama.cpp's spellings of the same modes, so its users' configs work: `mlock` and `mmap+mlock` as `lock`, `dio` as `direct`. Its
+  `none` (a plain read with no mapping) is refused in words.
