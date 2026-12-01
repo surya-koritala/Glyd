@@ -692,6 +692,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "dory" => dory(tc, mt, tied_top),
         // (Inkling by its text model's type where the config is its text model's alone; its release's names no text type, below)
         "inkling_text" => inkling(c),
+        // (Inkling 2, by its wrapper's type or its text model's: refused by the parts no kind holds)
+        t if INKLING2.contains(&t) || INKLING2.contains(&c.model_type.as_str()) => err(format!("{}: {INKLING2_NOT_DESCRIBED}", c.model_type)),
         "" if c.nested && INKLING.contains(&c.model_type.as_str()) => inkling(c),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
         "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c),
@@ -1322,6 +1324,18 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
 /// The model type of Inkling's release (thinkingmachines' Inkling and Inkling-Small), whose text model names no type of its own; its text model's type where a
 /// config is the text model's alone.
 pub const INKLING: &[&str] = &["inkling_mm_model", "inkling_text"];
+
+/// Inkling 2's model types (Inkling-2-Small: `inkling2`; Inkling-2-Mini, its looped layers: `inkling2_loop`), and their text models' types.
+pub const INKLING2: &[&str] = &["inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text"];
+
+/// The refusal of Inkling 2 (`INKLING2`): beside Inkling's relative logits, temperature and convolutions, which the kinds hold, its layers hold parts no
+/// layer kind holds yet, named here.
+pub const INKLING2_NOT_DESCRIBED: &str =
+    "Inkling 2's layers, whose parts no layer kind holds yet: queries and keys clipped to an L2 length (the queries after a \
+     learned scale a channel, the relative states too, scaled at 8), short convolutions on the full layers' keys and values whose taps are each token's own \
+     product plus static ones, divided by sqrt(2 taps + 1), an attention sink of each token's own product, an output gate of a product of the block's input, \
+     separate norms of the full layers' query, key and value inputs, and residuals mixed by attention over blocks of layers; the Mini size's looped layers \
+     with a low-rank gate a pass";
 
 /// Inkling (`inkling_mm_model`, whose `text_config` names no type; Inkling and Inkling-Small), its text model read as transformers' `inkling` reads the
 /// release's config, and SGLang's and vLLM's readers with it. A layer is two blocks, each after an RMS norm (`attn_norm`, `mlp_norm`) and added plainly:

@@ -6289,6 +6289,15 @@ fn inkling_reads_its_config_as_transformers_does() {
     refused(with(serde_json::json!({"tie_word_embeddings": true})), "tied");
     refused(with(serde_json::json!({"hidden_act": "gelu"})), "hidden_act");
     refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
+    // (Inkling 2, its two sizes by their wrappers' types and their text models' (Inkling-2-Mini's names one): refused by the parts no kind holds)
+    for (top, text) in [("inkling2", None), ("inkling2_loop", Some("inkling2_loop_text"))] {
+        let mut c = with(serde_json::json!({"final_logit_softcapping": 30.0, "qk_l2_clip_threshold": 22.63}));
+        c["model_type"] = top.into();
+        if let Some(t) = text {
+            c["text_config"]["model_type"] = t.into();
+        }
+        refused(c, super::describe::INKLING2_NOT_DESCRIBED);
+    }
 }
 
 /// LongCat-Flash-Chat as released (its recorded header; its config names no model type, its architecture `LongcatFlashForCausalLM` does): 28 layers of

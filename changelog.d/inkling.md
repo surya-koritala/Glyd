@@ -12,3 +12,7 @@
 - `glyd fit` sizes Inkling-Small from its header: penguin about 335.4 GiB on one GPU, which no preset machine has, so no plan is made. Its lossy
   levels are refused: the packer does not write its interleaved gate and up rows yet, and the expert cache places none of its shared experts.
 - A small random model of the layout is a case of the logits checks (recorded on the CPU reference) and of `kindcheck`. No GPU has run it yet.
+- Inkling 2 (`inkling2`: Inkling-2-Small; `inkling2_loop`: Inkling-2-Mini) is refused by name: beside Inkling's parts its layers hold queries and
+  keys clipped to an L2 length, short convolutions whose taps are each token's own product, attention sinks and an output gate of the input's
+  products, separate norms of the query, key and value inputs, residuals mixed by attention over blocks of layers, and (Mini) looped layers with a
+  low-rank gate, which no layer kind holds yet.
