@@ -575,6 +575,11 @@ pub fn read(g: &Gguf, data: gguf_arch::Data) -> Done<(&'static gguf_arch::Row, s
         }
     }
     let cfg = gguf_arch::config(g, row, data)?;
+    // (no more layers than the file has tensors: a description is not built over a count the file gives and does not hold)
+    let layers = cfg.get("num_hidden_layers").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    if layers > g.tensors.len() as u64 {
+        return Err(Refusal::new(format!("{layers} layers in the GGUF's metadata, and {} tensors in the file", g.tensors.len()), ""));
+    }
     let d =
         crate::runtime::describe::describe(&cfg).map_err(|e| Refusal::unsupported(format!("the config made of the GGUF ({}): {}", row.family, e.msg), ""))?;
     let mut outs = gguf_arch::plan(g, row, &cfg)?;

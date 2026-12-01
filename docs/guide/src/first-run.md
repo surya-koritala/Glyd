@@ -34,7 +34,8 @@ split file, a directory of GGUF files (the BF16 one is taken) or a Hub repo of t
 layout, dense and with experts), Llama and Mistral's dense decoders, Gemma 4, Granite, Domyn Edge, Mellum, Nanbeige, Ricursive, Beam, Flint,
 Kolibri and LFM. The file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's
 converter changed undone, so the engine describes and runs the file as it does the release. Where the converter stored a decay as -exp(A_log)
-(the Qwen3.5 layout), that tensor is read back within an ulp of the release's, and the run says so.
+(the Qwen3.5 layout), that tensor is read back within an ulp of the release's, and the run says so. The file's tokenizer must be one the engine
+reads from GGUF: byte-level BPE with a pre-tokenizer it knows, or SentencePiece. Another kind (Gemma 4's own) is refused, naming it.
 
 A GGUF of another family is refused with the reason: Kimi, DeepSeek, Muse Spark and Mistral Large's GGUFs hold values the converter changed past
 undoing; the other families' GGUF forms are not read yet. Run their Hugging Face checkpoints instead. A quantized GGUF (Q4_K_M, Q8_0, ...) is

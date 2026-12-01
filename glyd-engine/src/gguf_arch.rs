@@ -1375,6 +1375,10 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value) -> Done<Vec<Out>> {
             return Err(Refusal::unsupported(format!("{}: the GGUF holds {why}", t.name), "Run the model's Hugging Face checkpoint (safetensors) instead"));
         }
         let shape = t.shape();
+        // (a dimension of 0 holds nothing, and would make rows of no columns to count over)
+        if shape.contains(&0) {
+            return Err(Refusal::new(format!("{}: {shape:?}, a tensor of no elements", t.name), ""));
+        }
         // (a merged tensor as its parts, else itself)
         let mut views: Vec<View> = Vec::new();
         match row.splits.iter().find_map(|(p, parts)| matches(p, &t.name).map(|l| (l, parts))) {
@@ -1386,7 +1390,12 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value) -> Done<Vec<Out>> {
                 let rows = shape[n - 2];
                 let mut at = 0u64;
                 for (i, (name, dim)) in parts.iter().enumerate() {
-                    let r = if i + 1 == parts.len() { rows.checked_sub(at).filter(|r| *r > 0) } else { rows_of(cfg, dim).ok().filter(|r| at + r < rows) };
+                    let r = if i + 1 == parts.len() {
+                        rows.checked_sub(at)
+                    } else {
+                        rows_of(cfg, dim).ok().filter(|r| at.checked_add(*r).is_some_and(|e| e < rows))
+                    };
+                    let r = r.filter(|r| *r > 0);
                     let Some(r) = r else {
                         return Err(Refusal::new(format!("{}: its {rows} rows are not its parts' as the config makes them", t.name), ""));
                     };
@@ -1447,7 +1456,7 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value) -> Done<Vec<Out>> {
                         let from =
                             if qk { 2u64.checked_mul(k).and_then(|x| x.checked_mul(cfg_u(cfg, "linear_key_head_dim").ok()?)).unwrap_or(u64::MAX) } else { 0 };
                         let n = if on_cols { cols } else { rows };
-                        if k == 0 || nv % k != 0 || nv.checked_mul(hd).and_then(|x| x.checked_add(from)) != Some(n) {
+                        if k == 0 || hd == 0 || nv < k || nv % k != 0 || nv.checked_mul(hd).and_then(|x| x.checked_add(from)) != Some(n) {
                             return Err(Refusal::new(format!("{}: {n} rows or columns are not {nv} value heads of {hd} over {k} key heads", v.name), ""));
                         }
                         let s = Step::Tile { from, k, per: nv / k, head: hd };
@@ -2054,6 +2063,19 @@ mod tests {
         let file = dir.join(format!("{arch}-BF16.gguf"));
         std::fs::write(&file, gguf_bytes(&meta, &tensors)).unwrap();
         let out = crate::gguf::materialize(&file, &dir.join("cache"), &|_| {}).unwrap_or_else(|e| panic!("{arch}: {e}"));
+        // a planning command's directory of the header alone (its first bytes: the data of the tensors the converter writes first, a rotary's table of
+        // frequencies, as a Hub's prefix of the file has them): the run's config, and the planner's table of the release's tensors at their shapes
+        let bytes = std::fs::read(&file).unwrap();
+        let g = Gguf::parse(&bytes).unwrap();
+        let head = |t: &Tensor| -> Option<Vec<f32>> {
+            let (start, n) = ((g.data_offset + t.offset) as usize, t.bytes? as usize);
+            (t.name == "rope_freqs.weight").then(|| bytes[start..start + n].chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect())
+        };
+        let plan = crate::gguf::plan_dir(&g, &format!("{arch}.gguf"), &dir.join("plan"), &head).unwrap_or_else(|e| panic!("{arch}: {e}"));
+        assert_eq!(std::fs::read(plan.join("config.json")).unwrap(), std::fs::read(out.join("config.json")).unwrap(), "{arch}: the plan's config");
+        let sizes = crate::sizes::Table::from_dir(&plan).unwrap();
+        let planned: BTreeMap<&str, &Vec<u64>> = sizes.rows.iter().map(|r| (r.name.as_str(), &r.shape)).collect();
+        assert_eq!(planned, ts.iter().map(|(n, t)| (n.as_str(), &t.shape)).collect(), "{arch}: the plan's tensors");
         // the description
         let mine: Value = serde_json::from_str(&std::fs::read_to_string(out.join("config.json")).unwrap()).unwrap();
         let (a, b) =
@@ -2324,9 +2346,15 @@ mod tests {
             }
         }
         // counts that do not fit what they count
-        for (k, val) in
-            [("qwen35.ssm.time_step_rank", 0u32), ("qwen35.ssm.group_count", 3), ("qwen35.attention.head_count", u32::MAX), ("qwen35.block_count", 0)]
-        {
+        for (k, val) in [
+            ("qwen35.ssm.time_step_rank", 0u32),
+            ("qwen35.ssm.group_count", 3),
+            ("qwen35.ssm.inner_size", 0),
+            ("qwen35.ssm.state_size", 0),
+            ("qwen35.attention.head_count", u32::MAX),
+            ("qwen35.block_count", 0),
+            ("qwen35.block_count", u32::MAX),
+        ] {
             let m: Vec<(String, Meta)> = meta.iter().map(|(n, v)| (n.clone(), if n == k { Meta::U32(val) } else { v.clone() })).collect();
             let g = Gguf::parse(&gguf_bytes(&m, &tensors)).unwrap();
             assert!(crate::gguf::read(&g, &|_| None).is_err(), "{k} {val}");
