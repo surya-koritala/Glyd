@@ -148,6 +148,7 @@ fn framing(head: &[u8], keep: bool, head_request: bool) -> Framing {
 /// One connection, for as many requests as it keeps.
 async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
     let _ = sock.set_nodelay(true);
+    let peer = sock.peer_addr().ok().map(|a| a.ip());
     let (mut rd, mut wr) = sock.into_split();
     let mut buf: Vec<u8> = Vec::new();
     let mut first = true;
@@ -247,7 +248,8 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
         let _share = share;
         let body: Vec<u8> = buf.drain(..h.len).collect();
         let head_request = h.method == "HEAD";
-        let req = req_of(h, body);
+        let mut req = req_of(h, body);
+        req.peer = peer;
         let id = REQUESTS.fetch_add(1, Ordering::SeqCst) + 1;
         let (piped, mut rx, gone) = Piped::new();
         let ctx2 = ctx.clone();

@@ -244,15 +244,57 @@ fn proof(secret: &str, port: u16, challenge: &str) -> String {
     hex(&hmac_sha256(secret.as_bytes(), format!("glyd-health\0{port}\0{challenge}").as_bytes()))
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// The header value that authorizes one control request (`stop`, `unload`) to the service on `port`: a MAC of the request and the time, which the secret itself is never sent for and
 /// which is good for a minute and for this request alone.
-fn control_auth(secret: &str, port: u16, method: &str, path: &str, body: &str, ts: u64) -> String {
+pub(crate) fn control_auth(secret: &str, port: u16, method: &str, path: &str, body: &str, ts: u64) -> String {
     let msg = format!("glyd-control\0{port}\0{method}\0{path}\0{ts}\0{}", sha_hex(body.as_bytes()));
     format!("{ts}.{}", hex(&hmac_sha256(secret.as_bytes(), msg.as_bytes())))
+}
+
+/// Whether `header` (an `X-Glyd-Auth` value) is the MAC of `secret` for this port, this request and a time within a minute (`control_auth`).
+fn mac_ok(secret: &str, port: u16, method: &str, path: &str, body: &[u8], header: Option<&str>) -> bool {
+    let Some((ts, mac)) = header.and_then(|h| h.split_once('.')) else { return false };
+    let Ok(t) = ts.parse::<u64>() else { return false };
+    if now_secs().abs_diff(t) > 60 {
+        return false;
+    }
+    let want = control_auth(secret, port, method, path, &String::from_utf8_lossy(body), t);
+    let got = format!("{ts}.{mac}");
+    got.len() == want.len() && got.bytes().zip(want.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+}
+
+/// The account's secret as `glyd serve` reads it for a request that manages it (a test's server has one of its own).
+#[cfg(not(test))]
+fn account_secret() -> Option<String> {
+    read_secret()
+}
+
+#[cfg(test)]
+fn account_secret() -> Option<String> {
+    Some(tests::SECRET.to_string())
+}
+
+/// Whether `glyd serve` on `port` takes a request that manages it (`POST /abort_request` with no id, which ends every request): the rules the service's own
+/// management requests have, `glyd stop`'s. It comes from this computer's own address (`peer`), and carries in `X-Glyd-Auth` (`header`) the MAC of this
+/// account's secret for this port, this request and a time within a minute (`control_auth`). Err: why not, in words.
+pub(crate) fn manage_check(peer: Option<std::net::IpAddr>, port: u16, method: &str, path: &str, body: &[u8], header: Option<&str>) -> Result<(), String> {
+    if !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
+        return Err(format!(
+            "a request that ends every request is taken from this computer's own address only{}",
+            peer.map_or(String::new(), |ip| format!(", not from {ip}"))
+        ));
+    }
+    let Some(secret) = account_secret() else {
+        return Err("a request that ends every request carries this account's secret in X-Glyd-Auth (docs/service.md), and this account has none yet: glyd service makes it".into());
+    };
+    if !mac_ok(&secret, port, method, path, body, header) {
+        return Err("this is for the account that runs the server: a request that ends every request carries the account's secret in X-Glyd-Auth, as glyd stop does (docs/service.md)".into());
+    }
+    Ok(())
 }
 
 /// Whether what answers on `addr` is the service of the account that has `secret`: it is asked for the proof of a challenge made now.
@@ -1463,14 +1505,7 @@ impl Server {
 
     /// Whether a control request carries the MAC of this account's secret, for this port, this request and a time within a minute.
     fn control_ok(&self, req: &Request, path: &str) -> bool {
-        let Some((ts, mac)) = req.header("x-glyd-auth").and_then(|h| h.split_once('.')) else { return false };
-        let Ok(t) = ts.parse::<u64>() else { return false };
-        if now_secs().abs_diff(t) > 60 {
-            return false;
-        }
-        let want = control_auth(&self.secret, self.port, &req.method, path, &String::from_utf8_lossy(&req.body), t);
-        let got = format!("{ts}.{mac}");
-        got.len() == want.len() && got.bytes().zip(want.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+        mac_ok(&self.secret, self.port, &req.method, path, &req.body, req.header("x-glyd-auth"))
     }
 
     fn models_json(&self) -> String {
@@ -1810,6 +1845,26 @@ impl Server {
         }
     }
 
+    /// `POST /abort_request` passed to every loaded model, and the requests they asked to end added up. An abort of every request (`all`) passed the service's
+    /// checks of a request that manages it; each model is sent it with the account's secret for its own port, as `glyd serve` holds such a request.
+    fn abort(&self, s: &mut TcpStream, req: &Request, all: bool) {
+        let body = String::from_utf8_lossy(&req.body).into_owned();
+        let mut n = 0;
+        for name in self.pool.loaded() {
+            let local = (self.local)();
+            let Some(lease) = spec_of(&name, &self.manifest, &local).ok().and_then(|sp| self.pool.acquire(&sp).ok()) else { continue };
+            let auth = all.then(|| control_auth(&self.secret, lease.port, "POST", "/abort_request", &body, now_secs()));
+            let said = send_as(("127.0.0.1", lease.port), "POST", "/abort_request", Some(&body), self.key.as_deref(), auth.as_deref(), Duration::from_secs(10));
+            self.pool.release(lease);
+            match said {
+                Ok((200, b)) => n += serde_json::from_str::<serde_json::Value>(&b).ok().and_then(|v| v["aborted"].as_u64()).unwrap_or(0),
+                Ok((code, b)) if code < 500 => return respond(s, code, "application/json", &b),
+                _ => {}
+            }
+        }
+        respond(s, 200, "application/json", &serde_json::json!({"aborted": n}).to_string());
+    }
+
     fn handle(&self, mut s: TcpStream) {
         let peer = s.peer_addr().ok().map(|a| a.ip());
         let req = match read_request(&mut s) {
@@ -1826,14 +1881,18 @@ impl Server {
         let tokens = matches!(path.as_str(), "/tokenize" | "/detokenize" | "/apply-template");
         // (the description under other servers' names is a model's, as /v1/glyd/info is)
         let info = crate::server::INFO_PATHS.contains(&path.as_str());
-        let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info;
+        // (the routes outside /v1 that other servers' clients call: behind the key, as glyd serve has them)
+        let other = crate::server::OTHER_GUARDED.contains(&path.as_str());
+        let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info || other;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
             return error(&mut s, 401, "an API key is needed: Authorization: Bearer KEY");
         }
         // (pulling, deleting, loading and unloading a model, pinning one and stopping the service are this account's to do: from this computer's own address unless the
         // operator allowed others, a pull only where the operator turned pulls on, and each carrying the account's secret; another user of the computer who reaches the
         // port is refused)
-        if manage_route(&req.method, &path) {
+        // (an abort with no request's id ends every model's requests: a request that manages the service)
+        let abort_all = (req.method.as_str(), path.as_str()) == ("POST", "/abort_request") && crate::server::abort_of(&req.body).is_ok_and(|r| r.is_none());
+        if manage_route(&req.method, &path) || abort_all {
             let ollama = path.starts_with("/api/");
             let say = |s: &mut TcpStream, why: &str| if ollama { ollama_error(s, 403, why) } else { error(s, 403, why) };
             if let Some(why) = manage_refusal(peer, self.admin.remote) {
@@ -1862,6 +1921,11 @@ impl Server {
                     .map(|c| proof(&self.secret, self.port, c));
                 respond(&mut s, 200, "application/json", &serde_json::json!({"status": "ok", "service": "glyd", "proof": proof}).to_string());
             }
+            // (SageMaker's health check: the service is up, as /health says)
+            ("GET" | "POST", "/ping") => respond(&mut s, 200, "application/json", "{\"status\":\"ok\",\"service\":\"glyd\"}"),
+            // (vLLM's count of the requests being answered: the service's own, every model's)
+            ("GET", "/load") => respond(&mut s, 200, "application/json", &format!("{{\"server_load\":{}}}", self.life.inflight())),
+            ("POST", "/abort_request") => self.abort(&mut s, &req, abort_all),
             ("GET", "/") => respond(&mut s, 200, "text/html; charset=utf-8", PAGE),
             // (the build's version, with no key: the service's own, which is the build of every model it starts)
             ("GET", "/version") => respond(&mut s, 200, "application/json", &crate::server::version_json()),
@@ -1934,7 +1998,7 @@ impl Server {
             }
             // (what Ollama's clients ask of the service itself: the models loaded, each with its own expiry)
             ("GET" | "HEAD", "/api/ps") => respond(&mut s, 200, "application/json", &self.pool.ollama_ps()),
-            ("POST", p) if p.starts_with("/v1/") || p.starts_with("/api/") || tokens => {
+            ("POST", p) if p.starts_with("/v1/") || p.starts_with("/api/") || tokens || matches!(p, "/invocations" | "/chat_tokenize") => {
                 // (a request for a model is in flight until its answer ends, and is not taken while the service drains)
                 crate::ops::request(p);
                 let Some(_inflight) = self.life.enter() else {
@@ -1980,7 +2044,7 @@ impl Server {
                     Err((code, why)) => error(&mut s, code, &why),
                 }
             }
-            ("GET", p) if p.starts_with("/v1/") || p == "/props" || info => {
+            ("GET", p) if p.starts_with("/v1/") || p == "/props" || info || matches!(p, "/health_generate" | "/tokenizer_info") => {
                 // (the model-bound reads of the server: its info, its properties, a request's record) go to the model `?model=NAME` names, which is loaded if it is
                 // not (as a request that names it loads it), else to the model in use last, if one is loaded
                 let named = query.split('&').find_map(|kv| kv.strip_prefix("model=")).filter(|m| !m.is_empty()).map(unescape);
@@ -2929,7 +2993,7 @@ fn chat_stream(port: u16, body: &str, key: Option<&str>, each: &mut dyn FnMut(Pa
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3120,6 +3184,11 @@ mod tests {
                     let req = read_request(&mut s);
                     match req {
                         Ok(r) if r.path == "/health" => respond(&mut s, 200, "application/json", "{\"status\":\"ok\"}"),
+                        // (an abort: one request asked to end where it carries the account's secret for this port)
+                        Ok(r) if r.path == "/abort_request" => {
+                            let signed = mac_ok(SECRET, port, "POST", "/abort_request", &r.body, r.header("x-glyd-auth"));
+                            respond(&mut s, 200, "application/json", &format!("{{\"aborted\":{}}}", u8::from(signed)))
+                        }
                         Ok(r) => {
                             // an event stream, a piece at a time
                             let host = r.header("host").unwrap_or("").to_string();
@@ -3696,7 +3765,7 @@ mod tests {
         Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
     }
 
-    const SECRET: &str = "s3cret-s3cret-s3cret-s3cret-s3cret-s3cret";
+    pub(crate) const SECRET: &str = "s3cret-s3cret-s3cret-s3cret-s3cret-s3cret";
 
     #[test]
     fn the_service_proves_it_has_the_secret_and_another_listener_cannot() {
@@ -3727,6 +3796,29 @@ mod tests {
     /// The control header of a request to the test service, as `glyd stop` makes it.
     fn auth_for(addr: SocketAddr, path: &str, body: &str) -> String {
         control_auth(SECRET, addr.port(), "POST", path, body, now_secs())
+    }
+
+    /// The routes outside /v1 of other servers' clients: /ping open; /load the service's requests in flight; /abort_request behind the key and passed to every
+    /// loaded model, and with no id (every request) a request that manages the service, which each model is sent with the secret's MAC for its own port.
+    #[test]
+    fn the_service_answers_ping_load_and_passes_an_abort_to_every_model() {
+        let f = Fakes::new();
+        let (addr, sv) = live_service(&f, None, Some("k"), true);
+        let key = ("Authorization", "Bearer k");
+        assert_eq!(http(addr, "GET", "/ping", &[], "").0, 200);
+        assert_eq!(http(addr, "GET", "/load", &[], "").0, 401);
+        assert_eq!(http(addr, "GET", "/load", &[key], ""), (200, "{\"server_load\":0}".to_string()));
+        for m in ["a/x", "a/y"] {
+            assert_eq!(http(addr, "POST", "/v1/chat/completions", &[key], &format!("{{\"model\":\"{m}\"}}")).0, 200);
+        }
+        assert_eq!(http(addr, "POST", "/abort_request", &[], r#"{"rid":"x"}"#).0, 401);
+        assert_eq!(http(addr, "POST", "/abort_request", &[key], r#"{"rid":"x"}"#), (200, "{\"aborted\":0}".to_string()));
+        let all = r#"{"abort_all":true}"#;
+        let (c, b) = http(addr, "POST", "/abort_request", &[key], all);
+        assert!(c == 403 && b.contains("secret"), "{c} {b}");
+        let signed = auth_for(addr, "/abort_request", all);
+        assert_eq!(http(addr, "POST", "/abort_request", &[key, ("X-Glyd-Auth", &signed)], all), (200, "{\"aborted\":2}".to_string()));
+        sv.pool.shutdown();
     }
 
     /// #563: a request that manages the models comes from this computer's own address unless the operator allowed others; it names a Hub model by its name or

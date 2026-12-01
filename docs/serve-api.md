@@ -107,7 +107,7 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 
 ## The key and the address checks
 
-- With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names, `/props`, and `/v1/glyd/info`'s other names) needs `Authorization: Bearer KEY` (the scheme in any case), else
+- With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names, `/props`, `/v1/glyd/info`'s other names, and `/invocations`, `/load`, `/health_generate`, `/tokenizer_info`, `/chat_tokenize` and `/abort_request`) needs `Authorization: Bearer KEY` (the scheme in any case), else
   `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready`, `/version` and `/stats` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
 - On this computer's own address (the default, and a loopback `--host`): a Host that is not localhost, 127.0.0.1, [::1], a container's name for this computer (`host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `host.containers.internal`, `host.lima.internal`, `host.minikube.internal`) or a name in `--allowed-hosts` is 421. On every address an Origin that is not the server's own (`http://` and the Host; `https://` too where the server is open to the network, for a proxy that ends TLS) or one in `--allowed-origins` is 403 (a CORS preflight too). A program that sends no Origin (curl, the OpenAI libraries) is answered.
 - Limits: a body of 16 MiB (413), a header block of 64 KiB or 256 headers (431), 50,000 open connections and 8,192 requests in flight (503), the request line and headers within 30 s and the body within 120 s (408), a write to a client that reads nothing 60 s.
@@ -170,6 +170,13 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
 | `GET /stats` | no | the scheduler's counts |
+| `GET`, `POST /ping` | no | SageMaker's health check (vLLM's, SGLang's and TGI's route): what `/health` answers |
+| `POST /invocations` | yes | SageMaker's one route, by the body's keys as vLLM and SGLang read them: a body with `messages` is answered as `/v1/chat/completions` (streamed or not), one with `prompt` as `/v1/completions`; one with `input` (an embedding) is 501, one with none of them 400 |
+| `GET /load` | yes | vLLM's count of the requests being answered: `{"server_load": N}`, what `glyd_requests_in_flight` says |
+| `GET /health_generate` | yes | SGLang's check that runs the model: one token from a prompt of token 0, greedily. 200 `{"status":"ok"}` once it comes, or once the engine has stepped while it waited (a busy engine is alive); 503 where the engine has failed, or it did neither in 20 s, or the model is loading or the server drains. Its sequence counts in the metrics as any does |
+| `GET /tokenizer_info` | yes | vLLM's description of the tokenizer: the special tokens tokenizer_config.json sets (`bos_token`, `eos_token`, `pad_token`, `unk_token`), the context as `model_max_length`, the tokens added to the vocabulary by id (`added_tokens_decoder`: `content`, `special`) and the chat template's text (`chat_template`). It has no `tokenizer_class`: Glyd's tokenizer is no Python class |
+| `POST /chat_tokenize` | yes | TGI's: a chat request's prompt as the template wrote it (`templated_text`) and its tokens (`tokenize_response`: each one's `id`, its `text` and the bytes of `templated_text` it stands for, `start` and `stop`; a prompt with images has each token's `text` empty and its range 0, as TGI's are where it has none) |
+| `POST /abort_request` | yes | SGLang's: `rid` (a request's id, or a list of them) asks those requests to end, as a cancel does; with no `rid`, or `abort_all: true`, every request. 200 `{"aborted": N}` (an id no request has is 0, as SGLang answers 200); see A request by its id |
 
 A method an API path does not take is 405 (the health, readiness, metrics, stats and events paths answer 404 to it), a path there is not 404.
 
@@ -907,6 +914,13 @@ curl -s -X POST -H "Authorization: Bearer $GLYD_API_KEY" http://127.0.0.1:8238/v
   out. Nothing is freed then: the KV and the state are made at load and the next request uses them (what a finished request leaves is kept for its conversation's next turn).
 - The last 64 ended requests are kept; an id given again names the new request. Ids are matched as the path has them (no
   percent-decoding): give `request_id`s of letters, digits, `-` and `_`.
+- SGLang's `POST /abort_request` asks by body: `{"rid": "chatcmpl-rec-1"}` (the reply's id, or the `request_id` it was given: `{"rid": "rec-1"}`, or a list of
+  them) is a cancel of each, and answers `{"aborted": N}`, the requests it asked to end (0 where no running request has the id: still 200, as SGLang's is).
+- `{"abort_all": true}`, or a body with no `rid`, asks every running request to end. That is a request that manages the server, held as `glyd stop` holds one
+  (docs/service.md, Managing models over HTTP): beside the key it comes from this computer's own address (`glyd serve` has no `--allow-remote-manage`), and it
+  carries `X-Glyd-Auth: TS.MAC`, the HMAC-SHA256 of this account's secret over the server's port, the method, the path, the time and the body's SHA-256, good for a
+  minute. A request without it, with one made for another port or body, or from another address is 403, and a server whose account has no secret yet
+  (`glyd service` makes it) refuses every abort of all. The requests are the ones tracked by id (the completions'); the rest end when their clients go.
 
 ## The cache's events
 

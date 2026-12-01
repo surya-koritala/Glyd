@@ -51,6 +51,10 @@ pub struct Req {
     cors: String,
     /// The request's place in the server's count of requests in flight, for as long as it is answered (it goes with the request to the thread that answers it): a drain waits for these.
     inflight: Option<crate::ops::Inflight>,
+    /// The address the request came from, where the connection has one (a request that manages the server is taken from this computer's own address alone).
+    peer: Option<std::net::IpAddr>,
+    /// The `X-Glyd-Auth` header: what a request that manages the server carries of this account's secret (`service::manage_check`).
+    control: Option<String>,
 }
 
 /// What the engine's thread is asked to do.
@@ -105,6 +109,7 @@ pub struct Head {
     origin: String,
     ask_method: Option<String>,
     ask_headers: Option<String>,
+    control: Option<String>,
 }
 
 /// One line of the header block read into `buf` within what is left of `budget` (a line past it is refused where it is, never read to its end); false at the end of the input.
@@ -137,6 +142,7 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
         origin: String::new(),
         ask_method: None,
         ask_headers: None,
+        control: None,
     };
     let (mut headers, mut length_seen) = (0, false);
     while head_line(r, &mut budget, &mut buf)? && buf != b"\r\n" && buf != b"\n" {
@@ -169,6 +175,8 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
             h.ask_method = Some(value);
         } else if low.starts_with("access-control-request-headers:") {
             h.ask_headers = Some(value);
+        } else if low.starts_with("x-glyd-auth:") {
+            h.control = Some(value);
         } else if low.starts_with("expect:") && low.contains("100-continue") {
             h.expect = true;
         }
@@ -205,7 +213,19 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
     let preflight = if h.method == "OPTIONS" && !h.origin.is_empty() { h.ask_method.map(|m| (m, h.ask_headers)) } else { None };
     // (the key as `x-api-key` is the same key as a bearer token: the Authorization header, where both come, is the one read)
     let auth = h.auth.or(h.x_api_key.map(|k| format!("Bearer {k}")));
-    Req { method: h.method, path: h.path, body, auth, host: h.host, origin: h.origin, preflight, cors: String::new(), inflight: None }
+    Req {
+        method: h.method,
+        path: h.path,
+        body,
+        auth,
+        host: h.host,
+        origin: h.origin,
+        preflight,
+        cors: String::new(),
+        inflight: None,
+        peer: None,
+        control: h.control,
+    }
 }
 
 fn status_text(code: u16) -> &'static str {
@@ -2029,7 +2049,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let count = counts(path);
     let form = if count { token_form(&mut v) } else { TokenForm::default() };
     let chat = if count { v.get("messages").is_some() } else { chat };
-    if path == "/apply-template" && !chat {
+    if (path == "/apply-template" || path == "/chat_tokenize") && !chat {
         return bad(s, "`messages` is needed: the conversation the chat template is to write");
     }
     warn_unknown(&v, chat);
@@ -2066,6 +2086,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         // (the count alone at /v1/glyd/tokenize unless the body asks for the ids: a client that reads that answer strictly, as Glyd-Compute's adapter does, reads it as before)
         let body = if path == "/v1/glyd/tokenize" && !(form.ids || form.strs || form.pieces) {
             format!("{{\"prompt_tokens\":{},\"max_model_len\":{}}}", prompts.iter().map(|p| p.ids.len()).sum::<usize>(), sh.window)
+        } else if path == "/chat_tokenize" {
+            chat_tokenized(sh, &prompts[0])
         } else {
             tokenized(sh, &prompts, chat, &form)
         };
@@ -2442,6 +2464,119 @@ fn detokenize(sh: &Shared, s: &mut dyn Conn, req: &Req) {
     }
 }
 
+/// `POST /chat_tokenize`'s answer as TGI writes it: the chat as its template wrote it (`templated_text`) and each of its tokens with its text and the bytes of the
+/// text it stands for (`tokenize_response`: `id`, `text`, `start`, `stop`). Where the tokenizer's ranges are not the prompt's tokens (a prompt with images), each
+/// token's text is empty and its range 0, as TGI's are where it has none.
+fn chat_tokenized(sh: &Shared, p: &Prompt) -> String {
+    let ranges = sh.tok.encode_offsets(&p.text).filter(|r| r.len() == p.ids.len() && r.iter().zip(&p.ids).all(|(a, b)| a.0 == *b));
+    let tokens: Vec<String> = match ranges {
+        Some(r) => r
+            .iter()
+            .map(|&(id, a, b)| {
+                let text = p.text.as_bytes().get(a..b.max(a)).map_or(String::new(), |t| String::from_utf8_lossy(t).into_owned());
+                format!("{{\"id\":{id},\"text\":{},\"start\":{a},\"stop\":{b}}}", jstr(&text))
+            })
+            .collect(),
+        None => p.ids.iter().map(|id| format!("{{\"id\":{id},\"text\":\"\",\"start\":0,\"stop\":0}}")).collect(),
+    };
+    format!("{{\"tokenize_response\":[{}],\"templated_text\":{}}}", tokens.join(","), jstr(&p.text))
+}
+
+/// `GET /tokenizer_info` as vLLM's clients read it: what the model's tokenizer_config.json sets of its special tokens, the context as `model_max_length`, the
+/// tokens added to the vocabulary (`added_tokens_decoder`: by id, their text and whether each is special) and the chat template's text. No `tokenizer_class`:
+/// Glyd's tokenizer is no Python class.
+fn tokenizer_info(sh: &Shared) -> String {
+    use tools::obj;
+    let mut o: Vec<(&str, Value)> = sh.chat.as_ref().map_or_else(Vec::new, |c| c.tokens().iter().map(|(k, t)| (*k, Value::from(t.as_str()))).collect());
+    o.push(("model_max_length", Value::from(sh.window as u64)));
+    let added: Vec<(String, Value)> = sh
+        .tok
+        .added_tokens()
+        .into_iter()
+        .map(|(id, content, special)| (id.to_string(), obj(vec![("content", Value::from(content.as_str())), ("special", Value::Bool(special))])))
+        .collect();
+    o.push(("added_tokens_decoder", Value::Object(added)));
+    if let Some(c) = sh.chat.as_ref() {
+        o.push(("chat_template", Value::from(c.source())));
+    }
+    json::to_compact(&obj(o))
+}
+
+/// How long `GET /health_generate` waits for its token, or for the engine to show it is stepping (SGLang's 20 seconds).
+const HEALTH_GENERATE: Duration = Duration::from_secs(20);
+
+/// `GET /health_generate` (SGLang's): one token run through the engine, greedily, from a prompt of token 0. 200 once the token comes, or once the engine has
+/// stepped while it waited (a busy engine is alive: its own work shows it); 503 where the engine failed or did neither within `HEALTH_GENERATE`. The sequence is
+/// ended either way, and counts in the metrics as any sequence does.
+fn health_generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
+    let unhealthy = |s: &mut dyn Conn, why: &str| respond_with(s, 503, "application/json", &req.cors, error_body(why, 503).as_bytes());
+    if let Some((_, e)) = sh.rt.failed.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return unhealthy(s, &format!("the engine has failed: {e}"));
+    }
+    let steps = || sh.rt.sched[3].load(Ordering::Relaxed) + sh.rt.sched[27].load(Ordering::Relaxed);
+    let before = steps();
+    let one =
+        Reply { params: Params { temperature: 0.0, ..Params::default() }, max_new: 1, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false };
+    let h = match (Remote { tx: tx.clone(), window: sh.window }).start(&[0], &one) {
+        Ok(h) => h,
+        Err(e) => return unhealthy(s, &e.to_string()),
+    };
+    let until = std::time::Instant::now() + HEALTH_GENERATE;
+    let verdict = loop {
+        match h.events.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ev::Token(_) | Ev::End(Ok(_))) => break Ok(()),
+            Ok(Ev::End(Err(e))) => break Err(e.to_string()),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Disconnected) => break Err("the engine stopped".to_string()),
+            Err(RecvTimeoutError::Timeout) if steps() != before => break Ok(()),
+            Err(RecvTimeoutError::Timeout) if std::time::Instant::now() >= until => {
+                break Err(format!("the engine ran no step in {} s", HEALTH_GENERATE.as_secs()))
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    };
+    // (the sequence is ended where it has not: its events are no longer read, and the engine lets it go at its next round)
+    h.abort.store(true, Ordering::Relaxed);
+    match verdict {
+        Ok(()) => respond_with(s, 200, "application/json", &req.cors, b"{\"status\":\"ok\"}"),
+        Err(why) => unhealthy(s, &why),
+    }
+}
+
+/// What a `POST /abort_request` body asks to end: the requests its `rid` names (a request's id, or a list of them), or every request (None: no `rid`, an empty one,
+/// or `abort_all: true`, as SGLang reads them). Err: why the body is not one.
+pub(crate) fn abort_of(body: &[u8]) -> std::result::Result<Option<Vec<String>>, String> {
+    let Some(v) = std::str::from_utf8(body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_))) else {
+        return Err("the body is not a JSON object".to_string());
+    };
+    let rids: Vec<String> = match v.get("rid") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(r)) => vec![r.clone()],
+        Some(Value::Array(l)) if l.iter().all(|x| x.as_str().is_some()) => l.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        Some(_) => return Err("`rid`: a request's id, or a list of them".to_string()),
+    };
+    let rids: Vec<String> = rids.into_iter().filter(|r| !r.is_empty()).collect();
+    Ok((v.get("abort_all").and_then(Value::as_bool) != Some(true) && !rids.is_empty()).then_some(rids))
+}
+
+/// `POST /abort_request` (SGLang's): `rid`, a request's id or a list of them, asks the requests it names to end, as `/v1/glyd/requests/ID/cancel` does (an id
+/// as a reply has it, or as the request's `request_id` gave it). No `rid`, or `abort_all: true`, asks every request to end: a request that manages the server,
+/// held as `glyd stop` is (`service::manage_check`). 200 with how many were asked, whether or not one had the id, as SGLang's is.
+fn abort_request(s: &mut dyn Conn, req: &Req, ctx: &Ctx) {
+    let n = match abort_of(&req.body) {
+        Err(why) => return respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
+        Ok(None) => {
+            if let Err(why) = crate::service::manage_check(req.peer, ctx.port, "POST", "/abort_request", &req.body, req.control.as_deref()) {
+                ctx.rt.figures.refused(403);
+                return respond_with(s, 403, "application/json", &req.cors, error_body(&why, 403).as_bytes());
+            }
+            track_cancel_all(&ctx.rt, "asked")
+        }
+        Ok(Some(rids)) => rids.iter().map(|r| track_cancel_named(&ctx.rt, r, "asked")).sum(),
+    };
+    respond_with(s, 200, "application/json", &req.cors, format!("{{\"aborted\":{n}}}").as_bytes());
+}
+
 /// The fields a request may carry that this server reads (a value of some is refused, in words: `unsupported`, `invalid`), with NO_EFFECT's, NOT_DONE's and CONSTRAINED's the ones it knows: another is said once on the
 /// program's standard error where it comes, not taken for something it is not.
 const DONE: &[&str] = &[
@@ -2745,15 +2880,44 @@ const TOKEN_PATHS: [&str; 3] = ["/tokenize", "/detokenize", "/apply-template"];
 /// and `/get_server_info`, and TensorRT-LLM's `/server_info` and `/memory_status`. Each answers what `/v1/glyd/info` answers, behind the key as it is.
 pub(crate) const INFO_PATHS: [&str; 7] = ["/v1/glyd/info", "/info", "/model_info", "/get_model_info", "/server_info", "/get_server_info", "/memory_status"];
 
+/// The routes outside `/v1` that other servers' clients call and Glyd answers in their shapes, each behind the key as its kin is: SageMaker's `/invocations` (a
+/// chat or a completion), vLLM's `/load` (the requests in flight, as `/metrics` says them) and `/tokenizer_info`, SGLang's `/health_generate` (a token run) and
+/// `/abort_request`, TGI's `/chat_tokenize`.
+pub(crate) const OTHER_GUARDED: [&str; 6] = ["/invocations", "/load", "/health_generate", "/tokenizer_info", "/chat_tokenize", "/abort_request"];
+
 /// Whether the key guards `path` where the server has one: everything under `/v1` and `/api/`, the metrics, and the paths outside `/v1` that say what a prompt is or
-/// what the model is (`/props`, the description's other names).
+/// what the model is (`/props`, the description's other names), or that run it or end its requests (`OTHER_GUARDED`).
 fn guarded(path: &str) -> bool {
-    path.starts_with("/v1") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || TOKEN_PATHS.contains(&path) || INFO_PATHS.contains(&path)
+    path.starts_with("/v1")
+        || path.starts_with("/api/")
+        || path == "/metrics"
+        || path == "/props"
+        || TOKEN_PATHS.contains(&path)
+        || INFO_PATHS.contains(&path)
+        || OTHER_GUARDED.contains(&path)
 }
 
-/// Whether `path` asks for a prompt's tokens and runs nothing: the count, the ids and the rendered prompt (`tokenized`).
+/// Whether `path` asks for a prompt's tokens and runs nothing: the count, the ids and the rendered prompt (`tokenized`), and TGI's chat rendered with its tokens.
 fn counts(path: &str) -> bool {
-    matches!(path, "/v1/glyd/tokenize" | "/tokenize" | "/apply-template")
+    matches!(path, "/v1/glyd/tokenize" | "/tokenize" | "/apply-template" | "/chat_tokenize")
+}
+
+/// The route a SageMaker `POST /invocations` stands for, by its body's keys as vLLM and SGLang read them: `messages` a chat, `prompt` a plain completion. A body
+/// with `input` is an embedding's, which Glyd does not serve (501). Err: (status, why).
+fn invocation_route(body: &[u8]) -> std::result::Result<&'static str, (u16, String)> {
+    let v = std::str::from_utf8(body).ok().and_then(|t| json::parse(t).ok()).ok_or((400, "the body is not JSON".to_string()))?;
+    if !matches!(v, Value::Object(_)) {
+        return Err((400, "the body is not a JSON object".to_string()));
+    }
+    if v.get("messages").is_some() {
+        Ok("/v1/chat/completions")
+    } else if v.get("prompt").is_some() {
+        Ok("/v1/completions")
+    } else if v.get("input").is_some() {
+        Err((501, "Glyd serves no embeddings: an invocation with `input` is an embedding's".to_string()))
+    } else {
+        Err((400, "Cannot determine the request type: expected one of 'messages' (chat completions) or 'prompt' (completions)".to_string()))
+    }
 }
 
 /// Whether `path` asks for the text of token ids (`detokenize`).
@@ -2782,7 +2946,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         return preflight(&mut *s, local_only, port, &req.origin, method, headers.as_deref());
     }
     req.cors = cors_headers(local_only, port, &req.origin);
-    let path = req.path.split('?').next().unwrap_or("").to_string();
+    let mut path = req.path.split('?').next().unwrap_or("").to_string();
     let cors = req.cors.clone();
     // the API wants the key where there is one (the page and the health check do not; nor does an OPTIONS)
     if guarded(&path) && req.method != "OPTIONS" && key.as_ref().is_some_and(|k| !key_matches(k, req.auth.as_deref())) {
@@ -2797,6 +2961,16 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ctx.rt.figures.refused(401);
         return respond_with(&mut *s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), body.as_bytes());
     }
+    // SageMaker's one route: answered as the route its body stands for (a chat or a plain completion), from here on that route's request
+    if req.method == "POST" && path == "/invocations" {
+        match invocation_route(&req.body) {
+            Ok(p) => {
+                path = p.to_string();
+                req.path = p.to_string();
+            }
+            Err((code, why)) => return respond_with(&mut *s, code, "application/json", &cors, error_body(&why, code).as_bytes()),
+        }
+    }
     // a variant served (`glyd serve NAME`, src/variant.rs): its system prompt, its messages and its sampling defaults go into each request that does not set them
     if let (Some(v), "POST") = (crate::variant::served(), req.method.as_str()) {
         req.body = v.apply(&path, &req.body);
@@ -2804,7 +2978,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     // a request for an API that goes to the engine is counted as in flight until its answer ends, and is not taken while the server drains (a 503 that says so: the load balancer's next try goes elsewhere)
     let to_engine = (req.method == "POST"
         && matches!(path.as_str(), "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens"))
-        || path.starts_with("/api/");
+        || path.starts_with("/api/")
+        || (req.method == "GET" && path == "/health_generate");
     if to_engine {
         ctx.rt.figures.request(&path);
         // (requests being answered are bounded as the connections are: each holds a thread of its own while the engine makes its reply)
@@ -2884,6 +3059,22 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"loading\"}")
         }
         ("GET", "/health" | "/v1/health") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ok\"}"),
+        // (SageMaker's health check, answered as /health is: vLLM's takes GET and POST)
+        ("GET" | "POST", "/ping") if loading.load(Ordering::Relaxed) => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"loading\"}"),
+        ("GET" | "POST", "/ping") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ok\"}"),
+        // (vLLM's count of the requests being answered: what glyd_requests_in_flight says)
+        ("GET", "/load") => respond_with(&mut *s, 200, "application/json", &cors, format!("{{\"server_load\":{}}}", life.inflight()).as_bytes()),
+        // (SGLang's check that runs a token, and vLLM's description of the tokenizer: the model's thread's to answer)
+        ("GET", "/health_generate") if loading.load(Ordering::Relaxed) => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"loading\"}"),
+        ("GET", "/health_generate" | "/tokenizer_info") => {
+            if let Err(mut s) = send_job(tx, Job::Http { s, req, chat: false, id }) {
+                respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
+            }
+        }
+        ("POST", "/abort_request") => abort_request(&mut *s, &req, ctx),
+        (_, p) if p == "/ping" || (OTHER_GUARDED.contains(&p) && !counts(p)) => {
+            respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
+        }
         // (ready: the model is loaded and the server is not draining; `/health` says only that the process is up)
         ("GET" | "HEAD", "/ready") if loading.load(Ordering::Relaxed) => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"loading\"}"),
         ("GET" | "HEAD", "/ready") if life.draining() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"draining\"}"),
@@ -3524,6 +3715,8 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
         Job::Http { s, req, chat, id } => spawn_handler(s, move |s| match req.path.split('?').next() {
             Some(p) if decodes(p) => detokenize(&sh, s, &req),
             Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
+            Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
+            Some("/health_generate") => health_generate(&sh, &tx, s, &req),
             _ => handle_completion(&sh, &tx, s, &req, chat, id),
         }),
         Job::Messages { s, req, count, id } => spawn_handler(s, move |s| anthropic::handle(&sh, &tx, s, &req, count, id)),
@@ -3666,6 +3859,29 @@ fn track_cancel(rt: &crate::runtime::context::Context, id: &str, why: &'static s
         }
     }
     Some(track_json(x))
+}
+
+/// A request that runs asked to end, `why`, by `rid`: its id as its reply has it, or as its `request_id` gave it (`chatcmpl-` or `cmpl-` before it). How many were.
+fn track_cancel_named(rt: &crate::runtime::context::Context, rid: &str, why: &'static str) -> usize {
+    let named = |id: &str| id == rid || id.strip_prefix("chatcmpl-") == Some(rid) || id.strip_prefix("cmpl-") == Some(rid);
+    cancel_where(rt, why, named)
+}
+
+/// Every request that runs asked to end, `why`: how many were.
+fn track_cancel_all(rt: &crate::runtime::context::Context, why: &'static str) -> usize {
+    cancel_where(rt, why, |_| true)
+}
+
+fn cancel_where(rt: &crate::runtime::context::Context, why: &'static str, pick: impl Fn(&str) -> bool) -> usize {
+    let mut n = 0;
+    for x in tracks(rt).iter_mut().filter(|x| x.ended.is_none() && pick(&x.id)) {
+        x.cancel = x.cancel.or(Some(why));
+        for a in &x.aborts {
+            a.store(true, Ordering::Relaxed);
+        }
+        n += 1;
+    }
+    n
 }
 
 /// Request `id` over: the engine has let go of every sequence of it (each choice's thread has seen its end), so what they held is the engine's to use again. `failure`: the error it ended with.
@@ -7053,6 +7269,120 @@ pub(crate) mod tests {
         assert_eq!(ask(addr, "GET", "/v1/glyd/requests/nothing", &[("Host", "x")]).0, 404);
         assert_eq!(ask(addr, "POST", "/v1/glyd/requests/nothing/cancel", &[("Host", "x"), ("Content-Length", "0")]).0, 404);
         assert_eq!(ask(addr, "GET", "/v1/glyd/requests/nothing/cancel", &[("Host", "x")]).0, 405);
+    }
+
+    /// SGLang's `/abort_request`: an id (as the reply has it, or as `request_id` gave it) ends that request, as a cancel does, and an id no request has is 200 with
+    /// none asked; with no id, or `abort_all`, every request is asked to end, which is taken only with the account's secret for this port in X-Glyd-Auth.
+    #[test]
+    fn abort_request_ends_a_request_by_its_id_and_all_of_them_only_with_the_secret() {
+        let mut f = Fake::new(64, 32);
+        f.decode_delay = std::time::Duration::from_millis(20);
+        let addr = serve_fake(f, None, 4);
+        let abort = |body: &str, auth: Option<&str>| {
+            let mut h = vec![("Host", "x"), ("Content-Type", "application/json")];
+            let len = body.len().to_string();
+            h.push(("Content-Length", &len));
+            if let Some(a) = auth {
+                h.push(("X-Glyd-Auth", a));
+            }
+            let mut c = TcpStream::connect(addr).unwrap();
+            let head: String = h.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+            c.write_all(format!("POST /abort_request HTTP/1.1\r\n{head}Connection: close\r\n\r\n{body}").as_bytes()).unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            let (head, b) = out.split_once("\r\n\r\n").unwrap();
+            (head.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap(), b.to_string())
+        };
+        let ended = |id: &str| {
+            for _ in 0..500 {
+                let (_, _, b) = ask(addr, "GET", &format!("/v1/glyd/requests/{id}"), &[("Host", "x")]);
+                if at(&json::parse(&b).unwrap(), &["state"]).as_str() == Some("ended") {
+                    return json::parse(&b).unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("{id} did not end");
+        };
+        let body =
+            |rid: &str| format!(r#"{{"messages":[{{"role":"user","content":"hello"}}],"max_tokens":400,"temperature":0,"stream":true,"request_id":"{rid}"}}"#);
+        let (_r, id) = first_event(addr, &body("ab-1"));
+        assert_eq!(abort(r#"{"rid":"nothing"}"#, None), (200, "{\"aborted\":0}".to_string()));
+        assert_eq!(abort(r#"{"rid":"ab-1"}"#, None), (200, "{\"aborted\":1}".to_string()));
+        assert_eq!(at(&ended(&id), &["how"]).as_str(), Some("cancelled"));
+        assert_eq!(abort(r#"{"rid":7}"#, None).0, 400);
+        // every request: the secret's MAC for this port and this body, as glyd stop sends it
+        let (_r2, id2) = first_event(addr, &body("ab-2"));
+        let all = r#"{"abort_all":true}"#;
+        let mac =
+            |b: &str, port: u16| crate::service::control_auth(crate::service::tests::SECRET, port, "POST", "/abort_request", b, crate::service::now_secs());
+        for (b, auth) in
+            [(all, None), ("{}", None), (all, Some(mac(all, addr.port() + 1))), (all, Some(mac("{}", addr.port()))), (all, Some("1.00".to_string()))]
+        {
+            let (st, said) = abort(b, auth.as_deref());
+            assert!(st == 403 && said.contains("secret"), "{b} {auth:?}: {st} {said}");
+        }
+        assert_eq!(at(&json::parse(&ask(addr, "GET", &format!("/v1/glyd/requests/{id2}"), &[("Host", "x")]).2).unwrap(), &["state"]).as_str(), Some("running"));
+        assert_eq!(abort(all, Some(&mac(all, addr.port()))), (200, "{\"aborted\":1}".to_string()));
+        assert_eq!(at(&ended(&id2), &["how"]).as_str(), Some("cancelled"));
+    }
+
+    /// The routes of other servers' clients, in their shapes and behind the key: SageMaker's /ping (open, as /health) and /invocations (a chat or a completion by
+    /// the body's keys; an embedding's is 501), vLLM's /load and /tokenizer_info, SGLang's /health_generate, TGI's /chat_tokenize.
+    #[test]
+    fn the_other_servers_routes_answer_in_their_shapes() {
+        let addr = serve_fake_with(Fake::new(64, 32), Some(&qwen3_template()), 4, false, Some("k"), &[]);
+        let key = ("Authorization", "Bearer k");
+        let post = |path: &str, body: &str, key: bool| {
+            let len = body.len().to_string();
+            let mut h = vec![("Host", "x"), ("Content-Length", len.as_str())];
+            if key {
+                h.push(("Authorization", "Bearer k"));
+            }
+            let mut c = TcpStream::connect(addr).unwrap();
+            let head: String = h.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+            c.write_all(format!("POST {path} HTTP/1.1\r\n{head}Connection: close\r\n\r\n{body}").as_bytes()).unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            let (head, b) = out.split_once("\r\n\r\n").unwrap();
+            (head.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap(), b.to_string())
+        };
+        for m in ["GET", "POST"] {
+            let (st, _, b) = ask(addr, m, "/ping", &[("Host", "x"), ("Content-Length", "0")]);
+            assert_eq!((st, b.as_str()), (200, "{\"status\":\"ok\"}"), "{m} /ping");
+        }
+        for p in ["/load", "/health_generate", "/tokenizer_info"] {
+            assert_eq!(ask(addr, "GET", p, &[("Host", "x")]).0, 401, "{p}");
+        }
+        // (the count is the process's life's, which the tests beside this one share: a number)
+        let load = json::parse(&ask(addr, "GET", "/load", &[("Host", "x"), key]).2).unwrap();
+        assert!(matches!(at(&load, &["server_load"]), Value::Number(_)), "{load:?}");
+        let (st, _, b) = ask(addr, "GET", "/health_generate", &[("Host", "x"), key]);
+        assert_eq!((st, b.as_str()), (200, "{\"status\":\"ok\"}"));
+        let (st, _, b) = ask(addr, "GET", "/tokenizer_info", &[("Host", "x"), key]);
+        let v = json::parse(&b).unwrap();
+        assert!(st == 200 && f64_of(at(&v, &["model_max_length"])) > 0.0 && at(&v, &["chat_template"]).as_str().is_some(), "{b}");
+        // /invocations: the body's keys say the route
+        let chat = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":3,"temperature":0}"#;
+        assert_eq!(post("/invocations", chat, false).0, 401);
+        let (st, b) = post("/invocations", chat, true);
+        assert!(st == 200 && at(&json::parse(&b).unwrap(), &["object"]).as_str() == Some("chat.completion"), "{st} {b}");
+        let (st, b) = post("/invocations", r#"{"prompt":"hi","max_tokens":3}"#, true);
+        assert!(st == 200 && at(&json::parse(&b).unwrap(), &["object"]).as_str() == Some("text_completion"), "{st} {b}");
+        let (st, b) = post("/invocations", r#"{"input":"hi"}"#, true);
+        assert!(st == 501 && b.contains("embeddings"), "{st} {b}");
+        assert_eq!(post("/invocations", "{}", true).0, 400);
+        assert_eq!(ask(addr, "GET", "/invocations", &[("Host", "x"), key]).0, 405);
+        // /chat_tokenize: the chat as the template wrote it, and each token with the text it stands for
+        assert_eq!(post("/chat_tokenize", r#"{"prompt":"hi"}"#, true).0, 400);
+        let (st, b) = post("/chat_tokenize", chat, true);
+        let v = json::parse(&b).unwrap();
+        let text = at(&v, &["templated_text"]).as_str().unwrap().to_string();
+        let toks = at(&v, &["tokenize_response"]).as_array().unwrap().to_vec();
+        assert!(st == 200 && text.contains("<|im_start|>user") && !toks.is_empty(), "{st} {b}");
+        for t in &toks {
+            let (a, z) = (f64_of(at(t, &["start"])) as usize, f64_of(at(t, &["stop"])) as usize);
+            assert_eq!(at(t, &["text"]).as_str(), Some(&text[a..z]), "{t:?}");
+        }
     }
 
     /// #237: two models' servers in one process keep their requests apart (each its context's tracks): a request's id is found and cancelled on the server that runs it,

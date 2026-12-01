@@ -167,6 +167,11 @@ client's `modelfile`; `files`, `adapters` and `quantize` are refused by name) an
 - It listens on 127.0.0.1 unless `--host` says otherwise. On its own address, a loopback `--host` too, it refuses a Host that is not a loopback or container name and an Origin that is not its own, as `glyd serve` does; CORS is off. Requests are bounded as `glyd serve`'s are (headers 64 KiB and 30 s, body 128 MB and 120 s).
 - It loads only models that are downloaded already (`glyd pull`, or a pull over HTTP where the operator turned that on: above): a request cannot make it fetch a model
   unless it carries the account's secret and the operator allowed pulls, and it takes no path.
+- The routes other servers' clients call outside `/v1` are behind the key too: `POST /invocations` (SageMaker's) and `POST /chat_tokenize` (TGI's) go to the model
+  the body's `model` names; `GET /health_generate` and `GET /tokenizer_info` are a model's own reads (`?model=NAME`, else a loaded model's, as below); `GET /load`
+  is the service's own requests in flight (`{"server_load": N}`); `POST /abort_request` goes to every loaded model and answers how many requests they asked to end,
+  and with no `rid` (every request) it is a request that manages the models: it carries the account's secret and comes from this computer's own address, as above,
+  and the service sends it to each model with the secret's MAC for that model's port. `GET` or `POST /ping` is open, as `/health` is.
 - `GLYD_API_KEY` (in the unit's environment) guards `/v1`, as for `glyd serve`. The token endpoints under other servers' names (`POST /tokenize`, `/detokenize`, `/apply-template`) are behind it too, and go to the model the body's `model` names, as a `/v1` request does. A model's own reads, `GET /v1/glyd/info?model=NAME` (and its other names, `/info`, `/model_info`, `/server_info`, `/memory_status` ...) and `GET /props?model=NAME`, are the named model's (loaded if it is not); with no name they are a loaded model's.
 - `glyd stop` and `glyd service stop` carry a MAC (HMAC-SHA256, good for one request and a minute) made with a secret in a file only your account can read
   (`~/.local/state/glyd/service.secret`, mode 0600; the secret is never sent), so another user of the computer cannot stop your models. The same secret lets `glyd ps`, `stop` and
