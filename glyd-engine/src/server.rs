@@ -51,6 +51,9 @@ pub struct Req {
     cors: String,
     /// The request's place in the server's count of requests in flight, for as long as it is answered (it goes with the request to the thread that answers it): a drain waits for these.
     inflight: Option<crate::ops::Inflight>,
+    /// The body's media type and its coding, as the head said them (`body_of`, `json_type`).
+    ctype: String,
+    coding: String,
     /// When it was read, its body whole (a stream's `X-Validation-Time` is from here).
     received: std::time::Instant,
     /// The address the request came from, where the connection has one (a request that manages the server is taken from this computer's own address alone).
@@ -115,6 +118,9 @@ pub struct Head {
     origin: String,
     ask_method: Option<String>,
     ask_headers: Option<String>,
+    /// The body's media type (`Content-Type`) and its coding (`Content-Encoding`, or SGLang's `x-body-compressed`), as they came.
+    ctype: String,
+    coding: String,
     control: Option<String>,
     /// W3C's `traceparent`, where it is one (`otel::parse_traceparent`).
     trace: Option<crate::otel::Parent>,
@@ -152,6 +158,8 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
         origin: String::new(),
         ask_method: None,
         ask_headers: None,
+        ctype: String::new(),
+        coding: String::new(),
         control: None,
         trace: None,
         request_id: None,
@@ -175,6 +183,10 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
             h.len = v.parse().map_err(|_| (413, format!("the request's body is over {} MiB", MAX_BODY >> 20)))?;
         } else if low.starts_with("transfer-encoding:") {
             return Err((400, "a request body with a Transfer-Encoding is not taken: send it with a Content-Length".to_string()));
+        } else if low.starts_with("content-type:") {
+            h.ctype = value;
+        } else if low.starts_with("content-encoding:") || low.starts_with("x-body-compressed:") {
+            h.coding = value.to_ascii_lowercase();
         } else if low.starts_with("authorization:") {
             h.auth = Some(value);
         } else if low.starts_with("x-api-key:") {
@@ -267,12 +279,52 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
         preflight,
         cors: String::new(),
         inflight: None,
+        ctype: h.ctype,
+        coding: h.coding,
         received: std::time::Instant::now(),
         peer: None,
         control: h.control,
         trace: h.trace,
         request_id: h.request_id,
     }
+}
+
+/// A request's body as its handler reads it: inflated where it came compressed (`Content-Encoding` or SGLang's `x-body-compressed`: gzip, or deflate, zlib's),
+/// never past MAX_BODY once inflated (no more than that is ever made of it, so a small body that inflates to much is refused, not held); an error in words, with
+/// its status, for a coding this server does not read (415), a body that does not inflate (400), or one past the bound (413).
+fn body_of(req: &Req) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Refused> {
+    let mut out = Vec::new();
+    let most = MAX_BODY as u64 + 1;
+    let read = match req.coding.trim() {
+        "" | "identity" => return Ok(std::borrow::Cow::Borrowed(&req.body)),
+        "gzip" | "x-gzip" => flate2::read::GzDecoder::new(&req.body[..]).take(most).read_to_end(&mut out),
+        "deflate" => flate2::read::ZlibDecoder::new(&req.body[..]).take(most).read_to_end(&mut out),
+        other => return Err((415, format!("a body in the coding {other:?} is not read here: send it as gzip or deflate, or as it is"))),
+    };
+    if read.is_err() {
+        return Err((400, format!("the body does not inflate as {} says", req.coding.trim())));
+    }
+    if out.len() > MAX_BODY {
+        return Err((413, format!("the request's body is over {} MiB once inflated", MAX_BODY >> 20)));
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+/// Where a JSON request gives a Content-Type, it is JSON's (`application/json`, its parameters aside), as vLLM's endpoints hold it: else it is refused in vLLM's
+/// words. A request that gives none is read as JSON, as it always was; so is one that says `application/x-www-form-urlencoded`, which is what `curl -d` says of a
+/// body where no header is given (the body is still held to JSON by its reader).
+fn json_type(req: &Req) -> Option<String> {
+    let t = req.ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    (!t.is_empty() && t != "application/json" && t != "application/x-www-form-urlencoded")
+        .then(|| "Unsupported Media Type: Only 'application/json' is allowed".to_string())
+}
+
+/// A JSON request's body, read as `body_of` and `json_type` say: the bytes, or the status and the words it is refused with.
+fn json_body(req: &Req) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Refused> {
+    if let Some(m) = json_type(req) {
+        return Err((400, m));
+    }
+    body_of(req)
 }
 
 fn status_text(code: u16) -> &'static str {
@@ -285,6 +337,7 @@ fn status_text(code: u16) -> &'static str {
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         421 => "Misdirected Request",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
@@ -631,7 +684,17 @@ pub fn constraint_spec(v: &Value) -> std::result::Result<Option<Spec>, String> {
                 "choice" => choice(x, &what)?,
                 "grammar" => grammar(text(x, &what)?),
                 "json_object" if x.as_bool() == Some(true) => Spec::JsonObject,
-                "json_object" | "disable_fallback" | "disable_any_whitespace" | "disable_additional_properties" | "whitespace_pattern" | "backend" => continue,
+                // (vLLM's grammar options, read below and in `in_reasoning`)
+                "disable_any_whitespace" | "disable_additional_properties" | "enable_in_reasoning" if x.as_bool().is_none() => {
+                    return Err(format!("{what} must be true or false"));
+                }
+                "json_object"
+                | "disable_fallback"
+                | "disable_any_whitespace"
+                | "disable_additional_properties"
+                | "enable_in_reasoning"
+                | "whitespace_pattern"
+                | "backend" => continue,
                 _ => return Err(format!("{what} is not supported")),
             };
             specs.push((what, spec));
@@ -648,11 +711,26 @@ pub fn constraint_spec(v: &Value) -> std::result::Result<Option<Spec>, String> {
             specs.push((k.to_string(), f(&x, k)?));
         }
     }
-    match specs.len() {
-        0 => Ok(None),
-        1 => Ok(specs.pop().map(|s| s.1)),
-        _ => Err(format!("one form of reply at a time: {} are all set", specs.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", "))),
-    }
+    let spec = match specs.len() {
+        0 => return Ok(None),
+        1 => specs.pop().map(|s| s.1),
+        _ => return Err(format!("one form of reply at a time: {} are all set", specs.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", "))),
+    };
+    // (vLLM's grammar options for JSON, from `structured_outputs`: no white space between its tokens, an object that lists its properties takes no others; vLLM
+    // reads them from its server's settings, this server from the request)
+    let option = |k: &str| v.get("structured_outputs").and_then(|o| o.get(k)).and_then(Value::as_bool) == Some(true);
+    let (compact, closed) = (option("disable_any_whitespace"), option("disable_additional_properties"));
+    Ok(match spec {
+        Some(Spec::JsonObject) if compact => Some(Spec::JsonSchema(crate::constrain::json_options(r#"{"type":"object"}"#, true, false)?)),
+        Some(Spec::JsonSchema(s)) if compact || closed => Some(Spec::JsonSchema(crate::constrain::json_options(&s, compact, closed)?)),
+        other => other,
+    })
+}
+
+/// Whether a request's grammar holds its reply from its first token, the thinking's too (vLLM's `enable_in_reasoning`, read from `structured_outputs`): the prompt
+/// is left as the template writes it, and a reply whose prompt ends inside the thinking is held there. Else the grammar waits for the thinking to close.
+fn in_reasoning(v: &Value) -> bool {
+    v.get("structured_outputs").and_then(|o| o.get("enable_in_reasoning")).and_then(Value::as_bool) == Some(true)
 }
 
 fn num(v: &Value, k: &str) -> Option<f64> {
@@ -947,6 +1025,55 @@ fn with_breakers(sh: &Shared, v: &Value, p: &mut Params) {
     }
 }
 
+/// vLLM's bounds on a request's bad words: the words (and their token sequences), and those sequences' tokens in all.
+const MAX_BAD_WORDS: usize = 128;
+const MAX_BAD_WORD_TOKENS: usize = 1024;
+
+/// A request's `bad_words` as the token sequences the sampler takes out (`Params::bad_words`), made as vLLM makes them: each word, its start's white space taken
+/// off, as it begins a text, and after a space where that is another first token and as many tokens; the counts held to vLLM's bounds, in its words.
+fn bad_words_of(sh: &Shared, v: &Value) -> std::result::Result<Vec<Vec<u32>>, String> {
+    let words: Vec<&str> = match v.get("bad_words") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) => a.iter().map(Value::as_str).collect::<Option<_>>().ok_or("`bad_words` must be a list of strings.")?,
+        Some(_) => return Err("`bad_words` must be a list of strings.".to_string()),
+    };
+    let mut once: Vec<&str> = Vec::new();
+    for w in words {
+        if !once.contains(&w) {
+            once.push(w);
+        }
+    }
+    if once.len() > MAX_BAD_WORDS {
+        return Err(format!("Too many bad_words: {}. The max number is {MAX_BAD_WORDS}.", once.len()));
+    }
+    let mut out: Vec<Vec<u32>> = Vec::new();
+    for w in once {
+        for space in [false, true] {
+            let ids = sh.tok.encode_with(&format!("{}{}", if space { " " } else { "" }, w.trim_start()), false).map_err(|e| e.to_string())?;
+            if ids.is_empty() {
+                if space {
+                    continue;
+                }
+                return Err("bad_words entries must tokenize to at least one token.".to_string());
+            }
+            if !space || out.last().is_some_and(|l| ids[0] != l[0] && ids.len() == l.len()) {
+                out.push(ids);
+            }
+        }
+    }
+    if out.len() > MAX_BAD_WORDS {
+        return Err(format!("Too many bad words after tokenization: {}. The max number is {MAX_BAD_WORDS}.", out.len()));
+    }
+    let total: usize = out.iter().map(Vec::len).sum();
+    if total > MAX_BAD_WORD_TOKENS {
+        return Err(format!("Too many total bad word tokens: {total}. The max is {MAX_BAD_WORD_TOKENS}."));
+    }
+    if let Some(t) = out.iter().flatten().find(|&&t| t as usize >= sh.vocab) {
+        return Err(format!("bad_words: the token {t} is not in the vocabulary (size {})", sh.vocab));
+    }
+    Ok(out)
+}
+
 /// A request's list of token ids (absent or null: none).
 fn ids_of(v: &Value, k: &str) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
@@ -1001,9 +1128,6 @@ pub fn invalid(v: &Value, chat: bool, vocab: usize) -> Option<String> {
 /// The request fields this server does not do, each with the value that means it was not asked for (null is never a request): where a request has another value it is refused, in words, instead of ignored.
 const NOT_DONE: &[(&str, &str)] = &[
     ("use_beam_search", "false"),
-    ("bad_words", "[]"),
-    ("logprob_token_ids", "null"),
-    ("return_token_ids", "false"),
     ("return_prompt_text", "false"),
     ("return_token_offsets", "false"),
     ("return_assistant_tokens_mask", "false"),
@@ -1011,12 +1135,10 @@ const NOT_DONE: &[(&str, &str)] = &[
     ("ec_transfer_params", "null"),
     ("vllm_xargs", "null"),
     ("repetition_detection", "null"),
-    ("stream_interval", "null"),
     ("priority", "0"),
     ("chat_template", "null"),
     ("media_io_kwargs", "null"),
     ("mm_processor_kwargs", "null"),
-    ("continue_final_message", "false"),
     ("prompt_embeds", "null"),
     ("functions", "null"),
     ("function_call", "null"),
@@ -1087,6 +1209,9 @@ pub(crate) fn rfc3339(secs: u64) -> String {
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
+
+/// The most tokens a request's `logprob_token_ids` may name (vLLM's `MAX_LOGPROB_TOKEN_IDS`).
+const MAX_LOGPROB_IDS: usize = 256;
 
 /// The most likeliest tokens a step's log-probabilities may list where the operator sets no other (vLLM's default `--max-logprobs`, OpenAI's limit).
 pub const MAX_LOGPROBS: i64 = 20;
@@ -1235,6 +1360,37 @@ struct Api {
     /// The log-probabilities of the prompt's own tokens, with this many likeliest at each place (vLLM's `prompt_logprobs`; a plain completion's `echo` with
     /// `logprobs` asks for them too, with as many as its `logprobs`): its prompt is then read whole, a token a step (`sched::Seq::scoring`, #576).
     prompt_logprobs: Option<usize>,
+    /// A streamed reply's deltas are sent every this many tokens (vLLM's `stream_interval`: the first token's at once, then each so many, and the end; `Held`); 1
+    /// where the request does not say, or does not stream.
+    stream_interval: usize,
+    /// Every chunk of a streamed reply carries the usage so far (vLLM's `stream_options.continuous_usage_stats`, with `include_usage`), and each choice's prompt's
+    /// tokens for it (set once the prompts are made).
+    continuous_usage: bool,
+    prompt_counts: Vec<usize>,
+    /// The chat's last message is left open and the reply goes on with it (vLLM's `continue_final_message`: `Chat::render_continuing`).
+    continuing: bool,
+    /// The reply carries its tokens' ids and its prompt's (vLLM's `return_token_ids`), and each choice's prompt's ids for it (set once the prompts are made).
+    token_ids: bool,
+    prompt_ids: Vec<Vec<u32>>,
+    /// The tokens each place's log-probabilities list after the chosen one's, in place of the likeliest (vLLM's `logprob_token_ids`: `sampler::Params::logprob_ids`).
+    logprob_ids: Vec<u32>,
+}
+
+impl Api {
+    /// How the request's choices hand their replies on (`drive`).
+    fn pace(&self) -> Pace {
+        Pace { whole: !self.stream, every: self.stream_interval }
+    }
+
+    /// What a streamed chunk of choice `i` says of the usage, its reply `made` tokens so far: nothing, null where the last chunk has the usage (`include_usage`),
+    /// or the usage so far where the request asks for it in every chunk (`continuous_usage_stats`, as vLLM sends it: the prompt's tokens and the choice's own).
+    fn chunk_usage(&self, i: usize, made: usize) -> String {
+        match (self.include_usage, self.continuous_usage) {
+            (true, true) => format!(",\"usage\":{}", wire::usage_with(self.prompt_counts.get(i).copied().unwrap_or(0), made, 0, None)),
+            (true, false) => ",\"usage\":null".to_string(),
+            _ => String::new(),
+        }
+    }
 }
 
 /// Every log-probability answer names its tokens `token_id:N`, where a request does not say otherwise (`--return-tokens-as-token-ids`, vLLM's server flag): a
@@ -1321,6 +1477,11 @@ fn check_samplers(v: &Value) -> std::result::Result<(), String> {
     samplers_of(v).map(|_| ())
 }
 
+/// The most stop strings a request may name (vLLM's bound is 4, OpenAI's too: this server takes more, for the stop words of a variant's or an Ollama client's
+/// requests), and the most stop tokens (vLLM's).
+const MAX_STOPS: usize = 64;
+const MAX_STOP_IDS: usize = 128;
+
 /// The ranges and types of the sampling fields, in vLLM's words (SamplingParams' own checks).
 fn check_values(v: &Value, vocab: usize) -> std::result::Result<(), String> {
     if let Some(t) = float_field(v, "temperature")? {
@@ -1383,6 +1544,21 @@ fn check_values(v: &Value, vocab: usize) -> std::result::Result<(), String> {
         Some(Value::Array(a)) if a.iter().all(|x| matches!(x, Value::String(s) if !s.is_empty())) => {}
         Some(Value::String(_)) | Some(Value::Array(_)) => return Err("stop cannot contain an empty string.".to_string()),
         Some(_) => return Err("`stop` must be a string or a list of strings.".to_string()),
+    }
+    // (the stop strings and stop tokens a request may name, each counted once, in vLLM's words: its stop tokens' bound; its stop strings' bound is 4, this server's
+    // more, for the stop words a variant's or an Ollama client's requests carry)
+    for (k, most, name) in [("stop", MAX_STOPS, "stop strings"), ("stop_token_ids", MAX_STOP_IDS, "stop_token_ids")] {
+        if let Some(Value::Array(a)) = v.get(k) {
+            let mut once: Vec<&Value> = Vec::new();
+            for x in a {
+                if !once.contains(&x) {
+                    once.push(x);
+                }
+            }
+            if once.len() > most {
+                return Err(format!("Too many {name}: {}. The max number is {most}.", once.len()));
+            }
+        }
     }
     for k in ["stop_token_ids", "allowed_token_ids"] {
         match v.get(k) {
@@ -1467,9 +1643,6 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
     if options.is_some() && !stream {
         return Err("Stream options can only be defined when `stream=True`.".to_string());
     }
-    if options.and_then(|o| o.get("continuous_usage_stats")).and_then(Value::as_bool) == Some(true) {
-        return Err("stream_options.continuous_usage_stats is not supported by this server".to_string());
-    }
     let n = int_field(v, "n")?.unwrap_or(1);
     if n < 1 {
         return Err(format!("n must be at least 1, got {n}."));
@@ -1486,6 +1659,25 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
     let hide_reasoning = v.get("include_reasoning").and_then(Value::as_bool) == Some(false);
     let cap = max_logprobs();
     let logprobs = logprobs_asked(v, chat, vocab, cap)?;
+    // (vLLM's `logprob_token_ids`: the tokens each place's log-probabilities list after the chosen one's, in place of the likeliest; vLLM's checks, in its words)
+    let logprob_ids: Vec<u32> = match v.get("logprob_token_ids") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => {
+            let ids = a.iter().map(Value::as_i64).collect::<Option<Vec<i64>>>().ok_or("`logprob_token_ids` must be a list of token ids.")?;
+            if !ids.is_empty() && logprobs.is_none() {
+                return Err(format!("when using `logprob_token_ids`, `logprobs` must be set{}.", if chat { " to true" } else { "" }));
+            }
+            if ids.len() > MAX_LOGPROB_IDS {
+                return Err(format!("Requested logprob_token_ids of length {}, which is greater than max allowed: {MAX_LOGPROB_IDS}", ids.len()));
+            }
+            let outside: Vec<i64> = ids.iter().copied().filter(|&t| t < 0 || t as usize >= vocab).collect();
+            if !outside.is_empty() {
+                return Err(format!("token_id(s) {outside:?} in logprob_token_ids contain out-of-vocab token ids. Vocabulary size: {vocab}"));
+            }
+            ids.into_iter().map(|t| t as u32).collect()
+        }
+        Some(_) => return Err("`logprob_token_ids` must be a list of token ids.".to_string()),
+    };
     // (the prompt's log-probabilities: vLLM's field, or a plain completion's echo with logprobs, which lists the prompt's tokens first; a reply in pieces gives
     // them in none of its chunks yet, so a streamed one is refused)
     let echo = !chat && v.get("echo").and_then(Value::as_bool) == Some(true);
@@ -1503,16 +1695,58 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
             if echo && v.get("prompt_logprobs").is_none() { "logprobs with echo" } else { "prompt_logprobs" }
         ));
     }
+    // (vLLM's: the tokens a streamed chunk holds; a reply that is not streamed does not read it)
+    let stream_interval = match int_field(v, "stream_interval")? {
+        None => 1,
+        Some(n) if n >= 1 => n as usize,
+        Some(n) => return Err(format!("stream_interval must be at least 1, got {n}.")),
+    };
+    let include_usage = options.and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
+    // (vLLM's `continue_final_message`: a chat's last message left open for the model to go on with, as a prefill of its reply; no generation prompt then)
+    let continuing = match v.get("continue_final_message") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => chat,
+        Some(_) => return Err("`continue_final_message` must be true or false.".to_string()),
+    };
+    if continuing && v.get("add_generation_prompt").and_then(Value::as_bool) == Some(true) {
+        return Err("Cannot set both `continue_final_message` and `add_generation_prompt` to True.".to_string());
+    }
+    let tools = if chat { tools::tools_of(v)? } else { None };
+    if continuing {
+        if tools.as_ref().is_some_and(|t| matches!(t.choice, ToolChoice::Required | ToolChoice::Named(_))) {
+            return Err("continue_final_message with a call that tool_choice requires is not supported: the reply would begin with the call".to_string());
+        }
+        if constraint_spec(v).ok().flatten().is_some() {
+            return Err(
+                "continue_final_message with a grammar for the reply (response_format, structured_outputs, a guided_ field, grammar) is not supported yet: \
+                        the grammar would begin where the final message ends, not where it began"
+                    .to_string(),
+            );
+        }
+    }
+    let token_ids = match v.get("return_token_ids") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("`return_token_ids` must be true or false.".to_string()),
+    };
     Ok(Api {
+        continuing,
+        logprob_ids,
+        token_ids,
+        prompt_ids: Vec::new(),
+        stream_interval: if stream { stream_interval } else { 1 },
         stream,
-        include_usage: options.and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false),
+        include_usage,
+        // (vLLM's: with `include_usage` alone; without it the field does nothing)
+        continuous_usage: include_usage && options.and_then(|o| o.get("continuous_usage_stats")).and_then(Value::as_bool) == Some(true),
+        prompt_counts: Vec::new(),
         n: n as usize,
         logprobs: logprobs.filter(|_| !(chat && hide_reasoning)), // (as vLLM: a chat whose reasoning is hidden has no log-probabilities, which would spell it out token by token)
         as_ids: as_ids_of(v, TOKEN_IDS.load(Ordering::Relaxed)),
         hide_reasoning,
         prompt_logprobs,
-        tools: if chat { tools::tools_of(v)? } else { None },
-        add_generation_prompt: v.get("add_generation_prompt").and_then(Value::as_bool) != Some(false),
+        tools,
+        add_generation_prompt: !continuing && v.get("add_generation_prompt").and_then(Value::as_bool) != Some(false),
         add_special: v.get("add_special_tokens").and_then(Value::as_bool),
         echo,
         request_id: v.get("request_id").and_then(Value::as_str).filter(|r| !r.is_empty()).map(str::to_string),
@@ -1545,7 +1779,10 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
         // (the images read here, on the request's thread: each one's place made as long as its tokens)
         let mut images = Vec::new();
         if let (Some(prep), false) = (crate::vision::PREP.get(), urls.is_empty()) {
-            images = urls.iter().map(|u| prep.image(&crate::vision::fetch(u)?).map(Arc::new)).collect::<Result<Vec<_>>>()?;
+            // (as many as the operator lets a prompt carry, `--limit-mm-per-prompt`, fetched as it lets them be)
+            let media = crate::vision::media();
+            crate::vision::within(urls.len(), &media)?;
+            images = urls.iter().map(|u| prep.image(&crate::vision::fetch_with(u, &media)?).map(Arc::new)).collect::<Result<Vec<_>>>()?;
             ids = crate::vision::expand(&ids, prep.image_token, &images)?;
         }
         return Ok(vec![Prompt { ids, text, in_thinking, prefix, images }]);
@@ -1629,9 +1866,14 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
             .map(|m| format!("{}: {}", m.get("role").and_then(Value::as_str).unwrap_or(""), m.get("content").and_then(Value::as_str).unwrap_or("")))
             .collect::<Vec<_>>()
             .join("\n");
-        t.push_str("\nassistant:");
+        // (a last message left open: its line is where the reply goes on)
+        if !api.continuing {
+            t.push_str("\nassistant:");
+        }
         return Ok((t, false, String::new(), urls));
     };
+    // (the conversation as the template writes it, its last message left open where the request asks: `Chat::render_continuing`)
+    let render = |m: &Value, o: &crate::chat::Options| if api.continuing { c.render_continuing(m, o) } else { c.render_json(m, o) };
     let mut o = r.template_options();
     o.add_generation_prompt = api.add_generation_prompt;
     let mut prefix = String::new();
@@ -1680,7 +1922,9 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     // follows) the grammar waits for the thinking to close (#568, `sampler::Gate`); else it begins at once, and the thinking is closed)
     let grammar_reply = r.params.constraint.is_some() && api.tools.as_ref().map_or(true, |t| t.choice == ToolChoice::None || t.choice == ToolChoice::Auto);
     // (not Kimi-K3's, whose answer opens a channel of its own after the thinking, which the grammar would not let it write)
-    let mut wait = grammar_reply && r.thinking != Some(false) && thinking_marks(sh).is_some() && !c.is_xtml();
+    // (vLLM's `enable_in_reasoning`: the grammar holds the reply from its first token and the prompt is left as the template writes it, the thinking open)
+    let held_in_reasoning = grammar_reply && in_reasoning(v);
+    let mut wait = grammar_reply && r.thinking != Some(false) && thinking_marks(sh).is_some() && !c.is_xtml() && !held_in_reasoning;
     if let Some(rule) = json_rule(v) {
         if api.tools.is_some() {
             return err("response_format with tools is not supported yet: send one or the other");
@@ -1704,11 +1948,11 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
             o.kwargs.push(("enable_thinking".to_string(), Value::Bool(false)));
         }
     };
-    if (grammar_reply && !wait) || (!prefix.is_empty() && xtml_call.is_none() && api.tools.is_none()) {
+    if (grammar_reply && !wait && !held_in_reasoning) || (!prefix.is_empty() && xtml_call.is_none() && api.tools.is_none()) {
         close_thinking(&mut o);
     }
     let kept = wait.then(|| messages.clone());
-    let mut text = c.render_json(&Value::Array(messages), &o)?;
+    let mut text = render(&Value::Array(messages), &o)?;
     // (the row's marks of the thinking: `<think>`, or what a row derived from the template found)
     let (think_open, think_close) = c.row().split_marks();
     let mut in_thinking = text.trim_end().ends_with(think_open.as_str());
@@ -1722,7 +1966,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
                 in_thinking = true;
             } else {
                 close_thinking(&mut o);
-                text = c.render_json(&Value::Array(messages), &o)?;
+                text = render(&Value::Array(messages), &o)?;
                 in_thinking = text.trim_end().ends_with(think_open.as_str());
                 wait = false;
             }
@@ -1730,7 +1974,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     }
     // (a reply that must begin with a call or a JSON object, where the template has no switch for the thinking and opens it, as GLM-5.3-Flash's: closed
     // empty, as the template writes a turn without reasoning)
-    if in_thinking && (!prefix.is_empty() || (grammar_reply && !wait)) && xtml_call.is_none() {
+    if in_thinking && (!prefix.is_empty() || (grammar_reply && !wait && !held_in_reasoning)) && xtml_call.is_none() {
         text.push_str(&think_close);
         in_thinking = false;
     }
@@ -1765,7 +2009,7 @@ fn thinking_marks(sh: &Shared) -> Option<&(Vec<u32>, Vec<u32>)> {
 /// a count of its own for the request's usage. None: a plain completion, a model with no marks to follow, or a reply begun by a forced call or held to a grammar
 /// from its first token (its thinking is closed in the prompt, and the reply is the answer from its first token). A reply held to a grammar that waits for the
 /// thinking to close begins inside it: its grammar starts at the closing mark (`sampler::Gate`), which a budget puts where the thinking runs past it.
-fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request) -> Option<Thinking> {
+fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request, held_in_reasoning: bool) -> Option<Thinking> {
     if !chat || !pr.prefix.is_empty() {
         return None;
     }
@@ -1775,7 +2019,7 @@ fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request) -> Option<Thin
     let left_open =
         matches!(ReaderKind::of(sh.chat.as_ref()?.row(), &pr.text), Some(ReaderKind::Kimi { in_think: true } | ReaderKind::Gemma { in_think: true }));
     let inside = pr.in_thinking || left_open;
-    if r.params.constraint.is_some() && !inside {
+    if r.params.constraint.is_some() && (!inside || held_in_reasoning) {
         return None;
     }
     Some(Thinking { open: open.clone(), close: close.clone(), inside, budget: r.thinking_budget, count: Arc::default() })
@@ -1817,6 +2061,8 @@ fn cached_tokens(found: &[Arc<AtomicU32>]) -> usize {
 #[derive(Default)]
 struct Whole {
     lps: Vec<Lp>,
+    /// Its tokens' ids, where the request asks for them (`return_token_ids`).
+    ids: Vec<u32>,
     ended: Option<(Done, String)>,
 }
 
@@ -1852,9 +2098,67 @@ fn settle(h: &Handle) {
     }
 }
 
+/// How a choice's thread hands its reply on (`drive`): `whole` where it is not streamed (its thinking comes with its end), and every how many tokens a streamed
+/// reply's delta is sent (vLLM's `stream_interval`: `Held`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pace {
+    pub whole: bool,
+    pub every: usize,
+}
+
+/// The deltas of a reply held back to be sent every `every` tokens, as vLLM's `stream_interval` sends them: the first token's at once, then one for each `every`
+/// tokens, and what is left with the end. A delta that cannot be one with the one held (`Delta::join`: it would put the reply's parts out of order) sends that one
+/// first. With `every` 1, each token's delta goes as it comes.
+pub(crate) struct Held {
+    every: usize,
+    held: Option<Delta>,
+    since: usize,
+    first: bool,
+}
+
+impl Held {
+    pub(crate) fn new(every: usize) -> Held {
+        Held { every: every.max(1), held: None, since: 0, first: true }
+    }
+
+    fn hold(&mut self, d: Delta, now: &mut Vec<Delta>) {
+        match self.held.take() {
+            None => self.held = Some(d),
+            Some(mut h) => match h.join(d) {
+                None => self.held = Some(h),
+                Some(d) => {
+                    now.push(h);
+                    self.held = Some(d);
+                }
+            },
+        }
+    }
+
+    /// A token's delta: the deltas to send now (none that is empty).
+    pub(crate) fn token(&mut self, d: Delta) -> Vec<Delta> {
+        let mut now = Vec::new();
+        self.since += 1;
+        self.hold(d, &mut now);
+        if self.first || self.since >= self.every {
+            (self.first, self.since) = (false, 0);
+            now.extend(self.held.take());
+        }
+        now.retain(|d| !d.is_empty());
+        now
+    }
+
+    /// The end's delta with what is held before it: a delta to send first where the two cannot be one, and the last.
+    pub(crate) fn end(&mut self, last: Delta) -> (Option<Delta>, Delta) {
+        let mut now = Vec::new();
+        self.hold(last, &mut now);
+        (now.pop().filter(|d| !d.is_empty()), self.held.take().unwrap_or_default())
+    }
+}
+
 /// A choice's thread: the events of its sequence become text and log-probabilities for the request's thread. `first` is told when the first event has come (the others of the request wait for it: the prompt's blocks
 /// are then in the cache for them to find). It returns when the engine has let the sequence go: a choice that ends before the engine ends it (a stop string, its request gone) waits for that (`settle`).
-fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, whole: bool, out: Sender<Out>, mut first: Option<Sender<()>>) {
+fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<Out>, mut first: Option<Sender<()>>) {
+    let mut held = Held::new(pace.every);
     loop {
         let ev = h.events.recv();
         // (how far the prompt is: passed on, and not the first event the others wait for, which comes once the prompt has run)
@@ -1880,8 +2184,10 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, whole: bool, out: Sender
             Ok(Ev::Progress(_)) => Ok(None),
             Ok(Ev::Token(t)) => match c.token(tok, t) {
                 Ok(d) => {
-                    if !d.is_empty() && out.send(Out::Delta(i, d)).is_err() {
-                        return settle(&h);
+                    for d in held.token(d) {
+                        if out.send(Out::Delta(i, d)).is_err() {
+                            return settle(&h);
+                        }
                     }
                     if c.stopped() {
                         h.abort.store(true, Ordering::Relaxed);
@@ -1899,8 +2205,20 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, whole: bool, out: Sender
         match step {
             Ok(None) => continue,
             Ok(Some(f)) => {
+                let stopped = c.stopped();
                 let _ = match c.end(tok, f) {
-                    Ok((last, done)) => out.send(Out::Done { i, last, done, thinking: whole.then(|| c.reasoning.clone()) }),
+                    Ok((mut last, done)) => {
+                        // (the end-of-sequence or stop token that ended it: a token of the reply, counted, with no text; its id where the ids are asked for)
+                        let ended = h.end_token.as_ref().map(|e| e.load(Ordering::Relaxed)).filter(|&t| t != u32::MAX);
+                        if let (Some(t), true) = (ended, f == Finish::Stop && !stopped) {
+                            last.ids.push(t);
+                        }
+                        let (before, last) = held.end(last);
+                        if let Some(d) = before {
+                            let _ = out.send(Out::Delta(i, d));
+                        }
+                        out.send(Out::Done { i, last, done, thinking: pace.whole.then(|| c.reasoning.clone()) })
+                    }
                     Err(e) => out.send(Out::Failed(e.to_string(), false)),
                 };
             }
@@ -1998,7 +2316,9 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
     let mut r = request_with(o, window, &sh.defaults, &sh.operator);
     r.params.logit_bias = logit_bias_of(o, sh.vocab).unwrap_or_default();
     with_breakers(sh, o, &mut r.params);
+    r.params.bad_words = bad_words_of(sh, o).map_err(bad)?;
     let api = api_of(o, chat, sh.vocab).map_err(bad)?;
+    r.params.logprob_ids = api.logprob_ids.clone();
     r.params.constraint = constraint_of(sh, o, &api).map_err(bad)?;
     r.params.calls = if r.params.constraint.is_none() { calls_of(sh, &api) } else { None };
     if api.n > 1 {
@@ -2030,6 +2350,7 @@ fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) ->
 
 /// `start_chat` for a chat or, where `chat` is false, a plain prompt.
 fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
+    overflow::shift_fields(o).map_err(|m| (400, m))?;
     let Prepared { pr, r, api, truncated, window } = prepare_as(sh, o, chat)?;
     let reading = api.tools.as_ref().filter(|t| t.choice != ToolChoice::None);
     let tools_cfg = reading.map(|t| ToolsCfg {
@@ -2055,9 +2376,15 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         reader: reader_kind,
         marks: sh.chat.as_ref().map(|c| c.row().split_marks()),
         by_id: reader_marks(sh),
+        ids: api.token_ids,
     };
     let reply = Reply {
-        params: Params { thinking: thinking_of(sh, chat, &pr, &r), calls: calls_for(&r.params.calls, &pr), ..r.params.clone() },
+        params: Params {
+            thinking: thinking_of(sh, chat, &pr, &r, in_reasoning(o)),
+            calls: calls_for(&r.params.calls, &pr),
+            end_token: api.token_ids.then(|| Arc::new(AtomicU32::new(u32::MAX))),
+            ..r.params.clone()
+        },
         max_new: r.max_new.min(window - pr.ids.len()).max(1),
         ignore_eos: r.ignore_eos,
         logprobs: None,
@@ -2078,7 +2405,8 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
             .filter(|&n| n > 0)
             .map_or(10 * window, |n| n as usize),
         scope: (salt, pin_of(o)),
-        keep: if chat { overflow::kept_head(sh, o, &r, &pr.ids) } else { 0 },
+        keep: overflow::kept(sh, o, &r, &pr.ids, chat, window),
+        discard: int_field(o, "n_discard").ok().flatten().filter(|&n| n > 0).map(|n| n as usize),
         tell: salt != 0 || sh.rt.tell_cached.load(Ordering::Relaxed),
     });
     let h = (Remote { tx: tx.clone(), window }).start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(o))).map_err(|e| (500, e.to_string()))?;
@@ -2089,7 +2417,11 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
 /// messages), made as its reply's would be.
 fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, chat: bool, id: u64) {
     let bad = |s: &mut dyn Conn, msg: &str| respond_with(s, 400, "application/json", &req.cors, error_body(msg, 400).as_bytes());
-    let mut v = match std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok()) {
+    let body = match json_body(req) {
+        Ok(b) => b,
+        Err((code, m)) => return respond_with(s, code, "application/json", &req.cors, error_body(&m, code).as_bytes()),
+    };
+    let mut v = match std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()) {
         Some(v) => v,
         None => return bad(s, "the body is not JSON"),
     };
@@ -2109,6 +2441,10 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     // (the whole row is read for a draw with a bias: its tokens are the vocabulary's, which the engine's logits are as wide as)
     r.params.logit_bias = logit_bias_of(&v, sh.vocab).unwrap_or_default();
     with_breakers(sh, &v, &mut r.params);
+    match bad_words_of(sh, &v) {
+        Ok(b) => r.params.bad_words = b,
+        Err(m) => return bad(s, &m),
+    }
     if !chat && int_field(&v, "max_tokens").ok().flatten().is_none() {
         r.max_new = 16; // (a plain completion's default, the legacy API's and vLLM's)
     }
@@ -2116,6 +2452,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Ok(a) => a,
         Err(m) => return bad(s, &m),
     };
+    r.params.logprob_ids = api.logprob_ids.clone();
     match constraint_of(sh, &v, &api) {
         Ok(c) => {
             r.params.calls = if c.is_none() { calls_of(sh, &api) } else { None };
@@ -2131,6 +2468,17 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Err(e) => return bad(s, &e.to_string()),
     };
     if count {
+        // (a prompt's tokens are counted and listed past the context, up to vLLM's bound: `max_tokenize_tokens`)
+        if let Some(p) = prompts.iter().find(|p| p.ids.len() > max_tokenize(sh)) {
+            return bad(
+                s,
+                &format!(
+                    "This prompt has {} tokens, more than the {} a request for its tokens takes (twice the context, at least 131072)",
+                    p.ids.len(),
+                    max_tokenize(sh)
+                ),
+            );
+        }
         // (the count alone at /v1/glyd/tokenize unless the body asks for the ids: a client that reads that answer strictly, as Glyd-Compute's adapter does, reads it as before)
         let body = if path == "/v1/glyd/tokenize" && !(form.ids || form.strs || form.pieces) {
             format!("{{\"prompt_tokens\":{},\"max_model_len\":{}}}", prompts.iter().map(|p| p.ids.len()).sum::<usize>(), sh.window)
@@ -2172,6 +2520,10 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     if api.echo {
         api.echo_texts = (0..api.total).map(|i| prompts[i / api.n].text.clone()).collect();
     }
+    api.prompt_counts = (0..api.total).map(|i| prompts[i / api.n].ids.len()).collect();
+    if api.token_ids {
+        api.prompt_ids = (0..api.total).map(|i| prompts[i / api.n].ids.clone()).collect();
+    }
     let prompt_tokens: usize = prompts.iter().map(|p| p.ids.len()).sum();
     let remote = Remote { tx: tx.clone(), window: sh.window };
     let ident = format!("{}-{}", if chat { "chatcmpl" } else { "cmpl" }, api.request_id.clone().unwrap_or_else(|| id.to_string()));
@@ -2208,6 +2560,17 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let (mut started, mut gone) = (false, false);
     let mut offsets = vec![0usize; api.total];
     let mut completion_tokens = 0usize;
+    // (vLLM's `return_token_ids`: each chunk's choice has its tokens' ids, and a plain completion's first chunk of each choice its prompt's too, the echo's where
+    // it echoes; a chat's are in its role chunk, `start_stream`)
+    let mut ids_sent = vec![api.echo; api.total];
+    let ids_of = |i: usize, ids: &[u32], sent: &mut Vec<bool>| -> String {
+        if !api.token_ids {
+            return String::new();
+        }
+        let prompt =
+            if chat || std::mem::replace(&mut sent[i], true) { String::new() } else { format!(",\"prompt_token_ids\":{}", ids_json(&api.prompt_ids[i])) };
+        format!("{prompt},\"token_ids\":{}", ids_json(ids))
+    };
     // a tool is read for calls where there are tools and the choice is not none; a call is one of the model's own words, the special tokens kept
     let reading = api.tools.as_ref().filter(|t| t.choice != ToolChoice::None);
     std::thread::scope(|sc| {
@@ -2237,6 +2600,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 reader: reader_kind,
                 marks: sh.chat.as_ref().map(|c| c.row().split_marks()),
                 by_id: reader_marks(sh),
+                ids: api.token_ids,
             };
             for i in 0..api.n {
                 let idx = pi * api.n + i;
@@ -2250,10 +2614,12 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 };
                 reply.params.seed = r.params.seed.wrapping_add(i as u64);
                 // (each choice's thinking followed, and counted, on its own)
-                reply.params.thinking = thinking_of(sh, chat, pr, &r);
+                reply.params.thinking = thinking_of(sh, chat, pr, &r, in_reasoning(&v));
                 reply.params.calls = calls_for(&r.params.calls, pr);
                 // (the prompt's log-probabilities are its first choice's to read, a token a step: the others' are the same)
                 reply.params.prompt_logprobs = api.prompt_logprobs.filter(|_| i == 0);
+                // (the token that ends the reply, where its ids are asked for: each choice its own)
+                reply.params.end_token = api.token_ids.then(|| Arc::new(AtomicU32::new(u32::MAX)));
                 let h = match remote.start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(&v))) {
                     Ok(h) => told(sh, salt, h),
                     Err(e) => {
@@ -2270,9 +2636,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     found.push(h.cached.clone());
                 }
                 track_seq(&sh.rt, &ident, &h.abort);
-                let (c, o, whole) = (Choice::new(cfg.clone()), out_tx.clone(), !api.stream);
+                let (c, o, pace) = (Choice::new(cfg.clone()), out_tx.clone(), api.pace());
                 let announce = (i == 0 && api.n > 1).then(|| first_tx.clone());
-                sc.spawn(move || drive(idx, h, c, tok, whole, o, announce));
+                sc.spawn(move || drive(idx, h, c, tok, pace, o, announce));
                 if i == 0 && api.n > 1 {
                     // (the others begin as this one does: they wait until its prompt has run and its blocks are in the cache)
                     let _ = first_rx.recv();
@@ -2321,10 +2687,12 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 Out::Delta(i, d) => {
                     if !api.stream {
                         acc[i].lps.extend(d.lps.iter().cloned());
+                        acc[i].ids.extend_from_slice(&d.ids);
                     }
                     if api.stream && !gone {
                         let (lp, text) = (&d.lps, delta_fields(&d));
-                        gone = !stream_chunk(s, &stream_cors, &mut started, &head, chat, &api, tok, i, &text, lp, &mut offsets[i], None);
+                        let ids = ids_of(i, &d.ids, &mut ids_sent);
+                        gone = !stream_chunk(s, &stream_cors, &mut started, &head, chat, &api, tok, i, &text, lp, &mut offsets[i], None, d.made, &ids);
                     }
                 }
                 Out::Done { i, last, done, thinking } => {
@@ -2332,9 +2700,11 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     completion_tokens += done.tokens;
                     if !api.stream {
                         acc[i].lps.extend(last.lps.iter().cloned());
+                        acc[i].ids.extend_from_slice(&last.ids);
                     }
                     if api.stream && !gone {
-                        let text = delta_fields(&last);
+                        let (text, ids) = (delta_fields(&last), ids_of(i, &last.ids, &mut ids_sent));
+                        let finish = Some(done.finish_reason);
                         gone = !stream_chunk(
                             s,
                             &stream_cors,
@@ -2347,7 +2717,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                             &text,
                             &last.lps,
                             &mut offsets[i],
-                            Some(done.finish_reason),
+                            finish,
+                            done.tokens,
+                            &ids,
                         );
                     }
                     if let Some(reasoning) = thinking {
@@ -2421,6 +2793,12 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 Some((_, p)) => format!(",\"prompt_logprobs\":{}", wire::prompt_logprobs(tok, &p, api.as_ids)),
                 None => String::new(),
             };
+            // (the reply's token ids, and a plain completion's prompt's, where the request asks for them: vLLM's `return_token_ids`)
+            let ids = match (api.token_ids, chat) {
+                (false, _) => String::new(),
+                (true, true) => format!(",\"token_ids\":{}", ids_json(&w.ids)),
+                (true, false) => format!(",\"prompt_token_ids\":{},\"token_ids\":{}", ids_json(&api.prompt_ids[i]), ids_json(&w.ids)),
+            };
             if chat {
                 let think = if reasoning.is_empty() || api.hide_reasoning { String::new() } else { format!(",\"reasoning_content\":{0},\"reasoning\":{0}", jstr(reasoning)) };
                 let calls = if done.calls.is_empty() {
@@ -2430,16 +2808,21 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     format!(",\"tool_calls\":[{}]", list.join(","))
                 };
                 let content = done.content.as_deref().map_or("null".to_string(), jstr);
-                format!("{{\"index\":{i},\"message\":{{\"role\":\"assistant\",\"content\":{content}{think}{calls}}},\"logprobs\":{logprobs},\"finish_reason\":\"{}\"}}", done.finish_reason)
+                format!("{{\"index\":{i},\"message\":{{\"role\":\"assistant\",\"content\":{content}{think}{calls}}},\"logprobs\":{logprobs},\"finish_reason\":\"{}\"{ids}}}", done.finish_reason)
             } else {
                 let text = format!("{}{}", api.echo_texts.get(i).map_or("", String::as_str), done.content.as_deref().unwrap_or(""));
-                format!("{{\"index\":{i},\"text\":{},\"logprobs\":{logprobs},\"finish_reason\":\"{}\"{prompt_field}}}", jstr(&text), done.finish_reason)
+                format!("{{\"index\":{i},\"text\":{},\"logprobs\":{logprobs},\"finish_reason\":\"{}\"{prompt_field}{ids}}}", jstr(&text), done.finish_reason)
             }
         })
         .collect();
     let chat_prompt = match prompt_of(0).filter(|_| asked_prompt && chat) {
         Some((_, p)) => format!(",\"prompt_logprobs\":{}", wire::prompt_logprobs(tok, &p, api.as_ids)),
         None => String::new(),
+    };
+    // (a chat's prompt's ids, where the request asks for them, in the reply's own field)
+    let chat_prompt = match api.prompt_ids.first().filter(|_| chat && api.token_ids) {
+        Some(ids) => format!("{chat_prompt},\"prompt_token_ids\":{}", ids_json(ids)),
+        None => chat_prompt,
     };
     let body = format!(
         "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}{cut},\"choices\":[{}],\"usage\":{}{chat_prompt}}}",
@@ -2505,16 +2888,31 @@ fn tokenized(sh: &Shared, prompts: &[Prompt], chat: bool, form: &TokenForm) -> S
     format!("{{\"prompt_tokens\":{n},\"count\":{n},\"max_model_len\":{},\"tokens\":{},\"token_strs\":{token_strs}{prompt}}}", sh.window, each(&ids))
 }
 
+/// The most tokens a request for a prompt's tokens or for their text takes: twice the context, at least 131,072 (vLLM's `max_tokenize_tokens` where it is not set).
+fn max_tokenize(sh: &Shared) -> usize {
+    (2 * sh.window).max(131_072)
+}
+
 /// `POST /v1/glyd/detokenize` (and `/detokenize`): the text of `tokens`, a list of the vocabulary's ids, as the tokenizer writes them together, the special tokens with them
 /// unless `skip_special_tokens` is true. The text is in `prompt` (vLLM's name) and in `content` (llama.cpp's).
 fn detokenize(sh: &Shared, s: &mut dyn Conn, req: &Req) {
     let bad = |s: &mut dyn Conn, msg: &str| respond_with(s, 400, "application/json", &req.cors, error_body(msg, 400).as_bytes());
-    let Some(v) = std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok()) else {
+    let body = match json_body(req) {
+        Ok(b) => b,
+        Err((code, m)) => return respond_with(s, code, "application/json", &req.cors, error_body(&m, code).as_bytes()),
+    };
+    let Some(v) = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()) else {
         return bad(s, "the body is not JSON");
     };
     let Some(list) = v.get("tokens").and_then(Value::as_array) else {
         return bad(s, "`tokens` must be a list of token ids");
     };
+    if list.len() > max_tokenize(sh) {
+        return bad(
+            s,
+            &format!("`tokens` has {} ids, more than the {} a request for their text takes (twice the context, at least 131072)", list.len(), max_tokenize(sh)),
+        );
+    }
     let ids: Option<Vec<u32>> = list.iter().map(|x| x.as_u64().filter(|&t| (t as usize) < sh.vocab).map(|t| t as u32)).collect();
     let Some(ids) = ids else {
         return bad(s, &format!("`tokens` has one that is not a token of the vocabulary (size {})", sh.vocab));
@@ -2680,14 +3078,19 @@ pub(crate) fn abort_of(body: &[u8]) -> std::result::Result<Option<Vec<String>>, 
 /// as a reply has it, or as the request's `request_id` gave it). No `rid`, or `abort_all: true`, asks every request to end: a request that manages the server,
 /// held as `glyd stop` is (`service::manage_check`). 200 with how many were asked, whether or not one had the id, as SGLang's is.
 fn abort_request(s: &mut dyn Conn, req: &Req, ctx: &Ctx) {
-    let n = match abort_of(&req.body) {
+    // (the body as it inflates, where it came compressed; the secret's MAC is over the bytes as they came)
+    let body = match body_of(req) {
+        Ok(b) => b,
+        Err((code, why)) => return respond_with(s, code, "application/json", &req.cors, error_body(&why, code).as_bytes()),
+    };
+    let n = match abort_of(&body) {
         Err(why) => return respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
         Ok(None) => {
             if let Err(why) = crate::service::manage_check(req.peer, ctx.port, "POST", "/abort_request", &req.body, req.control.as_deref()) {
                 ctx.rt.figures.refused_for(403, "secret");
                 return respond_with(s, 403, "application/json", &req.cors, error_body(&why, 403).as_bytes());
             }
-            track_cancel_all(&ctx.rt, "asked")
+            track_cancel_all(&ctx.rt, "asked").len()
         }
         Ok(Some(rids)) => rids.iter().map(|r| track_cancel_named(&ctx.rt, r, "asked")).sum(),
     };
@@ -2700,10 +3103,12 @@ const DONE: &[&str] = &[
     "messages",
     "prompt",
     "model",
+    "bad_words",
     "frequency_penalty",
     "logit_bias",
     "logprobs",
     "top_logprobs",
+    "logprob_token_ids",
     "max_tokens",
     "max_completion_tokens",
     "n",
@@ -2720,6 +3125,7 @@ const DONE: &[&str] = &[
     "stop",
     "stream",
     "stream_options",
+    "stream_interval",
     "temperature",
     "top_p",
     "tools",
@@ -2759,11 +3165,13 @@ const DONE: &[&str] = &[
     "allowed_token_ids",
     "echo",
     "add_generation_prompt",
+    "continue_final_message",
     "add_special_tokens",
     "documents",
     "chat_template_kwargs",
     "request_id",
     "return_tokens_as_token_ids",
+    "return_token_ids",
     "return_progress",
     "best_of",
     "suffix",
@@ -2822,14 +3230,21 @@ fn start_stream(s: &mut dyn Conn, head: &str, chat: bool, api: &Api, cors: &str)
     if s.write_all(h.as_bytes()).is_err() {
         return false;
     }
-    // (OpenAI's chunks carry `"usage": null` where the stream's last chunk has the usage: `stream_options.include_usage`)
-    let usage = if api.include_usage { ",\"usage\":null" } else { "" };
     for i in 0..api.total {
+        // (OpenAI's chunks carry `"usage": null` where the stream's last chunk has the usage: `stream_options.include_usage`; the usage so far with
+        // `continuous_usage_stats`, none of the reply's tokens yet)
+        let usage = api.chunk_usage(i, 0);
+        // (the prompt's ids, where the request asks for them: a chat's in its role chunk, a plain completion's in its echo's, as vLLM sends them)
+        let prompt_ids = match api.prompt_ids.get(i) {
+            Some(ids) if api.token_ids => format!(",\"prompt_token_ids\":{}", ids_json(ids)),
+            _ => String::new(),
+        };
         let first = if chat {
-            format!("{head},\"choices\":[{{\"index\":{i},\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"logprobs\":null,\"finish_reason\":null}}]{usage}}}")
+            format!("{head},\"choices\":[{{\"index\":{i},\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"logprobs\":null,\"finish_reason\":null}}]{usage}{prompt_ids}}}")
         } else if let Some(t) = api.echo_texts.get(i) {
             // (a plain completion that echoes its prompt: the first chunk of each choice is the prompt)
-            format!("{head},\"choices\":[{{\"index\":{i},\"text\":{},\"logprobs\":null,\"finish_reason\":null}}]{usage}}}", jstr(t))
+            let ids = if api.token_ids { format!("{prompt_ids},\"token_ids\":[]") } else { String::new() };
+            format!("{head},\"choices\":[{{\"index\":{i},\"text\":{},\"logprobs\":null,\"finish_reason\":null{ids}}}]{usage}}}", jstr(t))
         } else {
             continue;
         };
@@ -2856,6 +3271,8 @@ fn stream_chunk(
     lps: &[Lp],
     offset: &mut usize,
     finish: Option<&str>,
+    made: usize,
+    ids: &str,
 ) -> bool {
     if !*started {
         *started = true;
@@ -2872,13 +3289,13 @@ fn stream_chunk(
     };
     let finish = finish.map_or("null".to_string(), |f| format!("\"{f}\""));
     let choice = if chat {
-        format!("{{\"index\":{i},\"delta\":{{{fields}}},\"logprobs\":{logprobs},\"finish_reason\":{finish}}}")
+        format!("{{\"index\":{i},\"delta\":{{{fields}}},\"logprobs\":{logprobs},\"finish_reason\":{finish}{ids}}}")
     } else {
         // (a plain completion's text is in `fields` as the chat's content key: its value is the text)
         let text = fields.strip_prefix("\"content\":").unwrap_or("\"\"");
-        format!("{{\"index\":{i},\"text\":{text},\"logprobs\":{logprobs},\"finish_reason\":{finish}}}")
+        format!("{{\"index\":{i},\"text\":{text},\"logprobs\":{logprobs},\"finish_reason\":{finish}{ids}}}")
     };
-    sse(s, &format!("{head},\"choices\":[{choice}]{}}}", if api.include_usage { ",\"usage\":null" } else { "" })).is_ok()
+    sse(s, &format!("{head},\"choices\":[{choice}]{}}}", api.chunk_usage(i, made))).is_ok()
 }
 
 /// How long a request's thread waits for its reply's next piece before it looks at its client.
@@ -2892,6 +3309,11 @@ fn sse_comment(s: &mut dyn Conn) -> bool {
 /// Whether the client of a connection has closed it (a request that waited in line for a reply nobody reads).
 fn client_gone(s: &dyn Conn) -> bool {
     s.gone()
+}
+
+/// A list of token ids as JSON.
+fn ids_json(ids: &[u32]) -> String {
+    format!("[{}]", ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","))
 }
 
 /// A server-sent event as one chunk of the chunked body.
@@ -3124,6 +3546,10 @@ const NOT_HERE: &[(&str, &str)] = &[
     ("/set_internal_state", "Glyd's settings are its start's (flags, the environment, the config file): they are not changed while it runs."),
     ("/set_trace_level", "Glyd's traces are OpenTelemetry's, set by its OTEL_ variables at the start."),
     ("/configure_logging", "Glyd's logs are set at the start (--access-log): they are not changed while it runs."),
+    (
+        "/v1/responses/",
+        "Glyd's Responses API keeps no response to read back or cancel by its path: a running one is found and cancelled by its id (resp_...) at /v1/glyd/requests/ID.",
+    ),
 ];
 
 /// Why Glyd has not `path`, a route of another server's (`NOT_HERE`): None where it is none of them.
@@ -3197,7 +3623,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     }
     // SageMaker's one route: answered as the route its body stands for (a chat or a plain completion), from here on that route's request
     if req.method == "POST" && path == "/invocations" {
-        match invocation_route(&req.body) {
+        // (the body as it inflates, where it came compressed: `body_of`)
+        match body_of(&req).and_then(|b| invocation_route(&b)) {
             Ok(p) => {
                 path = p.to_string();
                 req.path = p.to_string();
@@ -3207,6 +3634,10 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     }
     // a variant served (`glyd serve NAME`, src/variant.rs): its system prompt, its messages and its sampling defaults go into each request that does not set them
     if let (Some(v), "POST") = (crate::variant::served(), req.method.as_str()) {
+        // (a compressed body inflated first, so that the variant's settings go into it: what does not inflate is the handler's to refuse)
+        if let Some(b) = body_of(&req).ok().filter(|b| matches!(b, std::borrow::Cow::Owned(_))).map(std::borrow::Cow::into_owned) {
+            (req.body, req.coding) = (b, String::new());
+        }
         req.body = v.apply(&path, &req.body);
     }
     // a request for an API that goes to the engine is counted as in flight until its answer ends, and is not taken while the server drains (a 503 that says so: the load balancer's next try goes elsewhere)
@@ -3274,6 +3705,15 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         (m @ ("GET" | "POST"), p) if p.starts_with("/v1/glyd/requests/") => {
             let rest = &p["/v1/glyd/requests/".len()..];
             let answer = match (m, rest.strip_suffix("/cancel")) {
+                // (every request that runs, whichever API it came by: `POST /v1/glyd/requests/cancel`, held as `/abort_request` with no `rid` is: this computer's
+                // own address and the account's secret in X-Glyd-Auth, `service::manage_check`)
+                ("POST", None) if rest == "cancel" => {
+                    if let Err(why) = crate::service::manage_check(req.peer, ctx.port, "POST", "/v1/glyd/requests/cancel", &req.body, req.control.as_deref()) {
+                        ctx.rt.figures.refused_for(403, "secret");
+                        return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
+                    }
+                    Some(format!("{{\"cancelled\":[{}]}}", track_cancel_all(&ctx.rt, "asked").join(",")))
+                }
                 ("POST", Some(id)) => track_cancel(&ctx.rt, id, "asked"),
                 ("GET", None) => track_status(&ctx.rt, rest),
                 _ => return respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
@@ -3877,6 +4317,8 @@ pub struct Handle {
     /// Where the request asks for its prompt's log-probabilities (`sched::Params::prompt_logprobs`): how many of the sequence's first `Ev::Lp`s are its prompt's (a
     /// token's after its first), and where they are kept as they come (`drive`); the reply's own follow them.
     pub prompt_lps: Option<(usize, Arc<std::sync::Mutex<Vec<Lp>>>)>,
+    /// The end-of-sequence or stop token that ended the reply, where the request asks for its token ids (`sampler::Params::end_token`; u32::MAX: none yet).
+    pub end_token: Option<Arc<AtomicU32>>,
 }
 
 impl Remote {
@@ -3919,7 +4361,15 @@ impl Remote {
             .map_err(|_| Error("the engine is not running".into()))?;
         // (the prompt's log-probabilities come first, one for each of its tokens after the first; a prompt with images is not read for them: `sched::Sched::submit`)
         let prompt_lps = o.params.prompt_logprobs.filter(|_| no_images).map(|_| (prompt.len() - 1, Arc::default()));
-        Ok(Handle { events, abort, cached, created, thought: o.params.thinking.as_ref().map(|t| t.count.clone()), prompt_lps })
+        Ok(Handle {
+            events,
+            abort,
+            cached,
+            created,
+            thought: o.params.thinking.as_ref().map(|t| t.count.clone()),
+            prompt_lps,
+            end_token: o.params.end_token.clone(),
+        })
     }
 }
 
@@ -3990,10 +4440,12 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
                 Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
                 Some("/health_generate") => health_generate(&sh, &tx, s, &req),
-                Some(p @ ("/parse_function_call" | "/separate_reasoning")) => match read_text(&sh, &req.body, p == "/parse_function_call") {
-                    Ok(b) => respond_with(s, 200, "application/json", &req.cors, b.as_bytes()),
-                    Err(why) => respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
-                },
+                Some(p @ ("/parse_function_call" | "/separate_reasoning")) => {
+                    match body_of(&req).map_err(|e| e.1).and_then(|b| read_text(&sh, &b, p == "/parse_function_call")) {
+                        Ok(b) => respond_with(s, 200, "application/json", &req.cors, b.as_bytes()),
+                        Err(why) => respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
+                    }
+                }
                 _ => handle_completion(&sh, &tx, s, &req, chat, id),
             })
         }),
@@ -4143,27 +4595,30 @@ fn track_cancel(rt: &crate::runtime::context::Context, id: &str, why: &'static s
     Some(track_json(x))
 }
 
-/// A request that runs asked to end, `why`, by `rid`: its id as its reply has it, or as its `request_id` gave it (`chatcmpl-` or `cmpl-` before it). How many were.
+/// A request that runs asked to end, `why`, by `rid`: its id as its reply has it, or as its `request_id` gave it (`chatcmpl-` or `cmpl-` before it, or an
+/// Ollama request's `ollama-`). How many were.
 fn track_cancel_named(rt: &crate::runtime::context::Context, rid: &str, why: &'static str) -> usize {
-    let named = |id: &str| id == rid || id.strip_prefix("chatcmpl-") == Some(rid) || id.strip_prefix("cmpl-") == Some(rid);
-    cancel_where(rt, why, named)
+    let named = |id: &str| id == rid || ["chatcmpl-", "cmpl-", "ollama-"].iter().any(|p| id.strip_prefix(p) == Some(rid));
+    cancel_where(rt, why, named).len()
 }
 
-/// Every request that runs asked to end, `why`: how many were.
-fn track_cancel_all(rt: &crate::runtime::context::Context, why: &'static str) -> usize {
+/// Every request that runs asked to end, `why`, whichever API it came by (the completions', Messages, Responses, Ollama's: `Tracked`): the status of each it
+/// asked (`/abort_request` with no `rid` says how many, `POST /v1/glyd/requests/cancel` their statuses).
+fn track_cancel_all(rt: &crate::runtime::context::Context, why: &'static str) -> Vec<String> {
     cancel_where(rt, why, |_| true)
 }
 
-fn cancel_where(rt: &crate::runtime::context::Context, why: &'static str, pick: impl Fn(&str) -> bool) -> usize {
-    let mut n = 0;
+/// The requests that run and that `pick` takes by their id asked to end, `why`: each one's status.
+fn cancel_where(rt: &crate::runtime::context::Context, why: &'static str, pick: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut said = Vec::new();
     for x in tracks(rt).iter_mut().filter(|x| x.ended.is_none() && pick(&x.id)) {
         x.cancel = x.cancel.or(Some(why));
         for a in &x.aborts {
             a.store(true, Ordering::Relaxed);
         }
-        n += 1;
+        said.push(track_json(x));
     }
-    n
+    said
 }
 
 /// Request `id` over: the engine has let go of every sequence of it (each choice's thread has seen its end), so what they held is the engine's to use again. `failure`: the error it ended with.
@@ -4176,6 +4631,41 @@ fn track_end(rt: &crate::runtime::context::Context, id: &str, failure: Option<&s
         };
         x.ended = Some((crate::monitor::clock(), how));
         x.aborts.clear();
+    }
+}
+
+/// A request of the other APIs (Anthropic's, the Responses API, Ollama's) tracked by its id as a completions request is (`track_begin`): its status and its
+/// cancel by id, its end said when this is dropped (after the choice's thread has seen the sequence end: the engine has let it go), with the failure it had.
+pub(crate) struct Tracked<'a> {
+    rt: &'a crate::runtime::context::Context,
+    id: String,
+    failure: std::cell::RefCell<Option<String>>,
+}
+
+impl<'a> Tracked<'a> {
+    /// Request `id` begun: None where a request with the id runs (an id names one request at a time).
+    fn begin(rt: &'a crate::runtime::context::Context, id: &str) -> Option<Tracked<'a>> {
+        track_begin(rt, id).then(|| Tracked { rt, id: id.to_string(), failure: Default::default() })
+    }
+
+    /// The request's sequence begun: its stop flag, which a cancel by id sets.
+    fn seq(&self, abort: &Arc<AtomicBool>) {
+        track_seq(self.rt, &self.id, abort);
+    }
+
+    fn failed(&self, why: &str) {
+        *self.failure.borrow_mut() = Some(why.to_string());
+    }
+
+    /// The client went away: the request is said to end for it, and ends.
+    fn gone(&self) {
+        track_cancel(self.rt, &self.id, "client gone");
+    }
+}
+
+impl Drop for Tracked<'_> {
+    fn drop(&mut self) {
+        track_end(self.rt, &self.id, self.failure.borrow().as_deref());
     }
 }
 
@@ -4341,6 +4831,21 @@ pub(crate) mod tests {
         assert_eq!(spec(r#"{"guided_grammar":"root ::= \"a\""}"#), Ok(Some(Spec::Gbnf("root ::= \"a\"".to_string()))));
         assert_eq!(spec(r#"{"structured_outputs":{"grammar":"root ::= \"a\""}}"#), Ok(Some(Spec::Gbnf("root ::= \"a\"".to_string()))));
         assert_eq!(spec(r#"{"structured_outputs":{"json_object":true,"disable_fallback":true}}"#), Ok(Some(Spec::JsonObject)));
+        // (vLLM's grammar options for JSON: compact, closed; not for a regular expression)
+        let schema_with = |t: &str, has: &str| matches!(spec(t), Ok(Some(Spec::JsonSchema(s))) if s.contains(has));
+        assert!(schema_with(r#"{"structured_outputs":{"json_object":true,"disable_any_whitespace":true}}"#, r#""x-guidance":{"whitespace_flexible":false}"#));
+        assert_eq!(
+            spec(r#"{"response_format":{"type":"json_object"},"structured_outputs":{"disable_additional_properties":true}}"#),
+            Ok(Some(Spec::JsonObject))
+        );
+        assert!(schema_with(
+            r#"{"guided_json":{"properties":{"a":{}}},"structured_outputs":{"disable_additional_properties":true}}"#,
+            r#""additionalProperties":false"#
+        ));
+        assert_eq!(spec(r#"{"structured_outputs":{"regex":"a+","disable_any_whitespace":true}}"#), Ok(Some(Spec::Regex("a+".to_string()))));
+        assert!(spec(r#"{"structured_outputs":{"regex":"a+","enable_in_reasoning":"yes"}}"#)
+            .unwrap_err()
+            .contains("enable_in_reasoning must be true or false"));
         // what is wrong is said
         let bad = |t: &str| spec(t).unwrap_err();
         assert!(bad(r#"{"response_format":{"type":"json_schema"}}"#).contains("json_schema.schema"));
@@ -4674,6 +5179,213 @@ pub(crate) mod tests {
             Ok(i) => &v.as_array().unwrap_or_else(|| panic!("no list at {k} in {v:?}"))[i],
             Err(_) => v.get(k).unwrap_or_else(|| panic!("no {k} in {v:?}")),
         })
+    }
+
+    /// A body that comes compressed (gzip, deflate) is read as the same body uncompressed, and one that inflates past the body's bound is refused, not held; a
+    /// coding the server does not read is 415; a Content-Type that is not JSON's is refused in vLLM's words (none is JSON's); the stop strings and stop tokens a
+    /// request may name are bounded, and so are the tokens a request for a prompt's tokens or for their text takes, in words.
+    #[test]
+    fn a_body_compressed_its_type_and_the_caps_on_a_request() {
+        let addr = serve_fake(Fake::new(64, 32), None, 2);
+        let post = |path: &str, headers: &str, body: &[u8]| -> (u16, String) {
+            let mut c = TcpStream::connect(addr).unwrap();
+            let mut raw = format!("POST {path} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+            raw.extend_from_slice(body);
+            c.write_all(&raw).unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            let (head, rest) = out.split_once("\r\n\r\n").unwrap();
+            (head.split_whitespace().nth(1).unwrap().parse().unwrap(), rest.to_string())
+        };
+        let packed = |b: &[u8], gzip: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            if gzip {
+                let mut z = flate2::write::GzEncoder::new(&mut out, flate2::Compression::default());
+                z.write_all(b).unwrap();
+                z.finish().unwrap();
+            } else {
+                let mut z = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::default());
+                z.write_all(b).unwrap();
+                z.finish().unwrap();
+            }
+            out
+        };
+        let chat = br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0}"#;
+        let text = |(st, body): (u16, String)| {
+            assert_eq!(st, 200, "{body}");
+            at(&json::parse(&body).unwrap(), &["choices", "0", "message", "content"]).as_str().unwrap().to_string()
+        };
+        let plain = text(post("/v1/chat/completions", "", chat));
+        assert_eq!(
+            text(post("/v1/chat/completions", "Content-Encoding: gzip\r\nContent-Type: application/json; charset=utf-8\r\n", &packed(chat, true))),
+            plain
+        );
+        assert_eq!(text(post("/v1/chat/completions", "Content-Encoding: deflate\r\n", &packed(chat, false))), plain);
+        // (SageMaker's /invocations routes by the body it inflates to)
+        assert_eq!(text(post("/invocations", "Content-Encoding: gzip\r\n", &packed(chat, true))), plain);
+        // (`curl -d` with no header says a form of its body: read as JSON all the same)
+        assert_eq!(text(post("/v1/chat/completions", "Content-Type: application/x-www-form-urlencoded\r\n", chat)), plain);
+        for (headers, body, code, said) in [
+            ("x-body-compressed: zstd\r\n", chat.to_vec(), 415, "\\\"zstd\\\" is not read here"),
+            ("Content-Encoding: gzip\r\n", packed(&vec![b' '; MAX_BODY + 1], true), 413, "over 16 MiB once inflated"),
+            ("Content-Encoding: gzip\r\n", chat.to_vec(), 400, "does not inflate"),
+            ("Content-Type: text/plain\r\n", chat.to_vec(), 400, "Unsupported Media Type: Only 'application/json' is allowed"),
+        ] {
+            let (st, got) = post("/v1/chat/completions", headers, &body);
+            assert!(st == code && got.contains(said), "{headers}: {st} {got}");
+        }
+        let (st, got) = post(
+            "/api/chat",
+            "Content-Type: application/x-www-form-urlencoded\r\nContent-Encoding: gzip\r\n",
+            &packed(br#"{"model":"fake","stream":false,"messages":[{"role":"user","content":"hi"}],"options":{"num_predict":2}}"#, true),
+        );
+        assert_eq!(st, 200, "Ollama's takes any Content-Type: {got}");
+        let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(",");
+        for (extra, said) in [
+            (format!(r#","stop":[{}]"#, list(65, &|i| format!("\"s{i}\""))), "Too many stop strings: 65. The max number is 64."),
+            (format!(r#","stop_token_ids":[{}]"#, list(129, &|i| i.to_string())), "Too many stop_token_ids: 129. The max number is 128."),
+        ] {
+            let (st, got) = call(addr, "/v1/completions", &format!(r#"{{"prompt":"hi"{extra}}}"#));
+            assert!(st == 400 && got.contains(said), "{st} {got}");
+        }
+        assert_eq!(call(addr, "/v1/completions", &format!(r#"{{"prompt":"hi","max_tokens":2,"stop":[{}]}}"#, list(80, &|_| "\"s\"".to_string()))).0, 200);
+        let words = vec!["w"; 131_073].join(" ");
+        let (st, got) = call(addr, "/tokenize", &format!(r#"{{"prompt":"{words}"}}"#));
+        assert!(st == 400 && got.contains("This prompt has 131073 tokens, more than the 131072"), "{st} {}", &got[..got.len().min(300)]);
+        let (st, got) = call(addr, "/detokenize", &format!(r#"{{"tokens":[{}]}}"#, list(131_073, &|_| "1".to_string())));
+        assert!(st == 400 && got.contains("131073 ids, more than the 131072"), "{st} {got}");
+    }
+
+    /// vLLM's `stream_interval`: a streamed reply's deltas every N tokens (the first token's at once, then each N, the rest with the end), the text the same as a
+    /// token a chunk; a delta that would put the reply's parts out of order sends what is held first; below 1 is refused in vLLM's words.
+    #[test]
+    fn a_stream_interval_sends_a_delta_every_n_tokens() {
+        let d = |r: &str, c: &str| Delta { reasoning: r.to_string(), content: c.to_string(), ..Delta::default() };
+        let mut h = Held::new(4);
+        assert_eq!(h.token(d("a", "")), vec![d("a", "")]);
+        assert!(h.token(d("b", "")).is_empty() && h.token(d("", "x")).is_empty());
+        assert_eq!(h.token(d("c", "")), vec![d("b", "x")], "thinking after an answer: the answer goes first");
+        assert_eq!(h.end(d("", "y")), (None, d("c", "y")));
+        let addr = serve_fake(Fake::new(64, 32), None, 2);
+        let ask = |extra: &str| call(addr, "/v1/completions", &format!(r#"{{"prompt":"hi","max_tokens":10,"temperature":0,"stream":true{extra}}}"#));
+        let texts = |body: &str| -> Vec<String> {
+            events(body)
+                .iter()
+                .filter_map(|e| e.get("choices")?.as_array()?.first()?.get("text")?.as_str().map(str::to_string))
+                .filter(|t| !t.is_empty())
+                .collect()
+        };
+        let one = texts(&ask("").1);
+        assert_eq!(one.len(), 10, "{one:?}");
+        assert_eq!(texts(&ask(r#","stream_interval":3"#).1), vec![one[0].clone(), one[1..4].concat(), one[4..7].concat(), one[7..].concat()]);
+        let (st, body) = ask(r#","stream_interval":0"#);
+        assert!(st == 400 && body.contains("stream_interval must be at least 1, got 0."), "{body}");
+    }
+
+    /// vLLM's `logprob_token_ids`: each place's log-probabilities list the chosen token's, then each id asked for once, in place of the likeliest, of the model's
+    /// row (the GPU's candidates or the row read alike); a chat's and a plain completion's; vLLM's checks in its words.
+    #[test]
+    fn logprob_token_ids_list_the_tokens_asked_for() {
+        let lse = (10f64.exp() + 5f64.exp() + 2046.0 * (-5f64).exp()).ln();
+        let id = |t: &str| t.trim_start_matches(" w").parse::<u32>().unwrap();
+        let logit = |u: u32, chosen: u32| {
+            if u == chosen {
+                10.0
+            } else if u == chosen + 1 {
+                5.0
+            } else {
+                -5.0
+            }
+        };
+        for gpu_top in [true, false] {
+            let mut f = Fake::new(64, 32);
+            f.gpu_top = gpu_top;
+            let addr = serve_fake(f, None, 2);
+            let q = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":3,"temperature":0,"logprobs":true,"logprob_token_ids":[5,7,5]}"#;
+            let d = json::parse(&call(addr, "/v1/chat/completions", q).1).unwrap();
+            let places = at(&d, &["choices", "0", "logprobs", "content"]).as_array().unwrap();
+            assert_eq!(places.len(), 3);
+            for p in places {
+                let chosen = id(at(p, &["token"]).as_str().unwrap());
+                let got: Vec<(u32, f64)> = at(p, &["top_logprobs"])
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| (id(at(t, &["token"]).as_str().unwrap()), f64_of(at(t, &["logprob"]))))
+                    .collect();
+                let want: Vec<u32> = [chosen].into_iter().chain([5, 7].into_iter().filter(|&u| u != chosen)).collect();
+                assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), want, "{p:?}");
+                assert!(got.iter().all(|&(u, l)| (l - (logit(u, chosen) - lse)).abs() < 1e-6), "gpu_top {gpu_top}: {p:?}");
+            }
+            let c = json::parse(&call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2,"temperature":0,"logprobs":0,"logprob_token_ids":[5]}"#).1)
+                .unwrap();
+            for top in at(&c, &["choices", "0", "logprobs", "top_logprobs"]).as_array().unwrap() {
+                assert!(top.get(" w5").is_some() && top.as_object().unwrap().len() <= 2, "{top:?}");
+            }
+        }
+        let addr = serve_fake(Fake::new(64, 32), None, 2);
+        let many = format!("[{}]", (0..257).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+        for (path, extra, said) in [
+            ("/v1/chat/completions", r#""logprob_token_ids":[5]"#.to_string(), "when using `logprob_token_ids`, `logprobs` must be set to true."),
+            ("/v1/completions", r#""logprob_token_ids":[5]"#.to_string(), "when using `logprob_token_ids`, `logprobs` must be set."),
+            (
+                "/v1/completions",
+                format!(r#""logprobs":1,"logprob_token_ids":{many}"#),
+                "Requested logprob_token_ids of length 257, which is greater than max allowed: 256",
+            ),
+            (
+                "/v1/completions",
+                r#""logprobs":1,"logprob_token_ids":[3000]"#.to_string(),
+                "token_id(s) [3000] in logprob_token_ids contain out-of-vocab token ids. Vocabulary size: 2048",
+            ),
+        ] {
+            let body = if path == "/v1/completions" {
+                format!(r#"{{"prompt":"hi",{extra}}}"#)
+            } else {
+                format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],{extra}}}"#)
+            };
+            let (st, got) = call(addr, path, &body);
+            assert!(st == 400 && got.contains(said), "{extra}: {got}");
+        }
+    }
+
+    /// vLLM's `return_token_ids`: a reply's tokens' ids, the end token that ended it among them (as many as its completion tokens), and its prompt's; whole and
+    /// streamed (a chat's prompt's in its role chunk, each chunk its own tokens'), a plain completion's in each choice.
+    #[test]
+    fn return_token_ids_gives_the_replys_and_the_prompts_ids() {
+        let addr = serve_script("Hello world");
+        let ids = |v: &Value| -> Vec<u64> { v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect() };
+        let chat =
+            |extra: &str| call(addr, "/v1/chat/completions", &format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"return_token_ids":true{extra}}}"#)).1;
+        let d = json::parse(&chat("")).unwrap();
+        assert_eq!((ids(at(&d, &["choices", "0", "token_ids"])), at(&d, &["usage", "completion_tokens"]).as_u64()), (vec![1, 2, 3, 0], Some(4)), "{d:?}");
+        let prompt = ids(at(&d, &["prompt_token_ids"]));
+        assert_eq!(Some(prompt.len() as u64), at(&d, &["usage", "prompt_tokens"]).as_u64());
+        let ev = events(&chat(r#","stream":true"#));
+        assert_eq!(ids(at(&ev[0], &["prompt_token_ids"])), prompt);
+        let streamed: Vec<u64> = ev.iter().filter_map(|e| e.get("choices")?.as_array()?.first()?.get("token_ids")).flat_map(ids).collect();
+        assert_eq!(streamed, vec![1, 2, 3, 0]);
+        let c = json::parse(&call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2,"return_token_ids":true}"#).1).unwrap();
+        assert_eq!((ids(at(&c, &["choices", "0", "token_ids"])), ids(at(&c, &["choices", "0", "prompt_token_ids"])).len()), (vec![1, 2], 1));
+        let (st, body) = call(addr, "/v1/completions", r#"{"prompt":"hi","return_token_ids":1}"#);
+        assert!(st == 400 && body.contains("`return_token_ids` must be true or false."), "{body}");
+    }
+
+    /// vLLM's `stream_options.continuous_usage_stats` (with `include_usage`; refused before): every chunk says the usage so far, the role's chunk none of the
+    /// reply's tokens, each delta's the tokens up to it, then the last chunk's as before; without `include_usage` it does nothing.
+    #[test]
+    fn continuous_usage_stats_say_the_usage_in_every_chunk() {
+        let addr = serve_fake(Fake::new(64, 32), None, 2);
+        let ask = |options: &str| {
+            let q = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":4,"temperature":0,"stream":true,"stream_options":{options}}}"#);
+            events(&call(addr, "/v1/chat/completions", &q).1)
+        };
+        let ev = ask(r#"{"include_usage":true,"continuous_usage_stats":true}"#);
+        let usage = |k: &str| -> Vec<u64> { ev.iter().filter_map(|e| e.get("usage")?.get(k)?.as_u64()).collect() };
+        assert_eq!(usage("completion_tokens"), vec![0, 1, 2, 3, 4, 4, 4], "{ev:?}");
+        let prompt = usage("prompt_tokens");
+        assert!(prompt.len() == 7 && prompt.iter().all(|&p| p == prompt[0] && p > 0), "{prompt:?}");
+        assert!(ask(r#"{"continuous_usage_stats":true}"#).iter().all(|e| e.get("usage").is_none()));
     }
 
     /// Log-probabilities as vLLM gives them (`raw_logprobs`): of the model's own row, whatever the draw; a chat's list per token with the likeliest tokens, a plain completion's in the legacy form; the same streamed and not; the end-of-sequence
@@ -5882,6 +6594,80 @@ pub(crate) mod tests {
 
     const WEATHER: &str = r#"{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}"#;
 
+    /// vLLM's `continue_final_message`: the last message left open as transformers renders it (the turn's end cut where its text ends; a template that strips the
+    /// text, cut at the text's own end), no generation prompt (Qwen3's writes a last answer after its empty thinking); with no template, the last line open.
+    /// Refused in words: with `add_generation_prompt` true, a value that is not true or false, a call `tool_choice` requires, a grammar, a template that drops it.
+    #[test]
+    fn continue_final_message_leaves_the_last_message_open() {
+        let shared = |template: Option<&str>| Shared {
+            tok: crate::tok::tests::toy(&["x"]),
+            chat: template.map(|t| Chat::from_template(t).unwrap()),
+            name: "m".into(),
+            defaults: Params::default(),
+            window: 4096,
+            vocab: 2048,
+            operator: Operator::default(),
+            refused: &[],
+            rt: crate::runtime::context::Context::process().clone(),
+        };
+        let text = |sh: &Shared, extra: &str| -> std::result::Result<String, String> {
+            let v =
+                json::parse(&format!(r#"{{"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":"The answer is "}}]{extra}}}"#)).unwrap();
+            let api = api_of(&v, true, 2048)?;
+            chat_text_of(sh, &v, &api, &request_of(&v, 4096, &Params::default())).map(|t| t.0).map_err(|e| e.to_string())
+        };
+        let open = r#","continue_final_message":true"#;
+        let qwen = shared(Some(&qwen3_template()));
+        assert_eq!(text(&qwen, open).unwrap(), "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe answer is ");
+        assert!(text(&qwen, "").unwrap().ends_with("The answer is <|im_end|>\n<|im_start|>assistant\n"));
+        let trims = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content | trim }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+        assert_eq!(text(&shared(Some(trims)), open).unwrap(), "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nThe answer is");
+        assert_eq!(text(&shared(None), open).unwrap(), "user: hi\nassistant: The answer is ");
+        let drops = "{% for m in messages %}{% if m.role == 'user' %}{{ m.content }}{% endif %}{% endfor %}";
+        assert!(text(&shared(Some(drops)), open).unwrap_err().contains("does not appear"));
+        let required = format!(r#","tools":[{WEATHER}],"tool_choice":"required""#);
+        for (extra, said) in [
+            (r#","add_generation_prompt":true"#, "Cannot set both `continue_final_message` and `add_generation_prompt` to True."),
+            (required.as_str(), "a call that tool_choice requires"),
+            (r#","guided_regex":"a+""#, "a grammar for the reply"),
+        ] {
+            assert!(text(&qwen, &format!("{open}{extra}")).unwrap_err().contains(said), "{extra}");
+        }
+        assert!(text(&qwen, r#","continue_final_message":"yes""#).unwrap_err().contains("must be true or false"));
+        let addr = serve_fake(Fake::new(64, 32), Some(&qwen3_template()), 2);
+        let (st, body) = call(
+            addr,
+            "/v1/chat/completions",
+            r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"so"}],"continue_final_message":true,"max_tokens":3,"temperature":0}"#,
+        );
+        assert!(st == 200 && at(&json::parse(&body).unwrap(), &["usage", "completion_tokens"]).as_u64() == Some(3), "{body}");
+    }
+
+    /// vLLM's `bad_words` as the sampler's token sequences: each word once, as it begins a text and, where that is another first token of as many tokens, after a
+    /// space; vLLM's bounds in its words (the sampler's taking out: `sampler::tests::bad_words_take_a_words_last_token_out`).
+    #[test]
+    fn bad_words_are_their_tokens_within_vllms_bounds() {
+        let sh = Shared {
+            tok: crate::tok::tests::toy(&["the", "bad", "word"]),
+            chat: None,
+            name: "m".into(),
+            defaults: Params::default(),
+            window: 4096,
+            vocab: 2048,
+            operator: Operator::default(),
+            refused: &[],
+            rt: crate::runtime::context::Context::process().clone(),
+        };
+        let of = |words: &str| bad_words_of(&sh, &json::parse(&format!(r#"{{"bad_words":{words}}}"#)).unwrap());
+        assert_eq!(of(r#"["bad word","bad word"," the"]"#), Ok(vec![vec![2, 3], vec![1]]));
+        assert_eq!(of("[]"), Ok(vec![]));
+        let many = format!("[{}]", (0..129).map(|i| format!("\"w{i}\"")).collect::<Vec<_>>().join(","));
+        assert_eq!(of(&many), Err("Too many bad_words: 129. The max number is 128.".to_string()));
+        assert_eq!(of(r#"[""]"#), Err("bad_words entries must tokenize to at least one token.".to_string()));
+        assert_eq!(of(&format!("[\"{}\"]", ["the"; 1025].join(" "))), Err("Too many total bad word tokens: 1025. The max is 1024.".to_string()));
+        assert_eq!(of("[1]"), Err("`bad_words` must be a list of strings.".to_string()));
+    }
+
     /// SGLang's /parse_function_call and /separate_reasoning: a text read as a reply of the model's is (its tokens, its row, its marks): the calls with their
     /// tools' places and the text they leave; the thinking and the answer, a text that closes its thinking having begun inside it.
     #[test]
@@ -5964,6 +6750,12 @@ pub(crate) mod tests {
         let (t, _, prefix) = text(&body, false);
         assert!(t.ends_with("<|im_start|>assistant\n"), "{t}");
         assert_eq!(prefix, "");
+        // (vLLM's `enable_in_reasoning`: the grammar holds the reply from its first token, the prompt as the template writes it, its thinking not closed)
+        let held = format!(
+            "{{{msgs},\"structured_outputs\":{{\"regex\":\"[0-9]+\",\"enable_in_reasoning\":true}},\"chat_template_kwargs\":{{\"enable_thinking\":true}}}}"
+        );
+        let (t, _, prefix) = text(&held, true);
+        assert!(t.ends_with("<|im_start|>assistant\n") && prefix.is_empty(), "{t}");
         // (the grammar of a request is the one the request names: forms that name none, and calls where the tools' format has no grammar, have none)
         let api = |b: &str| api_of(&json::parse(b).unwrap(), true, 2048).unwrap();
         let g = |b: &str| constraint_of(&shared, &json::parse(b).unwrap(), &api(b)).unwrap().is_some();
@@ -7261,7 +8053,7 @@ pub(crate) mod tests {
             (",\"guided_whitespace_pattern\":\"x\"", "guided_whitespace_pattern (constrained decoding) is not supported"),
             (",\"guided_choice\":[]", "guided_choice must be a list of strings"),
             (",\"response_format\":{\"type\":\"xml\"}", "response_format of type xml is not supported"),
-            (",\"bad_words\":[\"x\"]", "bad_words is not supported by this engine yet"),
+            (",\"bad_words\":\"x\"", "`bad_words` must be a list of strings."),
             (",\"prompt_logprobs\":21", "Requested prompt logprobs of 21, which is greater than max allowed: 20"),
             (",\"prompt_logprobs\":-2", "`prompt_logprobs` must be a positive value or -1."),
             (",\"prompt_logprobs\":1,\"stream\":true", "prompt_logprobs with stream is not supported"),
@@ -7297,7 +8089,10 @@ pub(crate) mod tests {
         }
         for (extra, want) in [
             (",\"echo\":true", "echo of a chat reply is not supported"),
-            (",\"continue_final_message\":true", "continue_final_message is not supported"),
+            (
+                ",\"continue_final_message\":true,\"add_generation_prompt\":true",
+                "Cannot set both `continue_final_message` and `add_generation_prompt` to True.",
+            ),
             (",\"functions\":[{\"name\":\"f\"}]", "functions is not supported"),
             (",\"tool_choice\":\"auto\"", "`tools` must be set"),
             (",\"reasoning_effort\":\"extreme\"", "reasoning_effort"),
@@ -7614,6 +8409,113 @@ pub(crate) mod tests {
         assert_eq!(ask(addr, "GET", "/v1/glyd/requests/nothing", &[("Host", "x")]).0, 404);
         assert_eq!(ask(addr, "POST", "/v1/glyd/requests/nothing/cancel", &[("Host", "x"), ("Content-Length", "0")]).0, 404);
         assert_eq!(ask(addr, "GET", "/v1/glyd/requests/nothing/cancel", &[("Host", "x")]).0, 405);
+    }
+
+    /// The Anthropic, Responses and Ollama requests by their id, as a completion's is: the message's and the response's own id (an Ollama request's, `ollama-` and its
+    /// `request_id`) ended, finished, once answered; a cancel of every request that runs (`POST /v1/glyd/requests/cancel`) ends them, cancelled, and their replies
+    /// end as a cancel ends them.
+    #[test]
+    fn the_other_apis_requests_by_their_id_and_a_cancel_of_all() {
+        let mut f = Fake::new(64, 32);
+        f.decode_delay = std::time::Duration::from_millis(20);
+        let addr = serve_fake(f, None, 4);
+        let state = |id: &str| -> Option<Value> {
+            let (st, _, body) = ask(addr, "GET", &format!("/v1/glyd/requests/{id}"), &[("Host", "x")]);
+            (st == 200).then(|| json::parse(&body).unwrap())
+        };
+        let how = |id: &str| -> Option<String> {
+            for _ in 0..500 {
+                if let Some(s) = state(id).filter(|s| at(s, &["state"]).as_str() == Some("ended")) {
+                    return at(&s, &["how"]).as_str().map(str::to_string);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            None
+        };
+        let m = json::parse(&call(addr, "/v1/messages", r#"{"max_tokens":3,"messages":[{"role":"user","content":"hi"}]}"#).1).unwrap();
+        let r = json::parse(&call(addr, "/v1/responses", r#"{"input":"hi","max_output_tokens":3}"#).1).unwrap();
+        let (st, _) = call(
+            addr,
+            "/api/chat",
+            r#"{"model":"fake","stream":false,"request_id":"o-1","messages":[{"role":"user","content":"hi"}],"options":{"num_predict":3}}"#,
+        );
+        assert_eq!(st, 200);
+        for id in [at(&m, &["id"]).as_str().unwrap(), at(&r, &["id"]).as_str().unwrap(), "ollama-o-1"] {
+            assert_eq!(how(id).as_deref(), Some("finished"), "{id}");
+        }
+        // (vLLM's routes of a kept response: 501 with where a running one is found)
+        let (st, _, b) = ask(addr, "POST", &format!("/v1/responses/{}/cancel", at(&r, &["id"]).as_str().unwrap()), &[("Host", "x"), ("Content-Length", "0")]);
+        assert!(st == 501 && b.contains("/v1/glyd/requests/ID"), "{st} {b}");
+        // two that run, cancelled together
+        let long = [
+            ("/api/chat", r#"{"model":"fake","request_id":"o-2","messages":[{"role":"user","content":"hi"}],"options":{"num_predict":400}}"#),
+            ("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":400,"stream":true,"request_id":"job-9"}"#),
+        ];
+        let runs: Vec<_> = long.iter().map(|&(path, body)| std::thread::spawn(move || call(addr, path, body))).collect();
+        for id in ["ollama-o-2", "chatcmpl-job-9"] {
+            let running = (0..500).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                state(id).is_some_and(|s| at(&s, &["state"]).as_str() == Some("running"))
+            });
+            assert!(running, "{id}");
+        }
+        // (every request: held as /abort_request with no `rid` is, the account's secret for this port in X-Glyd-Auth)
+        let mac = |path: &str, b: &str| crate::service::control_auth(crate::service::tests::SECRET, addr.port(), "POST", path, b, crate::service::now_secs());
+        let (st, _, b) = ask(addr, "POST", "/v1/glyd/requests/cancel", &[("Host", "x"), ("Content-Length", "0")]);
+        assert!(st == 403 && b.contains("secret"), "{st} {b}");
+        assert_eq!(state("ollama-o-2").map(|s| at(&s, &["state"]).as_str().map(str::to_string)), Some(Some("running".to_string())));
+        let auth = mac("/v1/glyd/requests/cancel", "");
+        let (st, _, b) = ask(addr, "POST", "/v1/glyd/requests/cancel", &[("Host", "x"), ("Content-Length", "0"), ("X-Glyd-Auth", &auth)]);
+        assert!(st == 200 && b.contains("ollama-o-2") && b.contains("chatcmpl-job-9"), "{st} {b}");
+        for id in ["ollama-o-2", "chatcmpl-job-9"] {
+            assert_eq!(how(id).as_deref(), Some("cancelled"), "{id}");
+        }
+        for run in runs {
+            let (st, body) = run.join().unwrap();
+            assert!(st == 200 && (body.contains("[DONE]") || body.contains("\"done\":true")), "{body}");
+        }
+        // SGLang's /abort_request ends them too: an Ollama request by its own `request_id`, and every request (a Messages stream) with no `rid`
+        let abort = |body: &str, auth: Option<&str>| {
+            let len = body.len().to_string();
+            let mut h = vec![("Host", "x"), ("Content-Length", len.as_str())];
+            if let Some(a) = auth {
+                h.push(("X-Glyd-Auth", a));
+            }
+            let mut c = TcpStream::connect(addr).unwrap();
+            let head: String = h.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+            c.write_all(format!("POST /abort_request HTTP/1.1\r\n{head}Connection: close\r\n\r\n{body}").as_bytes()).unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            out.split_once("\r\n\r\n").unwrap().1.to_string()
+        };
+        let run = std::thread::spawn(move || {
+            call(addr, "/api/chat", r#"{"model":"fake","request_id":"o-3","messages":[{"role":"user","content":"hi"}],"options":{"num_predict":400}}"#)
+        });
+        assert!((0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            state("ollama-o-3").is_some()
+        }));
+        assert_eq!(abort(r#"{"rid":"o-3"}"#, None), "{\"aborted\":1}");
+        assert_eq!(how("ollama-o-3").as_deref(), Some("cancelled"));
+        assert_eq!(run.join().unwrap().0, 200);
+        // (a Messages stream, its id read from its message_start)
+        let body = r#"{"max_tokens":400,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(format!("POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        let mut r = BufReader::new(c);
+        let (mut line, mut mid) = (String::new(), None);
+        while mid.is_none() && r.read_line(&mut line).unwrap() > 0 {
+            mid = line.trim().strip_prefix("data: ").and_then(|d| json::parse(d).ok()).and_then(|v| v.get("message")?.get("id")?.as_str().map(str::to_string));
+            line.clear();
+        }
+        let mid = mid.expect("a message_start");
+        assert_eq!(state(&mid).map(|s| at(&s, &["state"]).as_str().map(str::to_string)), Some(Some("running".to_string())));
+        let all = r#"{"abort_all":true}"#;
+        assert_eq!(abort(all, Some(&mac("/abort_request", all))), "{\"aborted\":1}");
+        assert_eq!(how(&mid).as_deref(), Some("cancelled"));
+        let mut rest = String::new();
+        r.read_to_string(&mut rest).unwrap();
+        assert!(rest.contains("message_stop"), "{rest}");
     }
 
     /// SGLang's `/abort_request`: an id (as the reply has it, or as `request_id` gave it) ends that request, as a cancel does, and an id no request has is 200 with

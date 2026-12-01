@@ -612,6 +612,48 @@ impl Chat {
         self.try_render(messages, o).map_err(|e| Error(format!("the chat template: {e}")))
     }
 
+    /// The conversation with its last message left open for the model to go on with (vLLM's `continue_final_message`, as transformers renders it): a mark is put
+    /// after the message's text (its last text part), the conversation is rendered without a generation prompt, and the text is cut where the mark is, so what
+    /// the template writes after the message (the end of its turn) is not there. A template that strips the text's end has the mark's space stripped too: the
+    /// text is then cut at the mark and its own end stripped. Err, in words, where the last message has no text or the template does not write it whole.
+    pub fn render_continuing(&self, messages: &Json, o: &Options) -> Result<String> {
+        const TAG: &str = "CONTINUE_FINAL_MESSAGE_TAG ";
+        let mut m = messages.clone();
+        let last = match &mut m {
+            Json::Array(l) => l.last_mut(),
+            _ => None,
+        };
+        let Some(Json::Object(last)) = last else { return Err(Error("continue_final_message is set but the conversation is empty!".into())) };
+        let content = last.iter_mut().find(|(k, _)| k == "content").map(|(_, c)| c);
+        let text = match content {
+            Some(Json::String(t)) => t,
+            // (a list of parts: its last text part)
+            Some(Json::Array(parts)) => match parts.iter_mut().rev().find_map(|p| match p {
+                Json::Object(f) => f.iter_mut().find(|(k, _)| k == "text").and_then(|(_, t)| match t {
+                    Json::String(t) => Some(t),
+                    _ => None,
+                }),
+                _ => None,
+            }) {
+                Some(t) => t,
+                None => return Err(Error("continue_final_message is set but we could not find any text to continue in the final message!".into())),
+            },
+            _ => return Err(Error("continue_final_message is set but the final message has no \"content\" to continue!".into())),
+        };
+        let said = text.trim().to_string();
+        text.push_str(TAG);
+        let o = Options { add_generation_prompt: false, ..o.clone() };
+        let rendered = self.render_json(&m, &o)?;
+        let Some(at) = rendered.rfind(TAG.trim()).filter(|_| rendered.contains(&said)) else {
+            return Err(Error(
+                "continue_final_message is set but the final message does not appear in the chat after applying the chat template: the template \
+                 deletes portions of the final message"
+                    .into(),
+            ));
+        };
+        Ok(if rendered[at..].starts_with(TAG) { rendered[..at].to_string() } else { rendered[..at].trim_end().to_string() })
+    }
+
     /// `render_json` with the template engine's own error (its line, for the check of an operator's file).
     fn try_render(&self, messages: &Json, o: &Options) -> std::result::Result<String, minijinja::Error> {
         let mut ctx: BTreeMap<String, Value> = BTreeMap::new();

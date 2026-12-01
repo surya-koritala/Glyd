@@ -2384,7 +2384,38 @@ impl<B: ModelStep> Sched<B> {
             }
         };
         let Some(k) = want else { return Ok((tok, None)) };
+        let ids = &self.active[i].reply.params.logprob_ids;
+        if !ids.is_empty() {
+            let ids = ids.clone();
+            return Ok((tok, Some(self.lp_of_ids(row, tok, &ids)?)));
+        }
         Ok((tok, Some(self.lp_of(row, tok, k)?)))
+    }
+
+    /// `lp_of` where the request names the tokens its log-probabilities list (vLLM's `logprob_token_ids`): the chosen token's first, then each of `ids` once, in
+    /// place of the likeliest; their logits gathered and the log-sum-exp the row's (the whole row read where the backend makes none).
+    fn lp_of_ids(&mut self, row: usize, tok: u32, ids: &[u32]) -> Result<Lp> {
+        let mut want = vec![tok];
+        for &t in ids {
+            if !want.contains(&t) {
+                want.push(t);
+            }
+        }
+        let lse = match (self.be.top_raw(row), self.be.raw_mass(row)) {
+            (Some(c), Some(m)) if m > 0.0 && !c.is_empty() => Some(c[0].1 as f64 + m.ln()),
+            _ => None,
+        };
+        let top: Vec<(u32, f64)> = match lse {
+            Some(lse) => self.be.gather(row, &want)?.into_iter().map(|(u, x)| (u, x as f64 - lse)).collect(),
+            None => {
+                let logits = self.be.logits(row)?;
+                self.stats.row_reads += 1;
+                let lse = crate::sampler::log_sum_exp(&logits);
+                want.iter().filter_map(|&u| logits.get(u as usize).map(|&x| (u, x as f64 - lse))).collect()
+            }
+        };
+        let logprob = top.first().filter(|x| x.0 == tok).map_or(f64::NEG_INFINITY, |x| x.1);
+        Ok(Lp { token: tok, logprob, top })
     }
 
     /// Token `tok`'s log-probability in row `row` of the step, of the model's row, and the `k` likeliest tokens': the token's logit and the k likeliest from the row's own
@@ -2424,6 +2455,9 @@ impl<B: ModelStep> Sched<B> {
             return (s.tokens.len() > window).then_some(Finish::Length);
         }
         if (!s.reply.ignore_eos && self.eos.contains(&(tok as i64))) || s.reply.stop_ids.contains(&tok) {
+            if let Some(e) = &s.reply.params.end_token {
+                e.store(tok, Relaxed);
+            }
             return Some(Finish::Stop);
         }
         if s.abort.load(Relaxed) {
