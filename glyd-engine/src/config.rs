@@ -1,0 +1,709 @@
+//! The config file of `glyd serve` and `glyd service` (docs/config.md), and the one order a setting is read in: a flag, then the flag's environment variable, then
+//! the file (a model's section, then `[global]`), then the default. The keys, the variables' names and what each holds come from the table of flags
+//! (src/cmdtable.rs): a key is a flag's name with `_` for `-`, a variable `GLYD_` and the name in capitals. `resolve` gives the commands their arguments with what the
+//! environment and the file set written in as flags, so that a setting is read by the same code wherever it came from, and keeps where each came from for
+//! `glyd config show`.
+
+use crate::args::Args;
+use crate::cmdtable::{self, Flag, Kind, Scope};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// What the file gives a flag: its value as the flag takes it (a switch that is on: empty), or None for a switch the file turns off.
+pub type Val = Option<String>;
+
+/// A model's section: `[model."NAME"]`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Section {
+    pub name: String,
+    pub set: Vec<(&'static str, Val)>,
+    /// The level the model is served at where its name gives none.
+    pub level: Option<String>,
+    /// The service keeps the model loaded.
+    pub pin: Option<bool>,
+}
+
+/// The file, read: where it was, `[global]`'s flags and the models' sections in the order they are written.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct File {
+    pub path: Option<PathBuf>,
+    pub global: Vec<(&'static str, Val)>,
+    pub models: Vec<Section>,
+}
+
+/// A model's name as two names of one model compare: what it stands for (a short name's Hub id) and the level it names.
+pub type Ident<'a> = &'a dyn Fn(&str) -> (String, Option<String>);
+
+/// `Ident` by the model manifest: a short name is its Hub repo, any other name itself; the level is the name's tag.
+pub fn ident(name: &str) -> (String, Option<String>) {
+    static MANIFEST: OnceLock<crate::models::Manifest> = OnceLock::new();
+    match crate::models::resolve(name, MANIFEST.get_or_init(crate::models::Manifest::load)) {
+        Ok(Some(r)) => (r.repo, r.level),
+        _ => {
+            let (rest, tag) = crate::levels::split_tag(name);
+            (rest.to_string(), tag)
+        }
+    }
+}
+
+/// Where the file is looked for where no `--config` names one: `glyd/config.toml` in XDG_CONFIG_HOME, else in ~/.config; on Windows, in %APPDATA%.
+pub fn default_path() -> PathBuf {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let base =
+        var("XDG_CONFIG_HOME").or_else(|| if cfg!(windows) { var("APPDATA") } else { None }).unwrap_or_else(|| Path::new(&crate::os::home()).join(".config"));
+    base.join("glyd").join("config.toml")
+}
+
+/// A TOML value as JSON text (a table's keys in their order).
+fn to_json(v: &toml::Value) -> String {
+    match v {
+        toml::Value::String(s) => serde_json::Value::from(s.as_str()).to_string(),
+        toml::Value::Integer(i) => i.to_string(),
+        toml::Value::Float(f) if f.is_finite() => f.to_string(),
+        toml::Value::Float(_) => "null".to_string(),
+        toml::Value::Boolean(b) => b.to_string(),
+        toml::Value::Datetime(d) => serde_json::Value::from(d.to_string()).to_string(),
+        toml::Value::Array(a) => format!("[{}]", a.iter().map(to_json).collect::<Vec<_>>().join(",")),
+        toml::Value::Table(t) => {
+            format!("{{{}}}", t.iter().map(|(k, x)| format!("{}:{}", serde_json::Value::from(k.as_str()), to_json(x))).collect::<Vec<_>>().join(","))
+        }
+    }
+}
+
+/// The value of a key of kind `kind` as its flag takes it; Err: what the key holds, in words.
+fn value_of(kind: Kind, v: &toml::Value, dir: &Path) -> Result<Val, &'static str> {
+    use toml::Value as V;
+    Ok(match (kind, v) {
+        (Kind::Switch, V::Boolean(b)) => b.then(String::new),
+        (Kind::Switch, _) => return Err("true or false"),
+        (Kind::Integer, V::Integer(i)) => Some(i.to_string()),
+        (Kind::Integer, _) => return Err("an integer"),
+        (Kind::Number, V::Integer(i)) => Some(i.to_string()),
+        (Kind::Number, V::Float(f)) if f.is_finite() => Some(f.to_string()),
+        (Kind::Number, _) => return Err("a number"),
+        (Kind::Object, V::Table(_)) => Some(to_json(v)),
+        (Kind::Object, V::String(s)) => Some(s.clone()),
+        (Kind::Object, _) => return Err("a table, or its JSON as a string"),
+        (Kind::List, V::String(s)) => Some(s.clone()),
+        (Kind::List, V::Array(a)) => {
+            let items: Option<Vec<String>> = a
+                .iter()
+                .map(|x| match x {
+                    V::String(s) => Some(s.clone()),
+                    V::Integer(i) => Some(i.to_string()),
+                    _ => None,
+                })
+                .collect();
+            Some(items.ok_or("a string, or a list of strings or integers")?.join(","))
+        }
+        (Kind::List, _) => return Err("a string, or a list of strings or integers"),
+        (Kind::Time, V::String(s)) => Some(s.clone()),
+        (Kind::Time, V::Integer(i)) if *i >= 0 => Some(format!("{i}s")),
+        (Kind::Time, _) => return Err("a time as a string (\"5m\", \"never\"), or a number of seconds"),
+        // (a path that is not absolute is from the file's own directory: the service does not start in the directory the file was written in)
+        (Kind::File, V::String(s)) => Some(if Path::new(s).is_absolute() { s.clone() } else { dir.join(s).to_string_lossy().into_owned() }),
+        (Kind::Text, V::String(s)) => Some(s.clone()),
+        (Kind::File | Kind::Text, _) => return Err("a string"),
+    })
+}
+
+impl File {
+    /// The file's text read: Err names the file and what is wrong in it (TOML that does not parse, with its line; a section or a key the file does not have, by its
+    /// name; a value of the wrong kind).
+    pub fn parse(text: &str, path: &Path) -> Result<File, String> {
+        let at = path.display();
+        let doc: toml::Table = text.parse().map_err(|e: toml::de::Error| format!("{at}: {}", e.to_string().trim_end()))?;
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let mut f = File { path: Some(path.to_path_buf()), ..File::default() };
+        // one section's keys: the flags of its scope, and for a model's `level` and `pin`
+        let read = |section: &str, model: bool, t: &toml::Table, out: &mut Section| -> Result<(), String> {
+            for (k, v) in t {
+                let wrong = |holds: &str| format!("{at}: {section} {k}: it holds {holds}");
+                if let Some(flag) = cmdtable::file_flags(model).find(|x| x.key() == *k) {
+                    out.set.push((flag.name, value_of(flag.kind(), v, dir).map_err(wrong)?));
+                    continue;
+                }
+                match (model, k.as_str(), v) {
+                    (true, "level", toml::Value::String(l)) if crate::levels::by_name(l).is_some() => out.level = Some(l.to_ascii_lowercase()),
+                    (true, "level", _) => return Err(wrong(&format!("one of the levels: {}", crate::levels::names_now().join(", ")))),
+                    (true, "pin", toml::Value::Boolean(b)) => out.pin = Some(*b),
+                    (true, "pin", _) => return Err(wrong("true or false")),
+                    _ => {
+                        // (said in the words that help: the same key with a hyphen, or a key that is the server's own and not a model's)
+                        let hint = if cmdtable::file_flags(false).any(|x| x.name == *k && x.key() != *k) {
+                            format!(" (it is written {})", k.replace('-', "_"))
+                        } else if model && cmdtable::file_flags(false).any(|x| x.key() == *k) {
+                            " (it is a key of [global] alone)".to_string()
+                        } else {
+                            String::new()
+                        };
+                        return Err(format!("{at}: {section} {k}: not a key of the config file{hint}. glyd config schema lists the keys"));
+                    }
+                }
+            }
+            Ok(())
+        };
+        for (k, v) in &doc {
+            match (k.as_str(), v) {
+                ("global", toml::Value::Table(t)) => {
+                    let mut g = Section::default();
+                    read("[global]", false, t, &mut g)?;
+                    f.global = g.set;
+                }
+                ("model", toml::Value::Table(models)) => {
+                    for (name, section) in models {
+                        let label = format!("[model.{}]", serde_json::Value::from(name.as_str()));
+                        let toml::Value::Table(t) = section else {
+                            return Err(format!("{at}: {label}: a model's section is a table of its keys, as [model.\"NAME\"]"));
+                        };
+                        let mut s = Section { name: name.clone(), ..Section::default() };
+                        read(&label, true, t, &mut s)?;
+                        f.models.push(s);
+                    }
+                }
+                ("global" | "model", _) => return Err(format!("{at}: {k}: a section, written [{k}]")),
+                _ => return Err(format!("{at}: {k}: not a section of the config file, which has [global] and [model.\"NAME\"]")),
+            }
+        }
+        Ok(f)
+    }
+
+    /// The file `a` and the environment name (`--config FILE`, GLYD_CONFIG; `none`: no file), else the default one where it is there.
+    pub fn load(a: &Args, env: &dyn Fn(&str) -> Option<String>) -> Result<File, String> {
+        let named = a.flag("config").map(str::to_string).or_else(|| env("GLYD_CONFIG")).filter(|p| !p.is_empty());
+        let path = match named.as_deref() {
+            Some("none") => return Ok(File::default()),
+            Some(p) => PathBuf::from(p),
+            None => {
+                let p = default_path();
+                if !p.is_file() {
+                    return Ok(File::default());
+                }
+                p
+            }
+        };
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("the config file {}: {e}", path.display()))?;
+        File::parse(&text, &std::path::absolute(&path).unwrap_or(path))
+    }
+
+    /// The sections that are `model`'s, the one that names its level last: a section is a model's where both names stand for the same model (`ident`) and the
+    /// section names no level, or the model's.
+    pub fn sections_for(&self, model: &str, ident: Ident) -> Vec<&Section> {
+        let (repo, level) = ident(model);
+        let mine: Vec<(&Section, bool)> = self
+            .models
+            .iter()
+            .filter_map(|s| {
+                let (r, l) = ident(&s.name);
+                (r == repo && (l.is_none() || l == level)).then_some((s, l.is_some()))
+            })
+            .collect();
+        mine.iter().filter(|x| !x.1).chain(mine.iter().filter(|x| x.1)).map(|x| x.0).collect()
+    }
+
+    /// `model` with the level its section gives it, where its name gives none.
+    pub fn with_level(&self, model: &str, ident: Ident) -> String {
+        if ident(model).1.is_some() {
+            return model.to_string();
+        }
+        match self.sections_for(model, ident).iter().rev().find_map(|s| s.level.as_deref()) {
+            Some(l) => format!("{model}:{l}"),
+            None => model.to_string(),
+        }
+    }
+
+    /// What the file gives flag `f` for `model` (its sections, the most particular first, then `[global]`), and the section that does.
+    pub fn value(&self, f: &Flag, model: Option<&str>, ident: Ident) -> Option<(Val, String)> {
+        if let (Some(m), Scope::Model) = (model, f.scope) {
+            for s in self.sections_for(m, ident).into_iter().rev() {
+                if let Some((_, v)) = s.set.iter().rev().find(|(n, _)| *n == f.name) {
+                    return Some((v.clone(), format!("[model.{}]", serde_json::Value::from(s.name.as_str()))));
+                }
+            }
+        }
+        if f.scope == Scope::None {
+            return None;
+        }
+        self.global.iter().rev().find(|(n, _)| *n == f.name).map(|(_, v)| (v.clone(), "[global]".to_string()))
+    }
+
+    /// Whether the service keeps `model` once it is loaded (`pin` in its section).
+    pub fn pinned(&self, model: &str, ident: Ident) -> bool {
+        self.sections_for(model, ident).iter().rev().find_map(|s| s.pin).unwrap_or(false)
+    }
+}
+
+/// Where a setting's value came from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    Flag,
+    /// The environment variable of this name.
+    Env(String),
+    /// The config file's section of this label (`[global]`, `[model."NAME"]`).
+    File(String),
+    Default,
+}
+
+/// One setting of a command, merged: its flag, its value (None: nothing sets it, or a switch is off) and where that came from.
+#[derive(Clone)]
+pub struct Setting {
+    pub flag: &'static Flag,
+    pub value: Val,
+    pub source: Source,
+}
+
+/// A command's settings, merged: its arguments with what the environment and the file set written in as flags (and a model's level from its section in its
+/// name), the file, and each setting with its source.
+#[derive(Clone)]
+pub struct Resolved {
+    pub args: Args,
+    pub file: File,
+    pub settings: Vec<Setting>,
+}
+
+impl Resolved {
+    /// Whether a flag or the environment set `flag` (what the service passes to every model's server over the file's sections).
+    pub fn fixed(&self, flag: &str) -> Option<&Setting> {
+        self.settings.iter().find(|s| s.flag.name == flag && matches!(s.source, Source::Flag | Source::Env(_)))
+    }
+}
+
+/// A switch's environment value: on for 1, true, yes, on; off for 0, false, no, off (in any case).
+fn switch_of(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// The flags whose environment variable the command reads itself, as it did before the file: shown by `glyd config show`, and not written into the arguments
+/// (a key on the command line is what `--api-key` warns of).
+const OWN_ENV: &[&str] = &["api-key"];
+
+/// `a` (the words after the program's name: `serve MODEL ...`, `service ...`) merged with the environment `env` and `file`: for each flag the command takes
+/// (the table's), the command line's value, else its environment variable's, else the file's (the model's section, then `[global]`), else none. Err: a
+/// variable that holds what its flag does not take.
+pub fn resolve_with(a: &Args, file: File, env: &dyn Fn(&str) -> Option<String>, ident: Ident) -> Result<Resolved, String> {
+    let command = a.pos.first().map_or("", String::as_str);
+    let Some(cmd) = cmdtable::cmd(command) else { return Ok(Resolved { args: a.clone(), file, settings: Vec::new() }) };
+    let mut out = a.clone();
+    // (a model's sections are `glyd serve MODEL`'s; the service reads them for each model it starts)
+    let model = (command == "serve").then(|| a.pos.get(1).cloned()).flatten().map(|m| file.with_level(&m, ident));
+    if let (Some(m), Some(p)) = (&model, out.pos.get_mut(1)) {
+        *p = m.clone();
+    }
+    let mut settings = Vec::new();
+    for f in cmd.flags.iter().filter_map(|n| cmdtable::flag(n)).filter(|f| !matches!(f.name, "config" | "json")) {
+        let switch = f.kind() == Kind::Switch;
+        if let Some(name) = std::iter::once(f.name).chain(f.also.iter().copied()).find(|n| a.has(n)) {
+            settings.push(Setting { flag: f, value: a.flag(name).map(str::to_string), source: Source::Flag });
+            continue;
+        }
+        // (the service's port has had a variable of its own, which `glyd ps`, `stop` and `run` read too)
+        let names = if command == "service" && f.name == "port" { vec![f.env(), "GLYD_SERVICE_PORT".to_string()] } else { vec![f.env()] };
+        if let Some((name, v)) = names.into_iter().find_map(|n| env(&n).filter(|v| !v.is_empty()).map(|v| (n, v))) {
+            let value = if switch {
+                let on = switch_of(&v).ok_or_else(|| format!("{name}={v}: --{} is on for 1, true, yes or on, and off for 0, false, no or off", f.name))?;
+                on.then(String::new)
+            } else {
+                Some(v)
+            };
+            if let (Some(v), false) = (&value, OWN_ENV.contains(&f.name)) {
+                out.flags.push((f.name.to_string(), (!switch).then(|| v.clone())));
+            }
+            settings.push(Setting { flag: f, value, source: Source::Env(name) });
+            continue;
+        }
+        match file.value(f, model.as_deref(), ident) {
+            Some((value, section)) => {
+                if let Some(v) = &value {
+                    out.flags.push((f.name.to_string(), (!switch).then(|| v.clone())));
+                }
+                settings.push(Setting { flag: f, value, source: Source::File(section) });
+            }
+            None => settings.push(Setting { flag: f, value: None, source: Source::Default }),
+        }
+    }
+    Ok(Resolved { args: out, file, settings })
+}
+
+static CURRENT: OnceLock<Resolved> = OnceLock::new();
+
+/// The settings this process started with (`resolve`): None before it, and for a command that is neither `serve` nor `service`.
+pub fn current() -> Option<&'static Resolved> {
+    CURRENT.get()
+}
+
+/// `resolve_with` from this process's environment and the config file `a` names (else the default one), kept for the rest of the process (`current`): the
+/// arguments `serve` and `service` read from here on.
+pub fn resolve(a: &Args) -> Result<Args, String> {
+    let env = |k: &str| std::env::var(k).ok();
+    let r = resolve_with(a, File::load(a, &env)?, &env, &ident)?;
+    let args = r.args.clone();
+    let _ = CURRENT.set(r);
+    Ok(args)
+}
+
+/// `glyd config show`'s lines: the file read, the command as it would start, and each setting with its value and its source.
+pub fn show_text(r: &Resolved) -> String {
+    let mut s = match &r.file.path {
+        Some(p) => format!("config file: {}\n", p.display()),
+        None => format!("config file: none ({} is not there)\n", default_path().display()),
+    };
+    s.push_str(&format!("glyd {}\n", r.args.pos.join(" ")));
+    for x in &r.settings {
+        let switch = x.flag.kind() == Kind::Switch;
+        let (value, source) = match (&x.source, &x.value) {
+            (Source::Default, _) => (if x.flag.default.is_empty() { "(not set)" } else { x.flag.default }.to_string(), "default".to_string()),
+            (src, v) => {
+                let value = match v {
+                    Some(_) if switch => "on".to_string(),
+                    Some(v) if x.flag.name == "api-key" => "*".repeat(v.len().min(8)),
+                    Some(v) => v.clone(),
+                    None => "off".to_string(),
+                };
+                let source = match src {
+                    Source::Flag => "flag".to_string(),
+                    Source::Env(n) => format!("environment {n}"),
+                    Source::File(sec) => format!("file {sec}"),
+                    Source::Default => unreachable!("matched above"),
+                };
+                (value, source)
+            }
+        };
+        s.push_str(&format!("  {:<22}{:<24}{}{source}\n", x.flag.name, value, if value.len() >= 24 { " " } else { "" }));
+    }
+    s
+}
+
+/// `glyd config show --json`'s answer: the file, the command, the model where it has one, and the settings (`name`, `value`, `source`, and the variable or the
+/// section that set it).
+pub fn show_json(r: &Resolved) -> String {
+    let settings: Vec<serde_json::Value> = r
+        .settings
+        .iter()
+        .map(|x| {
+            let switch = x.flag.kind() == Kind::Switch;
+            let value = match (&x.source, &x.value) {
+                (Source::Default, _) => serde_json::Value::Null,
+                (_, v) if switch => serde_json::Value::Bool(v.is_some()),
+                (_, Some(_)) if x.flag.name == "api-key" => serde_json::Value::from("(set)"),
+                (_, v) => v.as_ref().map_or(serde_json::Value::Null, |v| serde_json::Value::from(v.as_str())),
+            };
+            let (source, from) = match &x.source {
+                Source::Flag => ("flag", None),
+                Source::Env(n) => ("environment", Some(n.clone())),
+                Source::File(sec) => ("file", Some(sec.clone())),
+                Source::Default => ("default", None),
+            };
+            serde_json::json!({"name": x.flag.name, "value": value, "source": source, "from": from, "default": x.flag.default})
+        })
+        .collect();
+    serde_json::json!({
+        "file": r.file.path.as_ref().map(|p| p.to_string_lossy()),
+        "command": r.args.pos.first(),
+        "model": if r.args.pos.first().is_some_and(|c| c == "serve") { r.args.pos.get(1) } else { None },
+        "settings": settings,
+    })
+    .to_string()
+}
+
+/// `glyd config show [serve | service] [MODEL] [flags]`, `glyd config path`, `glyd config schema`, `glyd config page`: the merged settings of a command with where
+/// each came from, the place the file is looked for, the file's JSON schema and its page (both from the table of flags). The exit status.
+pub fn cmd(a: &Args) -> i32 {
+    match a.pos.get(1).map(String::as_str) {
+        Some("path") => println!("{}", default_path().display()),
+        Some("schema") => print!("{}", cmdtable::config_schema()),
+        Some("page") => print!("{}", cmdtable::config_page()),
+        Some("show") => {
+            // (the words after `show` are the command's own: `serve MODEL`, `service`; a model alone is `serve MODEL`, nothing is the service)
+            let mut words: Vec<String> = a.pos[2..].to_vec();
+            match words.first().map(String::as_str) {
+                Some("serve" | "service") => {}
+                Some(_) => words.insert(0, "serve".to_string()),
+                None => words.push("service".to_string()),
+            }
+            let as_command = Args { pos: words, flags: a.flags.iter().filter(|(k, _)| k != "json").cloned().collect() };
+            let env = |k: &str| std::env::var(k).ok();
+            let r = match File::load(a, &env).and_then(|f| resolve_with(&as_command, f, &env, &ident)) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("glyd config: {e}");
+                    return 1;
+                }
+            };
+            if a.has("json") {
+                println!("{}", show_json(&r));
+            } else {
+                print!("{}", show_text(&r));
+            }
+        }
+        _ => {
+            eprintln!("glyd config: show [serve | service] [MODEL], path, schema or page (glyd help config)");
+            return 1;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A test's names: `short` stands for `org/model`, a tag of letters is a level.
+    fn id(name: &str) -> (String, Option<String>) {
+        let (rest, tag) = crate::levels::split_tag(name);
+        (if rest == "short" { "org/model".to_string() } else { rest.to_string() }, tag)
+    }
+
+    const FILE: &str = r#"
+[global]
+host = "127.0.0.1"
+port = 9000
+keep_alive = "10m"
+max_loaded = 3
+context = 8192
+no_think = true
+allowed_origins = ["http://a.example", "http://b.example"]
+temperature = 0.5
+
+[model.short]
+level = "wren"
+context = 16384
+users = 2
+keep_alive = 3600
+pin = true
+no_think = false
+top_p = 0.9
+chat_template = "templates/t.jinja"
+chat_template_kwargs = { lang = "fr", n = 3 }
+
+[model.short.reasoning_effort_map]
+xhigh = "high"
+low = { enable_thinking = false }
+
+[model."org/model:kestrel"]
+context = 4096
+"#;
+
+    fn file() -> File {
+        File::parse(FILE, Path::new("/etc/glyd/config.toml")).unwrap()
+    }
+
+    fn args(words: &[&str]) -> Args {
+        Args::from(words.iter().map(|w| w.to_string()))
+    }
+
+    fn flags_of(r: &Resolved) -> Vec<(String, Option<String>)> {
+        let mut f = r.args.flags.clone();
+        f.sort();
+        f
+    }
+
+    /// #566: one TOML file with a global section and a section for each model: a model's keys go over `[global]`'s for that model (a switch turned off too), a
+    /// section that names the level over one that does not, by either of the model's names; `level` gives a name with none its level; a table is its flag's JSON, a
+    /// list its flag's commas, seconds a time, a path one from the file's directory.
+    #[test]
+    fn a_file_with_a_global_section_and_a_section_for_each_model() {
+        let f = file();
+        let none = |_: &str| None;
+        let r = resolve_with(&args(&["serve", "short"]), f.clone(), &none, &id).unwrap();
+        assert_eq!(r.args.pos, ["serve", "short:wren"], "the section's level");
+        let get = |r: &Resolved, n: &str| r.args.flag(n).map(str::to_string);
+        assert_eq!(
+            (get(&r, "context"), get(&r, "users"), get(&r, "host"), get(&r, "port")),
+            (Some("16384".into()), Some("2".into()), Some("127.0.0.1".into()), Some("9000".into()))
+        );
+        assert!(!r.args.has("no-think"), "the model's section turns the global switch off");
+        assert_eq!((get(&r, "temperature"), get(&r, "top-p")), (Some("0.5".into()), Some("0.9".into())));
+        // (compared as paths: Windows joins with its own separator)
+        assert_eq!(get(&r, "chat-template").map(std::path::PathBuf::from), Some(std::path::PathBuf::from("/etc/glyd/templates/t.jinja")));
+        assert_eq!(get(&r, "chat-template-kwargs").as_deref(), Some(r#"{"lang":"fr","n":3}"#));
+        assert_eq!(get(&r, "reasoning-effort-map").as_deref(), Some(r#"{"xhigh":"high","low":{"enable_thinking":false}}"#));
+        assert_eq!(get(&r, "allowed-origins").as_deref(), Some("http://a.example,http://b.example"));
+        // (keep-alive and max-loaded are the service's: `serve` does not take them)
+        assert!(!r.args.has("keep-alive") && !r.args.has("max-loaded"));
+        // the Hub id finds the same section; a level the name gives is kept, and its own section goes over the model's
+        let hub = resolve_with(&args(&["serve", "org/model"]), f.clone(), &none, &id).unwrap();
+        assert_eq!((hub.args.pos[1].as_str(), get(&hub, "context")), ("org/model:wren", Some("16384".into())));
+        let k = resolve_with(&args(&["serve", "short:kestrel"]), f.clone(), &none, &id).unwrap();
+        assert_eq!((k.args.pos[1].as_str(), get(&k, "context"), get(&k, "users")), ("short:kestrel", Some("4096".into()), Some("2".into())));
+        // another model: `[global]` alone
+        let other = resolve_with(&args(&["serve", "org/other"]), f.clone(), &none, &id).unwrap();
+        assert_eq!(
+            (other.args.pos[1].as_str(), get(&other, "context"), other.args.has("no-think"), other.args.has("users")),
+            ("org/other", Some("8192".into()), true, false)
+        );
+        // the service: `[global]` for itself; the models' sections are read when each is started
+        let s = resolve_with(&args(&["service"]), f.clone(), &none, &id).unwrap();
+        assert_eq!(
+            (get(&s, "port"), get(&s, "keep-alive"), get(&s, "max-loaded"), get(&s, "context")),
+            (Some("9000".into()), Some("10m".into()), Some("3".into()), Some("8192".into()))
+        );
+        assert_eq!(
+            (f.value(cmdtable::flag("keep-alive").unwrap(), Some("short"), &id), f.pinned("short", &id), f.pinned("org/other", &id)),
+            (Some((Some("3600s".into()), "[model.\"short\"]".into())), true, false)
+        );
+    }
+
+    /// #566: one order of precedence, flag, then environment, then file, then default; and the same settings given as flags, as environment variables or in the
+    /// file come to the same arguments (what the command then reads, and so the same /v1/glyd/info). Each setting says where it came from.
+    #[test]
+    fn a_flag_goes_over_the_environment_and_the_environment_over_the_file() {
+        let env = |k: &str| match k {
+            "GLYD_CONTEXT" => Some("2048".to_string()),
+            "GLYD_USERS" => Some("7".to_string()),
+            "GLYD_NO_THINK" => Some("0".to_string()),
+            "GLYD_API_KEY" => Some("secret".to_string()),
+            _ => None,
+        };
+        let r = resolve_with(&args(&["serve", "org/other", "--ctx", "1024", "--top-k", "40"]), file(), &env, &id).unwrap();
+        let of = |n: &str| r.settings.iter().find(|s| s.flag.name == n).map(|s| (s.value.clone(), s.source.clone())).unwrap();
+        assert_eq!(of("context"), (Some("1024".into()), Source::Flag), "--ctx is --context: the flag, over GLYD_CONTEXT and the file");
+        assert_eq!((r.args.flag("context"), r.args.flag("ctx")), (None, Some("1024")));
+        assert_eq!(of("users"), (Some("7".into()), Source::Env("GLYD_USERS".into())));
+        assert_eq!(of("no-think"), (None, Source::Env("GLYD_NO_THINK".into())), "the environment turns the file's switch off");
+        assert!(!r.args.has("no-think"));
+        assert_eq!(of("host"), (Some("127.0.0.1".into()), Source::File("[global]".into())));
+        assert_eq!(of("top-k"), (Some("40".into()), Source::Flag));
+        assert_eq!(of("min-p"), (None, Source::Default));
+        // (the key's variable is read by the server itself: shown, and not put on the command line)
+        assert_eq!((of("api-key").1, r.args.has("api-key")), (Source::Env("GLYD_API_KEY".into()), false));
+        assert!(r.fixed("users").is_some() && r.fixed("context").is_some() && r.fixed("host").is_none());
+        // the three ways to say the same settings
+        let none = |_: &str| None;
+        let by_flag = resolve_with(
+            &args(&[
+                "serve",
+                "m:wren",
+                "--context",
+                "4096",
+                "--users",
+                "2",
+                "--no-think",
+                "--temperature",
+                "0.7",
+                "--chat-template-kwargs",
+                r#"{"lang":"fr"}"#,
+                "--port",
+                "8100",
+            ]),
+            File::default(),
+            &none,
+            &id,
+        )
+        .unwrap();
+        let vars = |k: &str| {
+            [
+                ("GLYD_CONTEXT", "4096"),
+                ("GLYD_USERS", "2"),
+                ("GLYD_NO_THINK", "true"),
+                ("GLYD_TEMPERATURE", "0.7"),
+                ("GLYD_CHAT_TEMPLATE_KWARGS", r#"{"lang":"fr"}"#),
+                ("GLYD_PORT", "8100"),
+            ]
+            .iter()
+            .find(|(n, _)| *n == k)
+            .map(|(_, v)| v.to_string())
+        };
+        let by_env = resolve_with(&args(&["serve", "m:wren"]), File::default(), &vars, &id).unwrap();
+        let text = "[global]\nport = 8100\n[model.m]\nlevel = \"wren\"\ncontext = 4096\nusers = 2\nno_think = true\ntemperature = 0.7\nchat_template_kwargs = { lang = \"fr\" }\n";
+        let by_file = resolve_with(&args(&["serve", "m"]), File::parse(text, Path::new("/c.toml")).unwrap(), &none, &id).unwrap();
+        assert_eq!(by_file.args.pos, by_flag.args.pos);
+        assert_eq!((flags_of(&by_env), flags_of(&by_file)), (flags_of(&by_flag), flags_of(&by_flag)));
+        // a variable that holds what its switch does not take
+        let bad = |k: &str| (k == "GLYD_NO_THINK").then(|| "maybe".to_string());
+        let e = resolve_with(&args(&["serve", "m"]), File::default(), &bad, &id).err().unwrap();
+        assert!(e.contains("GLYD_NO_THINK=maybe") && e.contains("--no-think"), "{e}");
+        // the service's port: its older variable still names it, under the rule's
+        let old = |k: &str| (k == "GLYD_SERVICE_PORT").then(|| "7000".to_string());
+        assert_eq!(resolve_with(&args(&["service"]), file(), &old, &id).unwrap().args.flag("port"), Some("7000"));
+    }
+
+    /// #566: an unknown key stops the start and is named, with its section and the file; so is a section the file does not have, a value of the wrong kind, a level
+    /// that is none, and TOML that does not parse (with its line).
+    #[test]
+    fn an_unknown_key_is_named() {
+        let p = Path::new("/etc/glyd/config.toml");
+        for (text, says) in [
+            ("[global]\ncolour = 1\n", "/etc/glyd/config.toml: [global] colour: not a key of the config file"),
+            ("[global]\nkeep-alive = \"5m\"\n", "[global] keep-alive: not a key of the config file (it is written keep_alive)"),
+            ("[model.\"a/b\"]\ncontext = 1\nport = 9\n", "[model.\"a/b\"] port: not a key of the config file (it is a key of [global] alone)"),
+            ("[model.\"a/b\"]\nlevels = \"wren\"\n", "[model.\"a/b\"] levels: not a key"),
+            ("[server]\nport = 1\n", "server: not a section of the config file"),
+            ("[global]\ncontext = \"big\"\n", "[global] context: it holds an integer"),
+            ("[global]\nno_think = 1\n", "[global] no_think: it holds true or false"),
+            ("[global]\nchat_template_kwargs = 3\n", "[global] chat_template_kwargs: it holds a table"),
+            ("[model.m]\nlevel = \"tiny\"\n", "[model.\"m\"] level: it holds one of the levels"),
+            ("[model]\nm = 3\n", "[model.\"m\"]: a model's section is a table"),
+            ("[global]\ncontext = \n", "/etc/glyd/config.toml: TOML parse error at line 2"),
+        ] {
+            let e = File::parse(text, p).unwrap_err();
+            assert!(e.contains(says), "{text:?}: {e}");
+        }
+        // (every key the table gives the file is read: the schema's keys and the reader's are the same)
+        for f in cmdtable::file_flags(false) {
+            let v = match f.kind() {
+                Kind::Switch => "true",
+                Kind::Integer | Kind::Number => "1",
+                Kind::Object => "{ a = 1 }",
+                _ => "\"x\"",
+            };
+            let read = File::parse(&format!("[global]\n{} = {v}\n", f.key()), p).unwrap();
+            assert_eq!(read.global.len(), 1, "{}", f.name);
+            assert_eq!(File::parse(&format!("[model.m]\n{} = {v}\n", f.key()), p).is_ok(), f.scope == Scope::Model, "{}", f.name);
+        }
+    }
+
+    /// #566: `glyd serve` and `glyd service` start from a file alone, found by `--config` or GLYD_CONFIG; a named file that is not there is an error, `none` and
+    /// a default file that is not there are no file. `glyd config show` prints the merged settings and where each came from, as text and as JSON.
+    #[test]
+    fn the_file_is_found_and_the_merged_settings_are_shown() {
+        let dir = std::env::temp_dir().join(format!("glyd-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, FILE).unwrap();
+        let p = path.to_str().unwrap().to_string();
+        let none = |_: &str| None;
+        let by_flag = File::load(&args(&["service", "--config", &p]), &none).unwrap();
+        let named = p.clone();
+        let by_env = File::load(&args(&["service"]), &move |k: &str| (k == "GLYD_CONFIG").then(|| named.clone())).unwrap();
+        assert_eq!(by_flag, by_env);
+        assert_eq!((by_flag.global.len(), by_flag.models.len()), (8, 2));
+        assert_eq!(
+            by_flag.value(cmdtable::flag("chat-template").unwrap(), Some("short"), &id).unwrap().0,
+            Some(dir.join("templates/t.jinja").to_string_lossy().into_owned())
+        );
+        assert_eq!(File::load(&args(&["service", "--config", "none"]), &none).unwrap(), File::default());
+        let missing = dir.join("nothere.toml");
+        assert!(File::load(&args(&["service", "--config", missing.to_str().unwrap()]), &none).unwrap_err().contains("nothere.toml"));
+        // the service, from the file alone: its own settings; and a model's server, from the file alone
+        let s = resolve_with(&args(&["service"]), by_flag.clone(), &none, &id).unwrap();
+        assert_eq!((s.args.flag("port"), s.args.flag("keep-alive"), s.args.flag("max-loaded")), (Some("9000"), Some("10m"), Some("3")));
+        let env = |k: &str| (k == "GLYD_USERS").then(|| "5".to_string());
+        let r = resolve_with(&args(&["serve", "short", "--port", "8100"]), by_flag, &env, &id).unwrap();
+        let text = show_text(&r);
+        assert!(text.starts_with(&format!("config file: {p}\nglyd serve short:wren\n")), "{text}");
+        for line in [
+            "  context               16384                   file [model.\"short\"]",
+            "  users                 5                       environment GLYD_USERS",
+            "  port                  8100                    flag",
+            "  host                  127.0.0.1               file [global]",
+            "  no-think              off                     file [model.\"short\"]",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        assert!(text.lines().any(|l| l.starts_with("  min-p") && l.ends_with("default")), "{text}");
+        let j: serde_json::Value = serde_json::from_str(&show_json(&r)).unwrap();
+        assert_eq!((j["file"].as_str(), j["command"].as_str(), j["model"].as_str()), (Some(p.as_str()), Some("serve"), Some("short:wren")));
+        let of = |n: &str| j["settings"].as_array().unwrap().iter().find(|s| s["name"] == n).unwrap().clone();
+        assert_eq!(
+            (of("users")["value"].as_str(), of("users")["source"].as_str(), of("users")["from"].as_str()),
+            (Some("5"), Some("environment"), Some("GLYD_USERS"))
+        );
+        assert_eq!((of("no-think")["value"].as_bool(), of("no-think")["from"].as_str()), (Some(false), Some("[model.\"short\"]")));
+        assert_eq!((of("min-p")["value"].is_null(), of("min-p")["source"].as_str()), (true, Some("default")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -31,6 +31,8 @@ pub struct Params {
     pub min_tokens: usize,
     /// A grammar the answer must follow (a JSON schema, a regular expression ...): the tokens it does not allow are taken out of each row, as `allowed` does (constrain.rs).
     pub constraint: Option<std::sync::Arc<crate::constrain::Constraint>>,
+    /// The reply's thinking as the scheduler follows it (`sched::Thinking`: its marks, its budget, its count); None for a reply with no thinking to follow.
+    pub thinking: Option<crate::sched::Thinking>,
     pub seed: u64,
 }
 
@@ -48,6 +50,7 @@ impl Default for Params {
             allowed: Vec::new(),
             min_tokens: 0,
             constraint: None,
+            thinking: None,
             seed: 0,
         }
     }
@@ -64,6 +67,8 @@ impl Params {
             && self.allowed.is_empty()
             && self.min_tokens == 0
             && self.constraint.is_none()
+            // (a thinking with a budget: the token that closes it may stand for a step's sample, which the next step must not have read on the GPU)
+            && self.thinking.as_ref().is_none_or(|t| t.budget.is_none())
     }
 }
 
@@ -650,6 +655,11 @@ impl Sampler {
         } else {
             self.walk(&idx, &w)
         }
+    }
+
+    /// A token put in the answer in the place of a draw (the mark that closes a thinking past its budget): held by the answer as a drawn one is.
+    pub fn forced(&mut self, tok: u32) {
+        self.note(tok);
     }
 
     /// The token chosen, held by the answer (the penalties' counts).

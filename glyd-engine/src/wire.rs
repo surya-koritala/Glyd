@@ -77,13 +77,17 @@ pub fn text_logprobs(tok: &Tok, lps: &[Lp], as_ids: bool, offset: &mut usize) ->
 
 /// A usage object: the prompt counted once, the tokens of every choice added.
 pub fn usage(prompt: usize, completion: usize) -> String {
-    usage_with(prompt, completion, 0)
+    usage_with(prompt, completion, 0, None)
 }
 
 /// `usage`, with the prompt tokens that were found in the cache and not run again where there were any (`prompt_tokens_details.cached_tokens`, as OpenAI's API has it: they are
-/// among `prompt_tokens`).
-pub fn usage_with(prompt: usize, completion: usize, cached: usize) -> String {
-    let details = if cached > 0 { format!(",\"prompt_tokens_details\":{{\"cached_tokens\":{cached}}}") } else { String::new() };
+/// among `prompt_tokens`), and the thinking's share of the completion's tokens where the server follows the model's thinking (`completion_tokens_details.reasoning_tokens`,
+/// as OpenAI's API has it: they are among `completion_tokens`; None: a plain completion, or a model with no thinking to count).
+pub fn usage_with(prompt: usize, completion: usize, cached: usize, reasoning: Option<usize>) -> String {
+    let mut details = if cached > 0 { format!(",\"prompt_tokens_details\":{{\"cached_tokens\":{cached}}}") } else { String::new() };
+    if let Some(r) = reasoning {
+        details.push_str(&format!(",\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}", r.min(completion)));
+    }
     format!("{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"total_tokens\":{}{details}}}", prompt + completion)
 }
 
@@ -108,8 +112,19 @@ mod tests {
         );
         assert_eq!(at, 3);
         assert_eq!(usage(10, 5), "{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}");
-        assert_eq!(usage_with(10, 5, 0), usage(10, 5));
-        assert_eq!(usage_with(10, 5, 8), "{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":8}}");
+        assert_eq!(usage_with(10, 5, 0, None), usage(10, 5));
+        assert_eq!(
+            usage_with(10, 5, 8, None),
+            "{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":8}}"
+        );
+        // (the thinking's share, where the server follows the model's thinking: among the completion's tokens, never more than them)
+        assert_eq!(
+            usage_with(10, 5, 0, Some(3)),
+            "{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"completion_tokens_details\":{\"reasoning_tokens\":3}}"
+        );
+        assert!(
+            usage_with(10, 5, 8, Some(9)).ends_with("\"prompt_tokens_details\":{\"cached_tokens\":8},\"completion_tokens_details\":{\"reasoning_tokens\":5}}")
+        );
         assert!(glyd_gpu::json::parse(&got).is_ok() && glyd_gpu::json::parse(want).is_ok());
     }
 }

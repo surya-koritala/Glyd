@@ -191,6 +191,8 @@ pub(super) fn chat_of(v: &Value) -> std::result::Result<Value, String> {
         ("top_p", "top_p"),
         ("top_k", "top_k"),
         ("seed", "seed"),
+        // (the thinking's budget, as vLLM's Responses request takes it)
+        ("thinking_token_budget", "thinking_token_budget"),
         ("parallel_tool_calls", "parallel_tool_calls"),
         ("stream", "stream"),
         ("cache_salt", "cache_salt"),
@@ -284,7 +286,7 @@ impl Ctx {
     }
 
     /// The response object: its `status` (`in_progress`, `completed`, `incomplete`), its output items (JSON each), and its usage once it is known.
-    fn response(&self, status: &str, reason: Option<&str>, output: &[String], usage: Option<(usize, usize, usize)>, error: Option<&str>) -> String {
+    fn response(&self, status: &str, reason: Option<&str>, output: &[String], usage: Option<(usize, usize, usize, usize)>, error: Option<&str>) -> String {
         let mut f = vec![
             format!("\"id\":{}", jstr(&self.id)),
             "\"object\":\"response\"".to_string(),
@@ -306,9 +308,10 @@ impl Ctx {
         }
         f.push(format!(
             "\"usage\":{}",
-            // (input, output, and the input tokens found in the cache, which are among the input's)
-            usage.map_or("null".to_string(), |(i, o, cached)| format!(
-                "{{\"input_tokens\":{i},\"input_tokens_details\":{{\"cached_tokens\":{cached}}},\"output_tokens\":{o},\"output_tokens_details\":{{\"reasoning_tokens\":0}},\"total_tokens\":{}}}",
+            // (input, output, the input tokens found in the cache, which are among the input's, and the thinking's tokens, which are among the output's)
+            usage.map_or("null".to_string(), |(i, o, cached, thought)| format!(
+                "{{\"input_tokens\":{i},\"input_tokens_details\":{{\"cached_tokens\":{cached}}},\"output_tokens\":{o},\"output_tokens_details\":{{\"reasoning_tokens\":{}}},\"total_tokens\":{}}}",
+                thought.min(o),
                 i + o
             ))
         ));
@@ -549,6 +552,8 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Err((code, m)) => return fail(s, cors, code, &m),
     };
     let found = h.cached.clone();
+    let thought = h.thought.clone();
+    let thought = move || thought.as_ref().map_or(0, |t| t.load(Ordering::Relaxed) as usize);
     let abort = h.abort.clone();
     let ctx = Ctx::new(&v, &sh.name, super::fingerprint(sh), id);
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Out>();
@@ -575,7 +580,8 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         let (status, reason) =
                             status_of(if ev.done.iter().any(|i| i.contains("\"type\":\"function_call\"")) { "tool_calls" } else { done.finish_reason });
                         let kind = if status == "completed" { "response.completed" } else { "response.incomplete" };
-                        let body = ctx.response(status, reason, &ev.done, Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize)), None);
+                        let body =
+                            ctx.response(status, reason, &ev.done, Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought())), None);
                         let _ = fine && ev.raw(kind, "response", &body) && ev.s.write_all(b"0\r\n\r\n").is_ok();
                         return;
                     }
@@ -612,7 +618,8 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         output.push(call_item(&item_id("fc"), &tools::new_id(), &c.name, &c.arguments, "completed"));
                     }
                     let (status, reason) = status_of(if done.calls.is_empty() { done.finish_reason } else { "tool_calls" });
-                    let body = ctx.response(status, reason, &output, Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize)), None);
+                    let body =
+                        ctx.response(status, reason, &output, Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought())), None);
                     return respond_with(s, 200, "application/json", cors, body.as_bytes());
                 }
                 Ok(Out::Failed(e, server)) => return fail(s, cors, if server { 500 } else { 400 }, &e),

@@ -12,6 +12,7 @@
 - [Troubleshooting](troubleshooting.md)
 - [API reference](api.md)
 - [The background service](service.md)
+- [The config file](config.md)
 - [Models](models.md)
 - [The model catalog](catalog.md)
 - [Adding a model family](adding-a-family.md)

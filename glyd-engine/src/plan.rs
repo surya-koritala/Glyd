@@ -452,6 +452,9 @@ const ONCE_CHUNK: usize = 4096;
 /// The most layers a config.json may say (the deepest models have a few hundred): every family's parser refuses more, for a layer is an entry of a list it makes.
 pub const MAX_LAYERS: usize = 10_000;
 
+/// The widest a config.json may say a model, a head or a head count is (the widest models are some tens of thousands): the sizes below are products of them.
+pub const MAX_WIDTH: usize = 1 << 20;
+
 impl Shape {
     pub fn params(&self) -> f64 {
         self.embed + self.head + self.dense + self.routed
@@ -523,6 +526,17 @@ impl Shape {
         // (a layer takes a list entry below: a number of them no model has is a file that is not one)
         if layers > MAX_LAYERS {
             return Err(format!("config.json: num_hidden_layers {layers}, where no model has more than {MAX_LAYERS}"));
+        }
+        // (and a width no model has: the page sizes are products of the heads and their widths)
+        for (name, v) in [
+            ("hidden_size", h),
+            ("num_attention_heads", heads),
+            ("num_key_value_heads", s.num_key_value_heads.unwrap_or(0)),
+            ("head_dim", s.head_dim.unwrap_or(0)),
+        ] {
+            if v > MAX_WIDTH {
+                return Err(format!("config.json: {name} {v}, where no model has more than {MAX_WIDTH}"));
+            }
         }
         let (hf, kv_heads) = (h as f64, f(s.num_key_value_heads).unwrap_or(heads as f64));
         let hd = f(s.head_dim).filter(|&d| d > 0.0).unwrap_or(hf / heads as f64);
@@ -7484,6 +7498,20 @@ mod tests {
             assert!(Shape::from_config(&c(layers)).unwrap_err().contains("num_hidden_layers"), "{layers}");
         }
         assert_eq!(Shape::from_config(&c("10000")).unwrap().layers, 10_000);
+    }
+
+    /// A width no model has is an error naming it (the 12-bit pages' sizes are products of the heads and their widths: one of 1e19 overflowed them).
+    #[test]
+    fn a_config_with_a_width_no_model_has_is_an_error() {
+        for (key, was) in [("hidden_size", "5120"), ("num_attention_heads", "64")] {
+            let c = DENSE_64L.replace(&format!("\"{key}\": {was}"), &format!("\"{key}\": 11111111111110308024"));
+            assert_ne!(c, DENSE_64L, "{key}");
+            assert!(Shape::from_config(&c).unwrap_err().contains(key), "{key}");
+        }
+        let json = r#"{"architectures": ["Qwen3ForCausalLM"], "hidden_size": 1048576, "num_hidden_layers": 27, "num_attention_heads": 16}"#;
+        if let Ok(shape) = Shape::from_config(json) {
+            let _ = plan(&shape, &Machine::preset("dgx-spark").unwrap(), Ask::default());
+        }
     }
 
     /// Every family's parser refuses a layer count no model has (each layer is an entry of a list the parser makes: a billion of them was an allocation that took the machine's memory, or a loop of minutes), and a Qwen4x
