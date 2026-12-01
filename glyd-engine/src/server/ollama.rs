@@ -218,7 +218,8 @@ fn model_entry(sh: &Shared, extra: &str) -> String {
 pub(super) fn capabilities(sh: &Shared) -> Vec<&'static str> {
     let mut c = vec!["completion"];
     if let Some(chat) = sh.chat.as_ref() {
-        if chat.mentions("tools") {
+        // (a template that takes tools and writes calls the server reads: by a row of the table, or one derived from it)
+        if chat.mentions("tools") && chat.tools_refused().is_none() {
             c.push("tools");
         }
         if chat.mentions("enable_thinking") || chat.mentions("<think>") {

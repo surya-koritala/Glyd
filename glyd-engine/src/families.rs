@@ -4,7 +4,7 @@
 
 use crate::chat::{Chat, Options};
 use crate::reader::{Gemma, Muse, Reader};
-use crate::tools::{self, Call, Format, ToolEv, ToolStream};
+use crate::tools::{self, Call, Row, ToolEv, ToolStream};
 use glyd_gpu::json::{self, Value};
 
 const QWEN38: &str = include_str!("../tests/fixtures/chat_qwen38_tools.jinja");
@@ -58,15 +58,15 @@ fn same_json(got: &str, want: &str) {
 }
 
 /// The calls a reply holds, whole.
-fn whole(text: &str, format: Format) -> Vec<Call> {
-    let e = tools::extract(text, format, &tools());
+fn whole(text: &str, row: &Row) -> Vec<Call> {
+    let e = tools::extract(text, row, &tools());
     assert!(e.called, "no call in {text:?}");
     e.calls
 }
 
 /// The same reply through the tool parser as a stream, in pieces of `n` characters: the calls made of what it sends (a call's name when it is complete, its arguments in the pieces they come).
-fn streamed(text: &str, format: Format, n: usize) -> Vec<Call> {
-    let mut s = ToolStream::new(format, &tools());
+fn streamed(text: &str, row: &Row, n: usize) -> Vec<Call> {
+    let mut s = ToolStream::new(row, &tools());
     let chars: Vec<char> = text.chars().collect();
     let mut calls: Vec<Call> = Vec::new();
     let mut take = |evs: Vec<ToolEv>| {
@@ -89,13 +89,13 @@ fn streamed(text: &str, format: Format, n: usize) -> Vec<Call> {
 }
 
 /// A family's call, read back in every way: whole, and streamed in pieces of several sizes.
-fn round_trip(text: &str, format: Format) {
-    for c in whole(text, format) {
+fn round_trip(text: &str, row: &Row) {
+    for c in whole(text, row) {
         assert_eq!(c.name, "plan_trip");
         same_json(&c.arguments, ARGS);
     }
     for n in [1, 3, 8, 1000] {
-        let calls = streamed(text, format, n);
+        let calls = streamed(text, row, n);
         assert_eq!(calls.len(), 1, "pieces of {n}: {calls:?}");
         assert_eq!(calls[0].name, "plan_trip");
         same_json(&calls[0].arguments, ARGS);
@@ -150,8 +150,9 @@ fn reasoning(text: &str, reader: Option<fn() -> Box<dyn Reader>>, in_thinking: b
 #[test]
 fn qwen_3_8() {
     let t = rendered(QWEN38, vec![]);
-    assert_eq!(Format::of(&Chat::from_template(QWEN38).unwrap()), Format::Xml);
-    round_trip(cut(&t, "<tool_call>", "</tool_call>"), Format::Xml);
+    let chat = Chat::from_template(QWEN38).unwrap();
+    assert_eq!((chat.row().name.as_str(), chat.row().reasoning.clone()), ("xml", Some(("<think>".into(), "</think>".into()))));
+    round_trip(cut(&t, "<tool_call>", "</tool_call>"), chat.row());
     reasoning(cut(&t, "<think>", "</think>"), None, false);
 }
 
@@ -159,8 +160,9 @@ fn qwen_3_8() {
 #[test]
 fn glm_5_3_flash() {
     let t = rendered(GLM53, vec![]);
-    assert_eq!(Format::of(&Chat::from_template(GLM53).unwrap()), Format::Glm);
-    round_trip(cut(&t, "<tool_call>", "</tool_call>"), Format::Glm);
+    let chat = Chat::from_template(GLM53).unwrap();
+    assert_eq!((chat.row().name.as_str(), chat.row().reasoning.clone()), ("glm", Some(("<think>".into(), "</think>".into()))));
+    round_trip(cut(&t, "<tool_call>", "</tool_call>"), chat.row());
     reasoning(cut(&t, "<think>", "</think>"), None, false);
 }
 
@@ -169,19 +171,20 @@ fn glm_5_3_flash() {
 fn gemma_4() {
     let t = rendered(GEMMA4, vec![("preserve_thinking", Value::Bool(true))]);
     let chat = Chat::from_template(GEMMA4).unwrap();
-    assert!(chat.is_gemma() && Format::of(&chat) == Format::Hermes);
+    assert!(chat.is_gemma() && chat.row().name == "gemma" && chat.row().call == Row::hermes().call && chat.row().turn == Some(tools::Turn::Gemma));
+    let row = chat.row();
     let call = cut(&t, "<|tool_call>", "<tool_call|>");
     for n in [1, 3, 8, 1000] {
         let mut g = Gemma::new(false);
         let chars: Vec<char> = call.chars().collect();
         let mut read: String = chars.chunks(n).map(|c| g.feed(&c.iter().collect::<String>())).collect();
         read.push_str(&g.finish());
-        let calls = whole(&read, Format::Hermes);
+        let calls = whole(&read, row);
         assert_eq!(calls.len(), 1, "pieces of {n}: {read}");
         assert_eq!(calls[0].name, "plan_trip");
         same_json(&calls[0].arguments, ARGS);
         // (read as a stream: the same call, its arguments in pieces)
-        let calls = streamed(&read, Format::Hermes, 5);
+        let calls = streamed(&read, row, 5);
         assert_eq!(calls.len(), 1);
         same_json(&calls[0].arguments, ARGS);
     }
@@ -193,7 +196,8 @@ fn gemma_4() {
 fn muse() {
     let t = rendered(MUSE, vec![]);
     let chat = Chat::from_template(MUSE).unwrap();
-    assert!(chat.is_muse() && Format::of(&chat) == Format::Atem);
+    assert!(chat.is_muse() && chat.row().name == "atem" && chat.row().turn == Some(tools::Turn::Muse));
+    let row = chat.row();
     // the call, as the model writes the message (header and block), read through the reader and parsed as ATEM
     let msg = cut(&t, "<|start|>assistant to=plan_trip<|message|>", "</atem:function_calls>");
     for n in [1, 3, 8, 1000] {
@@ -202,7 +206,7 @@ fn muse() {
         let mut read: String = chars.chunks(n).map(|c| m.feed(&c.iter().collect::<String>())).collect();
         read.push_str(&m.finish());
         assert!(read.starts_with("<atem:function_calls>"), "{read:?}");
-        round_trip(&read, Format::Atem);
+        round_trip(&read, row);
     }
     // the reasoning, then the call: the thinking, the markup gone
     let both = format!("{}{}", cut(&t, "<|start|>assistant to=self<|message|>", "<|eom|>"), msg);
@@ -231,7 +235,7 @@ fn the_answer_after_the_reasoning() {
 #[test]
 fn which_reader() {
     use crate::reader::ReaderKind;
-    let kind = |src: &str, prompt: &str| ReaderKind::of(&Chat::from_template(src).unwrap(), prompt);
+    let kind = |src: &str, prompt: &str| ReaderKind::of(Chat::from_template(src).unwrap().row(), prompt);
     assert_eq!(kind(GEMMA4, "<|turn>model\n<|channel>thought\n<channel|>"), Some(ReaderKind::Gemma { in_think: false }));
     assert_eq!(kind(GEMMA4, "<|turn>model\n<|channel>thought\n"), Some(ReaderKind::Gemma { in_think: true }));
     assert_eq!(kind(MUSE, "<|start|>assistant"), Some(ReaderKind::Muse));
@@ -247,7 +251,7 @@ fn kimi_k3() {
     use crate::reader::Reader;
     let t = rendered(crate::chat::KIMI_CHAT, vec![]);
     let chat = Chat::from_template(crate::chat::KIMI_CHAT).unwrap();
-    assert!(chat.is_xtml());
+    assert!(chat.is_xtml() && chat.row().name == "xtml" && chat.row().turn == Some(tools::Turn::Kimi));
     // the reply as the model writes it, from inside the think channel the prompt opened, to the end of its calls
     let turn = &t[t.find("Plan a trip.").unwrap()..];
     let reply = {
@@ -262,7 +266,7 @@ fn kimi_k3() {
         read.push_str(&Reader::finish(&mut x));
         let (think, answer) = crate::conv::Splitter::split(&read, false);
         assert_eq!(think.trim(), THOUGHT, "pieces of {n}");
-        for c in whole(&answer, Format::Hermes) {
+        for c in whole(&answer, chat.row()) {
             assert_eq!(c.name, "plan_trip");
             same_json(&c.arguments, ARGS);
         }
@@ -273,9 +277,10 @@ fn kimi_k3() {
 #[test]
 fn deepseek_v4() {
     let t = rendered(crate::chat::DSV4_CHAT, vec![]);
-    assert_eq!(Format::of(&Chat::from_template(crate::chat::DSV4_CHAT).unwrap()), Format::Dsml);
+    let chat = Chat::from_template(crate::chat::DSV4_CHAT).unwrap();
+    assert_eq!(chat.row().name, "dsml");
     let block = cut(&t, "<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>");
-    round_trip(block, Format::Dsml);
+    round_trip(block, chat.row());
     // (its template drops the reasoning of an earlier turn: the reply that opens the think block, as the prompt ends with `<think>`)
     reasoning(&format!("{THOUGHT}</think>\n\n"), None, true);
 }
@@ -291,7 +296,7 @@ struct Seen {
 }
 
 /// `reply` (the text a family's model writes, from where its generation prompt ends) as tokens of `n` characters, through the choice the server makes (its reader, its reasoning split, its tool parser, streaming).
-fn seen(kind: Option<crate::reader::ReaderKind>, format: Format, in_thinking: bool, reply: &str, n: usize) -> Seen {
+fn seen(kind: Option<crate::reader::ReaderKind>, row: Row, in_thinking: bool, reply: &str, n: usize) -> Seen {
     use crate::choice::{Cfg, Choice, ToolsCfg};
     use crate::sched::Finish;
     use crate::tools::ToolChoice;
@@ -304,7 +309,7 @@ fn seen(kind: Option<crate::reader::ReaderKind>, format: Format, in_thinking: bo
         }
     }
     let tok = crate::tok::tests::toy(&words);
-    let tools = ToolsCfg { choice: ToolChoice::Auto, parallel: true, format, list: tools(), prefix: String::new(), stream: true };
+    let tools = ToolsCfg { choice: ToolChoice::Auto, parallel: true, row, list: tools(), prefix: String::new(), stream: true };
     let mut c = Choice::new(Cfg { chat: true, in_thinking, tools: Some(tools), reader: kind, ..Cfg::default() });
     let mut seen = Seen { reasoning: Vec::new(), content: String::new(), calls: Vec::new(), finish: "" };
     let take = |d: crate::choice::Delta, seen: &mut Seen| {
@@ -335,7 +340,7 @@ fn seen(kind: Option<crate::reader::ReaderKind>, format: Format, in_thinking: bo
 }
 
 /// The recorded reply of a family: its assistant turn as its template writes it, from where the generation prompt ends to the end of the call.
-fn recorded(family: &str) -> (Option<crate::reader::ReaderKind>, Format, bool, String) {
+fn recorded(family: &str) -> (Option<crate::reader::ReaderKind>, Row, bool, String) {
     use crate::reader::ReaderKind;
     let turn_of = |t: &str| t[t.find("Plan a trip.").unwrap()..].to_string();
     let upto = |turn: &str, from: &str, to: &str| {
@@ -345,33 +350,176 @@ fn recorded(family: &str) -> (Option<crate::reader::ReaderKind>, Format, bool, S
     };
     match family {
         "qwen" | "glm" => {
-            let (src, format) = if family == "qwen" { (QWEN38, Format::Xml) } else { (GLM53, Format::Glm) };
+            let src = if family == "qwen" { QWEN38 } else { GLM53 };
+            let row = Chat::from_template(src).unwrap().row().clone();
             let turn = turn_of(&rendered(src, vec![]));
             // (the prompt ends with `<think>`: the reply is the thinking, its end and the call)
-            (None, format, true, upto(&turn, "<think>", "</tool_call>").trim_start_matches('\n').to_string())
+            (None, row, true, upto(&turn, "<think>", "</tool_call>").trim_start_matches('\n').to_string())
         }
         "gemma" => {
             let turn = turn_of(&rendered(GEMMA4, vec![("preserve_thinking", Value::Bool(true))]));
             let a = turn.find("<|channel>thought\n").unwrap();
             let b = turn.find("<tool_call|>").unwrap() + "<tool_call|>".len();
-            (Some(ReaderKind::Gemma { in_think: false }), Format::Hermes, false, turn[a..b].to_string())
+            (Some(ReaderKind::Gemma { in_think: false }), Chat::from_template(GEMMA4).unwrap().row().clone(), false, turn[a..b].to_string())
         }
         "muse" => {
             let turn = turn_of(&rendered(MUSE, vec![]));
-            (Some(ReaderKind::Muse), Format::Atem, false, upto(&turn, "<|start|>assistant", "</atem:function_calls>"))
+            (Some(ReaderKind::Muse), Chat::from_template(MUSE).unwrap().row().clone(), false, upto(&turn, "<|start|>assistant", "</atem:function_calls>"))
         }
         "kimi" => {
             let turn = turn_of(&rendered(crate::chat::KIMI_CHAT, vec![]));
-            (Some(ReaderKind::Kimi { in_think: true }), Format::Hermes, false, upto(&turn, "<|open|>think<|sep|>", "<|close|>tools<|sep|>"))
+            let row = Chat::from_template(crate::chat::KIMI_CHAT).unwrap().row().clone();
+            (Some(ReaderKind::Kimi { in_think: true }), row, false, upto(&turn, "<|open|>think<|sep|>", "<|close|>tools<|sep|>"))
         }
         "dsv4" => {
             let turn = turn_of(&rendered(crate::chat::DSV4_CHAT, vec![]));
             let block =
                 turn[turn.find("<｜DSML｜tool_calls>").unwrap()..turn.find("</｜DSML｜tool_calls>").unwrap() + "</｜DSML｜tool_calls>".len()].to_string();
-            (None, Format::Dsml, true, format!("{THOUGHT}</think>\n\n{block}"))
+            (None, Chat::from_template(crate::chat::DSV4_CHAT).unwrap().row().clone(), true, format!("{THOUGHT}</think>\n\n{block}"))
         }
         other => panic!("{other}"),
     }
+}
+
+// ---- what a client is sent of each family's saved replies, byte for byte: the record the table of parsers was checked against ----
+
+/// The second call of a reply with two.
+const ARGS2: &str = r#"{"city":"Bern","days":1}"#;
+
+/// The conversation of `rendered` with `calls` calls in the assistant's turn (the first with `ARGS`, the second with `ARGS2`), and the assistant's turn as the
+/// template writes it: from the user's question to the end of the last call.
+fn turn_with(template: &str, kwargs: Vec<(&str, Value)>, calls: usize, last: &str) -> String {
+    let chat = Chat::from_template(template).unwrap();
+    let call =
+        |i: usize, args: &str| format!(r#"{{"id":"call_{i}","type":"function","function":{{"name":"plan_trip","arguments":{}}}}}"#, crate::server::jstr(args));
+    let list: Vec<String> = [ARGS, ARGS2].iter().take(calls).enumerate().map(|(i, a)| call(i + 1, a)).collect();
+    let req = parse(&format!(
+        r#"{{"messages":[{{"role":"user","content":"Plan a trip."}},{{"role":"assistant","content":"","reasoning_content":{reason},"tool_calls":[{list}]}},{{"role":"tool","tool_call_id":"call_1","name":"plan_trip","content":"TOOL-ANSWER"}}],"tools":[{TOOL}]}}"#,
+        reason = crate::server::jstr(THOUGHT),
+        list = list.join(",")
+    ));
+    let messages = tools::template_messages(&req).unwrap();
+    let mut o = Options::new(false);
+    o.tools = req.get("tools").and_then(|t| t.as_array()).map(<[Value]>::to_vec);
+    o.kwargs = kwargs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let t = chat.render_json(&Value::Array(messages), &o).unwrap();
+    let turn = &t[t.find("Plan a trip.").unwrap()..t.find("TOOL-ANSWER").unwrap()];
+    turn[..turn.rfind(last).unwrap_or_else(|| panic!("no {last} in {turn}")) + last.len()].to_string()
+}
+
+/// A family's saved replies (the text its model writes from where the prompt ends): its call, two calls, and an answer after its thinking.
+fn saved(family: &str) -> Vec<(&'static str, String)> {
+    let from = |turn: &str, mark: &str| turn[turn.find(mark).unwrap_or_else(|| panic!("no {mark} in {turn}")) + mark.len()..].to_string();
+    let answer = "Three days in Zürich.";
+    let two = match family {
+        "qwen" => from(&turn_with(QWEN38, vec![], 2, "</tool_call>"), "<think>").trim_start_matches('\n').to_string(),
+        "glm" => from(&turn_with(GLM53, vec![], 2, "</tool_call>"), "<think>").trim_start_matches('\n').to_string(),
+        "gemma" => {
+            let t = turn_with(GEMMA4, vec![("preserve_thinking", Value::Bool(true))], 2, "<tool_call|>");
+            t[t.find("<|channel>thought\n").unwrap()..].to_string()
+        }
+        "muse" => from(&turn_with(MUSE, vec![], 2, "</atem:function_calls>"), "<|start|>assistant"),
+        "kimi" => from(&turn_with(crate::chat::KIMI_CHAT, vec![], 2, "<|close|>tools<|sep|>"), "<|open|>think<|sep|>"),
+        "dsv4" => {
+            let t = turn_with(crate::chat::DSV4_CHAT, vec![], 2, "</｜DSML｜tool_calls>");
+            format!("{THOUGHT}</think>\n\n{}", &t[t.find("<｜DSML｜tool_calls>").unwrap()..])
+        }
+        other => panic!("{other}"),
+    };
+    let said = match family {
+        "qwen" | "glm" | "dsv4" => format!("{THOUGHT}\n</think>\n\n{answer}"),
+        "gemma" => format!("<|channel>thought\n{THOUGHT}<channel|>{answer}<turn|>"),
+        "muse" => format!(" to=self<|message|>{THOUGHT}<|eom|><|start|>assistant to=user<|message|>{answer}<|eot|>"),
+        "kimi" => format!("{THOUGHT}<|close|>think<|sep|><|open|>response<|sep|>{answer}<|close|>response<|sep|><|close|>message<|sep|>"),
+        other => panic!("{other}"),
+    };
+    vec![("call", recorded(family).3), ("two", two), ("answer", said)]
+}
+
+/// Everything a client is sent of `reply` as tokens of `n` characters through the server's choice, streamed or whole: each delta's reasoning, content and call
+/// events (a call's id left out: it is random), then the finish, the calls and the content of the reply's end.
+fn transcript(family: &str, reply: &str, n: usize, stream: bool) -> String {
+    use crate::choice::{Cfg, Choice, ToolsCfg};
+    use crate::sched::Finish;
+    use crate::tools::ToolChoice;
+    let (kind, row, in_thinking, _) = recorded(family);
+    let chars: Vec<char> = reply.chars().collect();
+    let pieces: Vec<String> = chars.chunks(n).map(|c| c.iter().collect()).collect();
+    let mut words: Vec<&str> = Vec::new();
+    for p in &pieces {
+        if !words.contains(&p.as_str()) {
+            words.push(p);
+        }
+    }
+    let tok = crate::tok::tests::toy(&words);
+    let tools = ToolsCfg { choice: ToolChoice::Auto, parallel: true, row, list: tools(), prefix: String::new(), stream };
+    let mut c = Choice::new(Cfg { chat: true, in_thinking, tools: Some(tools), reader: kind, ..Cfg::default() });
+    let mut out = String::new();
+    let take = |d: crate::choice::Delta, out: &mut String| {
+        if !d.reasoning.is_empty() {
+            out.push_str(&format!("R {:?}\n", d.reasoning));
+        }
+        if !d.content.is_empty() {
+            out.push_str(&format!("C {:?}\n", d.content));
+        }
+        for e in d.calls {
+            out.push_str(&match e {
+                ToolEv::Start { index, name, .. } => format!("S {index} {name:?}\n"),
+                ToolEv::Args { index, args } => format!("A {index} {args:?}\n"),
+                ToolEv::Content(t) => format!("T {t:?}\n"),
+            });
+        }
+    };
+    for p in &pieces {
+        let id = words.iter().position(|w| w == p).unwrap() as u32 + 1;
+        let d = c.token(&tok, id).unwrap();
+        take(d, &mut out);
+    }
+    let (d, done) = c.end(&tok, Finish::Stop).unwrap();
+    take(d, &mut out);
+    out.push_str(&format!("F {} {:?} {:?}\n", done.finish_reason, done.calls, done.content));
+    out
+}
+
+/// FNV-1a, 64 bits: a transcript's digest in the record.
+fn digest(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// Every family's saved replies, token by token in tokens of several sizes, streamed and whole: what a client is sent is what the record says, byte for byte
+/// (`tests/fixtures/family_streams.txt`: a digest of each transcript, made by the parsers before the table of rows replaced them; GLYD_WRITE_RECORD=1 writes it again).
+#[test]
+fn every_family_streams_as_recorded() {
+    let mut lines = Vec::new();
+    for family in ["qwen", "glm", "gemma", "muse", "kimi", "dsv4"] {
+        for (what, reply) in saved(family) {
+            for n in [1, 3, 7, 1000] {
+                for stream in [true, false] {
+                    let t = transcript(family, &reply, n, stream);
+                    // (what the record covers: two calls are two, an answer is no call and its text)
+                    let calls = if stream { t.matches("\nS ").count() + t.starts_with("S ") as usize } else { t.matches("Call {").count() };
+                    assert_eq!(calls, [("call", 1), ("two", 2), ("answer", 0)].iter().find(|w| w.0 == what).unwrap().1, "{family} {what} {n} {stream}: {t}");
+                    assert!(what != "answer" || t.contains("Zürich."), "{family} {n} {stream}: {t}");
+                    lines.push(format!("{family} {what} {n} {stream} {:016x}", digest(&t)));
+                }
+            }
+        }
+    }
+    let got = lines.join("\n") + "\n";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("family_streams.txt");
+    if std::env::var_os("GLYD_WRITE_RECORD").is_some() {
+        std::fs::write(&path, &got).unwrap();
+    }
+    let want = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    for (g, w) in got.lines().zip(want.lines()) {
+        if g != w {
+            let mut f = g.split(' ');
+            let (family, what, n, stream) = (f.next().unwrap(), f.next().unwrap(), f.next().unwrap(), f.next().unwrap());
+            let reply = saved(family).into_iter().find(|(x, _)| *x == what).unwrap().1;
+            panic!("{g} is not {w}:\n{}", transcript(family, &reply, n.parse().unwrap(), stream == "true"));
+        }
+    }
+    assert_eq!(got.lines().count(), want.lines().count());
 }
 
 /// Each family's reply, token by token: the reasoning arrives as deltas and is the reasoning, the answer is empty, the call is `plan_trip` with the arguments it was written with, and the reply ends as a call's does.
@@ -380,9 +528,9 @@ fn recorded(family: &str) -> (Option<crate::reader::ReaderKind>, Format, bool, S
 fn every_family_token_by_token() {
     // (family, its arguments arrive in pieces)
     for (family, in_pieces) in [("qwen", true), ("glm", false), ("gemma", true), ("muse", true), ("kimi", false), ("dsv4", true)] {
-        let (kind, format, in_thinking, reply) = recorded(family);
+        let (kind, row, in_thinking, reply) = recorded(family);
         for n in [1, 3, 7, 1000] {
-            let s = seen(kind, format, in_thinking, &reply, n);
+            let s = seen(kind, row.clone(), in_thinking, &reply, n);
             assert_eq!(s.reasoning.concat().trim(), THOUGHT, "{family}, tokens of {n}");
             if n == 1 {
                 assert!(s.reasoning.len() > 5, "{family}: the reasoning comes as it is written: {:?}", s.reasoning);
@@ -397,4 +545,140 @@ fn every_family_token_by_token() {
             assert_eq!(s.finish, "tool_calls", "{family}, tokens of {n}");
         }
     }
+}
+
+// ---- rows derived from the templates (#559) ----
+
+/// Each family's template, a row derived from it (`Chat::derive_row`: rendered with a call and without, the difference read for its marks), and the written row of the
+/// table. Where they differ the difference is listed: Gemma 4, Muse and Kimi-K3 write their calls inside a markup of their own (channels, messages to a recipient, tags), which
+/// their readers read; no call block in the text is derived from it, and the derivation says so.
+#[test]
+fn rows_derived_from_the_templates_are_the_written_ones() {
+    let same = |a: &Row, b: &Row| (&a.reasoning, &a.call, &a.sep, &a.gap, a.turn) == (&b.reasoning, &b.call, &b.sep, &b.gap, b.turn);
+    for (family, src) in [("Qwen3.8", QWEN38), ("GLM-5.3", GLM53), ("DeepSeek-V4", crate::chat::DSV4_CHAT)] {
+        let chat = Chat::from_template(src).unwrap();
+        let derived = chat.derive_row().unwrap_or_else(|e| panic!("{family}: {e}"));
+        assert!(derived.derived && !chat.row().derived, "{family}");
+        assert!(same(&derived, chat.row()), "{family}:\n{derived:?}\n{:?}", chat.row());
+    }
+    // (the families with a reader: listed, not derived)
+    for (family, src, why) in [("Gemma 4", GEMMA4, "not in order"), ("Muse", MUSE, "no marks between"), ("Kimi-K3", crate::chat::KIMI_CHAT, "no marks between")]
+    {
+        let chat = Chat::from_template(src).unwrap();
+        let e = chat.derive_row().map(|r| format!("{r:?}")).unwrap_err();
+        assert!(e.contains(why) && chat.row().turn.is_some() && chat.tools_refused().is_none(), "{family}: {e}");
+    }
+}
+
+/// A template no row of the table fits, made up for this test: its calls are `[CALL] {"fn": NAME, "input": ARGS} [/CALL]` and its thinking `<reason>` ... `</reason>`. A row is
+/// derived from it, and the calls of a reply in its markup are read, whole and streamed, token by token, with no code of their own.
+#[test]
+fn a_made_up_template_gets_its_calls_read() {
+    const MADE_UP: &str = "{%- if tools %}TOOLS {{ tools | tojson }}\n{% endif -%}
+{%- for m in messages -%}
+{%- if m.role == 'assistant' -%}BOT: {% if m.reasoning_content %}<reason>{{ m.reasoning_content }}</reason> {% endif %}{{ m.content }}
+{%- for c in m.tool_calls or [] %} [CALL] {\"fn\": {{ c.function.name | tojson }}, \"input\": {{ c.function.arguments | tojson }}} [/CALL]{% endfor %}
+{% else %}{{ m.role | upper }}: {{ m.content }}
+{% endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt %}BOT: <reason>{% endif -%}";
+    let chat = Chat::from_template(MADE_UP).unwrap();
+    let row = chat.row();
+    assert!(row.derived && chat.tools_refused().is_none(), "{row:?} {:?}", chat.tools_refused());
+    assert_eq!(row.call, tools::Shape::Json { open: "[CALL]".into(), close: "[/CALL]".into(), name: "fn".into(), args: "input".into() });
+    assert_eq!(row.reasoning, Some(("<reason>".into(), "</reason>".into())));
+    let reply = format!("{THOUGHT}</reason> Let me plan. [CALL] {{\"fn\": \"plan_trip\", \"input\": {ARGS}}} [/CALL]");
+    for stream in [true, false] {
+        for n in [1, 4, 1000] {
+            use crate::choice::{Cfg, Choice, ToolsCfg};
+            let chars: Vec<char> = reply.chars().collect();
+            let pieces: Vec<String> = chars.chunks(n).map(|c| c.iter().collect()).collect();
+            let mut words: Vec<&str> = Vec::new();
+            for p in &pieces {
+                if !words.contains(&p.as_str()) {
+                    words.push(p);
+                }
+            }
+            let tok = crate::tok::tests::toy(&words);
+            let t = ToolsCfg { choice: tools::ToolChoice::Auto, parallel: true, row: row.clone(), list: tools(), prefix: String::new(), stream };
+            let mut c = Choice::new(Cfg { chat: true, in_thinking: true, tools: Some(t), marks: Some(row.split_marks()), ..Cfg::default() });
+            let mut calls: Vec<Call> = Vec::new();
+            let mut take = |d: crate::choice::Delta| {
+                for e in d.calls {
+                    match e {
+                        ToolEv::Start { name, .. } => calls.push(Call { name, arguments: String::new() }),
+                        ToolEv::Args { index, args } => calls[index].arguments.push_str(&args),
+                        ToolEv::Content(_) => {}
+                    }
+                }
+            };
+            for p in &pieces {
+                take(c.token(&tok, words.iter().position(|w| w == p).unwrap() as u32 + 1).unwrap());
+            }
+            let (d, done) = c.end(&tok, crate::sched::Finish::Stop).unwrap();
+            take(d);
+            let calls = if stream { calls } else { done.calls.clone() };
+            assert_eq!((c.reasoning.trim(), done.finish_reason, calls.len()), (THOUGHT, "tool_calls", 1), "stream {stream}, pieces of {n}");
+            assert_eq!(calls[0].name, "plan_trip");
+            same_json(&calls[0].arguments, ARGS);
+            assert_eq!(done.content.as_deref().map(str::trim), Some("Let me plan."), "stream {stream}, pieces of {n}");
+        }
+    }
+}
+
+// ---- the grammar of every family's calls (#560) ----
+
+/// Every family's calls have a grammar in its own markup, Muse's among them (its calls' grammar lets go of the reply after the block, where Muse ends its message with tokens of
+/// its own): the forced call's grammar, from the opening the prompt ends with, and the grammar of a call the model opens itself, from the call's opening mark, take the call as
+/// the family's template writes it, a byte at a time, whole at its end; and a value of the wrong type is refused where it begins (the tool's `days` is an integer). Kimi-K3's
+/// grammar is of its tags as the model writes them (`Row::markup`). Gemma 4's calls, inside its markup of its own, have no grammar yet: its forced calls are opened by the
+/// prompt, its other calls go free.
+#[test]
+fn every_family_has_a_grammar_of_its_calls() {
+    use crate::constrain::{auto_grammar, forced_grammar, Grammars, Spec};
+    let g = Grammars::new((0..=255u8).map(|b| vec![b]).chain([[&[toktrie::TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat()]).collect(), &[256], 300)
+        .unwrap();
+    // (the bytes of `text` the grammar takes from its start, and whether it is whole there)
+    let takes = |lark: &str, text: &str| {
+        let mut gram = g.compile(&Spec::Grammar(lark.to_string())).unwrap_or_else(|e| panic!("{e}\n{lark}")).start();
+        for (i, &b) in text.as_bytes().iter().enumerate() {
+            if !gram.allowed()[b as usize] {
+                return (i, false);
+            }
+            gram.consume(b as u32);
+        }
+        (text.len(), gram.accepting())
+    };
+    for (family, src) in [("Qwen3.8", QWEN38), ("GLM-5.3", GLM53), ("DeepSeek-V4", crate::chat::DSV4_CHAT), ("Muse", MUSE)] {
+        let chat = Chat::from_template(src).unwrap();
+        let row = chat.row();
+        let block = cut(&rendered(src, vec![]), row.call.open(), row.call.close()).to_string();
+        let after_open = &block[row.call.open().len()..];
+        let auto = auto_grammar(&tools(), row).unwrap();
+        assert_eq!(takes(&auto, after_open), (after_open.len(), true), "{family}: {after_open:?}\n{auto}");
+        let opening = row.forced(&tools::ToolChoice::Named("plan_trip".into())).unwrap();
+        let rest = block.strip_prefix(&opening[row.gap.len()..]).unwrap_or_else(|| panic!("{family}: {block:?} does not begin with {opening:?}"));
+        let forced = forced_grammar(&tools(), Some("plan_trip"), row, &opening).unwrap();
+        assert_eq!(takes(&forced, rest), (rest.len(), true), "{family}: {rest:?}\n{forced}");
+        // (the integer's value: `days`, then its 3)
+        let at = after_open.find("days").unwrap();
+        let three = at + after_open[at..].find('3').unwrap();
+        assert_eq!(takes(&auto, &format!("{}three", &after_open[..three])).0, three, "{family}: an integer is not text");
+    }
+    // (Kimi-K3: its tags as the model writes them, the forced call's opening the one the prompt ends with)
+    let chat = Chat::from_template(crate::chat::KIMI_CHAT).unwrap();
+    let row = chat.row().markup();
+    let block = cut(&rendered(crate::chat::KIMI_CHAT, vec![]), row.call.open(), row.call.close()).to_string();
+    let after_open = &block[row.call.open().len()..];
+    let auto = auto_grammar(&tools(), row).unwrap();
+    assert_eq!(takes(&auto, after_open), (after_open.len(), true), "Kimi-K3: {after_open:?}\n{auto}");
+    let opening = crate::xtml::forced(false, Some("plan_trip"));
+    let opening = &opening[opening.find(row.call.open()).unwrap()..];
+    let forced = forced_grammar(&tools(), Some("plan_trip"), row, opening).unwrap();
+    let rest = block.strip_prefix(opening).unwrap();
+    assert_eq!(takes(&forced, rest), (rest.len(), true), "Kimi-K3: {rest:?}\n{forced}");
+    let at = after_open.find("days").unwrap();
+    let three = at + after_open[at..].find('3').unwrap();
+    assert_eq!(takes(&auto, &format!("{}three", &after_open[..three])).0, three, "Kimi-K3: an integer is not text");
+    assert!(Chat::from_template(GEMMA4).unwrap().row().turn.is_some());
 }

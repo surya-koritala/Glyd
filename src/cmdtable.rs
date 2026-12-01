@@ -152,6 +152,12 @@ pub const FLAGS: &[Flag] = &[
     .model("none"),
     Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default"),
     Flag::new("reasoning-budget", "N", "the most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound").model("-1 (no bound)"),
+    Flag::new(
+        "tool-strict",
+        "LEVEL",
+        "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict) or all (every call, but where every tool says strict false)",
+    )
+    .model("forced"),
     Flag::new("temperature", "X", "the default sampling temperature of a request that names none").also(&["temp"]).model("the model's generation_config.json, else 1"),
     Flag::new("top-p", "X", "the default top_p of a request that names none").model("the model's generation_config.json, else 1"),
     Flag::new("top-k", "N", "the default top_k of a request that names none (0: no cut)").model("the model's generation_config.json, else 0"),
@@ -203,6 +209,7 @@ pub const CMDS: &[Cmd] = &[
             "reasoning-effort-map",
             "no-think",
             "reasoning-budget",
+            "tool-strict",
             "temperature",
             "top-p",
             "top-k",
@@ -266,6 +273,7 @@ pub const CMDS: &[Cmd] = &[
             "reasoning-effort-map",
             "no-think",
             "reasoning-budget",
+            "tool-strict",
             "temperature",
             "top-p",
             "top-k",

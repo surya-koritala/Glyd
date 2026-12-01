@@ -227,7 +227,12 @@ Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`.
 ## Tool calls and thinking by family
 
 The server reads each family's tool calls and reasoning from the markup its chat template shows the model, and gives them as OpenAI's `tool_calls` and `reasoning_content` and Anthropic's `tool_use` and `thinking` blocks, whole
-and streamed (a call's name when it is complete, its arguments as they are written; the thinking as it comes). A reader (`glyd-engine/src/reader.rs`) turns a family's own markup into the shape the parsers read; the rest are read as they are.
+and streamed (a call's name when it is complete, its arguments as they are written; the thinking as it comes). One parser reads every family: a family's markup is a row of a table (`tools::Row`: the shape of
+its calls with their marks, how a value is typed, the marks of its thinking), and the opening of a forced call and its grammar come from the same row. Kimi-K3, Gemma 4 and Muse have a reader
+(`glyd-engine/src/reader.rs`) for the channels, messages or tags around their calls; it passes the calls on in their row's shape. [Adding a family's row](tool-call-rows.md) says how a new family is added.
+A template that no row of the table fits gets a row derived from it: the server renders the template with a call in the assistant's turn and without one, and reads the call's marks, its shape
+and the marks of the thinking from the difference (`Chat::derive_row`). A template that takes tools but writes no call the server can read has no row: a request with tools is refused with
+a sentence that says why, and `/v1/glyd/info` says it in `tool_calls.refused`.
 
 | family | tool calls | reasoning | forced calls (`tool_choice`) |
 | :--- | :--- | :--- | :--- |
@@ -235,12 +240,33 @@ and streamed (a call's name when it is complete, its arguments as they are writt
 | Qwen3.5, Qwen3.6, Qwen3.8, Nemotron 3 | XML `<tool_call><function=NAME><parameter=KEY>`, typed by the tool's schema | `<think>` | grammar, or the prompt opens the call |
 | GLM-5.3 | `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>` | `<think>` | grammar, or the prompt opens the call |
 | DeepSeek-V4 | DSML `<｜DSML｜tool_calls>` blocks | `<think>` | grammar, or the prompt opens the call |
-| Kimi-K3 | its tags (`xtml::Xtml`) | the think channel | the prompt opens the call |
+| Kimi-K3 | its tags (`xtml::Xtml`) | the think channel | grammar of its tags; the prompt opens the call |
 | Gemma 4 | `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>` (`reader::Gemma`) | `<|channel>thought\n...<channel|>` | the prompt opens the call |
-| Muse | ATEM `<atem:function_calls>` blocks in a message to the tool (`reader::Muse`), typed by the schema | a message to `self` | the prompt opens the message and the block |
+| Muse | ATEM `<atem:function_calls>` blocks in a message to the tool (`reader::Muse`), typed by the schema | a message to `self` | grammar of the block; the prompt opens the message and the block |
 
-Qwen3.8-27B and Qwen3.8-Flash-Next ship the same chat template. A family's test (`glyd-engine/src/families.rs`) renders a conversation with a call and a reasoning through its real chat template and reads both back, whole and in pieces of every size, and again token by token through the server's reader, reasoning split and tool parser with the deltas a client sees; the GPU job serves Gemma 4 at kestrel and runs the client checks against it. Where a call is forced by the prompt, the
+Qwen3.8-27B and Qwen3.8-Flash-Next ship the same chat template. A family's test (`glyd-engine/src/families.rs`) renders a conversation with a call and a reasoning through its real chat template and reads both back, whole and in pieces of every size, and again token by token through the server's reader, reasoning split and tool parser with the deltas a client sees; the GPU job serves Gemma 4 at kestrel and runs the client checks against it. Where a call is forced by the prompt alone (Gemma 4), the
 model's own arguments are not held to the tool's schema by a grammar.
+
+### Calls held to their schemas: the strict level
+
+A grammar made from the family's row holds a call's arguments to the tool's JSON schema: the function is one of the request's tools (several tools make one grammar
+that is the choice among them), a text value is text up to its closing mark, any other value is JSON of the property's schema. A forced call's grammar goes on from
+the opening the prompt ends with. A call the model makes of its own accord is held from its opening mark: the reply's free text has no mask, the grammar starts at the
+call's opening mark (whatever token writes it), and lets go of the reply at the call's closing mark, so the model may write more text or call again (each call held
+anew); a mark inside the thinking starts nothing. Muse's and Kimi-K3's calls are held this way, forced or not: the grammar lets go after the ATEM block or the tools'
+tags, where the family ends its message with tokens of its own (Kimi-K3's grammar is of its tags as the model writes them, each call's `index` written as 1). Gemma 4's
+calls, inside its markup of its own, have no grammar yet.
+
+`--tool-strict LEVEL` (`tool_strict` in the config file, `GLYD_TOOL_STRICT`) says how strictly the server holds calls:
+
+| level | a forced call (`tool_choice` required or a function) | a call the model makes of its own accord |
+| :--- | :--- | :--- |
+| `off` | opened by the prompt, not held | not held |
+| `forced` (the default) | held | held where a tool of the request says `"strict": true` |
+| `all` | held | held, but where every tool of the request says `"strict": false` |
+
+A request's own `strict` (OpenAI's field on a tool's `function`) is honoured within the level: at `forced` it asks for its calls to be held, at `all` it frees them, and at
+`off` nothing is held. With the level `off` the server holds no call, so a forced call's arguments are the model's own. `/v1/glyd/info` says the level in `tool_calls.strict`.
 
 ## Fill in the middle
 
@@ -276,9 +302,10 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 4. Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 5. Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
-  budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+  budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
+  version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
@@ -304,7 +331,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 
 ### Server properties
 
-How the model is served, so that a client does not have to guess it (`info_version` 2, the operator's defaults 3, the samplers' order 4; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
+How the model is served, so that a client does not have to guess it (`info_version` 2, the operator's defaults 3, the samplers' order 4, the tool calls' row 5; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
 
 ```json
 {"chat_template":{"text":"{%- if tools %}...","source":"model","bos_token":null,"eos_token":"<|im_end|>","tools":true,"thinking":true,"system_role":true},
@@ -312,7 +339,7 @@ How the model is served, so that a client does not have to guess it (`info_versi
  "modalities":{"input":["text"],"output":["text"]},
  "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,"samplers":["top_n_sigma","top_k","temperature","typical_p","top_p","min_p","xtc"],
              "max_tokens":null,"completions_max_tokens":16,"thinking":null,"chat_template_kwargs":{},"reasoning_effort_map":{},"reasoning_budget":null},
- "tool_calls":{"reader":"hermes","forced":"grammar"},
+ "tool_calls":{"reader":"hermes","forced":"grammar","row":"written","refused":null,"strict":"forced"},
  "reply_forms":["json_object","json_schema","regex","choice","grammar","gbnf"]}
 ```
 
@@ -330,12 +357,14 @@ How the model is served, so that a client does not have to guess it (`info_versi
   `reasoning_effort` to an effort or to template arguments (both `{}` where none was set: Requests, The chat template's arguments); `reasoning_budget`, the most tokens a reply's thinking may be where the request names
   no budget (`--reasoning-budget`; null: no bound). The context is `limits.context_tokens`.
 - `tool_calls.reader`: which reader takes the model's calls, by the markup its template writes (the table in Tool calls and thinking by family): `hermes`, `xml`,
-  `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's); null where the template has no tools. `forced` says how a call that `tool_choice` asks for is
+  `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's), `derived` (a row derived from the template); null where the template has no tools or its calls are refused.
+  `row` says whose row it is: `written` (the table's) or `derived` (made from the template, since no row of the table fits it). `refused` is the sentence a request with
+  tools is refused with, where the template takes tools and writes no call the server can read (`capabilities` then has no `tools`); else null. `strict` is the
+  server's strict level (`off`, `forced`, `all`: Calls held to their schemas, above). `forced` says how a call that `tool_choice` asks for is
   held: `grammar` (the function is one of the request's and the arguments follow its schema) or `prompt` (the prompt opens the call and the model's own arguments
-  are not held to the schema).
+  are not held to the schema: Gemma 4, and every family at the strict level `off`).
 - `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, vLLM's `regex`, `choice` and `grammar`, and llama.cpp's
   `gbnf`, since `info_version` 4).
-- Not there yet: a strict level for tool calls (the server has none yet).
 
 `GET /props` answers the same in the shape llama.cpp's clients read, behind the key:
 

@@ -1,8 +1,7 @@
-//! Families whose replies are written in a markup of their own, read as the engine's other replies are. A reader sits between a reply's text and the reasoning split and the tool parser behind them
-//! (`conv::Stream`): it turns the family's markup into the shape those two read, the thinking as `<think>` ... `</think>` and each call as a hermes `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`
-//! (arguments written as JSON as they come), and drops the rest of the markup. One reader per markup, all behind `Reader`: Kimi-K3's tags (`xtml::Xtml`) and Gemma 4's (`Gemma`).
-
-use crate::chat::Chat;
+//! Families whose replies are turns of a markup of their own, read as the engine's other replies are. A reader sits between a reply's text and the reasoning split and the tool parser behind them
+//! (`conv::Stream`): it turns the family's markup into the shape those two read, the thinking as `<think>` ... `</think>` and each call in the shape of the family's row of the table of parsers
+//! (`tools::Row::call`: a hermes `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`, its arguments written as JSON as they come, or Muse's ATEM block as it is), and drops the rest of the markup.
+//! A family's row names its reader (`tools::Row::turn`): Kimi-K3's tags (`xtml::Xtml`), Gemma 4's channels (`Gemma`) and Muse's messages (`Muse`), all behind `Reader`.
 
 /// A reply's text, read as it comes.
 pub trait Reader: Send {
@@ -39,17 +38,14 @@ pub enum ReaderKind {
 }
 
 impl ReaderKind {
-    /// The reader the chat template asks for, from the prompt's text: None for the formats the server reads as they are.
-    pub fn of(chat: &Chat, prompt: &str) -> Option<ReaderKind> {
-        if chat.is_xtml() {
-            Some(ReaderKind::Kimi { in_think: prompt.ends_with(crate::conv::XTML_THINK) })
-        } else if chat.is_gemma() {
-            Some(ReaderKind::Gemma { in_think: prompt.ends_with(GEMMA_THINK) })
-        } else if chat.is_muse() {
-            Some(ReaderKind::Muse)
-        } else {
-            None
-        }
+    /// The reader the row of the model's chat template names, by where the prompt's text left it: None for a family whose replies the parsers read as they are.
+    pub fn of(row: &crate::tools::Row, prompt: &str) -> Option<ReaderKind> {
+        use crate::tools::Turn;
+        Some(match row.turn? {
+            Turn::Kimi => ReaderKind::Kimi { in_think: prompt.ends_with(crate::conv::XTML_THINK) },
+            Turn::Gemma => ReaderKind::Gemma { in_think: prompt.ends_with(GEMMA_THINK) },
+            Turn::Muse => ReaderKind::Muse,
+        })
     }
 
     pub fn build(self) -> Box<dyn Reader> {
@@ -58,24 +54,6 @@ impl ReaderKind {
             ReaderKind::Gemma { in_think } => Box::new(Gemma::new(in_think)),
             ReaderKind::Muse => Box::new(Muse::new()),
         }
-    }
-}
-
-/// The marks of a family's thinking in its reply's own text, by the markup its chat template writes: what opens it and what closes it (None: the template has no
-/// thinking). The closing one is what a thinking past its budget is ended with (`sched::Thinking`). Until the one table of tool-call and reasoning parsers has a row
-/// for each family, the rows are here: `<think>` ... `</think>` (Qwen, Nemotron, GLM, DeepSeek), Kimi-K3's think channel, Gemma 4's thought channel, and Muse's
-/// message to itself, which ends as any of its messages does.
-pub fn reasoning_marks(chat: &Chat) -> Option<(&'static str, &'static str)> {
-    if chat.is_xtml() {
-        Some((crate::conv::XTML_THINK, "<|close|>think<|sep|>"))
-    } else if chat.is_gemma() {
-        Some((CH_OPEN, CH_CLOSE))
-    } else if chat.is_muse() {
-        Some(("self<|message|>", "<|eom|>"))
-    } else if chat.mentions("enable_thinking") || chat.mentions("<think>") || chat.mentions("</think>") {
-        Some(("<think>", "</think>"))
-    } else {
-        None
     }
 }
 
@@ -365,7 +343,7 @@ impl Reader for Gemma {
 }
 
 /// Muse's ATEM replies: a reply is messages, each `[<|start|>assistant] to=RECIPIENT<|message|>BODY<|eom|>` (more follows) or `...<|eot|>` (the turn ends): the recipient `self` is the thinking, `user` the answer, any other a tool,
-/// whose body is its `<atem:function_calls>` block. The thinking becomes `<think>` ... `</think>`, the answer is text and a tool's block goes on as it is, for the tool parser (`tools::Format::Atem`); the markup is dropped.
+/// whose body is its `<atem:function_calls>` block. The thinking becomes `<think>` ... `</think>`, the answer is text and a tool's block goes on as it is, for the tool parser (its row, `tools::Row::atem`); the markup is dropped.
 pub struct Muse {
     buf: String,
     /// Reading a message's header (up to `<|message|>`), else its body for this recipient.

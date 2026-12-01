@@ -128,7 +128,7 @@ pub struct Reply {
     pub progress: bool,
 }
 
-/// A reply's thinking as the scheduler follows it: the tokens of the mark that opens it and of the mark that closes it (the family's own: `reader::reasoning_marks`),
+/// A reply's thinking as the scheduler follows it: the tokens of the mark that opens it and of the mark that closes it (the family's own: `tools::Row::reasoning`),
 /// whether the prompt ends inside it, and the most tokens it may be. Past `budget` tokens of thinking the closing mark's tokens stand for the steps' samples, one a
 /// step, and the reply goes on from there to its answer (llama.cpp's `--reasoning-budget`, vLLM's `thinking_token_budget`); a budget of 0 closes a thinking the
 /// moment it is open. With no budget nothing is put in the reply: its thinking is counted alone. `count` is that count, for the request's usage: every token from
