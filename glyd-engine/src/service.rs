@@ -1824,7 +1824,9 @@ impl Server {
         }
         // (the token endpoints under other servers' names are a model's own, as /v1's are: behind the key, and passed to the model the body names)
         let tokens = matches!(path.as_str(), "/tokenize" | "/detokenize" | "/apply-template");
-        let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens;
+        // (the description under other servers' names is a model's, as /v1/glyd/info is)
+        let info = crate::server::INFO_PATHS.contains(&path.as_str());
+        let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
             return error(&mut s, 401, "an API key is needed: Authorization: Bearer KEY");
         }
@@ -1978,7 +1980,7 @@ impl Server {
                     Err((code, why)) => error(&mut s, code, &why),
                 }
             }
-            ("GET", p) if p.starts_with("/v1/") || p == "/props" => {
+            ("GET", p) if p.starts_with("/v1/") || p == "/props" || info => {
                 // (the model-bound reads of the server: its info, its properties, a request's record) go to the model `?model=NAME` names, which is loaded if it is
                 // not (as a request that names it loads it), else to the model in use last, if one is loaded
                 let named = query.split('&').find_map(|kv| kv.strip_prefix("model=")).filter(|m| !m.is_empty()).map(unescape);

@@ -2741,10 +2741,14 @@ impl Default for Times {
 /// `/v1/glyd/tokenize` and `/v1/glyd/detokenize`.
 const TOKEN_PATHS: [&str; 3] = ["/tokenize", "/detokenize", "/apply-template"];
 
+/// `/v1/glyd/info` and the names other servers' clients ask for it by: TGI's `/info`, SGLang's `/model_info`, `/server_info` and their older `/get_model_info`
+/// and `/get_server_info`, and TensorRT-LLM's `/server_info` and `/memory_status`. Each answers what `/v1/glyd/info` answers, behind the key as it is.
+pub(crate) const INFO_PATHS: [&str; 7] = ["/v1/glyd/info", "/info", "/model_info", "/get_model_info", "/server_info", "/get_server_info", "/memory_status"];
+
 /// Whether the key guards `path` where the server has one: everything under `/v1` and `/api/`, the metrics, and the paths outside `/v1` that say what a prompt is or
-/// what the model is (`/props`).
+/// what the model is (`/props`, the description's other names).
 fn guarded(path: &str) -> bool {
-    path.starts_with("/v1") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || TOKEN_PATHS.contains(&path)
+    path.starts_with("/v1") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || TOKEN_PATHS.contains(&path) || INFO_PATHS.contains(&path)
 }
 
 /// Whether `path` asks for a prompt's tokens and runs nothing: the count, the ids and the rendered prompt (`tokenized`).
@@ -2854,7 +2858,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             }
         }
         ("GET", "/v1/glyd/status") if crate::monitor::on() => respond_with(&mut *s, 200, "application/json", &cors, crate::monitor::json(name).as_bytes()),
-        ("GET", "/v1/glyd/info") => match ctx.rt.info.get() {
+        ("GET", p) if INFO_PATHS.contains(&p) => match ctx.rt.info.get() {
             Some(i) => respond_with(&mut *s, 200, "application/json", &cors, info_json(i, &ctx.rt).as_bytes()),
             None => respond_with(&mut *s, 404, "application/json", &cors, error_body("this server has no description (glyd serve gives one)", 404).as_bytes()),
         },
@@ -2952,9 +2956,10 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         (_, "/v1/messages" | "/v1/messages/count_tokens") => {
             respond_with(&mut *s, 405, "application/json", &cors, anthropic::anthropic_body(405, "method not allowed").as_bytes())
         }
-        (_, "/v1/chat/completions") | (_, "/v1/completions") | (_, "/v1/models") | (_, "/v1/responses") | (_, "/v1/glyd/info") => {
+        (_, "/v1/chat/completions") | (_, "/v1/completions") | (_, "/v1/models") | (_, "/v1/responses") => {
             respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
         }
+        (_, p) if INFO_PATHS.contains(&p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
         // (the server's properties as llama.cpp's clients ask for them: the template is the model's thread's to read)
         ("GET", "/props") => {
             if let Err(mut s) = send_job(tx, Job::Http { s, req, chat: false, id }) {
@@ -6936,6 +6941,13 @@ pub(crate) mod tests {
         let addr = listen("127.0.0.1:0", "Qwen/Qwen3.5-9B:linnet", 4096, Some("k".into()), false, tx).unwrap();
         assert_eq!(ask(addr, "GET", "/v1/glyd/info", &[("Host", "x")]).0, 401);
         let info = || json::parse(&ask(addr, "GET", "/v1/glyd/info", &[("Host", "x"), ("Authorization", "Bearer k")]).2).unwrap();
+        // (the other servers' names for it answer the same, behind the same key)
+        for p in INFO_PATHS {
+            assert_eq!(ask(addr, "GET", p, &[("Host", "x")]).0, 401, "{p}");
+            let (st, _, b) = ask(addr, "GET", p, &[("Host", "x"), ("Authorization", "Bearer k")]);
+            assert!(st == 200 && at(&json::parse(&b).unwrap(), &["object"]).as_str() == Some("glyd.info"), "{p}: {st} {b}");
+            assert_eq!(ask(addr, "POST", p, &[("Host", "x"), ("Authorization", "Bearer k"), ("Content-Length", "0")]).0, 405, "{p}");
+        }
         let d = info();
         assert_eq!(
             (at(&d, &["object"]).as_str(), at(&d, &["api"]).as_str(), at(&d, &["model", "id"]).as_str(), at(&d, &["level", "effective"]).as_str()),

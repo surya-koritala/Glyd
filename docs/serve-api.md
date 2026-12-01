@@ -107,7 +107,7 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 
 ## The key and the address checks
 
-- With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names, and `/props`) needs `Authorization: Bearer KEY` (the scheme in any case), else
+- With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names, `/props`, and `/v1/glyd/info`'s other names) needs `Authorization: Bearer KEY` (the scheme in any case), else
   `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready`, `/version` and `/stats` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
 - On this computer's own address (the default, and a loopback `--host`): a Host that is not localhost, 127.0.0.1, [::1], a container's name for this computer (`host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `host.containers.internal`, `host.lima.internal`, `host.minikube.internal`) or a name in `--allowed-hosts` is 421. On every address an Origin that is not the server's own (`http://` and the Host; `https://` too where the server is open to the network, for a proxy that ends TLS) or one in `--allowed-origins` is 403 (a CORS preflight too). A program that sends no Origin (curl, the OpenAI libraries) is answered.
 - Limits: a body of 16 MiB (413), a header block of 64 KiB or 256 headers (431), 50,000 open connections and 8,192 requests in flight (503), the request line and headers within 30 s and the body within 120 s (408), a write to a client that reads nothing 60 s.
@@ -164,6 +164,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /apply-template` | yes | a chat's rendered prompt with its ids: the same answer, for a body with `messages` |
 | `POST /v1/glyd/detokenize`, `/detokenize` | yes | token ids as text |
 | `GET /v1/glyd/info` | yes | what the server is and holds, and how it serves the model: the chat template, the defaults, what the model can do |
+| `GET /info`, `/model_info`, `/get_model_info`, `/server_info`, `/get_server_info`, `/memory_status` | yes | `/v1/glyd/info` under the names TGI's, SGLang's and TensorRT-LLM's clients ask for: the same answer |
 | `GET /props` | yes | the same properties in the shape llama.cpp's clients read (see /v1/glyd/info) |
 | `GET /v1/glyd/requests/ID` | yes | how a request stands |
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
