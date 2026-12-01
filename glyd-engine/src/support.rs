@@ -124,6 +124,12 @@ pub enum Family {
     /// of its experts, which no GPU has run: the row keeps none in the computer's memory. Its drafter (`dfly_*`, `model.dfly_layers.`) and its vision
     /// tower (`vit.`) are left by name. The packer saves no level of it: no save holds an n-gram memory (`pack::walk`).
     Hunyuan,
+    /// LongCat-Flash (`LongcatFlashForCausalLM`, whose configs name no model type: each layer two latent attentions and two gated MLPs, then experts on
+    /// the first MLP's normed input added last, among them experts that are the identity; bf16 as released, its routers fp32): penguin on the dynamic
+    /// route by its description (the latent attention with plain residuals: src/dynamic/glm.rs `stage_plain`, a layer its five blocks), on one GPU or its
+    /// layers cut over several, every expert of a stage on its GPU: the expert cache does not place an identity expert (`moe::MoeLayer::with_cache`). Its
+    /// draft layer (`model.mtp.`) is left by name. Flash-Lite and Flash-Lite-Sparse are not this family: their hashed n-gram embedding has no kind.
+    LongCat,
 }
 
 /// One family's row.
@@ -294,7 +300,7 @@ const HB: &[&str] = &["hummingbird"];
 /// else as released (src/dynamic/experts.rs `pack_into_host`).
 const FP4_PACKS: &[u32] = &[glyd_gpu::pack::FP4R_TAG, glyd_gpu::pack::FP4_TAG];
 
-pub static TABLE: [Support; 16] = [
+pub static TABLE: [Support; 17] = [
     Support {
         family: Family::Qwen3,
         name: "plain dense",
@@ -548,6 +554,22 @@ pub static TABLE: [Support; 16] = [
         saves: None,
         lossy: None,
     },
+    Support {
+        family: Family::LongCat,
+        name: "LongCat-Flash",
+        levels: PENGUIN,
+        hummingbird_packed_only: false,
+        default_ctx: Some(DEFAULT_CTX),
+        max_ctx: None,
+        // (its loader loads a stage of its layers: src/dynamic/glm.rs `stage_plain`, a layer its five blocks, the shortcut's normed input inside it)
+        split_levels: PENGUIN,
+        // (none: the expert cache does not place its identity experts)
+        experts_in_ram_levels: NONE,
+        drafts: false,
+        route: Route { sizing: Sizing::Dynamic, ..ONE_GPU },
+        saves: None,
+        lossy: None,
+    },
 ];
 
 /// The row of `family`.
@@ -663,7 +685,7 @@ pub fn family_in(c: &ModelConfig, name: &str) -> Result<Family, Refusal> {
             format!("{name}: its config.json does not say what kind of model it is"),
             "Run a model whose config.json names its architecture, as google/gemma-4-12B-it's does",
         )),
-        // (a model the description builder reads whose layers hold a part no loader runs, LongCat-Flash's: that part, by its name)
+        // (a model the description builder reads, of no family, whose layers hold a part no loader runs: that part, by its name)
         None if lacks().is_some() => {
             Err(Refusal::unsupported(format!("{name} is a {arch} model whose layers hold {}", lacks().unwrap_or_default()), crate::machine::ANOTHER_MODEL))
         }
@@ -1037,6 +1059,32 @@ mod tests {
         let e = crate::pack::walk(&d, 42, &|n| d.shapes.get(n).cloned(), false, &|_, _| false).map(|_| ()).unwrap_err().msg;
         assert_eq!(e, "88 blocks (88 with roles) over 42 layers");
         assert!(d.desc.blocks.iter().filter(|b| matches!(b.body, crate::runtime::kinds::Body::Ngram(_))).all(|b| b.body.products().is_none()));
+    }
+
+    /// LongCat-Flash (`LongcatFlashForCausalLM`, its release's config, which names no model type) is a family of its own: penguin on the dynamic route, its
+    /// layers cut over GPUs, every expert on them (no expert cache: it does not place an identity expert); opened by the loader of the latent attention on
+    /// plain residuals, a layer its five blocks, its draft layer left by name. Its Lite releases' architectures are no family: their n-gram embedding has
+    /// no description, which is what is said.
+    #[test]
+    fn longcat_runs_on_the_dynamic_route() {
+        let h: Value = json::parse(&fixture("headers/LongCat-Flash-Chat.json")).unwrap();
+        let v = h.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(v, "l").unwrap(), Family::LongCat);
+        let (model, name) = ("meituan-longcat/LongCat-Flash-Chat", "LongCat-Flash-Chat");
+        assert!(check(v, model, name, "penguin").is_ok());
+        for level in ["kestrel", "linnet", "wren", "hummingbird"] {
+            let r = check(v, model, name, level).unwrap_err();
+            assert_eq!(r.what, format!("{name} (LongCat-Flash) runs at the penguin level in this engine, not {level}"), "{r:?}");
+        }
+        let r = row(Family::LongCat);
+        assert_eq!((r.split_levels, r.experts_in_ram_levels, r.route.expert_cache, r.route.sizing), (PENGUIN, NONE, ExpertCache::None, Sizing::Dynamic));
+        assert!(r.saves.is_none() && r.lossy.is_none() && !r.drafts && r.route.across == Across::No);
+        assert_eq!(crate::dynamic::split::family(v), Some("LongCat-Flash"), "opened by the dynamic route from its release's directory");
+        let d = crate::runtime::describe::describe(&serde_json::from_str(v).unwrap()).unwrap();
+        assert!(crate::dynamic::split::loader(&d).is_ok());
+        assert_eq!((crate::dynamic::lower::latent_layer(&d).unwrap(), d.unread.clone()), ((5, Some(1)), vec!["model.mtp.".to_string()]));
+        let lite = v.replace("LongcatFlashForCausalLM", "LongcatFlashNgramForCausalLM");
+        assert!(family(&lite, "l").unwrap_err().what.contains("it has no description of it"));
     }
 
     /// What the one-GPU route's lossy levels read of a row besides the description is the row's (`Lossy`): the rows sized on one GPU have it and no other row;

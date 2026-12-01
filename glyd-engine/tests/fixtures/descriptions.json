@@ -322,10 +322,10 @@
   "headers/LongCat-Flash-Chat.json": {
     "blocks": 140,
     "tensors": 43739,
-    "kinds": "1042f840bd83ec9d",
+    "kinds": "48a58b5c196a0abf",
     "weights": "5b3630cf7677cb1f",
-    "plan": "refused: config.json has no hidden_size, num_hidden_layers or num_attention_heads",
-    "family": "refused: m is a LongcatFlashForCausalLM model whose layers hold experts that are the identity (a chosen one adds its weight times the input), which the executor does not run yet"
+    "plan": "4d1cefa441989604",
+    "family": "LongCat"
   },
   "headers/Mellum2.1-12B-A2.5B-Instruct.json": {
     "blocks": 56,

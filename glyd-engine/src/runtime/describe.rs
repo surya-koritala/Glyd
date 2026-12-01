@@ -1122,7 +1122,8 @@ pub const LONGCAT_NGRAM_NOT_DESCRIBED: &str =
 ///    RMS norm at `rms_norm_eps` (as vLLM and SGLang norm them; transformers' at 1e-6) and scaled by sqrt(hidden / rank) (`Mla::lora_scales`;
 ///    `mla_scale_q_lora` and `mla_scale_kv_lora`, which transformers takes as true whatever they say: false is refused), the rotary on `qk_rope_head_dim`
 ///    channels in interleaved pairs at `rope_theta` (yarn where `rope_scaling` says, the scores' factor times its mscale squared).
-/// The head is its own matrix unless the config ties it; `model.mtp.` (a draft layer) is not read. Flash-Lite and Flash-Lite-Sparse are refused by
+/// Every norm is the release's RMS norm (the normed value cast to bf16, then times the weight: `Rounding::Twice`), and the head's logits are its bf16
+/// product's. The head is its own matrix unless the config ties it; `model.mtp.` (a draft layer) is not read. Flash-Lite and Flash-Lite-Sparse are refused by
 /// the kind they add (`LONGCAT_NGRAM_NOT_DESCRIBED`), as is `num_hidden_layers` (which transformers takes for twice the layers and SGLang for the layers)
 /// and `attention_method` other than MLA.
 fn longcat_flash(c: &ModelConfig) -> Result<Described> {
@@ -1187,7 +1188,8 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
     if top_k == 0 || top_k > ne + nz {
         return err(format!("{mt}: moe_topk = {top_k} of {ne} experts and {nz} identity ones"));
     }
-    let n = Norm::rms(eps);
+    // (the release's RMS norm: the normed value in fp32, cast to bf16, then times the weight, as every one of its norms, the latents' too)
+    let n = Norm { rounding: Rounding::Twice, ..Norm::rms(eps) };
     let mla = Mla {
         heads,
         q_lora: Some(ql),
@@ -1282,7 +1284,8 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: n,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
+        // (its head a bf16 Linear: the logits rounded once)
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::Once, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: Some(r),

@@ -1501,7 +1501,7 @@ fn load_lossy(
         ui.borrow_mut().line(&format!("{} experts of {} a layer are on the GPU, chosen as the router asks for them; {held}.", c.slots, c.experts));
     }
     if let Some(sp) = &plan.spread {
-        let nl = c.num("num_hidden_layers").unwrap_or(0);
+        let nl = c.layers().unwrap_or(0);
         let b: Vec<usize> = std::iter::once(0).chain(sp.cuts.iter().copied()).chain(std::iter::once(nl)).collect();
         let stages: Vec<String> = sp.devices.iter().zip(b.windows(2)).map(|(d, w)| format!("layers {}..{} on GPU {d}", w[0], w[1])).collect();
         ui.borrow_mut().line(&format!("Its layers in stages, one sequence at a time: {}.", stages.join(", ")));
@@ -1933,7 +1933,7 @@ fn load_dynamic(
     crate::plan::sizing::name_pack(a);
     let dir = dynamic_dir(model, &name, family, hb, ui)?;
     let (c, gpus, first, plan) = dynamic_plan(a, &name, family, &dir, hb)?;
-    let nl = c.num("num_hidden_layers").unwrap_or(0);
+    let nl = c.layers().unwrap_or(0);
     let sp = plan.spread.clone().expect("the dynamic route's plan spreads the model");
     let (total, coded, across) = (plan.weights_on_gpu(), sp.coded, sp.across);
     let (cuts, devices) = (sp.cuts.clone(), sp.devices.clone());

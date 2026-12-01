@@ -4647,6 +4647,8 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
         Some(F::FlashNext) => "qwen4x",
         Some(F::Ernie) => "ernie",
         Some(F::Hunyuan) => "hunyuan",
+        // (the latent attention's loader, GLM-5.3's, a layer its five blocks: `glm::load_plain`)
+        Some(F::LongCat) => "longcat",
         None => return err(format!("{}: no family the engine runs", dir.display())),
     })
 }

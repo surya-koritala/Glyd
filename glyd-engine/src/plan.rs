@@ -4197,7 +4197,7 @@ pub mod sizing {
         (lossy.reads)(c, gen).map_err(refuse)?;
         let d = crate::runtime::describe::describe_config(c).map_err(refuse)?;
         let max_pos = c.shared.max_position_embeddings.ok_or_else(|| refuse(crate::ffi::Error("no max_position_embeddings".into())))?;
-        let low = crate::dynamic::split::lowered_described(&d, c.num("num_hidden_layers").unwrap_or(0), max_pos).map_err(refuse)?;
+        let low = crate::dynamic::split::lowered_described(&d, c.layers().unwrap_or(0), max_pos).map_err(refuse)?;
         // (its experts at this level, refused where they are not held at it)
         let mut moe = MoeShape::of(&d, c);
         // (the dense engine holds a described family's experts lossless, every one on the GPU: penguin is a level of theirs where the GPU holds the model)
@@ -4678,7 +4678,7 @@ pub mod sizing {
         pub(crate) fn of(d: &crate::runtime::describe::Described, m: &ModelConfig) -> Option<MoeShape> {
             use crate::runtime::describe::Source;
             use crate::runtime::kinds::{Body, Ffn};
-            let (nl, nb) = (m.num("num_hidden_layers").unwrap_or(0), d.desc.blocks.len().max(1));
+            let (nl, nb) = (m.layers().unwrap_or(0), d.desc.blocks.len().max(1));
             let mut x = MoeShape { moe: vec![false; nl], experts: 0, top_k: 0, inter: 0, width: 0, gated: false, latent: 0, scaled: false, lossless: false };
             let mut seen = false;
             for (b, (blk, roles)) in d.desc.blocks.iter().zip(&d.blocks).enumerate() {
@@ -5616,7 +5616,7 @@ pub mod sizing {
         // (the tables its description reads on the host take none of the GPUs' memory: their bytes are the computer's, the checkpoint's files mapped)
         let (table, tables) = crate::dynamic::tables::off_gpu(table, c);
         let table = &table;
-        let nl = c.num("num_hidden_layers").unwrap_or(0);
+        let nl = c.layers().unwrap_or(0);
         let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, crate::plan::dynamic_room_of(t.free))).collect();
         let hbm = hbm_of(devs);
         // (a hummingbird directory, src/hb_pack.rs: its routed experts are files of their own, which no table of tensors lists)
@@ -9199,6 +9199,49 @@ mod tests {
         let t = super::text(name, &f.shape, &f.machine, &f.plan);
         assert!(t.contains("Plan: penguin (15.9 bits) · split over GPUs 0, 1, 2, 3, 4, 5, 6 · 8192 tokens of context"), "{t}");
         assert!(t.contains("286.2 GiB of weights on the GPU") && t.contains("its tables read by rows (118.0 GiB) from the checkpoint's files"), "{t}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// LongCat-Flash as released (LongCat-Flash-Chat, its recorded header: bf16, its routers fp32; its config names no model type and counts its layers
+    /// as `num_layers`, each five blocks), planned as `fit` plans it from its files' headers: the files hold 1,124.0 GB, of which the draft layer
+    /// (`model.mtp.`) is 2.4 GB, and the text model 1,121.3 GB of bf16, 560.7B parameters of which a token reads 32.2B. Its keys and values a token are
+    /// its description's, two latent attentions a layer: 56 rings of 576 values. Penguin, its only level, needs about 752.7 GiB of GPU memory: no
+    /// machine of the presets holds it (eight H100s have 632.0 GiB free), and the row keeps no expert in the computer's memory (the expert cache does not
+    /// place its identity experts), so `fit` plans none and says so.
+    #[test]
+    fn longcat_as_released_is_sized_from_its_header() {
+        let name = "LongCat-Flash-Chat";
+        let (text, table) = recorded_release(name);
+        let c = mc(&text);
+        assert_eq!((crate::support::family(&text, name).unwrap(), c.layers(), c.num("num_hidden_layers")), (crate::support::Family::LongCat, Some(28), None));
+        assert!(table.rows.iter().all(|r| matches!(r.dtype.as_str(), "BF16" | "F32")), "bf16 as released, its routers fp32");
+        let files: u64 = table.rows.iter().map(|r| r.bytes).sum();
+        let draft: u64 = table.rows.iter().filter(|r| r.name.starts_with("model.mtp.")).map(|r| r.bytes).sum();
+        let d = crate::runtime::describe::describe_config(&c).unwrap();
+        assert_eq!((files, draft, text_bf16(&d)), (1_123_990_044_672, 2_395_799_552, 1_121_329_960_960));
+        // (its sequences' rings: the description's, a latent attention's each, twice a layer)
+        let low = crate::dynamic::split::lowered_of(&c, 8192).unwrap();
+        assert_eq!((low.layers.len(), low.rings.len()), (28, 56));
+        assert!(low.rings.iter().all(|r| r.token_bytes() == 576 * 2 && r.window == 0), "{:?}", low.rings);
+        let sh = Shape::from_config(&text).unwrap();
+        assert_eq!((sh.layers, sh.experts, sh.topk, sh.moe_layers), (28, 512, 12, 28));
+        let dir = model_dir("longcat-release", name, &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        for (machine, gpus, free) in [("rtx4090", "1 GPU", "23.0"), ("a100-80g", "1 GPU", "79.0"), ("h100", "1 GPU", "79.0"), ("8xh100", "8 GPUs", "632.0")] {
+            let f = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap();
+            let plan = &f.plan;
+            assert!(
+                plan.chosen.as_ref().is_none_or(|c| c.load.is_none()) && plan.options.len() == 1 && plan.options[0].level == "penguin",
+                "{machine}: {plan:?}"
+            );
+            let want = format!("{name} needs about 752.7 GiB of GPU memory at penguin, and the {gpus} here have {free} GiB free");
+            assert_eq!(plan.options[0].why.as_deref(), Some(want.as_str()), "{machine}");
+            let t = super::text(name, &f.shape, &f.machine, &f.plan);
+            assert!(
+                t.contains("LongcatFlashForCausalLM (MoE, 560.7B parameters, 32.2B active; up to 131072 tokens of context)") && t.contains("Plan: none fits"),
+                "{t}"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

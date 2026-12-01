@@ -1024,9 +1024,16 @@ pub const ERNIE_RUNS: &[&str] = &[
 ];
 
 /// The parts the lowering of the latent attention on plain residuals runs beside ERNIE's (`lower::latent_moe`): a block's gated RMS norm (`Op::NormGate`,
-/// A.X-K2's) and a latent attention's indexer's rotary in halves (`MlaOp::of_halves`, DeepSeek-V3.2's indexer as A.X-K2 has it). `not_run` refuses them
-/// for the other lowerings.
-pub const PLAIN_RUNS: &[&str] = &[crate::runtime::kinds::NormKind::GATED_NOT_RUN, crate::runtime::kinds::Indexer::ROPE_STYLE_NOT_RUN];
+/// A.X-K2's), a latent attention's indexer's rotary in halves (`MlaOp::of_halves`, DeepSeek-V3.2's indexer as A.X-K2 has it), and LongCat-Flash's
+/// experts that are the identity (`moe::Router::zero`), experts on an earlier block's normed input (`lower::SHORTCUT`) and latents scaled after their norms
+/// (`SmallForm::Scaled`). `not_run` refuses them for the other lowerings.
+pub const PLAIN_RUNS: &[&str] = &[
+    crate::runtime::kinds::NormKind::GATED_NOT_RUN,
+    crate::runtime::kinds::Indexer::ROPE_STYLE_NOT_RUN,
+    crate::runtime::kinds::Moe::ZERO_NOT_RUN,
+    crate::runtime::kinds::Moe::INPUT_OF_NOT_RUN,
+    crate::runtime::kinds::Mla::LORA_SCALES_NOT_RUN,
+];
 
 /// `not_run` for a lowering that runs the parts `own` names (`ERNIE_RUNS`): the first other part of `d` no lowering runs. A part of a kind the lowering takes
 /// in a form it does not (a latent attention's gate from its query latent, where the lowering gates the compressed attention's) is its own refusal there.
@@ -1154,17 +1161,23 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     if blocks().any(|b| matches!(&b.body, Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.experts_from.is_some())) {
         return Some(crate::runtime::kinds::Moe::BANK_NOT_RUN);
     }
-    // (LongCat-Flash's: experts that are the identity, experts that read an earlier block's normed input, and latents scaled after their norms: no lowering
-    // runs them)
+    // (LongCat-Flash's: experts that are the identity, experts that read an earlier block's normed input, and latents scaled after their norms: the
+    // lowering of the latent attention on plain residuals runs them (`PLAIN_RUNS`), no other)
     let moe = |f: &dyn Fn(&crate::runtime::kinds::Moe) -> bool| blocks().any(|b| matches!(&b.body, Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if f(m)));
     if moe(&|m| m.zero_experts > 0) {
-        return Some(crate::runtime::kinds::Moe::ZERO_NOT_RUN);
+        if let Some(p) = open(crate::runtime::kinds::Moe::ZERO_NOT_RUN) {
+            return Some(p);
+        }
     }
     if moe(&|m| m.input_of.is_some()) {
-        return Some(crate::runtime::kinds::Moe::INPUT_OF_NOT_RUN);
+        if let Some(p) = open(crate::runtime::kinds::Moe::INPUT_OF_NOT_RUN) {
+            return Some(p);
+        }
     }
     if mixer(&|m| matches!(m, Mixer::Mla(x) if x.lora_scales.is_some())) {
-        return Some(crate::runtime::kinds::Mla::LORA_SCALES_NOT_RUN);
+        if let Some(p) = open(crate::runtime::kinds::Mla::LORA_SCALES_NOT_RUN) {
+            return Some(p);
+        }
     }
     // (a part's output times one plus a scale a channel before its add, the same family's `layer_scale`: a block's norm after it that is no norm)
     let scale = |n: &crate::runtime::kinds::Norm| n.kind == crate::runtime::kinds::NormKind::Identity && n.weight != crate::runtime::kinds::NormWeight::None;
@@ -1325,7 +1338,7 @@ pub fn loader(d: &crate::runtime::describe::Described) -> Result<Loader> {
 /// config alone: the rings and states its sequences take on the executor, which a plan counts before a file is here (src/plan.rs `sizing::size_dynamic_row`).
 /// The end tokens and the checkpoint's dtypes are not read (none of them changes a ring or a state).
 pub fn lowered_of(c: &crate::runtime::config::ModelConfig, max_pos: usize) -> Result<ModelDesc> {
-    lowered_described(&crate::runtime::describe::describe_config(c)?, c.num("num_hidden_layers").unwrap_or(0), max_pos)
+    lowered_described(&crate::runtime::describe::describe_config(c)?, c.layers().unwrap_or(0), max_pos)
 }
 
 /// `lowered_of` of the description `d` of a model of `nl` layers, and of the kinds whose loader is the one-GPU route's alone: attention whose layers each end in a
@@ -1357,7 +1370,11 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
         Lowering::GatedResidual => lower::muse(d, Vec::new(), max_pos, &st),
         Lowering::GatedStreams => lower::qwen4x(d, Vec::new(), max_pos),
         Lowering::GatedDelta => lower::qwen35(d, Vec::new(), max_pos, &st),
-        Lowering::LatentPlain => lower::latent_moe(d, Vec::new(), max_pos, &st),
+        // (its layers the description's: a mixer and a feed-forward each, or LongCat-Flash's five blocks, whose config counts them under a name of its own)
+        Lowering::LatentPlain => {
+            let (per, _) = lower::latent_layer(d)?;
+            lower::latent_moe(d, Vec::new(), max_pos, &Stage::whole(d.desc.blocks.len() / per))
+        }
         Lowering::LatentStreams => lower::latent_streams(d, Vec::new(), max_pos, &st),
     }
 }
