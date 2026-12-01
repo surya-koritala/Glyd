@@ -3078,7 +3078,12 @@ pub(crate) fn abort_of(body: &[u8]) -> std::result::Result<Option<Vec<String>>, 
 /// as a reply has it, or as the request's `request_id` gave it). No `rid`, or `abort_all: true`, asks every request to end: a request that manages the server,
 /// held as `glyd stop` is (`service::manage_check`). 200 with how many were asked, whether or not one had the id, as SGLang's is.
 fn abort_request(s: &mut dyn Conn, req: &Req, ctx: &Ctx) {
-    let n = match abort_of(&req.body) {
+    // (the body as it inflates, where it came compressed; the secret's MAC is over the bytes as they came)
+    let body = match body_of(req) {
+        Ok(b) => b,
+        Err((code, why)) => return respond_with(s, code, "application/json", &req.cors, error_body(&why, code).as_bytes()),
+    };
+    let n = match abort_of(&body) {
         Err(why) => return respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
         Ok(None) => {
             if let Err(why) = crate::service::manage_check(req.peer, ctx.port, "POST", "/abort_request", &req.body, req.control.as_deref()) {
@@ -3618,7 +3623,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     }
     // SageMaker's one route: answered as the route its body stands for (a chat or a plain completion), from here on that route's request
     if req.method == "POST" && path == "/invocations" {
-        match invocation_route(&req.body) {
+        // (the body as it inflates, where it came compressed: `body_of`)
+        match body_of(&req).and_then(|b| invocation_route(&b)) {
             Ok(p) => {
                 path = p.to_string();
                 req.path = p.to_string();
@@ -4434,10 +4440,12 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
                 Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
                 Some("/health_generate") => health_generate(&sh, &tx, s, &req),
-                Some(p @ ("/parse_function_call" | "/separate_reasoning")) => match read_text(&sh, &req.body, p == "/parse_function_call") {
-                    Ok(b) => respond_with(s, 200, "application/json", &req.cors, b.as_bytes()),
-                    Err(why) => respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
-                },
+                Some(p @ ("/parse_function_call" | "/separate_reasoning")) => {
+                    match body_of(&req).map_err(|e| e.1).and_then(|b| read_text(&sh, &b, p == "/parse_function_call")) {
+                        Ok(b) => respond_with(s, 200, "application/json", &req.cors, b.as_bytes()),
+                        Err(why) => respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
+                    }
+                }
                 _ => handle_completion(&sh, &tx, s, &req, chat, id),
             })
         }),
@@ -5213,6 +5221,8 @@ pub(crate) mod tests {
             plain
         );
         assert_eq!(text(post("/v1/chat/completions", "Content-Encoding: deflate\r\n", &packed(chat, false))), plain);
+        // (SageMaker's /invocations routes by the body it inflates to)
+        assert_eq!(text(post("/invocations", "Content-Encoding: gzip\r\n", &packed(chat, true))), plain);
         // (`curl -d` with no header says a form of its body: read as JSON all the same)
         assert_eq!(text(post("/v1/chat/completions", "Content-Type: application/x-www-form-urlencoded\r\n", chat)), plain);
         for (headers, body, code, said) in [
@@ -8488,17 +8498,24 @@ pub(crate) mod tests {
         assert_eq!(abort(r#"{"rid":"o-3"}"#, None), "{\"aborted\":1}");
         assert_eq!(how("ollama-o-3").as_deref(), Some("cancelled"));
         assert_eq!(run.join().unwrap().0, 200);
-        let run = std::thread::spawn(move || call(addr, "/v1/messages", r#"{"max_tokens":400,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#));
-        let running = (0..500).any(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            let (_, _, b) = ask(addr, "GET", "/v1/glyd/info", &[("Host", "x")]);
-            at(&json::parse(&b).unwrap(), &["requests", "running"]).as_u64() == Some(1)
-        });
+        // (a Messages stream, its id read from its message_start)
+        let body = r#"{"max_tokens":400,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(format!("POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        let mut r = BufReader::new(c);
+        let (mut line, mut mid) = (String::new(), None);
+        while mid.is_none() && r.read_line(&mut line).unwrap() > 0 {
+            mid = line.trim().strip_prefix("data: ").and_then(|d| json::parse(d).ok()).and_then(|v| v.get("message")?.get("id")?.as_str().map(str::to_string));
+            line.clear();
+        }
+        let mid = mid.expect("a message_start");
+        assert_eq!(state(&mid).map(|s| at(&s, &["state"]).as_str().map(str::to_string)), Some(Some("running".to_string())));
         let all = r#"{"abort_all":true}"#;
-        assert!(running);
         assert_eq!(abort(all, Some(&mac("/abort_request", all))), "{\"aborted\":1}");
-        let (st, body) = run.join().unwrap();
-        assert!(st == 200 && body.contains("message_stop"), "{body}");
+        assert_eq!(how(&mid).as_deref(), Some("cancelled"));
+        let mut rest = String::new();
+        r.read_to_string(&mut rest).unwrap();
+        assert!(rest.contains("message_stop"), "{rest}");
     }
 
     /// SGLang's `/abort_request`: an id (as the reply has it, or as `request_id` gave it) ends that request, as a cancel does, and an id no request has is 200 with
