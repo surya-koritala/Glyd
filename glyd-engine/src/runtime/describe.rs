@@ -83,6 +83,9 @@ pub struct Described {
     pub mtp: Vec<(Vec<Vec<(String, Source)>>, Vec<(String, Source)>)>,
     /// The vision tower's roles (`desc.vision`), where the description reads one.
     pub vision: Option<VisionRoles>,
+    /// Looped depth (`kinds::Looped`): the run of `desc.blocks` (and of `blocks`, their roles) that runs more than once over the same tensors, where the
+    /// model has one. The blocks and the weight map name each block once; `order` is what runs.
+    pub looped: Option<crate::runtime::kinds::Looped>,
 }
 
 /// A vision tower's roles (`kinds::VisionDesc`): its own (`names::part::VISION`: the patch product, the position table, the merger), then each block's
@@ -108,6 +111,22 @@ impl VisionRoles {
 }
 
 impl Described {
+    /// The description's blocks in the order they run, each with its pass: block i once where the model has no loop, else `kinds::Looped::order`.
+    pub fn order(&self) -> Vec<(usize, usize)> {
+        let n = self.desc.blocks.len();
+        self.looped.map_or_else(|| (0..n).map(|i| (i, 0)).collect(), |l| l.order(n))
+    }
+
+    /// The layers whose weights the description names, of a model the executor runs as `run` layers: `run` itself where the model has no loop, else
+    /// the layers once, however many passes run them (a save's layers, and a plan's: `pack::walk`).
+    pub fn named_layers(&self, run: usize) -> usize {
+        let n = self.desc.blocks.len();
+        match self.looped {
+            Some(l) if l.run(n) > 0 => run * n / l.run(n),
+            _ => run,
+        }
+    }
+
     /// Every checkpoint tensor the description reads.
     pub fn names(&self) -> BTreeSet<String> {
         let mut s: BTreeSet<String> = [self.embed.clone(), self.final_norm.clone()].into_iter().chain(self.head.clone()).collect();
@@ -692,6 +711,7 @@ fn finish(k: &Keys, desc: ModelDesc, cv: &Convention, prefix: &str, blocks: Vec<
         unread: cv.unread(),
         mtp: Vec::new(),
         vision: None,
+        looped: None,
     })
 }
 

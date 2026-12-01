@@ -1395,7 +1395,9 @@ fn fixture_configs() -> Vec<(String, serde_json::Value)> {
 fn digests(d: &super::describe::Described) -> (String, String) {
     use sha2::{Digest, Sha256};
     let h = |s: String| Sha256::digest(s.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect::<String>();
-    (h(format!("{:?} {}", d.desc, d.mtp_layers)), h(format!("{:?}", (&d.embed, &d.final_norm, &d.head, &d.blocks, &d.extra, &d.scales, &d.shapes))))
+    // (looped depth is said where a description has it: the others' digests are of the text they were)
+    let looped = d.looped.map_or(String::new(), |l| format!(" {l:?}"));
+    (h(format!("{:?} {}{looped}", d.desc, d.mtp_layers)), h(format!("{:?}", (&d.embed, &d.final_norm, &d.head, &d.blocks, &d.extra, &d.scales, &d.shapes))))
 }
 
 /// Each fixture config's description, from its config.json alone, is the one recorded in tests/fixtures/descriptions.json (its blocks, its tensors and the
