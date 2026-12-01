@@ -543,7 +543,7 @@ fn pass(
     let (d, layers, n) = (m.desc.hidden, dy.big.d.layers.len(), tok.len());
     let (first, per) = (starts[l], starts[l + 1] - starts[l]);
     let runs_l = runs(&dy.big.d.layers[l]);
-    // (the residual: mHC's streams where the model has them, else X; the depth mix's completed groups in Blk)
+    // (the residual: mHC's streams where the model has them, else X; the depth mix's completed groups in Blk, or a value residual's source)
     let state = dy.kc_state();
     let sw = dy.kc_width(state);
     if x0.len() != n * sw {
@@ -552,7 +552,15 @@ fn pass(
     let depth = matches!(m.layers[first].block.residual, Residual::DepthMix(_));
     let (bw, nb) = (dy.kc_width(Slot::Blk), m.layers[..first].iter().filter(|b| matches!(b.block.residual, Residual::DepthMix(dm) if dm.starts)).count());
     let mut rows: Vec<Row> = Vec::with_capacity(n);
-    let blk = if bw > 0 {
+    // (a model with a value residual holds each row's value source there, the reference's of the row's token: `RefModel::value_source`)
+    let v_res = m.layers.iter().any(crate::runtime::reference::RefLayer::v_res);
+    let blk = if bw > 0 && v_res {
+        let mut b = vec![0f32; n * bw];
+        for t in 0..n {
+            b[t * bw..][..d].copy_from_slice(&m.value_source(tok[t])?);
+        }
+        b
+    } else if bw > 0 {
         let mut b = vec![0f32; n * bw];
         for t in 0..n {
             b[t * bw..][..nb * d].copy_from_slice(&rng.v(nb * d));
@@ -972,7 +980,8 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
     if prompt + steps + 1 > o.ctx || prompt > o.chunk {
         return err(format!("a prompt of {prompt} and {steps} steps: a chunk of {} and a cache of {}", o.chunk, o.ctx));
     }
-    if chain && (dy.kc_width(Slot::S) > 0 || dy.kc_width(Slot::Blk) > 0) {
+    // (Blk is the depth mix's completed groups, or a value residual's source, which every pass puts anew from its tokens)
+    if chain && (dy.kc_width(Slot::S) > 0 || (dy.kc_width(Slot::Blk) > 0 && !m.layers.iter().any(crate::runtime::reference::RefLayer::v_res))) {
         return err(format!("{id}: --chain takes a model of one residual stream"));
     }
     // (--sequence: the reference alone, a second copy, and the sequence's tokens)
@@ -1102,7 +1111,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 40] = [
+    const ALL: [&str; 41] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1119,6 +1128,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "north",
         "kolibri",
         "apertus",
+        "ricursive",
         "beam",
         "mimo",
         "mimo-released",

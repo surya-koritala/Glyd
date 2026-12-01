@@ -321,6 +321,22 @@ impl AttnOp {
         })
     }
 
+    /// The operation whose projection's rows hold the values last, after an own gate's rows: queries, keys, the gate, values (`of` lays the values before
+    /// the gate). A value residual's attention (`kinds::Attn::v_res`): its queries, keys and gate are one product's rows, of the block's input, and its
+    /// values another's, of the blend, laid after them (`dynamic::lower::dense`). The values a product of their own, one shard, the gate a value a channel
+    /// or none.
+    pub fn values_last(mut self) -> Result<AttnOp> {
+        let Some(v) = self.v_off.filter(|_| self.shards == 1 && self.gate.is_none_or(|g| !g.head && g.step == self.d && g.off >= self.k_off)) else {
+            return err("values laid after the gate's rows: an attention of values of their own, one shard, an own gate of a value a channel or none");
+        };
+        let values = self.nk * self.dv;
+        if let Some(g) = self.gate.as_mut() {
+            g.off = v;
+        }
+        self.v_off = Some(self.stride - values);
+        Ok(self)
+    }
+
     /// The operation of a sparse attention whose indexer keeps blocks by their best key, a choice a key-value head (`a` with an `IndexForm::Max` indexer), over
     /// the masks the indexer's pick before it makes (`kept`); the rest as `of`. An index head a key-value head, over the whole context: a window, sinks and
     /// another indexer are not this operation's.
@@ -1422,6 +1438,7 @@ mod tests {
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         }
     }
 

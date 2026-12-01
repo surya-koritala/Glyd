@@ -157,7 +157,32 @@ pub fn step(a: &Attn, p: &Params, c: &mut KvCache, h: &[f32], pos: u32) -> Resul
 /// `step`, and for an attention that shares another block's keys and values (`Attn::kv_from`) its queries over that block's cache `store`
 /// (the entries at positions up to `pos`, in its window); such an attention adds nothing to a cache.
 pub fn step_with(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache>, h: &[f32], pos: u32) -> Result<Vec<f32>> {
+    step_valued(a, p, c, store, h, None, pos)
+}
+
+/// The input of the values' product of an attention with a value residual (`Attn::v_res`): the blend x0 + s (h - x0) of the block's normed input `h`
+/// and the model's value source `x0`, s the sigmoid of the layer's number `lambda`. `round`: s rounded to bf16 and each blended value once (a bf16
+/// weight, the blend computed in f32 and rounded, as the executor's is).
+pub fn value_input(h: &[f32], x0: &[f32], lambda: f32, round: bool) -> Vec<f32> {
+    let r = |v: f32| if round { bf16(v) } else { v };
+    let s = r(super::sigmoid(lambda));
+    h.iter().zip(x0).map(|(&h, &x)| r(x + s * (h - x))).collect()
+}
+
+/// `step_with`, with the token's value source `x0` (the model's: its embedding as the first block's norm reads it) where the attention has a value
+/// residual (`Attn::v_res`), which reads it and nothing else does.
+pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache>, h: &[f32], x0: Option<&[f32]>, pos: u32) -> Result<Vec<f32>> {
     let (nh, nk, hd, vd) = (a.heads, a.kv_heads, a.head_dim, a.v_head_dim);
+    if a.v_res && (a.k_eq_v || store.is_some() || x0.is_none_or(|x| x.len() != h.len())) {
+        return err(format!(
+            "attention: a value residual with a value source of {:?} values for an input of {}, the keys as the values {} or another block's values {}: it \
+             blends the input of a values' product of its own with the model's value source (`RefModel::body`)",
+            x0.map(<[f32]>::len),
+            h.len(),
+            a.k_eq_v,
+            store.is_some()
+        ));
+    }
     if a.kv_from.is_some() != store.is_some() || (store.is_some() && a.indexer.is_some()) {
         return err(format!("attention: keys and values from block {:?}, a cache of its own {}", a.kv_from, store.is_none()));
     }
@@ -207,7 +232,12 @@ pub fn step_with(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache>,
         return err(format!("attention: an output gate of {} values for {nh} heads of {vd} ({:?})", g.len(), a.gate.map(|g| g.from)));
     }
     let raw_k = if store.is_some() { vec![0.0; nk * hd] } else { prod("k")? };
-    let mut v = if a.k_eq_v || store.is_some() { raw_k.clone() } else { prod("v")? };
+    let mut v = match x0.filter(|_| a.v_res) {
+        // (the value residual: the values' product of the blend of the block's input and the value source)
+        Some(x0) => p.prod("v", &value_input(h, x0, p.vec("v_res")?[0], a.rounding != F32))?.into_iter().map(r16).collect(),
+        None if a.k_eq_v || store.is_some() => raw_k.clone(),
+        None => prod("v")?,
+    };
     let mut k = raw_k;
     if q.len() != nh * hd || k.len() != nk * hd || v.len() != nk * vd {
         return err(format!("attention: products of {}, {} and {} values for {nh} x {hd}, {nk} x {hd}, {nk} x {vd}", q.len(), k.len(), v.len()));
@@ -430,6 +460,7 @@ mod tests {
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let mut p = Params::new();
         let bfv = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<_>>();
@@ -445,6 +476,53 @@ mod tests {
         let mut c = KvCache::default();
         let x = fill("attn.input", tokens * hidden, -1.0, 1.0);
         (0..tokens).flat_map(|t| step(a, p, &mut c, &x[t * hidden..][..hidden], t as u32).unwrap()).collect()
+    }
+
+    /// A value residual by hand. The first token attends to itself alone, so each head's output is its key-value head's values: the output is `o` of
+    /// the values' product of x0 + s (h - x0), s the sigmoid of the layer's number, repeated a query head. A number far above 0 leaves the block's input
+    /// (the attention without the residual), one far below it the value source alone, whatever the input. Rounded, s and the blend are bf16's. The
+    /// queries, the keys and the later tokens' scores read the input as they did: a second token's output moves with the first's value source only
+    /// through the values it cached. Without its source, or beside another block's values, it is refused.
+    #[test]
+    fn a_value_residual_by_hand() {
+        let (nh, nk, hd, hidden) = (4, 2, 8, 16);
+        let (plain, mut p) = layer(nh, nk, hd, hidden);
+        let plain = Attn { v_norm: None, ..plain };
+        let a = Attn { v_res: true, ..plain.clone() };
+        let (h, x0) = (fill("vres.h", 2 * hidden, -1.0, 1.0), fill("vres.x0", 2 * hidden, -2.0, 2.0));
+        let first = |a: &Attn, p: &Params, x0: Option<&[f32]>| step_valued(a, p, &mut KvCache::default(), None, &h[..hidden], x0, 0).unwrap();
+        for lambda in [-0.7f32, 0.0, 1.3] {
+            p.put("v_res", &[1], vec![lambda]);
+            let s = 1.0 / (1.0 + (-lambda).lexp());
+            let blend: Vec<f32> = h[..hidden].iter().zip(&x0[..hidden]).map(|(&h, &x)| x + s * (h - x)).collect();
+            assert_eq!(value_input(&h[..hidden], &x0[..hidden], lambda, false), blend);
+            let v = p.prod("v", &blend).unwrap();
+            let heads: Vec<f32> = (0..nh).flat_map(|q| v[(q / (nh / nk)) * hd..][..hd].to_vec()).collect();
+            assert_eq!(first(&a, &p, Some(&x0[..hidden])), p.prod("o", &heads).unwrap(), "lambda {lambda}");
+            // (rounded: a bf16 weight, a bf16 blend)
+            let r = value_input(&h[..hidden], &x0[..hidden], lambda, true);
+            assert!(r.iter().zip(&blend).all(|(&r, &b)| r == bf16(r) && (r - b).abs() <= 2e-2 * b.abs().max(1.0)), "lambda {lambda}");
+        }
+        p.put("v_res", &[1], vec![40.0]);
+        assert!(rel(&first(&a, &p, Some(&x0[..hidden])), &first(&plain, &p, None)) < 1e-5);
+        p.put("v_res", &[1], vec![-40.0]);
+        let other = fill("vres.other", hidden, -1.0, 1.0);
+        let source_alone = step_valued(&a, &p, &mut KvCache::default(), None, &other, Some(&x0[..hidden]), 0).unwrap();
+        assert!(rel(&source_alone, &first(&a, &p, Some(&x0[..hidden]))) < 1e-5);
+        // (two tokens: the second's keys and scores are the plain attention's, its values its own blend and the first's cached one)
+        p.put("v_res", &[1], vec![0.4]);
+        let (mut c, mut cp) = (KvCache::default(), KvCache::default());
+        for t in 0..2 {
+            step_valued(&a, &p, &mut c, None, &h[t * hidden..][..hidden], Some(&x0[t * hidden..][..hidden]), t as u32).unwrap();
+            step(&plain, &p, &mut cp, &h[t * hidden..][..hidden], t as u32).unwrap();
+        }
+        assert_eq!(c.k, cp.k);
+        assert_ne!(c.v, cp.v);
+        assert_eq!(c.v[1], p.prod("v", &value_input(&h[hidden..], &x0[hidden..], 0.4, false)).unwrap());
+        // (refused: no source, a source of another width, the keys as the values)
+        assert!(step(&a, &p, &mut KvCache::default(), &h[..hidden], 0).is_err());
+        assert!(step_valued(&a, &p, &mut KvCache::default(), None, &h[..hidden], Some(&x0[..3]), 0).is_err());
+        assert!(step_valued(&Attn { k_eq_v: true, ..a.clone() }, &p, &mut KvCache::default(), None, &h[..hidden], Some(&x0[..hidden]), 0).is_err());
     }
 
     /// The rounding points move the output by what bf16 explains and no more (about one bf16 place of the output's scale, at heads of 128,

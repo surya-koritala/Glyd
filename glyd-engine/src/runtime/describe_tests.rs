@@ -5907,6 +5907,85 @@ fn kolibri1_describes_its_release() {
     assert_eq!(d.blocks[1].iter().find(|(r, _)| r == "choice_bias").map(|(_, s)| s.names()), Some(vec!["model.layers.0.moe.router.expert_bias".to_string()]));
 }
 
+/// Ripple as released (Ricursive's, its recorded header): 80 layers of 5,120, each an attention and a gated MLP of 40,960 between two norms; the attention
+/// 80 query heads over 8 of 128, twice the hidden width, with normed queries and keys, an output gate of its own product and a value residual; its sliding
+/// layers (four of every five) windowed to 1,024 positions with the plain rotary and every fifth over the whole context with no positions; the MLP's gate
+/// and up held to 20; the embedding times 71.5, the bf16 of the config's 71.554. Every tensor of the checkpoint is read at its shape.
+#[test]
+fn ricursive_describes_its_release() {
+    use super::kinds::{Act, Body, Clamp, Ffn, GateFrom, Mixer, Mlp, Norm, OutGate, Rope};
+    let h = fixture("headers/Ripple-65B-Preview.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.desc.embed.scale), (160, false, 5120, 100_352, 71.5));
+    let n = Norm::rms(1e-6);
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        assert!(b.norm_in == n && b.norm_out == Some(n) && b.residual == super::kinds::Residual::Add, "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => {
+                let sliding = (i / 2) % 5 != 4;
+                assert_eq!((a.heads, a.kv_heads, a.head_dim, a.v_head_dim, a.window, a.v_res), (80, 8, 128, 128, sliding.then_some(1024), true), "block {i}");
+                assert_eq!((a.q_norm, a.k_norm, a.rope.clone()), (Some(n), Some(n), sliding.then(|| Rope::plain(10_000.0, 128))), "block {i}");
+                assert_eq!(a.gate, Some(OutGate { act: Act::Sigmoid, from: GateFrom::Own, norm: None }), "block {i}");
+            }
+            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(*m, Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(Clamp::Gate(20.0)) }, "block {i}"),
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.names().len(), have.len()), (1203, 1203));
+    assert_eq!(d.blocks[0].iter().find(|(r, _)| r == "v_res").map(|(_, s)| s.names()), Some(vec!["model.layers.0.self_attn.value_res_lambda".to_string()]));
+}
+
+/// The Ricursive builder reads a config as the release's class does: unsaid, layer i is full where i mod 5 is 4, the window 1,024, the output gated,
+/// no value residual, no limit, no scale; a null window leaves the sliding layers every position and their rotary; a limit of 0 is none; without the
+/// gate or the value residual their tensors are not read. What it does not take is refused in words that name it.
+#[test]
+fn ricursive_reads_its_config_as_the_class_does() {
+    use super::kinds::{Body, Ffn, Mixer};
+    let tiny = |keys: serde_json::Value| {
+        let mut c = serde_json::json!({"architectures": ["RicursiveForCausalLM"], "model_type": "ricursive", "hidden_size": 256, "num_hidden_layers": 10,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 128, "vocab_size": 64, "intermediate_size": 512});
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        c
+    };
+    let attn = |d: &super::describe::Described| -> Vec<(Option<usize>, bool, bool, bool)> {
+        let of = |b: &super::kinds::Block| match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => Some((a.window, a.rope.is_some(), a.gate.is_some(), a.v_res)),
+            _ => None,
+        };
+        d.desc.blocks.iter().filter_map(of).collect()
+    };
+    let d = describe(&tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    let want: Vec<_> = (0..10).map(|l| if l % 5 == 4 { (None, false, true, false) } else { (Some(1024), true, true, false) }).collect();
+    assert_eq!(attn(&d), want);
+    assert!(matches!(&d.desc.blocks[1].body, Body::Ffn(Ffn::Mlp(m)) if m.clamp.is_none()) && d.desc.embed.scale == 1.0);
+    assert!(d.names().iter().all(|n| !n.ends_with("value_res_lambda")) && d.names().iter().any(|n| n.ends_with("g_proj.weight")));
+    let other = describe(&tiny(serde_json::json!({"sliding_window": null, "use_gated_attention": false, "use_valres": true, "ffn_clamp_threshold": 0,
+        "embed_scale": 16.0, "is_hybrid_swa": true, "hybrid_layer_pattern": [1, 1, 1, 1, 0, 1, 1, 1, 1, 0], "gate_full_precision": false})))
+    .unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(attn(&other), (0..10).map(|l| (None, l % 5 != 4, false, true)).collect::<Vec<_>>());
+    assert!(matches!(&other.desc.blocks[1].body, Body::Ffn(Ffn::Mlp(m)) if m.clamp.is_none()) && other.desc.embed.scale == 16.0);
+    assert!(other.names().iter().all(|n| !n.ends_with("g_proj.weight")) && other.names().iter().any(|n| n.ends_with("value_res_lambda")));
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(tiny(serde_json::json!({"hidden_act": "gelu"})), "hidden_act");
+    refused(tiny(serde_json::json!({"ffn_clamp_threshold": -1.0})), "is not a limit");
+    refused(tiny(serde_json::json!({"embed_scale": 0.0})), "is not a factor");
+    refused(tiny(serde_json::json!({"hybrid_layer_pattern": [1, 1, 1, 1, 1, 1, 1, 1, 1, 0]})), "does not agree with layer_types");
+    refused(tiny(serde_json::json!({"layer_types": vec!["full_attention"; 9]})), "layer_types has 9 entries");
+    refused(tiny(serde_json::json!({"num_key_value_heads": 3})), "not whole heads a key head");
+    refused(tiny(serde_json::json!({"zz_new": 1})), "zz_new");
+}
+
 /// The Kolibri-1 builder reads a config as transformers' class does: unsaid, layer i is full where i + 1 is a multiple of 5, the window 513, the choice not
 /// renormalised; a null window leaves every layer over the whole context with the rotary; what it does not take is refused in words that name it.
 #[test]
