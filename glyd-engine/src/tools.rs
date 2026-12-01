@@ -1,54 +1,277 @@
-//! Tool calls as vLLM serves them, in the format of the model's chat template (Qwen3's `<tool_call>{json}</tool_call>`, its `hermes` parser, or the XML of Qwen3.5 and Nemotron 3, its `qwen3_coder` parser): a request's `tools` and `tool_choice` read and checked, its messages made into what the template reads
-//! (a tool call's arguments an object, text parts joined), and the model's `<tool_call>` blocks read back as OpenAI tool calls, whole (the parser's `extract_tool_calls`) or as they are written
-//! (`extract_tool_calls_streaming`: the name when it is complete, the arguments in the pieces the model writes them). A block that is not a call stays text, and nothing here panics on what a model writes.
+//! Tool calls as vLLM serves them, in the markup of the model's chat template: a request's `tools` and `tool_choice` read and checked, its messages made into what the template
+//! reads (a tool call's arguments an object, text parts joined), and the model's calls read back as OpenAI tool calls, whole (`extract`, vLLM's `extract_tool_calls`) or as they are
+//! written (`ToolStream`, its `extract_tool_calls_streaming`: the name when it is complete, the arguments in the pieces the model writes them).
+//!
+//! One parser reads every family: a family's markup is a row of a table (`Row`), its calls' shape (`Shape`: a JSON object, functions of parameters, keys and values) with their
+//! marks, how a value is typed, and the marks of its thinking. A new family whose calls are a block in its text is a new row, not new code (docs/tool-call-rows.md). A block that is
+//! not a call stays text, and nothing here panics on what a model writes.
 
 use crate::chat::{py_dumps, Chat};
 use crate::sampler::fresh_seed;
 use glyd_gpu::json::{self, Value};
 
-pub const OPEN: &str = "<tool_call>";
-pub const CLOSE: &str = "</tool_call>";
-const GLM_KEY: &str = "<arg_key>";
-pub(crate) const FN_OPEN: &str = "<function=";
-const FN_CLOSE: &str = "</function>";
-const PARAM_OPEN: &str = "<parameter=";
-const PARAM_CLOSE: &str = "</parameter>";
-const DSML_OPEN: &str = "<｜DSML｜tool_calls>";
-
-/// The tags of a format whose calls are blocks of functions of parameters: XML's, and DeepSeek-V4's DSML (`<｜DSML｜tool_calls>`, in it `<｜DSML｜invoke name="NAME">`, in that
-/// `<｜DSML｜parameter name="KEY" string="true|false">VALUE</｜DSML｜parameter>`).
-pub(crate) struct Tags {
-    pub(crate) open: &'static str,
-    pub(crate) close: &'static str,
-    pub(crate) func: &'static str,
-    /// The end of a function's name.
-    pub(crate) named: &'static str,
-    pub(crate) func_end: &'static str,
-    pub(crate) param: &'static str,
-    pub(crate) param_end: &'static str,
+/// One row of the table of tool-call and reasoning parsers: how a family writes its calls and its thinking. The one parser (`extract`, `ToolStream`), the opening of a
+/// forced call (`Row::forced`) and the grammar of a call (`constrain::call_grammar`) read a family's markup from its row alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    /// Its name (`/v1/glyd/info`'s `tool_calls.reader`).
+    pub name: String,
+    /// Made from the chat template (`derive`), not written in the table.
+    pub derived: bool,
+    /// The marks of the thinking in the reply's own text, what opens it and what closes it (None: the family has no thinking). The closing one is what a thinking past
+    /// its budget is ended with (`sched::Thinking`).
+    pub reasoning: Option<(String, String)>,
+    /// What a call is.
+    pub call: Shape,
+    /// What the template writes inside a block between its marks and what they hold (a new line): a forced call's opening writes it, and the grammar of a call.
+    pub sep: String,
+    /// The text between the reply's text and a block of calls, part of neither (DeepSeek-V4's two new lines).
+    pub gap: String,
+    /// A family whose replies are turns of a markup of its own (channels, messages, tags), read first by its reader (`reader::Reader`), which writes the thinking as
+    /// `<think>` ... `</think>` and passes its calls on in `call`'s shape.
+    pub turn: Option<Turn>,
 }
 
-const XML: Tags = Tags { open: OPEN, close: CLOSE, func: FN_OPEN, named: ">", func_end: FN_CLOSE, param: PARAM_OPEN, param_end: PARAM_CLOSE };
-const DSML: Tags = Tags {
-    open: DSML_OPEN,
-    close: "</｜DSML｜tool_calls>",
-    func: "<｜DSML｜invoke name=\"",
-    named: "\">",
-    func_end: "</｜DSML｜invoke>",
-    param: "<｜DSML｜parameter name=\"",
-    param_end: "</｜DSML｜parameter>",
-};
+/// The families whose turns have a markup of their own, each read by its reader (`reader::ReaderKind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// Kimi-K3's tags (`xtml::Xtml`).
+    Kimi,
+    /// Gemma 4's thought channel and calls (`reader::Gemma`).
+    Gemma,
+    /// Muse's messages to a recipient (`reader::Muse`).
+    Muse,
+}
 
-/// Muse's ATEM calls: `<atem:function_calls>`, in it `<atem:invoke name="NAME">`, in that `<atem:parameter name="KEY">VALUE</atem:parameter>` (a string and a scalar as it is, a list and an object JSON; the value is not stripped).
-const ATEM: Tags = Tags {
-    open: "<atem:function_calls>",
-    close: "</atem:function_calls>",
-    func: "<atem:invoke name=\"",
-    named: "\">",
-    func_end: "</atem:invoke>",
-    param: "<atem:parameter name=\"",
-    param_end: "</atem:parameter>",
-};
+/// The shape of a call, with its marks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// Each block one call, a JSON object of its name and arguments: `OPEN {"NAME": ..., "ARGS": {...}} CLOSE` (vLLM's `hermes`).
+    Json { open: String, close: String, name: String, args: String },
+    /// Blocks of functions of parameters (see `Tagged`).
+    Tagged(Tagged),
+    /// Each block one call, its name the text before its first key, then its keys and values: `OPEN NAME KEY k KEY_END VALUE v VALUE_END ... CLOSE` (GLM's); a value typed
+    /// by the tool's schema, a call read whole when its block closes.
+    Pairs { open: String, close: String, key: String, key_end: String, value: String, value_end: String },
+}
+
+/// Blocks of functions of parameters: `OPEN FUNC name NAME_END PARAM key ... VALUE PARAM_END ... FUNC_END CLOSE` (the XML of Qwen3.5 and Nemotron 3, vLLM's
+/// `qwen3_coder`; DeepSeek-V4's DSML; Muse's ATEM).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tagged {
+    pub open: String,
+    pub close: String,
+    pub func: String,
+    pub name_end: String,
+    pub func_end: String,
+    pub param: String,
+    pub param_end: String,
+    /// How a parameter's value is typed, and where its key ends.
+    pub typing: Typing,
+    /// A block holds one function (XML's: a forced call's opening writes the function's mark), not the reply's calls together (DSML's, ATEM's).
+    pub one_per_block: bool,
+}
+
+/// How a parameter's value is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typing {
+    /// By the tool's schema (`typed`): `KEY{key_end}VALUE`; `trim`: the value loses one new line at each end.
+    Schema { key_end: String, trim: bool },
+    /// By a flag the parameter carries: `KEY{attr}FLAG{end}VALUE`, JSON where the flag is `json` and the value is JSON, else text (a forced call's grammar writes `text` for
+    /// a text value).
+    Flag { attr: String, end: String, json: String, text: String },
+}
+
+fn s(t: &str) -> String {
+    t.to_string()
+}
+
+impl Shape {
+    /// The text that opens a block of calls.
+    pub fn open(&self) -> &str {
+        match self {
+            Shape::Json { open, .. } | Shape::Pairs { open, .. } => open,
+            Shape::Tagged(t) => &t.open,
+        }
+    }
+
+    /// The text that closes a block of calls.
+    pub fn close(&self) -> &str {
+        match self {
+            Shape::Json { close, .. } | Shape::Pairs { close, .. } => close,
+            Shape::Tagged(t) => &t.close,
+        }
+    }
+}
+
+impl Row {
+    /// Qwen3's `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` (vLLM's `hermes`), and what the readers of the families with a markup of their own write.
+    pub fn hermes() -> Row {
+        Row::plain("hermes", Shape::Json { open: s("<tool_call>"), close: s("</tool_call>"), name: s("name"), args: s("arguments") })
+    }
+
+    /// Qwen3.5's, Qwen3.6's, Qwen3.8's and Nemotron 3's `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>` (vLLM's `qwen3_coder`), a value typed by the
+    /// tool's schema.
+    pub fn xml() -> Row {
+        Row::plain(
+            "xml",
+            Shape::Tagged(Tagged {
+                open: s("<tool_call>"),
+                close: s("</tool_call>"),
+                func: s("<function="),
+                name_end: s(">"),
+                func_end: s("</function>"),
+                param: s("<parameter="),
+                param_end: s("</parameter>"),
+                typing: Typing::Schema { key_end: s(">"), trim: true },
+                one_per_block: true,
+            }),
+        )
+    }
+
+    /// DeepSeek-V4's DSML: `<｜DSML｜tool_calls>`, in it `<｜DSML｜invoke name="NAME">`, in that `<｜DSML｜parameter name="KEY" string="true|false">VALUE</｜DSML｜parameter>`; the two new
+    /// lines before the block are not text.
+    pub fn dsml() -> Row {
+        let mut r = Row::plain(
+            "dsml",
+            Shape::Tagged(Tagged {
+                open: s("<｜DSML｜tool_calls>"),
+                close: s("</｜DSML｜tool_calls>"),
+                func: s("<｜DSML｜invoke name=\""),
+                name_end: s("\">"),
+                func_end: s("</｜DSML｜invoke>"),
+                param: s("<｜DSML｜parameter name=\""),
+                param_end: s("</｜DSML｜parameter>"),
+                typing: Typing::Flag { attr: s("\" string=\""), end: s("\">"), json: s("false"), text: s("true") },
+                one_per_block: false,
+            }),
+        );
+        r.gap = s("\n\n");
+        r
+    }
+
+    /// Muse's ATEM: `<atem:function_calls>`, in it `<atem:invoke name="NAME">`, in that `<atem:parameter name="KEY">VALUE</atem:parameter>` (a string and a scalar as it is, a list and
+    /// an object JSON; the value is not stripped).
+    pub fn atem() -> Row {
+        Row::plain(
+            "atem",
+            Shape::Tagged(Tagged {
+                open: s("<atem:function_calls>"),
+                close: s("</atem:function_calls>"),
+                func: s("<atem:invoke name=\""),
+                name_end: s("\">"),
+                func_end: s("</atem:invoke>"),
+                param: s("<atem:parameter name=\""),
+                param_end: s("</atem:parameter>"),
+                typing: Typing::Schema { key_end: s("\">"), trim: false },
+                one_per_block: false,
+            }),
+        )
+    }
+
+    /// GLM's `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>`, a value a string as it is or JSON (typed by the tool's schema).
+    pub fn glm() -> Row {
+        let mut r = Row::plain(
+            "glm",
+            Shape::Pairs {
+                open: s("<tool_call>"),
+                close: s("</tool_call>"),
+                key: s("<arg_key>"),
+                key_end: s("</arg_key>"),
+                value: s("<arg_value>"),
+                value_end: s("</arg_value>"),
+            },
+        );
+        r.sep = String::new();
+        r
+    }
+
+    fn plain(name: &str, call: Shape) -> Row {
+        Row { name: s(name), derived: false, reasoning: None, call, sep: s("\n"), gap: String::new(), turn: None }
+    }
+
+    /// The written rows, each with the marks that tell its markup in a chat template (a template names them where it shows its model a call), in the order they are
+    /// tried: the first that fits is the template's.
+    pub fn table() -> Vec<(&'static [&'static str], Row)> {
+        vec![
+            (&["<atem:function_calls>"], Row::atem()),
+            (&["｜DSML｜"], Row::dsml()),
+            (&["<arg_key>"], Row::glm()),
+            (&["<function="], Row::xml()),
+            (&["<tool_call>"], Row::hermes()),
+        ]
+    }
+
+    /// The row of a chat template: Kimi-K3's and Gemma 4's markup are read by their readers, which write their calls as hermes ones; else the first row of the table whose
+    /// marks the template names, else hermes. With the marks of the family's thinking (`reasoning_of`).
+    pub fn of(template: &Chat) -> Row {
+        let turn = if template.is_xtml() {
+            Some(Turn::Kimi)
+        } else if template.is_gemma() {
+            Some(Turn::Gemma)
+        } else if template.is_muse() {
+            Some(Turn::Muse)
+        } else {
+            None
+        };
+        let mut row = match turn {
+            Some(Turn::Kimi | Turn::Gemma) => Row::hermes(),
+            _ => Row::table().into_iter().find(|(marks, _)| marks.iter().all(|m| template.mentions(m))).map_or_else(Row::hermes, |(_, r)| r),
+        };
+        match turn {
+            Some(Turn::Kimi) => row.name = s("xtml"),
+            Some(Turn::Gemma) => row.name = s("gemma"),
+            _ => {}
+        }
+        row.turn = turn;
+        row.reasoning = reasoning_of(template, turn);
+        row
+    }
+
+    /// What the prompt gets after the generation prompt where the reply must be a call: the block's opening and, for a named function, the call's name and where its
+    /// arguments begin (hermes: their key, the reply is then the arguments; the functions of parameters: the line after the name, the reply is then the parameters);
+    /// where the reply names the function, the opening of a function where a block holds one. The model's words go on from there; those words are part of the reply's
+    /// text for the parsers. None where the choice forces no call.
+    pub fn forced(&self, choice: &ToolChoice) -> Option<String> {
+        let base = format!("{}{}{}", self.gap, self.call.open(), self.sep);
+        let name = match choice {
+            ToolChoice::Named(n) => Some(n.as_str()),
+            ToolChoice::Required => None,
+            _ => return None,
+        };
+        Some(match (&self.call, name) {
+            (Shape::Json { name: key, .. }, None) => format!("{base}{{{}: \"", py_dumps(&Value::from(key.as_str()))),
+            (Shape::Json { name: key, args, .. }, Some(n)) => {
+                format!("{base}{{{}: {}, {}: ", py_dumps(&Value::from(key.as_str())), py_dumps(&Value::from(n)), py_dumps(&Value::from(args.as_str())))
+            }
+            (Shape::Tagged(t), None) => format!("{base}{}", if t.one_per_block { t.func.as_str() } else { "" }),
+            (Shape::Tagged(t), Some(n)) => format!("{base}{}{n}{}{}", t.func, t.name_end, self.sep),
+            (Shape::Pairs { .. }, None) => base,
+            (Shape::Pairs { .. }, Some(n)) => format!("{base}{n}"),
+        })
+    }
+
+    /// The canonical marks the reasoning split reads (`conv::Splitter`): a reader writes the thinking as `<think>` ... `</think>`; the others' own (`<think>` where none).
+    pub fn split_marks(&self) -> (String, String) {
+        match (&self.reasoning, self.turn) {
+            (Some((o, c)), None) => (o.clone(), c.clone()),
+            _ => (s("<think>"), s("</think>")),
+        }
+    }
+}
+
+/// The marks of a family's thinking in its reply's own text, by the markup its chat template writes (None: the template has no thinking): `<think>` ... `</think>` (Qwen,
+/// Nemotron, GLM, DeepSeek), Kimi-K3's think channel, Gemma 4's thought channel, and Muse's message to itself, which ends as any of its messages does.
+fn reasoning_of(chat: &Chat, turn: Option<Turn>) -> Option<(String, String)> {
+    let pair = |o: &str, c: &str| Some((s(o), s(c)));
+    match turn {
+        Some(Turn::Kimi) => pair(crate::conv::XTML_THINK, "<|close|>think<|sep|>"),
+        Some(Turn::Gemma) => pair("<|channel>", "<channel|>"),
+        Some(Turn::Muse) => pair("self<|message|>", "<|eom|>"),
+        None if chat.mentions("enable_thinking") || chat.mentions("<think>") || chat.mentions("</think>") => pair("<think>", "</think>"),
+        None => None,
+    }
+}
 
 /// How a request chooses among its tools.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,55 +283,6 @@ pub enum ToolChoice {
     Required,
     /// The reply is a call of this function.
     Named(String),
-}
-
-/// How a model writes its tool calls, as its chat template shows them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    /// Qwen3's `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` (vLLM's `hermes` parser).
-    Hermes,
-    /// Qwen3.5's and Nemotron 3's `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>` (vLLM's `qwen3_coder` parser).
-    Xml,
-    /// DeepSeek-V4's DSML blocks (see `Tags`).
-    Dsml,
-    /// GLM's `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>`, a value a string as it is or JSON (typed by the tool's schema).
-    Glm,
-    /// Muse's ATEM blocks (see `ATEM`).
-    Atem,
-}
-
-impl Format {
-    /// The format of a chat template's tool calls: DSML where it writes `｜DSML｜`, GLM's where it writes `<arg_key>`, XML where it writes `<function=`, else hermes.
-    pub fn of(template: &Chat) -> Format {
-        // (Kimi-K3's and Gemma 4's replies are read through reader::Reader, which writes their calls as hermes ones)
-        if template.is_xtml() || template.is_gemma() {
-            return Format::Hermes;
-        }
-        if template.mentions("<atem:function_calls>") {
-            Format::Atem
-        } else if template.mentions("｜DSML｜") {
-            Format::Dsml
-        } else if template.mentions(GLM_KEY) {
-            Format::Glm
-        } else if template.mentions(FN_OPEN) {
-            Format::Xml
-        } else {
-            Format::Hermes
-        }
-    }
-
-    /// The text that opens a reply's calls.
-    pub fn open(self) -> &'static str {
-        self.tags().open
-    }
-
-    pub(crate) fn tags(self) -> &'static Tags {
-        match self {
-            Format::Dsml => &DSML,
-            Format::Atem => &ATEM,
-            _ => &XML,
-        }
-    }
 }
 
 /// A request's tools, as the chat template is given them, and how they are used.
@@ -311,24 +485,6 @@ pub fn template_messages_with(v: &Value, mut images: Option<&mut Vec<String>>) -
     Ok(out)
 }
 
-/// What the prompt gets after the generation prompt where the reply must be a call: its opening and, for a named function, the name and where the arguments begin (hermes: their key, the reply is then the arguments; XML: the line
-/// after the name, the reply is then the parameters); the model's words go on from there. Those words are part of the reply's text for the parsers.
-pub fn forced_prefix(choice: &ToolChoice, format: Format) -> Option<String> {
-    match (choice, format) {
-        (ToolChoice::Required, Format::Hermes) => Some(format!("{OPEN}\n{{\"name\": \"")),
-        (ToolChoice::Named(n), Format::Hermes) => Some(format!("{OPEN}\n{{\"name\": {}, \"arguments\": ", py_dumps(&Value::from(n.as_str())))),
-        (ToolChoice::Required, Format::Xml) => Some(format!("{OPEN}\n{FN_OPEN}")),
-        (ToolChoice::Named(n), Format::Xml) => Some(format!("{OPEN}\n{FN_OPEN}{n}>\n")),
-        (ToolChoice::Required, Format::Dsml) => Some(format!("\n\n{DSML_OPEN}\n")),
-        (ToolChoice::Named(n), Format::Dsml) => Some(format!("\n\n{DSML_OPEN}\n{}{n}\">\n", DSML.func)),
-        (ToolChoice::Required, Format::Atem) => Some(format!("{}\n", ATEM.open)),
-        (ToolChoice::Named(n), Format::Atem) => Some(format!("{}\n{}{n}\">\n", ATEM.open, ATEM.func)),
-        (ToolChoice::Required, Format::Glm) => Some(OPEN.to_string()),
-        (ToolChoice::Named(n), Format::Glm) => Some(format!("{OPEN}{n}")),
-        _ => None,
-    }
-}
-
 /// A tool call read from a reply: the function and its arguments as the JSON text a client parses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
@@ -344,12 +500,12 @@ pub struct Extracted {
     pub content: Option<String>,
 }
 
-/// The reply's tool calls, read in the model's format (`tools`: the request's, for the types of an XML call's parameters).
-pub fn extract(text: &str, format: Format, tools: &[Value]) -> Extracted {
-    let mut e = match format {
-        Format::Hermes => extract_hermes(text),
-        Format::Xml | Format::Dsml | Format::Atem => extract_xml(text, tools, format),
-        Format::Glm => extract_glm(text, tools),
+/// The reply's tool calls, read by the model's row (`tools`: the request's, for the types of a parameter's value), and the text before the first.
+pub fn extract(text: &str, row: &Row, tools: &[Value]) -> Extracted {
+    let mut e = match &row.call {
+        Shape::Json { open, close, name, args } => extract_json(text, open, close, name, args),
+        Shape::Tagged(t) => extract_tagged(text, tools, t, &row.gap),
+        Shape::Pairs { .. } => extract_pairs(text, tools, &row.call),
     };
     for c in &mut e.calls {
         c.name = known_name(&c.name, tools);
@@ -367,36 +523,37 @@ fn known_name(name: &str, tools: &[Value]) -> String {
     }
 }
 
-/// The reply's tool calls, as vLLM's hermes parser reads them from the whole text: every `<tool_call>` block (to its `</tool_call>`, or to the end) is JSON with a `name` and `arguments`, the arguments written
-/// again as Python's `json.dumps` writes them. If one block is not that, there are no calls and all the text is content, and nothing fails.
-fn extract_hermes(text: &str) -> Extracted {
+/// The reply's tool calls, as vLLM's hermes parser reads them from the whole text: every block (from `open` to its `close`, or to the end) is JSON with a name (`name_key`)
+/// and arguments (`args_key`), the arguments written again as Python's `json.dumps` writes them. If one block is not that, there are no calls and all the text is content, and
+/// nothing fails.
+fn extract_json(text: &str, open: &str, close: &str, name_key: &str, args_key: &str) -> Extracted {
     let plain = || Extracted { called: false, calls: vec![], content: Some(text.to_string()) };
-    let Some(first) = text.find(OPEN) else { return plain() };
+    let Some(first) = text.find(open) else { return plain() };
     let (mut calls, mut pos) = (Vec::new(), 0);
-    while let Some(r) = text[pos..].find(OPEN) {
-        let from = pos + r + OPEN.len();
-        let (block, next) = match text[from..].find(CLOSE) {
-            Some(e) => (&text[from..from + e], from + e + CLOSE.len()),
+    while let Some(r) = text[pos..].find(open) {
+        let from = pos + r + open.len();
+        let (block, next) = match text[from..].find(close) {
+            Some(e) => (&text[from..from + e], from + e + close.len()),
             None => (&text[from..], text.len()),
         };
         pos = next;
         let Ok(v) = json::parse(block) else { return plain() };
-        let (Some(name), Some(args)) = (v.get("name").and_then(Value::as_str), v.get("arguments")) else { return plain() };
+        let (Some(name), Some(args)) = (v.get(name_key).and_then(Value::as_str), v.get(args_key)) else { return plain() };
         calls.push(Call { name: name.to_string(), arguments: py_dumps(args) });
     }
     let content = Some(text[..first].to_string()).filter(|c| !c.trim().is_empty());
     Extracted { called: true, calls, content }
 }
 
-/// GLM's blocks of `text`: each `<tool_call>`'s inside (to its `</tool_call>`, or to the end: not closed), where it starts and ends.
-fn glm_blocks(text: &str) -> Vec<(usize, usize, &str, bool)> {
+/// The blocks of `text` from `open` to `close`: each one's inside (to its close, or to the end: not closed), where it starts and ends.
+fn blocks_of<'a>(text: &'a str, open: &str, close: &str) -> Vec<(usize, usize, &'a str, bool)> {
     let (mut out, mut pos) = (Vec::new(), 0);
-    while let Some(r) = text[pos..].find(OPEN) {
-        let (from, at) = (pos + r, pos + r + OPEN.len());
-        match text[at..].find(CLOSE) {
+    while let Some(r) = text[pos..].find(open) {
+        let (from, at) = (pos + r, pos + r + open.len());
+        match text[at..].find(close) {
             Some(e) => {
-                out.push((from, at + e + CLOSE.len(), &text[at..at + e], true));
-                pos = at + e + CLOSE.len();
+                out.push((from, at + e + close.len(), &text[at..at + e], true));
+                pos = at + e + close.len();
             }
             None => {
                 out.push((from, text.len(), &text[at..], false));
@@ -407,10 +564,11 @@ fn glm_blocks(text: &str) -> Vec<(usize, usize, &str, bool)> {
     out
 }
 
-/// A GLM block's call: its name (the text before the first `<arg_key>`) and its arguments, each value typed by the tool's schema as an XML call's are; None where it
-/// has no name or a key without its value.
-fn glm_call(block: &str, tools: &[Value]) -> Option<Call> {
-    let (name, mut rest) = match block.find(GLM_KEY) {
+/// A block's call where the call is keys and values (`Shape::Pairs`): its name (the text before the first key) and its arguments, each value typed by the tool's schema as an
+/// XML call's are; None where it has no name or a key without its value.
+fn pairs_call(block: &str, tools: &[Value], shape: &Shape) -> Option<Call> {
+    let Shape::Pairs { key: k_open, key_end, value: v_open, value_end, .. } = shape else { return None };
+    let (name, mut rest) = match block.find(k_open.as_str()) {
         Some(i) => (block[..i].trim(), &block[i..]),
         None => (block.trim(), ""),
     };
@@ -420,32 +578,32 @@ fn glm_call(block: &str, tools: &[Value]) -> Option<Call> {
     let name = known_name(name, tools);
     let props = properties(tools, &name);
     let mut items: Vec<(String, String)> = Vec::new();
-    while let Some(k0) = rest.find(GLM_KEY) {
-        let after = &rest[k0 + GLM_KEY.len()..];
-        let ke = after.find("</arg_key>")?;
+    while let Some(k0) = rest.find(k_open.as_str()) {
+        let after = &rest[k0 + k_open.len()..];
+        let ke = after.find(key_end.as_str())?;
         let key = after[..ke].trim().to_string();
-        let after = &after[ke + "</arg_key>".len()..];
-        let v0 = after.find("<arg_value>")? + "<arg_value>".len();
-        let ve = after[v0..].find("</arg_value>")?;
+        let after = &after[ke + key_end.len()..];
+        let v0 = after.find(v_open.as_str())? + v_open.len();
+        let ve = after[v0..].find(value_end.as_str())?;
         let item = typed(after[v0..v0 + ve].trim_matches('\n'), props.and_then(|p| p.get(&key)));
         match items.iter_mut().find(|(k, _)| *k == key) {
             Some(x) => x.1 = item,
             None => items.push((key, item)),
         }
-        rest = &after[v0 + ve + "</arg_value>".len()..];
+        rest = &after[v0 + ve + value_end.len()..];
     }
     let args = items.iter().map(|(k, v)| format!("{}: {v}", py_dumps(&Value::from(k.as_str())))).collect::<Vec<_>>().join(", ");
     Some(Call { name, arguments: format!("{{{args}}}") })
 }
 
-/// The reply's GLM calls: every block that is one (else all the text is content, as for the other formats), and the text before the first.
-fn extract_glm(text: &str, tools: &[Value]) -> Extracted {
+/// The reply's calls of keys and values: every block that is one (else all the text is content, as for the other shapes), and the text before the first.
+fn extract_pairs(text: &str, tools: &[Value], shape: &Shape) -> Extracted {
     let plain = || Extracted { called: false, calls: vec![], content: Some(text.to_string()) };
-    let blocks = glm_blocks(text);
+    let blocks = blocks_of(text, shape.open(), shape.close());
     let Some(first) = blocks.first().map(|b| b.0) else { return plain() };
     let mut calls = Vec::new();
     for (_, _, inner, _) in &blocks {
-        let Some(c) = glm_call(inner, tools) else { return plain() };
+        let Some(c) = pairs_call(inner, tools, shape) else { return plain() };
         calls.push(c);
     }
     let content = Some(text[..first].to_string()).filter(|c| !c.trim().is_empty());
@@ -507,32 +665,27 @@ fn item(k: &str, v: &str, props: Option<&Value>) -> String {
     format!("{}: {}", py_dumps(&Value::from(k)), typed(v, props.and_then(|p| p.get(k))))
 }
 
-/// A parameter as the text from its `<parameter=` to its end, `KEY>VALUE`: the key and the value, which has one new line taken off each end (None where there is no `>`).
-fn param_of(group: &str) -> Option<(&str, &str)> {
-    let (k, v) = group.split_once('>')?;
-    let v = v.strip_prefix('\n').unwrap_or(v);
-    Some((k, v.strip_suffix('\n').unwrap_or(v)))
-}
-
-/// A parameter of a call as its key and its item of the arguments (`item`). XML: `KEY>VALUE` (`param_of`), typed by the schema `props`. DSML: `KEY" string="true|false">VALUE`, a string as it
-/// is, else JSON (text that is not JSON stays a string). None where it is not that.
-fn param_item<'a>(format: Format, g: &'a str, props: Option<&Value>) -> Option<(&'a str, String)> {
-    if format == Format::Atem {
-        // (`KEY">VALUE`: the value as written, typed by the schema)
-        let (k, v) = g.split_once("\">")?;
-        return Some((k, item(k, v, props)));
+/// A parameter of a call as its key and its item of the arguments (`item`), from the text after its mark to its end, as `typing` reads it: `KEY{key_end}VALUE`, typed by the
+/// schema `props` (the value less one new line at each end where `trim`), or `KEY{attr}FLAG{end}VALUE`, JSON where the flag says so and the value is JSON, else a string.
+/// None where it is not that.
+fn param_item<'a>(typing: &Typing, g: &'a str, props: Option<&Value>) -> Option<(&'a str, String)> {
+    match typing {
+        Typing::Schema { key_end, trim } => {
+            let (k, v) = g.split_once(key_end.as_str())?;
+            let v = if *trim { v.strip_prefix('\n').unwrap_or(v) } else { v };
+            let v = if *trim { v.strip_suffix('\n').unwrap_or(v) } else { v };
+            Some((k, item(k, v, props)))
+        }
+        Typing::Flag { attr, end, json: as_json, .. } => {
+            let (k, rest) = g.split_once(attr.as_str())?;
+            let (flag, v) = rest.split_once(end.as_str())?;
+            let value = match (flag == as_json, json::parse(v)) {
+                (true, Ok(j)) => py_dumps(&j),
+                _ => py_dumps(&Value::from(v)),
+            };
+            Some((k, format!("{}: {value}", py_dumps(&Value::from(k)))))
+        }
     }
-    if format != Format::Dsml {
-        let (k, v) = param_of(g)?;
-        return Some((k, item(k, v, props)));
-    }
-    let (k, rest) = g.split_once("\" string=\"")?;
-    let (flag, v) = rest.split_once("\">")?;
-    let value = match (flag, json::parse(v)) {
-        ("false", Ok(j)) => py_dumps(&j),
-        _ => py_dumps(&Value::from(v)),
-    };
-    Some((k, format!("{}: {value}", py_dumps(&Value::from(k)))))
 }
 
 /// A `<function=NAME>` of an XML reply: its parameters whose end is written, each as `KEY>VALUE` (see `param_of`), and whether it has ended (its `</function>` is written, or the `</tool_call>` of its block).
@@ -551,14 +704,14 @@ struct XmlBlock<'a> {
 
 /// The parameters of a function's text, each as `KEY>VALUE`: from a `<parameter=` to the first of its `</parameter>` and the next `<parameter=`, or, where `closed` (the function has ended), to the end of the text less its last
 /// new line (the end of vLLM's pattern is before it); a parameter that has no end yet is not in the list.
-fn xml_params<'a>(f: &'a str, closed: bool, tags: &Tags) -> Vec<&'a str> {
+fn xml_params<'a>(f: &'a str, closed: bool, tags: &Tagged) -> Vec<&'a str> {
     let (mut out, mut pos) = (Vec::new(), 0);
-    while let Some(r) = f[pos..].find(tags.param) {
+    while let Some(r) = f[pos..].find(tags.param.as_str()) {
         let start = pos + r + tags.param.len();
         let rest = &f[start..];
-        let open = rest.find(tags.param);
+        let open = rest.find(tags.param.as_str());
         // (a `</parameter>` after the next `<parameter=` is not this one's end: the search stops there)
-        match rest[..open.unwrap_or(rest.len())].find(tags.param_end).map(|e| (e, e + tags.param_end.len())).or(open.map(|e| (e, e))) {
+        match rest[..open.unwrap_or(rest.len())].find(tags.param_end.as_str()).map(|e| (e, e + tags.param_end.len())).or(open.map(|e| (e, e))) {
             Some((end, next)) => {
                 out.push(&rest[..end]);
                 pos = start + next;
@@ -574,18 +727,18 @@ fn xml_params<'a>(f: &'a str, closed: bool, tags: &Tags) -> Vec<&'a str> {
 }
 
 /// The functions of a block's text: each `<function=` to the first `</function>` after it (else to the end of the block, which ends it where `ended`), kept where its `>` is written.
-fn xml_funcs<'a>(block: &'a str, ended: bool, tags: &Tags) -> Vec<XmlFn<'a>> {
+fn xml_funcs<'a>(block: &'a str, ended: bool, tags: &Tagged) -> Vec<XmlFn<'a>> {
     let (mut out, mut pos) = (Vec::new(), 0);
-    while let Some(r) = block[pos..].find(tags.func) {
+    while let Some(r) = block[pos..].find(tags.func.as_str()) {
         let start = pos + r + tags.func.len();
-        let (end, next, closed) = match block[start..].find(tags.func_end) {
+        let (end, next, closed) = match block[start..].find(tags.func_end.as_str()) {
             Some(e) => (start + e, start + e + tags.func_end.len(), true),
             None => (block.len(), block.len(), ended),
         };
         pos = next;
         let f = &block[start..end];
-        if let Some(gt) = f.find(tags.named) {
-            out.push(XmlFn { name: &f[..gt], params: xml_params(&f[gt + tags.named.len()..], closed, tags), closed });
+        if let Some(gt) = f.find(tags.name_end.as_str()) {
+            out.push(XmlFn { name: &f[..gt], params: xml_params(&f[gt + tags.name_end.len()..], closed, tags), closed });
         }
     }
     out
@@ -593,11 +746,11 @@ fn xml_funcs<'a>(block: &'a str, ended: bool, tags: &Tags) -> Vec<XmlFn<'a>> {
 
 /// The blocks of an XML reply as vLLM's `qwen3_coder` parser finds them: each `<tool_call>` to its `</tool_call>`, or to the end of the text. `last`: the text is the whole reply, so a block, a function or a parameter that has
 /// no end runs to the end of the text (less its last new line, for a block), and a reply with no `<tool_call>` is one block (the parser reads the functions of such a text too).
-fn xml_scan<'a>(text: &'a str, last: bool, tags: &Tags) -> Vec<XmlBlock<'a>> {
+fn xml_scan<'a>(text: &'a str, last: bool, tags: &Tagged) -> Vec<XmlBlock<'a>> {
     let (mut out, mut pos) = (Vec::new(), 0);
-    while let Some(r) = text[pos..].find(tags.open) {
+    while let Some(r) = text[pos..].find(tags.open.as_str()) {
         let (from, body) = (pos + r, pos + r + tags.open.len());
-        match text[body..].find(tags.close) {
+        match text[body..].find(tags.close.as_str()) {
             Some(e) => {
                 out.push(XmlBlock { from, to: body + e + tags.close.len(), funcs: xml_funcs(&text[body..body + e], true, tags) });
                 pos = body + e + tags.close.len();
@@ -618,11 +771,10 @@ fn xml_scan<'a>(text: &'a str, last: bool, tags: &Tags) -> Vec<XmlBlock<'a>> {
 /// The reply's tool calls, as vLLM's `qwen3_coder` parser (v0.21.0) reads them from the whole text: each `<function=NAME>` of a `<tool_call>` block is a call, and each `<parameter=KEY>` in it a key of its arguments, the value
 /// with one new line taken off each end and typed by the tool's schema (`typed`); the arguments are written as Python's `json.dumps` writes them, a key that comes again keeping its place and taking the last value. The text
 /// before the first `<tool_call>` is the content. A reply with no call, one with a parameter that has no `>`, and one whose functions all lack a `>` (vLLM drops its text) are all content, and nothing fails.
-/// DSML (`format`) is read the same way, its parameters by `param_item`, and the two new lines before its block are not content.
-fn extract_xml(text: &str, tools: &[Value], format: Format) -> Extracted {
+/// Every row of functions of parameters (`Tagged`) is read the same way, its parameters by `param_item`; the row's gap before the first block is not content.
+fn extract_tagged(text: &str, tools: &[Value], tags: &Tagged, gap: &str) -> Extracted {
     let plain = || Extracted { called: false, calls: vec![], content: Some(text.to_string()) };
-    let tags = format.tags();
-    if !text.contains(tags.func) {
+    if !text.contains(tags.func.as_str()) {
         return plain();
     }
     let mut calls = Vec::new();
@@ -630,7 +782,7 @@ fn extract_xml(text: &str, tools: &[Value], format: Format) -> Extracted {
         let props = properties(tools, &known_name(f.name, tools));
         let mut items: Vec<(&str, String)> = Vec::new();
         for g in &f.params {
-            let Some((k, it)) = param_item(format, g, props) else { return plain() };
+            let Some((k, it)) = param_item(&tags.typing, g, props) else { return plain() };
             match items.iter_mut().find(|(n, _)| *n == k) {
                 Some(x) => x.1 = it,
                 None => items.push((k, it)),
@@ -641,8 +793,8 @@ fn extract_xml(text: &str, tools: &[Value], format: Format) -> Extracted {
     if calls.is_empty() {
         return plain();
     }
-    let first = text.find(tags.open).or_else(|| text.find(tags.func)).unwrap_or(0);
-    let before = if format == Format::Dsml { text[..first].strip_suffix("\n\n").unwrap_or(&text[..first]) } else { &text[..first] };
+    let first = text.find(tags.open.as_str()).or_else(|| text.find(tags.func.as_str())).unwrap_or(0);
+    let before = if gap.is_empty() { &text[..first] } else { text[..first].strip_suffix(gap).unwrap_or(&text[..first]) };
     let content = Some(before.to_string()).filter(|c| !c.trim().is_empty());
     Extracted { called: true, calls, content }
 }
@@ -678,24 +830,24 @@ struct Block {
     to: usize,
 }
 
-/// A reply read as it is written, as vLLM's parsers read it in a stream: the whole text so far is read again at each piece and what is new is sent. The text before the first `<tool_call>` is content (what may be the start
-/// of the tag is held back). Hermes: a call's function is sent when its name is complete, then its arguments as the text after `"arguments":` grows, up to the closing of the call. XML: a function is sent when its
-/// `<function=NAME>` is written, then the `{` that opens its arguments, each parameter as `"KEY": VALUE` (typed by the tool's schema) when its end is written, and the `}` where the function ends. The text of a block that
-/// never named a function is content at the end.
+/// A reply read as it is written, as vLLM's parsers read it in a stream: the whole text so far is read again at each piece and what is new is sent. The text before the first block is content (what may be the start
+/// of its mark is held back). A JSON call (hermes): its function is sent when its name is complete, then its arguments as the text after its key grows, up to the closing of the call. Functions of parameters: a function
+/// is sent when its name is written, then the `{` that opens its arguments, each parameter as `"KEY": VALUE` (typed as the row says) when its end is written, and the `}` where the function ends. Keys and values: a call
+/// whole when its block closes. The text of a block that never named a function is content at the end.
 pub struct ToolStream {
     text: String,
     sent: usize,
     calls: Vec<Started>,
-    format: Format,
+    row: Row,
     tools: Vec<Value>,
     /// A call was sent (the reply is a tool call's: its finish reason is `tool_calls`).
     pub emitted: bool,
 }
 
 impl ToolStream {
-    /// A reader of a reply in `format`; `tools` are the request's (an XML call's parameters are typed by their schemas).
-    pub fn new(format: Format, tools: &[Value]) -> ToolStream {
-        ToolStream { text: String::new(), sent: 0, calls: Vec::new(), format, tools: tools.to_vec(), emitted: false }
+    /// A reader of a reply in the markup of `row`; `tools` are the request's (a parameter's value is typed by its schema).
+    pub fn new(row: &Row, tools: &[Value]) -> ToolStream {
+        ToolStream { text: String::new(), sent: 0, calls: Vec::new(), row: row.clone(), tools: tools.to_vec(), emitted: false }
     }
 
     /// `delta` of the reply's text, and what it adds.
@@ -704,28 +856,31 @@ impl ToolStream {
         self.step(false)
     }
 
-    /// The reply's end: what was held back as the start of a tag, and the text of the blocks that were not calls.
+    /// The reply's end: what was held back as the start of a mark, and the text of the blocks that were not calls.
     pub fn finish(&mut self) -> Vec<ToolEv> {
         let mut out = self.step(true);
-        match self.format {
-            Format::Hermes => {
+        match &self.row.call {
+            Shape::Json { .. } => {
                 let named = self.calls.iter().filter(|c| c.name.is_some()).count();
                 for b in self.blocks().iter().skip(named) {
                     out.push(ToolEv::Content(self.text[b.from..b.to].to_string()));
                 }
             }
-            Format::Xml | Format::Dsml | Format::Atem => {
-                for b in xml_scan(&self.text, false, self.format.tags()).iter().filter(|b| b.funcs.is_empty()) {
+            Shape::Tagged(t) => {
+                for b in xml_scan(&self.text, false, t).iter().filter(|b| b.funcs.is_empty()) {
                     out.push(ToolEv::Content(self.text[b.from..b.to].to_string()));
                 }
             }
-            Format::Glm => {
+            Shape::Pairs { .. } => {
                 // (a last block not closed: a call where it reads as one, else its text)
-                let blocks: Vec<(String, bool, Option<Call>)> =
-                    glm_blocks(&self.text).iter().map(|b| (self.text[b.0..b.1].to_string(), b.3, glm_call(b.2, &self.tools))).collect();
+                let shape = &self.row.call;
+                let blocks: Vec<(String, bool, Option<Call>)> = blocks_of(&self.text, shape.open(), shape.close())
+                    .iter()
+                    .map(|b| (self.text[b.0..b.1].to_string(), b.3, pairs_call(b.2, &self.tools, shape)))
+                    .collect();
                 for (i, (text, closed, call)) in blocks.into_iter().enumerate().skip(self.calls.len()) {
                     match (closed, call) {
-                        (false, Some(c)) => self.glm_emit(i, c, &mut out),
+                        (false, Some(c)) => self.whole_call(i, c, &mut out),
                         _ => out.push(ToolEv::Content(text)),
                     }
                 }
@@ -734,37 +889,41 @@ impl ToolStream {
         out
     }
 
-    /// A GLM call whole: its start and all its arguments (a call is read when its block closes).
-    fn glm_emit(&mut self, index: usize, c: Call, out: &mut Vec<ToolEv>) {
+    /// A call whole: its start and all its arguments (a call of keys and values is read when its block closes).
+    fn whole_call(&mut self, index: usize, c: Call, out: &mut Vec<ToolEv>) {
         self.calls.push(Started { name: Some(c.name.clone()), streamed: c.arguments.clone(), params: 0, closed: true });
         self.emitted = true;
         out.push(ToolEv::Start { index, id: new_id(), name: c.name });
         out.push(ToolEv::Args { index, args: c.arguments });
     }
 
-    /// The GLM calls whose blocks are closed: each sent whole, in order (a block that is not a call stops them: its text goes out at the end).
-    fn glm_calls(&mut self, out: &mut Vec<ToolEv>) {
-        let blocks: Vec<(bool, Option<Call>)> = glm_blocks(&self.text).iter().map(|b| (b.3, glm_call(b.2, &self.tools))).collect();
+    /// The calls of keys and values whose blocks are closed: each sent whole, in order (a block that is not a call stops them: its text goes out at the end).
+    fn pairs_calls(&mut self, out: &mut Vec<ToolEv>) {
+        let shape = &self.row.call;
+        let blocks: Vec<(bool, Option<Call>)> =
+            blocks_of(&self.text, shape.open(), shape.close()).iter().map(|b| (b.3, pairs_call(b.2, &self.tools, shape))).collect();
         for (i, (closed, call)) in blocks.into_iter().enumerate().skip(self.calls.len()) {
             match (closed, call) {
-                (true, Some(c)) => self.glm_emit(i, c, out),
+                (true, Some(c)) => self.whole_call(i, c, out),
                 _ => break,
             }
         }
     }
 
+    /// The JSON calls' blocks: each one's JSON (trimmed), whether it is whole, and where it is.
     fn blocks(&self) -> Vec<Block> {
+        let (open, close) = (self.row.call.open(), self.row.call.close());
         let (t, mut out, mut pos) = (&self.text, Vec::new(), 0);
-        while let Some(r) = t[pos..].find(OPEN) {
-            let (from, js) = (pos + r, pos + r + OPEN.len());
-            match t[js..].find(CLOSE) {
+        while let Some(r) = t[pos..].find(open) {
+            let (from, js) = (pos + r, pos + r + open.len());
+            match t[js..].find(close) {
                 Some(e) => {
-                    out.push(Block { json: t[js..js + e].trim().to_string(), complete: true, from, to: js + e + CLOSE.len() });
-                    pos = js + e + CLOSE.len();
+                    out.push(Block { json: t[js..js + e].trim().to_string(), complete: true, from, to: js + e + close.len() });
+                    pos = js + e + close.len();
                 }
                 None => {
                     let raw = &t[js..];
-                    let raw = &raw[..raw.len() - partial_tag_overlap(raw, CLOSE)];
+                    let raw = &raw[..raw.len() - partial_tag_overlap(raw, close)];
                     let json = raw.trim().to_string();
                     let complete = !json.is_empty() && json::parse(&json).is_ok();
                     out.push(Block { json, complete, from, to: t.len() });
@@ -777,44 +936,48 @@ impl ToolStream {
 
     fn step(&mut self, last: bool) -> Vec<ToolEv> {
         let mut out = Vec::new();
-        let open = self.format.open();
+        let open = self.row.call.open();
         let found = self.text.find(open);
         let mut sendable = match found {
             Some(i) => i,
             None if last => self.text.len(),
             None => self.text.len() - partial_tag_overlap(&self.text, open),
         };
-        // (DSML: the two new lines before a block are not text, so they wait)
-        if self.format == Format::Dsml && (found.is_some() || !last) {
+        // (the row's gap before a block is not text, so what may be it waits)
+        let gap = self.row.gap.as_str();
+        if !gap.is_empty() && (found.is_some() || !last) {
             let t = &self.text[..sendable];
-            sendable = t.strip_suffix("\n\n").or(t.strip_suffix('\n')).unwrap_or(t).len();
+            let held = (1..=gap.len()).rev().find(|&k| gap.is_char_boundary(k) && t.ends_with(&gap[..k])).unwrap_or(0);
+            sendable = t.len() - held;
         }
         if sendable > self.sent {
             out.push(ToolEv::Content(self.text[self.sent..sendable].to_string()));
             self.sent = sendable;
         }
-        match self.format {
-            Format::Hermes => self.hermes_calls(&mut out),
-            Format::Xml | Format::Dsml | Format::Atem => self.xml_calls(&mut out),
-            Format::Glm => self.glm_calls(&mut out),
+        match &self.row.call {
+            Shape::Json { .. } => self.json_calls(&mut out),
+            Shape::Tagged(_) => self.tagged_calls(&mut out),
+            Shape::Pairs { .. } => self.pairs_calls(&mut out),
         }
         out
     }
 
-    /// The hermes calls so far: each block's function when its name is complete, then its arguments as they grow.
-    fn hermes_calls(&mut self, out: &mut Vec<ToolEv>) {
+    /// The JSON calls so far: each block's function when its name is complete, then its arguments as they grow.
+    fn json_calls(&mut self, out: &mut Vec<ToolEv>) {
+        let Shape::Json { name: name_key, args: args_key, .. } = &self.row.call else { return };
+        let (name_key, args_key) = (name_key.clone(), args_key.clone());
         for (i, b) in self.blocks().iter().enumerate() {
             if i >= self.calls.len() {
                 self.calls.push(Started { name: None, streamed: String::new(), params: 0, closed: false });
             }
             if self.calls[i].name.is_none() {
                 // (a call after one that has no name yet waits for it)
-                let Some(name) = name_in(&b.json).map(|n| known_name(&n, &self.tools)) else { break };
+                let Some(name) = name_in(&b.json, &name_key).map(|n| known_name(&n, &self.tools)) else { break };
                 self.calls[i].name = Some(name.clone());
                 self.emitted = true;
                 out.push(ToolEv::Start { index: i, id: new_id(), name });
             }
-            if let Some(args) = args_in(&b.json, b.complete) {
+            if let Some(args) = args_in(&b.json, &args_key, b.complete) {
                 let done = self.calls[i].streamed.len();
                 if args.len() > done {
                     out.push(ToolEv::Args { index: i, args: args[done..].to_string() });
@@ -826,8 +989,9 @@ impl ToolStream {
 
     /// The XML calls so far: each function when its `<function=NAME>` is written, the `{` of its arguments a step later (as vLLM sends the name and the `{` in two chunks) or with whatever else is new, then its
     /// parameters, each when its end is written, and the `}` when the function ends.
-    fn xml_calls(&mut self, out: &mut Vec<ToolEv>) {
-        let blocks = xml_scan(&self.text, false, self.format.tags());
+    fn tagged_calls(&mut self, out: &mut Vec<ToolEv>) {
+        let Shape::Tagged(tags) = &self.row.call else { return };
+        let blocks = xml_scan(&self.text, false, tags);
         for (i, f) in blocks.iter().flat_map(|b| &b.funcs).enumerate() {
             let fresh = i >= self.calls.len();
             if fresh {
@@ -839,7 +1003,7 @@ impl ToolStream {
             let (s, props) = (&mut self.calls[i], properties(&self.tools, &known_name(f.name, &self.tools)));
             let mut items = String::new();
             for g in f.params.get(s.params..).unwrap_or_default() {
-                if let Some((_, it)) = param_item(self.format, g, props) {
+                if let Some((_, it)) = param_item(&tags.typing, g, props) {
                     if s.streamed.len() > 1 || !items.is_empty() {
                         items.push_str(", ");
                     }
@@ -865,26 +1029,28 @@ impl ToolStream {
     }
 }
 
-/// The function's name in a block's JSON where it is complete: what follows `"name":` as a string with its closing quote.
-fn name_in(j: &str) -> Option<String> {
+/// The function's name in a block's JSON where it is complete: what follows `"KEY":` (`key`: the row's) as a string with its closing quote.
+fn name_in(j: &str, key: &str) -> Option<String> {
+    let mark = format!("\"{key}\"");
     let mut at = 0;
-    while let Some(r) = j[at..].find("\"name\"") {
-        let rest = j[at + r + 6..].trim_start();
+    while let Some(r) = j[at..].find(&mark) {
+        let rest = j[at + r + mark.len()..].trim_start();
         if let Some(rest) = rest.strip_prefix(':').map(str::trim_start).and_then(|r| r.strip_prefix('"')) {
             if let Some(end) = rest.find('"').filter(|&e| e > 0) {
                 return Some(rest[..end].to_string());
             }
         }
-        at += r + 6;
+        at += r + mark.len();
     }
     None
 }
 
-/// The arguments in a block's JSON: the text after `"arguments":`, and where the block is complete without the `}` that closes the call.
-fn args_in(j: &str, complete: bool) -> Option<String> {
+/// The arguments in a block's JSON: the text after `"KEY":` (`key`: the row's), and where the block is complete without the `}` that closes the call.
+fn args_in(j: &str, key: &str, complete: bool) -> Option<String> {
+    let mark = format!("\"{key}\"");
     let mut at = 0;
-    while let Some(r) = j[at..].find("\"arguments\"") {
-        let rest = j[at + r + 11..].trim_start();
+    while let Some(r) = j[at..].find(&mark) {
+        let rest = j[at + r + mark.len()..].trim_start();
         if let Some(raw) = rest.strip_prefix(':').map(str::trim_start) {
             let mut raw = raw;
             if complete {
@@ -895,21 +1061,26 @@ fn args_in(j: &str, complete: bool) -> Option<String> {
             }
             return Some(raw.to_string());
         }
-        at += r + 11;
+        at += r + mark.len();
     }
     None
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn v(t: &str) -> Value {
         json::parse(t).unwrap()
     }
 
+    fn xml_tags() -> Tagged {
+        let Shape::Tagged(t) = Row::xml().call else { unreachable!() };
+        t
+    }
+
     fn hermes(text: &str) -> Extracted {
-        extract(text, Format::Hermes, &[])
+        extract(text, &Row::hermes(), &[])
     }
 
     const WEATHER: &str = r#"{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}"#;
@@ -1001,16 +1172,13 @@ mod tests {
     /// The prompt's opening of a forced call, which the reply goes on from.
     #[test]
     fn a_forced_call_begins_in_the_prompt() {
-        assert_eq!(forced_prefix(&ToolChoice::Auto, Format::Hermes), None);
-        assert_eq!(forced_prefix(&ToolChoice::Required, Format::Hermes).unwrap(), "<tool_call>\n{\"name\": \"");
-        assert_eq!(
-            forced_prefix(&ToolChoice::Named("get_weather".into()), Format::Hermes).unwrap(),
-            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": "
-        );
+        assert_eq!(Row::hermes().forced(&ToolChoice::Auto), None);
+        assert_eq!(Row::hermes().forced(&ToolChoice::Required).unwrap(), "<tool_call>\n{\"name\": \"");
+        assert_eq!(Row::hermes().forced(&ToolChoice::Named("get_weather".into())).unwrap(), "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": ");
         // the prefix and what the model writes after it are one reply for the parser
-        let e = hermes(&(forced_prefix(&ToolChoice::Named("f".into()), Format::Hermes).unwrap() + "{\"a\": 1}}\n</tool_call>"));
+        let e = hermes(&(Row::hermes().forced(&ToolChoice::Named("f".into())).unwrap() + "{\"a\": 1}}\n</tool_call>"));
         assert_eq!(e.calls, vec![Call { name: "f".into(), arguments: "{\"a\": 1}".into() }]);
-        let e = hermes(&(forced_prefix(&ToolChoice::Required, Format::Hermes).unwrap() + "g\", \"arguments\": {}}\n</tool_call>"));
+        let e = hermes(&(Row::hermes().forced(&ToolChoice::Required).unwrap() + "g\", \"arguments\": {}}\n</tool_call>"));
         assert_eq!(e.calls, vec![Call { name: "g".into(), arguments: "{}".into() }]);
     }
 
@@ -1060,7 +1228,7 @@ mod tests {
     const FORECAST: &str = r#"{"type":"function","function":{"name":"forecast","description":"Forecast","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"ratio":{"type":"number"},"metric":{"type":"boolean"},"tags":{"type":"array","items":{"type":"string"}},"opts":{"type":"object"},"either":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["city"]}}}"#;
 
     fn xml(text: &str) -> Extracted {
-        extract(text, Format::Xml, &[v(FORECAST)])
+        extract(text, &Row::xml(), &[v(FORECAST)])
     }
 
     fn call(name: &str, arguments: &str) -> Call {
@@ -1075,21 +1243,21 @@ mod tests {
     /// for Qwen3's, which writes `<function-name>` and a JSON object.
     #[test]
     fn the_format_is_the_templates() {
-        let of = |src: &str| Format::of(&Chat::from_template(src).unwrap());
-        assert_eq!(of(include_str!("../tests/fixtures/chat_qwen35_tools.jinja")), Format::Xml);
-        assert_eq!(of(include_str!("../tests/fixtures/chat_nemotron3_tools.jinja")), Format::Xml);
+        let of = |src: &str| Row::of(&Chat::from_template(src).unwrap()).call;
+        assert_eq!(of(include_str!("../tests/fixtures/chat_qwen35_tools.jinja")), Row::xml().call);
+        assert_eq!(of(include_str!("../tests/fixtures/chat_nemotron3_tools.jinja")), Row::xml().call);
         let qwen3 = v(include_str!("../tests/fixtures/chat_qwen3.json"));
-        assert_eq!(of(qwen3.get("template").unwrap().as_str().unwrap()), Format::Hermes);
+        assert_eq!(of(qwen3.get("template").unwrap().as_str().unwrap()), Row::hermes().call);
     }
 
     /// The prompt's opening of a forced XML call: the function's name and the line after it for a named one, the reply then the parameters; for a required one the model names the function.
     #[test]
     fn a_forced_xml_call_begins_in_the_prompt() {
-        assert_eq!(forced_prefix(&ToolChoice::Auto, Format::Xml), None);
-        assert_eq!(forced_prefix(&ToolChoice::None, Format::Xml), None);
-        let named = forced_prefix(&ToolChoice::Named("forecast".into()), Format::Xml).unwrap();
+        assert_eq!(Row::xml().forced(&ToolChoice::Auto), None);
+        assert_eq!(Row::xml().forced(&ToolChoice::None), None);
+        let named = Row::xml().forced(&ToolChoice::Named("forecast".into())).unwrap();
         assert_eq!(named, "<tool_call>\n<function=forecast>\n");
-        let required = forced_prefix(&ToolChoice::Required, Format::Xml).unwrap();
+        let required = Row::xml().forced(&ToolChoice::Required).unwrap();
         assert_eq!(required, "<tool_call>\n<function=");
         // the prefix and what the model writes after it are one reply for the parser
         let rest = "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
@@ -1150,7 +1318,7 @@ mod tests {
         assert_eq!(xml(unknown).calls, vec![call("mystery", r#"{"n": "5", "z": null}"#)]);
         // a request with no tools reads every value as text
         assert_eq!(
-            extract("<tool_call>\n<function=forecast>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>", Format::Xml, &[]).calls,
+            extract("<tool_call>\n<function=forecast>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>", &Row::xml(), &[]).calls,
             vec![call("forecast", r#"{"days": "3"}"#)]
         );
     }
@@ -1191,11 +1359,11 @@ mod tests {
 
     /// What a stream says for a reply, in the order it says it: (the kind, what it carries) for each event.
     fn run(pieces: &[&str]) -> (Vec<String>, bool) {
-        run_in(Format::Hermes, &[], pieces)
+        run_in(&Row::hermes(), &[], pieces)
     }
 
-    fn run_in(format: Format, tools: &[Value], pieces: &[&str]) -> (Vec<String>, bool) {
-        let mut s = ToolStream::new(format, tools);
+    fn run_in(row: &Row, tools: &[Value], pieces: &[&str]) -> (Vec<String>, bool) {
+        let mut s = ToolStream::new(row, tools);
         let mut evs = Vec::new();
         for p in pieces {
             evs.extend(s.feed(p));
@@ -1283,7 +1451,7 @@ mod tests {
         let want = hermes(reply).calls;
         for step in [1usize, 2, 3, 7, 50] {
             let cs: Vec<char> = reply.chars().collect();
-            let mut s = ToolStream::new(Format::Hermes, &[]);
+            let mut s = ToolStream::new(&Row::hermes(), &[]);
             let (mut name, mut args) = (String::new(), String::new());
             let mut feed = |evs: Vec<ToolEv>| {
                 for e in evs {
@@ -1303,8 +1471,8 @@ mod tests {
     }
 
     /// What a stream of `pieces` adds up to: the content, and the calls (the name and the arguments the pieces add up to) by index.
-    fn sum(format: Format, tools: &[Value], pieces: &[&str]) -> (String, Vec<Call>) {
-        let mut s = ToolStream::new(format, tools);
+    fn sum(row: &Row, tools: &[Value], pieces: &[&str]) -> (String, Vec<Call>) {
+        let mut s = ToolStream::new(row, tools);
         let mut evs = Vec::new();
         for p in pieces {
             evs.extend(s.feed(p));
@@ -1331,7 +1499,7 @@ mod tests {
         let tools = [v(FORECAST)];
         let reply =
             "Sure.\n<tool_call>\n<function=forecast>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
-        let whole = run_in(Format::Xml, &tools, &[reply]);
+        let whole = run_in(&Row::xml(), &tools, &[reply]);
         assert_eq!(
             whole,
             (
@@ -1346,41 +1514,41 @@ mod tests {
         // a character at a time: the pieces of arguments are the `{`, the parameters as their ends come, and the `}`
         let pieces = chars(reply);
         let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
-        let (evs, emitted) = run_in(Format::Xml, &tools, &refs);
+        let (evs, emitted) = run_in(&Row::xml(), &tools, &refs);
         assert!(emitted);
         let calls: Vec<&str> = evs.iter().filter(|e| !e.starts_with("content")).map(String::as_str).collect();
         assert_eq!(calls, vec!["start 0 forecast", "args 0 \"{\"", "args 0 \"\\\"city\\\": \\\"Paris\\\"\"", "args 0 \", \\\"days\\\": 3\"", "args 0 \"}\""]);
-        assert_eq!(sum(Format::Xml, &tools, &refs), ("Sure.\n".to_string(), vec![call("forecast", r#"{"city": "Paris", "days": 3}"#)]));
+        assert_eq!(sum(&Row::xml(), &tools, &refs), ("Sure.\n".to_string(), vec![call("forecast", r#"{"city": "Paris", "days": 3}"#)]));
         // a call straight after the generation prompt, and two calls (two blocks, or two functions in one)
         let two = "<tool_call>\n<function=forecast>\n<parameter=city>\nA\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=bare>\n</function>\n</tool_call>";
-        assert_eq!(run_in(Format::Xml, &tools, &[two]).0, vec!["start 0 forecast", "args 0 \"{\\\"city\\\": \\\"A\\\"}\"", "start 1 bare", "args 1 \"{}\""]);
+        assert_eq!(run_in(&Row::xml(), &tools, &[two]).0, vec!["start 0 forecast", "args 0 \"{\\\"city\\\": \\\"A\\\"}\"", "start 1 bare", "args 1 \"{}\""]);
         let one_block = "<tool_call>\n<function=forecast>\n</function>\n<function=bare>\n</function>\n</tool_call>";
-        assert_eq!(run_in(Format::Xml, &tools, &[one_block]).0, vec!["start 0 forecast", "args 0 \"{}\"", "start 1 bare", "args 1 \"{}\""]);
+        assert_eq!(run_in(&Row::xml(), &tools, &[one_block]).0, vec!["start 0 forecast", "args 0 \"{}\"", "start 1 bare", "args 1 \"{}\""]);
         // the function is sent alone, the `{` with the next piece
         assert_eq!(
-            run_in(Format::Xml, &tools, &["<tool_call>\n<function=bare>\n", "\n", "</function>"]).0,
+            run_in(&Row::xml(), &tools, &["<tool_call>\n<function=bare>\n", "\n", "</function>"]).0,
             vec!["start 0 bare", "args 0 \"{\"", "args 0 \"}\""]
         );
         assert_eq!(
-            run_in(Format::Xml, &tools, &["<tool_call>\n<function=bare>\n"]).0,
+            run_in(&Row::xml(), &tools, &["<tool_call>\n<function=bare>\n"]).0,
             vec!["start 0 bare", "args 0 \"{\""],
             "the reply's end is the next piece"
         );
         // the tag split between pieces is held, not sent as content; so is a function's tag, which is not content either
         assert_eq!(
-            run_in(Format::Xml, &tools, &["Hi <tool", "_call>\n<func", "tion=bare>\n</function>"]).0,
+            run_in(&Row::xml(), &tools, &["Hi <tool", "_call>\n<func", "tion=bare>\n</function>"]).0,
             vec!["content \"Hi \"", "start 0 bare", "args 0 \"{}\""]
         );
-        assert_eq!(run_in(Format::Xml, &tools, &["a <tool", " b"]).0, vec!["content \"a \"", "content \"<tool b\""]);
+        assert_eq!(run_in(&Row::xml(), &tools, &["a <tool", " b"]).0, vec!["content \"a \"", "content \"<tool b\""]);
         // plain text with tools offered: content, no call (an ordinary answer); a function with no block is text, as the stream of vLLM's parser has it
         assert_eq!(
-            run_in(Format::Xml, &tools, &["The weather ", "is fine."]),
+            run_in(&Row::xml(), &tools, &["The weather ", "is fine."]),
             (vec!["content \"The weather \"".to_string(), "content \"is fine.\"".to_string()], false)
         );
-        assert_eq!(run_in(Format::Xml, &tools, &["<function=bare>\n</function>"]), (vec!["content \"<function=bare>\\n</function>\"".to_string()], false));
+        assert_eq!(run_in(&Row::xml(), &tools, &["<function=bare>\n</function>"]), (vec!["content \"<function=bare>\\n</function>\"".to_string()], false));
         // the arguments wait for a parameter's end: its value is typed by then
         assert_eq!(
-            run_in(Format::Xml, &tools, &["<tool_call>\n<function=forecast>\n<parameter=days>\n12", "\n</para", "meter>\n"]).0,
+            run_in(&Row::xml(), &tools, &["<tool_call>\n<function=forecast>\n<parameter=days>\n12", "\n</para", "meter>\n"]).0,
             vec!["start 0 forecast", "args 0 \"{\"", "args 0 \"\\\"days\\\": 12\""]
         );
     }
@@ -1390,28 +1558,28 @@ mod tests {
     fn an_xml_block_that_is_not_a_call_is_text() {
         let tools = [v(FORECAST)];
         let json_call = "<tool_call>\n{\"name\": \"forecast\", \"arguments\": {}}\n</tool_call>";
-        assert_eq!(run_in(Format::Xml, &tools, &[&format!("Ok {json_call}")]), (vec!["content \"Ok \"".to_string(), format!("content {json_call:?}")], false));
+        assert_eq!(run_in(&Row::xml(), &tools, &[&format!("Ok {json_call}")]), (vec!["content \"Ok \"".to_string(), format!("content {json_call:?}")], false));
         // cut off in the middle of the name
-        assert_eq!(run_in(Format::Xml, &tools, &["<tool_call>\n<function=fore"]), (vec!["content \"<tool_call>\\n<function=fore\"".to_string()], false));
+        assert_eq!(run_in(&Row::xml(), &tools, &["<tool_call>\n<function=fore"]), (vec!["content \"<tool_call>\\n<function=fore\"".to_string()], false));
         // cut off in a parameter: the function and the parameters whose end was written were sent, not the rest and not the `}`
-        let (evs, emitted) = run_in(Format::Xml, &tools, &["<tool_call>\n<function=forecast>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3"]);
+        let (evs, emitted) = run_in(&Row::xml(), &tools, &["<tool_call>\n<function=forecast>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3"]);
         assert_eq!((evs, emitted), (vec!["start 0 forecast".to_string(), "args 0 \"{\\\"city\\\": \\\"Paris\\\"\"".to_string()], true));
         // a function with no `</function>` ends with its block, and a parameter with no `</parameter>` where the next begins or the function ends
-        let (_, calls) = sum(Format::Xml, &tools, &["<tool_call>\n<function=forecast>\n<parameter=city>\nParis\n<parameter=days>\n2\n</tool_call>"]);
+        let (_, calls) = sum(&Row::xml(), &tools, &["<tool_call>\n<function=forecast>\n<parameter=city>\nParis\n<parameter=days>\n2\n</tool_call>"]);
         assert_eq!(calls, vec![call("forecast", r#"{"city": "Paris", "days": 2}"#)]);
         // a bad block after a good one: the good one was sent, the bad one is text; before it: the same, and the call is the first
         let good = "<tool_call>\n<function=bare>\n</function>\n</tool_call>";
         assert_eq!(
-            run_in(Format::Xml, &tools, &[&format!("{good}<tool_call>garbage</tool_call>")]).0,
+            run_in(&Row::xml(), &tools, &[&format!("{good}<tool_call>garbage</tool_call>")]).0,
             vec!["start 0 bare", "args 0 \"{}\"", "content \"<tool_call>garbage</tool_call>\""]
         );
         assert_eq!(
-            run_in(Format::Xml, &tools, &[&format!("<tool_call>garbage</tool_call>{good}")]).0,
+            run_in(&Row::xml(), &tools, &[&format!("<tool_call>garbage</tool_call>{good}")]).0,
             vec!["start 0 bare", "args 0 \"{}\"", "content \"<tool_call>garbage</tool_call>\""]
         );
         // a parameter with no `>` is left out of the stream
         let (_, calls) = sum(
-            Format::Xml,
+            &Row::xml(),
             &tools,
             &["<tool_call>\n<function=forecast>\n<parameter=city</parameter>\n<parameter=days>\n4\n</parameter>\n</function>\n</tool_call>"],
         );
@@ -1429,8 +1597,8 @@ mod tests {
             "<tool_call>\n<function=forecast>\n<parameter=city>\nx\n\n</parameter>\n<parameter=days>\n 7 \n</parameter>\n</function>\n</tool_call>",
         ];
         for reply in replies {
-            let want = extract(reply, Format::Xml, &tools);
-            let want_content = reply[..reply.find(OPEN).unwrap()].to_string();
+            let want = extract(reply, &Row::xml(), &tools);
+            let want_content = reply[..reply.find("<tool_call>").unwrap()].to_string();
             assert_eq!(want.content.clone().unwrap_or_default().trim(), want_content.trim());
             let cs: Vec<char> = reply.chars().collect();
             let uneven = [1usize, 4, 2, 9, 3, 16, 1, 5];
@@ -1446,7 +1614,7 @@ mod tests {
                     k += 1;
                 }
                 let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
-                let (content, calls) = sum(Format::Xml, &tools, &refs);
+                let (content, calls) = sum(&Row::xml(), &tools, &refs);
                 assert_eq!((content, calls), (want_content.clone(), want.calls.clone()), "pieces {pattern:?} of {reply:?}");
             }
         }
@@ -1459,8 +1627,8 @@ mod tests {
         // (the bound has a wide margin for a slow CI runner: linear time takes well under a second here, the quadratic search took tens of seconds)
         let flood = "<parameter=".repeat(100_000);
         let t = std::time::Instant::now();
-        assert_eq!(xml_params(&flood, false, &XML).len(), 99_999, "each but the last ends where the next begins");
-        assert_eq!(xml_params(&flood, true, &XML).len(), 100_000);
+        assert_eq!(xml_params(&flood, false, &xml_tags()).len(), 99_999, "each but the last ends where the next begins");
+        assert_eq!(xml_params(&flood, true, &xml_tags()).len(), 100_000);
         assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
         let t = std::time::Instant::now();
         let reply = format!("<tool_call>\n<function=forecast>\n{}", &flood[..11 * 20_000]);
@@ -1480,51 +1648,87 @@ mod tests {
         )
         .unwrap()];
         let reply = "<tool_call>\n<function=functions.get_weather>\n<parameter=n>\n2\n</parameter>\n</function>\n</tool_call>";
-        let e = extract(reply, Format::Xml, &tools);
+        let e = extract(reply, &Row::xml(), &tools);
         assert_eq!(e.calls, vec![Call { name: "get_weather".into(), arguments: "{\"n\": 2}".into() }]);
-        let mut st = ToolStream::new(Format::Xml, &tools);
+        let mut st = ToolStream::new(&Row::xml(), &tools);
         let evs = [st.feed(reply), st.finish()].concat();
         assert!(evs.iter().any(|e| matches!(e, ToolEv::Start { name, .. } if name == "get_weather")));
         assert_eq!(known_name("functions.other", &tools), "functions.other");
         assert_eq!(known_name("get_weather", &tools), "get_weather");
-        let hermes = extract(r#"<tool_call>{"name": "functions.get_weather", "arguments": {}}</tool_call>"#, Format::Hermes, &tools);
+        let hermes = extract(r#"<tool_call>{"name": "functions.get_weather", "arguments": {}}</tool_call>"#, &Row::hermes(), &tools);
         assert_eq!(hermes.calls[0].name, "get_weather");
     }
 
     #[test]
     fn dsml_calls_read_from_a_whole_reply() {
-        assert_eq!(Format::of(&Chat::from_template(crate::chat::DSV4_CHAT).unwrap()), Format::Dsml);
+        assert_eq!(Row::of(&Chat::from_template(crate::chat::DSV4_CHAT).unwrap()).call, Row::dsml().call);
         let want = vec![
             call("lookup", r#"{"word": "glyph", "limit": 2}"#),
             call("lookup", r#"{"opts": {"deep": true, "tags": ["a"]}, "n": "not json"}"#),
             call("ping", "{}"),
         ];
-        assert_eq!(extract(DSML_REPLY, Format::Dsml, &[]), Extracted { called: true, calls: want.clone(), content: None });
+        assert_eq!(extract(DSML_REPLY, &Row::dsml(), &[]), Extracted { called: true, calls: want.clone(), content: None });
         assert_eq!(
-            extract(&format!("Let me look.{DSML_REPLY}"), Format::Dsml, &[]),
+            extract(&format!("Let me look.{DSML_REPLY}"), &Row::dsml(), &[]),
             Extracted { called: true, calls: want, content: Some("Let me look.".into()) }
         );
-        assert_eq!(extract("No tools needed.\n\n", Format::Dsml, &[]), text_only("No tools needed.\n\n"));
+        assert_eq!(extract("No tools needed.\n\n", &Row::dsml(), &[]), text_only("No tools needed.\n\n"));
         // a forced call: the block's opening (and a named one's invoke) is in the prompt, and the reply read with it
-        assert_eq!(forced_prefix(&ToolChoice::Required, Format::Dsml).unwrap(), "\n\n<｜DSML｜tool_calls>\n");
-        let named = forced_prefix(&ToolChoice::Named("ping".into()), Format::Dsml).unwrap();
+        assert_eq!(Row::dsml().forced(&ToolChoice::Required).unwrap(), "\n\n<｜DSML｜tool_calls>\n");
+        let named = Row::dsml().forced(&ToolChoice::Named("ping".into())).unwrap();
         assert_eq!(named, "\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"ping\">\n");
-        assert_eq!(extract(&format!("{named}\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>"), Format::Dsml, &[]).calls, vec![call("ping", "{}")]);
+        assert_eq!(extract(&format!("{named}\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>"), &Row::dsml(), &[]).calls, vec![call("ping", "{}")]);
     }
 
     /// A DSML reply streamed in any pieces adds up to the whole parse, and its content holds no new lines of the block's.
     #[test]
     fn the_dsml_stream_and_the_whole_parse_agree() {
         for reply in [DSML_REPLY.to_string(), format!("Let me look.{DSML_REPLY}"), "Just text\n\nwith lines\n\n".to_string()] {
-            let want = extract(&reply, Format::Dsml, &[]);
+            let want = extract(&reply, &Row::dsml(), &[]);
             let cs: Vec<char> = reply.chars().collect();
             for n in [1usize, 2, 3, 7, 1000] {
                 let pieces: Vec<String> = cs.chunks(n).map(|c| c.iter().collect()).collect();
                 let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
-                let (content, calls) = sum(Format::Dsml, &[], &refs);
+                let (content, calls) = sum(&Row::dsml(), &[], &refs);
                 assert_eq!((content, calls), (want.content.clone().unwrap_or_default(), want.calls.clone()), "pieces of {n} of {reply:?}");
             }
         }
+    }
+
+    /// A markup no family writes, made up for this test: `<<calls>>`, in it `<<fn NAME>>`, in that `<<arg KEY as=text|json>>VALUE<</arg>>`. As a row of the table, with no code of its
+    /// own, its calls are read whole and streamed in pieces of any size, the text before them the content, and a forced call opens in it.
+    pub(crate) fn made_up() -> Row {
+        let mut r = Row::xml();
+        r.name = "made-up".into();
+        r.call = Shape::Tagged(Tagged {
+            open: "<<calls>>".into(),
+            close: "<</calls>>".into(),
+            func: "<<fn ".into(),
+            name_end: ">>".into(),
+            func_end: "<</fn>>".into(),
+            param: "<<arg ".into(),
+            param_end: "<</arg>>".into(),
+            typing: Typing::Flag { attr: " as=".into(), end: ">>".into(), json: "json".into(), text: "text".into() },
+            one_per_block: false,
+        });
+        r
+    }
+
+    #[test]
+    fn a_made_up_markup_is_a_row() {
+        let row = made_up();
+        let reply = "Sure.<<calls>>\n<<fn forecast>>\n<<arg city as=text>>São Paulo<</arg>>\n<<arg days as=json>>3<</arg>>\n<</fn>>\n<<fn forecast>>\n<<arg city as=text>>Rome<</arg>>\n<</fn>>\n<</calls>>";
+        let want = vec![call("forecast", r#"{"city": "São Paulo", "days": 3}"#), call("forecast", r#"{"city": "Rome"}"#)];
+        let e = extract(reply, &row, &[v(FORECAST)]);
+        assert_eq!((e.content.as_deref(), e.calls.clone()), (Some("Sure."), want.clone()));
+        let cs: Vec<char> = reply.chars().collect();
+        for n in [1usize, 2, 5, 1000] {
+            let pieces: Vec<String> = cs.chunks(n).map(|c| c.iter().collect()).collect();
+            let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+            assert_eq!(sum(&row, &[v(FORECAST)], &refs), ("Sure.".to_string(), want.clone()), "pieces of {n}");
+        }
+        assert_eq!(row.forced(&ToolChoice::Named("forecast".into())).as_deref(), Some("<<calls>>\n<<fn forecast>>\n"));
+        assert_eq!(extract("No calls <<here>>.", &row, &[]), text_only("No calls <<here>>."));
     }
 
     /// GLM's calls, whole and streamed in pieces of any size: the name, each value typed by the tool's schema (a string as it is, an integer read, an object as JSON),
@@ -1538,18 +1742,18 @@ mod tests {
             Call { name: "lookup".into(), arguments: r#"{"word": "12", "limit": 2, "opts": {"deep": true}}"#.into() },
             Call { name: "lookup".into(), arguments: r#"{"word": "glyph"}"#.into() },
         ];
-        let e = extract(&reply, Format::Glm, &tools);
+        let e = extract(&reply, &Row::glm(), &tools);
         assert_eq!((e.content.as_deref(), e.calls.clone()), (Some("Let me look."), want.clone()));
         let cs: Vec<char> = reply.chars().collect();
         for n in [1usize, 2, 3, 7, 1000] {
             let pieces: Vec<String> = cs.chunks(n).map(|c| c.iter().collect()).collect();
             let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
-            assert_eq!(sum(Format::Glm, &tools, &refs), ("Let me look.".to_string(), want.clone()), "pieces of {n}");
+            assert_eq!(sum(&Row::glm(), &tools, &refs), ("Let me look.".to_string(), want.clone()), "pieces of {n}");
         }
-        assert!(!extract("<tool_call><arg_key>x</arg_key><arg_value>1</arg_value></tool_call>", Format::Glm, &tools).called);
-        assert_eq!(forced_prefix(&ToolChoice::Required, Format::Glm).as_deref(), Some("<tool_call>"));
-        assert_eq!(forced_prefix(&ToolChoice::Named("lookup".into()), Format::Glm).as_deref(), Some("<tool_call>lookup"));
+        assert!(!extract("<tool_call><arg_key>x</arg_key><arg_value>1</arg_value></tool_call>", &Row::glm(), &tools).called);
+        assert_eq!(Row::glm().forced(&ToolChoice::Required).as_deref(), Some("<tool_call>"));
+        assert_eq!(Row::glm().forced(&ToolChoice::Named("lookup".into())).as_deref(), Some("<tool_call>lookup"));
         let t = Chat::from_template("{% if tools %}<tool_call>{name}<arg_key>{key}</arg_key><arg_value>{value}</arg_value></tool_call>{% endif %}").unwrap();
-        assert_eq!(Format::of(&t), Format::Glm);
+        assert_eq!(Row::of(&t).call, Row::glm().call);
     }
 }

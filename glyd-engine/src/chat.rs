@@ -18,6 +18,8 @@ pub struct Chat {
     tokens: Vec<(&'static str, String)>,
     /// Whose the template is (`origin`).
     origin: &'static str,
+    /// The row of the table of tool-call and reasoning parsers its markup is read by (`row`), made once.
+    row: std::sync::OnceLock<crate::tools::Row>,
 }
 
 /// One turn of a conversation: its role (system, user, assistant) and its text.
@@ -327,7 +329,7 @@ fn generation_plain(src: &str) -> String {
 /// DeepSeek-V4's chat format, from its release's encoding notes. The system's text follows the start token, then the tools where the request has them. A user
 /// turn is `<｜User｜>TEXT`, and tool results join it as `<tool_result>TEXT</tool_result>`. Before an assistant turn, and at the generation prompt, come
 /// `<｜Assistant｜>` and `<think>` where `enable_thinking` is set, else `</think>`. An assistant turn keeps its reasoning after the last user turn, or in every
-/// turn where there are tools. Its calls are a DSML block (`<｜DSML｜tool_calls>`), which `tools::Format::Dsml` reads back.
+/// turn where there are tools. Its calls are a DSML block (`<｜DSML｜tool_calls>`), which its row, `tools::Row::dsml`, reads back.
 pub const DSV4_CHAT: &str = r#"<｜begin▁of▁sentence｜>
 {%- set thinking = enable_thinking is defined and enable_thinking -%}
 {%- set keep = tools is defined and tools -%}
@@ -478,7 +480,7 @@ impl Chat {
             Ok(Value::from(s))
         });
         env.add_template_owned("chat", generation_plain(src)).map_err(|e| Error(format!("the chat template: {e}")))?;
-        Ok(Chat { env, src: src.to_string(), tokens: Vec::new(), origin: "model" })
+        Ok(Chat { env, src: src.to_string(), tokens: Vec::new(), origin: "model", row: std::sync::OnceLock::new() })
     }
 
     /// The operator's template, read from `file` at the start (`--chat-template FILE`): it stands in the place of the model's own, or gives a model that has none
@@ -535,6 +537,11 @@ impl Chat {
     /// Whether the template's text says `word` (a variable it reads: `tools`, `enable_thinking`).
     pub fn mentions(&self, word: &str) -> bool {
         self.src.contains(word)
+    }
+
+    /// The row of the table of tool-call and reasoning parsers that reads the model's replies (`tools::Row::of`), made the first time it is asked for.
+    pub fn row(&self) -> &crate::tools::Row {
+        self.row.get_or_init(|| crate::tools::Row::of(self))
     }
 
     /// Whether the template writes Kimi-K3's tag format (its replies are read through `xtml::Xtml`).

@@ -13,7 +13,7 @@ use crate::sampler::{fresh_seed, Dry, Lp, Params};
 use crate::sched::{Ev, ModelStep, Sched, Submit, Thinking};
 use crate::sched::{Finish, Reply};
 use crate::tok::Tok;
-use crate::tools::{self, Format, ToolChoice, ToolEv, Tools};
+use crate::tools::{self, Row, ToolChoice, ToolEv, Tools};
 use crate::wire;
 use glyd_gpu::json::{self, Value};
 use std::io::{BufRead, Read, Write};
@@ -958,18 +958,15 @@ fn constraint_of(sh: &Shared, v: &Value, api: &Api) -> std::result::Result<Optio
     let standalone = STANDALONE.load(Ordering::Relaxed);
     let spec = constraint_spec(v)?;
     let forced = api.tools.as_ref().and_then(|t| {
-        let named = match &t.choice {
-            ToolChoice::Named(n) => Some(n.clone()),
-            // (as `chat_text_of` has it: a call required of one tool is a call of that tool where the server runs alone)
-            ToolChoice::Required if standalone && t.list.len() == 1 => {
-                t.list[0].get("function").and_then(|f| f.get("name")).and_then(Value::as_str).map(str::to_string)
-            }
-            ToolChoice::Required => None,
-            _ => return None,
-        };
         // (Kimi-K3's, Gemma 4's and Muse's own markup: a forced call is opened by the prompt, and goes without a grammar; `constrain::call_grammar` has ATEM's block too, for the named call of Muse, which waits for its end token to be known)
-        let c = sh.chat.as_ref().filter(|c| !c.is_xtml() && !c.is_gemma() && !c.is_muse())?;
-        crate::constrain::call_grammar(&t.list, named.as_deref(), Format::of(c)).map(Spec::Grammar)
+        let row = sh.chat.as_ref().map(|c| c.row()).filter(|r| r.turn.is_none())?;
+        // (the grammar goes on from the opening the prompt ends with, as `chat_text_of` writes it)
+        let (choice, opening) = forced_of(row, t, standalone);
+        let named = match &choice {
+            ToolChoice::Named(n) => Some(n.as_str()),
+            _ => None,
+        };
+        crate::constrain::forced_grammar(&t.list, named, row, &opening?).map(Spec::Grammar)
     });
     // (a form the request names is refused where it cannot be held; a forced call is opened by the prompt all the same, and goes without the grammar)
     let call = spec.is_none();
@@ -1382,16 +1379,11 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     // (Kimi-K3's forced call: its opening, written after the template, by where the prompt ends)
     let mut xtml_call: Option<Option<String>> = None;
     if let Some(t) = api.tools.as_ref().filter(|t| !(standalone && t.choice == ToolChoice::None)) {
-        if !(c.mentions("tools") && (c.is_xtml() || c.is_gemma() || c.mentions(Format::of(c).open()))) {
+        if !(c.mentions("tools") && (c.row().turn.is_some() || c.mentions(c.row().call.open()))) {
             return err("this model's chat template has no tools, or no tool-call format for them: a request with tools cannot be served here");
         }
         o.tools = Some(t.list.clone());
-        // (a call required of one tool is a call of that tool: else the model may name one it was not given)
-        let only = (standalone && t.choice == ToolChoice::Required && t.list.len() == 1)
-            .then(|| t.list[0].get("function").and_then(|f| f.get("name")).and_then(Value::as_str))
-            .flatten();
-        let choice = only.map_or(t.choice.clone(), |n| ToolChoice::Named(n.to_string()));
-        // (a call required of several tools opens with `<tool_call>` alone where the server runs alone: cut after `<function=`, the model named a tool it was not given, as `weather` for `get_weather`)
+        let (choice, opening) = forced_of(c.row(), t, standalone);
         if c.is_xtml() {
             xtml_call = match &choice {
                 ToolChoice::Required => Some(None),
@@ -1408,16 +1400,10 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
         // (Muse's: the message to the function, and for a named one its ATEM block opened)
         let muse = c.is_muse().then(|| match &choice {
             ToolChoice::Required => Some(" to=".to_string()),
-            ToolChoice::Named(n) => tools::forced_prefix(&choice, Format::Atem).map(|p| format!(" to={n}<|message|>{p}")),
+            ToolChoice::Named(n) => c.row().forced(&choice).map(|p| format!(" to={n}<|message|>{p}")),
             _ => None,
         });
-        let forced = gemma.or(muse).unwrap_or_else(|| tools::forced_prefix(&choice, Format::of(c))).filter(|_| !c.is_xtml()).map(|p| {
-            if standalone && choice == ToolChoice::Required {
-                p.trim_end_matches(tools::FN_OPEN).to_string()
-            } else {
-                p
-            }
-        });
+        let forced = gemma.or(muse).unwrap_or(opening).filter(|_| !c.is_xtml());
         if let Some(p) = forced {
             // a forced call is the reply's first words: the thinking is closed in the prompt, where the template can
             if c.mentions("enable_thinking") {
@@ -1463,10 +1449,10 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     let mut in_thinking = text.trim_end().ends_with("<think>");
     if let Some(messages) = kept {
         use crate::reader::ReaderKind;
-        let left_open = matches!(ReaderKind::of(c, &text), Some(ReaderKind::Kimi { in_think: true } | ReaderKind::Gemma { in_think: true }));
+        let left_open = matches!(ReaderKind::of(c.row(), &text), Some(ReaderKind::Kimi { in_think: true } | ReaderKind::Gemma { in_think: true }));
         if !in_thinking && !left_open {
             // (a template that does not open the thinking: where the request turns it on, the prompt opens it as the model would; else the grammar begins at once)
-            if r.thinking == Some(true) && crate::reader::reasoning_marks(c).is_some_and(|m| m.0 == "<think>") {
+            if r.thinking == Some(true) && c.row().reasoning.as_ref().is_some_and(|m| m.0 == "<think>") {
                 text.push_str("<think>\n");
                 in_thinking = true;
             } else {
@@ -1495,16 +1481,16 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     Ok((text, in_thinking, prefix, urls))
 }
 
-/// The tokens of the marks that open and close the model's thinking (`reader::reasoning_marks`), made once and kept: None for a model with no chat template or no
+/// The tokens of the marks that open and close the model's thinking (`tools::Row::reasoning`), made once and kept: None for a model with no chat template or no
 /// thinking, and for one whose closing mark does not begin and end with a token of its own (an added token), since a mark written in the vocabulary's ordinary
 /// pieces is split otherwise by what stands beside it and cannot be told by its tokens. Such a model takes a budget and is not held to it.
 fn thinking_marks(sh: &Shared) -> Option<&(Vec<u32>, Vec<u32>)> {
     sh.rt
         .thinking_marks
         .get_or_init(|| {
-            let (open, close) = crate::reader::reasoning_marks(sh.chat.as_ref()?)?;
+            let (open, close) = sh.chat.as_ref()?.row().reasoning.clone()?;
             let ids = |t: &str| sh.tok.encode_with(t, false).ok().filter(|i| !i.is_empty());
-            let (open, close, own) = (ids(open)?, ids(close)?, sh.tok.added_ids());
+            let (open, close, own) = (ids(&open)?, ids(&close)?, sh.tok.added_ids());
             (own.contains(close.first()?) && own.contains(close.last()?) && own.contains(open.last()?)).then_some((open, close))
         })
         .as_ref()
@@ -1521,7 +1507,8 @@ fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request) -> Option<Thin
     let (open, close) = thinking_marks(sh)?;
     // (inside where the prompt ends in the opening mark: Qwen3.5's `<think>\n`, or the think channel of Kimi-K3 or the thought channel of Gemma 4 left open)
     use crate::reader::ReaderKind;
-    let left_open = matches!(ReaderKind::of(sh.chat.as_ref()?, &pr.text), Some(ReaderKind::Kimi { in_think: true } | ReaderKind::Gemma { in_think: true }));
+    let left_open =
+        matches!(ReaderKind::of(sh.chat.as_ref()?.row(), &pr.text), Some(ReaderKind::Kimi { in_think: true } | ReaderKind::Gemma { in_think: true }));
     let inside = pr.in_thinking || left_open;
     if r.params.constraint.is_some() && !inside {
         return None;
@@ -1753,12 +1740,12 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
     let tools_cfg = reading.map(|t| ToolsCfg {
         choice: t.choice.clone(),
         parallel: t.parallel,
-        format: sh.chat.as_ref().map_or(Format::Hermes, Format::of),
+        row: sh.chat.as_ref().map_or_else(Row::hermes, |c| c.row().clone()),
         list: t.list.clone(),
         prefix: pr.prefix.clone(),
         stream: api.stream,
     });
-    let reader_kind = sh.chat.as_ref().and_then(|c| crate::reader::ReaderKind::of(c, &pr.text));
+    let reader_kind = sh.chat.as_ref().and_then(|c| crate::reader::ReaderKind::of(c.row(), &pr.text));
     let cfg = Cfg {
         chat,
         in_thinking: pr.in_thinking,
@@ -1923,13 +1910,13 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             let tools_cfg = reading.map(|t| ToolsCfg {
                 choice: t.choice.clone(),
                 parallel: t.parallel,
-                format: sh.chat.as_ref().map_or(Format::Hermes, Format::of),
+                row: sh.chat.as_ref().map_or_else(Row::hermes, |c| c.row().clone()),
                 list: t.list.clone(),
                 prefix: pr.prefix.clone(),
                 stream: api.stream,
             });
             let lead = if reading.is_none() { pr.prefix.clone() } else { String::new() };
-            let reader_kind = sh.chat.as_ref().and_then(|c| crate::reader::ReaderKind::of(c, &pr.text));
+            let reader_kind = sh.chat.as_ref().and_then(|c| crate::reader::ReaderKind::of(c.row(), &pr.text));
             let cfg = Cfg {
                 chat,
                 in_thinking: pr.in_thinking,
@@ -2777,24 +2764,25 @@ fn takes_system(c: &Chat) -> bool {
     c.render(&messages, true, None).is_ok_and(|t| t.contains(MARK))
 }
 
-/// The reader of the model's tool calls by the markup its template writes (docs/serve-api.md, "Tool calls and thinking by family"): None where the template has no tools.
-fn call_reader(c: &Chat) -> Option<&'static str> {
-    if !c.mentions("tools") {
-        return None;
-    }
-    Some(if c.is_xtml() {
-        "xtml"
-    } else if c.is_gemma() {
-        "gemma"
-    } else {
-        match Format::of(c) {
-            Format::Hermes => "hermes",
-            Format::Xml => "xml",
-            Format::Dsml => "dsml",
-            Format::Glm => "glm",
-            Format::Atem => "atem",
-        }
-    })
+/// The reader of the model's tool calls by the markup its template writes (docs/serve-api.md, "Tool calls and thinking by family"): its row's name, None where the template has no tools.
+fn call_reader(c: &Chat) -> Option<&str> {
+    c.mentions("tools").then(|| c.row().name.as_str())
+}
+
+/// The choice of a request's tools as the server makes it (where it runs alone, a call required of one tool is a call of that tool: else the model may name one it was not
+/// given), and the opening of the call it forces in the row's markup, None where it forces none: what the prompt ends with (`chat_text_of`) and what a forced call's grammar
+/// goes on from (`constraint_of`). Where the server runs alone, a call required of several tools opens with its block alone, not a function's mark (cut after `<function=`, a
+/// model named a tool it was not given, as `weather` for `get_weather`).
+fn forced_of(row: &Row, t: &Tools, standalone: bool) -> (ToolChoice, Option<String>) {
+    let only = (standalone && t.choice == ToolChoice::Required && t.list.len() == 1)
+        .then(|| t.list[0].get("function").and_then(|f| f.get("name")).and_then(Value::as_str))
+        .flatten();
+    let choice = only.map_or(t.choice.clone(), |n| ToolChoice::Named(n.to_string()));
+    let opening = row.forced(&choice).map(|p| match &row.call {
+        tools::Shape::Tagged(tg) if standalone && choice == ToolChoice::Required => p.trim_end_matches(tg.func.as_str()).to_string(),
+        _ => p,
+    });
+    (choice, opening)
 }
 
 /// `properties`' fields: `chat_template` (its text, whose it is, the special tokens it names, and whether it takes tools, thinking and a system message; null where
@@ -2816,8 +2804,8 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
         ])
     });
     let reader = sh.chat.as_ref().and_then(call_reader);
-    // (the formats the grammars know hold a forced call's arguments to the tool's schema; the others' calls are opened by the prompt: `constraint_of`)
-    let forced = reader.map(|r| if matches!(r, "xtml" | "gemma" | "atem") { "prompt" } else { "grammar" });
+    // (the rows the grammars know hold a forced call's arguments to the tool's schema; the families with a reader have their calls opened by the prompt: `constraint_of`)
+    let forced = sh.chat.as_ref().filter(|c| call_reader(c).is_some()).map(|c| if c.row().turn.is_some() { "prompt" } else { "grammar" });
     let d = &sh.defaults;
     let image = crate::vision::PREP.get().is_some();
     vec![

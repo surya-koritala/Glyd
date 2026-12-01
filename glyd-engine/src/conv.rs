@@ -438,7 +438,7 @@ impl Talk<'_> {
         };
         let tok = self.tok;
         // (a family's markup, Kimi-K3's tags or Gemma 4's, through its reader, from inside the think channel where the prompt ends in it)
-        let reader = self.chat.and_then(|c| crate::reader::ReaderKind::of(c, &tok.decode(&prompt[prompt.len().saturating_sub(6)..]).unwrap_or_default()));
+        let reader = self.chat.and_then(|c| crate::reader::ReaderKind::of(c.row(), &tok.decode(&prompt[prompt.len().saturating_sub(6)..]).unwrap_or_default()));
         let (mut stream, mut stops) = (Stream::new().with_reader(reader), Stops::new(&r.stop));
         let mut text = String::new();
         let mut failure: Option<crate::ffi::Error> = None;

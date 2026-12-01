@@ -227,7 +227,9 @@ Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`.
 ## Tool calls and thinking by family
 
 The server reads each family's tool calls and reasoning from the markup its chat template shows the model, and gives them as OpenAI's `tool_calls` and `reasoning_content` and Anthropic's `tool_use` and `thinking` blocks, whole
-and streamed (a call's name when it is complete, its arguments as they are written; the thinking as it comes). A reader (`glyd-engine/src/reader.rs`) turns a family's own markup into the shape the parsers read; the rest are read as they are.
+and streamed (a call's name when it is complete, its arguments as they are written; the thinking as it comes). One parser reads every family: a family's markup is a row of a table (`tools::Row`: the shape of
+its calls with their marks, how a value is typed, the marks of its thinking), and the opening of a forced call and its grammar come from the same row. Kimi-K3, Gemma 4 and Muse have a reader
+(`glyd-engine/src/reader.rs`) for the channels, messages or tags around their calls; it passes the calls on in their row's shape. [Adding a family's row](tool-call-rows.md) says how a new family is added.
 
 | family | tool calls | reasoning | forced calls (`tool_choice`) |
 | :--- | :--- | :--- | :--- |

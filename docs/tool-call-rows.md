@@ -1,0 +1,45 @@
+# Adding a family's tool-call row
+
+The server reads every family's tool calls and thinking with one parser. A family's markup is one row of a table (`glyd-engine/src/tools.rs`,
+`Row::table`). The parser reads a whole reply (`tools::extract`) and a streamed one (`tools::ToolStream`) from the row. The opening of a forced call
+(`Row::forced`) and its grammar (`constrain::call_grammar`) come from the same row. A family whose calls are a block in its text needs a row and no code.
+
+## A row
+
+| field | what it holds |
+| :--- | :--- |
+| `name` | the row's name; `/v1/glyd/info` says it as `tool_calls.reader` |
+| `reasoning` | the marks that open and close the thinking in the reply's own text (`<think>`, `</think>`), or none |
+| `call` | the call's shape and its marks (below) |
+| `sep` | what the template writes inside a block between its marks and what they hold (a new line, or nothing) |
+| `gap` | text between the reply's text and a block, part of neither (DeepSeek-V4's two new lines) |
+| `turn` | a reader for a family whose turns have a markup of their own (Kimi-K3, Gemma 4, Muse); none for the rest |
+
+A call has one of three shapes:
+
+- `Shape::Json`: each block holds one JSON object of the name and the arguments. Its fields are `open`, `close`, and the keys of the name and the
+  arguments. This is Qwen3's `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`, vLLM's `hermes`.
+- `Shape::Tagged`: blocks of functions of parameters. Its fields are `open`, `close`, `func` and `name_end` around a function's name, `func_end`, and
+  `param` and `param_end` around a parameter. `typing` says how a value is read: by the tool's schema (`Typing::Schema`, where the key ends at
+  `key_end`; `trim` takes one new line off each end of the value), or by a flag the parameter carries (`Typing::Flag`, DSML's `string="true|false"`).
+  `one_per_block` is true where each block holds one function, as XML's does. It is false where one block holds the reply's calls, as DSML's and
+  ATEM's do.
+- `Shape::Pairs`: each block holds one call, its name the text before its first key, then keys and values between their marks (GLM's). A call of keys
+  and values is sent whole when its block closes.
+
+## Steps
+
+1. Read how the family's chat template shows a call, and how a reference engine (vLLM, llama.cpp, Ollama) reads it. Write the row from the marks.
+   Copy no code.
+2. Add a constructor beside `Row::xml` and the others. Add the row to `Row::table`, with the text that tells its markup in a template. Put it before
+   any row whose mark its template also names. The first row whose marks a template names is the template's row.
+3. Add the family's template under `glyd-engine/tests/fixtures/`. Add a test to `glyd-engine/src/families.rs`. The test renders a conversation with a
+   call and a thinking through the template, cuts the call out, and reads it back whole and in pieces of every size. Add the family to `saved` and run
+   `every_family_streams_as_recorded` once with `GLYD_WRITE_RECORD=1`, so the record holds what its replies stream.
+4. Add the row to the forced calls of `constrain.rs`'s `forced_calls_of_every_format_are_the_calls_the_reader_reads`, and to the fuzz target
+   `fuzz/fuzz_targets/tool_calls.rs`.
+
+`tools::tests::a_made_up_markup_is_a_row` shows a markup no family writes, read by its row alone.
+
+A family whose replies are channels, messages or tags around the calls needs a reader as well (`glyd-engine/src/reader.rs`). The reader writes the
+thinking as `<think>` ... `</think>` and passes the calls on in the row's shape.
