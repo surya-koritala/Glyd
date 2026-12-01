@@ -349,9 +349,18 @@ pub(crate) fn kimi_desc(k: &KimiDims, ls: &[KimiLayer], starts: &[bool], st: &St
         let (in_n, post_n, an, ap, mn, mp) = (s, s + 1, s + 2, s + 3, s + 4, s + 5);
         n_small += 6;
         let nb = before + usize::from(starts[l]);
-        let mut ops = vec![Op::DepthMix(DepthMixOp { add: l > st.layers.0, nb: before, w_n: an, w_p: ap, push: starts[l].then_some(before), w: in_n, eps })];
+        let mut ops = vec![Op::DepthMix(DepthMixOp {
+            add: l > st.layers.0,
+            nb: before,
+            w_n: an,
+            w_p: ap,
+            push: starts[l].then_some(before),
+            w: in_n,
+            eps,
+            plus1: false,
+        })];
         if ly.moe && early {
-            ops.push(Op::MoeEarly { block: n_moe, mix: DepthMixOp { add: false, nb, w_n: mn, w_p: mp, push: None, w: post_n, eps } });
+            ops.push(Op::MoeEarly { block: n_moe, mix: DepthMixOp { add: false, nb, w_n: mn, w_p: mp, push: None, w: post_n, eps, plus1: false } });
         }
         if ly.kda {
             let m0 = n_mats;
@@ -377,7 +386,7 @@ pub(crate) fn kimi_desc(k: &KimiDims, ls: &[KimiLayer], starts: &[bool], st: &St
             rings.extend(op.rings());
             ops.push(Op::Mla(op));
         }
-        ops.push(Op::DepthMix(DepthMixOp { add: true, nb, w_n: mn, w_p: mp, push: None, w: post_n, eps }));
+        ops.push(Op::DepthMix(DepthMixOp { add: true, nb, w_n: mn, w_p: mp, push: None, w: post_n, eps, plus1: false }));
         if ly.moe {
             mix_w = mix_w.max(fused(k.moe_rows));
             ops.push(Op::Moe(MoeOp::of(n_moe)));
@@ -399,7 +408,16 @@ pub(crate) fn kimi_desc(k: &KimiDims, ls: &[KimiLayer], starts: &[bool], st: &St
     if st.last {
         let all = starts.iter().filter(|&&s| s).count();
         if let Some(last) = layers.last_mut() {
-            last.push(Op::DepthMix(DepthMixOp { add: st.layers.1 > st.layers.0, nb: all, w_n: n_small, w_p: n_small + 1, push: None, w: n_small + 2, eps }));
+            last.push(Op::DepthMix(DepthMixOp {
+                add: st.layers.1 > st.layers.0,
+                nb: all,
+                w_n: n_small,
+                w_p: n_small + 1,
+                push: None,
+                w: n_small + 2,
+                eps,
+                plus1: false,
+            }));
         }
     }
     let blocks = starts.iter().filter(|&&s| s).count();

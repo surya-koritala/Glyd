@@ -2141,6 +2141,16 @@ pub fn glm(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> R
     Ok(out)
 }
 
+/// The Kimi delta rule's forget gate as its operation takes it (`Op::KdaDelta`'s `bound`): the gate's lower bound (below 0), or 0 for the gate with none,
+/// its softplus decay (`Decay::Softplus`: kernels/glm.cu `kda_gate`).
+pub(crate) fn kda_bound(decay: crate::runtime::kinds::Decay) -> Result<f32> {
+    match decay {
+        crate::runtime::kinds::Decay::Bounded(b) if b < 0.0 => Ok(b),
+        crate::runtime::kinds::Decay::Bounded(b) => err(format!("Kimi delta attention with a forget gate bounded at {b}: a bound is below 0")),
+        crate::runtime::kinds::Decay::Softplus => Ok(0.0),
+    }
+}
+
 /// The latent attention model's name in its refusals.
 pub(crate) const LATENT: &str = "a latent attention model";
 
@@ -2190,7 +2200,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     use super::mla::{MlaIn, MlaOp};
     use crate::kern::GM_D;
     use crate::moe::Act;
-    use crate::runtime::kinds::{Clamp, Collapse, Decay, LinearKind, NormKind, NormWeight, Residual, RopeScaling, Rounding};
+    use crate::runtime::kinds::{Clamp, Collapse, LinearKind, NormKind, NormWeight, Residual, RopeScaling, Rounding};
     let m = &d.desc;
     let h = m.hidden;
     let what = LATENT;
@@ -2306,7 +2316,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                 (Some((x, op)), None)
             }
             Body::Mixer(Mixer::Linear(x)) => {
-                // (the forms kernels/glm.cu's delta rule takes: a decay a key channel, bounded; heads of 128 for q, k and v alike; convolutions of 4 taps,
+                // (the forms kernels/glm.cu's delta rule takes: a decay a key channel, bounded or not; heads of 128 for q, k and v alike; convolutions of 4 taps,
                 // whose state is a channel's last three inputs; the gated norm at the model's epsilon under a sigmoid)
                 if x.kind != LinearKind::KimiDelta || x.k_dim != GM_D || x.v_dim != GM_D || x.k_heads != x.v_heads || x.k_heads == 0 {
                     return err(format!(
@@ -2315,9 +2325,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                         x.kind, x.k_heads, x.k_dim, x.v_heads, x.v_dim
                     ));
                 }
-                let Decay::Bounded(bound) = x.decay else {
-                    return err(format!("{what}: layer {l}'s Kimi delta attention with a forget gate of {:?}: this engine runs the bounded gate", x.decay));
-                };
+                // (its forget gate with a lower bound or with none: the delta rule's kernels take both, `kda_bound`)
+                let bound = kda_bound(x.decay).map_err(|e| e.context(format!("{what}: layer {l}")))?;
                 if x.conv != 4 || x.gate_act != crate::runtime::kinds::Act::Sigmoid || x.norm_eps != eps {
                     return err(format!(
                         "{what}: layer {l}'s Kimi delta attention with convolutions of {} taps and an output norm at {} under {:?}: this engine runs 4 taps and \
@@ -3941,8 +3950,8 @@ mod tests {
     /// three convolutions one small tensor, the decay's, beta's and the output gate's products of the layer's input, the rule, the gated norm, o; its two
     /// states a sequence are the description's (the convolutions' last three inputs in bf16, the rule's [heads, 128, 128] in fp32), so the plan counts
     /// them. A latent layer's queries are one product of the layer's input and its gate one value a head, a small tensor after kv_b. Every tensor of the
-    /// description is named, and a stage of a split holds its own layers' states alone. Heads of another size, convolutions of other taps and the softplus
-    /// decay are refused by name.
+    /// description is named, and a stage of a split holds its own layers' states alone. Heads of another size and convolutions of other taps are refused
+    /// by name; a forget gate with no lower bound (the softplus decay) is the rule's own option, a bound of 0 to its operation.
     #[test]
     fn the_delta_attention_lowers_on_plain_residuals() {
         use super::super::mla::{MlaIn, MlaOp};
@@ -4012,7 +4021,10 @@ mod tests {
         };
         refused(serde_json::json!({"first_k_dense_replace": 6, "head_dim": 64}), "heads of 128");
         refused(serde_json::json!({"first_k_dense_replace": 6, "short_conv_kernel_size": 3}), "convolutions of 3 taps");
-        refused(serde_json::json!({"first_k_dense_replace": 6, "kda_safe_gate": false}), "this engine runs the bounded gate");
+        // (a forget gate with no lower bound, its softplus decay, is the delta rule's own option: the bound its operation takes is 0)
+        let free = latent_moe(&ling_tiny(serde_json::json!({"first_k_dense_replace": 6, "kda_safe_gate": false})), vec![2], 4096, &Stage::whole(6)).unwrap();
+        assert!(free.layers.iter().flatten().any(|op| matches!(op, Op::KdaDelta { bound, .. } if *bound == 0.0)));
+        assert!(d.layers.iter().flatten().any(|op| matches!(op, Op::KdaDelta { bound, .. } if *bound == -5.0)));
         // (a gate a channel on the latent attention is its own product, which no fused input product of this lowering holds)
         refused(serde_json::json!({"first_k_dense_replace": 6, "gated_attention_proj_granularity_type": "element_wise"}), "a latent attention's gate of");
     }

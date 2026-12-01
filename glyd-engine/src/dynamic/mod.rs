@@ -412,7 +412,8 @@ pub enum Op {
         fp8: usize,
     },
     /// Kimi delta attention: the causal convolution of Mix's first `c` channels (q, k and v; Mix's rows `row` apart) with weights `w` and its state into Xc; the delta rule over Xc, the forget gate's product
-    /// Qo and the input gate's `ba` (`heads` heads, A_log, dt_bias, the forget gate's lower `bound`) with its state into Core; the gated norm of Core by the output gate's product `iq` into Att.
+    /// Qo and the input gate's `ba` (`heads` heads, A_log, dt_bias, the forget gate's lower `bound`; 0: the gate with no bound, its softplus decay,
+    /// `kinds::Decay::Softplus`) with its state into Core; the gated norm of Core by the output gate's product `iq` into Att.
     KdaConv {
         w: usize,
         state: usize,
@@ -613,8 +614,9 @@ impl MoeBlock for ResidentMoe {
 /// A block's start in the depth mix (kernels/residual.cu `depth_mix`, one kernel): X = bf16(X + O) where `add`; the mix of the first `nb` completed sources (Blk)
 /// and X, by its norm weight `w_n` and projection `w_p` (small), each source scored normed by its RMS with `eps` (the model's: vLLM's score norm's); X into
 /// source `push` of Blk, then X = 0, where given (the next group's partial sum starts empty); the norm of the mix by `w` (`eps`, the normed value rounded,
-/// times the weight, rounded again) into H.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// times the weight, rounded again) into H. With `plus1` the norm's weight is added to one: the normed value times (1 + w) in fp32, rounded once (AliceAI's
+/// norms, as the Qwen3.5 layout's).
+#[derive(Clone, Copy, PartialEq)]
 pub struct DepthMixOp {
     pub add: bool,
     pub nb: usize,
@@ -623,6 +625,20 @@ pub struct DepthMixOp {
     pub push: Option<usize>,
     pub w: usize,
     pub eps: f32,
+    pub plus1: bool,
+}
+
+/// The derived form, with `plus1` said only where it is set: Kimi-K3's operations read as they did before the field.
+impl std::fmt::Debug for DepthMixOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("DepthMixOp");
+        s.field("add", &self.add).field("nb", &self.nb).field("w_n", &self.w_n).field("w_p", &self.w_p).field("push", &self.push);
+        s.field("w", &self.w).field("eps", &self.eps);
+        if self.plus1 {
+            s.field("plus1", &self.plus1);
+        }
+        s.finish()
+    }
 }
 
 /// What DeepSeek-V4's operations need beyond the slots (its scratch is sized from these and the context).
@@ -3608,6 +3624,7 @@ impl Dyn {
                     p.d.width(Slot::H),
                     hd,
                     m.eps,
+                    m.plus1,
                     nu,
                 )?;
                 self.mark("depth mix and norm")
@@ -3622,7 +3639,7 @@ impl Dyn {
                 }
                 let (h, hd) = (p.slot(Slot::Att), hid as usize);
                 let (wn, wp, w) = (p.small[m.w_n].ptr, p.small[m.w_p].ptr, p.small[m.w].ptr);
-                self.kres.depth_mix(s, p.slot(Slot::Blk), p.d.width(Slot::Blk), m.nb, p.slot(Slot::X), 0, (wn, wp), 0, w, h, hd, hd, m.eps, 1)?;
+                self.kres.depth_mix(s, p.slot(Slot::Blk), p.d.width(Slot::Blk), m.nb, p.slot(Slot::X), 0, (wn, wp), 0, w, h, hd, hd, m.eps, m.plus1, 1)?;
                 p.moe[block].early(self, h)?;
                 self.mark("experts: the early guess")
             }
