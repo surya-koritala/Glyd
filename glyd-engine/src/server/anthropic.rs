@@ -357,7 +357,8 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         let tok = &sh.tok;
         sc.spawn(move || drive(0, h, Choice::new(cfg), tok, !api.stream, out_tx, None));
         if api.stream {
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{cors}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+            let more = super::stream_headers(req, n_in);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{cors}{more}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
             let mut ok = s.write_all(head.as_bytes()).is_ok()
                 && event(s, "message_start", &format!("\"message\":{{\"id\":\"{mid}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{name},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null{cut},\"usage\":{}}}", usage(n_in, 1, 0, 0)))
                 && event(s, "ping", "");

@@ -51,6 +51,8 @@ pub struct Req {
     cors: String,
     /// The request's place in the server's count of requests in flight, for as long as it is answered (it goes with the request to the thread that answers it): a drain waits for these.
     inflight: Option<crate::ops::Inflight>,
+    /// When it was read, its body whole (a stream's `X-Validation-Time` is from here).
+    received: std::time::Instant,
     /// The address the request came from, where the connection has one (a request that manages the server is taken from this computer's own address alone).
     peer: Option<std::net::IpAddr>,
     /// The `X-Glyd-Auth` header: what a request that manages the server carries of this account's secret (`service::manage_check`).
@@ -223,6 +225,7 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
         preflight,
         cors: String::new(),
         inflight: None,
+        received: std::time::Instant::now(),
         peer: None,
         control: h.control,
     }
@@ -2152,6 +2155,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let (kind, stream_kind) = if chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
     let fp = fingerprint(sh);
     let began = std::time::Instant::now();
+    // (a stream's head: the CORS headers, a proxy told not to hold the events back, and the timings known as it begins)
+    let stream_cors = format!("{}{}", req.cors, stream_headers(req, prompt_tokens));
     // (a reply whose prompt was cut says what was dropped, in every chunk of a stream)
     let cut = overflow::Truncated::field(truncated);
     let head =
@@ -2243,7 +2248,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                             sse_comment(s)
                         } else {
                             started = true;
-                            start_stream(s, &head, chat, &api, &req.cors)
+                            start_stream(s, &head, chat, &api, &stream_cors)
                         };
                     }
                     gone = gone || client_gone(s);
@@ -2264,7 +2269,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     if api.stream && !gone {
                         if !started {
                             started = true;
-                            gone = !start_stream(s, &head, chat, &api, &req.cors);
+                            gone = !start_stream(s, &head, chat, &api, &stream_cors);
                         }
                         gone = gone || sse(s, &format!("{head},\"choices\":[],\"prompt_progress\":{}}}", progress_json(i, &p, began))).is_err();
                     }
@@ -2275,7 +2280,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     }
                     if api.stream && !gone {
                         let (lp, text) = (&d.lps, delta_fields(&d));
-                        gone = !stream_chunk(s, &req.cors, &mut started, &head, chat, &api, tok, i, &text, lp, &mut offsets[i], None);
+                        gone = !stream_chunk(s, &stream_cors, &mut started, &head, chat, &api, tok, i, &text, lp, &mut offsets[i], None);
                     }
                 }
                 Out::Done { i, last, done, thinking } => {
@@ -2286,8 +2291,20 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     }
                     if api.stream && !gone {
                         let text = delta_fields(&last);
-                        gone =
-                            !stream_chunk(s, &req.cors, &mut started, &head, chat, &api, tok, i, &text, &last.lps, &mut offsets[i], Some(done.finish_reason));
+                        gone = !stream_chunk(
+                            s,
+                            &stream_cors,
+                            &mut started,
+                            &head,
+                            chat,
+                            &api,
+                            tok,
+                            i,
+                            &text,
+                            &last.lps,
+                            &mut offsets[i],
+                            Some(done.finish_reason),
+                        );
                     }
                     if let Some(reasoning) = thinking {
                         acc[i].ended = Some((done, reasoning));
@@ -2327,7 +2344,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     }
     if api.stream {
         if !started {
-            start_stream(s, &head, chat, &api, &req.cors);
+            start_stream(s, &head, chat, &api, &stream_cors);
         }
         if api.include_usage {
             let reasoning = follows.then(|| cached_tokens(&thought));
@@ -2743,6 +2760,14 @@ fn warn_unknown(v: &Value, chat: bool) {
             }
         }
     }
+}
+
+/// What a streamed reply's head says besides its type and its CORS headers, on each of the four streams (the completions', the Messages', the Responses' and
+/// Ollama's lines): `X-Accel-Buffering: no`, so that a proxy (nginx) passes each event on as it comes and does not hold it in its buffer, as TGI's streams say;
+/// and the timings TGI's answers carry that are known as a stream begins: `X-Prompt-Tokens` and `X-Validation-Time`, the milliseconds from the request read
+/// to its prompt made and sent to the engine (its parsing, its chat template, its tokens).
+pub(crate) fn stream_headers(req: &Req, prompt_tokens: usize) -> String {
+    format!("X-Accel-Buffering: no\r\nX-Prompt-Tokens: {prompt_tokens}\r\nX-Validation-Time: {}\r\n", req.received.elapsed().as_millis())
 }
 
 /// The headers of a streamed reply, and (a chat's) the first chunk of every choice, which carries the role.
@@ -7662,6 +7687,31 @@ pub(crate) mod tests {
         for t in &toks {
             let (a, z) = (f64_of(at(t, &["start"])) as usize, f64_of(at(t, &["stop"])) as usize);
             assert_eq!(at(t, &["text"]).as_str(), Some(&text[a..z]), "{t:?}");
+        }
+    }
+
+    /// The four streams' heads (the completions', the Messages', the Responses' and Ollama's lines) tell a proxy not to hold the events back, and carry the
+    /// timings known as a stream begins: the prompt's tokens and the time to make it.
+    #[test]
+    fn every_stream_head_says_not_to_buffer_and_its_timings() {
+        let addr = serve_fake_with(Fake::new(64, 32), Some(&qwen3_template()), 4, false, None, &[]);
+        let msgs = r#""messages":[{"role":"user","content":"hi"}]"#;
+        for (path, body) in [
+            ("/v1/chat/completions", format!("{{{msgs},\"max_tokens\":2,\"stream\":true}}")),
+            ("/v1/completions", r#"{"prompt":"hi","max_tokens":2,"stream":true}"#.to_string()),
+            ("/v1/messages", format!("{{{msgs},\"max_tokens\":2,\"stream\":true}}")),
+            ("/v1/responses", r#"{"input":"hi","max_output_tokens":2,"stream":true}"#.to_string()),
+            ("/api/chat", format!("{{{msgs},\"options\":{{\"num_predict\":2}}}}")),
+        ] {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            let mut raw = String::new();
+            c.read_to_string(&mut raw).unwrap();
+            let head = raw.split_once("\r\n\r\n").unwrap().0.to_ascii_lowercase();
+            assert!(head.starts_with("http/1.1 200") && head.contains("transfer-encoding: chunked"), "{path}: {head}");
+            assert!(head.contains("\r\nx-accel-buffering: no\r\n") && head.contains("\r\nx-validation-time: "), "{path}: {head}");
+            let n: usize = head.split("\r\nx-prompt-tokens: ").nth(1).and_then(|t| t.split("\r\n").next()).and_then(|t| t.parse().ok()).unwrap_or(0);
+            assert!(n > 0, "{path}: {head}");
         }
     }
 

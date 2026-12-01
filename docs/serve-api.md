@@ -825,6 +825,10 @@ data: [DONE]
 - While a request waits for its turn or its prompt is read for more than a second, the stream's headers go out and an SSE
   comment (`: waiting`) comes each second.
 - An error after the stream began: `data: {"error":{"message":"...","type":"server_error"}}`, then `data: [DONE]`.
+- Every stream's head (the completions', the Messages', the Responses' and Ollama's lines) has `X-Accel-Buffering: no`, so that a proxy such as nginx passes
+  each event on as it comes rather than holding it in its buffer (TGI's streams say the same), and two of TGI's timing headers that are known as a stream
+  begins: `X-Prompt-Tokens` (the prompt's tokens) and `X-Validation-Time` (milliseconds from the request read to its prompt made and sent to the engine: its
+  parsing, its chat template, its tokens).
 
 ### How far the prompt is read
 
