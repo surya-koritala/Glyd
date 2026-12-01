@@ -107,6 +107,16 @@ pub const GRANITE_SPEECH: Convention =
 /// the text model does not run, and the multi-token-prediction layers (`mtp.`), which the release's class leaves unloaded for serving engines.
 pub const GRANITE_DOCLING: Convention = Convention { name: "Granite Docling", unread: &["model.vision_model.", "model.density_router.", "mtp."], ..HF };
 
+/// Granite Vision's (its wrapper `granite4_vision`): Hugging Face's, the text model under `model.language_model.`, its head `lm_head` (the embedding where
+/// tied, as granite-vision-5.0-4b's is); the SigLIP vision tower (`model.vision_tower.`), the vector a row of image tiles ends with (`model.image_newline`)
+/// and the window Q-Former projectors of the deepstack and spatial features (`model.layerwise_projectors.`, `model.spatial_projectors.`), which the text
+/// model does not run.
+pub const GRANITE_VISION: Convention = Convention {
+    name: "Granite Vision",
+    unread: &["model.vision_tower.", "model.image_newline", "model.layerwise_projectors.", "model.spatial_projectors."],
+    ..HF
+};
+
 /// MiMo V2's: Hugging Face's, with its audio encoder, the speech codes' embeddings and the vision tower, which the text model does not run. Its draft
 /// layers (`model.mtp.layers.`) are read as draft heads.
 pub const MIMO: Convention = Convention { name: "MiMo V2", unread: &["audio_encoder.", "speech_embeddings.", "visual."], ..HF };

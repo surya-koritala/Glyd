@@ -620,13 +620,14 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 /// The model types of the families whose description is the whole of them (`support::Family::Layers`): each has a builder here whose blocks the dense
 /// lowering takes, and nothing else of its own in the engine. A new family of that kind adds its builder and its model type to this list (a wrapper's
 /// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, Muse Glimmer's `muse_glimmer`, Cosmos3-Edge's `cosmos3_edge`,
-/// whose checkpoint is the release's unified one, North's `cohere_compass`, Apertus 1.5's `apertus1p5`, and Granite Speech's and Granite Docling's,
-/// `granite_speech` and `granite_docling`, each text model the dense Granite layout's).
+/// whose checkpoint is the release's unified one, North's `cohere_compass`, Apertus 1.5's `apertus1p5`, and Granite Speech's, Granite Docling's and
+/// Granite Vision's, `granite_speech`, `granite_docling` and `granite4_vision`, each text model the dense Granite layout's).
 pub const LAYERS: &[&str] = &[
     "domynedge",
     "granite",
     "granite_speech",
     "granite_docling",
+    "granite4_vision",
     "granite_swa",
     "granitemoe_swa",
     "mellum",
@@ -754,6 +755,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         // (Granite Speech and Granite Docling by their wrappers' types, each text model the dense Granite layout's)
         "granite_speech" => return granite_speech(c),
         "granite_docling" => return granite_docling(c),
+        // (Granite Vision by its wrapper's type, its text model the dense Granite layout's)
+        "granite4_vision" => return granite4_vision(c),
         // (Unlimited OCR, both releases' types: refused by the parts no layer kind holds, its attention's masks)
         "unlimited_ocr" | "unlimited-ocr" => return err(format!("{}: {UNLIMITED_OCR_NOT_DESCRIBED}", c.model_type)),
         // (Step5 by its wrapper's type or its text model's: refused by the part no layer kind holds, its full layers' sparse attention)
@@ -2489,7 +2492,7 @@ struct GraniteClass {
     mult: [f64; 4],
 }
 
-/// transformers' `GraniteConfig` (`granite`; Granite Speech's text model is one).
+/// transformers' `GraniteConfig` (`granite`; Granite Speech's text model is one, and Granite Vision's `Granite4VisionTextConfig` has its fields and defaults).
 const GRANITE_CONFIG: GraniteClass =
     GraniteClass { hidden: 4096, layers: 32, vocab: 32_000, heads: 32, kv: None, inter: 11_008, eps: 1e-6, tied: false, mult: [1.0; 4] };
 
@@ -2544,6 +2547,40 @@ fn granite_docling(c: &ModelConfig) -> Result<Described> {
     top_keys(&c.top, top, &known)?;
     let tied_top = c.top.get("tie_word_embeddings").and_then(Value::as_bool);
     granite_dense(&c.text, "model.text_model.", mt, tied_top, &names::GRANITE_DOCLING, &GRANITE_DOCLING_TEXT, &["num_mtp_layers"])
+}
+
+/// Granite Vision (`granite4_vision`, Granite4VisionForConditionalGeneration: granite-vision-5.0-4b), its text model alone: a `granite4_vision_text`
+/// model, Granite's layout (`granite`) with its class's defaults (transformers' `Granite4VisionTextConfig`, whose fields and defaults are GraniteConfig's:
+/// `GRANITE_CONFIG`), under the release's names (`names::GRANITE_VISION`: `model.language_model.`, the head `lm_head` or the embedding where tied). The
+/// logits are divided by the text model's `logits_scaling`, as the release's class and vLLM's `granite4_vision.py` divide them. The deepstack and spatial
+/// features the release adds to the hidden states at an image's tokens before some layers (`deepstack_layer_map`, `spatial_target_layers`) are zero at a
+/// text token, so a prompt of text runs the text model alone. Left unread, by name: the SigLIP vision tower, the image-newline vector and the window
+/// Q-Former projectors of those features (`vision_config`, `qformer_config` and the wrapper's keys of the image's path).
+fn granite4_vision(c: &ModelConfig) -> Result<Described> {
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
+    if !c.nested || mt != "granite4_vision_text" {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is a granite4_vision_text model"));
+    }
+    // (the image's path: the tower, its tiles, the projectors and where their features are added; `use_image_newline_parameter` and
+    // `use_spatial_sampling` are the release's own, which neither reader reads)
+    const IMAGE: [&str; 13] = [
+        "vision_config",
+        "qformer_config",
+        "image_grid_pinpoints",
+        "image_seq_length",
+        "vision_feature_layer",
+        "vision_feature_select_strategy",
+        "downsample_rate",
+        "deepstack_layer_map",
+        "spatial_vision_layer",
+        "spatial_target_layers",
+        "projector_dropout",
+        "use_image_newline_parameter",
+        "use_spatial_sampling",
+    ];
+    top_keys(&c.top, top, &[&["text_config", "tie_word_embeddings"][..], &IMAGE[..]].concat())?;
+    let tied_top = c.top.get("tie_word_embeddings").and_then(Value::as_bool);
+    granite_dense(&c.text, "model.language_model.", mt, tied_top, &names::GRANITE_VISION, &GRANITE_CONFIG, &[])
 }
 
 /// The dense Granite layout (`granite`) of the class `class`, its text model's names `cv` under `prefix`; `leave` the keys of the text config that say what

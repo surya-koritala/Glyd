@@ -6607,6 +6607,8 @@ mod tests {
     /// 5.04 GB of files, 3.67 GB of them its text model (the speech encoder, its projector and the encoder's projection onto the vocabulary held at no
     /// level), penguin over its 16,384 positions on every preset GPU. Granite Docling v2 500M and 2B: 1.15 and 5.37 GB of files, 0.77 and 3.47 GB their text
     /// models (the vision encoder, the router, the draft layers and the 2B's copy of its tied head held at no level), penguin over 32,768 tokens everywhere.
+    /// Granite Vision 5.0 4B: 7.99 GB of files, 6.81 GB of them its text model (the SigLIP tower, the image-newline vector and the deepstack and spatial
+    /// projectors held at no level; penguin 4.59 GB, wren 1.93), penguin on every preset GPU, over 17,321 tokens on the laptop's RTX 4060.
     #[test]
     fn granite_dense_releases_are_sized_as_their_text_models() {
         use crate::weights::Layout;
@@ -6625,7 +6627,7 @@ mod tests {
         let machines = ["rtx4060-laptop", "rtx4080s", "rtx4090", "l4", "h100"];
         // (each release: its files, its text model's bf16, its weights at penguin, kestrel, linnet and wren, its layers, a token's keys and values (bf16, the
         // 12-bit pages'), and its plan on each machine)
-        let releases: [(&str, u64, u64, [u64; 4], usize, [u64; 2], [Fit; 5]); 6] = [
+        let releases: [(&str, u64, u64, [u64; 4], usize, [u64; 2], [Fit; 5]); 7] = [
             (
                 "granite-4.2-3b",
                 7_319_475_200,
@@ -6697,6 +6699,21 @@ mod tests {
                 24,
                 [49_152, 37_824],
                 [0; 5].map(|_| Ok(("penguin", 32_768, 2_518_729_480))),
+            ),
+            (
+                "granite-vision-5.0-4b",
+                7_994_407_808,
+                6_805_672_960,
+                [4_593_964_032, 2_777_810_699, 2_352_482_059, 1_927_153_419],
+                40,
+                [81_920, 81_920],
+                [
+                    Ok(("penguin", 17_321, 4_593_964_032)),
+                    Ok(("penguin", 32_768, 4_593_964_032)),
+                    Ok(("penguin", 32_768, 4_593_964_032)),
+                    Ok(("penguin", 32_768, 4_593_964_032)),
+                    Ok(("penguin", 32_768, 4_593_964_032)),
+                ],
             ),
         ];
         for (name, files, bf16, levels, layers, per, fits) in releases {

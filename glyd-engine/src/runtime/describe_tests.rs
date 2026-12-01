@@ -2442,6 +2442,61 @@ fn granite_docling_describes_its_text_model_and_leaves_its_tower_and_drafts() {
     }
 }
 
+/// Granite Vision's text model: granite-vision-5.0-4b (its recorded header) describes as 40 layers of the dense Granite layout under the release's names
+/// (`model.language_model.`), the head the embedding: 40 query heads over 8 of 64, the embedding x 12, each part x 0.22, the scores x 1/64, the logits /
+/// 10, the rotary over the whole head at base 1e7. Every tensor read is the checkpoint's at its shape; the rest are the SigLIP tower's, the image-newline
+/// vector and the deepstack and spatial projectors' (`layerwise_projectors`, `spatial_projectors`), left by name.
+#[test]
+fn granite_vision_describes_its_text_model_and_leaves_its_tower_and_projectors() {
+    use super::kinds::{Body, Mixer, Residual, RopeScaling};
+    let h = fixture("headers/granite-vision-5.0-4b.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.head.is_none(), d.desc.embed.scale, d.desc.head.scale), (80, true, true, 12.0, 0.1));
+    assert_eq!((d.embed.as_str(), d.convention, d.desc.final_norm.eps), ("model.language_model.embed_tokens.weight", "Granite Vision", 1e-5));
+    assert!(d.desc.blocks.iter().all(|b| b.residual == Residual::AddScaled(0.22) && b.norm_out.is_none()));
+    let Body::Mixer(Mixer::Attention(a)) = &d.desc.blocks[0].body else { panic!() };
+    let r = a.rope.as_ref().unwrap();
+    assert_eq!((a.heads, a.kv_heads, a.head_dim, a.scale, a.window, a.sinks, a.bias), (40, 8, 64, 0.015625, None, false, false));
+    assert_eq!((r.theta, r.dim, &r.scaling), (1e7, 64, &RopeScaling::None));
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let (have, read) = (header_names(&h), d.names());
+    for r in table.rows.iter().filter(|r| read.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(read.len(), 1 + 40 * 9 + 1);
+    let left: Vec<&String> = have.iter().filter(|n| !read.contains(*n)).collect();
+    let parts = ["model.vision_tower.", "model.image_newline", "model.layerwise_projectors.", "model.spatial_projectors."];
+    assert!(left.iter().all(|n| parts.iter().any(|p| n.starts_with(p))), "{left:?}");
+    assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [448, 1, 136, 136]);
+}
+
+/// Granite Vision's text model's defaults are its class's, Granite4VisionTextConfig's, which are GraniteConfig's: a config that says nothing of its text
+/// model is 32 layers 4,096 wide over a vocabulary of 32,000, its norms' eps 1e-6, its head its own (`lm_head`), every multiplier 1. A text model of
+/// another type, and a key of the wrapper's that neither the image's path nor the text model has, are refused by name.
+#[test]
+fn granite_vision_defaults_are_its_text_config_classs() {
+    use super::kinds::Residual;
+    let vision = |text: serde_json::Value, more: serde_json::Value| {
+        let mut c = serde_json::json!({"model_type": "granite4_vision", "text_config": text, "vision_config": {}, "qformer_config": {}});
+        c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        describe(&c).map_err(|e| e.msg)
+    };
+    let d = vision(serde_json::json!({"model_type": "granite4_vision_text"}), serde_json::json!({})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.final_norm.eps, d.desc.head.tied), (64, 4096, 32_000, 1e-6, false));
+    assert_eq!((d.desc.embed.scale, &d.desc.blocks[0].residual, d.desc.head.scale, d.head.as_deref()), (1.0, &Residual::Add, 1.0, Some("lm_head.weight")));
+    assert_eq!(d.shapes["model.language_model.layers.0.mlp.up_proj.weight"], vec![11_008, 4096]);
+    for (e, word) in [
+        (vision(serde_json::json!({"model_type": "granite"}), serde_json::json!({})).map(|_| ()), "a granite4_vision_text model"),
+        (vision(serde_json::json!({"model_type": "granite4_vision_text"}), serde_json::json!({"zz_image_mode": 1})).map(|_| ()), "config key zz_image_mode"),
+        (vision(serde_json::json!({"model_type": "granite4_vision_text", "mlp_bias": true}), serde_json::json!({})).map(|_| ()), "mlp_bias"),
+    ] {
+        assert!(e.as_ref().is_err_and(|e| e.contains(word)), "{word}: {e:?}");
+    }
+}
+
 /// A small config of the dense Granite layout (`granite`) with `keys` over the class's defaults.
 fn granite_dense_tiny(keys: serde_json::Value) -> serde_json::Value {
     let mut c = serde_json::json!({

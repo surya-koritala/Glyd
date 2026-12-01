@@ -133,9 +133,9 @@ pub enum Family {
     /// Cosmos3-Edge's (relu(x)^2 with no gate), Super's Qwen3-VL's (Qwen3's layers with their q and k norms), each M-RoPE the plain rotary at a text
     /// token's one position. Its vision tower and its action expert are left by name: it reads no images and writes no trajectory but as tokens.
     /// Granite, dense, is one (`granite`: Granite 4.2): Llama's layers with Granite's four multipliers (the embedding's, each part's output's, the scores'
-    /// and a divisor of the logits); and by their wrappers' model types the text models of Granite Speech (`granite_speech`) and Granite Docling
-    /// (`granite_docling`), that layout under their releases' names. Their speech encoder, vision encoder and connectors, and Docling's draft layers, are
-    /// left by name: they read no audio and no images.
+    /// and a divisor of the logits); and by their wrappers' model types the text models of Granite Speech (`granite_speech`), Granite Docling
+    /// (`granite_docling`) and Granite Vision (`granite4_vision`), that layout under their releases' names. Their speech encoder, vision encoders,
+    /// connectors and projectors, and Docling's draft layers, are left by name: they read no audio and no images.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
