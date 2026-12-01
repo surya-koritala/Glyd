@@ -437,6 +437,7 @@ pub fn calibrate(e: &mut Dyn, prompts: &[Vec<u32>], model: &str) -> Result<Table
         ignore_eos: true,
         logprobs: None,
         stop_ids: Vec::new(),
+        progress: false,
     };
     let mut positions = 0;
     for p in prompts {

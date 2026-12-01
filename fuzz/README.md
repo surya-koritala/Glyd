@@ -15,7 +15,8 @@ This crate is outside the workspace (`exclude` in the root Cargo.toml), so a nor
 | `pack_dir` | a packed directory: `glyd.json`, config.json, the shards, `engine.safetensors`; the manifests of the loader's plan |
 | `http_head` | the request line and headers (`server::read_head`) |
 | `chat_request` | a request body: its validation, sampling, `response_format` and `guided_*`, the Anthropic form turned to OpenAI's, tools and messages |
-| `constraint` | a JSON schema, regular expression, Lark grammar or choice compiled by llguidance, and a few tokens run through it |
+| `constraint` | a JSON schema, regular expression, Lark grammar, choice or GBNF grammar compiled by llguidance, and a few tokens run through it |
+| `gbnf` | a GBNF text read into the Lark grammar llguidance compiles (`constrain::gbnf_to_lark`) |
 | `chat_template` | a chat template, and messages and tools rendered through it |
 | `strftime` | the format of `strftime_now` |
 | `tool_calls` | a reply's tool calls read back in each format, whole and streamed |

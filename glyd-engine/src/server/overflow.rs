@@ -203,6 +203,12 @@ pub(super) fn drive_shifting(
     let mut read_again: Option<usize> = None;
     loop {
         let ev = h.events.recv();
+        if let Ok(Ev::Progress(p)) = ev {
+            if out.send(Out::Progress(0, p)).is_err() {
+                return settle(&h);
+            }
+            continue;
+        }
         if let Some(n) = read_again.take() {
             let held = if again.tell { h.cached.load(Ordering::Relaxed) as usize } else { 0 };
             ran.fetch_add(n.saturating_sub(held), Ordering::Relaxed);
@@ -213,6 +219,7 @@ pub(super) fn drive_shifting(
                 c.lp(lp);
                 Ok(None)
             }
+            Ok(Ev::Progress(_)) => Ok(None),
             Ok(Ev::Token(t)) => {
                 all.push(t);
                 made += 1;
@@ -241,6 +248,8 @@ pub(super) fn drive_shifting(
                     Ok(Some(Finish::Length))
                 } else {
                     let mut reply = again.reply.clone();
+                    // (the progress asked for is the prompt's: a shift's tokens are read again unseen)
+                    reply.progress = false;
                     reply.max_new = (again.want - made).min(remote.window - next.len()).max(1);
                     reply.params.seed = reply.params.seed.wrapping_add(made as u64);
                     if let Some(t) = reply.params.thinking.as_mut() {

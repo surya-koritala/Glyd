@@ -628,7 +628,7 @@ fn sampled_drafts(drafted: &mut Dyn, staged: Option<&mut super::split::Split>, p
                 Params { temperature: 1.1, min_p: 0.05, presence_penalty: 0.4, logit_bias: vec![(3, 2.0)], seed: 21 + i as u64, ..Params::default() },
             ),
         ] {
-            let reply = crate::sched::Reply { params, max_new: tokens, ignore_eos: true, logprobs: None, stop_ids: Vec::new() };
+            let reply = crate::sched::Reply { params, max_new: tokens, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false };
             let read = || DRAWS[0].load(Relaxed);
             let r0 = read();
             drafted.host_sampling = false;

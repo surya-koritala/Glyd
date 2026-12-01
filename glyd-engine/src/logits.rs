@@ -6879,6 +6879,7 @@ mod tests {
             ignore_eos: true,
             logprobs: None,
             stop_ids: Vec::new(),
+            progress: false,
         };
         let mut step = RefStep::new(&d.0, 4);
         let (served, fails) = served_at_once(&mut step, 4, &prompts, &reply, true, true, None).unwrap();
@@ -6984,6 +6985,7 @@ mod tests {
             ignore_eos: true,
             logprobs: None,
             stop_ids: Vec::new(),
+            progress: false,
         };
         let given: Vec<Vec<u32>> = f.seqs.iter().map(|s| s.1.clone()).collect();
         let mut step = RefStep::new(&d.0, 4);
@@ -7746,6 +7748,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
             ignore_eos: true,
             logprobs: None,
             stop_ids: Vec::new(),
+            progress: false,
         };
         // (the model's own replies, its engine without the head)
         let mut plain = load_dyn(case, &dir, &o, level)?;
@@ -7761,6 +7764,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
         ignore_eos: true,
         logprobs: None,
         stop_ids: Vec::new(),
+        progress: false,
     };
     println!(
         "{case} at {level}: drafting {k} tokens a round with its draft head, {users} prompts of {:?} tokens, {tokens} tokens each",
@@ -7806,7 +7810,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
                 loop {
                     match r.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
                         Ev::Token(t) => out.push(t),
-                        Ev::Lp(_) => {}
+                        Ev::Lp(_) | Ev::Progress(_) => {}
                         Ev::End(Ok(Finish::Length)) => return Ok(out),
                         Ev::End(f) => return err(format!("a sequence ended {f:?} before its {tokens} tokens")),
                     }
@@ -8044,6 +8048,7 @@ pub fn two_models_check(a: &crate::args::Args) -> Result<()> {
         ignore_eos: true,
         logprobs: None,
         stop_ids: Vec::new(),
+        progress: false,
     };
     let prompts = |vocab: u32, seed: u32| -> Vec<Vec<u32>> {
         (0..3u32).map(|k| (0..7 + 23 * k).map(|i| 3 + (i * 7919 + (k + seed) * 104_729) % (vocab - 3)).collect()).collect()
@@ -8076,7 +8081,7 @@ pub fn two_models_check(a: &crate::args::Args) -> Result<()> {
         loop {
             match r.recv().map_err(|_| Error("a scheduler dropped a sequence".into()))? {
                 Ev::Token(t) => out.push(t),
-                Ev::Lp(_) => {}
+                Ev::Lp(_) | Ev::Progress(_) => {}
                 Ev::End(Ok(Finish::Length)) => return Ok(out),
                 Ev::End(f) => return err(format!("a sequence ended {f:?} before its {tokens} tokens")),
             }
@@ -9242,6 +9247,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
         ignore_eos: true,
         logprobs: None,
         stop_ids: Vec::new(),
+        progress: false,
     };
     let q = toks(40, 11);
     // (the other conversation is kept no longer than a chunk past the start the two share, so that sliding layers hold it still, and longer than twice the start, so that
@@ -9273,7 +9279,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
             loop {
                 match rx.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
                     Ev::Token(t) => out.push(t),
-                    Ev::Lp(_) => {}
+                    Ev::Lp(_) | Ev::Progress(_) => {}
                     Ev::End(Ok(Finish::Length)) => return Ok(out),
                     Ev::End(f) => return err(format!("a sequence ended {f:?}")),
                 }
@@ -9495,6 +9501,7 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
         ignore_eos: false,
         logprobs: kinds[u % kinds.len()].2,
         stop_ids: stop.clone(),
+        progress: false,
     };
     type Got = (Vec<u32>, Vec<Lp>, Finish);
     // the requests `which` through the scheduler at once: each one's tokens, log-probabilities and end, with the scheduler's figures
@@ -9531,6 +9538,7 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
                     match r.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
                         Ev::Token(t) => toks.push(t),
                         Ev::Lp(l) => lps.push(l),
+                        Ev::Progress(_) => {}
                         Ev::End(f) => return f.map(|f| (toks, lps, f)).map_err(|e| Error(e.msg)),
                     }
                 }
@@ -9705,6 +9713,7 @@ fn sample_routes(
                 match rx.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
                     Ev::Token(t) => toks.push(t),
                     Ev::Lp(l) => lps.push(l),
+                    Ev::Progress(_) => {}
                     Ev::End(f) => {
                         f.map_err(|e| Error(e.msg))?;
                         return Ok((toks, lps, s.stats.row_reads));
@@ -10077,6 +10086,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         ignore_eos: true,
         logprobs: None,
         stop_ids: Vec::new(),
+        progress: false,
     };
     if refd {
         let from = a.flag("ref-dir").or(a.flag("dir")).map(PathBuf::from).unwrap_or_default();
@@ -10174,7 +10184,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                 loop {
                     match r.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
                         Ev::Token(t) => out.push(t),
-                        Ev::Lp(_) => {}
+                        Ev::Lp(_) | Ev::Progress(_) => {}
                         Ev::End(Ok(Finish::Length)) => return Ok(out),
                         Ev::End(f) => return err(format!("a sequence ended {f:?} before its {tokens} tokens")),
                     }
@@ -10297,7 +10307,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                                 out.push(t);
                                 when.push(at.elapsed().as_secs_f64() * 1e3);
                             }
-                            Ok(Ev::Lp(_)) => {}
+                            Ok(Ev::Lp(_) | Ev::Progress(_)) => {}
                             Ok(Ev::End(f)) => return (out, when, f.map_err(|e| e.msg)),
                             Err(_) => return (out, when, Err("the scheduler dropped it".into())),
                         }
@@ -11160,7 +11170,7 @@ pub(crate) fn served_at_once(
             loop {
                 match r.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
                     Ev::Token(t) => out.push(t),
-                    Ev::Lp(_) => {}
+                    Ev::Lp(_) | Ev::Progress(_) => {}
                     Ev::End(Ok(Finish::Length)) => return Ok(out),
                     Ev::End(f) => return err(format!("a sequence ended {f:?} before its {} tokens", reply.max_new)),
                 }

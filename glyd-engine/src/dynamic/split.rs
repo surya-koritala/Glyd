@@ -838,6 +838,7 @@ pub fn sched_reply(e: &mut Run, prompt: &[u32], tokens: usize) -> Result<(Vec<u3
         ignore_eos: true,
         logprobs: None,
         stop_ids: Vec::new(),
+        progress: false,
     };
     let (alone, _) = e.reply(prompt, &reply, &mut |_| true)?;
     Ok((alone, served(e, prompt, tokens, None)?.0))
@@ -855,6 +856,7 @@ pub fn served(e: &mut Run, prompt: &[u32], tokens: usize, k: Option<usize>) -> R
         ignore_eos: true,
         logprobs: k,
         stop_ids: Vec::new(),
+        progress: false,
     };
     let Some((n, step)) = e.as_step(1)? else { return err("no scheduler's step") };
     let mut s = Sched::new(step, n);
@@ -879,6 +881,7 @@ pub fn served(e: &mut Run, prompt: &[u32], tokens: usize, k: Option<usize>) -> R
         match rx.recv().map_err(|_| Error("the scheduler dropped the sequence".into()))? {
             Ev::Token(t) => via.push(t),
             Ev::Lp(l) => lps.push(l),
+            Ev::Progress(_) => {}
             Ev::End(r) => {
                 r?;
                 return Ok((via, lps));

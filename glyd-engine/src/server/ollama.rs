@@ -285,6 +285,21 @@ fn set_options(o: &mut Vec<(&'static str, Value)>, opts: Option<&Value>) -> std:
         ("presence_penalty", "presence_penalty"),
         ("frequency_penalty", "frequency_penalty"),
         ("stop", "stop"),
+        // (the later samplers, by the names Ollama's options and llama.cpp's fields share)
+        ("repeat_last_n", "repeat_last_n"),
+        ("typical_p", "typical_p"),
+        ("mirostat", "mirostat"),
+        ("mirostat_tau", "mirostat_tau"),
+        ("mirostat_eta", "mirostat_eta"),
+        ("top_n_sigma", "top_n_sigma"),
+        ("xtc_probability", "xtc_probability"),
+        ("xtc_threshold", "xtc_threshold"),
+        ("dry_multiplier", "dry_multiplier"),
+        ("dry_base", "dry_base"),
+        ("dry_allowed_length", "dry_allowed_length"),
+        ("dry_penalty_last_n", "dry_penalty_last_n"),
+        ("dry_sequence_breakers", "dry_sequence_breakers"),
+        ("samplers", "samplers"),
     ] {
         if let Some(x) = opts.get(from).filter(|x| **x != Value::Null) {
             o.push((to, x.clone()));
@@ -329,6 +344,10 @@ fn set_overflow(o: &mut Vec<(&'static str, Value)>, v: &Value) {
     }
     if v.get("shift").and_then(Value::as_bool) == Some(true) {
         o.push(("shift", Value::Bool(true)));
+    }
+    // (not Ollama's: llama.cpp's `return_progress`, a line with `prompt_progress` while the prompt is read)
+    if let Some(x) = v.get("return_progress") {
+        o.push(("return_progress", x.clone()));
     }
 }
 
@@ -550,6 +569,17 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                     return;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
+                // (how far the prompt is read, where the request asked: a line with no words and `prompt_progress`)
+                Ok(Out::Progress(_, p)) => {
+                    if live {
+                        started = started || start_lines(s, cors);
+                        let piece = shape.piece("", "", &[], None);
+                        if !(started && line(s, &format!("{piece},\"prompt_progress\":{}}}", super::progress_json(0, &p, begun)))) {
+                            abort.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
                 Ok(Out::Delta(_, d)) => {
                     first.get_or_insert_with(|| begun.elapsed());
                     if live {
@@ -760,7 +790,9 @@ mod tests {
             (None, Some(40), Some(7), Some(50))
         );
         assert_eq!((g(&["repetition_penalty"]).as_u64(), g(&["stop", "0"]).as_str()), (None, Some("END")));
-        assert!(o.get("num_ctx").is_none() && o.get("mirostat").is_none() && o.get("keep_alive").is_none() && o.get("model").is_none());
+        assert!(o.get("num_ctx").is_none() && o.get("keep_alive").is_none() && o.get("model").is_none());
+        // (#571: the later samplers' options reach the request as its fields of the same names)
+        assert_eq!(g(&["mirostat"]).as_u64(), Some(2));
         assert_eq!(g(&["response_format", "type"]).as_str(), Some("json_object"));
         assert_eq!(g(&["chat_template_kwargs", "enable_thinking"]).as_bool(), Some(false));
         assert_eq!(g(&["messages", "1", "content", "1", "image_url", "url"]).as_str(), Some("data:image/png;base64,QUJD"));

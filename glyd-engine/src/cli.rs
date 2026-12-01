@@ -826,6 +826,11 @@ pub fn sampling_defaults(a: &Args, d: &mut Params) -> Done<()> {
     if let Some(x) = number(&["frequency-penalty"])? {
         d.frequency_penalty = x;
     }
+    if let Some(s) = a.flag("samplers") {
+        d.order = crate::sampler::order_of(s).map_err(|e| {
+            Refusal::new(format!("--{e}"), "Give the samplers' names in the order they are to run, as --samplers top_k,temperature,top_p,min_p")
+        })?;
+    }
     Ok(())
 }
 

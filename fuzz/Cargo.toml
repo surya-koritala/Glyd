@@ -57,6 +57,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "gbnf"
+path = "fuzz_targets/gbnf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "chat_template"
 path = "fuzz_targets/chat_template.rs"
 test = false

@@ -9,7 +9,7 @@ use crate::conn::Conn;
 use crate::constrain::Spec;
 use crate::conv::{Gen, Outcome, Request, Talk};
 use crate::ffi::{err, Error, Result};
-use crate::sampler::{fresh_seed, Lp, Params};
+use crate::sampler::{fresh_seed, Dry, Lp, Params};
 use crate::sched::{Ev, ModelStep, Sched, Submit, Thinking};
 use crate::sched::{Finish, Reply};
 use crate::tok::Tok;
@@ -518,9 +518,11 @@ fn json_rule(v: &Value) -> Option<String> {
 }
 
 /// What a request asks of the reply's form: OpenAI's `response_format` (`json_object`, `json_schema`, whose schema holds whether or not it says `strict`: vLLM's does), vLLM's `structured_outputs` (one of `json`, `regex`,
-/// `choice`, `grammar`, `json_object`) and its older `guided_json`, `guided_regex`, `guided_choice` and `guided_grammar`. An error in words where the request names more than one, or one wrongly.
+/// `choice`, `grammar`, `json_object`) and its older `guided_json`, `guided_regex`, `guided_choice` and `guided_grammar` (a grammar of theirs is GBNF where it is written so, `name ::=`:
+/// vLLM's xgrammar takes GBNF there; else Lark), and llama.cpp's `grammar` (GBNF). An error in words where the request names more than one, or one wrongly.
 pub fn constraint_spec(v: &Value) -> std::result::Result<Option<Spec>, String> {
     let mut specs: Vec<(String, Spec)> = Vec::new();
+    let grammar = |g: String| if crate::constrain::is_gbnf(&g) { Spec::Gbnf(g) } else { Spec::Grammar(g) };
     let text = |x: &Value, what: &str| x.as_str().map(str::to_string).ok_or_else(|| format!("{what} must be a string"));
     let schema = |x: &Value, what: &str| -> std::result::Result<Spec, String> {
         match x {
@@ -559,7 +561,7 @@ pub fn constraint_spec(v: &Value) -> std::result::Result<Option<Spec>, String> {
                 "json" => schema(x, &what)?,
                 "regex" => Spec::Regex(text(x, &what)?),
                 "choice" => choice(x, &what)?,
-                "grammar" => Spec::Grammar(text(x, &what)?),
+                "grammar" => grammar(text(x, &what)?),
                 "json_object" if x.as_bool() == Some(true) => Spec::JsonObject,
                 "json_object" | "disable_fallback" | "disable_any_whitespace" | "disable_additional_properties" | "whitespace_pattern" | "backend" => continue,
                 _ => return Err(format!("{what} is not supported")),
@@ -571,7 +573,8 @@ pub fn constraint_spec(v: &Value) -> std::result::Result<Option<Spec>, String> {
         ("guided_json", &schema as &dyn Fn(&Value, &str) -> std::result::Result<Spec, String>),
         ("guided_regex", &|x: &Value, w: &str| text(x, w).map(Spec::Regex)),
         ("guided_choice", &choice),
-        ("guided_grammar", &|x: &Value, w: &str| text(x, w).map(Spec::Grammar)),
+        ("guided_grammar", &|x: &Value, w: &str| text(x, w).map(grammar)),
+        ("grammar", &|x: &Value, w: &str| text(x, w).map(Spec::Gbnf)),
     ] {
         if let Some(x) = set(v, k) {
             specs.push((k.to_string(), f(&x, k)?));
@@ -684,6 +687,7 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
     r.skip_special = v.get("skip_special_tokens").and_then(Value::as_bool) != Some(false);
     p.min_tokens = num(v, "min_tokens").map_or(0, |x| x.max(0.0) as usize);
     p.allowed = ids_of(v, "allowed_token_ids");
+    samplers_into(v, p);
     // the operator's default arguments first: whatever the request gives goes over them (`enable_thinking` is the engine's own flag, as below)
     let mut by_default = None;
     for (k, x) in &op.template_kwargs {
@@ -737,6 +741,70 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
         r.template_kwargs.push(("documents".to_string(), d.clone()));
     }
     r
+}
+
+/// llama.cpp's breakers of a DRY run, where a request names none.
+pub const DRY_BREAKERS: [&str; 4] = ["\n", ":", "\"", "*"];
+
+/// The request's later samplers, by llama.cpp's fields (Ollama's options share them): `typical_p`, `top_n_sigma`, `xtc_probability` and `xtc_threshold`, `mirostat`
+/// with `mirostat_tau` and `mirostat_eta`, `repeat_last_n` (-1: all the tokens), DRY's `dry_multiplier` (0: off), `dry_base`, `dry_allowed_length` and
+/// `dry_penalty_last_n` (-1: all; 0: off), and `samplers`, their order. DRY's breakers are made tokens by `with_breakers`. The values are checked by `check_values`.
+fn samplers_into(v: &Value, p: &mut Params) {
+    for (k, x) in [
+        ("typical_p", &mut p.typical_p),
+        ("top_n_sigma", &mut p.top_n_sigma),
+        ("xtc_probability", &mut p.xtc_probability),
+        ("xtc_threshold", &mut p.xtc_threshold),
+        ("mirostat_tau", &mut p.mirostat_tau),
+        ("mirostat_eta", &mut p.mirostat_eta),
+    ] {
+        if let Some(n) = num(v, k) {
+            *x = n as f32;
+        }
+    }
+    if let Some(m) = num(v, "mirostat") {
+        p.mirostat = m.clamp(0.0, 2.0) as u8;
+    }
+    if let Some(n) = num(v, "repeat_last_n") {
+        p.repeat_last_n = (n >= 0.0).then_some(n as usize);
+    }
+    if let Some(m) = num(v, "dry_multiplier") {
+        let last_n = num(v, "dry_penalty_last_n").unwrap_or(-1.0);
+        p.dry = (m > 0.0 && last_n != 0.0).then(|| Dry {
+            multiplier: m as f32,
+            base: num(v, "dry_base").map_or(1.75, |x| x as f32),
+            allowed_length: num(v, "dry_allowed_length").map_or(2, |x| x.max(0.0) as usize),
+            last_n: (last_n > 0.0).then_some(last_n as usize),
+            breakers: Default::default(),
+        });
+    }
+    if let Ok(Some(order)) = samplers_of(v) {
+        p.order = order;
+    }
+}
+
+/// A request's `samplers`: a list of names, or a string of them (or of llama.cpp's letters); None where it has none.
+fn samplers_of(v: &Value) -> std::result::Result<Option<Vec<crate::sampler::Stage>>, String> {
+    match v.get("samplers") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => crate::sampler::order_of(s).map(Some),
+        Some(Value::Array(a)) => match a.iter().map(Value::as_str).collect::<Option<Vec<&str>>>() {
+            Some(names) => crate::sampler::order_of_names(&names).map(Some),
+            None => Err("`samplers` must be a list of sampler names.".to_string()),
+        },
+        Some(_) => Err("`samplers` must be a list of sampler names, or a string of them.".to_string()),
+    }
+}
+
+/// DRY's breakers (`dry_sequence_breakers`, else llama.cpp's) as the vocabulary's tokens whose text holds one, where the request has DRY on.
+fn with_breakers(sh: &Shared, v: &Value, p: &mut Params) {
+    if let Some(d) = p.dry.as_mut() {
+        let words: Vec<String> = match v.get("dry_sequence_breakers").and_then(Value::as_array) {
+            Some(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            None => DRY_BREAKERS.iter().map(|s| s.to_string()).collect(),
+        };
+        d.breakers = sh.tok.breakers(&words);
+    }
 }
 
 /// A request's list of token ids (absent or null: none).
@@ -943,6 +1011,8 @@ struct Api {
     echo_texts: Vec<String>,
     /// How the prompt is cut where it is too long (`truncate_prompt_tokens`; Ollama's `truncate`): None, it is refused.
     cut: Option<overflow::Cut>,
+    /// A streamed reply says how far its prompt has been read (llama.cpp's `return_progress`): `prompt_progress` events (`progress_json`).
+    progress: bool,
 }
 
 /// A request's integer field: absent or null is None; a number that is not whole is refused.
@@ -966,6 +1036,49 @@ fn float_field(v: &Value, k: &str) -> std::result::Result<Option<f64>, String> {
         Some(Value::Number(n)) => n.parse::<f64>().map(Some).map_err(|_| format!("`{k}` must be a number.")),
         Some(_) => Err(format!("`{k}` must be a number.")),
     }
+}
+
+/// The ranges and types of the later samplers' fields (`samplers_into`), and their order's names.
+fn check_samplers(v: &Value) -> std::result::Result<(), String> {
+    for (k, lo, hi, range) in [
+        ("typical_p", 0.0, 1.0, "(0, 1]"),
+        ("xtc_probability", 0.0, 1.0, "[0, 1]"),
+        ("xtc_threshold", 0.0, 1.0, "[0, 1]"),
+        ("dry_multiplier", 0.0, f64::MAX, "[0, inf)"),
+        ("dry_base", 1.0, f64::MAX, "[1, inf)"),
+        ("mirostat_tau", 0.0, f64::MAX, "[0, inf)"),
+        ("mirostat_eta", 0.0, f64::MAX, "[0, inf)"),
+    ] {
+        if let Some(x) = float_field(v, k)? {
+            if !(x >= lo && x <= hi) || (k == "typical_p" && x == 0.0) {
+                return Err(format!("{k} must be in {range}, got {x}."));
+            }
+        }
+    }
+    float_field(v, "top_n_sigma")?;
+    if let Some(m) = int_field(v, "mirostat")? {
+        if !(0..=2).contains(&m) {
+            return Err(format!("mirostat must be 0 (off), 1 or 2, got {m}."));
+        }
+    }
+    for k in ["repeat_last_n", "dry_penalty_last_n"] {
+        if let Some(n) = int_field(v, k)? {
+            if n < -1 {
+                return Err(format!("{k} must be -1 (all the tokens), 0 (off) or more, got {n}."));
+            }
+        }
+    }
+    if let Some(n) = int_field(v, "dry_allowed_length")? {
+        if n < 0 {
+            return Err(format!("dry_allowed_length must be 0 or more, got {n}."));
+        }
+    }
+    match v.get("dry_sequence_breakers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) if a.iter().all(|x| x.as_str().is_some()) => {}
+        Some(_) => return Err("`dry_sequence_breakers` must be a list of strings.".to_string()),
+    }
+    samplers_of(v).map(|_| ())
 }
 
 /// The ranges and types of the sampling fields, in vLLM's words (SamplingParams' own checks).
@@ -1005,6 +1118,7 @@ fn check_values(v: &Value, vocab: usize) -> std::result::Result<(), String> {
             return Err(format!("repetition_penalty must be greater than zero, got {x}."));
         }
     }
+    check_samplers(v)?;
     let max = match (int_field(v, "max_completion_tokens")?, int_field(v, "max_tokens")?) {
         (Some(m), _) | (None, Some(m)) => Some(m),
         _ => None,
@@ -1149,6 +1263,11 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
         total: n as usize,
         echo_texts: Vec::new(),
         cut: overflow::cut_of(v, chat)?,
+        progress: match v.get("return_progress") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b && stream,
+            Some(_) => return Err("`return_progress` must be true or false.".to_string()),
+        },
     })
 }
 
@@ -1460,6 +1579,14 @@ enum Out {
     },
     /// The request cannot go on: why, and whether it is the server's doing (the model's step failed, the engine stopped) and not the request's own (a prompt the cache does not hold).
     Failed(String, bool),
+    /// How far choice i's prompt has been read (`sched::Ev::Progress`), where the request asked (`return_progress`).
+    Progress(usize, crate::sched::Progress),
+}
+
+/// How far choice `i`'s prompt has been read, as llama.cpp's streams say it (`prompt_progress`): its tokens (`total`), those found in the cache (`cache`), those read
+/// so far, the cache's among them (`processed`), and the milliseconds since the request began (`time_ms`).
+pub(crate) fn progress_json(i: usize, p: &crate::sched::Progress, began: std::time::Instant) -> String {
+    format!("{{\"index\":{i},\"total\":{},\"cache\":{},\"processed\":{},\"time_ms\":{}}}", p.total, p.cached, p.done, began.elapsed().as_millis())
 }
 
 /// The sequence of `h` asked to end, and waited for until the engine has let it go (its end comes last; a closed channel is an engine that has stopped): what it held is the engine's to use again
@@ -1478,6 +1605,13 @@ fn settle(h: &Handle) {
 fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, whole: bool, out: Sender<Out>, mut first: Option<Sender<()>>) {
     loop {
         let ev = h.events.recv();
+        // (how far the prompt is: passed on, and not the first event the others wait for, which comes once the prompt has run)
+        if let Ok(Ev::Progress(p)) = ev {
+            if out.send(Out::Progress(i, p)).is_err() {
+                return settle(&h);
+            }
+            continue;
+        }
         if let Some(f) = first.take() {
             let _ = f.send(());
         }
@@ -1487,6 +1621,7 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, whole: bool, out: Sender
                 c.lp(lp);
                 Ok(None)
             }
+            Ok(Ev::Progress(_)) => Ok(None),
             Ok(Ev::Token(t)) => match c.token(tok, t) {
                 Ok(d) => {
                     if !d.is_empty() && out.send(Out::Delta(i, d)).is_err() {
@@ -1588,6 +1723,7 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
     }
     let mut r = request_with(o, sh.window, &sh.defaults, &sh.operator);
     r.params.logit_bias = logit_bias_of(o, sh.vocab).unwrap_or_default();
+    with_breakers(sh, o, &mut r.params);
     let api = api_of(o, chat, sh.vocab).map_err(bad)?;
     r.params.constraint = constraint_of(sh, o, &api).map_err(bad)?;
     if api.n > 1 {
@@ -1642,6 +1778,7 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         ignore_eos: r.ignore_eos,
         logprobs: None,
         stop_ids: r.stop_ids.clone(),
+        progress: api.progress,
     };
     let salt = salt_of(o);
     // (a reply that may go on past the context's end: not one held to a grammar, whose place in it is not read again, nor one with images)
@@ -1687,6 +1824,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let mut r = request_with(&v, sh.window, &sh.defaults, &sh.operator);
     // (the whole row is read for a draw with a bias: its tokens are the vocabulary's, which the engine's logits are as wide as)
     r.params.logit_bias = logit_bias_of(&v, sh.vocab).unwrap_or_default();
+    with_breakers(sh, &v, &mut r.params);
     if !chat && int_field(&v, "max_tokens").ok().flatten().is_none() {
         r.max_new = 16; // (a plain completion's default, the legacy API's and vLLM's)
     }
@@ -1769,6 +1907,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let mut acc: Vec<Whole> = (0..api.total).map(|_| Whole::default()).collect();
     let (kind, stream_kind) = if chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
     let fp = fingerprint(sh);
+    let began = std::time::Instant::now();
     // (a reply whose prompt was cut says what was dropped, in every chunk of a stream)
     let cut = overflow::Truncated::field(truncated);
     let head =
@@ -1806,7 +1945,14 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             };
             for i in 0..api.n {
                 let idx = pi * api.n + i;
-                let mut reply = Reply { params: r.params.clone(), max_new, ignore_eos: r.ignore_eos, logprobs: api.logprobs, stop_ids: r.stop_ids.clone() };
+                let mut reply = Reply {
+                    params: r.params.clone(),
+                    max_new,
+                    ignore_eos: r.ignore_eos,
+                    logprobs: api.logprobs,
+                    stop_ids: r.stop_ids.clone(),
+                    progress: api.progress && i == 0,
+                };
                 reply.params.seed = r.params.seed.wrapping_add(i as u64);
                 // (each choice's thinking followed, and counted, on its own)
                 reply.params.thinking = thinking_of(sh, chat, pr, &r);
@@ -1860,6 +2006,16 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 Out::Failed(e, server) => {
                     failure = Some(e);
                     server_fault = server;
+                }
+                // (how far a prompt is read, where the request asked: a chunk of no choices, as the usage's, with `prompt_progress`)
+                Out::Progress(i, p) => {
+                    if api.stream && !gone {
+                        if !started {
+                            started = true;
+                            gone = !start_stream(s, &head, chat, &api, &req.cors);
+                        }
+                        gone = gone || sse(s, &format!("{head},\"choices\":[],\"prompt_progress\":{}}}", progress_json(i, &p, began))).is_err();
+                    }
                 }
                 Out::Delta(i, d) => {
                     if !api.stream {
@@ -2063,6 +2219,7 @@ const DONE: &[&str] = &[
     "guided_regex",
     "guided_choice",
     "guided_grammar",
+    "grammar",
     "guided_decoding_backend",
     "seed",
     "stop",
@@ -2081,6 +2238,20 @@ const DONE: &[&str] = &[
     "top_k",
     "min_p",
     "repetition_penalty",
+    "repeat_last_n",
+    "typical_p",
+    "top_n_sigma",
+    "xtc_probability",
+    "xtc_threshold",
+    "mirostat",
+    "mirostat_tau",
+    "mirostat_eta",
+    "dry_multiplier",
+    "dry_base",
+    "dry_allowed_length",
+    "dry_penalty_last_n",
+    "dry_sequence_breakers",
+    "samplers",
     "stop_token_ids",
     "include_stop_str_in_output",
     "ignore_eos",
@@ -2094,6 +2265,7 @@ const DONE: &[&str] = &[
     "chat_template_kwargs",
     "request_id",
     "return_tokens_as_token_ids",
+    "return_progress",
     "best_of",
     "suffix",
     "cache_salt",
@@ -2582,11 +2754,11 @@ pub const API: &str = "glyd-serve/1";
 /// The version of /v1/glyd/info's answer within `API` (`info_version`): raised when the answer gains fields, which breaks no client of the fields before. 2: the
 /// fingerprint, the chat template, the capabilities, the modalities, the defaults, the tool calls' reader and the forms of a reply (an answer without the key is 1). 3: the
 /// operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), `operator` among the template's sources, and the
-/// default budget of a reply's thinking (`defaults.reasoning_budget`).
-pub const INFO_VERSION: usize = 3;
+/// default budget of a reply's thinking (`defaults.reasoning_budget`). 4: the order the samplers run in (`defaults.samplers`).
+pub const INFO_VERSION: usize = 4;
 
-/// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, and vLLM's `structured_outputs` and `guided_*`.
-const REPLY_FORMS: [&str; 5] = ["json_object", "json_schema", "regex", "choice", "grammar"];
+/// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
+const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
 
 /// How the model is served, for `/v1/glyd/info` (and `/props` and `/api/show`, which say the same in their shapes): made once and kept (the model's runtime context).
 pub(crate) fn properties(sh: &Shared) -> &[(&'static str, Value)] {
@@ -2662,6 +2834,8 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                 ("repetition_penalty", float(d.repetition_penalty)),
                 ("presence_penalty", float(d.presence_penalty)),
                 ("frequency_penalty", float(d.frequency_penalty)),
+                // (the order the samplers of the draw's list run in: `--samplers`, else the default)
+                ("samplers", names(crate::sampler::Stage::names(&d.order).into_iter())),
                 // (a chat with no `max_tokens` may run to the context's end; a plain completion stops at 16)
                 ("max_tokens", Value::Null),
                 ("completions_max_tokens", Value::from(16u64)),
@@ -2695,6 +2869,7 @@ fn props_json(sh: &Shared) -> String {
         ("repeat_penalty", float(d.repetition_penalty)),
         ("presence_penalty", float(d.presence_penalty)),
         ("frequency_penalty", float(d.frequency_penalty)),
+        ("samplers", names(crate::sampler::Stage::names(&d.order).into_iter())),
     ]);
     let tools = caps.contains(&"tools");
     json::to_compact(&obj(vec![
@@ -2814,6 +2989,10 @@ fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
     }
     if let Some(b) = sh.operator.reasoning_budget {
         put("reasoning budget", &b.to_string());
+    }
+    // (an order of the samplers other than the default: said only where set, as the others)
+    if sh.defaults.order != crate::sampler::DEFAULT_ORDER {
+        put("samplers", &crate::sampler::Stage::names(&sh.defaults.order).join(","));
     }
     // (prompts one a pass and decode steps a sequence each where it is 0: another reply in the last bits)
     put("batch prefill", &std::env::var("GLYD_ENGINE_BATCH_PREFILL").unwrap_or_default());
@@ -2996,7 +3175,7 @@ impl Gen for Remote {
                         return Ok((tokens, Finish::Stopped));
                     }
                 }
-                Ok(Ev::Lp(_)) => {}
+                Ok(Ev::Lp(_) | Ev::Progress(_)) => {}
                 Ok(Ev::End(Ok(f))) => return Ok((tokens, f)),
                 Ok(Ev::End(Err(e))) => return Err(e),
                 Err(_) => return err("the engine stopped"),
@@ -3343,6 +3522,10 @@ pub(crate) mod tests {
         assert_eq!(spec(r#"{"structured_outputs":{"regex":"a+"}}"#), Ok(Some(Spec::Regex("a+".to_string()))));
         assert_eq!(spec(r#"{"guided_choice":["yes","no"]}"#), Ok(Some(Spec::Choice(vec!["yes".to_string(), "no".to_string()]))));
         assert_eq!(spec(r#"{"guided_grammar":"start: \"a\""}"#), Ok(Some(Spec::Grammar("start: \"a\"".to_string()))));
+        // (#572: llama.cpp's `grammar` is GBNF; vLLM's grammar fields are where it is written as GBNF)
+        assert_eq!(spec(r#"{"grammar":"root ::= \"a\""}"#), Ok(Some(Spec::Gbnf("root ::= \"a\"".to_string()))));
+        assert_eq!(spec(r#"{"guided_grammar":"root ::= \"a\""}"#), Ok(Some(Spec::Gbnf("root ::= \"a\"".to_string()))));
+        assert_eq!(spec(r#"{"structured_outputs":{"grammar":"root ::= \"a\""}}"#), Ok(Some(Spec::Gbnf("root ::= \"a\"".to_string()))));
         assert_eq!(spec(r#"{"structured_outputs":{"json_object":true,"disable_fallback":true}}"#), Ok(Some(Spec::JsonObject)));
         // what is wrong is said
         let bad = |t: &str| spec(t).unwrap_err();
@@ -3501,6 +3684,53 @@ pub(crate) mod tests {
         // vLLM's ignore_eos: a reply of the length asked for
         assert!(request_of(&json::parse(r#"{"prompt":"p","ignore_eos":true,"max_tokens":8}"#).unwrap(), 4096, &Params::default()).ignore_eos);
         assert!(tools::template_messages(&json::parse(r#"{"messages":[]}"#).unwrap()).is_err());
+    }
+
+    /// #571: the later samplers' fields, as llama.cpp names them (Ollama's options pass them on): read into the request's sampling, their ranges checked in words,
+    /// `samplers` read from names or llama.cpp's letters; DRY's breakers are the tokens whose text holds one. A request that names none samples as before.
+    #[test]
+    fn the_later_samplers_are_read_and_checked() {
+        use crate::sampler::{Stage, DEFAULT_ORDER};
+        let v = json::parse(
+            r#"{"typical_p":0.5,"top_n_sigma":1.5,"xtc_probability":0.4,"xtc_threshold":0.2,"mirostat":2,"mirostat_tau":3,"mirostat_eta":0.2,"repeat_last_n":64,"dry_multiplier":0.8,"samplers":["top_k","temperature"]}"#,
+        )
+        .unwrap();
+        let p = request_of(&v, 4096, &Params::default()).params;
+        assert_eq!(
+            (p.typical_p, p.top_n_sigma, p.xtc_probability, p.xtc_threshold, p.mirostat, p.mirostat_tau, p.mirostat_eta, p.repeat_last_n),
+            (0.5, 1.5, 0.4, 0.2, 2, 3.0, 0.2, Some(64))
+        );
+        assert_eq!(p.order, [Stage::TopK, Stage::Temperature]);
+        let d = p.dry.unwrap();
+        assert_eq!((d.multiplier, d.base, d.allowed_length, d.last_n), (0.8, 1.75, 2, None));
+        let p =
+            request_of(&json::parse(r#"{"dry_multiplier":0.8,"dry_penalty_last_n":0,"repeat_last_n":-1,"samplers":"kt"}"#).unwrap(), 4096, &Params::default())
+                .params;
+        assert_eq!((p.dry, p.repeat_last_n, p.order), (None, None, vec![Stage::TopK, Stage::Temperature]));
+        let p = request_of(&json::parse("{}").unwrap(), 4096, &Params { temperature: 1.0, ..Params::default() }).params;
+        assert!(p.dry.is_none() && p.order == DEFAULT_ORDER && p.host_reason().is_none());
+        for (field, said) in [
+            (r#""typical_p":0"#, "typical_p must be in (0, 1], got 0."),
+            (r#""mirostat":3"#, "mirostat must be 0 (off), 1 or 2, got 3."),
+            (r#""dry_base":0.5"#, "dry_base must be in [1, inf), got 0.5."),
+            (r#""repeat_last_n":-2"#, "repeat_last_n must be -1 (all the tokens), 0 (off) or more, got -2."),
+            (r#""dry_sequence_breakers":"\n""#, "`dry_sequence_breakers` must be a list of strings."),
+            (r#""samplers":["top_k","bogus"]"#, "samplers: \"bogus\" is not a sampler"),
+        ] {
+            let why = invalid(&json::parse(&format!("{{{field}}}")).unwrap(), true, 100).unwrap_or_default();
+            assert!(why.contains(said), "{field}: {why}");
+        }
+        let tok = crate::tok::tests::toy(&["a", "b:", "\n", "<|im_end|>", "c*d"]);
+        assert_eq!(*tok.breakers(&DRY_BREAKERS.map(str::to_string)), vec![2, 3, 5]);
+        // through the server: greedy is the largest logit whatever the later samplers say, and a draw with them is made from the row on the host
+        let addr = serve_fake_in(Fake::new(64, 32), None, 2, false, Some("k"), &[], crate::runtime::context::Context::new());
+        let text = |extra: &str| {
+            let r = post_k(addr, "/v1/completions", &format!(r#"{{"prompt":"hi","max_tokens":6,"seed":5{extra}}}"#));
+            at(&r, &["choices", "0", "text"]).as_str().unwrap().to_string()
+        };
+        let greedy = text(r#","temperature":0"#);
+        assert_eq!(text(r#","temperature":0,"typical_p":0.5,"mirostat":2,"samplers":["xtc"]"#), greedy);
+        assert!(!text(r#","temperature":0.8,"typical_p":0.5,"dry_multiplier":0.8,"samplers":"min_p;typical_p;temperature""#).is_empty());
     }
 
     pub(crate) use crate::sched::tests::Fake;
@@ -6868,6 +7098,7 @@ pub(crate) mod tests {
         assert_eq!((strs(at(&d, &["modalities", "input"])), strs(at(&d, &["modalities", "output"]))), (vec!["text"], vec!["text"]));
         let window = 64 * crate::kv::PAGE;
         assert_eq!((f64_of(at(&d, &["limits", "context_tokens"])), f64_of(at(&d, &["limits", "max_output_tokens"]))), (window as f64, (window - 1) as f64));
+        assert_eq!(strs(at(&d, &["defaults", "samplers"])), crate::sampler::Stage::names(&crate::sampler::DEFAULT_ORDER));
         let defaults = at(&d, &["defaults"]);
         assert_eq!(
             (f64_of(at(defaults, &["temperature"])), f64_of(at(defaults, &["top_p"])), f64_of(at(defaults, &["top_k"])), at(defaults, &["max_tokens"])),
@@ -7033,7 +7264,7 @@ pub(crate) mod tests {
         assert_eq!(at(&post_k(addr, "/apply-template", body), &["prompt"]).as_str(), Some("hi|think=off|effort=|lang=fr|budget="));
         assert_eq!(at(&post_k(addr, "/v1/chat/completions", body), &["object"]).as_str(), Some("chat.completion"));
         let d = whole_get(addr, "/v1/glyd/info");
-        assert_eq!(f64_of(at(&d, &["info_version"])), 3.0);
+        assert!(f64_of(at(&d, &["info_version"])) >= 3.0, "the operator's defaults are said from version 3");
         assert_eq!((at(&d, &["chat_template", "source"]).as_str(), at(&d, &["chat_template", "text"]).as_str()), (Some("operator"), Some(SAYS)));
         assert_eq!(at(&d, &["defaults", "thinking"]), &Value::Bool(false));
         assert_eq!(json::to_compact(at(&d, &["defaults", "chat_template_kwargs"])), r#"{"enable_thinking":false,"lang":"fr"}"#);
@@ -7202,6 +7433,67 @@ pub(crate) mod tests {
     #[cfg(feature = "dev")]
     fn serve_thinker(tag: &str, template: &str, reply: &str, budget: Option<usize>) -> std::net::SocketAddr {
         serve_family(tag, template, &[], reply, ("</think>", "Yes."), budget)
+    }
+
+    /// #573: a streamed reply that asks (`return_progress`, llama.cpp's field) says how far its long prompt is read before its first words: chunks of no choices
+    /// with `prompt_progress` rising to the prompt's tokens, and on a second ask the tokens found in the cache counted at once. A stream that does not ask has none
+    /// of them, and the same words. The Anthropic stream says it as an event of its own, Ollama's as a line with no words.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_stream_says_how_far_its_prompt_is_read() {
+        let addr = serve_fake_in(Fake::new(64, 32), None, 2, false, Some("k"), &[], crate::runtime::context::Context::new());
+        let long = |w: &str| format!(r#"[{{"role":"user","content":"{}"}}]"#, format!("{w} ").repeat(150));
+        let body = |w: &str, extra: &str| format!(r#"{{"messages":{},"max_tokens":4,"temperature":0,"stream":true{extra}}}"#, long(w));
+        let told = |stream: &str| -> Vec<(u64, u64, u64)> {
+            stream
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: ").or(Some(l)))
+                .filter_map(|d| json::parse(d).ok())
+                .filter_map(|v| {
+                    let p = v.get("prompt_progress")?.clone();
+                    Some((f64_of(at(&p, &["processed"])) as u64, f64_of(at(&p, &["total"])) as u64, f64_of(at(&p, &["cache"])) as u64))
+                })
+                .collect()
+        };
+        let (st, asked) = ask_k(addr, "/v1/chat/completions", &body("one", r#","return_progress":true"#));
+        let first = told(&asked);
+        assert!(st == 200 && first.len() >= 3, "{asked}");
+        assert!(first.windows(2).all(|w| w[0].0 < w[1].0) && first.iter().all(|x| x.1 == first[0].1 && x.2 == 0), "{first:?}");
+        assert_eq!(first.last().map(|x| x.0), Some(first[0].1), "{first:?}");
+        assert!(asked.rfind("prompt_progress") < asked.find("\"content\":\" w"), "the progress before the first words: {asked}");
+        let (_, plain) = ask_k(addr, "/v1/chat/completions", &body("one", ""));
+        assert!(!plain.contains("prompt_progress") && put_together(&plain).1 == put_together(&asked).1, "{plain}");
+        let again = told(&ask_k(addr, "/v1/chat/completions", &body("one", r#","return_progress":true"#)).1);
+        assert!(again[0].0 == again[0].2 && again[0].2 > 0 && again.last().map(|x| x.0) == Some(first[0].1), "{again:?}");
+        // the Anthropic stream's event, and Ollama's line
+        let (_, msgs) =
+            ask_k(addr, "/v1/messages", &format!(r#"{{"model":"fake","max_tokens":4,"stream":true,"return_progress":true,"messages":{}}}"#, long("two")));
+        assert!(msgs.contains("event: prompt_progress") && told(&msgs).last().is_some_and(|x| x.0 == x.1), "{msgs}");
+        let (_, lines) = ask_k(addr, "/api/chat", &format!(r#"{{"model":"fake","stream":true,"return_progress":true,"messages":{}}}"#, long("three")));
+        assert!(told(&lines).last().is_some_and(|x| x.0 == x.1) && lines.contains("\"done\":false"), "{lines}");
+        // (asked where nothing is streamed: nothing to say it in)
+        let (st, whole) = ask_k(addr, "/v1/chat/completions", &body("one", r#","return_progress":true"#).replace("\"stream\":true", "\"stream\":false"));
+        assert!(st == 200 && !whole.contains("prompt_progress"), "{whole}");
+    }
+
+    /// #572: llama.cpp's `grammar`, in GBNF, holds a reply: the made-up model would say something else, and the reply is what the grammar allows; vLLM's
+    /// `guided_grammar` written in GBNF is read as GBNF; a GBNF that does not read is refused with its line.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_gbnf_grammar_holds_the_reply() {
+        let addr = serve_thinker("gbnf", &qwen3_template(), "hello there", None);
+        let body = |field: &str| {
+            format!(
+                r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":40,"temperature":0,"chat_template_kwargs":{{"enable_thinking":false}},{field}}}"#
+            )
+        };
+        for field in [r#""grammar":"root ::= (\"yes\" | \"no\") \"!\"""#, r#""guided_grammar":"root ::= (\"yes\" | \"no\") \"!\"""#] {
+            let d = post_k(addr, "/v1/chat/completions", &body(field));
+            let content = at(&d, &["choices", "0", "message", "content"]).as_str().unwrap_or("").to_string();
+            assert!(content == "yes!" || content == "no!", "{field}: {content:?}");
+        }
+        let (st, said) = ask_k(addr, "/v1/chat/completions", &body(r#""grammar":"root ::= \"a\"\nnext ::= gone""#));
+        assert!(st == 400 && said.contains("GBNF line 2: the rule gone is used but not written"), "{said}");
     }
 
     /// `serve_thinker` for a family's own markup: `marks` are tokens of their own beside `<think>` and `</think>`, and once the reply holds the last token of

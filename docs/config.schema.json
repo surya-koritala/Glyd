@@ -30,6 +30,7 @@
         "repetition_penalty": {"type": "number", "description": "The default repetition_penalty of a request that names none (--repetition-penalty, GLYD_REPETITION_PENALTY; default: the model's generation_config.json, else 1)"},
         "presence_penalty": {"type": "number", "description": "The default presence_penalty of a request that names none (--presence-penalty, GLYD_PRESENCE_PENALTY; default: 0)"},
         "frequency_penalty": {"type": "number", "description": "The default frequency_penalty of a request that names none (--frequency-penalty, GLYD_FREQUENCY_PENALTY; default: 0)"},
+        "samplers": {"type": ["string", "array"], "items": {"type": ["string", "integer"]}, "description": "The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run) (--samplers, GLYD_SAMPLERS; default: top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc)"},
         "allowed_origins": {"type": ["string", "array"], "items": {"type": ["string", "integer"]}, "description": "The pages whose scripts may call the API (CORS answers for exactly these origins) (--allowed-origins, GLYD_ALLOWED_ORIGINS; default: none)"},
         "allowed_hosts": {"type": ["string", "array"], "items": {"type": ["string", "integer"]}, "description": "Names the Host header may be, beside this computer's own (--allowed-hosts, GLYD_ALLOWED_HOSTS; default: none)"},
         "insecure_no_auth": {"type": "boolean", "description": "Serve an address that is not this computer's own with no API key (--insecure-no-auth, GLYD_INSECURE_NO_AUTH; default: off)"},
@@ -65,6 +66,7 @@
         "repetition_penalty": {"type": "number", "description": "The default repetition_penalty of a request that names none (--repetition-penalty, GLYD_REPETITION_PENALTY; default: the model's generation_config.json, else 1)"},
         "presence_penalty": {"type": "number", "description": "The default presence_penalty of a request that names none (--presence-penalty, GLYD_PRESENCE_PENALTY; default: 0)"},
         "frequency_penalty": {"type": "number", "description": "The default frequency_penalty of a request that names none (--frequency-penalty, GLYD_FREQUENCY_PENALTY; default: 0)"},
+        "samplers": {"type": ["string", "array"], "items": {"type": ["string", "integer"]}, "description": "The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run) (--samplers, GLYD_SAMPLERS; default: top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc)"},
         "level": {"type": "string", "description": "The level the model is served at where its name gives none: penguin, kestrel, linnet, wren or hummingbird"},
         "pin": {"type": "boolean", "description": "The service keeps the model once it is loaded: it is not unloaded when idle, nor to make room for another (glyd stop still unloads it)"}
       }
