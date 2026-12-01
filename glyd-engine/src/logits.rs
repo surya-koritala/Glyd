@@ -2381,6 +2381,28 @@ pub const KOLIBRI_SEED: u64 = 0x2026_1130_0000_0116;
 pub fn kolibri_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/kolibri_tiny_manifest.json"), out, seed, true, "Kolibri-1 model")
 }
+/// Alpamayo 2 Edge's small model, the text model of its vision-language model alone (`cosmos_random`'s: four layers 512 wide, each an attention over the whole
+/// context of 4 query and 2 key-value heads of 128 with no q or k norm, the M-RoPE of sections 24, 20 and 20 at base 1e8, then the MLP fc1, relu(x)^2, fc2
+/// with no gate, 1536 wide; the head its own, a vocabulary of 4096) under the policy's names (`vlm.model.language_model.`, `vlm.lm_head`), beside a tensor of
+/// the vision tower, one of its projector and two of the action expert, which the description leaves. The family's case, no release's.
+pub fn alpamayo_edge_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/alpamayo2_edge_tiny_manifest.json"), out, ALPAMAYO_EDGE_SEED, true, "Alpamayo 2 Edge model")
+}
+
+/// The seed of `alpamayo_edge_random`'s draw.
+pub const ALPAMAYO_EDGE_SEED: u64 = 0x2026_1201_0000_00a2;
+
+/// Alpamayo 2 Super's small model, the text model of its vision-language model alone (Qwen3-VL's: four layers 512 wide, each an attention of 4 query and 2
+/// key-value heads of 128 with their q and k norms, the M-RoPE of sections 24, 20 and 20 at base 5e6, then a gated SiLU MLP 1536 wide; the head its own, a
+/// vocabulary of 4096) under the policy's names, beside a tensor of the vision tower and two of the action expert, which the description leaves. The family's
+/// case, no release's.
+pub fn alpamayo_super_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/alpamayo2_super_tiny_manifest.json"), out, ALPAMAYO_SUPER_SEED, true, "Alpamayo 2 Super model")
+}
+
+/// The seed of `alpamayo_super_random`'s draw.
+pub const ALPAMAYO_SUPER_SEED: u64 = 0x2026_1201_0000_05a2;
+
 /// MiMo's small model (four layers 512 wide, a vocabulary of 4096, the head its own matrix; queries and keys of 192 with their first 64 channels turned,
 /// values of 128 times 0.707, the three products one matrix stored in 2 shards: the first and last layers attend over the whole context, 8 query heads over
 /// 2, the rotary's base 1e7; the middle two slide over 8 positions and the query's own, 8 over 4, a sink a head, base 1e4; the first layer's feed-forward a
@@ -3793,6 +3815,26 @@ pub fn cases() -> Vec<Case> {
             id: "cosmos",
             family: "Cosmos3-Edge's text model (an MLP of relu(x)^2 with no gate, M-RoPE turned as a text's one position, shards in a folder, on the executor)",
             weights: Weights::Random(cosmos_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "alpamayo-edge",
+            family: "Alpamayo 2 Edge's text model (Cosmos3-Edge's layout under the policy's names, its tower and action expert left, on the executor)",
+            weights: Weights::Random(alpamayo_edge_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "alpamayo-super",
+            family: "Alpamayo 2 Super's text model (Qwen3-VL's layers with their q and k norms under the policy's names, its tower and action expert left)",
+            weights: Weights::Random(alpamayo_super_random),
             engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -7734,7 +7776,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" => crate::dynamic::qwen35::load(dir, o)?,
         "dense" | "domynedge" | "granite-swa" | "granite-moe" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
-        | "minimax-released" | "cosmos" => {
+        | "minimax-released" | "cosmos" | "alpamayo-edge" | "alpamayo-super" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
@@ -7840,6 +7882,8 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "minimax" => minimax_random(dir),
         "minimax-released" => minimax_released_random(dir),
         "cosmos" => cosmos_random(dir),
+        "alpamayo-edge" => alpamayo_edge_random(dir),
+        "alpamayo-super" => alpamayo_super_random(dir),
         "ling" => ling_random(dir),
         "ling-released" => ling_released_random(dir),
         "mistral" => mistral_random(dir),

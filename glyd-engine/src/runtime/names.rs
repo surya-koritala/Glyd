@@ -89,6 +89,12 @@ pub const APERTUS: Convention = Convention { name: "Apertus 1.5", unread: &["mod
 /// the text model does not run, and a draft layer its config counts (`mtp.`; the releases hold none, their drafters are repos of their own).
 pub const MINICPM: Convention = Convention { name: "MiniCPM-V", unread: &["model.vision_tower.", "model.merger.", "mtp."], ..HF };
 
+/// Alpamayo 2's (the driving policies `alpamayo2_edge` and `alpamayo2_super`): Hugging Face's, its vision-language model's text model under
+/// `vlm.model.language_model.` and its head beside it at `vlm.lm_head`; the vision tower and its projector into the text model's width, and the action
+/// expert (`expert.`: its own decoder layers, its action projections), which the text model does not run.
+pub const ALPAMAYO: Convention =
+    Convention { name: "Alpamayo 2", head: "vlm.lm_head.weight", unread: &["vlm.model.visual.", "vlm.model.projector.", "expert."], ..HF };
+
 /// MiMo V2's: Hugging Face's, with its audio encoder, the speech codes' embeddings and the vision tower, which the text model does not run. Its draft
 /// layers (`model.mtp.layers.`) are read as draft heads.
 pub const MIMO: Convention = Convention { name: "MiMo V2", unread: &["audio_encoder.", "speech_embeddings.", "visual."], ..HF };
@@ -315,6 +321,10 @@ pub mod part {
     ];
     /// The MLP of two products after the attention's norm: `up` (transformers' `fc1`), the activation, `down` (`fc2`).
     pub const COSMOS_MLP: Roles = &[("norm_in", "post_attention_layernorm.weight"), ("up", "mlp.up_proj.weight"), ("down", "mlp.down_proj.weight")];
+
+    /// An MLP of two products and no gate under transformers' names (Alpamayo 2 Edge's text model, Cosmos3-Edge's layout): `up` (`fc1`), the activation,
+    /// `down` (`fc2`).
+    pub const FC_MLP: Roles = &[("norm_in", "post_attention_layernorm.weight"), ("up", "mlp.fc1.weight"), ("down", "mlp.fc2.weight")];
 
     // ---- Granite Swash: Llama-style names, and a learned sink a head beside the attention's matrices
     pub const GRANITE_SINKS: Roles = &[("sinks", "self_attn.sinks")];

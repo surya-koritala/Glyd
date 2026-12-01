@@ -199,6 +199,22 @@
     "plan": "90e2270abeab6872",
     "family": "Ling"
   },
+  "headers/Alpamayo2-Edge.json": {
+    "blocks": 56,
+    "tensors": 227,
+    "kinds": "4374bff11eec9b23",
+    "weights": "d80b71060cb0def3",
+    "plan": "f4e44917f62ddf17",
+    "family": "Layers"
+  },
+  "headers/Alpamayo2-Super.json": {
+    "blocks": 128,
+    "tensors": 707,
+    "kinds": "d67f81311bd483ff",
+    "weights": "c82e9060213b78d7",
+    "plan": "a551b6b306c98dd7",
+    "family": "Layers"
+  },
   "headers/Beam-1.0-501B-A23B.json": {
     "blocks": 104,
     "tensors": 38366,

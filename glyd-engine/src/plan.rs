@@ -6542,6 +6542,61 @@ mod tests {
         );
     }
 
+    /// Alpamayo 2 as released, by its recorded headers, is a family of described layers sized as the text model of its vision-language model, its vision tower
+    /// and its action expert held at no level. Edge: 5.30 GB of files (0.40 GB of them the action expert), 3.93 GB of bf16 in its text model; its weights at
+    /// penguin, kestrel, linnet and wren 2.65, 1.60, 1.36 and 1.11 GB, no state, a token's keys and values 28 layers of 8 heads of 128 (114,688 bytes in bf16,
+    /// 87,780 in the 12-bit pages); `fit` plans it at penguin over 32,768 tokens on the 16 and 24 GB cards, an L4 and an H100, over 29,320 on a laptop's RTX
+    /// 4060. Super: 71.6 GB of files (4.83 GB the action expert), 65.6 GB of bf16; penguin over 32,768 tokens on an H100, wren on an RTX 4090 (over 15,158
+    /// tokens) and an L4 (11,062); an RTX 4080 SUPER and a laptop's RTX 4060 hold no level of it (wren takes about 20.3 GiB).
+    #[test]
+    fn alpamayo2_is_planned_as_its_text_model() {
+        use crate::weights::Layout;
+        let sized = |name: &str| -> (String, u64, u64, u64) {
+            let (text, table) = recorded_release(name);
+            assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+            let d = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+            let names = d.names();
+            let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name)).map(|r| r.bytes).sum();
+            let expert: u64 = table.rows.iter().filter(|r| r.name.starts_with("expert.")).map(|r| r.bytes).sum();
+            (text, table.total_bytes(), read, expert)
+        };
+        let fit = |name: &str, text: &str, machine: &str| -> Result<(&'static str, usize, u64), String> {
+            let dir = model_dir("described", name, text);
+            let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap_or_else(|e| panic!("{name} {machine}: {e:?}"));
+            match p.plan.chosen.and_then(|c| c.load) {
+                Some(lp) => {
+                    assert_eq!((lp.kind, lp.family, lp.users), (Kind::Qwen3, "described layers", 1), "{name} {machine}");
+                    Ok((lp.level, lp.context, lp.weights))
+                }
+                None => Err(p.plan.options.last().and_then(|o| o.why.clone()).unwrap_or_default()),
+            }
+        };
+        let (text, files, read, expert) = sized("Alpamayo2-Edge");
+        assert_eq!((files, read, expert), (5_302_326_756, 3_926_102_016, 397_539_332));
+        let by_level: Vec<(u64, u64, u64, [u64; 2], usize)> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv = sizing::level_of(&args(&["run", "m"]), "m", "Alpamayo2-Edge", l, &mc(&text), None, None, Some(LOSSY_CTX))
+                    .unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.draft, lv.experts.is_none()), (Kind::Qwen3, "described layers", None, true));
+                (lv.weights, lv.bf16, lv.state, [lv.per[0], lv.per[1]], lv.layers.as_ref().unwrap().low.layers.len())
+            })
+            .collect();
+        let per = [28 * 2 * 8 * 128 * 2, 87_780];
+        assert_eq!(
+            by_level,
+            [(2_650_194_660, read, 0, per, 28), (1_602_478_496, read, 0, per, 28), (1_357_111_712, read, 0, per, 28), (1_111_744_928, read, 0, per, 28)]
+        );
+        for (machine, context) in [("rtx4080s", 32_768), ("rtx4090", 32_768), ("l4", 32_768), ("h100", 32_768), ("rtx4060-laptop", 29_320)] {
+            assert_eq!(fit("Alpamayo2-Edge", &text, machine), Ok(("penguin", context, 2_650_194_660)), "{machine}");
+        }
+        let (text, files, read, expert) = sized("Alpamayo2-Super");
+        assert_eq!((files, read, expert), (71_627_868_644, 65_602_889_728, 4_834_445_316));
+        let got: Vec<_> = ["h100", "rtx4090", "l4", "rtx4080s", "rtx4060-laptop"].iter().map(|m| fit("Alpamayo2-Super", &text, m)).collect();
+        assert_eq!(got[..3], [Ok(("penguin", 32_768, 44_282_390_528)), Ok(("wren", 15_158, 18_574_788_582)), Ok(("wren", 11_062, 18_574_788_582))]);
+        assert!(got[3..].iter().all(|r| r.as_ref().is_err_and(|w| w.contains("at the wren level takes about 20.3 GiB"))), "{got:?}");
+    }
+
     #[test]
     fn cosmos3_edge_is_planned_from_its_description_not_its_files() {
         use crate::weights::Layout;

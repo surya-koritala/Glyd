@@ -124,6 +124,9 @@ pub enum Family {
     /// Granite Swash with experts is one (`granitemoe_swa`): the dense layout's attention and multipliers, softmax-routed experts stacked a layer as
     /// stored, read an expert's rows at a time, beside a shared MLP whose gate's and up's rows are one stored matrix, read whole as the shared expert's
     /// first product. It runs lossless: its lossy levels are saves the packer does not write of experts stacked in one tensor (`pack::STACKED_NOT_SAVED`).
+    /// Alpamayo 2 is one, by its policy's model type (`alpamayo2_edge`, `alpamayo2_super`), the text model of its vision-language model alone: Edge's
+    /// Cosmos3-Edge's (relu(x)^2 with no gate), Super's Qwen3-VL's (Qwen3's layers with their q and k norms), each M-RoPE the plain rotary at a text
+    /// token's one position. Its vision tower and its action expert are left by name: it reads no images and writes no trajectory but as tokens.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its

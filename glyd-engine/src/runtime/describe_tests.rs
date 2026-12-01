@@ -7299,3 +7299,85 @@ fn minicpm_v_reads_its_wrapper_as_the_releases_code_does() {
     other["text_config"]["model_type"] = "qwen3".into();
     refused(other, "where its text_config is one of the Qwen3.5 layout");
 }
+
+/// Alpamayo 2 (its two releases' recorded headers) describes the text model of its vision-language model alone, under `vlm.model.language_model.` with its
+/// head at `vlm.lm_head` (`names::ALPAMAYO`):
+///  - Edge's, Cosmos3-Edge's: 28 layers of 2,048, an attention of 16 query heads over 8 of 128 with no biases and no q or k norm, the rotary M-RoPE of
+///    sections 24, 20 and 20 over the whole head at base 1e8, the MLP fc1, relu(x)^2, fc2 with no gate, 9,216 wide;
+///  - Super's, Qwen3-VL's: 64 layers of 5,120, 64 query heads over 8 of 128 with their q and k norms, its M-RoPE of the same sections at base 5e6, a gated
+///    SiLU MLP of 25,600.
+/// Each tensor it reads is at the checkpoint's shape, and the checkpoint is read whole but the parts left by name: the vision tower and its projector, and the
+/// action expert. Its family is one of described layers.
+#[test]
+fn alpamayo2_describes_its_text_model_and_leaves_its_tower_and_expert() {
+    use super::kinds::{Act, Body, Ffn, Mixer, Rope};
+    for (name, layers, hidden, heads, theta, read, total) in
+        [("Alpamayo2-Edge", 28, 2048, 16, 1e8, 227, 907), ("Alpamayo2-Super", 64, 5120, 64, 5e6, 707, 1775)]
+    {
+        let h = fixture(&format!("headers/{name}.json"));
+        let text = h["config"].as_str().unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(text).unwrap();
+        let d = describe(&cfg).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.head.tied, d.convention), (2 * layers, hidden, false, "Alpamayo 2"), "{name}");
+        assert_eq!(
+            (d.embed.as_str(), d.final_norm.as_str(), d.head.as_deref()),
+            ("vlm.model.language_model.embed_tokens.weight", "vlm.model.language_model.norm.weight", Some("vlm.lm_head.weight")),
+            "{name}"
+        );
+        assert!(d.desc.vision.is_none() && d.vision.is_none() && d.desc.mtp.is_empty() && d.scales.is_empty(), "{name}");
+        let rope = Rope { mrope: Some([24, 20, 20]), ..Rope::plain(theta, 128) };
+        let edge = name.ends_with("Edge");
+        for (i, b) in d.desc.blocks.iter().enumerate() {
+            match &b.body {
+                Body::Mixer(Mixer::Attention(a)) => {
+                    assert_eq!((a.heads, a.kv_heads, a.head_dim, a.bias, a.window, a.q_norm.is_some()), (heads, 8, 128, false, None, !edge), "{name} {i}");
+                    assert_eq!(a.rope.as_ref(), Some(&rope), "{name} {i}");
+                }
+                Body::Ffn(Ffn::Mlp(m)) => assert_eq!((m.act, m.gated), if edge { (Act::Relu2, false) } else { (Act::Silu, true) }, "{name} {i}"),
+                other => panic!("{name} {i}: {other:?}"),
+            }
+        }
+        let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+        let have = header_names(&h);
+        assert_eq!((d.names().len(), have.len()), (read, total), "{name}");
+        for n in d.names() {
+            let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{name}: {n}: not in the checkpoint"));
+            assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{name}: {n}");
+        }
+        d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        let names = d.names();
+        let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
+        let parts = ["vlm.model.visual.", "vlm.model.projector.", "expert."];
+        assert!(left.len() == total - read && left.iter().all(|n| parts.iter().any(|p| n.starts_with(p))), "{name}");
+        assert!(left.iter().any(|n| n.starts_with("expert.expert.layers.")), "{name}: the action expert's layers");
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers), "{name}");
+    }
+}
+
+/// The Alpamayo 2 builder reads its policy's config as the release's code does: a key of the policy, of its vision-language model or of its text model that
+/// no reader takes is refused by name, and so is a vision-language model of another type than its release's.
+#[test]
+fn alpamayo2_reads_its_policys_config_as_the_releases_code_does() {
+    let h = fixture("headers/Alpamayo2-Edge.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    let mut top = cfg.clone();
+    top["zz_top"] = 1.into();
+    refused(top, "alpamayo2_edge: config key zz_top is not understood");
+    let mut vlm = cfg.clone();
+    vlm["vlm_config"]["zz_vlm"] = 1.into();
+    refused(vlm, "alpamayo2_edge: vlm_config: config key zz_vlm is not understood");
+    let mut text = cfg.clone();
+    text["vlm_config"]["text_config"]["zz_text"] = 1.into();
+    refused(text, "config key zz_text is not understood");
+    let mut other = cfg.clone();
+    other["vlm_config"]["model_type"] = "qwen3_vl".into();
+    refused(other, "where its vlm_config is a cosmos3_edge model over a cosmos3_edge_text one");
+    // (the action expert's own text model is not the policy's: a change to it changes nothing of the description)
+    let mut expert = cfg.clone();
+    expert["expert_config"]["llm_config"]["hidden_size"] = 1024.into();
+    assert_eq!(format!("{:?}", describe(&expert).unwrap().desc), format!("{:?}", describe(&cfg).unwrap().desc));
+}

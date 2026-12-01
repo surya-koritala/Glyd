@@ -5400,6 +5400,48 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
+    /// Alpamayo 2's small models (the logits checks' random ones, Edge's and Super's): the description reads every tensor of the checkpoint but the vision
+    /// tower's, its projector's and the action expert's, which it leaves by name, each at the shape the manifest gives it, and the dense lowering names
+    /// exactly what it reads: four layers of an attention over the whole context of heads of 128 (Edge's with no q or k norm and the MLP of relu(x)^2 with no
+    /// gate, 1,536 wide; Super's with its q and k norms and a gated SiLU MLP of 1,536), one rotary table over the whole head at the release's base, the head
+    /// its own.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_random_alpamayos_lower_with_every_tensor_they_read_named() {
+        // (Edge's MLP: the up product into Gu, relu(x)^2 into M; Super's: the gate and up product with SiLU in one operation)
+        let relu2 = |o: &Op| matches!(o, Op::GatedAct { inter: 1536, act: crate::moe::Act::Relu2 });
+        let silu = |o: &Op| matches!(o, Op::GateUpSilu { inter: 1536, .. });
+        for (case, theta, mlp) in [("alpamayo-edge", 1e8, &relu2 as &dyn Fn(&Op) -> bool), ("alpamayo-super", 5e6, &silu)] {
+            let dir = std::env::temp_dir().join(format!("glyd-lower-{case}-{}", std::process::id()));
+            crate::logits::random_model(case, &dir).unwrap();
+            let (kinds, _) = crate::runtime::describe::describe_dir(&dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+            let have: std::collections::BTreeSet<String> = ck.names().map(str::to_string).collect();
+            for n in kinds.names() {
+                let shape: Vec<usize> = ck.get(&n).unwrap_or_else(|| panic!("{case}: {n}")).1.shape.iter().map(|&x| x as usize).collect();
+                assert_eq!(kinds.shapes.get(&n), Some(&shape), "{case}: {n}");
+            }
+            drop(ck);
+            let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            kinds.check(&have, true).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let left: Vec<&String> = have.iter().filter(|n| !kinds.names().contains(*n)).collect();
+            assert!(
+                !left.is_empty() && left.iter().all(|n| ["vlm.model.visual.", "vlm.model.projector.", "expert."].iter().any(|p| n.starts_with(p))),
+                "{case}: {left:?}"
+            );
+            let d = dense(&kinds, vec![2], 8192).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let named: std::collections::BTreeSet<String> =
+                d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().collect();
+            assert_eq!(named, kinds.names(), "{case}");
+            assert_eq!((d.layers.len(), d.lm == d.embed, d.final_norm.is_some()), (4, false, true), "{case}");
+            assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 2, 0); 4], "{case}");
+            assert_eq!(d.ropes.iter().map(|r| (r.theta, r.dim, r.pairs)).collect::<Vec<_>>(), [(theta, 128, 64)], "{case}");
+            assert!(d.layers.iter().all(|ops| ops.iter().any(mlp)), "{case}");
+            assert_eq!(crate::runtime::config::ModelConfig::parse(&text).unwrap().family(), Some(crate::support::Family::Layers), "{case}");
+        }
+    }
+
     /// The release's config (Cosmos3-Edge's recorded header) lowers on the dense lowering: 28 layers of the attention over the whole context of 16 query heads
     /// over 8 of 128 and the MLP of relu(x)^2 with no gate, 9,216 wide; one rotary table, base 1e8 over the whole head; the head its own matrix.
     #[test]
