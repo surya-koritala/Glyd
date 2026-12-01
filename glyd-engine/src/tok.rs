@@ -13,6 +13,8 @@ pub struct Tok {
     grammars: std::sync::OnceLock<std::result::Result<std::sync::Arc<crate::constrain::Grammars>, String>>,
     /// DRY's breakers as tokens, by the list of breakers they were found for (`breakers`): the last few lists.
     breakers: std::sync::Mutex<Vec<(Vec<String>, std::sync::Arc<Vec<u32>>)>>,
+    /// The special tokens (`special_tokens`), made at the first ask.
+    specials: std::sync::OnceLock<Vec<(String, u32)>>,
 }
 
 impl Tok {
@@ -54,7 +56,7 @@ impl Tok {
             });
             ends.extend(name.and_then(|n| t.token_to_id(&n)));
         }
-        Tok { t, ends, grammars: std::sync::OnceLock::new(), breakers: Default::default() }
+        Tok { t, ends, grammars: std::sync::OnceLock::new(), breakers: Default::default(), specials: std::sync::OnceLock::new() }
     }
 
     /// The token grammars are compiled against: the byte strings of the tokenizer's tokens, as wide as the model's rows of logits (`vocab`: the padding after the tokenizer's tokens is never chosen), and the end
@@ -162,6 +164,16 @@ impl Tok {
     /// The ids of the tokens added to the vocabulary (the special ones among them).
     pub fn added_ids(&self) -> std::collections::HashSet<u32> {
         self.t.get_added_tokens_decoder().keys().copied().collect()
+    }
+
+    /// The special tokens (the added tokens marked special: `<|im_end|>`, and the marks of a family whose tokenizer has them so), each with its id, in the order of the
+    /// ids: what a reply's text leaves out where it skips the special tokens, and what a mark of a call or a thinking is matched by its id for (`tools::Marks`).
+    pub fn special_tokens(&self) -> &[(String, u32)] {
+        self.specials.get_or_init(|| {
+            let mut out: Vec<(String, u32)> = self.t.get_added_tokens_decoder().into_iter().filter(|(_, a)| a.special).map(|(i, a)| (a.content, i)).collect();
+            out.sort_by_key(|x| x.1);
+            out
+        })
     }
 
     /// The token `id` as the vocabulary names it (`Ġthe`, `<|im_end|>`): its own string, not its text in a reply. None where the vocabulary has no such id.
@@ -539,11 +551,16 @@ pub(crate) mod tests {
     /// A tokenizer for the tests of what is made of a model's tokens: `words` are the ids 1, 2, ... (0 is `<unk>`; a word of the form `<|name|>` is a special token), a text is read by its whitespace, and ids decode to
     /// their words fused as they are (no space between).
     pub(crate) fn toy(words: &[&str]) -> Tok {
+        toy_with(words, &[])
+    }
+
+    /// `toy` whose words in `specials` are special tokens too (a family whose tokenizer has its marks as special tokens).
+    pub(crate) fn toy_with(words: &[&str], specials: &[&str]) -> Tok {
         let mut vocab = String::from("\"<unk>\":0");
         let mut added = Vec::new();
         for (i, w) in words.iter().enumerate() {
             vocab.push_str(&format!(",{}:{}", crate::server::jstr(w), i + 1));
-            if w.starts_with("<|") && w.ends_with("|>") {
+            if (w.starts_with("<|") && w.ends_with("|>")) || specials.contains(w) {
                 added.push(format!(
                     "{{\"id\":{},\"content\":{},\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}}",
                     i + 1,

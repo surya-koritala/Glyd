@@ -155,7 +155,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new(
         "tool-strict",
         "LEVEL",
-        "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict) or all (every call, but where every tool says strict false)",
+        "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false)",
     )
     .model("forced"),
     Flag::new("temperature", "X", "the default sampling temperature of a request that names none").also(&["temp"]).model("the model's generation_config.json, else 1"),
@@ -168,9 +168,16 @@ pub const FLAGS: &[Flag] = &[
     Flag::new(
         "samplers",
         "LIST",
-        "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run)",
+        "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last)",
     )
-    .model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc"),
+    .also(&["sampling-seq", "sampler-seq"])
+    .model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc (the preset glyd)"),
+    Flag::new(
+        "max-logprobs",
+        "N",
+        "the most likeliest tokens a request's log-probabilities may list at a place (top_logprobs, a completion's logprobs, prompt_logprobs; vLLM's flag): past 64 a step reads the model's whole row; -1, the whole vocabulary, is not served",
+    )
+    .model("20"),
     Flag::new(
         "return-tokens-as-token-ids",
         "",
@@ -248,6 +255,7 @@ pub const CMDS: &[Cmd] = &[
             "presence-penalty",
             "frequency-penalty",
             "samplers",
+            "max-logprobs",
             "return-tokens-as-token-ids",
             "allowed-origins",
             "allowed-hosts",
@@ -335,6 +343,7 @@ pub const CMDS: &[Cmd] = &[
             "presence-penalty",
             "frequency-penalty",
             "samplers",
+            "max-logprobs",
             "return-tokens-as-token-ids",
             "allowed-origins",
             "allowed-hosts",
