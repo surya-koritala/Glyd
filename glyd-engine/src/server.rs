@@ -3161,6 +3161,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         (m @ ("GET" | "POST"), p) if p.starts_with("/v1/glyd/requests/") => {
             let rest = &p["/v1/glyd/requests/".len()..];
             let answer = match (m, rest.strip_suffix("/cancel")) {
+                // (every request that runs: `POST /v1/glyd/requests/cancel`)
+                ("POST", None) if rest == "cancel" => Some(track_cancel_all(&ctx.rt, "asked")),
                 ("POST", Some(id)) => track_cancel(&ctx.rt, id, "asked"),
                 ("GET", None) => track_status(&ctx.rt, rest),
                 _ => return respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
@@ -3975,6 +3977,55 @@ fn track_end(rt: &crate::runtime::context::Context, id: &str, failure: Option<&s
         };
         x.ended = Some((crate::monitor::clock(), how));
         x.aborts.clear();
+    }
+}
+
+/// Every request that runs asked to end, `why` (`track_cancel` of each: an abort of them all, SGLang's `abort_all`): the status of each it asked, as
+/// `{"cancelled":[...]}`.
+fn track_cancel_all(rt: &crate::runtime::context::Context, why: &'static str) -> String {
+    let mut said = Vec::new();
+    for x in tracks(rt).iter_mut().filter(|x| x.ended.is_none()) {
+        x.cancel = x.cancel.or(Some(why));
+        for a in &x.aborts {
+            a.store(true, Ordering::Relaxed);
+        }
+        said.push(track_json(x));
+    }
+    format!("{{\"cancelled\":[{}]}}", said.join(","))
+}
+
+/// A request of the other APIs (Anthropic's, the Responses API, Ollama's) tracked by its id as a completions request is (`track_begin`): its status and its
+/// cancel by id, its end said when this is dropped (after the choice's thread has seen the sequence end: the engine has let it go), with the failure it had.
+pub(crate) struct Tracked<'a> {
+    rt: &'a crate::runtime::context::Context,
+    id: String,
+    failure: std::cell::RefCell<Option<String>>,
+}
+
+impl<'a> Tracked<'a> {
+    /// Request `id` begun: None where a request with the id runs (an id names one request at a time).
+    fn begin(rt: &'a crate::runtime::context::Context, id: &str) -> Option<Tracked<'a>> {
+        track_begin(rt, id).then(|| Tracked { rt, id: id.to_string(), failure: Default::default() })
+    }
+
+    /// The request's sequence begun: its stop flag, which a cancel by id sets.
+    fn seq(&self, abort: &Arc<AtomicBool>) {
+        track_seq(self.rt, &self.id, abort);
+    }
+
+    fn failed(&self, why: &str) {
+        *self.failure.borrow_mut() = Some(why.to_string());
+    }
+
+    /// The client went away: the request is said to end for it, and ends.
+    fn gone(&self) {
+        track_cancel(self.rt, &self.id, "client gone");
+    }
+}
+
+impl Drop for Tracked<'_> {
+    fn drop(&mut self) {
+        track_end(self.rt, &self.id, self.failure.borrow().as_deref());
     }
 }
 
@@ -7536,6 +7587,58 @@ pub(crate) mod tests {
         assert_eq!(ask(addr, "GET", "/v1/glyd/requests/nothing", &[("Host", "x")]).0, 404);
         assert_eq!(ask(addr, "POST", "/v1/glyd/requests/nothing/cancel", &[("Host", "x"), ("Content-Length", "0")]).0, 404);
         assert_eq!(ask(addr, "GET", "/v1/glyd/requests/nothing/cancel", &[("Host", "x")]).0, 405);
+    }
+
+    /// The Anthropic, Responses and Ollama requests by their id, as a completion's is: the message's and the response's own id (an Ollama request's, `ollama-` and its
+    /// `request_id`) ended, finished, once answered; a cancel of every request that runs (`POST /v1/glyd/requests/cancel`) ends them, cancelled, and their replies
+    /// end as a cancel ends them.
+    #[test]
+    fn the_other_apis_requests_by_their_id_and_a_cancel_of_all() {
+        let mut f = Fake::new(64, 32);
+        f.decode_delay = std::time::Duration::from_millis(20);
+        let addr = serve_fake(f, None, 4);
+        let state = |id: &str| -> Option<Value> {
+            let (st, _, body) = ask(addr, "GET", &format!("/v1/glyd/requests/{id}"), &[("Host", "x")]);
+            (st == 200).then(|| json::parse(&body).unwrap())
+        };
+        let how = |id: &str| -> Option<String> {
+            for _ in 0..500 {
+                if let Some(s) = state(id).filter(|s| at(s, &["state"]).as_str() == Some("ended")) {
+                    return at(&s, &["how"]).as_str().map(str::to_string);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            None
+        };
+        let m = json::parse(&call(addr, "/v1/messages", r#"{"max_tokens":3,"messages":[{"role":"user","content":"hi"}]}"#).1).unwrap();
+        let r = json::parse(&call(addr, "/v1/responses", r#"{"input":"hi","max_output_tokens":3}"#).1).unwrap();
+        let (st, _) = call(addr, "/api/chat", r#"{"model":"fake","stream":false,"request_id":"o-1","messages":[{"role":"user","content":"hi"}],"options":{"num_predict":3}}"#);
+        assert_eq!(st, 200);
+        for id in [at(&m, &["id"]).as_str().unwrap(), at(&r, &["id"]).as_str().unwrap(), "ollama-o-1"] {
+            assert_eq!(how(id).as_deref(), Some("finished"), "{id}");
+        }
+        // two that run, cancelled together
+        let long = [
+            ("/api/chat", r#"{"model":"fake","request_id":"o-2","messages":[{"role":"user","content":"hi"}],"options":{"num_predict":400}}"#),
+            ("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":400,"stream":true,"request_id":"job-9"}"#),
+        ];
+        let runs: Vec<_> = long.iter().map(|&(path, body)| std::thread::spawn(move || call(addr, path, body))).collect();
+        for id in ["ollama-o-2", "chatcmpl-job-9"] {
+            let running = (0..500).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                state(id).is_some_and(|s| at(&s, &["state"]).as_str() == Some("running"))
+            });
+            assert!(running, "{id}");
+        }
+        let (st, _, b) = ask(addr, "POST", "/v1/glyd/requests/cancel", &[("Host", "x"), ("Content-Length", "0")]);
+        assert!(st == 200 && b.contains("ollama-o-2") && b.contains("chatcmpl-job-9"), "{st} {b}");
+        for id in ["ollama-o-2", "chatcmpl-job-9"] {
+            assert_eq!(how(id).as_deref(), Some("cancelled"), "{id}");
+        }
+        for run in runs {
+            let (st, body) = run.join().unwrap();
+            assert!(st == 200 && (body.contains("[DONE]") || body.contains("\"done\":true")), "{body}");
+        }
     }
 
     /// #237: two models' servers in one process keep their requests apart (each its context's tracks): a request's id is found and cancelled on the server that runs it,

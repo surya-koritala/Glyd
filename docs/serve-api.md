@@ -914,7 +914,11 @@ curl -s http://127.0.0.1:8238/version
 ## A request by its id: status and cancel
 
 A reply's `id` is `chatcmpl-` (a chat) or `cmpl-` (a plain completion) and the request's `request_id`, or a number the
-process counts where it gave none. A request whose id is running refuses a second one with it (400).
+process counts where it gave none. A request whose id is running refuses a second one with it (400). The other APIs' requests are found the same way: an
+Anthropic request by its message's `id` (`msg_...`, in `message_start` and the reply), a Responses request by its response's `id` (`resp_...`, in
+`response.created` and the reply), and an Ollama request (`/api/chat`, `/api/generate`, whose replies carry no id) by `ollama-` and the `request_id` it
+sends (not Ollama's field; one that sends none has a number of its own, not told). `POST /v1/glyd/requests/cancel` cancels every request that runs, as
+each one's cancel does, and answers `{"cancelled":[...]}` with the status of each it asked. A request refused before it ran is ended, `failed: ` and why.
 
 ```
 curl -s -H "Authorization: Bearer $GLYD_API_KEY" http://127.0.0.1:8238/v1/glyd/requests/chatcmpl-rec-1
@@ -1023,7 +1027,6 @@ What an adapter written for a vLLM-like server must do on purpose here (the adap
 
 - A model across several GPUs gives no memory parts or KV and state
   precision (null); its `engine_bytes` and peak are counted.
-- `/v1/messages` requests are not tracked by id; they stop when their client goes.
 - A Hub name needs the network only where the base model's config.json is not in the Hugging Face cache (and a level's pre-packed repo is not either); offline, serve the directory.
 - A model split across GPUs is served one request at a time.
 - The thinking's share of `completion_tokens` is given for the OpenAI chat and Responses replies; the Anthropic and Ollama replies count it in their output tokens and do not give it apart.

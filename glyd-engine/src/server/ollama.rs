@@ -567,10 +567,21 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
         m.push(("stream".to_string(), Value::Bool(live)));
     }
     let begun = std::time::Instant::now();
+    // (the request named for its status and its cancel, `/v1/glyd/requests/ID`: `ollama-` and its `request_id`, which is not Ollama's field, else a
+    // number of its own; Ollama's replies carry no id)
+    let rid = match v.get("request_id").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+        Some(r) => format!("ollama-{r}"),
+        None => format!("ollama-{:016x}", fresh_seed()),
+    };
+    let Some(tracked) = super::Tracked::begin(&sh.rt, &rid) else { return fail(s, cors, 400, &format!("a request with the id {rid} is running")) };
     let Started { h, cfg, prompt_tokens, api, truncated, again, window } = match start_as(sh, tx, &o, as_chat, false) {
         Ok(st) => st,
-        Err((code, m)) => return fail(s, cors, if code == 500 { 500 } else { 400 }, &m),
+        Err((code, m)) => {
+            tracked.failed(&m);
+            return fail(s, cors, if code == 500 { 500 } else { 400 }, &m);
+        }
     };
+    tracked.seq(&h.abort);
     let abort = h.abort.clone();
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Out>();
     // (the tokens a shift dropped, and those it read again that the cache did not hold: the reply and its prompt count say them)
@@ -592,6 +603,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
         loop {
             match out_rx.recv_timeout(WAIT_TICK) {
                 Err(RecvTimeoutError::Timeout) if client_gone(s) => {
+                    tracked.gone();
                     abort.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -602,6 +614,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                         started = started || start_lines(s, cors);
                         let piece = shape.piece("", "", &[], None);
                         if !(started && line(s, &format!("{piece},\"prompt_progress\":{}}}", super::progress_json(0, &p, begun)))) {
+                            tracked.gone();
                             abort.store(true, Ordering::Relaxed);
                             return;
                         }
@@ -614,6 +627,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                         if !(started
                             && (d.content.is_empty() && d.reasoning.is_empty() || line(s, &format!("{}}}", shape.piece(&d.content, &d.reasoning, &[], None)))))
                         {
+                            tracked.gone();
                             abort.store(true, Ordering::Relaxed);
                             return;
                         }
@@ -654,6 +668,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                 }
                 Ok(Out::Failed(e, server)) => {
                     eprintln!("glyd: a request failed: {e}");
+                    tracked.failed(&e);
                     if started {
                         let _ = line(s, &format!("{{\"error\":{}}}", jstr(&e))) && s.write_all(b"0\r\n\r\n").is_ok();
                     } else {
@@ -661,7 +676,10 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                     }
                     return;
                 }
-                Err(RecvTimeoutError::Disconnected) => return fail(s, cors, 500, "the engine stopped"),
+                Err(RecvTimeoutError::Disconnected) => {
+                    tracked.failed("the engine stopped");
+                    return fail(s, cors, 500, "the engine stopped");
+                }
             }
         }
     });

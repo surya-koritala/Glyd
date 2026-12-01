@@ -553,15 +553,21 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Ok(o) => o,
         Err(m) => return fail(s, cors, 400, &m),
     };
+    // (the response's id names the request for its status and its cancel, as a completion's does: `/v1/glyd/requests/ID`)
+    let mut ctx = Ctx::new(&v, &sh.name, super::fingerprint(sh), id);
+    let Some(tracked) = super::Tracked::begin(&sh.rt, &ctx.id) else { return fail(s, cors, 400, &format!("a request with the id {} is running", ctx.id)) };
     let Started { h, cfg, prompt_tokens, api, truncated, .. } = match start_chat(sh, tx, &o, false) {
         Ok(st) => st,
-        Err((code, m)) => return fail(s, cors, code, &m),
+        Err((code, m)) => {
+            tracked.failed(&m);
+            return fail(s, cors, code, &m);
+        }
     };
+    tracked.seq(&h.abort);
     let found = h.cached.clone();
     let thought = h.thought.clone();
     let thought = move || thought.as_ref().map_or(0, |t| t.load(Ordering::Relaxed) as usize);
     let abort = h.abort.clone();
-    let mut ctx = Ctx::new(&v, &sh.name, super::fingerprint(sh), id);
     // (what was dropped from the input to fit, where the request asked for that: `truncation: "auto"`)
     if let Some(t) = truncated.filter(|t| *t != super::overflow::Truncated::default()) {
         ctx.echo.push(("truncated", obj(vec![("messages", Value::from(t.messages as u64)), ("tokens", Value::from(t.tokens as u64))])));
@@ -599,20 +605,23 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     }
                     Ok(Out::Failed(e, _)) => {
                         eprintln!("glyd: a request failed: {e}");
+                        tracked.failed(&e);
                         let body = ctx.response("failed", None, &ev.done, None, Some(&e));
                         let _ = ev.raw("response.failed", "response", &body) && ev.s.write_all(b"0\r\n\r\n").is_ok();
                         return;
                     }
-                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Disconnected) => return tracked.failed("the engine stopped"),
                 }
             }
             // (the client went away: the engine stops after the pass it is in)
+            tracked.gone();
             abort.store(true, Ordering::Relaxed);
             return;
         }
         loop {
             match out_rx.recv_timeout(WAIT_TICK) {
                 Err(RecvTimeoutError::Timeout) if client_gone(s) => {
+                    tracked.gone();
                     abort.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -634,8 +643,14 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         ctx.response(status, reason, &output, Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought())), None);
                     return respond_with(s, 200, "application/json", cors, body.as_bytes());
                 }
-                Ok(Out::Failed(e, server)) => return fail(s, cors, if server { 500 } else { 400 }, &e),
-                Err(RecvTimeoutError::Disconnected) => return fail(s, cors, 500, "the engine stopped"),
+                Ok(Out::Failed(e, server)) => {
+                    tracked.failed(&e);
+                    return fail(s, cors, if server { 500 } else { 400 }, &e);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    tracked.failed("the engine stopped");
+                    return fail(s, cors, 500, "the engine stopped");
+                }
             }
         }
     });

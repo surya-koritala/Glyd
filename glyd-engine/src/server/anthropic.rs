@@ -343,12 +343,18 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             Err((code, m)) => fail(s, cors, code, &m),
         };
     }
+    // (the message's id names the request for its status and its cancel, as a completion's does: `/v1/glyd/requests/ID`)
+    let mid = format!("msg_{:016x}{id:08x}", fresh_seed());
+    let Some(tracked) = super::Tracked::begin(&sh.rt, &mid) else { return fail(s, cors, 400, &format!("a request with the id {mid} is running")) };
     let Started { h, cfg, prompt_tokens, api, truncated, .. } = match start_chat(sh, tx, &o, !thinking) {
         Ok(st) => st,
-        Err((code, m)) => return fail(s, cors, code, &m),
+        Err((code, m)) => {
+            tracked.failed(&m);
+            return fail(s, cors, code, &m);
+        }
     };
+    tracked.seq(&h.abort);
     let (abort, found, made) = (h.abort.clone(), h.cached.clone(), h.created.clone());
-    let mid = format!("msg_{:016x}{id:08x}", fresh_seed());
     let (name, n_in) = (jstr(&sh.name), prompt_tokens);
     // (what was dropped from the prompt to fit, where the request asked for that: in the message)
     let cut = super::overflow::Truncated::field(truncated);
@@ -394,20 +400,23 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     }
                     Ok(Out::Failed(e, _)) => {
                         eprintln!("glyd: a request failed: {e}");
+                        tracked.failed(&e);
                         let _ =
                             event(s, "error", &format!("\"error\":{{\"type\":\"api_error\",\"message\":{}}}", jstr(&e))) && s.write_all(b"0\r\n\r\n").is_ok();
                         return;
                     }
-                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Disconnected) => return tracked.failed("the engine stopped"),
                 }
             }
             // (the client went away: the engine stops after the pass it is in, or skips the reply where its turn has not come)
+            tracked.gone();
             abort.store(true, Ordering::Relaxed);
             return;
         }
         loop {
             match out_rx.recv_timeout(WAIT_TICK) {
                 Err(RecvTimeoutError::Timeout) if client_gone(s) => {
+                    tracked.gone();
                     abort.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -438,8 +447,14 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     return respond_with(s, 200, "application/json", cors, body.as_bytes());
                 }
                 // (the server's doing: 500; the request's own, a prompt the cache does not hold: 400)
-                Ok(Out::Failed(e, server)) => return fail(s, cors, if server { 500 } else { 400 }, &e),
-                Err(RecvTimeoutError::Disconnected) => return fail(s, cors, 500, "the engine stopped"),
+                Ok(Out::Failed(e, server)) => {
+                    tracked.failed(&e);
+                    return fail(s, cors, if server { 500 } else { 400 }, &e);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    tracked.failed("the engine stopped");
+                    return fail(s, cors, 500, "the engine stopped");
+                }
             }
         }
     });

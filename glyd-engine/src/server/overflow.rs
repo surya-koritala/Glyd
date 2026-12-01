@@ -238,10 +238,15 @@ pub(super) fn drive_shifting(
 ) {
     let (mut h, mut all, mut made) = (h, again.ids.clone(), 0usize);
     let mut held = Held::new(pace.every);
+    // (the first sequence's stop flag is the request's, which a cancel or a client gone sets: a sequence started for a shift is stopped with it)
+    let asked = h.abort.clone();
     // (a sequence started for a shift: its prompt's length, until its first event says what the cache held of it)
     let mut read_again: Option<usize> = None;
     loop {
         let ev = h.events.recv();
+        if asked.load(Ordering::Relaxed) {
+            h.abort.store(true, Ordering::Relaxed);
+        }
         if let Ok(Ev::Progress(p)) = ev {
             if out.send(Out::Progress(0, p)).is_err() {
                 return settle(&h);
@@ -280,7 +285,7 @@ pub(super) fn drive_shifting(
                 }
             }
             // (a reply that ends by its length before the length it asked for ended for the context's room)
-            Ok(Ev::End(Ok(Finish::Length))) if made < again.want && all.len() + 1 >= remote.window => {
+            Ok(Ev::End(Ok(Finish::Length))) if made < again.want && all.len() + 1 >= remote.window && !asked.load(Ordering::Relaxed) => {
                 // the context is full and the reply goes on: the oldest half past the head is dropped (or the tokens the request's `n_discard` names: at least what
                 // leaves the context two blocks to read the rest again and go on, at most all but one of them, as llama.cpp holds it), and the rest is read again
                 let keep = again.keep.min(all.len());
