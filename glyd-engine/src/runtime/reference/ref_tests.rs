@@ -200,6 +200,7 @@ fn muse_attention_against_muse_ref() {
             rounding: AttnRounding::Sdpa,
             kv_from: None,
             v_scale: 1.0,
+            v_res: false,
         };
         let mut p = Params::new();
         for (i, (role, shape)) in

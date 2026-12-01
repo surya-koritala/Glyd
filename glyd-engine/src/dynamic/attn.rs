@@ -1378,6 +1378,7 @@ mod tests {
             rounding: AttnRounding::Flash,
             kv_from: None,
             v_scale: 1.0,
+            v_res: false,
         }
     }
 

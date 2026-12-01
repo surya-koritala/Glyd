@@ -367,6 +367,7 @@ mod tests {
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            v_res: false,
         };
         let block = Block {
             norm_in: Norm::rms_plus_one(1e-6),

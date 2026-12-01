@@ -433,7 +433,7 @@ pub enum AttnRounding {
 /// Roles: `q` [heads * head_dim (x2 with an `InQuery` gate), hidden], `k` [kv_heads * head_dim, hidden], `v` [kv_heads * v_head_dim,
 /// hidden] (absent with `k_eq_v`), `o` [hidden, heads * v_head_dim]; `q_bias`, `k_bias`, `v_bias` with `bias`; `q_norm`, `k_norm`
 /// [head_dim] where those norms have a weight; `g` with an `Own` gate ([heads, hidden] with a `Head` one); `sinks` [heads] with `sinks`. With
-/// `kv_from` no `k`, `v`, `k_norm`.
+/// `kv_from` no `k`, `v`, `k_norm`. With `v_res`, `v_res` [1].
 #[derive(Clone, PartialEq)]
 pub struct Attn {
     pub heads: usize,
@@ -464,9 +464,22 @@ pub struct Attn {
     pub kv_from: Option<usize>,
     /// The values' factor: each value times it after its product, before it is cached and weighed (MiMo V2's `attention_value_scale`); 1 elsewhere.
     pub v_scale: f32,
+    /// The value residual (Ricursive's `use_valres`): the values' product reads not the block's normed input h but its blend with the model's value
+    /// source x0, the token's embedding as the first block's norm reads it (times the embedding's scale, after the embedding's norm where it has one),
+    /// the same row in every layer: v = `v` (x0 + s (h - x0)), s = sigmoid(`v_res`) (role [1], a number a layer), the blend a channel at a time. The
+    /// queries, the keys and an output gate read h as they are. Where the attention rounds, s is rounded to bf16 and the blend once (the executor's
+    /// arithmetic; a bf16 tensor's lerp rounds each of its three operations). The cache holds the values as any attention's: nothing of another layer is
+    /// read at a later token, and no value is held twice.
+    pub v_res: bool,
 }
 
-/// The derived form, with `kv_from` said only where it is set and `v_scale` only where it is not 1: the other attentions' descriptions read as
+impl Attn {
+    /// The refusal of a value residual (`Attn::v_res`) where the executor does not blend the values' input: it runs one in a model of plain residuals with
+    /// a norm after each block, the values a product of their own and an output gate of a value a channel or none (`dynamic::lower::dense`).
+    pub const V_RES_NOT_RUN: &'static str = "an attention whose values read a blend of the block's input and the embedding (a value residual), outside a                                              model of plain residuals with a norm after each block, which the executor does not run yet";
+}
+
+/// The derived form, with `kv_from` and `v_res` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
 /// they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Attn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -480,6 +493,9 @@ impl std::fmt::Debug for Attn {
         }
         if self.v_scale != 1.0 {
             s.field("v_scale", &self.v_scale);
+        }
+        if self.v_res {
+            s.field("v_res", &self.v_res);
         }
         s.finish()
     }
@@ -1116,9 +1132,12 @@ impl Body {
     /// `experts_*` roles) are each expert's matrices besides these. None for a kind with no products of this form (the compressed attention, the n-gram
     /// embedding, the per-layer inputs). What a lossy save packs (src/pack.rs `walk`). An attention's gate matrix of its own (`g`, LFM's: a value a
     /// head) is in none, though the dense lowering stacks it after q, k and v with zero rows to 64: its rows are fewer than the library packs alone,
-    /// so a save keeps it as saved, and the loader packs it and joins it to the save's pack of q, k and v (src/weights.rs `read_v7_joined`).
+    /// so a save keeps it as saved, and the loader packs it and joins it to the save's pack of q, k and v (src/weights.rs `read_v7_joined`). An attention with a
+    /// value residual multiplies its values apart: its queries, keys and gate are one product, as its lowering stacks them, and its values another.
     pub fn products(&self) -> Option<&'static [&'static [&'static str]]> {
         Some(match self {
+            // (a value residual's values are a product of another input than the queries', the keys' and the gate's: `Attn::v_res`)
+            Body::Mixer(Mixer::Attention(a)) if a.v_res => &[&["q", "k", "g"], &["v"], &["o"]],
             Body::Mixer(Mixer::Attention(_)) => &[&["q", "k", "v"], &["o"]],
             Body::Mixer(Mixer::Linear(l)) if l.kind == LinearKind::GatedDeltaNet => &[&["qkv", "gate"], &["beta", "decay"], &["o"]],
             Body::Mixer(Mixer::Linear(_)) => {
