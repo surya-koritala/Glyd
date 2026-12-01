@@ -413,7 +413,9 @@ How the model is served, so that a client does not have to guess it (`info_versi
 ```
 
 `n_ctx` is the context, `total_slots` the requests at once, `model_alias` and `model_path` the model's id as `/v1/models` has it, `chat_template` empty where the model has none. Through `glyd service`, `GET /v1/glyd/info?model=NAME` and `GET /props?model=NAME` are the named
-model's (it is loaded if it is not), and without a name a loaded model's.
+model's (it is loaded if it is not), and without a name a loaded model's. `POST /api/show` through the service is the answer of the model its body names, as
+`model` or as `name` (the field Ollama's earlier clients send; `glyd serve` reads both too), loaded if it is not: each model's capabilities, defaults and template
+are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 
 ### Memory
 
