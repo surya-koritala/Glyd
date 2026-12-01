@@ -1488,6 +1488,7 @@ mod tests {
             "apertus",
             "ricursive",
             "beam",
+            "nanbeige",
         ];
         let (mut differ, mut types, mut refused, mut joined) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for case in cases {

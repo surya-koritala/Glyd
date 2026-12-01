@@ -6202,6 +6202,8 @@ mod tests {
         let qwen35: serde_json::Value = serde_json::from_str(&fixture("qwen35_tiny_manifest.json")).unwrap();
         let q35 = qwen35["config"].as_str().unwrap().to_string();
         let glm = fixture("glm5_next_toy_config.json");
+        // (a manifest's config: the text its `config` holds)
+        let fixture_config = |f: &str| serde_json::from_str::<serde_json::Value>(&fixture(f)).unwrap()["config"].as_str().unwrap().to_string();
         let cases: Vec<(&str, String, crate::dynamic::ModelDesc)> = vec![
             ("plain and sliding attention", crate::logits::GEMMA4_RANDOM_CONFIG.to_string(), {
                 crate::dynamic::gemma4::describe(&crate::gemma4::ConfigG4::parse(crate::logits::GEMMA4_RANDOM_CONFIG, None, false).unwrap())
@@ -6213,6 +6215,11 @@ mod tests {
             ("latent attention and its indexer's keys", glm.clone(), {
                 let c = crate::glm::ConfigGlm::parse(&glm, "GLM-5.3-Flash", None).unwrap();
                 crate::dynamic::glm::describe(&c, &Stage::whole(c.layers)).unwrap()
+            }),
+            ("plain attention in layers run twice (looped depth)", fixture_config("nanbeige_tiny_manifest.json"), {
+                let text = fixture_config("nanbeige_tiny_manifest.json");
+                let kinds = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+                crate::dynamic::lower::dense(&kinds, vec![2], 4096).unwrap()
             }),
             ("compressed entries, a window and an indexer", crate::dsv4_ref::SMALL_CONFIG.to_string(), {
                 let c = crate::deepseek_v4::ConfigV4::parse(crate::dsv4_ref::SMALL_CONFIG, "random", None).unwrap();
