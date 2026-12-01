@@ -236,6 +236,9 @@ pub const FLAGS: &[Flag] = &[
         "a sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none",
     )
     .model("0 (none)"),
+    Flag::new("max-body-bytes", "N", "the most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413")
+        .also(&["payload-limit"])
+        .model("16777216 (16 MiB)"),
     Flag::new("allowed-origins", "LIST", "the pages whose scripts may call the API (CORS answers for exactly these origins)").global("none"),
     Flag::new("allowed-hosts", "LIST", "names the Host header may be, beside this computer's own").global("none"),
     Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off"),
@@ -326,6 +329,7 @@ pub const CMDS: &[Cmd] = &[
             "max-queued-tokens",
             "waiting-timeout",
             "running-timeout",
+            "max-body-bytes",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
@@ -426,6 +430,7 @@ pub const CMDS: &[Cmd] = &[
             "max-queued-tokens",
             "waiting-timeout",
             "running-timeout",
+            "max-body-bytes",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",

@@ -347,6 +347,9 @@ pub const DRAIN_SECONDS: u64 = 30;
 /// The requests for the engine that may be in flight at once where the operator says no other number (`--max-in-flight`): each holds a thread while its reply is made.
 pub const MAX_IN_FLIGHT: usize = 8192;
 
+/// The most bytes a request's body may be where the operator says no other number (`--max-body-bytes`), as it came and once inflated.
+pub const MAX_BODY: usize = 16 << 20;
+
 /// What the operator bounds a model's requests by (src/cli.rs `admission_of`; a runtime context's, `Context::admission`): the server refuses a request for a reply past
 /// the first four before any work, and the scheduler ends a sequence past the two times. None: no bound (the default of each but `max_in_flight`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,6 +366,8 @@ pub struct Admission {
     pub waiting_timeout: Option<Duration>,
     /// A sequence that has run this long since it was first let in is ended 503 (SGLang's `SGLANG_REQ_RUNNING_TIMEOUT`), `running_timeout`.
     pub running_timeout: Option<Duration>,
+    /// The most bytes of a request's body, as it came and once inflated (`--max-body-bytes`, TGI's `--payload-limit`): past it 413, `body_size`.
+    pub max_body: usize,
 }
 
 impl Default for Admission {
@@ -374,6 +379,7 @@ impl Default for Admission {
             max_queued_tokens: None,
             waiting_timeout: None,
             running_timeout: None,
+            max_body: MAX_BODY,
         }
     }
 }

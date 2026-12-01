@@ -914,8 +914,8 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
 
 /// What the operator bounds the requests by (`ops::Admission`): `--max-in-flight N` (8,192 where not given), TGI's `--max-concurrent-requests N` (429), SGLang's
 /// `--max-queued-requests N`, vLLM's `--max-queued-tokens N` (its own name, `--max-num-queued-tokens`, too), and SGLang's waiting and running bounds as
-/// `--waiting-timeout SECS` and `--running-timeout SECS` (0: none, as SGLang's -1). Each but the first has no bound where it is not given. A value that is not a
-/// number of its kind is a refusal, before the model loads.
+/// `--waiting-timeout SECS` and `--running-timeout SECS` (0: none, as SGLang's -1); each of these but the first has no bound where it is not given. And
+/// `--max-body-bytes N` (TGI's `--payload-limit` too; 16 MiB where not given). A value that is not a number of its kind is a refusal, before the model loads.
 pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     let mut b = crate::ops::Admission::default();
     let count = |names: &[&str], what: &str| -> Done<Option<u64>> {
@@ -944,6 +944,9 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     b.max_queued_tokens = count(&["max-queued-tokens", "max-num-queued-tokens"], "prompt tokens waiting")?;
     b.waiting_timeout = secs("waiting-timeout")?;
     b.running_timeout = secs("running-timeout")?;
+    if let Some(n) = count(&["max-body-bytes", "payload-limit"], "bytes of a request's body")? {
+        b.max_body = usize::try_from(n).unwrap_or(usize::MAX);
+    }
     Ok(b)
 }
 
@@ -2738,12 +2741,14 @@ mod tests {
             "30",
             "--running-timeout",
             "0",
+            "--payload-limit",
+            "2000000",
         ]))
         .ok()
         .unwrap();
         assert_eq!(
-            (b.max_in_flight, b.max_concurrent, b.max_queued, b.max_queued_tokens, b.waiting_timeout, b.running_timeout),
-            (64, Some(8), Some(16), Some(40_000), Some(std::time::Duration::from_secs(30)), None)
+            (b.max_in_flight, b.max_concurrent, b.max_queued, b.max_queued_tokens, b.waiting_timeout, b.running_timeout, b.max_body),
+            (64, Some(8), Some(16), Some(40_000), Some(std::time::Duration::from_secs(30)), None, 2_000_000)
         );
         for (words, said) in [(["--max-queued-requests", "0"], "not a number of requests waiting"), (["--waiting-timeout", "soon"], "not a number of seconds")]
         {

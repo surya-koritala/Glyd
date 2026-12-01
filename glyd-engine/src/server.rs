@@ -31,7 +31,6 @@ mod overflow;
 mod responses;
 
 const PAGE: &str = include_str!("../data/chat.html");
-const MAX_BODY: usize = 16 << 20;
 /// The sequences one request may make (its prompts times `n`).
 const MAX_CHOICES: usize = 64;
 
@@ -62,6 +61,8 @@ pub struct Req {
     trace: Option<crate::otel::Parent>,
     /// The client's `X-Request-Id`, where it is one to echo: its answer carries it (else the server's own number for it).
     request_id: Option<String>,
+    /// The most bytes its body may be once inflated: the operator's bound of a body (`ops::Admission::max_body`).
+    most: usize,
 }
 
 /// What the engine's thread is asked to do.
@@ -178,7 +179,7 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
                 return Err((400, "the request's Content-Length is repeated or is not a number".to_string()));
             }
             length_seen = true;
-            h.len = v.parse().map_err(|_| (413, format!("the request's body is over {} MiB", MAX_BODY >> 20)))?;
+            h.len = v.parse().map_err(|_| (413, "the request's body is larger than this server takes".to_string()))?;
         } else if low.starts_with("transfer-encoding:") {
             return Err((400, "a request body with a Transfer-Encoding is not taken: send it with a Content-Length".to_string()));
         } else if low.starts_with("content-type:") {
@@ -284,15 +285,25 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
         control: h.control,
         trace: h.trace,
         request_id: h.request_id,
+        most: crate::ops::MAX_BODY,
+    }
+}
+
+/// A body's bound in words, as a refusal says it: MiB where it is a whole number of them, else bytes.
+pub(crate) fn body_bound(most: usize) -> String {
+    if most % (1 << 20) == 0 {
+        format!("{} MiB", most >> 20)
+    } else {
+        format!("{most} bytes")
     }
 }
 
 /// A request's body as its handler reads it: inflated where it came compressed (`Content-Encoding` or SGLang's `x-body-compressed`: gzip, or deflate, zlib's),
-/// never past MAX_BODY once inflated (no more than that is ever made of it, so a small body that inflates to much is refused, not held); an error in words, with
+/// never past its bound once inflated (`Req::most`: no more than that is ever made of it, so a small body that inflates to much is refused, not held); an error in words, with
 /// its status, for a coding this server does not read (415), a body that does not inflate (400), or one past the bound (413).
 fn body_of(req: &Req) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Refused> {
     let mut out = Vec::new();
-    let most = MAX_BODY as u64 + 1;
+    let most = req.most as u64 + 1;
     let read = match req.coding.trim() {
         "" | "identity" => return Ok(std::borrow::Cow::Borrowed(&req.body)),
         "gzip" | "x-gzip" => flate2::read::GzDecoder::new(&req.body[..]).take(most).read_to_end(&mut out),
@@ -302,8 +313,8 @@ fn body_of(req: &Req) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Refused
     if read.is_err() {
         return Err((400, format!("the body does not inflate as {} says", req.coding.trim())));
     }
-    if out.len() > MAX_BODY {
-        return Err((413, format!("the request's body is over {} MiB once inflated", MAX_BODY >> 20)));
+    if out.len() > req.most {
+        return Err((413, format!("the request's body is over {} once inflated", body_bound(req.most))));
     }
     Ok(std::borrow::Cow::Owned(out))
 }
@@ -4297,7 +4308,7 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("max_output_tokens", num(i.window.saturating_sub(1))),
             ("concurrency", num(i.concurrency)),
             ("max_choices", num(MAX_CHOICES)),
-            ("max_body_bytes", num(MAX_BODY)),
+            ("max_body_bytes", num(bounds.max_body)),
             ("max_header_bytes", num(MAX_HEAD)),
             ("max_headers", num(MAX_HEADERS)),
             // (the front end's tasks, up to its cap)
@@ -5294,7 +5305,7 @@ pub(crate) mod tests {
         assert_eq!(text(post("/v1/chat/completions", "Content-Type: application/x-www-form-urlencoded\r\n", chat)), plain);
         for (headers, body, code, said) in [
             ("x-body-compressed: zstd\r\n", chat.to_vec(), 415, "\\\"zstd\\\" is not read here"),
-            ("Content-Encoding: gzip\r\n", packed(&vec![b' '; MAX_BODY + 1], true), 413, "over 16 MiB once inflated"),
+            ("Content-Encoding: gzip\r\n", packed(&vec![b' '; crate::ops::MAX_BODY + 1], true), 413, "over 16 MiB once inflated"),
             ("Content-Encoding: gzip\r\n", chat.to_vec(), 400, "does not inflate"),
             ("Content-Type: text/plain\r\n", chat.to_vec(), 400, "Unsupported Media Type: Only 'application/json' is allowed"),
         ] {
@@ -5321,6 +5332,25 @@ pub(crate) mod tests {
         assert!(st == 400 && got.contains("This prompt has 131073 tokens, more than the 131072"), "{st} {}", &got[..got.len().min(300)]);
         let (st, got) = call(addr, "/detokenize", &format!(r#"{{"tokens":[{}]}}"#, list(131_073, &|_| "1".to_string())));
         assert!(st == 400 && got.contains("131073 ids, more than the 131072"), "{st} {got}");
+        // the operator's bound of a body (`--max-body-bytes`, TGI's `--payload-limit`): as it comes, before any of it is read, and once inflated
+        let rt = crate::runtime::context::Context::new();
+        rt.admission.set(crate::ops::Admission { max_body: 1000, ..Default::default() }).unwrap();
+        let small = serve_fake_in(Fake::new(64, 32), None, 2, false, None, &[], rt);
+        let mut c = TcpStream::connect(small).unwrap();
+        c.write_all(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 1001\r\n\r\n").unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 413") && out.contains("the request's body is over 1000 bytes"), "{out}");
+        let wide = format!(r#"{{"prompt":"hi","max_tokens":1,"user":"{}"}}"#, "x".repeat(1200));
+        let mut c = TcpStream::connect(small).unwrap();
+        let body = packed(wide.as_bytes(), true);
+        let mut raw = format!("POST /invocations HTTP/1.1\r\nHost: x\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        raw.extend_from_slice(&body);
+        c.write_all(&raw).unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert!(body.len() <= 1000 && out.starts_with("HTTP/1.1 413") && out.contains("over 1000 bytes once inflated"), "{out}");
+        assert!(call(small, "/v1/completions", r#"{"prompt":"hi","max_tokens":1}"#).0 == 200);
     }
 
     /// vLLM's `stream_interval`: a streamed reply's deltas every N tokens (the first token's at once, then each N, the rest with the end), the text the same as a

@@ -111,7 +111,7 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 - With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names, `/props`, `/v1/glyd/info`'s other names, and `/invocations`, `/load`, `/health_generate`, `/tokenizer_info`, `/chat_tokenize`, `/abort_request`, `/parse_function_call` and `/separate_reasoning`) needs `Authorization: Bearer KEY` (the scheme in any case), else
   `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready`, `/version`, `/stats`, `/ping` and KServe's `/v2`, `/v2/health/live` and `/v2/health/ready` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
 - On this computer's own address (the default, and a loopback `--host`): a Host that is not localhost, 127.0.0.1, [::1], a container's name for this computer (`host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `host.containers.internal`, `host.lima.internal`, `host.minikube.internal`) or a name in `--allowed-hosts` is 421. On every address an Origin that is not the server's own (`http://` and the Host; `https://` too where the server is open to the network, for a proxy that ends TLS) or one in `--allowed-origins` is 403 (a CORS preflight too). A program that sends no Origin (curl, the OpenAI libraries) is answered.
-- Limits: a body of 16 MiB (413), a header block of 64 KiB or 256 headers (431), 50,000 open connections and 8,192 requests in flight (503; `--max-in-flight N` sets another), the request line and headers within 30 s and the body within 120 s (408), a write to a client that reads nothing 60 s. The operator's bounds of the queue and of concurrent requests are in Limits, below.
+- Limits: a body of 16 MiB (413; `--max-body-bytes N` sets another), a header block of 64 KiB or 256 headers (431), 50,000 open connections and 8,192 requests in flight (503; `--max-in-flight N` sets another), the request line and headers within 30 s and the body within 120 s (408), a write to a client that reads nothing 60 s. The operator's bounds of the queue and of concurrent requests are in Limits, below.
 
 ## Operations: metrics, readiness and drain
 
@@ -416,6 +416,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   has one): a client or a router that sees another knows the server started again rather than that it reconnected to the same one.
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `limits.max_connections` is 50,000, the front end's cap on open connections (Connections, below); the record's null is of a build that said it had none.
+- `limits.max_body_bytes` is the body's bound, the operator's where `--max-body-bytes` sets it.
 - The operator's bounds of the requests (version 10; Limits, below): `limits.max_in_flight` (8,192 unless `--max-in-flight` says), `max_concurrent_requests`,
   `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds` and `running_timeout_seconds`, each null where there is none (the default).
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
@@ -1052,7 +1053,7 @@ the tokens it would have had if they had never left (`a_conversation_whose_pages
 
 ## Limits
 
-A body of 16 MiB; a header block of 64 KiB and 256 headers (431 past them, read no further); 50,000 open connections and 8,192 requests in flight (503
+A body of 16 MiB (`--max-body-bytes N`, TGI's `--payload-limit`, sets another: vLLM's is 32 MiB, TGI's 2 MB); a header block of 64 KiB and 256 headers (431 past them, read no further); 50,000 open connections and 8,192 requests in flight (503
 past them); the request's head is read within 30 s and its body within 120 s. No time limit on a reply unless the operator sets one (below): cancel it, or close the connection.
 
 - The operator's bounds of the requests (each a flag, its `GLYD_` variable and its config key; a model's section may set them, and `glyd service` passes them to
@@ -1075,7 +1076,7 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   - The counts are read as the scheduler's last round left them, so requests that come together may pass a bound by a few, as vLLM's and SGLang's may.
 
 - A body may come compressed: `Content-Encoding: gzip` or `deflate` (SGLang's `x-body-compressed` header is read as the same). It is read as the body it
-  inflates to, never past 16 MiB once inflated (413 past it: a small body that inflates to much is refused, not held); another coding is 415, a body that does
+  inflates to, never past the body's bound once inflated (413 past it: a small body that inflates to much is refused, not held); another coding is 415, a body that does
   not inflate 400. Through `glyd service` a compressed body is passed on, but the service does not read it for the model's name or a variant's settings.
 - A JSON request (chat, completions, Responses, Messages, the token endpoints) that gives a Content-Type gives JSON's (`application/json`, its parameters
   aside), as vLLM holds it; another is refused, 400, in vLLM's words (`Unsupported Media Type: Only 'application/json' is allowed`). One that gives none is

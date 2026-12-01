@@ -108,6 +108,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `max_queued_tokens` | `--max-queued-tokens N` | `GLYD_MAX_QUEUED_TOKENS` | an integer | none | The most prompt tokens waiting to run before their first tokens (vLLM's flag, a bound of the time to a first token): a request for a reply that finds that many is answered 503 |
 | `waiting_timeout` | `--waiting-timeout SECS` | `GLYD_WAITING_TIMEOUT` | an integer | 0 (none) | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
 | `running_timeout` | `--running-timeout SECS` | `GLYD_RUNNING_TIMEOUT` | an integer | 0 (none) | A sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none |
+| `max_body_bytes` | `--max-body-bytes N` | `GLYD_MAX_BODY_BYTES` | an integer | 16777216 (16 MiB) | The most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413 |
 | `allowed_origins` | `--allowed-origins LIST` | `GLYD_ALLOWED_ORIGINS` | a string, or a list | none | The pages whose scripts may call the API (CORS answers for exactly these origins) |
 | `allowed_hosts` | `--allowed-hosts LIST` | `GLYD_ALLOWED_HOSTS` | a string, or a list | none | Names the Host header may be, beside this computer's own |
 | `insecure_no_auth` | `--insecure-no-auth` | `GLYD_INSECURE_NO_AUTH` | true or false | off | Serve an address that is not this computer's own with no API key |
@@ -159,6 +160,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `max_queued_tokens` | an integer | The most prompt tokens waiting to run before their first tokens (vLLM's flag, a bound of the time to a first token): a request for a reply that finds that many is answered 503 |
 | `waiting_timeout` | an integer | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
 | `running_timeout` | an integer | A sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none |
+| `max_body_bytes` | an integer | The most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413 |
 | `load_mode` | a string | How the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct |
 | `kv_host_memory` | a number | The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) |
 
