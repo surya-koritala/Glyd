@@ -133,6 +133,24 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("all", "", "everything, not only what is downloaded or loaded"),
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m"),
     Flag::new("max-loaded", "N", "how many models the service holds at once").global("16 where the GPU's memory can be read, else 2"),
+    Flag::new(
+        "models-memory-margin",
+        "N",
+        "the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)",
+    )
+    .global("768"),
+    Flag::new(
+        "stop-timeout",
+        "SECS",
+        "how long an unloaded model's program is given to end on its own (it drains) before it is killed (llama.cpp's router's); 0: killed at once",
+    )
+    .global("0"),
+    Flag::new(
+        "no-models-autoload",
+        "",
+        "a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads",
+    )
+    .global("off: a request loads its model"),
     Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file"),
     Flag::new("chat-template", "FILE", "a chat template file (Jinja) in place of the model's own, or for a model that has none")
         .also(&["chat-template-file"])
@@ -463,6 +481,9 @@ pub const CMDS: &[Cmd] = &[
             "host",
             "keep-alive",
             "max-loaded",
+            "models-memory-margin",
+            "stop-timeout",
+            "no-models-autoload",
             "context",
             "users",
             "load-mode",

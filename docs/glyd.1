@@ -77,7 +77,7 @@ The background service: models load on request and unload when idle.
 .br
 With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's secret pulls (with \-\-allow\-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change.
 .br
-Flags: \-\-port N, \-\-host ADDRESS, \-\-keep\-alive TIME, \-\-max\-loaded N, \-\-context N, \-\-users N, \-\-load\-mode MODE, \-\-kv\-host\-memory GIB, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-reasoning\-budget\-message TEXT, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-stream\-interval N, \-\-enable\-force\-include\-usage, \-\-sse\-keep\-alive\-interval SECS, \-\-fingerprint\-mode MODE, \-\-fingerprint\-value TEXT, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-max\-in\-flight N, \-\-max\-concurrent\-requests N, \-\-max\-queued\-requests N, \-\-max\-queued\-tokens N, \-\-waiting\-timeout SECS, \-\-running\-timeout SECS, \-\-max\-body\-bytes N, \-\-max\-num\-active\-seqs N, \-\-long\-prefill\-token\-threshold N, \-\-prefill\-schedule\-interval N, \-\-batch\-wait\-timeout\-ms N, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-allow\-pull, \-\-allow\-remote\-manage, \-\-drain\-timeout SECS, \-\-json
+Flags: \-\-port N, \-\-host ADDRESS, \-\-keep\-alive TIME, \-\-max\-loaded N, \-\-models\-memory\-margin N, \-\-stop\-timeout SECS, \-\-no\-models\-autoload, \-\-context N, \-\-users N, \-\-load\-mode MODE, \-\-kv\-host\-memory GIB, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-reasoning\-budget\-message TEXT, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-stream\-interval N, \-\-enable\-force\-include\-usage, \-\-sse\-keep\-alive\-interval SECS, \-\-fingerprint\-mode MODE, \-\-fingerprint\-value TEXT, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-max\-in\-flight N, \-\-max\-concurrent\-requests N, \-\-max\-queued\-requests N, \-\-max\-queued\-tokens N, \-\-waiting\-timeout SECS, \-\-running\-timeout SECS, \-\-max\-body\-bytes N, \-\-max\-num\-active\-seqs N, \-\-long\-prefill\-token\-threshold N, \-\-prefill\-schedule\-interval N, \-\-batch\-wait\-timeout\-ms N, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-allow\-pull, \-\-allow\-remote\-manage, \-\-drain\-timeout SECS, \-\-json
 .TP
 .B glyd config show | path | schema | page
 The settings glyd serve and glyd service would start with, and where each comes from.
@@ -208,6 +208,15 @@ how long an idle model stays loaded: 90s, 5m, 2h, 0, never
 .TP
 .B \-\-max\-loaded N
 how many models the service holds at once
+.TP
+.B \-\-models\-memory\-margin N
+the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)
+.TP
+.B \-\-stop\-timeout SECS
+how long an unloaded model's program is given to end on its own (it drains) before it is killed (llama.cpp's router's); 0: killed at once
+.TP
+.B \-\-no\-models\-autoload
+a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads
 .TP
 .B \-\-config FILE
 the config file to read in place of the default one (docs/config.md); none reads no file
