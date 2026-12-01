@@ -153,7 +153,9 @@ cache, `variants/NAME.json` (and `NAME.jinja` for a template).
 The service serves a variant over its base: a request for it goes to the base's server with the variant's system prompt (where the request has none), its messages
 (before the request's) and each sampling default the request does not set written into it, through the OpenAI, Anthropic and Ollama APIs alike. So two variants of one
 base load the base once. A variant that sets a context, users or a template needs a server of its own: its base is started with them (and its memory is that load's).
-`/v1/models` lists each variant with `"variant": true` and its base as `parent`, `/api/tags` with `"variant": true` and `parent_model`; `/api/show` of a variant says
+`/v1/models` lists each downloaded model and variant with its `status`, as mistral.rs's list has it: `loaded`, `loading` (its program is starting) or
+`unloaded` (a request that names it loads it). It lists each variant with `"variant": true` and its base as `parent` (a variant's status is its server's: its
+base's, or its own where it sets a context), `/api/tags` with `"variant": true` and `parent_model`; `/api/show` of a variant says
 its Modelfile, its parameters and its system prompt. `POST /api/create` (Ollama's fields: `from`, `system`, `template`, `parameters`, `messages`, `license`, or an older
 client's `modelfile`; `files`, `adapters` and `quantize` are refused by name) and `POST /api/copy` (`source`, `destination`) make one over a downloaded model, and
 `/api/delete` takes one out; each carries the account's secret, as the other requests above do.

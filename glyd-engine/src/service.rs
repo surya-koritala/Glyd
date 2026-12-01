@@ -990,6 +990,18 @@ impl Pool {
         self.lock().entries.iter().any(|e| e.spec.arg == key)
     }
 
+    /// How the model with this key stands, as mistral.rs's model list says it: `loaded`, `loading` (its program is starting) or `unloaded`.
+    pub fn status(&self, key: &str) -> &'static str {
+        let st = self.lock();
+        if st.entries.iter().any(|e| e.spec.arg == key) {
+            "loaded"
+        } else if st.loading.contains(key) {
+            "loading"
+        } else {
+            "unloaded"
+        }
+    }
+
     /// The models idle for the keep-alive are unloaded; how many.
     pub fn reap(&self) -> usize {
         let gone: Vec<Entry> = {
@@ -1512,6 +1524,12 @@ impl Server {
     fn models_json(&self) -> String {
         let local = (self.local)();
         let loaded = self.pool.loaded();
+        // (each model's state: loaded, loading or unloaded, by the key the service loads it under; a variant's is its own server's, its base's where it has none)
+        let status = |id: &str| match self.models.spec(id, &self.manifest, &local, &crate::config::ident) {
+            Ok(sp) => self.pool.status(&sp.arg),
+            Err(_) if loaded.iter().any(|n| n == id) => "loaded",
+            Err(_) => "unloaded",
+        };
         let mut ids: Vec<String> = Vec::new();
         for l in &local {
             let id = l.name.clone().map(|n| if l.level == "penguin" { n } else { format!("{n}:{}", l.level) }).unwrap_or_else(|| l.repo.clone());
@@ -1519,16 +1537,16 @@ impl Server {
                 ids.push(id);
             }
         }
-        for n in loaded {
-            if !ids.contains(&n) {
-                ids.push(n);
+        for n in &loaded {
+            if !ids.contains(n) {
+                ids.push(n.clone());
             }
         }
         let mut data: Vec<serde_json::Value> =
-            ids.iter().map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd"})).collect();
+            ids.iter().map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd", "status": status(id)})).collect();
         // (the variants, each marked as one, with the model it is over as its `parent`, as an adapter's is in vLLM's list)
         for v in self.variants() {
-            data.push(serde_json::json!({"id": v.name, "object": "model", "created": 0, "owned_by": "glyd", "parent": v.from, "variant": true}));
+            data.push(serde_json::json!({"id": v.name, "object": "model", "created": 0, "owned_by": "glyd", "parent": v.from, "variant": true, "status": status(&v.name)}));
         }
         serde_json::json!({"object": "list", "data": data}).to_string()
     }
@@ -3826,9 +3844,17 @@ pub(crate) mod tests {
         assert!(c == 501 && b.contains("embeddings") && f.starts.load(Ordering::SeqCst) == 0, "{c} {b}");
         assert_eq!(http(addr, "GET", "/load", &[], "").0, 401);
         assert_eq!(http(addr, "GET", "/load", &[key], ""), (200, "{\"server_load\":0}".to_string()));
+        // (the model list says which are loaded: none yet)
+        let status = || -> Vec<(String, String)> {
+            let v: serde_json::Value = serde_json::from_str(&http(addr, "GET", "/v1/models", &[key], "").1).unwrap();
+            v["data"].as_array().unwrap().iter().map(|d| (d["id"].as_str().unwrap().to_string(), d["status"].as_str().unwrap().to_string())).collect()
+        };
+        assert!(status().iter().all(|(_, s)| s == "unloaded"), "{:?}", status());
         for m in ["a/x", "a/y"] {
             assert_eq!(http(addr, "POST", "/v1/chat/completions", &[key], &format!("{{\"model\":\"{m}\"}}")).0, 200);
         }
+        let now = status();
+        assert!(now.contains(&("a/x".into(), "loaded".into())) && now.contains(&("a/z".into(), "unloaded".into())), "{now:?}");
         assert_eq!(http(addr, "POST", "/abort_request", &[], r#"{"rid":"x"}"#).0, 401);
         assert_eq!(http(addr, "POST", "/abort_request", &[key], r#"{"rid":"x"}"#), (200, "{\"aborted\":0}".to_string()));
         let all = r#"{"abort_all":true}"#;
