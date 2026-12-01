@@ -122,6 +122,42 @@ What each of these requests needs (all but the events change what is loaded or s
 So an Ollama client that has no secret cannot pull or delete through the service; a tray app of your account reads the secret file and signs its requests. A
 request for a model still loads it (and Ollama's `keep_alive: 0` with no prompt still unloads it) with the API key alone, as before.
 
+## Variants
+
+A variant is a name over a model that carries what a request to it gets where the request says nothing itself: a system prompt, messages put before the
+conversation, sampling defaults, and for its server a Jinja chat template, a context and a number of users. It holds no weights. Make one from an Ollama Modelfile:
+
+```
+FROM gemma4:12b:wren
+PARAMETER temperature 0.3
+PARAMETER stop "<end_of_turn>"
+PARAMETER num_ctx 16384
+SYSTEM """You answer in French, briefly."""
+MESSAGE user Bonjour
+MESSAGE assistant Bonjour ! Que puis-je faire ?
+```
+
+```
+glyd create fr -f Modelfile      # the variant fr (glyd show fr prints its Modelfile; glyd ls lists it)
+glyd cp fr fr-copy               # a copy; glyd cp gemma4:12b:wren g is a second name for the model
+glyd serve fr                    # its base, with its settings
+glyd rm fr                       # the variant alone: its base stays
+```
+
+`FROM` is a model's name or Hub id, never a file; `PARAMETER` takes `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop` (more than once), `num_predict`,
+`repeat_penalty`, `presence_penalty`, `frequency_penalty`, `repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta`, `num_ctx` (the context) and
+Glyd's own `users`; `SYSTEM`, `MESSAGE ROLE TEXT`, `TEMPLATE` (Jinja, as a model's `tokenizer_config.json` has its template) and `LICENSE` are read. What Glyd does not
+take is refused by its name, with its line: a Go template (Ollama's `{{ .Prompt }}`), `ADAPTER`, a parameter it has no field for. Variants are kept in Glyd's
+cache, `variants/NAME.json` (and `NAME.jinja` for a template).
+
+The service serves a variant over its base: a request for it goes to the base's server with the variant's system prompt (where the request has none), its messages
+(before the request's) and each sampling default the request does not set written into it, through the OpenAI, Anthropic and Ollama APIs alike. So two variants of one
+base load the base once. A variant that sets a context, users or a template needs a server of its own: its base is started with them (and its memory is that load's).
+`/v1/models` lists each variant with `"variant": true` and its base as `parent`, `/api/tags` with `"variant": true` and `parent_model`; `/api/show` of a variant says
+its Modelfile, its parameters and its system prompt. `POST /api/create` (Ollama's fields: `from`, `system`, `template`, `parameters`, `messages`, `license`, or an older
+client's `modelfile`; `files`, `adapters` and `quantize` are refused by name) and `POST /api/copy` (`source`, `destination`) make one over a downloaded model, and
+`/api/delete` takes one out; each carries the account's secret, as the other requests above do.
+
 ## Probes, metrics and stopping
 
 `GET /health` (up), `GET /ready` (takes requests; 503 while draining) and `GET /version` (the build's version, which is every model's) are open; `GET /metrics` (Prometheus text: models loaded, requests, refusals, in flight) needs the key where one is set. SIGTERM drains: no new request for a model is taken (503), the ones in flight finish, up to `--drain-timeout SECS` (30), then the models are unloaded and the service exits 0 (1 if some were still running at the bound). `glyd service stop` is the immediate stop.

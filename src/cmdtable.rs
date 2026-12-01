@@ -258,6 +258,23 @@ pub const CMDS: &[Cmd] = &[
         flags: &[],
     },
     Cmd {
+        name: "create",
+        args: "NAME -f MODELFILE",
+        summary: "make a variant: a base model with a system prompt, sampling defaults, a template, a context",
+        detail: "MODELFILE is Ollama's: FROM, PARAMETER, SYSTEM, MESSAGE, a Jinja TEMPLATE and LICENSE (a Go template, an ADAPTER and a parameter Glyd has no field for are refused, \
+                 named). A variant holds no weights; glyd serve NAME serves its base with its settings, and the service serves two variants of one base on one load. glyd rm NAME \
+                 takes it out.",
+        flags: &[],
+    },
+    Cmd { name: "cp", args: "SOURCE DEST", summary: "copy a variant, or give a model a second name, as a variant", detail: "", flags: &[] },
+    Cmd {
+        name: "show",
+        args: "NAME",
+        summary: "a variant's Modelfile, or what a model's name stands for",
+        detail: "",
+        flags: &[],
+    },
+    Cmd {
         name: "ps",
         args: "",
         summary: "what the background service holds, and when each model unloads",

@@ -623,6 +623,7 @@ pub fn ls(a: &Args) -> i32 {
     let m = Manifest::load();
     let (cache, packed) = (crate::hub::hub_cache(), store::packed_root());
     let local = scan(&cache, &m);
+    let variants = crate::variant::list_in(&crate::variant::dir(), &m);
     let packed_bytes: u64 = std::fs::read_dir(&packed)
         .map_or(0, |rd| rd.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).map(|e| dir_bytes(&e.path())).sum());
     let missing: Vec<(String, String)> = if a.has("all") {
@@ -653,6 +654,8 @@ pub fn ls(a: &Args) -> i32 {
                 .iter()
                 .map(|(n, r)| format!("{{\"name\":{},\"repo\":{},\"level\":\"penguin\",\"bytes\":0,\"downloaded\":false}}", json_str(n), json_str(r))),
         );
+        // (a variant: a name over a model, with no weights of its own)
+        items.extend(variants.iter().map(|v| format!("{{\"name\":{},\"variant\":true,\"from\":{},\"bytes\":0}}", json_str(&v.name), json_str(&v.from))));
         println!(
             "{{\"models\":[{}],\"packed_bytes\":{packed_bytes},\"cache\":{},\"packed\":{}}}",
             items.join(","),
@@ -660,6 +663,14 @@ pub fn ls(a: &Args) -> i32 {
             json_str(&packed.to_string_lossy())
         );
         return 0;
+    }
+    if !variants.is_empty() {
+        let w = variants.iter().map(|v| v.name.len()).max().unwrap_or(4).max(4);
+        println!("{:<w$}  VARIANT OF", "VARIANT");
+        for v in &variants {
+            println!("{:<w$}  {}", v.name, v.from);
+        }
+        println!();
     }
     if local.is_empty() && missing.is_empty() {
         println!("No models downloaded ({}). glyd pull NAME downloads one (glyd ls --all: the names).", cache.display());

@@ -19,6 +19,9 @@ pub const COMMANDS: &[&str] = &[
     "pull",
     "ls",
     "rm",
+    "create",
+    "cp",
+    "show",
     "service",
     "ps",
     "stop",
@@ -68,6 +71,23 @@ pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
 }
 
 pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
+    // a variant (src/variant.rs): `glyd serve NAME` serves its base with its settings, and `glyd rm NAME` takes it out of the store, before a name is looked up
+    // among the models
+    match (a.pos.first().map(String::as_str), a.pos.get(1)) {
+        (Some("serve"), Some(_)) if !a.has("help") => {
+            crate::variant::open_store();
+            if let Some((b, v)) = crate::variant::serve_args(&a, &crate::variant::dir(), &crate::models::Manifest::load()) {
+                eprintln!("{prog}: {} is a variant over {}", v.name, v.from);
+                crate::variant::set_served(v);
+                a = b;
+            }
+        }
+        (Some("rm"), Some(n)) if crate::variant::remove_in(&crate::variant::dir(), n, &crate::models::Manifest::load()) => {
+            println!("Removed the variant {n} (its base model stays)");
+            return Ok(());
+        }
+        _ => {}
+    }
     // `serve` and the service read their settings in one order: a flag, then its environment variable, then the config file, then the default (src/config.rs). From
     // here on the arguments carry what the environment and the file set, as flags
     if matches!((a.pos.first().map(String::as_str), a.pos.len()), (Some("serve"), _) | (Some("service"), 1)) && !a.has("help") {
@@ -130,6 +150,10 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         Some("pull") => std::process::exit(crate::models::pull(&a)),
         Some("ls" | "list") => std::process::exit(crate::models::ls(&a)),
         Some("rm") => std::process::exit(crate::models::rm(&a)),
+        // a variant: a base model with a system prompt, sampling defaults and a template, made from a Modelfile, copied, shown (src/variant.rs)
+        Some("create") => std::process::exit(crate::variant::create_cmd(&a)),
+        Some("cp") => std::process::exit(crate::variant::cp_cmd(&a)),
+        Some("show") => std::process::exit(crate::variant::show_cmd(&a)),
         Some("names") => std::process::exit(crate::models::names_cmd(&a)),
         // the background service: models loaded on request and unloaded when idle; what it holds; a model unloaded (src/service.rs)
         Some("service") => std::process::exit(crate::service::run(&a)),

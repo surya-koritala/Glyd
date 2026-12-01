@@ -275,14 +275,20 @@ pub fn verified(port: u16) -> bool {
 // ---- the models the service can serve -----------------------------------------------------------------------------------------------------------------------
 
 /// What a request's `model` came to: the repo and level as `glyd serve` takes them, and the name the service shows for it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Spec {
-    /// `Qwen/Qwen3.5-9B` or `Qwen/Qwen3.5-9B:linnet`: the model word of `glyd serve`, and the key of the loaded model.
+    /// `Qwen/Qwen3.5-9B` or `Qwen/Qwen3.5-9B:linnet`: the model word of `glyd serve`, and the key of the loaded model (a variant with a server of its own:
+    /// its base's, `@` and its name).
     pub arg: String,
     /// The name `glyd ps` shows.
     pub name: String,
     /// What is this model's own (the config file's section for it, under the service's flags): how its server is started and how the service holds it.
     pub own: Own,
+    /// The variant the request names (#565), whose defaults go into the request: its server is its base's, or one of its own where it sets a context, users or
+    /// a template.
+    pub variant: Option<crate::variant::Variant>,
+    /// The model word of the server where it is not `arg` (a variant's own server: its base's).
+    pub serve: Option<String>,
 }
 
 /// What one model has of its own in the service: the flags its `glyd serve` is started with beside the model and the port, how long it stays loaded when idle where
@@ -296,20 +302,23 @@ pub struct Own {
 
 /// What the service was started with for its models: the config file (its sections for the models) and the flags a command line or the environment set for every
 /// model, which go over the file's.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Models {
     pub file: crate::config::File,
     /// The flags of every model's server that a flag or an environment variable of the service set.
     pub fixed: Vec<(String, Option<String>)>,
     /// Whether a flag or the environment set the service's keep-alive (it then holds for every model, over a section's).
     pub keep_alive_fixed: bool,
+    /// Where the variants are (`variant::dir`; none: a test's service with no variants).
+    pub variants: Option<PathBuf>,
 }
 
 impl Models {
     /// From the service's settings as they were merged at its start (`config::resolve`); with none (a test's service), from the flags of `a` alone.
     pub fn of(merged: Option<&crate::config::Resolved>, a: &Args) -> Models {
+        let variants = Some(crate::variant::dir());
         match merged {
-            None => Models { file: crate::config::File::default(), fixed: worker_flags(a), keep_alive_fixed: a.has("keep-alive") },
+            None => Models { file: crate::config::File::default(), fixed: worker_flags(a), keep_alive_fixed: a.has("keep-alive"), variants },
             Some(r) => Models {
                 file: r.file.clone(),
                 fixed: worker_table()
@@ -318,13 +327,43 @@ impl Models {
                     })
                     .collect(),
                 keep_alive_fixed: r.fixed("keep-alive").is_some(),
+                variants,
             },
         }
     }
 
+    /// The variant `name` names, where there is one.
+    pub fn variant(&self, name: &str, manifest: &Manifest) -> Option<crate::variant::Variant> {
+        crate::variant::load_in(self.variants.as_deref()?, name, manifest)
+    }
+
     /// The model a request names, as the service can serve it (`spec_of`), at the level its section of the config file gives it where the name gives none, and
-    /// with what is its own.
+    /// with what is its own. A variant is its base's (the same server, which a request for the base loads), with the variant carried for its defaults; one
+    /// that sets a context, users or a template has a server of its own, its base started with them.
     pub fn spec(&self, name: &str, manifest: &Manifest, local: &[models::Local], ident: crate::config::Ident) -> Result<Spec, (u16, String)> {
+        if let Some(v) = self.variant(name, manifest) {
+            let mut base = Models { variants: None, ..self.clone() }.spec(&v.from, manifest, local, ident)?;
+            if v.own_server() {
+                let mut set = |flag: &str, value: String| {
+                    base.own.flags.retain(|(f, _)| f != flag);
+                    base.own.flags.push((flag.to_string(), Some(value)));
+                };
+                if let Some(n) = v.context {
+                    set("context", n.to_string());
+                }
+                if let Some(n) = v.users {
+                    set("users", n.to_string());
+                }
+                if let (Some(_), Some(dir)) = (&v.template, &self.variants) {
+                    set("chat-template", crate::variant::template_file(dir, &v.name).to_string_lossy().into_owned());
+                }
+                base.serve = Some(base.arg.clone());
+                base.arg = format!("{}@{}", base.arg, v.name);
+                base.name = v.name.clone();
+            }
+            base.variant = Some(v);
+            return Ok(base);
+        }
         let name = if name.is_empty() { String::new() } else { self.file.with_level(name, ident) };
         let mut spec = spec_of(&name, manifest, local)?;
         spec.own = self.own(&name, ident);
@@ -406,7 +445,7 @@ pub fn spec_of(name: &str, manifest: &Manifest, local: &[models::Local]) -> Resu
     } else {
         return Err(not_found(format!("{name} is not downloaded: glyd pull {name}")));
     };
-    Ok(Spec { arg, name: shown, own: Own::default() })
+    Ok(Spec { arg, name: shown, ..Spec::default() })
 }
 
 // ---- the workers -----------------------------------------------------------------------------------------------------------------------------------------------
@@ -449,7 +488,8 @@ impl Processes {
     /// The words after `glyd` that start a model's server: `serve MODEL --port 0`, no config file (the service has read it: what it gives this model is in the
     /// flags), and the model's own flags.
     pub fn words(spec: &Spec) -> Vec<String> {
-        let mut w: Vec<String> = ["serve", &spec.arg, "--port", "0", "--config", "none"].map(String::from).to_vec();
+        let model = spec.serve.as_deref().unwrap_or(&spec.arg);
+        let mut w: Vec<String> = ["serve", model, "--port", "0", "--config", "none"].map(String::from).to_vec();
         for (flag, v) in &spec.own.flags {
             w.push(format!("--{flag}"));
             w.extend(v.clone());
@@ -546,8 +586,8 @@ const MAX_WATCHERS: usize = 32;
 /// How often a watcher with nothing new is sent a comment line, by which a watcher that left is found and let go.
 const WATCH_BEAT: Duration = Duration::from_secs(15);
 
-/// The service's status events (`GET /v1/glyd/events`): each change of a model's state (`loading`, `ready`, `load_failed`, `unloaded`, `evicted`) and of a
-/// pull or a delete (`pulling`, `pulled`, `pull_failed`, `deleted`), each a JSON object sent to every watcher as it happens.
+/// The service's status events (`GET /v1/glyd/events`): each change of a model's state (`loading`, `ready`, `load_failed`, `unloaded`, `evicted`) and of
+/// the store (`pulling`, `pulled`, `pull_failed`, `deleted`, and `created` for a variant), each a JSON object sent to every watcher as it happens.
 #[derive(Default)]
 pub struct Events {
     watchers: Mutex<Vec<std::sync::mpsc::Sender<String>>>,
@@ -603,9 +643,9 @@ struct State {
     held_out: HashSet<String>,
 }
 
-/// The repo of a loaded model's key (`Qwen/Qwen3.5-9B:linnet`: `Qwen/Qwen3.5-9B`; a pre-packed repo is its own).
+/// The repo of a loaded model's key (`Qwen/Qwen3.5-9B:linnet`: `Qwen/Qwen3.5-9B`; a pre-packed repo is its own; a variant's own server, `BASE@NAME`, its base's).
 fn repo_of_key(key: &str) -> &str {
-    crate::levels::split_tag(key).0
+    crate::levels::split_tag(key.split('@').next().unwrap_or(key)).0
 }
 
 /// How much of the GPU's memory is free, where the system says: the service holds models by memory (each one's footprint is measured when it loads) and keeps `max_loaded` as a ceiling.
@@ -1272,9 +1312,24 @@ struct Server {
 fn manage_route(method: &str, path: &str) -> bool {
     matches!(
         (method, path),
-        ("POST", "/v1/glyd/unload" | "/v1/glyd/shutdown" | "/v1/glyd/pin" | "/v1/glyd/load" | "/v1/glyd/pull" | "/v1/glyd/delete" | "/api/pull")
-            | ("DELETE", "/api/delete")
+        (
+            "POST",
+            "/v1/glyd/unload"
+                | "/v1/glyd/shutdown"
+                | "/v1/glyd/pin"
+                | "/v1/glyd/load"
+                | "/v1/glyd/pull"
+                | "/v1/glyd/delete"
+                | "/api/pull"
+                | "/api/create"
+                | "/api/copy"
+        ) | ("DELETE", "/api/delete")
     )
+}
+
+/// The request with another body (a variant's defaults written into it).
+fn with_body(req: &Request, body: Vec<u8>) -> Request {
+    Request { method: req.method.clone(), path: req.path.clone(), headers: req.headers.clone(), body }
 }
 
 /// Why a request that manages the models is refused for where it comes from (`peer`, its address where it is known): an address that is not this computer's own,
@@ -1428,8 +1483,119 @@ impl Server {
                 ids.push(n);
             }
         }
-        let data: Vec<serde_json::Value> = ids.iter().map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd"})).collect();
+        let mut data: Vec<serde_json::Value> =
+            ids.iter().map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd"})).collect();
+        // (the variants, each marked as one, with the model it is over as its `parent`, as an adapter's is in vLLM's list)
+        for v in self.variants() {
+            data.push(serde_json::json!({"id": v.name, "object": "model", "created": 0, "owned_by": "glyd", "parent": v.from, "variant": true}));
+        }
         serde_json::json!({"object": "list", "data": data}).to_string()
+    }
+
+    /// The variants the service has (none where it keeps none).
+    fn variants(&self) -> Vec<crate::variant::Variant> {
+        self.models.variants.as_deref().map_or(Vec::new(), |d| crate::variant::list_in(d, &self.manifest))
+    }
+
+    /// `GET /api/tags` as Ollama's API has it: the downloaded models by the names a request takes, and the variants, each with its base as `parent_model` and
+    /// `variant` true.
+    fn ollama_tags(&self) -> String {
+        let entry = |name: &str, size: u64, parent: &str, variant: bool| {
+            serde_json::json!({
+                "name": name, "model": name, "modified_at": crate::server::rfc3339(now_secs()), "size": size, "digest": sha_hex(name.as_bytes()),
+                "details": {"parent_model": parent, "format": "glyd", "family": "", "families": null, "parameter_size": "", "quantization_level": ""},
+                "variant": variant,
+            })
+        };
+        let mut models: Vec<serde_json::Value> = (self.local)()
+            .iter()
+            .map(|l| {
+                let id = l.name.clone().map(|n| if l.level == "penguin" { n } else { format!("{n}:{}", l.level) }).unwrap_or_else(|| l.repo.clone());
+                entry(&id, l.bytes, "", false)
+            })
+            .collect();
+        models.extend(self.variants().iter().map(|v| entry(&format!("{}:latest", v.name), 0, &v.from, true)));
+        serde_json::json!({ "models": models }).to_string()
+    }
+
+    /// `POST /api/create` (`{"model": NAME, "from": BASE, "system", "template", "parameters", "messages", "license"}`, or an older client's `modelfile`): the
+    /// variant NAME kept, over a model that is downloaded. A field Glyd does not take is named in the refusal.
+    fn create(&self, s: &mut TcpStream, req: &Request) {
+        let Some(dir) = self.models.variants.clone() else { return ollama_error(s, 501, "this service keeps no variants") };
+        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        let name = v.get("model").or_else(|| v.get("name")).and_then(|m| m.as_str()).unwrap_or("").to_string();
+        let made = crate::variant::from_create(&v).map_err(|e| (400, e)).and_then(|mut x| {
+            x.name = name.clone();
+            // (over a model that is here, as Ollama's create is: a request for the variant then loads it)
+            let local = (self.local)();
+            Models { variants: None, ..self.models.clone() }.spec(&x.from, &self.manifest, &local, &crate::config::ident)?;
+            crate::variant::save_in(&dir, &x, &self.manifest).map_err(|e| (400, e))?;
+            Ok(x)
+        });
+        match made {
+            Ok(x) => {
+                self.pool.events.emit("created", &x.name, &x.from, serde_json::json!({}));
+                let lines = if v.get("stream").and_then(|b| b.as_bool()) == Some(false) {
+                    "{\"status\":\"success\"}".to_string()
+                } else {
+                    format!("{}\n{{\"status\":\"success\"}}\n", serde_json::json!({ "status": format!("the variant {} over {}", x.name, x.from) }))
+                };
+                respond(s, 200, "application/json", &lines);
+            }
+            Err((code, why)) => ollama_error(s, code, &why),
+        }
+    }
+
+    /// `POST /api/copy` (`{"source": A, "destination": B}`): `variant::copy_in`, a copy of a variant or a variant over a model with nothing of its own.
+    fn copy(&self, s: &mut TcpStream, req: &Request) {
+        let Some(dir) = self.models.variants.clone() else { return ollama_error(s, 501, "this service keeps no variants") };
+        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        let (Some(src), Some(dst)) = (v["source"].as_str(), v["destination"].as_str()) else {
+            return ollama_error(s, 400, "source and destination are required");
+        };
+        if self.variant_or_local(src).is_none() {
+            return ollama_error(s, 404, &format!("model '{src}' not found"));
+        }
+        match crate::variant::copy_in(&dir, src, dst, &self.manifest) {
+            Ok(x) => {
+                self.pool.events.emit("created", &x.name, &x.from, serde_json::json!({}));
+                respond(s, 200, "application/json", "{}");
+            }
+            Err(e) => ollama_error(s, 400, &e),
+        }
+    }
+
+    /// The variant or the downloaded model a name stands for (None: neither).
+    fn variant_or_local(&self, name: &str) -> Option<Spec> {
+        self.models.spec(name, &self.manifest, &(self.local)(), &crate::config::ident).ok()
+    }
+
+    /// `POST /api/show` of a variant: its base's answer (loaded for it, as any `/api/show` through the service is), with the variant's Modelfile, its
+    /// parameters, its system prompt and its base as `parent_model`.
+    fn show_variant(&self, s: &mut TcpStream, spec: &Spec, v: &crate::variant::Variant) {
+        let lease = match self.pool.acquire(spec) {
+            Ok(l) => l,
+            Err((code, why)) => return ollama_error(s, code, &why),
+        };
+        let asked = serde_json::json!({ "model": spec.serve.as_deref().unwrap_or(&spec.arg) }).to_string();
+        let got = send(("127.0.0.1", lease.port), "POST", "/api/show", Some(&asked), self.key.as_deref(), Duration::from_secs(60));
+        self.pool.release(lease);
+        let mut show: serde_json::Value = match got {
+            Ok((200, body)) => serde_json::from_str(&body).unwrap_or_default(),
+            Ok((code, body)) => return respond(s, code, "application/json", &body),
+            Err(e) => return ollama_error(s, 503, &e),
+        };
+        show["modelfile"] = v.modelfile().into();
+        show["parameters"] = v.parameters_text().into();
+        show["system"] = v.system.clone().into();
+        show["details"]["parent_model"] = v.from.clone().into();
+        if let Some(t) = &v.template {
+            show["model_info"]["tokenizer.chat_template"] = t.clone().into();
+        }
+        if let Some(l) = &v.license {
+            show["license"] = l.clone().into();
+        }
+        respond(s, 200, "application/json", &show.to_string());
     }
 
     /// The repos a pull or a delete works on, taken for it: false (and none taken) where another pull or delete works on one of them now.
@@ -1596,6 +1762,16 @@ impl Server {
         let fail = |s: &mut TcpStream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
         let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
         let name = v.get("model").or_else(|| v.get("name")).and_then(|m| m.as_str()).unwrap_or("").to_string();
+        // (a variant holds no weights: its file goes, and its base stays; a server of its own that is idle goes with it)
+        if let Some(dir) = &self.models.variants {
+            if let Some(x) = crate::variant::load_in(dir, &name, &self.manifest) {
+                self.pool.unload(Some(&x.name));
+                crate::variant::remove_in(dir, &name, &self.manifest);
+                self.pool.events.emit("deleted", &x.name, &x.from, serde_json::json!({ "freed_bytes": 0 }));
+                let body = if ollama { "{}".to_string() } else { serde_json::json!({"model": x.name, "removed": [], "freed_bytes": 0}).to_string() };
+                return respond(s, 200, "application/json", &body);
+            }
+        }
         let (repo, level) = match hub_model(&name, &self.manifest) {
             Ok(x) => x,
             Err((code, why)) => return fail(s, code, &why),
@@ -1689,6 +1865,9 @@ impl Server {
             ("GET", "/v1/models") => respond(&mut s, 200, "application/json", &self.models_json()),
             ("GET", "/v1/glyd/service") => respond(&mut s, 200, "application/json", &self.pool.status_json(self.port)),
             ("GET", "/v1/glyd/events") => self.watch(&mut s),
+            ("GET" | "HEAD", "/api/tags") => respond(&mut s, 200, "application/json", &self.ollama_tags()),
+            ("POST", "/api/create") => self.create(&mut s, &req),
+            ("POST", "/api/copy") => self.copy(&mut s, &req),
             ("POST", "/api/pull" | "/v1/glyd/pull") => self.pull(&mut s, &req, path == "/api/pull"),
             ("DELETE", "/api/delete") | ("POST", "/v1/glyd/delete") => self.delete(&mut s, &req, path == "/api/delete"),
             ("POST", "/v1/glyd/load") => {
@@ -1777,9 +1956,16 @@ impl Server {
                     }
                     return respond(&mut s, 200, "application/json", &line.to_string());
                 }
+                // (a variant: what Ollama's show says of it is its own; a request for it has its defaults written in where it says nothing itself)
+                if let (Some(v), "/api/show") = (&spec.variant, p) {
+                    return self.show_variant(&mut s, &spec, v);
+                }
                 match self.pool.acquire(&spec) {
                     Ok(lease) => {
-                        forward(&mut s, &req, lease.port);
+                        match &spec.variant {
+                            Some(v) => forward(&mut s, &with_body(&req, v.apply(p, &req.body)), lease.port),
+                            None => forward(&mut s, &req, lease.port),
+                        }
                         self.pool.release_with(lease, keep);
                     }
                     Err((code, why)) => error(&mut s, code, &why),
@@ -2812,7 +2998,7 @@ mod tests {
         };
         let have = local(&["Qwen/Qwen3-8B", "glyd/Qwen3-8B-linnet", "someone/else"]);
         let ok = |n: &str| spec_of(n, &m, &have).unwrap();
-        assert_eq!(ok("qwen3"), Spec { arg: "Qwen/Qwen3-8B".into(), name: "qwen3:8b".into(), own: Own::default() });
+        assert_eq!(ok("qwen3"), Spec { arg: "Qwen/Qwen3-8B".into(), name: "qwen3:8b".into(), ..Spec::default() });
         assert_eq!(ok("qwen3:8b:linnet").arg, "Qwen/Qwen3-8B:linnet");
         assert_eq!(ok("Qwen/Qwen3-8B").arg, "Qwen/Qwen3-8B");
         assert_eq!(ok("someone/else").arg, "someone/else");
@@ -3002,7 +3188,7 @@ mod tests {
     }
 
     fn spec(arg: &str) -> Spec {
-        Spec { arg: arg.into(), name: arg.into(), own: Own::default() }
+        Spec { arg: arg.into(), name: arg.into(), ..Spec::default() }
     }
 
     /// #566: the service starts each model with its section of the config file over `[global]`, and a flag or an environment variable of the service over both; a
@@ -3031,7 +3217,7 @@ mod tests {
         );
         assert_eq!(models.own("a/z", &id), Own { flags: y.flags, ..Own::default() });
         // the service's own flag, or its variable, goes over the file for every model
-        let fixed = Models { file, fixed: vec![("context".to_string(), Some("4096".to_string()))], keep_alive_fixed: true };
+        let fixed = Models { file, fixed: vec![("context".to_string(), Some("4096".to_string()))], keep_alive_fixed: true, variants: None };
         let x = fixed.own("a/x:wren", &id);
         assert_eq!((x.flags[0].clone(), x.keep_alive, x.pin), (("context".to_string(), Some("4096".to_string())), None, true));
         // a request that names no level is for the level its section gives; one that names a level keeps it
@@ -3326,22 +3512,85 @@ mod tests {
 
     /// A service on a free loopback port, with fake workers and `a/x` and `a/y` downloaded.
     fn live_service(f: &Arc<Fakes>, keep: Option<Duration>, key: Option<&str>, local_only: bool) -> (SocketAddr, Arc<Server>) {
+        live_with(f, keep, key, local_only, Models::default())
+    }
+
+    /// `live_service` with what it serves its models with (`models`: the config file's sections, the variants).
+    fn live_with(f: &Arc<Fakes>, keep: Option<Duration>, key: Option<&str>, local_only: bool, models: Models) -> (SocketAddr, Arc<Server>) {
         let have = || ["a/x", "a/y", "a/z"].iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None }).collect();
         let none = Store { cache: PathBuf::from("no-cache"), packed: PathBuf::from("no-packed"), hub: Box::new(|| Err("no Hub in this test".to_string())) };
         let admin = Admin { store: none, allow_pull: false, remote: false };
-        let (addr, _stop, sv) = serve(
-            "127.0.0.1:0",
-            pool(f, keep, 2),
-            Manifest::load(),
-            Box::new(have),
-            key.map(str::to_string),
-            SECRET.to_string(),
-            local_only,
-            Models::default(),
-            admin,
-        )
-        .unwrap();
+        let (addr, _stop, sv) =
+            serve("127.0.0.1:0", pool(f, keep, 2), Manifest::load(), Box::new(have), key.map(str::to_string), SECRET.to_string(), local_only, models, admin)
+                .unwrap();
         (addr, sv)
+    }
+
+    /// #565: two variants of one base load the base once, and each request has its own variant's defaults written in; a variant that sets a context has a
+    /// server of its own, started with it. The variants are listed by /v1/models and /api/tags, marked; /api/create (a field Glyd does not take, and a Go
+    /// template, named) and /api/copy carry the account's secret; /api/show says the variant's Modelfile and its base; /api/delete takes a variant out alone.
+    #[test]
+    fn two_variants_of_one_base_load_it_once_and_each_request_has_its_own_defaults() {
+        let m = Manifest::load();
+        let dir = std::env::temp_dir().join(format!("glyd-service-variants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let make = |name: &str, system: &str| crate::variant::Variant {
+            name: name.into(),
+            from: "a/x".into(),
+            system: Some(system.into()),
+            params: vec![("temperature".into(), serde_json::json!(0.25))],
+            ..Default::default()
+        };
+        crate::variant::save_in(&dir, &make("fr", "Answer in French."), &m).unwrap();
+        crate::variant::save_in(&dir, &make("terse", "Be terse."), &m).unwrap();
+        let f = Fakes::new();
+        let (addr, sv) = live_with(&f, None, None, true, Models { variants: Some(dir.clone()), ..Models::default() });
+        let ask = |model: &str| {
+            http(addr, "POST", "/v1/chat/completions", &[], &format!("{{\"model\":\"{model}\",\"messages\":[{{\"role\":\"user\",\"content\":\"q\"}}]}}"))
+        };
+        let (c, fr) = ask("fr");
+        let (_, terse) = ask("terse");
+        assert!(c == 200 && fr.contains("Answer in French.") && fr.contains("0.25") && !fr.contains("Be terse."), "{fr}");
+        assert!(terse.contains("Be terse.") && !terse.contains("Answer in French."), "{terse}");
+        assert_eq!((f.starts.load(Ordering::SeqCst), sv.pool.loaded()), (1, vec!["a/x".to_string()]), "one load of the base for both");
+        let list: serde_json::Value = serde_json::from_str(&http(addr, "GET", "/v1/models", &[], "").1).unwrap();
+        let fr_model = list["data"].as_array().unwrap().iter().find(|d| d["id"] == "fr").unwrap().clone();
+        assert!(fr_model["parent"] == "a/x" && fr_model["variant"] == true, "{list}");
+        let tags: serde_json::Value = serde_json::from_str(&http(addr, "GET", "/api/tags", &[], "").1).unwrap();
+        let fr_tag = tags["models"].as_array().unwrap().iter().find(|t| t["name"] == "fr:latest").unwrap().clone();
+        assert!(fr_tag["variant"] == true && fr_tag["details"]["parent_model"] == "a/x", "{tags}");
+        let signed = |path: &str, body: &str| {
+            let auth = control_auth(SECRET, addr.port(), "POST", path, body, now_secs());
+            http(addr, "POST", path, &[("X-Glyd-Auth", &auth)], body)
+        };
+        // a variant made over HTTP that sets a context: a server of its own, its base with that context
+        let long = r#"{"model":"long","from":"a/x","system":"Long.","parameters":{"num_ctx":2048},"stream":false}"#;
+        assert_eq!(http(addr, "POST", "/api/create", &[], long).0, 403, "no secret, no variant");
+        assert_eq!(signed("/api/create", long), (200, "{\"status\":\"success\"}".to_string()));
+        assert_eq!(ask("long").0, 200);
+        assert_eq!(f.starts.load(Ordering::SeqCst), 2);
+        assert!(f.log.lock().unwrap().contains(&"start a/x@long".to_string()));
+        let spec = sv.models.spec("long", &m, &(sv.local)(), &crate::config::ident).unwrap();
+        assert_eq!(Processes::words(&spec)[1..], ["a/x", "--port", "0", "--config", "none", "--context", "2048"]);
+        for (body, says) in [
+            (r#"{"model":"b","from":"a/x","files":{"m.gguf":"sha256:00"}}"#, "files:"),
+            (r#"{"model":"b","from":"a/x","template":"{{ .Prompt }}"}"#, "Go template"),
+            (r#"{"model":"b","from":"b/nothere"}"#, "is not downloaded"),
+        ] {
+            let (c, b) = signed("/api/create", body);
+            assert!(c >= 400 && b.contains(says), "{body}: {c} {b}");
+        }
+        assert_eq!(signed("/api/copy", r#"{"source":"fr","destination":"fr2"}"#).0, 200);
+        assert_eq!(crate::variant::load_in(&dir, "fr2", &m).unwrap().system.as_deref(), Some("Answer in French."));
+        let (c, show) = http(addr, "POST", "/api/show", &[], r#"{"model":"fr"}"#);
+        let show: serde_json::Value = serde_json::from_str(&show).unwrap();
+        assert!(c == 200 && show["modelfile"].as_str().is_some_and(|t| t.contains("FROM a/x")) && show["details"]["parent_model"] == "a/x", "{show}");
+        let del = r#"{"model":"fr2"}"#;
+        let auth = control_auth(SECRET, addr.port(), "DELETE", "/api/delete", del, now_secs());
+        assert_eq!(http(addr, "DELETE", "/api/delete", &[("X-Glyd-Auth", &auth)], del), (200, "{}".to_string()));
+        assert!(crate::variant::load_in(&dir, "fr2", &m).is_none() && crate::variant::load_in(&dir, "fr", &m).is_some());
+        sv.pool.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {

@@ -665,7 +665,7 @@ fn pull(sh: &Shared, s: &mut dyn Conn, req: &Req) {
     let _ = start_lines(s, cors) && line(s, "{\"status\":\"pulling manifest\"}") && line(s, "{\"status\":\"success\"}") && s.write_all(b"0\r\n\r\n").is_ok();
 }
 
-/// `/api/delete`: a model that is served is not removed under its server.
+/// `/api/delete`: a model that is served is not removed under its server; a variant that is not the one served is taken out of the store (it holds no weights).
 fn delete(sh: &Shared, s: &mut dyn Conn, req: &Req) {
     let cors = req.cors.as_str();
     let v = match parse_body(req) {
@@ -675,11 +675,59 @@ fn delete(sh: &Shared, s: &mut dyn Conn, req: &Req) {
     let Some(asked) = v.get("model").or_else(|| v.get("name")).and_then(Value::as_str).filter(|m| !m.is_empty()) else {
         return fail(s, cors, 400, "model is required");
     };
+    if !is_served(asked, &sh.name) && crate::variant::store().is_some_and(|d| crate::variant::remove_in(d, asked, manifest())) {
+        return ok(s, cors, "{}");
+    }
     if is_served(asked, &sh.name) {
         fail(s, cors, 400, &format!("{} is being served: stop the server, then `glyd rm {asked}`", listed_name(&sh.name)));
     } else {
         fail(s, cors, 404, &format!("model '{asked}' not found"));
     }
+}
+
+/// `/api/create` (#565): the variant the request names kept in Glyd's store (`variant::from_create`: Ollama's fields, or an older client's `modelfile`), over
+/// any model; this server goes on serving its own model, and `glyd serve NAME` or the service serves the variant. A field Glyd does not take is named.
+fn create(s: &mut dyn Conn, req: &Req) {
+    let cors = req.cors.as_str();
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else { return fail(s, cors, 400, "invalid JSON") };
+    let name = v.get("model").or_else(|| v.get("name")).and_then(|m| m.as_str()).unwrap_or("").to_string();
+    let made = crate::variant::from_create(&v).and_then(|mut x| {
+        x.name = name;
+        let dir = crate::variant::store().ok_or("this server keeps no variants")?;
+        crate::variant::save_in(dir, &x, manifest()).map(|_| x)
+    });
+    match made {
+        Ok(_) if v.get("stream").and_then(|b| b.as_bool()) == Some(false) => ok(s, cors, "{\"status\":\"success\"}"),
+        Ok(x) => {
+            let first = format!("{{\"status\":{}}}", jstr(&format!("the variant {} over {}", x.name, x.from)));
+            let _ = start_lines(s, cors) && line(s, &first) && line(s, "{\"status\":\"success\"}") && s.write_all(b"0\r\n\r\n").is_ok();
+        }
+        Err(e) => fail(s, cors, 400, &e),
+    }
+}
+
+/// `/api/copy` (`{"source", "destination"}`): `variant::copy_in`, a copy of a variant or a variant over a model with nothing of its own.
+fn copy(s: &mut dyn Conn, req: &Req) {
+    let cors = req.cors.as_str();
+    let v = serde_json::from_slice::<serde_json::Value>(&req.body).unwrap_or_default();
+    let (Some(src), Some(dst)) = (v["source"].as_str(), v["destination"].as_str()) else {
+        return fail(s, cors, 400, "source and destination are required");
+    };
+    match crate::variant::store().ok_or("this server keeps no variants".to_string()).and_then(|d| crate::variant::copy_in(d, src, dst, manifest())) {
+        Ok(_) => ok(s, cors, "{}"),
+        Err(e) => fail(s, cors, 400, &e),
+    }
+}
+
+/// `show`'s answer of a variant this server serves (`glyd serve NAME`): its Modelfile, its parameters, its system prompt and its base as `parent_model`.
+fn show_served(text: String) -> String {
+    let Some(v) = crate::variant::served() else { return text };
+    let Ok(mut j) = serde_json::from_str::<serde_json::Value>(&text) else { return text };
+    j["modelfile"] = v.modelfile().into();
+    j["parameters"] = v.parameters_text().into();
+    j["system"] = v.system.clone().into();
+    j["details"]["parent_model"] = v.from.clone().into();
+    j.to_string()
 }
 
 /// The Ollama version the API follows (what the clients check against): its own, and Glyd's in `glyd_version`.
@@ -708,16 +756,21 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         ("POST", "/api/show") => match parse_body(req) {
             Ok(v) => match v.get("model").or_else(|| v.get("name")).and_then(Value::as_str) {
                 Some(m) if !m.is_empty() && !is_served(m, &sh.name) => fail(s, cors, 404, &format!("model '{m}' not found")),
-                _ => ok(s, cors, &show(sh)),
+                _ => ok(s, cors, &show_served(show(sh))),
             },
             Err(m) => fail(s, cors, 400, &m),
         },
         ("POST", "/api/pull") => pull(sh, s, req),
         ("DELETE", "/api/delete") => delete(sh, s, req),
+        ("POST", "/api/create") => create(s, req),
+        ("POST", "/api/copy") => copy(s, req),
         ("POST", "/api/embed" | "/api/embeddings") => fail(s, cors, 501, "embeddings are not served yet (F2b, issue 175): this API answers chat and generate"),
-        ("POST", "/api/create" | "/api/copy" | "/api/push") | ("HEAD", "/api/blobs") => {
-            fail(s, cors, 501, "this server runs the model it was started with: `glyd pull`, `glyd ls` and `glyd rm` manage the models")
-        }
+        ("POST", "/api/push") | ("HEAD", "/api/blobs") => fail(
+            s,
+            cors,
+            501,
+            "this server runs the model it was started with: `glyd pull`, `glyd ls` and `glyd rm` manage the models, `glyd create` the variants",
+        ),
         (
             _,
             "/api/chat" | "/api/generate" | "/api/tags" | "/api/ps" | "/api/version" | "/api/show" | "/api/pull" | "/api/delete" | "/api/embed"
@@ -1070,6 +1123,11 @@ mod tests {
         assert_eq!(st, 404);
         let (st, _, b) = post(addr, "/api/embed", r#"{"model":"fake","input":"x"}"#);
         assert!(st == 501 && at(&parse(&b), &["error"]).as_str().is_some(), "{b}");
+        // (#565) a variant is made with /api/create and /api/copy, no longer refused as a whole: a field Glyd does not take is named, a copy needs both names
+        let (st, _, b) = post(addr, "/api/create", r#"{"model":"mine","from":"fake","files":{"m.gguf":"sha256:00"}}"#);
+        assert!(st == 400 && at(&parse(&b), &["error"]).as_str().unwrap().starts_with("files:"), "{b}");
+        let (st, _, b) = post(addr, "/api/copy", r#"{"source":"fake"}"#);
+        assert!(st == 400 && b.contains("destination"), "{b}");
         let (st, _, _) = http(addr, "GET", "/api/chat", "", "");
         assert_eq!(st, 405);
         let (st, _, _) = http(addr, "GET", "/api/nothing", "", "");

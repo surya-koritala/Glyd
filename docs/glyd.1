@@ -43,6 +43,21 @@ Take a model out of the cache, and its packed copies.
 .br
 A name with no level takes every level of the model. No other model's files are touched.
 .TP
+.B glyd create NAME \-f MODELFILE
+Make a variant: a base model with a system prompt, sampling defaults, a template, a context.
+.br
+MODELFILE is Ollama's: FROM, PARAMETER, SYSTEM, MESSAGE, a Jinja TEMPLATE and LICENSE (a Go template, an ADAPTER and a parameter Glyd has no field for are refused, named). A variant holds no weights; glyd serve NAME serves its base with its settings, and the service serves two variants of one base on one load. glyd rm NAME takes it out.
+.TP
+.B glyd cp SOURCE DEST
+Copy a variant, or give a model a second name, as a variant.
+.br
+
+.TP
+.B glyd show NAME
+A variant's Modelfile, or what a model's name stands for.
+.br
+
+.TP
 .B glyd ps
 What the background service holds, and when each model unloads.
 .br

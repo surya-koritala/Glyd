@@ -923,8 +923,8 @@ pub fn serve(a: &Args) -> i32 {
     if let Err(r) = users_of(a) {
         return fail(&ui, &r);
     }
-    // the level is run's, read before the GPU is looked at; the name served keeps the tag
-    let given = a.pos.get(1).cloned().unwrap_or_default();
+    // the level is run's, read before the GPU is looked at; the name served keeps the tag (a variant's is its own: its base is what loads)
+    let given = crate::variant::served().map_or_else(|| a.pos.get(1).cloned().unwrap_or_default(), |v| v.name.clone());
     // (a server never stops for an answer: a step it asks about is taken only with --yes)
     let (a, layout) = match served(a, &ui) {
         Ok(x) => x,
