@@ -235,6 +235,9 @@ pub struct Params {
     /// Where the request asks for its reply's token ids (vLLM's `return_token_ids`): set by the scheduler to the end-of-sequence or stop token that ended the
     /// reply (a token of the reply that is no token of its text). Not a sampling parameter: what the reply is asked to say, kept with them.
     pub end_token: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    /// The tokens a reply's log-probabilities list at each place in place of the likeliest (vLLM's `logprob_token_ids`), after the chosen token's; empty: the
+    /// likeliest. Not a sampling parameter either.
+    pub logprob_ids: Vec<u32>,
 }
 
 impl Default for Params {
@@ -243,6 +246,7 @@ impl Default for Params {
             prompt_logprobs: None,
             bad_words: Vec::new(),
             end_token: None,
+            logprob_ids: Vec::new(),
             temperature: 0.0,
             top_k: 0,
             top_p: 1.0,
@@ -1775,12 +1779,17 @@ pub struct Lp {
     pub top: Vec<(u32, f64)>,
 }
 
+/// The log-sum-exp of a row of logits about its largest, in f64: what a log-probability is a logit less.
+pub fn log_sum_exp(row: &[f32]) -> f64 {
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let sum: f64 = row.iter().map(|&x| x as f64 - max).filter(|&d| d > -745.0).map(f64::exp).sum();
+    max + sum.ln()
+}
+
 /// `token`'s log-probability under `row` (one logit per token) and the `k` likeliest tokens'. `cands`: the GPU's largest logits of the row, largest first (a list of at least `k` gives the `k` likeliest without
 /// a search of the row; the row's own log-sum-exp is still read from it).
 pub fn logprobs_of(row: &[f32], token: u32, k: usize, cands: Option<&[(u32, f32)]>) -> Lp {
-    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-    let sum: f64 = row.iter().map(|&x| x as f64 - max).filter(|&d| d > -745.0).map(f64::exp).sum();
-    let lse = max + sum.ln();
+    let lse = log_sum_exp(row);
     let logprob = row.get(token as usize).map_or(f64::NEG_INFINITY, |&x| x as f64 - lse);
     let top = match cands {
         Some(c) if k <= c.len() => c[..k].iter().map(|&(t, x)| (t, x as f64 - lse)).collect(),

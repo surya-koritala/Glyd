@@ -982,7 +982,6 @@ pub fn invalid(v: &Value, chat: bool, vocab: usize) -> Option<String> {
 /// The request fields this server does not do, each with the value that means it was not asked for (null is never a request): where a request has another value it is refused, in words, instead of ignored.
 const NOT_DONE: &[(&str, &str)] = &[
     ("use_beam_search", "false"),
-    ("logprob_token_ids", "null"),
     ("return_prompt_text", "false"),
     ("return_token_offsets", "false"),
     ("return_assistant_tokens_mask", "false"),
@@ -1064,6 +1063,9 @@ pub(crate) fn rfc3339(secs: u64) -> String {
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
+
+/// The most tokens a request's `logprob_token_ids` may name (vLLM's `MAX_LOGPROB_TOKEN_IDS`).
+const MAX_LOGPROB_IDS: usize = 256;
 
 /// The most likeliest tokens a step's log-probabilities may list where the operator sets no other (vLLM's default `--max-logprobs`, OpenAI's limit).
 pub const MAX_LOGPROBS: i64 = 20;
@@ -1224,6 +1226,8 @@ struct Api {
     /// The reply carries its tokens' ids and its prompt's (vLLM's `return_token_ids`), and each choice's prompt's ids for it (set once the prompts are made).
     token_ids: bool,
     prompt_ids: Vec<Vec<u32>>,
+    /// The tokens each place's log-probabilities list after the chosen one's, in place of the likeliest (vLLM's `logprob_token_ids`: `sampler::Params::logprob_ids`).
+    logprob_ids: Vec<u32>,
 }
 
 impl Api {
@@ -1489,6 +1493,25 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
     let hide_reasoning = v.get("include_reasoning").and_then(Value::as_bool) == Some(false);
     let cap = max_logprobs();
     let logprobs = logprobs_asked(v, chat, vocab, cap)?;
+    // (vLLM's `logprob_token_ids`: the tokens each place's log-probabilities list after the chosen one's, in place of the likeliest; vLLM's checks, in its words)
+    let logprob_ids: Vec<u32> = match v.get("logprob_token_ids") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => {
+            let ids = a.iter().map(Value::as_i64).collect::<Option<Vec<i64>>>().ok_or("`logprob_token_ids` must be a list of token ids.")?;
+            if !ids.is_empty() && logprobs.is_none() {
+                return Err(format!("when using `logprob_token_ids`, `logprobs` must be set{}.", if chat { " to true" } else { "" }));
+            }
+            if ids.len() > MAX_LOGPROB_IDS {
+                return Err(format!("Requested logprob_token_ids of length {}, which is greater than max allowed: {MAX_LOGPROB_IDS}", ids.len()));
+            }
+            let outside: Vec<i64> = ids.iter().copied().filter(|&t| t < 0 || t as usize >= vocab).collect();
+            if !outside.is_empty() {
+                return Err(format!("token_id(s) {outside:?} in logprob_token_ids contain out-of-vocab token ids. Vocabulary size: {vocab}"));
+            }
+            ids.into_iter().map(|t| t as u32).collect()
+        }
+        Some(_) => return Err("`logprob_token_ids` must be a list of token ids.".to_string()),
+    };
     // (the prompt's log-probabilities: vLLM's field, or a plain completion's echo with logprobs, which lists the prompt's tokens first; a reply in pieces gives
     // them in none of its chunks yet, so a streamed one is refused)
     let echo = !chat && v.get("echo").and_then(Value::as_bool) == Some(true);
@@ -1540,6 +1563,7 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
     };
     Ok(Api {
         continuing,
+        logprob_ids,
         token_ids,
         prompt_ids: Vec::new(),
         stream_interval: if stream { stream_interval } else { 1 },
@@ -2121,6 +2145,7 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
     with_breakers(sh, o, &mut r.params);
     r.params.bad_words = bad_words_of(sh, o).map_err(bad)?;
     let api = api_of(o, chat, sh.vocab).map_err(bad)?;
+    r.params.logprob_ids = api.logprob_ids.clone();
     r.params.constraint = constraint_of(sh, o, &api).map_err(bad)?;
     r.params.calls = if r.params.constraint.is_none() { calls_of(sh, &api) } else { None };
     if api.n > 1 {
@@ -2248,6 +2273,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Ok(a) => a,
         Err(m) => return bad(s, &m),
     };
+    r.params.logprob_ids = api.logprob_ids.clone();
     match constraint_of(sh, &v, &api) {
         Ok(c) => {
             r.params.calls = if c.is_none() { calls_of(sh, &api) } else { None };
@@ -2684,6 +2710,7 @@ const DONE: &[&str] = &[
     "logit_bias",
     "logprobs",
     "top_logprobs",
+    "logprob_token_ids",
     "max_tokens",
     "max_completion_tokens",
     "n",
@@ -4434,6 +4461,52 @@ pub(crate) mod tests {
         assert_eq!(texts(&ask(r#","stream_interval":3"#).1), vec![one[0].clone(), one[1..4].concat(), one[4..7].concat(), one[7..].concat()]);
         let (st, body) = ask(r#","stream_interval":0"#);
         assert!(st == 400 && body.contains("stream_interval must be at least 1, got 0."), "{body}");
+    }
+
+    /// vLLM's `logprob_token_ids`: each place's log-probabilities list the chosen token's, then each id asked for once, in place of the likeliest, of the model's
+    /// row (the GPU's candidates or the row read alike); a chat's and a plain completion's; vLLM's checks in its words.
+    #[test]
+    fn logprob_token_ids_list_the_tokens_asked_for() {
+        let lse = (10f64.exp() + 5f64.exp() + 2046.0 * (-5f64).exp()).ln();
+        let id = |t: &str| t.trim_start_matches(" w").parse::<u32>().unwrap();
+        let logit = |u: u32, chosen: u32| if u == chosen { 10.0 } else if u == chosen + 1 { 5.0 } else { -5.0 };
+        for gpu_top in [true, false] {
+            let mut f = Fake::new(64, 32);
+            f.gpu_top = gpu_top;
+            let addr = serve_fake(f, None, 2);
+            let q = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":3,"temperature":0,"logprobs":true,"logprob_token_ids":[5,7,5]}"#;
+            let d = json::parse(&call(addr, "/v1/chat/completions", q).1).unwrap();
+            let places = at(&d, &["choices", "0", "logprobs", "content"]).as_array().unwrap();
+            assert_eq!(places.len(), 3);
+            for p in places {
+                let chosen = id(at(p, &["token"]).as_str().unwrap());
+                let got: Vec<(u32, f64)> =
+                    at(p, &["top_logprobs"]).as_array().unwrap().iter().map(|t| (id(at(t, &["token"]).as_str().unwrap()), f64_of(at(t, &["logprob"])))).collect();
+                let want: Vec<u32> = [chosen].into_iter().chain([5, 7].into_iter().filter(|&u| u != chosen)).collect();
+                assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), want, "{p:?}");
+                assert!(got.iter().all(|&(u, l)| (l - (logit(u, chosen) - lse)).abs() < 1e-6), "gpu_top {gpu_top}: {p:?}");
+            }
+            let c = json::parse(&call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2,"temperature":0,"logprobs":0,"logprob_token_ids":[5]}"#).1).unwrap();
+            for top in at(&c, &["choices", "0", "logprobs", "top_logprobs"]).as_array().unwrap() {
+                assert!(top.get(" w5").is_some() && top.as_object().unwrap().len() <= 2, "{top:?}");
+            }
+        }
+        let addr = serve_fake(Fake::new(64, 32), None, 2);
+        let many = format!("[{}]", (0..257).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+        for (path, extra, said) in [
+            ("/v1/chat/completions", r#""logprob_token_ids":[5]"#.to_string(), "when using `logprob_token_ids`, `logprobs` must be set to true."),
+            ("/v1/completions", r#""logprob_token_ids":[5]"#.to_string(), "when using `logprob_token_ids`, `logprobs` must be set."),
+            ("/v1/completions", format!(r#""logprobs":1,"logprob_token_ids":{many}"#), "Requested logprob_token_ids of length 257, which is greater than max allowed: 256"),
+            (
+                "/v1/completions",
+                r#""logprobs":1,"logprob_token_ids":[3000]"#.to_string(),
+                "token_id(s) [3000] in logprob_token_ids contain out-of-vocab token ids. Vocabulary size: 2048",
+            ),
+        ] {
+            let body = if path == "/v1/completions" { format!(r#"{{"prompt":"hi",{extra}}}"#) } else { format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],{extra}}}"#) };
+            let (st, got) = call(addr, path, &body);
+            assert!(st == 400 && got.contains(said), "{extra}: {got}");
+        }
     }
 
     /// vLLM's `return_token_ids`: a reply's tokens' ids, the end token that ended it among them (as many as its completion tokens), and its prompt's; whole and
