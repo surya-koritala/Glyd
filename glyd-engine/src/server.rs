@@ -7264,7 +7264,7 @@ pub(crate) mod tests {
         assert_eq!(at(&post_k(addr, "/apply-template", body), &["prompt"]).as_str(), Some("hi|think=off|effort=|lang=fr|budget="));
         assert_eq!(at(&post_k(addr, "/v1/chat/completions", body), &["object"]).as_str(), Some("chat.completion"));
         let d = whole_get(addr, "/v1/glyd/info");
-        assert_eq!(f64_of(at(&d, &["info_version"])), 3.0);
+        assert!(f64_of(at(&d, &["info_version"])) >= 3.0, "the operator's defaults are said from version 3");
         assert_eq!((at(&d, &["chat_template", "source"]).as_str(), at(&d, &["chat_template", "text"]).as_str()), (Some("operator"), Some(SAYS)));
         assert_eq!(at(&d, &["defaults", "thinking"]), &Value::Bool(false));
         assert_eq!(json::to_compact(at(&d, &["defaults", "chat_template_kwargs"])), r#"{"enable_thinking":false,"lang":"fr"}"#);
