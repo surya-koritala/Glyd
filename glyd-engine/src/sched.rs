@@ -1487,6 +1487,8 @@ impl<B: ModelStep> Sched<B> {
         let prompt_len = prompt.len();
         // (a prompt with images finds in the cache, and leaves there, only what prompts with the same images do: its scope is its images' too)
         let salt = image_scope(s.salt, &s.images);
+        // (the span of the caller's its request came under, where traces are on and it carried one: its spans go under it)
+        let caller = crate::otel::adopted(&s.abort);
         self.waiting.push_back(Seq {
             scoring,
             id: self.next_id,
@@ -1518,7 +1520,7 @@ impl<B: ModelStep> Sched<B> {
             swapped: None,
             began: std::time::Instant::now(),
             last_token: None,
-            trace: crate::otel::Clock::new(prompt_len),
+            trace: crate::otel::Clock::new(prompt_len).under(caller),
         });
         self.gauges();
     }

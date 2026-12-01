@@ -57,6 +57,10 @@ pub struct Req {
     peer: Option<std::net::IpAddr>,
     /// The `X-Glyd-Auth` header: what a request that manages the server carries of this account's secret (`service::manage_check`).
     control: Option<String>,
+    /// The caller's span it came under (`traceparent`): its sequences' spans are its children.
+    trace: Option<crate::otel::Parent>,
+    /// The client's `X-Request-Id`, where it is one to echo: its answer carries it (else the server's own number for it).
+    request_id: Option<String>,
 }
 
 /// What the engine's thread is asked to do.
@@ -112,6 +116,10 @@ pub struct Head {
     ask_method: Option<String>,
     ask_headers: Option<String>,
     control: Option<String>,
+    /// W3C's `traceparent`, where it is one (`otel::parse_traceparent`).
+    trace: Option<crate::otel::Parent>,
+    /// The client's `X-Request-Id`, where it is one the server echoes (`request_id_of`).
+    request_id: Option<String>,
 }
 
 /// One line of the header block read into `buf` within what is left of `budget` (a line past it is refused where it is, never read to its end); false at the end of the input.
@@ -145,6 +153,8 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
         ask_method: None,
         ask_headers: None,
         control: None,
+        trace: None,
+        request_id: None,
     };
     let (mut headers, mut length_seen) = (0, false);
     while head_line(r, &mut budget, &mut buf)? && buf != b"\r\n" && buf != b"\n" {
@@ -179,11 +189,43 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
             h.ask_headers = Some(value);
         } else if low.starts_with("x-glyd-auth:") {
             h.control = Some(value);
+        } else if low.starts_with("traceparent:") {
+            h.trace = crate::otel::parse_traceparent(&value);
+        } else if low.starts_with("x-request-id:") {
+            h.request_id = request_id_of(&value);
         } else if low.starts_with("expect:") && low.contains("100-continue") {
             h.expect = true;
         }
     }
     Ok(Some(h))
+}
+
+/// A client's `X-Request-Id` as the server echoes it: 1 to 128 of ASCII letters, digits and `-_.:`. Another (a header's line break, a quote, a log line's
+/// forgery, a megabyte) is not echoed: the answer carries the server's own id in its place.
+pub(crate) fn request_id_of(v: &str) -> Option<String> {
+    let v = v.trim();
+    (!v.is_empty() && v.len() <= 128 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))).then(|| v.to_string())
+}
+
+/// Whether each request is said on the standard error as it is answered (`--access-log`).
+static ACCESS_LOG: AtomicBool = AtomicBool::new(false);
+
+/// `--access-log` for this process.
+pub fn set_access_log(on: bool) {
+    ACCESS_LOG.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn access_log() -> bool {
+    ACCESS_LOG.load(Ordering::Relaxed)
+}
+
+/// A line of the access log: where the request came from, its method and its path (no query, no header, no body: no prompt text, no key), the status it was
+/// answered with (`-` where the client went before the answer began), how long it took, and its id (the `X-Request-Id` its answer carries).
+pub(crate) fn access_line(peer: Option<std::net::IpAddr>, method: &str, path: &str, status: Option<u16>, took: Duration, id: &str) -> String {
+    let (peer, status) = (peer.map_or("-".to_string(), |p| p.to_string()), status.map_or("-".to_string(), |s| s.to_string()));
+    // (the method and the path as they came, but for what could break the line: a request line has no space in them)
+    let clean = |t: &str| t.chars().map(|c| if c.is_ascii_graphic() { c } else { '?' }).collect::<String>();
+    format!("glyd: access {peer} \"{} {}\" {status} {:.3}s id={id}", clean(method), clean(path), took.as_secs_f64())
 }
 
 /// How long a client has to send its request line and headers, and then its body, and how long a write may wait on a client that reads nothing: a connection that sends a byte a minute is not let
@@ -228,6 +270,8 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
         received: std::time::Instant::now(),
         peer: None,
         control: h.control,
+        trace: h.trace,
+        request_id: h.request_id,
     }
 }
 
@@ -3855,6 +3899,8 @@ impl Remote {
         }
         let (out, events) = std::sync::mpsc::channel();
         let (abort, cached, created) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        // (the request's thread came under a caller's span (`traceparent`): the sequence's spans are its children)
+        crate::otel::adopt(&abort);
         let no_images = images.is_empty();
         self.tx
             .send(Job::Seq(Submit {
@@ -3937,21 +3983,27 @@ fn spawn_handler(s: Box<dyn Conn>, run: impl FnOnce(&mut dyn Conn) + Send + 'sta
 pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
     let (sh, tx) = (shared.clone(), tx.clone());
     match job {
-        Job::Http { s, req, chat, id } => spawn_handler(s, move |s| match req.path.split('?').next() {
-            Some(p) if decodes(p) => detokenize(&sh, s, &req),
-            Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
-            Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
-            Some("/health_generate") => health_generate(&sh, &tx, s, &req),
-            Some(p @ ("/parse_function_call" | "/separate_reasoning")) => match read_text(&sh, &req.body, p == "/parse_function_call") {
-                Ok(b) => respond_with(s, 200, "application/json", &req.cors, b.as_bytes()),
-                Err(why) => respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
-            },
-            _ => handle_completion(&sh, &tx, s, &req, chat, id),
+        Job::Http { s, req, chat, id } => spawn_handler(s, move |s| {
+            crate::otel::with_parent(req.trace, || match req.path.split('?').next() {
+                Some(p) if decodes(p) => detokenize(&sh, s, &req),
+                Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
+                Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
+                Some("/health_generate") => health_generate(&sh, &tx, s, &req),
+                Some(p @ ("/parse_function_call" | "/separate_reasoning")) => match read_text(&sh, &req.body, p == "/parse_function_call") {
+                    Ok(b) => respond_with(s, 200, "application/json", &req.cors, b.as_bytes()),
+                    Err(why) => respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
+                },
+                _ => handle_completion(&sh, &tx, s, &req, chat, id),
+            })
         }),
-        Job::Messages { s, req, count, id } => spawn_handler(s, move |s| anthropic::handle(&sh, &tx, s, &req, count, id)),
-        Job::Api { s, req, kind, id } => spawn_handler(s, move |s| match kind {
-            Endpoint::Responses => responses::handle(&sh, &tx, s, &req, id),
-            Endpoint::Ollama => ollama::handle(&sh, &tx, s, &req),
+        Job::Messages { s, req, count, id } => {
+            spawn_handler(s, move |s| crate::otel::with_parent(req.trace, || anthropic::handle(&sh, &tx, s, &req, count, id)))
+        }
+        Job::Api { s, req, kind, id } => spawn_handler(s, move |s| {
+            crate::otel::with_parent(req.trace, || match kind {
+                Endpoint::Responses => responses::handle(&sh, &tx, s, &req, id),
+                Endpoint::Ollama => ollama::handle(&sh, &tx, s, &req),
+            })
         }),
         Job::Term { messages, request, out, abort } => {
             std::thread::spawn(move || {
@@ -7713,6 +7765,35 @@ pub(crate) mod tests {
             let n: usize = head.split("\r\nx-prompt-tokens: ").nth(1).and_then(|t| t.split("\r\n").next()).and_then(|t| t.parse().ok()).unwrap_or(0);
             assert!(n > 0, "{path}: {head}");
         }
+    }
+
+    /// Every answer says its request's id (`X-Request-Id`): the client's where it is a short id of plain characters, else the server's own number for the request,
+    /// which a reply's id carries; the access log's line says the method, the path, the status, the time and the id, and nothing of the query, the body or a key.
+    #[test]
+    fn every_answer_says_its_request_id_and_the_access_log_says_no_prompt() {
+        let addr = serve_fake_with(Fake::new(64, 32), Some(&qwen3_template()), 4, false, None, &[]);
+        let rid = |h: &[(&str, &str)]| -> String {
+            let head = ask(addr, "GET", "/health", &[&[("Host", "x")], h].concat()).1;
+            head.split("\r\nx-request-id: ").nth(1).and_then(|t| t.split("\r\n").next()).unwrap_or("").to_string()
+        };
+        assert_eq!(rid(&[("X-Request-Id", "job-7.a:b_c")]), "job-7.a:b_c");
+        let long = "x".repeat(129);
+        for bad in ["a b", "a\"b", long.as_str()] {
+            let own = rid(&[("X-Request-Id", bad)]);
+            assert!(!own.is_empty() && own.bytes().all(|b| b.is_ascii_digit()), "{bad:?}: {own}");
+        }
+        // (with none, the server's number: the one a reply's id has)
+        let mut c = TcpStream::connect(addr).unwrap();
+        let body = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#;
+        c.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        let (head, b) = raw.split_once("\r\n\r\n").unwrap();
+        let n = head.split("\r\nX-Request-Id: ").nth(1).and_then(|t| t.split("\r\n").next()).unwrap();
+        assert_eq!(at(&json::parse(b).unwrap(), &["id"]).as_str(), Some(format!("chatcmpl-{n}").as_str()));
+        let line = access_line(Some("127.0.0.1".parse().unwrap()), "POST", "/v1/chat/completions", Some(200), Duration::from_millis(1500), "job-7");
+        assert_eq!(line, "glyd: access 127.0.0.1 \"POST /v1/chat/completions\" 200 1.500s id=job-7");
+        assert!(access_line(None, "GET", "/x\ny z", None, Duration::ZERO, "1").ends_with("\"GET /x?y?z\" - 0.000s id=1"));
     }
 
     /// #237: two models' servers in one process keep their requests apart (each its context's tracks): a request's id is found and cancelled on the server that runs it,

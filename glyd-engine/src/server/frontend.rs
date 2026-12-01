@@ -251,6 +251,10 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
         let mut req = req_of(h, body);
         req.peer = peer;
         let id = REQUESTS.fetch_add(1, Ordering::SeqCst) + 1;
+        // (the id its answer carries: the client's X-Request-Id where it is one to echo, else the server's own number for it, which a reply's id has)
+        let rid = req.request_id.clone().unwrap_or_else(|| id.to_string());
+        let logged = access_log().then(|| (req.method.clone(), req.path.split('?').next().unwrap_or("").to_string(), req.received));
+        let mut status: Option<u16> = None;
         let (piped, mut rx, gone) = Piped::new();
         let ctx2 = ctx.clone();
         // (what answers runs on a thread: it writes with a blocking send, and the handlers of an answer that is generated wait for its pieces)
@@ -273,7 +277,11 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
                             let f = framing(&all[..e], !wants_close, head_request);
                             keep = f.length.is_some();
                             body_left = f.length.map(|l| l.saturating_sub(all.len() - e));
+                            status = std::str::from_utf8(&all[..e]).ok().and_then(|h| h.split(' ').nth(1)).and_then(|c| c.parse().ok());
                             let mut o = f.head;
+                            // (the answer says the request's id, before its head's blank line)
+                            o.truncate(o.len().saturating_sub(2));
+                            o.extend_from_slice(format!("X-Request-Id: {rid}\r\n\r\n").as_bytes());
                             if !head_request {
                                 o.extend_from_slice(&all[e..]);
                             }
@@ -311,6 +319,9 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
                     }
                 }
             }
+        }
+        if let Some((method, path, received)) = &logged {
+            eprintln!("{}", access_line(peer, method, path, status, received.elapsed(), &rid));
         }
         if !client_ok {
             gone.store(true, Ordering::Relaxed);
