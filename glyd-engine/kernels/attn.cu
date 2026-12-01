@@ -52,6 +52,11 @@ struct AttnArgs {
     int inter;         // the rotary's pairs (2i, 2i + 1) of the first span dims (`kinds::RopeStyle::Interleaved`: GPT-J's, Cohere's), at the same angles; 0: (i, i + span / 2)
     float pos_pow, pos_base; // the queries times (1 + (position + 1) / pos_base)^pos_pow after their norm and rotary (`kinds::Attn::q_pos_scale`, Beam's layers of no rotary); pos_pow 0: none
     const bf16* gbias; // a bias a query head [nq] added to each of the head's gate values, the sum rounded to bf16, before the sigmoid (`kinds::GateFrom::OwnBias`); null: none
+    const bf16* rel;   // relative logits (`kinds::Attn::rel`, Inkling's): row t's query head h's mix of drel values at rel + t stride + h drel; null: none
+    const bf16* rtab;  // their bank of biases by distance, bf16 [drel, rext]: a key at distance r < rext of the row's position takes sum_j mix[j] rtab[j rext + r]
+    int drel, rext;
+    float ls_alpha, ls_floor; // the log-scaled temperature (`kinds::Attn::log_scale`): tau = 1 + ls_alpha ln(max(1, (pos + 1) / ls_floor)) on the queries and
+                              // the relative bias; ls_alpha 0: none
 };
 
 // A key's place: through the block table where the sequence has one (src/dynamic/pages.rs), else the ring's slot p % cap.
@@ -85,6 +90,21 @@ __device__ __forceinline__ bool at_kept(const AttnArgs& a, int t, int kvh, int k
     const int b = kp / a.pblock;
     if (b >= 32 * a.pwords) return false;
     return (a.pick[((size_t)t * a.nk + kvh) * a.pwords + (b >> 5)] >> (b & 31)) & 1u;
+}
+
+// The log-scaled temperature of a row at position p (`ls_alpha` 0: none, 1): 1 + ls_alpha ln(max(1, (p + 1) / ls_floor)), fp32.
+__device__ __forceinline__ float at_tau(const AttnArgs& a, int p) {
+    return a.ls_alpha != 0.f ? 1.f + a.ls_alpha * logf(fmaxf(1.f, (float)(p + 1) / a.ls_floor)) : 1.f;
+}
+
+// The relative bias of the key at distance r from row t's query head h (`rel`; none, or r outside the bank's extent: 0), its mix's drel values times the bank's
+// column r summed in fp32, times the row's temperature `tau`, in log2 units as a score is (at_score).
+__device__ __forceinline__ float at_rel(const AttnArgs& a, int t, int h, int r, float tau) {
+    if (!a.rel || r < 0 || r >= a.rext) return 0.f;
+    const bf16* mix = a.rel + (size_t)t * a.stride + (size_t)h * a.drel;
+    float b = 0.f;
+    for (int j = 0; j < a.drel; j++) b = fmaf(b2f(mix[j]), b2f(a.rtab[(size_t)j * a.rext + r]), b);
+    return b * tau * 1.4426950408889634f;
 }
 
 // A sink's share of a row's softmax sum, the sum being of 2^(score - m) (m the row's largest score, log2 units): 2^(sink log2(e) - m). The sink is a logit as the
@@ -164,6 +184,12 @@ __device__ __forceinline__ void attn_prep_t(const AttnArgs& a) {
         const float f = expf(a.pos_pow * log1pf((float)(p + 1) / a.pos_base));
         v0 = b2f(f2b(v0)) * f;
         v1 = b2f(f2b(v1)) * f;
+    }
+    // (the log-scaled temperature on the queries, after their norm and rotary: tau in fp32, each value as bf16 holds it times it)
+    if (isq && a.ls_alpha != 0.f) {
+        const float tau = at_tau(a, p);
+        v0 = b2f(f2b(v0)) * tau;
+        v1 = b2f(f2b(v1)) * tau;
     }
     const size_t slot = a.cap < 0 ? (size_t)r : at_place(a.tab ? a.tab + (size_t)r * a.tstride : nullptr, p, a.cap);
     bf16* o = isq ? a.qo + (size_t)r * a.nq * D + hh * D : a.kc + (slot * a.nk + kh) * D;
@@ -258,6 +284,8 @@ __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
     __syncthreads();
     const int k_lo = s_k0, kmax = s_k1;
     const int my_hi = live ? a.kpos[t] + 1 : 0, my_lo = live && window > 0 ? max(0, a.kpos[t] - window + 1) : 0;
+    // (the row's temperature, which its relative bias takes: the query's position is its last key's)
+    const float tau = at_tau(a, my_hi - 1);
     float m_run = -INFINITY, l_run = 0.f, acc[PER];
 #pragma unroll
     for (int e = 0; e < PER; e++) acc[e] = 0.f;
@@ -290,7 +318,9 @@ __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
             s1 = fmaf(x.y, y.y, s1);
         }
         const int kp = k0 + lane;
-        const float s = kp >= my_lo && kp < my_hi && at_kept(a, t, kvh, kp) ? at_score(a, s0 + s1) : -INFINITY;
+        float s = kp >= my_lo && kp < my_hi && at_kept(a, t, kvh, kp) ? at_score(a, s0 + s1) : -INFINITY;
+        // (relative logits: the key's bias by its distance from the row's position)
+        if (a.rel && s != -INFINITY) s += at_rel(a, t, h, my_hi - 1 - kp, tau);
         const float m_new = fmaxf(m_run, warp_max(s));
         if (m_new == -INFINITY) continue;  // (no key of this tile, nor before, in the row's window)
         const float p = exp2f(s - m_new), corr = exp2f(m_run - m_new);

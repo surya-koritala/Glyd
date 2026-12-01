@@ -265,6 +265,18 @@ pub const DORY: Convention = Convention {
     unread: &[],
 };
 
+/// Inkling's (`inkling_mm_model`): the text model under `model.llm.`, its embedding normed by a weight of the model's (`embed_norm`), its head `unembed`;
+/// the vision and audio towers and the draft layers (`model.mtp.`) not read.
+pub const INKLING: Convention = Convention {
+    name: "Inkling",
+    layers: "model.llm.layers.",
+    embed: "model.llm.embed.weight",
+    final_norm: "model.llm.norm.weight",
+    head: "model.llm.unembed.weight",
+    extra: &[("embed_norm", "model.llm.embed_norm.weight")],
+    unread: &["model.visual.", "model.audio.", "model.mtp."],
+};
+
 /// The parts' tables.
 pub mod part {
     use super::Roles;
@@ -419,6 +431,46 @@ pub mod part {
         ("gate_scale", "mixer.suv_gate"),
         ("up_scale", "mixer.suv_up"),
         ("rate", "mlp_alpha"),
+    ];
+
+    // ---- Inkling: a layer's attention (`attn.`) after `attn_norm`, its output's convolution `attn_sconv`; the feed-forward after `mlp_norm`, its output's
+    // convolution `mlp_sconv`; the gate and up of every MLP one matrix of their rows interleaved (`~`: `Source::Deinterleaved`)
+    /// The attention block: its norm, the q, k, v, relative-state and o products (`wq_du`, ...), the q and k norms, the keys' and values' convolutions,
+    /// the bank of biases by distance, the output's convolution.
+    pub const INKLING_ATTN: Roles = &[
+        ("norm_in", "attn_norm.weight"),
+        ("q", "attn.wq_du.weight"),
+        ("k", "attn.wk_dv.weight"),
+        ("v", "attn.wv_dv.weight"),
+        ("rel", "attn.wr_du.weight"),
+        ("o", "attn.wo_ud.weight"),
+        ("q_norm", "attn.q_norm.weight"),
+        ("k_norm", "attn.k_norm.weight"),
+        ("k_conv", "attn.k_sconv.weight"),
+        ("v_conv", "attn.v_sconv.weight"),
+        ("rel_table", "attn.rel_logits_proj.proj"),
+        ("o_conv", "attn_sconv.weight"),
+    ];
+    /// A dense MLP block: its norm, the gate and up interleaved (`w13_dn`), down (`w2_md`), the output's learned scalar and its convolution.
+    pub const INKLING_MLP: Roles = &[
+        ("norm_in", "mlp_norm.weight"),
+        ("gate_up", "~mlp.w13_dn.weight"),
+        ("down", "mlp.w2_md.weight"),
+        ("out_scale", "mlp.global_scale"),
+        ("out_conv", "mlp_sconv.weight"),
+    ];
+    /// A block of experts: its norm, the router of the routed and the shared experts, its choice bias and learned scalar, the routed experts stacked (gate and
+    /// up interleaved), the shared experts stacked so (the router's last experts, every token's: `Moe::sink`), the output's convolution.
+    pub const INKLING_MOE: Roles = &[
+        ("norm_in", "mlp_norm.weight"),
+        ("router", "mlp.gate.weight"),
+        ("choice_bias", "mlp.gate.bias"),
+        ("router_scale", "mlp.gate.global_scale"),
+        ("experts_gate_up", "~mlp.experts.w13_weight"),
+        ("experts_down", "mlp.experts.w2_weight"),
+        ("sink_gate_up", "~mlp.shared_experts.shared_w13_weight"),
+        ("sink_down", "mlp.shared_experts.shared_w2_weight"),
+        ("out_conv", "mlp_sconv.weight"),
     ];
 
     // ---- LongCat-Flash: Hugging Face's layout, a layer's two latent attentions, two MLPs and one block of experts each under an index of its own
@@ -1243,6 +1295,8 @@ pub fn roles(table: Roles, at: &str, experts: usize, keep: impl Fn(&str) -> bool
                 Source::Rows(pat.split('|').map(name).collect())
             } else if let Some(turned) = pat.strip_prefix('^') {
                 Source::Transposed(name(turned))
+            } else if let Some(halves) = pat.strip_prefix('~') {
+                Source::Deinterleaved(name(halves))
             } else {
                 Source::Tensor(name(pat))
             };

@@ -4236,6 +4236,13 @@ pub mod sizing {
         let refuse = |e: crate::ffi::Error| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix());
         (lossy.reads)(c, gen).map_err(refuse)?;
         let d = crate::runtime::describe::describe_config(c).map_err(refuse)?;
+        // (a lossy level is a save's, which the packer does not write of gate and up rows stored interleaved (Inkling's): penguin reads the release as it is)
+        if layout != Layout::Tiered && d.blocks.iter().flatten().any(|(_, s)| matches!(s, crate::runtime::describe::Source::Deinterleaved(_))) {
+            return Err(Refusal::unsupported(
+                format!("{name}: the {tag} level is a save of gate and up matrices whose rows are stored interleaved, which the packer does not write yet"),
+                format!("Run it lossless: glyd run {model}"),
+            ));
+        }
         let max_pos = c.shared.max_position_embeddings.ok_or_else(|| refuse(crate::ffi::Error("no max_position_embeddings".into())))?;
         let low = crate::dynamic::split::lowered_described(&d, c.layers().unwrap_or(0), max_pos).map_err(refuse)?;
         // (its experts at this level, refused where they are not held at it)
@@ -4269,7 +4276,12 @@ pub mod sizing {
         let draft_to_come = packed.is_none() && !a.has("no-draft") && levels::draft_repo(typed).is_some(); // (the one rule that says which downloads bring a draft model: src/levels.rs)
         let draft = (lossy.draft > 0 && (draft_dir(a, packed).is_some() || draft_to_come)).then_some(lossy.draft);
         let (rings, per, groups) = ring_bytes(&low, lossy.chunk, asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX));
-        let experts = moe.map(|x| x.cache_of(c, layout, weights, &dense).map_err(|e| e.msg));
+        // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them, `experts::held`)
+        let sink = d.desc.blocks.iter().any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.sink > 0));
+        let experts = moe.map(|x| match sink {
+            true => Err("the expert cache places no expert every token takes beside the routed ones (shared experts in the router)".to_string()),
+            false => x.cache_of(c, layout, weights, &dense).map_err(|e| e.msg),
+        });
         Ok(LevelOf {
             kind: lossy.kind,
             row,
@@ -4728,11 +4740,14 @@ pub mod sizing {
                 }
                 (x.experts, x.top_k, x.gated, x.latent) =
                     (x.experts.max(e.experts), x.top_k.max(e.router.top_k), e.expert.gated, e.latent.as_ref().map_or(0, |l| l.dim));
+                // (a stack of every expert's whose gate and up rows are interleaved, Inkling's: its second matrices' stack [experts, width, inside])
+                let stacked = roles.iter().any(|(r, s)| r.starts_with("experts_") && matches!(s, Source::Deinterleaved(_)));
                 let down = roles.iter().find_map(|(r, s)| match s {
-                    Source::Experts(v) if r == "experts_down" => v.first().and_then(|t| t.first()).and_then(|n| d.shapes.get(n)),
+                    Source::Experts(v) if r == "experts_down" => v.first().and_then(|t| t.first()).and_then(|n| d.shapes.get(n)).map(|s| s.as_slice()),
+                    Source::Tensor(n) if r == "experts_down" && stacked => d.shapes.get(n).filter(|s| s.len() == 3).map(|s| &s[1..]),
                     _ => None,
                 });
-                if let Some(&[w, i, ..]) = down.map(Vec::as_slice) {
+                if let Some(&[w, i, ..]) = down {
                     (x.width, x.inter) = (w, i);
                 }
                 // (stored quantized: every matrix of an expert, the first's as each's, with its scales)
@@ -5735,10 +5750,14 @@ pub mod sizing {
         // for any family, its layers cut over the GPUs, never every layer across them; a release's as released (src/tiering.rs, `ExpertCache::Release`: FP4 experts,
         // FP8 ones, lossless bf16 ones; a release of such a row with no experts, the Qwen3.5 layout's dense one, has none to keep there); a family's whose loader packs
         // its experts itself (`ExpertCache::Packed`), every layer across the GPUs where they take it so (`packed_experts` of each GPU's share, `CacheOf::across`)
-        let has_experts = table.rows.iter().any(|r| r.name.contains(".experts."));
+        // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them (`experts::held`), so none is kept there)
+        let has_experts = table.rows.iter().any(|r| r.name.contains(".experts."))
+            && !crate::runtime::describe::describe_config(c).is_ok_and(|d| {
+                d.desc.blocks.iter().any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.sink > 0))
+            });
         let release_cached = route.expert_cache == ExpertCache::Release && has_experts && !hb && cut.is_none() && !chosen;
         let packed = match route.expert_cache {
-            ExpertCache::Packed(tags) if !hb && cut.is_none() && !chosen => Some(tags),
+            ExpertCache::Packed(tags) if !hb && cut.is_none() && !chosen && has_experts => Some(tags),
             _ => None,
         };
         let across = across && !hb && !release_cached;
@@ -7121,6 +7140,42 @@ mod tests {
             if want.is_none() {
                 assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
             }
+        }
+    }
+
+    /// Inkling-Small as released, by its recorded header: a family of the described layers, bf16 as released but its routers' choice bias and scalar fp32,
+    /// 531.9 GB of files. Sized from its description, its 42 layers on the dense engine (a ring a layer: its 7 full layers' keys and values 28,672 bytes a
+    /// token, its 35 sliding ones' a window's), 527.3 GB of bf16 in its text model: penguin 357.4 GB, every expert on the GPU (the expert cache places none
+    /// of the shared experts its router weighs among the routed ones), and a sequence's states 5.2 MB (four convolutions a layer, each its last three inputs,
+    /// fp32). No preset machine has a GPU of that room, and the lossy levels are saves the packer does not write of its interleaved gate and up rows: `fit`
+    /// plans none and says why for each level.
+    #[test]
+    fn inkling_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "Inkling-Small";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let lv = sizing::level_of(&args(&["run", "m"]), "m", name, Layout::Tiered, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(
+            (lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16, lv.weights),
+            (Kind::Qwen3, "described layers", 5_160_960, None, 527_310_419_032, 357_446_728_740)
+        );
+        let low = &lv.layers.as_ref().unwrap().low;
+        assert_eq!((released, low.layers.len(), low.rings.len(), lv.per[0]), (531_912_898_740, 42, 42, 7 * 2 * 8 * 128 * 2));
+        assert!(lv.experts.as_ref().is_some_and(|x| x.as_ref().is_err_and(|m| m.contains("places no expert every token takes"))), "{:?}", lv.experts.is_some());
+        for l in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let e = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).map(|_| ()).unwrap_err();
+            assert!(e.what.contains("rows are stored interleaved, which the packer does not write yet"), "{l:?}: {}", e.what);
+        }
+        let dir = model_dir("described", name, &text);
+        for machine in ["8xh100", "a100-80g", "h100", "rtx4090", "rtx4080s", "l4"] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!((plan.options.len(), plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none()), (4, true), "{machine}: {plan:?}");
+            assert!(
+                plan.options[0].why.as_deref().is_some_and(|w| w.contains("at the penguin level takes about 335.4 GiB of GPU memory")),
+                "{machine}: {plan:?}"
+            );
         }
     }
 

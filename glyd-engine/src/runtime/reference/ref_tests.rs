@@ -207,6 +207,9 @@ fn muse_attention_against_muse_ref() {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let mut p = Params::new();
         for (i, (role, shape)) in
@@ -236,7 +239,16 @@ fn kimi_k3_ffns_against_kimi_ref() {
     let theirs = RefKimi::load(&dir).unwrap();
     let ck = Checkpoint::open(&dir).unwrap();
     let c = &theirs.c;
-    let situ = Mlp { act: Act::Situ { beta: c.situ.0, linear: c.situ.1 }, gated: true, bias: false, clamp: None, scales: None, norm: None };
+    let situ = Mlp {
+        act: Act::Situ { beta: c.situ.0, linear: c.situ.1 },
+        gated: true,
+        bias: false,
+        clamp: None,
+        scales: None,
+        norm: None,
+        out_scale: false,
+        conv: None,
+    };
     let q = |l: usize| format!("language_model.model.layers.{l}");
     // the dense layer
     let mut p = Params::new();
@@ -285,6 +297,7 @@ fn kimi_k3_ffns_against_kimi_ref() {
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: e.experts,
         expert: situ,
@@ -295,6 +308,8 @@ fn kimi_k3_ffns_against_kimi_ref() {
         latent: Some(Latent { dim: lat, norm_in: None, expert_norm: None, norm_out: Some(Norm { rounding: Rounding::Twice, ..Norm::rms(c.eps) }) }),
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let (mut want, mut got, mut want_m, mut got_m) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for t in 0..4 {
@@ -368,9 +383,10 @@ fn muse_moe_against_muse_ref() {
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: ne,
-        expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None },
+        expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None },
         shared: None,
         shared_gate: false,
         shared_average: false,
@@ -383,6 +399,8 @@ fn muse_moe_against_muse_ref() {
         }),
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let (mut want, mut got) = (Vec::new(), Vec::new());
     for t in 0..4 {

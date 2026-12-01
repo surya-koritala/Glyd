@@ -332,6 +332,7 @@ mod tests {
             expert_scale: true,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         };
         let r = Router { routers: 2, ..Router::sigmoid(3, 1.0) };
         let logits: Vec<f32> = (0..16).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.37).collect();
@@ -362,6 +363,7 @@ mod tests {
             expert_scale: false,
             bias_on_logits: true,
             groups_zero: false,
+            learned_scale: false,
         };
         let r = Router { renorm: false, bias_on_logits: true, ..Router::sigmoid(3, 1.0) };
         let logits: Vec<f32> = (0..8).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.61).collect();
@@ -391,6 +393,7 @@ mod tests {
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: true,
+            learned_scale: false,
         };
         let r = Router { groups: Some((2, 1)), groups_zero: true, ..Router::sigmoid(3, 2.5) };
         let logits: Vec<f32> = (0..8).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.61).collect();
