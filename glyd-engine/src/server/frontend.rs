@@ -2,8 +2,9 @@
 //! the answer to the client's socket as the handler's thread writes it, so a connection that waits (for a request, for a reply, for a slow client to read) costs a task and not a thread.
 //!
 //! What it keeps from the server it replaces: every bound and every time of the request's reading (`read_head`, MAX_HEAD, HEAD_TIMEOUT, BODY_TIMEOUT, WRITE_TIMEOUT), the order of the checks
-//! of `dispatch` (Host and Origin, preflight, key, drain), and the handlers: each answers through a `Conn`, here a `Piped`. What it changes: there is no cap on connections (what the host
-//! allows is the limit, and a connection that sends nothing is closed by its time, not refused for the sake of a count); a connection whose client asks for `Connection: keep-alive` and that is
+//! of `dispatch` (Host and Origin, preflight, key, drain), and the handlers: each answers through a `Conn`, here a `Piped`. What it changes: the cap on connections is `MAX_OPEN`
+//! (50,000, where the server it replaces held 64: far past what a load needs and under what a process's files allow), and a connection that sends nothing is closed by its time, not
+//! refused for the sake of a count; a connection whose client asks for `Connection: keep-alive` and that is
 //! answered with a `Content-Length` is kept for the next request (until it is idle for IDLE); a client that goes while its answer is being made ends the answer's writes (`Piped::gone`), which is what cancels its sequence; and a
 //! client that reads slowly holds its handler at the pipe's depth, not in memory.
 
@@ -26,7 +27,7 @@ static REQUESTS: AtomicU64 = AtomicU64::new(0);
 const BODY_BUDGET_BYTES: usize = 1 << 30;
 static BODY_BUDGET: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(BODY_BUDGET_BYTES)));
 
-/// The most connections open at once: far past what a load needs, and under what a process's files allow; the next is answered 503 and let go. (There is no cap in the sense of the 64 it had: a
+/// The most connections open at once: far past what a load needs, and under what a process's files allow; the next is answered 503 and let go. (Not a cap in the sense of the 64 it had: a
 /// connection that sends nothing is closed by its time, so these are connections that are doing something.)
 pub const MAX_OPEN: usize = 50_000;
 static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -59,7 +60,7 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                     Ok((mut sock, _)) => {
                         if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_OPEN {
                             OPEN.fetch_sub(1, Ordering::SeqCst);
-                            crate::ops::refused(503);
+                            crate::ops::refused_for(503, "connections");
                             let out = response_bytes(503, "application/json", "Retry-After: 1\r\n", error_body("too many connections", 503).as_bytes());
                             let _ = timeout(Duration::from_secs(1), sock.write_all(&out)).await;
                             continue;
@@ -148,6 +149,7 @@ fn framing(head: &[u8], keep: bool, head_request: bool) -> Framing {
 /// One connection, for as many requests as it keeps.
 async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
     let _ = sock.set_nodelay(true);
+    let peer = sock.peer_addr().ok().map(|a| a.ip());
     let (mut rd, mut wr) = sock.into_split();
     let mut buf: Vec<u8> = Vec::new();
     let mut first = true;
@@ -218,7 +220,7 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
                         None => share = Some(p),
                     },
                     _ => {
-                        crate::ops::refused(503);
+                        crate::ops::refused_for(503, "bodies");
                         let out = response_bytes(
                             503,
                             "application/json",
@@ -247,8 +249,13 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
         let _share = share;
         let body: Vec<u8> = buf.drain(..h.len).collect();
         let head_request = h.method == "HEAD";
-        let req = req_of(h, body);
+        let mut req = req_of(h, body);
+        req.peer = peer;
         let id = REQUESTS.fetch_add(1, Ordering::SeqCst) + 1;
+        // (the id its answer carries: the client's X-Request-Id where it is one to echo, else the server's own number for it, which a reply's id has)
+        let rid = req.request_id.clone().unwrap_or_else(|| id.to_string());
+        let logged = access_log().then(|| (req.method.clone(), req.path.split('?').next().unwrap_or("").to_string(), req.received));
+        let mut status: Option<u16> = None;
         let (piped, mut rx, gone) = Piped::new();
         let ctx2 = ctx.clone();
         // (what answers runs on a thread: it writes with a blocking send, and the handlers of an answer that is generated wait for its pieces)
@@ -271,7 +278,11 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
                             let f = framing(&all[..e], !wants_close, head_request);
                             keep = f.length.is_some();
                             body_left = f.length.map(|l| l.saturating_sub(all.len() - e));
+                            status = std::str::from_utf8(&all[..e]).ok().and_then(|h| h.split(' ').nth(1)).and_then(|c| c.parse().ok());
                             let mut o = f.head;
+                            // (the answer says the request's id, before its head's blank line)
+                            o.truncate(o.len().saturating_sub(2));
+                            o.extend_from_slice(format!("X-Request-Id: {rid}\r\n\r\n").as_bytes());
                             if !head_request {
                                 o.extend_from_slice(&all[e..]);
                             }
@@ -309,6 +320,9 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
                     }
                 }
             }
+        }
+        if let Some((method, path, received)) = &logged {
+            eprintln!("{}", access_line(peer, method, path, status, received.elapsed(), &rid));
         }
         if !client_ok {
             gone.store(true, Ordering::Relaxed);

@@ -571,7 +571,8 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         let (tok, whole) = (&sh.tok, !api.stream);
         sc.spawn(move || drive(0, h, Choice::new(cfg), tok, whole, out_tx, None));
         if api.stream {
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{cors}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+            let more = super::stream_headers(req, prompt_tokens);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{cors}{more}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
             let mut ev = Events { s, seq: 0, done: Vec::new(), cur: None };
             let begun = ev.s.write_all(head.as_bytes()).is_ok()
                 && ev.raw("response.created", "response", &ctx.response("in_progress", None, &[], None, None))

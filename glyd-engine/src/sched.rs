@@ -545,7 +545,7 @@ pub enum SwapMode {
 
 /// The scheduler's figures as the last round left them (one scheduler runs in a process), for the server's /stats.
 /// How many figures a scheduler leaves each round (`Sched::gauges`): the length of a context's `sched`.
-pub const FIGURES: usize = 30;
+pub const FIGURES: usize = 34;
 
 /// The figures as JSON: prompt tokens run or found in the cache, those found, sequences sent back to wait for pages, steps, rows in them, sequences running and waiting.
 pub fn stats_json() -> String {
@@ -1487,6 +1487,8 @@ impl<B: ModelStep> Sched<B> {
         let prompt_len = prompt.len();
         // (a prompt with images finds in the cache, and leaves there, only what prompts with the same images do: its scope is its images' too)
         let salt = image_scope(s.salt, &s.images);
+        // (the span of the caller's its request came under, where traces are on and it carried one: its spans go under it)
+        let caller = crate::otel::adopted(&s.abort);
         self.waiting.push_back(Seq {
             scoring,
             id: self.next_id,
@@ -1518,7 +1520,7 @@ impl<B: ModelStep> Sched<B> {
             swapped: None,
             began: std::time::Instant::now(),
             last_token: None,
-            trace: crate::otel::Clock::new(prompt_len),
+            trace: crate::otel::Clock::new(prompt_len).under(caller),
         });
         self.gauges();
     }
@@ -1563,6 +1565,13 @@ impl<B: ModelStep> Sched<B> {
             st.prefill_rounds,
             st.both,
             st.swapped,
+            // (what a router compares engines by: the prompt tokens still to run before their first tokens, of the sequences waiting and of those whose prompt is
+            // being read (a start the prefix cache holds is counted until it is found), the tokens the running sequences hold in the cache, and the rate prompts
+            // have run at, the queue's time from it)
+            self.waiting.iter().chain(self.active.iter().filter(|s| s.prefilling)).map(|s| s.tokens.len().saturating_sub(s.done) as u64).sum(),
+            self.active.iter().map(|s| s.done as u64).sum(),
+            st.pass_tokens,
+            st.pass_ns,
         ]) {
             a.store(v, Relaxed);
         }
@@ -3229,6 +3238,25 @@ pub(crate) mod tests {
             images: Vec::new(),
         });
         (rx, abort)
+    }
+
+    /// What a router reads of the scheduler each round (the metrics' `glyd_queue_prompt_tokens`, `glyd_batch_tokens` and the prefill rate the queue's time is
+    /// estimated from): the prompt tokens still to run of the sequences waiting, and the tokens the running ones hold, as sequences are taken in and end.
+    #[test]
+    fn the_queues_prompt_tokens_and_the_batchs_tokens_are_left_each_round() {
+        let mut s = Sched::new(Fake::new(64, 32), 1);
+        let rt = Context::new();
+        s.set_context(rt.clone());
+        let fig = |i: usize| rt.sched[i].load(Relaxed);
+        let rx: Vec<_> = [20usize, 30, 40].iter().map(|&n| add(&mut s, (1..=n as u32).collect(), 4).0).collect();
+        assert_eq!((fig(30), fig(31)), (90, 0), "three prompts waiting, none running");
+        s.tick().unwrap();
+        // (one is taken in and its prompt runs: the queue is the others', the batch holds its prompt)
+        assert!(fig(30) == 70 && fig(31) >= 20, "{} {}", fig(30), fig(31));
+        assert!(fig(32) >= 20 && fig(33) > 0, "the prompts' rate");
+        run(&mut s);
+        assert_eq!((fig(30), fig(31)), (0, 0));
+        drop(rx);
     }
 
     /// The tokens a request got and how its sequence ended.

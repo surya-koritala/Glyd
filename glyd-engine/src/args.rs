@@ -19,6 +19,7 @@ const SWITCHES: &[&str] = &[
     "p2p",
     "ignore-eos",
     "no-think",
+    "access-log",
     "help",
     "quiet",
     "chat",
@@ -90,6 +91,7 @@ const SWITCHES: &[&str] = &[
 #[cfg(not(feature = "dev"))]
 const SWITCHES: &[&str] = &[
     "no-think",
+    "access-log",
     "predict-only",
     "score",
     "help",
