@@ -6549,6 +6549,29 @@ mod tests {
         assert!(dense(&odd, vec![2], 4096).unwrap_err().msg.contains("layer 1"));
     }
 
+    /// Granite Swash's small model with experts (the logits checks' random one) lowers by the plain dense lowering as the dense one does, every layer's
+    /// feed-forward `Op::Moe` of H into O, which the scaled residual reads, the model's k-th block of experts its k-th, and no MLP matrices: its experts and
+    /// its shared MLP are the block's (`experts::block`, the shared MLP's gate and up the one matrix they are cut from).
+    #[test]
+    fn granite_swash_with_experts_lowers_its_blocks_of_experts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/granite_moe_tiny_manifest.json")).unwrap()).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(matches!(d.first, Op::EmbedNorm { scale, .. } if scale == 12.0), "{:?}", d.first);
+        assert_eq!((d.logit_mult, d.layers.len()), (0.2, 4));
+        for (l, ops) in d.layers.iter().enumerate() {
+            let moe: Vec<_> = ops.iter().filter_map(|o| if let Op::Moe(m) = o { Some(m) } else { None }).collect();
+            assert!(moe.len() == 1 && moe[0].y == Slot::O && moe[0].block == l, "layer {l}: {ops:?}");
+            assert_eq!(ops.iter().filter(|o| matches!(o, Op::GatedResidual { .. })).count(), 2, "layer {l}");
+        }
+        assert!(d.mats.iter().all(|m| !m.members.iter().any(|n| n.contains("shared_mlp") || n.contains("block_sparse_moe"))), "{:?}", d.mats);
+    }
+
     /// Mellum 2's small model (the logits checks' random one) lowers by the plain dense lowering: a layer whose feed-forward is a mixture of experts runs
     /// `Op::Moe` of H into D in the MLP's place, the model's k-th such layer block k, and names no MLP matrices (the one dense layer keeps its two); the
     /// full-attention layers' yarn rotary is a table of its own, its frequencies and factor the reference's, beside the windowed layers' plain one; a head of

@@ -313,6 +313,17 @@ pub mod part {
 
     // ---- Granite Swash: Llama-style names, and a learned sink a head beside the attention's matrices
     pub const GRANITE_SINKS: Roles = &[("sinks", "self_attn.sinks")];
+    /// Its mixture of experts (`granitemoe_swa`, GraniteMoeShared's block): the router and every expert's two matrices stacked a layer (`experts_gate_up`
+    /// [experts, 2 inter, hidden], each expert's gate rows first; `experts_down` [experts, hidden, inter]).
+    pub const GRANITE_MOE: Roles = &[
+        ("norm_in", "post_attention_layernorm.weight"),
+        ("router", "block_sparse_moe.router.weight"),
+        ("experts_gate_up", "block_sparse_moe.experts.gate_up_proj"),
+        ("experts_down", "block_sparse_moe.experts.down_proj"),
+    ];
+    /// Its shared MLP: the gate's and the up's rows one matrix (`input_linear` [2 shared, hidden], the gate's first: read as two roles, each a range of its
+    /// rows, `Source::RowsOf`), and the down product (`output_linear`).
+    pub const GRANITE_SHARED: Roles = &[("shared_gate_up", "shared_mlp.input_linear.weight"), ("shared_down", "shared_mlp.output_linear.weight")];
 
     // ---- Flint: Qwen3-MoE's names, the attention's learned sink a head under the release's name
     pub const FLINT_SINKS: Roles = &[("sinks", "self_attn.softmax_offset")];

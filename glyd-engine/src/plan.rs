@@ -4205,6 +4205,13 @@ pub mod sizing {
         }
         let max_pos = c.shared.max_position_embeddings.ok_or_else(|| refuse(crate::ffi::Error("no max_position_embeddings".into())))?;
         let low = crate::dynamic::split::lowered_described(&d, c.layers().unwrap_or(0), max_pos).map_err(refuse)?;
+        // (nor of experts stacked in one tensor a layer as stored, Granite Swash's: penguin reads the release as it is)
+        if layout != Layout::Tiered && d.experts_stacked() {
+            return Err(Refusal::unsupported(
+                format!("{name}: the {tag} level is {}", crate::pack::STACKED_NOT_SAVED),
+                format!("Run it lossless: glyd run {model}"),
+            ));
+        }
         // (its experts at this level, refused where they are not held at it)
         let mut moe = MoeShape::of(&d, c);
         // (the dense engine holds a described family's experts lossless, every one on the GPU: penguin is a level of theirs where the GPU holds the model)
@@ -4700,8 +4707,12 @@ pub mod sizing {
                 }
                 (x.experts, x.top_k, x.gated, x.latent) =
                     (x.experts.max(e.experts), x.top_k.max(e.router.top_k), e.expert.gated, e.latent.as_ref().map_or(0, |l| l.dim));
-                // (a stack of every expert's whose gate and up rows are interleaved, Inkling's: its second matrices' stack [experts, width, inside])
-                let stacked = roles.iter().any(|(r, s)| r.starts_with("experts_") && matches!(s, Source::Deinterleaved(_)));
+                // (a stack of every expert's as stored, Granite Swash's, or one whose gate and up rows are interleaved, Inkling's: its second matrices' stack
+                // [experts, width, inside])
+                let stacked = roles.iter().any(|(r, s)| {
+                    r.starts_with("experts_")
+                        && (matches!(s, Source::Deinterleaved(_)) || matches!(s, Source::Tensor(n) if d.shapes.get(n).is_some_and(|x| x.len() == 3)))
+                });
                 let down = roles.iter().find_map(|(r, s)| match s {
                     Source::Experts(v) if r == "experts_down" => v.first().and_then(|t| t.first()).and_then(|n| d.shapes.get(n)).map(|s| s.as_slice()),
                     Source::Tensor(n) if r == "experts_down" && stacked => d.shapes.get(n).filter(|s| s.len() == 3).map(|s| &s[1..]),
@@ -6755,6 +6766,35 @@ mod tests {
             if let Some(x) = &p.experts {
                 assert_eq!((x.layers, x.experts), (47, 256), "{machine}: {p:?}");
             }
+        }
+    }
+
+    /// Granite Swash with experts as released (#632), granite-swash-3b-a600m by its recorded header: a family of the described layers, sized from its
+    /// description at penguin, 4.1 GB of the release's 6.0 GB of bf16: its 28 layers on the dense engine, each 48 experts of which a token
+    /// takes 4 beside a shared MLP whose gate and up are one stored matrix, counted once; a ring a layer (its 8 layers over the whole context a token's 4 x 64
+    /// keys and values, its 20 windowed ones a sequence's). Its lossy levels are saves the packer does not write of experts stacked in one tensor a layer:
+    /// refused by name. `fit` plans it lossless on every preset GPU, every expert on it.
+    #[test]
+    fn granite_swash_moe_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "granite-swash-3b-a600m";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let lv = sizing::level_of(&args(&["run", "m"]), "m", name, Layout::Tiered, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16, lv.weights), (Kind::Qwen3, "described layers", 0, None, released, 4_078_681_696));
+        assert_eq!((released, lv.layers.as_ref().unwrap().low.layers.len(), lv.per[0]), (6_040_764_000, 28, 8 * 2 * 4 * 64 * 2));
+        let c = lv.experts.as_ref().unwrap().as_ref().unwrap_or_else(|m| panic!("its experts: {m}"));
+        assert_eq!((c.experts, c.top_k, c.moe.iter().filter(|x| **x).count()), (48, 4, 28));
+        for l in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let e = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).map(|_| ()).unwrap_err();
+            assert!(e.what.contains("experts stacked in one tensor a layer, which the packer does not write yet"), "{l:?}: {}", e.what);
+        }
+        let dir = model_dir("described", name, &text);
+        for machine in ["rtx4080s", "rtx4090", "l4", "h100"] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: no plan: {plan:?}"));
+            assert_eq!((p.level, p.kind, p.experts.is_none()), ("penguin", Kind::Qwen3, true), "{machine}: {p:?}");
         }
     }
 

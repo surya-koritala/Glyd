@@ -471,6 +471,14 @@
     "plan": "d471c2ec3f600fbb",
     "family": "Layers"
   },
+  "headers/granite-swash-3b-a600m.json": {
+    "blocks": 56,
+    "tensors": 338,
+    "kinds": "2b7b1e62ff0ad19b",
+    "weights": "38d45bd3ba569922",
+    "plan": "3ebe14c8b1277faf",
+    "family": "Layers"
+  },
   "runtime/dsv4_model.json": {
     "blocks": 6,
     "tensors": 155,

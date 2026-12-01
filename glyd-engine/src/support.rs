@@ -114,6 +114,9 @@ pub enum Family {
     /// a sequence, a layer), experts beside shared ones its router weighs among them (every token's, after the routed ones in the experts' stacks), its gate
     /// and up rows stored interleaved and put back as they are read. Every expert is on the GPU (the expert cache places no shared one), its keys and values
     /// in bf16 rings (the 12-bit pages' attention adds no bias), and it is saved at no lossy level; its towers and draft layers are not read.
+    /// Granite Swash with experts is one (`granitemoe_swa`): the dense layout's attention and multipliers, softmax-routed experts stacked a layer as
+    /// stored, read an expert's rows at a time, beside a shared MLP whose gate's and up's rows are one stored matrix, read whole as the shared expert's
+    /// first product. It runs lossless: its lossy levels are saves the packer does not write of experts stacked in one tensor (`pack::STACKED_NOT_SAVED`).
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
@@ -825,6 +828,11 @@ mod tests {
         let text = dory.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "d").unwrap(), Family::Layers);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16", "NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16", l).is_ok()));
+        // (Granite Swash with experts by its model type: a family of described layers too; its lossy levels the planner's to refuse, by name)
+        let g: Value = json::parse(&fixture("headers/granite-swash-3b-a600m.json")).unwrap();
+        let text = g.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "g").unwrap(), Family::Layers);
+        assert!(check(text, "ibm-granite/granite-swash-3b-a600m", "granite-swash-3b-a600m", "penguin").is_ok());
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();
         assert!(

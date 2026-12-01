@@ -2202,6 +2202,15 @@ pub fn granite_swa_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/granite_swa_tiny_manifest.json"), out, 0x2026_1127_0000_0042, true, "Granite Swash model")
 }
 
+/// Granite Swash's small model with experts (`granitemoe_swa`: the dense case's attention and multipliers, the embedding times 12, each block's output
+/// times 0.26 before it is added, the scores times 1/128, the logits over 5, a sink a head, the two middle layers windowed to 8 positions; in each layer's
+/// feed-forward 8 experts of 128 stacked as stored, the router's best 2 weighed by the softmax over them alone, beside a shared MLP of 256 added in full
+/// whose gate's and up's rows are one matrix; 4 query and 2 key-value heads of 128, 512 wide, the head the embedding, a vocabulary of 4096): the family's
+/// case, no release's, its tensors at the release's names.
+pub fn granite_moe_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/granite_moe_tiny_manifest.json"), out, 0x2026_1201_0000_0632, true, "Granite Swash model with experts")
+}
+
 /// Mellum 2's small model (Qwen3-style attention, queries and keys normed with a weight; four layers, two windowed to 8 positions with the plain rotary and two
 /// over the whole context with a yarn rotary; three of them a mixture of 8 experts, the best 2 of the router's softmax divided by their sum, and one a gated
 /// MLP; 4 query and 2 key-value heads of 128, a head of its own, a vocabulary of 4096): the family's case, no release's.
@@ -3607,6 +3616,17 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "granite-moe",
+            family: "Granite Swash with experts (the dense layout's attention and multipliers, softmax-routed experts stacked as stored beside a shared MLP of one gate and up matrix)",
+            weights: Weights::Random(granite_moe_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by the softmax of their logits: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
             also: None,
         },
         Case {
@@ -7670,7 +7690,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
@@ -7762,6 +7782,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "dense" => dense_random(dir),
         "domynedge" => domynedge_random(dir),
         "granite-swa" => granite_swa_random(dir),
+        "granite-moe" => granite_moe_random(dir),
         "mellum" => mellum_random(dir),
         "lfm3" => lfm3_random(dir),
         "muse-glimmer" => muse_glimmer_random(dir),

@@ -216,6 +216,7 @@ impl Described {
         if !missing.is_empty() {
             return err(format!("the description reads tensors that are not in the checkpoint ({} names), {}", self.convention, few(&missing)));
         }
+        self.rows_read_once()?;
         let names = self.names();
         let unread = |n: &str| self.unread.iter().any(|p| p.strip_prefix('*').map_or(n.starts_with(p.as_str()), |sfx| n.ends_with(sfx)));
         let left: Vec<String> = have.iter().filter(|n| !names.contains(*n) && !unread(n)).cloned().collect();
@@ -224,6 +225,80 @@ impl Described {
         }
         Ok(())
     }
+}
+
+impl Described {
+    /// Whether a block of experts reads its routed experts' matrices as the checkpoint stacks them, one tensor of them all a layer [experts, rows, cols]
+    /// as stored (the description's shape of it three-dimensional: Granite Swash's `gate_up_proj` and `down_proj`), not a tensor an expert's. A stack whose
+    /// rows are two halves interleaved (`Source::Deinterleaved`, Inkling's) is not this.
+    pub fn experts_stacked(&self) -> bool {
+        let stack = |s: &Source| matches!(s, Source::Tensor(n) if self.shapes.get(n).is_some_and(|x| x.len() == 3));
+        self.desc
+            .blocks
+            .iter()
+            .zip(&self.blocks)
+            .any(|(b, roles)| matches!(&b.body, Body::Ffn(Ffn::Moe(_))) && roles.iter().any(|(r, s)| r.starts_with("experts_") && stack(s)))
+    }
+
+    /// Every role's source, the blocks', the model's own and the draft heads' (not the vision tower's, which reads no rows of a matrix).
+    fn sources(&self) -> impl Iterator<Item = &(String, Source)> {
+        let heads = self.mtp.iter().flat_map(|(blocks, own)| blocks.iter().flatten().chain(own));
+        self.blocks.iter().flatten().chain(&self.extra).chain(heads)
+    }
+
+    /// The tensors roles read by ranges of their rows (`Source::RowsOf`), each held to what the checkpoint has of it: no row read twice (no two ranges
+    /// overlap, over every role that cuts it, and no role reads it whole besides), none left out (the ranges, put in order, run from row 0 to its last
+    /// without a gap, its rows as the description's shape of it says). Where the description gives it no shape, the last range's end is its last row.
+    /// The error names the tensor and the rows.
+    pub fn rows_read_once(&self) -> Result<()> {
+        let mut cut: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
+        let mut whole = BTreeSet::new();
+        for (_, src) in self.sources() {
+            match src {
+                Source::RowsOf(n, ranges) => cut.entry(n.as_str()).or_default().extend(ranges.iter().copied()),
+                other => whole.extend(other.names()),
+            }
+        }
+        for (n, mut ranges) in cut {
+            if whole.contains(n) {
+                return err(format!("{n}: read whole by one role and by ranges of its rows by another, its rows read twice"));
+            }
+            ranges.sort_unstable();
+            let mut at = 0;
+            for &(a, b) in &ranges {
+                if b <= a {
+                    return err(format!("{n}: rows {a}..{b}, a range of no rows"));
+                }
+                if a < at {
+                    return err(format!("{n}: rows {a}..{b} read again, rows to {at} read by another range"));
+                }
+                if a > at {
+                    return err(format!("{n}: rows {at}..{a} read by no range"));
+                }
+                at = b;
+            }
+            if let Some(rows) = self.shapes.get(n).and_then(|s| s.first()).filter(|&&r| r != at) {
+                return err(format!("{n}: its ranges read rows 0..{at} of its {rows}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The one tensor that `srcs` read whole between them, each one range of its rows starting where the one before ends, the first at row 0 (a gate's rows
+/// then an up's of one stored matrix: Granite Swash's shared MLP's `input_linear`, `Source::RowsOf`): what a loader reads as one matrix. None where they
+/// are not so. That the last range ends at the tensor's last row is `Described::rows_read_once`'s to hold.
+pub fn rows_whole(srcs: &[&Source]) -> Option<String> {
+    let (mut name, mut at) = (None::<&String>, 0);
+    for s in srcs {
+        let Source::RowsOf(n, r) = s else { return None };
+        match (name, &r[..]) {
+            (Some(m), _) if m != n => return None,
+            (_, &[(a, b)]) if a == at && b > a => (name, at) = (Some(n), b),
+            _ => return None,
+        }
+    }
+    name.cloned()
 }
 
 /// Whether `have` holds the tensor `n` a description reads: as named, or (`!all`, a loader's check) in another stored form of a matrix: `.weight`,
@@ -549,6 +624,7 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 pub const LAYERS: &[&str] = &[
     "domynedge",
     "granite_swa",
+    "granitemoe_swa",
     "mellum",
     "aion_instruct",
     "lfm3",
@@ -677,6 +753,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "gemma4_text" | "gemma4_unified_text" => gemma4(tc, prefix, mt, tied_top),
         "domynedge" => domyn_edge(tc, prefix, mt, tied_top),
         "granite_swa" => granite_swa(tc, prefix, mt, tied_top),
+        "granitemoe_swa" => granitemoe_swa(tc, prefix, mt, tied_top),
         "ricursive" => ricursive(tc, prefix, mt, tied_top),
         "mellum" => layer_typed(tc, prefix, mt, tied_top, &MELLUM),
         "aion_instruct" => layer_typed(tc, prefix, mt, tied_top, &AION),
@@ -1773,11 +1850,30 @@ fn domyn_edge(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<
 ///    sigmoid(logsumexp(scores) - sink), which is that softmax);
 ///  - `layer_rope_theta`, where a config has it, is the rotary base a layer, 0 for a layer with no positions; unsaid, every layer has the model's.
 /// The defaults are transformers' configuration class's (`rms_norm_eps` 1e-5, the head tied to the embedding, as many key heads as heads where unsaid).
-/// No biases (`attention_bias`, `mlp_bias` false). The mixture of experts of the family (`granitemoe_swa`) is another model type, not read here.
+/// No biases (`attention_bias`, `mlp_bias` false). The mixture of experts of the family (`granitemoe_swa`) is another model type: `granitemoe_swa`.
 fn granite_swa(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+    granite_swash(tc, prefix, mt, tied_top, false)
+}
+
+/// Granite Swash's mixture of experts (`granitemoe_swa`, GraniteMoeSWAForCausalLM): the dense layout's attention, multipliers, windows and sinks
+/// (`granite_swa`), and in each layer's feed-forward GraniteMoeShared's block in the MLP's place, on the same normed input:
+///  - `num_local_experts` experts of `intermediate_size` (the gated MLP of `hidden_act`), stacked a layer (`gate_up_proj` [experts, 2 inter, hidden], each
+///    expert's gate rows first, `down_proj` [experts, hidden, inter]); the router's best `num_experts_per_tok` of its logits, each weighed by the softmax
+///    over those alone (`RouterScore::SoftmaxChosen`);
+///  - where `shared_intermediate_size` is not 0, a shared MLP of that width on the same input, added in full to the experts' sum, whose gate's and up's
+///    rows are one stored matrix (`shared_mlp.input_linear` [2 shared, hidden], the gate's first: two roles, each a range of its rows, `Source::RowsOf`);
+///  - the sum (and the shared MLP's output) times `residual_multiplier` before it is added, as the attention's.
+/// The defaults are its configuration class's: `rms_norm_eps` 1e-6, the head its own, 8 experts, 2 a token, no shared MLP. `mlp_bias`, which the class
+/// does not read and the release writes, must be false.
+fn granitemoe_swa(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+    granite_swash(tc, prefix, mt, tied_top, true)
+}
+
+/// `granite_swa` (`moe` false) and `granitemoe_swa` (true).
+fn granite_swash(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, moe: bool) -> Result<Described> {
     let k = Keys::new(tc, mt);
-    let (d, layers, vocab, _, tied) = common(&k, tied_top.or(Some(true)))?;
-    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-5) as f32;
+    let (d, layers, vocab, _, tied) = common(&k, tied_top.or(Some(!moe)))?;
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(if moe { 1e-6 } else { 1e-5 }) as f32;
     let heads = k.usize("num_attention_heads")?;
     let kv = k.opt_usize("num_key_value_heads")?.unwrap_or(heads);
     if heads == 0 || d % heads != 0 {
@@ -1789,6 +1885,18 @@ fn granite_swa(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
     k.expect("mlp_bias", &Value::Bool(false))?;
     let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
     let inter = k.usize("intermediate_size")?;
+    // (the mixture of experts: its experts, a token's, and the shared MLP's width, 0 for none)
+    let (experts, top_k, shared) = match moe {
+        true => (
+            k.opt_usize("num_local_experts")?.unwrap_or(8),
+            k.opt_usize("num_experts_per_tok")?.unwrap_or(2),
+            k.opt_usize("shared_intermediate_size")?.unwrap_or(0),
+        ),
+        false => (0, 0, 0),
+    };
+    if moe && (experts == 0 || top_k == 0 || top_k > experts) {
+        return err(format!("{mt}: num_experts_per_tok {top_k} of num_local_experts {experts}"));
+    }
     let mult = |key: &str| -> Result<f32> { Ok(k.opt_f64(key)?.unwrap_or(1.0) as f32) };
     let (embed_x, residual_x, attn_x, logits_div) =
         (mult("embedding_multiplier")?, mult("residual_multiplier")?, mult("attention_multiplier")?, mult("logits_scaling")?);
@@ -1865,18 +1973,77 @@ fn granite_swa(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
         ar.extend(names::roles(part::GRANITE_SINKS, &p, 0, all));
-        let fr = names::roles(part::MLP, &p, 0, all);
         let (q, kvw) = (heads * hd, kv * hd);
         shape_roles(
             &mut shapes,
             &ar,
             &[("norm_in", vec![d]), ("q", vec![q, d]), ("k", vec![kvw, d]), ("v", vec![kvw, d]), ("o", vec![d, q]), ("sinks", vec![heads])],
         );
-        shape_roles(&mut shapes, &fr, &[("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
         let residual = if residual_x == 1.0 { Residual::Add } else { Residual::AddScaled(residual_x) };
         blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: residual.clone() });
         roles.push(ar);
-        blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Ffn(Ffn::Mlp(gated(act))), norm_out: None, residual });
+        let (body, fr) = if moe {
+            let mut fr = names::roles(part::GRANITE_MOE, &p, 0, all);
+            shape_roles(
+                &mut shapes,
+                &fr,
+                &[
+                    ("norm_in", vec![d]),
+                    ("router", vec![experts, d]),
+                    ("experts_gate_up", vec![experts, 2 * inter, d]),
+                    ("experts_down", vec![experts, d, inter]),
+                ],
+            );
+            if shared > 0 {
+                // (the shared MLP's gate and up: the gate's rows of the one stored matrix, then the up's)
+                for (role, src) in names::roles(part::GRANITE_SHARED, &p, 0, all) {
+                    match (role.as_str(), src) {
+                        ("shared_gate_up", Source::Tensor(w)) => {
+                            shapes.insert(w.clone(), vec![2 * shared, d]);
+                            fr.push(("shared_gate".into(), Source::RowsOf(w.clone(), vec![(0, shared)])));
+                            fr.push(("shared_up".into(), Source::RowsOf(w, vec![(shared, 2 * shared)])));
+                        }
+                        (_, src) => fr.push((role, src)),
+                    }
+                }
+                shape_roles(&mut shapes, &fr, &[("shared_down", vec![d, shared])]);
+            }
+            let router = Router {
+                score: RouterScore::SoftmaxChosen,
+                logit_scale: 1.0,
+                bias: false,
+                groups: None,
+                top_k,
+                renorm: false,
+                scale: 1.0,
+                hash: false,
+                routers: 1,
+                expert_scale: false,
+                bias_on_logits: false,
+                groups_zero: false,
+                learned_scale: false,
+            };
+            let m = Moe {
+                router,
+                experts,
+                expert: gated(act),
+                shared: (shared > 0).then(|| gated(act)),
+                shared_gate: false,
+                latent: None,
+                shared_average: false,
+                experts_from: None,
+                zero_experts: 0,
+                input_of: None,
+                sink: 0,
+                conv: None,
+            };
+            (Ffn::Moe(m), fr)
+        } else {
+            let fr = names::roles(part::MLP, &p, 0, all);
+            shape_roles(&mut shapes, &fr, &[("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
+            (Ffn::Mlp(gated(act)), fr)
+        };
+        blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Ffn(body), norm_out: None, residual });
         roles.push(fr);
     }
     let desc = ModelDesc {
