@@ -70,6 +70,8 @@ pub struct Figures {
     /// The cache's pages: all, and those a running sequence holds (set by the scheduler each round; 0 where the engine has no paged cache).
     pub kv_pages: AtomicU64,
     pub kv_pages_held: AtomicU64,
+    /// The host tier of KV pages (src/kv_host.rs): its limit, what it holds and what it has done, set by the scheduler each round; why it is off where it was asked for.
+    pub kv_host: crate::kv_host::Gauges,
     /// The prompt tokens of the requests an engine with no scheduler ran (the scheduler counts its own, the context's `sched`).
     prompt_tokens: AtomicU64,
     /// The served model's name, which its sequences' spans carry (`otel::record`): set where its server starts.
@@ -94,6 +96,7 @@ impl Figures {
             refused: Mutex::new(BTreeMap::new()),
             kv_pages: AtomicU64::new(0),
             kv_pages_held: AtomicU64::new(0),
+            kv_host: crate::kv_host::Gauges::new(),
             prompt_tokens: AtomicU64::new(0),
             model: std::sync::OnceLock::new(),
         }
@@ -464,6 +467,23 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         family(&mut o, "glyd_kv_cache_pages", "gauge", "Pages of the KV cache.", &one(pages));
         family(&mut o, "glyd_kv_cache_pages_used", "gauge", "Pages of the KV cache that running sequences hold.", &one(held));
         family(&mut o, "glyd_kv_cache_usage_ratio", "gauge", "Used pages of the KV cache over all of them (0 to 1).", &one(held as f64 / pages as f64));
+    }
+    // (the host tier of KV pages, where it is on: src/kv_host.rs)
+    let h = &f.kv_host;
+    let limit = h.limit.load(Relaxed);
+    if limit > 0 {
+        family(&mut o, "glyd_kv_host_limit_bytes", "gauge", "The most bytes the host tier of KV pages holds.", &one(limit));
+        family(&mut o, "glyd_kv_host_bytes", "gauge", "Bytes of KV blocks the host tier holds now.", &one(h.held.load(Relaxed)));
+        family(&mut o, "glyd_kv_host_blocks", "gauge", "KV blocks the host tier holds now.", &one(h.blocks.load(Relaxed)));
+        family(&mut o, "glyd_kv_host_blocks_stored_total", "counter", "KV blocks that left the GPU and were kept on the host.", &one(h.stored.load(Relaxed)));
+        family(
+            &mut o,
+            "glyd_kv_host_blocks_returned_total",
+            "counter",
+            "KV blocks copied back from the host for a prompt that begins with them.",
+            &one(h.returned.load(Relaxed)),
+        );
+        family(&mut o, "glyd_kv_host_evictions_total", "counter", "KV blocks the host tier let go for room.", &one(h.evicted.load(Relaxed)));
     }
     if let Some((sent, dropped)) = crate::otel::counts() {
         family(&mut o, "glyd_trace_spans_exported_total", "counter", "Spans sent to the OTLP collector.", &one(sent));

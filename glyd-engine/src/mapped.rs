@@ -14,12 +14,6 @@ extern "C" {
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
 }
 
-// (macOS has no posix_fadvise)
-#[cfg(target_os = "linux")]
-extern "C" {
-    fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32;
-}
-
 #[cfg(unix)]
 const PROT_READ: i32 = 1;
 #[cfg(unix)]
@@ -34,6 +28,8 @@ pub struct Mapping {
     pub ptr: *mut c_void,
     pub len: usize,
     pinned: Option<crate::dev::Pinned>,
+    // the ranges `lock_range` locked in RAM (offset, bytes), unlocked and taken off the load's count when the mapping goes
+    locked: std::sync::Mutex<Vec<(usize, usize)>>,
 }
 
 // SAFETY: the mapping is read-only and lives until dropped; the pointer is only read through.
@@ -56,13 +52,13 @@ impl Mapping {
         }
         #[cfg(windows)]
         let ptr = crate::os::win::map_read(&f).map_err(|e| Error(format!("{}: cannot be mapped: {e}", path.display())))?;
-        Ok(Mapping { ptr, len, pinned: None })
+        Ok(Mapping { ptr, len, pinned: None, locked: Default::default() })
     }
 
     /// `len` bytes of pinned host memory (cuMemHostAlloc, the context current), to be filled by the caller.
     pub fn pinned(len: usize) -> Result<Mapping> {
         let p = crate::dev::Pinned::new(len)?;
-        Ok(Mapping { ptr: p.ptr, len, pinned: Some(p) })
+        Ok(Mapping { ptr: p.ptr, len, pinned: Some(p), locked: Default::default() })
     }
 
     /// Whether the bytes are pinned host memory.
@@ -70,15 +66,32 @@ impl Mapping {
         self.pinned.is_some()
     }
 
+    /// `len` bytes from `offset` (`what` they hold, for a warning) locked in RAM where the load mode locks the host tier (src/load_mode.rs `lock_host`): whether
+    /// they are. Pinned bytes are the driver's, locked already; a range the mode does not lock, or the system's limit does not hold, is left as it was (the
+    /// warning says why), and the mapping reads the same either way.
+    pub fn lock_range(&self, offset: usize, len: usize, what: &str) -> bool {
+        if self.pinned.is_some() {
+            return true;
+        }
+        let len = len.min(self.len.saturating_sub(offset));
+        // SAFETY: a range inside the mapping, which lives as long as `self` (the lock is taken off in `drop`, before the mapping goes).
+        let locked = len > 0 && unsafe { crate::load_mode::lock_host((self.ptr as *const u8).add(offset), len, what) };
+        if locked {
+            self.locked.lock().unwrap_or_else(|e| e.into_inner()).push((offset, len));
+        }
+        locked
+    }
+
+    /// The bytes of the mapping `lock_range` has locked.
+    pub fn locked_bytes(&self) -> usize {
+        self.locked.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|r| r.1).sum()
+    }
+
     /// The system told it need not keep `path`'s pages in its cache (posix_fadvise DONTNEED): a file whose bytes were copied elsewhere is not held twice.
     pub fn drop_cache(path: &Path) {
         // (Windows and macOS: no such advice; the system gives the pages back under pressure)
-        #[cfg(not(target_os = "linux"))]
-        let _ = path;
-        #[cfg(target_os = "linux")]
         if let Ok(f) = std::fs::File::open(path) {
-            // SAFETY: an advice about a file we hold open; it changes no byte.
-            unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, 4) };
+            crate::os::drop_cached(&f, 0, 0);
         }
     }
 
@@ -143,6 +156,10 @@ impl Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
+        for (offset, len) in std::mem::take(self.locked.get_mut().unwrap_or_else(|e| e.into_inner())) {
+            // SAFETY: a range `lock_range` locked inside the mapping, which is still mapped here.
+            unsafe { crate::load_mode::unlock_host((self.ptr as *const u8).add(offset), len) };
+        }
         if self.pinned.is_none() {
             // SAFETY: mapped by `open`, unmapped once.
             #[cfg(unix)]

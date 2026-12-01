@@ -1419,6 +1419,17 @@ pub fn swap_area(cache: u64, host: Option<u64>) -> u64 {
     let share = (cache as f64 * SWAP_SHARE) as u64;
     host.map_or(share, |h| share.min(h.saturating_sub(HOST_MARGIN)))
 }
+
+/// What the host tier of KV pages holds where `--kv-host-memory` does not say (#569; llama.cpp's prompt cache in RAM holds 8 GiB by default).
+pub const KV_HOST_DEFAULT: u64 = 8 << 30;
+
+/// The bytes of the computer's memory the host tier of KV pages may hold (src/kv_host.rs, #569): what `asked` says (`--kv-host-memory`), else `KV_HOST_DEFAULT`, and
+/// no more than the computer has free less HOST_MARGIN and the swap area's bytes (`swap`). `host` is the free memory read after the expert store's host tier was
+/// pinned (src/offload.rs `host_memory`), so the tier is counted against the same budget as the experts. None: the computer does not say, and the ask alone bounds it.
+pub fn kv_host_tier(asked: Option<u64>, host: Option<u64>, swap: u64) -> u64 {
+    let want = asked.unwrap_or(KV_HOST_DEFAULT);
+    host.map_or(want, |h| want.min(h.saturating_sub(HOST_MARGIN).saturating_sub(swap)))
+}
 /// GPU memory kept for a Gemma 4 draft model (an "-assistant" model at six bits, about 0.36 GiB for 31B, and its buffers).
 pub const GEMMA_DRAFT_BYTES: u64 = 640 << 20;
 /// A Gemma 4 prompt's chunk (rows a pass reads at once; a drafted round's k + 1 rows fit in it).
@@ -1768,6 +1779,26 @@ impl LoadPlan {
 
     pub fn disk_bytes(&self) -> u64 {
         self.experts.map_or(0, |c| c.disk_bytes())
+    }
+
+    /// The weights the plan keeps in the computer's memory (#577's host tier): the experts there and the dense layers there (pinned), and the tables read by
+    /// rows on the host (mapped).
+    pub fn host_tier(&self) -> u64 {
+        let (dense, tables) = self.spread.as_ref().map_or((0, 0), |s| (s.dense_bytes, s.tables));
+        self.ram_bytes() + dense + tables
+    }
+
+    /// What a load leaves in the computer's memory under a load mode's choice (#577): the host tier's pinned bytes, page-locked by the driver whatever the
+    /// mode; its mapped tables, locked where the mode locks; and the page cache: the GPU's weights as read where they are not read past it, and the tables
+    /// where they are not locked.
+    pub fn host_load(&self, choice: crate::load_mode::Choice) -> crate::load_mode::HostLoad {
+        let tables = self.spread.as_ref().map_or(0, |s| s.tables);
+        let pinned = self.host_tier() - tables;
+        let locked = pinned + if choice.lock { tables } else { 0 };
+        // (the weights read for the GPU: all but the host tier's and the disk tier's, which the experts' reads take past the cache in every mode)
+        let for_gpu = self.weights.saturating_sub(self.host_tier()).saturating_sub(self.disk_bytes());
+        let page_cache = if choice.uncached { 0 } else { for_gpu } + if choice.lock { 0 } else { tables };
+        crate::load_mode::HostLoad { choice, pinned, lockable: tables, locked, page_cache }
     }
 
     /// The plan as `fit --json` prints it (`glyd-plan/1`): the same numbers the terminal's text has.
@@ -2840,11 +2871,14 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
 }
 
 fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
+    let mode = crate::load_mode::of(a)?;
     let f = planned(a)?;
     let (model, p) = (f.model.as_str(), &f.plan);
     // each level's quality against the lossless level, as its card says (R14: src/quality.rs)
     let shown: Vec<&str> = p.options.iter().map(|o| o.level).collect();
     let (quality_text, quality_json) = crate::quality::fit_block(model, &shown);
+    // (what the load leaves in the computer's memory by the load mode, #577: locked, pinned, in the page cache)
+    let load = p.chosen.as_ref().and_then(|c| c.load.as_ref()).map(|lp| lp.host_load(crate::load_mode::choose(mode, lp.host_tier())));
     if a.has("json") {
         let mut v: serde_json::Value = match &p.chosen {
             Some(c) => serde_json::from_str(&c.json(model, &f.machine)).unwrap_or_default(),
@@ -2853,9 +2887,15 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
         v["degrade"] = f.ladder.as_ref().map_or(serde_json::Value::Null, Ladder::json);
         v["positions"] = serde_json::json!(f.positions);
         v["quality"] = quality_json;
+        // (this computer's limit of locked memory; none for another machine's plan)
+        let limit = (!a.has("machine")).then(crate::os::lock_limit);
+        v["load"] = load.map_or(serde_json::Value::Null, |l| l.json(limit.as_ref()));
         println!("{v}");
     } else {
         print!("{}", text(model, &f.shape, &f.machine, p));
+        if let Some(l) = &load {
+            println!("Load mode {}: {}.", mode.name(), l.text());
+        }
         if let Some(l) = &f.ladder {
             print!("{}", l.report());
         }
@@ -7463,6 +7503,11 @@ mod tests {
         assert_eq!(swap_area(8 * gib, Some(12 * gib)), 6 * gib);
         assert_eq!(swap_area(4 * gib, Some(5 * gib)), 0);
         assert_eq!(swap_area(3 * gib, None), 6 * gib);
+        // #569: the host tier of KV pages: what is asked, else 8 GiB, within what is free less the margin and the swap area (the experts' share spent already)
+        assert_eq!(kv_host_tier(None, Some(64 * gib), 8 * gib), KV_HOST_DEFAULT);
+        assert_eq!(kv_host_tier(Some(40 * gib), Some(64 * gib), 8 * gib), 40 * gib);
+        assert_eq!(kv_host_tier(Some(60 * gib), Some(64 * gib), 8 * gib), 50 * gib, "64 free, 6 kept, 8 for the swap area");
+        assert_eq!((kv_host_tier(Some(0), Some(64 * gib), 0), kv_host_tier(None, Some(5 * gib), 0), kv_host_tier(Some(gib), None, 0)), (0, 0, gib));
     }
 
     /// The plain dense kind, large: hidden 5,120, 64 layers of 64 query heads over 8 KV heads of 128, MLP 25,600, a vocabulary of 151,936 (the kind's
@@ -7808,6 +7853,47 @@ mod tests {
             experts: None,
             spread: None,
         }
+    }
+
+    /// #577: the plan counts what each load mode leaves in the computer's memory: the host tier's pinned experts and dense layers are locked in every mode, the
+    /// mapped tables only under lock; the GPU's weights stay in the page cache unless they are read past it (direct, and auto where the plan has a host tier).
+    #[test]
+    fn the_plan_counts_locked_bytes_and_the_page_cache_by_load_mode() {
+        use crate::load_mode::{choose, Mode};
+        let mut p = one_gpu_plan(Kind::Dynamic, "penguin");
+        p.weights = 100 << 30;
+        p.spread = Some(Spread {
+            cuts: vec![],
+            devices: vec![0],
+            across: false,
+            coded: false,
+            twelve: false,
+            places: vec![8],
+            experts_per_layer: 64,
+            host_bytes: 60 << 30,
+            host_per_stage: vec![60 << 30],
+            gpu_bytes: 40 << 30,
+            dense: 2,
+            dense_bytes: 4 << 30,
+            tables: 6 << 30,
+        });
+        assert_eq!(p.host_tier(), 70 << 30);
+        let at = |m| {
+            let l = p.host_load(choose(m, p.host_tier()));
+            (l.pinned >> 30, l.locked >> 30, l.page_cache >> 30)
+        };
+        // (the GPU's weights as read: 100 GiB less the 70 of the host tier)
+        assert_eq!(at(Mode::Mmap), (64, 64, 36));
+        assert_eq!(at(Mode::Lock), (64, 70, 30));
+        assert_eq!(at(Mode::Direct), (64, 64, 6));
+        assert_eq!(at(Mode::Auto), at(Mode::Direct), "auto reads past the cache where the plan has a host tier");
+        // a model wholly on the GPU: auto keeps the page cache (a reload reads from memory), and nothing is locked
+        let mut gpu = one_gpu_plan(Kind::Qwen3, "linnet");
+        gpu.weights = 8 << 30;
+        let l = gpu.host_load(choose(Mode::Auto, gpu.host_tier()));
+        assert_eq!((l.pinned, l.locked, l.page_cache, l.choice.uncached), (0, 0, 8 << 30, false));
+        assert!(l.text().contains("read through the page cache") && l.text().contains("8.0 GiB left in the page cache"), "{}", l.text());
+        assert_eq!(l.json(None)["page_cache_bytes"].as_u64(), Some(8 << 30));
     }
 
     /// A recorded header's compact table of tensors (tests/fixtures/headers).

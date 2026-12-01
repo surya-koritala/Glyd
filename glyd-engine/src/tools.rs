@@ -312,6 +312,128 @@ impl Row {
     }
 }
 
+/// The marks of a row that are special tokens of the model's tokenizer (a family whose tokenizer has `<tool_call>` or `</think>` as one), matched by their ids as vLLM's
+/// token-id terminals are: a mark is the token the model writes, not the same characters written as text, and it is read whether or not the reply's text leaves out the
+/// special tokens. A call's grammar writes such a mark as its token (constrain.rs, `<[id]>`), the sampler finds it by its id (`constrain::Calls`), and the reader reads it
+/// as a character of its own that no text has (`hide`: one of Unicode's noncharacters, U+FDD0 on), which a client is sent as the mark's name (`show`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Marks {
+    /// Each special token the marks name: its name and id, the longest name first.
+    ids: Vec<(String, u32)>,
+}
+
+/// The character the first mark read by its id stands for in the reader's text (`Marks::hide`): Unicode's noncharacters U+FDD0 to U+FDEF are a process's own.
+pub const HIDDEN: u32 = 0xFDD0;
+
+/// How many marks are read by their ids (the noncharacters from `HIDDEN`).
+const HIDDEN_N: usize = 32;
+
+impl Marks {
+    /// The special tokens (`specials`: the tokenizer's, `Tok::special_tokens`) that the row's marks name: its calls' as the model writes them (`Row::markup`) and its
+    /// thinking's.
+    pub fn of(row: &Row, specials: &[(String, u32)]) -> Marks {
+        let mut text = row.markup().marks();
+        if let Some((o, c)) = &row.reasoning {
+            text = format!("{text} {o} {c}");
+        }
+        let mut ids: Vec<(String, u32)> = specials.iter().filter(|(n, _)| n.chars().count() > 1 && text.contains(n.as_str())).cloned().collect();
+        ids.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
+        ids.truncate(HIDDEN_N);
+        Marks { ids }
+    }
+
+    /// The marks' special tokens, each name with its id.
+    pub fn ids(&self) -> &[(String, u32)] {
+        &self.ids
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    fn hidden(i: usize) -> char {
+        char::from_u32(HIDDEN + i as u32).unwrap_or('\u{FFFD}')
+    }
+
+    /// Each mark's token and the character it reads as.
+    pub fn chars(&self) -> Vec<(u32, char)> {
+        self.ids.iter().enumerate().map(|(i, x)| (x.1, Marks::hidden(i))).collect()
+    }
+
+    /// `text` with each mark's name as its character: a row's marks, a forced call's opening and a stop string as the reader takes them.
+    pub fn hide(&self, text: &str) -> String {
+        if self.ids.is_empty() {
+            return text.to_string();
+        }
+        let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+        'next: while let Some(c) = rest.chars().next() {
+            for (i, (n, _)) in self.ids.iter().enumerate() {
+                if let Some(r) = rest.strip_prefix(n.as_str()) {
+                    out.push(Marks::hidden(i));
+                    rest = r;
+                    continue 'next;
+                }
+            }
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+        out
+    }
+
+    /// `text` with each mark's character as the mark's name (`keep`: the reply's text keeps the special tokens), or as nothing: what a client is sent.
+    pub fn show(&self, text: &str, keep: bool) -> String {
+        if self.ids.is_empty() {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            match (c as u32).checked_sub(HIDDEN).and_then(|i| self.ids.get(i as usize)) {
+                Some((n, _)) if keep => out.push_str(n),
+                Some(_) => {}
+                None => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// The row with its marks hidden (`hide`): the row a reply whose marks are their characters is read by.
+    pub fn row(&self, row: &Row) -> Row {
+        if self.ids.is_empty() {
+            return row.clone();
+        }
+        let h = |t: &String| self.hide(t);
+        let typing = |t: &Typing| match t {
+            Typing::Schema { key_end, trim } => Typing::Schema { key_end: h(key_end), trim: *trim },
+            Typing::Flag { attr, end, json, text } => Typing::Flag { attr: h(attr), end: h(end), json: json.clone(), text: text.clone() },
+        };
+        let call = match &row.call {
+            Shape::Json { open, close, name, args } => Shape::Json { open: h(open), close: h(close), name: name.clone(), args: args.clone() },
+            Shape::Tagged(t) => Shape::Tagged(Tagged {
+                open: h(&t.open),
+                close: h(&t.close),
+                func: h(&t.func),
+                name_end: h(&t.name_end),
+                func_end: h(&t.func_end),
+                param: h(&t.param),
+                param_end: h(&t.param_end),
+                typing: typing(&t.typing),
+                one_per_block: t.one_per_block,
+            }),
+            Shape::Pairs { open, close, key, key_end, value, value_end } => {
+                Shape::Pairs { open: h(open), close: h(close), key: h(key), key_end: h(key_end), value: h(value), value_end: h(value_end) }
+            }
+        };
+        Row {
+            reasoning: row.reasoning.as_ref().map(|(o, c)| (h(o), h(c))),
+            call,
+            sep: h(&row.sep),
+            gap: h(&row.gap),
+            raw: row.raw.as_ref().map(|r| Box::new(self.row(r))),
+            ..row.clone()
+        }
+    }
+}
+
 /// The marks of a family's thinking in its reply's own text, by the markup its chat template writes (None: the template has no thinking): `<think>` ... `</think>` (Qwen,
 /// Nemotron, GLM, DeepSeek), Kimi-K3's think channel, Gemma 4's thought channel, and Muse's message to itself, which ends as any of its messages does.
 fn reasoning_of(chat: &Chat, turn: Option<Turn>) -> Option<(String, String)> {

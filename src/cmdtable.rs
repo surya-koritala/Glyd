@@ -155,7 +155,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new(
         "tool-strict",
         "LEVEL",
-        "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict) or all (every call, but where every tool says strict false)",
+        "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false)",
     )
     .model("forced"),
     Flag::new("temperature", "X", "the default sampling temperature of a request that names none").also(&["temp"]).model("the model's generation_config.json, else 1"),
@@ -168,9 +168,16 @@ pub const FLAGS: &[Flag] = &[
     Flag::new(
         "samplers",
         "LIST",
-        "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run)",
+        "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last)",
     )
-    .model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc"),
+    .also(&["sampling-seq", "sampler-seq"])
+    .model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc (the preset glyd)"),
+    Flag::new(
+        "max-logprobs",
+        "N",
+        "the most likeliest tokens a request's log-probabilities may list at a place (top_logprobs, a completion's logprobs, prompt_logprobs; vLLM's flag): past 64 a step reads the model's whole row; -1, the whole vocabulary, is not served",
+    )
+    .model("20"),
     Flag::new(
         "return-tokens-as-token-ids",
         "",
@@ -197,6 +204,18 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30"),
     Flag::new("status-file", "FILE", "a file the start writes its state to: ready, or the reason of a refusal"),
     Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free"),
+    Flag::new(
+        "load-mode",
+        "MODE",
+        "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct",
+    )
+    .model("auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory"),
+    Flag::new(
+        "kv-host-memory",
+        "GIB",
+        "the computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off)",
+    )
+    .model("8 GiB, within what the computer has free after the experts' memory"),
     Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off"),
 ];
 
@@ -207,7 +226,7 @@ pub const CMDS: &[Cmd] = &[
         summary: "chat with a model in the terminal and at one URL",
         detail: "MODEL is a short name (gemma4, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless, the default), kestrel, linnet, wren or hummingbird. \
                  --prompt TEXT answers once and exits. Where the service is running the chat goes through it.",
-        flags: &["context", "users", "devices", "port", "host"],
+        flags: &["context", "users", "devices", "port", "host", "load-mode"],
     },
     Cmd {
         name: "serve",
@@ -236,6 +255,7 @@ pub const CMDS: &[Cmd] = &[
             "presence-penalty",
             "frequency-penalty",
             "samplers",
+            "max-logprobs",
             "return-tokens-as-token-ids",
             "allowed-origins",
             "allowed-hosts",
@@ -245,6 +265,8 @@ pub const CMDS: &[Cmd] = &[
             "drain-timeout",
             "status-file",
             "host-memory",
+            "load-mode",
+            "kv-host-memory",
             "yes",
         ],
     },
@@ -304,6 +326,8 @@ pub const CMDS: &[Cmd] = &[
             "max-loaded",
             "context",
             "users",
+            "load-mode",
+            "kv-host-memory",
             "config",
             "chat-template",
             "chat-template-kwargs",
@@ -319,6 +343,7 @@ pub const CMDS: &[Cmd] = &[
             "presence-penalty",
             "frequency-penalty",
             "samplers",
+            "max-logprobs",
             "return-tokens-as-token-ids",
             "allowed-origins",
             "allowed-hosts",
@@ -350,7 +375,7 @@ pub const CMDS: &[Cmd] = &[
         args: "MODEL[:LEVEL]",
         summary: "what a run would do on this computer, before anything is downloaded",
         detail: "The level, where the weights go, the context and the predicted tokens a second. --machine plans for another computer.",
-        flags: &["context", "users", "devices", "machine", "json"],
+        flags: &["context", "users", "devices", "machine", "load-mode", "json"],
     },
     Cmd {
         name: "doctor",

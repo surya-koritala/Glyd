@@ -6,7 +6,7 @@
 use crate::chat::{Chat, Message};
 use crate::choice::{Cfg, Choice, Delta, Done, ToolsCfg};
 use crate::conn::Conn;
-use crate::constrain::Spec;
+use crate::constrain::{Hold, Spec};
 use crate::conv::{Gen, Outcome, Request, Talk};
 use crate::ffi::{err, Error, Result};
 use crate::sampler::{fresh_seed, Dry, Lp, Params};
@@ -622,8 +622,8 @@ pub struct Operator {
     pub tool_strict: Strict,
 }
 
-/// How strictly the server holds tool calls to their tools' schemas with a grammar (`--tool-strict`; vLLM's strict levels). A request's own `strict` (on a tool's
-/// function, OpenAI's field) is honoured within it.
+/// How strictly the server holds tool calls to their tools' schemas with a grammar (`--tool-strict`; vLLM's strict levels, docs/serve-api.md says how they map). A
+/// request's own `strict` (on a tool's function, OpenAI's field) is honoured within it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Strict {
     /// No call is held: a forced call is opened by the prompt alone.
@@ -631,18 +631,35 @@ pub enum Strict {
     /// A forced call (`tool_choice` required or a function) is held; a call the model makes of its own accord is held where a tool of the request says `strict: true`.
     #[default]
     Forced,
+    /// A forced call is held as at `Forced`; every other call is held to its envelope (vLLM's `function`): the call's markup and a function of the request, its
+    /// arguments free but a tool's that says `strict: true`, which follow its schema.
+    Function,
     /// Every call is held, forced or not, but where every tool of the request says `strict: false` (its own calls are then free).
     All,
 }
 
 impl Strict {
-    pub const NAMES: [&'static str; 3] = ["off", "forced", "all"];
+    pub const NAMES: [&'static str; 4] = ["off", "forced", "function", "all"];
 
     pub fn of(s: &str) -> Option<Strict> {
         match s.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Strict::Off),
             "forced" => Some(Strict::Forced),
+            "function" => Some(Strict::Function),
             "all" => Some(Strict::All),
+            _ => None,
+        }
+    }
+
+    /// Why one of vLLM's other levels is not read as a level of Glyd's (they hold some calls otherwise), and the nearest: None for a name that is not vLLM's.
+    pub fn not_vllm(s: &str) -> Option<&'static str> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(
+                "vLLM's auto is not read as forced, the nearest: vLLM holds a forced call's arguments to the schema only where the tool says strict, Glyd's forced holds them always",
+            ),
+            "parameter" => Some(
+                "vLLM's parameter is not read as all, the nearest: vLLM holds every call's arguments to the schema even where every tool says strict false, Glyd's all frees those calls",
+            ),
             _ => None,
         }
     }
@@ -651,15 +668,22 @@ impl Strict {
         Strict::NAMES[self as usize]
     }
 
-    /// Whether a forced call of a request with `tools` is held, and whether the calls the model makes of its own accord are.
+    /// Whether a forced call of a request with `tools` is held, and whether the calls the model makes of its own accord are (to their envelope alone at `Function`:
+    /// `envelope`).
     fn holds(self, tools: &Tools) -> (bool, bool) {
         let says = |b: bool| tools.list.iter().filter_map(|t| t.get("function").and_then(|f| f.get("strict")).and_then(Value::as_bool)).any(|x| x == b);
         let all_false = tools.list.iter().all(|t| t.get("function").and_then(|f| f.get("strict")).and_then(Value::as_bool) == Some(false));
         match self {
             Strict::Off => (false, false),
             Strict::Forced => (true, says(true)),
+            Strict::Function => (true, true),
             Strict::All => (true, !all_false),
         }
+    }
+
+    /// Whether the calls the model makes of its own accord are held to their envelope alone, their arguments free but a strict tool's (`constrain::Hold::free`).
+    fn envelope(self) -> bool {
+        self == Strict::Function
     }
 }
 
@@ -791,7 +815,8 @@ pub const DRY_BREAKERS: [&str; 4] = ["\n", ":", "\"", "*"];
 
 /// The request's later samplers, by llama.cpp's fields (Ollama's options share them): `typical_p`, `top_n_sigma`, `xtc_probability` and `xtc_threshold`, `mirostat`
 /// with `mirostat_tau` and `mirostat_eta`, `repeat_last_n` (-1: all the tokens), DRY's `dry_multiplier` (0: off), `dry_base`, `dry_allowed_length` and
-/// `dry_penalty_last_n` (-1: all; 0: off), and `samplers`, their order. DRY's breakers are made tokens by `with_breakers`. The values are checked by `check_values`.
+/// `dry_penalty_last_n` (-1: all; 0: off), the dynamic temperature's `dynatemp_range` (0: off) and `dynatemp_exponent`, adaptive-p's `adaptive_target` (below 0:
+/// off) and `adaptive_decay`, and `samplers`, their order. DRY's breakers are made tokens by `with_breakers`. The values are checked by `check_values`.
 fn samplers_into(v: &Value, p: &mut Params) {
     for (k, x) in [
         ("typical_p", &mut p.typical_p),
@@ -800,6 +825,10 @@ fn samplers_into(v: &Value, p: &mut Params) {
         ("xtc_threshold", &mut p.xtc_threshold),
         ("mirostat_tau", &mut p.mirostat_tau),
         ("mirostat_eta", &mut p.mirostat_eta),
+        ("dynatemp_range", &mut p.dynatemp_range),
+        ("dynatemp_exponent", &mut p.dynatemp_exponent),
+        ("adaptive_target", &mut p.adaptive_target),
+        ("adaptive_decay", &mut p.adaptive_decay),
     ] {
         if let Some(n) = num(v, k) {
             *x = n as f32;
@@ -991,8 +1020,21 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The OpenAI limit on the likeliest tokens a step's log-probabilities list (vLLM's default `--max-logprobs`).
-const MAX_LOGPROBS: i64 = 20;
+/// The most likeliest tokens a step's log-probabilities may list where the operator sets no other (vLLM's default `--max-logprobs`, OpenAI's limit).
+pub const MAX_LOGPROBS: i64 = 20;
+
+/// The most likeliest tokens a request's log-probabilities may ask for at a place (`top_logprobs`, a completion's `logprobs`, `prompt_logprobs`): `--max-logprobs`.
+static MAX_LP: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(MAX_LOGPROBS);
+
+/// `--max-logprobs` for this process (`MAX_LP`).
+pub fn set_max_logprobs(n: i64) {
+    MAX_LP.store(n, Ordering::Relaxed);
+}
+
+/// The server's cap on the likeliest tokens a place's log-probabilities list.
+pub fn max_logprobs() -> i64 {
+    MAX_LP.load(Ordering::Relaxed)
+}
 
 /// The grammar the reply must follow, compiled: its form (`constraint_spec`), or, where the call is forced (`tool_choice` a function or required) and the model's call format is one the grammars know, the call.
 /// None where the request asks for neither.
@@ -1009,7 +1051,7 @@ fn constraint_of(sh: &Shared, v: &Value, api: &Api) -> std::result::Result<Optio
             ToolChoice::Named(n) => Some(n.as_str()),
             _ => None,
         };
-        crate::constrain::forced_grammar(&t.list, named, row, &opening?).map(Spec::Grammar)
+        crate::constrain::forced_grammar_with(&t.list, named, row, &opening?, Hold { ids: marks(sh).ids(), free: false }).map(Spec::Grammar)
     });
     // (a form the request names is refused where it cannot be held; a forced call is opened by the prompt all the same, and goes without the grammar)
     let call = spec.is_none();
@@ -1038,13 +1080,17 @@ fn calls_of(sh: &Shared, api: &Api) -> Option<Arc<crate::constrain::Calls>> {
     if whole.turn.is_some() && !muse && !kimi {
         return None;
     }
-    // (the markup as the model writes it: Kimi-K3's tags, which its reader passes on as hermes calls)
+    // (the markup as the model writes it: Kimi-K3's tags, which its reader passes on as hermes calls; a mark that is a special token of the model's, its token: `marks`)
     let row = whole.markup();
+    let marks = marks(sh);
+    let ids = marks.ids();
+    let hold = Hold { ids, free: false };
     let (open, close) = (row.call.open(), row.call.close());
+    let envelope = Hold { free: sh.operator.tool_strict.envelope(), ..hold };
     let (lark, started) = match &t.choice {
-        ToolChoice::Auto if auto => (crate::constrain::auto_grammar(&t.list, row)?, false),
-        ToolChoice::Required if muse && forced => (crate::constrain::auto_grammar(&t.list, row)?, false),
-        ToolChoice::Named(n) if muse && forced => (crate::constrain::forced_grammar(&t.list, Some(n), row, &row.forced(&t.choice)?)?, true),
+        ToolChoice::Auto if auto => (crate::constrain::auto_grammar_with(&t.list, row, envelope)?, false),
+        ToolChoice::Required if muse && forced => (crate::constrain::auto_grammar_with(&t.list, row, hold)?, false),
+        ToolChoice::Named(n) if muse && forced => (crate::constrain::forced_grammar_with(&t.list, Some(n), row, &row.forced(&t.choice)?, hold)?, true),
         // (Kimi-K3's forced call: the prompt opens it, to its name or to the tool's: `xtml::forced`)
         ToolChoice::Required | ToolChoice::Named(_) if kimi && forced => {
             let named = match &t.choice {
@@ -1052,19 +1098,30 @@ fn calls_of(sh: &Shared, api: &Api) -> Option<Arc<crate::constrain::Calls>> {
                 _ => None,
             };
             let opening = crate::xtml::forced(false, named);
-            (crate::constrain::forced_grammar(&t.list, named, row, &opening[opening.find(open)?..])?, true)
+            (crate::constrain::forced_grammar_with(&t.list, named, row, &opening[opening.find(open)?..], hold)?, true)
         }
         _ => return None,
     };
     let g = sh.tok.grammars(sh.vocab).ok()?;
-    // (a mark that is a special token of the model's is not text, which the grammar's literals are: such a call goes without the grammar)
-    if g.names_special(&row.marks()) {
-        return None;
-    }
-    let mut calls = g.calls(&lark, open, close).ok()?;
+    let mut calls = g.calls(&lark, open, close, ids).ok()?;
     calls.started = started;
-    calls.think = row.reasoning.as_ref().map(|(o, c)| (o.as_bytes().to_vec(), c.as_bytes().to_vec(), false));
+    calls.think = row.reasoning.as_ref().map(|(o, c)| (calls.mark(o), calls.mark(c), false));
     Some(Arc::new(calls))
+}
+
+/// The marks of the model's calls and thinking that are special tokens of its tokenizer (`tools::Marks`): the grammar writes them as their tokens, the sampler and the
+/// reader find them by their ids.
+pub(crate) fn marks(sh: &Shared) -> tools::Marks {
+    sh.chat.as_ref().map_or_else(tools::Marks::default, |c| tools::Marks::of(c.row(), sh.tok.special_tokens()))
+}
+
+/// The marks the reply's reader finds by their ids: the row's where the server reads the reply as the row has it, none where a family's reader reads its markup
+/// first (Kimi-K3's, Gemma 4's, Muse's: their readers read text).
+fn reader_marks(sh: &Shared) -> tools::Marks {
+    match sh.chat.as_ref() {
+        Some(c) if c.row().turn.is_none() => marks(sh),
+        _ => tools::Marks::default(),
+    }
 }
 
 /// `calls` for a prompt: the reply begins inside its thinking where the prompt ends inside it (with the thinking's own mark: Kimi-K3's think channel too).
@@ -1159,6 +1216,10 @@ fn check_samplers(v: &Value) -> std::result::Result<(), String> {
         ("dry_base", 1.0, f64::MAX, "[1, inf)"),
         ("mirostat_tau", 0.0, f64::MAX, "[0, inf)"),
         ("mirostat_eta", 0.0, f64::MAX, "[0, inf)"),
+        ("dynatemp_range", 0.0, f64::MAX, "[0, inf)"),
+        ("dynatemp_exponent", 0.0, f64::MAX, "[0, inf)"),
+        ("adaptive_target", f64::MIN, 1.0, "(-inf, 1] (below 0: off)"),
+        ("adaptive_decay", 0.0, 0.99, "[0, 0.99]"),
     ] {
         if let Some(x) = float_field(v, k)? {
             if !(x >= lo && x <= hi) || (k == "typical_p" && x == 0.0) {
@@ -1298,7 +1359,7 @@ fn check_values(v: &Value, vocab: usize) -> std::result::Result<(), String> {
 }
 
 /// How many likeliest tokens a request asks each token's log-probabilities to list: a chat's `logprobs: true` with `top_logprobs`, a plain completion's `logprobs: N`, as vLLM reads them (and refuses the rest).
-fn logprobs_asked(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Option<usize>, String> {
+fn logprobs_asked(v: &Value, chat: bool, vocab: usize, cap: i64) -> std::result::Result<Option<usize>, String> {
     let (on, k) = if chat {
         let on = match v.get("logprobs") {
             None | Some(Value::Null) | Some(Value::Bool(false)) => false,
@@ -1325,8 +1386,8 @@ fn logprobs_asked(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Op
     if !on {
         return Ok(None);
     }
-    if k == -1 || k > MAX_LOGPROBS {
-        return Err(format!("Requested sample logprobs of {}, which is greater than max allowed: {MAX_LOGPROBS}", if k == -1 { vocab as i64 } else { k }));
+    if k == -1 || k > cap {
+        return Err(format!("Requested sample logprobs of {}, which is greater than max allowed: {cap}", if k == -1 { vocab as i64 } else { k }));
     }
     Ok(Some(k as usize))
 }
@@ -1355,14 +1416,15 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
         return Err("echo of a chat reply is not supported by this engine yet".to_string());
     }
     let hide_reasoning = v.get("include_reasoning").and_then(Value::as_bool) == Some(false);
-    let logprobs = logprobs_asked(v, chat, vocab)?;
+    let cap = max_logprobs();
+    let logprobs = logprobs_asked(v, chat, vocab, cap)?;
     // (the prompt's log-probabilities: vLLM's field, or a plain completion's echo with logprobs, which lists the prompt's tokens first; a reply in pieces gives
     // them in none of its chunks yet, so a streamed one is refused)
     let echo = !chat && v.get("echo").and_then(Value::as_bool) == Some(true);
     let prompt_logprobs = match int_field(v, "prompt_logprobs")? {
         None => logprobs.filter(|_| echo),
-        Some(k) if k == -1 || k > MAX_LOGPROBS => {
-            return Err(format!("Requested prompt logprobs of {}, which is greater than max allowed: {MAX_LOGPROBS}", if k == -1 { vocab as i64 } else { k }))
+        Some(k) if k == -1 || k > cap => {
+            return Err(format!("Requested prompt logprobs of {}, which is greater than max allowed: {cap}", if k == -1 { vocab as i64 } else { k }))
         }
         Some(k) if k < 0 => return Err("`prompt_logprobs` must be a positive value or -1.".to_string()),
         Some(k) => Some(k as usize),
@@ -1822,6 +1884,8 @@ struct Started {
     truncated: Option<overflow::Truncated>,
     /// What the reply needs to go on past the context's end, where the request asks for that (the chat form's `shift`, Ollama's) and it can be shifted.
     again: Option<overflow::Again>,
+    /// The context the request is held to (`window_of`).
+    window: usize,
 }
 
 /// What a request is refused with: the status and the words.
@@ -1834,10 +1898,25 @@ struct Prepared {
     api: Api,
     /// What was dropped from the prompt to fit, where the request asked for that (`overflow::fitted`).
     truncated: Option<overflow::Truncated>,
+    /// The context the request is held to (`window_of`).
+    window: usize,
 }
 
 fn prepare(sh: &Shared, o: &Value) -> std::result::Result<Prepared, Refused> {
     prepare_as(sh, o, true)
+}
+
+/// Ollama's `num_ctx` of a request (its `options`' field, which the Ollama API passes on as `num_ctx`), where it names one above 0 (0: the server's, as Ollama's
+/// default; below 4 is 4, as Ollama holds it).
+pub(crate) fn num_ctx_of(o: &Value) -> Option<usize> {
+    o.get("num_ctx").and_then(Value::as_i64).filter(|&n| n > 0).map(|n| (n as usize).max(4))
+}
+
+/// The context a request is held to: the server's, or the request's own `num_ctx` where that is less (its prompt fits it or is cut to it as the request asks, and
+/// its reply ends where it does). A `num_ctx` past the server's is the server's: the model is not loaded again for a request (Ollama loads it again with that
+/// context), and the Ollama API's reply says what it asked and what it had.
+fn window_of(sh: &Shared, o: &Value) -> usize {
+    num_ctx_of(o).map_or(sh.window, |n| n.min(sh.window))
 }
 
 /// `prepare` for a chat (messages) or, where `chat` is false, a plain prompt (`prompt`, and `suffix` for a fill in the middle).
@@ -1847,7 +1926,8 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
     if let Some(why) = unsupported(o).or_else(not_here).or_else(|| invalid(o, chat, sh.vocab)) {
         return Err(bad(why));
     }
-    let mut r = request_with(o, sh.window, &sh.defaults, &sh.operator);
+    let window = window_of(sh, o);
+    let mut r = request_with(o, window, &sh.defaults, &sh.operator);
     r.params.logit_bias = logit_bias_of(o, sh.vocab).unwrap_or_default();
     with_breakers(sh, o, &mut r.params);
     let api = api_of(o, chat, sh.vocab).map_err(bad)?;
@@ -1857,16 +1937,23 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
         return Err(bad("n must be 1: this API makes one choice".to_string()));
     }
     let prompts = prompts_of(sh, o, chat, &api, &r).map_err(|e| bad(e.to_string()))?;
-    let (mut prompts, truncated) = overflow::fitted(sh, o, chat, &api, &r, prompts).map_err(|e| bad(e.to_string()))?;
+    let (mut prompts, truncated) = overflow::fitted(sh, o, chat, &api, &r, prompts, window).map_err(|e| bad(e.to_string()))?;
     let pr = prompts.remove(0);
-    if pr.ids.len() + 1 > sh.window {
+    if pr.ids.len() + 1 > window && window < sh.window {
+        return Err(bad(format!(
+            "This prompt has {} tokens, longer than the request's context of {window} tokens (num_ctx; the server's is {}): maximum context length",
+            pr.ids.len(),
+            sh.window
+        )));
+    }
+    if pr.ids.len() + 1 > window {
         return Err(bad(format!(
             "This prompt has {} tokens, longer than the model's context of {} tokens: maximum context length (a longer one: --context N)",
             pr.ids.len(),
             sh.window
         )));
     }
-    Ok(Prepared { pr, r, api, truncated })
+    Ok(Prepared { pr, r, api, truncated, window })
 }
 
 fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
@@ -1875,7 +1962,7 @@ fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) ->
 
 /// `start_chat` for a chat or, where `chat` is false, a plain prompt.
 fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
-    let Prepared { pr, r, api, truncated } = prepare_as(sh, o, chat)?;
+    let Prepared { pr, r, api, truncated, window } = prepare_as(sh, o, chat)?;
     let reading = api.tools.as_ref().filter(|t| t.choice != ToolChoice::None);
     let tools_cfg = reading.map(|t| ToolsCfg {
         choice: t.choice.clone(),
@@ -1899,10 +1986,11 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         lead: if reading.is_none() { pr.prefix.clone() } else { String::new() },
         reader: reader_kind,
         marks: sh.chat.as_ref().map(|c| c.row().split_marks()),
+        by_id: reader_marks(sh),
     };
     let reply = Reply {
         params: Params { thinking: thinking_of(sh, chat, &pr, &r), calls: calls_for(&r.params.calls, &pr), ..r.params.clone() },
-        max_new: r.max_new.min(sh.window - pr.ids.len()).max(1),
+        max_new: r.max_new.min(window - pr.ids.len()).max(1),
         ignore_eos: r.ignore_eos,
         logprobs: None,
         stop_ids: r.stop_ids.clone(),
@@ -1920,13 +2008,13 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
             .flatten()
             .or_else(|| int_field(o, "max_tokens").ok().flatten())
             .filter(|&n| n > 0)
-            .map_or(10 * sh.window, |n| n as usize),
+            .map_or(10 * window, |n| n as usize),
         scope: (salt, pin_of(o)),
         keep: if chat { overflow::kept_head(sh, o, &r, &pr.ids) } else { 0 },
         tell: salt != 0 || sh.rt.tell_cached.load(Ordering::Relaxed),
     });
-    let h = (Remote { tx: tx.clone(), window: sh.window }).start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(o))).map_err(|e| (500, e.to_string()))?;
-    Ok(Started { h: told(sh, salt, h), cfg, prompt_tokens: pr.ids.len(), api, truncated, again })
+    let h = (Remote { tx: tx.clone(), window }).start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(o))).map_err(|e| (500, e.to_string()))?;
+    Ok(Started { h: told(sh, salt, h), cfg, prompt_tokens: pr.ids.len(), api, truncated, again, window })
 }
 
 /// One completions request on `s`: chat (messages) or plain (a prompt); or, at /v1/glyd/tokenize (`counts`), its prompt's tokens alone, counted and, where asked for, listed (a chat's where it has
@@ -1984,7 +2072,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         return respond_with(s, 200, "application/json", &req.cors, body.as_bytes());
     }
     // (a prompt too long for the context is cut where the request asks for it: else it is refused below)
-    let (prompts, truncated) = match overflow::fitted(sh, &v, chat, &api, &r, prompts) {
+    let (prompts, truncated) = match overflow::fitted(sh, &v, chat, &api, &r, prompts, sh.window) {
         Ok(x) => x,
         Err(e) => return bad(s, &e.to_string()),
     };
@@ -2076,6 +2164,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 lead,
                 reader: reader_kind,
                 marks: sh.chat.as_ref().map(|c| c.row().split_marks()),
+                by_id: reader_marks(sh),
             };
             for i in 0..api.n {
                 let idx = pi * api.n + i;
@@ -2405,6 +2494,10 @@ const DONE: &[&str] = &[
     "dry_allowed_length",
     "dry_penalty_last_n",
     "dry_sequence_breakers",
+    "dynatemp_range",
+    "dynatemp_exponent",
+    "adaptive_target",
+    "adaptive_decay",
     "samplers",
     "stop_token_ids",
     "include_stop_str_in_output",
@@ -2915,7 +3008,10 @@ pub const API: &str = "glyd-serve/1";
 /// default budget of a reply's thinking (`defaults.reasoning_budget`). 4: the order the samplers run in (`defaults.samplers`). 5: whose row reads the tool calls
 /// (`tool_calls.row`: the table's or one derived from the template), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`).
 /// 6: whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` taken (#576).
-pub const INFO_VERSION: usize = 6;
+/// 7: how the weights were read and held (`load`: the load mode, its choice, the bytes locked in RAM and pinned, the system's limit of locked memory; #577).
+/// 8: the marks of the calls and the thinking that are special tokens, found by their ids (`tool_calls.by_id`), and the cap on a place's log-probabilities
+/// (`defaults.max_logprobs`).
+pub const INFO_VERSION: usize = 8;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -2978,10 +3074,10 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
         ])
     });
     let reader = sh.chat.as_ref().and_then(call_reader);
-    // (the rows the grammars know hold a forced call's arguments to the tool's schema, Muse's by the calls' grammar; Kimi-K3's and Gemma 4's are opened by the prompt alone, and
-    // every family's where the strict level is off: `constraint_of`, `calls_of`)
-    // (Kimi-K3's tags, where its tokenizer has them as special tokens, are not text for the grammar: its forced calls are then opened by the prompt alone)
-    let text = |c: &Chat| c.row().raw.is_none() || sh.tok.grammars(sh.vocab).is_ok_and(|g| !g.names_special(&c.row().markup().marks()));
+    // (the rows the grammars know hold a forced call's arguments to the tool's schema, Muse's by the calls' grammar, a mark that is a special token as its token; Gemma 4's
+    // are opened by the prompt alone, and every family's where the strict level is off: `constraint_of`, `calls_of`)
+    // (Kimi-K3's forced calls are held by the grammar of its tags, where the tokenizer makes a grammar at all: else they are opened by the prompt alone)
+    let text = |c: &Chat| c.row().raw.is_none() || sh.tok.grammars(sh.vocab).is_ok();
     let held = |c: &Chat| sh.operator.tool_strict != Strict::Off && matches!(c.row().turn, None | Some(tools::Turn::Muse | tools::Turn::Kimi)) && text(c);
     let forced = sh.chat.as_ref().filter(|c| call_reader(c).is_some()).map(|c| if held(c) { "grammar" } else { "prompt" });
     let d = &sh.defaults;
@@ -3013,6 +3109,8 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                 ("reasoning_budget", sh.operator.reasoning_budget.map_or(Value::Null, |b| Value::from(b as u64))),
                 // (log-probabilities name their tokens `token_id:N` where a request does not say: `--return-tokens-as-token-ids`)
                 ("return_tokens_as_token_ids", Value::Bool(TOKEN_IDS.load(Ordering::Relaxed))),
+                // (the most likeliest tokens a place's log-probabilities may list: `--max-logprobs`)
+                ("max_logprobs", Value::from(max_logprobs() as u64)),
             ]),
         ),
         (
@@ -3031,6 +3129,12 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                 ("refused", sh.chat.as_ref().filter(|c| c.mentions("tools")).and_then(|c| c.tools_refused()).map_or(Value::Null, Value::from)),
                 // (the server's strict level: what its grammars hold, `Strict`)
                 ("strict", Value::from(sh.operator.tool_strict.name())),
+                // (the marks of the calls and the thinking that are special tokens of the model's, found by their ids: `tools::Marks`)
+                ("by_id", {
+                    let mut ids = marks(sh).ids().to_vec();
+                    ids.sort_by_key(|x| x.1);
+                    names(ids.iter().map(|x| x.0.as_str()))
+                }),
             ]),
         ),
         ("reply_forms", names(REPLY_FORMS.into_iter())),
@@ -3283,6 +3387,8 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("not_counted", names(["the CUDA context and the kernels' code", "cuBLAS's own workspace", "the computer's memory"].into_iter())),
         ]),
     ));
+    // (how the weights were read and held: the load mode and what it did, the computer's side of the memory; src/load_mode.rs)
+    o.push(("load", json::parse(&crate::load_mode::report().to_string()).unwrap_or(Value::Null)));
     json::to_compact(&obj(o))
 }
 
@@ -3649,7 +3755,7 @@ pub(crate) mod tests {
         assert_eq!(status(&get(on, "/v1/glyd/kv/events", None)), 401);
         let v = body(&get(on, "/v1/glyd/kv/events?after=0", Some("k")));
         assert_eq!((f64_of(at(&v, &["next"])), at(&v, &["batches", "0", "events", "0", "type"]).as_str()), (1.0, Some("cleared")));
-        rt.kv_events.as_ref().unwrap().push(vec![crate::kv_events::Event::Removed { blocks: vec![5] }]);
+        rt.kv_events.as_ref().unwrap().push(vec![crate::kv_events::Event::Removed { blocks: vec![5], medium: crate::kv_events::Medium::Gpu }]);
         let v = body(&get(on, "/v1/glyd/kv/events?after=1&wait=1", Some("k")));
         assert_eq!((f64_of(at(&v, &["next"])), f64_of(at(&v, &["batches", "0", "seq"])), at(&v, &["gap"]).as_bool()), (2.0, 2.0, Some(false)));
     }
@@ -3902,6 +4008,17 @@ pub(crate) mod tests {
             request_of(&json::parse(r#"{"dry_multiplier":0.8,"dry_penalty_last_n":0,"repeat_last_n":-1,"samplers":"kt"}"#).unwrap(), 4096, &Params::default())
                 .params;
         assert_eq!((p.dry, p.repeat_last_n, p.order), (None, None, vec![Stage::TopK, Stage::Temperature]));
+        // (the dynamic temperature and adaptive-p by llama.cpp's fields; llama.cpp's default order by its letters and by the preset's name)
+        let p = request_of(
+            &json::parse(r#"{"dynatemp_range":0.5,"dynatemp_exponent":2,"adaptive_target":0.3,"adaptive_decay":0.5,"samplers":"edskypmxta"}"#).unwrap(),
+            4096,
+            &Params::default(),
+        )
+        .params;
+        assert_eq!((p.dynatemp_range, p.dynatemp_exponent, p.adaptive_target, p.adaptive_decay), (0.5, 2.0, 0.3, 0.5));
+        assert_eq!(p.order, [&crate::sampler::LLAMA_CPP_ORDER[..], &[Stage::AdaptiveP]].concat());
+        let p = request_of(&json::parse(r#"{"samplers":["llama.cpp"]}"#).unwrap(), 4096, &Params::default()).params;
+        assert_eq!(p.order, crate::sampler::LLAMA_CPP_ORDER);
         let p = request_of(&json::parse("{}").unwrap(), 4096, &Params { temperature: 1.0, ..Params::default() }).params;
         assert!(p.dry.is_none() && p.order == DEFAULT_ORDER && p.host_reason().is_none());
         for (field, said) in [
@@ -3911,6 +4028,8 @@ pub(crate) mod tests {
             (r#""repeat_last_n":-2"#, "repeat_last_n must be -1 (all the tokens), 0 (off) or more, got -2."),
             (r#""dry_sequence_breakers":"\n""#, "`dry_sequence_breakers` must be a list of strings."),
             (r#""samplers":["top_k","bogus"]"#, "samplers: \"bogus\" is not a sampler"),
+            (r#""adaptive_decay":1"#, "adaptive_decay must be in [0, 0.99], got 1."),
+            (r#""dynatemp_range":-1"#, "dynatemp_range must be in [0, inf), got -1."),
         ] {
             let why = invalid(&json::parse(&format!("{{{field}}}")).unwrap(), true, 100).unwrap_or_default();
             assert!(why.contains(said), "{field}: {why}");
@@ -4115,6 +4234,22 @@ pub(crate) mod tests {
                 assert!(st == 400 && body.contains(want), "{extra}: {st} {body}");
             }
         }
+    }
+
+    /// `--max-logprobs`: the cap on the likeliest tokens a place's log-probabilities list (20 unless the operator sets one), a request past it refused in vLLM's words,
+    /// a chat's `top_logprobs` and a completion's `logprobs` alike; -1 asks for the whole vocabulary, past any cap.
+    #[test]
+    fn the_operator_caps_the_log_probabilities() {
+        let v = |t: &str| json::parse(t).unwrap();
+        assert_eq!(max_logprobs(), MAX_LOGPROBS);
+        assert_eq!(logprobs_asked(&v(r#"{"logprobs":true,"top_logprobs":30}"#), true, 1000, 50), Ok(Some(30)));
+        assert_eq!(
+            logprobs_asked(&v(r#"{"logprobs":true,"top_logprobs":6}"#), true, 1000, 5).unwrap_err(),
+            "Requested sample logprobs of 6, which is greater than max allowed: 5"
+        );
+        assert!(logprobs_asked(&v(r#"{"logprobs":7}"#), false, 1000, 5).unwrap_err().ends_with("max allowed: 5"));
+        assert!(logprobs_asked(&v(r#"{"logprobs":true,"top_logprobs":-1}"#), true, 1000, 500).unwrap_err().contains("of 1000"));
+        assert_eq!(logprobs_asked(&v(r#"{"logprobs":true}"#), true, 1000, 0), Ok(Some(0)), "a cap of 0: the chosen token's alone");
     }
 
     /// The end-of-sequence token is a token of the reply with a log-probability of its own, and counted in the usage, as vLLM counts it; the text has none of it.
@@ -5306,6 +5441,9 @@ pub(crate) mod tests {
         assert_eq!((held(&s, named, ""), held(&s, required, "")), ((true, None), (true, None)));
         let s = sh(Strict::All, xml);
         assert_eq!((held(&s, "", ""), held(&s, "", r#","strict":false"#)), ((false, Some(false)), (false, None)));
+        // (`function`: a forced call as at `forced`, every other call held to its envelope, a tool's `strict: false` too)
+        let s = sh(Strict::Function, xml);
+        assert_eq!((held(&s, named, ""), held(&s, "", ""), held(&s, "", r#","strict":false"#)), ((true, None), (false, Some(false)), (false, Some(false))));
         let s = sh(Strict::Off, xml);
         assert_eq!((held(&s, named, ""), held(&s, "", r#","strict":true"#)), ((false, None), (false, None)));
         let s = sh(Strict::Forced, muse_template());
@@ -7393,6 +7531,12 @@ pub(crate) mod tests {
         assert_eq!((at(&d, &["tool_calls", "row"]).as_str(), at(&d, &["tool_calls", "refused"])), (Some("written"), &Value::Null));
         assert_eq!(at(&d, &["tool_calls", "strict"]).as_str(), Some("forced"));
         assert!(strs(at(&d, &["reply_forms"])).contains(&"json_schema") && strs(at(&d, &["reply_forms"])).contains(&"regex"));
+        // (#577, version 7: how the weights were read and held; a made-up server loaded none, and says the mode with nothing locked by it)
+        let load = at(&d, &["load"]);
+        assert!(at(load, &["mode"]).as_str().is_some_and(|m| crate::load_mode::Mode::parse(m).is_some()), "{load:?}");
+        for k in ["uncached", "lock", "locked_bytes", "lock_refused_bytes", "pinned_bytes", "lock_limit", "warnings"] {
+            assert!(!matches!(at(load, &[k]), Value::Null), "load.{k}: {load:?}");
+        }
         // a client's own render of the template the info gave is the server's rendered prompt
         let messages = [crate::chat::Message::new("system", "Be brief."), crate::chat::Message::new("user", "Name a color.")];
         let own = Chat::from_template(at(t, &["text"]).as_str().unwrap()).unwrap().render(&messages, true, None).unwrap();
@@ -8169,8 +8313,8 @@ pub(crate) mod tests {
             (gemma_template().to_string(), "gemma", "prompt"),
             // (Muse's calls' grammar lets go of the reply after the block: #560)
             (muse_template().to_string(), "atem", "grammar"),
-            // (Kimi-K3's grammar is of its tags as text: a tokenizer that makes no grammar, or has them as special tokens, has its forced calls opened by the prompt alone;
-            // `the_strict_level_says_which_calls_are_held` holds them where it can)
+            // (Kimi-K3's grammar is of its tags as the model writes them, its special tokens by their ids: a tokenizer that makes no grammar has its forced calls opened
+            // by the prompt alone; `the_strict_level_says_which_calls_are_held` holds them where it can)
             (crate::chat::KIMI_CHAT.to_string(), "xtml", "prompt"),
         ] {
             let p = properties_of(&sh(Chat::from_template(&template).unwrap()));

@@ -193,6 +193,11 @@ impl HostTable {
                 return err(format!("{name}: past the end of {}", f.path.display()));
             }
             map.random(off, rows * stride);
+            // (the host tier's: locked in RAM where the load mode locks it, src/load_mode.rs)
+            map.lock_range(off, rows * stride, &format!("the table {name}"));
+            if let Form::Fp8 { map: sm, off: soff, block, stride: sstride } = &form {
+                sm.lock_range(*soff, rows.div_ceil(block[0]) * sstride, &format!("the scales of the table {name}"));
+            }
             pieces.push(Piece { map, off, at, stride, form });
             at += rows;
         }

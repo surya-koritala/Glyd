@@ -86,7 +86,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `reasoning_effort_map` | `--reasoning-effort-map JSON` | `GLYD_REASONING_EFFORT_MAP` | a table (or its JSON as a string) | none | What the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({"xhigh": "high"}) or template arguments ({"low": {"enable_thinking": false}}) |
 | `no_think` | `--no-think` | `GLYD_NO_THINK` | true or false | the template's own default | Thinking off unless a request turns it on (the default argument enable_thinking false) |
 | `reasoning_budget` | `--reasoning-budget N` | `GLYD_REASONING_BUDGET` | an integer | -1 (no bound) | The most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound |
-| `tool_strict` | `--tool-strict LEVEL` | `GLYD_TOOL_STRICT` | a string | forced | How strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict) or all (every call, but where every tool says strict false) |
+| `tool_strict` | `--tool-strict LEVEL` | `GLYD_TOOL_STRICT` | a string | forced | How strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false) |
 | `temperature` | `--temperature X` | `GLYD_TEMPERATURE` | a number | the model's generation_config.json, else 1 | The default sampling temperature of a request that names none |
 | `top_p` | `--top-p X` | `GLYD_TOP_P` | a number | the model's generation_config.json, else 1 | The default top_p of a request that names none |
 | `top_k` | `--top-k N` | `GLYD_TOP_K` | an integer | the model's generation_config.json, else 0 | The default top_k of a request that names none (0: no cut) |
@@ -94,7 +94,8 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `repetition_penalty` | `--repetition-penalty X` | `GLYD_REPETITION_PENALTY` | a number | the model's generation_config.json, else 1 | The default repetition_penalty of a request that names none |
 | `presence_penalty` | `--presence-penalty X` | `GLYD_PRESENCE_PENALTY` | a number | 0 | The default presence_penalty of a request that names none |
 | `frequency_penalty` | `--frequency-penalty X` | `GLYD_FREQUENCY_PENALTY` | a number | 0 | The default frequency_penalty of a request that names none |
-| `samplers` | `--samplers LIST` | `GLYD_SAMPLERS` | a string, or a list | top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc | The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run) |
+| `samplers` | `--samplers LIST` | `GLYD_SAMPLERS` | a string, or a list | top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc (the preset glyd) | The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last) |
+| `max_logprobs` | `--max-logprobs N` | `GLYD_MAX_LOGPROBS` | an integer | 20 | The most likeliest tokens a request's log-probabilities may list at a place (top_logprobs, a completion's logprobs, prompt_logprobs; vLLM's flag): past 64 a step reads the model's whole row; -1, the whole vocabulary, is not served |
 | `return_tokens_as_token_ids` | `--return-tokens-as-token-ids` | `GLYD_RETURN_TOKENS_AS_TOKEN_IDS` | true or false | off | Every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id |
 | `allowed_origins` | `--allowed-origins LIST` | `GLYD_ALLOWED_ORIGINS` | a string, or a list | none | The pages whose scripts may call the API (CORS answers for exactly these origins) |
 | `allowed_hosts` | `--allowed-hosts LIST` | `GLYD_ALLOWED_HOSTS` | a string, or a list | none | Names the Host header may be, beside this computer's own |
@@ -104,6 +105,8 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `ollama_port` | `--ollama-port N` | `GLYD_OLLAMA_PORT` | an integer | none | Also listen on this port, where it is free (Ollama's own is 11434) |
 | `drain_timeout` | `--drain-timeout SECS` | `GLYD_DRAIN_TIMEOUT` | an integer | 30 | How long a SIGTERM waits for the requests in flight |
 | `host_memory` | `--host-memory GIB` | `GLYD_HOST_MEMORY` | a number | what the plan finds free | The computer's memory a mixture of experts may use for its experts |
+| `load_mode` | `--load-mode MODE` | `GLYD_LOAD_MODE` | a string | auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory | How the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct |
+| `kv_host_memory` | `--kv-host-memory GIB` | `GLYD_KV_HOST_MEMORY` | a number | 8 GiB, within what the computer has free after the experts' memory | The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) |
 | `yes` | `--yes` | `GLYD_YES` | true or false | off | Take the steps a level that does not load as asked needs, without asking |
 
 ## The keys of a model's section
@@ -122,7 +125,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `reasoning_effort_map` | a table (or its JSON as a string) | What the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({"xhigh": "high"}) or template arguments ({"low": {"enable_thinking": false}}) |
 | `no_think` | true or false | Thinking off unless a request turns it on (the default argument enable_thinking false) |
 | `reasoning_budget` | an integer | The most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound |
-| `tool_strict` | a string | How strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict) or all (every call, but where every tool says strict false) |
+| `tool_strict` | a string | How strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false) |
 | `temperature` | a number | The default sampling temperature of a request that names none |
 | `top_p` | a number | The default top_p of a request that names none |
 | `top_k` | an integer | The default top_k of a request that names none (0: no cut) |
@@ -130,8 +133,11 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `repetition_penalty` | a number | The default repetition_penalty of a request that names none |
 | `presence_penalty` | a number | The default presence_penalty of a request that names none |
 | `frequency_penalty` | a number | The default frequency_penalty of a request that names none |
-| `samplers` | a string, or a list | The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run) |
+| `samplers` | a string, or a list | The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last) |
+| `max_logprobs` | an integer | The most likeliest tokens a request's log-probabilities may list at a place (top_logprobs, a completion's logprobs, prompt_logprobs; vLLM's flag): past 64 a step reads the model's whole row; -1, the whole vocabulary, is not served |
 | `return_tokens_as_token_ids` | true or false | Every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id |
+| `load_mode` | a string | How the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct |
+| `kv_host_memory` | a number | The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) |
 
 ## Flags that the file does not set
 

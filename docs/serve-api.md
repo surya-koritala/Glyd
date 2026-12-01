@@ -63,6 +63,9 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   does not have, or a value of the wrong kind, stops the start (exit 1) with the file, the section and the key.
 - The sampling of a request that names none is the model's `generation_config.json`'s, else 1 and no cut; `--temperature X` (`--temp`), `--top-p X`, `--top-k N`,
   `--min-p X`, `--repetition-penalty X`, `--presence-penalty X` and `--frequency-penalty X` set the server's own (`defaults` of `/v1/glyd/info` says them).
+- `--load-mode MODE` (`GLYD_LOAD_MODE`, `load_mode` in the config file; `glyd run`, `glyd fit` and `glyd service` take it too) says how the weights are read and
+  held (Load modes, below): `auto` (the default), `mmap`, `lock` or `direct`. llama.cpp's spellings are taken too, so its users' configs work: `mlock` and
+  `mmap+mlock` as `lock`, `dio` as `direct`; its `none` (a plain read with no mapping) is refused in words, as is any other word (exit 1).
 - The environment it reads: GLYD_API_KEY (or VLLM_API_KEY; `--api-key` works but `ps` shows it), HF_HUB_CACHE or HF_HOME
   for a Hub name, HF_HUB_OFFLINE=1. A directory needs nothing else: a CUDA build loads no GPU library (its kernels are its own),
   so there is none to find (`GLYD_GPU_LIB=PATH` loads Glyd's library for the checks that compare with it; an AMD build looks for
@@ -79,6 +82,28 @@ States:
 
 Stop: SIGTERM drains (Operations, below; a second one ends the process at once, exit 143); SIGINT ends the process at once (exit 130), and a request in flight is cut. The GPU's memory is the
 driver's again when the process is gone (the record: 2,223 MiB used before the start and after the stop).
+
+### Load modes
+
+Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `--no-mmap` are the same two choices):
+
+| mode | the GPU's weights | the weights the computer's memory keeps (the host tier) |
+|---|---|---|
+| `mmap` | read through the page cache, which keeps their pages after the load until the system needs the room (a reload reads them from memory) | as the loader keeps them: pinned, or mapped |
+| `lock` | as `mmap` | the mapped ones locked in RAM, so that the system never pages them out |
+| `direct` | read past the page cache: O_DIRECT on Linux, F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING on Windows (a file system that takes no direct reads is read as any file and its pages dropped after) | as `mmap` |
+| `auto` (default) | as `direct` where the plan keeps weights in the computer's memory (a mixture's experts, dense layers, tables read by rows), whose room the page cache would crowd; else as `mmap` | as `mmap` |
+
+- The host tier's experts and dense layers are pinned by the driver (page-locked) in every mode. What `lock` locks besides is the files mapped for the host's reads:
+  the tables read by rows (the embedding's and the n-gram tables of a model that keeps them on the host) and the experts of a layer a codes pack leaves mapped.
+- `lock` reads the system's limit of locked memory first (RLIMIT_MEMLOCK, `ulimit -l`; on macOS also `sysctl vm.user_wire_limit`; on Linux none where the process has
+  CAP_IPC_LOCK; on Windows the working set is raised for each lock). A range the limit does not hold, or that the system refuses, stays mapped, and the start says
+  so with the limit and how to raise it (`ulimit -l unlimited`, `LimitMEMLOCK=infinity` in a systemd unit): a lock that does not take is a warning, never a failure.
+  `glyd doctor` says the limit (`memlock`).
+- `direct` drops the pages of the model's files after the load where the system takes the advice (Linux; the pages a mapping still holds stay), which takes those of
+  a file mapped for its upload (a GGUF's) too. On macOS and Windows a file mapped for its upload keeps its pages until the system needs the room.
+- `glyd fit` says what each mode leaves: the bytes locked in RAM (and of them the pinned), and what stays in the page cache (`fit --json`'s `load`:
+  `pinned_bytes`, `locked_bytes`, `lockable_bytes`, `page_cache_bytes`, `lock_limit_bytes`). `/v1/glyd/info` says what the load did (`load`, below).
 
 ## The key and the address checks
 
@@ -103,6 +128,8 @@ driver's again when the process is gone (the record: 2,223 MiB used before the s
 | `glyd_request_duration_seconds` | histogram | a sequence from the scheduler to its end |
 | `glyd_queue_depth`, `glyd_sequences_running` | gauge | sequences waiting for room, sequences running |
 | `glyd_kv_cache_pages`, `glyd_kv_cache_pages_used`, `glyd_kv_cache_usage_ratio` | gauge | the KV cache's pages (for a model whose sequences are slots, its slots) |
+| `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` | gauge | the host tier of KV pages: its bound, the bytes and blocks it holds (where it is on: The host tier of KV pages, below) |
+| `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` | counter | blocks kept on the host as they left the GPU, copied back for a prompt, and let go for room |
 | `glyd_gpu_memory_used_bytes{gpu}`, `glyd_gpu_memory_total_bytes{gpu}` | gauge | the computer's GPU memory by `nvidia-smi` (read at most every 5 s; left out where there is none) |
 | `glyd_ready`, `glyd_draining`, `glyd_uptime_seconds`, `glyd_build_info{version,model}` | gauge | the server's own state |
 | `glyd_grammar_compiles_total{outcome}`, `glyd_grammar_cache_hits_total` | counter | grammars of replies compiled (`compiled`, `failed`), and those found in the cache and not compiled again (from the first grammar on) |
@@ -219,7 +246,12 @@ server holds of its prompt whatever it marks. A request with a marker has what i
 For the programs that talk to Ollama (Open WebUI, Continue, LangChain, the `ollama` libraries). `POST /api/chat` and `/api/generate` stream JSON lines (`application/x-ndjson`; `stream` is on unless it is false) and end with
 `done`, `done_reason`, the durations (nanoseconds) and `prompt_eval_count` and `eval_count`; with `tools` the reply comes whole (a call is sent at once, its arguments an object). Read: `messages` (with `images` in base64, `tool_calls`,
 and `tool` messages by `tool_name`), `prompt`, `system`, `suffix` (fill in the middle) and `raw`, `tools`, `format` (`"json"` or a JSON schema), `think` (a boolean or a level; the thinking comes in `thinking`),
-`truncate` and `shift` (a chat too long for the context loses its oldest turns unless `truncate` is false; `shift` lets a reply go on past the context: A prompt longer than the context, below), and `options`: `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `num_predict`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, and the later samplers' (`repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta` and the rest: The samplers and their order, below) (`num_ctx` is the server's `--context`; the others have no effect).
+`truncate` and `shift` (a chat too long for the context loses its oldest turns unless `truncate` is false; `shift` lets a reply go on past the context: A prompt longer than the context, below), and `options`: `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `num_predict`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, and the later samplers' (`repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta` and the rest: The samplers and their order, below), and `num_ctx`
+(the others have no effect). `num_ctx` at most the server's context (`--context`) holds the request to it, as Ollama's runner would be held: a chat too long for it
+loses its oldest turns to fit it with room for the reply (or is refused, with `truncate: false`, in words that name `num_ctx`), the reply ends where that context
+does (or goes on past it with `shift`), and `num_predict` -1 runs to its end. The model is not loaded again for a request: a `num_ctx` past the server's context
+has the server's, and the reply's last line says so with `"num_ctx": {"asked": N, "used": C}` (Ollama loads the model again with the larger context, up to the
+model's own). 0, or none, is the server's context; below 4 is 4, as Ollama holds it.
 `keep_alive` and `model` are read and ignored by `glyd serve`: it holds one model and every request is answered by it (`glyd service` honours `keep_alive` for each model it holds, and an empty prompt loads or unloads a model there: [the service's page](service.md)); `/api/tags` and `/api/ps` list it by its short name in the model manifest, as Ollama writes one (`qwen3:8b`; the names `glyd pull` takes), or as `REPO:latest` where the manifest has none, (a GGUF served as a checkpoint is named by its file and its quantization, `qwen3:8b-bf16` or `my-model:f16`, and answers to the same names without the tag) and `/api/pull`, `/api/show` and `/api/delete` take those names and `/api/show` says its `capabilities`
 (`completion`, `tools`, `thinking`, `vision`, `insert`: the list `/v1/glyd/info` has), its `context_length`, the server's defaults as `parameters` (`num_ctx`, `temperature`, `top_p`, `repeat_penalty`, and `top_k` and `min_p` where set, a line each) and the chat template's own text in `model_info` under `tokenizer.chat_template`, where a GGUF's metadata has it (`template` stays `{{ .Prompt }}`: the server has no Go template, a prompt is written by the model's own). `/api/pull` of that model says `success`, of another is 404 with what to run; `/api/delete` of the served model is refused.
 Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`. `glyd service` pulls a model with its progress and deletes one through `/api/pull` and `/api/delete`
@@ -249,6 +281,14 @@ a sentence that says why, and `/v1/glyd/info` says it in `tool_calls.refused`.
 | Gemma 4 | `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>` (`reader::Gemma`) | `<|channel>thought\n...<channel|>` | the prompt opens the call |
 | Muse | ATEM `<atem:function_calls>` blocks in a message to the tool (`reader::Muse`), typed by the schema | a message to `self` | grammar of the block; the prompt opens the message and the block |
 
+A mark that is a special token of the model's tokenizer (a family whose tokenizer has `<tool_call>`, `<arg_key>` or `</think>` as one) is read by its id, as vLLM's
+token-id terminals are: the mark is the token the model writes, not the same characters written as text (a reply that writes `<tool_call>` in its answer is that
+answer, no call), and it is read whether or not the reply's text leaves out the special tokens, so a thinking whose closing mark is a special token is split from the
+answer with `skip_special_tokens` on. Where such a token comes outside a call or a thinking, the client is sent its name, or nothing where the special tokens are
+skipped; a stop string that names one stops at its token. The grammar of a call writes such a mark as its token and the calls' grammar starts at the opening
+mark's token (Calls held to their schemas, below). `/v1/glyd/info` lists them in `tool_calls.by_id`. Gemma 4's, Muse's and Kimi-K3's readers read their markup as
+text, as before.
+
 Qwen3.8-27B and Qwen3.8-Flash-Next ship the same chat template. A family's test (`glyd-engine/src/families.rs`) renders a conversation with a call and a reasoning through its real chat template and reads both back, whole and in pieces of every size, and again token by token through the server's reader, reasoning split and tool parser with the deltas a client sees; the GPU job serves Gemma 4 at kestrel and runs the client checks against it. Where a call is forced by the prompt alone (Gemma 4), the
 model's own arguments are not held to the tool's schema by a grammar.
 
@@ -257,8 +297,9 @@ model's own arguments are not held to the tool's schema by a grammar.
 A grammar made from the family's row holds a call's arguments to the tool's JSON schema: the function is one of the request's tools (several tools make one grammar
 that is the choice among them), a text value is text up to its closing mark, any other value is JSON of the property's schema. A forced call's grammar goes on from
 the opening the prompt ends with. A call the model makes of its own accord is held from its opening mark: the reply's free text has no mask, the grammar starts at the
-call's opening mark (whatever token writes it), and lets go of the reply at the call's closing mark, so the model may write more text or call again (each call held
-anew); a mark inside the thinking starts nothing. Muse's and Kimi-K3's calls are held this way, forced or not: the grammar lets go after the ATEM block or the tools'
+call's opening mark (whatever token writes it; a mark that is a special token, its token alone), and lets go of the reply at the call's closing mark, so the model may
+write more text or call again (each call held anew); a mark inside the thinking starts nothing. A mark that is a special token of the model's is written by the grammar as
+that token (llguidance's `<[ID]>`), and a text value that a special token ends is any text up to it. Muse's and Kimi-K3's calls are held this way, forced or not: the grammar lets go after the ATEM block or the tools'
 tags, where the family ends its message with tokens of its own (Kimi-K3's grammar is of its tags as the model writes them, each call's `index` written as 1). Gemma 4's
 calls, inside its markup of its own, have no grammar yet.
 
@@ -268,10 +309,25 @@ calls, inside its markup of its own, have no grammar yet.
 | :--- | :--- | :--- |
 | `off` | opened by the prompt, not held | not held |
 | `forced` (the default) | held | held where a tool of the request says `"strict": true` |
+| `function` | held | held to its envelope: the call's markup and a function of the request, its arguments free (a tool that says `"strict": true` has its arguments held to its schema) |
 | `all` | held | held, but where every tool of the request says `"strict": false` |
 
-A request's own `strict` (OpenAI's field on a tool's `function`) is honoured within the level: at `forced` it asks for its calls to be held, at `all` it frees them, and at
-`off` nothing is held. With the level `off` the server holds no call, so a forced call's arguments are the model's own. `/v1/glyd/info` says the level in `tool_calls.strict`.
+A request's own `strict` (OpenAI's field on a tool's `function`) is honoured within the level: at `forced` it asks for its calls to be held, at `function` it holds its
+tool's arguments too, at `all` it frees them, and at `off` nothing is held. With the level `off` the server holds no call, so a forced call's arguments are the model's own.
+At `function` an argument the schema has not, or a value of another type, goes through, and the reader reads it as it reads any (a value of a key the schema has not is
+text); a function the request has not cannot be written. `/v1/glyd/info` says the level in `tool_calls.strict`.
+
+vLLM's `--tool-strict-level` has three levels, `auto`, `function` and `parameter`, each a floor over a tool's own `strict`. Glyd's map to them so:
+
+| vLLM | Glyd | where they differ |
+| :--- | :--- | :--- |
+| `auto` | `forced`, the nearest | vLLM's family grammars (its structural tags) hold a forced call's envelope, and its arguments only where the tool says `"strict": true`; Glyd's `forced` holds a forced call's arguments to the schema always |
+| `function` | `function` | the same level: every call's envelope, a strict tool's arguments; Glyd's `function` holds a forced call's arguments to the schema as `forced` does, where vLLM's holds them only where the tool says strict |
+| `parameter` | `all`, the nearest | vLLM holds every call's arguments to the schema even where a tool says `"strict": false`; Glyd's `all` frees the calls where every tool says so |
+| (none) | `off` | vLLM turns its family grammars off in its environment (`VLLM_ENFORCE_STRICT_TOOL_CALLING=0`), not with a level |
+
+`--tool-strict function` is vLLM's name and level. vLLM's `auto` and `parameter` are not read as `forced` and `all`: they would hold some calls otherwise than vLLM
+does, so a server given them refuses to start and says why and which level is nearest.
 
 ## Fill in the middle
 
@@ -307,12 +363,18 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 6. Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 8. Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
   version 6 whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` leaves
-  `refused`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+  `refused`; version 7 how the weights were read and held (`load`, below); version 8 the marks found by their ids (`tool_calls.by_id`) and the cap on a place's
+  log-probabilities (`defaults.max_logprobs`). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+- `load` (version 7): the load mode (`mode`: `auto`, `mmap`, `lock`, `direct`; Load modes, above) and what it chose (`uncached`: the GPU's weights read past the page
+  cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now) and `lock_refused_bytes` (what a lock was not taken
+  for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the driver's, page-locked whatever the mode),
+  `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
+  raise the limit).
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
@@ -338,7 +400,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 
 ### Server properties
 
-How the model is served, so that a client does not have to guess it (`info_version` 2, the operator's defaults 3, the samplers' order 4, the tool calls' row 5; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
+How the model is served, so that a client does not have to guess it (`info_version` 2, the operator's defaults 3, the samplers' order 4, the tool calls' row 5, the marks found by their ids 8; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
 
 ```json
 {"chat_template":{"text":"{%- if tools %}...","source":"model","bos_token":null,"eos_token":"<|im_end|>","tools":true,"thinking":true,"system_role":true},
@@ -346,7 +408,7 @@ How the model is served, so that a client does not have to guess it (`info_versi
  "modalities":{"input":["text"],"output":["text"]},
  "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,"samplers":["top_n_sigma","top_k","temperature","typical_p","top_p","min_p","xtc"],
              "max_tokens":null,"completions_max_tokens":16,"thinking":null,"chat_template_kwargs":{},"reasoning_effort_map":{},"reasoning_budget":null},
- "tool_calls":{"reader":"hermes","forced":"grammar","row":"written","refused":null,"strict":"forced"},
+ "tool_calls":{"reader":"hermes","forced":"grammar","row":"written","refused":null,"strict":"forced","by_id":[]},
  "reply_forms":["json_object","json_schema","regex","choice","grammar","gbnf"]}
 ```
 
@@ -362,14 +424,17 @@ How the model is served, so that a client does not have to guess it (`info_versi
   `completions_max_tokens`); `thinking` null where the template's own default holds, else the operator's (`--no-think`, or `enable_thinking` among the default
   arguments); `chat_template_kwargs`, the operator's default template arguments as they were given, and `reasoning_effort_map`, the operator's table from a
   `reasoning_effort` to an effort or to template arguments (both `{}` where none was set: Requests, The chat template's arguments); `reasoning_budget`, the most tokens a reply's thinking may be where the request names
-  no budget (`--reasoning-budget`; null: no bound). The context is `limits.context_tokens`.
+  no budget (`--reasoning-budget`; null: no bound); `max_logprobs` (version 8), the most likeliest tokens a place's log-probabilities may list
+  (`--max-logprobs`, 20 unless set). The context is `limits.context_tokens`.
 - `tool_calls.reader`: which reader takes the model's calls, by the markup its template writes (the table in Tool calls and thinking by family): `hermes`, `xml`,
   `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's), `derived` (a row derived from the template); null where the template has no tools or its calls are refused.
   `row` says whose row it is: `written` (the table's) or `derived` (made from the template, since no row of the table fits it). `refused` is the sentence a request with
   tools is refused with, where the template takes tools and writes no call the server can read (`capabilities` then has no `tools`); else null. `strict` is the
-  server's strict level (`off`, `forced`, `all`: Calls held to their schemas, above). `forced` says how a call that `tool_choice` asks for is
+  server's strict level (`off`, `forced`, `function`, `all`: Calls held to their schemas, above). `forced` says how a call that `tool_choice` asks for is
   held: `grammar` (the function is one of the request's and the arguments follow its schema) or `prompt` (the prompt opens the call and the model's own arguments
-  are not held to the schema: Gemma 4, and every family at the strict level `off`).
+  are not held to the schema: Gemma 4, and every family at the strict level `off`). `by_id` (`info_version` 8) lists the marks of the calls and the thinking that
+  are special tokens of the model's tokenizer, which the reader, the sampler and the grammar find by their ids (Tool calls and thinking by family, above); `[]` where
+  none is.
 - `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, vLLM's `regex`, `choice` and `grammar`, and llama.cpp's
   `gbnf`, since `info_version` 4).
 
@@ -384,7 +449,9 @@ How the model is served, so that a client does not have to guess it (`info_versi
 ```
 
 `n_ctx` is the context, `total_slots` the requests at once, `model_alias` and `model_path` the model's id as `/v1/models` has it, `chat_template` empty where the model has none. Through `glyd service`, `GET /v1/glyd/info?model=NAME` and `GET /props?model=NAME` are the named
-model's (it is loaded if it is not), and without a name a loaded model's.
+model's (it is loaded if it is not), and without a name a loaded model's. `POST /api/show` through the service is the answer of the model its body names, as
+`model` or as `name` (the field Ollama's earlier clients send; `glyd serve` reads both too), loaded if it is not: each model's capabilities, defaults and template
+are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 
 ### Memory
 
@@ -425,7 +492,13 @@ model's (it is loaded if it is not), and without a name a loaded model's.
   some misses (Kimi-K3 at penguin, a Ibis codes pack). There, which pairs the host computes follows the copy link's timing. Such a
   reply holds within the kind's bound from one run to the next, not to the bit (docs/design/runtime.md, the expert cache's
   "Run to run").
-- The prompt's log-probabilities (`prompt_logprobs: N`, 0 to 20, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
+- How many likeliest tokens a place's log-probabilities may list (`top_logprobs`, a plain completion's `logprobs`, `prompt_logprobs`): 20 unless the server
+  was started with `--max-logprobs N` (vLLM's flag; `max_logprobs` in the config file, `GLYD_MAX_LOGPROBS`), which `/v1/glyd/info` says in
+  `defaults.max_logprobs`. A request past it is refused in vLLM's words (`Requested sample logprobs of 30, which is greater than max allowed: 20`), as is
+  `-1` (the whole vocabulary). Up to 64 at a place come from the GPU's largest logits; past 64 a step of such a request reads the model's whole row, which is
+  slower. vLLM's `--max-logprobs -1` (no cap, so a request may ask for the whole vocabulary) is refused at the start: each token would carry a list of the
+  vocabulary's size, megabytes of JSON a token, read from the whole row each step.
+- The prompt's log-probabilities (`prompt_logprobs: N`, 0 to the cap above, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token outside the N
   likeliest is ranked N + 1, the least its rank can be) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
   own `prompt_logprobs`. A plain completion's `echo` with `logprobs` takes the same path: its `logprobs` list the prompt's tokens first, the first with `null`.
@@ -460,7 +533,12 @@ them (`repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta`, 
 | `top_p` | `top_p` (1) | the fewest likeliest whose probabilities add to `top_p` |
 | `min_p` | `min_p` (0) | the tokens at least `min_p` times as likely as the likeliest |
 | `xtc` | `xtc_probability` (0), `xtc_threshold` (0.1; above 0.5 is off) | with that chance a step, every token of at least the threshold's probability but the least likely of them is taken out |
+| `adaptive_p` | `adaptive_target` (-1; below 0 is off), `adaptive_decay` (0.9, at most 0.99) | not a cut: it chooses the token, after the others wherever the order names it (as llama.cpp runs it last). Each token is weighed again by how near its probability is to a target that moves (the logit `5 - 10 d^2 / (1 + d)`, `d` its distance in units of 0.3), so that the probabilities drawn average `adaptive_target` (the average decays by `adaptive_decay` a token). It runs only where the order names it |
 
+- Dynamic temperature, `dynatemp_range` (0: off) and `dynatemp_exponent` (1), as llama.cpp's: where the order names `temperature`, the list is drawn at a
+  temperature between `temperature - dynatemp_range` (0 at least) and `temperature + dynatemp_range`, by the list's entropy at 1 over the most a list of its
+  length has (ln N), to the power of the exponent: a list the model is sure of is drawn colder, an even one hotter; a temperature of 0 keeps the likeliest token
+  alone. At `temperature` 0 the reply is the largest logit whatever the range (llama.cpp draws between 0 and the range there).
 - Mirostat, `mirostat` 1 or 2 (0: off), with `mirostat_tau` (5, the target surprise in bits) and `mirostat_eta` (0.1), takes the place of the list's samplers: the
   temperature, then Mirostat's cut, as llama.cpp runs it (version 1 a top-k from the list's Zipf exponent, estimated from the 100 likeliest; version 2 the tokens
   whose surprise is at most its running bound, which starts at twice the target).
@@ -470,20 +548,25 @@ them (`repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta`, 
   text holds one of the breakers, and is counted to 256 tokens at most.
 - `repeat_last_n` (-1: every token, the default; 0: the penalties look at none): the repetition, presence and frequency penalties look back over the last that many
   tokens alone, the prompt's among them.
-- `samplers` is the order: a list of names (`["top_k", "temperature", "min_p"]`), a string of them separated by commas or semicolons, or a word of llama.cpp's
-  letters (`"kpmt"`). A sampler it does not name does not run, whatever its field says; one named twice runs twice; `penalties` and `dry` may be named, as
+- `samplers` is the order: a list of names (`["top_k", "temperature", "min_p"]`), a string of them separated by commas or semicolons, a word of llama.cpp's
+  letters (`"kpmt"`: `e` penalties, `d` DRY, `s` top_n_sigma, `k` top_k, `y` typical_p, `p` top_p, `m` min_p, `x` xtc, `t` temperature, `a` adaptive_p), or a
+  preset's name: `glyd` (the default below) or `llama.cpp` (llama.cpp's default order, `edskypmxt`: `top_n_sigma, top_k, typical_p, top_p, min_p, xtc,
+  temperature`, the cuts on the probabilities at 1 and the temperature last; a request that wants llama.cpp's draws sends it, with llama.cpp's defaults of
+  `top_k` 40, `top_p` 0.95 and `min_p` 0.05, which Glyd does not set for it). A sampler it does not name does not run, whatever its field says; one named twice runs twice; `penalties` and `dry` may be named, as
   llama.cpp's lists name them, and act on the row first wherever they are. Another name is refused in words. A request that names no order has the server's,
-  `--samplers LIST` (the config file's `samplers`, `GLYD_SAMPLERS`), else the default: `top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc`.
+  `--samplers LIST` (llama.cpp's `--sampling-seq` and `--sampler-seq` too; the config file's `samplers`, `GLYD_SAMPLERS`), else the default: `top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc`.
   That is today's order for the samplers there were (top-k, the temperature, then top-p and min-p, which give one cut in either order there), so a request that
   names none of these fields draws the tokens it drew before, seed for seed. `/v1/glyd/info` says the server's order in `defaults.samplers`, `/props` in
   `params.samplers`.
 - Temperature 0 is the largest logit of the changed row, whatever the order and the samplers of the list: DRY and the penalties move it, the rest do not.
 - Where the logits are made on a GPU, a draw with today's samplers in today's order is made from the GPU's largest logits and their ranges, not the row. A draw that
-  uses `top_n_sigma`, `typical_p`, `xtc` or Mirostat (they read the whole row), DRY (it reads the tokens so far), or another order reads the row on the host. The
+  uses `top_n_sigma`, `typical_p`, `xtc`, `adaptive_p`, a dynamic temperature or Mirostat (they read the whole row), DRY (it reads the tokens so far), or another
+  order reads the row on the host. The
   logarithms and powers these use are libm's, the same on every computer, and XTC's chance comes from a generator of its own, so a seed draws the same tokens
   everywhere.
 - The tests: `each_sampler_keeps_what_its_definition_keeps`, `dry_and_a_bound_on_the_penalties_look_back`, `an_order_changes_what_runs_and_when`,
-  `the_chain_in_the_default_order_draws_as_before`, `the_later_samplers_are_read_and_checked`.
+  `the_chain_in_the_default_order_draws_as_before`, `the_later_samplers_are_read_and_checked`, `llama_cpps_order_is_a_preset_and_its_letters`,
+  `a_dynamic_temperature_follows_the_lists_entropy`, `adaptive_p_draws_near_its_target`.
 
 ### The chat template's arguments
 
@@ -847,7 +930,30 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" 'http://127.0.0.1:8238/v1/glyd/
   the same hash over the text `glyd-kv-1` and the scope's key as 8 bytes, little-endian (`kv::block_root`; the key is 0 for no `cache_salt`, else the first 8 bytes of the salt's SHA-256 read little-endian, with the lowest bit set: `salt_of` in `src/server.rs`). `parent` null: the first stored block is its sequence's first.
 - Batch 1 is `{"type":"cleared"}`: the cache holds nothing when the server starts. The last 1,024 batches are kept; `gap: true`
   says some after `after` are not, and a reader takes what it knew as cleared.
+- `medium` is the tier that holds the blocks now: `gpu`, or `cpu` for the host tier of KV pages (The host tier of KV pages, below): a block kept on the host as it
+  leaves the GPU is `stored` on `cpu`, and one the host tier lets go for room is `removed` from `cpu`.
 - The schema is part of `glyd-serve/1`: a change that breaks it is a new API version.
+
+## The host tier of KV pages
+
+A conversation that goes idle leaves its KV blocks in the GPU's cache until another request needs the room. With the host tier, a block that leaves the GPU so
+is kept in the computer's memory by its name (the same name as in the events above), in the form the GPU held it (bf16 pages as their bytes, lossless 12-bit
+pages as they are), and a request that begins with it has it copied back where the copy costs less than running its tokens again (the rule a swap is priced by:
+its bytes at the link's measured rate against its tokens at the rate the prompts have run at). The blocks come back bit for bit: the conversation goes on with
+the tokens it would have had if they had never left (`a_conversation_whose_pages_left_the_gpu_comes_back_from_the_host`).
+
+- `--kv-host-memory GIB` (`GLYD_KV_HOST_MEMORY`, `kv_host_memory` in the config file; `glyd service` passes it to each model) bounds it: 8 GiB where it is not
+  set, and never more than the computer has free after the experts' memory less 6 GiB for the system; 0 turns it off. The store never holds more than that.
+- Eviction is by bytes: a block goes only where no block after it is held, so a system prompt several conversations share stays while any of them is held, and
+  a chain goes from its end back (the tails of old answers first); the least recently used goes first, and of blocks of the same age a reply's before a prompt's.
+- A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
+- `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...}`,
+  or `{"state":"off","why":"..."}`; `/metrics` has `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` (gauges),
+  `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total` and `glyd_kv_host_evictions_total` (counters) where it is on.
+- Not yet on a GPU: the description executor (every family served today) does not copy its blocks to the host yet, so the tier is off for it and `/stats`
+  says why (the start says it too where `--kv-host-memory` was set); its blocks leave the GPU as before. The store, its bounds, its eviction and the copy back
+  are the scheduler's and run on its own tests' model; the executor's copy of its pages (with a recurrent model's states at their marks), preemption by swap
+  (#328) keeping its pages in the same store, and the time to the first token of a resumed conversation on a GPU are still to come (#569).
 
 ## Limits
 

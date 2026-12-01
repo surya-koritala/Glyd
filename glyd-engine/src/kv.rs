@@ -34,6 +34,27 @@ struct Entry {
     key: u128,
     prev: u128,
     toks: [u32; PAGE],
+    /// Whether it is its sequence's first block (`prev` its scope's root).
+    first: bool,
+    /// Whether it holds a reply's tokens (else the prompt's alone).
+    reply: bool,
+}
+
+/// A cached page taken from the cache for another use (`Pager::alloc_spill`, `Pager::drop_cache_spill`): its block's name, the name before it (None: its sequence's first
+/// block) and its tokens, for the host tier of KV pages to keep it by (src/kv_host.rs) before the page is written again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spill {
+    pub key: u128,
+    pub parent: Option<u128>,
+    pub toks: [u32; PAGE],
+    /// Whether it holds a reply's tokens (else the prompt's alone): the host tier evicts a reply's first (`kv_host::Part`).
+    pub reply: bool,
+}
+
+impl Entry {
+    fn spill(&self) -> Spill {
+        Spill { key: self.key, parent: (!self.first).then_some(self.prev), toks: self.toks, reply: self.reply }
+    }
 }
 
 /// A full block's name (R4c; docs/design/runtime.md "Content-addressed blocks and the radix index"): the first 16 bytes, read little-endian, of the SHA-256 of the name of the
@@ -115,20 +136,27 @@ impl Pager {
 
     /// A page for a new holder (the free first, else the oldest cached that no one holds), None where there is none.
     pub fn alloc(&mut self) -> Option<i32> {
-        let p = match self.free.pop() {
-            Some(p) => p,
+        self.alloc_spill().map(|(p, _)| p)
+    }
+
+    /// `alloc`, and where the page was a cached one, the block it held (its name, the name before it, its tokens): what the GPU still holds in it until the new holder
+    /// writes it, for the host tier to keep.
+    pub fn alloc_spill(&mut self) -> Option<(i32, Option<Spill>)> {
+        let (p, spill) = match self.free.pop() {
+            Some(p) => (p, None),
             None => {
                 let (&age, &p) = self.idle.iter().next()?;
                 self.idle.remove(&age);
-                if let Some(e) = self.entry[p as usize].take() {
+                let spill = self.entry[p as usize].take().map(|e| {
                     self.cache.remove(&e.key);
-                }
-                p
+                    e.spill()
+                });
+                (p, spill)
             }
         };
         self.refs[p as usize] = 1;
         self.heavy[p as usize] = false;
-        Some(p)
+        Some((p, spill))
     }
 
     /// The run of cached pages `tokens` begins with (at most `max` of them), each now held by the caller.
@@ -161,11 +189,16 @@ impl Pager {
 
     /// A page written in full with `toks`, after the pages whose chain ends in `prev`: kept under its key (unless the same tokens are cached on another page, or the page is lost or heavy). Returns the key, for the next page's chain.
     pub fn publish(&mut self, page: i32, prev: u128, toks: &[u32]) -> u128 {
+        self.publish_in(page, prev, toks, false, false)
+    }
+
+    /// `publish`, saying whether the page is its sequence's first block (`prev` its scope's root: a block spilled from it has no parent) and whether it holds a reply's tokens.
+    pub fn publish_in(&mut self, page: i32, prev: u128, toks: &[u32], first: bool, reply: bool) -> u128 {
         let key = block_hash(prev, toks);
         if !self.heavy[page as usize] && !self.cache.contains_key(&key) && self.entry[page as usize].is_none() {
             let mut t = [0u32; PAGE];
             t.copy_from_slice(toks);
-            self.entry[page as usize] = Some(Entry { key, prev, toks: t });
+            self.entry[page as usize] = Some(Entry { key, prev, toks: t, first, reply });
             self.cache.insert(key, page);
         }
         key
@@ -220,16 +253,24 @@ impl Pager {
 
     /// Every cached page that no one holds taken out of the cache and made free: returned, for the caller to clear on the GPU.
     pub fn drop_cache(&mut self) -> Vec<i32> {
+        self.drop_cache_spill().into_iter().map(|(p, _)| p).collect()
+    }
+
+    /// `drop_cache`, with the block each page held (`alloc_spill`'s), the oldest first.
+    pub fn drop_cache_spill(&mut self) -> Vec<(i32, Option<Spill>)> {
         let idle: Vec<i32> = self.idle.values().copied().collect();
         self.idle.clear();
-        for &p in &idle {
-            if let Some(e) = self.entry[p as usize].take() {
+        let mut out = Vec::with_capacity(idle.len());
+        for p in idle {
+            let spill = self.entry[p as usize].take().map(|e| {
                 self.cache.remove(&e.key);
-            }
+                e.spill()
+            });
             self.heavy[p as usize] = false;
             self.free.push(p);
+            out.push((p, spill));
         }
-        idle
+        out
     }
 
     /// Pages that are cached and that no one holds.

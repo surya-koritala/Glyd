@@ -1,6 +1,6 @@
 name: GPU
 
-# GPU tests on the project's self-hosted GPU machine. Runs only where the repository variable GPU_RUNNER names it (a JSON label list,
+# GPU tests on the project's self-hosted GPU machine, or on any machine of the pool GPU_TEST_RUNNER names. Runs only where the repository variable GPU_RUNNER names it (a JSON label list,
 # e.g. '["self-hosted","linux","gpu"]'), and never for a pull request from a fork: on main, by hand, or on a same-repository pull
 # request labeled "gpu".
 on:
@@ -32,6 +32,8 @@ jobs:
       && (github.event.action != 'labeled' || github.event.label.name == 'gpu')))
     uses: ./.github/workflows/gpu-tests.yml
     with:
-      runner: ${{ vars.GPU_RUNNER }}
+      # (the tests go to any machine of the pool where GPU_TEST_RUNNER names one: the project's machine and a cloud GPU runner beside it; the
+      # benchmarks stay on GPU_RUNNER's machine, whose results they are held to)
+      runner: ${{ vars.GPU_TEST_RUNNER || vars.GPU_RUNNER }}
       archs: ${{ vars.GPU_RUNNER_ARCHS || '89' }}
       model: ${{ inputs.model || 'google/gemma-4-12B-it:wren' }}

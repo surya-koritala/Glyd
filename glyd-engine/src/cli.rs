@@ -826,9 +826,13 @@ pub fn sampling_defaults(a: &Args, d: &mut Params) -> Done<()> {
     if let Some(x) = number(&["frequency-penalty"])? {
         d.frequency_penalty = x;
     }
-    if let Some(s) = a.flag("samplers") {
+    // (llama.cpp's two names too: `--samplers` and the word of letters' `--sampling-seq`, `--sampler-seq`; each takes names, letters or a preset here)
+    if let Some(s) = ["samplers", "sampling-seq", "sampler-seq"].iter().find_map(|n| a.flag(n)) {
         d.order = crate::sampler::order_of(s).map_err(|e| {
-            Refusal::new(format!("--{e}"), "Give the samplers' names in the order they are to run, as --samplers top_k,temperature,top_p,min_p")
+            Refusal::new(
+                format!("--{e}"),
+                "Give the samplers' names in the order they are to run (--samplers top_k,temperature,top_p,min_p), llama.cpp's letters (kypmxt) or a preset (glyd, llama.cpp)",
+            )
         })?;
     }
     Ok(())
@@ -886,10 +890,11 @@ pub fn operator_of(a: &Args) -> Done<server::Operator> {
     }
     if let Some(l) = a.flag("tool-strict") {
         op.tool_strict = server::Strict::of(l).ok_or_else(|| {
-            Refusal::new(
-                format!("--tool-strict {l}: not a strict level ({})", server::Strict::NAMES.join(", ")),
-                "Give how strictly tool calls are held to their tools' schemas: off, forced (the calls tool_choice forces) or all",
-            )
+            let fix = "Give how strictly tool calls are held to their tools' schemas: off, forced (the calls tool_choice forces), function (every call's envelope too) or all";
+            match server::Strict::not_vllm(l) {
+                Some(why) => Refusal::new(format!("--tool-strict {l}: {why} (docs/serve-api.md, the strict level)"), fix),
+                None => Refusal::new(format!("--tool-strict {l}: not a strict level ({})", server::Strict::NAMES.join(", ")), fix),
+            }
         })?;
     }
     Ok(op)
@@ -902,12 +907,32 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
         Chat::from_file(f, None).map_err(|e| Refusal::new(e.msg, "Fix the template, or leave the flag out to serve the model's own"))?;
     }
     sampling_defaults(a, &mut Params::default())?;
+    max_logprobs_of(a)?;
     operator_of(a).map(|_| ())
 }
 
+/// `--max-logprobs N`: the most likeliest tokens a request's log-probabilities may list at a place (20 where not given, vLLM's default). -1, vLLM's word for the whole
+/// vocabulary, is refused: each token would carry a list of the vocabulary's size (megabytes of JSON a token), read from the model's whole row each step.
+pub(crate) fn max_logprobs_of(a: &Args) -> Done<i64> {
+    let Some(t) = a.flag("max-logprobs") else { return Ok(crate::server::MAX_LOGPROBS) };
+    let fix = "Give the most likeliest tokens a request may ask for at a place, as a number (20 by default)";
+    match t.trim().parse::<i64>() {
+        Ok(n) if n >= 0 => Ok(n),
+        Ok(-1) => Err(Refusal::new(
+            "--max-logprobs -1: the whole vocabulary at every place is not served (each token would list every token of the vocabulary, megabytes of JSON a token, read from the model's whole row each step)",
+            fix,
+        )),
+        _ => Err(Refusal::new(format!("--max-logprobs {t}: not a number of tokens"), fix)),
+    }
+}
+
 pub fn serve(a: &Args) -> i32 {
-    // (log-probabilities name their tokens by id where a request does not say: the operator's word)
+    // (log-probabilities name their tokens by id where a request does not say, and list at most so many at a place: the operator's word)
     crate::server::set_token_ids(a.has("return-tokens-as-token-ids"));
+    match max_logprobs_of(a) {
+        Ok(n) => crate::server::set_max_logprobs(n),
+        Err(r) => return fail(&RefCell::new(Ui::new()), &r),
+    }
     if let Some(with) = a.flag("with") {
         return serve_two(a, with.to_string());
     }
@@ -923,6 +948,10 @@ pub fn serve(a: &Args) -> i32 {
     }
     // (and a number of sequences it cannot serve: said here, as the earlier releases said it, not after the driver and the plan)
     if let Err(r) = users_of(a) {
+        return fail(&ui, &r);
+    }
+    // (and a load mode that is none, or a host tier of KV pages that is no size)
+    if let Err(r) = crate::load_mode::of(a).and(crate::kv_host::asked(a)) {
         return fail(&ui, &r);
     }
     // the level is run's, read before the GPU is looked at; the name served keeps the tag (a variant's is its own: its base is what loads)
@@ -1112,7 +1141,16 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     access_notes(ui, a);
     ui.borrow_mut().line(&format!("{name} is served at http://{addr}: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it."));
     match e.as_step(users) {
-        Ok(Some((k, step))) => server::work_with(&mut crate::sched::Sched::new(step, k), shared, &rx, &tx),
+        Ok(Some((k, step))) => {
+            // (the host tier of KV pages, #569: within what the computer has free after the experts' memory; where the engine does not copy its blocks to the host
+            // it is off, and the start says why where the operator asked for it)
+            let asked = crate::kv_host::asked(a).unwrap_or(None);
+            let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0));
+            if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
+                ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));
+            }
+            server::work_with(&mut sched, shared, &rx, &tx)
+        }
         Ok(None) => return fail(ui, &cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
         Err(err) => return fail(ui, &cannot(err)),
     }
@@ -1525,8 +1563,14 @@ fn load_lossy(
     if let Some(n) = machine::cuda12_note(gpu.driver, crate::dev::has_kernels12()) {
         ui.borrow_mut().line(&format!("Note: {n}"));
     }
+    // (how the weights are read and held: --load-mode, chosen for where the plan puts them)
+    for l in crate::load_mode::begin(a, &plan)? {
+        ui.borrow_mut().line(&l);
+    }
     ui.borrow_mut().status(&format!("{} {name} and loading it onto the GPU...", if packed.is_some() { "Reading" } else { "Packing" }));
-    let (mut e, bytes, vocab) = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui)?;
+    let opened = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui);
+    crate::load_mode::finish(&dir);
+    let (mut e, bytes, vocab) = opened?;
     loaded_report(&model, &c, &plan, &used, if plan.spread.is_some() { 0 } else { bytes as u64 });
     // (the model's first load on this GPU: a reply timed, its speeds measured here from then on)
     crate::plan::first_use(&mut *e, vocab);
@@ -1996,8 +2040,13 @@ fn load_dynamic(
         crate::ffi::Lib::find().and_then(|l| l.f8h_plain(Some(false))).map_err(cannot)?;
         ui.borrow_mut().line("Its FP8 matrices are held coded (the same values in about 7 bits of 8) for it to fit; as they are, they do not.");
     }
+    for l in crate::load_mode::begin(a, &plan)? {
+        ui.borrow_mut().line(&l);
+    }
     ui.borrow_mut().status(&format!("Reading {name} and loading it onto the GPU{}...", if devices.len() == 1 { "" } else { "s" }));
-    let mut e = open_dynamic(a, &plan, &dir, &c)?.map_err(|e| {
+    let opened = open_dynamic(a, &plan, &dir, &c);
+    crate::load_mode::finish(&dir);
+    let mut e = opened?.map_err(|e| {
         if e.out_of_memory() {
             Refusal::unsupported(
                 format!("a GPU ran out of memory loading {name} ({})", stages.join(", ")),
@@ -2547,10 +2596,21 @@ mod tests {
         assert!(operator_of(&args(&["--reasoning-budget", "lots"])).err().unwrap().what.contains("--reasoning-budget lots"));
         // the strict level of tool calls: forced unless said
         assert_eq!(operator_of(&args(&[])).ok().unwrap().tool_strict, server::Strict::Forced);
-        for (l, want) in [("off", server::Strict::Off), ("ALL", server::Strict::All), ("forced", server::Strict::Forced)] {
+        for (l, want) in
+            [("off", server::Strict::Off), ("ALL", server::Strict::All), ("forced", server::Strict::Forced), ("function", server::Strict::Function)]
+        {
             assert_eq!(operator_of(&args(&["--tool-strict", l])).ok().unwrap().tool_strict, want);
         }
-        assert!(operator_of(&args(&["--tool-strict", "some"])).err().unwrap().what.contains("off, forced, all"));
+        assert!(operator_of(&args(&["--tool-strict", "some"])).err().unwrap().what.contains("off, forced, function, all"));
+        // the cap on a place's log-probabilities: 20 unless said; -1 (the whole vocabulary) refused in words
+        assert_eq!((max_logprobs_of(&args(&[])).ok(), max_logprobs_of(&args(&["--max-logprobs", "100"])).ok()), (Some(20), Some(100)));
+        assert!(max_logprobs_of(&args(&["--max-logprobs", "-1"])).err().unwrap().what.contains("whole vocabulary"));
+        assert!(max_logprobs_of(&args(&["--max-logprobs", "many"])).err().unwrap().what.contains("not a number"));
+        // (vLLM's other two levels are refused with why: they hold some calls otherwise than the nearest of Glyd's)
+        for (l, nearest) in [("auto", "forced"), ("parameter", "all")] {
+            let what = operator_of(&args(&["--tool-strict", l])).err().unwrap().what;
+            assert!(what.contains(&format!("vLLM's {l} is not read as {nearest}")), "{what}");
+        }
         // the template file: checked before anything is loaded, its line named
         let file = std::env::temp_dir().join(format!("glyd-cli-template-{}.jinja", std::process::id()));
         std::fs::write(&file, "{% for m in messages %}{{ m.content }}{% endfor %}").unwrap();
