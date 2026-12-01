@@ -469,6 +469,18 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         family(&mut o, "glyd_trace_spans_exported_total", "counter", "Spans sent to the OTLP collector.", &one(sent));
         family(&mut o, "glyd_trace_spans_dropped_total", "counter", "Spans not sent: the collector did not take them, or the queue was full.", &one(dropped));
     }
+    let (compiled, failed, found) = crate::constrain::counts();
+    if compiled + found > 0 {
+        let by = vec![("{outcome=\"compiled\"}".to_string(), (compiled - failed).to_string()), ("{outcome=\"failed\"}".to_string(), failed.to_string())];
+        family(
+            &mut o,
+            "glyd_grammar_compiles_total",
+            "counter",
+            "Grammars of replies (a JSON schema, a regular expression ...) compiled, by whether they compiled.",
+            &by,
+        );
+        family(&mut o, "glyd_grammar_cache_hits_total", "counter", "Grammars found in the cache, compiled or failed, and not compiled again.", &one(found));
+    }
     let gpus = gpu_memory();
     if !gpus.is_empty() {
         let used: Vec<_> = gpus.iter().map(|(i, u, _)| (format!("{{gpu=\"{i}\"}}"), u.to_string())).collect();

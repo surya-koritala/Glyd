@@ -105,6 +105,7 @@ driver's again when the process is gone (the record: 2,223 MiB used before the s
 | `glyd_kv_cache_pages`, `glyd_kv_cache_pages_used`, `glyd_kv_cache_usage_ratio` | gauge | the KV cache's pages (for a model whose sequences are slots, its slots) |
 | `glyd_gpu_memory_used_bytes{gpu}`, `glyd_gpu_memory_total_bytes{gpu}` | gauge | the computer's GPU memory by `nvidia-smi` (read at most every 5 s; left out where there is none) |
 | `glyd_ready`, `glyd_draining`, `glyd_uptime_seconds`, `glyd_build_info{version,model}` | gauge | the server's own state |
+| `glyd_grammar_compiles_total{outcome}`, `glyd_grammar_cache_hits_total` | counter | grammars of replies compiled (`compiled`, `failed`), and those found in the cache and not compiled again (from the first grammar on) |
 
 `glyd service` answers `/ready` and `/metrics` with its own state (`glyd_service_models_loaded`, requests, refusals, in flight); a model's tokens and latencies are on that model's own `glyd serve`.
 
@@ -195,7 +196,7 @@ checks an Open WebUI container. Claude Code and Open WebUI were run against Qwen
 
 The request is read as the chat request it is the same as and run as any chat request is, so its refusals, its grammar and its tools are the chat path's. Read: `input` (a string, or a list
 of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts), `instructions`, `tools` (`function` only),
-`tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `stream`. The server
+`tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `truncation` (`auto`: an input too long for the context loses its oldest turns, A prompt longer than the context, below), `stream`. The server
 keeps no conversations: `previous_response_id`, `conversation`, `background`, `item_reference` and the tools that run at OpenAI's end (search, code, computer) are 400 with the reason, and
 `store` is ignored (the response says `store: false`). The response has the thinking as a `reasoning` item (`content[].reasoning_text`), the answer as a `message`, each call as a
 `function_call`; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the length cut it. A stream is the events `response.created`, `response.in_progress`,
@@ -207,7 +208,7 @@ keeps no conversations: `previous_response_id`, `conversation`, `background`, `i
 Anthropic's Messages API for the Anthropic SDKs and Claude Code (`ANTHROPIC_BASE_URL=http://127.0.0.1:8238 ANTHROPIC_API_KEY=any`; with a server key, `x-api-key: KEY` or a bearer token). The request is read as the chat
 request it is the same as and run as any chat request is. Read: `system` (a string or blocks), `messages` (`text`, `image`, `tool_use`, `tool_result` blocks; `thinking` blocks of an earlier turn are skipped),
 `tools` (custom tools; the ones Anthropic runs, `web_search` and the like, are left out), `tool_choice` (`auto`, `any`, `tool`, `none`, `disable_parallel_tool_use`), `thinking` (`enabled` or `adaptive` shows the model's thinking in
-a `thinking` block with an empty signature, which this server cannot make; else it is off; `budget_tokens` of an `enabled` thinking is the most tokens it may be, as `thinking_token_budget`), `stop_sequences`, `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stream`; `cache_control` does not choose what is cached: a request finds what the
+a `thinking` block with an empty signature, which this server cannot make; else it is off; `budget_tokens` of an `enabled` thinking is the most tokens it may be, as `thinking_token_budget`), `stop_sequences`, `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stream`, `truncate_prompt_tokens` (not Anthropic's: a chat too long for the context loses its oldest turns, A prompt longer than the context, below); `cache_control` does not choose what is cached: a request finds what the
 server holds of its prompt whatever it marks. A request with a marker has what it leaves held before other requests' for the marker's time (5 minutes, an hour with
 `ttl: "1h"`) when the server needs a place; never so long that another request waits. The usage says how many tokens a request found (`cache_read_input_tokens`) and, for a request with a `cache_control` marker, how many more it left that a request with the same start would find (`cache_creation_input_tokens`: the cache keeps every prompt, at no price), with `input_tokens` the rest; in a stream, in `message_delta`. Both are told as the cached count is (below). A stream is `message_start`, `ping`, each block's `content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta`, `signature_delta`, `input_json_delta`) and
 `content_block_stop`, `message_delta` (the `stop_reason`: `end_turn`, `max_tokens`, `stop_sequence` with the string, `tool_use`; the usage) and `message_stop`, with a `ping` while a request waits for its turn. Errors are
@@ -218,8 +219,8 @@ server holds of its prompt whatever it marks. A request with a marker has what i
 For the programs that talk to Ollama (Open WebUI, Continue, LangChain, the `ollama` libraries). `POST /api/chat` and `/api/generate` stream JSON lines (`application/x-ndjson`; `stream` is on unless it is false) and end with
 `done`, `done_reason`, the durations (nanoseconds) and `prompt_eval_count` and `eval_count`; with `tools` the reply comes whole (a call is sent at once, its arguments an object). Read: `messages` (with `images` in base64, `tool_calls`,
 and `tool` messages by `tool_name`), `prompt`, `system`, `suffix` (fill in the middle) and `raw`, `tools`, `format` (`"json"` or a JSON schema), `think` (a boolean or a level; the thinking comes in `thinking`),
-and `options`: `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `num_predict`, `repeat_penalty`, `presence_penalty`, `frequency_penalty` (`num_ctx` is the server's `--context`; the others have no effect).
-`keep_alive` and `model` are read and ignored: the server holds one model and every request is answered by it; `/api/tags` and `/api/ps` list it by its short name in the model manifest, as Ollama writes one (`qwen3:8b`; the names `glyd pull` takes), or as `REPO:latest` where the manifest has none, (a GGUF served as a checkpoint is named by its file and its quantization, `qwen3:8b-bf16` or `my-model:f16`, and answers to the same names without the tag) and `/api/pull`, `/api/show` and `/api/delete` take those names and `/api/show` says its `capabilities`
+`truncate` and `shift` (a chat too long for the context loses its oldest turns unless `truncate` is false; `shift` lets a reply go on past the context: A prompt longer than the context, below), and `options`: `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `num_predict`, `repeat_penalty`, `presence_penalty`, `frequency_penalty` (`num_ctx` is the server's `--context`; the others have no effect).
+`keep_alive` and `model` are read and ignored by `glyd serve`: it holds one model and every request is answered by it (`glyd service` honours `keep_alive` for each model it holds, and an empty prompt loads or unloads a model there: [the service's page](service.md)); `/api/tags` and `/api/ps` list it by its short name in the model manifest, as Ollama writes one (`qwen3:8b`; the names `glyd pull` takes), or as `REPO:latest` where the manifest has none, (a GGUF served as a checkpoint is named by its file and its quantization, `qwen3:8b-bf16` or `my-model:f16`, and answers to the same names without the tag) and `/api/pull`, `/api/show` and `/api/delete` take those names and `/api/show` says its `capabilities`
 (`completion`, `tools`, `thinking`, `vision`, `insert`: the list `/v1/glyd/info` has), its `context_length`, the server's defaults as `parameters` (`num_ctx`, `temperature`, `top_p`, `repeat_penalty`, and `top_k` and `min_p` where set, a line each) and the chat template's own text in `model_info` under `tokenizer.chat_template`, where a GGUF's metadata has it (`template` stays `{{ .Prompt }}`: the server has no Go template, a prompt is written by the model's own). `/api/pull` of that model says `success`, of another is 404 with what to run; `/api/delete` of the served model is refused.
 Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`.
 
@@ -291,7 +292,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `bf16`, or `12-bit` where the engine holds them in the lossless 12-bit pages (`GLYD_KV=lossless`, where the plan took them: the plan's `kv_format`). The `costs` profile below counts the keys and values in bf16, its formula, whichever pages are loaded.
 - `fields`: `read` are the request fields this server reads (some values of some are refused, below), `no_effect` change
   nothing here, `refused` are refused when set to anything but null or the value that means "not asked" (false, 0, []). The record's lists had 38, 12 and 38
-  names; this tree's have 52, 12 and 27 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
+  names; this tree's have 54, 12 and 25 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
 - Times are Unix seconds, to the millisecond.
 - `memory.devices` (not in the record above, added after it): the engine's buffers by GPU, one entry a CUDA context the engine opened or held a buffer
   in (`gpu`, `engine_bytes`, `peak_bytes`, `peak_at`); `engine_bytes` and `peak_bytes` above are every GPU's together.
@@ -376,7 +377,9 @@ model's (it is loaded if it is not), and without a name a loaded model's.
   JSON, XML, GLM's `<arg_key>` and DSML): the function is one of the request's and the arguments follow its schema. Kimi's, Gemma's
   and Muse's calls are in their own markup and are opened by the prompt only. The tokens the grammar does not allow are taken out of
   each step's row of logits (llguidance), so the reply is valid or ends with `finish_reason` `length`. A schema or grammar that cannot
-  be compiled, and two forms at once, are 400 in words. A request with none is sampled as before. `guided_whitespace_pattern` is refused.
+  be compiled, and two forms at once, are 400 in words; the last 32 grammars asked for are kept compiled, a failed one with its reason, so the same one asked
+  for again is not compiled again (`glyd_grammar_compiles_total`, `glyd_grammar_cache_hits_total` in `/metrics`). Where the model thinks first, the grammar
+  waits for its thinking to close (A grammar after the thinking, below). A request with none is sampled as before. `guided_whitespace_pattern` is refused.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
   (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `GLYD_ENGINE_BATCH_PREFILL=0` makes every reply the one the same
   request alone gets: prompts run one a pass, and a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
@@ -386,7 +389,8 @@ model's (it is loaded if it is not), and without a name a loaded model's.
   "Run to run").
 - A field this server does not know is answered without it, and said once on stderr.
 - `model` is not checked: one model is served, and the reply names it.
-- The context holds the prompt and the reply. A prompt of the context's size or more is refused; with `max_tokens` (or
+- The context holds the prompt and the reply. A prompt of the context's size or more is refused, unless the request asks for its oldest turns to be dropped
+  (A prompt longer than the context, below; Ollama's API asks unless told not to); with `max_tokens` (or
   `max_completion_tokens`), a prompt plus that is refused where it is more than the context, not cut short. Without it, a
   chat may run to the context's end, a plain completion stops at 16 tokens (the legacy default).
 - Sampling: temperature 0 is greedy; seed, top_p, top_k, min_p, the penalties, logit_bias, allowed_token_ids, stop,
@@ -442,8 +446,8 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
   its own, as each of these does; a model with no reasoning marks, or with marks its tokenizer writes in ordinary pieces, takes the field and ignores it.
 - A budget of 0 is no thinking: the template is given `enable_thinking: false` where the request's own `chat_template_kwargs` do not name it, and a thinking the
   prompt or the model opens all the same is closed at once.
-- A reply held to a grammar, or begun by a forced tool call, has its thinking closed in the prompt (above), so there is none to bound; a grammar that waits for the
-  thinking to close will start at the forced close as at any other.
+- A reply begun by a forced tool call has its thinking closed in the prompt (above), so there is none to bound. A reply held to a grammar that waits for the
+  thinking (A grammar after the thinking, below) has its grammar start at the forced close as at any other: the budget bounds the wait.
 - A request with a budget has each step's token chosen on the host before its next step is launched, since the mark may take a sample's place: no step is launched
   ahead of it, and a model with a draft model takes plain steps for it. A request with none runs as before, token for token.
 - The usage of a chat on a model whose thinking the server follows has `completion_tokens_details.reasoning_tokens`: the reply's tokens of thinking, from the
@@ -451,6 +455,57 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
 - The tests: `a_thinking_past_its_budget_is_closed_and_the_answer_follows` and `the_thinking_is_followed_token_by_token` (the scheduler),
   `a_budget_bounds_the_thinking_through_the_api` and `every_family_with_reasoning_is_held_to_its_budget` (the server, on a made-up model with a character-level
   tokenizer and each family's own chat template and marks). No family has been checked on a GPU with its real tokenizer yet.
+
+### A grammar after the thinking
+
+A reply held to a grammar of its own (`response_format`, `structured_outputs`, the `guided_*` fields) on a model that thinks first is let think: no mask is put on
+its rows while it thinks, and the grammar holds from the token after the family's closing mark (`</think>`; Gemma 4's `<channel|>` where the prompt leaves its
+thought channel open). The reply has the thinking in `reasoning_content` and an answer that the grammar holds.
+
+- This is where the thinking is not turned off (`enable_thinking`, `reasoning_effort: "none"`, a budget of 0, `--no-think`) and the prompt opens it: the
+  template's default, or a request that turns thinking on where the template leaves it to the model (Qwen3's: the prompt then opens it as the model would).
+  Elsewhere the grammar starts at once, as before: thinking off, a family with no reasoning marks, a prompt that does not open the thinking (Gemma 4's and Muse's,
+  whose models open it), and Kimi-K3, whose answer opens a channel of its own after the thinking.
+- A forced tool call keeps its thinking closed in the prompt, as before.
+- A thinking budget (The thinking's budget, above) bounds the wait: the closing mark the budget puts in the reply starts the grammar as the model's own does.
+- The tests: `a_grammar_waits_for_the_thinking_to_close` (each family with reasoning, on a made-up model with a character-level tokenizer and the family's own chat
+  template) and `a_grammar_that_fails_to_compile_is_refused_again_without_a_compile`. No family has been checked on a GPU with its real tokenizer yet.
+
+### A prompt longer than the context
+
+A chat whose prompt does not fit is refused (400, `context_length_exceeded`) unless the request asks for its oldest turns to be dropped. What each API does by
+default, and how a request asks:
+
+| API | by default | a request asks with |
+| :--- | :--- | :--- |
+| Ollama's `/api/chat`, `/api/generate` | the oldest turns are dropped | `"truncate": false` refuses it instead; `"shift": true` lets the reply go on past the context's end (below) |
+| OpenAI's chat and completions | refused | `truncate_prompt_tokens` (vLLM's field): -1, as much as fits the context, or a number of tokens; `truncation_side` for a plain prompt |
+| Anthropic's `/v1/messages` | refused | `truncate_prompt_tokens`, as above |
+| OpenAI's `/v1/responses` | refused | `"truncation": "auto"` (the Responses API's own field) |
+
+- A chat loses whole turns, the oldest first, and the fewest that make it fit: a turn is a user's message with all that follows it up to the next user's (the
+  assistant's answer, its tool calls and their results), so a turn is never cut inside, a tool call is never parted from its result, and what is kept begins with a
+  user's message. The system messages the chat begins with are always kept, and so is its newest turn: where they alone do not fit, the request is refused.
+- To fit the context, the prompt is held to the context less the reply's room: the length the request asks for (`max_tokens`; Ollama's `options.num_predict`), up
+  to half the context, else a quarter of the context. `truncate_prompt_tokens: N` holds it to N tokens. A prompt and a `max_tokens` that the context has no room
+  for after the cut are refused as before.
+- A plain prompt (`/v1/completions`, Ollama's `raw` prompt) is cut by tokens: its start is dropped (`truncation_side: "left"`, the default) or its end (`"right"`).
+  A fill in the middle (`suffix`) is not cut. A chat takes `"left"` alone.
+- The reply says what was dropped, `"truncated": {"messages": M, "tokens": N}`: in the JSON reply and every chunk of a stream (OpenAI's), in the message
+  (Anthropic's: the JSON reply and `message_start`), in the response object (the Responses API's), and in the last line (Ollama's). The usage counts the prompt as it
+  ran: `prompt_tokens` (Ollama's `prompt_eval_count`) is the cut prompt's. A reply whose prompt was not cut has no such field.
+- What the cache holds is reused after a cut as before: a block is found by its tokens and the tokens before it, so a cut prompt finds only the blocks it begins
+  with whose tokens are unchanged (its system prompt, where nothing before it was dropped), never a block of what was dropped.
+
+`"shift": true` (Ollama's field; off unless a request sets it) lets a reply go on past the context's end: when the context is full and the reply has not the length
+it asked for (`num_predict`; with none, ten contexts at most), the oldest half of what the model has read after its system prompt is dropped, the reply so far
+included where it reaches that far back, and the model reads the rest again and goes on writing. This changes what the model has read: the turns it no longer sees
+are gone from its context, and it answers from what is left. The last line says the tokens dropped so, `"shifted_tokens"` in `truncated`, and `prompt_eval_count`
+counts the tokens read again that the cache did not hold. A reply held to a grammar, or with images, is not shifted (it ends at the context's end, `length`), and a
+thinking's budget (above) is counted again from a shift.
+
+The tests: `a_chat_longer_than_the_context_loses_its_oldest_turns_where_it_asks`, `a_reply_shifted_past_the_context_goes_on`, `a_chat_is_cut_by_whole_turns`
+(`glyd-engine/src/server/overflow.rs`).
 
 ### Counting a prompt, its ids and its text
 

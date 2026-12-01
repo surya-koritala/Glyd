@@ -510,6 +510,14 @@ impl Rng {
     }
 }
 
+/// A grammar held back while the reply thinks (vLLM's reasoning gate): the grammar, the tokens of the thinking's closing mark (`sched::Thinking::close`), and the
+/// reply's last tokens, as many as the mark has.
+struct Gate {
+    constraint: std::sync::Arc<crate::constrain::Constraint>,
+    close: Vec<u32>,
+    tail: Vec<u32>,
+}
+
 pub struct Sampler {
     p: Params,
     rng: Rng,
@@ -523,6 +531,9 @@ pub struct Sampler {
     mask: Vec<bool>,
     /// Where the answer is in the request's grammar, if it has one.
     gram: Option<crate::constrain::Gram>,
+    /// A grammar that waits for the reply's thinking to close: none of its masks while the model thinks (`gram` is None), and it starts at the token after the
+    /// closing mark (#568).
+    gate: Option<Gate>,
     /// The allowed list for a GPU (`Proc`), ascending, each once.
     allowed: Option<std::sync::Arc<Vec<u32>>>,
     /// The tokens whose logits the penalties and the bias change (a token the bias names twice: its last bias), kept as the answer grows (`note`), and where each is.
@@ -559,7 +570,13 @@ impl Sampler {
             }
         }
         let rng = Rng::new(p.seed);
-        let gram = p.constraint.as_ref().map(|c| c.start());
+        // (a reply whose thinking is followed and begins inside it has its grammar wait for the thinking to close: `server::thinking_of` gives a grammar's reply the
+        // thinking to follow only so)
+        let gate = match (&p.constraint, &p.thinking) {
+            (Some(c), Some(t)) if t.inside && !t.close.is_empty() => Some(Gate { constraint: c.clone(), close: t.close.clone(), tail: Vec::new() }),
+            _ => None,
+        };
+        let gram = if gate.is_some() { None } else { p.constraint.as_ref().map(|c| c.start()) };
         let allowed = (!p.allowed.is_empty()).then(|| {
             let mut a = p.allowed.clone();
             a.sort_unstable();
@@ -575,6 +592,7 @@ impl Sampler {
             suppress: Vec::new(),
             mask: Vec::new(),
             gram,
+            gate,
             allowed,
             entries: Vec::new(),
             entry_at: std::collections::HashMap::new(),
@@ -666,6 +684,15 @@ impl Sampler {
     fn note(&mut self, tok: u32) {
         if let Some(g) = &mut self.gram {
             g.consume(tok);
+        } else if let Some(gate) = &mut self.gate {
+            // (the thinking's closing mark, the last of the reply's tokens: the grammar holds from the next token on)
+            gate.tail.push(tok);
+            if gate.tail.len() > gate.close.len() {
+                gate.tail.remove(0);
+            }
+            if gate.tail == gate.close {
+                self.gram = self.gate.take().map(|g| g.constraint.start());
+            }
         }
         self.n_said += 1;
         let n = self.said.entry(tok).or_insert(0);

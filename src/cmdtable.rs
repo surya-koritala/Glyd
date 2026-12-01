@@ -241,10 +241,11 @@ pub const CMDS: &[Cmd] = &[
     Cmd { name: "stop", args: "MODEL | --all", summary: "unload a model from the service now", detail: "The service stays. glyd service stop ends the service itself.", flags: &["all", "port"] },
     Cmd {
         name: "service",
-        args: "[install | uninstall | status | stop]",
+        args: "[install | uninstall | status | stop | pin MODEL | unpin MODEL]",
         summary: "the background service: models load on request and unload when idle",
         detail: "With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. \
-                 The config file (docs/config.md) sets these flags and has a section for each model.",
+                 The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go \
+                 again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded.",
         flags: &[
             "port",
             "host",
@@ -433,7 +434,7 @@ pub fn refuse_flag(command: &str, given: &[&str]) -> Option<String> {
 
 /// The words a command takes after its name that are not a model or a file (`glyd service install`), for the completion scripts.
 pub const WORDS: &[(&str, &[&str])] = &[
-    ("service", &["install", "uninstall", "status", "stop"]),
+    ("service", &["install", "uninstall", "status", "stop", "pin", "unpin"]),
     ("config", &["show", "path", "schema", "page"]),
     ("completion", SHELLS),
     ("names", &["update"]),
@@ -730,7 +731,8 @@ sections fit, the one that names the level goes over the one that does not.
 - `glyd serve MODEL` reads MODEL's section over `[global]`.
 - `glyd service` reads `[global]` for itself, and starts each model's server with that model's section over `[global]`. A flag or an environment variable of the
   service goes over both, for every model: `glyd service --context 4096` serves every model with 4,096 tokens whatever the file says.
-- `keep_alive` and `pin` in a model's section are the service's: how long that model stays loaded when idle, and whether it is kept until `glyd stop` names it.
+- `keep_alive` and `pin` in a model's section are the service's: how long that model stays loaded when idle (until a request's own `keep_alive` says
+  another), and whether it is kept until `glyd stop` names it (`glyd service pin` and `unpin` change that while the service runs).
 "#;
 
 const CONFIG_OUTRO: &str = r#"
@@ -946,7 +948,7 @@ mod tests {
         match shell("bash", &["--norc", "--noprofile", "-c", &script]) {
             Some(out) => {
                 assert!(out.contains("-F _glyd") && out.contains("glyd"), "{out}");
-                for line in ["1 serve service", "2 --chat-template --chat-template-kwargs", "3 install uninstall status stop", "4 zsh"] {
+                for line in ["1 serve service", "2 --chat-template --chat-template-kwargs", "3 install uninstall status stop pin unpin", "4 zsh"] {
                     assert!(out.lines().any(|l| l == line), "{line:?} is not in:\n{out}");
                 }
             }
