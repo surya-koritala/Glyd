@@ -747,6 +747,10 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         m if MINICPM_V.contains(&m) => return minicpm_v(c, have),
         // (Alpamayo 2 by its policy's type, its text model its vision-language model's)
         m if ALPAMAYO2.contains(&m) => return alpamayo2(c),
+        // (Unlimited OCR, both releases' types: refused by the parts no layer kind holds, its attention's masks)
+        "unlimited_ocr" | "unlimited-ocr" => return err(format!("{}: {UNLIMITED_OCR_NOT_DESCRIBED}", c.model_type)),
+        // (Step5 by its wrapper's type or its text model's: refused by the part no layer kind holds, its full layers' sparse attention)
+        "step5_vl" | "step5" => return err(format!("{}: {STEP5_NOT_DESCRIBED}", c.model_type)),
         _ => {}
     }
     let mt = c.text_type.as_str();
@@ -1426,6 +1430,25 @@ pub const GRANITE_SWITCH_NOT_DESCRIBED: &str = "Granite Switch's layers, whose p
      adapters, a token's adapter the one its latest control token switched on, as the switch's codebook of counting heads reads it, its gains \
      `control_token_gain` and `ms_memory_gain`; each of the attention's q, k, v and output products and the shared MLP's three that adapter's low-rank \
      product added to the base one; the control tokens embedded as their substitutes)";
+
+/// The refusal of Unlimited OCR (Baidu's document models: Unlimited-OCR, `unlimited_ocr`; Unlimited-OCR-2, `unlimited-ocr`; UnlimitedOCRForCausalLM). Its
+/// text model's layers are DeepSeek-V2's with plain multi-head attention (`use_mla` false, `qk_nope_head_dim` and `qk_rope_head_dim` 0: `num_attention_heads`
+/// heads of hidden / heads, the rotary over the whole head) and a dense first layer then experts (`n_routed_experts` by the softmax of their logits,
+/// `num_experts_per_tok` a token unrenormalized, `n_shared_experts` beside them), which the kinds hold; its attention's masks are parts no layer kind holds
+/// yet, named here. Its vision encoders (SAM and CLIP) and projector are the towers a model of the kinds would leave.
+pub const UNLIMITED_OCR_NOT_DESCRIBED: &str = "Unlimited OCR's attention, whose parts no layer kind holds yet: its reference sliding window (a token \
+     the model writes attends to the whole prompt and to the last `sliding_window_size` positions, the keys between masked: a window that keeps the \
+     prompt); and Unlimited-OCR-2's DASH sparse attention (`sparse_attention_config`: a block router of its own query and key products a layer, normed by \
+     one plus a weight, with a head class, choosing blocks of `sparse_block_size` keys by entmax beside the first and the local blocks, and an indexer \
+     beside it; its rotary laid out by the prompt's pages, which needs an image a page)";
+
+/// The refusal of Step5 (StepFun's Step-5-Preview: the wrapper `step5_vl` over a `step5` text model, the Step 3.5 line's next release). Its sliding layers
+/// (their own heads, a window, the rotary a layer type's own) and its experts (sigmoid-routed with a choice bias, beside a shared expert, their SwiGLU
+/// limits) are parts the kinds hold; its full layers' sparse attention is not, named here. Its vision encoder and draft layers are left by any description.
+pub const STEP5_NOT_DESCRIBED: &str = "Step5's full layers, whose part no layer kind holds yet: a sparse attention over grouped-query heads \
+     (`sparse_config`): an indexer of `sparse_indexer_num_heads` query heads over `sparse_indexer_num_k_heads` key head of `proxy_dim` values \
+     (`sparse_indexer_rope_dim` of them turned by the rotary, its queries RMS-normed and its keys LayerNormed) scoring the keys compressed a block of \
+     `region_block_size` (`csa_block_compress`), each query attending to its `topk` best";
 
 /// Inkling 2's model types (Inkling-2-Small: `inkling2`; Inkling-2-Mini, its looped layers: `inkling2_loop`), and their text models' types.
 pub const INKLING2: &[&str] = &["inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text"];

@@ -7300,6 +7300,47 @@ fn minicpm_v_reads_its_wrapper_as_the_releases_code_does() {
     refused(other, "where its text_config is one of the Qwen3.5 layout");
 }
 
+/// Unlimited OCR (its two releases' configs, their shape's keys) is refused by the parts no layer kind holds: its attention's masks, the reference sliding
+/// window that keeps the prompt and Unlimited-OCR-2's DASH sparse attention.
+#[test]
+fn unlimited_ocr_is_refused_by_its_attentions_masks() {
+    for (mt, more) in [
+        ("unlimited_ocr", serde_json::json!({"sliding_window": 128})),
+        (
+            "unlimited-ocr",
+            serde_json::json!({"sliding_window": null, "_ring_window": 128, "sparse_attention_config": {"use_sparse_attention": true, "sparse_block_size": 32}}),
+        ),
+    ] {
+        let mut cfg = serde_json::json!({
+            "architectures": ["UnlimitedOCRForCausalLM"], "model_type": mt, "hidden_size": 1280, "num_hidden_layers": 12, "num_attention_heads": 10,
+            "num_key_value_heads": 10, "use_mla": false, "qk_nope_head_dim": 0, "qk_rope_head_dim": 0, "v_head_dim": 128, "n_routed_experts": 64,
+            "n_shared_experts": 2, "num_experts_per_tok": 6, "first_k_dense_replace": 1, "sliding_window_size": 128, "vocab_size": 129280,
+            "vision_config": {"model_type": "vision", "image_size": 1024}, "projector_config": {"model_type": "mlp_projector", "n_embed": 1280},
+        });
+        cfg.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let e = describe(&cfg).unwrap_err().msg;
+        assert_eq!(e, format!("{mt}: {}", super::describe::UNLIMITED_OCR_NOT_DESCRIBED));
+        assert!(e.contains("keeps the prompt") && e.contains("DASH sparse attention"), "{e}");
+    }
+}
+
+/// Step5 (Step-5-Preview's wrapper and its text model alone, their shape's keys) is refused by the part no layer kind holds: its full layers' sparse
+/// attention over keys compressed a block.
+#[test]
+fn step5_is_refused_by_its_full_layers_sparse_attention() {
+    let text = serde_json::json!({
+        "model_type": "step5", "hidden_size": 4096, "num_hidden_layers": 92, "num_attention_heads": 64, "num_attention_groups": 4, "head_dim": 192,
+        "sliding_window": 512, "moe_num_experts": 352, "moe_top_k": 8, "vocab_size": 128896,
+        "sparse_config": {"enabled": true, "proxy_dim": 256, "sparse_indexer_num_heads": 16, "topk": 512, "region_block_size": 8, "compression_method": "csa_block_compress"},
+    });
+    let wrapped = serde_json::json!({"architectures": ["Step5ForConditionalGeneration"], "model_type": "step5_vl", "image_token_id": 128001, "text_config": text.clone()});
+    for (mt, cfg) in [("step5_vl", wrapped), ("step5", text)] {
+        let e = describe(&cfg).unwrap_err().msg;
+        assert_eq!(e, format!("{mt}: {}", super::describe::STEP5_NOT_DESCRIBED));
+        assert!(e.contains("csa_block_compress"), "{e}");
+    }
+}
+
 /// Alpamayo 2 (its two releases' recorded headers) describes the text model of its vision-language model alone, under `vlm.model.language_model.` with its
 /// head at `vlm.lm_head` (`names::ALPAMAYO`):
 ///  - Edge's, Cosmos3-Edge's: 28 layers of 2,048, an attention of 16 query heads over 8 of 128 with no biases and no q or k norm, the rotary M-RoPE of
