@@ -229,12 +229,16 @@ pub struct Params {
     /// token a step after its first (`sched::Seq::scoring`), and sends an `Lp` of each of its tokens after the first before the reply's own (#576). Not a sampling
     /// parameter: what the reply is asked to say, kept with them.
     pub prompt_logprobs: Option<usize>,
+    /// Token sequences the reply may not write (vLLM's `bad_words`, each word as its tokens): a sequence's last token is taken out of the row where the reply's
+    /// tokens so far end with the rest of it (a sequence of one token: always), as vLLM's processor takes it out.
+    pub bad_words: Vec<Vec<u32>>,
 }
 
 impl Default for Params {
     fn default() -> Params {
         Params {
             prompt_logprobs: None,
+            bad_words: Vec::new(),
             temperature: 0.0,
             top_k: 0,
             top_p: 1.0,
@@ -280,6 +284,7 @@ impl Params {
             && self.constraint.is_none()
             && self.calls.is_none()
             && self.dry.is_none()
+            && self.bad_words.is_empty()
             // (a thinking with a budget: the token that closes it may stand for a step's sample, which the next step must not have read on the GPU)
             && self.thinking.as_ref().is_none_or(|t| t.budget.is_none())
     }
@@ -836,6 +841,9 @@ pub struct Sampler {
     /// probabilities of the last list it weighed (`adapted`), whose drawn token's goes into the average.
     ema: (f64, f64),
     probs: Vec<f64>,
+    /// The reply's last tokens, as many as the longest of the request's bad words less one (`Params::bad_words`), and that many.
+    bad_tail: Vec<u32>,
+    bad_keep: usize,
 }
 
 /// The list a draw from a view walks (`Sampler::kept`): all of it among the candidates (its tokens and weights, as `cut` gives them), or the candidates and the tokens of a query
@@ -974,6 +982,7 @@ impl Sampler {
             a.dedup();
             std::sync::Arc::new(a)
         });
+        let bad_keep = p.bad_words.iter().map(Vec::len).max().unwrap_or(1).saturating_sub(1);
         let mut s = Sampler {
             p,
             rng,
@@ -996,6 +1005,8 @@ impl Sampler {
             mu,
             ema,
             probs: Vec::new(),
+            bad_tail: Vec::new(),
+            bad_keep,
         };
         for &(t, b) in &s.p.logit_bias.clone() {
             s.entry(t).bias = Some(b);
@@ -1034,6 +1045,19 @@ impl Sampler {
 
     fn suppressing(&self) -> bool {
         self.p.min_tokens > self.n_said && !self.suppress.is_empty()
+    }
+
+    /// The tokens the next row may not have: those held back until the least length, and each bad word's last token where the reply's tokens so far end with the
+    /// rest of it (`Params::bad_words`).
+    fn held(&self) -> Vec<u32> {
+        let mut held = if self.suppressing() { self.suppress.clone() } else { Vec::new() };
+        for w in self.p.bad_words.iter().filter(|w| !w.is_empty()) {
+            let (rest, last) = w.split_at(w.len() - 1);
+            if self.bad_tail.ends_with(rest) {
+                held.push(last[0]);
+            }
+        }
+        held
     }
 
     /// The next token from `logits` (one per token of the vocabulary), which the answer then holds.
@@ -1099,6 +1123,12 @@ impl Sampler {
             }
         }
         self.n_said += 1;
+        if self.bad_keep > 0 {
+            self.bad_tail.push(tok);
+            if self.bad_tail.len() > self.bad_keep {
+                self.bad_tail.remove(0);
+            }
+        }
         *self.said.entry(tok).or_insert(0) += 1;
         let (rep, said) = (self.p.repetition_penalty != 1.0, self.p.presence_penalty != 0.0 || self.p.frequency_penalty != 0.0);
         if rep {
@@ -1221,13 +1251,14 @@ impl Sampler {
         if let Some(g) = &mut self.gram {
             g.apply(&mut l);
         }
-        if self.suppressing() {
-            for &t in &self.suppress {
+        let held = self.held();
+        if !held.is_empty() {
+            for &t in &held {
                 if let Some(x) = l.get_mut(t as usize) {
                     *x = f32::NEG_INFINITY;
                 }
             }
-            // (a grammar that is whole and allows the end tokens alone, before the least length: the reply ends, as it cannot go on)
+            // (a grammar that is whole and allows the end tokens alone, before the least length or the bad words: the reply ends, as it cannot go on)
             if let Some(g) = self.gram.as_ref().filter(|_| !l.iter().any(|&x| x > f32::NEG_INFINITY)) {
                 for &e in g.ends() {
                     if let Some(x) = l.get_mut(e as usize) {
@@ -1270,7 +1301,7 @@ impl Sampler {
             || !p.logit_bias.is_empty()
             || !p.allowed.is_empty()
             || self.gram.is_some()
-            || self.suppressing()
+            || !self.held().is_empty()
             || p.dry.is_some()
     }
 
@@ -1293,7 +1324,7 @@ impl Sampler {
         Some(Proc {
             gram,
             allowed: self.allowed.clone(),
-            suppress: if self.suppressing() { self.suppress.clone() } else { Vec::new() },
+            suppress: self.held(),
             entries: self.entries.clone(),
             repetition: p.repetition_penalty,
             presence: p.presence_penalty,
@@ -2201,6 +2232,27 @@ mod tests {
         let mut twice = Sampler::new(Params { logit_bias: vec![(1, 1.0), (1, 2.0)], ..Params::default() }, &[]);
         assert_eq!(twice.proc().unwrap().resolve(4).entries, vec![Entry { token: 1, bias: Some(2.0), seen: false, said: 0, rescue: false }]);
         assert_eq!(twice.processed(&[0.0; 4]), vec![0.0, 2.0, 0.0, 0.0]);
+    }
+
+    /// vLLM's bad words: a word's last token is taken out where the reply's tokens so far end with the rest of it (a word of one token: always), on the host's
+    /// row and in what a GPU puts on its row alike; a request with bad words is not greedy's largest logit alone.
+    #[test]
+    fn bad_words_take_a_words_last_token_out() {
+        let row = |top: usize| {
+            let mut r = vec![0.0f32; 64];
+            (r[top], r[top + 1]) = (9.0, 8.0);
+            r
+        };
+        let p = Params { bad_words: vec![vec![7], vec![3, 5]], ..Params::default() };
+        assert!(!p.greedy());
+        let mut s = Sampler::new(p, &[]);
+        assert_eq!(s.sample(&row(7)), 8, "a word of one token");
+        assert_eq!((s.sample(&row(5)), s.sample(&row(3))), (5, 3), "the word's start not said: its last token is not taken out");
+        let r = s.proc().unwrap().resolve(64);
+        assert_eq!(r.words.as_ref().map(|w| w[0]), Some(!((1 << 5) | (1 << 7))));
+        assert_eq!(r.apply(&row(5)), s.processed(&row(5)));
+        assert_eq!(s.sample(&row(5)), 6, "after the word's start");
+        assert_eq!(s.sample(&row(5)), 5);
     }
 
     fn logits() -> Vec<f32> {

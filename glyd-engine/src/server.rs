@@ -879,6 +879,55 @@ fn with_breakers(sh: &Shared, v: &Value, p: &mut Params) {
     }
 }
 
+/// vLLM's bounds on a request's bad words: the words (and their token sequences), and those sequences' tokens in all.
+const MAX_BAD_WORDS: usize = 128;
+const MAX_BAD_WORD_TOKENS: usize = 1024;
+
+/// A request's `bad_words` as the token sequences the sampler takes out (`Params::bad_words`), made as vLLM makes them: each word, its start's white space taken
+/// off, as it begins a text, and after a space where that is another first token and as many tokens; the counts held to vLLM's bounds, in its words.
+fn bad_words_of(sh: &Shared, v: &Value) -> std::result::Result<Vec<Vec<u32>>, String> {
+    let words: Vec<&str> = match v.get("bad_words") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) => a.iter().map(Value::as_str).collect::<Option<_>>().ok_or("`bad_words` must be a list of strings.")?,
+        Some(_) => return Err("`bad_words` must be a list of strings.".to_string()),
+    };
+    let mut once: Vec<&str> = Vec::new();
+    for w in words {
+        if !once.contains(&w) {
+            once.push(w);
+        }
+    }
+    if once.len() > MAX_BAD_WORDS {
+        return Err(format!("Too many bad_words: {}. The max number is {MAX_BAD_WORDS}.", once.len()));
+    }
+    let mut out: Vec<Vec<u32>> = Vec::new();
+    for w in once {
+        for space in [false, true] {
+            let ids = sh.tok.encode_with(&format!("{}{}", if space { " " } else { "" }, w.trim_start()), false).map_err(|e| e.to_string())?;
+            if ids.is_empty() {
+                if space {
+                    continue;
+                }
+                return Err("bad_words entries must tokenize to at least one token.".to_string());
+            }
+            if !space || out.last().is_some_and(|l| ids[0] != l[0] && ids.len() == l.len()) {
+                out.push(ids);
+            }
+        }
+    }
+    if out.len() > MAX_BAD_WORDS {
+        return Err(format!("Too many bad words after tokenization: {}. The max number is {MAX_BAD_WORDS}.", out.len()));
+    }
+    let total: usize = out.iter().map(Vec::len).sum();
+    if total > MAX_BAD_WORD_TOKENS {
+        return Err(format!("Too many total bad word tokens: {total}. The max is {MAX_BAD_WORD_TOKENS}."));
+    }
+    if let Some(t) = out.iter().flatten().find(|&&t| t as usize >= sh.vocab) {
+        return Err(format!("bad_words: the token {t} is not in the vocabulary (size {})", sh.vocab));
+    }
+    Ok(out)
+}
+
 /// A request's list of token ids (absent or null: none).
 fn ids_of(v: &Value, k: &str) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
@@ -933,7 +982,6 @@ pub fn invalid(v: &Value, chat: bool, vocab: usize) -> Option<String> {
 /// The request fields this server does not do, each with the value that means it was not asked for (null is never a request): where a request has another value it is refused, in words, instead of ignored.
 const NOT_DONE: &[(&str, &str)] = &[
     ("use_beam_search", "false"),
-    ("bad_words", "[]"),
     ("logprob_token_ids", "null"),
     ("return_token_ids", "false"),
     ("return_prompt_text", "false"),
@@ -2054,6 +2102,7 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
     let mut r = request_with(o, window, &sh.defaults, &sh.operator);
     r.params.logit_bias = logit_bias_of(o, sh.vocab).unwrap_or_default();
     with_breakers(sh, o, &mut r.params);
+    r.params.bad_words = bad_words_of(sh, o).map_err(bad)?;
     let api = api_of(o, chat, sh.vocab).map_err(bad)?;
     r.params.constraint = constraint_of(sh, o, &api).map_err(bad)?;
     r.params.calls = if r.params.constraint.is_none() { calls_of(sh, &api) } else { None };
@@ -2165,6 +2214,10 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     // (the whole row is read for a draw with a bias: its tokens are the vocabulary's, which the engine's logits are as wide as)
     r.params.logit_bias = logit_bias_of(&v, sh.vocab).unwrap_or_default();
     with_breakers(sh, &v, &mut r.params);
+    match bad_words_of(sh, &v) {
+        Ok(b) => r.params.bad_words = b,
+        Err(m) => return bad(s, &m),
+    }
     if !chat && int_field(&v, "max_tokens").ok().flatten().is_none() {
         r.max_new = 16; // (a plain completion's default, the legacy API's and vLLM's)
     }
@@ -2573,6 +2626,7 @@ const DONE: &[&str] = &[
     "messages",
     "prompt",
     "model",
+    "bad_words",
     "frequency_penalty",
     "logit_bias",
     "logprobs",
@@ -5585,6 +5639,31 @@ pub(crate) mod tests {
         assert!(st == 200 && at(&json::parse(&body).unwrap(), &["usage", "completion_tokens"]).as_u64() == Some(3), "{body}");
     }
 
+    /// vLLM's `bad_words` as the sampler's token sequences: each word once, as it begins a text and, where that is another first token of as many tokens, after a
+    /// space; vLLM's bounds in its words (the sampler's taking out: `sampler::tests::bad_words_take_a_words_last_token_out`).
+    #[test]
+    fn bad_words_are_their_tokens_within_vllms_bounds() {
+        let sh = Shared {
+            tok: crate::tok::tests::toy(&["the", "bad", "word"]),
+            chat: None,
+            name: "m".into(),
+            defaults: Params::default(),
+            window: 4096,
+            vocab: 2048,
+            operator: Operator::default(),
+            refused: &[],
+            rt: crate::runtime::context::Context::process().clone(),
+        };
+        let of = |words: &str| bad_words_of(&sh, &json::parse(&format!(r#"{{"bad_words":{words}}}"#)).unwrap());
+        assert_eq!(of(r#"["bad word","bad word"," the"]"#), Ok(vec![vec![2, 3], vec![1]]));
+        assert_eq!(of("[]"), Ok(vec![]));
+        let many = format!("[{}]", (0..129).map(|i| format!("\"w{i}\"")).collect::<Vec<_>>().join(","));
+        assert_eq!(of(&many), Err("Too many bad_words: 129. The max number is 128.".to_string()));
+        assert_eq!(of(r#"[""]"#), Err("bad_words entries must tokenize to at least one token.".to_string()));
+        assert_eq!(of(&format!("[\"{}\"]", ["the"; 1025].join(" "))), Err("Too many total bad word tokens: 1025. The max is 1024.".to_string()));
+        assert_eq!(of("[1]"), Err("`bad_words` must be a list of strings.".to_string()));
+    }
+
     /// A reply held to a grammar begins at once: the prompt closes the thinking and puts no `{` or call opening of its own (the grammar writes it).
     #[test]
     fn the_prompt_of_a_request_held_to_a_grammar() {
@@ -6915,7 +6994,7 @@ pub(crate) mod tests {
             (",\"guided_whitespace_pattern\":\"x\"", "guided_whitespace_pattern (constrained decoding) is not supported"),
             (",\"guided_choice\":[]", "guided_choice must be a list of strings"),
             (",\"response_format\":{\"type\":\"xml\"}", "response_format of type xml is not supported"),
-            (",\"bad_words\":[\"x\"]", "bad_words is not supported by this engine yet"),
+            (",\"bad_words\":\"x\"", "`bad_words` must be a list of strings."),
             (",\"prompt_logprobs\":21", "Requested prompt logprobs of 21, which is greater than max allowed: 20"),
             (",\"prompt_logprobs\":-2", "`prompt_logprobs` must be a positive value or -1."),
             (",\"prompt_logprobs\":1,\"stream\":true", "prompt_logprobs with stream is not supported"),
