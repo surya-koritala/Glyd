@@ -88,11 +88,11 @@ impl Delta {
 
     /// `d` added after this delta, where one delta can say both in their order (this one's last part comes no later than `d`'s first: a writer sends a delta's
     /// thinking, then its answer, then its calls): the text joined, the calls and the log-probabilities appended, a call's arguments that go on from this
-    /// delta's last call joined to them. `d` back, and nothing changed, where it cannot.
-    pub fn join(&mut self, d: Delta) -> std::result::Result<(), Delta> {
+    /// delta's last call joined to them: None. `d` back, and nothing changed, where it cannot.
+    pub fn join(&mut self, d: Delta) -> Option<Delta> {
         if let (Some((_, last)), Some((first, _))) = (self.parts(), d.parts()) {
             if last > first {
-                return Err(d);
+                return Some(d);
             }
         }
         self.reasoning.push_str(&d.reasoning);
@@ -106,7 +106,7 @@ impl Delta {
         self.lps.extend(d.lps);
         self.made = self.made.max(d.made);
         self.ids.extend(d.ids);
-        Ok(())
+        None
     }
 }
 

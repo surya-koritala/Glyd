@@ -493,10 +493,7 @@ mod tests {
         let v = |t: &str| json::parse(t).unwrap();
         let (r, ids) = (Request::default(), [1u32, 2, 2, 2, 2, 2]);
         let keep = |t: &str, ids: &[u32], chat: bool| kept(&sh, &v(t), &r, ids, chat, 128);
-        assert_eq!(
-            (keep(r#"{"n_keep":2}"#, &ids, true), keep(r#"{"n_keep":2}"#, &ids[1..], true), keep(r#"{"n_keep":-1}"#, &ids, true)),
-            (3, 2, 6)
-        );
+        assert_eq!((keep(r#"{"n_keep":2}"#, &ids, true), keep(r#"{"n_keep":2}"#, &ids[1..], true), keep(r#"{"n_keep":-1}"#, &ids, true)), (3, 2, 6));
         assert_eq!((keep(r#"{"n_keep":500}"#, &ids, true), keep("{}", &ids, false)), (124, 0));
         assert!(shift_fields(&v(r#"{"n_keep":-2}"#)).unwrap_err().contains("n_keep"));
         assert!(shift_fields(&v(r#"{"n_discard":-1}"#)).unwrap_err().contains("n_discard"));

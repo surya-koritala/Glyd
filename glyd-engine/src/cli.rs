@@ -952,7 +952,10 @@ pub(crate) fn media_of(a: &Args) -> Done<crate::vision::Media> {
     if let Some(t) = a.flag("image-fetch-timeout") {
         let n = t.trim().parse::<u64>().ok().filter(|&n| n >= 1);
         m.timeout = std::time::Duration::from_secs(n.ok_or_else(|| {
-            Refusal::new(format!("--image-fetch-timeout {t}: not a number of seconds"), "Give the most seconds an image's fetch may take, 1 or more (30 by default)")
+            Refusal::new(
+                format!("--image-fetch-timeout {t}: not a number of seconds"),
+                "Give the most seconds an image's fetch may take, 1 or more (30 by default)",
+            )
         })?);
     }
     if let Some(t) = a.flag("max-image-fetch-size") {

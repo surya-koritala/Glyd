@@ -628,7 +628,12 @@ pub fn constraint_spec(v: &Value) -> std::result::Result<Option<Spec>, String> {
                 "disable_any_whitespace" | "disable_additional_properties" | "enable_in_reasoning" if x.as_bool().is_none() => {
                     return Err(format!("{what} must be true or false"));
                 }
-                "json_object" | "disable_fallback" | "disable_any_whitespace" | "disable_additional_properties" | "enable_in_reasoning" | "whitespace_pattern"
+                "json_object"
+                | "disable_fallback"
+                | "disable_any_whitespace"
+                | "disable_additional_properties"
+                | "enable_in_reasoning"
+                | "whitespace_pattern"
                 | "backend" => continue,
                 _ => return Err(format!("{what} is not supported")),
             };
@@ -1652,9 +1657,11 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
             return Err("continue_final_message with a call that tool_choice requires is not supported: the reply would begin with the call".to_string());
         }
         if constraint_spec(v).ok().flatten().is_some() {
-            return Err("continue_final_message with a grammar for the reply (response_format, structured_outputs, a guided_ field, grammar) is not supported yet: \
+            return Err(
+                "continue_final_message with a grammar for the reply (response_format, structured_outputs, a guided_ field, grammar) is not supported yet: \
                         the grammar would begin where the final message ends, not where it began"
-                .to_string());
+                    .to_string(),
+            );
         }
     }
     let token_ids = match v.get("return_token_ids") {
@@ -2058,8 +2065,8 @@ impl Held {
         match self.held.take() {
             None => self.held = Some(d),
             Some(mut h) => match h.join(d) {
-                Ok(()) => self.held = Some(h),
-                Err(d) => {
+                None => self.held = Some(h),
+                Some(d) => {
                     now.push(h);
                     self.held = Some(d);
                 }
@@ -2403,7 +2410,14 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     if count {
         // (a prompt's tokens are counted and listed past the context, up to vLLM's bound: `max_tokenize_tokens`)
         if let Some(p) = prompts.iter().find(|p| p.ids.len() > max_tokenize(sh)) {
-            return bad(s, &format!("This prompt has {} tokens, more than the {} a request for its tokens takes (twice the context, at least 131072)", p.ids.len(), max_tokenize(sh)));
+            return bad(
+                s,
+                &format!(
+                    "This prompt has {} tokens, more than the {} a request for its tokens takes (twice the context, at least 131072)",
+                    p.ids.len(),
+                    max_tokenize(sh)
+                ),
+            );
         }
         // (the count alone at /v1/glyd/tokenize unless the body asks for the ids: a client that reads that answer strictly, as Glyd-Compute's adapter does, reads it as before)
         let body = if path == "/v1/glyd/tokenize" && !(form.ids || form.strs || form.pieces) {
@@ -2489,7 +2503,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         if !api.token_ids {
             return String::new();
         }
-        let prompt = if chat || std::mem::replace(&mut sent[i], true) { String::new() } else { format!(",\"prompt_token_ids\":{}", ids_json(&api.prompt_ids[i])) };
+        let prompt =
+            if chat || std::mem::replace(&mut sent[i], true) { String::new() } else { format!(",\"prompt_token_ids\":{}", ids_json(&api.prompt_ids[i])) };
         format!("{prompt},\"token_ids\":{}", ids_json(ids))
     };
     // a tool is read for calls where there are tools and the choice is not none; a call is one of the model's own words, the special tokens kept
@@ -2626,7 +2641,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     if api.stream && !gone {
                         let (text, ids) = (delta_fields(&last), ids_of(i, &last.ids, &mut ids_sent));
                         let finish = Some(done.finish_reason);
-                        gone = !stream_chunk(s, &req.cors, &mut started, &head, chat, &api, tok, i, &text, &last.lps, &mut offsets[i], finish, done.tokens, &ids);
+                        gone =
+                            !stream_chunk(s, &req.cors, &mut started, &head, chat, &api, tok, i, &text, &last.lps, &mut offsets[i], finish, done.tokens, &ids);
                     }
                     if let Some(reasoning) = thinking {
                         acc[i].ended = Some((done, reasoning));
@@ -2814,7 +2830,10 @@ fn detokenize(sh: &Shared, s: &mut dyn Conn, req: &Req) {
         return bad(s, "`tokens` must be a list of token ids");
     };
     if list.len() > max_tokenize(sh) {
-        return bad(s, &format!("`tokens` has {} ids, more than the {} a request for their text takes (twice the context, at least 131072)", list.len(), max_tokenize(sh)));
+        return bad(
+            s,
+            &format!("`tokens` has {} ids, more than the {} a request for their text takes (twice the context, at least 131072)", list.len(), max_tokenize(sh)),
+        );
     }
     let ids: Option<Vec<u32>> = list.iter().map(|x| x.as_u64().filter(|&t| (t as usize) < sh.vocab).map(|t| t as u32)).collect();
     let Some(ids) = ids else {
@@ -3863,7 +3882,15 @@ impl Remote {
             .map_err(|_| Error("the engine is not running".into()))?;
         // (the prompt's log-probabilities come first, one for each of its tokens after the first; a prompt with images is not read for them: `sched::Sched::submit`)
         let prompt_lps = o.params.prompt_logprobs.filter(|_| no_images).map(|_| (prompt.len() - 1, Arc::default()));
-        Ok(Handle { events, abort, cached, created, thought: o.params.thinking.as_ref().map(|t| t.count.clone()), prompt_lps, end_token: o.params.end_token.clone() })
+        Ok(Handle {
+            events,
+            abort,
+            cached,
+            created,
+            thought: o.params.thinking.as_ref().map(|t| t.count.clone()),
+            prompt_lps,
+            end_token: o.params.end_token.clone(),
+        })
     }
 }
 
@@ -4296,9 +4323,14 @@ pub(crate) mod tests {
             spec(r#"{"response_format":{"type":"json_object"},"structured_outputs":{"disable_additional_properties":true}}"#),
             Ok(Some(Spec::JsonObject))
         );
-        assert!(schema_with(r#"{"guided_json":{"properties":{"a":{}}},"structured_outputs":{"disable_additional_properties":true}}"#, r#""additionalProperties":false"#));
+        assert!(schema_with(
+            r#"{"guided_json":{"properties":{"a":{}}},"structured_outputs":{"disable_additional_properties":true}}"#,
+            r#""additionalProperties":false"#
+        ));
         assert_eq!(spec(r#"{"structured_outputs":{"regex":"a+","disable_any_whitespace":true}}"#), Ok(Some(Spec::Regex("a+".to_string()))));
-        assert!(spec(r#"{"structured_outputs":{"regex":"a+","enable_in_reasoning":"yes"}}"#).unwrap_err().contains("enable_in_reasoning must be true or false"));
+        assert!(spec(r#"{"structured_outputs":{"regex":"a+","enable_in_reasoning":"yes"}}"#)
+            .unwrap_err()
+            .contains("enable_in_reasoning must be true or false"));
         // what is wrong is said
         let bad = |t: &str| spec(t).unwrap_err();
         assert!(bad(r#"{"response_format":{"type":"json_schema"}}"#).contains("json_schema.schema"));
@@ -4669,7 +4701,10 @@ pub(crate) mod tests {
             at(&json::parse(&body).unwrap(), &["choices", "0", "message", "content"]).as_str().unwrap().to_string()
         };
         let plain = text(post("/v1/chat/completions", "", chat));
-        assert_eq!(text(post("/v1/chat/completions", "Content-Encoding: gzip\r\nContent-Type: application/json; charset=utf-8\r\n", &packed(chat, true))), plain);
+        assert_eq!(
+            text(post("/v1/chat/completions", "Content-Encoding: gzip\r\nContent-Type: application/json; charset=utf-8\r\n", &packed(chat, true))),
+            plain
+        );
         assert_eq!(text(post("/v1/chat/completions", "Content-Encoding: deflate\r\n", &packed(chat, false))), plain);
         for (headers, body, code, said) in [
             ("x-body-compressed: zstd\r\n", chat.to_vec(), 415, "\\\"zstd\\\" is not read here"),
@@ -4680,7 +4715,11 @@ pub(crate) mod tests {
             let (st, got) = post("/v1/chat/completions", headers, &body);
             assert!(st == code && got.contains(said), "{headers}: {st} {got}");
         }
-        let (st, got) = post("/api/chat", "Content-Type: application/x-www-form-urlencoded\r\nContent-Encoding: gzip\r\n", &packed(br#"{"model":"fake","stream":false,"messages":[{"role":"user","content":"hi"}],"options":{"num_predict":2}}"#, true));
+        let (st, got) = post(
+            "/api/chat",
+            "Content-Type: application/x-www-form-urlencoded\r\nContent-Encoding: gzip\r\n",
+            &packed(br#"{"model":"fake","stream":false,"messages":[{"role":"user","content":"hi"}],"options":{"num_predict":2}}"#, true),
+        );
         assert_eq!(st, 200, "Ollama's takes any Content-Type: {got}");
         let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(",");
         for (extra, said) in [
@@ -4711,7 +4750,11 @@ pub(crate) mod tests {
         let addr = serve_fake(Fake::new(64, 32), None, 2);
         let ask = |extra: &str| call(addr, "/v1/completions", &format!(r#"{{"prompt":"hi","max_tokens":10,"temperature":0,"stream":true{extra}}}"#));
         let texts = |body: &str| -> Vec<String> {
-            events(body).iter().filter_map(|e| e.get("choices")?.as_array()?.first()?.get("text")?.as_str().map(str::to_string)).filter(|t| !t.is_empty()).collect()
+            events(body)
+                .iter()
+                .filter_map(|e| e.get("choices")?.as_array()?.first()?.get("text")?.as_str().map(str::to_string))
+                .filter(|t| !t.is_empty())
+                .collect()
         };
         let one = texts(&ask("").1);
         assert_eq!(one.len(), 10, "{one:?}");
@@ -4726,7 +4769,15 @@ pub(crate) mod tests {
     fn logprob_token_ids_list_the_tokens_asked_for() {
         let lse = (10f64.exp() + 5f64.exp() + 2046.0 * (-5f64).exp()).ln();
         let id = |t: &str| t.trim_start_matches(" w").parse::<u32>().unwrap();
-        let logit = |u: u32, chosen: u32| if u == chosen { 10.0 } else if u == chosen + 1 { 5.0 } else { -5.0 };
+        let logit = |u: u32, chosen: u32| {
+            if u == chosen {
+                10.0
+            } else if u == chosen + 1 {
+                5.0
+            } else {
+                -5.0
+            }
+        };
         for gpu_top in [true, false] {
             let mut f = Fake::new(64, 32);
             f.gpu_top = gpu_top;
@@ -4737,13 +4788,18 @@ pub(crate) mod tests {
             assert_eq!(places.len(), 3);
             for p in places {
                 let chosen = id(at(p, &["token"]).as_str().unwrap());
-                let got: Vec<(u32, f64)> =
-                    at(p, &["top_logprobs"]).as_array().unwrap().iter().map(|t| (id(at(t, &["token"]).as_str().unwrap()), f64_of(at(t, &["logprob"])))).collect();
+                let got: Vec<(u32, f64)> = at(p, &["top_logprobs"])
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| (id(at(t, &["token"]).as_str().unwrap()), f64_of(at(t, &["logprob"]))))
+                    .collect();
                 let want: Vec<u32> = [chosen].into_iter().chain([5, 7].into_iter().filter(|&u| u != chosen)).collect();
                 assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), want, "{p:?}");
                 assert!(got.iter().all(|&(u, l)| (l - (logit(u, chosen) - lse)).abs() < 1e-6), "gpu_top {gpu_top}: {p:?}");
             }
-            let c = json::parse(&call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2,"temperature":0,"logprobs":0,"logprob_token_ids":[5]}"#).1).unwrap();
+            let c = json::parse(&call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2,"temperature":0,"logprobs":0,"logprob_token_ids":[5]}"#).1)
+                .unwrap();
             for top in at(&c, &["choices", "0", "logprobs", "top_logprobs"]).as_array().unwrap() {
                 assert!(top.get(" w5").is_some() && top.as_object().unwrap().len() <= 2, "{top:?}");
             }
@@ -4753,14 +4809,22 @@ pub(crate) mod tests {
         for (path, extra, said) in [
             ("/v1/chat/completions", r#""logprob_token_ids":[5]"#.to_string(), "when using `logprob_token_ids`, `logprobs` must be set to true."),
             ("/v1/completions", r#""logprob_token_ids":[5]"#.to_string(), "when using `logprob_token_ids`, `logprobs` must be set."),
-            ("/v1/completions", format!(r#""logprobs":1,"logprob_token_ids":{many}"#), "Requested logprob_token_ids of length 257, which is greater than max allowed: 256"),
+            (
+                "/v1/completions",
+                format!(r#""logprobs":1,"logprob_token_ids":{many}"#),
+                "Requested logprob_token_ids of length 257, which is greater than max allowed: 256",
+            ),
             (
                 "/v1/completions",
                 r#""logprobs":1,"logprob_token_ids":[3000]"#.to_string(),
                 "token_id(s) [3000] in logprob_token_ids contain out-of-vocab token ids. Vocabulary size: 2048",
             ),
         ] {
-            let body = if path == "/v1/completions" { format!(r#"{{"prompt":"hi",{extra}}}"#) } else { format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],{extra}}}"#) };
+            let body = if path == "/v1/completions" {
+                format!(r#"{{"prompt":"hi",{extra}}}"#)
+            } else {
+                format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],{extra}}}"#)
+            };
             let (st, got) = call(addr, path, &body);
             assert!(st == 400 && got.contains(said), "{extra}: {got}");
         }
@@ -4772,7 +4836,8 @@ pub(crate) mod tests {
     fn return_token_ids_gives_the_replys_and_the_prompts_ids() {
         let addr = serve_script("Hello world");
         let ids = |v: &Value| -> Vec<u64> { v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect() };
-        let chat = |extra: &str| call(addr, "/v1/chat/completions", &format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"return_token_ids":true{extra}}}"#)).1;
+        let chat =
+            |extra: &str| call(addr, "/v1/chat/completions", &format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"return_token_ids":true{extra}}}"#)).1;
         let d = json::parse(&chat("")).unwrap();
         assert_eq!((ids(at(&d, &["choices", "0", "token_ids"])), at(&d, &["usage", "completion_tokens"]).as_u64()), (vec![1, 2, 3, 0], Some(4)), "{d:?}");
         let prompt = ids(at(&d, &["prompt_token_ids"]));
@@ -6027,7 +6092,8 @@ pub(crate) mod tests {
             rt: crate::runtime::context::Context::process().clone(),
         };
         let text = |sh: &Shared, extra: &str| -> std::result::Result<String, String> {
-            let v = json::parse(&format!(r#"{{"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":"The answer is "}}]{extra}}}"#)).unwrap();
+            let v =
+                json::parse(&format!(r#"{{"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":"The answer is "}}]{extra}}}"#)).unwrap();
             let api = api_of(&v, true, 2048)?;
             chat_text_of(sh, &v, &api, &request_of(&v, 4096, &Params::default())).map(|t| t.0).map_err(|e| e.to_string())
         };
@@ -6117,7 +6183,9 @@ pub(crate) mod tests {
         assert!(t.ends_with("<|im_start|>assistant\n"), "{t}");
         assert_eq!(prefix, "");
         // (vLLM's `enable_in_reasoning`: the grammar holds the reply from its first token, the prompt as the template writes it, its thinking not closed)
-        let held = format!("{{{msgs},\"structured_outputs\":{{\"regex\":\"[0-9]+\",\"enable_in_reasoning\":true}},\"chat_template_kwargs\":{{\"enable_thinking\":true}}}}");
+        let held = format!(
+            "{{{msgs},\"structured_outputs\":{{\"regex\":\"[0-9]+\",\"enable_in_reasoning\":true}},\"chat_template_kwargs\":{{\"enable_thinking\":true}}}}"
+        );
         let (t, _, prefix) = text(&held, true);
         assert!(t.ends_with("<|im_start|>assistant\n") && prefix.is_empty(), "{t}");
         // (the grammar of a request is the one the request names: forms that name none, and calls where the tools' format has no grammar, have none)
@@ -7453,7 +7521,10 @@ pub(crate) mod tests {
         }
         for (extra, want) in [
             (",\"echo\":true", "echo of a chat reply is not supported"),
-            (",\"continue_final_message\":true,\"add_generation_prompt\":true", "Cannot set both `continue_final_message` and `add_generation_prompt` to True."),
+            (
+                ",\"continue_final_message\":true,\"add_generation_prompt\":true",
+                "Cannot set both `continue_final_message` and `add_generation_prompt` to True.",
+            ),
             (",\"functions\":[{\"name\":\"f\"}]", "functions is not supported"),
             (",\"tool_choice\":\"auto\"", "`tools` must be set"),
             (",\"reasoning_effort\":\"extreme\"", "reasoning_effort"),
@@ -7784,7 +7855,11 @@ pub(crate) mod tests {
         };
         let m = json::parse(&call(addr, "/v1/messages", r#"{"max_tokens":3,"messages":[{"role":"user","content":"hi"}]}"#).1).unwrap();
         let r = json::parse(&call(addr, "/v1/responses", r#"{"input":"hi","max_output_tokens":3}"#).1).unwrap();
-        let (st, _) = call(addr, "/api/chat", r#"{"model":"fake","stream":false,"request_id":"o-1","messages":[{"role":"user","content":"hi"}],"options":{"num_predict":3}}"#);
+        let (st, _) = call(
+            addr,
+            "/api/chat",
+            r#"{"model":"fake","stream":false,"request_id":"o-1","messages":[{"role":"user","content":"hi"}],"options":{"num_predict":3}}"#,
+        );
         assert_eq!(st, 200);
         for id in [at(&m, &["id"]).as_str().unwrap(), at(&r, &["id"]).as_str().unwrap(), "ollama-o-1"] {
             assert_eq!(how(id).as_deref(), Some("finished"), "{id}");
