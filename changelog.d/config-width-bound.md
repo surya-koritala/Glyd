@@ -1,0 +1,1 @@
+- `glyd fit` refuses a config.json whose width or head count no model has, by name, where a hidden size of 1e19 was a crash in the planner's page sizes (found by the config fuzzer).
