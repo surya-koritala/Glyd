@@ -63,6 +63,7 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   does not have, or a value of the wrong kind, stops the start (exit 1) with the file, the section and the key.
 - The sampling of a request that names none is the model's `generation_config.json`'s, else 1 and no cut; `--temperature X` (`--temp`), `--top-p X`, `--top-k N`,
   `--min-p X`, `--repetition-penalty X`, `--presence-penalty X` and `--frequency-penalty X` set the server's own (`defaults` of `/v1/glyd/info` says them).
+- `--access-log` writes a line for each request answered on the standard error (Operations, below).
 - `--load-mode MODE` (`GLYD_LOAD_MODE`, `load_mode` in the config file; `glyd run`, `glyd fit` and `glyd service` take it too) says how the weights are read and
   held (Load modes, below): `auto` (the default), `mmap`, `lock` or `direct`. llama.cpp's spellings are taken too, so its users' configs work: `mlock` and
   `mmap+mlock` as `lock`, `dio` as `direct`; its `none` (a plain read with no mapping) is refused in words, as is any other word (exit 1).
@@ -107,8 +108,8 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 
 ## The key and the address checks
 
-- With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names, and `/props`) needs `Authorization: Bearer KEY` (the scheme in any case), else
-  `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready`, `/version` and `/stats` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
+- With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names, `/props`, `/v1/glyd/info`'s other names, and `/invocations`, `/load`, `/health_generate`, `/tokenizer_info`, `/chat_tokenize`, `/abort_request`, `/parse_function_call` and `/separate_reasoning`) needs `Authorization: Bearer KEY` (the scheme in any case), else
+  `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready`, `/version`, `/stats`, `/ping` and KServe's `/v2`, `/v2/health/live` and `/v2/health/ready` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
 - On this computer's own address (the default, and a loopback `--host`): a Host that is not localhost, 127.0.0.1, [::1], a container's name for this computer (`host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `host.containers.internal`, `host.lima.internal`, `host.minikube.internal`) or a name in `--allowed-hosts` is 421. On every address an Origin that is not the server's own (`http://` and the Host; `https://` too where the server is open to the network, for a proxy that ends TLS) or one in `--allowed-origins` is 403 (a CORS preflight too). A program that sends no Origin (curl, the OpenAI libraries) is answered.
 - Limits: a body of 16 MiB (413), a header block of 64 KiB or 256 headers (431), 50,000 open connections and 8,192 requests in flight (503), the request line and headers within 30 s and the body within 120 s (408), a write to a client that reads nothing 60 s.
 
@@ -119,7 +120,7 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | metric | kind | what |
 |---|---|---|
 | `glyd_requests_total{api}` | counter | requests taken for `chat_completions`, `completions`, `messages`, `responses`, `ollama` |
-| `glyd_requests_refused_total{code}` | counter | requests refused before any work: 401, 403, 421, 408, 413, 431, 503 (a drain) |
+| `glyd_requests_refused_total{code,reason}` | counter | requests refused before any work, by status and why: `key` (401), `origin` (403), `secret` (403: a management request without the account's secret), `host` (421), `timeout` (408), `body_size` (413), `header_size` (431), `malformed` (400), and the 503s by their limit: `draining`, `in_flight` (8,192 requests), `connections` (50,000), `bodies` (the bodies' 1 GiB), `threads` (no thread to answer on) |
 | `glyd_requests_in_flight` | gauge | requests taken and not yet answered to their end |
 | `glyd_prompt_tokens_total`, `glyd_prefix_cache_hit_tokens_total`, `glyd_generated_tokens_total` | counter | prompt tokens run or found in the prefix cache, those found, tokens written |
 | `glyd_sequences_finished_total{reason}` | counter | `stop`, `length`, `stopped` (the client left or cancelled), `error` |
@@ -127,6 +128,10 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | `glyd_time_per_output_token_seconds` | histogram | between two tokens of one reply |
 | `glyd_request_duration_seconds` | histogram | a sequence from the scheduler to its end |
 | `glyd_queue_depth`, `glyd_sequences_running` | gauge | sequences waiting for room, sequences running |
+| `glyd_queue_prompt_tokens` | gauge | prompt tokens still to run before their first tokens, of the sequences waiting and of those whose prompt is being read (a start the prefix cache holds is counted until it is found, as vLLM's admission counts it): what a router compares engines by |
+| `glyd_queue_prefill_seconds` | gauge | an estimate of the time those tokens take: `glyd_queue_prompt_tokens` at the rate the server's prompt passes have run at (there once a prompt has run) |
+| `glyd_batch_tokens` | gauge | the tokens the running sequences hold in the KV cache now: their prompts and replies so far |
+| `glyd_sequences_preempted_total`, `glyd_sequences_swapped_total` | counter | sequences sent back to wait for room (their tokens run again, or their cache swapped to the host), and of them the swapped ones (`/stats`' `preemptions` and `swapped`) |
 | `glyd_kv_cache_pages`, `glyd_kv_cache_pages_used`, `glyd_kv_cache_usage_ratio` | gauge | the KV cache's pages (for a model whose sequences are slots, its slots) |
 | `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` | gauge | the host tier of KV pages: its bound, the bytes and blocks it holds (where it is on: The host tier of KV pages, below) |
 | `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` | counter | blocks kept on the host as they left the GPU, copied back for a prompt, and let go for room |
@@ -138,7 +143,11 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 
 SIGTERM drains: the server stops taking requests (every new one for an API is `503` with `Retry-After: 1`, `/ready` is `503 draining`; `/health`, the model list and `/metrics` still answer), lets the requests in flight end, and exits 0 when the last has ended, or 1 when `--drain-timeout SECS` (default 30) passes with some still running (they end with the process). A second SIGTERM exits at once (143). Ctrl-C is not a drain. `glyd service` drains the same way and then unloads its models. Not done yet: the experts' cache usage.
 
-Traces: with `OTEL_EXPORTER_OTLP_ENDPOINT` (a base URL; `/v1/traces` is added) or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (the whole URL) set, every sequence sends a span `glyd.request` (attributes `gen_ai.request.model`, `glyd.prompt_tokens`, `glyd.generated_tokens`, `glyd.finish_reason`; status error where it ended in an error) with the children `glyd.queue` (waiting for room), `glyd.prefill` (the prompt, to the first token) and `glyd.decode` (first token to the end), as OTLP over HTTP with JSON, batched by a thread of their own (up to 100 spans or a second). `OTEL_EXPORTER_OTLP_HEADERS` (`k=v,k2=v2`) carries a collector's key, `OTEL_SERVICE_NAME` (default `glyd`) names the service, `OTEL_SDK_DISABLED=true` turns it off. Off with no endpoint: nothing is sent. A collector that is down is said on stderr at most every 30 s, the spans are dropped and counted (`glyd_trace_spans_dropped_total`, `glyd_trace_spans_exported_total`), and no request is slowed. Only `http/json` is sent (the protocol variable is read and said where it asks for another); a request's incoming `traceparent` is not yet its span's parent.
+Traces: with `OTEL_EXPORTER_OTLP_ENDPOINT` (a base URL; `/v1/traces` is added) or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (the whole URL) set, every sequence sends a span `glyd.request` (attributes `gen_ai.request.model`, `glyd.prompt_tokens`, `glyd.generated_tokens`, `glyd.finish_reason`; status error where it ended in an error) with the children `glyd.queue` (waiting for room), `glyd.prefill` (the prompt, to the first token) and `glyd.decode` (first token to the end), as OTLP over HTTP with JSON, batched by a thread of their own (up to 100 spans or a second). `OTEL_EXPORTER_OTLP_HEADERS` (`k=v,k2=v2`) carries a collector's key, `OTEL_SERVICE_NAME` (default `glyd`) names the service, `OTEL_SDK_DISABLED=true` turns it off. Off with no endpoint: nothing is sent. A collector that is down is said on stderr at most every 30 s, the spans are dropped and counted (`glyd_trace_spans_dropped_total`, `glyd_trace_spans_exported_total`), and no request is slowed. Only `http/json` is sent (the protocol variable is read and said where it asks for another). A request that carries W3C's `traceparent` header (`00-TRACE-SPAN-FLAGS`, lower-case hexadecimal, the ids not all zeros) has its sequences' spans in that trace, its `glyd.request` span the child of the caller's span, so a gateway's trace goes on into the engine; a header that is not well formed is not taken, and the request is a trace of its own. (A context shift's re-read sequence, Ollama's `shift`, is not under it.)
+
+Every answer says its request's id in `X-Request-Id`: the client's own where its request sent one of 1 to 128 ASCII letters, digits and `-_.:` (another is not echoed: a line break or a quote could forge a header or a log line), else the server's number for the request, the one a reply's `id` carries where the request gave no `request_id` (`chatcmpl-17`'s 17). `glyd service` passes it through from the model's server.
+
+`--access-log` (`GLYD_ACCESS_LOG=1`, `access_log = true` in the config file's `[global]`) writes a line on the standard error for each request that reaches the server's routes, when its answer ends: `glyd: access 127.0.0.1 "POST /v1/chat/completions" 200 1.523s id=17` (the address it came from, the method and the path without the query, the status, `-` where the client went before the answer began, the time from the request read to its answer's end, and the id). No query, header or body is written: no prompt text, no key. A request refused before it is read whole (408, 413, 431, too many connections) has no line; its refusal is counted in the metrics.
 
 ## Connections
 
@@ -164,13 +173,40 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /apply-template` | yes | a chat's rendered prompt with its ids: the same answer, for a body with `messages` |
 | `POST /v1/glyd/detokenize`, `/detokenize` | yes | token ids as text |
 | `GET /v1/glyd/info` | yes | what the server is and holds, and how it serves the model: the chat template, the defaults, what the model can do |
+| `GET /info`, `/model_info`, `/get_model_info`, `/server_info`, `/get_server_info`, `/memory_status` | yes | `/v1/glyd/info` under the names TGI's, SGLang's and TensorRT-LLM's clients ask for: the same answer |
 | `GET /props` | yes | the same properties in the shape llama.cpp's clients read (see /v1/glyd/info) |
 | `GET /v1/glyd/requests/ID` | yes | how a request stands |
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
 | `GET /stats` | no | the scheduler's counts |
+| `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |
+| `GET /v2` | no | KServe's server metadata: `{"name": "glyd", "version", "extensions": []}` (none of the protocol's extensions) |
+| `GET`, `POST /ping` | no | SageMaker's health check (vLLM's, SGLang's and TGI's route): what `/health` answers |
+| `POST /invocations` | yes | SageMaker's one route, by the body's keys as vLLM and SGLang read them: a body with `messages` is answered as `/v1/chat/completions` (streamed or not), one with `prompt` as `/v1/completions`; one with `input` (an embedding) is 501, one with none of them 400 |
+| `GET /load` | yes | vLLM's count of the requests being answered: `{"server_load": N}`, what `glyd_requests_in_flight` says |
+| `GET /health_generate` | yes | SGLang's check that runs the model: one token from a prompt of token 0, greedily. 200 `{"status":"ok"}` once it comes, or once the engine has stepped while it waited (a busy engine is alive); 503 where the engine has failed, or it did neither in 20 s, or the model is loading or the server drains. Its sequence counts in the metrics as any does |
+| `GET /tokenizer_info` | yes | vLLM's description of the tokenizer: the special tokens tokenizer_config.json sets (`bos_token`, `eos_token`, `pad_token`, `unk_token`), the context as `model_max_length`, the tokens added to the vocabulary by id (`added_tokens_decoder`: `content`, `special`) and the chat template's text (`chat_template`). It has no `tokenizer_class`: Glyd's tokenizer is no Python class |
+| `POST /chat_tokenize` | yes | TGI's: a chat request's prompt as the template wrote it (`templated_text`) and its tokens (`tokenize_response`: each one's `id`, its `text` and the bytes of `templated_text` it stands for, `start` and `stop`; a prompt with images has each token's `text` empty and its range 0, as TGI's are where it has none) |
+| `POST /parse_function_call` | yes | SGLang's: `text`, a reply as the model would write it, read for its tool calls as the server reads the model's replies (its tokens, its family's reader, its row of the table of parsers; Tool calls and thinking by family). `normal_text` is the text the calls leave, `calls` each call's `tool_index` (its tool's place in `tools`, -1 where the request lists none of its name), `name` and `parameters` (its arguments as JSON text). The model's own row reads it: a `tool_call_parser` named is not looked up |
+| `POST /separate_reasoning` | yes | SGLang's: `text` split into its thinking and its answer by the model's own marks: `reasoning_text` and `text`; with `return_blocks: true` also `reasoning_blocks`, `text_blocks` and `blocks` (`type` `reasoning` or `text`). A text that closes its thinking before it opens one began inside it (a template that opens the thinking in the prompt). A `reasoning_parser` named is not looked up |
+| `POST /abort_request` | yes | SGLang's: `rid` (a request's id, or a list of them) asks those requests to end, as a cancel does; with no `rid`, or `abort_all: true`, every request. 200 `{"aborted": N}` (an id no request has is 0, as SGLang answers 200); see A request by its id |
 
 A method an API path does not take is 405 (the health, readiness, metrics, stats and events paths answer 404 to it), a path there is not 404.
+
+A route another server has and Glyd will not is 501, behind the key as the API is, with one sentence of why and what to use instead (`NOT_HERE` in
+`glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): embeddings, classification, scores and reranking
+(`/v1/embeddings`, `/v2/embed`, `/pooling`, `/encode`, `/classify`, `/score`, `/rerank` and their `/v1` and `/v2` forms, `/generative_scoring`,
+`/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters,
+weight updates, sleep and memory release (vLLM's and SGLang's `load_lora_adapter` and `unload_lora_adapter`, `/update_weights...`, `/sleep`, `/wake_up`,
+`/is_sleeping`, `/release_memory...`, `/resume_memory...`, `/checkpoint/...`); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
+`/reset_encoder_cache`, `/flush_cache`); sessions (`/open_session`, `/close_session`); pausing (`/pause_generation`, `/continue_generation`, `/pause`,
+`/resume`); profiling (`/start_profile`, `/stop_profile`); render (`/v1/chat/completions/render`, `/v1/completions/render`, `/v1/messages/render`,
+`/v1/responses/render`); native generate routes (`/generate`, `/generate_stream`, `/inference/v1/generate`); Vertex AI (`/vertex`, `/vertex_generate`);
+Cohere (`/cohere/...`); batches (`/v1/messages/batches`, `/v1/batches`, `/v1/chat/completions/batch`); KServe's tensor routes (`/v2/models/...`,
+`/v2/repository/...`); and TensorRT-LLM's, vLLM's and SGLang's own (`/kv_cache_events`, `/kv_event_sources`, `/energy_metrics`, `/_internal/tokenize`,
+`/scale_elastic_ep`, `/collective_rpc`, `/set_internal_state`, `/set_trace_level`, `/configure_logging`); and vLLM's routes of a kept response
+(`/v1/responses/...`: `GET /v1/responses/{id}`, `POST /v1/responses/{id}/cancel`): the Responses API here keeps none, and a running one is found and
+cancelled by its `resp_...` id at `/v1/glyd/requests/ID`.
 
 Every error is OpenAI's: `{"error": {"message", "type", "param", "code"}}` with the status a client keys on. `type` is `invalid_request_error` (400, 404, 405, 413),
 `authentication_error` (401), `rate_limit_error` (429) or `server_error` (5xx); `code` is null except `invalid_api_key` (401) and
@@ -363,7 +399,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 8. Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 9 (9: `instance_id` and `limits.max_connections`). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -376,7 +412,10 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
   raise the limit).
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
+- `instance_id` (added after the record): a random UUID (version 4) made once a process, the same in every answer until the process ends (SGLang's server info
+  has one): a client or a router that sees another knows the server started again rather than that it reconnected to the same one.
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
+- `limits.max_connections` is 50,000, the front end's cap on open connections (Connections, below); the record's null is of a build that said it had none.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
 - `model.repo` and `revision` are read from the Hub cache's layout (`models--ORG--NAME/snapshots/REV`); null for another directory.
   `source` and `made_by` are glyd.json's: the model the level was made from, at its revision, and the Glyd that made it.
@@ -834,6 +873,10 @@ data: [DONE]
   would put them out of it, what is held goes first). Below 1 is refused (`stream_interval must be at least 1, got 0.`); a reply that is not streamed does
   not read it. The Anthropic, Responses and Ollama streams send a delta every token.
 - An error after the stream began: `data: {"error":{"message":"...","type":"server_error"}}`, then `data: [DONE]`.
+- Every stream's head (the completions', the Messages', the Responses' and Ollama's lines) has `X-Accel-Buffering: no`, so that a proxy such as nginx passes
+  each event on as it comes rather than holding it in its buffer (TGI's streams say the same), and two of TGI's timing headers that are known as a stream
+  begins: `X-Prompt-Tokens` (the prompt's tokens) and `X-Validation-Time` (milliseconds from the request read to its prompt made and sent to the engine: its
+  parsing, its chat template, its tokens).
 
 ### How far the prompt is read
 
@@ -918,7 +961,8 @@ process counts where it gave none. A request whose id is running refuses a secon
 Anthropic request by its message's `id` (`msg_...`, in `message_start` and the reply), a Responses request by its response's `id` (`resp_...`, in
 `response.created` and the reply), and an Ollama request (`/api/chat`, `/api/generate`, whose replies carry no id) by `ollama-` and the `request_id` it
 sends (not Ollama's field; one that sends none has a number of its own, not told). `POST /v1/glyd/requests/cancel` cancels every request that runs, as
-each one's cancel does, and answers `{"cancelled":[...]}` with the status of each it asked. A request refused before it ran is ended, `failed: ` and why.
+each one's cancel does, and answers `{"cancelled":[...]}` with the status of each it asked; it is held as an abort of all is (below: this computer's own
+address and `X-Glyd-Auth` for that path). A request refused before it ran is ended, `failed: ` and why.
 
 ```
 curl -s -H "Authorization: Bearer $GLYD_API_KEY" http://127.0.0.1:8238/v1/glyd/requests/chatcmpl-rec-1
@@ -946,6 +990,14 @@ curl -s -X POST -H "Authorization: Bearer $GLYD_API_KEY" http://127.0.0.1:8238/v
   out. Nothing is freed then: the KV and the state are made at load and the next request uses them (what a finished request leaves is kept for its conversation's next turn).
 - The last 64 ended requests are kept; an id given again names the new request. Ids are matched as the path has them (no
   percent-decoding): give `request_id`s of letters, digits, `-` and `_`.
+- SGLang's `POST /abort_request` asks by body: `{"rid": "chatcmpl-rec-1"}` (the reply's id, or the `request_id` it was given: `{"rid": "rec-1"}`, or a list of
+  them) is a cancel of each, and answers `{"aborted": N}`, the requests it asked to end (0 where no running request has the id: still 200, as SGLang's is).
+- `{"abort_all": true}`, or a body with no `rid`, asks every running request to end. That is a request that manages the server, held as `glyd stop` holds one
+  (docs/service.md, Managing models over HTTP): beside the key it comes from this computer's own address (`glyd serve` has no `--allow-remote-manage`), and it
+  carries `X-Glyd-Auth: TS.MAC`, the HMAC-SHA256 of this account's secret over the server's port, the method, the path, the time and the body's SHA-256, good for a
+  minute. A request without it, with one made for another port or body, or from another address is 403, and a server whose account has no secret yet
+  (`glyd service` makes it) refuses every abort of all. The requests are every request tracked by id: the completions', Messages, Responses and Ollama's; an
+  Ollama request's own `request_id` names it too (`{"rid": "o-1"}` for `ollama-o-1`).
 
 ## The cache's events
 

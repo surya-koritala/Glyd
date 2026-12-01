@@ -264,9 +264,10 @@ pub struct MlaOp {
     pub kv_b: usize,
     pub q_round: kinds::Rounding,
     pub gate: bool,
-    /// The output gate of one value a head (`kinds::GateFrom::Head`, Ling's): the small tensor [heads, hidden] whose product of the layer's input, in fp32 as
-    /// the kind's reference holds it, gates every channel of its head's output by its sigmoid (kernels/mla.cu `mla_gate_head`). After the latent's own
-    /// small tensors and an indexer's; a release may hold it in FP8 with block scales (`f8_small`).
+    /// The output gate of one value a head (`kinds::GateFrom::Head`, Ling's, dots3.note's): the small tensor [heads, hidden] whose product of the layer's
+    /// input, in fp32 as the kind's reference holds it, gates every channel of its head's output by its sigmoid (kernels/mla.cu `mla_gate_head`). Its
+    /// product has a room of its own (`MlaRun::hg`), apart from an indexer's head weights, which a pick trace reads after the operation. After the latent's
+    /// own small tensors and an indexer's; a release may hold it in FP8 with block scales (`f8_small`).
     pub head_gate: Option<usize>,
     pub scale: f32,
     pub eps: f32,
@@ -297,6 +298,11 @@ pub struct MlaOp {
     /// rows then its v gate rows; the queries are read in place at that stride a head, and each channel of a head's output takes the sigmoid, fp32, of
     /// its gate value, the product rounded once (kernels/mla.cu `mla_gate_in`). No small tensor and no matrix of its own.
     pub q_gate: bool,
+    /// The shared key part normed by a weight of its own before its rotary (`kinds::Mla::k_rope_norm`, dots3.note's `k_rope_only_layernorm`): the small
+    /// tensor [rope] and the norm's eps. The operation's last small tensor, after ERNIE's parts (which no such layer has). kernels/mla.cu `rms2_rows` in
+    /// place on the key-value latent product's last `rope` columns of each row, before the rotary turns them (transformers' RMSNorm in bf16: the normed
+    /// value rounded, times the weight, rounded).
+    pub k_rope_norm: Option<(usize, f32)>,
 }
 
 /// A latent attention's parts beyond the others' (`MlaOp::with_parts`, ERNIE 5.5's latent layers), each where the kind has it: a window of the row's last
@@ -574,6 +580,28 @@ impl MlaOp {
             mix: (k.head_mix > 0).then_some((0, 0, k.head_mix)),
         }
         .at(scaled + 2 * k.pos_scale as usize + k.sinks as usize);
+        // (the shared key part's own norm before its rotary, dots3.note's: an RMS norm with a weight, rounded as transformers' bf16 one, of a layer that makes
+        // its own latents and has a shared key part; its small tensor the operation's last)
+        let k_rope_norm = match k.k_rope_norm {
+            None => None,
+            Some(n)
+                if n.kind == kinds::NormKind::Rms
+                    && n.weight == kinds::NormWeight::Plain
+                    && n.rounding == kinds::Rounding::Twice
+                    && k.rope_dim > 0
+                    && borrowed.is_none() =>
+            {
+                Some((scaled + 2 * k.pos_scale as usize + k.sinks as usize + own.small_count(), n.eps))
+            }
+            Some(n) => {
+                return err(format!(
+                    "a latent attention's norm of its shared key part of {n:?} ({} channels, another layer's latents {}): the kernels take an RMS norm with a \
+                     weight, rounded as transformers' bf16 one, of a shared key part of the layer's own",
+                    k.rope_dim,
+                    borrowed.is_some()
+                ))
+            }
+        };
         let a = MlaOp {
             heads: k.heads,
             nope: k.nope,
@@ -602,6 +630,7 @@ impl MlaOp {
             parts: own,
             q_raw: k.q_raw,
             q_gate,
+            k_rope_norm,
         };
         a.check()?;
         Ok(a)
@@ -642,6 +671,7 @@ impl MlaOp {
             + 2 * self.pos_scale.is_some() as usize
             + self.sinks.is_some() as usize
             + self.parts.small_count()
+            + self.k_rope_norm.is_some() as usize
     }
 
     /// The small tensors of ERNIE's parts it reads in fp32 (`MlaParts`: the heads' mix's factors), a bf16 one widened; its sinks are `read_f32`'s with every
@@ -688,8 +718,9 @@ impl MlaOp {
         let pos_scale = self.pos_scale.map(|_| (scaled, scaled + 1));
         let sinks = self.sinks.map(|_| scaled + 2 * pos_scale.is_some() as usize);
         let parts = self.parts.at(scaled + 2 * pos_scale.is_some() as usize + sinks.is_some() as usize);
+        let k_rope_norm = self.k_rope_norm.map(|(_, eps)| (scaled + 2 * pos_scale.is_some() as usize + sinks.is_some() as usize + parts.small_count(), eps));
         let kv_norm = (s0 + base).saturating_sub(2).max(s0);
-        MlaOp { input, q_b, o, q_norm: s0, kv_norm, kv_b: s0 + base - 1, ring: own, indexer, head_gate, pos_scale, sinks, parts, ..self.clone() }
+        MlaOp { input, q_b, o, q_norm: s0, kv_norm, kv_b: s0 + base - 1, ring: own, indexer, head_gate, pos_scale, sinks, parts, k_rope_norm, ..self.clone() }
     }
 
     /// Its caches as rings of the description: the latents' (none where they are another layer's), and an indexer's [key | gate score] a token; keys alone.
@@ -709,14 +740,14 @@ impl MlaOp {
         if self.nope == 0
             || self.nope > 256
             || self.kv_rank == 0
-            || self.kv_rank > 512
+            || self.kv_rank > 1024
             || !self.kv_rank.is_multiple_of(64)
             || !ks.is_multiple_of(64)
             || self.q_rank > 8192
         {
             return err(format!(
-                "latent attention of heads of {}, latents of {} + {} and a query latent of {}: the kernels take heads up to 256, latents of 64s up to 512 (with the \
-                 shared part, in 64s) and a query latent up to 8,192",
+                "latent attention of heads of {}, latents of {} + {} and a query latent of {}: the kernels take heads up to 256, latents of 64s up to 1,024 (with \
+                 the shared part, in 64s) and a query latent up to 8,192",
                 self.nope, self.kv_rank, self.rope, self.q_rank
             ));
         }
@@ -988,6 +1019,7 @@ pub(crate) struct MlaRun {
     ix: Buf,
     iq: Buf,
     wts: Buf,
+    hg: Buf,
     qa: Buf,
     olat: Buf,
     scores: Buf,
@@ -1031,8 +1063,9 @@ impl MlaRun {
             ov: b(ch * most(&|a| a.heads * a.v) * 2)?,
             ix: b(ch * most(&|a| ix(a, &|x| x.dim)) * 2)?,
             iq: b(ch * most(&|a| ix(a, &|x| x.pick.heads * x.dim)) * 2)?,
-            // (an indexer's head weights, or the product of a gate a head: fp32, a value a head)
-            wts: b(ch * most(&|a| ix(a, &|x| x.pick.heads).max(if a.head_gate.is_some() { a.heads } else { 0 })) * 4)?,
+            // (an indexer's head weights, and apart from them the product of a gate a head: fp32, a value a head each, `head_rooms`)
+            wts: b(ch * head_rooms(&ops).0 * 4)?,
+            hg: b(ch * head_rooms(&ops).1 * 4)?,
             qa: b(sub * most(&|a| a.heads * (a.kv_rank + a.rope)) * 4)?,
             olat: b(sub * most(&|a| a.heads * a.kv_rank) * 4)?,
             scores: b(sub * most(&|a| a.pmax(ctx)) * 4)?,
@@ -1045,6 +1078,15 @@ impl MlaRun {
             g: b(ch * most(&|a| if a.parts.gate.is_some() { a.heads * a.v } else { 0 }) * 2)?,
         }))
     }
+}
+
+/// Each row's fp32 values of the two products of a layer's input a latent attention keeps apart, the most over `ops`: its indexer's head weights (`MlaRun::wts`,
+/// the indexer's heads), which a pick trace reads after the operation (`Dyn::trace_pick`), and its gate a head's product (`MlaRun::hg`, the attention's
+/// heads), written after the picks. One room for both (as it was) left a layer of both (dots3.note's indexed layers) traced with its gate's values for its
+/// indexer's weights.
+pub(crate) fn head_rooms(ops: &[&MlaOp]) -> (usize, usize) {
+    let most = |f: &dyn Fn(&MlaOp) -> usize| ops.iter().map(|a| f(a)).max().unwrap_or(0);
+    (most(&|a| a.indexer.as_ref().map_or(0, |x| x.pick.heads)), most(&|a| if a.head_gate.is_some() { a.heads } else { 0 }))
 }
 
 /// Where an indexer's pick reads and writes for `rows` rows: their queries (heads dim a row), head weights (heads a row, fp32 where `w32`, else bf16), the entries' keys (`keys`, a ring's through
@@ -1307,6 +1349,11 @@ impl Dyn {
             }
             MlaIn::Borrowed { .. } => (0, 0),
         };
+        // (the shared key part normed by its own weight in place first, dots3.note's: each row's last `rope` columns of the product)
+        if let Some((w, eps)) = a.k_rope_norm.filter(|_| !borrowed) {
+            let at = kv + (kr * 2) as u64;
+            launch!(k.rms2, [nr, 1, 1], [256, 1, 1], s; at, kv_row as i32, p.small[w].ptr, at, kv_row as i32, 0u64, 0u64, 0i64, a.rope as i32, eps)?;
+        }
         // (a rotary: the shared key part, after the latent, turned at the row's position before it is cached)
         if let Some(rt) = a.rot.filter(|_| !borrowed) {
             self.mla_rope(kv, kv_row, (1, 0), kr, pos, rt.table, a.rope / 2, n, false)?;
@@ -1542,11 +1589,12 @@ impl Dyn {
                 r.ov.ptr, r.q.ptr, (nh * qh) as i32, qh as i32, qw as i32, nh as i32, a.v as i32, n as i32)?;
         }
         if let Some(g) = a.head_gate {
-            // (a gate a head: its product of the layer's input in fp32, a value a head (its block scales where it is released in FP8), into the indexer's
-            // head weights' room, which the picks are done with; then every channel of a head's output times its sigmoid)
+            // (a gate a head: its product of the layer's input in fp32, a value a head (its block scales where it is released in FP8), into a room of its
+            // own, the indexer's head weights left as the picks read them (a pick trace reads them after the operation); then every channel of a head's
+            // output times its sigmoid)
             let hid = p.d.hidden;
-            k.small_linear_f32(s, h, hid, (p.small[g].ptr, p.scales(g)), r.wts.ptr, nh, n, nh, hid)?;
-            launch!(k.gate_head, [((n * nh * a.v) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; r.ov.ptr, r.wts.ptr, nh as i32, a.v as i32, n as i32)?;
+            k.small_linear_f32(s, h, hid, (p.small[g].ptr, p.scales(g)), r.hg.ptr, nh, n, nh, hid)?;
+            launch!(k.gate_head, [((n * nh * a.v) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; r.ov.ptr, r.hg.ptr, nh as i32, a.v as i32, n as i32)?;
         }
         self.lin(&p.mats[a.o], r.ov.ptr, n, p.slot(Slot::O))?;
         self.mark("latent attention: o product")
@@ -1661,6 +1709,26 @@ impl Dyn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dots3.note's indexed layers have an indexer and a gate a head: the gate's product, written after the picks, has a room of its own, and the indexer's
+    /// head weights' room (which a pick trace reads after the operation) holds the indexer's heads alone. Its sliding layers' gate and its indexed layers'
+    /// indexer size the two rooms apart; one room for both left the GPU's kindcheck judging the gate's values as the indexer's weights (whole units apart).
+    #[test]
+    fn a_gate_a_head_beside_an_indexer_keeps_out_of_the_indexers_weights() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/dots3_tiny_manifest.json")).unwrap()).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        let d = crate::dynamic::lower::latent_moe(&kinds, vec![2], 4096, &crate::dynamic::Stage::whole(4)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let ops: Vec<&MlaOp> = d.layers.iter().flatten().filter_map(|o| if let Op::Mla(a) = o { Some(a) } else { None }).collect();
+        let both: Vec<&&MlaOp> = ops.iter().filter(|a| a.indexer.is_some() && a.head_gate.is_some()).collect();
+        assert_eq!(both.len(), 2, "the indexed layers: an indexer and a gate a head each");
+        // (the indexer's 4 heads and the gate's 4 heads of the indexed layers, the sliding layers' gate of 2: each room its own kind's most)
+        assert_eq!(head_rooms(&ops), (4, 4));
+        let gate_only: Vec<&MlaOp> = ops.iter().copied().filter(|a| a.indexer.is_none()).collect();
+        assert_eq!(head_rooms(&gate_only), (0, 2), "a gate with no indexer leaves the weights' room empty");
+    }
     use crate::runtime::kinds::{Indexer, Norm, OutGate};
 
     fn kind(rope: usize, gate: bool, indexer: bool) -> kinds::Mla {
@@ -1697,6 +1765,7 @@ mod tests {
             rope_learned: false,
             q_raw: false,
             lora_scales: None,
+            k_rope_norm: None,
         }
     }
 

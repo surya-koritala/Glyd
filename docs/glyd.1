@@ -24,7 +24,7 @@ The OpenAI\-compatible API and the chat page.
 .br
 Also the Anthropic and Ollama request shapes (docs/serve\-api.md). GLYD_API_KEY, in the environment, guards /v1. Every flag below has an environment variable (GLYD_ and its name) and the config file sets most of them (docs/config.md): a flag goes over the environment, the environment over the file.
 .br
-Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-api\-key KEY, \-\-ollama\-port N, \-\-drain\-timeout SECS, \-\-status\-file FILE, \-\-host\-memory GIB, \-\-load\-mode MODE, \-\-kv\-host\-memory GIB, \-\-yes
+Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-api\-key KEY, \-\-ollama\-port N, \-\-drain\-timeout SECS, \-\-access\-log, \-\-status\-file FILE, \-\-host\-memory GIB, \-\-load\-mode MODE, \-\-kv\-host\-memory GIB, \-\-yes
 .TP
 .B glyd pull MODEL[:LEVEL]
 Download a model by name or Hub id.
@@ -298,6 +298,9 @@ also listen on this port, where it is free (Ollama's own is 11434)
 .TP
 .B \-\-drain\-timeout SECS
 how long a SIGTERM waits for the requests in flight
+.TP
+.B \-\-access\-log
+a line on the standard error for each request answered: where it came from, its method and path (no query, header or body), its status, its time and its id
 .TP
 .B \-\-status\-file FILE
 a file the start writes its state to: ready, or the reason of a refusal

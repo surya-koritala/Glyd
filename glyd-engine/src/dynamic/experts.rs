@@ -941,7 +941,7 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     let shared = match m.shared {
         None => None,
         Some(_) => {
-            let first = if gated { vec![one("shared_gate")?, one("shared_up")?] } else { vec![one("shared_up")?] };
+            let first = if gated { shared_first(roles)? } else { vec![one("shared_up")?] };
             // (its width: its first matrices' rows, a gate's and an up's where gated, as a glyd-v7 directory holds them too: one pack)
             let (rows, _) = rows_cols(ck, v7, &first, st)?;
             let inter = if gated { rows / 2 } else { rows };
@@ -1081,7 +1081,7 @@ pub(crate) fn host_mats(m: &kinds::Moe, roles: &[(String, Source)], ck: &Checkpo
         vec![("the experts' first matrices".to_string(), [ju.data, ju.scales].concat()), ("the experts' second matrices".into(), jd.bytes().concat())];
     let mut mats = Vec::new();
     if m.shared.is_some() {
-        mats.push(if m.expert.gated { vec![one("shared_gate")?, one("shared_up")?] } else { vec![one("shared_up")?] });
+        mats.push(if m.expert.gated { shared_first(roles)? } else { vec![one("shared_up")?] });
         mats.push(vec![one("shared_down")?]);
     }
     if own_latent(m).is_some() {
@@ -1092,6 +1092,19 @@ pub(crate) fn host_mats(m: &kinds::Moe, roles: &[(String, Source)], ck: &Checkpo
         out.push((members.join(" + "), [p.data, p.b1, p.b2].concat()));
     }
     Ok(out)
+}
+
+/// The members of a gated shared expert's first matrix, the gate's rows then the up's (`shared_gate`, `shared_up` in `roles`): two tensors, or one tensor
+/// the two roles cut in order from its first row, read whole as the one matrix it is (Granite Swash's `input_linear`, `describe::rows_whole`; the
+/// description holds its ranges to its rows, `Described::rows_read_once`).
+fn shared_first(roles: &[(String, Source)]) -> Result<Vec<String>> {
+    let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+    let (gate, up) = (find("shared_gate"), find("shared_up"));
+    match (gate, up, gate.zip(up).and_then(|(g, u)| crate::runtime::describe::rows_whole(&[g, u]))) {
+        (Some(Source::Tensor(g)), Some(Source::Tensor(u)), _) => Ok(vec![g.clone(), u.clone()]),
+        (_, _, Some(w)) => Ok(vec![w]),
+        _ => err(format!("the shared expert's gate and up are {gate:?} and {up:?}, where two tensors are, or one tensor's rows, the gate's then the up's")),
+    }
 }
 
 /// A latent of the block's own projections (`kinds::Latent` with no norm): the down projection of the layer's input the experts read, the up projection of

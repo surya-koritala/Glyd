@@ -2563,6 +2563,10 @@ pub(crate) fn split_apart_latents(l: usize, j: usize) -> String {
 /// latents' scales after their norms are the norms' weights times them, made at load (`SmallForm::Scaled`): exact where each weight times its factor is
 /// a bf16 value (a power of two: the release's query latent's 2), else that product rounded to bf16 once (the release's key-value latent's sqrt(12)).
 ///
+/// dots3.note's layers are this lowering's too: its two sorts of latent attention each turn by a table of their own (`ModelDesc::ropes`, a table a rotary,
+/// in the order the layers first take them), its sliding layers read a window of their latents of 1,024 (`MlaOp::window`), both latents' norms' weights
+/// are scaled at load as LongCat-Flash's, and its shared key part's norm before its rotary is the operation's last small tensor (`MlaOp::k_rope_norm`).
+///
 /// Its loader reads the stored formats the description names (`ModelDesc::stored`): an FP8 matrix with fp32 scales a block of 128 under the name the
 /// description gives them (Mistral Large's `X.qscale_weight` as GLM-5.3's `X.weight_scale_inv`) is held as released at penguin, a small tensor's E4M3
 /// values with their scales where its operation takes them so (the indexer's query product), and dequantised to bf16 at a block level.
@@ -2614,7 +2618,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         x => err(format!("{what}: the role {r} is {x:?}, where one tensor is")),
     };
     let it = |members: Vec<String>, rows: usize, cols: usize| Item { members, rows, cols };
-    // (the latent attention's rotary: one table, the first layer's kind's)
+    // (the latent attentions' rotaries: a table each kind of them, in the order the layers first take them)
     let mut ropes = Vec::new();
     let (mut mats, mut small, mut rings, mut ops_all) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut n_mats, mut n_small, mut n_moe, mut inter) = (0, 0, 0, 0);
@@ -2666,12 +2670,15 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                         let scaled = (r.scaling != RopeScaling::None || x.rope_learned).then(|| crate::runtime::reference::rope::inv_freq(r));
                         let learned = if x.rope_learned { Some(one(a, "rope_alpha")?) } else { None };
                         let t = Rope { theta: r.theta, dim: r.dim, pairs: r.freqs, trig64: false, scaled, learned };
-                        match ropes.first() {
-                            None => ropes.push(t),
-                            Some(t0) if (t0.theta, t0.dim, t0.pairs, &t0.scaled, &t0.learned) == (t.theta, t.dim, t.pairs, &t.scaled, &t.learned) => {}
-                            Some(t0) => return err(format!("{what}: layer {l}'s rotary {r:?}, where an earlier layer's is {t0:?}: one table")),
-                        }
-                        Some(0)
+                        // (a table a rotary: an earlier layer's where it is the same, else one more, dots3.note's sliding layers' base beside its others')
+                        let same = |t0: &Rope| (t0.theta, t0.dim, t0.pairs, &t0.scaled, &t0.learned) == (t.theta, t.dim, t.pairs, &t.scaled, &t.learned);
+                        Some(match ropes.iter().position(same) {
+                            Some(i) => i,
+                            None => {
+                                ropes.push(t);
+                                ropes.len() - 1
+                            }
+                        })
                     }
                 };
                 // (pools of tokens give the open pool's tokens after the best pools', the release's; a key a token has none)
@@ -2863,6 +2870,10 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             }
             if op.sinks.is_some() {
                 small.push(one(a, "sinks")?);
+            }
+            // (the shared key part's own norm before its rotary, dots3.note's: the operation's last small tensor)
+            if op.k_rope_norm.is_some() {
+                small.push(one(a, "k_rope_norm")?);
             }
             n_small += op.small_count();
             n_mats += op.mat_count();
@@ -4875,6 +4886,55 @@ mod tests {
         crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg))
     }
 
+    /// dots3.note's small model (the logits checks' random one) lowers by the lowering of the latent attention on plain residuals, every tensor of its
+    /// description named: its indexed layers' operations an indexer of their own and no window, turning by the first table (base 8e7); its sliding layers'
+    /// a window of 9 and no indexer over latents of 1,024 + 64, turning by a second table (base 5e4); each a gate a head, both latents' norms' weights
+    /// scaled at load, and its shared key part's norm the operation's last small tensor.
+    #[test]
+    fn dots3s_two_sorts_of_latent_attention_lower_with_their_own_rotaries() {
+        use super::super::mla::MlaOp;
+        use super::super::Stage;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/dots3_tiny_manifest.json")).unwrap()).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        let d = latent_moe(&kinds, vec![2], 4096, &Stage::whole(4)).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(super::super::unnamed(&d), None);
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).cloned().chain(d.small.iter().flat_map(|s| s.split('|').map(String::from))).collect();
+        // (a layer of experts holds its own: every tensor of its block's roles but its norm)
+        let held: std::collections::BTreeSet<String> = kinds
+            .desc
+            .blocks
+            .iter()
+            .zip(&kinds.blocks)
+            .filter(|(b, _)| matches!(b.body, Body::Ffn(crate::runtime::kinds::Ffn::Moe(_))))
+            .flat_map(|(_, roles)| roles.iter().filter(|(r, _)| r != "norm_in").flat_map(|(_, s)| s.names()))
+            .collect();
+        assert_eq!(named, kinds.names().difference(&held).cloned().collect());
+        let mla: Vec<&MlaOp> = d.layers.iter().flatten().filter_map(|o| if let Op::Mla(a) = o { Some(a) } else { None }).collect();
+        let shape = |a: &MlaOp| (a.heads, a.kv_rank, a.indexer.is_some(), a.window, a.rot.map(|r| r.table), a.head_gate.is_some());
+        assert_eq!(
+            mla.iter().map(|a| shape(a)).collect::<Vec<_>>(),
+            [
+                (4, 128, true, None, Some(0), true),
+                (2, 1024, false, Some(9), Some(1), true),
+                (2, 1024, false, Some(9), Some(1), true),
+                (4, 128, true, None, Some(0), true)
+            ]
+        );
+        assert_eq!((d.ropes.len(), d.ropes[0].theta, d.ropes[1].theta), (2, 80_000_000.0, 50_000.0));
+        for (l, a) in mla.iter().enumerate() {
+            let (w, eps) = a.k_rope_norm.unwrap_or_else(|| panic!("layer {l}: no norm of the shared key part"));
+            assert!(d.small[w].ends_with(&format!("layers.{l}.self_attn.k_rope_only_layernorm.weight")) && eps == 1e-5, "layer {l}: {}", d.small[w]);
+            let scaled: Vec<usize> = d.forms.iter().filter(|f| matches!(f.1, super::super::SmallForm::Scaled(_))).map(|f| f.0).collect();
+            assert!(scaled.contains(&a.q_norm) && scaled.contains(&a.kv_norm), "layer {l}");
+        }
+    }
+
     /// The Kimi delta attention on plain residuals (Ling's layout with every feed-forward a dense MLP): groups of three layers, two of the delta attention
     /// and a latent attention closing each. A delta layer is GLM-5.3-Flash's operations with its gates' products full rank: q, k and v one product, the
     /// three convolutions one small tensor, the decay's, beta's and the output gate's products of the layer's input, the rule, the gated norm, o; its two
@@ -6547,6 +6607,29 @@ mod tests {
         let mut odd = kinds.clone();
         odd.desc.blocks[2].residual = crate::runtime::kinds::Residual::Add;
         assert!(dense(&odd, vec![2], 4096).unwrap_err().msg.contains("layer 1"));
+    }
+
+    /// Granite Swash's small model with experts (the logits checks' random one) lowers by the plain dense lowering as the dense one does, every layer's
+    /// feed-forward `Op::Moe` of H into O, which the scaled residual reads, the model's k-th block of experts its k-th, and no MLP matrices: its experts and
+    /// its shared MLP are the block's (`experts::block`, the shared MLP's gate and up the one matrix they are cut from).
+    #[test]
+    fn granite_swash_with_experts_lowers_its_blocks_of_experts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/granite_moe_tiny_manifest.json")).unwrap()).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(matches!(d.first, Op::EmbedNorm { scale, .. } if scale == 12.0), "{:?}", d.first);
+        assert_eq!((d.logit_mult, d.layers.len()), (0.2, 4));
+        for (l, ops) in d.layers.iter().enumerate() {
+            let moe: Vec<_> = ops.iter().filter_map(|o| if let Op::Moe(m) = o { Some(m) } else { None }).collect();
+            assert!(moe.len() == 1 && moe[0].y == Slot::O && moe[0].block == l, "layer {l}: {ops:?}");
+            assert_eq!(ops.iter().filter(|o| matches!(o, Op::GatedResidual { .. })).count(), 2, "layer {l}");
+        }
+        assert!(d.mats.iter().all(|m| !m.members.iter().any(|n| n.contains("shared_mlp") || n.contains("block_sparse_moe"))), "{:?}", d.mats);
     }
 
     /// Mellum 2's small model (the logits checks' random one) lowers by the plain dense lowering: a layer whose feed-forward is a mixture of experts runs

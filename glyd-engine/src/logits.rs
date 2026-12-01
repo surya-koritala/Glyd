@@ -2202,6 +2202,15 @@ pub fn granite_swa_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/granite_swa_tiny_manifest.json"), out, 0x2026_1127_0000_0042, true, "Granite Swash model")
 }
 
+/// Granite Swash's small model with experts (`granitemoe_swa`: the dense case's attention and multipliers, the embedding times 12, each block's output
+/// times 0.26 before it is added, the scores times 1/128, the logits over 5, a sink a head, the two middle layers windowed to 8 positions; in each layer's
+/// feed-forward 8 experts of 128 stacked as stored, the router's best 2 weighed by the softmax over them alone, beside a shared MLP of 256 added in full
+/// whose gate's and up's rows are one matrix; 4 query and 2 key-value heads of 128, 512 wide, the head the embedding, a vocabulary of 4096): the family's
+/// case, no release's, its tensors at the release's names.
+pub fn granite_moe_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/granite_moe_tiny_manifest.json"), out, 0x2026_1201_0000_0632, true, "Granite Swash model with experts")
+}
+
 /// Mellum 2's small model (Qwen3-style attention, queries and keys normed with a weight; four layers, two windowed to 8 positions with the plain rotary and two
 /// over the whole context with a yarn rotary; three of them a mixture of 8 experts, the best 2 of the router's softmax divided by their sum, and one a gated
 /// MLP; 4 query and 2 key-value heads of 128, a head of its own, a vocabulary of 4096): the family's case, no release's.
@@ -2327,6 +2336,16 @@ pub fn dory_random(out: &Path) -> Result<()> {
 /// release's, its tensors at the release's names and types (the gate and up interleaved, the choice bias and the router's scalar fp32).
 pub fn inkling_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/inkling_tiny_manifest.json"), out, 0x2026_1201_0000_1553, true, "Inkling model")
+}
+
+/// dots3.note's small text model (four layers 256 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; the first and last layers' latent
+/// attention over the whole context through an indexer of 4 heads of 64 keeping 48 tokens, 4 heads of 64 + 64 and values of 64 over latents of 128 and
+/// 128, at base 8e7; the middle two's sliding over 9 positions, 2 heads of 64 + 64 over latents of 128 and 1,024 (the release's sliding layers' width,
+/// the attention's second pair of columns a thread), at base 5e4; both latents scaled after their norms, the shared key part normed before its rotary, a
+/// sigmoid gate a head; the first layer's feed-forward a dense MLP of 512, the others 8 experts of 128 by sigmoid scores and a choice bias, 2 a token,
+/// beside a shared one): the family's case, no release's, its tensors at the release's names and types.
+pub fn dots3_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/dots3_tiny_manifest.json"), out, 0x2026_1201_0000_0550, true, "dots3.note text model")
 }
 
 /// LongCat-Flash's small model (two layers 256 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; each layer two latent attentions
@@ -3610,6 +3629,17 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "granite-moe",
+            family: "Granite Swash with experts (the dense layout's attention and multipliers, softmax-routed experts stacked as stored beside a shared MLP of one gate and up matrix)",
+            weights: Weights::Random(granite_moe_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by the softmax of their logits: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
             id: "mellum",
             family: "Mellum 2 (Llama-style attention with a rotary a layer type, scaled on some, and a mixture of experts a layer, on the executor)",
             weights: Weights::Random(mellum_random),
@@ -3861,6 +3891,17 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 4 experts of 16 and its indexers 8 tokens: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "dots3",
+            family: "dots3.note (two sorts of latent attention, indexed or sliding with latents of 1,024, their latents scaled, the shared key part normed, a gate a head; sigmoid-routed experts beside a shared one)",
+            weights: Weights::Random(dots3_random),
+            engine: glm_dsa_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 and its indexers 48 tokens: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -7670,14 +7711,14 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
-        "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" => crate::dynamic::glm::load_plain(dir, o)?,
+        "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "dots3" => crate::dynamic::glm::load_plain(dir, o)?,
         "alice" => crate::dynamic::alice::load(dir, o)?,
         "hunyuan" => crate::dynamic::hunyuan::load(dir, o)?,
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
@@ -7762,6 +7803,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "dense" => dense_random(dir),
         "domynedge" => domynedge_random(dir),
         "granite-swa" => granite_swa_random(dir),
+        "granite-moe" => granite_moe_random(dir),
         "mellum" => mellum_random(dir),
         "lfm3" => lfm3_random(dir),
         "muse-glimmer" => muse_glimmer_random(dir),
@@ -7782,6 +7824,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "mistral-released" => mistral_released_random(dir),
         "alice" => alice_random(dir),
         "axk2" => axk2_random(dir),
+        "dots3" => dots3_random(dir),
         "longcat" => longcat_random(dir),
         "beam" => beam_random(dir),
         "nanbeige" => nanbeige_random(dir),

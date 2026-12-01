@@ -969,6 +969,8 @@ pub(crate) fn media_of(a: &Args) -> Done<crate::vision::Media> {
 pub fn serve(a: &Args) -> i32 {
     // (log-probabilities name their tokens by id where a request does not say, and list at most so many at a place: the operator's word)
     crate::server::set_token_ids(a.has("return-tokens-as-token-ids"));
+    // (a line on the standard error for each request answered: the operator's word)
+    crate::server::set_access_log(a.has("access-log"));
     match max_logprobs_of(a) {
         Ok(n) => crate::server::set_max_logprobs(n),
         Err(r) => return fail(&RefCell::new(Ui::new()), &r),

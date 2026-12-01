@@ -359,8 +359,7 @@ pub fn step_with(m: &Mla, p: &Params, c: &mut LatentCache, shared: Option<&Laten
         Some(_) => {
             let raw = p.prod("q_a", h)?;
             let qr = norm(&m.q_norm, &raw, p.opt("q_a_norm"), None);
-            // (the normed latent scaled where the kind says, LongCat-Flash's: the queries' product of it, every query value scaled so; what else reads the
-            // latent reads it as normed)
+            // (the normed latent scaled where the kind says, LongCat-Flash's and dots3.note's: the queries' product of it, every query value scaled so)
             let scaled: Vec<f32> = match m.lora_scales {
                 Some((fq, _)) if m.q_raw => return err(format!("MLA: a scaled query latent ({fq}) beside the raw one")),
                 Some((fq, _)) => qr.iter().map(|&v| v * fq).collect(),
@@ -368,7 +367,8 @@ pub fn step_with(m: &Mla, p: &Params, c: &mut LatentCache, shared: Option<&Laten
             };
             // (the normed latent and the raw one side by side where the kind says so, `Mla::q_raw`)
             let q = if m.q_raw { p.prod("q_b", &[&qr[..], &raw[..]].concat())? } else { p.prod("q_b", &scaled)? };
-            (q, Some(qr))
+            // (what else reads the latent, an indexer's queries, reads it scaled: dots3.note's)
+            (q, Some(scaled))
         }
         None => (p.prod("q", h)?, None),
     };
@@ -415,7 +415,11 @@ pub fn step_with(m: &Mla, p: &Params, c: &mut LatentCache, shared: Option<&Laten
             if let Some((_, fkv)) = m.lora_scales {
                 lat.iter_mut().for_each(|v| *v *= fkv);
             }
-            let mut kr_part = ckr[kr..].to_vec();
+            // (the shared key part normed by its own weight before its rotary where the kind says, dots3.note's `k_rope_only_layernorm`)
+            let mut kr_part = match &m.k_rope_norm {
+                Some(n) => norm(n, &ckr[kr..], Some(p.vec("k_rope_norm")?), None),
+                None => ckr[kr..].to_vec(),
+            };
             if let Some((r, (inv, af))) = &rot {
                 rope::apply(r, inv, *af, &mut kr_part, pos);
             }
@@ -641,6 +645,7 @@ mod tests {
             rope_learned: false,
             q_raw: false,
             lora_scales: None,
+            k_rope_norm: None,
         };
         let mut p = Params::new();
         for (role, shape, lo, hi) in [
@@ -985,6 +990,7 @@ mod tests {
             rope_learned: false,
             q_raw: false,
             lora_scales: None,
+            k_rope_norm: None,
         };
         let mut p = Params::new();
         for (role, shape) in [("q", [nh * (nope + rd), D]), ("kv_a", [kr + rd, D]), ("kv_b", [nh * (nope + vd), kr]), ("o", [D, nh * vd]), ("g", [nh, D])] {
@@ -1049,6 +1055,7 @@ mod tests {
             rope_learned: false,
             q_raw: false,
             lora_scales: None,
+            k_rope_norm: None,
         };
         let mut p = Params::new();
         for (role, shape) in [("q_a", [ql, D]), ("q_b", [nh * nope, ql]), ("kv_a", [kr, D]), ("kv_b", [nh * (nope + vd), kr]), ("g", [nh * vd, ql])] {
@@ -1494,6 +1501,7 @@ mod tests {
             sinks: false,
             window: None,
             lora_scales: None,
+            k_rope_norm: None,
         };
         let mut p = Params::new();
         for (role, shape) in [("q", [nh * 12, D]), ("kv_a", [kr + rd, D]), ("kv_b", [nh * (nope + vd), kr]), ("o", [D, nh * vd])] {

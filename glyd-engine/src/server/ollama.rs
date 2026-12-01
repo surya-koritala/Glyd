@@ -585,6 +585,8 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
     };
     tracked.seq(&h.abort);
     let abort = h.abort.clone();
+    // (a stream's head: the CORS headers, a proxy told not to hold the lines back, and the timings known as it begins)
+    let lines_cors = format!("{cors}{}", super::stream_headers(req, prompt_tokens));
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Out>();
     // (the tokens a shift dropped, and those it read again that the cache did not hold: the reply and its prompt count say them)
     let (shifted, ran) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
@@ -613,7 +615,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                 // (how far the prompt is read, where the request asked: a line with no words and `prompt_progress`)
                 Ok(Out::Progress(_, p)) => {
                     if live {
-                        started = started || start_lines(s, cors);
+                        started = started || start_lines(s, &lines_cors);
                         let piece = shape.piece("", "", &[], None);
                         if !(started && line(s, &format!("{piece},\"prompt_progress\":{}}}", super::progress_json(0, &p, begun)))) {
                             tracked.gone();
@@ -625,7 +627,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                 Ok(Out::Delta(_, d)) => {
                     first.get_or_insert_with(|| begun.elapsed());
                     if live {
-                        started = started || start_lines(s, cors);
+                        started = started || start_lines(s, &lines_cors);
                         if !(started
                             && (d.content.is_empty() && d.reasoning.is_empty() || line(s, &format!("{}}}", shape.piece(&d.content, &d.reasoning, &[], None)))))
                         {
@@ -640,7 +642,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                     let (prompt_tokens, cut) = report(prompt_tokens);
                     let end = stats(&done, prompt_tokens, begun, first) + &cut + &wider(sh, &o);
                     if live {
-                        started = started || start_lines(s, cors);
+                        started = started || start_lines(s, &lines_cors);
                         let more = last.content.is_empty() && last.reasoning.is_empty()
                             || line(s, &format!("{}}}", shape.piece(&last.content, &last.reasoning, &[], None)));
                         let _ = started && more && line(s, &format!("{}}}", shape.piece("", "", &[], Some(&end)))) && s.write_all(b"0\r\n\r\n").is_ok();
@@ -653,7 +655,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                     let think = thinking.unwrap_or_default();
                     if stream {
                         // (a stream with tools: the reply in one line, then the end)
-                        let _ = start_lines(s, cors)
+                        let _ = start_lines(s, &lines_cors)
                             && line(s, &format!("{}}}", shape.piece(text, &think, &calls, None)))
                             && line(s, &format!("{}}}", shape.piece("", "", &[], Some(&end))))
                             && s.write_all(b"0\r\n\r\n").is_ok();

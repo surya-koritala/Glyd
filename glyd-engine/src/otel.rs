@@ -5,7 +5,8 @@
 //!   `OTEL_SERVICE_NAME` (default `glyd`), `OTEL_SDK_DISABLED=true` (off whatever else is set). Only `http/json` is sent: `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` or `http/protobuf` is said and not honoured.
 //!
 //! The spans of a sequence: `glyd.request` (the whole, from the scheduler getting it to its end) with the children `glyd.queue` (waiting for room), `glyd.prefill` (the prompt, to the first token) and `glyd.decode` (first token to
-//! the end). Attributes: the model, the prompt and generated tokens, why it ended. Spans are batched by a thread of their own (up to 100 or a second), a full queue drops spans (counted, `glyd_trace_spans_dropped_total`), and an
+//! the end). Attributes: the model, the prompt and generated tokens, why it ended. A request that carries W3C's `traceparent` header has its sequences' `glyd.request`
+//! spans in the caller's trace, the caller's span their parent (`parse_traceparent`, `adopt`). Spans are batched by a thread of their own (up to 100 or a second), a full queue drops spans (counted, `glyd_trace_spans_dropped_total`), and an
 //! export that fails is counted and said at most every 30 seconds: a collector that is down never slows or fails a request.
 
 use serde_json::{json, Value};
@@ -14,7 +15,8 @@ use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The clock of one sequence: when it began (the scheduler got it), when it was first taken in (its queue ends), when its first token was written, and its prompt's length.
+/// The clock of one sequence: when it began (the scheduler got it), when it was first taken in (its queue ends), when its first token was written, its prompt's length,
+/// and the span of the caller's its request came under, where it carried one (`Parent`).
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
     began: Instant,
@@ -22,11 +24,16 @@ pub struct Clock {
     admitted: Option<Instant>,
     first: Option<Instant>,
     prompt: usize,
+    parent: Option<Parent>,
 }
 
 impl Clock {
     pub fn new(prompt: usize) -> Clock {
-        Clock { began: Instant::now(), began_unix_ns: unix_ns(), admitted: None, first: None, prompt }
+        Clock { began: Instant::now(), began_unix_ns: unix_ns(), admitted: None, first: None, prompt, parent: None }
+    }
+    /// The sequence's spans in the caller's trace, under its span (`parent`), where its request carried one.
+    pub fn under(self, parent: Option<Parent>) -> Clock {
+        Clock { parent, ..self }
     }
     /// The sequence is taken in (the first time only: one that was sent back to wait keeps its first).
     pub fn admit(&mut self) {
@@ -65,11 +72,12 @@ pub enum Attr {
 pub fn spans_of(c: &Clock, now: Instant, how: &str, generated: usize, model: &str) -> Vec<Span> {
     let at = |t: Instant| c.began_unix_ns + t.saturating_duration_since(c.began).as_nanos() as u64;
     let end = at(now);
-    let (trace, root) = (new_trace(), new_span());
+    // (a request that came with a caller's span: its trace, and that span the whole's parent)
+    let (trace, root) = (c.parent.map_or_else(new_trace, |p| p.trace), new_span());
     let mut v = vec![Span {
         trace,
         id: root,
-        parent: None,
+        parent: c.parent.map(|p| p.span),
         name: "glyd.request",
         start_ns: c.began_unix_ns,
         end_ns: end,
@@ -103,6 +111,78 @@ pub fn spans_of(c: &Clock, now: Instant, how: &str, generated: usize, model: &st
         v.push(child("glyd.decode", f, end));
     }
     v
+}
+
+// ---- the caller's trace ---------------------------------------------------------------------------------------------------------------------------
+
+/// The span a request came under (W3C trace context's `traceparent`): its trace's id and the caller's span's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parent {
+    pub trace: u128,
+    pub span: u64,
+}
+
+/// A `traceparent` header's value (W3C trace context): `VERSION-TRACE-SPAN-FLAGS`, lower-case hexadecimal of 2, 32, 16 and 2 digits, the ids not all zeros and the
+/// version not `ff` (version 00 is exactly that; a later version may have more after the flags). None where it is not one: the request is then a trace of its own.
+pub fn parse_traceparent(v: &str) -> Option<Parent> {
+    let v = v.trim();
+    let hex = |t: &str, n: usize| t.len() == n && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let mut parts = v.splitn(5, '-');
+    let (version, trace, span, flags) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let rest = parts.next();
+    if !(hex(version, 2) && hex(trace, 32) && hex(span, 16) && hex(flags, 2)) || version == "ff" || (version == "00" && rest.is_some()) {
+        return None;
+    }
+    let (trace, span) = (u128::from_str_radix(trace, 16).ok()?, u64::from_str_radix(span, 16).ok()?);
+    (trace != 0 && span != 0).then_some(Parent { trace, span })
+}
+
+thread_local! {
+    /// The span the request this thread answers came under (`with_parent`).
+    static CURRENT: std::cell::Cell<Option<Parent>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` run with `parent` as the span the request this thread answers came under: the sequences it sends to the scheduler meanwhile are its children (`adopt`).
+pub fn with_parent<T>(parent: Option<Parent>, f: impl FnOnce() -> T) -> T {
+    let before = CURRENT.with(|c| c.replace(parent));
+    let out = f();
+    CURRENT.with(|c| c.set(before));
+    out
+}
+
+/// The sequences sent to the scheduler under a caller's span, by their stop flag's address, until the scheduler takes them in (`adopted`): at most `ADOPTED_MAX`,
+/// the oldest let go past it (a sequence the scheduler never took in).
+static ADOPTED: Mutex<Vec<(usize, Parent)>> = Mutex::new(Vec::new());
+const ADOPTED_MAX: usize = 4096;
+
+fn register(key: usize, p: Parent) {
+    let mut a = ADOPTED.lock().unwrap_or_else(|e| e.into_inner());
+    if a.len() >= ADOPTED_MAX {
+        a.remove(0);
+    }
+    a.push((key, p));
+}
+
+fn take(key: usize) -> Option<Parent> {
+    let mut a = ADOPTED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = a.iter().position(|x| x.0 == key)?;
+    Some(a.remove(i).1)
+}
+
+/// A sequence sent to the scheduler by this thread (its stop flag `abort`): where traces are on and the request came under a caller's span, the sequence is
+/// its child.
+pub fn adopt(abort: &Arc<std::sync::atomic::AtomicBool>) {
+    if let Some(p) = CURRENT.with(|c| c.get()).filter(|_| on()) {
+        register(Arc::as_ptr(abort) as usize, p);
+    }
+}
+
+/// The caller's span of the sequence the scheduler takes in (its stop flag `abort`), where `adopt` named one.
+pub fn adopted(abort: &Arc<std::sync::atomic::AtomicBool>) -> Option<Parent> {
+    if !on() {
+        return None;
+    }
+    take(Arc::as_ptr(abort) as usize)
 }
 
 // ---- ids ------------------------------------------------------------------------------------------------------------------------------------------
@@ -451,6 +531,34 @@ mod tests {
         let s = spans_of(&c, at(&c, 40), "error", 0, "m");
         assert_eq!(s.iter().map(|s| s.name).collect::<Vec<_>>(), ["glyd.request", "glyd.prefill"]);
         assert!(s[0].error && !s[1].error && (s[1].end_ns - s[1].start_ns) / 1_000_000 == 40);
+    }
+
+    /// W3C's `traceparent`: a request that carries one has its sequence's spans in that trace, the caller's span the whole's parent; one that is not well formed
+    /// is not taken (the request is a trace of its own).
+    #[test]
+    fn a_callers_traceparent_is_the_parent_of_the_sequences_spans() {
+        let p = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap();
+        assert_eq!((p.trace, p.span), (0x4bf92f3577b34da6a3ce929d0e0e4736, 0x00f067aa0ba902b7));
+        assert!(parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-later").is_some(), "a later version may have more");
+        for bad in [
+            "",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-more",
+            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+        ] {
+            assert_eq!(parse_traceparent(bad), None, "{bad}");
+        }
+        let c = Clock::new(4).under(Some(p));
+        let spans = spans_of(&c, at(&c, 10), "stop", 1, "m");
+        assert!(spans.iter().all(|s| s.trace == p.trace) && spans[0].parent == Some(p.span), "{spans:?}");
+        // (a sequence is found by its stop flag once, and an unknown one is none)
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        register(Arc::as_ptr(&flag) as usize, p);
+        assert_eq!((take(Arc::as_ptr(&flag) as usize), take(Arc::as_ptr(&flag) as usize)), (Some(p), None));
     }
 
     #[test]

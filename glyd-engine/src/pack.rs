@@ -156,10 +156,17 @@ pub(crate) fn walk(
                     if std::mem::replace(&mut experts_done, true) {
                         continue;
                     }
-                    // (every routed expert's matrices, expert by expert, each role's in its order; where the block's experts are one stack of them all whose
-                    // gate and up rows are interleaved (Inkling's: `Source::Deinterleaved`), each expert's rows of its stack, as the sizer counts them, its
-                    // save refused by `planned`)
-                    let stacked = roles.iter().any(|(r, s)| r.starts_with("experts_") && matches!(s, Of::Deinterleaved(_)));
+                    // (every routed expert's matrices, expert by expert, each role's in its order; where the block's experts are one stack of them all (a
+                    // tensor [experts, rows, cols] as stored, Granite Swash's, or one whose gate and up rows are interleaved, Inkling's: `Source::Deinterleaved`),
+                    // each expert's rows of its stack, as the sizer counts them, its save refused by `planned`)
+                    let stacked = roles.iter().any(|(r, s)| {
+                        r.starts_with("experts_")
+                            && match s {
+                                Of::Deinterleaved(_) => true,
+                                Of::Tensor(n) => dims(n).is_ok_and(|x| x.len() == 3),
+                                _ => false,
+                            }
+                    });
                     let rows_of = |n: &str| -> Result<Vec<Vec<String>>> {
                         match dims(n)?[..] {
                             [e, rows, _] if e == m.experts => Ok((0..e).map(|x| vec![crate::weights::rows_member(n, x * rows, (x + 1) * rows)]).collect()),
@@ -258,6 +265,11 @@ pub(crate) fn walk(
     Ok(groups)
 }
 
+/// The refusal of a save of a model whose experts the checkpoint stacks in one tensor a layer as stored (`Described::experts_stacked`, Granite Swash's): the
+/// dense loader reads such a stack by the checkpoint's own tensor, an expert's rows at a time, which a save of packs an expert does not keep. Penguin
+/// reads the release as it is.
+pub(crate) const STACKED_NOT_SAVED: &str = "a save of experts stacked in one tensor a layer, which the packer does not write yet";
+
 /// The save plan (glyd-gpu's `--plan` JSON) of the model of config `c` at `level`, saved as the family's row says (`form`), from its description alone
 /// (`walk`): one linear for each pack, its members under their own names and read from the checkpoint's (or, where `held` holds a layer's experts stacked
 /// in one tensor, from their rows there: `describe::stacked_rows`; the save is then the one of the same weights held a tensor an expert's matrix), each in
@@ -302,6 +314,10 @@ fn planned(
             "{}: a save of gate and up matrices whose rows are stored interleaved, which the packer does not write yet",
             crate::dynamic::split::DEINTERLEAVED_NOT_RUN
         ));
+    }
+    // (and experts stacked in one tensor a layer as stored, Granite Swash's: the loader reads a stack by the checkpoint's tensor, which a save does not keep)
+    if d.experts_stacked() {
+        return err(STACKED_NOT_SAVED);
     }
     let rows = match held {
         Some(h) => crate::runtime::describe::stacked_rows(&d, h)?,
@@ -1504,6 +1520,7 @@ mod tests {
             "dense",
             "domynedge",
             "granite-swa",
+            "granite-moe",
             "mellum",
             "lfm3",
             "muse-glimmer",

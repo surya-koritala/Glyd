@@ -217,6 +217,12 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("api-key", "KEY", "the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)"),
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none"),
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30"),
+    Flag::new(
+        "access-log",
+        "",
+        "a line on the standard error for each request answered: where it came from, its method and path (no query, header or body), its status, its time and its id",
+    )
+    .global("off"),
     Flag::new("status-file", "FILE", "a file the start writes its state to: ready, or the reason of a refusal"),
     Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free"),
     Flag::new(
@@ -283,6 +289,7 @@ pub const CMDS: &[Cmd] = &[
             "api-key",
             "ollama-port",
             "drain-timeout",
+            "access-log",
             "status-file",
             "host-memory",
             "load-mode",

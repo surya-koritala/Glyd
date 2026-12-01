@@ -181,13 +181,15 @@ fn label(b: &Block) -> (Class, String) {
             (
                 Class::Latent,
                 format!(
-                    "latent attention: {} heads, rank {}, rope {}{}{ix}{}{}",
+                    "latent attention: {} heads, rank {}, rope {}{}{ix}{}{}{}{}",
                     m.heads,
                     m.kv_lora,
                     m.rope_dim,
                     if m.gate.is_some() { ", gated" } else { "" },
                     m.window.map_or(String::new(), |w| format!(", window {w}")),
-                    if m.sinks { ", sinks" } else { "" }
+                    if m.sinks { ", sinks" } else { "" },
+                    if m.lora_scales.is_some() { ", latents scaled" } else { "" },
+                    if m.k_rope_norm.is_some() { ", shared key part normed" } else { "" }
                 ),
             )
         }
@@ -1189,7 +1191,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 46] = [
+    const ALL: [&str; 48] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1198,6 +1200,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "dense",
         "domynedge",
         "granite-swa",
+        "granite-moe",
         "mellum",
         "lfm3",
         "muse-glimmer",
@@ -1229,6 +1232,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "mistral-released",
         "alice",
         "axk2",
+        "dots3",
         "longcat",
         "hunyuan",
         "deepseek-v4",

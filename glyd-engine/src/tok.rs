@@ -161,6 +161,21 @@ impl Tok {
         Ok(e.get_ids().to_vec())
     }
 
+    /// `text`'s ids as `encode_with(text, false)` has them, each with the bytes of `text` it stands for (start, end): None where the tokenizer gives no range for
+    /// every id.
+    pub fn encode_offsets(&self, text: &str) -> Option<Vec<(u32, usize, usize)>> {
+        let e = self.t.encode(text, false).ok()?;
+        let (ids, offsets) = (e.get_ids(), e.get_offsets());
+        (ids.len() == offsets.len()).then(|| ids.iter().zip(offsets).map(|(&id, &(a, b))| (id, a, b)).collect())
+    }
+
+    /// The tokens added to the vocabulary: each one's id, its text and whether it is special, in the order of the ids.
+    pub fn added_tokens(&self) -> Vec<(u32, String, bool)> {
+        let mut out: Vec<(u32, String, bool)> = self.t.get_added_tokens_decoder().into_iter().map(|(i, a)| (i, a.content, a.special)).collect();
+        out.sort_by_key(|x| x.0);
+        out
+    }
+
     /// The ids of the tokens added to the vocabulary (the special ones among them).
     pub fn added_ids(&self) -> std::collections::HashSet<u32> {
         self.t.get_added_tokens_decoder().keys().copied().collect()

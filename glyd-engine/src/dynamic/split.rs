@@ -1027,15 +1027,16 @@ pub const ERNIE_RUNS: &[&str] = &[
 ];
 
 /// The parts the lowering of the latent attention on plain residuals runs beside ERNIE's (`lower::latent_moe`): a block's gated RMS norm (`Op::NormGate`,
-/// A.X-K2's), a latent attention's indexer's rotary in halves (`MlaOp::of_halves`, DeepSeek-V3.2's indexer as A.X-K2 has it), and LongCat-Flash's
+/// A.X-K2's), a latent attention's indexer's rotary in halves (`MlaOp::of_halves`, DeepSeek-V3.2's indexer as A.X-K2 has it), LongCat-Flash's
 /// experts that are the identity (`moe::Router::zero`), experts on an earlier block's normed input (`lower::SHORTCUT`) and latents scaled after their norms
-/// (`SmallForm::Scaled`). `not_run` refuses them for the other lowerings.
+/// (`SmallForm::Scaled`), and dots3.note's shared key part normed before its rotary (`MlaOp::k_rope_norm`). `not_run` refuses them for the other lowerings.
 pub const PLAIN_RUNS: &[&str] = &[
     crate::runtime::kinds::NormKind::GATED_NOT_RUN,
     crate::runtime::kinds::Indexer::ROPE_STYLE_NOT_RUN,
     crate::runtime::kinds::Moe::ZERO_NOT_RUN,
     crate::runtime::kinds::Moe::INPUT_OF_NOT_RUN,
     crate::runtime::kinds::Mla::LORA_SCALES_NOT_RUN,
+    crate::runtime::kinds::Mla::K_ROPE_NORM_NOT_RUN,
 ];
 
 /// `not_run` for a lowering that runs the parts `own` names (`ERNIE_RUNS`): the first other part of `d` no lowering runs. A part of a kind the lowering takes
@@ -1179,6 +1180,11 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }
     if mixer(&|m| matches!(m, Mixer::Mla(x) if x.lora_scales.is_some())) {
         if let Some(p) = open(crate::runtime::kinds::Mla::LORA_SCALES_NOT_RUN) {
+            return Some(p);
+        }
+    }
+    if mixer(&|m| matches!(m, Mixer::Mla(x) if x.k_rope_norm.is_some())) {
+        if let Some(p) = open(crate::runtime::kinds::Mla::K_ROPE_NORM_NOT_RUN) {
             return Some(p);
         }
     }
