@@ -60,9 +60,9 @@ Flags: \-\-all, \-\-port N
 .B glyd service [install | uninstall | status | stop | pin MODEL | unpin MODEL]
 The background service: models load on request and unload when idle.
 .br
-With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded.
+With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's secret pulls (with \-\-allow\-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change.
 .br
-Flags: \-\-port N, \-\-host ADDRESS, \-\-keep\-alive TIME, \-\-max\-loaded N, \-\-context N, \-\-users N, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-drain\-timeout SECS, \-\-json
+Flags: \-\-port N, \-\-host ADDRESS, \-\-keep\-alive TIME, \-\-max\-loaded N, \-\-context N, \-\-users N, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-allow\-pull, \-\-allow\-remote\-manage, \-\-drain\-timeout SECS, \-\-json
 .TP
 .B glyd config show | path | schema | page
 The settings glyd serve and glyd service would start with, and where each comes from.
@@ -247,6 +247,12 @@ names the Host header may be, beside this computer's own
 .TP
 .B \-\-insecure\-no\-auth
 serve an address that is not this computer's own with no API key
+.TP
+.B \-\-allow\-pull
+the service fetches a model from the Hub when a request that carries the account's secret asks (POST /api/pull): a Hub model by name, never a path
+.TP
+.B \-\-allow\-remote\-manage
+the service takes a request that pulls, deletes, loads or unloads a model, or stops it, from an address that is not this computer's own (it still carries the account's secret)
 .TP
 .B \-\-api\-key KEY
 the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)

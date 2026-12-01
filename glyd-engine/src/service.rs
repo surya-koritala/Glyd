@@ -3,11 +3,14 @@
 //!
 //! It is a supervisor, not a second server: each model is `glyd serve MODEL` as a child process on a loopback port of its own (the server's code, constrained decoding and
 //! all, runs unchanged), and the service passes the request through to it and streams the answer back. A model leaves the GPU by its process ending, which frees all of its
-//! memory. The service answers `/health`, `/v1/models`, `/v1/glyd/service` (what `glyd ps` shows) and `/v1/glyd/unload` (`glyd stop`) itself.
+//! memory. The service answers `/health`, `/v1/models`, `/v1/glyd/service` (what `glyd ps` shows) and `/v1/glyd/unload` (`glyd stop`) itself, and manages the models over
+//! HTTP (#563): a pull with its progress (`/api/pull`), a delete (`/api/delete`), a load beside the unload, and a stream of status events (`/v1/glyd/events`).
 //!
 //! Secure by default: it listens on 127.0.0.1 and refuses a Host that is not a loopback name and an Origin that is not its own (as `glyd serve` does); `--host` is the user's
-//! word to open it (with the same warning); the API key (GLYD_API_KEY) guards /v1; and it loads only models that are downloaded already (`glyd pull`): a request cannot make it
-//! fetch a model or read a path.
+//! word to open it (with the same warning); the API key (GLYD_API_KEY) guards /v1; and it loads only models that are downloaded already. A request that pulls, deletes,
+//! loads or unloads a model carries the account's secret (`control_auth`, as `glyd stop` does) and comes from this computer's own address unless the operator said
+//! otherwise (`--allow-remote-manage`); a pull is off unless the operator turned it on (`--allow-pull`), and names a Hub model, never a path; a delete takes out only
+//! what the store holds under the name it knows.
 
 use crate::args::Args;
 use crate::conv::Part;
@@ -536,6 +539,44 @@ impl Launcher for Processes {
     }
 }
 
+// ---- the status events -------------------------------------------------------------------------------------------------------------------------------------
+
+/// The most watchers of the status events at once (each holds a connection and a thread while it watches).
+const MAX_WATCHERS: usize = 32;
+/// How often a watcher with nothing new is sent a comment line, by which a watcher that left is found and let go.
+const WATCH_BEAT: Duration = Duration::from_secs(15);
+
+/// The service's status events (`GET /v1/glyd/events`): each change of a model's state (`loading`, `ready`, `load_failed`, `unloaded`, `evicted`) and of a
+/// pull or a delete (`pulling`, `pulled`, `pull_failed`, `deleted`), each a JSON object sent to every watcher as it happens.
+#[derive(Default)]
+pub struct Events {
+    watchers: Mutex<Vec<std::sync::mpsc::Sender<String>>>,
+}
+
+impl Events {
+    /// An event to every watcher: `event`, the model's `name` (as `glyd ps` shows it) and `model` (its key: the repo and level its server runs), the time, and the
+    /// fields of `more` (an object). A watcher that has left is let go.
+    pub fn emit(&self, event: &str, name: &str, model: &str, more: serde_json::Value) {
+        let mut v = serde_json::json!({"event": event, "name": name, "model": model, "time": crate::server::rfc3339(now_secs())});
+        if let (Some(o), serde_json::Value::Object(m)) = (v.as_object_mut(), more) {
+            o.extend(m);
+        }
+        let line = v.to_string();
+        self.watchers.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.send(line.clone()).is_ok());
+    }
+
+    /// A new watcher's end of the events, or None where `MAX_WATCHERS` watch already.
+    fn watch(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        let mut w = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+        if w.len() >= MAX_WATCHERS {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        w.push(tx);
+        Some(rx)
+    }
+}
+
 // ---- the pool --------------------------------------------------------------------------------------------------------------------------------------------------
 
 struct Entry {
@@ -558,6 +599,13 @@ struct State {
     loading: HashSet<String>,
     /// Pins set while the service runs (`glyd service pin`, `/v1/glyd/pin`), by the model's key: over its section's `pin`, for as long as the service runs.
     pins: std::collections::HashMap<String, bool>,
+    /// The repos whose files are being deleted: no model of them is loaded meanwhile (`Pool::hold_out`).
+    held_out: HashSet<String>,
+}
+
+/// The repo of a loaded model's key (`Qwen/Qwen3.5-9B:linnet`: `Qwen/Qwen3.5-9B`; a pre-packed repo is its own).
+fn repo_of_key(key: &str) -> &str {
+    crate::levels::split_tag(key).0
 }
 
 /// How much of the GPU's memory is free, where the system says: the service holds models by memory (each one's footprint is measured when it loads) and keeps `max_loaded` as a ceiling.
@@ -618,6 +666,8 @@ pub struct Pool {
     changed: Condvar,
     cfg: Config,
     started: Instant,
+    /// Each change of a model's state is said here (`GET /v1/glyd/events`).
+    pub events: Arc<Events>,
 }
 
 /// The index of the entry to unload to make room: the least recently used one nothing is using.
@@ -648,11 +698,19 @@ pub enum Keep {
 
 impl Pool {
     pub fn new(launcher: Box<dyn Launcher>, probe: Box<dyn Probe>, cfg: Config) -> Pool {
-        Pool { launcher, probe, state: Mutex::new(State::default()), changed: Condvar::new(), cfg, started: Instant::now() }
+        Pool { launcher, probe, state: Mutex::new(State::default()), changed: Condvar::new(), cfg, started: Instant::now(), events: Arc::default() }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Models that left the pool stopped, each said as an event (`unloaded` for `reason`, or `evicted` to make room for `for_model`).
+    fn stop_all(&self, gone: Vec<Entry>, event: &str, more: serde_json::Value) {
+        for mut e in gone {
+            e.handle.stop();
+            self.events.emit(event, &e.spec.name, &e.spec.arg, more.clone());
+        }
     }
 
     /// The model for a request, loaded if it is not (one load at a time per model; the least recently used idle model is unloaded where `max_loaded` is held). Err: (status, why).
@@ -660,6 +718,9 @@ impl Pool {
         let key = spec.arg.clone();
         let mut st = self.lock();
         loop {
+            if st.held_out.contains(repo_of_key(&key)) {
+                return Err((409, format!("{} is being deleted", spec.name)));
+            }
             if let Some(i) = st.entries.iter().position(|e| e.spec.arg == key) {
                 if st.entries[i].handle.alive() {
                     let e = &mut st.entries[i];
@@ -667,8 +728,9 @@ impl Pool {
                     e.last_used = Instant::now();
                     return Ok(Lease { port: e.handle.port(), key });
                 }
-                let mut dead = st.entries.remove(i);
-                dead.handle.stop(); // (it ended by itself: the next request loads it again)
+                let dead = st.entries.remove(i);
+                // (it ended by itself: the next request loads it again)
+                self.stop_all(vec![dead], "unloaded", serde_json::json!({"reason": "ended"}));
                 continue;
             }
             if st.loading.contains(&key) {
@@ -711,11 +773,12 @@ impl Pool {
         }
         drop(st);
         let evicted = !stopped.is_empty();
-        for mut e in stopped {
-            e.handle.stop();
-        }
+        let room_for = serde_json::json!({"for": spec.name});
+        self.stop_all(stopped, "evicted", room_for.clone());
         // (what is free is read after the models that made room have ended: a footprint is the memory a load took)
         let mut free_before = if evicted { self.probe.free_bytes() } else { free_before };
+        let t0 = Instant::now();
+        self.events.emit("loading", &spec.name, &key, serde_json::json!({}));
         let mut result = self.launcher.start(spec);
         if result.is_err() {
             // (a load that fails may be for want of memory: the idle models go, and it is tried once more)
@@ -728,9 +791,7 @@ impl Pool {
                 out
             };
             if !idle.is_empty() {
-                for mut e in idle {
-                    e.handle.stop();
-                }
+                self.stop_all(idle, "evicted", room_for);
                 free_before = self.probe.free_bytes(); // (the footprint is what the load that worked took)
                 result = self.launcher.start(spec);
             }
@@ -748,12 +809,52 @@ impl Pool {
                     }
                 }
                 st.entries.push(Entry { spec: spec.clone(), handle, started: now, last_used: now, in_flight: 1, requests: 0, keep: None });
+                let gpu = st.footprints.get(&key).copied();
+                self.events.emit("ready", &spec.name, &key, serde_json::json!({"load_secs": t0.elapsed().as_secs_f64(), "gpu_bytes": gpu}));
                 Ok(Lease { port, key })
             }
-            Err(why) => Err((503, why)),
+            Err(why) => {
+                self.events.emit("load_failed", &spec.name, &key, serde_json::json!({"error": why}));
+                Err((503, why))
+            }
         };
         self.changed.notify_all();
         out
+    }
+
+    /// Every loaded model of the repos `repos` unloaded, and none of them loaded again until `let_in` (their files are being deleted). Err, and nothing changes,
+    /// where one of them is in use or being loaded: what the request is told.
+    pub fn hold_out(&self, repos: &[String]) -> Result<usize, String> {
+        let gone: Vec<Entry> = {
+            let mut st = self.lock();
+            let of = |key: &str| repos.iter().any(|r| r == repo_of_key(key));
+            if let Some(e) = st.entries.iter().find(|e| of(&e.spec.arg) && e.in_flight > 0) {
+                return Err(format!("{} is in use: it is deleted once its requests are done and it is asked again", e.spec.name));
+            }
+            if let Some(k) = st.loading.iter().find(|k| of(k)) {
+                return Err(format!("{k} is being loaded"));
+            }
+            if let Some(r) = repos.iter().find(|r| st.held_out.contains(*r)) {
+                return Err(format!("{r} is being deleted already"));
+            }
+            st.held_out.extend(repos.iter().cloned());
+            let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut st.entries).into_iter().partition(|e| of(&e.spec.arg));
+            st.entries = kept;
+            gone
+        };
+        let n = gone.len();
+        self.stop_all(gone, "unloaded", serde_json::json!({"reason": "deleted"}));
+        self.changed.notify_all();
+        Ok(n)
+    }
+
+    /// The repos `hold_out` held out may be loaded again.
+    pub fn let_in(&self, repos: &[String]) {
+        let mut st = self.lock();
+        for r in repos {
+            st.held_out.remove(r);
+        }
+        self.changed.notify_all();
     }
 
     /// The request is done with its model.
@@ -786,9 +887,7 @@ impl Pool {
             self.changed.notify_all();
             gone
         };
-        if let Some(mut e) = gone {
-            e.handle.stop();
-        }
+        self.stop_all(gone.into_iter().collect(), "unloaded", serde_json::json!({"reason": "keep_alive"}));
     }
 
     /// How long a loaded model stays when idle (None: no end): what its last request set (`keep_alive`), else its section of the config file's, else the service's.
@@ -826,9 +925,7 @@ impl Pool {
             gone
         };
         let n = gone.len();
-        for mut e in gone {
-            e.handle.stop();
-        }
+        self.stop_all(gone, "unloaded", serde_json::json!({"reason": "idle"}));
         n
     }
 
@@ -842,18 +939,14 @@ impl Pool {
             gone
         };
         let n = gone.len();
-        for mut e in gone {
-            e.handle.stop();
-        }
+        self.stop_all(gone, "unloaded", serde_json::json!({"reason": "stop"}));
         n
     }
 
     /// Ends every model's program (the service is stopping).
     pub fn shutdown(&self) {
         let all: Vec<Entry> = std::mem::take(&mut self.lock().entries);
-        for mut e in all {
-            e.handle.stop();
-        }
+        self.stop_all(all, "unloaded", serde_json::json!({"reason": "shutdown"}));
     }
 
     pub fn status_json(&self, port: u16) -> String {
@@ -902,8 +995,7 @@ impl Pool {
             }
             st.entries.remove(i)
         };
-        let mut e = gone;
-        e.handle.stop();
+        self.stop_all(vec![gone], "unloaded", serde_json::json!({"reason": "keep_alive"}));
         self.changed.notify_all();
         Some(true)
     }
@@ -1039,14 +1131,23 @@ fn reason(code: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         411 => "Length Required",
         408 => "Request Timeout",
         413 => "Payload Too Large",
         421 => "Misdirected Request",
+        422 => "Unprocessable Content",
         431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Error",
     }
+}
+
+/// An error as Ollama's API says one (`{"error": "..."}`): the answer to its own routes, `/api/pull` and `/api/delete`.
+fn ollama_error(s: &mut TcpStream, code: u16, why: &str) {
+    respond(s, code, "application/json; charset=utf-8", &serde_json::json!({ "error": why }).to_string());
 }
 
 fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) {
@@ -1109,6 +1210,41 @@ pub fn send_as(
     Ok((code, body.to_string()))
 }
 
+/// Where the service's models are kept, and the Hub a pull fetches from.
+pub struct Store {
+    /// The Hub's cache (`hub::hub_cache`): what `glyd pull` fetched, and a pull over HTTP fetches into.
+    pub cache: PathBuf,
+    /// The engine's packed copies (`store::packed_root`), which a delete takes out with their model.
+    pub packed: PathBuf,
+    /// The Hub a pull asks (the environment's, whose cache is `cache`; a test's made-up one). Err: why there is none (HF_HUB_OFFLINE).
+    pub hub: Box<dyn Fn() -> Result<crate::hub::Hub, String> + Send + Sync>,
+}
+
+impl Store {
+    /// The store of this account: the Hub's cache, the engine's packed copies, the Hub the environment names.
+    pub fn of_env() -> Store {
+        Store {
+            cache: crate::hub::hub_cache(),
+            packed: store::packed_root(),
+            hub: Box::new(|| {
+                if crate::hub::offline() {
+                    Err("HF_HUB_OFFLINE is set in the service's environment: it fetches nothing".to_string())
+                } else {
+                    Ok(crate::hub::Hub::from_env())
+                }
+            }),
+        }
+    }
+}
+
+/// What the operator allows of a request that manages the models (#563): the store it works on, whether a pull may fetch from the Hub (`--allow-pull`), and
+/// whether such a request may come from an address that is not this computer's own (`--allow-remote-manage`). It carries the account's secret either way.
+pub struct Admin {
+    pub store: Store,
+    pub allow_pull: bool,
+    pub remote: bool,
+}
+
 /// What the proxy knows about itself.
 struct Server {
     pool: Pool,
@@ -1125,6 +1261,107 @@ struct Server {
     stop: Arc<std::sync::atomic::AtomicBool>,
     /// Draining (SIGTERM) and the requests for a model in flight.
     life: Arc<crate::ops::Life>,
+    /// The store and what the operator allows of a request that manages it.
+    admin: Admin,
+    /// The repos a pull or a delete works on now: another pull or delete of one is refused while it runs.
+    busy: Mutex<HashSet<String>>,
+}
+
+/// Whether a request is one that manages the models or the service (#563): a pull, a delete, a load, an unload, a pin, a stop. It carries the account's secret, and
+/// comes from this computer's own address unless the operator allowed others.
+fn manage_route(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("POST", "/v1/glyd/unload" | "/v1/glyd/shutdown" | "/v1/glyd/pin" | "/v1/glyd/load" | "/v1/glyd/pull" | "/v1/glyd/delete" | "/api/pull")
+            | ("DELETE", "/api/delete")
+    )
+}
+
+/// Why a request that manages the models is refused for where it comes from (`peer`, its address where it is known): an address that is not this computer's own,
+/// unless the operator allowed that (`remote`). None: it goes on to the check of the secret.
+pub fn manage_refusal(peer: Option<std::net::IpAddr>, remote: bool) -> Option<String> {
+    if remote || peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
+        return None;
+    }
+    Some(format!(
+        "a request that pulls, deletes, loads or unloads a model is taken from this computer's own address only{}: the service was not started with --allow-remote-manage",
+        peer.map_or(String::new(), |ip| format!(", not from {ip}"))
+    ))
+}
+
+/// A model a pull or a delete names, as the store has it: its Hub repo and the level it names, from a short name (`qwen3.5:9b:linnet`) or a Hub id
+/// (`Qwen/Qwen3.5-9B:linnet`). Never a path: a name that is neither is refused. Err: (status, why).
+pub fn hub_model(name: &str, manifest: &Manifest) -> Result<(String, Option<String>), (u16, String)> {
+    let bad = || (400u16, format!("{name}: a model by its name (qwen3.5:9b) or its Hub id (ORG/NAME), never a path"));
+    if name.is_empty() {
+        return Err((400, "\"model\": a model's name (qwen3.5:9b) or Hub id (ORG/NAME)".into()));
+    }
+    // (a path is refused before any lookup: a word with a separator other than one `/`, or one that starts as a path does)
+    if name.contains('\\') || name.starts_with(['/', '.', '~']) || name.contains("..") {
+        return Err(bad());
+    }
+    let (repo, level) = match models::resolve(name, manifest) {
+        Ok(Some(r)) => (r.repo, r.level),
+        Ok(None) => {
+            let (repo, tag) = crate::levels::split_tag(name);
+            (repo.to_string(), tag)
+        }
+        Err(e) => return Err((404, e)),
+    };
+    let part_ok = |p: &str| !p.starts_with(['.', '-']);
+    if !store::looks_like_repo(&repo) || !repo.split('/').all(part_ok) {
+        return Err(bad());
+    }
+    if let Some(l) = &level {
+        if crate::levels::by_name(l).is_none() {
+            return Err((400, format!("{name}: :{l} is not a level. The levels: {}", crate::levels::names_now().join(", "))));
+        }
+    }
+    Ok((repo, level))
+}
+
+/// A line of a pull's progress, as Ollama's clients read one: a status, and for a file its digest, its size and the bytes of it that are here.
+fn progress_line(status: &str, file: Option<(&crate::hub::Entry, u64)>) -> serde_json::Value {
+    let mut v = serde_json::json!({ "status": status });
+    if let Some((e, done)) = file {
+        v["digest"] = serde_json::Value::from(e.sha256.as_ref().map_or_else(|| format!("git:{}", e.blob), |s| format!("sha256:{s}")));
+        v["total"] = e.size.into();
+        v["completed"] = done.min(e.size).into();
+    }
+    v
+}
+
+/// What a pull fetches: the repo (a lossy level's pre-packed repo where the Hub has one, else the model's own, as `glyd pull` takes them), its files and the Hub.
+fn pull_plan(
+    hub_of: &dyn Fn() -> Result<crate::hub::Hub, String>,
+    repo: &str,
+    level: Option<&str>,
+) -> Result<(crate::hub::Hub, crate::hub::Remote, Vec<crate::hub::Entry>, bool), (u16, String)> {
+    let said = |r: crate::ui::Refusal| (if r.code == 3 { 422 } else { 502 }, if r.fix.is_empty() { r.what } else { format!("{}. {}", r.what, r.fix) });
+    let lossy = level.and_then(crate::levels::by_name).filter(|l| l.layout.is_some());
+    if let Some(l) = lossy {
+        let packed = crate::levels::packed_repo(repo, l.name);
+        if let Some((hub, remote, wanted)) = store::packed_plan_on(hub_of().map_err(|e| (503, e))?, &packed, l.name).map_err(said)? {
+            return Ok((hub, remote, wanted, true));
+        }
+    }
+    // (the model's own weights: a lossy level is packed from them by the first run, as `glyd pull` leaves it)
+    let (hub, remote, wanted) = store::plan_on(hub_of().map_err(|e| (503, e))?, repo, true).map_err(said)?;
+    let config = hub.text(repo, &remote.commit, "config.json").map_err(|e| match e {
+        crate::hub::HubError::Denied(_) => said(store::hub_refusal(repo)),
+        e => (502, format!("cannot read {repo}'s config.json from the Hugging Face Hub ({e})")),
+    })?;
+    let name = crate::levels::short_name(repo);
+    let c = crate::cli::model_config_of(&config, &name).map_err(said)?;
+    // (a family of the dynamic route runs its release as it is; any other is held to what the engine runs, and to bf16 weights, before anything is downloaded)
+    if crate::dynamic::split::family_in(&c).is_none() {
+        crate::cli::supported_in(&name, &c).map_err(said)?;
+        let weights: u64 = wanted.iter().filter(|e| e.path.ends_with(".safetensors")).map(|e| e.size).sum();
+        if let Some(r) = store::check_dtypes(repo, weights, &remote.dtypes, remote.files.iter().any(|e| e.path == "glyd.json")) {
+            return Err(said(r));
+        }
+    }
+    Ok((hub, remote, wanted, false))
 }
 
 const PAGE: &str = "<!doctype html><meta charset=utf-8><title>glyd</title><body style=\"font:16px system-ui;max-width:40em;margin:3em auto\"><h1>glyd</h1><p>The service is up. It loads a model when a request names one and unloads it when it is idle.</p><p>Models: <a href=\"/v1/models\">/v1/models</a> &middot; what is loaded: <a href=\"/v1/glyd/service\">/v1/glyd/service</a>. Download one with <code>glyd pull qwen3</code>.</p>";
@@ -1195,7 +1432,205 @@ impl Server {
         serde_json::json!({"object": "list", "data": data}).to_string()
     }
 
+    /// The repos a pull or a delete works on, taken for it: false (and none taken) where another pull or delete works on one of them now.
+    fn claim(&self, repos: &[String]) -> bool {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if repos.iter().any(|r| busy.contains(r)) {
+            return false;
+        }
+        busy.extend(repos.iter().cloned());
+        true
+    }
+
+    fn unclaim(&self, repos: &[String]) {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        for r in repos {
+            busy.remove(r);
+        }
+    }
+
+    /// `GET /v1/glyd/events`: the service's state as it is now (event `status`: what `/v1/glyd/service` says), then each event as it happens (`Events`), as
+    /// server-sent events (`data: {...}`), until the watcher leaves; a comment line every `WATCH_BEAT` finds one that left.
+    fn watch(&self, s: &mut TcpStream) {
+        let Some(rx) = self.pool.events.watch() else { return error(s, 503, &format!("{MAX_WATCHERS} watchers follow the events already")) };
+        let mut now: serde_json::Value = serde_json::from_str(&self.pool.status_json(self.port)).unwrap_or_default();
+        now["event"] = "status".into();
+        let send = |s: &mut TcpStream, t: &str| s.write_all(t.as_bytes()).and_then(|_| s.flush()).is_ok();
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
+        if !send(s, head) || !send(s, &format!("data: {now}\n\n")) {
+            return;
+        }
+        loop {
+            let text = match rx.recv_timeout(WATCH_BEAT) {
+                Ok(line) => format!("data: {line}\n\n"),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => ": beat\n\n".to_string(),
+                Err(_) => return,
+            };
+            if self.stop.load(std::sync::atomic::Ordering::SeqCst) || !send(s, &text) {
+                return;
+            }
+        }
+    }
+
+    /// `POST /api/pull` and `/v1/glyd/pull` (`{"model": NAME, "stream": true}`): the model fetched from the Hub into the store, its size and the disk's room said
+    /// before a byte of it is fetched, then each file's progress as Ollama's clients read it (`digest`, `total`, `completed`), as JSON lines ending in
+    /// `{"status": "success"}` or `{"error": ...}` (one object where `stream` is false). A file that is here already is not fetched again, and one that a pull
+    /// that was cut off left in part goes on from where it stopped. The events say it too (`pulling`, `pulled`, `pull_failed`).
+    fn pull(&self, s: &mut TcpStream, req: &Request, ollama: bool) {
+        let fail = |s: &mut TcpStream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
+        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        let name = v.get("model").or_else(|| v.get("name")).and_then(|m| m.as_str()).unwrap_or("").to_string();
+        let stream = v.get("stream").and_then(|x| x.as_bool()) != Some(false);
+        let (repo, level) = match hub_model(&name, &self.manifest) {
+            Ok(x) => x,
+            Err((code, why)) => return fail(s, code, &why),
+        };
+        // (no delete of any copy of the model while it is pulled, nor a second pull of it)
+        let claimed = models::repos_of(&repo, None).unwrap_or_else(|_| vec![repo.clone()]);
+        if !self.claim(&claimed) {
+            return fail(s, 409, &format!("{name} is being pulled or deleted now: GET /v1/glyd/events follows it"));
+        }
+        let mut alive = !stream
+            || s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+                .is_ok();
+        // (a client that left does not stop the pull: what it fetched is kept, and the next pull finds it)
+        let mut say = |s: &mut TcpStream, line: serde_json::Value| {
+            if stream && alive {
+                alive = s.write_all(format!("{line}\n").as_bytes()).and_then(|_| s.flush()).is_ok();
+            }
+        };
+        let result = self.fetch(&name, &repo, level.as_deref(), &mut |line| say(s, line));
+        self.unclaim(&claimed);
+        match result {
+            Ok(fetched) => {
+                self.pool.events.emit("pulled", &name, &fetched, serde_json::json!({}));
+                if stream {
+                    say(s, progress_line("success", None));
+                } else {
+                    respond(s, 200, "application/json", &progress_line("success", None).to_string());
+                }
+            }
+            Err((code, why)) => {
+                self.pool.events.emit("pull_failed", &name, &repo, serde_json::json!({ "error": why }));
+                if stream {
+                    say(s, serde_json::json!({ "error": why }));
+                } else {
+                    fail(s, code, &why);
+                }
+            }
+        }
+    }
+
+    /// A pull's work: `repo` at `level` planned (`pull_plan`), its size and the disk's room said and checked, then each file fetched with its progress said; the repo
+    /// fetched. Err: (status, why).
+    fn fetch(&self, name: &str, repo: &str, level: Option<&str>, say: &mut dyn FnMut(serde_json::Value)) -> Result<String, (u16, String)> {
+        say(progress_line("pulling manifest", None));
+        let (hub, remote, wanted, packed) = pull_plan(&*self.admin.store.hub, repo, level)?;
+        let total: u64 = wanted.iter().map(|e| e.size).sum();
+        let missing = hub.missing(&remote, &wanted);
+        let free = crate::hub::disk_free(&store::existing_ancestor(hub.cache()));
+        let gb = crate::ui::gb;
+        let mut line = progress_line(
+            &format!(
+                "{}: {} in {} files, {} to download{}",
+                remote.repo,
+                gb(total),
+                wanted.len(),
+                gb(missing),
+                free.map_or(String::new(), |f| format!(", {} free on the disk", gb(f)))
+            ),
+            None,
+        );
+        line["glyd"] = serde_json::json!({"repo": remote.repo, "level": level, "pre_packed": packed, "total": total, "missing": missing, "disk_free": free});
+        say(line);
+        let ev = &self.pool.events;
+        ev.emit("pulling", name, &remote.repo, serde_json::json!({"completed": total - missing, "total": total}));
+        if let Some(f) = free.filter(|&f| missing > 0 && f < missing + (1 << 30)) {
+            return Err((
+                507,
+                format!(
+                    "the disk holding {} has {} left, and {} are to be downloaded: free some space, or keep the models on another drive (HF_HOME)",
+                    hub.cache().display(),
+                    gb(f),
+                    gb(missing)
+                ),
+            ));
+        }
+        let say = std::cell::RefCell::new(say);
+        let mut before = 0u64;
+        for e in &wanted {
+            let one = std::slice::from_ref(e);
+            let here = if hub.missing(&remote, one) == 0 { e.size } else { 0 };
+            (say.borrow_mut())(progress_line(&format!("pulling {}", e.path), Some((e, here))));
+            if here < e.size {
+                let shown = |done: u64, _: u64| {
+                    (say.borrow_mut())(progress_line(&format!("pulling {}", e.path), Some((e, done))));
+                    ev.emit("pulling", name, &remote.repo, serde_json::json!({"file": e.path, "completed": before + done, "total": total}));
+                };
+                hub.fetch(&remote, one, &shown).map_err(|err| match err {
+                    crate::hub::HubError::Denied(_) => {
+                        let r = store::hub_refusal(&remote.repo);
+                        (403, format!("{}. {}", r.what, r.fix))
+                    }
+                    crate::hub::HubError::Network(m) => {
+                        (502, format!("the download of {} stopped ({m}): pull it again, and it goes on where it stopped", remote.repo))
+                    }
+                    crate::hub::HubError::Other(m) => (500, m),
+                })?;
+                (say.borrow_mut())(progress_line(&format!("pulling {}", e.path), Some((e, e.size))));
+            }
+            before += e.size;
+        }
+        // (each large file was checked against the Hub's SHA-256 as it came in; the name points at the commit once every file is here)
+        (say.borrow_mut())(progress_line("verifying sha256 digest", None));
+        hub.pin(&remote).map_err(|e| (500, e.to_string()))?;
+        (say.borrow_mut())(progress_line("writing manifest", None));
+        Ok(remote.repo)
+    }
+
+    /// `DELETE /api/delete` and `POST /v1/glyd/delete` (`{"model": NAME}`): the model's files taken out of the store (`models::remove_in`: the Hub cache's
+    /// directories of its repos and their packed copies, by the names the store knows them by, never a path the request gives). A model that is loaded and idle is
+    /// unloaded first; one that is in use, being loaded, pulled or deleted is not removed (409), and none of its copies is loaded while its files go.
+    fn delete(&self, s: &mut TcpStream, req: &Request, ollama: bool) {
+        let fail = |s: &mut TcpStream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
+        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        let name = v.get("model").or_else(|| v.get("name")).and_then(|m| m.as_str()).unwrap_or("").to_string();
+        let (repo, level) = match hub_model(&name, &self.manifest) {
+            Ok(x) => x,
+            Err((code, why)) => return fail(s, code, &why),
+        };
+        let repos = match models::repos_of(&repo, level.as_deref()) {
+            Ok(r) => r,
+            Err(why) => return fail(s, 400, &why),
+        };
+        if !self.claim(&repos) {
+            return fail(s, 409, &format!("{name} is being pulled or deleted now"));
+        }
+        if let Err(why) = self.pool.hold_out(&repos) {
+            self.unclaim(&repos);
+            return fail(s, 409, &why);
+        }
+        let arg = level.as_ref().map_or_else(|| repo.clone(), |l| format!("{repo}:{l}"));
+        let result = models::remove_in(&arg, &self.manifest, &self.admin.store.cache, &self.admin.store.packed);
+        self.pool.let_in(&repos);
+        self.unclaim(&repos);
+        match result {
+            Ok(gone) => {
+                let freed: u64 = gone.iter().map(|g| g.bytes).sum();
+                self.pool.events.emit("deleted", &name, &repo, serde_json::json!({ "freed_bytes": freed }));
+                let removed: Vec<serde_json::Value> =
+                    gone.iter().map(|g| serde_json::json!({"repo": g.repo, "packed_copy": g.packed, "bytes": g.bytes})).collect();
+                // (Ollama's answer is a 200 with nothing to read; Glyd's says what went)
+                let body = if ollama { "{}".to_string() } else { serde_json::json!({"model": name, "removed": removed, "freed_bytes": freed}).to_string() };
+                respond(s, 200, "application/json", &body);
+            }
+            Err(why) => fail(s, 404, &why),
+        }
+    }
+
     fn handle(&self, mut s: TcpStream) {
+        let peer = s.peer_addr().ok().map(|a| a.ip());
         let req = match read_request(&mut s) {
             Ok(r) => r,
             Err((code, why)) => return error(&mut s, code, &why),
@@ -1211,6 +1646,28 @@ impl Server {
         let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
             return error(&mut s, 401, "an API key is needed: Authorization: Bearer KEY");
+        }
+        // (pulling, deleting, loading and unloading a model, pinning one and stopping the service are this account's to do: from this computer's own address unless the
+        // operator allowed others, a pull only where the operator turned pulls on, and each carrying the account's secret; another user of the computer who reaches the
+        // port is refused)
+        if manage_route(&req.method, &path) {
+            let ollama = path.starts_with("/api/");
+            let say = |s: &mut TcpStream, why: &str| if ollama { ollama_error(s, 403, why) } else { error(s, 403, why) };
+            if let Some(why) = manage_refusal(peer, self.admin.remote) {
+                return say(&mut s, &why);
+            }
+            if matches!(path.as_str(), "/api/pull" | "/v1/glyd/pull") && !self.admin.allow_pull {
+                return say(
+                    &mut s,
+                    "pulling a model over HTTP is off: start the service with --allow-pull (GLYD_ALLOW_PULL=1, or allow_pull = true in the config file's [global]); a pull then carries the account's secret, as glyd stop does (docs/service.md). Or run glyd pull NAME on this computer",
+                );
+            }
+            if !self.control_ok(&req, &path) {
+                return say(
+                    &mut s,
+                    "this is for the account that runs the service: glyd stop and glyd service stop carry its secret, and a request that manages the models carries it in X-Glyd-Auth (docs/service.md)",
+                );
+            }
         }
         match (req.method.as_str(), path.as_str()) {
             ("GET", "/health") => {
@@ -1231,9 +1688,29 @@ impl Server {
             ("GET", "/metrics") => respond(&mut s, 200, crate::ops::CONTENT_TYPE, &self.metrics()),
             ("GET", "/v1/models") => respond(&mut s, 200, "application/json", &self.models_json()),
             ("GET", "/v1/glyd/service") => respond(&mut s, 200, "application/json", &self.pool.status_json(self.port)),
-            // (stopping the service and unloading a model are this account's to do: they carry the secret; another user of the computer who reaches the port is refused)
-            ("POST", "/v1/glyd/unload" | "/v1/glyd/shutdown" | "/v1/glyd/pin") if !self.control_ok(&req, &path) => {
-                error(&mut s, 403, "this is for the account that runs the service: glyd stop and glyd service stop carry its secret")
+            ("GET", "/v1/glyd/events") => self.watch(&mut s),
+            ("POST", "/api/pull" | "/v1/glyd/pull") => self.pull(&mut s, &req, path == "/api/pull"),
+            ("DELETE", "/api/delete") | ("POST", "/v1/glyd/delete") => self.delete(&mut s, &req, path == "/api/delete"),
+            ("POST", "/v1/glyd/load") => {
+                // (a model loaded now, the answer when it is ready: the load `glyd stop`'s unload is the other half of)
+                let keep = match keep_of(&req.body) {
+                    Ok(k) => k,
+                    Err(why) => return error(&mut s, 400, &why),
+                };
+                let local = (self.local)();
+                let spec = match self.models.spec(&model_of(&req.body).unwrap_or_default(), &self.manifest, &local, &crate::config::ident) {
+                    Ok(sp) => sp,
+                    Err((code, why)) => return error(&mut s, code, &why),
+                };
+                let t0 = Instant::now();
+                match self.pool.acquire(&spec) {
+                    Ok(lease) => {
+                        self.pool.release_with(lease, keep);
+                        let body = serde_json::json!({"name": spec.name, "model": spec.arg, "loaded": true, "secs": t0.elapsed().as_secs_f64()});
+                        respond(&mut s, 200, "application/json", &body.to_string());
+                    }
+                    Err((code, why)) => error(&mut s, code, &why),
+                }
             }
             ("POST", "/v1/glyd/unload") => {
                 let which = model_of(&req.body);
@@ -1384,11 +1861,25 @@ fn serve(
     secret: String,
     local_only: bool,
     models: Models,
+    admin: Admin,
 ) -> Result<(SocketAddr, Arc<std::sync::atomic::AtomicBool>, Arc<Server>), std::io::Error> {
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sv = Arc::new(Server { pool, manifest, local, key, models, secret, local_only, port: bound.port(), stop: stop.clone(), life: Arc::default() });
+    let sv = Arc::new(Server {
+        pool,
+        manifest,
+        local,
+        key,
+        models,
+        secret,
+        local_only,
+        port: bound.port(),
+        stop: stop.clone(),
+        life: Arc::default(),
+        admin,
+        busy: Mutex::default(),
+    });
     let accept = sv.clone();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
@@ -1510,7 +2001,9 @@ pub fn run(a: &Args) -> i32 {
     let manifest = Manifest::load();
     let scan_with = manifest.clone();
     let local = Box::new(move || models::scan(&crate::hub::hub_cache(), &scan_with));
-    let (bound, stop, sv) = match serve(&format!("{host}:{port}"), pool, manifest, local, key.clone(), secret, local_only, models) {
+    let admin = Admin { store: Store::of_env(), allow_pull: a.has("allow-pull"), remote: a.has("allow-remote-manage") };
+    let (allow_pull, remote) = (admin.allow_pull, admin.remote);
+    let (bound, stop, sv) = match serve(&format!("{host}:{port}"), pool, manifest, local, key.clone(), secret, local_only, models, admin) {
         Ok(x) => x,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
             let who = port_owner(port).map_or("another program".to_string(), |w| w);
@@ -1533,6 +2026,17 @@ pub fn run(a: &Args) -> i32 {
         keep_alive.map_or("never".to_string(), human),
         log_dir().display()
     );
+    if allow_pull || remote {
+        eprintln!(
+            "glyd service: {}{} (each such request carries this account's secret)",
+            if allow_pull { "a request may pull a model from the Hub" } else { "" },
+            match (allow_pull, remote) {
+                (true, true) => ", and requests that manage the models are taken from other computers",
+                (false, true) => "requests that manage the models are taken from other computers",
+                _ => "",
+            }
+        );
+    }
     // SIGTERM: no new requests, the ones in flight finish (up to --drain-timeout seconds), the models are unloaded, the process ends
     let drain_bound = match a.num("drain-timeout", crate::ops::DRAIN_SECONDS) {
         Ok(n) => Duration::from_secs(n),
@@ -1878,6 +2382,11 @@ fn service_flags(a: &Args) -> Vec<String> {
         if let Some(x) = a.flag(f) {
             v.push(format!("--{f}"));
             v.push(x.to_string());
+        }
+    }
+    for f in ["allow-pull", "allow-remote-manage"] {
+        if a.has(f) {
+            v.push(format!("--{f}"));
         }
     }
     // (a config file named here is the unit's too, by its whole path; the default one is found by the unit itself)
@@ -2818,6 +3327,8 @@ mod tests {
     /// A service on a free loopback port, with fake workers and `a/x` and `a/y` downloaded.
     fn live_service(f: &Arc<Fakes>, keep: Option<Duration>, key: Option<&str>, local_only: bool) -> (SocketAddr, Arc<Server>) {
         let have = || ["a/x", "a/y", "a/z"].iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None }).collect();
+        let none = Store { cache: PathBuf::from("no-cache"), packed: PathBuf::from("no-packed"), hub: Box::new(|| Err("no Hub in this test".to_string())) };
+        let admin = Admin { store: none, allow_pull: false, remote: false };
         let (addr, _stop, sv) = serve(
             "127.0.0.1:0",
             pool(f, keep, 2),
@@ -2827,6 +3338,7 @@ mod tests {
             SECRET.to_string(),
             local_only,
             Models::default(),
+            admin,
         )
         .unwrap();
         (addr, sv)
@@ -2924,6 +3436,160 @@ mod tests {
     /// The control header of a request to the test service, as `glyd stop` makes it.
     fn auth_for(addr: SocketAddr, path: &str, body: &str) -> String {
         control_auth(SECRET, addr.port(), "POST", path, body, now_secs())
+    }
+
+    /// #563: a request that manages the models comes from this computer's own address unless the operator allowed others; it names a Hub model by its name or
+    /// its Hub id, never a path.
+    #[test]
+    fn a_management_request_is_from_here_and_names_a_hub_model() {
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+        for here in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert_eq!(manage_refusal(ip(here), false), None, "{here}");
+        }
+        let e = manage_refusal(ip("192.168.1.5"), false).unwrap();
+        assert!(e.contains("not from 192.168.1.5") && e.contains("--allow-remote-manage"), "{e}");
+        assert!(manage_refusal(None, false).is_some());
+        assert_eq!((manage_refusal(ip("192.168.1.5"), true), manage_refusal(None, true)), (None, None));
+        let m = Manifest::load();
+        assert_eq!(hub_model("qwen3:8b", &m), Ok(("Qwen/Qwen3-8B".to_string(), None)));
+        assert_eq!(hub_model("org/model:linnet", &m), Ok(("org/model".to_string(), Some("linnet".to_string()))));
+        for bad in ["", "/etc/passwd", "./m", "../x/y", "~/m", "C:\\m", "a/b/c", ".x/y", "x/..", "x/.y", "-a/b", "model.gguf"] {
+            assert_eq!(hub_model(bad, &m).map_err(|e| e.0), Err(400), "{bad}");
+        }
+        assert!(hub_model("org/model:fast", &m).is_err() && hub_model("qwem9", &m).is_err());
+        // (the flags the operator turns these on with are the service's own, and its unit's)
+        let a = Args::from(["service", "--allow-pull", "--allow-remote-manage", "--port", "9"].map(String::from));
+        let unit = service_flags(&a);
+        assert!(unit.contains(&"--allow-pull".to_string()) && unit.contains(&"--allow-remote-manage".to_string()), "{unit:?}");
+    }
+
+    /// The data lines of a server-sent stream, as they come, read on a thread of their own.
+    fn watch_events(addr: SocketAddr) -> std::sync::mpsc::Receiver<serde_json::Value> {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(format!("GET /v1/glyd/events HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for l in std::io::BufReader::new(s).lines().map_while(Result::ok) {
+                if let Some(v) = l.strip_prefix("data: ").and_then(|d| serde_json::from_str(d).ok()) {
+                    if tx.send(v).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        rx
+    }
+
+    /// The events of `rx` up to the first `last` (within 20 s): their names, and the models they are of.
+    fn events_until(rx: &std::sync::mpsc::Receiver<serde_json::Value>, last: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        while let Ok(v) = rx.recv_timeout(Duration::from_secs(20)) {
+            let e = (v["event"].as_str().unwrap_or("").to_string(), v["model"].as_str().unwrap_or("").to_string());
+            let done = e.0 == last;
+            out.push(e);
+            if done {
+                return out;
+            }
+        }
+        panic!("no {last} event: {out:?}");
+    }
+
+    /// #563: a model pulled through the service from a made-up Hub into a store of the test's own, with its size and the disk's room said first and each file's
+    /// progress as Ollama's clients read it; loaded and unloaded by request; deleted, which a model in use refuses; and every change said on the events. Each needs
+    /// the account's secret; a pull is off unless the operator turned it on, and the refusal says how.
+    #[test]
+    fn a_model_is_pulled_loaded_and_deleted_through_the_service_and_each_change_is_an_event() {
+        let tiny = r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 128, "intermediate_size": 128, "num_hidden_layers": 1,
+"num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64, "vocab_size": 128, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "max_position_embeddings": 4096,
+"tie_word_embeddings": true, "hidden_act": "silu"}"#;
+        // (the made-up Hub's repo org/model: bf16 weights of 1,000 parameters, in two ranges of its 1 KiB)
+        let weights: Vec<u8> = (0..2000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let files = vec![("config.json".to_string(), tiny.as_bytes().to_vec()), ("model.safetensors".to_string(), weights.clone())];
+        let (mock, hub, cache) = crate::hub::tests::mock_with(files);
+        let _ = std::fs::remove_dir_all(&cache);
+        let packed = cache.with_extension("packed");
+        let (endpoint, at) = (hub.endpoint().to_string(), cache.clone());
+        let store =
+            Store { cache: cache.clone(), packed: packed.clone(), hub: Box::new(move || Ok(crate::hub::Hub::new(&endpoint, None, at.clone(), 1024, 2))) };
+        let f = Fakes::new();
+        let scan_at = cache.clone();
+        let (addr, _stop, sv) = serve(
+            "127.0.0.1:0",
+            pool(&f, None, 2),
+            Manifest::load(),
+            Box::new(move || models::scan(&scan_at, &Manifest::load())),
+            None,
+            SECRET.to_string(),
+            true,
+            Models::default(),
+            Admin { store, allow_pull: true, remote: false },
+        )
+        .unwrap();
+        let send = |method: &str, path: &str, body: &str| {
+            let auth = control_auth(SECRET, addr.port(), method, path, body, now_secs());
+            http(addr, method, path, &[("X-Glyd-Auth", &auth)], body)
+        };
+        let events = watch_events(addr);
+        assert_eq!(events.recv_timeout(Duration::from_secs(10)).unwrap()["event"], "status", "a watcher is told the state first");
+        // no secret, no pull; a path is no model
+        let pull = r#"{"model":"org/model"}"#;
+        let (c, b) = http(addr, "POST", "/api/pull", &[], pull);
+        assert!(c == 403 && b.starts_with("{\"error\":\"") && b.contains("secret"), "{b}");
+        assert_eq!(send("POST", "/api/pull", r#"{"model":"../../etc"}"#).0, 400);
+        // the pull: the manifest, the size and the room on the disk, each file's progress to its whole, success
+        let (c, b) = send("POST", "/api/pull", pull);
+        assert_eq!(c, 200, "{b}");
+        let lines: Vec<serde_json::Value> = b.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!((lines[0]["status"].as_str(), lines.last().unwrap()["status"].as_str()), (Some("pulling manifest"), Some("success")), "{b}");
+        let size = &lines[1];
+        assert!(
+            size["status"].as_str().is_some_and(|t| t.starts_with("org/model: ") && t.contains("2 files"))
+                && size["glyd"]["total"] == tiny.len() + 2000
+                && size["glyd"]["missing"] == tiny.len() + 2000,
+            "{size}"
+        );
+        for (file, n) in [("config.json", tiny.len()), ("model.safetensors", 2000)] {
+            let last = lines.iter().rev().find(|l| l["status"] == format!("pulling {file}")).unwrap();
+            assert!(last["digest"].as_str().is_some_and(|d| !d.is_empty()) && last["total"] == n && last["completed"] == n, "{last}");
+        }
+        assert!(lines.iter().all(|l| l["completed"].as_u64() <= l["total"].as_u64()), "{b}");
+        let snap = cache.join("models--org--model").join("snapshots").join("c".repeat(40));
+        assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), weights);
+        let seen = events_until(&events, "pulled");
+        assert!(seen.iter().any(|(e, m)| e == "pulling" && m == "org/model"), "{seen:?}");
+        // a second pull fetches nothing (a file that is here is not asked for again), and says it is all here
+        let fetched = || mock.log.lock().unwrap().iter().filter(|(p, _, _)| p == "/store/model.safetensors").count();
+        let n = fetched();
+        let (_, b) = send("POST", "/v1/glyd/pull", r#"{"model":"org/model","stream":false}"#);
+        assert_eq!((b.as_str(), fetched()), ("{\"status\":\"success\"}", n));
+        // loaded by request, the answer when it is ready; the events say loading and ready
+        let (c, b) = send("POST", "/v1/glyd/load", r#"{"model":"org/model"}"#);
+        assert!(c == 200 && b.contains("\"loaded\":true"), "{b}");
+        let seen = events_until(&events, "ready");
+        assert!(seen.ends_with(&[("loading".into(), "org/model".into()), ("ready".into(), "org/model".into())]), "{seen:?}");
+        // a model in use is not deleted; once it is idle it is unloaded, then deleted, from the store alone
+        let lease = sv.pool.acquire(&spec("org/model")).unwrap();
+        let del = r#"{"model":"org/model"}"#;
+        let (c, b) = send("DELETE", "/api/delete", del);
+        assert!(c == 409 && b.contains("in use"), "{b}");
+        assert!(snap.join("model.safetensors").exists());
+        sv.pool.release(lease);
+        assert_eq!(http(addr, "DELETE", "/api/delete", &[], del).0, 403, "no secret, no delete");
+        let (c, b) = send("DELETE", "/api/delete", del);
+        assert_eq!((c, b.as_str()), (200, "{}"));
+        assert!(!cache.join("models--org--model").exists() && sv.pool.loaded().is_empty());
+        let seen = events_until(&events, "deleted");
+        assert!(seen.contains(&("unloaded".into(), "org/model".into())), "{seen:?}");
+        let (c, b) = send("POST", "/v1/glyd/delete", del);
+        assert!(c == 404 && b.contains("is not downloaded"), "{b}");
+        assert_eq!(send("POST", "/v1/glyd/delete", r#"{"model":"/etc"}"#).0, 400);
+        // the operator's word: with pulls off (the default) a pull is refused, and the answer says how to turn it on
+        let (addr2, _sv2) = live_service(&Fakes::new(), None, None, true);
+        let auth = control_auth(SECRET, addr2.port(), "POST", "/api/pull", pull, now_secs());
+        let (c, b) = http(addr2, "POST", "/api/pull", &[("X-Glyd-Auth", &auth)], pull);
+        assert!(c == 403 && b.contains("--allow-pull") && b.contains("allow_pull = true"), "{b}");
+        sv.pool.shutdown();
+        let _ = std::fs::remove_dir_all(&cache);
     }
 
     #[test]

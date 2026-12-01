@@ -174,6 +174,18 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("allowed-origins", "LIST", "the pages whose scripts may call the API (CORS answers for exactly these origins)").global("none"),
     Flag::new("allowed-hosts", "LIST", "names the Host header may be, beside this computer's own").global("none"),
     Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off"),
+    Flag::new(
+        "allow-pull",
+        "",
+        "the service fetches a model from the Hub when a request that carries the account's secret asks (POST /api/pull): a Hub model by name, never a path",
+    )
+    .global("off"),
+    Flag::new(
+        "allow-remote-manage",
+        "",
+        "the service takes a request that pulls, deletes, loads or unloads a model, or stops it, from an address that is not this computer's own (it still carries the account's secret)",
+    )
+    .global("off"),
     Flag::new("api-key", "KEY", "the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)"),
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none"),
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30"),
@@ -259,7 +271,8 @@ pub const CMDS: &[Cmd] = &[
         summary: "the background service: models load on request and unload when idle",
         detail: "With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. \
                  The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go \
-                 again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded.",
+                 again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's \
+                 secret pulls (with --allow-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change.",
         flags: &[
             "port",
             "host",
@@ -285,6 +298,8 @@ pub const CMDS: &[Cmd] = &[
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
+            "allow-pull",
+            "allow-remote-manage",
             "drain-timeout",
             "json",
         ],

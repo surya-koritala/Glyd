@@ -706,56 +706,76 @@ pub fn rm(a: &Args) -> i32 {
 /// `rm` over the Hub's cache `cache` and the packed copies in `packed_root`.
 fn rm_in(a: &Args, m: &Manifest, cache: &Path, packed_root: &Path) -> i32 {
     let Ok(arg) = a.need(1, "MODEL") else { return 1 };
-    let (repo, tag) = levels::split_tag(arg);
-    let level = tag.as_deref().and_then(levels::by_name);
-    if tag.is_some() && level.is_none() {
-        eprintln!("glyd rm: :{} is not a level. The levels: {}.", tag.unwrap_or_default(), levels::names_now().join(", "));
-        return 1;
-    }
-    if !store::looks_like_repo(repo) {
-        eprintln!("glyd rm: {repo}: a model name or a Hub id (ORG/NAME); glyd ls shows what is downloaded");
-        return 1;
-    }
-    // the repos to take out: the one named, at its level (penguin: the release's own; another: its pre-packed repo), or without a level all of them
-    let mut repos: Vec<String> = Vec::new();
-    match level {
-        Some(l) if l.layout.is_some() => repos.push(levels::packed_repo(repo, l.name)),
-        Some(_) => repos.push(repo.to_string()),
-        None => {
-            repos.push(repo.to_string());
-            repos.extend(levels::LEVELS.iter().filter(|l| l.layout.is_some()).map(|l| levels::packed_repo(repo, l.name)));
+    match remove_in(arg, m, cache, packed_root) {
+        Ok(gone) => {
+            for g in &gone {
+                match &g.packed {
+                    Some(dir) => println!("Removed the packed copy {dir} ({})", size(g.bytes)),
+                    None => println!("Removed {} ({})", g.repo, size(g.bytes)),
+                }
+            }
+            println!("{} freed", size(gone.iter().map(|g| g.bytes).sum()));
+            0
+        }
+        Err(e) => {
+            eprintln!("glyd rm: {e}");
+            1
         }
     }
+}
+
+/// What `remove_in` took out: a repo's directory in the Hub's cache, or (`packed`: its directory's name) a packed copy made from it, and the bytes it held.
+#[derive(Debug, PartialEq)]
+pub struct Removed {
+    pub repo: String,
+    pub packed: Option<String>,
+    pub bytes: u64,
+}
+
+/// The repos `remove_in` takes out for `repo` at `tag` (a level, or none): the one named at its level (penguin: the release's own; another: its pre-packed repo),
+/// or without a level all of them. Err: a tag that is not a level, a name that is not a Hub id.
+pub fn repos_of(repo: &str, tag: Option<&str>) -> Result<Vec<String>, String> {
+    let level = tag.and_then(levels::by_name);
+    if let (Some(t), None) = (tag, level) {
+        return Err(format!(":{t} is not a level. The levels: {}.", levels::names_now().join(", ")));
+    }
+    if !store::looks_like_repo(repo) {
+        return Err(format!("{repo}: a model name or a Hub id (ORG/NAME); glyd ls shows what is downloaded"));
+    }
+    Ok(match level {
+        Some(l) if l.layout.is_some() => vec![levels::packed_repo(repo, l.name)],
+        Some(_) => vec![repo.to_string()],
+        None => {
+            std::iter::once(repo.to_string()).chain(levels::LEVELS.iter().filter(|l| l.layout.is_some()).map(|l| levels::packed_repo(repo, l.name))).collect()
+        }
+    })
+}
+
+/// A model's copies taken out of the Hub's cache `cache` and the packed copies in `packed_root` (`arg`: a Hub id, with `:LEVEL` for one level of it): only the
+/// directories of the cache that `scan` finds for the repos `repos_of` names, and the packed copies of them, each by its name in its root (never a path made of
+/// `arg`). Err: why nothing was taken out, in words.
+pub fn remove_in(arg: &str, m: &Manifest, cache: &Path, packed_root: &Path) -> Result<Vec<Removed>, String> {
+    let (repo, tag) = levels::split_tag(arg);
+    let repos = repos_of(repo, tag.as_deref())?;
     let local = scan(cache, m);
-    let mut removed = 0u64;
-    let mut found = false;
+    let mut gone = Vec::new();
     for r in &repos {
         let dir = cache.join(dir_of_repo(r));
         // (only a directory of the Hub's cache for this very repo: never a path made of the argument)
-        if local.iter().any(|l| &l.repo == r) && dir.parent() == Some(cache) {
-            let bytes = local.iter().find(|l| &l.repo == r).map_or(0, |l| l.bytes);
-            if let Err(e) = std::fs::remove_dir_all(&dir) {
-                eprintln!("glyd rm: {}: {e}", dir.display());
-                return 1;
-            }
-            println!("Removed {r} ({})", size(bytes));
-            removed += bytes;
-            found = true;
+        if let Some(l) = local.iter().find(|l| &l.repo == r).filter(|_| dir.parent() == Some(cache)) {
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            gone.push(Removed { repo: r.clone(), packed: None, bytes: l.bytes });
         }
         for (p, bytes) in packed_of(packed_root, r) {
             if p.parent() == Some(packed_root) && std::fs::remove_dir_all(&p).is_ok() {
-                println!("Removed the packed copy {} ({})", p.file_name().unwrap_or_default().to_string_lossy(), size(bytes));
-                removed += bytes;
-                found = true;
+                gone.push(Removed { repo: r.clone(), packed: Some(p.file_name().unwrap_or_default().to_string_lossy().into_owned()), bytes });
             }
         }
     }
-    if !found {
-        eprintln!("glyd rm: {arg} is not downloaded (glyd ls shows what is)");
-        return 1;
+    if gone.is_empty() {
+        return Err(format!("{arg} is not downloaded (glyd ls shows what is)"));
     }
-    println!("{} freed", size(removed));
-    0
+    Ok(gone)
 }
 
 #[cfg(test)]

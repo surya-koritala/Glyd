@@ -98,6 +98,8 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `allowed_origins` | `--allowed-origins LIST` | `GLYD_ALLOWED_ORIGINS` | a string, or a list | none | The pages whose scripts may call the API (CORS answers for exactly these origins) |
 | `allowed_hosts` | `--allowed-hosts LIST` | `GLYD_ALLOWED_HOSTS` | a string, or a list | none | Names the Host header may be, beside this computer's own |
 | `insecure_no_auth` | `--insecure-no-auth` | `GLYD_INSECURE_NO_AUTH` | true or false | off | Serve an address that is not this computer's own with no API key |
+| `allow_pull` | `--allow-pull` | `GLYD_ALLOW_PULL` | true or false | off | The service fetches a model from the Hub when a request that carries the account's secret asks (POST /api/pull): a Hub model by name, never a path |
+| `allow_remote_manage` | `--allow-remote-manage` | `GLYD_ALLOW_REMOTE_MANAGE` | true or false | off | The service takes a request that pulls, deletes, loads or unloads a model, or stops it, from an address that is not this computer's own (it still carries the account's secret) |
 | `ollama_port` | `--ollama-port N` | `GLYD_OLLAMA_PORT` | an integer | none | Also listen on this port, where it is free (Ollama's own is 11434) |
 | `drain_timeout` | `--drain-timeout SECS` | `GLYD_DRAIN_TIMEOUT` | an integer | 30 | How long a SIGTERM waits for the requests in flight |
 | `host_memory` | `--host-memory GIB` | `GLYD_HOST_MEMORY` | a number | what the plan finds free | The computer's memory a mixture of experts may use for its experts |

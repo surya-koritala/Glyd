@@ -27,6 +27,8 @@ kept KV cache) and leaves the GPU by its program ending, which frees all of its 
 | `--config FILE` | The config file, in place of the default one (below); `none` reads no file. |
 | `--chat-template FILE`, `--chat-template-kwargs JSON`, `--no-think`, `--reasoning-effort-map JSON`, `--reasoning-budget N` | The chat template's file and defaults and the default budget of a reply's thinking, passed to each model's `glyd serve` ([its page](serve-api.md) says what each does). A template file that does not parse stops the service's start, with its line. `GET /v1/glyd/info?model=NAME` says what a model is served with. |
 | `--host H` | An address of your choice. One that is not this computer's own needs `GLYD_API_KEY` or `--insecure-no-auth` (else the service does not start), and gives the warning `glyd serve` gives. `--allowed-origins` and `--allowed-hosts` as for `glyd serve`. |
+| `--allow-pull` | A request that carries the account's secret may pull a model from the Hub (below). Off by default. |
+| `--allow-remote-manage` | A request that pulls, deletes, loads or unloads a model, pins one or stops the service may come from another computer (it still carries the secret). Off by default. |
 
 ## The config file
 
@@ -79,6 +81,47 @@ service runs, from `glyd service pin MODEL` and `glyd service unpin MODEL`, whic
 `glyd ps` shows when each model unloads, `pinned`, or `never`; `/v1/glyd/service` has for each model `keep_alive_secs` (null: no end), `unload_in_secs`,
 `expires_at` and `pinned`.
 
+## Managing the models over HTTP
+
+A program on this computer (a tray app, a GUI) or, where the operator allows it, on another one, manages the models through the service: it pulls one with its
+progress, deletes one, loads and unloads one, and follows every change.
+
+| Request | What it does |
+|---|---|
+| `POST /api/pull` (Ollama's), `POST /v1/glyd/pull` | `{"model": NAME, "stream": true}`: the model fetched from the Hub into the store `glyd pull` uses. NAME is a name (`qwen3.5:9b`, `gemma4:12b:wren`) or a Hub id (`ORG/NAME[:LEVEL]`), never a path; a lossy level fetches its pre-packed repo where the Hub has one, as `glyd pull` does. Off unless the operator starts the service with `--allow-pull`. |
+| `DELETE /api/delete` (Ollama's), `POST /v1/glyd/delete` | `{"model": NAME}`: the model's files taken out of the store (the Hub cache's directories of its repos, and their packed copies), as `glyd rm NAME` does, by the names the store knows. A model that is loaded and idle is unloaded first; one that is in use, being loaded, pulled or deleted is not removed (409). |
+| `POST /v1/glyd/load` | `{"model": NAME, "keep_alive": T}`: the model loaded; the answer comes when it is ready (`{"loaded": true, "secs": ...}`). `keep_alive` as in a request (below). |
+| `POST /v1/glyd/unload` | `{"model": NAME}` or `{"all": true}`: what `glyd stop` sends. |
+| `GET /v1/glyd/events` | Server-sent events, one JSON object each: first `status` (what `/v1/glyd/service` says), then each change as it happens (below). Behind the API key, as `/v1` is; it needs no secret. |
+
+A pull streams JSON lines as Ollama's clients read them: `{"status": "pulling manifest"}`; then one line that says the size before a byte is fetched (`"ORG/NAME: 16.4 GB in 9
+files, 16.4 GB to download, 120 GB free on the disk"`, with the numbers in `glyd`: `total`, `missing`, `disk_free`, the `repo` and whether it is a level's
+`pre_packed` repo); then for each file `{"status": "pulling FILE", "digest": ..., "total": BYTES, "completed": BYTES}` as it comes in; then `verifying sha256 digest`,
+`writing manifest` and `success`, or `{"error": ...}`. With `"stream": false` the answer is one object at the end. The model is checked before anything is
+downloaded as `glyd pull` checks it (the engine runs it, its weights are bf16; a gated model needs the operator's Hub token, `glyd login`, in the service's
+environment), and a disk without room for it and 1 GiB more refuses it (507). A file that is here already is not fetched again, and a pull that was cut off goes on
+from where it stopped (each large file is checked against the Hub's SHA-256). A client that leaves does not stop the pull: what it fetched stays, and a second pull of
+the same model while one runs is refused (409) and can follow the first on the events.
+
+The events: `loading`, `ready` (with `load_secs` and `gpu_bytes`), `load_failed` (with `error`), `unloaded` (with `reason`: `idle`, `keep_alive`, `stop`, `deleted`,
+`ended` where its program stopped by itself, `shutdown`), `evicted` (unloaded to make room `for` another), `pulling` (`completed` and `total` bytes), `pulled`,
+`pull_failed` (with `error`) and `deleted` (with `freed_bytes`). Each has `event`, `name` (as `glyd ps` shows it), `model` (the repo and level its server runs) and
+`time`. A comment line comes every 15 s while nothing happens; at most 32 watchers follow at once.
+
+What each of these requests needs (all but the events change what is loaded or stored):
+
+- **The account's secret.** Each carries `X-Glyd-Auth: TS.MAC`, where `TS` is the time in seconds and `MAC` the hex HMAC-SHA256, keyed with the secret in
+  `~/.local/state/glyd/service.secret` (a file only your account can read), of `glyd-control`, the service's port, the method, the path, `TS` and the hex SHA-256 of
+  the body, joined by NUL bytes. It is good for one request, for a minute, at that port; the secret itself is never sent. `glyd stop`, `glyd service stop` and
+  `glyd service pin` make it so. A request without it is refused (403), whatever the API key.
+- **This computer's own address**, unless the operator starts the service with `--allow-remote-manage` (`GLYD_ALLOW_REMOTE_MANAGE=1`, `allow_remote_manage = true`
+  in the config file's `[global]`): a request from another address is refused (403) before its secret is read. That holds for `glyd stop`'s unload, the pins and
+  the shutdown too.
+- **For a pull, the operator's word**: `--allow-pull` (`GLYD_ALLOW_PULL=1`, `allow_pull = true`). Without it a pull is refused (403) with how to turn it on.
+
+So an Ollama client that has no secret cannot pull or delete through the service; a tray app of your account reads the secret file and signs its requests. A
+request for a model still loads it (and Ollama's `keep_alive: 0` with no prompt still unloads it) with the API key alone, as before.
+
 ## Probes, metrics and stopping
 
 `GET /health` (up), `GET /ready` (takes requests; 503 while draining) and `GET /version` (the build's version, which is every model's) are open; `GET /metrics` (Prometheus text: models loaded, requests, refusals, in flight) needs the key where one is set. SIGTERM drains: no new request for a model is taken (503), the ones in flight finish, up to `--drain-timeout SECS` (30), then the models are unloaded and the service exits 0 (1 if some were still running at the bound). `glyd service stop` is the immediate stop.
@@ -86,7 +129,8 @@ service runs, from `glyd service pin MODEL` and `glyd service unpin MODEL`, whic
 ## What is open
 
 - It listens on 127.0.0.1 unless `--host` says otherwise. On its own address, a loopback `--host` too, it refuses a Host that is not a loopback or container name and an Origin that is not its own, as `glyd serve` does; CORS is off. Requests are bounded as `glyd serve`'s are (headers 64 KiB and 30 s, body 128 MB and 120 s).
-- It loads only models that are downloaded already (`glyd pull`): a request cannot make it fetch a model, and it takes no path.
+- It loads only models that are downloaded already (`glyd pull`, or a pull over HTTP where the operator turned that on: above): a request cannot make it fetch a model
+  unless it carries the account's secret and the operator allowed pulls, and it takes no path.
 - `GLYD_API_KEY` (in the unit's environment) guards `/v1`, as for `glyd serve`. The token endpoints under other servers' names (`POST /tokenize`, `/detokenize`, `/apply-template`) are behind it too, and go to the model the body's `model` names, as a `/v1` request does. A model's own reads, `GET /v1/glyd/info?model=NAME` and `GET /props?model=NAME`, are the named model's (loaded if it is not); with no name they are a loaded model's.
 - `glyd stop` and `glyd service stop` carry a MAC (HMAC-SHA256, good for one request and a minute) made with a secret in a file only your account can read
   (`~/.local/state/glyd/service.secret`, mode 0600; the secret is never sent), so another user of the computer cannot stop your models. The same secret lets `glyd ps`, `stop` and
