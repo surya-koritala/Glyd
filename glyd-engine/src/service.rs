@@ -162,7 +162,7 @@ fn secret_path() -> PathBuf {
     log_dir().parent().map_or_else(|| PathBuf::from("service.secret"), |d| d.join("service.secret"))
 }
 
-fn random_hex(bytes: usize) -> String {
+pub(crate) fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
     #[cfg(unix)]
     let got = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_ok();

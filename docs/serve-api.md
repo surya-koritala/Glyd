@@ -401,6 +401,8 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
   raise the limit).
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
+- `instance_id` (added after the record): a random UUID (version 4) made once a process, the same in every answer until the process ends (SGLang's server info
+  has one): a client or a router that sees another knows the server started again rather than that it reconnected to the same one.
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
 - `model.repo` and `revision` are read from the Hub cache's layout (`models--ORG--NAME/snapshots/REV`); null for another directory.

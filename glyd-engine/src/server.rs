@@ -3678,6 +3678,19 @@ fn names<'a>(l: impl Iterator<Item = &'a str>) -> Value {
     Value::Array(l.map(Value::from).collect())
 }
 
+/// The process's instance id (SGLang's server info's `instance_id`): a random UUID (version 4) made at the first ask and the same for the rest of the process, so
+/// that a client or a router tells a server that started again from one it reconnected to.
+pub(crate) fn instance_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let mut h: Vec<char> = crate::service::random_hex(16).chars().collect();
+        h[12] = '4';
+        h[16] = ['8', '9', 'a', 'b'][h[16].to_digit(16).unwrap_or(0) as usize & 3];
+        let h: String = h.into_iter().collect();
+        format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+    })
+}
+
 /// /v1/glyd/info's answer: `i`, the build, the limits and the fields, and what is so now: whether the engine has failed, the requests, and the memory (the engine's buffers, and the GPU's as the driver has it:
 /// every program's on it).
 fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
@@ -3694,6 +3707,8 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
     let here: Vec<&str> = i.refused.iter().map(|(n, _)| *n).collect();
     let held = |f: fn(&crate::dev::Held) -> u64| i.held.as_ref().map_or(Value::Null, |h| Value::from(f(h)));
     let mut o = vec![("object", Value::from("glyd.info")), ("api", Value::from(API)), ("info_version", num(INFO_VERSION))];
+    // (this process's own: a client or a router that sees another knows the server started again, not that it reconnected)
+    o.push(("instance_id", Value::from(instance_id())));
     o.push((
         "build",
         obj(vec![
@@ -7418,6 +7433,10 @@ pub(crate) mod tests {
             (Some("glyd.info"), Some(API), Some("Qwen/Qwen3.5-9B:linnet"), Some("linnet"))
         );
         assert_eq!(at(&d, &["build", "version"]).as_str(), Some(env!("CARGO_PKG_VERSION")));
+        // (the process's instance id: a version 4 UUID, the same in every answer of the process)
+        let iid = at(&d, &["instance_id"]).as_str().unwrap().to_string();
+        assert!(iid.len() == 36 && iid.as_bytes()[14] == b'4' && "89ab".contains(&iid[19..20]) && iid.split('-').count() == 5, "{iid}");
+        assert_eq!(at(&info(), &["instance_id"]).as_str(), Some(iid.as_str()));
         assert_eq!((f64_of(at(&d, &["limits", "context_tokens"])), f64_of(at(&d, &["limits", "concurrency"]))), (4096.0, 1.0));
         let list = |k: &str| at(&d, &["fields", k]).as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>();
         for f in ["logprobs", "min_tokens", "guided_whitespace_pattern", "use_beam_search"] {
