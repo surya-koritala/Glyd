@@ -109,6 +109,7 @@ pub mod kimi;
 pub mod kimi_ref;
 pub mod kv;
 pub mod kv_events;
+pub mod kv_host;
 pub mod kvcal;
 #[cfg(feature = "dev")]
 pub mod kvshapes;

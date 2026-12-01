@@ -3652,7 +3652,7 @@ pub(crate) mod tests {
         assert_eq!(status(&get(on, "/v1/glyd/kv/events", None)), 401);
         let v = body(&get(on, "/v1/glyd/kv/events?after=0", Some("k")));
         assert_eq!((f64_of(at(&v, &["next"])), at(&v, &["batches", "0", "events", "0", "type"]).as_str()), (1.0, Some("cleared")));
-        rt.kv_events.as_ref().unwrap().push(vec![crate::kv_events::Event::Removed { blocks: vec![5] }]);
+        rt.kv_events.as_ref().unwrap().push(vec![crate::kv_events::Event::Removed { blocks: vec![5], medium: crate::kv_events::Medium::Gpu }]);
         let v = body(&get(on, "/v1/glyd/kv/events?after=1&wait=1", Some("k")));
         assert_eq!((f64_of(at(&v, &["next"])), f64_of(at(&v, &["batches", "0", "seq"])), at(&v, &["gap"]).as_bool()), (2.0, 2.0, Some(false)));
     }

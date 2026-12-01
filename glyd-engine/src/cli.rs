@@ -925,8 +925,8 @@ pub fn serve(a: &Args) -> i32 {
     if let Err(r) = users_of(a) {
         return fail(&ui, &r);
     }
-    // (and a load mode that is none)
-    if let Err(r) = crate::load_mode::of(a) {
+    // (and a load mode that is none, or a host tier of KV pages that is no size)
+    if let Err(r) = crate::load_mode::of(a).and(crate::kv_host::asked(a)) {
         return fail(&ui, &r);
     }
     // the level is run's, read before the GPU is looked at; the name served keeps the tag (a variant's is its own: its base is what loads)
@@ -1116,7 +1116,16 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     access_notes(ui, a);
     ui.borrow_mut().line(&format!("{name} is served at http://{addr}: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it."));
     match e.as_step(users) {
-        Ok(Some((k, step))) => server::work_with(&mut crate::sched::Sched::new(step, k), shared, &rx, &tx),
+        Ok(Some((k, step))) => {
+            // (the host tier of KV pages, #569: within what the computer has free after the experts' memory; where the engine does not copy its blocks to the host
+            // it is off, and the start says why where the operator asked for it)
+            let asked = crate::kv_host::asked(a).unwrap_or(None);
+            let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0));
+            if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
+                ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));
+            }
+            server::work_with(&mut sched, shared, &rx, &tx)
+        }
         Ok(None) => return fail(ui, &cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
         Err(err) => return fail(ui, &cannot(err)),
     }

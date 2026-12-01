@@ -1419,6 +1419,17 @@ pub fn swap_area(cache: u64, host: Option<u64>) -> u64 {
     let share = (cache as f64 * SWAP_SHARE) as u64;
     host.map_or(share, |h| share.min(h.saturating_sub(HOST_MARGIN)))
 }
+
+/// What the host tier of KV pages holds where `--kv-host-memory` does not say (#569; llama.cpp's prompt cache in RAM holds 8 GiB by default).
+pub const KV_HOST_DEFAULT: u64 = 8 << 30;
+
+/// The bytes of the computer's memory the host tier of KV pages may hold (src/kv_host.rs, #569): what `asked` says (`--kv-host-memory`), else `KV_HOST_DEFAULT`, and
+/// no more than the computer has free less HOST_MARGIN and the swap area's bytes (`swap`). `host` is the free memory read after the expert store's host tier was
+/// pinned (src/offload.rs `host_memory`), so the tier is counted against the same budget as the experts. None: the computer does not say, and the ask alone bounds it.
+pub fn kv_host_tier(asked: Option<u64>, host: Option<u64>, swap: u64) -> u64 {
+    let want = asked.unwrap_or(KV_HOST_DEFAULT);
+    host.map_or(want, |h| want.min(h.saturating_sub(HOST_MARGIN).saturating_sub(swap)))
+}
 /// GPU memory kept for a Gemma 4 draft model (an "-assistant" model at six bits, about 0.36 GiB for 31B, and its buffers).
 pub const GEMMA_DRAFT_BYTES: u64 = 640 << 20;
 /// A Gemma 4 prompt's chunk (rows a pass reads at once; a drafted round's k + 1 rows fit in it).
@@ -7397,6 +7408,11 @@ mod tests {
         assert_eq!(swap_area(8 * gib, Some(12 * gib)), 6 * gib);
         assert_eq!(swap_area(4 * gib, Some(5 * gib)), 0);
         assert_eq!(swap_area(3 * gib, None), 6 * gib);
+        // #569: the host tier of KV pages: what is asked, else 8 GiB, within what is free less the margin and the swap area (the experts' share spent already)
+        assert_eq!(kv_host_tier(None, Some(64 * gib), 8 * gib), KV_HOST_DEFAULT);
+        assert_eq!(kv_host_tier(Some(40 * gib), Some(64 * gib), 8 * gib), 40 * gib);
+        assert_eq!(kv_host_tier(Some(60 * gib), Some(64 * gib), 8 * gib), 50 * gib, "64 free, 6 kept, 8 for the swap area");
+        assert_eq!((kv_host_tier(Some(0), Some(64 * gib), 0), kv_host_tier(None, Some(5 * gib), 0), kv_host_tier(Some(gib), None, 0)), (0, 0, gib));
     }
 
     /// The plain dense kind, large: hidden 5,120, 64 layers of 64 query heads over 8 KV heads of 128, MLP 25,600, a vocabulary of 151,936 (the kind's

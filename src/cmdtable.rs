@@ -203,6 +203,12 @@ pub const FLAGS: &[Flag] = &[
         "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache)",
     )
     .model("auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory"),
+    Flag::new(
+        "kv-host-memory",
+        "GIB",
+        "the computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off)",
+    )
+    .model("8 GiB, within what the computer has free after the experts' memory"),
     Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off"),
 ];
 
@@ -252,6 +258,7 @@ pub const CMDS: &[Cmd] = &[
             "status-file",
             "host-memory",
             "load-mode",
+            "kv-host-memory",
             "yes",
         ],
     },
@@ -312,6 +319,7 @@ pub const CMDS: &[Cmd] = &[
             "context",
             "users",
             "load-mode",
+            "kv-host-memory",
             "config",
             "chat-template",
             "chat-template-kwargs",

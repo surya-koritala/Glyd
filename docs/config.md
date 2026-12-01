@@ -105,6 +105,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `drain_timeout` | `--drain-timeout SECS` | `GLYD_DRAIN_TIMEOUT` | an integer | 30 | How long a SIGTERM waits for the requests in flight |
 | `host_memory` | `--host-memory GIB` | `GLYD_HOST_MEMORY` | a number | what the plan finds free | The computer's memory a mixture of experts may use for its experts |
 | `load_mode` | `--load-mode MODE` | `GLYD_LOAD_MODE` | a string | auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory | How the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache) |
+| `kv_host_memory` | `--kv-host-memory GIB` | `GLYD_KV_HOST_MEMORY` | a number | 8 GiB, within what the computer has free after the experts' memory | The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) |
 | `yes` | `--yes` | `GLYD_YES` | true or false | off | Take the steps a level that does not load as asked needs, without asking |
 
 ## The keys of a model's section
@@ -134,6 +135,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `samplers` | a string, or a list | The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run) |
 | `return_tokens_as_token_ids` | true or false | Every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id |
 | `load_mode` | a string | How the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache) |
+| `kv_host_memory` | a number | The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) |
 
 ## Flags that the file does not set
 
