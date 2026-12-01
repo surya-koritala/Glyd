@@ -1870,6 +1870,8 @@ fn check_dynamic(a: &Args, model: &str, family: &str, layout: Layout, ui: &RefCe
         None => {
             let text = config_text(model)?;
             let c = model_config_of(&text, &name)?;
+            // (a description the route's loaders do not lower is refused in their words before anything is asked of the Hub, headers or none)
+            crate::plan::sizing::lowered(&name, &c, crate::plan::LOSSY_MIN_CTX + crate::plan::sizing::DYN_CHUNK + 16)?;
             let (hub, remote, wanted) = store::hub_plan_as(model, ui, true)?;
             let need = hub.missing(&remote, &wanted);
             let models = store::existing_ancestor(&hub::hub_cache());
@@ -2551,7 +2553,7 @@ fn h_endpoint() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::sizing::{expert_cache, expert_cache_for, hb_dir_experts, held_in_memory, lossy_plan, lossy_plan_with, release_experts};
+    use crate::plan::sizing::{expert_cache, expert_cache_for, hb_dir_experts, held_in_memory, lossy_plan, lossy_plan_with};
     use crate::plan::{GEMMA_CHUNK, LOSSY_MIN_CTX, LOSSY_WORK};
     use crate::runtime::config::mc;
 
@@ -2648,12 +2650,14 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
     }
 
-    /// R12: a release's expert cache on the dynamic route (`release_experts`, `expert_cache`), a tiny DeepSeek-V4's: with the GPU's room for its weights besides the experts and a third of the experts, places for some of each layer's on one
-    /// GPU and every expert in memory; with less memory than its experts, refused (the disk tier is hummingbird's).
+    /// R12: a release's expert cache on the dynamic route (`release_experts`, `expert_cache`), a small DeepSeek-V4's (`dsv4_ref::random`: the release's formats at
+    /// widths the kernels take): with the GPU's room for its weights besides the experts and a third of the experts, places for some of each layer's on one GPU
+    /// and every expert in memory; with less memory than its experts, refused (the disk tier is hummingbird's).
+    #[cfg(feature = "dev")]
     #[test]
     fn a_releases_experts_are_cached_in_memory() {
         let dir = std::env::temp_dir().join(format!("glyd-cli-relcache-{}", std::process::id()));
-        crate::hb_pack::tests::release(&dir, "dsv4_model");
+        crate::dsv4_ref::random(&dir, None).unwrap();
         let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
         let nl = crate::dynamic::split::config_num(&text, "num_hidden_layers").unwrap();
         let expert = |n: &str| n.contains(".experts.");
@@ -2662,11 +2666,12 @@ mod tests {
             crate::dynamic::split::layer_bytes_where(&dir, nl, crate::dynamic::split::CODED_PCT, crate::dynamic::split::TIERED_PCT, &|n| !expert(n)).unwrap();
         let all: u64 = per.iter().sum();
         assert!(all > 0);
-        let sh = crate::plan::Shape::from_config(&text).unwrap();
-        let kv = ((sh.kv_full * 16.0 + sh.kv_sliding * 16f64.min(sh.window.max(1) as f64) + sh.state) / nl as f64) as u64 * nl as u64;
+        // (one sequence's keys, values and states at 16 tokens, as the planner holds them: its lowered description's)
+        let low = crate::plan::sizing::lowered("tiny", &mc(&text), 16 + crate::plan::sizing::DYN_CHUNK + 16).unwrap_or_else(|e| panic!("{e:?}"));
+        let kv: u64 = crate::dynamic::layer_rooms(&low, 16, crate::plan::sizing::DYN_CHUNK).iter().sum();
         let room = vec![(0, dense.iter().sum::<u64>() + base + kv + all / 3)];
         let table = crate::sizes::Table::from_dir(&dir).unwrap();
-        let src = release_experts(&table, &mc(&text), nl, false).unwrap();
+        let src = crate::plan::sizing::release_experts(&table, &mc(&text), nl, false).unwrap();
         let k = expert_cache(&src, &room, "tiny", &[], Some(all + HOST_MARGIN + (1 << 30)), true).unwrap();
         let experts = k.experts;
         // (room for a token's experts beside the layers' weights: no dense layer in the computer's memory; DeepSeek-V4's loader keeps none there)

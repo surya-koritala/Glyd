@@ -1279,13 +1279,6 @@ fn inkling_parts(d: &crate::runtime::describe::Described) -> [(bool, &'static st
     ]
 }
 
-/// Whether a lowering's refusal `msg` is of a part of a description that no loader of any route runs and whose weights the files hold otherwise than a
-/// layer's (a router and experts several layers read; a layer scale; Inkling 2's FP8 experts in stacks of interleaved rows): the planner refuses such a model by the part's name, where a shape the kernels do
-/// not take is still sized by its config's estimate (src/plan.rs `sizing::size_dynamic_at`).
-pub fn never_loaded(msg: &str) -> bool {
-    [crate::runtime::kinds::Moe::BANK_NOT_RUN, crate::runtime::kinds::Norm::SCALE_OUT_NOT_RUN, super::inkling2::QUANTIZED_STACK_NOT_RUN].contains(&msg)
-}
-
 /// `not_run` as a lowering asks it: the refusal of the first part of `d` the executor has no operation for, by its name.
 pub fn runs(d: &crate::runtime::describe::Described) -> Result<()> {
     not_run(d).map_or(Ok(()), err)

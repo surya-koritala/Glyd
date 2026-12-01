@@ -3961,7 +3961,8 @@ pub mod sizing {
     }
 
     /// `size_dynamic` of a model by its files' headers: a directory's or the Hub cache's, else the Hub's by ranges before anything is downloaded (src/sizes.rs;
-    /// ROADMAP P2b); Ok(None) where the headers cannot be had (offline, the Hub does not answer), and the planner's estimate stands.
+    /// ROADMAP P2b); Ok(None) where the headers cannot be had (offline, the Hub does not answer), and the planner's estimate stands, for a model whose
+    /// description the route's loaders lower (`lowered`: one they do not is refused in their words, headers or none).
     pub(crate) fn size_local_dynamic(
         a: &Args,
         model: &str,
@@ -3970,7 +3971,11 @@ pub mod sizing {
         devs: &[Target],
         reach: &dyn Fn(&[i32]) -> bool,
     ) -> Done<Option<LoadPlan>> {
-        let Some(table) = crate::sizes::Table::find(model) else { return Ok(None) };
+        let Some(table) = crate::sizes::Table::find(model) else {
+            // (no headers: the estimate stands for a model the loaders lower, and one they do not is refused as `run` refuses it once its files are here)
+            lowered(&short_name(model), c, LOSSY_MIN_CTX + DYN_CHUNK + 16)?;
+            return Ok(None);
+        };
         // (the files where they are here: a hummingbird directory's experts are not in the table)
         let dir = if Path::new(model).join("config.json").exists() { Some(PathBuf::from(model)) } else { Source::find(model).ok().map(|s| s.dir) };
         let host = devs.first().and_then(|t| t.host);
@@ -5293,7 +5298,7 @@ pub mod sizing {
         let always = src.dense.iter().sum::<u64>() + src.base;
         // (the sequences' keys, values and states, the description's as the loader lowers it, by the executor's rule: a server's users each their whole context
         // as its pools hold them where one GPU holds the model; one sequence, each layer its share, where it is cut or run)
-        let low = crate::dynamic::split::lowered_of(c, ctx + chunk + 16).map_err(cannot)?;
+        let low = lowered(name, c, ctx + chunk + 16)?;
         let one: Vec<u64> = crate::dynamic::layer_rooms(&low, ctx, chunk);
         let (floor, work) = (crate::plan::CONTEXT_FLOOR, CACHE_SCRATCH);
         let used: Vec<&Target> = if k.cut { devs.iter().collect() } else { devs.iter().max_by_key(|t| t.free).into_iter().collect() };
@@ -5636,19 +5641,12 @@ pub mod sizing {
         ctx: usize,
         users: usize,
     ) -> Done<LoadPlan> {
-        // (the sequences' keys, values and states: the description's lowered as the loader lowers it, at the context, for the users. A description the executor does
-        // not lower (a shape its kernels do not take, which its loader refuses) is sized by the config's estimate of one sequence, `Shape`, a layer its share)
-        let low = match crate::dynamic::split::lowered_of(c, ctx + DYN_CHUNK + 16) {
-            Ok(l) => Some(l),
-            // (a part of the description no loader runs, by its name: no plan of a run that is refused, and no count of weights the files hold otherwise)
-            Err(e) if crate::dynamic::split::never_loaded(&e.msg) => return Err(Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix())),
-            Err(_) => None,
-        };
-        let bf16 = low.as_ref().map(|l| crate::dynamic::SeqRoom::of(l, ctx, DYN_CHUNK));
-        let held = |seq: Option<crate::dynamic::SeqRoom>, pages: bool| {
-            size_dynamic_held(a, name, table, dir, c, row, devs, host, reach, ctx, users, low.as_ref(), seq, pages)
-        };
-        let Some(t) = low.as_ref().filter(|_| twelve_pages(a)).and_then(|l| crate::dynamic::SeqRoom::pages(l, ctx, DYN_CHUNK)) else {
+        // (the sequences' keys, values and states: the description's lowered as the loader lowers it, at the context, for the users)
+        let low = lowered(name, c, ctx + DYN_CHUNK + 16)?;
+        let bf16 = Some(crate::dynamic::SeqRoom::of(&low, ctx, DYN_CHUNK));
+        let held =
+            |seq: Option<crate::dynamic::SeqRoom>, pages: bool| size_dynamic_held(a, name, table, dir, c, row, devs, host, reach, ctx, users, &low, seq, pages);
+        let Some(t) = (if twelve_pages(a) { crate::dynamic::SeqRoom::pages(&low, ctx, DYN_CHUNK) } else { None }) else {
             return held(bf16, false);
         };
         let fewer = bf16.as_ref().is_some_and(|b| t.most_bytes(users) <= b.most_bytes(users));
@@ -5659,8 +5657,15 @@ pub mod sizing {
         }
     }
 
-    /// `size_dynamic_at` with the sequences' rule `seq` of the lowered description `low` (None: the config's estimate), its keys and values in 12-bit pages where
-    /// `pages` (a server's pools with the whole model on one GPU, else refused: elsewhere each part holds one sequence in rings of its own, in bf16).
+    /// The description of the model `c` lowered as the dynamic route's loaders lower it, for `max_pos` positions (`split::lowered_of`), or the refusal of the
+    /// model they refuse, in the lowering's words: a shape the kernels do not take, a part no loader runs. Every plan of the route is the lowered description's,
+    /// so `fit` refuses what `run` refuses and never sizes such a model by its config's estimate (#680).
+    pub(crate) fn lowered(name: &str, c: &ModelConfig, max_pos: usize) -> Done<crate::dynamic::ModelDesc> {
+        crate::dynamic::split::lowered_of(c, max_pos).map_err(|e| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix()))
+    }
+
+    /// `size_dynamic_at` with the sequences' rule `seq` of the lowered description `low`, its keys and values in 12-bit pages where `pages` (a server's pools with
+    /// the whole model on one GPU, else refused: elsewhere each part holds one sequence in rings of its own, in bf16).
     #[allow(clippy::too_many_arguments)]
     fn size_dynamic_held(
         a: &Args,
@@ -5674,7 +5679,7 @@ pub mod sizing {
         reach: &dyn Fn(&[i32]) -> bool,
         ctx: usize,
         users: usize,
-        low: Option<&crate::dynamic::ModelDesc>,
+        low: &crate::dynamic::ModelDesc,
         seq: Option<crate::dynamic::SeqRoom>,
         pages: bool,
     ) -> Done<LoadPlan> {
@@ -5696,14 +5701,8 @@ pub mod sizing {
             Some(d) => crate::dynamic::split::hb_layer_bytes(d, nl).map_err(cannot)?,
             None => Vec::new(),
         };
-        // (one sequence's keys, values and states, each layer its share: the description's (`layer_rooms`), else the config's estimate)
-        let rooms = match low {
-            Some(low) => crate::dynamic::layer_rooms(low, ctx, DYN_CHUNK),
-            None => {
-                let sh = crate::plan::Shape::from_model(c).map_err(cannot)?;
-                vec![((sh.kv_full * ctx as f64 + sh.kv_sliding * ctx.min(sh.window.max(1)) as f64 + sh.state) / nl.max(1) as f64) as u64; nl]
-            }
-        };
+        // (one sequence's keys, values and states, each layer its share: the description's (`layer_rooms`))
+        let rooms = crate::dynamic::layer_rooms(low, ctx, DYN_CHUNK);
         let one_seq = rooms.iter().sum::<u64>();
         // (the loaders that take penguin's 12-bit layout for their bf16 matrices, which an HBM GPU reads faster where it fits: the row says (`Route::bf16_twelve`);
         // a release with no FP8 matrices takes it on every GPU but Ada's where it fits, as the one-GPU paths choose it (`best_layout`) and as their checks
@@ -9704,11 +9703,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
+    /// #680: `fit` refuses what `run` refuses, in the same words. A model of the dynamic route whose description its loaders do not lower (the tiny DeepSeek-V4,
+    /// GLM-5.3 and GLM-5.3-Flash of transformers' fixtures: heads, latents and widths the kernels do not take) is refused by the plan `run` loads
+    /// (`size_dynamic`, which `cli::dynamic_plan` asks) in the lowering's own words, and `fit` gives that refusal on every machine, where it sized such a model
+    /// by its config's estimate before; with no headers to be had (a directory of its config alone), the same refusal, where the estimate stood.
+    #[test]
+    fn fit_refuses_a_description_the_loaders_do_not_lower() {
+        for (fixture, family) in [("dsv4_model", "DeepSeek-V4"), ("glm53_model", "GLM-5.3"), ("glm53flash_model", "GLM-5.3-Flash")] {
+            let dir = std::env::temp_dir().join(format!("glyd-plan-680-{fixture}-{}", std::process::id()));
+            crate::hb_pack::tests::release(&dir, fixture);
+            let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+            assert_eq!(mc(&text).family().map(|f| crate::support::row(f).name), Some(family), "{fixture}");
+            let lowering = crate::dynamic::split::lowered_of(&mc(&text), 4096).map(|_| ()).unwrap_err().msg;
+            let model = dir.to_str().unwrap();
+            let want = format!("{}: {lowering}", crate::levels::short_name(model));
+            // (the plan `run` loads)
+            let table = crate::sizes::Table::from_dir(&dir).unwrap();
+            let m = Machine::preset("h100").unwrap();
+            let devs: Vec<Target> = m.devices.iter().enumerate().map(|(i, d)| Target::of(d, i as i32, Some(m.ram_free))).collect();
+            let run = sizing::size_dynamic(
+                &args(&["run", model]),
+                &crate::levels::short_name(model),
+                &table,
+                Some(&dir),
+                &mc(&text),
+                family,
+                &devs,
+                Some(m.ram_free),
+                &|_| false,
+            );
+            assert_eq!(run.map(|_| ()).unwrap_err().what, want, "{fixture}");
+            // (`fit`, on every preset, with the files' headers and with none)
+            let said = |model: &str, machine: &str| match planned(&args(&["fit", model, "--machine", machine])) {
+                Ok(f) => f.refusal.map(|r| r.what).ok_or(format!("planned: {:?}", f.plan.chosen.map(|c| c.level))),
+                Err(r) => Ok(r.what),
+            };
+            let bare = dir.with_extension("config-alone");
+            std::fs::create_dir_all(&bare).unwrap();
+            std::fs::write(bare.join("config.json"), &text).unwrap();
+            assert!(crate::sizes::Table::find(bare.to_str().unwrap()).is_none(), "{fixture}: no headers");
+            let bare_want = format!("{}: {lowering}", crate::levels::short_name(bare.to_str().unwrap()));
+            for machine in ["rtx4080s", "rtx4090", "a100-80g", "h100", "8xh100"] {
+                assert_eq!(said(model, machine), Ok(want.clone()), "{fixture} {machine}");
+                assert_eq!(said(bare.to_str().unwrap(), machine), Ok(bare_want.clone()), "{fixture} {machine}, its config alone");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::remove_dir_all(&bare).unwrap();
+        }
+    }
+
     /// The dynamic route reads a family's row, never its name: a row of another name with GLM-5.3-Flash's fields plans GLM-5.3-Flash's checkpoint as its own
     /// row does, on every machine; a row that says no expert cache is refused where the cache was the plan; and a name the table has no row for is refused.
     #[test]
     fn the_dynamic_route_plans_by_the_rows_fields() {
-        use crate::support::{ExpertCache, Route, Support};
+        use crate::support::{Route, Support};
         let text = fixture("glm5_next_config.json");
         let dir = model_dir("dyn-row", "GLM-5.3-Flash", &text);
         header_only_checkpoint(&dir, &fixture("glm5_next_tensors.json"));
@@ -9747,44 +9795,58 @@ mod tests {
                 (own, other) => panic!("{preset}: {:?} against {:?}", own.map(|p| p.level), other.map(|p| p.level)),
             }
         }
-        // (a tiny release with experts, on one GPU with room for its other weights and a third of its experts, in a computer with memory for every expert:
-        // the expert cache is the plan under its family's row and under a row of another name with the same fields; a row whose field says no cache is refused)
-        let tiny = std::env::temp_dir().join(format!("glyd-plan-rowcache-{}", std::process::id()));
-        crate::hb_pack::tests::release(&tiny, "dsv4_model");
-        let ttext = std::fs::read_to_string(tiny.join("config.json")).unwrap();
-        let nl = crate::dynamic::split::config_num(&ttext, "num_hidden_layers").unwrap();
-        let expert = |n: &str| n.contains(".experts.");
-        let (per, _) = crate::dynamic::split::layer_bytes_where(&tiny, nl, 100, 100, &expert).unwrap();
-        let (dense, base) =
-            crate::dynamic::split::layer_bytes_where(&tiny, nl, crate::dynamic::split::CODED_PCT, crate::dynamic::split::TIERED_PCT, &|n| !expert(n)).unwrap();
-        let all: u64 = per.iter().sum();
-        let sh = Shape::from_config(&ttext).unwrap();
-        let kv = ((sh.kv_full * 16.0 + sh.kv_sliding * 16f64.min(sh.window.max(1) as f64) + sh.state) / nl as f64) as u64 * nl as u64;
-        let want = dense.iter().sum::<u64>() + base + kv + all / 3;
-        // (the least free memory whose room holds that: the model is a fraction of a MiB, so a step of a MiB would hold all of it)
-        let (_, free) = (0..40).fold((0u64, 64u64 << 30), |(lo, hi), _| {
-            let mid = lo + (hi - lo) / 2;
-            if crate::plan::dynamic_room_of(mid) >= want {
-                (lo, mid)
-            } else {
-                (mid + 1, hi)
-            }
-        });
-        let gpu = Target { ordinal: 0, name: "NVIDIA GeForce RTX 4080 SUPER".into(), cc: (8, 9), total: free, free, host: None, cublas: Some(false) };
-        let ttable = crate::sizes::Table::from_dir(&tiny).unwrap();
-        let v4 = crate::support::row_named("DeepSeek-V4").unwrap();
-        let (renamed, bare) = (row("Renamed", v4.route), row("Bare", Route { expert_cache: ExpertCache::None, ..v4.route }));
-        let cache = |r: &'static Support| {
-            let a = args(&["run", "tiny", "--context", "16"]);
-            sizing::size_dynamic_row(&a, "tiny", &ttable, Some(&tiny), &mc(&ttext), r, std::slice::from_ref(&gpu), Some(all + HOST_MARGIN + (1 << 30)), &|_| {
-                false
-            })
-        };
-        let (own, other) = (cache(v4).unwrap(), cache(renamed).unwrap());
-        assert!(own.experts.is_some_and(|c| c.host_bytes() == all) && own.spread.as_ref().unwrap().places.iter().all(|&p| p > 0), "{own:?}");
-        assert_eq!(LoadPlan { family: "", ..own }, LoadPlan { family: "", ..other });
-        assert!(cache(bare).unwrap_err().what.contains("of GPU memory at penguin"));
-        std::fs::remove_dir_all(&tiny).unwrap();
+        // (a small release with experts, on one GPU with room for its other weights and a third of its experts, in a computer with memory for every expert:
+        // the expert cache is the plan under its family's row and under a row of another name with the same fields; a row whose field says no cache is refused.
+        // The small DeepSeek-V4 of the release's formats at widths the kernels take (`dsv4_ref::random`): a release they do not lower is refused, not planned)
+        #[cfg(feature = "dev")]
+        {
+            let tiny = std::env::temp_dir().join(format!("glyd-plan-rowcache-{}", std::process::id()));
+            crate::dsv4_ref::random(&tiny, None).unwrap();
+            let ttext = std::fs::read_to_string(tiny.join("config.json")).unwrap();
+            let nl = crate::dynamic::split::config_num(&ttext, "num_hidden_layers").unwrap();
+            let expert = |n: &str| n.contains(".experts.");
+            let (per, _) = crate::dynamic::split::layer_bytes_where(&tiny, nl, 100, 100, &expert).unwrap();
+            let (dense, base) =
+                crate::dynamic::split::layer_bytes_where(&tiny, nl, crate::dynamic::split::CODED_PCT, crate::dynamic::split::TIERED_PCT, &|n| !expert(n))
+                    .unwrap();
+            let all: u64 = per.iter().sum();
+            // (one sequence's keys, values and states at 16 tokens, as the planner holds them: its lowered description's)
+            let low = sizing::lowered("tiny", &mc(&ttext), 16 + sizing::DYN_CHUNK + 16).unwrap_or_else(|e| panic!("{e:?}"));
+            let kv: u64 = crate::dynamic::layer_rooms(&low, 16, sizing::DYN_CHUNK).iter().sum();
+            let want = dense.iter().sum::<u64>() + base + kv + all / 3;
+            // (the least free memory whose room holds that)
+            let (_, free) = (0..40).fold((0u64, 64u64 << 30), |(lo, hi), _| {
+                let mid = lo + (hi - lo) / 2;
+                if crate::plan::dynamic_room_of(mid) >= want {
+                    (lo, mid)
+                } else {
+                    (mid + 1, hi)
+                }
+            });
+            let gpu = Target { ordinal: 0, name: "NVIDIA GeForce RTX 4080 SUPER".into(), cc: (8, 9), total: free, free, host: None, cublas: Some(false) };
+            let ttable = crate::sizes::Table::from_dir(&tiny).unwrap();
+            let v4 = crate::support::row_named("DeepSeek-V4").unwrap();
+            let (renamed, bare) = (row("Renamed", v4.route), row("Bare", Route { expert_cache: crate::support::ExpertCache::None, ..v4.route }));
+            let cache = |r: &'static Support| {
+                let a = args(&["run", "tiny", "--context", "16"]);
+                sizing::size_dynamic_row(
+                    &a,
+                    "tiny",
+                    &ttable,
+                    Some(&tiny),
+                    &mc(&ttext),
+                    r,
+                    std::slice::from_ref(&gpu),
+                    Some(all + HOST_MARGIN + (1 << 30)),
+                    &|_| false,
+                )
+            };
+            let (own, other) = (cache(v4).unwrap(), cache(renamed).unwrap());
+            assert!(own.experts.is_some_and(|c| c.host_bytes() == all) && own.spread.as_ref().unwrap().places.iter().all(|&p| p > 0), "{own:?}");
+            assert_eq!(LoadPlan { family: "", ..own }, LoadPlan { family: "", ..other });
+            assert!(cache(bare).unwrap_err().what.contains("of GPU memory at penguin"));
+            std::fs::remove_dir_all(&tiny).unwrap();
+        }
         let r = sizing::size_dynamic(&a, "m", &table, Some(&dir), &mc(&text), sizing::static_family("No such family"), &[], None, &|_| false).unwrap_err();
         assert!(r.what.contains("no family named"), "{r}");
         for f in ["Kimi-K3", "GLM-5.3-Flash", "DeepSeek-V4", "Muse Spark", "Nemotron-H", "Qwen3.5", "Gemma 4"] {
