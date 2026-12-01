@@ -2415,6 +2415,9 @@ impl<B: ModelStep> Sched<B> {
             return (s.tokens.len() > window).then_some(Finish::Length);
         }
         if (!s.reply.ignore_eos && self.eos.contains(&(tok as i64))) || s.reply.stop_ids.contains(&tok) {
+            if let Some(e) = &s.reply.params.end_token {
+                e.store(tok, Relaxed);
+            }
             return Some(Finish::Stop);
         }
         if s.abort.load(Relaxed) {

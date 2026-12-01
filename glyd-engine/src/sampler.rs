@@ -232,6 +232,9 @@ pub struct Params {
     /// Token sequences the reply may not write (vLLM's `bad_words`, each word as its tokens): a sequence's last token is taken out of the row where the reply's
     /// tokens so far end with the rest of it (a sequence of one token: always), as vLLM's processor takes it out.
     pub bad_words: Vec<Vec<u32>>,
+    /// Where the request asks for its reply's token ids (vLLM's `return_token_ids`): set by the scheduler to the end-of-sequence or stop token that ended the
+    /// reply (a token of the reply that is no token of its text). Not a sampling parameter: what the reply is asked to say, kept with them.
+    pub end_token: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
 }
 
 impl Default for Params {
@@ -239,6 +242,7 @@ impl Default for Params {
         Params {
             prompt_logprobs: None,
             bad_words: Vec::new(),
+            end_token: None,
             temperature: 0.0,
             top_k: 0,
             top_p: 1.0,

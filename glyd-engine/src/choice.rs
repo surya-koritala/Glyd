@@ -33,6 +33,8 @@ pub struct Cfg {
     /// The marks that are special tokens of the model's, read by their ids (`tools::Marks`): the reader, the thinking's split and the stop strings take each as a
     /// character of its own, which the client is sent as the mark's name (or as nothing, where the text leaves out the special tokens).
     pub by_id: tools::Marks,
+    /// Each delta carries its tokens' ids (`Delta::ids`; vLLM's `return_token_ids`).
+    pub ids: bool,
 }
 
 /// How the answer is read for tool calls.
@@ -63,11 +65,14 @@ pub struct Delta {
     /// The reply's tokens so far, where the delta was made (the end's: all of them, the end token counted): what a streamed chunk's usage says where a request asks
     /// for it in every chunk (vLLM's `continuous_usage_stats`).
     pub made: usize,
+    /// The ids of the reply's tokens since the last delta, where the request asks for them (`Cfg::ids`; vLLM's `return_token_ids`): a token whose text is held back
+    /// has its id sent all the same.
+    pub ids: Vec<u32>,
 }
 
 impl Delta {
     pub fn is_empty(&self) -> bool {
-        !self.has_text() && self.lps.is_empty()
+        !self.has_text() && self.lps.is_empty() && self.ids.is_empty()
     }
 
     fn has_text(&self) -> bool {
@@ -100,6 +105,7 @@ impl Delta {
         }
         self.lps.extend(d.lps);
         self.made = self.made.max(d.made);
+        self.ids.extend(d.ids);
         Ok(())
     }
 }
@@ -260,6 +266,9 @@ impl Choice {
         let shown = self.stops.feed(&piece);
         let mut d = Delta { calls: std::mem::take(&mut self.opening), content: std::mem::take(&mut self.lead), made: self.tokens, ..Delta::default() };
         self.route(&shown, &mut d);
+        if self.cfg.ids {
+            d.ids.push(id);
+        }
         if d.has_text() {
             d.lps = std::mem::take(&mut self.pending);
         }

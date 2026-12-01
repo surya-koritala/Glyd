@@ -983,7 +983,6 @@ pub fn invalid(v: &Value, chat: bool, vocab: usize) -> Option<String> {
 const NOT_DONE: &[(&str, &str)] = &[
     ("use_beam_search", "false"),
     ("logprob_token_ids", "null"),
-    ("return_token_ids", "false"),
     ("return_prompt_text", "false"),
     ("return_token_offsets", "false"),
     ("return_assistant_tokens_mask", "false"),
@@ -1222,6 +1221,9 @@ struct Api {
     prompt_counts: Vec<usize>,
     /// The chat's last message is left open and the reply goes on with it (vLLM's `continue_final_message`: `Chat::render_continuing`).
     continuing: bool,
+    /// The reply carries its tokens' ids and its prompt's (vLLM's `return_token_ids`), and each choice's prompt's ids for it (set once the prompts are made).
+    token_ids: bool,
+    prompt_ids: Vec<Vec<u32>>,
 }
 
 impl Api {
@@ -1531,8 +1533,15 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
                 .to_string());
         }
     }
+    let token_ids = match v.get("return_token_ids") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("`return_token_ids` must be true or false.".to_string()),
+    };
     Ok(Api {
         continuing,
+        token_ids,
+        prompt_ids: Vec::new(),
         stream_interval: if stream { stream_interval } else { 1 },
         stream,
         include_usage,
@@ -1855,6 +1864,8 @@ fn cached_tokens(found: &[Arc<AtomicU32>]) -> usize {
 #[derive(Default)]
 struct Whole {
     lps: Vec<Lp>,
+    /// Its tokens' ids, where the request asks for them (`return_token_ids`).
+    ids: Vec<u32>,
     ended: Option<(Done, String)>,
 }
 
@@ -1997,8 +2008,14 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<
         match step {
             Ok(None) => continue,
             Ok(Some(f)) => {
+                let stopped = c.stopped();
                 let _ = match c.end(tok, f) {
-                    Ok((last, done)) => {
+                    Ok((mut last, done)) => {
+                        // (the end-of-sequence or stop token that ended it: a token of the reply, counted, with no text; its id where the ids are asked for)
+                        let ended = h.end_token.as_ref().map(|e| e.load(Ordering::Relaxed)).filter(|&t| t != u32::MAX);
+                        if let (Some(t), true) = (ended, f == Finish::Stop && !stopped) {
+                            last.ids.push(t);
+                        }
                         let (before, last) = held.end(last);
                         if let Some(d) = before {
                             let _ = out.send(Out::Delta(i, d));
@@ -2160,9 +2177,15 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         reader: reader_kind,
         marks: sh.chat.as_ref().map(|c| c.row().split_marks()),
         by_id: reader_marks(sh),
+        ids: api.token_ids,
     };
     let reply = Reply {
-        params: Params { thinking: thinking_of(sh, chat, &pr, &r), calls: calls_for(&r.params.calls, &pr), ..r.params.clone() },
+        params: Params {
+            thinking: thinking_of(sh, chat, &pr, &r),
+            calls: calls_for(&r.params.calls, &pr),
+            end_token: api.token_ids.then(|| Arc::new(AtomicU32::new(u32::MAX))),
+            ..r.params.clone()
+        },
         max_new: r.max_new.min(window - pr.ids.len()).max(1),
         ignore_eos: r.ignore_eos,
         logprobs: None,
@@ -2280,6 +2303,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         api.echo_texts = (0..api.total).map(|i| prompts[i / api.n].text.clone()).collect();
     }
     api.prompt_counts = (0..api.total).map(|i| prompts[i / api.n].ids.len()).collect();
+    if api.token_ids {
+        api.prompt_ids = (0..api.total).map(|i| prompts[i / api.n].ids.clone()).collect();
+    }
     let prompt_tokens: usize = prompts.iter().map(|p| p.ids.len()).sum();
     let remote = Remote { tx: tx.clone(), window: sh.window };
     let ident = format!("{}-{}", if chat { "chatcmpl" } else { "cmpl" }, api.request_id.clone().unwrap_or_else(|| id.to_string()));
@@ -2314,6 +2340,16 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let (mut started, mut gone) = (false, false);
     let mut offsets = vec![0usize; api.total];
     let mut completion_tokens = 0usize;
+    // (vLLM's `return_token_ids`: each chunk's choice has its tokens' ids, and a plain completion's first chunk of each choice its prompt's too, the echo's where
+    // it echoes; a chat's are in its role chunk, `start_stream`)
+    let mut ids_sent = vec![api.echo; api.total];
+    let ids_of = |i: usize, ids: &[u32], sent: &mut Vec<bool>| -> String {
+        if !api.token_ids {
+            return String::new();
+        }
+        let prompt = if chat || std::mem::replace(&mut sent[i], true) { String::new() } else { format!(",\"prompt_token_ids\":{}", ids_json(&api.prompt_ids[i])) };
+        format!("{prompt},\"token_ids\":{}", ids_json(ids))
+    };
     // a tool is read for calls where there are tools and the choice is not none; a call is one of the model's own words, the special tokens kept
     let reading = api.tools.as_ref().filter(|t| t.choice != ToolChoice::None);
     std::thread::scope(|sc| {
@@ -2343,6 +2379,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 reader: reader_kind,
                 marks: sh.chat.as_ref().map(|c| c.row().split_marks()),
                 by_id: reader_marks(sh),
+                ids: api.token_ids,
             };
             for i in 0..api.n {
                 let idx = pi * api.n + i;
@@ -2360,6 +2397,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 reply.params.calls = calls_for(&r.params.calls, pr);
                 // (the prompt's log-probabilities are its first choice's to read, a token a step: the others' are the same)
                 reply.params.prompt_logprobs = api.prompt_logprobs.filter(|_| i == 0);
+                // (the token that ends the reply, where its ids are asked for: each choice its own)
+                reply.params.end_token = api.token_ids.then(|| Arc::new(AtomicU32::new(u32::MAX)));
                 let h = match remote.start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(&v))) {
                     Ok(h) => told(sh, salt, h),
                     Err(e) => {
@@ -2427,10 +2466,12 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 Out::Delta(i, d) => {
                     if !api.stream {
                         acc[i].lps.extend(d.lps.iter().cloned());
+                        acc[i].ids.extend_from_slice(&d.ids);
                     }
                     if api.stream && !gone {
                         let (lp, text) = (&d.lps, delta_fields(&d));
-                        gone = !stream_chunk(s, &req.cors, &mut started, &head, chat, &api, tok, i, &text, lp, &mut offsets[i], None, d.made);
+                        let ids = ids_of(i, &d.ids, &mut ids_sent);
+                        gone = !stream_chunk(s, &req.cors, &mut started, &head, chat, &api, tok, i, &text, lp, &mut offsets[i], None, d.made, &ids);
                     }
                 }
                 Out::Done { i, last, done, thinking } => {
@@ -2438,11 +2479,12 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     completion_tokens += done.tokens;
                     if !api.stream {
                         acc[i].lps.extend(last.lps.iter().cloned());
+                        acc[i].ids.extend_from_slice(&last.ids);
                     }
                     if api.stream && !gone {
-                        let text = delta_fields(&last);
-                        gone =
-                            !stream_chunk(s, &req.cors, &mut started, &head, chat, &api, tok, i, &text, &last.lps, &mut offsets[i], Some(done.finish_reason), done.tokens);
+                        let (text, ids) = (delta_fields(&last), ids_of(i, &last.ids, &mut ids_sent));
+                        let finish = Some(done.finish_reason);
+                        gone = !stream_chunk(s, &req.cors, &mut started, &head, chat, &api, tok, i, &text, &last.lps, &mut offsets[i], finish, done.tokens, &ids);
                     }
                     if let Some(reasoning) = thinking {
                         acc[i].ended = Some((done, reasoning));
@@ -2515,6 +2557,12 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 Some((_, p)) => format!(",\"prompt_logprobs\":{}", wire::prompt_logprobs(tok, &p, api.as_ids)),
                 None => String::new(),
             };
+            // (the reply's token ids, and a plain completion's prompt's, where the request asks for them: vLLM's `return_token_ids`)
+            let ids = match (api.token_ids, chat) {
+                (false, _) => String::new(),
+                (true, true) => format!(",\"token_ids\":{}", ids_json(&w.ids)),
+                (true, false) => format!(",\"prompt_token_ids\":{},\"token_ids\":{}", ids_json(&api.prompt_ids[i]), ids_json(&w.ids)),
+            };
             if chat {
                 let think = if reasoning.is_empty() || api.hide_reasoning { String::new() } else { format!(",\"reasoning_content\":{0},\"reasoning\":{0}", jstr(reasoning)) };
                 let calls = if done.calls.is_empty() {
@@ -2524,16 +2572,21 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     format!(",\"tool_calls\":[{}]", list.join(","))
                 };
                 let content = done.content.as_deref().map_or("null".to_string(), jstr);
-                format!("{{\"index\":{i},\"message\":{{\"role\":\"assistant\",\"content\":{content}{think}{calls}}},\"logprobs\":{logprobs},\"finish_reason\":\"{}\"}}", done.finish_reason)
+                format!("{{\"index\":{i},\"message\":{{\"role\":\"assistant\",\"content\":{content}{think}{calls}}},\"logprobs\":{logprobs},\"finish_reason\":\"{}\"{ids}}}", done.finish_reason)
             } else {
                 let text = format!("{}{}", api.echo_texts.get(i).map_or("", String::as_str), done.content.as_deref().unwrap_or(""));
-                format!("{{\"index\":{i},\"text\":{},\"logprobs\":{logprobs},\"finish_reason\":\"{}\"{prompt_field}}}", jstr(&text), done.finish_reason)
+                format!("{{\"index\":{i},\"text\":{},\"logprobs\":{logprobs},\"finish_reason\":\"{}\"{prompt_field}{ids}}}", jstr(&text), done.finish_reason)
             }
         })
         .collect();
     let chat_prompt = match prompt_of(0).filter(|_| asked_prompt && chat) {
         Some((_, p)) => format!(",\"prompt_logprobs\":{}", wire::prompt_logprobs(tok, &p, api.as_ids)),
         None => String::new(),
+    };
+    // (a chat's prompt's ids, where the request asks for them, in the reply's own field)
+    let chat_prompt = match api.prompt_ids.first().filter(|_| chat && api.token_ids) {
+        Some(ids) => format!("{chat_prompt},\"prompt_token_ids\":{}", ids_json(ids)),
+        None => chat_prompt,
     };
     let body = format!(
         "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}{cut},\"choices\":[{}],\"usage\":{}{chat_prompt}}}",
@@ -2693,6 +2746,7 @@ const DONE: &[&str] = &[
     "chat_template_kwargs",
     "request_id",
     "return_tokens_as_token_ids",
+    "return_token_ids",
     "return_progress",
     "best_of",
     "suffix",
@@ -2747,11 +2801,17 @@ fn start_stream(s: &mut dyn Conn, head: &str, chat: bool, api: &Api, cors: &str)
         // (OpenAI's chunks carry `"usage": null` where the stream's last chunk has the usage: `stream_options.include_usage`; the usage so far with
         // `continuous_usage_stats`, none of the reply's tokens yet)
         let usage = api.chunk_usage(i, 0);
+        // (the prompt's ids, where the request asks for them: a chat's in its role chunk, a plain completion's in its echo's, as vLLM sends them)
+        let prompt_ids = match api.prompt_ids.get(i) {
+            Some(ids) if api.token_ids => format!(",\"prompt_token_ids\":{}", ids_json(ids)),
+            _ => String::new(),
+        };
         let first = if chat {
-            format!("{head},\"choices\":[{{\"index\":{i},\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"logprobs\":null,\"finish_reason\":null}}]{usage}}}")
+            format!("{head},\"choices\":[{{\"index\":{i},\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"logprobs\":null,\"finish_reason\":null}}]{usage}{prompt_ids}}}")
         } else if let Some(t) = api.echo_texts.get(i) {
             // (a plain completion that echoes its prompt: the first chunk of each choice is the prompt)
-            format!("{head},\"choices\":[{{\"index\":{i},\"text\":{},\"logprobs\":null,\"finish_reason\":null}}]{usage}}}", jstr(t))
+            let ids = if api.token_ids { format!("{prompt_ids},\"token_ids\":[]") } else { String::new() };
+            format!("{head},\"choices\":[{{\"index\":{i},\"text\":{},\"logprobs\":null,\"finish_reason\":null{ids}}}]{usage}}}", jstr(t))
         } else {
             continue;
         };
@@ -2779,6 +2839,7 @@ fn stream_chunk(
     offset: &mut usize,
     finish: Option<&str>,
     made: usize,
+    ids: &str,
 ) -> bool {
     if !*started {
         *started = true;
@@ -2795,11 +2856,11 @@ fn stream_chunk(
     };
     let finish = finish.map_or("null".to_string(), |f| format!("\"{f}\""));
     let choice = if chat {
-        format!("{{\"index\":{i},\"delta\":{{{fields}}},\"logprobs\":{logprobs},\"finish_reason\":{finish}}}")
+        format!("{{\"index\":{i},\"delta\":{{{fields}}},\"logprobs\":{logprobs},\"finish_reason\":{finish}{ids}}}")
     } else {
         // (a plain completion's text is in `fields` as the chat's content key: its value is the text)
         let text = fields.strip_prefix("\"content\":").unwrap_or("\"\"");
-        format!("{{\"index\":{i},\"text\":{text},\"logprobs\":{logprobs},\"finish_reason\":{finish}}}")
+        format!("{{\"index\":{i},\"text\":{text},\"logprobs\":{logprobs},\"finish_reason\":{finish}{ids}}}")
     };
     sse(s, &format!("{head},\"choices\":[{choice}]{}}}", api.chunk_usage(i, made))).is_ok()
 }
@@ -2815,6 +2876,11 @@ fn sse_comment(s: &mut dyn Conn) -> bool {
 /// Whether the client of a connection has closed it (a request that waited in line for a reply nobody reads).
 fn client_gone(s: &dyn Conn) -> bool {
     s.gone()
+}
+
+/// A list of token ids as JSON.
+fn ids_json(ids: &[u32]) -> String {
+    format!("[{}]", ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","))
 }
 
 /// A server-sent event as one chunk of the chunked body.
@@ -3594,6 +3660,8 @@ pub struct Handle {
     /// Where the request asks for its prompt's log-probabilities (`sched::Params::prompt_logprobs`): how many of the sequence's first `Ev::Lp`s are its prompt's (a
     /// token's after its first), and where they are kept as they come (`drive`); the reply's own follow them.
     pub prompt_lps: Option<(usize, Arc<std::sync::Mutex<Vec<Lp>>>)>,
+    /// The end-of-sequence or stop token that ended the reply, where the request asks for its token ids (`sampler::Params::end_token`; u32::MAX: none yet).
+    pub end_token: Option<Arc<AtomicU32>>,
 }
 
 impl Remote {
@@ -3634,7 +3702,7 @@ impl Remote {
             .map_err(|_| Error("the engine is not running".into()))?;
         // (the prompt's log-probabilities come first, one for each of its tokens after the first; a prompt with images is not read for them: `sched::Sched::submit`)
         let prompt_lps = o.params.prompt_logprobs.filter(|_| no_images).map(|_| (prompt.len() - 1, Arc::default()));
-        Ok(Handle { events, abort, cached, created, thought: o.params.thinking.as_ref().map(|t| t.count.clone()), prompt_lps })
+        Ok(Handle { events, abort, cached, created, thought: o.params.thinking.as_ref().map(|t| t.count.clone()), prompt_lps, end_token: o.params.end_token.clone() })
     }
 }
 
@@ -4366,6 +4434,27 @@ pub(crate) mod tests {
         assert_eq!(texts(&ask(r#","stream_interval":3"#).1), vec![one[0].clone(), one[1..4].concat(), one[4..7].concat(), one[7..].concat()]);
         let (st, body) = ask(r#","stream_interval":0"#);
         assert!(st == 400 && body.contains("stream_interval must be at least 1, got 0."), "{body}");
+    }
+
+    /// vLLM's `return_token_ids`: a reply's tokens' ids, the end token that ended it among them (as many as its completion tokens), and its prompt's; whole and
+    /// streamed (a chat's prompt's in its role chunk, each chunk its own tokens'), a plain completion's in each choice.
+    #[test]
+    fn return_token_ids_gives_the_replys_and_the_prompts_ids() {
+        let addr = serve_script("Hello world");
+        let ids = |v: &Value| -> Vec<u64> { v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect() };
+        let chat = |extra: &str| call(addr, "/v1/chat/completions", &format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"return_token_ids":true{extra}}}"#)).1;
+        let d = json::parse(&chat("")).unwrap();
+        assert_eq!((ids(at(&d, &["choices", "0", "token_ids"])), at(&d, &["usage", "completion_tokens"]).as_u64()), (vec![1, 2, 3, 0], Some(4)), "{d:?}");
+        let prompt = ids(at(&d, &["prompt_token_ids"]));
+        assert_eq!(Some(prompt.len() as u64), at(&d, &["usage", "prompt_tokens"]).as_u64());
+        let ev = events(&chat(r#","stream":true"#));
+        assert_eq!(ids(at(&ev[0], &["prompt_token_ids"])), prompt);
+        let streamed: Vec<u64> = ev.iter().filter_map(|e| e.get("choices")?.as_array()?.first()?.get("token_ids")).flat_map(ids).collect();
+        assert_eq!(streamed, vec![1, 2, 3, 0]);
+        let c = json::parse(&call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2,"return_token_ids":true}"#).1).unwrap();
+        assert_eq!((ids(at(&c, &["choices", "0", "token_ids"])), ids(at(&c, &["choices", "0", "prompt_token_ids"])).len()), (vec![1, 2], 1));
+        let (st, body) = call(addr, "/v1/completions", r#"{"prompt":"hi","return_token_ids":1}"#);
+        assert!(st == 400 && body.contains("`return_token_ids` must be true or false."), "{body}");
     }
 
     /// vLLM's `stream_options.continuous_usage_stats` (with `include_usage`; refused before): every chunk says the usage so far, the role's chunk none of the
