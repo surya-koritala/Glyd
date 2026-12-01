@@ -105,6 +105,7 @@ driver's again when the process is gone (the record: 2,223 MiB used before the s
 | `glyd_kv_cache_pages`, `glyd_kv_cache_pages_used`, `glyd_kv_cache_usage_ratio` | gauge | the KV cache's pages (for a model whose sequences are slots, its slots) |
 | `glyd_gpu_memory_used_bytes{gpu}`, `glyd_gpu_memory_total_bytes{gpu}` | gauge | the computer's GPU memory by `nvidia-smi` (read at most every 5 s; left out where there is none) |
 | `glyd_ready`, `glyd_draining`, `glyd_uptime_seconds`, `glyd_build_info{version,model}` | gauge | the server's own state |
+| `glyd_grammar_compiles_total{outcome}`, `glyd_grammar_cache_hits_total` | counter | grammars of replies compiled (`compiled`, `failed`), and those found in the cache and not compiled again (from the first grammar on) |
 
 `glyd service` answers `/ready` and `/metrics` with its own state (`glyd_service_models_loaded`, requests, refusals, in flight); a model's tokens and latencies are on that model's own `glyd serve`.
 
@@ -376,7 +377,9 @@ model's (it is loaded if it is not), and without a name a loaded model's.
   JSON, XML, GLM's `<arg_key>` and DSML): the function is one of the request's and the arguments follow its schema. Kimi's, Gemma's
   and Muse's calls are in their own markup and are opened by the prompt only. The tokens the grammar does not allow are taken out of
   each step's row of logits (llguidance), so the reply is valid or ends with `finish_reason` `length`. A schema or grammar that cannot
-  be compiled, and two forms at once, are 400 in words. A request with none is sampled as before. `guided_whitespace_pattern` is refused.
+  be compiled, and two forms at once, are 400 in words; the last 32 grammars asked for are kept compiled, a failed one with its reason, so the same one asked
+  for again is not compiled again (`glyd_grammar_compiles_total`, `glyd_grammar_cache_hits_total` in `/metrics`). Where the model thinks first, the grammar
+  waits for its thinking to close (A grammar after the thinking, below). A request with none is sampled as before. `guided_whitespace_pattern` is refused.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
   (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `GLYD_ENGINE_BATCH_PREFILL=0` makes every reply the one the same
   request alone gets: prompts run one a pass, and a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
@@ -443,8 +446,8 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
   its own, as each of these does; a model with no reasoning marks, or with marks its tokenizer writes in ordinary pieces, takes the field and ignores it.
 - A budget of 0 is no thinking: the template is given `enable_thinking: false` where the request's own `chat_template_kwargs` do not name it, and a thinking the
   prompt or the model opens all the same is closed at once.
-- A reply held to a grammar, or begun by a forced tool call, has its thinking closed in the prompt (above), so there is none to bound; a grammar that waits for the
-  thinking to close will start at the forced close as at any other.
+- A reply begun by a forced tool call has its thinking closed in the prompt (above), so there is none to bound. A reply held to a grammar that waits for the
+  thinking (A grammar after the thinking, below) has its grammar start at the forced close as at any other: the budget bounds the wait.
 - A request with a budget has each step's token chosen on the host before its next step is launched, since the mark may take a sample's place: no step is launched
   ahead of it, and a model with a draft model takes plain steps for it. A request with none runs as before, token for token.
 - The usage of a chat on a model whose thinking the server follows has `completion_tokens_details.reasoning_tokens`: the reply's tokens of thinking, from the
@@ -452,6 +455,21 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
 - The tests: `a_thinking_past_its_budget_is_closed_and_the_answer_follows` and `the_thinking_is_followed_token_by_token` (the scheduler),
   `a_budget_bounds_the_thinking_through_the_api` and `every_family_with_reasoning_is_held_to_its_budget` (the server, on a made-up model with a character-level
   tokenizer and each family's own chat template and marks). No family has been checked on a GPU with its real tokenizer yet.
+
+### A grammar after the thinking
+
+A reply held to a grammar of its own (`response_format`, `structured_outputs`, the `guided_*` fields) on a model that thinks first is let think: no mask is put on
+its rows while it thinks, and the grammar holds from the token after the family's closing mark (`</think>`; Gemma 4's `<channel|>` where the prompt leaves its
+thought channel open). The reply has the thinking in `reasoning_content` and an answer that the grammar holds.
+
+- This is where the thinking is not turned off (`enable_thinking`, `reasoning_effort: "none"`, a budget of 0, `--no-think`) and the prompt opens it: the
+  template's default, or a request that turns thinking on where the template leaves it to the model (Qwen3's: the prompt then opens it as the model would).
+  Elsewhere the grammar starts at once, as before: thinking off, a family with no reasoning marks, a prompt that does not open the thinking (Gemma 4's and Muse's,
+  whose models open it), and Kimi-K3, whose answer opens a channel of its own after the thinking.
+- A forced tool call keeps its thinking closed in the prompt, as before.
+- A thinking budget (The thinking's budget, above) bounds the wait: the closing mark the budget puts in the reply starts the grammar as the model's own does.
+- The tests: `a_grammar_waits_for_the_thinking_to_close` (each family with reasoning, on a made-up model with a character-level tokenizer and the family's own chat
+  template) and `a_grammar_that_fails_to_compile_is_refused_again_without_a_compile`. No family has been checked on a GPU with its real tokenizer yet.
 
 ### A prompt longer than the context
 

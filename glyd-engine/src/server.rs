@@ -1308,8 +1308,11 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
             prefix = p;
         }
     }
-    // (a reply held to a grammar of its own, not a forced call's: it begins at once, so the thinking is closed)
+    // (a reply held to a grammar of its own, not a forced call's: where the model thinks first (its thinking not turned off, a family whose marks the server
+    // follows) the grammar waits for the thinking to close (#568, `sampler::Gate`); else it begins at once, and the thinking is closed)
     let grammar_reply = r.params.constraint.is_some() && api.tools.as_ref().map_or(true, |t| t.choice == ToolChoice::None || t.choice == ToolChoice::Auto);
+    // (not Kimi-K3's, whose answer opens a channel of its own after the thinking, which the grammar would not let it write)
+    let mut wait = grammar_reply && r.thinking != Some(false) && thinking_marks(sh).is_some() && !c.is_xtml();
     if let Some(rule) = json_rule(v) {
         if api.tools.is_some() {
             return err("response_format with tools is not supported yet: send one or the other");
@@ -1327,17 +1330,37 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
             prefix = "{".to_string();
         }
     }
-    if grammar_reply || (!prefix.is_empty() && xtml_call.is_none() && api.tools.is_none()) {
+    let close_thinking = |o: &mut crate::chat::Options| {
         if c.mentions("enable_thinking") {
             o.kwargs.retain(|(k, _)| k != "enable_thinking");
             o.kwargs.push(("enable_thinking".to_string(), Value::Bool(false)));
         }
+    };
+    if (grammar_reply && !wait) || (!prefix.is_empty() && xtml_call.is_none() && api.tools.is_none()) {
+        close_thinking(&mut o);
     }
+    let kept = wait.then(|| messages.clone());
     let mut text = c.render_json(&Value::Array(messages), &o)?;
     let mut in_thinking = text.trim_end().ends_with("<think>");
+    if let Some(messages) = kept {
+        use crate::reader::ReaderKind;
+        let left_open = matches!(ReaderKind::of(c, &text), Some(ReaderKind::Kimi { in_think: true } | ReaderKind::Gemma { in_think: true }));
+        if !in_thinking && !left_open {
+            // (a template that does not open the thinking: where the request turns it on, the prompt opens it as the model would; else the grammar begins at once)
+            if r.thinking == Some(true) && crate::reader::reasoning_marks(c).is_some_and(|m| m.0 == "<think>") {
+                text.push_str("<think>\n");
+                in_thinking = true;
+            } else {
+                close_thinking(&mut o);
+                text = c.render_json(&Value::Array(messages), &o)?;
+                in_thinking = text.trim_end().ends_with("<think>");
+                wait = false;
+            }
+        }
+    }
     // (a reply that must begin with a call or a JSON object, where the template has no switch for the thinking and opens it, as GLM-5.3-Flash's: closed
     // empty, as the template writes a turn without reasoning)
-    if in_thinking && (!prefix.is_empty() || grammar_reply) && xtml_call.is_none() {
+    if in_thinking && (!prefix.is_empty() || (grammar_reply && !wait)) && xtml_call.is_none() {
         text.push_str("</think>");
         in_thinking = false;
     }
@@ -1369,10 +1392,11 @@ fn thinking_marks(sh: &Shared) -> Option<&(Vec<u32>, Vec<u32>)> {
 }
 
 /// What the scheduler follows of a chat reply's thinking (`sched::Thinking`): the marks' tokens, whether the prompt ends inside the thinking, the request's budget, and
-/// a count of its own for the request's usage. None: a plain completion, a model with no marks to follow, or a reply held to a grammar or begun by a forced call
-/// (its thinking is closed in the prompt, and the reply is the answer from its first token).
+/// a count of its own for the request's usage. None: a plain completion, a model with no marks to follow, or a reply begun by a forced call or held to a grammar
+/// from its first token (its thinking is closed in the prompt, and the reply is the answer from its first token). A reply held to a grammar that waits for the
+/// thinking to close begins inside it: its grammar starts at the closing mark (`sampler::Gate`), which a budget puts where the thinking runs past it.
 fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request) -> Option<Thinking> {
-    if !chat || r.params.constraint.is_some() || !pr.prefix.is_empty() {
+    if !chat || !pr.prefix.is_empty() {
         return None;
     }
     let (open, close) = thinking_marks(sh)?;
@@ -1380,6 +1404,9 @@ fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request) -> Option<Thin
     use crate::reader::ReaderKind;
     let left_open = matches!(ReaderKind::of(sh.chat.as_ref()?, &pr.text), Some(ReaderKind::Kimi { in_think: true } | ReaderKind::Gemma { in_think: true }));
     let inside = pr.in_thinking || left_open;
+    if r.params.constraint.is_some() && !inside {
+        return None;
+    }
     Some(Thinking { open: open.clone(), close: close.clone(), inside, budget: r.thinking_budget, count: Arc::default() })
 }
 
@@ -7398,6 +7425,92 @@ pub(crate) mod tests {
                 "{name}: the default budget changes replies"
             );
         }
+    }
+
+    /// #568: the JSON schema of the grammar tests below, and the answer the made-up model writes once its thinking is closed, which the schema holds.
+    #[cfg(feature = "dev")]
+    const SCHEMA: &str = r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}"#;
+    #[cfg(feature = "dev")]
+    const ANSWER: &str = r#"{"a":1}"#;
+
+    /// #568: for each family with reasoning, a reply held to a JSON schema with thinking on. Where the family's answer follows its closing mark (the think-tag
+    /// families: Qwen3, Qwen3.5, Qwen3.8, Nemotron 3, GLM-5.3, DeepSeek-V4) the prompt opens the thinking (Qwen3's template does not: the prompt opens it as the
+    /// model would), the model thinks with no mask, and the grammar holds from the token after the mark: the reply has the thinking and an answer valid against the
+    /// schema, whole and streamed; a budget bounds the wait, as it bounds any thinking. With thinking off the prompt is today's, the thinking closed in it. Kimi-K3,
+    /// whose answer opens a channel of its own, and Gemma 4 and Muse, whose prompt does not open the thinking, keep today's prompt with thinking on too.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_grammar_waits_for_the_thinking_to_close() {
+        let tags = |name: &'static str, template: String| (name, template, Vec::<&str>::new(), format!("{THOUGHT}</think>never said"), "</think>");
+        for (name, template, marks, reply, close) in [
+            tags("qwen3", qwen3_template()),
+            tags("qwen35", qwen35_template().to_string()),
+            tags("qwen38", include_str!("../tests/fixtures/chat_qwen38_tools.jinja").to_string()),
+            tags("nemotron3", include_str!("../tests/fixtures/chat_nemotron3_tools.jinja").to_string()),
+            tags("glm53", include_str!("../tests/fixtures/chat_glm53_tools.jinja").to_string()),
+            tags("dsv4", crate::chat::DSV4_CHAT.to_string()),
+        ] {
+            let addr = serve_family_ending(&format!("gate-{name}"), &template, &marks, &reply, (close, ANSWER));
+            let body = |extra: &str| {
+                format!(
+                    r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":200,"temperature":0,"response_format":{{"type":"json_schema","json_schema":{{"name":"r","schema":{SCHEMA}}}}}{extra}}}"#
+                )
+            };
+            let on = r#","chat_template_kwargs":{"enable_thinking":true}"#;
+            let said = |d: &Value| {
+                let m = at(d, &["choices", "0", "message"]);
+                (
+                    m.get("reasoning_content").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+                    m.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
+                )
+            };
+            assert_eq!(said(&post_k(addr, "/v1/chat/completions", &body(on))), (THOUGHT.to_string(), ANSWER.to_string()), "{name}");
+            let (st, stream) = ask_k(addr, "/v1/chat/completions", &body(&format!(r#"{on},"stream":true"#)));
+            let (think, content, ..) = put_together(&stream);
+            assert_eq!((st, think.trim(), content.as_str()), (200, THOUGHT, ANSWER), "{name}: {stream}");
+            assert_eq!(
+                said(&post_k(addr, "/v1/chat/completions", &body(&format!(r#"{on},"thinking_token_budget":10"#)))),
+                (THOUGHT[..10].to_string(), ANSWER.to_string()),
+                "{name}"
+            );
+            // thinking off: the thinking closed in the prompt, as before
+            let prompt = |extra: &str| at(&post_k(addr, "/apply-template", &body(extra)), &["prompt"]).as_str().unwrap().to_string();
+            let off = prompt(r#","chat_template_kwargs":{"enable_thinking":false}"#);
+            assert!(prompt(on).trim_end().ends_with("<think>") && !off.trim_end().ends_with("<think>"), "{name}: {off}");
+        }
+        // the families that keep today's prompt: the same with thinking on as off
+        for (name, template, marks) in [
+            ("kimi", crate::chat::KIMI_CHAT.to_string(), vec!["<|open|>", "<|sep|>", "<|close|>", "<|end_of_msg|>"]),
+            ("gemma4", gemma_template().to_string(), vec!["<|channel>", "<channel|>"]),
+            ("muse", muse_template().to_string(), vec!["<|message|>", "<|eom|>", "<|eot|>", "<|start|>"]),
+        ] {
+            let addr = serve_family_ending(&format!("gate-{name}"), &template, &marks, "x", ("</think>", ANSWER));
+            let prompt = |on: bool| {
+                let body = format!(
+                    r#"{{"messages":[{{"role":"user","content":"hi"}}],"chat_template_kwargs":{{"enable_thinking":{on}}},"response_format":{{"type":"json_schema","json_schema":{{"name":"r","schema":{SCHEMA}}}}}}}"#
+                );
+                at(&post_k(addr, "/apply-template", &body), &["prompt"]).as_str().unwrap().to_string()
+            };
+            assert_eq!(prompt(true), prompt(false), "{name}");
+        }
+    }
+
+    /// `serve_family` on a model that also ends at the tokenizer's end token (`<|im_end|>`, which a grammar that is whole lets alone be chosen).
+    #[cfg(feature = "dev")]
+    fn serve_family_ending(tag: &str, template: &str, marks: &[&str], reply: &str, (close, answer): (&str, &str)) -> std::net::SocketAddr {
+        let dir = std::env::temp_dir().join(format!("glyd-tokens-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::logits::write_serving_files_with(&dir, template, marks).unwrap();
+        let (tok, chat) = (Tok::load(&dir).unwrap(), Chat::load(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut f = Fake::new(64, 32);
+        f.script = Some(tok.encode_with(reply, false).unwrap());
+        f.answer = Some((*tok.encode_with(close, false).unwrap().last().unwrap(), tok.encode_with(answer, false).unwrap()));
+        f.eos = vec![0, tok.encode_with("<|im_end|>", false).unwrap()[0] as i64];
+        let rt = crate::runtime::context::Context::new();
+        let (_, info) = described(None, 1.0, f.window(), "linnet");
+        assert!(rt.info.set(info).is_ok());
+        serve_step_as(f, 2, tok, chat, Operator::default(), Some("k"), rt)
     }
 
     /// #570: a family with no reasoning marks takes the field and ignores it: the reply is the one a request without it gets, and its usage says nothing of a
