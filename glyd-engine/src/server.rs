@@ -2954,7 +2954,7 @@ pub fn listen_in(
     let _ = rt.figures.model.set(name.to_string());
     let key = Arc::new(key.map(|k| key_digest(&k)));
     let name = Arc::new(name.to_string());
-    // (the connections are the front end's: tasks of its own runtime, with no cap on how many; what answers a request runs on threads, as before)
+    // (the connections are the front end's: tasks of its own runtime, up to frontend::MAX_OPEN at once; what answers a request runs on threads, as before)
     let bound = frontend::serve(addr, move |port| Ctx { name, window, key, local_only, port, tx, loading, life, times: Times::default(), rt })
         .map_err(|e| Error(format!("{addr}: {e}")))?;
     Ok(bound)
@@ -3800,7 +3800,8 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("max_body_bytes", num(MAX_BODY)),
             ("max_header_bytes", num(MAX_HEAD)),
             ("max_headers", num(MAX_HEADERS)),
-            ("max_connections", Value::Null), // (no cap: the connections are the front end's tasks)
+            // (the front end's tasks, up to its cap)
+            ("max_connections", num(frontend::MAX_OPEN)),
             ("read_timeout_seconds", num(30)),
         ]),
     ));
@@ -5372,7 +5373,7 @@ pub(crate) mod tests {
         idle
     }
 
-    /// There is no cap on connections: a thousand that send nothing are held (a task each, and no thread), the server answers a request from another meanwhile, and a connection that sends
+    /// Connections are held far past the 64 of the server this replaces (`frontend::MAX_OPEN`): a thousand that send nothing are held (a task each, and no thread), the server answers a request from another meanwhile, and a connection that sends
     /// nothing is let go by its time. The two are two servers, and neither stands on how fast the machine runs the test: the first gives its connections a time far above the test's steps
     /// (it ends them by dropping them), the second a short one, and the test ends only when each of its hundred has been let go.
     #[test]
@@ -5410,7 +5411,7 @@ pub(crate) mod tests {
 
     /// R11's load test: a thousand streaming connections at once, on a scheduler over a CPU fake model, and every one of them is answered 200 with its events and its `[DONE]`, none refused, none
     /// cut. Every client has sent its request before any is read: all of them are in flight together (the scheduler runs eight at a time; the rest wait in its queue, and their connections are
-    /// held by the front end as tasks, with no cap on how many). The clients are eight threads that poll their connections, not a thread each: where a system gives a process few threads (a Mac
+    /// held by the front end as tasks, up to its 50,000). The clients are eight threads that poll their connections, not a thread each: where a system gives a process few threads (a Mac
     /// runner's), the thousand handlers of the replies are threads enough.
     #[test]
     fn a_thousand_streaming_connections_all_end_without_an_error() {
