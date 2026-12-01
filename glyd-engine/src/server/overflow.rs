@@ -201,13 +201,14 @@ pub(super) fn drive_shifting(
     h: Handle,
     mut c: Choice,
     tok: &Tok,
-    whole: bool,
+    pace: Pace,
     out: Sender<Out>,
     again: Again,
     remote: Remote,
     (shifted, ran): (&std::sync::atomic::AtomicUsize, &std::sync::atomic::AtomicUsize),
 ) {
     let (mut h, mut all, mut made) = (h, again.ids.clone(), 0usize);
+    let mut held = Held::new(pace.every);
     // (a sequence started for a shift: its prompt's length, until its first event says what the cache held of it)
     let mut read_again: Option<usize> = None;
     loop {
@@ -234,8 +235,10 @@ pub(super) fn drive_shifting(
                 made += 1;
                 match c.token(tok, t) {
                     Ok(d) => {
-                        if !d.is_empty() && out.send(Out::Delta(0, d)).is_err() {
-                            return settle(&h);
+                        for d in held.token(d) {
+                            if out.send(Out::Delta(0, d)).is_err() {
+                                return settle(&h);
+                            }
                         }
                         if c.stopped() {
                             h.abort.store(true, Ordering::Relaxed);
@@ -283,7 +286,13 @@ pub(super) fn drive_shifting(
             Ok(None) => continue,
             Ok(Some(f)) => {
                 let _ = match c.end(tok, f) {
-                    Ok((last, done)) => out.send(Out::Done { i: 0, last, done, thinking: whole.then(|| c.reasoning.clone()) }),
+                    Ok((last, done)) => {
+                        let (before, last) = held.end(last);
+                        if let Some(d) = before {
+                            let _ = out.send(Out::Delta(0, d));
+                        }
+                        out.send(Out::Done { i: 0, last, done, thinking: pace.whole.then(|| c.reasoning.clone()) })
+                    }
                     Err(e) => out.send(Out::Failed(e.to_string(), false)),
                 };
             }

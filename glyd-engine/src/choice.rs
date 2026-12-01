@@ -70,6 +70,34 @@ impl Delta {
     fn has_text(&self) -> bool {
         !self.reasoning.is_empty() || !self.content.is_empty() || !self.calls.is_empty()
     }
+
+    /// The parts the delta has, in the order a reply writes them (its thinking 0, its answer 1, its calls 2): the first and the last of them; None where it has none.
+    fn parts(&self) -> Option<(u8, u8)> {
+        let has = [!self.reasoning.is_empty(), !self.content.is_empty(), !self.calls.is_empty()];
+        let first = has.iter().position(|&h| h)? as u8;
+        Some((first, has.iter().rposition(|&h| h)? as u8))
+    }
+
+    /// `d` added after this delta, where one delta can say both in their order (this one's last part comes no later than `d`'s first: a writer sends a delta's
+    /// thinking, then its answer, then its calls): the text joined, the calls and the log-probabilities appended, a call's arguments that go on from this
+    /// delta's last call joined to them. `d` back, and nothing changed, where it cannot.
+    pub fn join(&mut self, d: Delta) -> std::result::Result<(), Delta> {
+        if let (Some((_, last)), Some((first, _))) = (self.parts(), d.parts()) {
+            if last > first {
+                return Err(d);
+            }
+        }
+        self.reasoning.push_str(&d.reasoning);
+        self.content.push_str(&d.content);
+        for c in d.calls {
+            match (self.calls.last_mut(), c) {
+                (Some(ToolEv::Args { index, args }), ToolEv::Args { index: i, args: more }) if *index == i => args.push_str(&more),
+                (_, c) => self.calls.push(c),
+            }
+        }
+        self.lps.extend(d.lps);
+        Ok(())
+    }
 }
 
 /// How a choice ended: vLLM's finish reason, and the tokens it made (the end-of-sequence token is counted: vLLM counts it). Of a reply that is not streamed, the tool calls read from its answer and the answer's text

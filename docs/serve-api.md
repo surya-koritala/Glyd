@@ -388,7 +388,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `bf16`, or `12-bit` where the engine holds them in the lossless 12-bit pages (`GLYD_KV=lossless`, where the plan took them: the plan's `kv_format`). The `costs` profile below counts the keys and values in bf16, its formula, whichever pages are loaded.
 - `fields`: `read` are the request fields this server reads (some values of some are refused, below), `no_effect` change
   nothing here, `refused` are refused when set to anything but null or the value that means "not asked" (false, 0, []). The record's lists had 38, 12 and 38
-  names; this tree's have 70, 12 and 25 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
+  names; this tree's have 75, 12 and 23 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
 - Times are Unix seconds, to the millisecond.
 - `memory.devices` (not in the record above, added after it): the engine's buffers by GPU, one entry a CUDA context the engine opened or held a buffer
   in (`gpu`, `engine_bytes`, `peak_bytes`, `peak_at`); `engine_bytes` and `peak_bytes` above are every GPU's together.
@@ -797,6 +797,10 @@ data: [DONE]
   body ends.
 - While a request waits for its turn or its prompt is read for more than a second, the stream's headers go out and an SSE
   comment (`: waiting`) comes each second.
+- `stream_interval: N` (vLLM's field, 1 or more; chat and completions) sends a delta every N tokens instead of every token: the first token's at once, then
+  one for each N tokens, and what is left with the last chunk. The text is the same; a delta's thinking, answer and calls stay in their order (where a token
+  would put them out of it, what is held goes first). Below 1 is refused (`stream_interval must be at least 1, got 0.`); a reply that is not streamed does
+  not read it. The Anthropic, Responses and Ollama streams send a delta every token.
 - An error after the stream began: `data: {"error":{"message":"...","type":"server_error"}}`, then `data: [DONE]`.
 
 ### How far the prompt is read

@@ -572,12 +572,12 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
         (prompt_tokens + ran.load(Ordering::Relaxed), super::overflow::Truncated::field(Some(t)))
     };
     std::thread::scope(|sc| {
-        let (tok, whole) = (&sh.tok, !api.stream);
+        let (tok, pace) = (&sh.tok, api.pace());
         let counts = (&shifted, &ran);
         let remote = Remote { tx: tx.clone(), window };
         sc.spawn(move || match again {
-            Some(a) => super::overflow::drive_shifting(h, Choice::new(cfg), tok, whole, out_tx, a, remote, counts),
-            None => drive(0, h, Choice::new(cfg), tok, whole, out_tx, None),
+            Some(a) => super::overflow::drive_shifting(h, Choice::new(cfg), tok, pace, out_tx, a, remote, counts),
+            None => drive(0, h, Choice::new(cfg), tok, pace, out_tx, None),
         });
         let (mut first, mut started) = (None, false);
         loop {

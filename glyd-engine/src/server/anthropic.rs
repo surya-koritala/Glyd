@@ -354,8 +354,8 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let cut = super::overflow::Truncated::field(truncated);
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Out>();
     std::thread::scope(|sc| {
-        let tok = &sh.tok;
-        sc.spawn(move || drive(0, h, Choice::new(cfg), tok, !api.stream, out_tx, None));
+        let (tok, pace) = (&sh.tok, api.pace());
+        sc.spawn(move || drive(0, h, Choice::new(cfg), tok, pace, out_tx, None));
         if api.stream {
             let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{cors}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
             let mut ok = s.write_all(head.as_bytes()).is_ok()

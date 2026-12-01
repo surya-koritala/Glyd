@@ -943,7 +943,6 @@ const NOT_DONE: &[(&str, &str)] = &[
     ("ec_transfer_params", "null"),
     ("vllm_xargs", "null"),
     ("repetition_detection", "null"),
-    ("stream_interval", "null"),
     ("priority", "0"),
     ("chat_template", "null"),
     ("media_io_kwargs", "null"),
@@ -1167,6 +1166,16 @@ struct Api {
     /// The log-probabilities of the prompt's own tokens, with this many likeliest at each place (vLLM's `prompt_logprobs`; a plain completion's `echo` with
     /// `logprobs` asks for them too, with as many as its `logprobs`): its prompt is then read whole, a token a step (`sched::Seq::scoring`, #576).
     prompt_logprobs: Option<usize>,
+    /// A streamed reply's deltas are sent every this many tokens (vLLM's `stream_interval`: the first token's at once, then each so many, and the end; `Held`); 1
+    /// where the request does not say, or does not stream.
+    stream_interval: usize,
+}
+
+impl Api {
+    /// How the request's choices hand their replies on (`drive`).
+    fn pace(&self) -> Pace {
+        Pace { whole: !self.stream, every: self.stream_interval }
+    }
 }
 
 /// Every log-probability answer names its tokens `token_id:N`, where a request does not say otherwise (`--return-tokens-as-token-ids`, vLLM's server flag): a
@@ -1435,7 +1444,14 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
             if echo && v.get("prompt_logprobs").is_none() { "logprobs with echo" } else { "prompt_logprobs" }
         ));
     }
+    // (vLLM's: the tokens a streamed chunk holds; a reply that is not streamed does not read it)
+    let stream_interval = match int_field(v, "stream_interval")? {
+        None => 1,
+        Some(n) if n >= 1 => n as usize,
+        Some(n) => return Err(format!("stream_interval must be at least 1, got {n}.")),
+    };
     Ok(Api {
+        stream_interval: if stream { stream_interval } else { 1 },
         stream,
         include_usage: options.and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false),
         n: n as usize,
@@ -1784,9 +1800,67 @@ fn settle(h: &Handle) {
     }
 }
 
+/// How a choice's thread hands its reply on (`drive`): `whole` where it is not streamed (its thinking comes with its end), and every how many tokens a streamed
+/// reply's delta is sent (vLLM's `stream_interval`: `Held`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pace {
+    pub whole: bool,
+    pub every: usize,
+}
+
+/// The deltas of a reply held back to be sent every `every` tokens, as vLLM's `stream_interval` sends them: the first token's at once, then one for each `every`
+/// tokens, and what is left with the end. A delta that cannot be one with the one held (`Delta::join`: it would put the reply's parts out of order) sends that one
+/// first. With `every` 1, each token's delta goes as it comes.
+pub(crate) struct Held {
+    every: usize,
+    held: Option<Delta>,
+    since: usize,
+    first: bool,
+}
+
+impl Held {
+    pub(crate) fn new(every: usize) -> Held {
+        Held { every: every.max(1), held: None, since: 0, first: true }
+    }
+
+    fn hold(&mut self, d: Delta, now: &mut Vec<Delta>) {
+        match self.held.take() {
+            None => self.held = Some(d),
+            Some(mut h) => match h.join(d) {
+                Ok(()) => self.held = Some(h),
+                Err(d) => {
+                    now.push(h);
+                    self.held = Some(d);
+                }
+            },
+        }
+    }
+
+    /// A token's delta: the deltas to send now (none that is empty).
+    pub(crate) fn token(&mut self, d: Delta) -> Vec<Delta> {
+        let mut now = Vec::new();
+        self.since += 1;
+        self.hold(d, &mut now);
+        if self.first || self.since >= self.every {
+            (self.first, self.since) = (false, 0);
+            now.extend(self.held.take());
+        }
+        now.retain(|d| !d.is_empty());
+        now
+    }
+
+    /// The end's delta with what is held before it: a delta to send first where the two cannot be one, and the last.
+    pub(crate) fn end(&mut self, last: Delta) -> (Option<Delta>, Delta) {
+        let mut now = Vec::new();
+        self.hold(last, &mut now);
+        (now.pop().filter(|d| !d.is_empty()), self.held.take().unwrap_or_default())
+    }
+}
+
 /// A choice's thread: the events of its sequence become text and log-probabilities for the request's thread. `first` is told when the first event has come (the others of the request wait for it: the prompt's blocks
 /// are then in the cache for them to find). It returns when the engine has let the sequence go: a choice that ends before the engine ends it (a stop string, its request gone) waits for that (`settle`).
-fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, whole: bool, out: Sender<Out>, mut first: Option<Sender<()>>) {
+fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<Out>, mut first: Option<Sender<()>>) {
+    let mut held = Held::new(pace.every);
     loop {
         let ev = h.events.recv();
         // (how far the prompt is: passed on, and not the first event the others wait for, which comes once the prompt has run)
@@ -1812,8 +1886,10 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, whole: bool, out: Sender
             Ok(Ev::Progress(_)) => Ok(None),
             Ok(Ev::Token(t)) => match c.token(tok, t) {
                 Ok(d) => {
-                    if !d.is_empty() && out.send(Out::Delta(i, d)).is_err() {
-                        return settle(&h);
+                    for d in held.token(d) {
+                        if out.send(Out::Delta(i, d)).is_err() {
+                            return settle(&h);
+                        }
                     }
                     if c.stopped() {
                         h.abort.store(true, Ordering::Relaxed);
@@ -1832,7 +1908,13 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, whole: bool, out: Sender
             Ok(None) => continue,
             Ok(Some(f)) => {
                 let _ = match c.end(tok, f) {
-                    Ok((last, done)) => out.send(Out::Done { i, last, done, thinking: whole.then(|| c.reasoning.clone()) }),
+                    Ok((last, done)) => {
+                        let (before, last) = held.end(last);
+                        if let Some(d) = before {
+                            let _ = out.send(Out::Delta(i, d));
+                        }
+                        out.send(Out::Done { i, last, done, thinking: pace.whole.then(|| c.reasoning.clone()) })
+                    }
                     Err(e) => out.send(Out::Failed(e.to_string(), false)),
                 };
             }
@@ -2198,9 +2280,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     found.push(h.cached.clone());
                 }
                 track_seq(&sh.rt, &ident, &h.abort);
-                let (c, o, whole) = (Choice::new(cfg.clone()), out_tx.clone(), !api.stream);
+                let (c, o, pace) = (Choice::new(cfg.clone()), out_tx.clone(), api.pace());
                 let announce = (i == 0 && api.n > 1).then(|| first_tx.clone());
-                sc.spawn(move || drive(idx, h, c, tok, whole, o, announce));
+                sc.spawn(move || drive(idx, h, c, tok, pace, o, announce));
                 if i == 0 && api.n > 1 {
                     // (the others begin as this one does: they wait until its prompt has run and its blocks are in the cache)
                     let _ = first_rx.recv();
@@ -2468,6 +2550,7 @@ const DONE: &[&str] = &[
     "stop",
     "stream",
     "stream_options",
+    "stream_interval",
     "temperature",
     "top_p",
     "tools",
@@ -4161,6 +4244,28 @@ pub(crate) mod tests {
             Ok(i) => &v.as_array().unwrap_or_else(|| panic!("no list at {k} in {v:?}"))[i],
             Err(_) => v.get(k).unwrap_or_else(|| panic!("no {k} in {v:?}")),
         })
+    }
+
+    /// vLLM's `stream_interval`: a streamed reply's deltas every N tokens (the first token's at once, then each N, the rest with the end), the text the same as a
+    /// token a chunk; a delta that would put the reply's parts out of order sends what is held first; below 1 is refused in vLLM's words.
+    #[test]
+    fn a_stream_interval_sends_a_delta_every_n_tokens() {
+        let d = |r: &str, c: &str| Delta { reasoning: r.to_string(), content: c.to_string(), ..Delta::default() };
+        let mut h = Held::new(4);
+        assert_eq!(h.token(d("a", "")), vec![d("a", "")]);
+        assert!(h.token(d("b", "")).is_empty() && h.token(d("", "x")).is_empty());
+        assert_eq!(h.token(d("c", "")), vec![d("b", "x")], "thinking after an answer: the answer goes first");
+        assert_eq!(h.end(d("", "y")), (None, d("c", "y")));
+        let addr = serve_fake(Fake::new(64, 32), None, 2);
+        let ask = |extra: &str| call(addr, "/v1/completions", &format!(r#"{{"prompt":"hi","max_tokens":10,"temperature":0,"stream":true{extra}}}"#));
+        let texts = |body: &str| -> Vec<String> {
+            events(body).iter().filter_map(|e| e.get("choices")?.as_array()?.first()?.get("text")?.as_str().map(str::to_string)).filter(|t| !t.is_empty()).collect()
+        };
+        let one = texts(&ask("").1);
+        assert_eq!(one.len(), 10, "{one:?}");
+        assert_eq!(texts(&ask(r#","stream_interval":3"#).1), vec![one[0].clone(), one[1..4].concat(), one[4..7].concat(), one[7..].concat()]);
+        let (st, body) = ask(r#","stream_interval":0"#);
+        assert!(st == 400 && body.contains("stream_interval must be at least 1, got 0."), "{body}");
     }
 
     /// Log-probabilities as vLLM gives them (`raw_logprobs`): of the model's own row, whatever the draw; a chat's list per token with the likeliest tokens, a plain completion's in the legacy form; the same streamed and not; the end-of-sequence
