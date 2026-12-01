@@ -517,6 +517,14 @@ pub mod part {
         ("shared_router", "mlp.shared_expert_gate.weight"),
     ];
 
+    // ---- Intern-S2-Mobius: the Qwen3.5 layout's layers, each with its own gated shared expert (`QWEN_MOE_STACKED`'s norm and `shared_*` roles), and
+    // the routers and routed experts in banks beside the layers (`meta_mlp.{b}`), stacked
+    /// A bank's router and experts, under the bank's path.
+    pub const S2_BANK: Roles = &[("router", "gate.weight"), ("experts_gate_up", "experts.gate_up_proj"), ("experts_down", "experts.down_proj")];
+    /// A layer's two scales a channel, where the config has them (`layer_scale`): the attention's output's and the feed-forward's.
+    pub const S2_ATTN_SCALE: Roles = &[("norm_out", "attn_layer_scale")];
+    pub const S2_FFN_SCALE: Roles = &[("norm_out", "ffn_layer_scale")];
+
     // ---- Qwen3.8-Flash-Next (Ibis): the gated residuals around each block, the indexer, the experts stacked, the n-gram embedding
     pub const QX_GR_ATTN: Roles = &[
         ("norm_in", "attn_hyper_connection.hc_norm.weight"),

@@ -8330,6 +8330,42 @@ mod tests {
         }
     }
 
+    /// Intern-S2-Mobius as released, by its recorded header: bf16 but its head (fp32), its routers and routed experts in four banks of 2,560 beside its 40
+    /// layers, its vision tower and its draft layer left by name. 73.0 GB of files (0.9 GB of them the tower, 1.7 GB the draft layer), 69.3 GB of bf16 in
+    /// the text model, each bank counted once. No loader runs a bank: `fit` plans no level of it on any machine, each refused by the bank's name (a plan
+    /// from the files' table would count the banks as no layer's).
+    #[test]
+    fn an_interns2_mobius_release_is_sized_and_refused_by_its_bank() {
+        use crate::sizes::Part;
+        let name = "Intern-S2-Mobius";
+        let (text, table) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, "s").unwrap(), crate::support::Family::Qwen35);
+        let parts = table.by_part(40);
+        let d = crate::runtime::describe::describe_config(&mc(&text)).unwrap();
+        assert_eq!((table.total_bytes(), parts[&Part::Vision], parts[&Part::Mtp]), (72_958_512_864, 893_142_496, 1_689_281_536));
+        assert_eq!((text_bf16(&d), d.mtp_layers), (69_346_387_200, 1));
+        // (a bank's experts once: four banks of 2,560 experts of 2 x 512 x 2,048 and 2,048 x 512 values, 64.4 GB of the 69.3)
+        let banks: u64 =
+            d.shapes.iter().filter(|(n, _)| n.contains(".meta_mlp.") && n.contains(".experts.")).map(|(_, s)| s.iter().product::<usize>() as u64 * 2).sum();
+        assert_eq!(banks, 4 * 2560 * (1024 * 2048 + 2048 * 512) * 2);
+        let dir = model_dir(&format!("released-{name}"), name, &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        for m in ["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s", "l4"] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", m])).unwrap_or_else(|e| panic!("{m}: {e:?}")).plan;
+            assert_eq!(plan.options.iter().map(|o| o.level).collect::<Vec<_>>(), ["penguin", "kestrel", "linnet", "wren"], "{m}");
+            assert!(plan.chosen.as_ref().is_none_or(|c| c.load.is_none()), "{m}: {plan:?}");
+            for o in &plan.options {
+                assert!(
+                    o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains(crate::runtime::kinds::Moe::BANK_NOT_RUN)),
+                    "{m} {}: {:?}",
+                    o.level,
+                    o.why
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     /// AliceAI as released, by its recorded header: bf16, each layer's 512 experts stacked in two tensors, its draft layer (`mtp.`) left by name. 162.6 GB
     /// of files (3.3 GB of them the draft layer), 159.3 GB of bf16 in the text model. `fit` plans its penguin (the row's one level) on the dynamic route:
     /// on a machine of H100s its 48 layers cut over seven of them, every expert on the GPUs; on one A100 or H100 of 80 GB with 200 GiB of memory, its 48

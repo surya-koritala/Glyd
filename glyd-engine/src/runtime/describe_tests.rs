@@ -6036,6 +6036,160 @@ fn alice_ai_reads_its_config_as_its_reader_does() {
     refused(tiny(serde_json::json!({"zz": 1})), "config key zz is not understood");
 }
 
+/// Intern-S2-Mobius as released (its recorded header): the Qwen3.5 layout, 40 layers of 2,048, three Gated DeltaNet layers (16 key heads and 32
+/// value heads of 128) then a gated full attention (16 query heads over 2 of 256), each with its own gated shared expert of 512; its routers and routed
+/// experts in 4 banks of 2,560 experts of 512, 8 a token by the softmax over the experts, layer l reading bank l mod 4. A bank is named once, in its
+/// first reader's feed-forward block (layers 0 to 3), and the others read that block's (`Moe::experts_from`); no layer scale. The vision tower and the
+/// draft layer are left by name. Every tensor of the checkpoint is read at its shape, or left.
+#[test]
+fn interns2_mobius_describes_its_release() {
+    use super::kinds::{Body, Ffn, Mixer, RouterScore};
+    let h = fixture("headers/Intern-S2-Mobius.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.mtp_layers), (80, false, 2048, 251_392, 1));
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        let l = i / 2;
+        assert!(b.norm_out.is_none(), "block {i}: no layer scale in the release");
+        let has = |r: &str| d.blocks[i].iter().any(|(x, _)| x == r);
+        match &b.body {
+            Body::Mixer(Mixer::Linear(x)) => assert_eq!((l % 4 != 3, x.k_heads, x.v_heads, x.k_dim), (true, 16, 32, 128), "block {i}"),
+            Body::Mixer(Mixer::Attention(a)) => assert_eq!((l % 4, a.heads, a.kv_heads, a.head_dim), (3, 16, 2, 256), "block {i}"),
+            Body::Ffn(Ffn::Moe(m)) => {
+                assert_eq!((m.experts, m.router.top_k, m.router.score, m.router.renorm, m.shared_gate), (2560, 8, RouterScore::Softmax, true, true));
+                // (a bank's first reader names it; a later reader names the block that does: the feed-forward block of layer l mod 4)
+                assert_eq!(m.experts_from, (l >= 4).then_some(2 * (l % 4) + 1), "block {i}");
+                assert_eq!((has("router"), has("experts_gate_up"), has("experts_down")), (l < 4, l < 4, l < 4), "block {i}");
+                assert!(has("shared_gate") && has("shared_up") && has("shared_down") && has("shared_router") && has("norm_in"), "block {i}");
+            }
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    let bank = |r: &str| d.blocks[5].iter().find(|(x, _)| x == r).map(|(_, s)| s.names());
+    assert_eq!(bank("router"), Some(vec!["model.language_model.meta_mlp.2.gate.weight".to_string()]));
+    assert_eq!(bank("experts_gate_up"), Some(vec!["model.language_model.meta_mlp.2.experts.gate_up_proj".to_string()]));
+    assert_eq!(d.shapes.get("model.language_model.meta_mlp.2.experts.down_proj"), Some(&vec![2560, 2048, 512]));
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (each bank's three tensors once: 12 of the names, where 40 layers of their own would name 120)
+    assert_eq!(d.names().iter().filter(|n| n.contains(".meta_mlp.")).count(), 12);
+    // (what the executor has no operation for is the bank, by its name)
+    assert_eq!(crate::dynamic::split::not_run(&d), Some(super::kinds::Moe::BANK_NOT_RUN));
+}
+
+/// Intern-S2-Mobius's banks on the CPU reference, by the Qwen3.8 experts fixture's model (four layers of 8 experts, transformers' logits recorded): its
+/// tensors under the banks' names, each bank's experts stacked. With a bank a layer (`num_blocks` 4) the model is the fixture's and its logits are
+/// transformers'. With two banks, layers 2 and 3 read the router and experts of layers 0 and 1 and keep their own shared experts: the logits are those
+/// of the Qwen3.5 layout's description of the same weights with those tensors under both layers' names, bit for bit, and not the fixture's. A layer
+/// scale of zeros changes nothing (each part's output times one plus it), another one does; and no lowering takes a bank or a layer scale.
+#[test]
+fn interns2_mobius_banks_run_on_the_reference() {
+    use super::kinds::{Body, Ffn, Moe, Norm};
+    let f = Fixture::load("qwen38_moe_model");
+    let toks: Vec<u32> = f.j["token_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let (layers, experts) = (4usize, 8usize);
+    let config = |banks: usize, scale: bool| {
+        let mut c = f.j["config"].clone();
+        c["model_type"] = "interns2_mobius_text".into();
+        c["num_blocks"] = banks.into();
+        if scale {
+            c["layer_scale"] = true.into();
+        }
+        c
+    };
+    // (a bank's tensors of the fixture's layer of its number: the router as it is, each expert's gate and up rows and its down matrix stacked)
+    let stack = |b: &str, parts: &[&str]| -> (Vec<usize>, Vec<f32>) {
+        let mut v = Vec::new();
+        let (mut rows, mut cols) = (0, 0);
+        for e in 0..experts {
+            rows = 0;
+            for p in parts {
+                let (s, t) = f.tensor(&format!("model.layers.{b}.mlp.experts.{e}.{p}.weight"));
+                (rows, cols) = (rows + s[0], s[1]);
+                v.extend(t);
+            }
+        }
+        (vec![experts, rows, cols], v)
+    };
+    let scales = std::cell::Cell::new(0.0f32);
+    let src = |n: &str| -> Option<(Vec<usize>, Vec<f32>)> {
+        if n.ends_with("_layer_scale") {
+            return Some((vec![1, 1, 64], vec![scales.get(); 64]));
+        }
+        match n.strip_prefix("model.meta_mlp.").and_then(|r| r.split_once('.')) {
+            Some((b, "gate.weight")) => Some(f.tensor(&format!("model.layers.{b}.mlp.gate.weight"))),
+            Some((b, "experts.gate_up_proj")) => Some(stack(b, &["gate_proj", "up_proj"])),
+            Some((b, "experts.down_proj")) => Some(stack(b, &["down_proj"])),
+            Some(_) => None,
+            None => f.j["tensors"].get(n).map(|_| f.tensor(n)),
+        }
+    };
+    let run = |cfg: &serde_json::Value| -> (super::describe::Described, Vec<f32>) {
+        let mut d = describe(cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        d.desc.f32_arithmetic();
+        let out = RefModel::load(&d, &src).unwrap_or_else(|e| panic!("{}", e.msg)).forward(&toks, 0).unwrap_or_else(|e| panic!("{}", e.msg)).concat();
+        (d, out)
+    };
+    // (a bank a layer: the fixture's model)
+    let (own, got) = run(&config(layers, false));
+    assert!(own.desc.blocks.iter().all(|b| !matches!(&b.body, Body::Ffn(Ffn::Moe(Moe { experts_from: Some(_), .. })))));
+    assert_close(&got, &f.f32s("output"), MODEL_TOL, "a bank a layer");
+    // (two banks: layers 2 and 3 read blocks 1 and 3's)
+    let (two, banked) = run(&config(2, false));
+    let from: Vec<Option<usize>> =
+        two.desc.blocks.iter().filter_map(|b| if let Body::Ffn(Ffn::Moe(m)) = &b.body { Some(m.experts_from) } else { None }).collect();
+    assert_eq!(from, [None, None, Some(1), Some(3)]);
+    assert_eq!(two.names().len() + 2 * 3, own.names().len());
+    // (the same weights as the Qwen3.5 layout's description reads them: layers 2 and 3's routers and experts those of layers 0 and 1)
+    let again = |n: &str| -> Option<(Vec<usize>, Vec<f32>)> {
+        let m = match n.strip_prefix("model.layers.").and_then(|r| r.split_once('.')) {
+            Some((l, rest)) if (rest.starts_with("mlp.experts.") || rest == "mlp.gate.weight") && l.parse::<usize>().is_ok_and(|l| l >= 2) => {
+                format!("model.layers.{}.{rest}", l.parse::<usize>().unwrap() - 2)
+            }
+            _ => n.to_string(),
+        };
+        f.j["tensors"].get(&m).map(|_| f.tensor(&m))
+    };
+    let mut q = describe(&f.j["config"]).unwrap();
+    q.desc.f32_arithmetic();
+    let want = RefModel::load(&q, &again).unwrap().forward(&toks, 0).unwrap().concat();
+    assert!(banked.len() == want.len() && banked.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "two banks against the same weights a layer");
+    assert!(super::reference::testing::rel(&banked, &f.f32s("output")) > 1e-3, "the banks change the model");
+    // (a token at a time, as a decode step runs it: the same rows)
+    let mut m = RefModel::load(&two, &src).unwrap();
+    let steps: Vec<f32> = toks.iter().enumerate().flat_map(|(t, &tok)| m.forward(&[tok], t as u32).unwrap().concat()).collect();
+    assert_close(&steps, &banked, MODEL_TOL, "two banks, a token at a time");
+    // (the layer scale: a part's output times one plus its weight)
+    let (scaled, zeros) = run(&config(2, true));
+    assert!(scaled.desc.blocks.iter().all(|b| b.norm_out == Some(Norm { kind: super::kinds::NormKind::Identity, ..Norm::rms_plus_one(0.0) })));
+    assert!(zeros.iter().zip(&banked).all(|(a, b)| a.to_bits() == b.to_bits()), "a layer scale of zeros");
+    assert_eq!(scaled.names().len(), two.names().len() + 2 * layers);
+    scales.set(0.25);
+    assert!(super::reference::testing::rel(&run(&config(2, true)).1, &banked) > 1e-3, "a layer scale of a quarter");
+    // (the executor: a bank and a layer scale are refused by their names; a bank a layer with no scale is the layout's own blocks of experts)
+    assert_eq!(crate::dynamic::split::not_run(&two), Some(Moe::BANK_NOT_RUN));
+    assert_eq!(crate::dynamic::split::not_run(&describe(&config(layers, true)).unwrap()), Some(Norm::SCALE_OUT_NOT_RUN));
+    assert_eq!(crate::dynamic::split::not_run(&own), None);
+    // (what the builder does not take, in words)
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(config(0, false), "num_blocks 0");
+    refused(config(5, false), "5 banks of experts for 4 layers");
+    let mut bare = config(2, false);
+    bare["shared_expert_intermediate_size"] = 0.into();
+    refused(bare, "no shared expert");
+    let mut qwen = f.j["config"].clone();
+    qwen["num_blocks"] = 2.into();
+    refused(qwen, "config key num_blocks is not understood");
+}
+
 /// The Apertus 1.5 builder reads its wrapper's config as transformers' classes do, the release's (`swiss-ai/Apertus-v1.5-8B`'s, as published beside its
 /// processor) and a small one: 32 layers of 4,096, 32 query heads over 8 of 128 with normed queries and keys, the llama3 rotary at a base of 4e6 (factor 32
 /// over 8,192), the MLP up, xIELU, down of 21,504 with its four numbers a layer, the embedding of 266,752 rows and the head of the first 131,072; and what

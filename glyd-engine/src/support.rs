@@ -20,6 +20,9 @@ pub enum Family {
     /// GPUs do not hold them), the lossy levels on one GPU or, where one does not hold it, its layers cut into stages over the machine's GPUs by the same rule
     /// (src/plan.rs `sizing::lossy_stages`, each stage its layers' packs on its GPU: src/dynamic/qwen35.rs `stage`), both layouts packed and sized by their
     /// description (src/pack.rs `described`), the experts on the GPUs or, where they do not hold them, in the computer's memory with places of them a stage.
+    /// Intern-S2-Mobius (`interns2_mobius_text`, the text model of `interns2_mobius`) is in this row by its description: the same layers, each with
+    /// its own gated shared expert, and its routers and routed experts in banks beside the layers, each read by several of them. No loader runs a bank
+    /// yet (`kinds::Moe::BANK_NOT_RUN`): `fit`, `run` and `pack` refuse the release by that name.
     Qwen35,
     NemotronH,
     /// Gemma 4 dense (12B, 31B); the 26B-A4B mixture of experts and the E models are refused.
@@ -832,6 +835,18 @@ mod tests {
             assert!(d.desc.blocks.iter().any(|b| matches!(b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(_)))), "{what}");
             assert!(crate::dynamic::split::loader(&d).is_ok(), "{what}");
         }
+        // (Intern-S2-Mobius by its text model's type, in the same row: the layout with its routers and routed experts in banks several layers read,
+        // which the description names once and no loader runs yet: the row's levels are its, and the loader's refusal names the bank)
+        let s2: Value = json::parse(&fixture("headers/Intern-S2-Mobius.json")).unwrap();
+        let text = s2.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "s").unwrap(), Family::Qwen35);
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "internlm/Intern-S2-Mobius", "Intern-S2-Mobius", l).is_ok()));
+        let d = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap();
+        let refusal = crate::dynamic::split::loader(&d).err().map(|e| e.msg);
+        assert_eq!(refusal.as_deref(), Some(crate::runtime::kinds::Moe::BANK_NOT_RUN));
+        // (and a save of a level of the row is refused the same way: the row's packs are its lowered description's)
+        let saved = crate::dynamic::qwen35::saved(&ModelConfig::parse(text).unwrap()).err().map(|e| e.msg);
+        assert_eq!(saved.as_deref(), Some(crate::runtime::kinds::Moe::BANK_NOT_RUN));
     }
 
     /// GLM-5.3 (`glm_moe_dsa`) is a family of its own: penguin on the dynamic route, its layers cut over the GPUs there, opened by the loader of the latent

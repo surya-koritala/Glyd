@@ -372,6 +372,7 @@ mod tests {
             "North-Micro-Vision-Instruct.json",
             "Kolibri-1.json",
             "AliceAI-Foundation-80B-A3B-Base.json",
+            "Intern-S2-Mobius.json",
         ] {
             let (config, table) = record(name);
             let r = inspect(&config, &table).unwrap();

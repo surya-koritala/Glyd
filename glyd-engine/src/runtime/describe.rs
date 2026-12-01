@@ -640,7 +640,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
     let tied_top = c.top.get("tie_word_embeddings").and_then(|v| v.as_bool());
     match mt {
         t if LLAMA.contains(&t) => llama(tc, prefix, mt, tied_top),
-        "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" => qwen35(tc, prefix, mt, tied_top, have),
+        // (Intern-S2-Mobius's text model: the same layout, its routed experts in banks beside the layers)
+        "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" | "interns2_mobius_text" => qwen35(tc, prefix, mt, tied_top, have),
         "qwen4_exp_text" => qwen4x(tc, prefix, mt, tied_top).and_then(|d| with_tower(d, c)),
         "alice_ai" => alice_ai(tc, prefix, mt, tied_top),
         "gemma4_text" | "gemma4_unified_text" => gemma4(tc, prefix, mt, tied_top),
@@ -3211,6 +3212,25 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
     k.expect("mlp_only_layers", &Value::Array(Vec::new()))?;
     let mtp_layers = k.opt_usize("mtp_num_hidden_layers")?.unwrap_or(0);
     k.bool("mtp_use_dedicated_embeddings", false)?;
+    // Intern-S2-Mobius (`interns2_mobius_text`): the layout with its routers and routed experts in `num_blocks` banks beside the layers, layer l
+    // reading bank l mod `num_blocks`, and each layer's own gated shared expert; with `layer_scale`, each part's output times one plus a weight a
+    // channel before its add. Its draft layer's experts (`mtp_num_experts`, `mtp_num_experts_per_tok`) are the draft layer's, left by name
+    let s2 = mt == "interns2_mobius_text";
+    let banks = if s2 { Some(k.usize("num_blocks")?) } else { None };
+    let scaled = s2 && k.bool("layer_scale", false)?;
+    if s2 {
+        k.opt_usize("mtp_num_experts")?;
+        k.opt_usize("mtp_num_experts_per_tok")?;
+        match (banks, &moe) {
+            (Some(0), _) => return err(format!("{mt}: num_blocks 0")),
+            (Some(n), _) if n > layers => return err(format!("{mt}: {n} banks of experts for {layers} layers")),
+            (_, None) => return err(format!("{mt}: no experts, where every layer reads a bank of them")),
+            (_, Some(m)) if m.shared.is_none() => return err(format!("{mt}: no shared expert, where every layer has its own")),
+            _ => {}
+        }
+    }
+    // (a part's output times one plus its scale: no norm, the weight added to one)
+    let scale_out = scaled.then_some(Norm { kind: NormKind::Identity, weight: NormWeight::PlusOne, eps: 0.0, rounding: Rounding::F32 });
     let pn = Norm::rms_plus_one(eps);
     let (mut blocks, mut roles) = (Vec::new(), Vec::new());
     // (the shapes of the tensors, as the heads and widths make them: a mixture of experts' each expert's, the router's and the gated shared expert's too)
@@ -3269,18 +3289,38 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             }
             other => return err(format!("{mt}: layer type {other} at layer {l}")),
         };
-        blocks.push(Block { norm_in: pn, body: Body::Mixer(mixer), norm_out: None, residual: Residual::Add });
-        let f = match &moe {
-            None => {
+        let mut r = r;
+        if scaled {
+            r.extend(names::roles(part::S2_ATTN_SCALE, &p, 0, all));
+        }
+        blocks.push(Block { norm_in: pn, body: Body::Mixer(mixer), norm_out: scale_out, residual: Residual::Add });
+        let f = match (&moe, banks) {
+            (None, _) => {
                 blocks.push(Block { norm_in: pn, body: Body::Ffn(Ffn::Mlp(gated(act))), norm_out: None, residual: Residual::Add });
                 names::roles(part::MLP, &p, 0, all)
             }
-            Some(m) => {
+            (Some(m), None) => {
                 blocks.push(Block { norm_in: pn, body: Body::Ffn(Ffn::Moe(m.clone())), norm_out: None, residual: Residual::Add });
                 names::roles(if stacked { part::QWEN_MOE_STACKED } else { part::QWEN_MOE }, &p, m.experts, |r| m.shared.is_some() || !r.starts_with("shared_"))
             }
+            // (a bank is named once, by the first layer that reads it: its feed-forward block holds the bank's router and experts beside its own
+            // shared expert, and the later layers of the bank read that block's)
+            (Some(m), Some(n)) => {
+                let own = l < n;
+                let m = Moe { experts_from: (!own).then_some(2 * (l % n) + 1), ..m.clone() };
+                blocks.push(Block { norm_in: pn, body: Body::Ffn(Ffn::Moe(m)), norm_out: scale_out, residual: Residual::Add });
+                let mut f = names::roles(part::QWEN_MOE_STACKED, &p, 0, |r| r == "norm_in" || r.starts_with("shared_"));
+                if own {
+                    f.extend(names::roles(part::S2_BANK, &format!("{prefix}meta_mlp.{l}"), 0, all));
+                }
+                if scaled {
+                    f.extend(names::roles(part::S2_FFN_SCALE, &p, 0, all));
+                }
+                f
+            }
         };
-        shape_roles(&mut shapes, &r, &[sh, vec![("norm_in", vec![d])]].concat());
+        let stacked = stacked || banks.is_some();
+        shape_roles(&mut shapes, &r, &[sh, vec![("norm_in", vec![d]), ("norm_out", vec![1, 1, d])]].concat());
         match (dense_inter, &moe) {
             (Some(inter), _) => {
                 shape_roles(&mut shapes, &f, &[("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])])
@@ -3298,6 +3338,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                     ("shared_up", vec![shared_inter, d]),
                     ("shared_down", vec![d, shared_inter]),
                     ("shared_router", vec![1, d]),
+                    ("norm_out", vec![1, 1, d]),
                 ],
             ),
             (None, None) => unreachable!("a dense width or experts"),

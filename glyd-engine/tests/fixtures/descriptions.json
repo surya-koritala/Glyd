@@ -255,6 +255,14 @@
     "plan": "af6bdab47f07e3a8",
     "family": "Hunyuan"
   },
+  "headers/Intern-S2-Mobius.json": {
+    "blocks": 80,
+    "tensors": 585,
+    "kinds": "9e34f22a9a0461a8",
+    "weights": "16a896a11f2b97e8",
+    "plan": "630436a22d303778",
+    "family": "Qwen35"
+  },
   "headers/Kimi-K3.1-Pro.json": {
     "blocks": 186,
     "tensors": 497172,
