@@ -124,6 +124,7 @@ pub(super) fn rows_state(op: &Op) -> bool {
             | Op::MambaConv { .. }
             | Op::MambaScan { .. }
             | Op::ShortConv { .. }
+            | Op::ConvRes { .. }
     )
 }
 
@@ -756,6 +757,7 @@ fn by_sequence(op: &Op) -> bool {
             | Op::MambaConv { .. }
             | Op::MambaScan { .. }
             | Op::ShortConv { .. }
+            | Op::ConvRes { .. }
             | Op::CompKv { .. }
             | Op::Compress { .. }
             | Op::IdxKeys { .. }
@@ -889,6 +891,11 @@ impl Dyn {
             Op::ShortConv { w, state, d, taps, row } => {
                 self.kconv.conv_rows(s, p.slot(Slot::Proj), row as i32, p.small[w].ptr, sts(state), ss, p.slot(Slot::Xc), ru, d as i32, taps as i32)?;
                 self.mark("short convolution")
+            }
+            Op::ConvRes { x, row, at, d, w, state, taps } => {
+                let xs = p.slot(x) + (2 * at) as u64;
+                self.kconv.res_rows(s, xs, row as i32, p.small[w].ptr, sts(state), ss, ru, d as i32, taps as i32)?;
+                self.mark("short convolution with its residual")
             }
             Op::KdaConv { w, state, c, row, w32 } => {
                 self.kglm.conv_rows(s, p.slot(Slot::Mix), row as i32, p.small[w].ptr, w32, (sts(state), rt.nst), p.slot(Slot::Xc), ru, c as i32)?;

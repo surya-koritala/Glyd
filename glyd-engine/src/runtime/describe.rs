@@ -39,13 +39,17 @@ pub enum Source {
     /// A matrix the checkpoint stores transposed: the role's [rows, cols] is the tensor's [cols, rows] turned (ERNIE's hyper-connections' `mapping_proj.weight`,
     /// its hyper-head's `hc_head_fn`, its drafter's `markov_w1`).
     Transposed(String),
+    /// A matrix whose rows the checkpoint stores as two halves interleaved (Inkling's `w13`: a gate's row i at row 2i, the up's at 2i + 1), read as the
+    /// role's rows, the first half's then the second's (a gate's rows, then the up's: a `gate_up` role); a stack of experts' such matrices [experts, rows,
+    /// cols] each expert's own rows so.
+    Deinterleaved(String),
 }
 
 impl Source {
     /// The checkpoint's tensors the source reads.
     pub fn names(&self) -> Vec<String> {
         match self {
-            Source::Tensor(n) | Source::RowsOf(n, _) | Source::Transposed(n) => vec![n.clone()],
+            Source::Tensor(n) | Source::RowsOf(n, _) | Source::Transposed(n) | Source::Deinterleaved(n) => vec![n.clone()],
             Source::Rows(v) => v.clone(),
             Source::Experts(v) => v.iter().flatten().cloned().collect(),
         }
@@ -512,7 +516,7 @@ fn standard_rope_of(k: &Keys, head_dim: usize, max_pos: Option<usize>, default_p
 }
 
 fn gated(act: Act) -> Mlp {
-    Mlp { act, gated: true, bias: false, clamp: None, scales: None, norm: None }
+    Mlp { act, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None }
 }
 
 /// The roles of `table` but those in `drop`'s list, under `at` (`experts` of them where a role is each expert's).
@@ -524,7 +528,8 @@ fn but(table: names::Roles, at: &str, experts: usize, drop: &[&str]) -> Vec<(Str
 fn shape_roles(shapes: &mut std::collections::BTreeMap<String, Vec<usize>>, r: &[(String, Source)], want: &[(&str, Vec<usize>)]) {
     for (role, s) in want {
         match r.iter().find(|(x, _)| x == role) {
-            Some((_, Source::Tensor(n))) => {
+            // (a matrix of two halves interleaved by rows is stored at the role's shape: `Source::Deinterleaved`)
+            Some((_, Source::Tensor(n) | Source::Deinterleaved(n))) => {
                 shapes.insert(n.clone(), s.clone());
             }
             // (an expert's matrices, each its own tensor of the shape given: a gate and an up projection alike)
@@ -560,6 +565,7 @@ pub const LAYERS: &[&str] = &[
     "beam",
     "nanbeige",
     "dory",
+    "inkling_mm_model",
 ];
 
 /// The description of the model whose `config.json` is `cfg`.
@@ -684,6 +690,11 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "beam" => beam(tc, prefix, mt, tied_top),
         "nanbeige" => nanbeige(tc, prefix, mt, tied_top),
         "dory" => dory(tc, mt, tied_top),
+        // (Inkling by its text model's type where the config is its text model's alone; its release's names no text type, below)
+        "inkling_text" => inkling(c),
+        // (Inkling 2, by its wrapper's type or its text model's: refused by the parts no kind holds)
+        t if INKLING2.contains(&t) || INKLING2.contains(&c.model_type.as_str()) => err(format!("{}: {INKLING2_NOT_DESCRIBED}", c.model_type)),
+        "" if c.nested && INKLING.contains(&c.model_type.as_str()) => inkling(c),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
         "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c),
         // (LongCat-Flash's configs name no model type: its architecture tells the family apart)
@@ -776,6 +787,9 @@ fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::HF.layer(prefix, l);
         let (ar, fr) = (
@@ -1032,6 +1046,9 @@ fn dory(tc: &Map<String, Value>, mt: &str, tied_top: Option<bool>) -> Result<Des
             q_chan: Some(((hd as f64).sqrt() / init) as f32),
             gate_scale: Some(((d as f64).powf(0.25) / init) as f32),
             o_norm: Some(l2),
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let (ar, fr) =
             (names::roles(part::DORY_ATTN, &names::DORY.layer("", 2 * l), 0, all), names::roles(part::DORY_MLP, &names::DORY.layer("", 2 * l + 1), 0, all));
@@ -1227,6 +1244,7 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
         expert_scale: false,
         bias_on_logits: false,
         groups_zero: false,
+        learned_scale: false,
     };
     let qw = heads * (nope + rd);
     let (mut blocks, mut roles, mut shapes) = (Vec::with_capacity(5 * layers), Vec::with_capacity(5 * layers), BTreeMap::new());
@@ -1274,6 +1292,8 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
             experts_from: None,
             zero_experts: nz,
             input_of: Some(first + 1),
+            sink: 0,
+            conv: None,
         };
         blocks.push(Block { norm_in: Norm::identity(), body: Body::Ffn(Ffn::Moe(moe)), norm_out: None, residual: Residual::Add });
         roles.push(er);
@@ -1298,6 +1318,315 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
     }
     out.shapes = shapes;
     out.unread = vec![format!("{prefix}mtp.")];
+    Ok(out)
+}
+
+/// The model type of Inkling's release (thinkingmachines' Inkling and Inkling-Small), whose text model names no type of its own; its text model's type where a
+/// config is the text model's alone.
+pub const INKLING: &[&str] = &["inkling_mm_model", "inkling_text"];
+
+/// Inkling 2's model types (Inkling-2-Small: `inkling2`; Inkling-2-Mini, its looped layers: `inkling2_loop`), and their text models' types.
+pub const INKLING2: &[&str] = &["inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text"];
+
+/// The refusal of Inkling 2 (`INKLING2`): beside Inkling's relative logits, temperature and convolutions, which the kinds hold, its layers hold parts no
+/// layer kind holds yet, named here.
+pub const INKLING2_NOT_DESCRIBED: &str =
+    "Inkling 2's layers, whose parts no layer kind holds yet: queries and keys clipped to an L2 length (the queries after a \
+     learned scale a channel, the relative states too, scaled at 8), short convolutions on the full layers' keys and values whose taps are each token's own \
+     product plus static ones, divided by sqrt(2 taps + 1), an attention sink of each token's own product, an output gate of a product of the block's input, \
+     separate norms of the full layers' query, key and value inputs, and residuals mixed by attention over blocks of layers; the Mini size's looped layers \
+     with a low-rank gate a pass";
+
+/// Inkling (`inkling_mm_model`, whose `text_config` names no type; Inkling and Inkling-Small), its text model read as transformers' `inkling` reads the
+/// release's config, and SGLang's and vLLM's readers with it. A layer is two blocks, each after an RMS norm (`attn_norm`, `mlp_norm`) and added plainly:
+///  - the attention: on sliding layers (`local_layer_ids`; else `layer_types` "hybrid_sliding"; else every layer but each sixth) `swa_num_attention_heads`
+///    over `swa_num_key_value_heads` of `swa_head_dim`, windowed over `sliding_window_size` positions; on the others `num_attention_heads` over
+///    `num_key_value_heads` of `head_dim`, over the whole context. No rotary: relative-position logits (`Attn::rel`, `d_rel` values a head mixing a bank
+///    of biases by distance over the window on sliding layers, over `rel_extent` positions on the others); the queries and keys normed a head by RMS norms
+///    times their weight, the scores times 1 / head_dim; on the layers over the whole context, where `log_scaling_n_floor` is set, the queries and the bias
+///    times the log-scaled temperature (`Attn::log_scale`, `log_scaling_alpha`); the keys and values each through a short convolution with its residual
+///    after its product, and the output after `o` through another (`Attn::conv`, `sconv_kernel_size` taps);
+///  - the feed-forward: on the first `dense_mlp_idx` layers (or by `mlp_layer_types`) a gated SiLU MLP times its learned scalar (`Mlp::out_scale`); on
+///    the others `n_routed_experts` gated SiLU experts, `num_experts_per_tok` a token by their sigmoid scores plus the choice bias, beside the
+///    `n_shared_experts` shared experts, which the router scores after the routed ones and every token takes (`Moe::sink`): each weight the score over
+///    the sum of the chosen and the shared ones' scores, times `route_scale` and the router's learned scalar (`Router::learned_scale`). Its gate and up
+///    are one matrix of their rows interleaved (`Source::Deinterleaved`). Where the config gives `dense_intermediate_size`, that is the dense MLP's
+///    width and `intermediate_size` the experts' (the checkpoints' form; transformers swaps them so); else `intermediate_size` and
+///    `moe_intermediate_size`. Either through a short convolution with its residual after it (`Mlp::conv`, `Moe::conv`).
+///  - the embedding normed by an RMS norm times its weight (`Embed::norm`, the model's role `embed_norm`); the head its own matrix (`unembed`), the
+///    final normed state divided by `logits_mup_width_multiplier` before it (`Head::scale`).
+/// The keys transformers' reader builds its part for whatever they say (`use_embed_norm`, `use_sconv`, `shared_expert_sink`, `norm_after_topk`,
+/// `use_global_scale`, `use_gate_bias`) are required true. `unpadded_vocab_size` is read and not applied: the logits are the head's every row's
+/// (`vocab_size`), where the release's readers drop those past it. The towers (`model.visual.`, `model.audio.`) and the draft layers (`model.mtp.`) are not
+/// read.
+fn inkling(c: &ModelConfig) -> Result<Described> {
+    let (tc, mt) = (&c.text, if c.nested { c.model_type.as_str() } else { c.text_type.as_str() });
+    if c.nested {
+        top_keys(&c.top, mt, &["text_config", "vision_config", "audio_config", "mtp_config", "tie_word_embeddings"])?;
+    }
+    let k = Keys::new(tc, mt);
+    let (d, n, vocab, eps, tied) = common(&k, c.top.get("tie_word_embeddings").and_then(Value::as_bool))?;
+    if tied {
+        return err(format!("{mt}: a head tied to the embedding, which no reader of the family ties"));
+    }
+    k.expect("q_bias", &Value::Bool(false))?;
+    k.expect("o_bias", &Value::Bool(false))?;
+    k.expect("hidden_act", &Value::from("silu"))?;
+    k.expect("gate_activation", &Value::from("sigmoid"))?;
+    if let Some(cap) = k.opt_f64("final_logit_softcapping")? {
+        return err(format!("{mt}: final_logit_softcapping = {cap}, which transformers' reader of the family does not apply"));
+    }
+    for key in ["use_embed_norm", "use_sconv", "shared_expert_sink", "norm_after_topk", "use_global_scale", "use_gate_bias"] {
+        if !k.bool(key, true)? {
+            return err(format!("{mt}: {key} = false, where transformers' reader of the family builds the part whatever the key says"));
+        }
+    }
+    // (the draft layers' keys and the router's own norm's eps, which no reader applies: read, their tensors left by name)
+    for key in ["num_mtp_layers", "rms_norm_eps_moe_gate"] {
+        k.raw(key);
+    }
+    k.bool("chain_hidden_post_norm", false)?;
+    k.bool("mtp_hidden_states_first", true)?;
+    k.raw("mtp_local_layer_ids");
+    let mtp_layers = c.top.get("mtp_config").and_then(|m| m.get("num_nextn_predict_layers")).and_then(Value::as_u64).unwrap_or(0) as usize;
+    k.opt_usize("model_max_length")?;
+    let (heads, kv, hd) = (k.usize("num_attention_heads")?, k.usize("num_key_value_heads")?, k.opt_usize("head_dim")?.unwrap_or(128));
+    let (sheads, skv, shd) = (
+        k.opt_usize("swa_num_attention_heads")?.unwrap_or(64),
+        k.opt_usize("swa_num_key_value_heads")?.unwrap_or(16),
+        k.opt_usize("swa_head_dim")?.unwrap_or(128),
+    );
+    for (q, kvh, what) in [(heads, kv, "the full layers'"), (sheads, skv, "the sliding layers'")] {
+        if kvh == 0 || q % kvh != 0 {
+            return err(format!("{mt}: {what} {q} query heads over {kvh} key-value heads: not a whole number of query heads a key-value head"));
+        }
+    }
+    let window = k.opt_usize("sliding_window_size")?.unwrap_or(512);
+    let (d_rel, extent) = (k.opt_usize("d_rel")?.unwrap_or(16), k.opt_usize("rel_extent")?.unwrap_or(1024));
+    let log_floor = k.opt_f64("log_scaling_n_floor")?;
+    let alpha = k.opt_f64("log_scaling_alpha")?.unwrap_or(0.1);
+    if log_floor.is_some_and(|f| !(f > 0.0 && f.is_finite())) || window == 0 || d_rel == 0 || extent == 0 {
+        return err(format!(
+            "{mt}: log_scaling_n_floor = {log_floor:?}, sliding_window_size = {window}, d_rel = {d_rel}, rel_extent = {extent}: a floor above 0, a window and a bank"
+        ));
+    }
+    let taps = match (k.opt_usize("sconv_kernel_size")?, k.opt_usize("conv_kernel_size")?) {
+        (Some(a), Some(b)) if a != b => return err(format!("{mt}: sconv_kernel_size = {a} beside conv_kernel_size = {b}, two names of one width")),
+        (a, b) => a.or(b).unwrap_or(4),
+    };
+    if taps == 0 {
+        return err(format!("{mt}: sconv_kernel_size = 0, where a short convolution has a tap or more"));
+    }
+    let conv = ConvRes { taps };
+    // (the sliding layers: `layer_types`, else `local_layer_ids`, else every layer but each sixth)
+    let sliding: Vec<bool> = match (k.raw("layer_types"), k.raw("local_layer_ids")) {
+        (Some(_), _) => per_layer(&k, "layer_types", n)?
+            .iter()
+            .enumerate()
+            .map(|(i, t)| match t.as_str() {
+                Some("hybrid_sliding") => Ok(true),
+                Some("hybrid") => Ok(false),
+                _ => err(format!("{mt}: layer_types[{i}] = {t}, where a layer is hybrid or hybrid_sliding")),
+            })
+            .collect::<Result<_>>()?,
+        (None, Some(Value::Array(ids))) => {
+            let ids: Vec<usize> = ids
+                .iter()
+                .map(|v| v.as_u64().map(|x| x as usize))
+                .collect::<Option<_>>()
+                .ok_or_else(|| Error(format!("{mt}: local_layer_ids is not a list of layers")))?;
+            if ids.iter().any(|&i| i >= n) {
+                return err(format!("{mt}: local_layer_ids {ids:?} past the {n} layers"));
+            }
+            (0..n).map(|i| ids.contains(&i)).collect()
+        }
+        (None, Some(v)) => return err(format!("{mt}: local_layer_ids = {v}, not a list of layers")),
+        (None, None) => (0..n).map(|i| (i + 1) % 6 != 0).collect(),
+    };
+    // (the dense layers: `mlp_layer_types`, else the first `dense_mlp_idx`, which transformers leaves where the list is given)
+    let first_dense = k.opt_usize("dense_mlp_idx")?.unwrap_or(0);
+    let dense: Vec<bool> = match k.raw("mlp_layer_types") {
+        Some(_) => per_layer(&k, "mlp_layer_types", n)?
+            .iter()
+            .enumerate()
+            .map(|(i, t)| match t.as_str() {
+                Some("dense") => Ok(true),
+                Some("sparse") => Ok(false),
+                _ => err(format!("{mt}: mlp_layer_types[{i}] = {t}, where a layer is dense or sparse")),
+            })
+            .collect::<Result<_>>()?,
+        None => (0..n).map(|i| i < first_dense).collect(),
+    };
+    // (the widths: a checkpoint's `dense_intermediate_size` is the dense MLP's, its `intermediate_size` then the experts')
+    let (inter, moe_inter) = match (k.opt_usize("dense_intermediate_size")?, k.opt_usize("intermediate_size")?, k.opt_usize("moe_intermediate_size")?) {
+        (Some(_), _, Some(m)) => {
+            return err(format!("{mt}: moe_intermediate_size = {m} beside dense_intermediate_size, where intermediate_size is then the experts' width"));
+        }
+        (Some(di), Some(i), None) => (di, i),
+        (Some(di), None, None) => (di, 3072),
+        (None, i, m) => (i.unwrap_or(24_576), m.unwrap_or(3072)),
+    };
+    let (ne, top_k, ns) =
+        (k.opt_usize("n_routed_experts")?.unwrap_or(256), k.opt_usize("num_experts_per_tok")?.unwrap_or(6), k.opt_usize("n_shared_experts")?.unwrap_or(2));
+    if dense.iter().any(|x| !x) && (top_k == 0 || top_k > ne) {
+        return err(format!("{mt}: num_experts_per_tok = {top_k} of {ne} experts"));
+    }
+    let route_scale = k.opt_f64("route_scale")?.unwrap_or(8.0) as f32;
+    let mup = k.opt_f64("logits_mup_width_multiplier")?.unwrap_or(24.0);
+    if !(mup > 0.0 && mup.is_finite()) {
+        return err(format!("{mt}: logits_mup_width_multiplier = {mup}, which the final state is divided by"));
+    }
+    if let Some(u) = k.opt_usize("unpadded_vocab_size")? {
+        if u > vocab {
+            return err(format!("{mt}: unpadded_vocab_size = {u} past vocab_size = {vocab}"));
+        }
+    }
+    let rms = Norm::rms(eps);
+    let silu = Mlp::gated(Act::Silu);
+    let router = Router {
+        score: RouterScore::Sigmoid,
+        logit_scale: 1.0,
+        bias: true,
+        groups: None,
+        top_k,
+        renorm: true,
+        scale: route_scale,
+        hash: false,
+        routers: 1,
+        expert_scale: false,
+        bias_on_logits: false,
+        groups_zero: false,
+        learned_scale: true,
+    };
+    let (mut blocks, mut roles, mut shapes) = (Vec::with_capacity(2 * n), Vec::with_capacity(2 * n), BTreeMap::new());
+    for l in 0..n {
+        let p = names::INKLING.layer("", l);
+        let sl = sliding[l];
+        let (nq, nk, hdl) = if sl { (sheads, skv, shd) } else { (heads, kv, hd) };
+        let rel = RelPos { dim: d_rel, extent: if sl { window } else { extent } };
+        let a = Attn {
+            heads: nq,
+            kv_heads: nk,
+            head_dim: hdl,
+            v_head_dim: hdl,
+            window: sl.then_some(window),
+            sinks: false,
+            rope: None,
+            q_norm: Some(rms),
+            k_norm: Some(rms),
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: 1.0 / hdl as f32,
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::Flash,
+            kv_from: None,
+            v_scale: 1.0,
+            q_pos_scale: None,
+            v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
+            rel: Some(rel),
+            log_scale: log_floor.filter(|_| !sl).map(|f| (alpha as f32, f as f32)),
+            conv: Some(conv),
+        };
+        let ar = names::roles(part::INKLING_ATTN, &p, 0, all);
+        let (q, kvw) = (nq * hdl, nk * hdl);
+        shape_roles(
+            &mut shapes,
+            &ar,
+            &[
+                ("norm_in", vec![d]),
+                ("q", vec![q, d]),
+                ("k", vec![kvw, d]),
+                ("v", vec![kvw, d]),
+                ("rel", vec![nq * d_rel, d]),
+                ("o", vec![d, q]),
+                ("q_norm", vec![hdl]),
+                ("k_norm", vec![hdl]),
+                ("k_conv", vec![kvw, 1, taps]),
+                ("v_conv", vec![kvw, 1, taps]),
+                ("rel_table", vec![d_rel, rel.extent]),
+                ("o_conv", vec![d, 1, taps]),
+            ],
+        );
+        blocks.push(Block { norm_in: rms, body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: Residual::Add });
+        roles.push(ar);
+        let (fr, ffn) = if dense[l] {
+            let fr = names::roles(part::INKLING_MLP, &p, 0, all);
+            shape_roles(
+                &mut shapes,
+                &fr,
+                &[("norm_in", vec![d]), ("gate_up", vec![2 * inter, d]), ("down", vec![d, inter]), ("out_scale", vec![1]), ("out_conv", vec![d, 1, taps])],
+            );
+            (fr, Ffn::Mlp(Mlp { out_scale: true, conv: Some(conv), ..silu }))
+        } else {
+            let fr = names::roles(part::INKLING_MOE, &p, 0, |r| ns > 0 || !r.starts_with("sink_"));
+            shape_roles(
+                &mut shapes,
+                &fr,
+                &[
+                    ("norm_in", vec![d]),
+                    ("router", vec![ne + ns, d]),
+                    ("choice_bias", vec![ne]),
+                    ("router_scale", vec![1]),
+                    ("experts_gate_up", vec![ne, 2 * moe_inter, d]),
+                    ("experts_down", vec![ne, d, moe_inter]),
+                    ("sink_gate_up", vec![ns, 2 * moe_inter, d]),
+                    ("sink_down", vec![ns, d, moe_inter]),
+                    ("out_conv", vec![d, 1, taps]),
+                ],
+            );
+            let moe = Moe {
+                router: router.clone(),
+                experts: ne,
+                expert: silu,
+                shared: None,
+                shared_gate: false,
+                latent: None,
+                shared_average: false,
+                experts_from: None,
+                zero_experts: 0,
+                input_of: None,
+                sink: ns,
+                conv: Some(conv),
+            };
+            (fr, Ffn::Moe(moe))
+        };
+        blocks.push(Block { norm_in: rms, body: Body::Ffn(ffn), norm_out: None, residual: Residual::Add });
+        roles.push(fr);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: Some(rms), streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: rms,
+        // (the final normed state divided by the width's multiplier before the head's bf16 product: the logits times its inverse, rounded once)
+        head: Head {
+            tied: false,
+            softcap: None,
+            scale: (1.0 / mup) as f32,
+            collapse: Collapse::None,
+            rounding: Rounding::Once,
+            correction: false,
+            vocab_scale: None,
+        },
+        mtp: Vec::new(),
+        vision: None,
+        rope: None,
+    };
+    let mut out = finish(&k, desc, &names::INKLING, "", roles, mtp_layers)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    shapes.extend(out.extra.iter().flat_map(|(_, s)| s.names()).map(|nm| (nm, vec![d])));
+    out.shapes = shapes;
     Ok(out)
 }
 
@@ -1384,6 +1713,9 @@ fn domyn_edge(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::HF.layer(prefix, l);
         let (ar, fr) = (names::roles(part::DOMYN_ATTN, &p, 0, all), names::roles(part::DOMYN_MLP, &p, 0, all));
@@ -1526,6 +1858,9 @@ fn granite_swa(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -1641,7 +1976,7 @@ fn ricursive(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
         max_pos,
         &format!("{mt} rope_theta"),
     )?;
-    let (n, mlp) = (Norm::rms(eps), Mlp { act: Act::Silu, gated: true, bias: false, clamp, scales: None, norm: None });
+    let (n, mlp) = (Norm::rms(eps), Mlp { act: Act::Silu, gated: true, bias: false, clamp, scales: None, norm: None, out_scale: false, conv: None });
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
     for (l, &slides) in sliding.iter().enumerate() {
         let a = Attn {
@@ -1669,6 +2004,9 @@ fn ricursive(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::RICURSIVE_ATTN, &p, 0, |r| (r != "g" || gated_out) && (r != "v_res" || v_res));
@@ -1774,6 +2112,7 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts,
         expert: gated(act),
@@ -1784,6 +2123,8 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         latent: None,
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let window = k.opt_usize("sliding_window")?.unwrap_or(f.window);
     // (an earlier class's keys, still in the releases' configs; the class reads `layer_types`)
@@ -1862,6 +2203,9 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -1982,6 +2326,7 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts,
         expert: gated(act),
@@ -1992,6 +2337,8 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
         latent: None,
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
     for l in 0..layers {
@@ -2020,6 +2367,9 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -2199,6 +2549,7 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts,
         expert: gated(act),
@@ -2209,6 +2560,8 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         experts_from: None,
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
     for l in 0..layers {
@@ -2239,6 +2592,9 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -2364,7 +2720,7 @@ fn apertus1p5(c: &ModelConfig) -> Result<Described> {
         );
     }
     let rope = self::rope(&rp, hd, max_pos, &format!("{mt} rope_parameters"))?;
-    let (n, mlp) = (Norm::rms(eps), Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None, scales: None, norm: None });
+    let (n, mlp) = (Norm::rms(eps), Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None });
     let cv = if c.nested { &names::APERTUS } else { &names::HF };
     let prefix = c.prefix();
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
@@ -2394,6 +2750,9 @@ fn apertus1p5(c: &ModelConfig) -> Result<Described> {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = cv.layer(prefix, l);
         let (ar, fr) = (names::roles(part::APERTUS_ATTN, &p, 0, all), names::roles(part::APERTUS_MLP, &p, 0, all));
@@ -2510,6 +2869,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
             expert_scale: false,
             bias_on_logits: true,
             groups_zero: false,
+            learned_scale: false,
         },
         experts,
         expert: gated(act),
@@ -2520,6 +2880,8 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         experts_from: None,
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let n = Norm::rms(eps);
     let (mut blocks, mut roles, mut shapes, mut scales) = (Vec::new(), Vec::new(), BTreeMap::new(), BTreeMap::new());
@@ -2550,6 +2912,9 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::KOLIBRI_ATTN, &p, 0, all);
@@ -2792,6 +3157,9 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
                     q_chan: None,
                     gate_scale: None,
                     o_norm: None,
+                    rel: None,
+                    log_scale: None,
+                    conv: None,
                 };
                 first_rope = first_rope.or(a.rope.clone());
                 let r = names::roles(part::LFM_ATTN, &p, 0, |r| (gate || r != "g") && (sandwich || r != "norm_out"));
@@ -3070,6 +3438,7 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: ne,
         expert: gated(Act::Silu),
@@ -3080,6 +3449,8 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
         latent: None,
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     k.raw("quantization_config");
     let quant = quant.map(|q| mimo_quant(q, mt)).transpose()?;
@@ -3120,6 +3491,9 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let (q, kw, vw) = (s.heads * s.hd, s.kv * s.hd, s.kv * s.vd);
         let mut ar = Vec::new();
@@ -3320,7 +3694,7 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
     }
     let act = act(k.str("hidden_act")?.unwrap_or("relu2"))?;
     let inter = k.usize("intermediate_size")?;
-    let mlp = Mlp { act, gated: false, bias: false, clamp: None, scales: None, norm: None };
+    let mlp = Mlp { act, gated: false, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
     for l in 0..layers {
         let a = Attn {
@@ -3348,6 +3722,9 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::COSMOS.layer("", l);
         let (ar, fr) = (names::roles(part::COSMOS_ATTN, &p, 0, all), names::roles(part::COSMOS_MLP, &p, 0, all));
@@ -3497,6 +3874,9 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -3698,7 +4078,16 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
     if !(alpha.is_finite() && limit.is_finite() && alpha > 0.0 && limit > 0.0) {
         return err(format!("{mt}: swiglu_alpha = {alpha} and swiglu_limit = {limit} are not a sigmoid's gain and a limit"));
     }
-    let mlp = Mlp { act: Act::SwigluOai { alpha }, gated: true, bias: false, clamp: Some(Clamp::Gate(limit)), scales: None, norm: None };
+    let mlp = Mlp {
+        act: Act::SwigluOai { alpha },
+        gated: true,
+        bias: false,
+        clamp: Some(Clamp::Gate(limit)),
+        scales: None,
+        norm: None,
+        out_scale: false,
+        conv: None,
+    };
     let sparse: Vec<bool> = match k.raw("moe_layer_freq") {
         None => vec![true; layers],
         Some(_) => per_layer(&k, "moe_layer_freq", layers)?
@@ -3744,6 +4133,7 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: ne,
         expert: mlp,
@@ -3754,6 +4144,8 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
         latent: None,
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     k.raw("quantization_config");
     let quant = c.top.get("quantization_config").or(tc.get("quantization_config")).map(|q| minimax_quant(q, mt)).transpose()?;
@@ -3787,6 +4179,9 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let ar = names::roles(part::MINIMAX_ATTN, &p, 0, |r| indexed[l] || !r.starts_with("index_"));
         shape_roles(
@@ -3943,6 +4338,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                 expert_scale: false,
                 bias_on_logits: false,
                 groups_zero: false,
+                learned_scale: false,
             },
             experts: ne,
             expert: gated(act),
@@ -3953,6 +4349,8 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             latent: None,
             zero_experts: 0,
             input_of: None,
+            sink: 0,
+            conv: None,
         })
     } else {
         dense_inter = Some(k.usize("intermediate_size")?);
@@ -4030,6 +4428,9 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                     q_chan: None,
                     gate_scale: None,
                     o_norm: None,
+                    rel: None,
+                    log_scale: None,
+                    conv: None,
                 };
                 let sh = vec![
                     ("q", vec![heads * hd * if gate { 2 } else { 1 }, d]),
@@ -4186,6 +4587,7 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: ne,
         expert: gated(act),
@@ -4196,6 +4598,8 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         latent: None,
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let group = k.usize("block_attn_res_block_size")?;
     if group == 0 {
@@ -4228,6 +4632,9 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         q_chan: None,
         gate_scale: None,
         o_norm: None,
+        rel: None,
+        log_scale: None,
+        conv: None,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
     let qd = kh * kd;
@@ -4406,6 +4813,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: ne,
         expert: gated(act),
@@ -4416,6 +4824,8 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         latent: None,
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let (hc, rank) = (k.opt_usize("hc_count")?.unwrap_or(4), k.opt_usize("hc_lowrank")?.unwrap_or(320));
     if hc < 2 || rank == 0 {
@@ -4532,6 +4942,9 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let mut r = names::roles(part::ATTN, p, 0, |r| r != "norm_in" && !r.ends_with("_bias"));
         r.extend(names::roles(part::QX_INDEXER, p, 0, all));
@@ -4911,6 +5324,9 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::GEMMA.layer(prefix, l);
         let own_kv = kv_from.is_none();
@@ -5210,7 +5626,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
     let dense_inter = k.usize("intermediate_size")?;
     let moe_inter = k.usize("moe_intermediate_size")?;
     let clamp = if flash { k.opt_f64("swiglu_limit")?.map(|v| Clamp::Gate(v as f32)) } else { None };
-    let mlp = Mlp { act, gated: true, bias: false, clamp, scales: None, norm: None };
+    let mlp = Mlp { act, gated: true, bias: false, clamp, scales: None, norm: None, out_scale: false, conv: None };
     let ne = k.usize("n_routed_experts")?;
     let ng = k.opt_usize("n_group")?.unwrap_or(1);
     let tg = k.opt_usize("topk_group")?.unwrap_or(1);
@@ -5228,6 +5644,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: ne,
         expert: mlp,
@@ -5238,6 +5655,8 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
         latent: None,
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let shared_inter = moe_inter * k.opt_usize("n_shared_experts")?.unwrap_or(0);
     // the residual streams (GLM-5.3-Flash)
@@ -5568,8 +5987,9 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
         expert_scale: false,
         bias_on_logits: false,
         groups_zero: false,
+        learned_scale: false,
     };
-    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
+    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
     let softcap = match k.m.get("final_logit_softcapping") {
         Some(Value::Null) => k.raw("final_logit_softcapping").and(None),
         _ => Some(k.opt_f64("final_logit_softcapping")?.unwrap_or(30.0)),
@@ -5609,6 +6029,9 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::BEAM_ATTN, &p, 0, all);
@@ -5647,6 +6070,8 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
                 experts_from: None,
                 zero_experts: 0,
                 input_of: None,
+                sink: 0,
+                conv: None,
             };
             (fr, Ffn::Moe(moe))
         } else {
@@ -5887,8 +6312,9 @@ fn axk2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
         bias_on_logits: false,
         // (the groups not kept: their scores filled with 0.0, not left out)
         groups_zero: groups.is_some(),
+        learned_scale: false,
     };
-    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
+    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
     k.raw("quantization_config");
     let fp8 = Fp8::parse(quant, mt)?;
     let held = |w: &str| fp8.as_ref().is_some_and(|f| f.holds(w));
@@ -5949,6 +6375,8 @@ fn axk2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
                 experts_from: None,
                 zero_experts: 0,
                 input_of: None,
+                sink: 0,
+                conv: None,
             };
             (fr, Ffn::Moe(moe))
         } else {
@@ -6042,7 +6470,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         return err(format!("{mt}: only situ is supported"));
     }
     let situ = Act::Situ { beta: k.f64("activation_situ_beta")? as f32, linear: k.f64("activation_situ_linear_beta")? as f32 };
-    let mlp = Mlp { act: situ, gated: true, bias: false, clamp: None, scales: None, norm: None };
+    let mlp = Mlp { act: situ, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
     let twice = |e: f32| Norm { rounding: Rounding::Twice, ..Norm::rms(e) };
     for (x, want) in [("mla_use_nope", true), ("mla_use_output_gate", true), ("latent_moe_use_norm", true), ("moe_renormalize", true)] {
         if k.bool(x, want)? != want {
@@ -6188,6 +6616,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: ne,
         expert: mlp,
@@ -6198,6 +6627,8 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         latent: Some(Latent { dim: lat, norm_in: None, expert_norm: None, norm_out: Some(twice(eps)) }),
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let group = k.usize("attn_res_block_size")?;
     let prefix = "language_model.model.";
@@ -6575,6 +7006,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
         expert_scale: false,
         bias_on_logits: false,
         groups_zero: false,
+        learned_scale: false,
     };
     // (a limit a layer: 0 and null are none, and so is a layer past the list's end, a draft layer among them)
     let limits = |key: &str| -> Result<Vec<Option<Clamp>>> {
@@ -6594,7 +7026,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
             .collect()
     };
     let (expert_limits, shared_limits) = (limits("expert_swiglu_limit_list")?, limits("share_expert_swiglu_limit_list")?);
-    let silu = |clamp: Option<Clamp>| Mlp { act: Act::Silu, gated: true, bias: false, clamp, scales: None, norm: None };
+    let silu = |clamp: Option<Clamp>| Mlp { act: Act::Silu, gated: true, bias: false, clamp, scales: None, norm: None, out_scale: false, conv: None };
     let mtp_layers = k.opt_usize("num_nextn_predict_layers")?.unwrap_or(0);
     k.raw("quantization_config");
     let fp8 = Fp8::parse(c.top.get("quantization_config").or(tc.get("quantization_config")), mt)?;
@@ -6678,6 +7110,8 @@ fn ling(c: &ModelConfig) -> Result<Described> {
                 latent: None,
                 zero_experts: 0,
                 input_of: None,
+                sink: 0,
+                conv: None,
             })
         } else {
             fr.extend(names::roles(part::MLP_BODY, &p, 0, all));
@@ -6983,8 +7417,9 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
         expert_scale: false,
         bias_on_logits: false,
         groups_zero: false,
+        learned_scale: false,
     };
-    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
+    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
     let cap = k.opt_f64("final_logit_softcapping")?.unwrap_or(30.0);
     if !(cap > 0.0 && cap.is_finite()) {
         return err(format!("{mt}: final_logit_softcapping = {cap} is not a cap: the head divides the logits by it"));
@@ -7094,6 +7529,8 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
                 experts_from: None,
                 zero_experts: 0,
                 input_of: None,
+                sink: 0,
+                conv: None,
             })
         } else {
             fr.extend(names::roles(part::MISTRAL_MLP, &p, 0, all));
@@ -7197,9 +7634,10 @@ fn muse(c: &ModelConfig) -> Result<Described> {
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: ne,
-        expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None },
+        expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None },
         shared: None,
         shared_gate: false,
         shared_average: false,
@@ -7212,6 +7650,8 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         }),
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let bare = Norm::rms_bare(eps);
     let (mut blocks, mut roles) = (Vec::new(), Vec::new());
@@ -7246,6 +7686,9 @@ fn muse(c: &ModelConfig) -> Result<Described> {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::MUSE.layer(prefix, l);
         blocks.push(Block {
@@ -7375,6 +7818,9 @@ fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let p = names::MUSE_GLIMMER.layer(prefix, l);
         let (ar, fr) = (names::roles(part::GLIMMER_ATTN, &p, 0, all), names::roles(part::GEMMA_MLP, &p, 0, |r| r != "res_scale"));
@@ -7566,7 +8012,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
             }
         }
     };
-    let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: limit.map(Clamp::Gate), scales: None, norm: None };
+    let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: limit.map(Clamp::Gate), scales: None, norm: None, out_scale: false, conv: None };
     let (mut blocks, mut roles) = (Vec::new(), Vec::new());
     // (the last layer's attention and feed-forward, of which a DSpark drafter's are made)
     let (mut comp_template, mut moe_template) = (None, None);
@@ -7635,6 +8081,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
                 expert_scale: false,
                 bias_on_logits: false,
                 groups_zero: false,
+                learned_scale: false,
             },
             experts: ne,
             expert: mlp,
@@ -7645,6 +8092,8 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
             latent: None,
             zero_experts: 0,
             input_of: None,
+            sink: 0,
+            conv: None,
         };
         moe_template = Some(moe.clone());
         blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Ffn(Ffn::Moe(moe)), norm_out: None, residual: Residual::Streams(streams) });
@@ -7953,7 +8402,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
             }
         }
     };
-    let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: limit.map(Clamp::Gate), scales: None, norm: None };
+    let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: limit.map(Clamp::Gate), scales: None, norm: None, out_scale: false, conv: None };
     let (mut blocks, mut roles, mut attn_block) = (Vec::new(), Vec::new(), vec![0usize; layers]);
     // (the last layer's attention and feed-forward, of which the drafter's are made)
     let (mut comp_template, mut moe_template) = (None, None);
@@ -8034,6 +8483,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
                 expert_scale: false,
                 bias_on_logits: false,
                 groups_zero: false,
+                learned_scale: false,
             },
             experts: ne,
             expert: mlp,
@@ -8044,6 +8494,8 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
             latent: None,
             zero_experts: 0,
             input_of: None,
+            sink: 0,
+            conv: None,
         };
         moe_template = Some(moe.clone());
         blocks.push(Block { norm_in: rn, body: Body::Ffn(Ffn::Moe(moe)), norm_out: None, residual: Residual::Streams(streams) });
@@ -8461,7 +8913,16 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         q_raw: false,
         lora_scales: None,
     };
-    let situ = Mlp { act: Act::Situ { beta: beta as f32, linear: linear as f32 }, gated: true, bias: false, clamp: None, scales: None, norm: None };
+    let situ = Mlp {
+        act: Act::Situ { beta: beta as f32, linear: linear as f32 },
+        gated: true,
+        bias: false,
+        clamp: None,
+        scales: None,
+        norm: None,
+        out_scale: false,
+        conv: None,
+    };
     let moe = Moe {
         router: Router {
             score: RouterScore::Sigmoid,
@@ -8476,6 +8937,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
             expert_scale: true,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: ne,
         expert: situ,
@@ -8486,6 +8948,8 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         latent: Some(Latent { dim: latent, norm_in: None, expert_norm: None, norm_out: Some(norm) }),
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     // each block's roles, and every tensor's shape as the checkpoint stores it
     let mut shapes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -9149,7 +9613,7 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     let [sparse_rope, sliding_rope] = ropes;
     let sparse_attn = sparse_rope.map(|r| hy4_mla((heads, nope, rd, vd), (q_lora, kv_lora), r, eps, None, Some(indexer)));
     let sliding_attn = sliding_rope.map(|r| hy4_mla(swa, (q_lora, kv_lora), r, eps, Some(window), None));
-    let dense_mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
+    let dense_mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
     let moe = Moe {
         router: Router {
             score: RouterScore::Sigmoid,
@@ -9164,6 +9628,7 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: ne,
         expert: Mlp { clamp: limit.map(|l| Clamp::Gate(l as f32)), ..dense_mlp },
@@ -9174,6 +9639,8 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
         latent: latent.map(|dim| Latent { dim, norm_in: None, expert_norm: None, norm_out: None }),
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     // each block's roles, and every tensor's shape as the checkpoint stores it (the compressed vocabulary's length is the checkpoint's own: no shape)
     let mut shapes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -9434,6 +9901,9 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         }
     };
     let moe_keys =
@@ -9449,7 +9919,16 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             k.expect(g, &Value::from(1))?;
         }
         moe_widths = (k.usize("moe_intermediate_size")?, k.usize("moe_shared_expert_intermediate_size")?);
-        let mlp = Mlp { act: act(k.str("mlp_hidden_act")?.unwrap_or("relu2"))?, gated: false, bias: false, clamp: None, scales: None, norm: None };
+        let mlp = Mlp {
+            act: act(k.str("mlp_hidden_act")?.unwrap_or("relu2"))?,
+            gated: false,
+            bias: false,
+            clamp: None,
+            scales: None,
+            norm: None,
+            out_scale: false,
+            conv: None,
+        };
         Some(Moe {
             router: Router {
                 score: RouterScore::Sigmoid,
@@ -9464,6 +9943,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
                 expert_scale: false,
                 bias_on_logits: false,
                 groups_zero: false,
+                learned_scale: false,
             },
             experts,
             expert: mlp,
@@ -9474,6 +9954,8 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             latent: k.opt_usize("moe_latent_size")?.filter(|&l| l > 0).map(|dim| Latent { dim, norm_in: None, expert_norm: None, norm_out: None }),
             zero_experts: 0,
             input_of: None,
+            sink: 0,
+            conv: None,
         })
     } else {
         for x in moe_keys.iter().chain(&["n_group", "topk_group", "n_shared_experts", "norm_topk_prob", "routed_scaling_factor"]) {

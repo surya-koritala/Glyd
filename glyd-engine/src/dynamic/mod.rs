@@ -286,6 +286,19 @@ pub enum Op {
         taps: usize,
         row: usize,
     },
+    /// The short convolution with its residual (`kinds::ConvRes`: Inkling's on an attention's keys and values in Proj, its output in O, a feed-forward's output;
+    /// kernels/short_conv.cu `sc_res`), in place on `x`'s rows `row` wide (the operation's own width, not the slot's), their `d` columns from `at`: each channel
+    /// through its `taps` taps (small tensor `w`, bf16 [d, taps], the oldest first) over the sequence's state `state` (fp32 [d, taps - 1]: the channel's last inputs,
+    /// which it then takes), plus its input, fp32, rounded once.
+    ConvRes {
+        x: Slot,
+        row: usize,
+        at: usize,
+        d: usize,
+        w: usize,
+        state: usize,
+        taps: usize,
+    },
     /// The mixture-of-experts kind (`Ffn::Moe`), the part's block's: see `MoeOp`.
     Moe(MoeOp),
     /// The residual streams kind (`Residual::Streams`, mHC; `Residual::GatedStreams`, the gated residuals; src/dynamic/residual.rs, kernels/residual.cu), its arithmetic
@@ -959,6 +972,9 @@ pub enum SmallForm {
     /// (`kinds::Mla::lora_scales`, LongCat-Flash's), the norm's output and every product of it linear in its weight. Exact where w f is a bf16 value
     /// (f a power of two), else rounded once.
     Scaled(f32),
+    /// A learned scalar (a tensor of one value, bf16 or fp32 as stored) as `Op::Blend` reads a value's factors with itself: fp32 [2 n], the value n times, then
+    /// n zeros (Inkling's dense MLP's `global_scale` on its output: `kinds::Mlp::out_scale`).
+    Scalar(usize),
 }
 
 /// What the head does to the logits after the LM head's product.
@@ -1042,7 +1058,8 @@ impl Op {
             | Op::GdnDelta { state, .. }
             | Op::MambaConv { state, .. }
             | Op::MambaScan { state, .. }
-            | Op::ShortConv { state, .. } => vec![state],
+            | Op::ShortConv { state, .. }
+            | Op::ConvRes { state, .. } => vec![state],
             Op::Compress { state, .. } => vec![state, state + 1],
             Op::KdaConv { state, .. } | Op::KdaDelta { state, .. } => vec![state],
             Op::NgramRows(x) => vec![x.hist],
@@ -1327,6 +1344,7 @@ fn read_at_least(d: &ModelDesc) -> Vec<(usize, usize)> {
                 Op::KdaConv { w, state, c, .. } => v.push((w, c + d.states.get(state).map_or(0, |b| b / 2))),
                 Op::KdaOut { w, .. } => v.push((w, kd)),
                 Op::ShortConv { w, d, taps, .. } => v.push((w, d * taps)),
+                Op::ConvRes { w, d, taps, .. } => v.push((w, d * taps)),
                 // (a latent attention's queries' scale by position, a value a head; its indexer's, a value an index head, and the weight and bias of the
                 // norm its queries read the layer's input through, as wide as the model)
                 Op::Mla(ref a) => {
@@ -1410,6 +1428,7 @@ fn form_f32(f: SmallForm) -> bool {
             | SmallForm::Blend(_)
             | SmallForm::Lerp(..)
             | SmallForm::Chan { .. }
+            | SmallForm::Scalar(_)
     )
 }
 
@@ -1483,6 +1502,10 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
         }
         SmallForm::L2(n) => vec![1.0 / (n as f32).sqrt(); n],
         SmallForm::Scaled(k) => vals()?.iter().map(|&x| x * k).collect(),
+        SmallForm::Scalar(n) => match vals()?[..] {
+            [v] => [vec![v; n], vec![0.0; n]].concat(),
+            ref v => return err(format!("{name}: {} values, where a learned scalar is one", v.len())),
+        },
     };
     let bf16: Vec<u16> = if form_f32(f) { Vec::new() } else { v.iter().map(|&x| crate::weights::bf16_bits(x)).collect() };
     Ok(if form_f32(f) { crate::weights::as_bytes(&v) } else { crate::weights::as_bytes(&bf16) }.to_vec())
@@ -3600,6 +3623,12 @@ impl Dyn {
                 let (x, y) = (p.slot(Slot::Proj) + self.rows_before(row), p.slot(Slot::Xc) + self.rows_before(d));
                 self.kconv.conv(s, x, row as i32, p.small[w].ptr, self.state(state), y, n as i32, d as i32, taps as i32)?;
                 self.mark("short convolution")
+            }
+            Op::ConvRes { x, row, at, d, w, state, taps } => {
+                // (in a pass over several sequences: this sequence's rows, from the operation's first column)
+                let xs = p.slot(x) + self.rows_before(row) + (2 * at) as u64;
+                self.kconv.res(s, xs, row as i32, p.small[w].ptr, self.state(state), n as i32, d as i32, taps as i32)?;
+                self.mark("short convolution with its residual")
             }
             Op::Moe(ref m) => self.moe(p, m, n),
             Op::Streams => self.kres.streams(s, p.slot(Slot::X), p.slot(Slot::S), nu, hid, p.d.streams()),

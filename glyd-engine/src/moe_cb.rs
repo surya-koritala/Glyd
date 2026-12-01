@@ -773,7 +773,7 @@ mod tests {
     #[test]
     fn the_kind_the_codes_block_takes() {
         use crate::runtime::kinds::{Latent, Mlp, Moe, Router, RouterScore};
-        let mlp = Mlp { act: kinds::Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
+        let mlp = Mlp { act: kinds::Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
         let router = Router {
             score: RouterScore::Softmax,
             logit_scale: 1.0,
@@ -787,6 +787,7 @@ mod tests {
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         };
         let m = Moe {
             router,
@@ -799,6 +800,8 @@ mod tests {
             experts_from: None,
             zero_experts: 0,
             input_of: None,
+            sink: 0,
+            conv: None,
         };
         let c = cfg_of(&m, 2560, 640).unwrap();
         assert_eq!((c.experts, c.hidden, c.inter, c.router.top_k, c.act), (512, 2560, 640, 10, Act::SwiGlu { limit: None }));

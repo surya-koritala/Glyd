@@ -206,10 +206,31 @@ pub struct AttnOp {
     /// to the bf16 they are held in (kernels/residual.cu `res_gate`), once a pass's preparation has written them (`Dyn::attn_prep`; a decode row's,
     /// `Dyn::attn_lead`). Every path reads the prepared queries, so every path takes it. None: none.
     pub q_chan: Option<usize>,
+    /// Relative-position logits (`kinds::Attn::rel`, Inkling's): each query row's `dim` values a head at column `off` + h dim of the projection's row (its product
+    /// stacked after q, k and v), and the bank of biases by distance, the small tensor `table` (bf16 [dim, extent]): the bias of a key at distance r below
+    /// `extent` is sum_j s[h][j] table[j][r], in fp32, added to the scaled score (times the temperature where `log_scale` is set; kernels/attn.cu `at_rel`).
+    /// The warp kernels alone add it (`warp_only`). None: none.
+    pub rel: Option<RelAt>,
+    /// The log-scaled temperature (`kinds::Attn::log_scale`: alpha and the floor): the preparation multiplies each query value by tau = 1 + alpha ln(max(1, (pos +
+    /// 1) / floor)) after its norm, in fp32, rounded as the prepared queries are, and the relative bias of the row's scores is times tau. None: none.
+    pub log_scale: Option<(f32, f32)>,
 }
 
-/// The derived form, with `q_chan` said only where it is set: the other attentions' operations read as they did before the field (a lowering's digest is of
-/// this text).
+/// Relative-position logits as an attention operation reads them (`AttnOp::rel`): the query's mix at column `off` of the projection's row, `dim` values a head,
+/// the bank `table` (a small tensor) over `extent` distances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelAt {
+    pub off: usize,
+    pub dim: usize,
+    pub extent: usize,
+    pub table: usize,
+}
+
+/// The most values a head the kernels' relative logits mix (kernels/attn.cu AT_REL).
+pub const REL_DIM: usize = 64;
+
+/// The derived form, with `q_chan`, `rel` and `log_scale` said only where they are set: the other attentions' operations read as they did before the fields (a
+/// lowering's digest is of this text).
 impl std::fmt::Debug for AttnOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("AttnOp");
@@ -243,6 +264,12 @@ impl std::fmt::Debug for AttnOp {
             .field("kept", &self.kept);
         if let Some(q) = &self.q_chan {
             s.field("q_chan", q);
+        }
+        if let Some(r) = &self.rel {
+            s.field("rel", r);
+        }
+        if let Some(l) = &self.log_scale {
+            s.field("log_scale", l);
         }
         s.finish()
     }
@@ -291,12 +318,31 @@ impl AttnOp {
             Some(g) if g.from == kinds::GateFrom::Head => Some(GateAt { off: after, step: 1, norm: g.norm.is_some(), head: true }),
             Some(g) => Some(GateAt { off: after, step: d, norm: g.norm.is_some(), head: false }),
         };
-        let stride = after
+        let mut stride = after
             + match a.gate.map(|g| g.from) {
                 Some(kinds::GateFrom::Own | kinds::GateFrom::OwnBias) => nq * d,
                 Some(kinds::GateFrom::Head) => nq,
                 _ => 0,
             };
+        // (relative-position logits, Inkling's: their product's rows after the others', a head's `dim` values; the bank unnamed until the lowering names its
+        // small tensor, `with_rel_table`: an operation left so is refused where it runs)
+        let rel = match a.rel {
+            None => None,
+            Some(r) if r.dim == 0 || r.dim > REL_DIM || r.extent == 0 => {
+                return err(format!(
+                    "relative logits of {} values a head over {} distances: the kernels take 1 to {REL_DIM} values and a distance",
+                    r.dim, r.extent
+                ));
+            }
+            Some(r) => {
+                let at = RelAt { off: stride, dim: r.dim, extent: r.extent, table: usize::MAX };
+                stride += nq * r.dim;
+                Some(at)
+            }
+        };
+        if a.log_scale.is_some_and(|(alpha, floor)| !alpha.is_finite() || !(floor > 0.0 && floor.is_finite())) {
+            return err(format!("an attention whose temperature is log-scaled by {:?}: an alpha and a floor above 0", a.log_scale));
+        }
         let rms = |n: &Option<kinds::Norm>| -> Result<()> {
             match n {
                 Some(n) if n.kind != kinds::NormKind::Rms => err(format!("a q, k or v norm of {:?}: the kernels take RMS norms", n.kind)),
@@ -364,7 +410,16 @@ impl AttnOp {
             shards: 1,
             kept: None,
             q_chan: None,
+            rel,
+            log_scale: a.log_scale,
         })
+    }
+
+    /// `self`, its relative logits' bank the small tensor `table` (bf16 [dim, extent]); refused on an attention with no relative logits.
+    pub fn with_rel_table(mut self, table: usize) -> Result<AttnOp> {
+        let Some(r) = self.rel.as_mut() else { return err("a bank of relative logits named for an attention that has none") };
+        r.table = table;
+        Ok(self)
     }
 
     /// The operation whose projection's rows hold the values last, after an own gate's rows: queries, keys, the gate, values (`of` lays the values before
@@ -372,6 +427,9 @@ impl AttnOp {
     /// values another's, of the blend, laid after them (`dynamic::lower::dense`). The values a product of their own, one shard, the gate a value a channel
     /// or none.
     pub fn values_last(mut self) -> Result<AttnOp> {
+        if self.rel.is_some() {
+            return err("values laid after the gate's rows beside relative logits, whose product's rows are last: not an operation of this executor");
+        }
         let Some(v) = self.v_off.filter(|_| self.shards == 1 && self.gate.is_none_or(|g| !g.head && g.step == self.d && g.off >= self.k_off)) else {
             return err("values laid after the gate's rows: an attention of values of their own, one shard, an own gate of a value a channel or none");
         };
@@ -418,6 +476,9 @@ impl AttnOp {
     /// matrix as its checkpoint holds it, multiplied as it is: the preparation finds each head in its shard, so no row of the stored matrix is moved). Each
     /// shard holds whole heads of each sort; a gate, whose values the kernels find by one step, and values that are the keys' projection are refused.
     pub fn sharded(mut self, shards: usize) -> Result<AttnOp> {
+        if self.rel.is_some() {
+            return err("a fused q, k and v product stored in shards beside relative logits: not an operation of this executor");
+        }
         if shards == 0 || self.nq % shards != 0 || self.nk % shards != 0 {
             return err(format!(
                 "a fused q, k and v product of {shards} shards for {} query heads over {} key-value heads: whole heads a shard are wanted",
@@ -524,6 +585,10 @@ impl AttnOp {
             v_scale: self.v_scale,
             pos_pow: self.q_pos_scale.map_or(0.0, |x| x.1),
             pos_base: self.q_pos_scale.map_or(0.0, |x| x.0),
+            drel: self.rel.map_or(0, |r| r.dim as i32),
+            rext: self.rel.map_or(0, |r| r.extent as i32),
+            ls_alpha: self.log_scale.map_or(0.0, |x| x.0),
+            ls_floor: self.log_scale.map_or(0.0, |x| x.1),
             ..AttnArgs::default()
         }
     }
@@ -536,10 +601,11 @@ impl AttnOp {
     }
 
     /// Whether this attention runs on the kind's warp kernel (a prompt chunk) and its parts kernel with their merge (a decode row) alone: one with sinks, which
-    /// those add to a row's sum; heads of 192, which only those have an instance for; values narrower than the head, whose output those write `dv` apart. Not
-    /// the prompt kernel on the tensor cores, not the GPU library's decode, and its ring is not held in 12-bit pages (`kv12::shapes`).
+    /// those add to a row's sum; heads of 192, which only those have an instance for; values narrower than the head, whose output those write `dv` apart;
+    /// relative logits, whose bias those add to a score (`rel`). Not the prompt kernel on the tensor cores, not the GPU library's decode, and its ring is not
+    /// held in 12-bit pages (`kv12::shapes`).
     pub(crate) fn warp_only(&self) -> bool {
-        self.sinks.is_some() || self.d == 192 || self.dv != self.d || self.kept.is_some()
+        self.sinks.is_some() || self.d == 192 || self.dv != self.d || self.kept.is_some() || self.rel.is_some()
     }
 
     /// The decode's calls a row's query heads take (8 at most each).
@@ -634,6 +700,15 @@ pub(crate) struct AttnArgs {
     pub pos_base: f32,
     /// The gate's bias a query head, bf16 [nq] (`AttnOp::gate_bias`); 0: none.
     pub gbias: u64,
+    /// Relative logits (`AttnOp::rel`): the first row's mix (its heads' `drel` values from its column, rows `stride` apart) and the bank, bf16 [drel, rext];
+    /// 0: none.
+    pub rel: u64,
+    pub rtab: u64,
+    pub drel: i32,
+    pub rext: i32,
+    /// The log-scaled temperature (`AttnOp::log_scale`): its alpha and its floor; an alpha of 0: none.
+    pub ls_alpha: f32,
+    pub ls_floor: f32,
 }
 
 /// kernels/attn.cu's kernels, each by its type (`crate::kt`).
@@ -761,9 +836,9 @@ impl KernAttn {
     /// As `prep`; the rows are at positions `start` .. `start + a.n` (`a.kpos` holds them).
     pub(crate) unsafe fn prompt(&self, lib: &crate::ffi::Lib, s: Stream, a: &AttnArgs, start: usize) -> Result<()> {
         let (n, d, g, nk) = (a.n as usize, a.d as usize, (a.nq / a.nk) as usize, a.nk as i64);
-        // (an attention with sinks: the warp kernels, which add the sink to each row's sum; heads of 192, values narrower than the head, and a block-max
-        // indexer's masks: theirs alone too, `AttnOp::warp_only`)
-        if !self.fa || a.sink != 0 || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 {
+        // (an attention with sinks: the warp kernels, which add the sink to each row's sum; heads of 192, values narrower than the head, a block-max
+        // indexer's masks and relative logits: theirs alone too, `AttnOp::warp_only`)
+        if !self.fa || a.sink != 0 || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 || a.rel != 0 {
             return self.rows(s, a);
         }
         if KernAttn::own_prompt(d) {
@@ -903,6 +978,8 @@ impl Dyn {
         }
         x.gbias = Self::gate_bias_of(p, a)?;
         x.sink = self.sink_of(p, a)?;
+        // (the pass's first rows' relative logits, each its row of the projection)
+        (x.rel, x.rtab) = self.rel_of(p, a, p.slot(a.src))?;
         if let Some(block) = a.kept {
             // (the pass's first rows, whose masks the pick before it left at their places)
             let (pick, words) = self.kept_at(a, block, 0, k)?;
@@ -983,6 +1060,18 @@ impl Dyn {
         }
     }
 
+    /// The relative logits of `a` for its kernels' arguments, where it has them (`AttnOp::rel`): the mix of the first row whose projection's row is at `row0`
+    /// (its column `off`), and the bank's small tensor; (0, 0): none. A bank left unnamed is refused, as is a ring of 12-bit pages, whose attention adds no
+    /// bias (`kv12::shapes` gives such a layer none, so this is not met).
+    fn rel_of(&self, p: &Part, a: &AttnOp, row0: u64) -> Result<(u64, u64)> {
+        let Some(r) = a.rel else { return Ok((0, 0)) };
+        if self.pages12(p, a.ring).is_some() {
+            return err("an attention's relative logits over 12-bit pages: the pages' attention adds no bias (serve it with bf16 pages)");
+        }
+        let table = p.small.get(r.table).map(|b| b.ptr).ok_or_else(|| crate::ffi::Error(format!("relative logits' bank at small tensor {}", r.table)))?;
+        Ok((row0 + (2 * r.off) as u64, table))
+    }
+
     fn sink_of(&self, p: &Part, a: &AttnOp) -> Result<u64> {
         match a.sinks {
             None => Ok(0),
@@ -1014,6 +1103,8 @@ impl Dyn {
         }
         x.gbias = Self::gate_bias_of(p, a)?;
         x.sink = self.sink_of(p, a)?;
+        // (the sequence's rows' relative logits, each its row of the projection)
+        (x.rel, x.rtab) = self.rel_of(p, a, p.slot(a.src) + self.rows_before(a.stride))?;
         if let Some(block) = a.kept {
             // (the sequence's rows in the pass, where the pick before it left their masks)
             let (pick, words) = self.kept_at(a, block, self.rows_before(1) as usize / 2, n)?;
@@ -1499,6 +1590,9 @@ mod tests {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         }
     }
 
@@ -1631,8 +1725,20 @@ mod tests {
 
     #[test]
     fn the_arguments_are_the_kernels_struct() {
-        // (the rotary's pairing after the values' factor, then the struct's padding to its pointers' 8 bytes)
-        assert_eq!((std::mem::offset_of!(AttnArgs, inter), std::mem::size_of::<AttnArgs>()), (19 * 8 + 32 * 4, 19 * 8 + 38 * 4));
+        // (the rotary's pairing after the values' factor; the relative logits' two pointers after the gate's bias, their two widths and the temperature's
+        // two numbers last, the struct a whole number of its pointers' 8 bytes)
+        assert_eq!((std::mem::offset_of!(AttnArgs, inter), std::mem::size_of::<AttnArgs>()), (19 * 8 + 32 * 4, 19 * 8 + 46 * 4));
+        assert_eq!(
+            (
+                std::mem::offset_of!(AttnArgs, rel),
+                std::mem::offset_of!(AttnArgs, rtab),
+                std::mem::offset_of!(AttnArgs, drel),
+                std::mem::offset_of!(AttnArgs, rext),
+                std::mem::offset_of!(AttnArgs, ls_alpha),
+                std::mem::offset_of!(AttnArgs, ls_floor)
+            ),
+            (19 * 8 + 38 * 4, 19 * 8 + 40 * 4, 19 * 8 + 42 * 4, 19 * 8 + 43 * 4, 19 * 8 + 44 * 4, 19 * 8 + 45 * 4)
+        );
         // (the queries' scale by position after it, its power in the padding the struct had; then the gate's bias, a pointer, at the next 8 bytes)
         assert_eq!(
             (std::mem::offset_of!(AttnArgs, pos_pow), std::mem::offset_of!(AttnArgs, pos_base), std::mem::offset_of!(AttnArgs, gbias)),
@@ -1684,6 +1790,12 @@ mod tests {
             at("float v_scale;") < at("int inter;")
                 && at("int inter;") < at("float pos_pow, pos_base;")
                 && at("float pos_pow, pos_base;") < at("const bf16* gbias;")
+        );
+        assert!(
+            at("const bf16* gbias;") < at("const bf16* rel;")
+                && at("const bf16* rel;") < at("const bf16* rtab;")
+                && at("const bf16* rtab;") < at("int drel, rext;")
+                && at("int drel, rext;") < at("float ls_alpha, ls_floor;")
         );
     }
 }

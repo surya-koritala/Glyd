@@ -23,6 +23,10 @@ pub struct KvCache {
     pub margin: f32,
     pub take: Vec<std::collections::VecDeque<Vec<usize>>>,
     pub picked: Option<Vec<Vec<super::mla::Picked>>>,
+    /// With a short convolution on the keys, values and output (`Attn::conv`): each one's last taps - 1 inputs a channel (`short_conv::residual_step`).
+    pub kconv: Vec<f32>,
+    pub vconv: Vec<f32>,
+    pub oconv: Vec<f32>,
 }
 
 /// A rope and its angles at a step (`rope::inv_freq_at`).
@@ -263,6 +267,32 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     if q.len() != nh * hd || k.len() != nk * hd || v.len() != nk * vd {
         return err(format!("attention: products of {}, {} and {} values for {nh} x {hd}, {nk} x {hd}, {nk} x {vd}", q.len(), k.len(), v.len()));
     }
+    // (a short convolution with its residual on the keys and on the values, Inkling's: each after its product, before the keys' norm, in f32 over the
+    // sequence's last inputs, rounded where the attention rounds)
+    if let Some(cv) = &a.conv {
+        if store.is_some() || a.k_eq_v || a.v_res {
+            return err("attention: a short convolution on keys and values of their own products (not another block's, the keys', or a value residual's)");
+        }
+        k = super::short_conv::residual_step(cv, p.vec("k_conv")?, &mut c.kconv, &k)?.into_iter().map(r16).collect();
+        v = super::short_conv::residual_step(cv, p.vec("v_conv")?, &mut c.vconv, &v)?.into_iter().map(r16).collect();
+    }
+    // (relative-position logits, Inkling's: the token's own product of the block's input, `dim` values a head, rounded as a product is; the bank by distance)
+    let rel = match &a.rel {
+        Some(r) => {
+            let (s, table) = (prod("rel")?, p.vec("rel_table")?);
+            if s.len() != nh * r.dim || table.len() != r.dim * r.extent {
+                return err(format!(
+                    "attention: relative logits of {} values and a bank of {} for {nh} heads of {} over {} distances",
+                    s.len(),
+                    table.len(),
+                    r.dim,
+                    r.extent
+                ));
+            }
+            Some((r, s, table))
+        }
+        None => None,
+    };
     let rot = a.rope.as_ref().map(|r| (r, rope::inv_freq_at(r, pos + 1)));
     let prep = |x: &mut [f32], n: &Option<crate::runtime::kinds::Norm>, role: &str, d: usize, rotate: bool, by: f32| {
         for head in x.chunks_mut(d) {
@@ -291,6 +321,12 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     if let Some((base, power)) = a.q_pos_scale {
         let f = (power * ((pos + 1) as f32 / base).lln_1p()).lexp();
         q.iter_mut().for_each(|x| *x = r16(*x * f));
+    }
+    // (the log-scaled temperature, Inkling's: tau = 1 + alpha ln(max(1, (pos + 1) / floor)) in f32, on the normed queries, rounded where the attention rounds,
+    // and on the relative bias below)
+    let tau = a.log_scale.map(|(alpha, floor)| 1.0 + alpha * ((pos + 1) as f32 / floor).max(1.0).lln());
+    if let Some(t) = tau {
+        q.iter_mut().for_each(|x| *x = r16(*x * t));
     }
     // (the queries scaled a channel after their norm and rotary, nGPT's `sqk`: (q_chan f)^2 in fp32, the product rounded where the attention rounds)
     if let Some(f) = a.q_chan {
@@ -420,8 +456,20 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
             .iter()
             .map(|&j| {
                 let x = r_score(r_score(dot(qh, &src.k[j][kv * hd..][..hd])) * scale);
-                match a.softcap {
+                let x = match a.softcap {
                     Some(cap) => r_score(cap * (x / cap).ltanh()),
+                    None => x,
+                };
+                // (the relative bias of the key's distance, in f32, times the temperature where there is one)
+                match &rel {
+                    Some((r, sv, table)) => {
+                        let dist = (pos - src.pos[j]) as usize;
+                        let b = match dist < r.extent {
+                            true => (0..r.dim).map(|i| sv[head * r.dim + i] * table[i * r.extent + dist]).sum::<f32>(),
+                            false => 0.0,
+                        };
+                        x + b * tau.unwrap_or(1.0)
+                    }
                     None => x,
                 }
             })
@@ -463,7 +511,15 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         kept.resize_with(each.len().max(kept.len()), Vec::new);
         kept.iter_mut().zip(each).for_each(|(k, r)| k.push(r));
     }
-    p.prod("o", &out)
+    let o = p.prod("o", &out)?;
+    // (the output's short convolution with its residual, Inkling's `attn_sconv`: the product rounded as the attention's products are, then the convolution)
+    match &a.conv {
+        Some(cv) => Ok(super::short_conv::residual_step(cv, p.vec("o_conv")?, &mut c.oconv, &o.into_iter().map(r16).collect::<Vec<_>>())?
+            .into_iter()
+            .map(r16)
+            .collect()),
+        None => Ok(o),
+    }
 }
 
 #[cfg(test)]
@@ -500,6 +556,9 @@ mod tests {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let mut p = Params::new();
         let bfv = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<_>>();
@@ -945,6 +1004,60 @@ mod tests {
         };
         assert!(rel(&last(&a, &p, &by_hand), &last(&scaled, &p, &p)) < 1e-5);
         assert!(!format!("{a:?}").contains("q_pos_scale") && format!("{scaled:?}").ends_with("q_pos_scale: (4.0, 0.5) }"));
+    }
+
+    /// Inkling's three options by hand, each on an attention of normed queries and keys and no rotary. The short convolutions (`Attn::conv`): of no taps
+    /// they leave every value as it is (the residual alone); with the current token's tap at 1 each doubles its input, which the keys' norm takes back and
+    /// the values and the output do not: the output is four times the plain one, bit for bit. The relative logits (`Attn::rel`): a bank of zeros is no
+    /// bias; one bias c at every distance within the extent moves no score of a query whose keys are all within it (a softmax of scores shifted alike), and
+    /// moves the later queries', whose farther keys take none. The log-scaled temperature (`Attn::log_scale`): no factor before its floor; past it, the
+    /// queries times tau = 1 + alpha ln((pos + 1) / floor), which the q norm's weight times tau gives. Each is said in the description only where set.
+    #[test]
+    fn inklings_attention_options_by_hand() {
+        use crate::runtime::kinds::{ConvRes, RelPos};
+        let (hidden, tokens, nh, nk, hd) = (32, 6, 2, 1, 64);
+        let (mut a, mut p) = layer(nh, nk, hd, hidden);
+        (a.rope, a.v_norm) = (None, None);
+        let plain = run(&a, &p, hidden, tokens);
+        // (the convolutions: no taps, then the current token's tap alone at 1)
+        let conv = Attn { conv: Some(ConvRes { taps: 3 }), ..a.clone() };
+        let taps = |w: [f32; 3], n: usize| (0..n).flat_map(|_| w).collect::<Vec<f32>>();
+        for (role, n) in [("k_conv", nk * hd), ("v_conv", nk * hd), ("o_conv", hidden)] {
+            p.put(role, &[n, 3], taps([0.0, 0.0, 0.0], n));
+        }
+        assert_eq!(run(&conv, &p, hidden, tokens), plain, "no taps: the residual alone");
+        for (role, n) in [("k_conv", nk * hd), ("v_conv", nk * hd), ("o_conv", hidden)] {
+            p.put(role, &[n, 3], taps([0.0, 0.0, 1.0], n));
+        }
+        // (the keys' norm takes their double back but for its epsilon: the first token, whose one score is all of its softmax, bit for bit)
+        let four: Vec<f32> = plain.iter().map(|v| 4.0 * v).collect();
+        let doubled = run(&conv, &p, hidden, tokens);
+        assert!(doubled[..hidden] == four[..hidden] && rel(&doubled, &four) < 1e-5, "the keys' norm takes their double back");
+        // (the relative logits over an extent of 3: a bank of zeros; one bias at every distance)
+        let r = Attn { rel: Some(RelPos { dim: 2, extent: 3 }), ..a.clone() };
+        p.put("rel", &[nh * 2, hidden], fill("attn.rel", nh * 2 * hidden, -0.5, 0.5));
+        p.put("rel_table", &[2, 3], vec![0.0; 6]);
+        assert_eq!(run(&r, &p, hidden, tokens), plain, "a bank of zeros");
+        p.put("rel_table", &[2, 3], vec![0.75, 0.75, 0.75, -1.5, -1.5, -1.5]);
+        let shifted = run(&r, &p, hidden, tokens);
+        assert!(rel(&shifted[..3 * hidden], &plain[..3 * hidden]) < 1e-5, "every key within the extent: the same softmax");
+        assert!(rel(&shifted[3 * hidden..], &plain[3 * hidden..]) > 1e-4, "keys past the extent take no bias");
+        // (the temperature from a floor of 3: tokens 0 to 2 as they were; the last, at position 5, times 1 + 0.5 ln 2)
+        let t = Attn { log_scale: Some((0.5, 3.0)), ..a.clone() };
+        let got = run(&t, &p, hidden, tokens);
+        assert_eq!(got[..3 * hidden], plain[..3 * hidden], "before the floor: no factor");
+        let tau = 1.0 + 0.5 * 2f32.lln();
+        let mut by_hand = p.clone();
+        by_hand.put("q_norm", &[hd], p.vec("q_norm").unwrap().iter().map(|w| w * tau).collect());
+        let x = fill("attn.input", tokens * hidden, -1.0, 1.0);
+        let mut c = KvCache::default();
+        let mut last = Vec::new();
+        for i in 0..tokens {
+            last = step(&a, if i + 1 == tokens { &by_hand } else { &p }, &mut c, &x[i * hidden..][..hidden], i as u32).unwrap();
+        }
+        assert!(rel(&got[(tokens - 1) * hidden..], &last) < 1e-5);
+        assert!(!format!("{a:?}").contains("rel") && format!("{t:?}").ends_with("log_scale: (0.5, 3.0) }"));
+        assert!(format!("{conv:?}").ends_with("conv: ConvRes { taps: 3 } }") && format!("{r:?}").ends_with("rel: RelPos { dim: 2, extent: 3 } }"));
     }
 
     /// A gate of one value a head (`GateFrom::Head`, LFM's): each head's output times sigmoid of the head's row of `g` on the layer's input. It moves the

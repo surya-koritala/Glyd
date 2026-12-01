@@ -113,6 +113,10 @@ pub trait NhHost {
     fn mark(&self, _what: &'static str) {}
 }
 
+/// The choice bias of experts every token takes (`kinds::Moe::sink`, after the routed ones in the core's stacks): past any score plus a routed expert's bias, so
+/// that the selection (kernels/moe.cu `moe_select`) chooses them first, each weighed by its score as any chosen expert (the bias picks, the score weighs).
+pub const SINK_BIAS: f32 = 1e30;
+
 /// The norm of each expert's output before it is weighed, where the kind has one (`Latent::expert_norm`).
 fn normed(m: &kinds::Moe) -> Option<kinds::Norm> {
     m.latent.as_ref().and_then(|l| l.expert_norm)
@@ -223,9 +227,29 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
     // (the choice within the best groups is the selection's own: `moe::Router::groups`)
     let soft = matches!(scoring, Scoring::Softmax | Scoring::SoftmaxChosen) && m.zero_experts == 0;
     let scale = if m.shared_average { r.scale * 0.5 } else { r.scale };
+    // (experts every token takes, Inkling's: the core's experts after the routed ones, chosen by a choice bias past any score (`held`: `SINK_BIAS`), so that a
+    // token takes them beside its routed ones and the chosen weights are divided by the sum over them all; one router's sigmoid scores, no groups)
+    if m.sink > 0
+        && (scoring != Scoring::Sigmoid
+            || r.routers != 1
+            || r.groups.is_some()
+            || r.hash
+            || r.expert_scale
+            || r.bias_on_logits
+            || m.zero_experts > 0
+            || m.latent.is_some()
+            || m.shared.is_some()
+            || r.top_k + m.sink > crate::moe::MAX_TOPK)
+    {
+        return err(format!(
+            "experts of {m:?}: experts every token takes beside a router of another score, groups, hash routing, a scale an expert, identity or shared \
+             experts, a latent, or more than {} a token",
+            crate::moe::MAX_TOPK
+        ));
+    }
     let router = Router {
         scoring,
-        top_k: r.top_k,
+        top_k: r.top_k + m.sink,
         renorm: r.renorm,
         scale,
         bf16_logits: soft,
@@ -256,7 +280,7 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
             ));
         }
     }
-    let cfg = MoeCfg { experts: m.experts, router_hidden: hidden, hidden: m.latent.as_ref().map_or(hidden, |l| l.dim), inter, router, act };
+    let cfg = MoeCfg { experts: m.experts + m.sink, router_hidden: hidden, hidden: m.latent.as_ref().map_or(hidden, |l| l.dim), inter, router, act };
     Ok((cfg, own.map(|s| swiglu(s.clamp))))
 }
 
@@ -463,10 +487,13 @@ fn f8_tp_rows(rows: usize) -> Result<(usize, usize)> {
     }
 }
 
-/// A role's experts as the checkpoint holds them: a tensor (or its rows stacked) an expert, or one tensor of them all [experts, rows, cols].
+/// A role's experts as the checkpoint holds them: a tensor (or its rows stacked) an expert, or one tensor of them all [experts, rows, cols]; or (`Parts`)
+/// tensors of them [count, rows, cols] one after another, each expert's rows as stored or two halves interleaved (`describe::Source::Deinterleaved`:
+/// Inkling's gate and up, put back as the gate's rows then the up's), a block's experts every token takes after its routed ones (`kinds::Moe::sink`).
 enum Stacked<'a> {
     Each(&'a [Vec<String>], &'a Stored),
     One(&'a str),
+    Parts(Vec<(&'a str, usize, bool)>),
 }
 
 /// No stored formats named: every matrix by the checkpoint's own names.
@@ -483,10 +510,24 @@ impl Stacked<'_> {
         match src {
             Some(Source::Experts(v)) if v.len() == experts && experts > 0 => Ok(Stacked::Each(v, st)),
             Some(Source::Tensor(n)) => Ok(Stacked::One(n)),
+            Some(Source::Deinterleaved(n)) => Ok(Stacked::Parts(vec![(n, experts, true)])),
             other => {
                 err(format!("the experts' role {role} is {other:?}, where a tensor (or its rows) an expert is, {experts} of them, or one tensor of them all"))
             }
         }
+    }
+
+    /// These experts, then `more`'s after them (a block's experts every token takes after its routed ones, `kinds::Moe::sink`): each one tensor of them all.
+    fn then<'a>(self, more: Stacked<'a>, count: usize, experts: usize) -> Result<Stacked<'a>>
+    where
+        Self: 'a,
+    {
+        let parts = |s: Stacked<'a>, n: usize| match s {
+            Stacked::One(t) => Ok(vec![(t, n, false)]),
+            Stacked::Parts(p) => Ok(p),
+            Stacked::Each(..) => err("experts every token takes after routed ones a tensor an expert: each kind is wanted as one tensor of them all"),
+        };
+        Ok(Stacked::Parts([parts(self, experts)?, parts(more, count)?].concat()))
     }
 
     /// The name in an error.
@@ -494,6 +535,7 @@ impl Stacked<'_> {
         match self {
             Stacked::Each(v, _) => v.iter().flatten().cloned().collect::<Vec<_>>().join(" + "),
             Stacked::One(n) => n.to_string(),
+            Stacked::Parts(p) => p.iter().map(|x| x.0).collect::<Vec<_>>().join(" + "),
         }
     }
 
@@ -502,25 +544,54 @@ impl Stacked<'_> {
         match self {
             Stacked::Each(v, _) => v[e].join(" + "),
             Stacked::One(n) => format!("{n}: expert {e}"),
+            Stacked::Parts(_) => match self.part_of(e) {
+                Some((n, i, _)) => format!("{n}: expert {i}"),
+                None => format!("{}: no expert {e}", self.name()),
+            },
         }
+    }
+
+    /// Expert `e` of the parts (`Parts`): its tensor, its place in it and whether its rows are two halves interleaved.
+    fn part_of(&self, e: usize) -> Option<(&str, usize, bool)> {
+        let Stacked::Parts(p) = self else { return None };
+        let mut at = e;
+        for &(n, count, halves) in p {
+            if at < count {
+                return Some((n, at, halves));
+            }
+            at -= count;
+        }
+        None
     }
 
     /// An expert's rows and its columns (where a glyd-v7 directory holds it packed, `v7`, its pack's shape).
     fn dims(&self, ck: &Checkpoint, v7: V7, experts: usize) -> Result<(usize, usize)> {
+        let stacked = |n: &str, count: usize| -> Result<(usize, usize)> {
+            let (_, t) = ck.get(n).ok_or_else(|| Error(format!("no tensor {n}")))?;
+            if t.dtype != "BF16" || t.shape.len() != 3 || t.shape[0] as usize != count {
+                return err(format!("{n}: {} {:?}, where the bf16 matrices of {count} experts are stacked", t.dtype, t.shape));
+            }
+            Ok((t.shape[1] as usize, t.shape[2] as usize))
+        };
         match self {
             Stacked::Each(v, st) => rows_cols(ck, v7, &v[0], st),
-            Stacked::One(n) => {
-                let (_, t) = ck.get(n).ok_or_else(|| Error(format!("no tensor {n}")))?;
-                if t.dtype != "BF16" || t.shape.len() != 3 || t.shape[0] as usize != experts {
-                    return err(format!("{n}: {} {:?}, where the bf16 matrices of {experts} experts are stacked", t.dtype, t.shape));
+            Stacked::One(n) => stacked(n, experts),
+            Stacked::Parts(p) => {
+                let dims = p.iter().map(|&(n, count, _)| stacked(n, count)).collect::<Result<Vec<_>>>()?;
+                if p.iter().map(|x| x.1).sum::<usize>() != experts || dims.windows(2).any(|w| w[0] != w[1]) || p.iter().any(|x| x.2 && dims[0].0 % 2 != 0) {
+                    return err(format!(
+                        "{}: {dims:?} for {experts} experts, where their matrices are of one shape (two halves of rows where interleaved)",
+                        self.name()
+                    ));
                 }
-                Ok((t.shape[1] as usize, t.shape[2] as usize))
+                Ok(dims[0])
             }
         }
     }
 
     /// Expert `e`'s matrix [rows, cols] (`dims`'), bf16 words: its own tensors, or its rows of the one tensor of them all, read by their range of the file
-    /// alone (a layer's stacked tensor of a large release is tens of GB, never read whole).
+    /// alone (a layer's stacked tensor of a large release is tens of GB, never read whole); of the parts (`Parts`), its tensor's rows, put back in order
+    /// where they are two halves interleaved.
     fn expert(&self, ck: &Checkpoint, e: usize, rows: usize, cols: usize) -> Result<Vec<u16>> {
         match self {
             Stacked::Each(v, st) => item_words_as(ck, &Item { members: v[e].clone(), rows, cols }, st),
@@ -528,6 +599,12 @@ impl Stacked<'_> {
                 let mut w = vec![0u16; rows * cols];
                 ck.read_rows_bf16(n, e * rows, (e + 1) * rows, &mut w).map_err(|x| Error(format!("{n}: expert {e}: {x}")))?;
                 Ok(w)
+            }
+            Stacked::Parts(_) => {
+                let (n, i, halves) = self.part_of(e).ok_or_else(|| Error(format!("{}: no expert {e}", self.name())))?;
+                let mut w = vec![0u16; rows * cols];
+                ck.read_rows_bf16(n, i * rows, (i + 1) * rows, &mut w).map_err(|x| Error(format!("{n}: expert {i}: {x}")))?;
+                Ok(if halves { crate::weights::deinterleave_rows(&w, cols) } else { w })
             }
         }
     }
@@ -538,7 +615,7 @@ impl Stacked<'_> {
         let mut w = Vec::with_capacity(experts * rn * cols);
         for e in 0..experts {
             match self {
-                Stacked::Each(..) => w.extend_from_slice(&self.expert(ck, e, rows, cols)?[r0 * cols..(r0 + rn) * cols]),
+                Stacked::Each(..) | Stacked::Parts(_) => w.extend_from_slice(&self.expert(ck, e, rows, cols)?[r0 * cols..(r0 + rn) * cols]),
                 Stacked::One(n) => {
                     let at = w.len();
                     w.resize(at + rn * cols, 0);
@@ -666,7 +743,7 @@ fn pack_as(ck: &Checkpoint, v7: V7, members: &[String], layout: Layout, st: &Sto
 fn expert_pack(ck: &Checkpoint, v7: V7, s: &Stacked, e: usize, (rows, cols): (usize, usize), layout: Layout) -> Result<Tiered> {
     let p = match s {
         Stacked::Each(v, st) => pack_as(ck, v7, &v[e], layout, st),
-        Stacked::One(_) => pack_words(&s.expert(ck, e, rows, cols)?, rows, cols, layout, &s.name_of(e)),
+        Stacked::One(_) | Stacked::Parts(_) => pack_words(&s.expert(ck, e, rows, cols)?, rows, cols, layout, &s.name_of(e)),
     }?;
     let Words::Tiered { tiers, .. } = p.words else { return err(format!("{}: an expert that is not in a block or row layout", s.name_of(e))) };
     Ok(Tiered { rows: p.rows, cols: p.cols, data: p.data, blocks: p.b1, block_base: Vec::new(), tiers })
@@ -772,11 +849,21 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         }
         read(n)
     };
-    let (e, gated, norm) = (m.experts, m.expert.gated, normed(m));
+    // (experts every token takes, Inkling's: after the routed ones in the core's stacks, `kinds::Moe::sink`)
+    let (e, gated, norm) = (m.experts + m.sink, m.expert.gated, normed(m));
     let up_role = if gated { "experts_gate_up" } else { "experts_up" };
     // (the stored formats the description names, where the stage's loader reads a release by them: a matrix held quantized is dequantised as it is read)
     let st = at.and_then(|(_, h)| h.stored).unwrap_or(&PLAIN);
-    let (up, down) = (Stacked::stored(find(up_role), e, up_role, st)?, Stacked::stored(find("experts_down"), e, "experts_down", st)?);
+    let (mut up, mut down) = (Stacked::stored(find(up_role), m.experts, up_role, st)?, Stacked::stored(find("experts_down"), m.experts, "experts_down", st)?);
+    if m.sink > 0 {
+        if !gated || at.is_some_and(|(_, h)| h.hb.is_some() || h.cache.is_some_and(|(cg, _)| cg.places < e) || h.f8.is_some()) {
+            return err(format!(
+                "experts of {m:?}: experts every token takes beside experts with no gate, a hummingbird directory's, the expert cache or FP8 experts as released"
+            ));
+        }
+        up = up.then(Stacked::stored(find("sink_gate_up"), m.sink, "sink_gate_up", st)?, m.sink, m.experts)?;
+        down = down.then(Stacked::stored(find("sink_down"), m.sink, "sink_down", st)?, m.sink, m.experts)?;
+    }
     // (the experts' width: a hummingbird directory's record's, which holds no matrix of theirs; else their first matrix's rows)
     let inter = match at.and_then(|(x, h)| h.hb.map(|d| (d, x.layer))) {
         Some((d, l)) => d.layer(2 * l + 1).ok_or_else(|| Error(format!("{}: no experts for decoder layer {l}", d.dir.display())))?.inter,
@@ -790,7 +877,15 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         }
     };
     // (the shared expert's own activation where its limit is not its experts': held beside its matrices)
-    let (c, shared_act) = cfg_shared(m, hidden, inter)?;
+    let (mut c, shared_act) = cfg_shared(m, hidden, inter)?;
+    // (the router's learned scalar, Inkling's `gate.global_scale`: the selection's factor times it, read as stored, fp32 or bf16)
+    if m.router.learned_scale {
+        let n = one("router_scale")?;
+        match bias_f32(&dtype(&n)?, &read(&n)?)?.as_chunks::<4>().0 {
+            [b] => c.router.scale *= f32::from_le_bytes(*b),
+            other => return err(format!("{n}: {} values, where a router's learned scalar is one", other.len())),
+        }
+    }
     // (averaged with the routed sum: its output times 1/2 as it is added, the routed weights halved by the router's scale: `cfg_shared`)
     let shared_scale = if m.shared_average { 0.5 } else { 1.0 };
     // (the shared expert's matrices at the stage's layout of the block's other matrices, where it gives one)
@@ -815,7 +910,19 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
             upload_bytes(&router_bf16(&dtype(&n)?, &read(&n)?).map_err(|e| e.context(&n))?)?
         }
     };
-    let bias = if m.router.bias { Some(f32s(&[one("choice_bias")?])?) } else { None };
+    let bias = match (m.router.bias, m.sink) {
+        (false, 0) => None,
+        (true, 0) => Some(f32s(&[one("choice_bias")?])?),
+        // (experts every token takes: a choice bias past any score of theirs after the routed ones' (none: zeros), so that every token chooses them)
+        (biased, n) => {
+            let mut b = if biased { bias_f32(&dtype(&one("choice_bias")?)?, &read(&one("choice_bias")?)?)? } else { vec![0u8; 4 * m.experts] };
+            if b.len() != 4 * m.experts {
+                return err(format!("experts of {m:?}: a choice bias of {} values for {} routed experts", b.len() / 4, m.experts));
+            }
+            b.extend((0..n).flat_map(|_| SINK_BIAS.to_le_bytes()));
+            Some(upload_bytes(&b)?)
+        }
+    };
     // (a learned scale an expert: fp32, the selection's factor of each chosen expert's weight)
     let escale = if m.router.expert_scale { Some(f32s(&[one("expert_scale")?])?) } else { None };
     let scaled_elsewhere = |what: &str| err(format!("a router's learned scale an expert on {what}: the resident block's experts take it"));
@@ -1897,7 +2004,7 @@ mod tests {
     use crate::runtime::kinds::{self, Mlp, Moe, Router, RouterScore};
 
     fn qwen() -> Moe {
-        let mlp = Mlp { act: kinds::Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
+        let mlp = Mlp { act: kinds::Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
         Moe {
             router: Router {
                 score: RouterScore::Softmax,
@@ -1912,6 +2019,7 @@ mod tests {
                 expert_scale: false,
                 bias_on_logits: false,
                 groups_zero: false,
+                learned_scale: false,
             },
             experts: 512,
             expert: mlp,
@@ -1922,6 +2030,8 @@ mod tests {
             latent: None,
             zero_experts: 0,
             input_of: None,
+            sink: 0,
+            conv: None,
         }
     }
 
