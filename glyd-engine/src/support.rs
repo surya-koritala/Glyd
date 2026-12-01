@@ -55,7 +55,12 @@ pub enum Family {
     /// tower and its projector are not read. AliceAI (`alice_ai`) is in this row: groups of layers of the Kimi delta attention, its forget gate with
     /// no lower bound, closed by a gated full attention of heads of 256, every feed-forward sigmoid-routed experts beside a gated shared expert, each
     /// block's input the depth mix of the groups before it normed by one plus its weight; bf16 as released, its experts stacked a layer; its loader
-    /// the description's own (src/dynamic/alice.rs `stage`), and its draft layer left by name.
+    /// the description's own (src/dynamic/alice.rs `stage`), and its draft layer left by name. Inkling 2 (`inkling2`) is in this row too: an attention
+    /// of relative logits, L2-clipped queries and keys, a sink a token and an output gate, its full layers' keys and values of inputs of their own through
+    /// dynamic convolutions, then experts of the soft-capped SwiGLU, every block on the normed depth mix (its block attention residuals); its loader the
+    /// description's own (src/dynamic/inkling2.rs `stage`), every expert on the GPU, at penguin alone (the packer writes none of its interleaved gate and
+    /// up rows, and the expert cache places none). As released its experts are FP8 in stacks of interleaved rows, which no loader reads: it is refused by
+    /// that name. Its vision tower and its draft layers are left by name; its Mini size (`inkling2_loop`) is no family of this row.
     Ling,
     DeepSeekV4,
     /// DeepSeek-V4.1 (`deepseek_v41`: CSA2's compressed attention sharing its parts across layers, lagged mHC, Engram): penguin on the dynamic route, on one

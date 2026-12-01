@@ -773,8 +773,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "dory" => dory(tc, mt, tied_top),
         // (Inkling by its text model's type where the config is its text model's alone; its release's names no text type, below)
         "inkling_text" => inkling(c),
-        // (Inkling 2, by its wrapper's type or its text model's: refused by the parts no kind holds)
-        t if INKLING2.contains(&t) || INKLING2.contains(&c.model_type.as_str()) => err(format!("{}: {INKLING2_NOT_DESCRIBED}", c.model_type)),
+        // (Inkling 2, by its wrapper's type or its text model's; its Mini size refused by the looped layers no kind holds)
+        t if INKLING2.contains(&t) || INKLING2.contains(&c.model_type.as_str()) => inkling2(c),
         "" if c.nested && INKLING.contains(&c.model_type.as_str()) => inkling(c),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
         "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c),
@@ -871,6 +871,10 @@ fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::HF.layer(prefix, l);
         let (ar, fr) = (
@@ -1130,6 +1134,10 @@ fn dory(tc: &Map<String, Value>, mt: &str, tied_top: Option<bool>) -> Result<Des
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let (ar, fr) =
             (names::roles(part::DORY_ATTN, &names::DORY.layer("", 2 * l), 0, all), names::roles(part::DORY_MLP, &names::DORY.layer("", 2 * l + 1), 0, all));
@@ -1418,14 +1426,13 @@ pub const GRANITE_SWITCH_NOT_DESCRIBED: &str = "Granite Switch's layers, whose p
 /// Inkling 2's model types (Inkling-2-Small: `inkling2`; Inkling-2-Mini, its looped layers: `inkling2_loop`), and their text models' types.
 pub const INKLING2: &[&str] = &["inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text"];
 
-/// The refusal of Inkling 2 (`INKLING2`): beside Inkling's relative logits, temperature and convolutions, which the kinds hold, its layers hold parts no
-/// layer kind holds yet, named here.
-pub const INKLING2_NOT_DESCRIBED: &str =
-    "Inkling 2's layers, whose parts no layer kind holds yet: queries and keys clipped to an L2 length (the queries after a \
-     learned scale a channel, the relative states too, scaled at 8), short convolutions on the full layers' keys and values whose taps are each token's own \
-     product plus static ones, divided by sqrt(2 taps + 1), an attention sink of each token's own product, an output gate of a product of the block's input, \
-     separate norms of the full layers' query, key and value inputs, and residuals mixed by attention over blocks of layers; the Mini size's looped layers \
-     with a low-rank gate a pass";
+/// The refusal of Inkling 2's Mini size (`inkling2_loop`, `inkling2_loop_text`): its layers are Inkling 2's (`inkling2`), which the kinds hold, but its
+/// looped run is not `kinds::Looped`'s, named here.
+pub const INKLING2_LOOP_NOT_DESCRIBED: &str =
+    "Inkling 2 Mini's looped layers, whose form no layer kind holds yet: each pass after the first starts again from the residual and the sources the run \
+     was entered with, and each of its layers' query, key, value and feed-forward inputs takes a message from the previous pass (a mix by attention of \
+     the groups that pass closed and its last residual, a learned query each) through a gate of rank 64 (the input times one minus a tanh, plus the \
+     message times another, of a product of the two normed side by side)";
 
 /// Inkling (`inkling_mm_model`, whose `text_config` names no type; Inkling and Inkling-Small), its text model read as transformers' `inkling` reads the
 /// release's config, and SGLang's and vLLM's readers with it. A layer is two blocks, each after an RMS norm (`attn_norm`, `mlp_norm`) and added plainly:
@@ -1507,7 +1514,7 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
     if taps == 0 {
         return err(format!("{mt}: sconv_kernel_size = 0, where a short convolution has a tap or more"));
     }
-    let conv = ConvRes { taps };
+    let conv = ConvRes::plain(taps);
     // (the sliding layers: `layer_types`, else `local_layer_ids`, else every layer but each sixth)
     let sliding: Vec<bool> = match (k.raw("layer_types"), k.raw("local_layer_ids")) {
         (Some(_), _) => per_layer(&k, "layer_types", n)?
@@ -1622,6 +1629,10 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
             rel: Some(rel),
             log_scale: log_floor.filter(|_| !sl).map(|f| (alpha as f32, f as f32)),
             conv: Some(conv),
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let ar = names::roles(part::INKLING_ATTN, &p, 0, all);
         let (q, kvw) = (nq * hdl, nk * hdl);
@@ -1720,6 +1731,338 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
     Ok(out)
 }
 
+/// Inkling 2 (`inkling2`, Inkling2ForConditionalGeneration: Inkling-2-Small; its text model's type `inkling2_text`), its text model read as transformers'
+/// `inkling2` reads the release's config (llama.cpp's converter and SGLang's reader beside it). A layer is an attention and a block of experts, each of
+/// them a block of the block attention residuals (`DepthMixP::normed`): the residual is the embedding and the sums of the groups of
+/// `n_layers_per_attn_res_block` layers before (the sources), and the partial sum of the open group; each block reads the normed mix of them all by a
+/// learned query of its own (`attn_res.attn_queries.{l - 1}`, `attn_res.mlp_queries.{l}`), the first layer's attention the embedding as it is; a layer
+/// whose number is a multiple of the group's length closes the group (its attention's input is the mix before it closes) and its attention's output opens
+/// the next one; the final norm reads the mix by `attn_res.output_query` (`Collapse::NormedMix`).
+///  - the attention: on sliding layers (`layer_types` "hybrid_sliding", else `local_layer_ids`, else every layer but each sixth) `swa_num_attention_heads`
+///    over `swa_num_key_value_heads` of `swa_head_dim`, windowed over `sliding_window_size` positions, after an RMS norm times its weight (`attn_norm`); on
+///    the others `num_attention_heads` over `num_key_value_heads` of `head_dim` over the whole context, its queries', keys' and values' inputs three mixes
+///    (`DepthMixP::queries` 3), each normed by its own weight (`q_input_norm`, `k_input_norm`, `v_input_norm`: `Attn::kv_in`). No rotary: the relative
+///    logits (`Attn::rel`, `d_rel` values a head, over the window on sliding layers and `rel_extent` on the full ones); queries, keys and relative states
+///    clipped to an L2 length after a learned scale (`Attn::clip`: `qk_l2_clip_threshold`, `rel_l2_clip_threshold`); the values normed with no weight
+///    (`use_value_norm_no_gamma`); the scores times 1 / sqrt(head_dim); on the full layers the log-scaled temperature (`Attn::log_scale`); a sink of each
+///    token's own product (`Attn::token_sinks`) and an output gate, the sigmoid of a product of the input a channel; the keys and values each through a
+///    short convolution of `sconv_kernel_size` taps with its residual, divided by sqrt(taps + 1) (`ConvRes::scaled`), on the full layers a dynamic one
+///    whose taps are each token's own product plus static ones, divided by sqrt(2 taps + 1) (`Attn::kv_dyn`); the output after `o` through a scaled one;
+///  - the experts: `n_routed_experts` of `intermediate_size` (transformers' `moe_intermediate_size`), the soft-capped SwiGLU (Kimi-K3's situ, `Act::Situ`:
+///    `mlp_gate_softcap`, `mlp_up_softcap`), `num_experts_per_tok` a token by their sigmoid scores plus the choice bias, the chosen scores divided by their
+///    sum, times `route_scale`, after an RMS norm (`mlp_norm`); their gate and up one matrix of their rows interleaved (`Source::Deinterleaved`); the
+///    block's output through a scaled short convolution;
+///  - the embedding normed by an RMS norm times its weight (`embed_norm`); the head its own matrix (`unembed`), the logits soft-capped at
+///    `final_logit_softcapping`.
+///
+/// Required as transformers builds the part whatever the key says: `attn_res_normalize_values`, `use_value_norm_no_gamma`, `use_gate_bias` true;
+/// `n_shared_experts` 0; `q_bias`, `o_bias`, `pre_norm_pre_affine`, `final_norm_pre_affine` false. `unpadded_vocab_size` is read and not applied. Stored
+/// formats (`quantization_config`): the release's `fp8` of a scale a run of 32 columns of a row (`weight_block_size` [1, 32], `scale_fmt` ue8m0) on the
+/// experts alone (`modules_to_not_convert` the attention and the head), each stack's scales beside it (`X_scale`). Left unread, by name: the vision tower
+/// (`model.visual.`) and the draft layers (`mtp_config`: `layers.`, `markov_head.` and their own tensors at the top). The Mini size (`inkling2_loop`) is
+/// refused by its looped layers (`INKLING2_LOOP_NOT_DESCRIBED`).
+fn inkling2(c: &ModelConfig) -> Result<Described> {
+    use crate::runtime::kinds::{DepthMixP, L2Clip};
+    let (tc, mt) = (&c.text, if c.nested { c.model_type.as_str() } else { c.text_type.as_str() });
+    if c.model_type.starts_with("inkling2_loop") || c.text_type.starts_with("inkling2_loop") {
+        return err(format!("{}: {INKLING2_LOOP_NOT_DESCRIBED}", c.model_type));
+    }
+    if c.nested {
+        top_keys(&c.top, mt, &["text_config", "vision_config", "mtp_config", "quantization_config", "tie_word_embeddings"])?;
+    }
+    let k = Keys::new(tc, mt);
+    let (d, n, vocab, eps, tied) = common(&k, c.top.get("tie_word_embeddings").and_then(Value::as_bool))?;
+    if tied {
+        return err(format!("{mt}: a head tied to the embedding, which no reader of the family ties"));
+    }
+    k.expect("q_bias", &Value::Bool(false))?;
+    k.expect("o_bias", &Value::Bool(false))?;
+    k.expect("hidden_act", &Value::from("silu"))?;
+    k.expect("scoring_func", &Value::from("sigmoid"))?;
+    k.expect("n_shared_experts", &Value::from(0))?;
+    for (key, want) in [
+        ("attn_res_normalize_values", true),
+        ("use_value_norm_no_gamma", true),
+        ("use_gate_bias", true),
+        ("pre_norm_pre_affine", false),
+        ("final_norm_pre_affine", false),
+    ] {
+        if k.bool(key, want)? != want {
+            return err(format!("{mt}: {key} = {}, where transformers' reader of the family builds the part as {want} whatever the key says", !want));
+        }
+    }
+    k.opt_usize("model_max_length")?;
+    let (heads, kv, hd) =
+        (k.opt_usize("num_attention_heads")?.unwrap_or(48), k.opt_usize("num_key_value_heads")?.unwrap_or(8), k.opt_usize("head_dim")?.unwrap_or(128));
+    let (sheads, skv, shd) = (
+        k.opt_usize("swa_num_attention_heads")?.unwrap_or(48),
+        k.opt_usize("swa_num_key_value_heads")?.unwrap_or(8),
+        k.opt_usize("swa_head_dim")?.unwrap_or(128),
+    );
+    for (q, kvh, what) in [(heads, kv, "the full layers'"), (sheads, skv, "the sliding layers'")] {
+        if kvh == 0 || q % kvh != 0 {
+            return err(format!("{mt}: {what} {q} query heads over {kvh} key-value heads: not a whole number of query heads a key-value head"));
+        }
+    }
+    let window = k.opt_usize("sliding_window_size")?.unwrap_or(1024);
+    let (d_rel, extent) = (k.opt_usize("d_rel")?.unwrap_or(16), k.opt_usize("rel_extent")?.unwrap_or(1024));
+    let floor = k.opt_f64("log_scaling_n_floor")?.unwrap_or(128_000.0);
+    let alpha = k.opt_f64("log_scaling_alpha")?.unwrap_or(0.1);
+    let (qk_clip, rel_clip) = (k.opt_f64("qk_l2_clip_threshold")?.unwrap_or(22.627_416_997_969_522), k.opt_f64("rel_l2_clip_threshold")?.unwrap_or(8.0));
+    let group = k.opt_usize("n_layers_per_attn_res_block")?.unwrap_or(6);
+    let (gate_cap, up_cap) = (k.opt_f64("mlp_gate_softcap")?.unwrap_or(4.0), k.opt_f64("mlp_up_softcap")?.unwrap_or(25.0));
+    let cap = k.opt_f64("final_logit_softcapping")?.unwrap_or(30.0);
+    let positive = |x: f64| x > 0.0 && x.is_finite();
+    if !(positive(floor) && positive(qk_clip) && positive(rel_clip) && positive(gate_cap) && positive(up_cap) && positive(cap))
+        || window == 0
+        || d_rel == 0
+        || extent == 0
+        || group == 0
+    {
+        return err(format!(
+            "{mt}: log_scaling_n_floor {floor}, the clips {qk_clip} and {rel_clip}, the soft-caps {gate_cap}, {up_cap} and {cap}, sliding_window_size \
+             {window}, d_rel {d_rel}, rel_extent {extent}, n_layers_per_attn_res_block {group}: each above 0"
+        ));
+    }
+    let taps = match (k.opt_usize("sconv_kernel_size")?, k.opt_usize("conv_kernel_size")?) {
+        (Some(a), Some(b)) if a != b => return err(format!("{mt}: sconv_kernel_size = {a} beside conv_kernel_size = {b}, two names of one width")),
+        (a, b) => a.or(b).unwrap_or(4),
+    };
+    if taps == 0 {
+        return err(format!("{mt}: sconv_kernel_size = 0, where a short convolution has a tap or more"));
+    }
+    let conv = ConvRes { taps, scaled: true };
+    let sliding: Vec<bool> = match (k.raw("layer_types"), k.raw("local_layer_ids")) {
+        (Some(_), _) => per_layer(&k, "layer_types", n)?
+            .iter()
+            .enumerate()
+            .map(|(i, t)| match t.as_str() {
+                Some("hybrid_sliding") => Ok(true),
+                Some("hybrid") => Ok(false),
+                _ => err(format!("{mt}: layer_types[{i}] = {t}, where a layer is hybrid or hybrid_sliding")),
+            })
+            .collect::<Result<_>>()?,
+        (None, Some(Value::Array(ids))) => {
+            let ids: Vec<usize> = ids
+                .iter()
+                .map(|v| v.as_u64().map(|x| x as usize))
+                .collect::<Option<_>>()
+                .ok_or_else(|| Error(format!("{mt}: local_layer_ids is not a list of layers")))?;
+            if ids.iter().any(|&i| i >= n) {
+                return err(format!("{mt}: local_layer_ids {ids:?} past the {n} layers"));
+            }
+            (0..n).map(|i| ids.contains(&i)).collect()
+        }
+        (None, Some(v)) => return err(format!("{mt}: local_layer_ids = {v}, not a list of layers")),
+        (None, None) => (0..n).map(|i| (i + 1) % 6 != 0).collect(),
+    };
+    // (the experts' width: `intermediate_size`, which transformers names `moe_intermediate_size`)
+    let inter = match (k.opt_usize("intermediate_size")?, k.opt_usize("moe_intermediate_size")?) {
+        (Some(a), Some(b)) if a != b => {
+            return err(format!("{mt}: intermediate_size = {a} beside moe_intermediate_size = {b}, two names of the experts' width"))
+        }
+        (a, b) => a.or(b).unwrap_or(2304),
+    };
+    let (ne, top_k) = (k.opt_usize("n_routed_experts")?.unwrap_or(384), k.opt_usize("num_experts_per_tok")?.unwrap_or(8));
+    if top_k == 0 || top_k > ne {
+        return err(format!("{mt}: num_experts_per_tok = {top_k} of {ne} experts"));
+    }
+    let route_scale = k.opt_f64("route_scale")?.unwrap_or(8.0) as f32;
+    if let Some(u) = k.opt_usize("unpadded_vocab_size")? {
+        if u > vocab {
+            return err(format!("{mt}: unpadded_vocab_size = {u} past vocab_size = {vocab}"));
+        }
+    }
+    // (the draft layers: counted, their tensors left)
+    let mtp_layers = c.top.get("mtp_config").and_then(|m| m.get("num_hidden_layers")).and_then(Value::as_u64).unwrap_or(0) as usize;
+    // (the stored formats: the release's FP8 experts, a byte's power-of-two scale a run of 32 of a row)
+    let fp8_experts = match c.top.get("quantization_config").or(k.raw("quantization_config")) {
+        None => false,
+        Some(q) => {
+            let what = format!("{mt}: quantization_config");
+            let Some(o) = q.as_object() else { return err(format!("{what} = {q} is not an object")) };
+            let qk = Keys::new(o, &what);
+            qk.expect("quant_method", &Value::from("fp8"))?;
+            qk.expect("activation_scheme", &Value::from("dynamic"))?;
+            qk.expect("scale_fmt", &Value::from("ue8m0"))?;
+            if qk.raw("weight_block_size") != Some(&serde_json::json!([1, 32])) {
+                return err(format!("{what}: weight_block_size {:?}, where the release's is [1, 32]", o.get("weight_block_size")));
+            }
+            let left: Vec<&str> =
+                qk.raw("modules_to_not_convert").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            for m in ["model.llm.unembed", "model.llm.layers.*.attn.*"] {
+                if !left.contains(&m) {
+                    return err(format!("{what}: modules_to_not_convert {left:?} without {m}: the release's FP8 matrices are its experts' alone"));
+                }
+            }
+            qk.finish()?;
+            true
+        }
+    };
+    let rms = Norm::rms(eps);
+    let situ = Mlp::gated(Act::Situ { beta: gate_cap as f32, linear: up_cap as f32 });
+    let router = Router {
+        score: RouterScore::Sigmoid,
+        logit_scale: 1.0,
+        bias: true,
+        groups: None,
+        top_k,
+        renorm: true,
+        scale: route_scale,
+        hash: false,
+        routers: 1,
+        expert_scale: false,
+        bias_on_logits: false,
+        groups_zero: false,
+        learned_scale: false,
+    };
+    let (mut blocks, mut roles, mut shapes, mut scales) = (Vec::with_capacity(2 * n), Vec::with_capacity(2 * n), BTreeMap::new(), BTreeMap::new());
+    for l in 0..n {
+        let p = names::INKLING2.layer("", l);
+        let sl = sliding[l];
+        let (nq, nk, hdl) = if sl { (sheads, skv, shd) } else { (heads, kv, hd) };
+        let rel = RelPos { dim: d_rel, extent: if sl { window } else { extent } };
+        let a = Attn {
+            heads: nq,
+            kv_heads: nk,
+            head_dim: hdl,
+            v_head_dim: hdl,
+            window: sl.then_some(window),
+            sinks: false,
+            rope: None,
+            q_norm: None,
+            k_norm: None,
+            v_norm: Some(Norm::rms_bare(eps)),
+            gate: Some(OutGate { act: Act::Sigmoid, from: GateFrom::Own, norm: None }),
+            softcap: None,
+            bias: false,
+            scale: 1.0 / (hdl as f32).sqrt(),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::Flash,
+            kv_from: None,
+            v_scale: 1.0,
+            q_pos_scale: None,
+            v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
+            rel: Some(rel),
+            log_scale: (!sl).then_some((alpha as f32, floor as f32)),
+            conv: Some(conv),
+            clip: Some(L2Clip { qk: qk_clip as f32, rel: rel_clip as f32 }),
+            kv_dyn: !sl,
+            token_sinks: true,
+            kv_in: !sl,
+        };
+        let mut ar = names::roles(if sl { part::INKLING2_ATTN } else { part::INKLING2_FULL }, &p, 0, all);
+        // (the attention's mix's query or queries: the first layer reads the embedding as it is, and has none)
+        if l > 0 {
+            ar.push(("mix_query".into(), Source::Tensor(format!("model.llm.attn_res.attn_queries.{}", l - 1))));
+        }
+        let (q, kvw) = (nq * hdl, nk * hdl);
+        let mix = if sl { vec![d] } else { vec![3, d] };
+        shape_roles(
+            &mut shapes,
+            &ar,
+            &[
+                ("norm_in", vec![d]),
+                ("k_in_norm", vec![d]),
+                ("v_in_norm", vec![d]),
+                ("q", vec![q, d]),
+                ("k", vec![kvw, d]),
+                ("v", vec![kvw, d]),
+                ("rel", vec![nq * d_rel, d]),
+                ("g", vec![q, d]),
+                ("sink_proj", vec![nq, d]),
+                ("o", vec![d, q]),
+                ("q_scale", vec![nq, hdl]),
+                ("rel_scale", vec![nq, d_rel]),
+                ("k_conv", vec![kvw, 1, taps]),
+                ("v_conv", vec![kvw, 1, taps]),
+                ("k_dconv", vec![taps, kvw]),
+                ("v_dconv", vec![taps, kvw]),
+                ("k_dconv_proj", vec![nk * taps, d]),
+                ("v_dconv_proj", vec![nk * taps, d]),
+                ("rel_table", vec![d_rel, rel.extent]),
+                ("o_conv", vec![d, 1, taps]),
+                ("mix_query", mix),
+            ],
+        );
+        let residual = |starts: bool, queries: usize| Residual::DepthMix(DepthMixP { starts, normed: true, queries });
+        blocks.push(Block { norm_in: rms, body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: residual(l % group == 0, if sl { 1 } else { 3 }) });
+        roles.push(ar);
+        let mut fr = names::roles(part::INKLING2_MOE, &p, 0, all);
+        fr.push(("mix_query".into(), Source::Tensor(format!("model.llm.attn_res.mlp_queries.{l}"))));
+        shape_roles(
+            &mut shapes,
+            &fr,
+            &[
+                ("norm_in", vec![d]),
+                ("router", vec![ne, d]),
+                ("choice_bias", vec![ne]),
+                ("experts_gate_up", vec![ne, 2 * inter, d]),
+                ("experts_down", vec![ne, d, inter]),
+                ("out_conv", vec![d, 1, taps]),
+                ("mix_query", vec![d]),
+            ],
+        );
+        if fp8_experts {
+            for (w, s) in
+                [(format!("{p}.mlp.experts.w13_weight"), vec![ne, 2 * inter, d / 32]), (format!("{p}.mlp.experts.w2_weight"), vec![ne, d, inter / 32])]
+            {
+                shapes.insert(format!("{w}_scale"), s);
+                scales.insert(w.clone(), format!("{w}_scale"));
+            }
+        }
+        let moe = Moe {
+            router: router.clone(),
+            experts: ne,
+            expert: situ,
+            shared: None,
+            shared_gate: false,
+            latent: None,
+            shared_average: false,
+            experts_from: None,
+            zero_experts: 0,
+            input_of: None,
+            sink: 0,
+            conv: Some(conv),
+        };
+        blocks.push(Block { norm_in: rms, body: Body::Ffn(Ffn::Moe(moe)), norm_out: None, residual: residual(false, 1) });
+        roles.push(fr);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: Some(rms), streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: rms,
+        // (the head's bf16 product as f32, then its soft-cap in f32)
+        head: Head {
+            tied: false,
+            softcap: Some(cap as f32),
+            scale: 1.0,
+            collapse: Collapse::NormedMix,
+            rounding: Rounding::Once,
+            correction: false,
+            vocab_scale: None,
+        },
+        mtp: Vec::new(),
+        vision: None,
+        rope: None,
+    };
+    let mut out = finish(&k, desc, &names::INKLING2, "", roles, mtp_layers)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    shapes.extend(out.extra.iter().flat_map(|(_, s)| s.names()).map(|nm| (nm, vec![d])));
+    (out.shapes, out.scales) = (shapes, scales);
+    Ok(out)
+}
+
 /// A list a config gives a value a layer in (`key`), as long as the model has layers.
 fn per_layer<'a>(k: &Keys<'a>, key: &str, layers: usize) -> Result<&'a Vec<Value>> {
     let v = k.raw(key).and_then(Value::as_array).ok_or_else(|| Error(format!("{}: no list {key}", k.what)))?;
@@ -1806,6 +2149,10 @@ fn domyn_edge(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::HF.layer(prefix, l);
         let (ar, fr) = (names::roles(part::DOMYN_ATTN, &p, 0, all), names::roles(part::DOMYN_MLP, &p, 0, all));
@@ -1982,6 +2329,10 @@ fn granite_swash(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Opti
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -2187,6 +2538,10 @@ fn ricursive(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::RICURSIVE_ATTN, &p, 0, |r| (r != "g" || gated_out) && (r != "v_res" || v_res));
@@ -2386,6 +2741,10 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -2550,6 +2909,10 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -2775,6 +3138,10 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -2933,6 +3300,10 @@ fn apertus1p5(c: &ModelConfig) -> Result<Described> {
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = cv.layer(prefix, l);
         let (ar, fr) = (names::roles(part::APERTUS_ATTN, &p, 0, all), names::roles(part::APERTUS_MLP, &p, 0, all));
@@ -3095,6 +3466,10 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::KOLIBRI_ATTN, &p, 0, all);
@@ -3340,6 +3715,10 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
                     rel: None,
                     log_scale: None,
                     conv: None,
+                    clip: None,
+                    kv_dyn: false,
+                    token_sinks: false,
+                    kv_in: false,
                 };
                 first_rope = first_rope.or(a.rope.clone());
                 let r = names::roles(part::LFM_ATTN, &p, 0, |r| (gate || r != "g") && (sandwich || r != "norm_out"));
@@ -3674,6 +4053,10 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let (q, kw, vw) = (s.heads * s.hd, s.kv * s.hd, s.kv * s.vd);
         let mut ar = Vec::new();
@@ -3905,6 +4288,10 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::COSMOS.layer("", l);
         let (ar, fr) = (names::roles(part::COSMOS_ATTN, &p, 0, all), names::roles(part::COSMOS_MLP, &p, 0, all));
@@ -4057,6 +4444,10 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -4362,6 +4753,10 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let ar = names::roles(part::MINIMAX_ATTN, &p, 0, |r| indexed[l] || !r.starts_with("index_"));
         shape_roles(
@@ -4611,6 +5006,10 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                     rel: None,
                     log_scale: None,
                     conv: None,
+                    clip: None,
+                    kv_dyn: false,
+                    token_sinks: false,
+                    kv_in: false,
                 };
                 let sh = vec![
                     ("q", vec![heads * hd * if gate { 2 } else { 1 }, d]),
@@ -4815,6 +5214,10 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         rel: None,
         log_scale: None,
         conv: None,
+        clip: None,
+        kv_dyn: false,
+        token_sinks: false,
+        kv_in: false,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
     let qd = kh * kd;
@@ -4861,7 +5264,7 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         if let Some((_, Source::Rows(convs))) = r.iter().find(|(x, _)| x == "conv") {
             shapes.extend(convs.iter().map(|n| (n.clone(), vec![qd, 1, lin.conv])));
         }
-        blocks.push(Block { norm_in: pn, body: Body::Mixer(mixer), norm_out: None, residual: Residual::DepthMix(DepthMixP { starts: l % group == 0 }) });
+        blocks.push(Block { norm_in: pn, body: Body::Mixer(mixer), norm_out: None, residual: Residual::DepthMix(DepthMixP::kimi(l % group == 0)) });
         roles.push(r);
         let mut f = names::roles(part::ALICE_FFN_MIX, &p, 0, all);
         f.extend(names::roles(part::ALICE_MOE, &p, 0, |x| shared || !x.starts_with("shared_")));
@@ -4882,7 +5285,7 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
                 ("shared_router", vec![1, d]),
             ],
         );
-        blocks.push(Block { norm_in: pn, body: Body::Ffn(Ffn::Moe(moe.clone())), norm_out: None, residual: Residual::DepthMix(DepthMixP { starts: false }) });
+        blocks.push(Block { norm_in: pn, body: Body::Ffn(Ffn::Moe(moe.clone())), norm_out: None, residual: Residual::DepthMix(DepthMixP::kimi(false)) });
         roles.push(f);
     }
     let desc = ModelDesc {
@@ -5125,6 +5528,10 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let mut r = names::roles(part::ATTN, p, 0, |r| r != "norm_in" && !r.ends_with("_bias"));
         r.extend(names::roles(part::QX_INDEXER, p, 0, all));
@@ -5507,6 +5914,10 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::GEMMA.layer(prefix, l);
         let own_kv = kv_from.is_none();
@@ -6540,6 +6951,10 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::BEAM_ATTN, &p, 0, all);
@@ -7194,7 +7609,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
             }
             Mixer::Mla(Mla { indexer, ..mla.clone() })
         };
-        blocks.push(Block { norm_in: n, body: Body::Mixer(mixer), norm_out: None, residual: Residual::DepthMix(DepthMixP { starts: l % group == 0 }) });
+        blocks.push(Block { norm_in: n, body: Body::Mixer(mixer), norm_out: None, residual: Residual::DepthMix(DepthMixP::kimi(l % group == 0)) });
         roles.push(r);
         let mut r = names::roles(part::KIMI_FFN_MIX, &p, 0, all);
         let body = if l < dense {
@@ -7231,7 +7646,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
             r.extend(x);
             Body::Ffn(Ffn::Moe(moe.clone()))
         };
-        blocks.push(Block { norm_in: n, body, norm_out: None, residual: Residual::DepthMix(DepthMixP { starts: false }) });
+        blocks.push(Block { norm_in: n, body, norm_out: None, residual: Residual::DepthMix(DepthMixP::kimi(false)) });
         roles.push(r);
     }
     // (the checkpoint's next-token-prediction layers, which the description does not use yet)
@@ -8201,6 +8616,10 @@ fn muse(c: &ModelConfig) -> Result<Described> {
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::MUSE.layer(prefix, l);
         blocks.push(Block {
@@ -8333,6 +8752,10 @@ fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let p = names::MUSE_GLIMMER.layer(prefix, l);
         let (ar, fr) = (names::roles(part::GLIMMER_ATTN, &p, 0, all), names::roles(part::GEMMA_MLP, &p, 0, |r| r != "res_scale"));
@@ -10418,6 +10841,10 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         }
     };
     let moe_keys =

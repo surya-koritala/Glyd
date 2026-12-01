@@ -17,7 +17,7 @@ pub(crate) fn residual_op(op: &Op) -> bool {
         // (a gated norm's gate of the block's normed input, in place)
         Op::NormGate { .. } => true,
         Op::Streams | Op::StreamsPre { .. } | Op::StreamsPost { .. } | Op::StreamsHead { .. } => true,
-        Op::DepthMix(_) | Op::Add { .. } | Op::MoeEarly { .. } => true,
+        Op::DepthMix(_) | Op::DepthMixInto { .. } | Op::Add { .. } | Op::MoeEarly { .. } => true,
         // (the normalized residual's step, a blend of the residual with the block's normed output in place: `dynamic::ngpt`; a value residual's blend of the
         // block's input is its body's)
         Op::Blend { x, .. } => x == Slot::X,

@@ -120,7 +120,8 @@ pub fn prompt(c: &ShortConv, p: &Params, st: &mut ConvState, hs: &[f32], hidden:
 
 /// One token's `u` through a short convolution with its residual (`kinds::ConvRes`, an option of another kind on one of its activations): each channel's
 /// taps `w` [channels, taps] (the oldest first) over the channel's last taps - 1 inputs in `hist` (oldest first; empty: a sequence's start, zeros) and u,
-/// plus u: y = conv(u) + u, the taps summed oldest first in f32. `hist` then holds the last taps - 1 inputs, u the latest.
+/// plus u: y = conv(u) + u, the taps summed oldest first in f32 (with `scaled`, Inkling 2's, divided by sqrt(taps + 1) in f32). `hist` then holds the last
+/// taps - 1 inputs, u the latest.
 pub fn residual_step(c: &ConvRes, w: &[f32], hist: &mut Vec<f32>, u: &[f32]) -> Result<Vec<f32>> {
     let (d, k) = (u.len(), c.taps);
     let h = k.saturating_sub(1);
@@ -130,6 +131,7 @@ pub fn residual_step(c: &ConvRes, w: &[f32], hist: &mut Vec<f32>, u: &[f32]) -> 
     if k == 0 || w.len() != d * k || hist.len() != c.state(d) {
         return err(format!("a short convolution with its residual: {} taps' weights and a state of {} for {d} channels of {k} taps", w.len(), hist.len()));
     }
+    let div = c.divisor(false);
     Ok((0..d)
         .map(|ch| {
             let s = &mut hist[ch * h..(ch + 1) * h];
@@ -142,7 +144,50 @@ pub fn residual_step(c: &ConvRes, w: &[f32], hist: &mut Vec<f32>, u: &[f32]) -> 
                 s.rotate_left(1);
                 s[h - 1] = u[ch];
             }
-            acc + u[ch]
+            if c.scaled {
+                (acc + u[ch]) / div
+            } else {
+                acc + u[ch]
+            }
+        })
+        .collect())
+}
+
+/// One token's `u` [heads head_dim] through a dynamic short convolution with its residual (`kinds::Attn::kv_dyn`: Inkling 2's full layers' keys and
+/// values): channel c of head h = c / (channels / heads) takes the token j back (j = 0 the token itself) times `w`[j][c] + `dynw`[h][j], `w` the static
+/// taps [taps, channels] (the token's own first), `dynw` [heads, taps] the token's own product of its input; y = (sum_j (w[j][c] + dynw[h][j]) u_(t - j) +
+/// u) / sqrt(2 taps + 1), the sum over j from 0 in f32. `hist` is `residual_step`'s: the last taps - 1 inputs a channel, oldest first (zeros before the
+/// sequence's first), u the latest after.
+pub fn dynamic_step(c: &ConvRes, w: &[f32], dynw: &[f32], heads: usize, hist: &mut Vec<f32>, u: &[f32]) -> Result<Vec<f32>> {
+    let (d, k) = (u.len(), c.taps);
+    let h = k.saturating_sub(1);
+    if hist.is_empty() {
+        *hist = vec![0.0; c.state(d)];
+    }
+    if k == 0 || heads == 0 || d % heads != 0 || w.len() != d * k || dynw.len() != heads * k || hist.len() != c.state(d) {
+        return err(format!(
+            "a dynamic short convolution: {} static and {} dynamic taps' weights and a state of {} for {d} channels of {heads} heads and {k} taps",
+            w.len(),
+            dynw.len(),
+            hist.len()
+        ));
+    }
+    let (per, div) = (d / heads, c.divisor(true));
+    Ok((0..d)
+        .map(|ch| {
+            let s = &mut hist[ch * h..(ch + 1) * h];
+            let head = ch / per;
+            // (the token j back: u itself at 0, else the state's j-th newest)
+            let back = |j: usize| if j == 0 { u[ch] } else { s[h - j] };
+            let mut acc = 0f32;
+            for j in 0..k {
+                acc += (w[j * d + ch] + dynw[head * k + j]) * back(j);
+            }
+            if h > 0 {
+                s.rotate_left(1);
+                s[h - 1] = u[ch];
+            }
+            (acc + u[ch]) / div
         })
         .collect())
 }
@@ -156,7 +201,7 @@ mod tests {
     /// the first; the state then holds the last two inputs.
     #[test]
     fn a_convolution_with_its_residual_by_hand() {
-        let c = ConvRes { taps: 3 };
+        let c = ConvRes::plain(3);
         let w = [0.5, -1.0, 2.0, 1.0, 0.25, -0.5];
         let u: [[f32; 2]; 4] = [[1.0, 2.0], [3.0, -1.0], [-2.0, 4.0], [0.5, 0.5]];
         let mut hist = Vec::new();
@@ -171,6 +216,42 @@ mod tests {
         }
         assert_eq!(hist, [-2.0, 0.5, 4.0, 0.5]);
         assert!(residual_step(&c, &w[..5], &mut Vec::new(), &[1.0, 2.0]).is_err());
+    }
+
+    /// Inkling 2's two forms by hand, over the same two channels of three taps and four tokens. Scaled (`ConvRes::scaled`): the plain one's y divided by
+    /// sqrt(4), exactly half. Dynamic (`dynamic_step`, two heads of one channel each): y_t = ((w0 + p0) u_t + (w1 + p1) u_(t-1) + (w2 + p2) u_(t-2) + u_t) /
+    /// sqrt(7), w the static taps [taps, channels] (the token's own first), p the head's own taps of the token; the state the plain one's.
+    #[test]
+    fn inkling2s_convolutions_by_hand() {
+        let w = [0.5, -1.0, 2.0, 1.0, 0.25, -0.5];
+        let u: [[f32; 2]; 4] = [[1.0, 2.0], [3.0, -1.0], [-2.0, 4.0], [0.5, 0.5]];
+        let (plain, scaled) = (ConvRes::plain(3), ConvRes { taps: 3, scaled: true });
+        let (mut h1, mut h2) = (Vec::new(), Vec::new());
+        for ut in &u {
+            let a = residual_step(&plain, &w, &mut h1, ut).unwrap();
+            let b = residual_step(&scaled, &w, &mut h2, ut).unwrap();
+            assert_eq!(b, a.iter().map(|v| v / 2.0).collect::<Vec<_>>());
+        }
+        assert_eq!(h1, h2);
+        // (static taps [taps, channels], the token's own first; each token's own taps a head)
+        let st = [0.5, -0.25, 1.0, 0.75, -2.0, 0.125];
+        let own: [[f32; 6]; 4] =
+            [[0.1, 0.2, 0.3, -0.1, -0.2, -0.3], [1.0, 0.0, -1.0, 0.5, 0.5, 0.5], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [-0.5, 0.25, 2.0, 1.0, -1.0, 0.0]];
+        let mut hist = Vec::new();
+        let before = |t: usize, back: usize, ch: usize| if t >= back { u[t - back][ch] } else { 0.0 };
+        for (t, ut) in u.iter().enumerate() {
+            let y = dynamic_step(&scaled, &st, &own[t], 2, &mut hist, ut).unwrap();
+            for ch in 0..2 {
+                let mut acc = 0f32;
+                for j in 0..3 {
+                    acc += (st[j * 2 + ch] + own[t][ch * 3 + j]) * before(t, j, ch);
+                }
+                assert_eq!(y[ch], (acc + u[t][ch]) / 7f64.sqrt() as f32, "token {t} channel {ch}");
+            }
+        }
+        assert_eq!(hist, [-2.0, 0.5, 4.0, 0.5]);
+        assert!(dynamic_step(&scaled, &st, &own[0][..5], 2, &mut Vec::new(), &u[0]).is_err());
+        assert!(format!("{scaled:?}") == "ConvRes { taps: 3, scaled: true }" && format!("{plain:?}") == "ConvRes { taps: 3 }");
     }
 
     const D: usize = 6;

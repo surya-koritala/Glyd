@@ -1198,6 +1198,16 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
+    // (Inkling 2's parts: residuals mixed by attention over groups of layers, queries and keys clipped to an L2 length, dynamic convolutions on the keys and
+    // values, a sink a token, three inputs of an attention; asked before Inkling's, which it shares,
+    // so that the refusal names a part of its own)
+    for (on, part) in inkling2_parts(d) {
+        if on {
+            if let Some(p) = open(part) {
+                return Some(p);
+            }
+        }
+    }
     // (Inkling's parts: relative-position logits, a log-scaled temperature, short convolutions with their residual on an attention's keys, values and output
     // and on a feed-forward's output, an MLP's learned scalar, experts every token takes, a router's learned scalar, and gate and up rows interleaved)
     for (on, part) in inkling_parts(d) {
@@ -1210,6 +1220,21 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     // (a drafter whose targets are read after their layers, ERNIE's, is the drafting's to refuse (`lower::draft_head`, `head::tap`): the model runs without
     // it, as it is read)
     None
+}
+
+/// Each of Inkling 2's parts and whether `d` has it: the normed depth mix (its block attention residuals), queries, keys and relative states clipped to an
+/// L2 length, dynamic convolutions on the keys and values, a sink a token, keys and values of inputs of their own.
+pub fn inkling2_parts(d: &crate::runtime::describe::Described) -> [(bool, &'static str); 5] {
+    use crate::runtime::kinds::{Attn, Body, DepthMixP, Mixer, Residual};
+    let blocks = || d.desc.blocks.iter().chain(d.desc.mtp.iter().flat_map(|h| h.blocks.iter()));
+    let attn = |f: &dyn Fn(&Attn) -> bool| blocks().any(|b| matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if f(a)));
+    [
+        (blocks().any(|b| matches!(b.residual, Residual::DepthMix(DepthMixP { normed: true, .. }))), DepthMixP::NORMED_NOT_RUN),
+        (attn(&|a| a.clip.is_some()), Attn::CLIP_NOT_RUN),
+        (attn(&|a| a.kv_dyn), Attn::KV_DYN_NOT_RUN),
+        (attn(&|a| a.token_sinks), Attn::TOKEN_SINKS_NOT_RUN),
+        (attn(&|a| a.kv_in), Attn::KV_IN_NOT_RUN),
+    ]
 }
 
 /// The parts the dense lowering runs and no other does (`lower::dense`): a parallel block, a value residual, looped depth, and Inkling's (relative logits,
@@ -1287,6 +1312,8 @@ enum Lowering {
     DeltaDepth,
     /// The Kimi delta attention and a gated full attention with the blocks' depth mix, every feed-forward experts (`lower::depth_gated`; AliceAI's).
     DeltaDepthGated,
+    /// Inkling 2's attention and experts on the normed depth mix, its block attention residuals (`inkling2::lower`).
+    Inkling2,
     /// Gated residuals (`lower::muse`; Muse Spark's).
     GatedResidual,
     /// The gated residuals' streams (`lower::qwen4x`; Qwen3.8-Flash-Next's).
@@ -1325,10 +1352,21 @@ fn lowering(d: &crate::runtime::describe::Described) -> Result<Lowering> {
         && (mixer(&|m| matches!(m, Mixer::Mla(_))) || linear(LinearKind::KimiDelta))
         && !mixer(&|m| matches!(m, Mixer::Compressed(_) | Mixer::Mamba2(_)))
         && !linear(LinearKind::GatedDeltaNet);
-    if let Some(part) = not_run_except(d, if latent_plain { PLAIN_RUNS } else { &[] }) {
+    // (the normed depth mix, Inkling 2's block attention residuals: its lowering's parts, which it alone runs, `inkling2::RUNS`)
+    let inkling2 = residual(&|r| matches!(r, Residual::DepthMix(crate::runtime::kinds::DepthMixP { normed: true, .. })));
+    let own: &[&str] = if latent_plain {
+        PLAIN_RUNS
+    } else if inkling2 {
+        super::inkling2::RUNS
+    } else {
+        &[]
+    };
+    if let Some(part) = not_run_except(d, own) {
         return err(part);
     }
-    let low = if mixer(&|m| matches!(m, Mixer::Compressed(_))) {
+    let low = if inkling2 {
+        Lowering::Inkling2
+    } else if mixer(&|m| matches!(m, Mixer::Compressed(_))) {
         Lowering::Compressed
     } else if mixer(&|m| matches!(m, Mixer::Mamba2(_))) && plain {
         Lowering::Mamba2
@@ -1382,6 +1420,7 @@ pub fn loader(d: &crate::runtime::describe::Described) -> Result<Loader> {
         Lowering::DeltaStreams => Loader { ends: |dir, m| m.read_with(dir, crate::glm::ConfigGlm::of).map(|c| (c.layers, c.eos)), stage: super::glm::stage },
         Lowering::DeltaDepth => Loader { ends: |dir, m| m.read_with(dir, crate::kimi::ConfigKimi::of).map(|c| (c.layers, c.eos)), stage: super::kimi::stage },
         Lowering::DeltaDepthGated => Loader { ends: super::alice::ends, stage: super::alice::stage },
+        Lowering::Inkling2 => Loader { ends: super::inkling2::ends, stage: super::inkling2::stage },
         Lowering::GatedResidual => {
             Loader { ends: |dir, m| m.read_with(dir, crate::muse::ConfigMuse::of).map(|c| (c.layers, c.eos)), stage: super::muse::load_stage_hb }
         }
@@ -1427,6 +1466,7 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
         Lowering::DeltaStreams => lower::glm(d, Vec::new(), max_pos, &st),
         Lowering::DeltaDepth => lower::kimi(d, Vec::new(), max_pos, &st, &vec![(true, true); nl], false),
         Lowering::DeltaDepthGated => lower::depth_gated(d, Vec::new(), max_pos, &st),
+        Lowering::Inkling2 => super::inkling2::lower(d, Vec::new(), max_pos, &st),
         Lowering::GatedResidual => lower::muse(d, Vec::new(), max_pos, &st),
         Lowering::GatedStreams => lower::qwen4x(d, Vec::new(), max_pos),
         Lowering::GatedDelta => lower::qwen35(d, Vec::new(), max_pos, &st),

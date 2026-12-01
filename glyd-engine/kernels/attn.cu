@@ -57,6 +57,8 @@ struct AttnArgs {
     int drel, rext;
     float ls_alpha, ls_floor; // the log-scaled temperature (`kinds::Attn::log_scale`): tau = 1 + ls_alpha ln(max(1, (pos + 1) / ls_floor)) on the queries and
                               // the relative bias; ls_alpha 0: none
+    long long sink_rs; // the sinks a row's own (`kinds::Attn::token_sinks`, Inkling 2's): row t's query head h's logit at sink[t sink_rs + h] (its column of the
+                       // projection's row, rows sink_rs apart); 0: a logit a query head, sink[h]
 };
 
 // A key's place: through the block table where the sequence has one (src/dynamic/pages.rs), else the ring's slot p % cap.
@@ -107,9 +109,11 @@ __device__ __forceinline__ float at_rel(const AttnArgs& a, int t, int h, int r, 
     return b * tau * 1.4426950408889634f;
 }
 
-// A sink's share of a row's softmax sum, the sum being of 2^(score - m) (m the row's largest score, log2 units): 2^(sink log2(e) - m). The sink is a logit as the
-// scores are after their scale, so it is not scaled. A row with no key (m = -inf) is all sink: the sum is then infinite and the output 0.
-__device__ __forceinline__ float at_sink(const AttnArgs& a, int h, float m) { return a.sink ? exp2f(b2f(a.sink[h]) * 1.4426950408889634f - m) : 0.f; }
+// A sink's share of row t's softmax sum, the sum being of 2^(score - m) (m the row's largest score, log2 units): 2^(sink log2(e) - m). The sink is a logit as the
+// scores are after their scale, so it is not scaled; a logit a query head, or the row's own (sink_rs). A row with no key (m = -inf) is all sink: the sum is then infinite and the output 0.
+__device__ __forceinline__ float at_sink(const AttnArgs& a, int t, int h, float m) {
+    return a.sink ? exp2f(b2f(a.sink[(size_t)t * a.sink_rs + h]) * 1.4426950408889634f - m) : 0.f;
+}
 
 // Where head j of `heads` (the query heads, the key heads or the value heads) starts in the projection's row: `off` + j `step`; of a row stored in shards, the
 // same within the head's shard (its heads / shards heads of the sort, `off` into the shard), the shards stride / shards apart.
@@ -354,7 +358,7 @@ __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
     }
     const int DV = at_dv(a);
     bf16* o = a.out + (size_t)t * a.os + h * DV + lane * PER;
-    const float den = l_run + at_sink(a, h, m_run);
+    const float den = l_run + at_sink(a, t, h, m_run);
 #pragma unroll
     for (int e = 0; e < PER; e++)
         if (lane * PER + e < DV) o[e] = f2b(acc[e] / den);
@@ -399,7 +403,7 @@ extern "C" __global__ void attn_merge(AttnArgs a) {
         acc = fmaf(pp[z * (D + 2) + d], wz, acc);
     }
     bf16* o = a.out + (size_t)t * a.os + h * DV + d;
-    if (mx > -INFINITY) l += at_sink(a, h, mx);
+    if (mx > -INFINITY) l += at_sink(a, t, h, mx);
     const float v = l > 0.f ? acc / l : 0.f;
     *o = a.gate ? f2b(at_gated(a, b2f(f2b(v)), t, h, d)) : f2b(v);
 }

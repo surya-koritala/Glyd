@@ -212,6 +212,27 @@ impl Depth {
         input
     }
 
+    /// Inkling 2's mix (`DepthMixP::normed`) of the sources and the partial sum by the query `q`.
+    pub fn mix_normed(&self, q: &[f32]) -> Vec<f32> {
+        let mut all: Vec<&[f32]> = self.sources.iter().map(|s| &s[..]).collect();
+        all.extend(self.partial.as_deref());
+        super::normed_mix(&all, q, crate::runtime::kinds::NORMED_MIX_EPS)
+    }
+
+    /// A block's input in Inkling 2's form: the partial sum itself while there are no sources, else the mix by each query of `qs` (a row of `d` values
+    /// each), the mixes side by side; a block that `starts` a group then closes the partial sum into a source (every mix is of the sources before it).
+    pub fn input_normed(&mut self, starts: bool, qs: &[f32], queries: usize, d: usize) -> Vec<f32> {
+        let input: Vec<f32> = match (&self.partial, self.sources.is_empty()) {
+            (Some(p), true) => (0..queries).flat_map(|_| p.iter().copied()).collect(),
+            _ => qs.chunks(d.max(1)).take(queries).flat_map(|q| self.mix_normed(q)).collect(),
+        };
+        if starts {
+            let p = self.partial.take();
+            self.sources.extend(p);
+        }
+        input
+    }
+
     /// The block's output added to the partial sum (the output itself where a group just started).
     pub fn add(&mut self, o: &[f32]) {
         self.partial = Some(match self.partial.take() {
@@ -534,8 +555,13 @@ impl RefModel {
             // (a block with no mix of its own reads the embedding as it is, before any group closes: AliceAI's first attention)
             let open = depth.iter().all(|dt| dt.sources.is_empty() && dt.partial.is_some());
             let (wn, wp) = l.mix_weights(open).map_err(|e| e.context(format!("block {b}")))?;
+            let queries = l.mix_queries();
             for (t, dt) in depth.iter_mut().enumerate() {
-                let input = dt.input(dm.starts, &wn, &wp, l.block.norm_in.eps);
+                // (Inkling 2's form: the normed mix by each of the block's queries, `wn` their rows)
+                let input = match dm.normed {
+                    true => dt.input_normed(dm.starts, &wn, queries, d),
+                    false => dt.input(dm.starts, &wn, &wp, l.block.norm_in.eps),
+                };
                 let o = l.output(seqs[t], pos[t], tokens[t], &input)?;
                 dt.add(&o);
             }
@@ -709,6 +735,11 @@ impl RefModel {
                 let dp = depth.ok_or_else(|| Error("the depth mix's collapse without its sources".into()))?;
                 dp.mix(self.p.vec("out_mix_norm")?, self.p.vec("out_mix_proj")?, self.desc.final_norm.eps)
             }
+            // (Inkling 2's: the normed mix by the model's own query)
+            Collapse::NormedMix => {
+                let dp = depth.ok_or_else(|| Error("the normed depth mix's collapse without its sources".into()))?;
+                dp.mix_normed(self.p.vec("out_mix_query")?)
+            }
             Collapse::LastPre if pre.len() == n => super::collapse(&self.streams_p(), pre, xt, d),
             Collapse::LastPre => return err(format!("lagged mHC's collapse with {} weights for {n} streams", pre.len())),
             // (the streams normed by the final norm before the mix, none after it)
@@ -873,6 +904,10 @@ mod tests {
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let mut layers = Vec::new();
         for k in 0..2 {

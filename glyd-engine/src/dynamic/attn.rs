@@ -214,6 +214,10 @@ pub struct AttnOp {
     /// The log-scaled temperature (`kinds::Attn::log_scale`: alpha and the floor): the preparation multiplies each query value by tau = 1 + alpha ln(max(1, (pos +
     /// 1) / floor)) after its norm, in fp32, rounded as the prepared queries are, and the relative bias of the row's scores is times tau. None: none.
     pub log_scale: Option<(f32, f32)>,
+    /// A sink a row's own (`kinds::Attn::token_sinks`, Inkling 2's): each query row's logit a head at column `sink_col` + h of the projection's row (its product
+    /// stacked after the others'), beside the scaled scores in the head's softmax, attending to nothing (kernels/attn.cu `at_sink`, `sink_rs`). The warp kernels
+    /// and the parts kernel's merge alone add a sink (`warp_only`). None: none.
+    pub sink_col: Option<usize>,
 }
 
 /// Relative-position logits as an attention operation reads them (`AttnOp::rel`): the query's mix at column `off` of the projection's row, `dim` values a head,
@@ -229,7 +233,7 @@ pub struct RelAt {
 /// The most values a head the kernels' relative logits mix (kernels/attn.cu AT_REL).
 pub const REL_DIM: usize = 64;
 
-/// The derived form, with `q_chan`, `rel` and `log_scale` said only where they are set: the other attentions' operations read as they did before the fields (a
+/// The derived form, with `q_chan`, `rel`, `log_scale` and `sink_col` said only where they are set: the other attentions' operations read as they did before the fields (a
 /// lowering's digest is of this text).
 impl std::fmt::Debug for AttnOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -270,6 +274,9 @@ impl std::fmt::Debug for AttnOp {
         }
         if let Some(l) = &self.log_scale {
             s.field("log_scale", l);
+        }
+        if let Some(c) = &self.sink_col {
+            s.field("sink_col", c);
         }
         s.finish()
     }
@@ -340,6 +347,11 @@ impl AttnOp {
                 Some(at)
             }
         };
+        // (a sink a row's own, Inkling 2's: its product's rows after the others', a value a query head)
+        let sink_col = a.token_sinks.then(|| {
+            stride += nq;
+            stride - nq
+        });
         if a.log_scale.is_some_and(|(alpha, floor)| !alpha.is_finite() || !(floor > 0.0 && floor.is_finite())) {
             return err(format!("an attention whose temperature is log-scaled by {:?}: an alpha and a floor above 0", a.log_scale));
         }
@@ -412,6 +424,7 @@ impl AttnOp {
             q_chan: None,
             rel,
             log_scale: a.log_scale,
+            sink_col,
         })
     }
 
@@ -589,6 +602,7 @@ impl AttnOp {
             rext: self.rel.map_or(0, |r| r.extent as i32),
             ls_alpha: self.log_scale.map_or(0.0, |x| x.0),
             ls_floor: self.log_scale.map_or(0.0, |x| x.1),
+            sink_rs: self.sink_col.map_or(0, |_| self.stride as i64),
             ..AttnArgs::default()
         }
     }
@@ -605,7 +619,7 @@ impl AttnOp {
     /// relative logits, whose bias those add to a score (`rel`). Not the prompt kernel on the tensor cores, not the GPU library's decode, and its ring is not
     /// held in 12-bit pages (`kv12::shapes`).
     pub(crate) fn warp_only(&self) -> bool {
-        self.sinks.is_some() || self.d == 192 || self.dv != self.d || self.kept.is_some() || self.rel.is_some()
+        self.sinks.is_some() || self.sink_col.is_some() || self.d == 192 || self.dv != self.d || self.kept.is_some() || self.rel.is_some()
     }
 
     /// The decode's calls a row's query heads take (8 at most each).
@@ -709,6 +723,8 @@ pub(crate) struct AttnArgs {
     /// The log-scaled temperature (`AttnOp::log_scale`): its alpha and its floor; an alpha of 0: none.
     pub ls_alpha: f32,
     pub ls_floor: f32,
+    /// The sinks a row's own (`AttnOp::sink_col`): row t's logits at `sink` + t `sink_rs` values (its column of the projection's row); 0: a logit a query head.
+    pub sink_rs: i64,
 }
 
 /// kernels/attn.cu's kernels, each by its type (`crate::kt`).
@@ -977,7 +993,7 @@ impl Dyn {
             x.gate = p.slot(a.src) + (g.off * 2) as u64;
         }
         x.gbias = Self::gate_bias_of(p, a)?;
-        x.sink = self.sink_of(p, a)?;
+        x.sink = self.sink_of(p, a, p.slot(a.src))?;
         // (the pass's first rows' relative logits, each its row of the projection)
         (x.rel, x.rtab) = self.rel_of(p, a, p.slot(a.src))?;
         if let Some(block) = a.kept {
@@ -1072,13 +1088,17 @@ impl Dyn {
         Ok((row0 + (2 * r.off) as u64, table))
     }
 
-    fn sink_of(&self, p: &Part, a: &AttnOp) -> Result<u64> {
-        match a.sinks {
-            None => Ok(0),
-            Some(_) if self.pages12(p, a.ring).is_some() => {
-                err("attention with sinks over 12-bit pages: the pages' attention has no sink (serve it with bf16 pages)")
-            }
-            Some(i) => Ok(p.small[i].ptr),
+    /// The sinks of `a` for its kernels' arguments (0: none): a learned logit a head's small tensor, or a row's own at its column of the projection's row whose
+    /// first row is at `row0` (`AttnOp::sink_col`, the rows `stride` apart: `AttnArgs::sink_rs`).
+    fn sink_of(&self, p: &Part, a: &AttnOp, row0: u64) -> Result<u64> {
+        if (a.sinks.is_some() || a.sink_col.is_some()) && self.pages12(p, a.ring).is_some() {
+            return err("attention with sinks over 12-bit pages: the pages' attention has no sink (serve it with bf16 pages)");
+        }
+        match (a.sinks, a.sink_col) {
+            (Some(_), Some(_)) => err("an attention with a learned sink a head beside a row's own"),
+            (Some(i), None) => Ok(p.small[i].ptr),
+            (None, Some(c)) => Ok(row0 + (2 * c) as u64),
+            (None, None) => Ok(0),
         }
     }
 
@@ -1102,7 +1122,7 @@ impl Dyn {
             x.gate = p.slot(a.src) + self.rows_before(a.stride) + (g.off * 2) as u64;
         }
         x.gbias = Self::gate_bias_of(p, a)?;
-        x.sink = self.sink_of(p, a)?;
+        x.sink = self.sink_of(p, a, p.slot(a.src) + self.rows_before(a.stride))?;
         // (the sequence's rows' relative logits, each its row of the projection)
         (x.rel, x.rtab) = self.rel_of(p, a, p.slot(a.src) + self.rows_before(a.stride))?;
         if let Some(block) = a.kept {
@@ -1593,6 +1613,10 @@ mod tests {
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         }
     }
 
@@ -1727,7 +1751,9 @@ mod tests {
     fn the_arguments_are_the_kernels_struct() {
         // (the rotary's pairing after the values' factor; the relative logits' two pointers after the gate's bias, their two widths and the temperature's
         // two numbers last, the struct a whole number of its pointers' 8 bytes)
-        assert_eq!((std::mem::offset_of!(AttnArgs, inter), std::mem::size_of::<AttnArgs>()), (19 * 8 + 32 * 4, 19 * 8 + 46 * 4));
+        assert_eq!((std::mem::offset_of!(AttnArgs, inter), std::mem::size_of::<AttnArgs>()), (19 * 8 + 32 * 4, 19 * 8 + 48 * 4));
+        // (a row's own sinks' rows apart last, at the next 8 bytes after the temperature's two numbers)
+        assert_eq!(std::mem::offset_of!(AttnArgs, sink_rs), 19 * 8 + 46 * 4);
         assert_eq!(
             (
                 std::mem::offset_of!(AttnArgs, rel),
@@ -1796,6 +1822,7 @@ mod tests {
                 && at("const bf16* rel;") < at("const bf16* rtab;")
                 && at("const bf16* rtab;") < at("int drel, rext;")
                 && at("int drel, rext;") < at("float ls_alpha, ls_floor;")
+                && at("float ls_alpha, ls_floor;") < at("long long sink_rs;")
         );
     }
 }

@@ -8716,6 +8716,23 @@ mod tests {
         }
     }
 
+    /// Inkling 2 as released (Inkling-2-Small-MXFP8, its recorded header): the Ling row's (penguin on the dynamic route by its description). Its small model's
+    /// config lowers by its own lowering, the planner's: 4 layers, a ring each, its 14 states (a sliding layer's keys and values side by side, a full
+    /// layer's apart, each output's and each feed-forward's convolution). The release's experts are FP8 in stacks of interleaved gate and up rows, which no
+    /// loader reads: `fit` plans none, and says so by name on every machine.
+    #[test]
+    fn an_inkling2_release_is_planned_from_its_header() {
+        let (text, _) = recorded_release("Inkling-2-Small-MXFP8");
+        assert_eq!(crate::support::family(&text, "i").unwrap(), crate::support::Family::Ling);
+        let small: serde_json::Value = serde_json::from_str(&fixture("inkling2_tiny_manifest.json")).unwrap();
+        let low = crate::dynamic::split::lowered_of(&mc(small["config"].as_str().unwrap()), 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((low.layers.len(), low.rings.len(), low.states.len()), (4, 4, 14));
+        let plans = release_plans("Inkling-2-Small-MXFP8", &["8xh100", "h100", "rtx4080s"]);
+        for (m, p) in &plans {
+            assert!(p.as_ref().is_err_and(|w| w.contains(crate::dynamic::inkling2::QUANTIZED_STACK_NOT_RUN)), "{m}: {p:?}");
+        }
+    }
+
     /// A.X-K2 as released, by its recorded header: its products FP8 with fp32 scales a block of 128 (`X.weight_scale_inv`), held as released; the gated
     /// norms' two products, the indexer's head weights, the routers, the embedding and the head bf16. 694.4 GB of files, 1,383.4 GB of bf16; no draft
     /// layer and no tower. `fit` plans its penguin (the row's one level) on the dynamic route: on a machine of H100s with 1,800 GiB of memory its 61

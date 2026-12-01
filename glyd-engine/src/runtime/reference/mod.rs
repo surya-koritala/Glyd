@@ -548,7 +548,7 @@ impl WeightSource for Params {
 /// Every role a block may use, with the low-rank and bias forms of the products; `build` takes the ones the source has.
 fn roles(b: &Block) -> Vec<String> {
     let prods: &[&str] = match &b.body {
-        Body::Mixer(Mixer::Attention(_)) => &["q", "k", "v", "o", "g"],
+        Body::Mixer(Mixer::Attention(_)) => &["q", "k", "v", "o", "g", "rel", "sink_proj", "k_dconv_proj", "v_dconv_proj"],
         Body::Mixer(Mixer::Mla(_)) => {
             &["q", "q_a", "q_b", "kv_a", "kv_b", "o", "g", "indexer_wq_b", "indexer_wk", "indexer_weights", "indexer_pool_gate", "indexer_pool_value"]
         }
@@ -626,6 +626,20 @@ fn roles(b: &Block) -> Vec<String> {
         "norm_out_gate_up",
         // (an output gate's bias a head, `GateFrom::OwnBias`)
         "g_head_bias",
+        // (Inkling's and Inkling 2's attention: the relative bank, the convolutions, the clips' scales, the key and value inputs' norms; the normed depth
+        // mix's queries)
+        "rel_table",
+        "k_conv",
+        "v_conv",
+        "o_conv",
+        "out_conv",
+        "k_dconv",
+        "v_dconv",
+        "q_scale",
+        "rel_scale",
+        "k_in_norm",
+        "v_in_norm",
+        "mix_query",
     ];
     let mut r: Vec<String> = Vec::new();
     for p in prods {
@@ -780,6 +794,24 @@ pub fn depth_mix(sources: &[&[f32]], w_norm: &[f32], w_proj: &[f32], eps: f32) -
     (0..d).map(|i| sources.iter().zip(&s).map(|(v, &a)| a as f64 * v[i] as f64).sum::<f64>() as f32).collect()
 }
 
+/// Inkling 2's depth mix (`DepthMixP::normed`, its block attention residuals): each source (the embedding, the completed groups' sums, the partial sum)
+/// normed by its RMS with no weight (`eps`), scored q . n / sqrt(hidden) by the query `q`, and the softmax of the scores weighing the NORMED sources' sum,
+/// all in f32 (transformers' `Inkling2BlockAttentionResidual`: an attention of one query over the normed sources, its values the same normed sources).
+pub fn normed_mix(sources: &[&[f32]], q: &[f32], eps: f32) -> Vec<f32> {
+    let d = q.len();
+    let normed: Vec<Vec<f32>> = sources
+        .iter()
+        .map(|v| {
+            let r = 1.0 / (v.iter().map(|x| x * x).sum::<f32>() / d as f32 + eps).sqrt();
+            v.iter().map(|x| x * r).collect()
+        })
+        .collect();
+    let scale = (d as f32).lpowf(-0.5);
+    let mut s: Vec<f32> = normed.iter().map(|n| (0..d).map(|i| q[i] as f64 * n[i] as f64).sum::<f64>() as f32 * scale).collect();
+    softmax(&mut s);
+    (0..d).map(|i| normed.iter().zip(&s).map(|(v, &a)| a as f64 * v[i] as f64).sum::<f64>() as f32).collect()
+}
+
 /// mHC's weights of one token's block output: the output's over the streams, and the streams' mixing.
 pub type Hc = (Vec<f32>, Vec<Vec<f32>>);
 
@@ -830,10 +862,27 @@ impl RefLayer {
     /// as it is before any group closes (AliceAI's first attention): `open` says no group has closed for any row this block runs, and the two are then
     /// empty, which `Depth::input` never reads. With one of the two alone, or with neither after a group closed, the block is refused.
     pub fn mix_weights(&self, open: bool) -> Result<(Vec<f32>, Vec<f32>)> {
+        // (the normed form's queries, Inkling 2's: its one role, its rows a query each, in the place of the norm weight; no projection)
+        if matches!(self.block.residual, Residual::DepthMix(dm) if dm.normed) {
+            return match self.p.opt("mix_query") {
+                Some(q) if q.len() == self.mix_queries() * self.hidden => Ok((q.to_vec(), Vec::new())),
+                Some(q) => err(format!("a normed depth mix's queries of {} values, where {} of {} are", q.len(), self.mix_queries(), self.hidden)),
+                None if open => Ok((Vec::new(), Vec::new())),
+                None => err("a normed depth mix with no query, after a group of layers closed"),
+            };
+        }
         match (self.p.opt("mix_norm"), self.p.opt("mix_proj")) {
             (Some(n), Some(p)) => Ok((n.to_vec(), p.to_vec())),
             (None, None) if open => Ok((Vec::new(), Vec::new())),
             _ => err("a depth mix with no norm weight or projection, after a group of layers closed"),
+        }
+    }
+
+    /// The mixes a block of the depth mix reads (`DepthMixP::queries`): 3 for an attention whose keys and values read inputs of their own, else 1.
+    pub fn mix_queries(&self) -> usize {
+        match self.block.residual {
+            Residual::DepthMix(dm) => dm.queries.max(1),
+            _ => 1,
         }
     }
 
@@ -1203,6 +1252,12 @@ impl RefLayer {
     pub fn norm_in(&self, input: &[f32]) -> Vec<f32> {
         match (&self.block.residual, &self.block.body) {
             (Residual::GatedStreams(_), _) => input.to_vec(),
+            // (keys and values of inputs of their own, Inkling 2's: the three inputs side by side, each normed by its own weight of the block's norm kind)
+            (_, Body::Mixer(Mixer::Attention(a))) if a.kv_in && input.len() == 3 * self.hidden => input
+                .chunks(self.hidden)
+                .zip(["norm_in", "k_in_norm", "v_in_norm"])
+                .flat_map(|(x, role)| norm::norm(&self.block.norm_in, x, self.p.opt(role), None))
+                .collect(),
             (_, Body::Ngram(_)) => norm_groups(&self.block.norm_in, input, self.p.opt("norm_in"), self.hidden),
             _ => self.gate_of("norm_in", &self.block.norm_in, norm::norm(&self.block.norm_in, input, self.p.opt("norm_in"), self.p.opt("norm_in_bias"))),
         }

@@ -152,6 +152,7 @@ pub(crate) fn attention(nq: usize, nk: usize, ring: usize) -> AttnOp {
         q_chan: None,
         rel: None,
         log_scale: None,
+        sink_col: None,
     }
 }
 

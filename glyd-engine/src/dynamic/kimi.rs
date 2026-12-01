@@ -361,9 +361,13 @@ pub(crate) fn kimi_desc(k: &KimiDims, ls: &[KimiLayer], starts: &[bool], st: &St
             w: in_n,
             eps,
             plus1: false,
+            normed: false,
         })];
         if ly.moe && early {
-            ops.push(Op::MoeEarly { block: n_moe, mix: DepthMixOp { add: false, nb, w_n: mn, w_p: mp, push: None, w: post_n, eps, plus1: false } });
+            ops.push(Op::MoeEarly {
+                block: n_moe,
+                mix: DepthMixOp { add: false, nb, w_n: mn, w_p: mp, push: None, w: post_n, eps, plus1: false, normed: false },
+            });
         }
         if ly.kda {
             let m0 = n_mats;
@@ -389,7 +393,7 @@ pub(crate) fn kimi_desc(k: &KimiDims, ls: &[KimiLayer], starts: &[bool], st: &St
             rings.extend(op.rings());
             ops.push(Op::Mla(op));
         }
-        ops.push(Op::DepthMix(DepthMixOp { add: true, nb, w_n: mn, w_p: mp, push: None, w: post_n, eps, plus1: false }));
+        ops.push(Op::DepthMix(DepthMixOp { add: true, nb, w_n: mn, w_p: mp, push: None, w: post_n, eps, plus1: false, normed: false }));
         if ly.moe {
             mix_w = mix_w.max(fused(k.moe_rows));
             ops.push(Op::Moe(MoeOp::of(n_moe)));
@@ -420,6 +424,7 @@ pub(crate) fn kimi_desc(k: &KimiDims, ls: &[KimiLayer], starts: &[bool], st: &St
                 w: n_small + 2,
                 eps,
                 plus1: false,
+                normed: false,
             }));
         }
     }

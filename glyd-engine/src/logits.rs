@@ -1451,6 +1451,11 @@ fn alice_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     boxed(crate::dynamic::alice::load(dir, &dyn_opts(level_layout(level)?)))
 }
 
+/// Inkling 2's layout on the description executor (`dynamic::inkling2`), every expert on the GPU.
+fn inkling2_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
+    boxed(crate::dynamic::inkling2::load(dir, &dyn_opts(level_layout(level)?)))
+}
+
 /// Hunyuan's layout on the description executor (`dynamic::hunyuan`), every expert on the GPU.
 fn hunyuan_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     boxed(crate::dynamic::hunyuan::load(dir, &dyn_opts(level_layout(level)?)))
@@ -2336,6 +2341,19 @@ pub fn dory_random(out: &Path) -> Result<()> {
 /// release's, its tensors at the release's names and types (the gate and up interleaved, the choice bias and the router's scalar fp32).
 pub fn inkling_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/inkling_tiny_manifest.json"), out, 0x2026_1201_0000_1553, true, "Inkling model")
+}
+
+/// Inkling 2's small model (four layers 256 wide, a vocabulary of 4096, its head its own drawn at twice a head's size, the logits capped at 30; layers 0
+/// and 2 sliding over 16 positions with 4 query heads over 2 of 64, layers 1 and 3 over the whole context with 4 over 1 of 64, their query, key and value
+/// inputs three mixes each normed by its own weight; no rotary: relative logits of 16 values a head over the window and over 32 positions; queries, keys
+/// and relative states clipped at 6 and 3 after their scales, the values normed with no weight, the scores times 1/8, the log-scaled temperature from
+/// position 8 (alpha 0.5) on the full layers; a sink a token and a sigmoid output gate; the keys', values' and output's convolutions of 4 taps scaled by
+/// 1/sqrt(5), the full layers' keys' and values' dynamic (1/sqrt(9)); 8 experts of 128 a layer, the capped SwiGLU (4, 25), 2 a token by sigmoid scores and
+/// a choice bias, times 2, their output through a scaled convolution; every block of the block attention residuals over groups of 3 layers (layer 3, a full
+/// one, closes the first group); the embedding normed by its weight): the family's case, no release's, its tensors at the release's names and types (the
+/// gate and up interleaved, the choice bias and the residuals' queries fp32).
+pub fn inkling2_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/inkling2_tiny_manifest.json"), out, 0x2026_1201_0000_2553, true, "Inkling 2 model")
 }
 
 /// dots3.note's small text model (four layers 256 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; the first and last layers' latent
@@ -3338,6 +3356,19 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name.ends_with(".rel_logits_proj.proj") {
             // (the relative logits' bank by distance: a quarter each, so that a bias, a sum over the 16 values of a head's mix (each about 1), is about 1)
             (0..n).map(|_| (gauss(&mut u01) * 0.25) as f32).collect()
+        } else if name.ends_with("sconv.static_w") {
+            // (Inkling 2's dynamic convolutions' static taps, the token's own first: a quarter each, as the static convolutions' taps)
+            (0..n).map(|_| (gauss(&mut u01) * 0.25) as f32).collect()
+        } else if name.ends_with("sconv.weight_proj") {
+            // (and their taps' product of the input: each token's taps about a quarter too, beside the static ones)
+            (0..n).map(|_| (gauss(&mut u01) * 0.25 / (cols as f64).sqrt()) as f32).collect()
+        } else if name.ends_with("_l2_clip.scale") {
+            // (Inkling 2's clips' learned scales a head and channel: about 1, where the class begins them)
+            (0..n).map(|_| (u01() + 0.5) as f32).collect()
+        } else if name.contains(".attn_res.") {
+            // (Inkling 2's block attention residuals' queries: about 1 a channel, so that a source's score, its normed values' sum over the width's root,
+            // is about 1 and the mix is no mean)
+            (0..n).map(|_| gauss(&mut u01) as f32).collect()
         } else if name.ends_with(".global_scale") {
             // (a learned scalar, an MLP's output's or a router's weights': about 1, where the class begins it)
             (0..n).map(|_| (u01() + 0.5) as f32).collect()
@@ -3360,7 +3391,7 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         let hunyuan_f32 =
             name.contains(".hc_pre.") || name.starts_with("model.hc_head.") || name.ends_with(".learnable_sink_param") || name.contains(".compressed_indexer.");
         // (and LongCat-Flash's router, fp32 as its release holds it; Inkling's choice bias and router's scalar too)
-        let inkling_f32 = name.ends_with(".mlp.gate.bias") || name.ends_with(".mlp.gate.global_scale");
+        let inkling_f32 = name.ends_with(".mlp.gate.bias") || name.ends_with(".mlp.gate.global_scale") || name.contains(".attn_res.");
         if e[1] == "F32" && (name.ends_with("e_score_correction_bias") || hunyuan_f32 || name.ends_with(".router.classifier.weight") || inkling_f32) {
             tensors.push((name, "F32", shape, vals.iter().flat_map(|&x| x.to_le_bytes()).collect()));
             continue;
@@ -3855,6 +3886,17 @@ pub fn cases() -> Vec<Case> {
             family: "Inkling (relative logits, a log-scaled temperature, short convolutions with their residual on the keys, values and outputs, experts beside shared ones the router weighs among them)",
             weights: Weights::Random(inkling_random),
             engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by sigmoid scores plus a choice bias: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "inkling2",
+            family: "Inkling 2 (queries, keys and relative states clipped to an L2 length, dynamic short convolutions on the full layers' keys and values, a sink a token, an output gate, three inputs on the full layers, residuals mixed by attention over groups of layers, capped SwiGLU experts, a capped head)",
+            weights: Weights::Random(inkling2_random),
+            engine: inkling2_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 2 experts of 8 by sigmoid scores plus a choice bias: near ties that a bf16 engine takes either way)
@@ -7720,6 +7762,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
         "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "dots3" => crate::dynamic::glm::load_plain(dir, o)?,
         "alice" => crate::dynamic::alice::load(dir, o)?,
+        "inkling2" => crate::dynamic::inkling2::load(dir, o)?,
         "hunyuan" => crate::dynamic::hunyuan::load(dir, o)?,
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
         "glm" => crate::dynamic::glm::load(dir, &DynOpts { layout: Some(Layout::Tiered), ..o.clone() }, level_layout(level)?.unwrap_or(Layout::Int6))?,
@@ -7830,6 +7873,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "nanbeige" => nanbeige_random(dir),
         "dory" => dory_random(dir),
         "inkling" => inkling_random(dir),
+        "inkling2" => inkling2_random(dir),
         "hunyuan" => hunyuan_random(dir),
         "muse" => crate::muse_ref::random(dir),
         "kimi" => crate::kimi_ref::random(dir, 1, true, 8),

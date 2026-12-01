@@ -211,6 +211,10 @@ fn muse_attention_against_muse_ref() {
             rel: None,
             log_scale: None,
             conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
         };
         let mut p = Params::new();
         for (i, (role, shape)) in
@@ -447,6 +451,37 @@ fn depth_mix_against_kimi_ref() {
     assert_close(&hi, &by_hand(1e-2), 1e-5, "depth mix at 1e-2 by hand");
     assert_close(&RefKimi::mix_of(&s, &wn, &wp, 1e-2), &by_hand(1e-2), BF16_TOL, "kimi_ref's depth mix at 1e-2 by hand");
     assert!(super::testing::rel(&lo, &hi) > 1e-2, "the eps moves the mix of small sources: {:.3e}", super::testing::rel(&lo, &hi));
+}
+
+/// Inkling 2's normed depth mix (`normed_mix`, `DepthMixP::normed`) by hand: sources [3, 4] and [1, 0] normed by their RMS at 1e-6 (12.5 and 0.5 their
+/// means of squares), scored by q = [1, 0] times 1 / sqrt(2), the softmax weighing the NORMED sources (f64 by hand, to f32's last bits); a zero query is
+/// the plain mean of the normed sources; a source times any positive factor mixes the same (its norm takes the factor out). The block's inputs
+/// (`Depth::input_normed`): with no source yet, the partial sum itself, once a query; with sources, the mix by each query in turn, side by side; a block
+/// that starts a group closes the partial sum into a source after its mixes.
+#[test]
+fn normed_depth_mix_by_hand() {
+    use super::model::Depth;
+    let (a, b) = ([3.0f32, 4.0], [1.0f32, 0.0]);
+    let na: Vec<f64> = a.iter().map(|&x| x as f64 / (12.5f32 + 1e-6).sqrt() as f64).collect();
+    let nb: Vec<f64> = b.iter().map(|&x| x as f64 / (0.5f32 + 1e-6).sqrt() as f64).collect();
+    let (sa, sb) = (na[0] / 2f64.sqrt(), nb[0] / 2f64.sqrt());
+    let m = sa.max(sb);
+    let (ea, eb) = ((sa - m).exp(), (sb - m).exp());
+    let want: Vec<f32> = (0..2).map(|i| ((ea * na[i] + eb * nb[i]) / (ea + eb)) as f32).collect();
+    let got = super::normed_mix(&[&a, &b], &[1.0, 0.0], 1e-6);
+    assert_close(&got, &want, 1e-6, "the normed mix by hand");
+    let mean: Vec<f32> = (0..2).map(|i| ((na[i] + nb[i]) / 2.0) as f32).collect();
+    assert_close(&super::normed_mix(&[&a, &b], &[0.0, 0.0], 1e-6), &mean, 1e-6, "a zero query: the mean of the normed sources");
+    let a7: Vec<f32> = a.iter().map(|x| x * 7.0).collect();
+    assert_close(&super::normed_mix(&[&a7, &b], &[1.0, 0.0], 1e-6), &got, 1e-6, "a source's scale is normed away");
+    // (the block's inputs)
+    let mut dp = Depth { sources: Vec::new(), partial: Some(a.to_vec()) };
+    assert_eq!(dp.input_normed(true, &[], 3, 2), [3.0, 4.0, 3.0, 4.0, 3.0, 4.0], "no source: the partial sum itself, once a query");
+    assert_eq!((dp.sources.len(), dp.partial.is_none()), (1, true), "the group closed");
+    dp.add(&b);
+    let qs = [1.0, 0.0, 0.0, 0.0];
+    assert_eq!(dp.input_normed(false, &qs, 2, 2), [got.clone(), mean.clone()].concat(), "the mix by each query, side by side");
+    assert_eq!(dp.sources.len(), 1);
 }
 
 /// A checkpoint as the reference model's tensor source (`model::checkpoint_tensor`).
