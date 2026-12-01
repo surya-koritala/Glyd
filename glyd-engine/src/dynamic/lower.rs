@@ -5400,9 +5400,9 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
-    /// Alpamayo 2's small models (the logits checks' random ones, Edge's and Super's): the description reads every tensor of the checkpoint but the vision
-    /// tower's, its projector's and the action expert's, which it leaves by name, each at the shape the manifest gives it, and the dense lowering names
-    /// exactly what it reads: four layers of an attention over the whole context of heads of 128 (Edge's with no q or k norm and the MLP of relu(x)^2 with no
+    /// Alpamayo 2's small models (the logits checks' random ones, Edge's and Super's, their configs the releases' with a small tower's and action expert's
+    /// keys): the description reads every tensor of the checkpoint, each at the shape the manifest gives it, and the dense lowering names exactly what it
+    /// reads: four layers of an attention over the whole context of heads of 128 (Edge's with no q or k norm and the MLP of relu(x)^2 with no
     /// gate, 1,536 wide; Super's with its q and k norms and a gated SiLU MLP of 1,536), one rotary table over the whole head at the release's base, the head
     /// its own.
     #[cfg(feature = "dev")]
@@ -5425,11 +5425,7 @@ mod tests {
             let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
             let _ = std::fs::remove_dir_all(&dir);
             kinds.check(&have, true).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
-            let left: Vec<&String> = have.iter().filter(|n| !kinds.names().contains(*n)).collect();
-            assert!(
-                !left.is_empty() && left.iter().all(|n| ["vlm.model.visual.", "vlm.model.projector.", "expert."].iter().any(|p| n.starts_with(p))),
-                "{case}: {left:?}"
-            );
+            assert_eq!(kinds.names(), have, "{case}");
             let d = dense(&kinds, vec![2], 8192).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
             let named: std::collections::BTreeSet<String> =
                 d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().collect();

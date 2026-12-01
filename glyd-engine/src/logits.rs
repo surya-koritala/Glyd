@@ -2383,8 +2383,9 @@ pub fn kolibri_draw(out: &Path, seed: u64) -> Result<()> {
 }
 /// Alpamayo 2 Edge's small model, the text model of its vision-language model alone (`cosmos_random`'s: four layers 512 wide, each an attention over the whole
 /// context of 4 query and 2 key-value heads of 128 with no q or k norm, the M-RoPE of sections 24, 20 and 20 at base 1e8, then the MLP fc1, relu(x)^2, fc2
-/// with no gate, 1536 wide; the head its own, a vocabulary of 4096) under the policy's names (`vlm.model.language_model.`, `vlm.lm_head`), beside a tensor of
-/// the vision tower, one of its projector and two of the action expert, which the description leaves. The family's case, no release's.
+/// with no gate, 1536 wide; the head its own, a vocabulary of 4096) under the policy's names (`vlm.model.language_model.`, `vlm.lm_head`). Its config is the
+/// release's with a small vision tower's and action expert's keys, whose tensors it has none of (a save holds only what the description reads). The
+/// family's case, no release's.
 pub fn alpamayo_edge_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/alpamayo2_edge_tiny_manifest.json"), out, ALPAMAYO_EDGE_SEED, true, "Alpamayo 2 Edge model")
 }
@@ -2394,8 +2395,8 @@ pub const ALPAMAYO_EDGE_SEED: u64 = 0x2026_1201_0000_00a2;
 
 /// Alpamayo 2 Super's small model, the text model of its vision-language model alone (Qwen3-VL's: four layers 512 wide, each an attention of 4 query and 2
 /// key-value heads of 128 with their q and k norms, the M-RoPE of sections 24, 20 and 20 at base 5e6, then a gated SiLU MLP 1536 wide; the head its own, a
-/// vocabulary of 4096) under the policy's names, beside a tensor of the vision tower and two of the action expert, which the description leaves. The family's
-/// case, no release's.
+/// vocabulary of 4096) under the policy's names; its config the release's with a small vision tower's and action expert's keys, whose tensors it has none
+/// of. The family's case, no release's.
 pub fn alpamayo_super_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/alpamayo2_super_tiny_manifest.json"), out, ALPAMAYO_SUPER_SEED, true, "Alpamayo 2 Super model")
 }
@@ -3823,7 +3824,7 @@ pub fn cases() -> Vec<Case> {
         },
         Case {
             id: "alpamayo-edge",
-            family: "Alpamayo 2 Edge's text model (Cosmos3-Edge's layout under the policy's names, its tower and action expert left, on the executor)",
+            family: "Alpamayo 2 Edge's text model (Cosmos3-Edge's layout under the policy's names, on the executor)",
             weights: Weights::Random(alpamayo_edge_random),
             engine: dense_engine,
             cpu: Some(described_cpu),
@@ -3833,7 +3834,7 @@ pub fn cases() -> Vec<Case> {
         },
         Case {
             id: "alpamayo-super",
-            family: "Alpamayo 2 Super's text model (Qwen3-VL's layers with their q and k norms under the policy's names, its tower and action expert left)",
+            family: "Alpamayo 2 Super's text model (Qwen3-VL's layers with their q and k norms under the policy's names, on the executor)",
             weights: Weights::Random(alpamayo_super_random),
             engine: dense_engine,
             cpu: Some(described_cpu),
