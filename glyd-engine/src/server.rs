@@ -258,7 +258,8 @@ fn body_of(req: &Req) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Refused
 /// body where no header is given (the body is still held to JSON by its reader).
 fn json_type(req: &Req) -> Option<String> {
     let t = req.ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    (!t.is_empty() && t != "application/json" && t != "application/x-www-form-urlencoded").then(|| "Unsupported Media Type: Only 'application/json' is allowed".to_string())
+    (!t.is_empty() && t != "application/json" && t != "application/x-www-form-urlencoded")
+        .then(|| "Unsupported Media Type: Only 'application/json' is allowed".to_string())
 }
 
 /// A JSON request's body, read as `body_of` and `json_type` say: the bytes, or the status and the words it is refused with.
