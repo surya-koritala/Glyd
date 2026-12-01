@@ -991,7 +991,10 @@ impl RefLayer {
                 let SeqState::Ngram(s) = st else { return err("a sequence's state is not an n-gram embedding's") };
                 ngram::step(n, p, s, h, token)
             }
-            Body::Ffn(Ffn::Mlp(m)) => ffn::mlp(m, p, "", h),
+            Body::Ffn(Ffn::Mlp(m)) => {
+                let y = ffn::mlp(m, p, "", h)?;
+                self.out_conv(seq, m.conv, y)
+            }
             Body::Ffn(Ffn::Moe(m)) => {
                 let take = self.take.pop_front();
                 // (a block that reads an earlier block's router and experts: that block's weights, `store`'s)
@@ -1008,9 +1011,19 @@ impl RefLayer {
                 if let Some(r) = self.routed.as_mut() {
                     r.push(c);
                 }
-                Ok(y)
+                let conv = m.conv;
+                self.out_conv(seq, conv, y)
             }
         }
+    }
+
+    /// A feed-forward block's output `y` through its short convolution with its residual where it has one (`Mlp::conv`, `Moe::conv`: role `out_conv`), over
+    /// the sequence's state of it; as it is otherwise.
+    fn out_conv(&mut self, seq: u32, conv: Option<crate::runtime::kinds::ConvRes>, y: Vec<f32>) -> Result<Vec<f32>> {
+        let Some(cv) = conv else { return Ok(y) };
+        let st = self.seqs.entry(seq).or_insert_with(|| SeqState::ShortConv(short_conv::ConvState { u: Vec::new() }));
+        let SeqState::ShortConv(s) = st else { return err("a sequence's state is not a short convolution's") };
+        short_conv::residual_step(&cv, self.p.vec("out_conv")?, &mut s.u, &y)
     }
 
     /// A token's residual width: the streams' (mHC's, the gated residuals', an n-gram embedding's), else the hidden width.
@@ -1370,7 +1383,7 @@ mod tests {
         assert_close(&gi, &input, 1e-6, "the block's input");
         assert_close(&gw, &inj, 1e-6, "the streams' weights");
         // the block: the MLP on the mix (no second norm), its output into each stream by its weight
-        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
+        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
         let block =
             Block { norm_in: nm, body: Body::Ffn(Ffn::Mlp(mlp)), norm_out: None, residual: Residual::GatedStreams(GatedStreamsP { streams: n, lowrank: r }) };
         let mut layer = RefLayer::new(block, d, p.clone());
@@ -1413,7 +1426,7 @@ mod tests {
         use crate::runtime::kinds::Mlp;
         use crate::runtime::reference::testing::fill;
         let d = 8;
-        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
+        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
         let block = |residual| Block { norm_in: Norm::rms(1e-6), body: Body::Ffn(Ffn::Mlp(mlp)), norm_out: None, residual };
         let (keep, add) = ((2.0f32 / 3.0).sqrt(), (1.0f32 / 3.0).sqrt());
         let l = RefLayer::new(block(Residual::Mixed { keep, add }), d, Params::new());
@@ -1436,7 +1449,7 @@ mod tests {
         use crate::runtime::reference::testing::fill;
         let (d, rank) = (8, 2);
         let g = Norm { kind: NormKind::GatedRms, ..Norm::rms(1e-6) };
-        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
+        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
         let mut p = Params::new();
         for (role, shape) in [("norm_in", vec![d]), ("norm_out", vec![d]), ("gate", vec![4, d]), ("up", vec![4, d]), ("down", vec![d, 4])] {
             let n = shape.iter().product();

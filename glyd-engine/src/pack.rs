@@ -156,18 +156,38 @@ pub(crate) fn walk(
                     if std::mem::replace(&mut experts_done, true) {
                         continue;
                     }
-                    // (every routed expert's matrices, expert by expert, each role's in its order)
+                    // (every routed expert's matrices, expert by expert, each role's in its order; where the block's experts are one stack of them all whose
+                    // gate and up rows are interleaved (Inkling's: `Source::Deinterleaved`), each expert's rows of its stack, as the sizer counts them, its
+                    // save refused by `planned`)
+                    let stacked = roles.iter().any(|(r, s)| r.starts_with("experts_") && matches!(s, Of::Deinterleaved(_)));
+                    let rows_of = |n: &str| -> Result<Vec<Vec<String>>> {
+                        match dims(n)?[..] {
+                            [e, rows, _] if e == m.experts => Ok((0..e).map(|x| vec![crate::weights::rows_member(n, x * rows, (x + 1) * rows)]).collect()),
+                            ref s => err(format!("block {b}: {n}: {s:?}, where the matrices of {} experts are stacked", m.experts)),
+                        }
+                    };
                     let each = roles
                         .iter()
                         .filter(|(r, _)| r.starts_with("experts_"))
                         .map(|(r, s)| match s {
-                            Of::Experts(v) if v.len() == m.experts => Ok((r.as_str(), v)),
+                            Of::Experts(v) if v.len() == m.experts => Ok((r.as_str(), v.clone())),
+                            Of::Tensor(n) | Of::Deinterleaved(n) if stacked => Ok((r.as_str(), rows_of(n)?)),
                             other => err(format!(
                                 "block {b}: the experts' role {r} is {other:?}, where {} experts' tensors are, a tensor (or its rows) an expert",
                                 m.experts
                             )),
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    let pack = |members: &[String]| -> Result<Pack35> {
+                        match members {
+                            [one] if crate::weights::member_rows(one).is_some() => {
+                                let (n, a, z) = crate::weights::member_rows(one).unwrap_or_default();
+                                let cols = *dims(n)?.last().unwrap_or(&0);
+                                Ok(Pack35 { key: Pack35::saved(one).to_string(), parts: vec![(one.clone(), z - a)], cols })
+                            }
+                            _ => pack(members),
+                        }
+                    };
                     let relu2 = m.expert.act == Act::Relu2;
                     for e in 0..m.experts {
                         for (r, v) in &each {
@@ -276,6 +296,13 @@ fn planned(
     export: bool,
 ) -> Result<String> {
     let d = crate::runtime::describe::describe_config(c)?;
+    // (a matrix whose gate and up rows the checkpoint interleaves, Inkling's: the packer reads a tensor's rows as they are stored)
+    if d.blocks.iter().flatten().any(|(_, s)| matches!(s, Of::Deinterleaved(_))) {
+        return err(format!(
+            "{}: a save of gate and up matrices whose rows are stored interleaved, which the packer does not write yet",
+            crate::dynamic::split::DEINTERLEAVED_NOT_RUN
+        ));
+    }
     let rows = match held {
         Some(h) => crate::runtime::describe::stacked_rows(&d, h)?,
         None => Rows::new(),
@@ -1492,6 +1519,7 @@ mod tests {
             "beam",
             "nanbeige",
             "dory",
+            "inkling",
         ];
         let (mut differ, mut types, mut refused, mut joined) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for case in cases {

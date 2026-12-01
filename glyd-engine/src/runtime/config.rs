@@ -29,12 +29,14 @@ pub struct Quant {
 }
 
 /// Shared keys a family gives under a name of its own, each read as the shared one where the config does not give that (`Shared`): LongCat-Flash's
-/// `num_layers` (a layer of five blocks, two attentions in it), `moe_topk`, `expert_ffn_hidden_size` and `ffn_hidden_size`.
-const SHARED_ALSO: [(&str, &str); 4] = [
+/// `num_layers` (a layer of five blocks, two attentions in it), `moe_topk`, `expert_ffn_hidden_size` and `ffn_hidden_size`; Inkling's `model_max_length`
+/// (transformers' `attribute_map` reads it as `max_position_embeddings`).
+const SHARED_ALSO: [(&str, &str); 5] = [
     ("num_hidden_layers", "num_layers"),
     ("num_experts_per_tok", "moe_topk"),
     ("moe_intermediate_size", "expert_ffn_hidden_size"),
     ("intermediate_size", "ffn_hidden_size"),
+    ("max_position_embeddings", "model_max_length"),
 ];
 
 /// The keys the families share, typed: the text model's, else the top level's (and `quantization_config` the top level's first, where releases put it;

@@ -59,10 +59,18 @@ pub fn mlp(m: &Mlp, p: &Params, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
         return p.prod(&format!("{prefix}down"), &h);
     }
     // (the activated product normed before `down`, Dory's)
-    finish(m, &first, |h| match &m.norm {
+    let y = finish(m, &first, |h| match &m.norm {
         Some(n) => p.prod(&format!("{prefix}down"), &norm(n, h, None, None)),
         None => p.prod(&format!("{prefix}down"), h),
-    })
+    })?;
+    // (the output times a learned scalar, Inkling's dense MLP's `global_scale`)
+    match m.out_scale {
+        true => match p.vec(&format!("{prefix}out_scale"))? {
+            [s] => Ok(y.into_iter().map(|v| v * s).collect()),
+            other => err(format!("an MLP's output scalar of {} values", other.len())),
+        },
+        false => Ok(y),
+    }
 }
 
 /// An xIELU's four numbers as its MLP's roles hold them (`kinds::Act::Xielu`): [alpha_p, alpha_n, beta, eps], each one value.
@@ -264,7 +272,47 @@ pub fn moe_routed(m: &Moe, p: &Params, x: &[f32], token: u32) -> Result<(Vec<f32
 /// place of its own choice where given (`route_taking`): the token's routing. A check holds an engine's router to it on the engine's own
 /// input row (`logits::held_on_choices`).
 pub fn route_of(m: &Moe, p: &Params, x: &[f32], token: u32, take: Option<&[usize]>) -> Result<Routed> {
+    let mut c = route_own(m, p, x, token, take)?;
+    // (every weight times the router's learned scalar, Inkling's `gate.global_scale`)
+    if m.router.learned_scale {
+        let s = match p.vec("router_scale")? {
+            [s] => *s,
+            other => return err(format!("a router's learned scalar of {} values", other.len())),
+        };
+        c.w.iter_mut().for_each(|w| *w *= s);
+    }
+    Ok(c)
+}
+
+/// `route_of` before the router's learned scalar: with experts every token takes (`Moe::sink`), the choice is of the routed experts alone, by their sigmoid
+/// scores plus the choice bias, and those experts follow the chosen ones (ids `experts` on), each chosen expert's and each of theirs weighed by its score,
+/// divided by the sum over them all where the router renormalizes, times the router's scale. A choice to take (another engine's) may name those experts
+/// too: they are every token's, and are not part of the choice.
+fn route_own(m: &Moe, p: &Params, x: &[f32], token: u32, take: Option<&[usize]>) -> Result<Routed> {
     let logits = p.prod("router", x)?;
+    if m.sink > 0 {
+        let r = &m.router;
+        if logits.len() != m.experts + m.sink || r.score != RouterScore::Sigmoid || r.routers != 1 || r.hash || r.expert_scale || m.zero_experts > 0 {
+            return err(format!(
+                "a router of {} logits for {} experts and {} every token takes: one router's sigmoid scores, with no hash table, scale an expert or identity experts",
+                logits.len(),
+                m.experts,
+                m.sink
+            ));
+        }
+        let bias = if r.bias { Some(p.vec("choice_bias")?) } else { None };
+        let taken: Option<Vec<usize>> = take.map(|t| t.iter().copied().filter(|&e| e < m.experts).collect());
+        let mut c = route_scaled(&Router { renorm: false, scale: 1.0, ..r.clone() }, &logits[..m.experts], bias, None, taken.as_deref(), None)?;
+        let sink: Vec<f32> = logits[m.experts..].iter().map(|&l| sigmoid(l)).collect();
+        let sum: f32 = c.w.iter().chain(&sink).sum();
+        c.ids.extend(m.experts..m.experts + m.sink);
+        c.w.extend(sink);
+        // (the router's own choice holds them too, ranked past every routed expert: an engine's choice that names them is the same choice there)
+        c.own.extend(m.experts..m.experts + m.sink);
+        c.rank.extend(std::iter::repeat_n(f32::INFINITY, m.sink));
+        c.w.iter_mut().for_each(|w| *w = if r.renorm { *w / (sum + 1e-20) } else { *w } * r.scale);
+        return Ok(c);
+    }
     // (experts that are the identity are scored after the routed ones: `Moe::zero_experts`)
     if logits.len() != m.router.routers.max(1) * (m.experts + m.zero_experts) {
         return err(format!(
@@ -336,7 +384,28 @@ pub fn moe_banked(m: &Moe, own: &Params, bank: Option<&Params>, x: &[f32], token
     let sim = p.sim > 0 && m.latent.is_none() && p.quantized.contains(if m.expert.gated { "experts_gate_up" } else { "experts_up" });
     let z = if sim { p.fp8(&z) } else { z };
     let mut acc = vec![0f64; out];
+    // (the experts every token takes, `Moe::sink`: their own gated MLPs of the routed experts' kind and width, on the experts' input)
+    let sink = match m.sink {
+        0 => None,
+        n => {
+            if m.latent.is_some() || sim || m.experts_from.is_some() {
+                return err("experts every token takes beside a latent of the experts' own, a simulated quantization or another block's bank");
+            }
+            let (sg, sd) = (p.w("sink_gate_up")?, p.w("sink_down")?);
+            if sg.len() != n * rows * z.len() || sd.len() != n * out * inter {
+                return err(format!("experts every token takes of {} and {} values for {n} experts of {inter} on {} inputs", sg.len(), sd.len(), z.len()));
+            }
+            Some((sg, sd))
+        }
+    };
     for (&e, &we) in c.ids.iter().zip(&c.w) {
+        if let (Some((sg, sd)), true) = (&sink, e >= m.experts) {
+            let j = e - m.experts;
+            let first = matvec_w(sg.part(j * rows * z.len(), rows * z.len()), z.len(), &z);
+            let y = finish(&m.expert, &first, |h| Ok(matvec_w(sd.part(j * out * inter, out * inter), inter, h)))?;
+            acc.iter_mut().zip(&y).for_each(|(a, &v)| *a += we as f64 * v as f64);
+            continue;
+        }
         // (an identity expert: its weight times the block's input, `Moe::zero_experts`)
         if e >= m.experts {
             if x.len() != out {
@@ -404,6 +473,7 @@ mod tests {
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         }
     }
 
@@ -533,7 +603,7 @@ mod tests {
         let m = Moe {
             router: Router { bias: true, routers: 2, expert_scale: true, ..r(RouterScore::Sigmoid, 2) },
             experts: ne,
-            expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None },
+            expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None },
             shared: None,
             shared_gate: false,
             shared_average: false,
@@ -541,6 +611,8 @@ mod tests {
             latent: None,
             zero_experts: 0,
             input_of: None,
+            sink: 0,
+            conv: None,
         };
         let mut p = Params::new();
         p.put("router", &[2 * ne, d], fill("two.router", 2 * ne * d, -1.0, 1.0));
@@ -601,7 +673,7 @@ mod tests {
     fn a_shared_expert_averaged_with_the_routed_sum() {
         use crate::runtime::reference::testing::fill;
         let (d, inter, ne) = (6, 4, 4);
-        let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
+        let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
         let sum = Moe {
             router: r(RouterScore::SoftmaxChosen, 2),
             experts: ne,
@@ -613,6 +685,8 @@ mod tests {
             latent: None,
             zero_experts: 0,
             input_of: None,
+            sink: 0,
+            conv: None,
         };
         let avg = Moe { shared_average: true, ..sum.clone() };
         let mut p = Params::new();
@@ -628,6 +702,74 @@ mod tests {
         assert_eq!(averaged, added.iter().map(|v| v / 2.0).collect::<Vec<_>>());
         assert!(!format!("{sum:?}").contains("shared_average") && format!("{avg:?}").ends_with("shared_average: true }"));
         assert!(moe_taking(&Moe { shared: None, ..avg }, &p, &x, 0, None).is_err());
+    }
+
+    /// Inkling's experts every token takes (`Moe::sink`) by hand: the choice is the routed experts' alone (their sigmoid scores plus the bias), and the sink
+    /// experts follow the chosen ones; every weight is its sigmoid score over the sum of them all, times the router's scale and its learned scalar; the
+    /// output is the weighted sum of each one's gated MLP, the sink experts' their own matrices. A choice taken from another engine that names the sink
+    /// experts too is the same choice. The dense MLP's learned scalar multiplies its output.
+    #[test]
+    fn experts_every_token_takes_by_hand() {
+        use crate::runtime::reference::testing::fill;
+        let (d, inter, ne, ns) = (6, 4, 4, 2);
+        let silu = Mlp::gated(Act::Silu);
+        let router = Router { bias: true, learned_scale: true, scale: 8.0, ..r(RouterScore::Sigmoid, 2) };
+        let m = Moe {
+            router,
+            experts: ne,
+            expert: silu,
+            shared: None,
+            shared_gate: false,
+            shared_average: false,
+            experts_from: None,
+            latent: None,
+            zero_experts: 0,
+            input_of: None,
+            sink: ns,
+            conv: None,
+        };
+        let mut p = Params::new();
+        p.put("router", &[ne + ns, d], fill("sink.router", (ne + ns) * d, -1.0, 1.0));
+        p.put("choice_bias", &[ne], vec![0.0, 0.0, 5.0, 0.0]);
+        p.put("router_scale", &[1], vec![0.5]);
+        for (role, n) in [("experts", ne), ("sink", ns)] {
+            p.put(&format!("{role}_gate_up"), &[n, 2 * inter, d], fill(&format!("sink.{role}.gu"), n * 2 * inter * d, -0.5, 0.5));
+            p.put(&format!("{role}_down"), &[n, d, inter], fill(&format!("sink.{role}.down"), n * d * inter, -0.5, 0.5));
+        }
+        let x = fill("sink.x", d, -1.0, 1.0);
+        let (y, c) = moe_taking(&m, &p, &x, 0, None).unwrap();
+        let logits = p.prod("router", &x).unwrap();
+        let s: Vec<f32> = logits.iter().map(|&l| sigmoid(l)).collect();
+        // (expert 2 by its bias, then the best other routed score; the sink experts after them)
+        let best = (0..ne).filter(|&e| e != 2).max_by(|&a, &b| s[a].total_cmp(&s[b]).then(b.cmp(&a))).unwrap();
+        assert_eq!(c.ids, [2, best, 4, 5]);
+        let sum: f32 = c.ids.iter().map(|&e| s[e]).sum();
+        for (&e, &w) in c.ids.iter().zip(&c.w) {
+            assert!((w - s[e] / (sum + 1e-20) * 8.0 * 0.5).abs() < 1e-6, "expert {e}: {w}");
+        }
+        // (each expert's MLP: the routed ones' and the sink ones' rows of their stacks)
+        let one = |role: &str, j: usize| {
+            let mut q = Params::new();
+            q.put("gate_up", &[2 * inter, d], p.vec(&format!("{role}_gate_up")).unwrap()[j * 2 * inter * d..][..2 * inter * d].to_vec());
+            q.put("down", &[d, inter], p.vec(&format!("{role}_down")).unwrap()[j * d * inter..][..d * inter].to_vec());
+            mlp(&silu, &q, "", &x).unwrap()
+        };
+        let outs = [one("experts", 2), one("experts", best), one("sink", 0), one("sink", 1)];
+        for i in 0..d {
+            let want = outs.iter().zip(&c.w).map(|(o, &w)| w as f64 * o[i] as f64).sum::<f64>() as f32;
+            assert!((y[i] - want).abs() < 1e-6, "{i}: {} {want}", y[i]);
+        }
+        // (another engine's choice naming the sink experts: the same choice, the same output)
+        let (again, _) = moe_taking(&m, &p, &x, 0, Some(&[2, best, 4, 5])).unwrap();
+        assert_eq!(again, y);
+        assert!(format!("{m:?}").ends_with("sink: 2 }") && format!("{:?}", m.router).ends_with("learned_scale: true }"));
+        // (the dense MLP's scalar)
+        let mut q = Params::new();
+        q.put("gate_up", &[2 * inter, d], p.vec("experts_gate_up").unwrap()[..2 * inter * d].to_vec());
+        q.put("down", &[d, inter], p.vec("experts_down").unwrap()[..d * inter].to_vec());
+        q.put("out_scale", &[1], vec![0.25]);
+        let scaled = mlp(&Mlp { out_scale: true, ..silu }, &q, "", &x).unwrap();
+        assert_eq!(scaled, mlp(&silu, &q, "", &x).unwrap().iter().map(|v| v * 0.25).collect::<Vec<_>>());
     }
 
     #[test]
@@ -683,7 +825,7 @@ mod tests {
         }
         // (past eps the exponential's argument is held at eps: expm1(-1e-6) - x, for a small x near 0 from below)
         assert!((xielu(x, -1e-8) - ((libm::expm1f(-1e-6) + 1e-8) * 0.8 - 0.5e-8)).abs() < 1e-9);
-        let m = Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None, scales: None, norm: None };
+        let m = Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
         let mut p = Params::new();
         p.put("up", &[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         p.put("down", &[2, 3], vec![1.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
@@ -701,7 +843,7 @@ mod tests {
 
     #[test]
     fn activations() {
-        let m = Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(Clamp::Gate(1.0)), scales: None, norm: None };
+        let m = Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(Clamp::Gate(1.0)), scales: None, norm: None, out_scale: false, conv: None };
         assert_eq!(activate(&m, Some(3.0), -5.0), -super::super::silu(1.0));
         // (the limit on the activated gate, Ling's: silu(3) is over 1 and held to it, where the gate held first gives silu(1); under the limit the two agree,
         // and the up is held both ways in both)

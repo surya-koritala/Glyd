@@ -1147,8 +1147,14 @@ fn experts_apart(dir: &Path, held: &[(Vec<u16>, Vec<u16>)]) -> Result<usize> {
     }
     let mut apart = 0;
     for (b, ((l, k), (up, down))) in moe.iter().zip(held).enumerate() {
-        let first = l.p.vec(if k.expert.gated { "experts_gate_up" } else { "experts_up" })?;
-        for (what, want, got) in [("first", first, up), ("second", l.p.vec("experts_down")?, down)] {
+        let mut first = l.p.vec(if k.expert.gated { "experts_gate_up" } else { "experts_up" })?.to_vec();
+        let mut second = l.p.vec("experts_down")?.to_vec();
+        // (experts every token takes sit after the routed ones in the engine's stacks: `Moe::sink`)
+        if k.sink > 0 {
+            first.extend_from_slice(l.p.vec("sink_gate_up")?);
+            second.extend_from_slice(l.p.vec("sink_down")?);
+        }
+        for (what, want, got) in [("first", &first, up), ("second", &second, down)] {
             if want.len() != got.len() {
                 return err(format!("block {b}: the experts' {what} products hold {} values on the GPU, {} in the checkpoint", got.len(), want.len()));
             }
@@ -2312,6 +2318,17 @@ pub fn dory_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/dory_tiny_manifest.json"), out, 0x2026_1201_0000_0d01, true, "Dory model")
 }
 
+/// Inkling's small model (four layers 256 wide, a vocabulary of 4096, its head its own (`unembed`, drawn at twice a head's size), the final state divided by 4 before it; layers 0 and 2
+/// sliding over 16 positions with 4 query heads over 2 of 64, layers 1 and 3 over the whole context with 4 over 1 of 64; no rotary: relative logits of 16
+/// values a head over the window and over 32 positions, q and k normed a head, the scores times 1/64, the log-scaled temperature from position 8 (alpha 0.5)
+/// on the full layers; the keys, the values and the output each through a short convolution of 4 taps with its residual; layer 0's MLP dense, 512 wide
+/// times its learned scalar, the others' 8 experts of 128, 2 a token by sigmoid scores and a choice bias, beside 2 shared experts the router weighs among
+/// them, times 2 and the router's scalar; every feed-forward's output through a convolution; the embedding normed by its weight): the family's case, no
+/// release's, its tensors at the release's names and types (the gate and up interleaved, the choice bias and the router's scalar fp32).
+pub fn inkling_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/inkling_tiny_manifest.json"), out, 0x2026_1201_0000_1553, true, "Inkling model")
+}
+
 /// LongCat-Flash's small model (two layers 256 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; each layer two latent attentions
 /// of 2 heads (64 + 64, values of 64) over a query latent of 64 and a key-value latent of 128, scaled after their norms by 2 and sqrt(2) (the release's query
 /// factor, and a factor that is no power of two as its key-value one is), turning interleaved pairs at the release's base; two gated SiLU MLPs of 512;
@@ -3180,8 +3197,8 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
     let on_grid = m["experts"] != OFF_GRID;
     // (the Gated DeltaNet's dt_bias about N(`dt_bias`, 1), and the LM head's scale times `head`, an embedding's that is the head too: the manifest's, else 0 and 1)
     let (dt_bias, head) = (m["dt_bias"].as_f64().unwrap_or(0.0), m["head"].as_f64().unwrap_or(1.0));
-    // (a head of its own: `lm_head.weight`, under a wrapper's prefix too, MiniMax's `language_model.`)
-    let is_head = |n: &str| n == "lm_head.weight" || n.ends_with(".lm_head.weight");
+    // (a head of its own: `lm_head.weight`, under a wrapper's prefix too, MiniMax's `language_model.`; Inkling's `model.llm.unembed.weight`)
+    let is_head = |n: &str| n == "lm_head.weight" || n.ends_with(".lm_head.weight") || n == "model.llm.unembed.weight";
     let tied = !m["tensors"].as_array().is_some_and(|t| t.iter().any(|e| e[0].as_str().is_some_and(is_head)));
     // (the norms' weights about `norm_plus` where the manifest says: 0 for norms that are times (1 + w), MiniMax's; else the rule by the name and the kind)
     let norm_plus = m["norm_plus"].as_f64();
@@ -3296,6 +3313,18 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name == "lm_head.logit_scale" {
             // (the logits' scale a vocabulary entry: one to three times the initializer's range, a factor of 1 to 3)
             (0..n).map(|_| (0.02 * (1.0 + 2.0 * u01())) as f32).collect()
+        } else if name.ends_with("sconv.weight") {
+            // (a short convolution's taps with its residual, Inkling's: a quarter of its input's size each, so that the residual leads and the taps move it)
+            (0..n).map(|_| (gauss(&mut u01) * 0.25) as f32).collect()
+        } else if name.ends_with(".rel_logits_proj.proj") {
+            // (the relative logits' bank by distance: a quarter each, so that a bias, a sum over the 16 values of a head's mix (each about 1), is about 1)
+            (0..n).map(|_| (gauss(&mut u01) * 0.25) as f32).collect()
+        } else if name.ends_with(".global_scale") {
+            // (a learned scalar, an MLP's output's or a router's weights': about 1, where the class begins it)
+            (0..n).map(|_| (u01() + 0.5) as f32).collect()
+        } else if name.ends_with(".mlp.gate.bias") {
+            // (Inkling's choice bias beside sigmoid scores: a tenth of their range, as `e_score_correction_bias`)
+            (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()
         } else if name.contains("ngram_embedding") || name.contains("embed_tokens") || name.contains("word_embeddings") || name.contains("tok_embeddings") {
             // (an embedding that is the head too, as Qwen3.5's tied one is, is as wide as a head's rows: else its logits are tens apart and the softmax a point)
             let std = if tied && name.contains("embed_tokens") { head / (cols as f64).sqrt() } else { 1.0 };
@@ -3311,8 +3340,9 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         // other manifests' fp32 tensors are drawn as bf16, as they always were: their models' fixtures are of those bytes)
         let hunyuan_f32 =
             name.contains(".hc_pre.") || name.starts_with("model.hc_head.") || name.ends_with(".learnable_sink_param") || name.contains(".compressed_indexer.");
-        // (and LongCat-Flash's router, fp32 as its release holds it)
-        if e[1] == "F32" && (name.ends_with("e_score_correction_bias") || hunyuan_f32 || name.ends_with(".router.classifier.weight")) {
+        // (and LongCat-Flash's router, fp32 as its release holds it; Inkling's choice bias and router's scalar too)
+        let inkling_f32 = name.ends_with(".mlp.gate.bias") || name.ends_with(".mlp.gate.global_scale");
+        if e[1] == "F32" && (name.ends_with("e_score_correction_bias") || hunyuan_f32 || name.ends_with(".router.classifier.weight") || inkling_f32) {
             tensors.push((name, "F32", shape, vals.iter().flat_map(|&x| x.to_le_bytes()).collect()));
             continue;
         }
@@ -3788,6 +3818,17 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             // (no router and no indexer: no choice to keep from a tie)
             on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "inkling",
+            family: "Inkling (relative logits, a log-scaled temperature, short convolutions with their residual on the keys, values and outputs, experts beside shared ones the router weighs among them)",
+            weights: Weights::Random(inkling_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by sigmoid scores plus a choice bias: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
             also: None,
         },
         Case {
@@ -7528,9 +7569,10 @@ mod tests {
                 expert_scale: false,
                 bias_on_logits: false,
                 groups_zero: false,
+                learned_scale: false,
             },
             experts: 2,
-            expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None },
+            expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None },
             shared: None,
             shared_gate: false,
             shared_average: false,
@@ -7538,6 +7580,8 @@ mod tests {
             latent: None,
             zero_experts: 0,
             input_of: None,
+            sink: 0,
+            conv: None,
         };
         // (a router of 2 experts on inputs of 2: the logits are the input's two values)
         let mut p = crate::runtime::reference::Params::new();
@@ -7626,7 +7670,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
@@ -7742,6 +7786,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "beam" => beam_random(dir),
         "nanbeige" => nanbeige_random(dir),
         "dory" => dory_random(dir),
+        "inkling" => inkling_random(dir),
         "hunyuan" => hunyuan_random(dir),
         "muse" => crate::muse_ref::random(dir),
         "kimi" => crate::kimi_ref::random(dir, 1, true, 8),

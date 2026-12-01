@@ -109,6 +109,11 @@ pub enum Family {
     /// Nemotron-Labs Dory is one (`dory`), on a lowering of its own the dense lowering hands it (`dynamic::ngpt`): nGPT's layers, every norm a weightless
     /// L2 norm and each block's output moved into the residual at a learned rate a channel, its queries, its gate and its MLP's sums scaled a channel and
     /// its logits a vocabulary entry; its middle layers run twice, each pass from the entry's norm, keys and values a pass.
+    /// Inkling is one, by its wrapper's model type (`inkling_mm_model`), its text model alone: relative-position logits in the attention's warp kernels in
+    /// the place of a rotary, a log-scaled temperature on its full layers, short convolutions with their residual on the keys, values and outputs (four states
+    /// a sequence, a layer), experts beside shared ones its router weighs among them (every token's, after the routed ones in the experts' stacks), its gate
+    /// and up rows stored interleaved and put back as they are read. Every expert is on the GPU (the expert cache places no shared one), its keys and values
+    /// in bf16 rings (the 12-bit pages' attention adds no bias), and it is saved at no lossy level; its towers and draft layers are not read.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its

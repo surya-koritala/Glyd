@@ -5,10 +5,13 @@
 //!
 //! Two forms of the one function: a token at a time against the state (`step`), and a run of tokens at once (`prompt`), each channel's line the state then the
 //! run's u, a token's output the taps over its window of the line. Each sum takes the bias, then the taps oldest first, in f32: the two forms are the same bits.
+//!
+//! The same convolution with its residual and no gate, an option of another kind on one of its activations (`kinds::ConvRes`: Inkling's on an attention's keys,
+//! values and output and on a feed-forward's output): `residual_step`, a token at a time against its state.
 
 use super::Params;
 use crate::ffi::{err, Result};
-use crate::runtime::kinds::ShortConv;
+use crate::runtime::kinds::{ConvRes, ShortConv};
 
 /// A sequence's state in one layer: each channel's last `taps` - 1 values of u (oldest first), zeros before the sequence's first token.
 pub struct ConvState {
@@ -115,10 +118,60 @@ pub fn prompt(c: &ShortConv, p: &Params, st: &mut ConvState, hs: &[f32], hidden:
     Ok(out)
 }
 
+/// One token's `u` through a short convolution with its residual (`kinds::ConvRes`, an option of another kind on one of its activations): each channel's
+/// taps `w` [channels, taps] (the oldest first) over the channel's last taps - 1 inputs in `hist` (oldest first; empty: a sequence's start, zeros) and u,
+/// plus u: y = conv(u) + u, the taps summed oldest first in f32. `hist` then holds the last taps - 1 inputs, u the latest.
+pub fn residual_step(c: &ConvRes, w: &[f32], hist: &mut Vec<f32>, u: &[f32]) -> Result<Vec<f32>> {
+    let (d, k) = (u.len(), c.taps);
+    let h = k.saturating_sub(1);
+    if hist.is_empty() {
+        *hist = vec![0.0; c.state(d)];
+    }
+    if k == 0 || w.len() != d * k || hist.len() != c.state(d) {
+        return err(format!("a short convolution with its residual: {} taps' weights and a state of {} for {d} channels of {k} taps", w.len(), hist.len()));
+    }
+    Ok((0..d)
+        .map(|ch| {
+            let s = &mut hist[ch * h..(ch + 1) * h];
+            let mut acc = 0f32;
+            for (j, &v) in s.iter().enumerate() {
+                acc += w[ch * k + j] * v;
+            }
+            acc += w[ch * k + h] * u[ch];
+            if h > 0 {
+                s.rotate_left(1);
+                s[h - 1] = u[ch];
+            }
+            acc + u[ch]
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::reference::testing::fill;
+
+    /// The convolution with its residual by hand: two channels of three taps over four tokens, y_t = w0 u_{t-2} + w1 u_{t-1} + w2 u_t + u_t, zeros before
+    /// the first; the state then holds the last two inputs.
+    #[test]
+    fn a_convolution_with_its_residual_by_hand() {
+        let c = ConvRes { taps: 3 };
+        let w = [0.5, -1.0, 2.0, 1.0, 0.25, -0.5];
+        let u: [[f32; 2]; 4] = [[1.0, 2.0], [3.0, -1.0], [-2.0, 4.0], [0.5, 0.5]];
+        let mut hist = Vec::new();
+        let ys: Vec<Vec<f32>> = u.iter().map(|ut| residual_step(&c, &w, &mut hist, ut).unwrap()).collect();
+        // (token t's input `back` tokens before it, zero before the first)
+        let before = |t: usize, back: usize, ch: usize| if t >= back { u[t - back][ch] } else { 0.0 };
+        for (t, y) in ys.iter().enumerate() {
+            for ch in 0..2 {
+                let want = w[ch * 3] * before(t, 2, ch) + w[ch * 3 + 1] * before(t, 1, ch) + w[ch * 3 + 2] * u[t][ch] + u[t][ch];
+                assert_eq!(y[ch], want, "token {t} channel {ch}");
+            }
+        }
+        assert_eq!(hist, [-2.0, 0.5, 4.0, 0.5]);
+        assert!(residual_step(&c, &w[..5], &mut Vec::new(), &[1.0, 2.0]).is_err());
+    }
 
     const D: usize = 6;
 

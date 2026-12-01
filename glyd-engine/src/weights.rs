@@ -244,8 +244,31 @@ pub(crate) fn member_rows(m: &str) -> Option<(&str, usize, usize)> {
     Some((name, a.parse().ok()?, b.parse().ok()?))
 }
 
+/// An item's member that is the bf16 matrix `name` whose rows the checkpoint stores as two halves interleaved (`describe::Source::Deinterleaved`, Inkling's
+/// gate and up): `name[~]`, its even rows then its odd ones, which no tensor is named.
+pub(crate) fn halves_member(name: &str) -> String {
+    format!("{name}[~]")
+}
+
+/// `halves_member`'s tensor, of a member so named.
+pub(crate) fn member_halves(m: &str) -> Option<&str> {
+    m.strip_suffix("[~]")
+}
+
+/// A matrix's rows put back from two halves interleaved (`halves_member`): rows 0, 2, 4, .. then 1, 3, 5, .., each `cols` wide.
+pub(crate) fn deinterleave_rows(w: &[u16], cols: usize) -> Vec<u16> {
+    let rows = w.len() / cols.max(1);
+    let mut out = Vec::with_capacity(w.len());
+    for half in 0..2 {
+        for i in (half..rows).step_by(2) {
+            out.extend_from_slice(&w[i * cols..(i + 1) * cols]);
+        }
+    }
+    out
+}
+
 /// A matrix to pack: the checkpoint's tensors stacked by rows (q, k, v; gate, up; or one), zero rows after them where its last member is `ZERO_ROWS`.
-/// A member may be some rows of a tensor (`rows_member`).
+/// A member may be some rows of a tensor (`rows_member`), or a tensor whose rows are two halves interleaved (`halves_member`).
 #[derive(Clone, Debug)]
 pub(crate) struct Item {
     pub members: Vec<String>,
@@ -300,6 +323,19 @@ pub(crate) fn item_words_as(ck: &Checkpoint, it: &Item, stored: &crate::formats:
                 return err(format!("{}: zero rows that are not after its {at} weights, within {} x {}", it.members.join(" + "), it.rows, it.cols));
             }
             at = w.len();
+            continue;
+        }
+        // (a bf16 matrix of two halves interleaved by rows: `halves_member`, its rows put back in order)
+        if let Some(name) = member_halves(m) {
+            let (_, t) = ck.get(name).ok_or_else(|| Error(format!("{}: no tensor {name}", ck.dir.display())))?;
+            let rows = t.shape.first().copied().unwrap_or(0) as usize;
+            if t.dtype != "BF16" || t.shape.len() != 2 || t.shape[1] as usize != it.cols || rows % 2 != 0 || at + rows * it.cols > w.len() {
+                return err(format!("{m}: {} {:?}, where a bf16 matrix of {} columns and an even number of rows is wanted", t.dtype, t.shape, it.cols));
+            }
+            let mut all = vec![0u16; rows * it.cols];
+            io(ck.read_bf16(name, &mut all))?;
+            w[at..at + rows * it.cols].copy_from_slice(&deinterleave_rows(&all, it.cols));
+            at += rows * it.cols;
             continue;
         }
         // (some rows of a bf16 matrix: `rows_member`)

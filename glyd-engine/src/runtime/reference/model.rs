@@ -49,6 +49,10 @@ pub fn load(src: Tensors, role: &str, s: &Source) -> Result<(Vec<usize>, Vec<f32
             let [c, r] = shape[..] else { return err(format!("{n}: {shape:?}, where a matrix is stored transposed")) };
             (vec![r, c], (0..r).flat_map(|i| (0..c).map(move |j| (i, j))).map(|(i, j)| v[j * r + i]).collect())
         }
+        Source::Deinterleaved(n) => {
+            let (shape, v) = get(src, n)?;
+            (shape.clone(), deinterleaved(n, &shape, &v)?)
+        }
         Source::Experts(v) => {
             let (mut shape, mut data) = (Vec::new(), Vec::new());
             for e in v {
@@ -60,11 +64,30 @@ pub fn load(src: Tensors, role: &str, s: &Source) -> Result<(Vec<usize>, Vec<f32
             (shape, data)
         }
     };
-    // (a conv1d weight [channels, 1, taps] is [channels, taps])
-    if role == "conv" {
+    // (a conv1d weight [channels, 1, taps] is [channels, taps]: a mixer's `conv`, and a short convolution's with its residual, `k_conv`, `v_conv`, `o_conv`,
+    // `out_conv`)
+    if role == "conv" || role.ends_with("_conv") {
         shape.retain(|&d| d != 1);
     }
     Ok((shape, data))
+}
+
+/// The values of a matrix [.., rows, cols] (a stack of experts' too) whose rows the checkpoint holds as two halves interleaved (`Source::Deinterleaved`),
+/// each matrix's rows put back in order: the even rows (the first half's), then the odd ones.
+pub fn deinterleaved(n: &str, shape: &[usize], v: &[f32]) -> Result<Vec<f32>> {
+    let (rows, cols) = match shape {
+        [.., r, c] if r % 2 == 0 && *r > 0 => (*r, *c),
+        _ => return err(format!("{n}: {shape:?}, where a matrix of two halves interleaved by rows is read")),
+    };
+    let mut out = Vec::with_capacity(v.len());
+    for m in v.chunks(rows * cols) {
+        for half in 0..2 {
+            for i in 0..rows / 2 {
+                out.extend_from_slice(&m[(2 * i + half) * cols..][..cols]);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A checkpoint's tensor as f32, by the type it is stored in (`formats::tensor`): bf16 and f32 as stored, a hash table's expert ids (int64), and a
@@ -320,7 +343,7 @@ impl RefModel {
         }
         let row: Vec<f32> = self.embed_row(t as usize).into_iter().map(|x| x * e.scale).collect();
         Ok(match e.norm {
-            Some(nm) => norm(&nm, &row, None, None),
+            Some(nm) => norm(&nm, &row, self.p.opt("embed_norm"), None),
             None => row,
         })
     }
@@ -384,7 +407,7 @@ impl RefModel {
             }
             let mut row: Vec<f32> = self.embed_row(t as usize).into_iter().map(|x| x * e.scale).collect();
             if let Some(nm) = e.norm {
-                row = norm(&nm, &row, None, None);
+                row = norm(&nm, &row, self.p.opt("embed_norm"), None);
             }
             for _ in 0..n {
                 x.extend_from_slice(&row);
@@ -717,7 +740,7 @@ mod tests {
     }
 
     fn mlp() -> Mlp {
-        Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None }
+        Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None }
     }
 
     /// A block of a gated MLP over `N` streams, its weights by `k`.
@@ -847,6 +870,9 @@ mod tests {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let mut layers = Vec::new();
         for k in 0..2 {
@@ -917,6 +943,7 @@ mod tests {
                 expert_scale: false,
                 bias_on_logits: false,
                 groups_zero: false,
+                learned_scale: false,
             },
             experts: ne,
             expert: mlp(),
@@ -927,6 +954,8 @@ mod tests {
             experts_from: None,
             zero_experts: nz,
             input_of: Some(1),
+            sink: 0,
+            conv: None,
         };
         let mut p = Params::new();
         p.put("router", &[ne + nz, D], fill("sc.router", (ne + nz) * D, -1.0, 1.0));

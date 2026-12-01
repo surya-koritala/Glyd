@@ -1192,9 +1192,60 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
+    // (Inkling's parts: relative-position logits, a log-scaled temperature, short convolutions with their residual on an attention's keys, values and output
+    // and on a feed-forward's output, an MLP's learned scalar, experts every token takes, a router's learned scalar, and gate and up rows interleaved)
+    for (on, part) in inkling_parts(d) {
+        if on {
+            if let Some(p) = open(part) {
+                return Some(p);
+            }
+        }
+    }
     // (a drafter whose targets are read after their layers, ERNIE's, is the drafting's to refuse (`lower::draft_head`, `head::tap`): the model runs without
     // it, as it is read)
     None
+}
+
+/// The parts the dense lowering runs and no other does (`lower::dense`): a parallel block, a value residual, looped depth, and Inkling's (relative logits,
+/// the log-scaled temperature, short convolutions with their residual, an MLP's and a router's learned scalars, experts every token takes, a gate and up
+/// of rows interleaved). `not_run` refuses them for the other lowerings.
+pub const DENSE_RUNS: &[&str] = &[
+    crate::runtime::kinds::Residual::PARALLEL_NOT_RUN,
+    crate::runtime::kinds::Attn::V_RES_NOT_RUN,
+    crate::runtime::kinds::Looped::NOT_RUN,
+    crate::runtime::kinds::Attn::REL_NOT_RUN,
+    crate::runtime::kinds::Attn::LOG_SCALE_NOT_RUN,
+    crate::runtime::kinds::ConvRes::NOT_RUN,
+    crate::runtime::kinds::Mlp::OUT_SCALE_NOT_RUN,
+    crate::runtime::kinds::Moe::SINK_NOT_RUN,
+    crate::runtime::kinds::Router::LEARNED_SCALE_NOT_RUN,
+    DEINTERLEAVED_NOT_RUN,
+];
+
+/// The refusal of a matrix whose rows the checkpoint stores as two halves interleaved (`describe::Source::Deinterleaved`, Inkling's gate and up) by a
+/// lowering whose loader does not read one so.
+pub const DEINTERLEAVED_NOT_RUN: &str = "a gate and up matrix whose rows are stored interleaved, which the executor's loaders do not read yet";
+
+/// Each of Inkling's parts and whether `d` has it: relative-position logits, a log-scaled temperature, a short convolution with its residual, an MLP's learned
+/// scalar, experts every token takes, a router's learned scalar, a matrix of rows interleaved.
+fn inkling_parts(d: &crate::runtime::describe::Described) -> [(bool, &'static str); 7] {
+    use crate::runtime::describe::Source;
+    use crate::runtime::kinds::{Attn, Body, ConvRes, Ffn, Mixer, Mlp, Moe, Router};
+    let blocks = || d.desc.blocks.iter().chain(d.desc.mtp.iter().flat_map(|h| h.blocks.iter()));
+    let attn = |f: &dyn Fn(&Attn) -> bool| blocks().any(|b| matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if f(a)));
+    let mlp = |f: &dyn Fn(&Mlp) -> bool| blocks().any(|b| matches!(&b.body, Body::Ffn(Ffn::Mlp(m)) if f(m)));
+    let moe = |f: &dyn Fn(&Moe) -> bool| blocks().any(|b| matches!(&b.body, Body::Ffn(Ffn::Moe(m)) if f(m)));
+    let heads = d.mtp.iter().flat_map(|(blocks, own)| blocks.iter().chain(std::iter::once(own)));
+    let interleaved = d.blocks.iter().chain(std::iter::once(&d.extra)).chain(heads).flatten().any(|(_, s)| matches!(s, Source::Deinterleaved(_)));
+    [
+        (attn(&|a| a.rel.is_some()), Attn::REL_NOT_RUN),
+        (attn(&|a| a.log_scale.is_some()), Attn::LOG_SCALE_NOT_RUN),
+        (attn(&|a| a.conv.is_some()) || mlp(&|m| m.conv.is_some()) || moe(&|m| m.conv.is_some()), ConvRes::NOT_RUN),
+        (mlp(&|m| m.out_scale) || moe(&|m| m.shared.is_some_and(|s| s.out_scale) || m.expert.out_scale), Mlp::OUT_SCALE_NOT_RUN),
+        (moe(&|m| m.sink > 0), Moe::SINK_NOT_RUN),
+        (moe(&|m| m.router.learned_scale), Router::LEARNED_SCALE_NOT_RUN),
+        (interleaved, DEINTERLEAVED_NOT_RUN),
+    ]
 }
 
 /// Whether a lowering's refusal `msg` is of a part of a description that no loader of any route runs and whose weights the files hold otherwise than a
