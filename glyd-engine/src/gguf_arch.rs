@@ -59,6 +59,17 @@ pub enum Get {
     /// The rotated share of a head whose frequencies the converter writes as a table (`rope_freqs.weight`: a 1 for each rotated pair, 1e30 for the others),
     /// the head's width `key`'s: needs the table's values.
     Rotated(&'static str, &'static str),
+    /// true or false where the file gives it.
+    Bo(&'static str),
+    /// A number, or a list of one a layer: its first.
+    FirstF(&'static str),
+    /// Per layer, `yes` where the layer has the tensor `blk.N.<suffix>`, else `no` (the converter writes no key for it).
+    KindsOf(&'static str, &'static str, &'static str),
+    /// Per layer, the count `a` where the list of booleans `p` is true, else `b` (a family's head widths of its two sorts of layer).
+    Pick(&'static str, &'static str, &'static str),
+    /// Per layer, the window [w - 1, 0] where the list of booleans `p` is true (`w` the key's window, which counts the query's own position), else the
+    /// whole context [-1, 0].
+    Windows(&'static str, &'static str),
     /// The rope scaling the file's `rope.scaling.*` keys say, as the keys of `rope_parameters` (merged into the object at the path): linear and YaRN;
     /// another kind is refused by name.
     Scaling,
@@ -89,6 +100,9 @@ pub enum Op {
 pub struct Row {
     /// The `general.architecture` names llama.cpp writes for it.
     pub archs: &'static [&'static str],
+    /// A stored name (`blk.{L}.` a layer's) the file must have for the row to be its: two families llama.cpp writes under one architecture told apart
+    /// (a family's form with experts, before its dense form's row).
+    pub when: Option<&'static str>,
     pub family: &'static str,
     /// The release's `architectures` and `model_type` (a text model's alone: the file holds no tower).
     pub architecture: &'static str,
@@ -219,11 +233,46 @@ const DENSE_NORMS: Names = &[
     ("blk.{L}.ffn_norm.weight", "model.layers.{L}.post_attention_layernorm.weight", &[]),
 ];
 
+/// The queries' and keys' products (and biases) of a Llama-style layer, their rows turned for llama.cpp's rotary.
+const LLAMA_QK: Names = &[
+    ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[Op::Rope("num_attention_heads")]),
+    ("blk.{L}.attn_q.bias", "model.layers.{L}.self_attn.q_proj.bias", &[Op::Rope("num_attention_heads")]),
+    ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[Op::Rope("num_key_value_heads")]),
+    ("blk.{L}.attn_k.bias", "model.layers.{L}.self_attn.k_proj.bias", &[Op::Rope("num_key_value_heads")]),
+];
+
+/// Granite Swash's keys, dense or with experts: Llama's, its window, and the family's four scales (llama.cpp writes each where it is not 0).
+const GRANITE_KEYS: Keys = &[
+    ("hidden_size", Get::U("embedding_length")),
+    ("num_hidden_layers", Get::U("block_count")),
+    ("num_attention_heads", Get::U("attention.head_count")),
+    ("num_key_value_heads", Get::U("attention.head_count_kv")),
+    ("intermediate_size", Get::U("feed_forward_length")),
+    ("vocab_size", Get::Vocab),
+    ("rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+    ("rope_theta", Get::F("rope.freq_base")),
+    ("max_position_embeddings", Get::U("context_length")),
+    ("tie_word_embeddings", Get::Tied),
+    ("hidden_act", Get::Lit("\"silu\"")),
+    ("attention_bias", Get::Lit("false")),
+    ("mlp_bias", Get::Lit("false")),
+    ("sliding_window", Get::Uo("attention.sliding_window")),
+    ("layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+    ("attention_multiplier", Get::Fo("attention.scale")),
+    ("embedding_multiplier", Get::Fo("embedding_scale")),
+    ("residual_multiplier", Get::Fo("residual_scale")),
+    ("logits_scaling", Get::Fo("logit_scale")),
+];
+
+/// Granite Swash's attention sinks, one a head.
+const GRANITE_SINKS: Names = &[("blk.{L}.attn_sinks.weight", "model.layers.{L}.self_attn.sinks", &[])];
+
 /// The families whose GGUF form the engine reads.
 pub const ROWS: &[Row] = &[
     // Qwen3 (dense): the release's tensors under GGUF names, nothing changed.
     Row {
         archs: &["qwen3"],
+        when: None,
         family: "Qwen3",
         architecture: "Qwen3ForCausalLM",
         model_type: "qwen3",
@@ -245,6 +294,7 @@ pub const ROWS: &[Row] = &[
     // Mistral release's sliding window is not in the file (the converter does not write it), nor the parameters of Llama 3's rope scaling.
     Row {
         archs: &["llama"],
+        when: None,
         family: "Llama",
         architecture: "LlamaForCausalLM",
         model_type: "llama",
@@ -257,16 +307,7 @@ pub const ROWS: &[Row] = &[
                 ("blk.{L}.attn_v.weight", &[]),
             ],
         )],
-        tensors: &[
-            LLAMA_LAYER,
-            DENSE_NORMS,
-            &[
-                ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[Op::Rope("num_attention_heads")]),
-                ("blk.{L}.attn_q.bias", "model.layers.{L}.self_attn.q_proj.bias", &[Op::Rope("num_attention_heads")]),
-                ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[Op::Rope("num_key_value_heads")]),
-                ("blk.{L}.attn_k.bias", "model.layers.{L}.self_attn.k_proj.bias", &[Op::Rope("num_key_value_heads")]),
-            ],
-        ],
+        tensors: &[LLAMA_LAYER, DENSE_NORMS, LLAMA_QK],
         refuse: &[
             ("rope_freqs.weight", "a rope scaled as Llama 3's is (rope_freqs.weight), whose parameters the file does not hold"),
             ("blk.{L}.ffn_gate_exps.weight", "a mixture of experts of the Mixtral kind, which is not a family of the engine"),
@@ -276,6 +317,7 @@ pub const ROWS: &[Row] = &[
     // rotary frequencies, which gives their rotated share.
     Row {
         archs: &["gemma4"],
+        when: None,
         family: "Gemma 4",
         architecture: "Gemma4ForCausalLM",
         model_type: "gemma4_text",
@@ -337,6 +379,7 @@ pub const ROWS: &[Row] = &[
     // The Qwen3.5 layout, dense (Qwen3.8's dense releases): the draft layer the converter counts with the layers is left, as the description leaves it.
     Row {
         archs: &["qwen35"],
+        when: None,
         family: "Qwen3.5 layout (dense)",
         architecture: "Qwen3_5ForCausalLM",
         model_type: "qwen3_5_text",
@@ -355,6 +398,7 @@ pub const ROWS: &[Row] = &[
     // The Qwen3.5 layout with experts (Qwen3.8's releases with experts): the experts stacked a layer, a tensor an expert again.
     Row {
         archs: &["qwen35moe"],
+        when: None,
         family: "Qwen3.5 layout (experts)",
         architecture: "Qwen3_5MoeForCausalLM",
         model_type: "qwen3_5_moe_text",
@@ -379,6 +423,212 @@ pub const ROWS: &[Row] = &[
                 ("blk.{L}.ffn_gate_shexp.weight", "model.layers.{L}.mlp.shared_expert.gate_proj.weight", &[]),
                 ("blk.{L}.ffn_up_shexp.weight", "model.layers.{L}.mlp.shared_expert.up_proj.weight", &[]),
                 ("blk.{L}.ffn_down_shexp.weight", "model.layers.{L}.mlp.shared_expert.down_proj.weight", &[]),
+            ],
+        ],
+        refuse: &[],
+    },
+    // Granite Swash with experts (`granite_swa` with routers): the queries' and keys' rows turned as Llama's, the experts and the shared MLP as released
+    // (stacked, the shared MLP's gate and up products one tensor under the converter's "up" name). Before the dense row, which has the same architecture.
+    Row {
+        archs: &["granite_swa"],
+        when: Some("blk.{L}.ffn_gate_inp.weight"),
+        family: "Granite Swash (experts)",
+        architecture: "GraniteMoeSWAForCausalLM",
+        model_type: "granitemoe_swa",
+        keys: &[
+            GRANITE_KEYS,
+            &[
+                ("num_local_experts", Get::U("expert_count")),
+                ("num_experts_per_tok", Get::U("expert_used_count")),
+                ("shared_intermediate_size", Get::Uo("expert_shared_feed_forward_length")),
+            ],
+        ],
+        splits: &[],
+        tensors: &[
+            LLAMA_LAYER,
+            DENSE_NORMS,
+            LLAMA_QK,
+            GRANITE_SINKS,
+            &[
+                ("blk.{L}.ffn_gate_inp.weight", "model.layers.{L}.block_sparse_moe.router.weight", &[]),
+                ("blk.{L}.ffn_gate_up_exps.weight", "model.layers.{L}.block_sparse_moe.experts.gate_up_proj", &[]),
+                ("blk.{L}.ffn_down_exps.weight", "model.layers.{L}.block_sparse_moe.experts.down_proj", &[]),
+                ("blk.{L}.ffn_up_shexp.weight", "model.layers.{L}.shared_mlp.input_linear.weight", &[]),
+                ("blk.{L}.ffn_down_shexp.weight", "model.layers.{L}.shared_mlp.output_linear.weight", &[]),
+            ],
+        ],
+        refuse: &[],
+    },
+    // Granite Swash (dense): Llama's layer with attention sinks and the family's scales.
+    Row {
+        archs: &["granite_swa"],
+        when: None,
+        family: "Granite Swash",
+        architecture: "GraniteSWAForCausalLM",
+        model_type: "granite_swa",
+        keys: &[GRANITE_KEYS],
+        splits: &[],
+        tensors: &[LLAMA_LAYER, DENSE_NORMS, LLAMA_QK, GRANITE_SINKS],
+        refuse: &[],
+    },
+    // Domyn Edge: a norm before and after each part, its layers of two sorts (rotary and windowed, or neither and whole), their head widths, as released.
+    Row {
+        archs: &["domynedge"],
+        when: None,
+        family: "Domyn Edge",
+        architecture: "DomynEdgeForCausalLM",
+        model_type: "domynedge",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_hidden_layers", Get::U("block_count")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count_kv")),
+            ("intermediate_size", Get::U("feed_forward_length")),
+            ("max_position_embeddings", Get::U("context_length")),
+            ("hidden_act", Get::Lit("\"silu\"")),
+            ("sliding_window", Get::Uo("attention.sliding_window")),
+            ("rope_parameters.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.rope_theta", Get::F("rope.freq_base")),
+            ("position_layers", Get::Kinds("attention.rope_pattern", "rope", "nope")),
+            ("layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+            ("head_sizes", Get::Pick("attention.sliding_window_pattern", "attention.key_length_swa", "attention.key_length")),
+            ("window_sizes", Get::Windows("attention.sliding_window_pattern", "attention.sliding_window")),
+        ]],
+        splits: &[],
+        tensors: &[&[
+            ("token_embd.weight", "model.embed_tokens.weight", &[]),
+            ("output_norm.weight", "model.norm.weight", &[]),
+            ("blk.{L}.attn_norm.weight", "model.layers.{L}.pre_attention_norm.weight", &[]),
+            ("blk.{L}.post_attention_norm.weight", "model.layers.{L}.post_attention_norm.weight", &[]),
+            ("blk.{L}.ffn_norm.weight", "model.layers.{L}.pre_feedforward_norm.weight", &[]),
+            ("blk.{L}.post_ffw_norm.weight", "model.layers.{L}.post_feedforward_norm.weight", &[]),
+            ("blk.{L}.attn_q.weight", "model.layers.{L}.attention.q_proj.weight", &[]),
+            ("blk.{L}.attn_k.weight", "model.layers.{L}.attention.k_proj.weight", &[]),
+            ("blk.{L}.attn_v.weight", "model.layers.{L}.attention.v_proj.weight", &[]),
+            ("blk.{L}.attn_output.weight", "model.layers.{L}.attention.o_proj.weight", &[]),
+            ("blk.{L}.attn_k_norm.weight", "model.layers.{L}.attention.k_norm.weight", &[]),
+            ("blk.{L}.ffn_gate.weight", "model.layers.{L}.feedforward.gate_proj.weight", &[]),
+            ("blk.{L}.ffn_up.weight", "model.layers.{L}.feedforward.up_proj.weight", &[]),
+            ("blk.{L}.ffn_down.weight", "model.layers.{L}.feedforward.down_proj.weight", &[]),
+        ]],
+        refuse: &[],
+    },
+    // Mellum: sliding and full layers with a mixture of experts each (the converter cannot write a dense layer), the experts stacked; its draft layers,
+    // which the converter counts with the layers, left as the description leaves them.
+    Row {
+        archs: &["mellum"],
+        when: None,
+        family: "Mellum",
+        architecture: "MellumForCausalLM",
+        model_type: "mellum",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_nextn_predict_layers", Get::Uo("nextn_predict_layers")),
+            ("num_hidden_layers", Get::Less("block_count", "nextn_predict_layers")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count_kv")),
+            ("head_dim", Get::U("attention.key_length")),
+            ("intermediate_size", Get::Uo("feed_forward_length")),
+            ("moe_intermediate_size", Get::U("expert_feed_forward_length")),
+            ("num_experts", Get::U("expert_count")),
+            ("num_experts_per_tok", Get::U("expert_used_count")),
+            ("norm_topk_prob", Get::Bo("expert_weights_norm")),
+            ("max_position_embeddings", Get::U("context_length")),
+            ("sliding_window", Get::Uo("attention.sliding_window")),
+            ("layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+            ("mlp_layer_types", Get::KindsOf("ffn_gate_inp.weight", "sparse", "dense")),
+            ("hidden_act", Get::Lit("\"silu\"")),
+            ("attention_bias", Get::Lit("false")),
+            ("rope_parameters.sliding_attention.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.sliding_attention.rope_theta", Get::F("rope.freq_base_swa")),
+            ("rope_parameters.full_attention.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.full_attention.rope_theta", Get::F("rope.freq_base")),
+            ("rope_parameters.full_attention", Get::Scaling),
+        ]],
+        splits: &[],
+        tensors: &[&[
+            ("token_embd.weight", "model.embed_tokens.weight", &[]),
+            ("output.weight", "lm_head.weight", &[]),
+            ("output_norm.weight", "model.norm.weight", &[]),
+            ("blk.{L}.attn_norm.weight", "model.layers.{L}.input_layernorm.weight", &[]),
+            ("blk.{L}.ffn_norm.weight", "model.layers.{L}.post_attention_layernorm.weight", &[]),
+            ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[]),
+            ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[]),
+            ("blk.{L}.attn_v.weight", "model.layers.{L}.self_attn.v_proj.weight", &[]),
+            ("blk.{L}.attn_output.weight", "model.layers.{L}.self_attn.o_proj.weight", &[]),
+            ("blk.{L}.attn_q_norm.weight", "model.layers.{L}.self_attn.q_norm.weight", &[]),
+            ("blk.{L}.attn_k_norm.weight", "model.layers.{L}.self_attn.k_norm.weight", &[]),
+            ("blk.{L}.ffn_gate_inp.weight", "model.layers.{L}.mlp.gate.weight", &[]),
+            ("blk.{L}.ffn_gate_exps.weight", "model.layers.{L}.mlp.experts.{E}.gate_proj.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_up_exps.weight", "model.layers.{L}.mlp.experts.{E}.up_proj.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_down_exps.weight", "model.layers.{L}.mlp.experts.{E}.down_proj.weight", &[Op::Experts]),
+        ]],
+        refuse: &[],
+    },
+    // Nanbeige: Llama's layer (its queries' and keys' rows turned) and the passes over the layers.
+    Row {
+        archs: &["nanbeige"],
+        when: None,
+        family: "Nanbeige",
+        architecture: "NanbeigeForCausalLM",
+        model_type: "nanbeige",
+        keys: &[
+            DENSE_KEYS,
+            &[("attention_bias", Get::Lit("false")), ("num_loops", Get::Uo("num_loops")), ("skip_loop_final_norm", Get::Bo("skip_loop_final_norm"))],
+        ],
+        splits: &[],
+        tensors: &[LLAMA_LAYER, DENSE_NORMS, LLAMA_QK],
+        refuse: &[],
+    },
+    // Ricursive: a norm before and after each part, sliding layers with the rotary and full ones without, the output gate and the value residual where the
+    // file has their tensors (the converter writes no key for them).
+    Row {
+        archs: &["ricursive"],
+        when: None,
+        family: "Ricursive",
+        architecture: "RicursiveForCausalLM",
+        model_type: "ricursive",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_hidden_layers", Get::U("block_count")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count_kv")),
+            ("head_dim", Get::U("attention.key_length")),
+            ("intermediate_size", Get::U("feed_forward_length")),
+            ("max_position_embeddings", Get::U("context_length")),
+            ("hidden_act", Get::Lit("\"silu\"")),
+            ("rope_theta", Get::F("rope.freq_base")),
+            ("sliding_window", Get::Uo("attention.sliding_window")),
+            ("layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+            ("use_gated_attention", Get::Has("attn_gate.weight")),
+            ("use_valres", Get::Has("attn_vres_lambda.weight")),
+            ("ffn_clamp_threshold", Get::FirstF("swiglu_clamp")),
+            ("embed_scale", Get::Fo("embedding_scale")),
+        ]],
+        splits: &[],
+        tensors: &[
+            LLAMA_LAYER,
+            &[
+                ("output_norm.weight", "model.norm.weight", &[]),
+                ("blk.{L}.attn_norm.weight", "model.layers.{L}.input_layernorm.weight", &[]),
+                ("blk.{L}.post_attention_norm.weight", "model.layers.{L}.post_attention_layernorm.weight", &[]),
+                ("blk.{L}.ffn_norm.weight", "model.layers.{L}.pre_feedforward_layernorm.weight", &[]),
+                ("blk.{L}.post_ffw_norm.weight", "model.layers.{L}.post_feedforward_layernorm.weight", &[]),
+                ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[]),
+                ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[]),
+                ("blk.{L}.attn_q_norm.weight", "model.layers.{L}.self_attn.q_norm.weight", &[]),
+                ("blk.{L}.attn_k_norm.weight", "model.layers.{L}.self_attn.k_norm.weight", &[]),
+                ("blk.{L}.attn_gate.weight", "model.layers.{L}.self_attn.g_proj.weight", &[]),
+                ("blk.{L}.attn_vres_lambda.weight", "model.layers.{L}.self_attn.value_res_lambda", &[]),
             ],
         ],
         refuse: &[],
@@ -416,15 +666,20 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
     (&["mimo2"], "MiMo", "its GGUF form is not mapped yet"),
     (&["minimax-m3"], "MiniMax", "its GGUF form is not mapped yet"),
     (&["lfm3"], "LFM", "its GGUF form is not mapped yet"),
-    (&["mellum"], "Mellum", "its GGUF form is not mapped yet"),
-    (&["nanbeige"], "Nanbeige", "its GGUF form is not mapped yet"),
-    (&["ricursive"], "Ricursive", "its GGUF form is not mapped yet"),
     (&["beam"], "Beam", "its GGUF form is not mapped yet"),
     (&["flint"], "Flint", "its GGUF form is not mapped yet"),
     (&["kolibri1"], "Kolibri", "its GGUF form is not mapped yet"),
-    (&["domynedge"], "Domyn Edge", "its GGUF form is not mapped yet"),
-    (&["granite_swa"], "Granite", "its GGUF form is not mapped yet"),
 ];
+
+/// The row of the file `g`: its architecture's, the first whose stored name it has where a row asks one; else the refusal (`row`).
+pub fn row_for(g: &Gguf) -> Done<&'static Row> {
+    let arch = g.str("general.architecture").ok_or_else(|| Refusal::new("the GGUF's metadata has no general.architecture", ""))?;
+    let has = |p: &str| g.tensors.iter().any(|t| matches(p, &t.name).is_some());
+    match ROWS.iter().find(|r| r.archs.contains(&arch) && r.when.is_none_or(has)) {
+        Some(r) => Ok(r),
+        None => row(arch),
+    }
+}
 
 /// The row of `arch`, or its refusal: a family the engine does not read from GGUF said with the reason, another architecture said as none the engine has.
 pub fn row(arch: &str) -> Done<&'static Row> {
@@ -563,6 +818,47 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                         return Err(Refusal::new(format!("{t}: not a table of a proportional rope over a head of {head}"), ""));
                     }
                     Some(number(2.0 * ones as f64 / head as f64)?)
+                }
+            },
+            Get::Bo(k) => key(k).and_then(|v| v.as_bool().or_else(|| v.as_u64().map(|n| n != 0))).map(Value::Bool),
+            Get::FirstF(k) => match key(k) {
+                Some(M::Array(a)) => a.first().and_then(M::as_f64).map(number).transpose()?,
+                Some(x) => x.as_f64().map(number).transpose()?,
+                None => None,
+            },
+            Get::KindsOf(suffix, yes, no_) => {
+                let n = layers.ok_or_else(|| Refusal::new(format!("{path}: no layers"), ""))?;
+                // (no more layers than the file has tensors: a list is not made as long as a number the file gives)
+                if n > g.tensors.len() as u64 {
+                    return Err(Refusal::new(format!("{arch}: {n} layers, more than the file's {} tensors", g.tensors.len()), ""));
+                }
+                let with: std::collections::BTreeSet<u64> =
+                    g.tensors.iter().filter_map(|t| layer_of(&t.name).filter(|(_, r)| *r == suffix).map(|(l, _)| l)).collect();
+                Some(Value::Array((0..n).map(|l| Value::from(if with.contains(&l) { yes } else { no_ })).collect()))
+            }
+            Get::Pick(p, a, b) => match key(p).and_then(bools) {
+                None => None,
+                Some(mut pattern) => {
+                    if let Some(n) = layers {
+                        pattern.truncate(n as usize);
+                    }
+                    let (x, y) = (u(a)?, u(b)?);
+                    let list: Option<Vec<Value>> = pattern.iter().map(|&s| if s { x } else { y }.map(Value::from)).collect();
+                    Some(Value::Array(list.ok_or_else(|| Refusal::new(format!("{path}: the GGUF's metadata has no {arch}.{a} or no {arch}.{b}"), ""))?))
+                }
+            },
+            Get::Windows(p, k) => match key(p).and_then(bools) {
+                None => None,
+                Some(mut pattern) => {
+                    if let Some(n) = layers {
+                        pattern.truncate(n as usize);
+                    }
+                    let w = need(k)?;
+                    if w == 0 {
+                        return Err(Refusal::new(format!("{arch}.{k} is 0"), ""));
+                    }
+                    let left = |s: bool| if s { Value::from(w - 1) } else { Value::from(-1) };
+                    Some(Value::Array(pattern.iter().map(|&s| Value::Array(vec![left(s), Value::from(0)])).collect()))
                 }
             },
             Get::Scaling => {
@@ -930,7 +1226,9 @@ mod tests {
     enum Meta {
         U32(u32),
         F32(f32),
+        Bool(bool),
         Str(String),
+        F32s(Vec<f32>),
         Bools(Vec<bool>),
         Ints(Vec<i32>),
         Strs(Vec<String>),
@@ -952,9 +1250,14 @@ mod tests {
             match v {
                 Meta::U32(x) => b.extend(4u32.to_le_bytes().into_iter().chain(x.to_le_bytes())),
                 Meta::F32(x) => b.extend(6u32.to_le_bytes().into_iter().chain(x.to_le_bytes())),
+                Meta::Bool(x) => b.extend(7u32.to_le_bytes().into_iter().chain([*x as u8])),
                 Meta::Str(s) => {
                     b.extend(8u32.to_le_bytes());
                     string(&mut b, s);
+                }
+                Meta::F32s(v) => {
+                    b.extend(9u32.to_le_bytes().into_iter().chain(6u32.to_le_bytes()).chain((v.len() as u64).to_le_bytes()));
+                    b.extend(v.iter().flat_map(|x| x.to_le_bytes()));
                 }
                 Meta::Bools(v) => {
                     b.extend(9u32.to_le_bytes().into_iter().chain(7u32.to_le_bytes()).chain((v.len() as u64).to_le_bytes()));
@@ -1110,9 +1413,39 @@ mod tests {
                             m.insert(k.into(), Meta::F32(x as f32));
                         }
                     }
+                    (Get::Bo(k), 0) => {
+                        if let Some(x) = v.and_then(Value::as_bool) {
+                            m.insert(k.into(), Meta::Bool(x));
+                        }
+                    }
+                    (Get::FirstF(k), 0) => {
+                        if let Some(x) = v.and_then(Value::as_f64) {
+                            m.insert(k.into(), Meta::F32s(vec![x as f32; layers]));
+                        }
+                    }
+                    (Get::Pick(p, a, b), 1) => {
+                        if let Some(list) = v.and_then(Value::as_array) {
+                            for (l, s) in kinds(&m, p).iter().enumerate() {
+                                let x = list[l].as_u64().unwrap() as u32;
+                                let k = if *s { a } else { b };
+                                assert!(!matches!(m.get(k), Some(Meta::U32(y)) if *y != x), "{path}: two widths of one sort");
+                                m.insert(k.into(), Meta::U32(x));
+                            }
+                        }
+                    }
+                    (Get::Windows(p, k), 1) => {
+                        if let Some(list) = v.and_then(Value::as_array) {
+                            for (l, s) in kinds(&m, p).iter().enumerate() {
+                                let left = list[l][0].as_i64().unwrap();
+                                assert!(if *s { left + 1 == mu(&m, k) as i64 } else { left == -1 }, "{path}: layer {l}");
+                            }
+                        }
+                    }
                     (Get::Lit(text), 0) => {
                         let want: Value = serde_json::from_str(text).unwrap();
-                        assert!(v.is_none_or(|v| *v == want), "{path}: {v:?}, where the row says every release has {want}");
+                        // (a rope's kind where the file's scaling says another)
+                        let scaled = keys.iter().any(|(p, g)| matches!(g, Get::Scaling) && path.starts_with(&format!("{p}.")));
+                        assert!(scaled || v.is_none_or(|v| *v == want), "{path}: {v:?}, where the row says every release has {want}");
                     }
                     (Get::Less(a, b), 0) => {
                         let x = v.and_then(Value::as_u64).unwrap() + mu(&m, b);
@@ -1356,9 +1689,39 @@ mod tests {
         crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".into())], &refs).unwrap();
     }
 
-    /// A description as text: its kinds, its draft layers and its weight map with the shapes.
+    /// A description as text: its kinds, its draft layers and its weight map with the shapes; each number in it with a fraction as the f32 it is (the
+    /// converter writes a config's numbers as f32: a release's YaRN attention factor of seventeen digits is read back as its f32, the value the engine
+    /// computes with).
     fn text(d: &crate::runtime::describe::Described) -> String {
-        format!("{:?} {} {:?}", d.desc, d.mtp_layers, (&d.embed, &d.final_norm, &d.head, &d.blocks, &d.extra, &d.scales, &d.shapes))
+        let t = format!("{:?} {} {:?}", d.desc, d.mtp_layers, (&d.embed, &d.final_norm, &d.head, &d.blocks, &d.extra, &d.scales, &d.shapes));
+        let mut out = String::with_capacity(t.len());
+        let mut num = String::new();
+        let flush = |num: &mut String, out: &mut String| {
+            match num.parse::<f64>() {
+                Ok(x) if num.contains('.') || num.contains('e') => out.push_str(&format!("{}", x as f32)),
+                _ => out.push_str(num),
+            }
+            num.clear();
+        };
+        for c in t.chars() {
+            // (a number starts after a space or a bracket, not inside a name: `layers.0.`)
+            let starts = num.is_empty() && (out.is_empty() || out.ends_with([' ', '(', '[', ':', ',']));
+            let part = if num.is_empty() {
+                starts && (c.is_ascii_digit() || c == '-')
+            } else {
+                c.is_ascii_digit() || c == '.' || c == 'e' || c == '-' && num.ends_with('e')
+            };
+            if part {
+                num.push(c);
+            } else {
+                if !num.is_empty() {
+                    flush(&mut num, &mut out);
+                }
+                out.push(c);
+            }
+        }
+        flush(&mut num, &mut out);
+        out
     }
 
     /// The logits of the reference backend for a few tokens of the model in `dir`.
@@ -1375,7 +1738,8 @@ mod tests {
     /// release's does (the same layer kinds, draft layers, weight map and shapes); every tensor is the release's, its dtype and its bytes (a decay stored
     /// as -exp(A_log) within an ulp); and the reference backend's logits of the two are the same (bit for bit where every tensor is).
     fn round_trip(arch: &str, cfg: Value, wide: &[&str], fuse: &[&str], draft: bool) {
-        let row = row(arch).unwrap_or_else(|e| panic!("{e}"));
+        let mt = cfg["model_type"].as_str().unwrap_or_default().to_string();
+        let row = ROWS.iter().find(|r| r.archs.contains(&arch) && r.model_type == mt).unwrap_or_else(|| panic!("no row of {arch} for {mt}"));
         let dir = temp(arch);
         let ts = release(&cfg, wide, 0x5eed_0000 + arch.len() as u64);
         write_release(&dir.join("release"), &cfg, &ts);
@@ -1500,6 +1864,46 @@ mod tests {
         round_trip("qwen35moe", cfg.clone(), &wide, &["blk.{L}.ffn_gate_up_exps.weight"], false);
         cfg["mtp_num_hidden_layers"] = 1.into();
         round_trip("qwen35moe", cfg, &wide, &["blk.{L}.attn_qkv_gate.weight", "blk.{L}.ssm_beta_alpha.weight"], true);
+    }
+
+    /// A tiny random model's config (tests/fixtures/NAME_tiny_manifest.json: a release's config cut down).
+    fn manifest(name: &str) -> Value {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}_tiny_manifest.json"));
+        let m: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        match &m["config"] {
+            Value::String(t) => serde_json::from_str(t).unwrap(),
+            c => c.clone(),
+        }
+    }
+
+    #[test]
+    fn a_granite_swash_gguf_is_its_release() {
+        round_trip("granite_swa", manifest("granite_swa"), &[], &[], false);
+        // (with experts: the same architecture, told apart by its routers)
+        round_trip("granite_swa", manifest("granite_moe"), &[], &[], false);
+    }
+
+    #[test]
+    fn a_domyn_edge_gguf_is_its_release() {
+        round_trip("domynedge", manifest("domynedge"), &[], &[], false);
+    }
+
+    #[test]
+    fn a_mellum_gguf_is_its_release() {
+        // (every layer with experts: the converter cannot write a dense layer of Mellum's)
+        let mut cfg = manifest("mellum");
+        cfg["mlp_layer_types"] = serde_json::json!(["sparse", "sparse", "sparse", "sparse"]);
+        round_trip("mellum", cfg, &[], &[], false);
+    }
+
+    #[test]
+    fn a_nanbeige_gguf_is_its_release() {
+        round_trip("nanbeige", manifest("nanbeige"), &[], &[], false);
+    }
+
+    #[test]
+    fn a_ricursive_gguf_is_its_release() {
+        round_trip("ricursive", manifest("ricursive"), &[], &[], false);
     }
 
     /// Each step turns back what the converter did: a row through the converter's change and back is where it was.

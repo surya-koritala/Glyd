@@ -568,7 +568,7 @@ fn floats(ty: u32, b: &[u8]) -> Option<Vec<f32>> {
 /// refused, before anything is written.
 pub fn read(g: &Gguf, data: gguf_arch::Data) -> Done<(&'static gguf_arch::Row, serde_json::Value, Vec<gguf_arch::Out>)> {
     let arch = g.str("general.architecture").ok_or_else(|| Refusal::new("the GGUF's metadata has no general.architecture", ""))?;
-    let row = gguf_arch::row(arch)?;
+    let row = gguf_arch::row_for(g)?;
     if let Some(s) = g.str(&format!("{arch}.rope.scaling.type")).filter(|s| *s != "none") {
         if !row.keys.iter().flat_map(|g| g.iter()).any(|(_, k)| matches!(k, gguf_arch::Get::Scaling)) {
             return Err(Refusal::unsupported(format!("rope scaling ({s}): not supported yet for GGUF architecture {arch}"), ""));
@@ -702,8 +702,8 @@ fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Don
 }
 
 /// Whether `o` is written in bf16: a BF16 tensor stored as released, or one every value of which is a bf16 value (an F32 norm of a BF16 release, a norm
-/// stored as 1 + w); else in f32 where it is a vector (the decay's logarithm, a norm the release keeps in f32). A matrix of values past bf16 is refused:
-/// the engine does not round a GGUF's weights.
+/// stored as 1 + w); else in f32 where it is a vector (the decay's logarithm, a norm the release keeps in f32) or a tensor the converter stores in f32
+/// whatever the file's type (`kept_wide`: a router). Another matrix of values past bf16 is refused: the engine does not round a GGUF's weights.
 fn in_bf16(f: &File, o: &Out) -> Done<bool> {
     let t = &f.gguf.tensors[o.src];
     if t.ty == BF16 && o.values == Values::Stored {
@@ -721,7 +721,7 @@ fn in_bf16(f: &File, o: &Out) -> Done<bool> {
     })?;
     match first {
         None => Ok(true),
-        Some(_) if o.shape.len() <= 1 => Ok(false),
+        Some(_) if o.shape.len() <= 1 || kept_wide(&t.name, t.dims.len()) => Ok(false),
         Some(v) => Err(Refusal::unsupported(
             format!(
                 "{}: {} tensor {} is not exactly bf16 (its value {v:e} has more than 8 bits of significand), and the engine does not round a GGUF's weights",
@@ -732,6 +732,12 @@ fn in_bf16(f: &File, o: &Out) -> Done<bool> {
             "Run the BF16 GGUF of the model (or the model's Hugging Face checkpoint)",
         )),
     }
+}
+
+/// Whether llama.cpp's converter stores the tensor `name` of `dims` dimensions in f32 whatever the file's type (a vector, a norm, a router, a convolution, a
+/// name not ending in `.weight`): such a tensor's f32 values may be the release's own f32 ones (a router a release keeps in f32), which are kept so.
+fn kept_wide(name: &str, dims: usize) -> bool {
+    dims <= 1 || name.ends_with("_norm.weight") || !name.ends_with(".weight") || name.contains(".ffn_gate_inp") || name.contains(".ssm_conv1d")
 }
 
 /// Writes the release's tensors `outs` of `f` to `out` as a safetensors file under their Hugging Face names: each in bf16, or in f32 where it is a vector
@@ -797,7 +803,7 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     let first = f.path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     // (a split's name is its parts' without their numbers)
     let file = split_of(&first).map_or(first.clone(), |(prefix, _, m)| format!("{prefix}.gguf ({m} parts)"));
-    gguf_arch::row(g.str("general.architecture").ok_or_else(|| Refusal::new("the GGUF's metadata has no general.architecture", ""))?)?;
+    gguf_arch::row_for(g)?;
     let q = unsupported_types(g);
     if !q.is_empty() {
         return Err(quantized_refusal(&file, &q));
@@ -952,7 +958,7 @@ fn split_level(model: &str) -> (&str, &str) {
 /// A planning command's directory for a GGUF's headers (what `fit`, `supports`, `preflight` and `costs` read of a model: its config.json and generation_config.json), made under `root` where it is
 /// not there: the same refusals as a run's (the architecture, the quantized types), and no weights, so that nothing is read of the data. `label` names the model in a refusal.
 pub fn plan_dir(g: &Gguf, label: &str, root: &Path, data: gguf_arch::Data) -> Done<PathBuf> {
-    gguf_arch::row(g.str("general.architecture").ok_or_else(|| Refusal::new("the GGUF's metadata has no general.architecture", ""))?)?;
+    gguf_arch::row_for(g)?;
     let q = unsupported_types(g);
     if !q.is_empty() {
         return Err(quantized_refusal(label, &q));
