@@ -40,7 +40,7 @@ The service loads only models already pulled, and `glyd run` chats through it wh
 GLYD_API_KEY=secret glyd serve google/gemma-4-12B-it
 ```
 
-With a key, every path under `/v1` needs `Authorization: Bearer secret`, and so do `/tokenize`, `/detokenize` and `/apply-template`. `/`, `/health`, `/version` and `/stats` stay open. Put the key in
+With a key, every path under `/v1` needs `Authorization: Bearer secret`, and so do `/tokenize`, `/detokenize`, `/apply-template` and `/props`. `/`, `/health`, `/version` and `/stats` stay open. Put the key in
 the environment: a `--api-key` flag shows in `ps`. With `--host` set to an address other than this computer's, anyone who
 can reach it can use the model, and the traffic is plain HTTP: use a key and an SSH tunnel or a VPN.
 
@@ -57,7 +57,7 @@ can reach it can use the model, and the traffic is plain HTTP: use a key and an 
 | `POST /v1/glyd/tokenize`, `/v1/glyd/detokenize` | A request's prompt counted and, with `"return_tokens": true`, its token ids and a chat's rendered text; ids back to text. Nothing runs. Also at `/tokenize`, `/detokenize` and `/apply-template`. |
 | `GET /health` | `{"status":"ok"}`, no key needed. |
 | `GET /version` | `{"version": "..."}`, the build's version; no key needed. |
-| `GET /v1/glyd/info` | What the server is and holds: model, level, precision, device, limits, memory. |
+| `GET /v1/glyd/info` | What the server is and holds: model, level, precision, device, limits, memory; and how it serves the model: the chat template, what the template can do (tools, thinking, a system message), the modalities and the defaults. `GET /props` says these as llama.cpp's clients read them, `/api/show` as Ollama's do. |
 | `GET /stats` | The scheduler's counts. |
 
 A first request with `curl`:
