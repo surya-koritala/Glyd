@@ -123,8 +123,11 @@ impl File {
         Ok(out)
     }
 
-    /// A tensor's bytes into `out` (its length).
+    /// A tensor's bytes into `out` (its length): through the program's reader past the page cache where it has set one (`set_uncached`).
     pub fn read_into(&self, t: &TensorInfo, out: &mut [u8]) -> io::Result<()> {
+        if let Some(read) = uncached() {
+            return read(&self.path, t.offset, out);
+        }
         let mut f = std::fs::File::open(&self.path).map_err(at(&self.path))?;
         f.seek(SeekFrom::Start(t.offset)).map_err(at(&self.path))?;
         f.read_exact(out).map_err(at(&self.path))
@@ -133,6 +136,9 @@ impl File {
     /// `read_into`, then its bytes dropped from the page cache: a load that pins most of the computer's memory (Kimi-K3's 1.35 TB of experts) keeps the
     /// cache from holding the rest, which every pinned allocation would otherwise have to reclaim and compact first.
     pub fn read_into_uncached(&self, t: &TensorInfo, out: &mut [u8]) -> io::Result<()> {
+        if let Some(read) = uncached() {
+            return read(&self.path, t.offset, out);
+        }
         let mut f = std::fs::File::open(&self.path).map_err(at(&self.path))?;
         f.seek(SeekFrom::Start(t.offset)).map_err(at(&self.path))?;
         f.read_exact(out).map_err(at(&self.path))?;
@@ -146,6 +152,22 @@ impl File {
         drop_range(&f, 0, 0);
         Ok(())
     }
+}
+
+/// A reader of `out.len()` bytes of a file from an offset that keeps them out of the page cache (the engine's direct reads: glyd-engine/src/disk.rs).
+pub type Uncached = fn(&Path, u64, &mut [u8]) -> io::Result<()>;
+
+static UNCACHED: std::sync::RwLock<Option<Uncached>> = std::sync::RwLock::new(None);
+
+/// Every tensor read from here on made through `read` (None: through the page cache, as files are read): a load that reads the weights bound for the GPU
+/// past the cache sets it for its reads (`--load-mode direct`).
+pub fn set_uncached(read: Option<Uncached>) {
+    *UNCACHED.write().unwrap_or_else(|e| e.into_inner()) = read;
+}
+
+/// The reader `set_uncached` set, where one is.
+pub fn uncached() -> Option<Uncached> {
+    *UNCACHED.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Linux's posix_fadvise(POSIX_FADV_DONTNEED) on `len` bytes of `f` from `at` (0: to the end); elsewhere nothing. Advice: a failure changes nothing.

@@ -153,21 +153,28 @@ cache, `variants/NAME.json` (and `NAME.jinja` for a template).
 The service serves a variant over its base: a request for it goes to the base's server with the variant's system prompt (where the request has none), its messages
 (before the request's) and each sampling default the request does not set written into it, through the OpenAI, Anthropic and Ollama APIs alike. So two variants of one
 base load the base once. A variant that sets a context, users or a template needs a server of its own: its base is started with them (and its memory is that load's).
-`/v1/models` lists each variant with `"variant": true` and its base as `parent`, `/api/tags` with `"variant": true` and `parent_model`; `/api/show` of a variant says
+`/v1/models` lists each downloaded model and variant with its `status`, as mistral.rs's list has it: `loaded`, `loading` (its program is starting) or
+`unloaded` (a request that names it loads it). It lists each variant with `"variant": true` and its base as `parent` (a variant's status is its server's: its
+base's, or its own where it sets a context), `/api/tags` with `"variant": true` and `parent_model`; `/api/show` of a variant says
 its Modelfile, its parameters and its system prompt. `POST /api/create` (Ollama's fields: `from`, `system`, `template`, `parameters`, `messages`, `license`, or an older
 client's `modelfile`; `files`, `adapters` and `quantize` are refused by name) and `POST /api/copy` (`source`, `destination`) make one over a downloaded model, and
 `/api/delete` takes one out; each carries the account's secret, as the other requests above do.
 
 ## Probes, metrics and stopping
 
-`GET /health` (up), `GET /ready` (takes requests; 503 while draining) and `GET /version` (the build's version, which is every model's) are open; `GET /metrics` (Prometheus text: models loaded, requests, refusals, in flight) needs the key where one is set. SIGTERM drains: no new request for a model is taken (503), the ones in flight finish, up to `--drain-timeout SECS` (30), then the models are unloaded and the service exits 0 (1 if some were still running at the bound). `glyd service stop` is the immediate stop.
+`GET /health` (up), `GET /ready` (takes requests; 503 while draining), `GET /version` (the build's version, which is every model's), and KServe's `GET /v2/health/live`, `/v2/health/ready` (400 while draining, as the protocol has a false) and `/v2` (the server's metadata) are open; `GET /metrics` (Prometheus text: models loaded, requests, refusals, in flight) needs the key where one is set. SIGTERM drains: no new request for a model is taken (503), the ones in flight finish, up to `--drain-timeout SECS` (30), then the models are unloaded and the service exits 0 (1 if some were still running at the bound). `glyd service stop` is the immediate stop.
 
 ## What is open
 
 - It listens on 127.0.0.1 unless `--host` says otherwise. On its own address, a loopback `--host` too, it refuses a Host that is not a loopback or container name and an Origin that is not its own, as `glyd serve` does; CORS is off. Requests are bounded as `glyd serve`'s are (headers 64 KiB and 30 s, body 128 MB and 120 s).
 - It loads only models that are downloaded already (`glyd pull`, or a pull over HTTP where the operator turned that on: above): a request cannot make it fetch a model
   unless it carries the account's secret and the operator allowed pulls, and it takes no path.
-- `GLYD_API_KEY` (in the unit's environment) guards `/v1`, as for `glyd serve`. The token endpoints under other servers' names (`POST /tokenize`, `/detokenize`, `/apply-template`) are behind it too, and go to the model the body's `model` names, as a `/v1` request does. A model's own reads, `GET /v1/glyd/info?model=NAME` and `GET /props?model=NAME`, are the named model's (loaded if it is not); with no name they are a loaded model's.
+- The routes other servers' clients call outside `/v1` are behind the key too: `POST /invocations` (SageMaker's), `POST /chat_tokenize` (TGI's), and SGLang's
+  `POST /parse_function_call` and `/separate_reasoning` go to the model the body's `model` names (a field of Glyd's for the last two: SGLang's bodies name none); `GET /health_generate` and `GET /tokenizer_info` are a model's own reads (`?model=NAME`, else a loaded model's, as below); `GET /load`
+  is the service's own requests in flight (`{"server_load": N}`); `POST /abort_request` goes to every loaded model and answers how many requests they asked to end,
+  and with no `rid` (every request) it is a request that manages the models: it carries the account's secret and comes from this computer's own address, as above,
+  and the service sends it to each model with the secret's MAC for that model's port. `GET` or `POST /ping` is open, as `/health` is.
+- `GLYD_API_KEY` (in the unit's environment) guards `/v1`, as for `glyd serve`. The token endpoints under other servers' names (`POST /tokenize`, `/detokenize`, `/apply-template`) are behind it too, and go to the model the body's `model` names, as a `/v1` request does. A model's own reads, `GET /v1/glyd/info?model=NAME` (and its other names, `/info`, `/model_info`, `/server_info`, `/memory_status` ...) and `GET /props?model=NAME`, are the named model's (loaded if it is not); with no name they are a loaded model's.
 - `glyd stop` and `glyd service stop` carry a MAC (HMAC-SHA256, good for one request and a minute) made with a secret in a file only your account can read
   (`~/.local/state/glyd/service.secret`, mode 0600; the secret is never sent), so another user of the computer cannot stop your models. The same secret lets `glyd ps`, `stop` and
   `run` know that the program on the port is your service, for that port, before they send it a key or a prompt: a program that took the port first cannot prove it (and `glyd run` then runs a copy of its own).

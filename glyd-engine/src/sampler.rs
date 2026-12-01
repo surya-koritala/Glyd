@@ -25,11 +25,28 @@ pub enum Stage {
     MinP,
     /// Exclude the top choices: with the chance `xtc_probability`, every token of at least `xtc_threshold`'s probability but the least likely of them is taken out.
     Xtc,
+    /// Adaptive-p (llama.cpp's): the list weighed again by how near each token's probability is to a target that moves to keep what is drawn near
+    /// `adaptive_target` on average. It chooses the token, so it runs after the others wherever the order names it (as llama.cpp puts it last).
+    AdaptiveP,
 }
 
 /// The order of a request that names none: today's (top-k, the temperature, then top-p and min-p, each a first part of the same list, so that the two give one cut in
 /// either order), with top-n-sigma first (it cuts the logits, whatever the temperature), locally typical after the temperature and XTC last.
 pub const DEFAULT_ORDER: [Stage; 7] = [Stage::TopNSigma, Stage::TopK, Stage::Temperature, Stage::Typical, Stage::TopP, Stage::MinP, Stage::Xtc];
+
+/// llama.cpp's default order (its `--samplers` `penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature`, letters `edskypmxt`): the cuts on the probabilities
+/// at 1, the temperature last. The preset `llama.cpp` names it.
+pub const LLAMA_CPP_ORDER: [Stage; 7] = [Stage::TopNSigma, Stage::TopK, Stage::Typical, Stage::TopP, Stage::MinP, Stage::Xtc, Stage::Temperature];
+
+/// The orders that go by a name of their own (a request's `samplers`, `--samplers`): Glyd's default, and llama.cpp's.
+pub const PRESETS: [(&str, &[Stage]); 2] = [("glyd", &DEFAULT_ORDER), ("llama.cpp", &LLAMA_CPP_ORDER)];
+
+/// The order a preset's name (`PRESETS`; `llamacpp` too) stands for.
+fn preset(name: &str) -> Option<Vec<Stage>> {
+    let n = name.trim().to_ascii_lowercase();
+    let n = if n == "llamacpp" { "llama.cpp".to_string() } else { n };
+    PRESETS.iter().find(|p| p.0 == n).map(|p| p.1.to_vec())
+}
 
 /// The names the samplers go by: a stage's (None for `penalties` and `dry`, which act on the row first wherever a list names them), its name and the others llama.cpp's
 /// lists use, and its letter in llama.cpp's word of letters (`--sampling-seq`).
@@ -43,6 +60,7 @@ const NAMES: &[(Option<Stage>, &[&str], char)] = &[
     (Some(Stage::TopP), &["top_p", "top-p", "nucleus"], 'p'),
     (Some(Stage::MinP), &["min_p", "min-p"], 'm'),
     (Some(Stage::Xtc), &["xtc"], 'x'),
+    (Some(Stage::AdaptiveP), &["adaptive_p", "adaptive-p"], 'a'),
 ];
 
 impl Stage {
@@ -57,9 +75,13 @@ impl Stage {
     }
 }
 
-/// An order of the samplers: names separated by commas, semicolons or white space, or a word of llama.cpp's letters (`kypmxt`). A name may come more than once (the
-/// sampler runs again); `penalties` and `dry` are taken and run on the row first. Err: the first name it does not know, in words.
+/// An order of the samplers: names separated by commas, semicolons or white space, a word of llama.cpp's letters (`edskypmxt`, `a` adaptive-p), or a preset's name
+/// (`PRESETS`: `glyd`, `llama.cpp`). A name may come more than once (the sampler runs again); `penalties` and `dry` are taken and run on the row first. Err: the first
+/// name it does not know, in words.
 pub fn order_of(text: &str) -> Result<Vec<Stage>, String> {
+    if let Some(o) = preset(text) {
+        return Ok(o);
+    }
     let words: Vec<&str> = text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|w| !w.is_empty()).collect();
     let named = |w: &str| NAMES.iter().find(|n| n.1.iter().any(|x| x.eq_ignore_ascii_case(w))).map(|n| n.0);
     if let [w] = words[..] {
@@ -70,15 +92,20 @@ pub fn order_of(text: &str) -> Result<Vec<Stage>, String> {
     order_of_names(&words)
 }
 
-/// `order_of` for a list of names (a request's `samplers` array).
+/// `order_of` for a list of names (a request's `samplers` array; a list of one preset's name is that preset).
 pub fn order_of_names(names: &[&str]) -> Result<Vec<Stage>, String> {
+    if let [n] = names {
+        if let Some(o) = preset(n) {
+            return Ok(o);
+        }
+    }
     let mut out = Vec::new();
     for w in names {
         match NAMES.iter().find(|n| n.1.iter().any(|x| x.eq_ignore_ascii_case(w))) {
             Some(n) => out.extend(n.0),
             None => {
                 return Err(format!(
-                    "samplers: {w:?} is not a sampler; the names are {} (penalties and dry act on the row first)",
+                    "samplers: {w:?} is not a sampler; the names are {}, adaptive_p (penalties and dry act on the row first), or an order's: glyd, llama.cpp",
                     Stage::names(&DEFAULT_ORDER).join(", ")
                 ))
             }
@@ -191,6 +218,13 @@ pub struct Params {
     pub mirostat_eta: f32,
     /// The order the list's samplers run in (`DEFAULT_ORDER`); a sampler it does not name does not run.
     pub order: Vec<Stage>,
+    /// Dynamic temperature (llama.cpp's `dynatemp_range`, `dynatemp_exponent`; a range of 0: off): the temperature stage draws at a temperature in
+    /// [temperature - range, temperature + range] by the list's entropy (`Sampler::temperature_of`).
+    pub dynatemp_range: f32,
+    pub dynatemp_exponent: f32,
+    /// Adaptive-p's target probability (below 0: off) and the decay of its average a token (`Stage::AdaptiveP`), where the order names it.
+    pub adaptive_target: f32,
+    pub adaptive_decay: f32,
     /// The log-probabilities of the prompt's own tokens, with this many likeliest at each place (vLLM's `prompt_logprobs`): the scheduler then reads the prompt a
     /// token a step after its first (`sched::Seq::scoring`), and sends an `Lp` of each of its tokens after the first before the reply's own (#576). Not a sampling
     /// parameter: what the reply is asked to say, kept with them.
@@ -225,6 +259,10 @@ impl Default for Params {
             mirostat_tau: 5.0,
             mirostat_eta: 0.1,
             order: DEFAULT_ORDER.to_vec(),
+            dynatemp_range: 0.0,
+            dynatemp_exponent: 1.0,
+            adaptive_target: -1.0,
+            adaptive_decay: 0.9,
         }
     }
 }
@@ -256,7 +294,13 @@ impl Params {
             Stage::TopP => self.top_p < 1.0,
             Stage::MinP => self.min_p > 0.0,
             Stage::Xtc => self.xtc_probability > 0.0 && self.xtc_threshold <= 0.5,
+            Stage::AdaptiveP => self.adaptive_target >= 0.0 && self.mirostat == 0,
         }
+    }
+
+    /// Whether the temperature stage draws at a dynamic temperature (a range above 0, the stage in the order, Mirostat off).
+    fn dynamic(&self) -> bool {
+        self.dynatemp_range > 0.0 && self.mirostat == 0 && self.order.contains(&Stage::Temperature)
     }
 
     /// The samplers that change the list, in the request's order.
@@ -276,10 +320,14 @@ impl Params {
         if self.mirostat != 0 {
             return Some("mirostat reads the whole row (and its surprise so far)");
         }
+        if self.dynamic() {
+            return Some("dynatemp_range reads the list's entropy");
+        }
         for (s, why) in [
             (Stage::TopNSigma, "top_n_sigma reads the whole row (its deviation)"),
             (Stage::Typical, "typical_p reads the whole row (its entropy)"),
             (Stage::Xtc, "xtc reads the probabilities of the list"),
+            (Stage::AdaptiveP, "adaptive_p reads the probabilities of the list (and its average so far)"),
         ] {
             if self.runs(s) && self.order.contains(&s) {
                 return Some(why);
@@ -784,6 +832,10 @@ pub struct Sampler {
     xtc: Rng,
     /// Mirostat's largest surprise kept (2 tau at the start), moved after each draw toward the target.
     mu: f64,
+    /// Adaptive-p's average of the drawn tokens' probabilities, as its weighted sum and its total weight (each decays by `adaptive_decay` a token), and the
+    /// probabilities of the last list it weighed (`adapted`), whose drawn token's goes into the average.
+    ema: (f64, f64),
+    probs: Vec<f64>,
 }
 
 /// The list a draw from a view walks (`Sampler::kept`): all of it among the candidates (its tokens and weights, as `cut` gives them), or the candidates and the tokens of a query
@@ -894,7 +946,13 @@ impl Sampler {
         let history = if p.dry.is_some() { prompt.to_vec() } else { Vec::new() };
         let running = p.running(&p.order);
         let chain = p.temperature > 0.0
-            && (p.mirostat != 0 || running.iter().any(|s| matches!(s, Stage::TopNSigma | Stage::Typical | Stage::Xtc)) || running != p.running(&DEFAULT_ORDER));
+            && (p.mirostat != 0
+                || p.dynamic()
+                || running.iter().any(|s| matches!(s, Stage::TopNSigma | Stage::Typical | Stage::Xtc | Stage::AdaptiveP))
+                || running != p.running(&DEFAULT_ORDER));
+        // (adaptive-p's average starts at its target, as if a long history had drawn it)
+        let decay = (p.adaptive_decay as f64).clamp(0.0, 0.99);
+        let ema = (p.adaptive_target as f64 / (1.0 - decay), 1.0 / (1.0 - decay));
         let (xtc, mu, host) = (Rng::new(p.seed ^ 0x5854_435F_5854_435F), 2.0 * p.mirostat_tau as f64, p.host_reason().is_some());
         let rng = Rng::new(p.seed);
         // (a reply whose thinking is followed and begins inside it has its grammar wait for the thinking to close: `server::thinking_of` gives a grammar's reply the
@@ -936,6 +994,8 @@ impl Sampler {
             host,
             xtc,
             mu,
+            ema,
+            probs: Vec::new(),
         };
         for &(t, b) in &s.p.logit_bias.clone() {
             s.entry(t).bias = Some(b);
@@ -1431,6 +1491,13 @@ impl Sampler {
     /// Mirostat's step after a draw from the list `idx` (weights `w`): its largest surprise kept moves by eta times how far the token's surprise (in bits, of its share of
     /// the list) was from the target tau.
     fn surprised(&mut self, idx: &[u32], w: &[u64], tok: u32) {
+        if self.adaptive() {
+            // (adaptive-p's average takes the drawn token's probability before it weighed the list again)
+            let decay = (self.p.adaptive_decay as f64).clamp(0.0, 0.99);
+            if let Some(&p) = idx.iter().position(|&t| t == tok).and_then(|i| self.probs.get(i)) {
+                self.ema = (p + decay * self.ema.0, 1.0 + decay * self.ema.1);
+            }
+        }
         if self.p.mirostat == 0 {
             return;
         }
@@ -1444,11 +1511,63 @@ impl Sampler {
     /// The draw's list and its tokens' weights (in the draw's order: the larger logit first, the smaller token of equal ones): `chained` where the request's samplers are
     /// not today's in today's order, else `fixed`.
     fn dist(&mut self, l: &mut [f32]) -> (Vec<u32>, Vec<u64>) {
-        if self.chain {
-            self.chained(l)
-        } else {
-            self.fixed(l)
+        if !self.chain {
+            return self.fixed(l);
         }
+        let (idx, w) = self.chained(l);
+        if self.adaptive() {
+            return self.adapted(idx, w);
+        }
+        (idx, w)
+    }
+
+    /// Whether adaptive-p chooses the token: the order names it, its target is 0 or more, Mirostat is off.
+    fn adaptive(&self) -> bool {
+        self.chain && self.p.runs(Stage::AdaptiveP) && self.p.order.contains(&Stage::AdaptiveP)
+    }
+
+    /// Adaptive-p (llama.cpp's, its PR 17927) on the list `idx` of weights `w`: each token's probability p its share of the list; the target this step is the
+    /// request's (`adaptive_target`, held to 0..1) less how far the average of the drawn tokens' probabilities is from it (held to 0..1), so that what is drawn stays
+    /// near the target on average; each token weighed again by the logit 5 - 10 d^2 / (1 + d), d = |p - target| / 0.3: the nearest the target the likeliest, the
+    /// far ones held back. The probabilities are kept for the average (`surprised`). In f64, the weights as every draw's (`weight`).
+    fn adapted(&mut self, idx: Vec<u32>, w: Vec<u64>) -> (Vec<u32>, Vec<u64>) {
+        let total = w.iter().sum::<u64>() as f64;
+        let probs: Vec<f64> = w.iter().map(|&x| if total > 0.0 { x as f64 / total } else { 0.0 }).collect();
+        let target = (self.p.adaptive_target as f64).clamp(0.0, 1.0);
+        let (sum, n) = self.ema;
+        let now = if n == 0.0 { target } else { (2.0 * target - sum / n).clamp(0.0, 1.0) };
+        let logits: Vec<f64> = probs
+            .iter()
+            .map(|&p| {
+                let d = (p - now).abs() / 0.3;
+                5.0 - 10.0 * d * d / (1.0 + d)
+            })
+            .collect();
+        let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let w = logits.iter().map(|&x| weight((x - max) as f32)).collect();
+        self.probs = probs;
+        (idx, w)
+    }
+
+    /// The temperature the list is drawn at from the temperature stage on: the request's, or a dynamic one (llama.cpp's `dynatemp_range`; Hu et al., 2023): in
+    /// [temperature - range (0 at least), temperature + range] by the list's entropy at 1 over the most a list of its length has (ln N), to the power
+    /// `dynatemp_exponent`: a list the model is sure of is drawn colder. A temperature of 0 keeps the likeliest token alone. `c` in the draw's order; in f64 with
+    /// libm's logarithm and power, the same on every computer.
+    fn temperature_of(&self, c: &mut Vec<(u32, f32)>) -> f32 {
+        let (t, r) = (self.p.temperature, self.p.dynatemp_range);
+        if !self.p.dynamic() || c.len() < 2 {
+            return t;
+        }
+        let w: Vec<u64> = c.iter().map(|x| weight(x.1 - c[0].1)).collect();
+        let total = w.iter().sum::<u64>() as f64;
+        let h = -w.iter().filter(|&&x| x > 0).map(|&x| x as f64 / total).map(|p| p * libm::log(p)).sum::<f64>();
+        let (lo, hi) = (((t - r) as f64).max(0.0), (t + r) as f64);
+        let at = lo + (hi - lo) * libm::pow((h / libm::log(c.len() as f64)).clamp(0.0, 1.0), self.p.dynatemp_exponent as f64);
+        if at <= 0.0 {
+            c.truncate(1);
+            return 1.0;
+        }
+        at as f32
     }
 
     /// The draw's list by the chain of the request's samplers (`Params::order`; Mirostat after the temperature, in the place of all of them): the row's tokens that are not
@@ -1478,7 +1597,7 @@ impl Sampler {
             }
             match s {
                 Stage::TopK => c.truncate(self.p.top_k),
-                Stage::Temperature => t = self.p.temperature,
+                Stage::Temperature => t = if self.p.mirostat == 0 { self.temperature_of(&mut c) } else { self.p.temperature },
                 Stage::Typical => {
                     let w = weights(&c, t);
                     typical(&mut c, &w, self.p.typical_p);
@@ -1513,7 +1632,7 @@ impl Sampler {
                         }
                     }
                 }
-                Stage::TopNSigma => {}
+                Stage::TopNSigma | Stage::AdaptiveP => {}
             }
         }
         if !sorted {
@@ -2516,5 +2635,97 @@ mod tests {
         let all = Params { typical_p: 0.2, top_n_sigma: 0.1, xtc_probability: 1.0, mirostat: 2, order: order_of("xtc,min_p").unwrap(), ..Params::default() };
         assert!(all.greedy() && all.host_reason().is_none());
         assert_eq!(Sampler::new(all, &[]).sample(&row), 3);
+    }
+
+    /// llama.cpp's default order by its preset's name and by its letters (`edskypmxt`: the penalties and DRY on the row first, the temperature last; `a` adaptive-p),
+    /// from a string or a list of one name; Glyd's own default by the name `glyd`. The preset draws as that order does, and the default is unchanged.
+    #[test]
+    fn llama_cpps_order_is_a_preset_and_its_letters() {
+        assert_eq!(order_of("llama.cpp").unwrap(), LLAMA_CPP_ORDER);
+        assert_eq!(order_of("edskypmxt").unwrap(), LLAMA_CPP_ORDER);
+        assert_eq!(order_of("penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature").unwrap(), LLAMA_CPP_ORDER);
+        assert_eq!(
+            (order_of_names(&["llama.cpp"]).unwrap(), order_of("LlamaCpp").unwrap(), order_of("glyd").unwrap()),
+            (LLAMA_CPP_ORDER.to_vec(), LLAMA_CPP_ORDER.to_vec(), DEFAULT_ORDER.to_vec())
+        );
+        assert_eq!(order_of("kta").unwrap(), [Stage::TopK, Stage::Temperature, Stage::AdaptiveP]);
+        assert_eq!(Stage::names(&LLAMA_CPP_ORDER), ["top_n_sigma", "top_k", "typical_p", "top_p", "min_p", "xtc", "temperature"]);
+        // (a cut before the temperature: min-p on the probabilities at 1 under llama.cpp's order, at the temperature under Glyd's)
+        let row = eight();
+        let kept = |order: &[Stage]| {
+            set(&Sampler::new(Params { temperature: 3.0, min_p: 0.3, seed: 9, order: order.to_vec(), ..Params::default() }, &[]).dist(&mut row.clone()).0)
+        };
+        assert_eq!((kept(&DEFAULT_ORDER), kept(&LLAMA_CPP_ORDER)), (vec![0, 1, 3, 4, 6], vec![1, 3, 6]));
+        assert!(Params { temperature: 1.0, ..Params::default() }.host_reason().is_none(), "the default order draws as before");
+    }
+
+    /// Dynamic temperature (llama.cpp's `dynatemp_range`, `dynatemp_exponent`): the list is drawn at a temperature in [t - range, t + range] by its entropy at 1 over
+    /// ln N, to the power of the exponent, computed here from the definition in f64; a list the model is sure of is drawn at the low end, an even one at the high end;
+    /// a low end of 0 keeps the likeliest token alone. Off at a range of 0, and at temperature 0 the reply is the largest logit.
+    #[test]
+    fn a_dynamic_temperature_follows_the_lists_entropy() {
+        let at = |row: &[f32], t: f32, r: f32, e: f32| -> (f32, usize) {
+            let s = Sampler::new(Params { temperature: t, dynatemp_range: r, dynatemp_exponent: e, seed: 1, ..Params::default() }, &[]);
+            assert!(s.chain && s.host_only(), "a dynamic temperature reads the list's entropy");
+            let mut c: Vec<(u32, f32)> = row.iter().enumerate().map(|(i, &x)| (i as u32, x)).collect();
+            c.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+            let t = s.temperature_of(&mut c);
+            (t, c.len())
+        };
+        let row = eight();
+        for (t, r, e) in [(1.0f32, 0.5f32, 1.0f32), (0.8, 0.3, 2.0), (1.2, 1.0, 0.5)] {
+            let p = softmax(&row, 1.0);
+            let h = -p.iter().map(|&x| x * libm::log(x)).sum::<f64>() / libm::log(8.0);
+            let want = ((t - r).max(0.0) as f64 + 2.0 * r as f64 * libm::pow(h, e as f64)) as f32;
+            let (got, n) = at(&row, t, r, e);
+            assert!((got - want).abs() < 1e-5 && n == 8, "t {t} range {r} exponent {e}: {got} for {want}");
+        }
+        assert_eq!(at(&[2.0; 6], 1.0, 0.5, 1.0).0, 1.5, "an even list: the high end");
+        assert_eq!(at(&[50.0, 0.0, 0.0, 0.0], 0.4, 0.5, 1.0), (1.0, 1), "a sure list at a low end of 0: the likeliest alone");
+        // (the draw: seed for seed the same, and the default untouched)
+        let draws = |p: &Params| (0..20).map(|i| Sampler::new(Params { seed: i, ..p.clone() }, &[]).sample(&row)).collect::<Vec<u32>>();
+        let p = Params { temperature: 1.0, dynatemp_range: 0.9, ..Params::default() };
+        assert_eq!(draws(&p), draws(&p));
+        assert_eq!(p.host_reason(), Some("dynatemp_range reads the list's entropy"));
+        assert!(Params { temperature: 1.0, dynatemp_range: 0.0, ..Params::default() }.host_reason().is_none());
+        assert_eq!(Sampler::new(Params { temperature: 0.0, dynatemp_range: 1.0, ..Params::default() }, &[]).sample(&row), 3);
+    }
+
+    /// Adaptive-p (llama.cpp's PR 17927) where the order names it: the first draw's list is weighed by how near each probability is to the target (the nearest the
+    /// heaviest, 5 - 10 d^2 / (1 + d) with d its distance in units of 0.3), and over many draws the probabilities drawn average near the target, where a plain draw's
+    /// do not. Seed for seed the same tokens; off at a target below 0, or where the order does not name it.
+    #[test]
+    fn adaptive_p_draws_near_its_target() {
+        let row = eight();
+        let p = |target: f32| Params {
+            temperature: 1.0,
+            adaptive_target: target,
+            order: order_of("temperature,adaptive_p").unwrap(),
+            seed: 7,
+            ..Params::default()
+        };
+        let s0 = Sampler::new(p(0.2), &[]);
+        assert!(s0.chain && s0.host_only());
+        let mut s = Sampler::new(p(0.2), &[]);
+        let (idx, w) = s.dist(&mut row.clone());
+        let probs = softmax(&row, 1.0);
+        let nearest = (0..8).min_by(|&a, &b| (probs[a] - 0.2).abs().partial_cmp(&(probs[b] - 0.2).abs()).unwrap()).unwrap() as u32;
+        let heaviest = idx[w.iter().enumerate().max_by_key(|x| x.1).unwrap().0];
+        assert_eq!(heaviest, nearest, "{idx:?} {w:?}");
+        // (the average of what is drawn: near the target, a plain draw's far from it)
+        let mean = |q: Params| {
+            let mut s = Sampler::new(q, &[]);
+            (0..2000).map(|_| probs[s.sample(&row) as usize]).sum::<f64>() / 2000.0
+        };
+        for target in [0.1f32, 0.3] {
+            let m = mean(p(target));
+            assert!((m - target as f64).abs() < 0.05, "target {target}: drawn {m}");
+        }
+        assert!((mean(Params { temperature: 1.0, seed: 7, ..Params::default() }) - 0.1).abs() > 0.15);
+        let draws = |q: &Params| (0..30).map(|i| Sampler::new(Params { seed: i, ..q.clone() }, &[]).sample(&row)).collect::<Vec<u32>>();
+        assert_eq!(draws(&p(0.25)), draws(&p(0.25)));
+        // (off: a target below 0 draws as the order without it; the default order with a target set does not run it)
+        assert_eq!(draws(&p(-1.0)), draws(&Params { temperature: 1.0, ..Params::default() }));
+        assert!(Params { temperature: 1.0, adaptive_target: 0.3, ..Params::default() }.host_reason().is_none());
     }
 }

@@ -871,19 +871,32 @@ pub struct Pinned {
     pub bytes: usize,
 }
 
+/// The bytes of pinned host memory the process holds now (`Pinned`): page-locked by the driver, whatever the load mode (/v1/glyd/info's `load.pinned_bytes`).
+static PINNED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `PINNED_BYTES`.
+pub fn pinned_bytes() -> u64 {
+    PINNED_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Pinned {
+    fn counted(ptr: *mut c_void, bytes: usize) -> Pinned {
+        PINNED_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        Pinned { ptr, bytes }
+    }
+
     pub fn new(bytes: usize) -> Result<Pinned> {
-        Ok(Pinned { ptr: D::host_alloc(bytes, HostMem::Pinned)?, bytes })
+        Ok(Pinned::counted(D::host_alloc(bytes, HostMem::Pinned)?, bytes))
     }
 
     /// Pinned host memory mapped into the device's address space (CU_MEMHOSTALLOC_DEVICEMAP; with unified addressing a kernel writes it through the same pointer): what a kernel hands the host without a copy.
     pub fn mapped(bytes: usize) -> Result<Pinned> {
-        Ok(Pinned { ptr: D::host_alloc(bytes, HostMem::Mapped)?, bytes })
+        Ok(Pinned::counted(D::host_alloc(bytes, HostMem::Mapped)?, bytes))
     }
 
     /// Pinned host memory every context takes as pinned (CU_MEMHOSTALLOC_PORTABLE): what two GPUs copy through.
     pub fn portable(bytes: usize) -> Result<Pinned> {
-        Ok(Pinned { ptr: D::host_alloc(bytes, HostMem::Portable)?, bytes })
+        Ok(Pinned::counted(D::host_alloc(bytes, HostMem::Portable)?, bytes))
     }
 
     pub fn as_slice_mut<T: Plain>(&mut self) -> &mut [T] {
@@ -895,6 +908,7 @@ impl Pinned {
 
 impl Drop for Pinned {
     fn drop(&mut self) {
+        PINNED_BYTES.fetch_sub(self.bytes as u64, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: allocated by Pinned::new, freed once.
         let _ = unsafe { D::host_free(self.ptr) };
     }

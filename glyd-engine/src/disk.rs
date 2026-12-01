@@ -5,8 +5,12 @@
 //! Why the page cache is left alone: an expert read twice would then be in memory twice, once in the cache's slot (pinned, 2.5 MB) and once in the kernel's page cache, so that on a computer with 32 GB the cache of the
 //! files would crowd out the experts the budget was made for; and on a pod with a great deal of memory every read after the first would come from memory, and a measurement of the tier would measure that. Linux reads
 //! the file with O_DIRECT (offsets, lengths and buffers in multiples of 4,096 bytes: `read_span` reads the blocks that cover the bytes asked for into an aligned buffer and hands back the bytes among them), macOS with F_NOCACHE
-//! (no alignment is asked there; the same reads are made), and a file system that takes no direct reads (tmpfs, some network and overlay file systems) is read as any file is, each range's pages dropped from the cache after
-//! the read (`posix_fadvise` DONTNEED, Linux's). NVMe wants a queue of reads to give its speed, not one at a time: `Pool` is a set of threads that live as long as the process and take the reads of a call (16 of them).
+//! (no alignment is asked there; the same reads are made), Windows with FILE_FLAG_NO_BUFFERING (whole blocks, as O_DIRECT), and a file system that takes no direct reads (tmpfs, some network and overlay file systems) is
+//! read as any file is, each range's pages dropped from the cache after the read (`posix_fadvise` DONTNEED, Linux's). NVMe wants a queue of reads to give its speed, not one at a time: `Pool` is a set of threads that live as
+//! long as the process and take the reads of a call (16 of them).
+//!
+//! The same read serves the loaders (#577, `--load-mode direct`): `read_uncached` is what glyd-gpu's safetensors reader calls for every tensor where the load reads the
+//! weights bound for the GPU past the page cache (src/load_mode.rs), a range of any size read a `CHUNK` at a time through one bounce buffer of a thread.
 
 use crate::os::FileExt;
 use std::alloc::{alloc, dealloc, Layout};
@@ -30,12 +34,12 @@ const O_DIRECT: Option<i32> = if cfg!(any(target_arch = "x86_64", target_arch = 
     None
 };
 
-const EINVAL: i32 = 22;
+/// The error a file system gives a direct read it does not take: EINVAL, or Windows' ERROR_INVALID_PARAMETER.
+const REFUSED: i32 = if cfg!(windows) { 87 } else { 22 };
 
-#[cfg(target_os = "linux")]
-extern "C" {
-    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
-}
+/// Windows' flag of a file read past the system's cache (offsets, lengths and buffers in whole sectors, as O_DIRECT's).
+#[cfg(windows)]
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -180,7 +184,7 @@ impl DirectFile {
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) if aligned && e.raw_os_error() == Some(EINVAL) => {
+                Err(e) if aligned && e.raw_os_error() == Some(REFUSED) => {
                     self.refused.store(true, Ordering::Relaxed);
                     return Ok(false);
                 }
@@ -191,15 +195,35 @@ impl DirectFile {
     }
 
     /// The pages of `[offset, offset + len)` dropped from the page cache (a read of a file not opened with O_DIRECT left them there); macOS reads with F_NOCACHE and keeps none.
-    #[allow(unused_variables)]
     fn forget(&self, offset: u64, len: usize) {
-        #[cfg(target_os = "linux")]
         if let Ok(f) = self.reader() {
-            use std::os::fd::AsRawFd;
-            // SAFETY: an open descriptor; POSIX_FADV_DONTNEED is 4; advice is advice (a failure leaves the pages where they are).
-            unsafe { posix_fadvise(f.as_raw_fd(), offset as i64, len as i64, 4) };
+            crate::os::drop_cached(f, offset, len as u64);
         }
     }
+
+    /// `out.len()` bytes from `offset` read into `out`, a `CHUNK` at a time through `bounce` (a range of gigabytes needs no buffer of its size).
+    pub fn read_into(&self, offset: u64, out: &mut [u8], bounce: &mut Aligned) -> io::Result<()> {
+        let mut done = 0usize;
+        while done < out.len() {
+            let n = (out.len() - done).min(CHUNK);
+            out[done..done + n].copy_from_slice(self.read_span(offset + done as u64, n, bounce)?);
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+/// The most bytes one read of `DirectFile::read_into` asks for: its bounce buffer's size.
+pub const CHUNK: usize = 8 << 20;
+
+/// `out.len()` bytes of the file at `path` from `offset`, read past the page cache (`DirectFile`), through a bounce buffer of the thread's: what glyd-gpu's
+/// safetensors reader is given for every tensor where the load reads the GPU's weights so (src/load_mode.rs).
+pub fn read_uncached(path: &Path, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    thread_local! {
+        static BOUNCE: std::cell::RefCell<Aligned> = const { std::cell::RefCell::new(Aligned::new()) };
+    }
+    let f = DirectFile::open(path)?;
+    BOUNCE.with(|b| f.read_into(offset, out, &mut b.borrow_mut()))
 }
 
 /// `path` opened for reads that keep nothing in the page cache, and whether they must be of whole blocks.
@@ -210,7 +234,16 @@ fn open_uncached(path: &Path) -> io::Result<(File, bool)> {
         use std::os::unix::fs::OpenOptionsExt;
         match std::fs::OpenOptions::new().read(true).custom_flags(flag).open(path) {
             Ok(f) => return Ok((f, true)),
-            Err(e) if e.raw_os_error() == Some(EINVAL) => {}
+            Err(e) if e.raw_os_error() == Some(REFUSED) => {}
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(path) {
+            Ok(f) => return Ok((f, true)),
+            Err(e) if e.raw_os_error() == Some(REFUSED) => {}
             Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
         }
     }
@@ -416,6 +449,25 @@ mod tests {
         let e = f.read_span(data.len() as u64 - 3, 4, &mut bounce).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}");
         assert!(DirectFile::open(&d.join("missing")).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// #577: the loaders' read past the page cache (what glyd-gpu's safetensors reader is given under `--load-mode direct`) hands back the bytes asked for,
+    /// a range of more than its bounce buffer's `CHUNK` among them, at any alignment; a range past the end is an error.
+    #[test]
+    fn a_tensor_read_past_the_page_cache_is_the_files_bytes() {
+        let d = temp("uncached");
+        let mut x = Xs(0x5DEE_CE66);
+        let data: Vec<u8> = (0..CHUNK + (1 << 20) + 17).map(|_| (x.next() >> 40) as u8).collect();
+        let path = d.join("model.safetensors");
+        std::fs::write(&path, &data).unwrap();
+        for (off, len) in [(0usize, 8usize), (3, CHUNK + 5), (4096, CHUNK), (CHUNK - 1, 2), (data.len() - 9, 9), (0, data.len())] {
+            let mut out = vec![0u8; len];
+            read_uncached(&path, off as u64, &mut out).unwrap();
+            assert!(out == data[off..off + len], "{len} bytes at {off}");
+        }
+        let mut past = vec![0u8; 10];
+        assert_eq!(read_uncached(&path, data.len() as u64 - 3, &mut past).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
