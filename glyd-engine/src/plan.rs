@@ -1770,6 +1770,26 @@ impl LoadPlan {
         self.experts.map_or(0, |c| c.disk_bytes())
     }
 
+    /// The weights the plan keeps in the computer's memory (#577's host tier): the experts there and the dense layers there (pinned), and the tables read by
+    /// rows on the host (mapped).
+    pub fn host_tier(&self) -> u64 {
+        let (dense, tables) = self.spread.as_ref().map_or((0, 0), |s| (s.dense_bytes, s.tables));
+        self.ram_bytes() + dense + tables
+    }
+
+    /// What a load leaves in the computer's memory under a load mode's choice (#577): the host tier's pinned bytes, page-locked by the driver whatever the
+    /// mode; its mapped tables, locked where the mode locks; and the page cache: the GPU's weights as read where they are not read past it, and the tables
+    /// where they are not locked.
+    pub fn host_load(&self, choice: crate::load_mode::Choice) -> crate::load_mode::HostLoad {
+        let tables = self.spread.as_ref().map_or(0, |s| s.tables);
+        let pinned = self.host_tier() - tables;
+        let locked = pinned + if choice.lock { tables } else { 0 };
+        // (the weights read for the GPU: all but the host tier's and the disk tier's, which the experts' reads take past the cache in every mode)
+        let for_gpu = self.weights.saturating_sub(self.host_tier()).saturating_sub(self.disk_bytes());
+        let page_cache = if choice.uncached { 0 } else { for_gpu } + if choice.lock { 0 } else { tables };
+        crate::load_mode::HostLoad { choice, pinned, lockable: tables, locked, page_cache }
+    }
+
     /// The plan as `fit --json` prints it (`glyd-plan/1`): the same numbers the terminal's text has.
     pub fn json(&self, model: &str) -> String {
         let experts = self.experts.map(|c| {
@@ -2840,11 +2860,14 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
 }
 
 fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
+    let mode = crate::load_mode::of(a)?;
     let f = planned(a)?;
     let (model, p) = (f.model.as_str(), &f.plan);
     // each level's quality against the lossless level, as its card says (R14: src/quality.rs)
     let shown: Vec<&str> = p.options.iter().map(|o| o.level).collect();
     let (quality_text, quality_json) = crate::quality::fit_block(model, &shown);
+    // (what the load leaves in the computer's memory by the load mode, #577: locked, pinned, in the page cache)
+    let load = p.chosen.as_ref().and_then(|c| c.load.as_ref()).map(|lp| lp.host_load(crate::load_mode::choose(mode, lp.host_tier())));
     if a.has("json") {
         let mut v: serde_json::Value = match &p.chosen {
             Some(c) => serde_json::from_str(&c.json(model, &f.machine)).unwrap_or_default(),
@@ -2853,9 +2876,15 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
         v["degrade"] = f.ladder.as_ref().map_or(serde_json::Value::Null, Ladder::json);
         v["positions"] = serde_json::json!(f.positions);
         v["quality"] = quality_json;
+        // (this computer's limit of locked memory; none for another machine's plan)
+        let limit = (!a.has("machine")).then(crate::os::lock_limit);
+        v["load"] = load.map_or(serde_json::Value::Null, |l| l.json(limit.as_ref()));
         println!("{v}");
     } else {
         print!("{}", text(model, &f.shape, &f.machine, p));
+        if let Some(l) = &load {
+            println!("Load mode {}: {}.", mode.name(), l.text());
+        }
         if let Some(l) = &f.ladder {
             print!("{}", l.report());
         }
@@ -7713,6 +7742,47 @@ mod tests {
             experts: None,
             spread: None,
         }
+    }
+
+    /// #577: the plan counts what each load mode leaves in the computer's memory: the host tier's pinned experts and dense layers are locked in every mode, the
+    /// mapped tables only under lock; the GPU's weights stay in the page cache unless they are read past it (direct, and auto where the plan has a host tier).
+    #[test]
+    fn the_plan_counts_locked_bytes_and_the_page_cache_by_load_mode() {
+        use crate::load_mode::{choose, Mode};
+        let mut p = one_gpu_plan(Kind::Dynamic, "penguin");
+        p.weights = 100 << 30;
+        p.spread = Some(Spread {
+            cuts: vec![],
+            devices: vec![0],
+            across: false,
+            coded: false,
+            twelve: false,
+            places: vec![8],
+            experts_per_layer: 64,
+            host_bytes: 60 << 30,
+            host_per_stage: vec![60 << 30],
+            gpu_bytes: 40 << 30,
+            dense: 2,
+            dense_bytes: 4 << 30,
+            tables: 6 << 30,
+        });
+        assert_eq!(p.host_tier(), 70 << 30);
+        let at = |m| {
+            let l = p.host_load(choose(m, p.host_tier()));
+            (l.pinned >> 30, l.locked >> 30, l.page_cache >> 30)
+        };
+        // (the GPU's weights as read: 100 GiB less the 70 of the host tier)
+        assert_eq!(at(Mode::Mmap), (64, 64, 36));
+        assert_eq!(at(Mode::Lock), (64, 70, 30));
+        assert_eq!(at(Mode::Direct), (64, 64, 6));
+        assert_eq!(at(Mode::Auto), at(Mode::Direct), "auto reads past the cache where the plan has a host tier");
+        // a model wholly on the GPU: auto keeps the page cache (a reload reads from memory), and nothing is locked
+        let mut gpu = one_gpu_plan(Kind::Qwen3, "linnet");
+        gpu.weights = 8 << 30;
+        let l = gpu.host_load(choose(Mode::Auto, gpu.host_tier()));
+        assert_eq!((l.pinned, l.locked, l.page_cache, l.choice.uncached), (0, 0, 8 << 30, false));
+        assert!(l.text().contains("read through the page cache") && l.text().contains("8.0 GiB left in the page cache"), "{}", l.text());
+        assert_eq!(l.json(None)["page_cache_bytes"].as_u64(), Some(8 << 30));
     }
 
     /// A recorded header's compact table of tensors (tests/fixtures/headers).

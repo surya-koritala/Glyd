@@ -63,6 +63,8 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   does not have, or a value of the wrong kind, stops the start (exit 1) with the file, the section and the key.
 - The sampling of a request that names none is the model's `generation_config.json`'s, else 1 and no cut; `--temperature X` (`--temp`), `--top-p X`, `--top-k N`,
   `--min-p X`, `--repetition-penalty X`, `--presence-penalty X` and `--frequency-penalty X` set the server's own (`defaults` of `/v1/glyd/info` says them).
+- `--load-mode MODE` (`GLYD_LOAD_MODE`, `load_mode` in the config file; `glyd run`, `glyd fit` and `glyd service` take it too) says how the weights are read and
+  held (Load modes, below): `auto` (the default), `mmap`, `lock` or `direct`. A word that is none of them stops the start (exit 1).
 - The environment it reads: GLYD_API_KEY (or VLLM_API_KEY; `--api-key` works but `ps` shows it), HF_HUB_CACHE or HF_HOME
   for a Hub name, HF_HUB_OFFLINE=1. A directory needs nothing else: a CUDA build loads no GPU library (its kernels are its own),
   so there is none to find (`GLYD_GPU_LIB=PATH` loads Glyd's library for the checks that compare with it; an AMD build looks for
@@ -79,6 +81,28 @@ States:
 
 Stop: SIGTERM drains (Operations, below; a second one ends the process at once, exit 143); SIGINT ends the process at once (exit 130), and a request in flight is cut. The GPU's memory is the
 driver's again when the process is gone (the record: 2,223 MiB used before the start and after the stop).
+
+### Load modes
+
+Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `--no-mmap` are the same two choices):
+
+| mode | the GPU's weights | the weights the computer's memory keeps (the host tier) |
+|---|---|---|
+| `mmap` | read through the page cache, which keeps their pages after the load until the system needs the room (a reload reads them from memory) | as the loader keeps them: pinned, or mapped |
+| `lock` | as `mmap` | the mapped ones locked in RAM, so that the system never pages them out |
+| `direct` | read past the page cache: O_DIRECT on Linux, F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING on Windows (a file system that takes no direct reads is read as any file and its pages dropped after) | as `mmap` |
+| `auto` (default) | as `direct` where the plan keeps weights in the computer's memory (a mixture's experts, dense layers, tables read by rows), whose room the page cache would crowd; else as `mmap` | as `mmap` |
+
+- The host tier's experts and dense layers are pinned by the driver (page-locked) in every mode. What `lock` locks besides is the files mapped for the host's reads:
+  the tables read by rows (the embedding's and the n-gram tables of a model that keeps them on the host) and the experts of a layer a codes pack leaves mapped.
+- `lock` reads the system's limit of locked memory first (RLIMIT_MEMLOCK, `ulimit -l`; on macOS also `sysctl vm.user_wire_limit`; on Linux none where the process has
+  CAP_IPC_LOCK; on Windows the working set is raised for each lock). A range the limit does not hold, or that the system refuses, stays mapped, and the start says
+  so with the limit and how to raise it (`ulimit -l unlimited`, `LimitMEMLOCK=infinity` in a systemd unit): a lock that does not take is a warning, never a failure.
+  `glyd doctor` says the limit (`memlock`).
+- `direct` drops the pages of the model's files after the load where the system takes the advice (Linux; the pages a mapping still holds stay), which takes those of
+  a file mapped for its upload (a GGUF's) too. On macOS and Windows a file mapped for its upload keeps its pages until the system needs the room.
+- `glyd fit` says what each mode leaves: the bytes locked in RAM (and of them the pinned), and what stays in the page cache (`fit --json`'s `load`:
+  `pinned_bytes`, `locked_bytes`, `lockable_bytes`, `page_cache_bytes`, `lock_limit_bytes`). `/v1/glyd/info` says what the load did (`load`, below).
 
 ## The key and the address checks
 
@@ -307,12 +331,17 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 6. Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 7. Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
   version 6 whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` leaves
-  `refused`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+  `refused`; version 7 how the weights were read and held (`load`, below). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+- `load` (version 7): the load mode (`mode`: `auto`, `mmap`, `lock`, `direct`; Load modes, above) and what it chose (`uncached`: the GPU's weights read past the page
+  cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now) and `lock_refused_bytes` (what a lock was not taken
+  for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the driver's, page-locked whatever the mode),
+  `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
+  raise the limit).
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.

@@ -925,6 +925,10 @@ pub fn serve(a: &Args) -> i32 {
     if let Err(r) = users_of(a) {
         return fail(&ui, &r);
     }
+    // (and a load mode that is none)
+    if let Err(r) = crate::load_mode::of(a) {
+        return fail(&ui, &r);
+    }
     // the level is run's, read before the GPU is looked at; the name served keeps the tag (a variant's is its own: its base is what loads)
     let given = crate::variant::served().map_or_else(|| a.pos.get(1).cloned().unwrap_or_default(), |v| v.name.clone());
     // (a server never stops for an answer: a step it asks about is taken only with --yes)
@@ -1525,8 +1529,14 @@ fn load_lossy(
     if let Some(n) = machine::cuda12_note(gpu.driver, crate::dev::has_kernels12()) {
         ui.borrow_mut().line(&format!("Note: {n}"));
     }
+    // (how the weights are read and held: --load-mode, chosen for where the plan puts them)
+    for l in crate::load_mode::begin(a, &plan)? {
+        ui.borrow_mut().line(&l);
+    }
     ui.borrow_mut().status(&format!("{} {name} and loading it onto the GPU...", if packed.is_some() { "Reading" } else { "Packing" }));
-    let (mut e, bytes, vocab) = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui)?;
+    let opened = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui);
+    crate::load_mode::finish(&dir);
+    let (mut e, bytes, vocab) = opened?;
     loaded_report(&model, &c, &plan, &used, if plan.spread.is_some() { 0 } else { bytes as u64 });
     // (the model's first load on this GPU: a reply timed, its speeds measured here from then on)
     crate::plan::first_use(&mut *e, vocab);
@@ -1996,8 +2006,13 @@ fn load_dynamic(
         crate::ffi::Lib::find().and_then(|l| l.f8h_plain(Some(false))).map_err(cannot)?;
         ui.borrow_mut().line("Its FP8 matrices are held coded (the same values in about 7 bits of 8) for it to fit; as they are, they do not.");
     }
+    for l in crate::load_mode::begin(a, &plan)? {
+        ui.borrow_mut().line(&l);
+    }
     ui.borrow_mut().status(&format!("Reading {name} and loading it onto the GPU{}...", if devices.len() == 1 { "" } else { "s" }));
-    let mut e = open_dynamic(a, &plan, &dir, &c)?.map_err(|e| {
+    let opened = open_dynamic(a, &plan, &dir, &c);
+    crate::load_mode::finish(&dir);
+    let mut e = opened?.map_err(|e| {
         if e.out_of_memory() {
             Refusal::unsupported(
                 format!("a GPU ran out of memory loading {name} ({})", stages.join(", ")),

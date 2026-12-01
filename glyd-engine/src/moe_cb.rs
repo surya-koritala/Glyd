@@ -400,6 +400,15 @@ impl CbMoe {
             Some(p) => used_ranges(p, &map),
             None => vec![(0, map.len)],
         };
+        // (a layer left mapped is the host tier's: locked in RAM where the load mode locks it, src/load_mode.rs; pinned bytes are locked already)
+        if !map.is_pinned() {
+            for &(off, len) in &ranges {
+                map.lock_range(off, len, &format!("layer {l}'s experts"));
+            }
+            for m in place.iter().flat_map(|p| p.maps.iter().skip(1)) {
+                m.lock_range(0, m.len, &format!("layer {l}'s experts of a sidecar"));
+            }
+        }
         for (off, len) in ranges {
             let ahead = if map.is_pinned() { 0 } else { (len as u64).min(common.read_ahead.get()) };
             common.read_ahead.set(common.read_ahead.get().saturating_sub(ahead));

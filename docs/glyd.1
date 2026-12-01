@@ -17,14 +17,14 @@ Chat with a model in the terminal and at one URL.
 .br
 MODEL is a short name (gemma4, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless, the default), kestrel, linnet, wren or hummingbird. \-\-prompt TEXT answers once and exits. Where the service is running the chat goes through it.
 .br
-Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS
+Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-load\-mode MODE
 .TP
 .B glyd serve MODEL[:LEVEL]
 The OpenAI\-compatible API and the chat page.
 .br
 Also the Anthropic and Ollama request shapes (docs/serve\-api.md). GLYD_API_KEY, in the environment, guards /v1. Every flag below has an environment variable (GLYD_ and its name) and the config file sets most of them (docs/config.md): a flag goes over the environment, the environment over the file.
 .br
-Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-return\-tokens\-as\-token\-ids, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-api\-key KEY, \-\-ollama\-port N, \-\-drain\-timeout SECS, \-\-status\-file FILE, \-\-host\-memory GIB, \-\-yes
+Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-return\-tokens\-as\-token\-ids, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-api\-key KEY, \-\-ollama\-port N, \-\-drain\-timeout SECS, \-\-status\-file FILE, \-\-host\-memory GIB, \-\-load\-mode MODE, \-\-yes
 .TP
 .B glyd pull MODEL[:LEVEL]
 Download a model by name or Hub id.
@@ -77,7 +77,7 @@ The background service: models load on request and unload when idle.
 .br
 With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's secret pulls (with \-\-allow\-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change.
 .br
-Flags: \-\-port N, \-\-host ADDRESS, \-\-keep\-alive TIME, \-\-max\-loaded N, \-\-context N, \-\-users N, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-return\-tokens\-as\-token\-ids, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-allow\-pull, \-\-allow\-remote\-manage, \-\-drain\-timeout SECS, \-\-json
+Flags: \-\-port N, \-\-host ADDRESS, \-\-keep\-alive TIME, \-\-max\-loaded N, \-\-context N, \-\-users N, \-\-load\-mode MODE, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-return\-tokens\-as\-token\-ids, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-allow\-pull, \-\-allow\-remote\-manage, \-\-drain\-timeout SECS, \-\-json
 .TP
 .B glyd config show | path | schema | page
 The settings glyd serve and glyd service would start with, and where each comes from.
@@ -96,7 +96,7 @@ What a run would do on this computer, before anything is downloaded.
 .br
 The level, where the weights go, the context and the predicted tokens a second. \-\-machine plans for another computer.
 .br
-Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-machine NAME|FILE, \-\-json
+Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-machine NAME|FILE, \-\-load\-mode MODE, \-\-json
 .TP
 .B glyd doctor [\-\-bundle [FILE]] [\-\-no\-logs]
 What this computer has for running models, each check with the line that fixes it.
@@ -286,6 +286,9 @@ a file the start writes its state to: ready, or the reason of a refusal
 .TP
 .B \-\-host\-memory GIB
 the computer's memory a mixture of experts may use for its experts
+.TP
+.B \-\-load\-mode MODE
+how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache)
 .TP
 .B \-\-yes
 take the steps a level that does not load as asked needs, without asking

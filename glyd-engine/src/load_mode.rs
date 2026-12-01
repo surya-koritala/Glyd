@@ -1,0 +1,367 @@
+//! How a model's weights are read and held (#577, `--load-mode`; docs/serve-api.md, Load modes): as the loaders have always read them (`mmap`: files mapped or read
+//! through the page cache, which keeps their pages until the system needs the room), with the host tier's mapped weights locked in RAM (`lock`), with the
+//! weights bound for the GPU read past the page cache (`direct`), or each by where the plan puts it (`auto`, the default: the GPU's weights read past the cache where
+//! the plan keeps weights in the computer's memory, whose room the cache would crowd; nothing locked).
+//!
+//! The host tier is the weights the plan keeps in the computer's memory: the experts there and the dense layers there (pinned by the driver, page-locked in every
+//! mode: `dev::pinned_bytes`) and the files mapped for the host's reads (the tables read by rows, the experts of a layer a codes pack leaves mapped), which `lock`
+//! locks (`Mapping::lock_range`). The system's limit of locked memory is read first (`os::lock_limit`); a range it does not hold, or the system refuses, stays
+//! mapped and the start says so, with the limit and what raises it: a lock that does not take is a warning, never a failure of the load.
+//!
+//! Reads past the cache are src/disk.rs's (O_DIRECT on Linux, F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING on Windows), given to glyd-gpu's safetensors reader for
+//! the load (`begin`); after it (`finish`) the pages of the model's files that no mapping holds are dropped where the system takes the advice (Linux), which
+//! takes the mapped files' pages that were copied to the GPU (a GGUF's) with them. What a load did is `report`, /v1/glyd/info's `load`.
+
+use crate::args::Args;
+use crate::os::LockLimit;
+use crate::ui::{Done, Refusal};
+use serde_json::json;
+use std::path::Path;
+use std::sync::Mutex;
+
+/// The ways a load reads and holds the weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Auto,
+    Mmap,
+    Lock,
+    Direct,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 4] = [Mode::Auto, Mode::Mmap, Mode::Lock, Mode::Direct];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Auto => "auto",
+            Mode::Mmap => "mmap",
+            Mode::Lock => "lock",
+            Mode::Direct => "direct",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Mode> {
+        Mode::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+/// `--load-mode` of `a` (auto where it is not given); a word that is none of the modes is refused.
+pub fn of(a: &Args) -> Done<Mode> {
+    match a.flag("load-mode") {
+        None => Ok(Mode::Auto),
+        Some(v) => Mode::parse(v).ok_or_else(|| {
+            Refusal::new(
+                format!("--load-mode {v}: not a load mode"),
+                "One of auto (the default), mmap, lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache)",
+            )
+        }),
+    }
+}
+
+/// What a mode does with a plan's weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Choice {
+    pub mode: Mode,
+    /// The weights bound for the GPU are read past the page cache, and their pages dropped after the load where the system takes the advice.
+    pub uncached: bool,
+    /// The host tier's mapped weights are locked in RAM.
+    pub lock: bool,
+}
+
+/// The choice of `mode` for a plan that keeps `host_tier` bytes of weights in the computer's memory: `direct` reads past the cache, `lock` locks, `mmap` does
+/// neither, and `auto` reads past the cache where the plan has a host tier (a cache of the GPU's weights would crowd it) and locks nothing.
+pub fn choose(mode: Mode, host_tier: u64) -> Choice {
+    let (uncached, lock) = match mode {
+        Mode::Auto => (host_tier > 0, false),
+        Mode::Mmap => (false, false),
+        Mode::Lock => (false, true),
+        Mode::Direct => (true, false),
+    };
+    Choice { mode, uncached, lock }
+}
+
+/// Bytes in the unit that says them: GiB from one, MiB from one, else KiB (a lock limit is often 64 KiB or 8 MiB).
+pub fn size(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.0} MiB", n as f64 / (1u64 << 20) as f64),
+        n => format!("{:.0} KiB", n as f64 / 1024.0),
+    }
+}
+
+/// Whether `want` bytes more of `what` may be locked with `held` locked already under `limit`: Err, the warning, with the limit and what raises it.
+pub fn lock_room(want: u64, held: u64, limit: &LockLimit, what: &str) -> Result<(), String> {
+    match limit.bytes {
+        Some(l) if held.saturating_add(want) > l => Err(format!(
+            "--load-mode lock: {what} ({}) stays unlocked: the system's limit of locked memory is {} ({}), {} of it locked already; {}",
+            size(want),
+            size(l),
+            limit.what,
+            size(held),
+            crate::os::lock_fix()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What a load in progress has done: its choice, the bytes it locked, those a lock was refused for, and its warnings.
+#[derive(Clone, Debug, Default)]
+struct State {
+    choice: Choice,
+    locked: u64,
+    refused: u64,
+    warnings: Vec<String>,
+}
+
+/// The most warnings a load keeps (each is said once on the terminal as well).
+const WARNINGS: usize = 8;
+
+impl State {
+    fn warn(&mut self, w: String) {
+        if !self.warnings.contains(&w) && self.warnings.len() < WARNINGS {
+            eprintln!("glyd: {w}");
+            self.warnings.push(w);
+        }
+    }
+}
+
+/// The process's load: None before one begins (a command that loads nothing, a test's made-up server).
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn state() -> std::sync::MutexGuard<'static, Option<State>> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A load's start (`run`, `serve`, a worker of the service), after its plan and before it reads a weight: the mode `a` asks for, chosen for the plan's host tier
+/// (`LoadPlan::host_tier`); its reads made past the page cache where it is so chosen; and, where it locks, the system's limit checked against what the plan
+/// would lock. The lines the start says of it (none for the default with nothing to say).
+pub fn begin(a: &Args, plan: &crate::plan::LoadPlan) -> Done<Vec<String>> {
+    let mode = of(a)?;
+    let choice = choose(mode, plan.host_tier());
+    let mut st = State { choice, ..State::default() };
+    glyd_gpu::safetensors::set_uncached(choice.uncached.then_some(crate::disk::read_uncached as glyd_gpu::safetensors::Uncached));
+    let load = plan.host_load(choice);
+    let mut lines = Vec::new();
+    if mode != Mode::Auto {
+        lines.push(format!("Load mode {}: {}.", mode.name(), load.text()));
+    }
+    if choice.lock {
+        if let Err(w) = lock_room(load.lockable, 0, &crate::os::lock_limit(), "the weights the computer's memory holds") {
+            lines.push(format!("Warning: {w}."));
+            st.warnings.push(w);
+        }
+    }
+    *state() = Some(st);
+    Ok(lines)
+}
+
+/// A load's end: the reads past the page cache stopped (what reads a file after the load reads it as before), and where the load read the GPU's weights past
+/// the cache, the pages of the model's files in `dir` that no mapping holds dropped from it (Linux; the files mapped for the host tier keep theirs).
+pub fn finish(dir: &Path) {
+    glyd_gpu::safetensors::set_uncached(None);
+    if state().as_ref().is_some_and(|s| s.choice.uncached) {
+        for f in weight_files(dir) {
+            if let Ok(file) = std::fs::File::open(&f) {
+                crate::os::drop_cached(&file, 0, 0);
+            }
+        }
+    }
+}
+
+/// The files of weights in a model's directory and its folders one deep (a release's shards in folders: `shard_path`): `.safetensors`, `.gguf`, `.bin`.
+pub fn weight_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let weights = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "safetensors" | "gguf" | "bin"));
+    let list = |d: &Path| std::fs::read_dir(d).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).collect::<Vec<_>>()).unwrap_or_default();
+    let mut out = Vec::new();
+    for p in list(dir) {
+        if p.is_dir() {
+            out.extend(list(&p).into_iter().filter(|q| q.is_file() && weights(q)));
+        } else if p.is_file() && weights(&p) {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `len` bytes from `ptr` (`what` they hold) locked in RAM where the load locks the host tier and the system's limit holds them: whether they are. A range
+/// the limit does not hold, or the system refuses, is left as it was, and the load's warning says why.
+///
+/// # Safety
+/// The range lies in memory the caller has mapped, and is passed to `unlock_host` before it is unmapped.
+pub unsafe fn lock_host(ptr: *const u8, len: usize, what: &str) -> bool {
+    let mut g = state();
+    let Some(st) = g.as_mut().filter(|s| s.choice.lock) else { return false };
+    if let Err(w) = lock_room(len as u64, st.locked, &crate::os::lock_limit(), what) {
+        st.refused += len as u64;
+        st.warn(w);
+        return false;
+    }
+    // SAFETY: the caller's mapped range.
+    match unsafe { crate::os::lock_memory(ptr, len) } {
+        Ok(()) => {
+            st.locked += len as u64;
+            true
+        }
+        Err(e) => {
+            st.refused += len as u64;
+            st.warn(format!("--load-mode lock: {what} ({}) stays unlocked: the system refused the lock ({e}); {}", size(len as u64), crate::os::lock_fix()));
+            false
+        }
+    }
+}
+
+/// A range `lock_host` locked, unlocked and taken off the load's count.
+///
+/// # Safety
+/// As `lock_host`: the range it locked, still mapped.
+pub unsafe fn unlock_host(ptr: *const u8, len: usize) {
+    // SAFETY: the caller's range, locked by `lock_host`.
+    unsafe { crate::os::unlock_memory(ptr, len) };
+    if let Some(st) = state().as_mut() {
+        st.locked = st.locked.saturating_sub(len as u64);
+    }
+}
+
+/// What the plan expects a load to leave in the computer's memory under a choice (`LoadPlan::host_load`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostLoad {
+    pub choice: Choice,
+    /// The host tier's pinned bytes (the experts and the dense layers in the computer's memory): page-locked by the driver in every mode.
+    pub pinned: u64,
+    /// The host tier's mapped bytes (the tables read by rows on the host): what `lock` locks.
+    pub lockable: u64,
+    /// What is locked in RAM: the pinned bytes, and the mapped ones where the mode locks.
+    pub locked: u64,
+    /// What the load leaves in the page cache: the GPU's weights as read, where they are not read past it, and the mapped host tier where it is not locked.
+    pub page_cache: u64,
+}
+
+impl HostLoad {
+    /// The plan's words for it.
+    pub fn text(&self) -> String {
+        let gpu = if self.choice.uncached { "the GPU's weights read past the page cache" } else { "the GPU's weights read through the page cache" };
+        let mut s = format!("{gpu}; {} locked in the computer's memory", size(self.locked));
+        if self.pinned > 0 {
+            s.push_str(&format!(" ({} of it pinned by the driver)", size(self.pinned)));
+        }
+        s.push_str(&format!(", {} left in the page cache", size(self.page_cache)));
+        s
+    }
+
+    /// `fit --json`'s `load`: the mode and the bytes, and this computer's limit of locked memory where the plan is for it (`limit`; null for another machine's).
+    pub fn json(&self, limit: Option<&LockLimit>) -> serde_json::Value {
+        json!({
+            "mode": self.choice.mode.name(), "uncached": self.choice.uncached, "lock": self.choice.lock,
+            "pinned_bytes": self.pinned, "locked_bytes": self.locked, "lockable_bytes": self.lockable, "page_cache_bytes": self.page_cache,
+            "lock_limit_bytes": limit.and_then(|l| l.bytes),
+        })
+    }
+}
+
+/// /v1/glyd/info's `load`: the mode asked for and what it chose (reads past the page cache, locks), the bytes locked in RAM by the load's locks and those a lock
+/// was refused for, the pinned memory the process holds now (the driver's, page-locked), the system's limit of locked memory, and the load's warnings. Before
+/// a load (a made-up server) the default mode with nothing done.
+pub fn report() -> serde_json::Value {
+    let st = state().clone().unwrap_or_default();
+    let limit = crate::os::lock_limit();
+    json!({
+        "mode": st.choice.mode.name(), "uncached": st.choice.uncached, "lock": st.choice.lock,
+        "locked_bytes": st.locked, "lock_refused_bytes": st.refused, "pinned_bytes": crate::dev::pinned_bytes(),
+        "lock_limit_bytes": limit.bytes, "lock_limit": limit.what,
+        "warnings": st.warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The four modes by name (in any case), auto where none is given, and a word that is none refused with the four.
+    #[test]
+    fn the_load_mode_is_one_of_four_words() {
+        for m in Mode::ALL {
+            assert_eq!(Mode::parse(m.name()), Some(m));
+            assert_eq!(Mode::parse(&m.name().to_uppercase()), Some(m));
+        }
+        let given = |v: Option<&str>| {
+            let mut w = vec!["serve".to_string(), "m".to_string()];
+            if let Some(v) = v {
+                w.extend(["--load-mode".to_string(), v.to_string()]);
+            }
+            of(&Args::from(w))
+        };
+        assert_eq!(given(None).unwrap(), Mode::Auto);
+        assert_eq!(given(Some("lock")).unwrap(), Mode::Lock);
+        let r = given(Some("pinned")).unwrap_err();
+        assert!(r.what.contains("--load-mode pinned") && ["auto", "mmap", "lock", "direct"].iter().all(|m| r.fix.contains(m)), "{r}");
+    }
+
+    /// Each mode's choice: auto reads the GPU's weights past the page cache only where the plan keeps weights in the computer's memory, and locks nothing; lock
+    /// locks and direct reads past the cache whatever the plan; mmap does neither.
+    #[test]
+    fn auto_chooses_by_where_the_plan_puts_the_weights() {
+        let c = |m, h| {
+            let x = choose(m, h);
+            (x.uncached, x.lock)
+        };
+        assert_eq!((c(Mode::Auto, 0), c(Mode::Auto, 1 << 30)), ((false, false), (true, false)));
+        assert_eq!((c(Mode::Mmap, 0), c(Mode::Mmap, 1 << 30)), ((false, false), (false, false)));
+        assert_eq!((c(Mode::Lock, 0), c(Mode::Lock, 1 << 30)), ((false, true), (false, true)));
+        assert_eq!((c(Mode::Direct, 0), c(Mode::Direct, 1 << 30)), ((true, false), (true, false)));
+    }
+
+    /// A lock the system's limit does not hold is refused before it is tried, the refusal saying the limit, what sets it, what is locked already and what raises it;
+    /// no limit holds everything.
+    #[test]
+    fn a_limit_too_low_refuses_with_the_limit_and_the_fix() {
+        let low = LockLimit { bytes: Some(64 << 10), what: "RLIMIT_MEMLOCK (ulimit -l)".into() };
+        assert!(lock_room(32 << 10, 0, &low, "a table").is_ok());
+        let w = lock_room(32 << 10, 48 << 10, &low, "a table").unwrap_err();
+        assert!(w.contains("a table") && w.contains("RLIMIT_MEMLOCK") && w.contains(crate::os::lock_fix()), "{w}");
+        assert!(w.contains(&size(64 << 10)) && w.contains(&size(48 << 10)), "{w}");
+        assert!(lock_room(u64::MAX / 2, u64::MAX / 2, &LockLimit { bytes: None, what: "none".into() }, "all").is_ok());
+        // (Linux's capability that lifts the limit, read from /proc/self/status)
+        assert!(crate::os::cap_ipc_lock("Name:\tx\nCapEff:\t0000000000004000\n") && !crate::os::cap_ipc_lock("CapEff:\t0000000000000000\n"));
+    }
+
+    /// A file mapped and a page of it locked: where the system holds the lock the mapping counts it and gives it back when it goes; where it refuses (a limit
+    /// below a page), the bytes read the same and nothing fails. Outside a load that locks, a lock is not tried. No raised limit is needed: one page is locked.
+    #[test]
+    fn a_mapping_locks_a_range_or_says_why_not() {
+        let d = std::env::temp_dir().join(format!("glyd-load-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("w.bin");
+        let data: Vec<u8> = (0..3 * 65536u32).map(|i| (i * 7 + 3) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let m = crate::mapped::Mapping::open(&path).unwrap();
+        // (this test's own state: no other test begins a load)
+        *state() = None;
+        assert!(!m.lock_range(0, 4096, "w") && m.locked_bytes() == 0, "no load: nothing is locked");
+        *state() = Some(State { choice: choose(Mode::Lock, 1), ..State::default() });
+        let locked = m.lock_range(65536, 4096, "a page of w");
+        let st = state().clone().unwrap();
+        if locked {
+            assert_eq!((m.locked_bytes(), st.locked), (4096, 4096));
+        } else {
+            assert!(st.refused == 4096 && st.warnings.len() == 1 && st.warnings[0].contains("a page of w"), "{:?}", st.warnings);
+        }
+        // SAFETY: inside the live mapping.
+        let back = unsafe { std::slice::from_raw_parts(m.ptr as *const u8, m.len) };
+        assert_eq!(back, &data[..]);
+        drop(m);
+        assert_eq!(state().as_ref().unwrap().locked, 0, "the mapping's lock is taken off the count when it goes");
+        *state() = None;
+        let r = report();
+        assert_eq!((r["mode"].as_str(), r["lock"].as_bool(), r["locked_bytes"].as_u64()), (Some("auto"), Some(false), Some(0)));
+        // the model's weight files, a folder's among them, and no other file
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        for f in ["a.safetensors", "sub/b.safetensors", "c.gguf", "config.json"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        let names: Vec<String> = weight_files(&d).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["a.safetensors", "c.gguf", "b.safetensors", "w.bin"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

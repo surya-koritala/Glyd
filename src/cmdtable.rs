@@ -197,6 +197,12 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30"),
     Flag::new("status-file", "FILE", "a file the start writes its state to: ready, or the reason of a refusal"),
     Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free"),
+    Flag::new(
+        "load-mode",
+        "MODE",
+        "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache)",
+    )
+    .model("auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory"),
     Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off"),
 ];
 
@@ -207,7 +213,7 @@ pub const CMDS: &[Cmd] = &[
         summary: "chat with a model in the terminal and at one URL",
         detail: "MODEL is a short name (gemma4, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless, the default), kestrel, linnet, wren or hummingbird. \
                  --prompt TEXT answers once and exits. Where the service is running the chat goes through it.",
-        flags: &["context", "users", "devices", "port", "host"],
+        flags: &["context", "users", "devices", "port", "host", "load-mode"],
     },
     Cmd {
         name: "serve",
@@ -245,6 +251,7 @@ pub const CMDS: &[Cmd] = &[
             "drain-timeout",
             "status-file",
             "host-memory",
+            "load-mode",
             "yes",
         ],
     },
@@ -304,6 +311,7 @@ pub const CMDS: &[Cmd] = &[
             "max-loaded",
             "context",
             "users",
+            "load-mode",
             "config",
             "chat-template",
             "chat-template-kwargs",
@@ -350,7 +358,7 @@ pub const CMDS: &[Cmd] = &[
         args: "MODEL[:LEVEL]",
         summary: "what a run would do on this computer, before anything is downloaded",
         detail: "The level, where the weights go, the context and the predicted tokens a second. --machine plans for another computer.",
-        flags: &["context", "users", "devices", "machine", "json"],
+        flags: &["context", "users", "devices", "machine", "load-mode", "json"],
     },
     Cmd {
         name: "doctor",

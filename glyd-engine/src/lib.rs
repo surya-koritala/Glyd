@@ -113,6 +113,7 @@ pub mod kvcal;
 #[cfg(feature = "dev")]
 pub mod kvshapes;
 pub mod levels;
+pub mod load_mode;
 #[cfg(feature = "dev")]
 pub mod logits;
 pub mod machine;
