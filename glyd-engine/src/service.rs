@@ -2293,6 +2293,18 @@ fn serve(
         admin,
         busy: Mutex::default(),
     });
+    // (the models the config file says are loaded at the start, one after another on a thread of their own: llama.cpp's `load-on-startup`; each is then a model
+    // like any other, unloaded when idle unless pinned)
+    let first = sv.clone();
+    std::thread::spawn(move || {
+        for name in first.models.file.on_startup() {
+            let local = (first.local)();
+            match first.models.spec(&name, &first.manifest, &local, &crate::config::ident).and_then(|sp| first.pool.acquire(&sp)) {
+                Ok(lease) => first.pool.release(lease),
+                Err((_, why)) => eprintln!("glyd service: load_on_startup {name}: {why}"),
+            }
+        }
+    });
     let accept = sv.clone();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
@@ -3716,6 +3728,26 @@ pub(crate) mod tests {
         assert_eq!(opts(&["--busy-timeout", "0"]), Ok((None, None)));
         assert!(opts(&["--max-queue", "0"]).unwrap_err().contains("1 or more"));
         p.shutdown();
+    }
+
+    /// llama.cpp's `load-on-startup`: a model whose section says `load_on_startup = true` is loaded when the service starts, before any request names it; the
+    /// others are not; a key of another kind is refused at the start.
+    #[test]
+    fn a_model_the_file_says_is_loaded_when_the_service_starts() {
+        let text = "[model.\"a/x\"]\nload_on_startup = true\n\n[model.\"a/y\"]\nload_on_startup = false\n";
+        let file = crate::config::File::parse(text, Path::new("/c/config.toml")).unwrap();
+        assert_eq!(file.on_startup(), ["a/x"]);
+        let bad = crate::config::File::parse("[model.\"a/x\"]\nload_on_startup = \"yes\"\n", Path::new("/c/config.toml")).unwrap_err();
+        assert!(bad.contains("load_on_startup: it holds true or false"), "{bad}");
+        let f = Fakes::new();
+        let (_addr, sv) = live_with(&f, None, None, true, Models { file, ..Models::default() });
+        let t = Instant::now();
+        while sv.pool.loaded().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(10), "nothing was loaded at the start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!((sv.pool.loaded(), f.starts.load(Ordering::SeqCst)), (vec!["a/x".to_string()], 1));
+        sv.pool.shutdown();
     }
 
     #[test]

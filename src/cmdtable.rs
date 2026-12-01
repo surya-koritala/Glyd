@@ -108,6 +108,11 @@ pub const MODEL_KEYS: &[ModelKey] = &[
         kind: Kind::Switch,
         text: "the service keeps the model once it is loaded: it is not unloaded when idle, nor to make room for another (glyd stop still unloads it)",
     },
+    ModelKey {
+        name: "load_on_startup",
+        kind: Kind::Switch,
+        text: "the service loads the model when it starts, not at the first request that names it (llama.cpp's preset key); with pin it stays",
+    },
 ];
 
 /// One command.

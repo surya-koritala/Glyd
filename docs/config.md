@@ -145,6 +145,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | :--- | :--- | :--- |
 | `level` | a string | The level the model is served at where its name gives none: penguin, kestrel, linnet, wren or hummingbird |
 | `pin` | true or false | The service keeps the model once it is loaded: it is not unloaded when idle, nor to make room for another (glyd stop still unloads it) |
+| `load_on_startup` | true or false | The service loads the model when it starts, not at the first request that names it (llama.cpp's preset key); with pin it stays |
 | `context` | an integer | The context window in tokens |
 | `users` | an integer | How many users the server holds at once |
 | `keep_alive` | a string (`"5m"`), or seconds | How long an idle model stays loaded: 90s, 5m, 2h, 0, never |

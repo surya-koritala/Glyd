@@ -54,6 +54,7 @@ level = "wren"            # a request for gemma4:12b is served at wren
 context = 16384
 keep_alive = "1h"         # this model's own, over the service's
 pin = true                # kept once loaded: not unloaded when idle, nor to make room (glyd stop still unloads it)
+load_on_startup = true    # loaded when the service starts, not at the first request (llama.cpp's preset key)
 chat_template_kwargs = { enable_thinking = false }
 ```
 
@@ -85,6 +86,10 @@ A pinned model is kept once it is loaded: it is never unloaded when idle, nor to
 instead), nor by a request's `keep_alive: 0`. `glyd stop` still unloads it. Pins come from the config file (`pin = true` in a model's section) and, while the
 service runs, from `glyd service pin MODEL` and `glyd service unpin MODEL`, which carry this account's secret as `glyd stop` does (`POST /v1/glyd/pin` with
 `{"model": NAME, "pin": true}`; a pin set so lasts until the service stops). An unpinned model goes by its keep-alive again.
+
+A model whose section says `load_on_startup = true` (llama.cpp's preset key) is loaded when the service starts, one after another in the file's order,
+before any request names it (`loading` and `ready` events as for any load; a load that fails is said on the service's standard error). It is then a model
+like the others: unloaded when idle by its keep-alive unless it is pinned too.
 
 `glyd ps` shows when each model unloads, `pinned`, or `never`; `/v1/glyd/service` has for each model `keep_alive_secs` (null: no end), `unload_in_secs`,
 `expires_at` and `pinned`.
