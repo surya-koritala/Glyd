@@ -167,8 +167,8 @@ client's `modelfile`; `files`, `adapters` and `quantize` are refused by name) an
 - It listens on 127.0.0.1 unless `--host` says otherwise. On its own address, a loopback `--host` too, it refuses a Host that is not a loopback or container name and an Origin that is not its own, as `glyd serve` does; CORS is off. Requests are bounded as `glyd serve`'s are (headers 64 KiB and 30 s, body 128 MB and 120 s).
 - It loads only models that are downloaded already (`glyd pull`, or a pull over HTTP where the operator turned that on: above): a request cannot make it fetch a model
   unless it carries the account's secret and the operator allowed pulls, and it takes no path.
-- The routes other servers' clients call outside `/v1` are behind the key too: `POST /invocations` (SageMaker's) and `POST /chat_tokenize` (TGI's) go to the model
-  the body's `model` names; `GET /health_generate` and `GET /tokenizer_info` are a model's own reads (`?model=NAME`, else a loaded model's, as below); `GET /load`
+- The routes other servers' clients call outside `/v1` are behind the key too: `POST /invocations` (SageMaker's), `POST /chat_tokenize` (TGI's), and SGLang's
+  `POST /parse_function_call` and `/separate_reasoning` go to the model the body's `model` names (a field of Glyd's for the last two: SGLang's bodies name none); `GET /health_generate` and `GET /tokenizer_info` are a model's own reads (`?model=NAME`, else a loaded model's, as below); `GET /load`
   is the service's own requests in flight (`{"server_load": N}`); `POST /abort_request` goes to every loaded model and answers how many requests they asked to end,
   and with no `rid` (every request) it is a request that manages the models: it carries the account's secret and comes from this computer's own address, as above,
   and the service sends it to each model with the secret's MAC for that model's port. `GET` or `POST /ping` is open, as `/health` is.

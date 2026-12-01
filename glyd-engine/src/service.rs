@@ -2003,7 +2003,12 @@ impl Server {
             }
             // (what Ollama's clients ask of the service itself: the models loaded, each with its own expiry)
             ("GET" | "HEAD", "/api/ps") => respond(&mut s, 200, "application/json", &self.pool.ollama_ps()),
-            ("POST", p) if p.starts_with("/v1/") || p.starts_with("/api/") || tokens || matches!(p, "/invocations" | "/chat_tokenize") => {
+            ("POST", p)
+                if p.starts_with("/v1/")
+                    || p.starts_with("/api/")
+                    || tokens
+                    || matches!(p, "/invocations" | "/chat_tokenize" | "/parse_function_call" | "/separate_reasoning") =>
+            {
                 // (a request for a model is in flight until its answer ends, and is not taken while the service drains)
                 crate::ops::request(p);
                 let Some(_inflight) = self.life.enter() else {

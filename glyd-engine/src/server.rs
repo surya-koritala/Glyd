@@ -2503,6 +2503,61 @@ fn tokenizer_info(sh: &Shared) -> String {
     json::to_compact(&obj(o))
 }
 
+/// SGLang's `POST /parse_function_call` (`calls`) and `POST /separate_reasoning`: `text`, a reply as the model would write it, read as the server reads the
+/// model's replies (its tokens through the family's reader, its row of the table of parsers, the split of its thinking). The model's own row and marks are what
+/// read it: the parser a request names (`tool_call_parser`, `reasoning_parser`) is not looked up. A call: `normal_text` (the text the calls leave) and `calls`,
+/// each with `tool_index` (its tool's place in `tools`, -1 for none), `name` and `parameters` (its arguments as JSON text). The thinking: `reasoning_text` and
+/// `text`, with the blocks where `return_blocks` asks (a text that closes its thinking before it opens one began inside it). Err: why the body is not one.
+fn read_text(sh: &Shared, body: &[u8], calls: bool) -> std::result::Result<String, String> {
+    use tools::obj;
+    let v =
+        std::str::from_utf8(body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_))).ok_or("the body is not a JSON object")?;
+    let text = v.get("text").and_then(Value::as_str).ok_or("`text`: the model's text to read")?;
+    let row = sh.chat.as_ref().map_or_else(Row::hermes, |c| c.row().clone());
+    let list: Vec<Value> = v.get("tools").and_then(Value::as_array).map(<[Value]>::to_vec).unwrap_or_default();
+    let (open, close) = row.split_marks();
+    let cfg = Cfg {
+        chat: !calls,
+        in_thinking: !calls && text.find(&close).is_some_and(|c| text.find(&open).is_none_or(|o| c < o)),
+        tools: calls.then(|| ToolsCfg { choice: ToolChoice::Auto, parallel: true, row: row.clone(), list: list.clone(), prefix: String::new(), stream: false }),
+        reader: crate::reader::ReaderKind::of(&row, ""),
+        marks: sh.chat.as_ref().map(|c| c.row().split_marks()),
+        by_id: reader_marks(sh),
+        ..Cfg::default()
+    };
+    let mut c = Choice::new(cfg);
+    for id in sh.tok.encode_with(text, false).map_err(|e| e.to_string())? {
+        c.token(&sh.tok, id).map_err(|e| e.to_string())?;
+    }
+    let (_, done) = c.end(&sh.tok, Finish::Stop).map_err(|e| e.to_string())?;
+    let normal = done.content.unwrap_or_default();
+    if calls {
+        let index = |name: &str| {
+            list.iter().position(|t| t.get("function").and_then(|f| f.get("name")).or_else(|| t.get("name")).and_then(Value::as_str) == Some(name))
+        };
+        let found: Vec<Value> = done
+            .calls
+            .iter()
+            .map(|k| {
+                let i = index(&k.name).map_or(Value::Number("-1".to_string()), |i| Value::from(i as u64));
+                obj(vec![("tool_index", i), ("name", Value::from(k.name.as_str())), ("parameters", Value::from(k.arguments.as_str()))])
+            })
+            .collect();
+        return Ok(json::to_compact(&obj(vec![("normal_text", Value::from(normal.as_str())), ("calls", Value::Array(found))])));
+    }
+    let mut o = vec![("reasoning_text", Value::from(c.reasoning.as_str())), ("text", Value::from(normal.as_str()))];
+    if v.get("return_blocks").and_then(Value::as_bool) == Some(true) {
+        let reasoning: Vec<Value> = [c.reasoning.as_str()].into_iter().filter(|r| !r.is_empty()).map(Value::from).collect();
+        let block = |kind: &str, t: &Value| obj(vec![("type", Value::from(kind)), ("text", t.clone())]);
+        let mut blocks: Vec<Value> = reasoning.iter().map(|r| block("reasoning", r)).collect();
+        blocks.push(block("text", &Value::from(normal.as_str())));
+        o.push(("reasoning_blocks", Value::Array(reasoning)));
+        o.push(("text_blocks", Value::Array(vec![Value::from(normal.as_str())])));
+        o.push(("blocks", Value::Array(blocks)));
+    }
+    Ok(json::to_compact(&obj(o)))
+}
+
 /// How long `GET /health_generate` waits for its token, or for the engine to show it is stepping (SGLang's 20 seconds).
 const HEALTH_GENERATE: Duration = Duration::from_secs(20);
 
@@ -2882,9 +2937,10 @@ const TOKEN_PATHS: [&str; 3] = ["/tokenize", "/detokenize", "/apply-template"];
 pub(crate) const INFO_PATHS: [&str; 7] = ["/v1/glyd/info", "/info", "/model_info", "/get_model_info", "/server_info", "/get_server_info", "/memory_status"];
 
 /// The routes outside `/v1` that other servers' clients call and Glyd answers in their shapes, each behind the key as its kin is: SageMaker's `/invocations` (a
-/// chat or a completion), vLLM's `/load` (the requests in flight, as `/metrics` says them) and `/tokenizer_info`, SGLang's `/health_generate` (a token run) and
-/// `/abort_request`, TGI's `/chat_tokenize`.
-pub(crate) const OTHER_GUARDED: [&str; 6] = ["/invocations", "/load", "/health_generate", "/tokenizer_info", "/chat_tokenize", "/abort_request"];
+/// chat or a completion), vLLM's `/load` (the requests in flight, as `/metrics` says them) and `/tokenizer_info`, SGLang's `/health_generate` (a token run),
+/// `/abort_request`, `/parse_function_call` and `/separate_reasoning` (the model's readers run on a text), TGI's `/chat_tokenize`.
+pub(crate) const OTHER_GUARDED: [&str; 8] =
+    ["/invocations", "/load", "/health_generate", "/tokenizer_info", "/chat_tokenize", "/abort_request", "/parse_function_call", "/separate_reasoning"];
 
 /// Whether the key guards `path` where the server has one: everything under `/v1` and `/api/`, the metrics, and the paths outside `/v1` that say what a prompt is or
 /// what the model is (`/props`, the description's other names), or that run it or end its requests (`OTHER_GUARDED`).
@@ -3073,6 +3129,12 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             }
         }
         ("POST", "/abort_request") => abort_request(&mut *s, &req, ctx),
+        // (SGLang's: the model's tool-call reader, or its split of the thinking, run on a text the client gives)
+        ("POST", "/parse_function_call" | "/separate_reasoning") => {
+            if let Err(mut s) = send_job(tx, Job::Http { s, req, chat: false, id }) {
+                respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
+            }
+        }
         (_, p) if p == "/ping" || (OTHER_GUARDED.contains(&p) && !counts(p)) => {
             respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
         }
@@ -3730,6 +3792,10 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
             Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
             Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
             Some("/health_generate") => health_generate(&sh, &tx, s, &req),
+            Some(p @ ("/parse_function_call" | "/separate_reasoning")) => match read_text(&sh, &req.body, p == "/parse_function_call") {
+                Ok(b) => respond_with(s, 200, "application/json", &req.cors, b.as_bytes()),
+                Err(why) => respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
+            },
             _ => handle_completion(&sh, &tx, s, &req, chat, id),
         }),
         Job::Messages { s, req, count, id } => spawn_handler(s, move |s| anthropic::handle(&sh, &tx, s, &req, count, id)),
@@ -5613,6 +5679,55 @@ pub(crate) mod tests {
 
     const WEATHER: &str = r#"{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}"#;
 
+    /// SGLang's /parse_function_call and /separate_reasoning: a text read as a reply of the model's is (its tokens, its row, its marks): the calls with their
+    /// tools' places and the text they leave; the thinking and the answer, a text that closes its thinking having begun inside it.
+    #[test]
+    fn a_text_is_read_for_its_calls_and_its_thinking_as_a_reply_is() {
+        let call = r#"Sure<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#;
+        let (think, closed) = ("<think>sunny</think>Hot", "sunny</think>Hot");
+        // (the toy tokenizer's words: the pieces its pre-tokenizer cuts the texts into, runs of word characters and runs of the rest)
+        let mut words: Vec<String> = Vec::new();
+        for t in [call, think, closed] {
+            let mut cur = String::new();
+            for ch in t.chars() {
+                if !cur.is_empty() && (ch.is_alphanumeric() || ch == '_') != cur.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    words.push(std::mem::take(&mut cur));
+                }
+                cur.push(ch);
+            }
+            words.push(cur);
+        }
+        words.sort();
+        words.dedup();
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        let shared = Shared {
+            tok: crate::tok::tests::toy(&refs),
+            chat: Some(Chat::from_template(&qwen3_template()).unwrap()),
+            name: "m".into(),
+            defaults: Params::default(),
+            window: 4096,
+            vocab: 2048,
+            operator: Operator::default(),
+            refused: &[],
+            rt: crate::runtime::context::Context::new(),
+        };
+        let read = |b: &str, calls: bool| json::parse(&read_text(&shared, b.as_bytes(), calls).unwrap()).unwrap();
+        let v = read(&format!("{{\"text\":{},\"tool_call_parser\":\"qwen25\",\"tools\":[{WEATHER}]}}", jstr(call)), true);
+        assert_eq!(
+            (at(&v, &["normal_text"]).as_str(), f64_of(at(&v, &["calls", "0", "tool_index"])), at(&v, &["calls", "0", "name"]).as_str()),
+            (Some("Sure"), 0.0, Some("get_weather"))
+        );
+        assert_eq!(json::parse(at(&v, &["calls", "0", "parameters"]).as_str().unwrap()).unwrap(), json::parse(r#"{"city":"Paris"}"#).unwrap());
+        // (a call to a tool the request does not list: -1, as SGLang has it)
+        assert_eq!(f64_of(at(&read(&format!("{{\"text\":{}}}", jstr(call)), true), &["calls", "0", "tool_index"])), -1.0);
+        for t in [think, closed] {
+            let v = read(&format!("{{\"text\":{},\"reasoning_parser\":\"qwen3\",\"return_blocks\":true}}", jstr(t)), false);
+            assert_eq!((at(&v, &["reasoning_text"]).as_str(), at(&v, &["text"]).as_str()), (Some("sunny"), Some("Hot")), "{t}");
+            assert_eq!((at(&v, &["blocks", "0", "type"]).as_str(), at(&v, &["blocks", "1", "text"]).as_str()), (Some("reasoning"), Some("Hot")));
+        }
+        assert!(read_text(&shared, b"{\"tools\":[]}", true).unwrap_err().contains("`text`"));
+    }
+
     /// A reply held to a grammar begins at once: the prompt closes the thinking and puts no `{` or call opening of its own (the grammar writes it).
     #[test]
     fn the_prompt_of_a_request_held_to_a_grammar() {
@@ -7395,6 +7510,12 @@ pub(crate) mod tests {
         assert!(st == 501 && b.contains("embeddings"), "{st} {b}");
         assert_eq!(post("/invocations", "{}", true).0, 400);
         assert_eq!(ask(addr, "GET", "/invocations", &[("Host", "x"), key]).0, 405);
+        // SGLang's readers of a text: behind the key, and a body with no text is 400
+        for p in ["/parse_function_call", "/separate_reasoning"] {
+            assert_eq!(post(p, r#"{"text":"hi"}"#, false).0, 401, "{p}");
+            assert_eq!(post(p, "{}", true).0, 400, "{p}");
+            assert_eq!(post(p, r#"{"text":"hi"}"#, true).0, 200, "{p}");
+        }
         // /chat_tokenize: the chat as the template wrote it, and each token with the text it stands for
         assert_eq!(post("/chat_tokenize", r#"{"prompt":"hi"}"#, true).0, 400);
         let (st, b) = post("/chat_tokenize", chat, true);
