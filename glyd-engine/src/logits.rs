@@ -2312,6 +2312,23 @@ pub fn dory_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/dory_tiny_manifest.json"), out, 0x2026_1201_0000_0d01, true, "Dory model")
 }
 
+/// LongCat-Flash's small model (two layers 256 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; each layer two latent attentions
+/// of 2 heads (64 + 64, values of 64) over a query latent of 64 and a key-value latent of 128, scaled after their norms by 2 and sqrt(2) (the release's query
+/// factor, and a factor that is no power of two as its key-value one is), turning interleaved pairs at the release's base; two gated SiLU MLPs of 512;
+/// then 8 gated SiLU experts of 128 and 4 identity experts on the first MLP's normed input, 3 a token by the softmax of the router's fp32 logits plus a
+/// choice bias, unnormalized, times 6, added after the second MLP): the family's case, no release's, its tensors at the release's names and types.
+pub fn longcat_random(out: &Path) -> Result<()> {
+    longcat_draw(out, LONGCAT_SEED)
+}
+
+/// The seed of `longcat_random`'s draw.
+pub const LONGCAT_SEED: u64 = 0x2026_1201_0000_0c47;
+
+/// `longcat_random` drawn from `seed` (not 0).
+pub fn longcat_draw(out: &Path, seed: u64) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/longcat_tiny_manifest.json"), out, seed, true, "LongCat-Flash model")
+}
+
 /// Kolibri-1's small model (four layers 512 wide, a vocabulary of 4096, a head of its own; 4 query and 2 key-value heads of 128, the queries and keys normed
 /// with a weight, each part between two norms: the first and third layers windowed to 8 positions with the plain rotary, the second and fourth over the
 /// whole context with no positions; every layer's feed-forward 8 experts of 128 chosen by the router's logits plus a choice bias, the best 2 weighed by
@@ -3189,8 +3206,11 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             continue;
         }
         let cols = *shape.last().unwrap_or(&1) as usize;
+        // (a layer's norms an index each, LongCat-Flash's `input_layernorm.0.weight`, are norms too)
+        let indexed_norm = ["_layernorm.0.weight", "_layernorm.1.weight"].iter().any(|k| name.ends_with(k));
         let vals: Vec<f32> = if name.ends_with("norm.weight")
             || name.ends_with("layernorm.weight")
+            || indexed_norm
             || ["hc_norm", "norm_key", "norm_query", "norm_conv", "pre_fc_norm", "lookup_per_head_norms"].iter().any(|k| name.contains(k))
         {
             let plus = norm_plus.unwrap_or(if name.contains(".linear_attn.norm.") || name.contains(".linear_attn.o_norm.") || dense_norms { 1.0 } else { 0.0 });
@@ -3233,6 +3253,10 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name.ends_with(".value_res_lambda") {
             // (a value residual's number a layer, Ricursive's: about 0, where the class begins it, its sigmoid from a quarter to three quarters)
             (0..n).map(|_| gauss(&mut u01) as f32).collect()
+        } else if name.ends_with(".router.e_score_correction_bias") {
+            // (a choice bias beside the softmax of a router's logits, LongCat-Flash's: a tenth of the scores' size, about 1 / the experts scored, so that
+            // the scores still choose and the bias changes some choices)
+            (0..n).map(|_| (gauss(&mut u01) * 0.01) as f32).collect()
         } else if name.ends_with(".expert_bias") || name.ends_with("e_score_correction_bias") {
             // (a router's choice bias an expert: beside sigmoid scores, a tenth of their range: small enough that the scores still choose and large enough
             // to change some choices)
@@ -3287,7 +3311,8 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         // other manifests' fp32 tensors are drawn as bf16, as they always were: their models' fixtures are of those bytes)
         let hunyuan_f32 =
             name.contains(".hc_pre.") || name.starts_with("model.hc_head.") || name.ends_with(".learnable_sink_param") || name.contains(".compressed_indexer.");
-        if e[1] == "F32" && (name.ends_with("e_score_correction_bias") || hunyuan_f32) {
+        // (and LongCat-Flash's router, fp32 as its release holds it)
+        if e[1] == "F32" && (name.ends_with("e_score_correction_bias") || hunyuan_f32 || name.ends_with(".router.classifier.weight")) {
             tensors.push((name, "F32", shape, vals.iter().flat_map(|&x| x.to_le_bytes()).collect()));
             continue;
         }
@@ -3795,6 +3820,17 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 4 experts of 16 and its indexers 8 tokens: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "longcat",
+            family: "LongCat-Flash (two latent attentions and two MLPs a layer, their latents scaled after their norms; experts on the first MLP's normed input added last, among them experts that are the identity)",
+            weights: Weights::Random(longcat_random),
+            engine: glm_dsa_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 3 experts of 12 by a softmax: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -6411,6 +6447,24 @@ mod tests {
         assert!(worst <= 1e-5, "a noise floor of KL {worst:.2e}, past a tenth of the bound");
     }
 
+    /// LongCat-Flash's layout (the longcat case): its noise floor as `ling_noise_floor` measures Ling's (the rounding points its description gives, the
+    /// RMS norms' `Twice`, against every one in fp32, on the same experts, the identity ones among them), on the case's model and two of other seeds,
+    /// each at most a tenth of the lossless bound. Its description rounds every norm, so `every_case_held_to_a_reference_is_well_conditioned`'s floor of
+    /// it is 0 and says nothing of its draw: this one does. cargo test --profile ci -- --ignored longcat_noise_floor.
+    #[cfg(feature = "dev")]
+    #[test]
+    #[ignore]
+    fn longcat_noise_floor() {
+        let mut worst = 0f64;
+        for k in 0..3u64 {
+            let dir = std::env::temp_dir().join(format!("glyd-longcatfloor-{k}-{}", std::process::id()));
+            longcat_draw(&dir, LONGCAT_SEED ^ (k << 32)).unwrap();
+            worst = worst.max(rounded_against_f32(&dir, &format!("longcat seed {k}")));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(worst <= 1e-5, "a noise floor of KL {worst:.2e}, past a tenth of the bound");
+    }
+
     /// The CPU reference of the model in `dir` with its description's rounding points against itself with every one in fp32 (`ModelDesc::f32_arithmetic`),
     /// the f32 run taking the rounded run's experts and indexer picks, on the standard tokens (each sequence a token at a time from a fresh model): the KL
     /// mean over the rows, printed with its max (as `what`).
@@ -7577,7 +7631,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
-        "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" => crate::dynamic::glm::load_plain(dir, o)?,
+        "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" => crate::dynamic::glm::load_plain(dir, o)?,
         "alice" => crate::dynamic::alice::load(dir, o)?,
         "hunyuan" => crate::dynamic::hunyuan::load(dir, o)?,
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
@@ -7682,6 +7736,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "mistral-released" => mistral_released_random(dir),
         "alice" => alice_random(dir),
         "axk2" => axk2_random(dir),
+        "longcat" => longcat_random(dir),
         "beam" => beam_random(dir),
         "nanbeige" => nanbeige_random(dir),
         "dory" => dory_random(dir),
