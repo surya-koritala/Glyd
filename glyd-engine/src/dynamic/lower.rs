@@ -2371,6 +2371,45 @@ pub(crate) fn kda_bound(decay: crate::runtime::kinds::Decay) -> Result<f32> {
 /// The latent attention model's name in its refusals.
 pub(crate) const LATENT: &str = "a latent attention model";
 
+/// The slot a block's normed input is kept in where a later block of its layer reads it (`kinds::Moe::input_of`, LongCat-Flash's shortcut experts on the
+/// normed input of the layer's first MLP): its norm writes it there, it and the experts read it there (`MoeOp::router_input`). No operation of the latent
+/// attention, of an MLP or of plain experts writes it.
+pub const SHORTCUT: Slot = Slot::Proj;
+
+/// The blocks a layer of the latent attention on plain residuals is (`latent_moe`), and where a layer's experts read an earlier block's normed input, that
+/// block's place in the layer: two (a mixer, then a feed-forward) and None; or LongCat-Flash's runs of such pairs closed by experts on the normed input of
+/// one of the layer's feed-forward blocks (`Moe::input_of`), its output added after the last pair (five blocks: two pairs, then the experts on the first
+/// MLP's input; Some(1)). Every layer alike, the closing experts' norm the identity and their rule the plain add; anything else is refused in words.
+pub fn latent_layer(d: &Described) -> Result<(usize, Option<usize>)> {
+    use crate::runtime::kinds::{NormKind, Residual};
+    let m = &d.desc;
+    let reads = |b: &crate::runtime::kinds::Block| match &b.body {
+        Body::Ffn(Ffn::Moe(e)) => e.input_of,
+        _ => None,
+    };
+    let Some(first) = m.blocks.iter().position(|b| reads(b).is_some()) else { return Ok((2, None)) };
+    let per = first + 1;
+    let src = reads(&m.blocks[first]).unwrap_or(usize::MAX);
+    let bad = || {
+        err(format!("{LATENT}: experts on block {src}'s normed input at block {first}, where a layer is pairs of a mixer and a feed-forward closed by them"))
+    };
+    if per < 3 || per % 2 == 0 || src >= first || src % 2 == 0 || m.blocks.len() % per != 0 {
+        return bad();
+    }
+    for (b, blk) in m.blocks.iter().enumerate() {
+        let (l, at) = (b / per, b % per);
+        let want = (at == per - 1).then_some(l * per + src);
+        let closing = at != per - 1 || (blk.norm_in.kind == NormKind::Identity && blk.residual == Residual::Add && blk.norm_out.is_none());
+        if reads(blk) != want || !closing {
+            return err(format!(
+                "{LATENT}: block {b} reads {:?}'s normed input, where each layer of {per} blocks closes with experts on its block {src}'s, their norm the identity",
+                reads(blk)
+            ));
+        }
+    }
+    Ok((per, Some(src)))
+}
+
 /// The words for a split that puts a layer in another stage than the layer whose indexer's picks it takes: the loader's refusal of it, and the plan's (a stage begins only at a
 /// layer whose indexer is its own, `plan::sizing::stage_starts`).
 pub(crate) fn split_apart_picks(l: usize) -> String {
@@ -2409,6 +2448,12 @@ pub(crate) fn split_apart_latents(l: usize, j: usize) -> String {
 /// queries read and their scale by position; the attention's queries' scale by position is the layer's last two small tensors; the head is soft-capped
 /// (`ModelDesc::softcap`, each of the cap's operations rounded).
 ///
+/// LongCat-Flash's layers are this lowering's too (`latent_layer`): a layer is two pairs of a latent attention and a gated MLP, then experts on the first
+/// MLP's normed input. That MLP's norm writes `SHORTCUT`, which the MLP and the experts read (`MoeOp::router_input`), and the experts' output is added
+/// after the second MLP's, each add rounded; their router's fp32 logits choose among the routed experts and the identity ones (`moe::Router::zero`). Its
+/// latents' scales after their norms are the norms' weights times them, made at load (`SmallForm::Scaled`): exact where each weight times its factor is
+/// a bf16 value (a power of two: the release's query latent's 2), else that product rounded to bf16 once (the release's key-value latent's sqrt(12)).
+///
 /// Its loader reads the stored formats the description names (`ModelDesc::stored`): an FP8 matrix with fp32 scales a block of 128 under the name the
 /// description gives them (Mistral Large's `X.qscale_weight` as GLM-5.3's `X.weight_scale_inv`) is held as released at penguin, a small tensor's E4M3
 /// values with their scales where its operation takes them so (the indexer's query product), and dequantised to bf16 at a block level.
@@ -2421,13 +2466,18 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     let m = &d.desc;
     let h = m.hidden;
     let what = LATENT;
-    if m.blocks.len() % 2 != 0 || m.embed.streams != 1 || m.embed.scale != 1.0 || m.embed.norm.is_some() {
+    // (a layer's blocks: a mixer and a feed-forward; or LongCat-Flash's pairs of them closed by experts on a feed-forward's normed input, which that
+    // block's norm leaves in `SHORTCUT`)
+    let (per, src) = latent_layer(d)?;
+    if m.blocks.len() % per != 0 || m.embed.streams != 1 || m.embed.scale != 1.0 || m.embed.norm.is_some() {
         return err(format!(
             "{what}: {} blocks over {} streams, where each layer is a mixer block (a latent attention or the Kimi delta attention) and a feed-forward block on one",
             m.blocks.len(),
             m.embed.streams
         ));
     }
+    // (the blocks of experts that close a layer on an earlier block's normed input: no norm of their own)
+    let closing = |b: &crate::runtime::kinds::Block| matches!(&b.body, Body::Ffn(Ffn::Moe(e)) if e.input_of.is_some());
     // (the executor's head: the product's bf16 output; with a soft cap, the cap's three operations each rounded after it, as Gemma 4's head's)
     let head_rounds = if m.head.softcap.is_some() { Rounding::Twice } else { Rounding::Once };
     if m.head.rounding != head_rounds || m.head.scale != 1.0 || m.head.collapse != Collapse::None {
@@ -2437,7 +2487,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         ));
     }
     // (a block's norm may be gated, `NormKind::GatedRms`: the RMS norm's operation, then its gate's, `Op::NormGate`; the final norm is not)
-    let norms = m.blocks.iter().map(|b| &b.norm_in).chain([&m.final_norm]);
+    let norms = m.blocks.iter().filter(|b| !closing(b)).map(|b| &b.norm_in).chain([&m.final_norm]);
     let rms = |n: &crate::runtime::kinds::Norm| matches!(n.kind, NormKind::Rms | NormKind::GatedRms);
     if let Some(n) = norms.clone().find(|n| !rms(n) || n.weight != NormWeight::Plain || n.rounding != Rounding::Twice) {
         return err(format!("{what}: a norm of {n:?}, where the executor's plain residual norms are RMS norms with a weight, rounded as transformers' bf16"));
@@ -2449,7 +2499,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     if norms.clone().any(|n| n.eps != eps) {
         return err(format!("{what}: norms of more than one epsilon"));
     }
-    let layers = m.blocks.len() / 2;
+    let (layers, pairs) = (m.blocks.len() / per, per / 2);
     let one = |roles: &[(String, Source)], r: &str| match role(roles, r) {
         Some(Source::Tensor(n)) => Ok(n.clone()),
         x => err(format!("{what}: the role {r} is {x:?}, where one tensor is")),
@@ -2482,13 +2532,19 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             (a, b) => err(format!("{what}: layer {l}'s gated norm's products of {a:?} and {b:?}, where they are [rank, {h}] and [{h}, rank]")),
         }
     };
-    for l in 0..layers {
-        let (ab, fb) = (&m.blocks[2 * l], &m.blocks[2 * l + 1]);
+    // (each layer's pairs of a mixer and a feed-forward, one after another, then the experts that close it where it has them: its operations once its last
+    // pair's are in)
+    let mut ops = Vec::new();
+    for (l, s) in (0..layers).flat_map(|l| (0..pairs).map(move |s| (l, s))) {
+        let (ia, i_f) = (per * l + 2 * s, per * l + 2 * s + 1);
+        let (ab, fb) = (&m.blocks[ia], &m.blocks[i_f]);
         if ab.residual != Residual::Add || fb.residual != Residual::Add || ab.norm_out.is_some() || fb.norm_out.is_some() {
             return err(format!("{what}: layer {l}'s residuals are {:?} and {:?}, where the executor's are the plain add", ab.residual, fb.residual));
         }
         let mine = (st.layers.0..st.layers.1).contains(&l);
-        let (a, f) = (&d.blocks[2 * l], &d.blocks[2 * l + 1]);
+        let (a, f) = (&d.blocks[ia], &d.blocks[i_f]);
+        // (the feed-forward whose normed input the experts closing the layer read: its norm writes it into `SHORTCUT`, which it reads)
+        let into = if src == Some(2 * s + 1) { SHORTCUT } else { Slot::H };
         let m0 = n_mats;
         // (the layer's mixer: the latent attention's operation, or the delta attention's heads and its decay's bound)
         let (latent, delta) = match &ab.body {
@@ -2516,6 +2572,10 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                 let (input, q_b, o) = match (x.q_lora, x.kv_from) {
                     (Some(_), None) => (MlaIn::Apart { q_a: m0, kv_a: m0 + 2 }, m0 + 1, m0 + 3),
                     (None, None) => (MlaIn::Direct { kv_a: m0 + 1 }, m0, m0 + 2),
+                    // (another layer's latents in layers of more than one pair: not taken, the latents made a layer being one pair's)
+                    (_, Some(j)) if per != 2 => {
+                        return err(format!("{what}: layer {l} attends to block {j}'s latents, in layers of {per} blocks: a layer of one mixer makes them"))
+                    }
                     (_, Some(j)) => {
                         let from = match made.get(j / 2).copied().flatten().filter(|_| j % 2 == 0 && j / 2 < l) {
                             Some((ring, kr, rd)) if (kr, rd) == (x.kv_lora, x.rope_dim) => ring,
@@ -2618,8 +2678,15 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         };
         let (gate_a, gate_f) = (gate_of(l, a, &ab.norm_in)?, gate_of(l, f, &fb.norm_in)?);
         gate_rank = gate_rank.max(gate_a.as_ref().map_or(0, |g| g.2)).max(gate_f.as_ref().map_or(0, |g| g.2));
+        // (a gated norm's gate is of H: the normed input kept for the experts closing the layer is a plain norm's)
+        if into != Slot::H && gate_f.is_some() {
+            return err(format!("{what}: layer {l}'s feed-forward whose normed input later experts read has a gated norm"));
+        }
         if !mine {
-            ops_all.push(Vec::new());
+            // (another stage's layer: no operation of this stage's)
+            if s + 1 == pairs {
+                ops_all.push(Vec::new());
+            }
             continue;
         }
         small.extend([one(a, "norm_in")?, one(f, "norm_in")?]);
@@ -2634,15 +2701,31 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                     // (q's product of the latent: with the gate's rows a head after its queries', and of the normed and the raw latent side by side,
                     // where the kind says so: A.X-K2's)
                     mats.extend([it(vec![one(a, "q_a")?], q_rank, h), it(vec![one(a, "q_b")?], x.heads * op.q_head(), op.q_in())]);
+                    // (the normed latents scaled, LongCat-Flash's (`Mla::lora_scales`): the norm's weight times the factor, made at load
+                    // (`SmallForm::Scaled`), the norm and the products after it being linear in it; not beside the raw latent, which no norm scales)
+                    if let Some((fq, _)) = x.lora_scales {
+                        if x.q_raw {
+                            return err(format!(
+                                "{what}: layer {l}'s query latent scaled by {fq} beside the raw one, which its queries' product reads unscaled"
+                            ));
+                        }
+                        forms.push((small.len(), super::SmallForm::Scaled(fq)));
+                    }
                     small.push(one(a, "q_a_norm")?);
                 }
+                None if x.lora_scales.is_some() => return err(format!("{what}: layer {l}'s latents scaled, with no query latent")),
                 None => mats.push(it(vec![one(a, "q")?], qw, h)),
             }
             // (its own key-value latent's product and norm; none where its latents are another layer's)
             if !op.borrowed() {
                 mats.push(it(vec![one(a, "kv_a")?], x.kv_lora + x.rope_dim, h));
+                if let Some((_, fkv)) = x.lora_scales {
+                    forms.push((small.len(), super::SmallForm::Scaled(fkv)));
+                }
                 small.push(one(a, "kv_a_norm")?);
                 made[l] = Some((op.ring, x.kv_lora, x.rope_dim));
+            } else if x.lora_scales.is_some() {
+                return err(format!("{what}: layer {l}'s latents scaled, where they are another layer's"));
             }
             mats.push(it(vec![one(a, "o")?], h, x.heads * x.v_dim));
             small.push(one(a, "kv_b")?);
@@ -2710,7 +2793,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                 Op::Linear { w: m0 + 1, x: Slot::Att, y: Slot::O, name: "linear attention: o product" },
             ]);
         }
-        let rounded = |w: usize| Op::RmsNorm { x: Slot::X, w, y: Slot::H, weight: NormW::Rounded, eps };
+        let rounded_to = |w: usize, y: Slot| Op::RmsNorm { x: Slot::X, w, y, weight: NormW::Rounded, eps };
+        let rounded = |w: usize| rounded_to(w, Slot::H);
         // (a gated norm's gate on H, after its norm: its two products small tensors, named after the mixer's, the attention block's then the
         // feed-forward's)
         let mut gate = |g: Option<(String, String, usize)>| -> Option<Op> {
@@ -2720,8 +2804,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             Some(Op::NormGate { x: Slot::H, down: n_small - 2, up: n_small - 1, rank })
         };
         let (gate_a, gate_f) = (gate(gate_a), gate(gate_f));
-        let mut ops = Vec::new();
-        if l == st.layers.0 && st.first {
+        if l == st.layers.0 && st.first && s == 0 {
             // (the model's first norm: the description's first operation; where it is gated, the layer's own first operation with its gate after it, so
             // that the layer's residual run makes the block's input from the residual whichever residual it is given: a run of the gate alone would
             // gate whatever H held, which a check that hands the layer a residual of its own reads as another input)
@@ -2734,21 +2817,34 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         }
         ops.extend(gate_a);
         ops.extend(mixer);
-        ops.extend([Op::Add { x: Slot::O }, rounded(s0 + 1)]);
+        // (the feed-forward's normed input into H, or into `SHORTCUT` where the experts closing the layer read it too: it reads it there)
+        ops.extend([Op::Add { x: Slot::O }, rounded_to(s0 + 1, into)]);
         ops.extend(gate_f);
         if let Some(act) = mlp_act {
             mats.extend([it(vec![one(f, "gate")?, one(f, "up")?], 2 * inter, h), it(vec![one(f, "down")?], h, inter)]);
             ops.extend([
-                Op::Linear { w: n_mats, x: Slot::H, y: Slot::Gu, name: "MLP: gate and up product" },
+                Op::Linear { w: n_mats, x: into, y: Slot::Gu, name: "MLP: gate and up product" },
                 Op::GatedAct { inter, act },
                 Op::Linear { w: n_mats + 1, x: Slot::M, y: Slot::D, name: "MLP: down product" },
             ]);
             n_mats += 2;
         } else {
-            ops.push(Op::Moe(MoeOp { y: Slot::D, ..MoeOp::of(n_moe) }));
+            ops.push(Op::Moe(MoeOp { x: into, y: Slot::D, ..MoeOp::of(n_moe) }));
             n_moe += 1;
         }
-        ops_all.push(ops);
+        if s + 1 < pairs {
+            continue;
+        }
+        // (LongCat-Flash's: the experts closing the layer, on the normed input `SHORTCUT` holds, their output added after the last pair's (the next layer's
+        // first add, or the last's): (x + mlp) + experts, each add rounded)
+        if let Some(j) = src {
+            let b = per * l + per - 1;
+            let Body::Ffn(Ffn::Moe(e)) = &m.blocks[b].body else { return err(format!("{what}: block {b}, which closes layer {l}, is no block of experts")) };
+            super::experts::cfg_shared(e, h, 0).map_err(|x| x.context(format!("{what}: layer {l}'s experts on block {}'s normed input", per * l + j)))?;
+            ops.extend([Op::Add { x: Slot::D }, Op::Moe(MoeOp { x: SHORTCUT, y: Slot::D, ..MoeOp::of(n_moe) })]);
+            n_moe += 1;
+        }
+        ops_all.push(std::mem::take(&mut ops));
     }
     if st.last {
         // (the last layer's add, then the final norm into H, which the head reads)
@@ -2780,6 +2876,10 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     if gate_rank > 0 {
         (widths[Slot::Mid as usize], widths[Slot::Hq as usize]) = (gate_rank, h);
     }
+    // (the normed input the experts closing a layer read: the model's width)
+    if src.is_some() {
+        widths[SHORTCUT as usize] = h;
+    }
     // (the delta attention's slots, where a layer of the stage or another has it: q, k and v and their convolution's output, the decay's and the output gate's
     // products, beta's a head, the rule's output and its gated norm)
     if qd > 0 {
@@ -2791,7 +2891,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         // (GLM-5.3's layout: every layer a latent attention whose queries have a latent of their own, its norms plain)
         family: if qd > 0 {
             "a delta and latent attention model"
-        } else if one_product || gate_rank > 0 {
+        } else if one_product || gate_rank > 0 || src.is_some() {
             LATENT
         } else {
             "GLM-5.3"
@@ -5728,6 +5828,99 @@ mod tests {
             assert_eq!(c.router.flags(), 128 | 1 | 2 | (2 << 8) | (1 << 16), "{ix:?}");
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::GlmDsa));
+    }
+
+    /// LongCat-Flash's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the
+    /// lowering of the latent attention on plain residuals names every one of them, a layer its five blocks (`latent_layer`). Each layer: the first
+    /// attention; its MLP's norm into `SHORTCUT`, which the MLP reads; the second attention and MLP on H; the second MLP's add, then the experts on
+    /// `SHORTCUT`, their output the next layer's first add (the last's before the final norm). The latents' norms' weights are scaled at load by 2 (the
+    /// query latent's) and sqrt(2) (the key-value one's), each its own form. The experts' router scores the 8 routed experts and the 4 identity ones by its
+    /// fp32 logits' softmax, a choice bias, no renorm, times 6. A stage of the second layer begins with the first layer's experts' add. Layers whose
+    /// experts read another block's normed input, or a block's that is no feed-forward, are refused.
+    #[test]
+    fn the_random_longcat_lowers_with_its_shortcut_and_identity_experts() {
+        use crate::runtime::kinds::{Body, Ffn};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/longcat_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        assert_eq!(latent_layer(&kinds).unwrap(), (5, Some(1)));
+        let d = latent_moe(&kinds, vec![2], 4096, &super::super::Stage::whole(2)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let blocks: Vec<_> = super::super::experts::of_layers(&kinds, (0, 2), 5).collect();
+        assert_eq!(blocks.iter().map(|b| (b.0.layer, b.0.moe)).collect::<Vec<_>>(), [(0, 0), (1, 1)]);
+        let experts: std::collections::BTreeSet<String> = blocks.iter().flat_map(|(_, _, roles)| roles.iter().flat_map(|(_, s)| s.names())).collect();
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().chain(experts).collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.states.is_empty(), d.lm == d.embed + 1, d.family, d.softcap), (2, true, true, LATENT, 0.0));
+        assert_eq!((d.width(SHORTCUT), d.width(Slot::H), d.width(Slot::Gu), d.ropes.len(), d.rings.len()), (256, 256, 1024, 1, 4));
+        assert!(matches!(d.first, Op::RmsNorm { x: Slot::X, y: Slot::H, .. }));
+        // (the operations of a layer, by kind and the slots they read and write)
+        let shape = |o: &Op| -> String {
+            match o {
+                Op::Add { x } => format!("add {x:?}"),
+                Op::RmsNorm { x, y, .. } => format!("norm {x:?} {y:?}"),
+                Op::Mla(_) => "mla".into(),
+                Op::Linear { x, y, .. } => format!("linear {x:?} {y:?}"),
+                Op::GatedAct { .. } => "act".into(),
+                Op::Moe(m) => format!("moe {} {:?} {:?} {:?}", m.block, m.x, m.y, m.router_input()),
+                o => format!("{o:?}"),
+            }
+        };
+        for (l, ops) in d.layers.iter().enumerate() {
+            let mut want: Vec<String> = if l == 0 { Vec::new() } else { vec!["add D".into(), "norm X H".into()] };
+            want.extend(["mla", "add O", "norm X Proj", "linear Proj Gu", "act", "linear M D"].map(String::from));
+            want.extend(["add D", "norm X H", "mla", "add O", "norm X H", "linear H Gu", "act", "linear M D"].map(String::from));
+            want.extend(["add D".to_string(), format!("moe {l} Proj D Proj")]);
+            if l == 1 {
+                want.extend(["add D", "norm X H"].map(String::from));
+            }
+            assert_eq!(ops.iter().map(shape).collect::<Vec<_>>(), want, "layer {l}");
+        }
+        // (each latent's norm scaled by its factor at load: the query latent's by 2, the key-value latent's by sqrt(2))
+        for (l, ops) in d.layers.iter().enumerate() {
+            for a in ops.iter().filter_map(|o| if let Op::Mla(a) = o { Some(a) } else { None }) {
+                let form = |i: usize| d.forms.iter().find(|f| f.0 == i).map(|f| f.1);
+                assert!(d.small[a.q_norm].ends_with("q_a_layernorm.weight") && d.small[a.kv_norm].ends_with("kv_a_layernorm.weight"), "layer {l}");
+                assert_eq!((form(a.q_norm), form(a.kv_norm)), (Some(super::super::SmallForm::Scaled(2.0)), Some(super::super::SmallForm::Scaled(2f32.sqrt()))));
+                assert_eq!(form(a.kv_b), None, "layer {l}");
+            }
+        }
+        assert_eq!(d.forms.len(), 8);
+        for (ix, m, _) in &blocks {
+            let c = super::super::experts::cfg(m, 256, 128).unwrap_or_else(|e| panic!("{ix:?}: {}", e.msg));
+            let r = c.router;
+            assert_eq!(
+                (c.experts, r.zero, r.top_k, r.renorm, r.scoring, r.bf16_logits, r.scale, r.groups, m.router.bias),
+                (8, 4, 3, false, crate::moe::Scoring::Softmax, false, 6.0, None, true),
+                "{ix:?}"
+            );
+            assert_eq!((r.scored(c.experts), r.flags()), (12, 0), "{ix:?}");
+        }
+        // (a stage of the second layer: its first operation the first layer's experts' add)
+        let tail = latent_moe(&kinds, vec![2], 4096, &super::super::Stage { layers: (1, 2), first: false, last: true }).unwrap();
+        assert!(tail.layers[0].is_empty() && matches!(tail.layers[1][..2], [Op::Add { x: Slot::D }, Op::RmsNorm { x: Slot::X, y: Slot::H, .. }]));
+        assert!(matches!(tail.layers[1].iter().find(|o| matches!(o, Op::Moe(_))), Some(Op::Moe(m)) if m.block == 0 && m.x == SHORTCUT));
+        // (experts on the second MLP's normed input lower too; on an attention's, refused)
+        let read = |b: usize, j: usize| {
+            let mut k = kinds.clone();
+            for l in 0..2 {
+                if let Body::Ffn(Ffn::Moe(m)) = &mut k.desc.blocks[5 * l + b].body {
+                    m.input_of = Some(5 * l + j);
+                }
+            }
+            latent_moe(&k, vec![2], 4096, &super::super::Stage::whole(2)).map(|_| ())
+        };
+        assert!(read(4, 1).is_ok() && read(4, 3).is_ok());
+        assert!(read(4, 0).unwrap_err().msg.contains("closed by them"));
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::LongCat));
     }
 
     /// MiniMax's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense lowering

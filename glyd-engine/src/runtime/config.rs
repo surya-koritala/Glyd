@@ -28,8 +28,17 @@ pub struct Quant {
     pub expert_dtype: Option<String>,
 }
 
-/// The keys the families share, typed: the text model's, else the top level's (and `quantization_config` the top level's first, where releases put it).
-/// A key of another type than its field's is an error that names it.
+/// Shared keys a family gives under a name of its own, each read as the shared one where the config does not give that (`Shared`): LongCat-Flash's
+/// `num_layers` (a layer of five blocks, two attentions in it), `moe_topk`, `expert_ffn_hidden_size` and `ffn_hidden_size`.
+const SHARED_ALSO: [(&str, &str); 4] = [
+    ("num_hidden_layers", "num_layers"),
+    ("num_experts_per_tok", "moe_topk"),
+    ("moe_intermediate_size", "expert_ffn_hidden_size"),
+    ("intermediate_size", "ffn_hidden_size"),
+];
+
+/// The keys the families share, typed: the text model's, else the top level's (and `quantization_config` the top level's first, where releases put it;
+/// a key a family names otherwise, `SHARED_ALSO`'s, where it gives no other). A key of another type than its field's is an error that names it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Shared {
@@ -200,6 +209,15 @@ impl ModelConfig {
         if let Some(q) = top.get("quantization_config").filter(|q| !q.is_null()) {
             merged.insert("quantization_config".into(), q.clone());
         }
+        // (a shared key under a family's own name, where the config does not give the shared one: LongCat-Flash's layers (each five blocks), experts a
+        // token and widths)
+        for (key, own) in SHARED_ALSO {
+            if !merged.contains_key(key) {
+                if let Some(v) = merged.get(own).cloned() {
+                    merged.insert(key.into(), v);
+                }
+            }
+        }
         let shared = typed(&merged, "config.json")?;
         Ok(ModelConfig { arch, model_type: s(&top, "model_type"), text_type: s(&text, "model_type"), shared, top, text, nested })
     }
@@ -226,6 +244,12 @@ impl ModelConfig {
     /// A key's number (an integer or not), the top level's first, else the text model's.
     pub fn num(&self, key: &str) -> Option<usize> {
         self.top.get(key).or(self.text.get(key))?.as_u64().map(|x| x as usize)
+    }
+
+    /// The model's layers as the planner and the loaders count them (`num_hidden_layers`; a family's own name for them where it has one, `SHARED_ALSO`:
+    /// LongCat-Flash's `num_layers`, each layer five blocks).
+    pub fn layers(&self) -> Option<usize> {
+        self.num("num_hidden_layers").or(self.shared.num_hidden_layers)
     }
 
     /// `dir`'s generation_config.json, where it has one.
@@ -274,6 +298,8 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         _ if nested.unwrap_or(m) == "bailing_hybrid" => Family::Ling,
         // (AliceAI beside it: groups of layers of the Kimi delta attention closed by an attention, with experts, penguin on the dynamic route by its description)
         _ if m == "alice_ai" => Family::Ling,
+        // (LongCat-Flash by its architecture: its configs name no model type; its Lite releases' architectures describe no layers and are no family)
+        _ if a == "LongcatFlashForCausalLM" => Family::LongCat,
         _ if a == "NemotronHForCausalLM" => Family::NemotronH,
         _ if m == "deepseek_v4" => Family::DeepSeekV4,
         _ if m == "deepseek_v41" => Family::DeepSeekV41,

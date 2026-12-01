@@ -668,9 +668,11 @@ impl Mla {
     pub const FUSED_PLAIN_ONLY: &'static str = "a latent attention whose queries' product reads the raw query latent beside the normed one or holds its \
                                                 output gate's rows, outside a model of plain residuals, which the executor does not run yet";
 
-    /// The refusal of a latent attention whose normed latents are scaled (`Mla::lora_scales`): the CPU reference computes it, the executor's latent
-    /// attentions take the norms' weights as saved.
-    pub const LORA_SCALES_NOT_RUN: &'static str = "a latent attention whose normed latents are scaled, which the executor does not run yet";
+    /// The refusal of a latent attention whose normed latents are scaled (`Mla::lora_scales`) by a lowering that does not run one: the CPU reference
+    /// computes it, and the executor runs it in a model of the latent attention on plain residuals (`dynamic::lower::latent_moe`: the norms' weights
+    /// scaled at load, `SmallForm::Scaled`).
+    pub const LORA_SCALES_NOT_RUN: &'static str =
+        "a latent attention whose normed latents are scaled, outside a model of the latent attention on plain residuals, which the executor does not run yet";
 
     pub const PLAIN_ONLY: &'static str = "a latent attention whose queries are scaled by their position, whose latents are another layer's, whose rotary's \
                                           frequencies are learned or whose indexer reads the block's input, outside a model of plain residuals, which the \
@@ -1105,13 +1107,16 @@ impl Moe {
     /// The refusal of a block of experts that reads another block's router and experts (`Moe::experts_from`): the CPU reference computes it, the
     /// executor's blocks of experts each hold their own, with their shared expert.
     pub const BANK_NOT_RUN: &'static str = "a router and experts that several layers read (a bank), which the executor does not run yet";
-    /// The refusal of experts that are the identity (`Moe::zero_experts`): the CPU reference computes them, the executor's routers choose among experts
-    /// with weights of their own, and its kernels have no expert that adds its weight times the input.
-    pub const ZERO_NOT_RUN: &'static str = "experts that are the identity (a chosen one adds its weight times the input), which the executor does not run yet";
-    /// The refusal of a block of experts that reads an earlier block's normed input and whose output is added later (`Moe::input_of`): the CPU reference
-    /// computes it, the executor's blocks read the norm of the residual they are handed.
-    pub const INPUT_OF_NOT_RUN: &'static str =
-        "experts that read an earlier block's normed input and are added after the blocks between (a shortcut), which the executor does not run yet";
+    /// The refusal of experts that are the identity (`Moe::zero_experts`) by a lowering that does not run them: the CPU reference computes them, and the
+    /// executor runs them in a model of the latent attention on plain residuals (`dynamic::lower::latent_moe`: `moe::Router::zero`, their weights times
+    /// the input added in the routed sum).
+    pub const ZERO_NOT_RUN: &'static str = "experts that are the identity (a chosen one adds its weight times the input), outside a model of the latent \
+                                            attention on plain residuals, which the executor does not run yet";
+    /// The refusal of a block of experts that reads an earlier block's normed input and whose output is added later (`Moe::input_of`) by a lowering that
+    /// does not run one: the CPU reference computes it, and the executor runs it in a model of the latent attention on plain residuals
+    /// (`dynamic::lower::latent_moe`, `SHORTCUT`), its other lowerings' blocks reading the norm of the residual they are handed.
+    pub const INPUT_OF_NOT_RUN: &'static str = "experts that read an earlier block's normed input and are added after the blocks between (a shortcut), \
+                                                outside a model of the latent attention on plain residuals, which the executor does not run yet";
 }
 
 /// The derived form, with `shared_average`, `experts_from`, `zero_experts` and `input_of` said only where they are set: the other blocks of experts' descriptions read as they did
