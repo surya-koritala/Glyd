@@ -28,7 +28,7 @@ fn finish(m: &Mlp, first: &[f32], down: impl FnOnce(&[f32]) -> Result<Vec<f32>>)
 
 /// The dense MLP of roles `{prefix}gate`, `{prefix}up` (or `{prefix}gate_up`), `{prefix}down`.
 pub fn mlp(m: &Mlp, p: &Params, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
-    let first = if p.has_prod(&format!("{prefix}gate_up")) {
+    let mut first = if p.has_prod(&format!("{prefix}gate_up")) {
         p.prod(&format!("{prefix}gate_up"), x)?
     } else if m.gated {
         let mut v = p.prod(&format!("{prefix}gate"), x)?;
@@ -37,6 +37,18 @@ pub fn mlp(m: &Mlp, p: &Params, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
     } else {
         p.prod(&format!("{prefix}up"), x)?
     };
+    // (the gate's and the up's sums scaled a channel before the activation, nGPT's `suv` (Dory's): each times its scale times the factor, in fp32)
+    if let Some(f) = m.scales {
+        let (g, u) = (p.vec(&format!("{prefix}gate_scale"))?, p.vec(&format!("{prefix}up_scale"))?);
+        let i = first.len() / 2;
+        if !m.gated || g.len() != i || u.len() != i {
+            return err(format!("an MLP's scales of {} and {} values for a gate and an up of {i} (gated {})", g.len(), u.len(), m.gated));
+        }
+        for j in 0..i {
+            first[j] *= g[j] * f;
+            first[i + j] *= u[j] * f;
+        }
+    }
     // (the xIELU: its four numbers its own roles, an MLP of no gate, bias or limit)
     if m.act == crate::runtime::kinds::Act::Xielu {
         if let Some(why) = m.not_run() {
@@ -46,7 +58,11 @@ pub fn mlp(m: &Mlp, p: &Params, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
         let h: Vec<f32> = first.iter().map(|&u| super::xielu(x, u)).collect();
         return p.prod(&format!("{prefix}down"), &h);
     }
-    finish(m, &first, |h| p.prod(&format!("{prefix}down"), h))
+    // (the activated product normed before `down`, Dory's)
+    finish(m, &first, |h| match &m.norm {
+        Some(n) => p.prod(&format!("{prefix}down"), &norm(n, h, None, None)),
+        None => p.prod(&format!("{prefix}down"), h),
+    })
 }
 
 /// An xIELU's four numbers as its MLP's roles hold them (`kinds::Act::Xielu`): [alpha_p, alpha_n, beta, eps], each one value.
@@ -499,7 +515,7 @@ mod tests {
         let m = Moe {
             router: Router { bias: true, routers: 2, expert_scale: true, ..r(RouterScore::Sigmoid, 2) },
             experts: ne,
-            expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
+            expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None },
             shared: None,
             shared_gate: false,
             shared_average: false,
@@ -565,7 +581,7 @@ mod tests {
     fn a_shared_expert_averaged_with_the_routed_sum() {
         use crate::runtime::reference::testing::fill;
         let (d, inter, ne) = (6, 4, 4);
-        let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+        let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
         let sum = Moe {
             router: r(RouterScore::SoftmaxChosen, 2),
             experts: ne,
@@ -645,7 +661,7 @@ mod tests {
         }
         // (past eps the exponential's argument is held at eps: expm1(-1e-6) - x, for a small x near 0 from below)
         assert!((xielu(x, -1e-8) - ((libm::expm1f(-1e-6) + 1e-8) * 0.8 - 0.5e-8)).abs() < 1e-9);
-        let m = Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None };
+        let m = Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None, scales: None, norm: None };
         let mut p = Params::new();
         p.put("up", &[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         p.put("down", &[2, 3], vec![1.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
@@ -663,7 +679,7 @@ mod tests {
 
     #[test]
     fn activations() {
-        let m = Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(Clamp::Gate(1.0)) };
+        let m = Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(Clamp::Gate(1.0)), scales: None, norm: None };
         assert_eq!(activate(&m, Some(3.0), -5.0), -super::super::silu(1.0));
         // (the limit on the activated gate, Ling's: silu(3) is over 1 and held to it, where the gate held first gives silu(1); under the limit the two agree,
         // and the up is held both ways in both)

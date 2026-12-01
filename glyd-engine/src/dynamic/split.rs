@@ -1105,6 +1105,33 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }) {
         return Some(Indexer::GROUPED_NOT_RUN);
     }
+    // (the normalized residual and its parts are the normalized layers' lowering's alone, `dynamic::ngpt`)
+    use crate::runtime::kinds::{Attn, Head, Mlp};
+    if blocks().any(|b| matches!(b.residual, Residual::Lerp { .. })) {
+        if let Some(p) = open(Residual::LERP_NOT_RUN) {
+            return Some(p);
+        }
+    }
+    if mixer(&|m| matches!(m, Mixer::Attention(a) if a.q_chan.is_some() || a.gate_scale.is_some() || a.o_norm.is_some())) {
+        if let Some(p) = open(Attn::NORMED_NOT_RUN) {
+            return Some(p);
+        }
+    }
+    let normed_mlp = |m: &Mlp| m.scales.is_some() || m.norm.is_some();
+    if blocks().any(|b| match &b.body {
+        Body::Ffn(crate::runtime::kinds::Ffn::Mlp(m)) => normed_mlp(m),
+        Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) => normed_mlp(&m.expert) || m.shared.as_ref().is_some_and(normed_mlp),
+        _ => false,
+    }) {
+        if let Some(p) = open(Mlp::NORMED_NOT_RUN) {
+            return Some(p);
+        }
+    }
+    if d.desc.head.vocab_scale.is_some() {
+        if let Some(p) = open(Head::VOCAB_SCALE_NOT_RUN) {
+            return Some(p);
+        }
+    }
     // (looped depth is the dense lowering's alone, `lower::dense`)
     if d.looped.is_some() {
         if let Some(p) = open(crate::runtime::kinds::Looped::NOT_RUN) {
@@ -1302,11 +1329,9 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
     use crate::runtime::kinds::{Body, Mixer, Residual};
     let plain_attention =
         |b: &crate::runtime::kinds::Block| !matches!(b.body, Body::Mixer(_)) || matches!(b.body, Body::Mixer(Mixer::Attention(_) | Mixer::ShortConv(_)));
-    if d.desc
-        .blocks
-        .iter()
-        .all(|b| plain_attention(b) && matches!(b.residual, Residual::Add | Residual::AddScaled(_) | Residual::Mixed { .. } | Residual::Parallel))
-    {
+    if d.desc.blocks.iter().all(|b| {
+        plain_attention(b) && matches!(b.residual, Residual::Add | Residual::AddScaled(_) | Residual::Mixed { .. } | Residual::Parallel | Residual::Lerp { .. })
+    }) {
         return lower::dense(d, Vec::new(), max_pos);
     }
     let st = Stage::whole(nl);

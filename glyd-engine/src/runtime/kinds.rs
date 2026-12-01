@@ -489,15 +489,30 @@ pub struct Attn {
     /// arithmetic; a bf16 tensor's lerp rounds each of its three operations). The cache holds the values as any attention's: nothing of another layer is
     /// read at a later token, and no value is held twice.
     pub v_res: bool,
+    /// The queries scaled a channel after their norm and rotary (nGPT's `sqk`, Dory's): query channel c times (q_chan[c] f)^2, the role `q_chan`
+    /// [heads head_dim] and f this factor (the release's `sqrt(head_dim) / initializer_range`), the scale in fp32 and the product rounded where the
+    /// attention rounds. The keys are not scaled. None elsewhere.
+    pub q_chan: Option<f32>,
+    /// The output gate's values scaled a channel before its activation (Dory's `s_gate`): gate value c times (g_scale[c] f)^2, the role `g_scale`
+    /// [heads v_head_dim] and f this factor (`hidden^0.25 / initializer_range`), in fp32. Only with a gate of a value a channel of its own product. None elsewhere.
+    pub gate_scale: Option<f32>,
+    /// A norm of the attention's whole output (every head, after the gate), before the output product (Dory's `attn_sub_norm`: a weightless L2 norm over
+    /// heads v_head_dim values). None elsewhere.
+    pub o_norm: Option<Norm>,
 }
 
 impl Attn {
+    /// The refusal of the normalized attention's parts (`q_chan`, `gate_scale`, `o_norm`, Dory's) by a lowering that does not run them: the CPU reference
+    /// computes them, the executor runs them in a model of the normalized residual (`dynamic::ngpt`).
+    pub const NORMED_NOT_RUN: &'static str = "an attention whose queries are scaled a channel after the rotary, whose gate is scaled a channel or whose whole \
+                                              output is normed, outside a model of the normalized residual, which the executor does not run yet";
+
     /// The refusal of a value residual (`Attn::v_res`) where the executor does not blend the values' input: it runs one in a model of plain residuals with
     /// a norm after each block, the values a product of their own and an output gate of a value a channel or none (`dynamic::lower::dense`).
     pub const V_RES_NOT_RUN: &'static str = "an attention whose values read a blend of the block's input and the embedding (a value residual), outside a                                              model of plain residuals with a norm after each block, which the executor does not run yet";
 }
 
-/// The derived form, with `kv_from`, `q_pos_scale` and `v_res` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
+/// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale` and `o_norm` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
 /// they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Attn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -517,6 +532,15 @@ impl std::fmt::Debug for Attn {
         }
         if self.v_res {
             s.field("v_res", &self.v_res);
+        }
+        if let Some(f) = &self.q_chan {
+            s.field("q_chan", f);
+        }
+        if let Some(f) = &self.gate_scale {
+            s.field("gate_scale", f);
+        }
+        if let Some(n) = &self.o_norm {
+            s.field("o_norm", n);
         }
         s.finish()
     }
@@ -833,14 +857,49 @@ pub enum Mixer {
 /// A dense MLP: `down(act(gate x) * (up x))` when gated, `down(act(up x))` otherwise.
 ///
 /// Roles `gate` and `up` [inter, in] (or `gate_up` [2 inter, in], the gate's rows first), `down` [out, inter], and their `_bias` with
-/// `bias`. In a MoE the same roles prefixed `shared_` are the shared expert.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// `bias`. In a MoE the same roles prefixed `shared_` are the shared expert. With `scales`, `gate_scale` and `up_scale` [inter].
+#[derive(Clone, Copy, PartialEq)]
 pub struct Mlp {
     pub act: Act,
     pub gated: bool,
     pub bias: bool,
     /// SwiGLU limits: the gate held to the limit above and the up both ways (`Clamp`: where the gate is held).
     pub clamp: Option<Clamp>,
+    /// The gate's and the up's sums scaled a channel before the activation (nGPT's `suv`, Dory's): gate channel c times gate_scale[c] f and up channel c
+    /// times up_scale[c] f, the roles [inter] and f this factor (the release's `sqrt(hidden)`), in fp32. A dense gated MLP's alone. None elsewhere.
+    pub scales: Option<f32>,
+    /// A norm of the activated product before `down` (Dory's `ffn_sub_norm`: a weightless L2 norm over its inter values). A dense MLP's alone. None
+    /// elsewhere.
+    pub norm: Option<Norm>,
+}
+
+impl Mlp {
+    /// A gated MLP of `act`, no bias, no limit, none of the normalized MLP's parts.
+    pub const fn gated(act: Act) -> Mlp {
+        Mlp { act, gated: true, bias: false, clamp: None, scales: None, norm: None }
+    }
+
+    /// The refusal of the normalized MLP's parts (`scales`, `norm`) outside a dense MLP of a model of the normalized residual (`dynamic::ngpt`): the CPU
+    /// reference computes them in a dense MLP; an expert's are no model's.
+    pub const NORMED_NOT_RUN: &'static str =
+        "an MLP whose gate and up are scaled a channel, or whose activated product is normed, outside a model of the normalized residual, which the executor \
+         does not run yet";
+}
+
+/// The derived form, with `scales` and `norm` said only where they are set: the other MLPs' descriptions read as they did before the fields (the digests of
+/// tests/fixtures/descriptions.json are of this text).
+impl std::fmt::Debug for Mlp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("Mlp");
+        s.field("act", &self.act).field("gated", &self.gated).field("bias", &self.bias).field("clamp", &self.clamp);
+        if let Some(x) = &self.scales {
+            s.field("scales", x);
+        }
+        if let Some(n) = &self.norm {
+            s.field("norm", n);
+        }
+        s.finish()
+    }
 }
 
 impl Mlp {
@@ -1196,6 +1255,8 @@ impl Body {
         Some(match self {
             // (a value residual's values are a product of another input than the queries', the keys' and the gate's: `Attn::v_res`)
             Body::Mixer(Mixer::Attention(a)) if a.v_res => &[&["q", "k", "g"], &["v"], &["o"]],
+            // (a gate scaled a channel before its activation, Dory's: its own product, which the lowering multiplies apart from q, k and v)
+            Body::Mixer(Mixer::Attention(a)) if a.gate_scale.is_some() => &[&["q", "k", "v"], &["g"], &["o"]],
             Body::Mixer(Mixer::Attention(_)) => &[&["q", "k", "v"], &["o"]],
             Body::Mixer(Mixer::Linear(l)) if l.kind == LinearKind::GatedDeltaNet => &[&["qkv", "gate"], &["beta", "decay"], &["o"]],
             Body::Mixer(Mixer::Linear(_)) => {
@@ -1336,6 +1397,13 @@ pub enum Residual {
     /// hidden_states_attention + hidden_states_mlp`, summed left to right). The next block has no norm of its own: its `norm_in` is `Norm::identity` (no
     /// role) and it takes this block's normed input as it is; its rule is the plain add. A mixer's block, the next a feed-forward's; no norm after either.
     Parallel,
+    /// The normalized residual of nGPT (Dory's): the residual is first replaced by the block's own norm of it (its `norm_in`, a weightless L2 norm:
+    /// the block's input is that norm too), then moved toward the block's output (after its `norm_out`) at a learned rate a channel: x = n + |r s| (o -
+    /// n), n the norm of x, r the role `rate` [hidden] and s this `scale` (the release's `ngpt_alpha_init / initializer_range`, in fp32). The next
+    /// block's norm takes the result back to the unit sphere: the residual is not normed after the step.
+    Lerp {
+        scale: f32,
+    },
 }
 
 impl Residual {
@@ -1345,9 +1413,15 @@ impl Residual {
         "a parallel block (attention and the feed-forward on one normed input, both added in one step) outside a model of \
                                                  plain residuals of one attention and one feed-forward a layer, which the executor does not run yet";
 
+    /// The refusal of the normalized residual (`Residual::Lerp`) by a lowering that does not run it: the CPU reference computes it, and the executor runs
+    /// it in a model of one attention and one gated MLP a layer, every block of it (`dynamic::ngpt`, which the dense lowering hands such a model).
+    pub const LERP_NOT_RUN: &'static str = "the normalized residual (the residual normed, then moved toward the block's normed output at a learned rate a \
+                                            channel) outside a model of one attention and one gated MLP a layer, which the executor does not run yet";
+
     /// The roles the residual reads around its block's body (the block's norms `norm_in` and `norm_out` beside them).
     pub fn roles(&self) -> &'static [&'static str] {
         match self {
+            Residual::Lerp { .. } => &["rate"],
             Residual::Add | Residual::AddScaled(_) | Residual::Mixed { .. } | Residual::Parallel => &[],
             Residual::Gated(_) => &["res_gate"],
             Residual::Streams(_) => &["hc_fn", "hc_base", "hc_scale"],
@@ -1416,11 +1490,19 @@ pub struct Head {
     /// order. Where the head rounds `Twice` every operation of it rounds to bf16: each relu, each square, each product by a t, each sum (a bf16
     /// tensor between operations, as the family's one reader computes it). A draft head's logits take it too, before its own biases.
     pub correction: bool,
+    /// The logits scaled a vocabulary entry (Dory's `DoryLMHead`): logit v times logit_scale[v] f after the product (rounded where the head rounds it),
+    /// before the head's `scale` and soft-cap, with the model's role `logit_scale` [vocab] and f this factor (the release's `1 / initializer_range`), in
+    /// fp32. None elsewhere.
+    pub vocab_scale: Option<f32>,
 }
 
 impl Head {
     /// The refusal of a head whose logits take the four-part correction: the CPU reference computes it, the executor's head is the product, its scale and its cap.
     pub const CORRECTION_NOT_RUN: &'static str = "the logits' four-part correction, which the executor does not run yet";
+    /// The refusal of logits scaled a vocabulary entry (`vocab_scale`) by a lowering whose head does not scale them: the CPU reference computes it, the
+    /// executor's head scales them in a model of the normalized residual (`dynamic::ngpt`).
+    pub const VOCAB_SCALE_NOT_RUN: &'static str =
+        "the logits scaled a vocabulary entry, outside a model of the normalized residual, which the executor does not run yet";
 }
 
 /// The derived form, with `rounding` said only where the logits round and `correction` only where they are corrected: the other heads' descriptions
@@ -1434,6 +1516,9 @@ impl std::fmt::Debug for Head {
         }
         if self.correction {
             s.field("correction", &self.correction);
+        }
+        if let Some(f) = &self.vocab_scale {
+            s.field("vocab_scale", f);
         }
         s.finish()
     }
@@ -1609,8 +1694,9 @@ pub enum Between {
     /// a model with no loop (Nanbeige's: its class norms the hidden state after every loop).
     FinalNorm,
     /// Before every pass, the first too: the final norm of the residual plus the final norm of the residual the run was entered with, which each
-    /// pass starts again from (Dory's: `norm(h) + norm(h at the run's start)`). Named so that a builder can say it; neither the CPU reference nor the
-    /// executor runs it yet (`Looped::unbuilt`).
+    /// pass starts again from (Dory's: `norm(h) + norm(h at the run's start)`). The CPU reference runs it (`RefLayer::enters`), and the executor in a
+    /// model of the normalized residual (`Residual::Lerp`: `dynamic::ngpt`, the entry's norm kept in a slot of its own); the dense lowering of plain
+    /// layers refuses it (`Looped::PLUS_ENTRY_NOT_RUN`).
     FinalNormPlusEntry,
 }
 
@@ -1626,12 +1712,13 @@ pub enum PassCache {
 
 impl Looped {
     /// The refusal of looped depth by a lowering that does not run it: the CPU reference computes it, and the executor runs it in a model of plain
-    /// pre-norm layers of one attention and one MLP (`dynamic::lower::dense`).
+    /// pre-norm layers of one attention and one MLP (`dynamic::lower::dense`), or of the normalized residual (`dynamic::ngpt`).
     pub const NOT_RUN: &'static str = "looped depth (a run of layers run more than once over the same weights) outside a model of plain pre-norm layers of \
                                        one attention and one MLP, which the executor does not run yet";
-    /// The refusal of a pass that starts from the final norm of the residual plus that of the run's entry (`Between::FinalNormPlusEntry`).
-    pub const PLUS_ENTRY_NOT_RUN: &'static str =
-        "looped depth whose every pass starts from the final norm of the residual plus the final norm of the run's entry, which is not run yet";
+    /// The refusal of a pass that starts from the final norm of the residual plus that of the run's entry (`Between::FinalNormPlusEntry`) by the dense
+    /// lowering of plain layers: the CPU reference computes it, the executor runs it in a model of the normalized residual (`dynamic::ngpt`).
+    pub const PLUS_ENTRY_NOT_RUN: &'static str = "looped depth whose every pass starts from the final norm of the residual plus the final norm of the run's \
+                                                  entry, outside a model of the normalized residual, which is not run yet";
     /// The refusal of passes that share the last pass's keys and values (`PassCache::Last`).
     pub const LAST_CACHE_NOT_RUN: &'static str =
         "looped depth whose earlier passes attend over the last pass's keys and values and write none of their own, which is not run yet";
@@ -1641,12 +1728,12 @@ impl Looped {
         Looped { blocks: (0, blocks), passes, between, cache: PassCache::Own }
     }
 
-    /// The form of the loop that neither the CPU reference nor the executor runs yet, as its refusal; None for the forms that run.
+    /// The form of the loop that neither the CPU reference nor the executor runs yet, as its refusal; None for the forms that run (a lowering may still
+    /// refuse a form another runs: the dense lowering of plain layers, `Between::FinalNormPlusEntry`).
     pub fn unbuilt(&self) -> Option<&'static str> {
-        match (self.between, self.cache) {
-            (Between::FinalNormPlusEntry, _) => Some(Self::PLUS_ENTRY_NOT_RUN),
-            (_, PassCache::Last) => Some(Self::LAST_CACHE_NOT_RUN),
-            (Between::AsIs | Between::FinalNorm, PassCache::Own) => None,
+        match self.cache {
+            PassCache::Last => Some(Self::LAST_CACHE_NOT_RUN),
+            PassCache::Own => None,
         }
     }
 

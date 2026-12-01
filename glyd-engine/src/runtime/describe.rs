@@ -129,7 +129,8 @@ impl Described {
 
     /// Every checkpoint tensor the description reads.
     pub fn names(&self) -> BTreeSet<String> {
-        let mut s: BTreeSet<String> = [self.embed.clone(), self.final_norm.clone()].into_iter().chain(self.head.clone()).collect();
+        // (a final norm with no weight names no tensor: its name is empty, Dory's)
+        let mut s: BTreeSet<String> = [self.embed.clone(), self.final_norm.clone()].into_iter().filter(|n| !n.is_empty()).chain(self.head.clone()).collect();
         for (_, src) in &self.extra {
             s.extend(src.names());
         }
@@ -511,7 +512,7 @@ fn standard_rope_of(k: &Keys, head_dim: usize, max_pos: Option<usize>, default_p
 }
 
 fn gated(act: Act) -> Mlp {
-    Mlp { act, gated: true, bias: false, clamp: None }
+    Mlp { act, gated: true, bias: false, clamp: None, scales: None, norm: None }
 }
 
 /// The roles of `table` but those in `drop`'s list, under `at` (`experts` of them where a role is each expert's).
@@ -558,6 +559,7 @@ pub const LAYERS: &[&str] = &[
     "ricursive",
     "beam",
     "nanbeige",
+    "dory",
 ];
 
 /// The description of the model whose `config.json` is `cfg`.
@@ -681,6 +683,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "axk2" => axk2(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "beam" => beam(tc, prefix, mt, tied_top),
         "nanbeige" => nanbeige(tc, prefix, mt, tied_top),
+        "dory" => dory(tc, mt, tied_top),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
         "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c),
         "" if c.nested && !c.model_type.is_empty() => err(format!("model_type {} has no description builder yet", c.model_type)),
@@ -768,6 +771,9 @@ fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::HF.layer(prefix, l);
         let (ar, fr) = (
@@ -804,7 +810,7 @@ fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: Norm::rms(eps),
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: Some(rp),
@@ -882,6 +888,211 @@ fn nanbeige(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
     }
     if passes > 1 && !out.desc.blocks.is_empty() {
         out.looped = Some(Looped::whole(out.desc.blocks.len(), passes, if skip { Between::AsIs } else { Between::FinalNorm }));
+    }
+    Ok(out)
+}
+
+/// Nemotron-Labs Dory (`dory`, DoryForCausalLM; NVIDIA-Nemotron-Labs-Dory1.0): a decoder on the normalized GPT design (nGPT: hidden states held on
+/// the unit sphere) whose middle layers run more than once, read as transformers' `dory` and vLLM's read the release's config. A layer of the checkpoint is
+/// a block (`layer_types` names each: "sliding_attention" or "full_attention", then "mlp", in turn; `num_hidden_layers` and the `n_*_layers` count
+/// blocks, as released), its body under `mixer.`:
+///  - every norm is a weightless L2 norm, x / sqrt(sum x^2 + 1e-6): a block's before its body and after it, the queries' and the keys' a head, the
+///    attention's whole output before its product, the MLP's activated product before `down`, and the final one;
+///  - the residual (`Residual::Lerp`): the residual normed, then moved toward the block's normed output at |rate s| a channel, rate the block's
+///    `attn_alpha` or `mlp_alpha`, s `ngpt_alpha_init / initializer_range`;
+///  - the attention: `num_attention_heads` query heads over `num_key_value_heads` of `head_dim` (256 where unsaid), the plain rotary of the block's type
+///    (`rope_parameters` by type, the whole head: a `partial_rotary_factor` of 1 or none, which one reader takes and the other does not), a window of
+///    `sliding_window` (1024 where unsaid) on sliding blocks; after the rotary each query channel times (sqk sqrt(head_dim) / initializer_range)^2
+///    (`Attn::q_chan`); the scores times head_dim^-0.5; the output gated a channel by sigmoid(g (s_gate hidden^0.25 / initializer_range)^2), g its own
+///    product `g_proj` (`Attn::gate_scale`), then normed whole before `o_proj` (`Attn::o_norm`);
+///  - the MLP: the gate's and the up's sums times suv_gate and suv_up times sqrt(hidden) a channel (`Mlp::scales`), SiLU(gate) up normed before `down`;
+///  - the head its own matrix (a tied one is refused: no reader ties it), the logits times `logit_scale / initializer_range` a vocabulary entry
+///    (`Head::vocab_scale`);
+///  - depth: the blocks `n_input_layers` .. `n_input_layers + n_recurrent_layers` (the rest, where `n_recurrent_layers` is unsaid) run `n_recurrent_loops`
+///    times (`kinds::Looped`), every pass from the final norm of the residual plus that of the residual the run was entered with
+///    (`Between::FinalNormPlusEntry`); keys and values a pass (`recurrent_kv_cache_mode` "per_loop"; "last_loop", the earlier passes reading the last
+///    one's, is `PassCache::Last`, which nothing runs yet). The run is whole layers: an even number of blocks before it and in it.
+/// The keys the two readers default differently are required: `initializer_range` (0.0177 and 0.02), `n_input_layers` and `n_output_layers` (8 layers
+/// and 0 blocks), `n_recurrent_loops` (2 and 1), `layer_types` and `rope_parameters` (each reader makes its own). `attention_output_gate_logit_scale_init`,
+/// which vLLM reads in the place of sqrt(hidden) and transformers does not, is held to null.
+fn dory(tc: &Map<String, Value>, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+    use crate::runtime::kinds::{Between, Looped, PassCache};
+    let k = Keys::new(tc, mt);
+    let (d, n, vocab, _, tied) = common(&k, tied_top)?;
+    if tied {
+        return err(format!("{mt}: a head tied to the embedding beside its logits' scale a vocabulary entry: no reader of the family ties it"));
+    }
+    let (heads, kv) = (k.usize("num_attention_heads")?, k.usize("num_key_value_heads")?);
+    let hd = k.opt_usize("head_dim")?.unwrap_or(256);
+    if kv == 0 || heads % kv != 0 {
+        return err(format!("{mt}: {heads} query heads over {kv} key-value heads: not a whole number of query heads a key-value head"));
+    }
+    let inter = k.usize("intermediate_size")?;
+    k.expect("hidden_act", &Value::from("silu"))?;
+    k.expect("attention_bias", &Value::Bool(false))?;
+    k.expect("mlp_bias", &Value::Bool(false))?;
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    let init = k
+        .opt_f64("initializer_range")?
+        .ok_or_else(|| Error(format!("{mt}: no initializer_range, which scales the learned rates and its readers default differently (0.0177 and 0.02)")))?;
+    if !(init > 0.0 && init.is_finite()) {
+        return err(format!("{mt}: initializer_range = {init}, where the learned scales are divided by it"));
+    }
+    let alpha = k.opt_f64("ngpt_alpha_init")?.unwrap_or(0.05);
+    if let Some(g0) = k.opt_f64("attention_output_gate_logit_scale_init")? {
+        return err(format!(
+            "{mt}: attention_output_gate_logit_scale_init = {g0}, which one reader of the family takes in the place of sqrt(hidden) and the other does not"
+        ));
+    }
+    // (the depth's sections, in blocks; the keys whose readers' defaults differ are required)
+    let need = |key: &str| k.opt_usize(key)?.ok_or_else(|| Error(format!("{mt}: no {key}, which the family's readers default differently")));
+    let (n_in, n_out, passes) = (need("n_input_layers")?, need("n_output_layers")?, need("n_recurrent_loops")?);
+    let n_rec = match k.opt_usize("n_recurrent_layers")? {
+        Some(r) => r,
+        None => n.checked_sub(n_in + n_out).ok_or_else(|| Error(format!("{mt}: n_input_layers {n_in} and n_output_layers {n_out} of {n} blocks")))?,
+    };
+    if n_in + n_rec + n_out != n || passes == 0 || n % 2 != 0 || n_in % 2 != 0 || n_rec % 2 != 0 {
+        return err(format!(
+            "{mt}: blocks {n_in} + {n_rec} + {n_out} of num_hidden_layers {n}, run {passes} times: the three sections are the blocks, each of whole layers (an \
+             attention's block and an MLP's), the recurrent one run once or more"
+        ));
+    }
+    let cache = match k.str("recurrent_kv_cache_mode")?.unwrap_or("per_loop") {
+        "per_loop" => PassCache::Own,
+        "last_loop" => PassCache::Last,
+        m => return err(format!("{mt}: recurrent_kv_cache_mode {m} is not per_loop or last_loop")),
+    };
+    let types = per_layer(&k, "layer_types", n)?;
+    let mut sliding = Vec::with_capacity(n / 2);
+    for (i, t) in types.iter().enumerate() {
+        match (i % 2, t.as_str()) {
+            (0, Some("sliding_attention")) => sliding.push(true),
+            (0, Some("full_attention")) => sliding.push(false),
+            (1, Some("mlp")) => {}
+            _ => {
+                return err(format!(
+                    "{mt}: layer_types[{i}] = {t}, where the blocks are an attention (sliding_attention or full_attention), then an mlp, in turn"
+                ))
+            }
+        }
+    }
+    let window = k.opt_usize("sliding_window")?.unwrap_or(1024);
+    if sliding.iter().any(|s| *s) && window == 0 {
+        return err(format!("{mt}: sliding_window = 0, where layer_types names sliding blocks"));
+    }
+    // (a block type's rotary: the plain one over the whole head, its theta the type's)
+    let rope_of = |ty: &str| -> Result<Rope> {
+        let Some(Value::Object(o)) = k.raw("rope_parameters") else {
+            return err(format!("{mt}: no rope_parameters by layer type, which each reader of the family makes otherwise"));
+        };
+        not_understood(&format!("{mt} rope_parameters"), o.keys().filter(|x| !["sliding_attention", "full_attention"].contains(&x.as_str())))?;
+        let Some(Value::Object(p)) = o.get(ty) else { return err(format!("{mt}: rope_parameters.{ty} is not a rotary's parameters")) };
+        if p.get("partial_rotary_factor").and_then(Value::as_f64).is_some_and(|f| f != 1.0) {
+            return err(format!("{mt}: rope_parameters.{ty}: a partial rotary, which one reader of the family takes and the other does not"));
+        }
+        let r = rope(p, hd, max_pos, &format!("{mt} rope_parameters.{ty}"))?;
+        if r.not_plain().is_some() {
+            return err(format!("{mt}: rope_parameters.{ty}: {:?}, where the family's rotary is the plain one", r.scaling));
+        }
+        Ok(r)
+    };
+    let (rope_sliding, rope_full) = (
+        sliding.iter().any(|s| *s).then(|| rope_of("sliding_attention")).transpose()?,
+        sliding.iter().any(|s| !*s).then(|| rope_of("full_attention")).transpose()?,
+    );
+    let l2 = Norm { kind: NormKind::L2, weight: NormWeight::None, eps: 1e-6, rounding: Rounding::F32 };
+    let residual = Residual::Lerp { scale: (alpha / init) as f32 };
+    let (q, kvw) = (heads * hd, kv * hd);
+    let (mut blocks, mut roles, mut shapes) = (Vec::with_capacity(n), Vec::with_capacity(n), BTreeMap::new());
+    for (l, &sl) in sliding.iter().enumerate() {
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: sl.then_some(window),
+            sinks: false,
+            rope: if sl { rope_sliding.clone() } else { rope_full.clone() },
+            q_norm: Some(l2),
+            k_norm: Some(l2),
+            v_norm: None,
+            gate: Some(OutGate { act: Act::Sigmoid, from: GateFrom::Own, norm: None }),
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+            q_pos_scale: None,
+            v_res: false,
+            q_chan: Some(((hd as f64).sqrt() / init) as f32),
+            gate_scale: Some(((d as f64).powf(0.25) / init) as f32),
+            o_norm: Some(l2),
+        };
+        let (ar, fr) =
+            (names::roles(part::DORY_ATTN, &names::DORY.layer("", 2 * l), 0, all), names::roles(part::DORY_MLP, &names::DORY.layer("", 2 * l + 1), 0, all));
+        shape_roles(
+            &mut shapes,
+            &ar,
+            &[
+                ("q", vec![q, d]),
+                ("k", vec![kvw, d]),
+                ("v", vec![kvw, d]),
+                ("o", vec![d, q]),
+                ("g", vec![q, d]),
+                ("q_chan", vec![q]),
+                ("g_scale", vec![q]),
+                ("rate", vec![d]),
+            ],
+        );
+        shape_roles(
+            &mut shapes,
+            &fr,
+            &[
+                ("gate", vec![inter, d]),
+                ("up", vec![inter, d]),
+                ("down", vec![d, inter]),
+                ("gate_scale", vec![inter]),
+                ("up_scale", vec![inter]),
+                ("rate", vec![d]),
+            ],
+        );
+        let mlp = Mlp { scales: Some((d as f64).sqrt() as f32), norm: Some(l2), ..Mlp::gated(Act::Silu) };
+        blocks.push(Block { norm_in: l2, body: Body::Mixer(Mixer::Attention(a)), norm_out: Some(l2), residual: residual.clone() });
+        blocks.push(Block { norm_in: l2, body: Body::Ffn(Ffn::Mlp(mlp)), norm_out: Some(l2), residual: residual.clone() });
+        roles.extend([ar, fr]);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: l2,
+        // (the product's bf16 output, then each logit times its entry's scale in fp32)
+        head: Head {
+            tied: false,
+            softcap: None,
+            scale: 1.0,
+            collapse: Collapse::None,
+            rounding: Rounding::Once,
+            correction: false,
+            vocab_scale: Some((1.0 / init) as f32),
+        },
+        mtp: Vec::new(),
+        vision: None,
+        rope: rope_sliding.or(rope_full),
+    };
+    let mut out = finish(&k, desc, &names::DORY, "", roles, 0)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    shapes.extend(out.extra.iter().flat_map(|(_, s)| s.names()).map(|nm| (nm, vec![vocab])));
+    out.shapes = shapes;
+    if passes > 1 && n_rec > 0 {
+        out.looped = Some(Looped { blocks: (n_in, n_in + n_rec), passes, between: Between::FinalNormPlusEntry, cache });
     }
     Ok(out)
 }
@@ -966,6 +1177,9 @@ fn domyn_edge(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::HF.layer(prefix, l);
         let (ar, fr) = (names::roles(part::DOMYN_ATTN, &p, 0, all), names::roles(part::DOMYN_MLP, &p, 0, all));
@@ -999,7 +1213,7 @@ fn domyn_edge(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: Norm::rms(eps),
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: first_rope,
@@ -1105,6 +1319,9 @@ fn granite_swa(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -1129,7 +1346,7 @@ fn granite_swa(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         embed: Embed { scale: embed_x, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: Norm::rms(eps),
-        head: Head { tied, softcap: None, scale: 1.0 / logits_div, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0 / logits_div, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: first_rope,
@@ -1220,7 +1437,7 @@ fn ricursive(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
         max_pos,
         &format!("{mt} rope_theta"),
     )?;
-    let (n, mlp) = (Norm::rms(eps), Mlp { act: Act::Silu, gated: true, bias: false, clamp });
+    let (n, mlp) = (Norm::rms(eps), Mlp { act: Act::Silu, gated: true, bias: false, clamp, scales: None, norm: None });
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
     for (l, &slides) in sliding.iter().enumerate() {
         let a = Attn {
@@ -1245,6 +1462,9 @@ fn ricursive(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
             v_scale: 1.0,
             q_pos_scale: None,
             v_res,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::RICURSIVE_ATTN, &p, 0, |r| (r != "g" || gated_out) && (r != "v_res" || v_res));
@@ -1281,7 +1501,7 @@ fn ricursive(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
         embed: Embed { scale, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: n,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: sliding.iter().any(|s| *s).then_some(rope),
@@ -1433,6 +1653,9 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -1466,7 +1689,7 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: Norm::rms(eps),
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: Some(ropes.0),
@@ -1586,6 +1809,9 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -1637,7 +1863,7 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: Norm::rms(eps),
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: Some(rope),
@@ -1800,6 +2026,9 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -1844,6 +2073,7 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             collapse: Collapse::None,
             rounding: Rounding::F32,
             correction: false,
+            vocab_scale: None,
         },
         mtp: Vec::new(),
         vision: None,
@@ -1924,7 +2154,7 @@ fn apertus1p5(c: &ModelConfig) -> Result<Described> {
         );
     }
     let rope = self::rope(&rp, hd, max_pos, &format!("{mt} rope_parameters"))?;
-    let (n, mlp) = (Norm::rms(eps), Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None });
+    let (n, mlp) = (Norm::rms(eps), Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None, scales: None, norm: None });
     let cv = if c.nested { &names::APERTUS } else { &names::HF };
     let prefix = c.prefix();
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
@@ -1951,6 +2181,9 @@ fn apertus1p5(c: &ModelConfig) -> Result<Described> {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = cv.layer(prefix, l);
         let (ar, fr) = (names::roles(part::APERTUS_ATTN, &p, 0, all), names::roles(part::APERTUS_MLP, &p, 0, all));
@@ -1984,7 +2217,7 @@ fn apertus1p5(c: &ModelConfig) -> Result<Described> {
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: n,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: Some(rope),
@@ -2102,6 +2335,9 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::KOLIBRI_ATTN, &p, 0, all);
@@ -2159,7 +2395,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: n,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: Some(rope),
@@ -2341,6 +2577,9 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
                     v_scale: 1.0,
                     q_pos_scale: None,
                     v_res: false,
+                    q_chan: None,
+                    gate_scale: None,
+                    o_norm: None,
                 };
                 first_rope = first_rope.or(a.rope.clone());
                 let r = names::roles(part::LFM_ATTN, &p, 0, |r| (gate || r != "g") && (sandwich || r != "norm_out"));
@@ -2374,7 +2613,7 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: n,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: first_rope,
@@ -2664,6 +2903,9 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
             v_scale,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let (q, kw, vw) = (s.heads * s.hd, s.kv * s.hd, s.kv * s.vd);
         let mut ar = Vec::new();
@@ -2742,7 +2984,7 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
         embed: Embed { scale: embed_x, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: n,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp,
         vision: None,
         rope: full.as_ref().or(swa.as_ref()).map(|s| s.rope.clone()),
@@ -2864,7 +3106,7 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
     }
     let act = act(k.str("hidden_act")?.unwrap_or("relu2"))?;
     let inter = k.usize("intermediate_size")?;
-    let mlp = Mlp { act, gated: false, bias: false, clamp: None };
+    let mlp = Mlp { act, gated: false, bias: false, clamp: None, scales: None, norm: None };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
     for l in 0..layers {
         let a = Attn {
@@ -2889,6 +3131,9 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::COSMOS.layer("", l);
         let (ar, fr) = (names::roles(part::COSMOS_ATTN, &p, 0, all), names::roles(part::COSMOS_MLP, &p, 0, all));
@@ -2906,7 +3151,7 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: Norm::rms(eps),
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: Some(rp),
@@ -3035,6 +3280,9 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -3060,6 +3308,7 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
             collapse: Collapse::None,
             rounding: Rounding::F32,
             correction: false,
+            vocab_scale: None,
         },
         mtp: Vec::new(),
         vision: None,
@@ -3235,7 +3484,7 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
     if !(alpha.is_finite() && limit.is_finite() && alpha > 0.0 && limit > 0.0) {
         return err(format!("{mt}: swiglu_alpha = {alpha} and swiglu_limit = {limit} are not a sigmoid's gain and a limit"));
     }
-    let mlp = Mlp { act: Act::SwigluOai { alpha }, gated: true, bias: false, clamp: Some(Clamp::Gate(limit)) };
+    let mlp = Mlp { act: Act::SwigluOai { alpha }, gated: true, bias: false, clamp: Some(Clamp::Gate(limit)), scales: None, norm: None };
     let sparse: Vec<bool> = match k.raw("moe_layer_freq") {
         None => vec![true; layers],
         Some(_) => per_layer(&k, "moe_layer_freq", layers)?
@@ -3319,6 +3568,9 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let ar = names::roles(part::MINIMAX_ATTN, &p, 0, |r| indexed[l] || !r.starts_with("index_"));
         shape_roles(
@@ -3395,7 +3647,7 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: n,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: Some(rp),
@@ -3557,6 +3809,9 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                     v_scale: 1.0,
                     q_pos_scale: None,
                     v_res: false,
+                    q_chan: None,
+                    gate_scale: None,
+                    o_norm: None,
                 };
                 let sh = vec![
                     ("q", vec![heads * hd * if gate { 2 } else { 1 }, d]),
@@ -3633,7 +3888,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: pn,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: Some(rp),
@@ -3750,6 +4005,9 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         rounding: AttnRounding::Flash,
         kv_from: None,
         v_scale: 1.0,
+        q_chan: None,
+        gate_scale: None,
+        o_norm: None,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
     let qd = kh * kd;
@@ -3826,7 +4084,7 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: pn,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::DepthMix, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::DepthMix, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: Some(rp),
@@ -4049,6 +4307,9 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             q_pos_scale: None,
             v_res: false,
             indexer: Some(ix.clone()),
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let mut r = names::roles(part::ATTN, p, 0, |r| r != "norm_in" && !r.ends_with("_bias"));
         r.extend(names::roles(part::QX_INDEXER, p, 0, all));
@@ -4176,7 +4437,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         embed: Embed { scale: 1.0, norm: None, streams: hc, per_layer: None, table: if tied { TableAt::Gpu } else { TableAt::Host } },
         blocks,
         final_norm: pn,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::GatedMix, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::GatedMix, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: head.into_iter().collect(),
         vision: None,
         rope: Some(rp),
@@ -4425,6 +4686,9 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::GEMMA.layer(prefix, l);
         let own_kv = kv_from.is_none();
@@ -4480,7 +4744,7 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         blocks,
         final_norm: n,
         // (the release's head is bf16: transformers soft-caps `lm_head`'s bf16 logits by three bf16 operations)
-        head: Head { tied, softcap, scale: 1.0, collapse: Collapse::None, rounding: Rounding::Twice, correction: false },
+        head: Head { tied, softcap, scale: 1.0, collapse: Collapse::None, rounding: Rounding::Twice, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: None,
@@ -4724,7 +4988,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
     let dense_inter = k.usize("intermediate_size")?;
     let moe_inter = k.usize("moe_intermediate_size")?;
     let clamp = if flash { k.opt_f64("swiglu_limit")?.map(|v| Clamp::Gate(v as f32)) } else { None };
-    let mlp = Mlp { act, gated: true, bias: false, clamp };
+    let mlp = Mlp { act, gated: true, bias: false, clamp, scales: None, norm: None };
     let ne = k.usize("n_routed_experts")?;
     let ng = k.opt_usize("n_group")?.unwrap_or(1);
     let tg = k.opt_usize("topk_group")?.unwrap_or(1);
@@ -4954,6 +5218,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
             collapse: if streams.is_some() { Collapse::Mean } else { Collapse::None },
             rounding: Rounding::Once,
             correction: false,
+            vocab_scale: None,
         },
         mtp,
         vision: None,
@@ -5079,7 +5344,7 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
         bias_on_logits: false,
         groups_zero: false,
     };
-    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
     let softcap = match k.m.get("final_logit_softcapping") {
         Some(Value::Null) => k.raw("final_logit_softcapping").and(None),
         _ => Some(k.opt_f64("final_logit_softcapping")?.unwrap_or(30.0)),
@@ -5116,6 +5381,9 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::BEAM_ATTN, &p, 0, all);
@@ -5172,7 +5440,15 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
         blocks,
         final_norm: n,
         // (the product's bf16 output, then the cap in fp32)
-        head: Head { tied, softcap: softcap.map(|c| c as f32), scale: 1.0, collapse: Collapse::None, rounding: Rounding::Once, correction: false },
+        head: Head {
+            tied,
+            softcap: softcap.map(|c| c as f32),
+            scale: 1.0,
+            collapse: Collapse::None,
+            rounding: Rounding::Once,
+            correction: false,
+            vocab_scale: None,
+        },
         mtp: Vec::new(),
         vision: None,
         rope: rope_sliding.or(rope_full),
@@ -5384,7 +5660,7 @@ fn axk2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
         // (the groups not kept: their scores filled with 0.0, not left out)
         groups_zero: groups.is_some(),
     };
-    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
     k.raw("quantization_config");
     let fp8 = Fp8::parse(quant, mt)?;
     let held = |w: &str| fp8.as_ref().is_some_and(|f| f.holds(w));
@@ -5474,7 +5750,7 @@ fn axk2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
         blocks,
         final_norm: n,
         // (the logits in bf16: the release's lm_head is a bf16 product, its output the logits)
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::Once, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::Once, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: Some(rope),
@@ -5536,7 +5812,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         return err(format!("{mt}: only situ is supported"));
     }
     let situ = Act::Situ { beta: k.f64("activation_situ_beta")? as f32, linear: k.f64("activation_situ_linear_beta")? as f32 };
-    let mlp = Mlp { act: situ, gated: true, bias: false, clamp: None };
+    let mlp = Mlp { act: situ, gated: true, bias: false, clamp: None, scales: None, norm: None };
     let twice = |e: f32| Norm { rounding: Rounding::Twice, ..Norm::rms(e) };
     for (x, want) in [("mla_use_nope", true), ("mla_use_output_gate", true), ("latent_moe_use_norm", true), ("moe_renormalize", true)] {
         if k.bool(x, want)? != want {
@@ -5792,7 +6068,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: n,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::DepthMix, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::DepthMix, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: None,
@@ -6084,7 +6360,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
             .collect()
     };
     let (expert_limits, shared_limits) = (limits("expert_swiglu_limit_list")?, limits("share_expert_swiglu_limit_list")?);
-    let silu = |clamp: Option<Clamp>| Mlp { act: Act::Silu, gated: true, bias: false, clamp };
+    let silu = |clamp: Option<Clamp>| Mlp { act: Act::Silu, gated: true, bias: false, clamp, scales: None, norm: None };
     let mtp_layers = k.opt_usize("num_nextn_predict_layers")?.unwrap_or(0);
     k.raw("quantization_config");
     let fp8 = Fp8::parse(c.top.get("quantization_config").or(tc.get("quantization_config")), mt)?;
@@ -6211,7 +6487,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
         blocks,
         final_norm: n,
         // (the logits in bf16: the release's lm_head is a bf16 product, its output the logits)
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::Once, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::Once, correction: false, vocab_scale: None },
         mtp,
         vision: None,
         rope: Some(rope),
@@ -6472,7 +6748,7 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
         bias_on_logits: false,
         groups_zero: false,
     };
-    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+    let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
     let cap = k.opt_f64("final_logit_softcapping")?.unwrap_or(30.0);
     if !(cap > 0.0 && cap.is_finite()) {
         return err(format!("{mt}: final_logit_softcapping = {cap} is not a cap: the head divides the logits by it"));
@@ -6607,7 +6883,7 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
         blocks,
         final_norm: n,
         // (the logits in the model's type, as transformers' head makes them: the product's bf16 output, then the cap's division, tanh and product)
-        head: Head { tied, softcap: Some(cap as f32), scale: 1.0, collapse: Collapse::None, rounding: Rounding::Twice, correction: false },
+        head: Head { tied, softcap: Some(cap as f32), scale: 1.0, collapse: Collapse::None, rounding: Rounding::Twice, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: Some(rope),
@@ -6684,7 +6960,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
             groups_zero: false,
         },
         experts: ne,
-        expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
+        expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None },
         shared: None,
         shared_gate: false,
         shared_average: false,
@@ -6726,6 +7002,9 @@ fn muse(c: &ModelConfig) -> Result<Described> {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::MUSE.layer(prefix, l);
         blocks.push(Block {
@@ -6751,7 +7030,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         final_norm: Norm::rms(eps),
         // (the release's head is bf16: its product, the output multiplier's product and the soft-cap's three operations each rounded, as muse_ref.rs and the
         // engine's muse_softcap compute them)
-        head: Head { tied, softcap: Some(softcap), scale: out_mult, collapse: Collapse::None, rounding: Rounding::Twice, correction: false },
+        head: Head { tied, softcap: Some(softcap), scale: out_mult, collapse: Collapse::None, rounding: Rounding::Twice, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: None,
@@ -6852,6 +7131,9 @@ fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let p = names::MUSE_GLIMMER.layer(prefix, l);
         let (ar, fr) = (names::roles(part::GLIMMER_ATTN, &p, 0, all), names::roles(part::GEMMA_MLP, &p, 0, |r| r != "res_scale"));
@@ -6887,7 +7169,15 @@ fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
         embed: Embed { scale: 1.0, norm: Some(bare), streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: Norm::rms(eps),
-        head: Head { tied, softcap: Some(cap as f32), scale: out_mult as f32, collapse: Collapse::None, rounding: Rounding::Twice, correction: false },
+        head: Head {
+            tied,
+            softcap: Some(cap as f32),
+            scale: out_mult as f32,
+            collapse: Collapse::None,
+            rounding: Rounding::Twice,
+            correction: false,
+            vocab_scale: None,
+        },
         mtp: Vec::new(),
         vision: None,
         rope: Some(rope),
@@ -7035,7 +7325,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
             }
         }
     };
-    let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: limit.map(Clamp::Gate) };
+    let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: limit.map(Clamp::Gate), scales: None, norm: None };
     let (mut blocks, mut roles) = (Vec::new(), Vec::new());
     // (the last layer's attention and feed-forward, of which a DSpark drafter's are made)
     let (mut comp_template, mut moe_template) = (None, None);
@@ -7154,6 +7444,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
             collapse: Collapse::Weighted { eps: streams.eps, norm_eps: eps },
             rounding: Rounding::F32,
             correction: false,
+            vocab_scale: None,
         },
         mtp: draft.into_iter().collect(),
         vision: None,
@@ -7419,7 +7710,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
             }
         }
     };
-    let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: limit.map(Clamp::Gate) };
+    let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: limit.map(Clamp::Gate), scales: None, norm: None };
     let (mut blocks, mut roles, mut attn_block) = (Vec::new(), Vec::new(), vec![0usize; layers]);
     // (the last layer's attention and feed-forward, of which the drafter's are made)
     let (mut comp_template, mut moe_template) = (None, None);
@@ -7541,7 +7832,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
         embed: Embed { scale: 1.0, norm: None, streams: streams.streams, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: rn,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::LastPre, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::LastPre, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: draft.into_iter().collect(),
         vision: None,
         rope: None,
@@ -7924,7 +8215,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         rope_learned: false,
         q_raw: false,
     };
-    let situ = Mlp { act: Act::Situ { beta: beta as f32, linear: linear as f32 }, gated: true, bias: false, clamp: None };
+    let situ = Mlp { act: Act::Situ { beta: beta as f32, linear: linear as f32 }, gated: true, bias: false, clamp: None, scales: None, norm: None };
     let moe = Moe {
         router: Router {
             score: RouterScore::Sigmoid,
@@ -8066,6 +8357,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
             collapse: Collapse::Weighted { eps: hc_eps as f32, norm_eps: eps },
             rounding: Rounding::Twice,
             correction: true,
+            vocab_scale: None,
         },
         mtp: draft.into_iter().collect(),
         vision: None,
@@ -8608,7 +8900,7 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     let [sparse_rope, sliding_rope] = ropes;
     let sparse_attn = sparse_rope.map(|r| hy4_mla((heads, nope, rd, vd), (q_lora, kv_lora), r, eps, None, Some(indexer)));
     let sliding_attn = sliding_rope.map(|r| hy4_mla(swa, (q_lora, kv_lora), r, eps, Some(window), None));
-    let dense_mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+    let dense_mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
     let moe = Moe {
         router: Router {
             score: RouterScore::Sigmoid,
@@ -8738,6 +9030,7 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
             collapse: Collapse::Weighted { eps: hc_eps as f32, norm_eps: eps },
             rounding: if fp32_head { Rounding::F32 } else { Rounding::Once },
             correction: false,
+            vocab_scale: None,
         },
         mtp: Vec::new(),
         vision: None,
@@ -8887,6 +9180,9 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         }
     };
     let moe_keys =
@@ -8902,7 +9198,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             k.expect(g, &Value::from(1))?;
         }
         moe_widths = (k.usize("moe_intermediate_size")?, k.usize("moe_shared_expert_intermediate_size")?);
-        let mlp = Mlp { act: act(k.str("mlp_hidden_act")?.unwrap_or("relu2"))?, gated: false, bias: false, clamp: None };
+        let mlp = Mlp { act: act(k.str("mlp_hidden_act")?.unwrap_or("relu2"))?, gated: false, bias: false, clamp: None, scales: None, norm: None };
         Some(Moe {
             router: Router {
                 score: RouterScore::Sigmoid,
@@ -8988,7 +9284,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
         embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
         blocks,
         final_norm: n,
-        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
         mtp: Vec::new(),
         vision: None,
         rope: None,

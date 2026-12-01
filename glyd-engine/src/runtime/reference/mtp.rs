@@ -299,7 +299,7 @@ mod tests {
             gate: None,
             head_mix: 0,
         };
-        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(crate::runtime::kinds::Clamp::Gate(10.0)) };
+        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(crate::runtime::kinds::Clamp::Gate(10.0)), scales: None, norm: None };
         let blk = |body: Body| Block { norm_in: Norm::rms(1e-6), body, norm_out: None, residual: Residual::Streams(s) };
         let blocks = vec![blk(Body::Mixer(Mixer::Compressed(c))), blk(Body::Ffn(Ffn::Mlp(mlp)))];
         let mut layers = Vec::new();
@@ -369,6 +369,9 @@ mod tests {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let block = Block {
             norm_in: Norm::rms_plus_one(1e-6),
@@ -410,10 +413,10 @@ mod tests {
         let lm = fill("fix.head", V * D, -0.5, 0.5);
         let ctx: Vec<Vec<f32>> = (0..5).map(|t| fill(&format!("fix.ctx{t}"), 2 * D, -1.0, 1.0)).collect();
         let plain = head(4).draft(&ctx, 3, &embed, &lm).unwrap();
-        let hd = Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::LastPre, rounding: Rounding::Twice, correction: true };
+        let hd = Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::LastPre, rounding: Rounding::Twice, correction: true, vocab_scale: None };
         let (r, t) = (vec![-0.25f32, 0.25, -0.5, 0.5], vec![0.25f32, -0.125, 0.0625, -0.03125]);
         let mut fixed = head(4);
-        fixed.logits = Some(Logits { head: hd, fix: Some((r.clone(), t.clone())) });
+        fixed.logits = Some(Logits { head: hd, fix: Some((r.clone(), t.clone())), chan: None });
         // (the plain drafter's tokens taken, so that each position's Markov bias is of the same token before it)
         let got = fixed.draft_taking(&ctx, 3, &embed, &lm, &plain.tokens).unwrap();
         let (w1, w2) = (fixed.p.vec("markov_embed").unwrap(), fixed.p.vec("markov_head").unwrap());

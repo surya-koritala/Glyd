@@ -226,6 +226,27 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         };
         (raw_q, g)
     };
+    // (the gate's values scaled a channel before the activation, Dory's: (g_scale f)^2 in fp32, rounded where the product is)
+    let gate = match (a.gate_scale, gate) {
+        (Some(f), Some(mut gv)) if a.gate.is_some_and(|g| g.from == GateFrom::Own) => {
+            let sc = p.vec("g_scale")?;
+            if sc.len() != gv.len() {
+                return err(format!("attention: a gate's scale of {} values for a gate of {}", sc.len(), gv.len()));
+            }
+            gv.iter_mut().zip(sc).for_each(|(z, &c)| {
+                let k = c * f;
+                *z = r16(*z * (k * k))
+            });
+            Some(gv)
+        }
+        (Some(_), _) => {
+            return err(format!(
+                "attention: a gate's scale a channel on a gate of {:?}, where it scales a gate of a value a channel of its own product",
+                a.gate
+            ))
+        }
+        (None, g) => g,
+    };
     // (a gate of one value a head: `g` is [heads, hidden])
     let per_head = a.gate.is_some_and(|g| g.from == GateFrom::Head);
     if let Some(g) = gate.as_ref().filter(|g| g.len() != if per_head { nh } else { nh * vd }) {
@@ -270,6 +291,17 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     if let Some((base, power)) = a.q_pos_scale {
         let f = (power * ((pos + 1) as f32 / base).lln_1p()).lexp();
         q.iter_mut().for_each(|x| *x = r16(*x * f));
+    }
+    // (the queries scaled a channel after their norm and rotary, nGPT's `sqk`: (q_chan f)^2 in fp32, the product rounded where the attention rounds)
+    if let Some(f) = a.q_chan {
+        let sc = p.vec("q_chan")?;
+        if sc.len() != q.len() {
+            return err(format!("attention: a query scale of {} values for {} query values", sc.len(), q.len()));
+        }
+        q.iter_mut().zip(sc).for_each(|(x, &c)| {
+            let k = c * f;
+            *x = r16(*x * (k * k))
+        });
     }
     if store.is_none() {
         prep(&mut k, &a.k_norm, "k_norm", hd, true, 1.0);
@@ -421,6 +453,10 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         }
         out.extend(o);
     }
+    // (the whole output normed before its product, every head's after the gate: Dory's)
+    if let Some(n) = &a.o_norm {
+        out = norm(n, &out, None, None).into_iter().map(r16).collect();
+    }
     c.margin = margin;
     // (each KV head's record of this query, where a check reads them)
     if let (Some(each), Some(kept)) = (records, c.picked.as_mut()) {
@@ -461,6 +497,9 @@ mod tests {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let mut p = Params::new();
         let bfv = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<_>>();

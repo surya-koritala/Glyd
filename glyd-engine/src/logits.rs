@@ -2304,6 +2304,14 @@ pub fn nanbeige_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/nanbeige_tiny_manifest.json"), out, 0x2026_1130_0000_0552, true, "Nanbeige model")
 }
 
+/// Nemotron-Labs Dory's small model (eight blocks of 256: four layers of an attention, then a gated SiLU MLP of 512, every norm a weightless L2 norm and
+/// every residual the normalized one; the attention 2 query heads over 1 of 256, a gate of its own product, the first three layers' windowed to 8
+/// positions at the rotary's base 10,000 and the fourth's over the whole context at 10,000,000; the middle two layers run twice, each pass from the
+/// entry's norm, keys and values a pass; a head of its own, its logits scaled a vocabulary entry; a vocabulary of 4096): the family's case, no release's.
+pub fn dory_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/dory_tiny_manifest.json"), out, 0x2026_1201_0000_0d01, true, "Dory model")
+}
+
 /// Kolibri-1's small model (four layers 512 wide, a vocabulary of 4096, a head of its own; 4 query and 2 key-value heads of 128, the queries and keys normed
 /// with a weight, each part between two norms: the first and third layers windowed to 8 positions with the plain rotary, the second and fourth over the
 /// whole context with no positions; every layer's feed-forward 8 experts of 128 chosen by the router's logits plus a choice bias, the best 2 weighed by
@@ -3251,6 +3259,19 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name.contains(".unified_per_hc_scales.") {
             // (each stream's scale beside its gate, which is 0 to 1: -0.3 to 0.3)
             (0..n).map(|_| ((u01() - 0.5) * 0.6) as f32).collect()
+        } else if name.ends_with(".attn_alpha") || name.ends_with(".mlp_alpha") {
+            // (the normalized residual's rate a channel, Dory's: its step |rate s| a tenth to a half at the manifest's s, 0.05 / 0.02)
+            (0..n).map(|_| (u01() * 0.18 + 0.02) as f32).collect()
+        } else if name.ends_with(".mixer.sqk") || name.ends_with(".mixer.s_gate") {
+            // (the queries' and the gate's scales a channel, Dory's: about the initializer's range, 0.02, where the class begins them, so that a query's factor is
+            // about its head's width and the gate's about the hidden width's square root)
+            (0..n).map(|_| (0.02 * (u01() + 0.5)) as f32).collect()
+        } else if name.ends_with(".mixer.suv_gate") || name.ends_with(".mixer.suv_up") {
+            // (the MLP's gate's and up's scales a channel: about 1, where the class begins them)
+            (0..n).map(|_| (u01() + 0.5) as f32).collect()
+        } else if name == "lm_head.logit_scale" {
+            // (the logits' scale a vocabulary entry: one to three times the initializer's range, a factor of 1 to 3)
+            (0..n).map(|_| (0.02 * (1.0 + 2.0 * u01())) as f32).collect()
         } else if name.contains("ngram_embedding") || name.contains("embed_tokens") || name.contains("word_embeddings") || name.contains("tok_embeddings") {
             // (an embedding that is the head too, as Qwen3.5's tied one is, is as wide as a head's rows: else its logits are tens apart and the softmax a point)
             let std = if tied && name.contains("embed_tokens") { head / (cols as f64).sqrt() } else { 1.0 };
@@ -3726,6 +3747,17 @@ pub fn cases() -> Vec<Case> {
             id: "nanbeige",
             family: "Nanbeige (looped depth: its Llama layers run twice over the same weights, keys and values a pass, the final norm between the passes)",
             weights: Weights::Random(nanbeige_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (no router and no indexer: no choice to keep from a tie)
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "dory",
+            family: "Nemotron-Labs Dory (nGPT: weightless L2 norms, the normalized residual, queries and the gate scaled a channel, the MLP's sums scaled; its middle layers run twice from the entry's norm, keys and values a pass)",
+            weights: Weights::Random(dory_random),
             engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -7440,7 +7472,7 @@ mod tests {
                 groups_zero: false,
             },
             experts: 2,
-            expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
+            expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None },
             shared: None,
             shared_gate: false,
             shared_average: false,
@@ -7534,7 +7566,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
@@ -7648,6 +7680,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "axk2" => axk2_random(dir),
         "beam" => beam_random(dir),
         "nanbeige" => nanbeige_random(dir),
+        "dory" => dory_random(dir),
         "hunyuan" => hunyuan_random(dir),
         "muse" => crate::muse_ref::random(dir),
         "kimi" => crate::kimi_ref::random(dir, 1, true, 8),

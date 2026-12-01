@@ -48,6 +48,9 @@ fn attn(heads: usize, kv_heads: usize, head_dim: usize, rope: Option<Rope>) -> A
         v_scale: 1.0,
         q_pos_scale: None,
         v_res: false,
+        q_chan: None,
+        gate_scale: None,
+        o_norm: None,
     }
 }
 
@@ -224,7 +227,7 @@ fn glm53_latent_attention() {
 #[test]
 fn gemma4_mlp() {
     let f = Fixture::load("gemma4_mlp");
-    let m = Mlp { act: Act::GeluTanh, gated: true, bias: false, clamp: None };
+    let m = Mlp { act: Act::GeluTanh, gated: true, bias: false, clamp: None, scales: None, norm: None };
     let p = params(&f, &[("gate", "gate_proj.weight"), ("up", "up_proj.weight"), ("down", "down_proj.weight")]);
     check(&f, "gemma-4 MLP", |h, _| ffn::mlp(&m, &p, "", h).unwrap());
 }
@@ -245,7 +248,7 @@ fn moe_params(f: &Fixture, shared: &str, more: &[(&str, &str)]) -> Params {
 }
 
 fn silu_mlp(clamp: Option<f32>) -> Mlp {
-    Mlp { act: Act::Silu, gated: true, bias: false, clamp: clamp.map(crate::runtime::kinds::Clamp::Gate) }
+    Mlp { act: Act::Silu, gated: true, bias: false, clamp: clamp.map(crate::runtime::kinds::Clamp::Gate), scales: None, norm: None }
 }
 
 #[test]

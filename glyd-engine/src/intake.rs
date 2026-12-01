@@ -404,6 +404,16 @@ mod tests {
         assert!(r.signs.iter().any(|(word, _, kind, has)| word == "num_loops" && kind.starts_with("looped depth (Looped)") && *has), "{:?}", r.signs);
     }
 
+    /// Dory as released (its recorded header): its 72 blocks describe and every tensor is read once; its line of passes is of its middle blocks, 16 to 56.
+    #[test]
+    fn dorys_release_says_its_looped_middle() {
+        let name = "NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json";
+        let (config, table) = record(name);
+        let r = inspect(&config, &table).unwrap();
+        assert!(r.ok() && r.tensors == table.rows.len(), "{:?} {:?} {:?}", r.refusal, r.not_read, r.missing);
+        assert_eq!(r.kinds, [("Attention".to_string(), 36), ("Mlp".to_string(), 36), ("passes over blocks 16 to 56 (Looped)".to_string(), 2)]);
+    }
+
     /// A release of a family the engine has whose config grew keys: every one of them is named at once, and a tensor the checkpoint gained or lost is named by
     /// its masked name with how many layers have it.
     #[test]

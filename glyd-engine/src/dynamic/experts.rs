@@ -1886,7 +1886,7 @@ mod tests {
     use crate::runtime::kinds::{self, Mlp, Moe, Router, RouterScore};
 
     fn qwen() -> Moe {
-        let mlp = Mlp { act: kinds::Act::Silu, gated: true, bias: false, clamp: None };
+        let mlp = Mlp { act: kinds::Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
         Moe {
             router: Router {
                 score: RouterScore::Softmax,

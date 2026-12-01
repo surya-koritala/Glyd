@@ -221,7 +221,9 @@ pub(crate) fn walk(
         groups.push(Group { packs, kept });
     }
     // (the model's own: the embedding and the head where it is not the embedding, the final norm, its other roles)
-    let (mut packs, mut kept, mut parts) = (Vec::new(), vec![kept_of(&d.final_norm, "final_norm")?], Vec::new());
+    // (a final norm with no weight names no tensor: Dory's)
+    let finals = if d.final_norm.is_empty() { Vec::new() } else { vec![kept_of(&d.final_norm, "final_norm")?] };
+    let (mut packs, mut kept, mut parts) = (Vec::new(), finals, Vec::new());
     for (key, n) in std::iter::once(("embed", &d.embed)).chain(d.head.as_ref().map(|h| ("lm_head", h))) {
         match pack(std::slice::from_ref(n))? {
             p if p.packable() => packs.push((Pack35 { key: key.into(), ..p }, Own::Rest)),
@@ -1489,6 +1491,7 @@ mod tests {
             "ricursive",
             "beam",
             "nanbeige",
+            "dory",
         ];
         let (mut differ, mut types, mut refused, mut joined) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for case in cases {

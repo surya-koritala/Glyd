@@ -40,6 +40,7 @@ pub mod lower_comp;
 pub mod mla;
 pub mod muse;
 pub mod nemotron;
+pub mod ngpt;
 pub mod ngram;
 pub mod pages;
 mod picked;
@@ -813,9 +814,13 @@ pub struct ModelDesc {
     /// The logits' four-part correction (`kinds::Head::correction`, ERNIE's), small tensor fp32 [8]: its ranges then its factors, the bf16 logits
     /// corrected after the soft-cap (kernels/engine.cu `logit_fix`); None: none.
     pub correction: Option<usize>,
+    /// The logits scaled a vocabulary entry (`kinds::Head::vocab_scale`, Dory's): the small tensor, fp32 [2 vocab] as `Op::Blend` reads its factors (each
+    /// entry's scale, then zeros: `SmallForm::Chan`), by which the head's bf16 logits are multiplied in place after its product, before its soft-cap
+    /// (kernels/residual.cu `res_gate`); None: none.
+    pub logit_chan: Option<usize>,
 }
 
-/// The derived form, with `host`, `context` and `correction` said only where they hold something: the other descriptions read as they did before the fields (a lowering's
+/// The derived form, with `host`, `context`, `correction` and `logit_chan` said only where they hold something: the other descriptions read as they did before the fields (a lowering's
 /// recorded digest is of this text). `stored` is not said: it is how the checkpoint is read, not what the executor runs.
 impl std::fmt::Debug for ModelDesc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -855,6 +860,9 @@ impl std::fmt::Debug for ModelDesc {
         }
         if let Some(c) = self.correction {
             s.field("correction", &c);
+        }
+        if let Some(c) = self.logit_chan {
+            s.field("logit_chan", &c);
         }
         s.finish()
     }
@@ -922,6 +930,20 @@ pub enum SmallForm {
     /// A value residual's two factors of its layer's number v (a tensor of one value, bf16 or fp32 as stored: `kinds::Attn::v_res`), fp32 [2 n]: s =
     /// bf16(sigmoid(v)) n times, the block's input's, then 1 - s n times, the value source's (`Op::Blend`).
     Blend(usize),
+    /// The normalized residual's two factors of a block's rate r (`kinds::Residual::Lerp`: a tensor [n], bf16 or fp32 as stored) and its scale s: fp32
+    /// [2 n], 1 - a n times, the residual's norm's, then a, the block's normed output's, a = |r s| in fp32 (`Op::Blend` of the two in the residual).
+    Lerp(f32, usize),
+    /// A scale a channel of the values v of the tensors the small tensor's name lists (`|` between them; bf16 or fp32 as stored, one after another, n in
+    /// all) as `Op::Blend` reads a value's factors with itself: fp32 [2 n], v f n times (its square where `square`), then n zeros (Dory's queries' scale,
+    /// its gate's, its MLP's gate's and up's, its logits': `kinds::Attn::q_chan`, `Attn::gate_scale`, `Mlp::scales`, `Head::vocab_scale`).
+    Chan {
+        f: f32,
+        square: bool,
+        n: usize,
+    },
+    /// A weightless L2 norm's weight as the RMS norm's (`kinds::NormKind::L2` on `Op::RmsNorm` at eps / n: x / sqrt(sum x^2 + eps) is the RMS norm's
+    /// value times 1 / sqrt(n)): n times 1 / sqrt(n), bf16, no tensor read.
+    L2(usize),
 }
 
 /// What the head does to the logits after the LM head's product.
@@ -1364,7 +1386,16 @@ fn learned_freqs(ck: &Checkpoint, name: &str, inv: &[f32]) -> Result<Vec<f32>> {
 
 /// Whether form `f` makes fp32 values (a residual gate's factors, a matrix turned), not bf16.
 fn form_f32(f: SmallForm) -> bool {
-    matches!(f, SmallForm::GateAlpha(_) | SmallForm::GateBeta(_) | SmallForm::Const(..) | SmallForm::Turned(_) | SmallForm::Blend(_))
+    matches!(
+        f,
+        SmallForm::GateAlpha(_)
+            | SmallForm::GateBeta(_)
+            | SmallForm::Const(..)
+            | SmallForm::Turned(_)
+            | SmallForm::Blend(_)
+            | SmallForm::Lerp(..)
+            | SmallForm::Chan { .. }
+    )
 }
 
 /// Small tensor `name` made in form `f` from its checkpoint's values (bf16; a residual gate's parameter bf16 or fp32): its bytes, bf16 words or, where the
@@ -1392,7 +1423,7 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
         }
         _ => {}
     }
-    let vals = || -> Result<Vec<f32>> {
+    let one = |name: &str| -> Result<Vec<f32>> {
         let (_, t) = ck.get(name).ok_or_else(|| Error(format!("no tensor {name}")))?;
         let b = ck.read(name).map_err(|e| Error(format!("{name}: {e}")))?;
         match t.dtype.as_str() {
@@ -1401,6 +1432,7 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
             d => err(format!("{name}: {d}, where {} is read", if form_f32(f) { "bf16 or fp32" } else { "bf16" })),
         }
     };
+    let vals = || one(name);
     let v = match f {
         SmallForm::Ones(n) => vec![1.0; n],
         SmallForm::Zeros(n) => vec![0.0; n],
@@ -1418,6 +1450,23 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
             }
             ref v => return err(format!("{name}: {} values, where a value residual's number is one a layer", v.len())),
         },
+        SmallForm::Lerp(scale, n) => {
+            let r = vals()?;
+            if r.len() != n {
+                return err(format!("{name}: {} values, where the normalized residual's rate is one a channel of {n}", r.len()));
+            }
+            let a: Vec<f32> = r.iter().map(|&x| (x * scale).abs()).collect();
+            a.iter().map(|a| 1.0 - a).chain(a.iter().copied()).collect()
+        }
+        SmallForm::Chan { f: k, square, n } => {
+            let v: Vec<f32> = name.split('|').map(one).collect::<Result<Vec<_>>>()?.concat();
+            if v.len() != n {
+                return err(format!("{name}: {} values, where a scale a channel of {n} is read", v.len()));
+            }
+            let s = v.iter().map(|&x| if square { (x * k) * (x * k) } else { x * k });
+            s.chain(std::iter::repeat_n(0.0, n)).collect()
+        }
+        SmallForm::L2(n) => vec![1.0 / (n as f32).sqrt(); n],
     };
     let bf16: Vec<u16> = if form_f32(f) { Vec::new() } else { v.iter().map(|&x| crate::weights::bf16_bits(x)).collect() };
     Ok(if form_f32(f) { crate::weights::as_bytes(&v) } else { crate::weights::as_bytes(&bf16) }.to_vec())
@@ -2094,7 +2143,7 @@ fn state_type(d: &ModelDesc) -> &'static str {
 /// description's `final_norm` adds that slot on the last rows; each layer's first operation is `Op::NormAdd` of it) reads X and that slot; another hands X, H,
 /// D, O, S and lagged mHC's weights (Lag) where the model has them (what a layer may read first: its own first operation reads one of them; a lagged block
 /// collapses the streams by the weights of the block before it, on the stage before); and with them the value source (Blk) of a model with a value residual
-/// (`Op::EmbedKeep`), which every layer reads and none writes.
+/// (`Op::EmbedKeep`), which every layer reads and none writes, and a looped run's entry (Blk) of a model whose passes start from it (`dynamic::ngpt`).
 fn handed_over(d: &ModelDesc) -> Vec<(Slot, usize)> {
     let mut slots: Vec<Slot> = if d.layers.iter().flatten().any(|op| matches!(op, Op::DepthMix(_))) {
         vec![Slot::X, Slot::Blk]
@@ -2103,8 +2152,10 @@ fn handed_over(d: &ModelDesc) -> Vec<(Slot, usize)> {
     } else {
         vec![Slot::X, Slot::H, Slot::D, Slot::O, Slot::S, Slot::Lag]
     };
-    // (a value residual's source, which the first operation keeps in Blk and every layer's blend reads)
-    if matches!(d.first, Op::EmbedKeep { .. }) && !slots.contains(&Slot::Blk) {
+    // (a value residual's source, which the first operation keeps in Blk and every layer's blend reads; a looped run's entry, which its first pass's start
+    // keeps in Blk and every pass's start adds: `dynamic::ngpt`)
+    let entry = d.layers.iter().flatten().any(|op| matches!(op, Op::Add { x: Slot::Blk }));
+    if (matches!(d.first, Op::EmbedKeep { .. }) || entry) && !slots.contains(&Slot::Blk) {
         slots.push(Slot::Blk);
     }
     slots.into_iter().map(|s| (s, d.widths[s as usize])).filter(|&(_, w)| w > 0).collect()
@@ -4034,6 +4085,11 @@ impl Dyn {
         // (a draft head's LM head is the model's)
         let lm = if !std::ptr::eq(p, &self.big) && matches!(p.d.first, Op::MtpIn { .. }) { &self.big.mats[self.big.d.lm] } else { &p.mats[p.d.lm] };
         self.lin(lm, hl, head, p.logits.ptr)?;
+        // (each logit times its vocabulary entry's scale, where the head has them: the product's bf16 logits scaled in place, rounded once)
+        if let Some(c) = p.d.logit_chan {
+            let (f, v) = (p.small[c].ptr, p.d.vocab);
+            self.kres.gate(s, p.logits.ptr, p.logits.ptr, f, f + (v * 4) as u64, head as u32, v as i32)?;
+        }
         match head_after(p.d.softcap, p.d.logit_mult) {
             HeadAfter::Scaled { mult, cap } => launch!(self.kmuse.softcap, [64, 1, 1], [256, 1, 1], s; p.logits.ptr, (head * p.d.vocab) as i32, mult, cap)?,
             HeadAfter::Capped(cap) => launch!(self.kg.softcap, [64, 1, 1], [256, 1, 1], s; p.logits.ptr, (head * p.d.vocab) as i32, cap)?,

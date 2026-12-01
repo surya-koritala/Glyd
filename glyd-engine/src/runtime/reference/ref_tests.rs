@@ -203,6 +203,9 @@ fn muse_attention_against_muse_ref() {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let mut p = Params::new();
         for (i, (role, shape)) in
@@ -232,7 +235,7 @@ fn kimi_k3_ffns_against_kimi_ref() {
     let theirs = RefKimi::load(&dir).unwrap();
     let ck = Checkpoint::open(&dir).unwrap();
     let c = &theirs.c;
-    let situ = Mlp { act: Act::Situ { beta: c.situ.0, linear: c.situ.1 }, gated: true, bias: false, clamp: None };
+    let situ = Mlp { act: Act::Situ { beta: c.situ.0, linear: c.situ.1 }, gated: true, bias: false, clamp: None, scales: None, norm: None };
     let q = |l: usize| format!("language_model.model.layers.{l}");
     // the dense layer
     let mut p = Params::new();
@@ -364,7 +367,7 @@ fn muse_moe_against_muse_ref() {
             groups_zero: false,
         },
         experts: ne,
-        expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
+        expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None },
         shared: None,
         shared_gate: false,
         shared_average: false,

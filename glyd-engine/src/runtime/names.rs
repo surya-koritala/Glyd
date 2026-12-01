@@ -253,6 +253,18 @@ pub const NEMOTRON: Convention = Convention {
     unread: &["mtp."],
 };
 
+/// Dory's (`backbone.`): Nemotron-H's layout, each of its layers one block (an attention's or an MLP's, `mixer.` the block's body), no final norm's
+/// tensor (the final norm has no weight), the logits' scale a vocabulary entry beside the head (`lm_head.logit_scale`).
+pub const DORY: Convention = Convention {
+    name: "Dory",
+    layers: "backbone.layers.",
+    embed: "backbone.embeddings.weight",
+    final_norm: "",
+    head: "lm_head.weight",
+    extra: &[("logit_scale", "lm_head.logit_scale")],
+    unread: &[],
+};
+
 /// The parts' tables.
 pub mod part {
     use super::Roles;
@@ -384,6 +396,29 @@ pub mod part {
         ("experts_gate_up", "mlp.experts.{E}.gate_proj.weight|mlp.experts.{E}.up_proj.weight"),
         ("experts_down", "mlp.experts.{E}.down_proj.weight"),
         ("norm_out", "post_feedforward_layernorm.weight"),
+    ];
+
+    // ---- Dory: a layer of the checkpoint is a block, its body under `mixer.`; no norm has a weight
+    /// An attention block: q, k, v and o, its gate's product (`g_proj`), the queries' scale a channel (`sqk`), the gate's (`s_gate`), the residual's rate
+    /// (`attn_alpha`).
+    pub const DORY_ATTN: Roles = &[
+        ("q", "mixer.q_proj.weight"),
+        ("k", "mixer.k_proj.weight"),
+        ("v", "mixer.v_proj.weight"),
+        ("o", "mixer.o_proj.weight"),
+        ("g", "mixer.g_proj.weight"),
+        ("q_chan", "mixer.sqk"),
+        ("g_scale", "mixer.s_gate"),
+        ("rate", "attn_alpha"),
+    ];
+    /// An MLP block: the gated MLP's three products, its gate's and up's scales a channel (`suv_gate`, `suv_up`), the residual's rate (`mlp_alpha`).
+    pub const DORY_MLP: Roles = &[
+        ("gate", "mixer.gate_proj.weight"),
+        ("up", "mixer.up_proj.weight"),
+        ("down", "mixer.down_proj.weight"),
+        ("gate_scale", "mixer.suv_gate"),
+        ("up_scale", "mixer.suv_up"),
+        ("rate", "mlp_alpha"),
     ];
 
     // ---- A.X-K2: DeepSeek-V3.2's names (`MLA`, `MLA_INDEXER`, `MOE`, `MLP_BODY`), a gated norm's RMS norm under `.norm` and its gate's two products beside

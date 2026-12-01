@@ -773,7 +773,7 @@ mod tests {
     #[test]
     fn the_kind_the_codes_block_takes() {
         use crate::runtime::kinds::{Latent, Mlp, Moe, Router, RouterScore};
-        let mlp = Mlp { act: kinds::Act::Silu, gated: true, bias: false, clamp: None };
+        let mlp = Mlp { act: kinds::Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
         let router = Router {
             score: RouterScore::Softmax,
             logit_scale: 1.0,

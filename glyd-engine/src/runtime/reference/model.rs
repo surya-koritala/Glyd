@@ -83,13 +83,21 @@ pub fn described_source<'a>(ck: &'a glyd_gpu::safetensors::Checkpoint, d: &Descr
 
 /// One logit from the head's product `z`: times the head's scale, through its soft-cap, rounded where the head rounds (`Head::rounding`).
 pub fn logit(h: &Head, z: f32) -> f32 {
+    logit_scaled(h, z, None)
+}
+
+/// `logit`, the product (rounded where the head rounds it) times `chan` where given: a vocabulary entry's own factor (`Head::vocab_scale`), in fp32,
+/// before the head's scale and its soft-cap.
+pub fn logit_scaled(h: &Head, z: f32, chan: Option<f32>) -> f32 {
     let (product, ops) = match h.rounding {
         Rounding::F32 => (false, false),
         Rounding::Once => (true, false),
         Rounding::Twice => (true, true),
     };
     let r = |v: f32, at: bool| if at { super::bf16(v) } else { v };
-    let z = r(r(z, product) * h.scale, ops);
+    let z = r(z, product);
+    let z = chan.map_or(z, |c| r(z * c, ops));
+    let z = r(z * h.scale, ops);
     h.softcap.map_or(z, |c| r(c * r(r(z / c, ops).ltanh(), ops), ops))
 }
 
@@ -114,6 +122,8 @@ pub fn correct(h: &Head, ranges: &[f32], ts: &[f32], x: f32) -> f32 {
 pub struct Logits {
     pub head: Head,
     pub fix: Option<(Vec<f32>, Vec<f32>)>,
+    /// Each vocabulary entry's factor where the head scales the logits so (`Head::vocab_scale`): the model's role `logit_scale` times the factor, fp32.
+    pub chan: Option<Vec<f32>>,
 }
 
 impl Logits {
@@ -128,12 +138,24 @@ impl Logits {
         } else {
             None
         };
-        Ok(Logits { head: *h, fix })
+        let chan = match h.vocab_scale {
+            Some(f) => Some(p.vec("logit_scale")?.iter().map(|&v| v * f).collect()),
+            None => None,
+        };
+        Ok(Logits { head: *h, fix, chan })
     }
 
     /// One logit from the head's product `z`.
     pub fn one(&self, z: f32) -> f32 {
         let x = logit(&self.head, z);
+        self.fix.as_ref().map_or(x, |(r, t)| correct(&self.head, r, t, x))
+    }
+
+    /// The logit of vocabulary entry `v` from the head's product `z`: `one`, with the entry's own factor where the head scales the logits a vocabulary
+    /// entry (`chan`).
+    pub fn one_at(&self, v: usize, z: f32) -> f32 {
+        let Some(c) = &self.chan else { return self.one(z) };
+        let x = logit_scaled(&self.head, z, Some(c.get(v).copied().unwrap_or(f32::NAN)));
         self.fix.as_ref().map_or(x, |(r, t)| correct(&self.head, r, t, x))
     }
 }
@@ -222,7 +244,8 @@ impl RefModel {
             let (shape, v) = load(src, role, s)?;
             p.put(role, &shape, v);
         }
-        let final_norm = get(src, &d.final_norm)?.1;
+        // (a final norm with no weight names no tensor, Dory's: it holds none)
+        let final_norm = if d.final_norm.is_empty() { Vec::new() } else { get(src, &d.final_norm)?.1 };
         let layers = match &d.looped {
             Some(lp) => Self::passes(lp, layers, &desc, &final_norm)?,
             None => layers,
@@ -267,6 +290,10 @@ impl RefModel {
             };
             if lp.between == Between::FinalNorm && b + 1 == lp.blocks.1 && pass < last {
                 l.after = Some((desc.final_norm, final_norm.to_vec()));
+            }
+            // (every pass, the first too, starts from the final norm of the residual plus the entry's: the run's first block, `RefLayer::enter`)
+            if lp.between == Between::FinalNormPlusEntry && b == lp.blocks.0 {
+                l.enters = Some((desc.final_norm, final_norm.to_vec(), pass == 0));
             }
             out.push(l);
         }
@@ -375,8 +402,18 @@ impl RefModel {
         let mut lag: Vec<Vec<f32>> = vec![(0..n).map(|j| (j == 0) as u32 as f32).collect(); tokens.len()];
         // (a parallel block's normed input, each token's, which the next block reads: `Residual::Parallel`)
         let mut parallel: Option<Vec<Vec<f32>>> = None;
+        // (each token's entry of a looped run that starts every pass from it: the first pass's start takes it, `RefLayer::enter`)
+        let mut entries: Vec<Option<Vec<f32>>> = vec![None; tokens.len()];
         for b in 0..self.layers.len() {
             seen(&mut x);
+            if self.layers[b].enters.is_some() {
+                if n != 1 {
+                    return err(format!("block {b}: a looped run's entry on {n} residual streams, where it is the one stream's"));
+                }
+                for (t, xt) in x.chunks_mut(d).enumerate() {
+                    self.layers[b].enter(xt, &mut entries[t])?;
+                }
+            }
             if let Some(SeqState::Mla(c)) = self.layers[b].seqs.get_mut(&0) {
                 c.made.clear();
             }
@@ -474,7 +511,7 @@ impl RefModel {
     /// four-part correction where it has one (`Logits`).
     pub fn logits_of(&self, y: &[f32]) -> Result<Vec<f32>> {
         let l = Logits::of(&self.desc.head, &self.p)?;
-        Ok(super::matvec_w(self.head_w(), self.desc.hidden, y).into_iter().map(|z| l.one(z)).collect())
+        Ok(super::matvec_w(self.head_w(), self.desc.hidden, y).into_iter().enumerate().map(|(v, z)| l.one_at(v, z)).collect())
     }
 
     /// The token's per-layer inputs (`kinds::PerLayerIn`), every layer's in order (none where the model has none): its row of `ple_embed` times sqrt(dim),
@@ -635,7 +672,12 @@ impl RefModel {
                 return Ok(super::gated_mix(n, &self.desc.final_norm, &self.final_norm, down, up, None, xt)?.0);
             }
         };
-        Ok(norm(&self.desc.final_norm, &r, Some(&self.final_norm), None))
+        Ok(norm(&self.desc.final_norm, &r, self.final_w(), None))
+    }
+
+    /// The final norm's weight where it has one (a weightless norm's tensor is none: Dory's).
+    fn final_w(&self) -> Option<&[f32]> {
+        (!self.final_norm.is_empty()).then_some(&self.final_norm[..])
     }
 }
 
@@ -653,7 +695,7 @@ mod tests {
     }
 
     fn mlp() -> Mlp {
-        Mlp { act: Act::Silu, gated: true, bias: false, clamp: None }
+        Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None }
     }
 
     /// A block of a gated MLP over `N` streams, its weights by `k`.
@@ -676,7 +718,7 @@ mod tests {
             embed: Embed { scale: 1.0, norm: None, streams: N, per_layer: None, table: TableAt::Gpu },
             blocks: layers.iter().map(|l| l.block.clone()).collect(),
             final_norm: Norm::rms(1e-6),
-            head: Head { tied: false, softcap: None, scale: 1.0, collapse, rounding: Rounding::F32, correction: false },
+            head: Head { tied: false, softcap: None, scale: 1.0, collapse, rounding: Rounding::F32, correction: false, vocab_scale: None },
             mtp: Vec::new(),
             vision: None,
             rope: None,
@@ -780,6 +822,9 @@ mod tests {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let mut layers = Vec::new();
         for k in 0..2 {
@@ -810,7 +855,7 @@ mod tests {
             embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
             blocks: layers.iter().map(|l| l.block.clone()).collect(),
             final_norm: Norm::rms(1e-6),
-            head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+            head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
             mtp: Vec::new(),
             vision: None,
             rope: None,
@@ -912,8 +957,9 @@ mod tests {
     /// layer, against the model's logits over four tokens, to the bit: the whole stack of two layers three times with the norm between passes (Nanbeige's
     /// rule), the same with nothing between, and the second layer alone twice (a section). A sequence fed a token at a time gives the same logits as
     /// the whole prompt (each pass reads its own cache of the positions before). The looped model's logits are not the model's with no loop, nor the
-    /// other rule's. Its weights are held once (`bytes`). A loop that is not the model's, one of a single pass, a form not run yet and a run with a
-    /// block that names another by its place are refused in words.
+    /// other rule's. Its weights are held once (`bytes`). Every pass starting from the final norm of the residual plus that of the run's entry (Dory's
+    /// rule) is the same by hand, the second layer alone run three times so. A loop that is not the model's, one of a single pass, a form not run yet
+    /// and a run with a block that names another by its place are refused in words.
     #[test]
     fn a_looped_run_runs_its_blocks_again_with_a_cache_a_pass() {
         use super::super::attention::{step_valued, KvCache};
@@ -931,6 +977,7 @@ mod tests {
             Looped::whole(4, 3, Between::FinalNorm),
             Looped::whole(4, 3, Between::AsIs),
             Looped { blocks: (2, 4), passes: 2, between: Between::FinalNorm, cache: PassCache::Own },
+            Looped { blocks: (2, 4), passes: 3, between: Between::FinalNormPlusEntry, cache: PassCache::Own },
         ] {
             let mut m = looped(lp).unwrap_or_else(|e| panic!("{lp:?}: {}", e.msg));
             assert_eq!(m.layers.len(), lp.run(4), "{lp:?}");
@@ -952,7 +999,11 @@ mod tests {
                     x.iter_mut().zip(&f).for_each(|(x, f)| *x += f);
                 };
                 (0..first).for_each(|l| layer(&mut x, l, 0));
+                let entry = norm(&rms, &x, Some(&hand.final_norm), None);
                 for pass in 0..lp.passes {
+                    if lp.between == Between::FinalNormPlusEntry {
+                        x = norm(&rms, &x, Some(&hand.final_norm), None).iter().zip(&entry).map(|(a, b)| a + b).collect();
+                    }
                     (first..last).for_each(|l| layer(&mut x, l, pass));
                     if lp.between == Between::FinalNorm && pass + 1 < lp.passes {
                         x = norm(&rms, &x, Some(&hand.final_norm), None);
@@ -976,7 +1027,6 @@ mod tests {
         };
         refused(Looped { blocks: (2, 6), ..Looped::whole(4, 2, Between::AsIs) }, "blocks 2..6 of a model of 4");
         refused(Looped::whole(4, 1, Between::AsIs), "two or more");
-        refused(Looped::whole(4, 2, Between::FinalNormPlusEntry), Looped::PLUS_ENTRY_NOT_RUN);
         refused(Looped { cache: PassCache::Last, ..Looped::whole(4, 2, Between::FinalNorm) }, Looped::LAST_CACHE_NOT_RUN);
         let mut shares = parallel_model(false);
         if let Body::Mixer(Mixer::Attention(a)) = &mut shares.layers[2].block.body {
@@ -1171,7 +1221,7 @@ mod tests {
     #[test]
     fn the_logits_correction_is_the_formula_and_rounds_every_operation_where_the_head_does() {
         use crate::runtime::reference::bf16;
-        let h = |rounding| Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::Mean, rounding, correction: true };
+        let h = |rounding| Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::Mean, rounding, correction: true, vocab_scale: None };
         let (r, t) = ([-3.0f32, 5.0, -8.0, 10.0], [0.25f32, -0.125, 0.0625, -0.03125]);
         let f = h(Rounding::F32);
         assert_eq!(correct(&f, &r, &t, 1.0), 1.0);
@@ -1230,7 +1280,7 @@ mod tests {
     #[test]
     fn the_head_rounds_where_it_says() {
         use crate::runtime::reference::bf16;
-        let h = |rounding, scale| Head { tied: true, softcap: Some(30.0), scale, collapse: Collapse::None, rounding, correction: false };
+        let h = |rounding, scale| Head { tied: true, softcap: Some(30.0), scale, collapse: Collapse::None, rounding, correction: false, vocab_scale: None };
         let z = 23.456_79f32;
         assert_eq!(logit(&h(Rounding::F32, 1.0), z), 30.0 * (z / 30.0).ltanh());
         assert_eq!(logit(&h(Rounding::Once, 1.0), z), 30.0 * (bf16(z) / 30.0).ltanh());

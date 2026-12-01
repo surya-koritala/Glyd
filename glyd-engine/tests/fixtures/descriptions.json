@@ -367,6 +367,14 @@
     "plan": "177571f6bb9e5f4d",
     "family": "NemotronH"
   },
+  "headers/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json": {
+    "blocks": 72,
+    "tensors": 507,
+    "kinds": "ccd204a76aaf75be",
+    "weights": "39b171095a3ef563",
+    "plan": "453e3072ace894a5",
+    "family": "Layers"
+  },
   "headers/Nanbeige4.2-3B.json": {
     "blocks": 44,
     "tensors": 201,
