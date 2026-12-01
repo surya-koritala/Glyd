@@ -874,6 +874,7 @@ pub fn serve_check(a: &crate::args::Args) -> Result<()> {
         ignore_eos: true,
         logprobs: None,
         stop_ids: Vec::new(),
+        progress: false,
     };
     let mut ok = true;
     for (p, served) in prompts.iter().zip(&got) {
@@ -897,7 +898,7 @@ pub fn serve_check(a: &crate::args::Args) -> Result<()> {
         while let Ok(ev) = rx.recv() {
             match ev {
                 Ev::Token(t) => mine.push(t),
-                Ev::Lp(_) => {}
+                Ev::Lp(_) | Ev::Progress(_) => {}
                 Ev::End(Ok(Finish::Length)) => break,
                 Ev::End(f) => return err(format!("servecheck: the scheduler's sequence ended {f:?} before its {tokens} tokens")),
             }

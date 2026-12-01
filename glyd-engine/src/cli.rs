@@ -826,6 +826,11 @@ pub fn sampling_defaults(a: &Args, d: &mut Params) -> Done<()> {
     if let Some(x) = number(&["frequency-penalty"])? {
         d.frequency_penalty = x;
     }
+    if let Some(s) = a.flag("samplers") {
+        d.order = crate::sampler::order_of(s).map_err(|e| {
+            Refusal::new(format!("--{e}"), "Give the samplers' names in the order they are to run, as --samplers top_k,temperature,top_p,min_p")
+        })?;
+    }
     Ok(())
 }
 
@@ -878,6 +883,14 @@ pub fn operator_of(a: &Args) -> Done<server::Operator> {
                 ))
             }
         };
+    }
+    if let Some(l) = a.flag("tool-strict") {
+        op.tool_strict = server::Strict::of(l).ok_or_else(|| {
+            Refusal::new(
+                format!("--tool-strict {l}: not a strict level ({})", server::Strict::NAMES.join(", ")),
+                "Give how strictly tool calls are held to their tools' schemas: off, forced (the calls tool_choice forces) or all",
+            )
+        })?;
     }
     Ok(op)
 }
@@ -2530,6 +2543,12 @@ mod tests {
             assert_eq!(operator_of(&args(&words)).ok().unwrap().reasoning_budget, want, "{words:?}");
         }
         assert!(operator_of(&args(&["--reasoning-budget", "lots"])).err().unwrap().what.contains("--reasoning-budget lots"));
+        // the strict level of tool calls: forced unless said
+        assert_eq!(operator_of(&args(&[])).ok().unwrap().tool_strict, server::Strict::Forced);
+        for (l, want) in [("off", server::Strict::Off), ("ALL", server::Strict::All), ("forced", server::Strict::Forced)] {
+            assert_eq!(operator_of(&args(&["--tool-strict", l])).ok().unwrap().tool_strict, want);
+        }
+        assert!(operator_of(&args(&["--tool-strict", "some"])).err().unwrap().what.contains("off, forced, all"));
         // the template file: checked before anything is loaded, its line named
         let file = std::env::temp_dir().join(format!("glyd-cli-template-{}.jinja", std::process::id()));
         std::fs::write(&file, "{% for m in messages %}{{ m.content }}{% endfor %}").unwrap();

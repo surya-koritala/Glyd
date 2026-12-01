@@ -581,6 +581,8 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 match out_rx.recv_timeout(WAIT_TICK) {
                     Err(RecvTimeoutError::Timeout) => ok = sse_comment(ev.s) && !client_gone(ev.s),
                     Ok(Out::Delta(_, d)) => ok = ev.delta(&d),
+                    // (the Responses API has no event for how far the prompt is read: none is asked for here)
+                    Ok(Out::Progress(..)) => {}
                     Ok(Out::Done { last, done, .. }) => {
                         let mut fine = ev.delta(&last) && ev.close();
                         if ev.done.is_empty() {
@@ -614,7 +616,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     abort.store(true, Ordering::Relaxed);
                     return;
                 }
-                Err(RecvTimeoutError::Timeout) | Ok(Out::Delta(..)) => {}
+                Err(RecvTimeoutError::Timeout) | Ok(Out::Delta(..) | Out::Progress(..)) => {}
                 Ok(Out::Done { done, thinking, .. }) => {
                     let mut output = Vec::new();
                     if let Some(t) = thinking.filter(|t| !t.is_empty() && !api.hide_reasoning) {

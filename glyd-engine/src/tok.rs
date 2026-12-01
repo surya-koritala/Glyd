@@ -11,6 +11,8 @@ pub struct Tok {
     ends: Vec<u32>,
     /// What constrained decoding needs of the tokenizer, made at the first request that asks (see `grammars`).
     grammars: std::sync::OnceLock<std::result::Result<std::sync::Arc<crate::constrain::Grammars>, String>>,
+    /// DRY's breakers as tokens, by the list of breakers they were found for (`breakers`): the last few lists.
+    breakers: std::sync::Mutex<Vec<(Vec<String>, std::sync::Arc<Vec<u32>>)>>,
 }
 
 impl Tok {
@@ -52,7 +54,7 @@ impl Tok {
             });
             ends.extend(name.and_then(|n| t.token_to_id(&n)));
         }
-        Tok { t, ends, grammars: std::sync::OnceLock::new() }
+        Tok { t, ends, grammars: std::sync::OnceLock::new(), breakers: Default::default() }
     }
 
     /// The token grammars are compiled against: the byte strings of the tokenizer's tokens, as wide as the model's rows of logits (`vocab`: the padding after the tokenizer's tokens is never chosen), and the end
@@ -165,6 +167,30 @@ impl Tok {
     /// The token `id` as the vocabulary names it (`Ġthe`, `<|im_end|>`): its own string, not its text in a reply. None where the vocabulary has no such id.
     pub fn piece(&self, id: u32) -> Option<String> {
         self.t.id_to_token(id)
+    }
+
+    /// The tokens DRY's run does not go across for the breakers `words` (llama.cpp's `dry_sequence_breakers`): those whose text holds one of them (a special token
+    /// holds none), ascending. Kept for the last few lists asked for.
+    pub fn breakers(&self, words: &[String]) -> std::sync::Arc<Vec<u32>> {
+        let mut kept = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, b)) = kept.iter().find(|(w, _)| w == words) {
+            return b.clone();
+        }
+        let key = words.to_vec();
+        let words: Vec<&[u8]> = words.iter().map(|w| w.as_bytes()).filter(|w| !w.is_empty()).collect();
+        let bytes = self.token_bytes(self.vocab_size()).unwrap_or_default();
+        let found: Vec<u32> = bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.first() != Some(&toktrie::TokTrie::SPECIAL_TOKEN_MARKER) && words.iter().any(|w| b.windows(w.len()).any(|x| x == *w)))
+            .map(|(i, _)| i as u32)
+            .collect();
+        let found = std::sync::Arc::new(found);
+        if kept.len() >= 8 {
+            kept.remove(0);
+        }
+        kept.push((key, found.clone()));
+        found
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {

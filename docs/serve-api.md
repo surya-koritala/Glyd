@@ -219,7 +219,7 @@ server holds of its prompt whatever it marks. A request with a marker has what i
 For the programs that talk to Ollama (Open WebUI, Continue, LangChain, the `ollama` libraries). `POST /api/chat` and `/api/generate` stream JSON lines (`application/x-ndjson`; `stream` is on unless it is false) and end with
 `done`, `done_reason`, the durations (nanoseconds) and `prompt_eval_count` and `eval_count`; with `tools` the reply comes whole (a call is sent at once, its arguments an object). Read: `messages` (with `images` in base64, `tool_calls`,
 and `tool` messages by `tool_name`), `prompt`, `system`, `suffix` (fill in the middle) and `raw`, `tools`, `format` (`"json"` or a JSON schema), `think` (a boolean or a level; the thinking comes in `thinking`),
-`truncate` and `shift` (a chat too long for the context loses its oldest turns unless `truncate` is false; `shift` lets a reply go on past the context: A prompt longer than the context, below), and `options`: `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `num_predict`, `repeat_penalty`, `presence_penalty`, `frequency_penalty` (`num_ctx` is the server's `--context`; the others have no effect).
+`truncate` and `shift` (a chat too long for the context loses its oldest turns unless `truncate` is false; `shift` lets a reply go on past the context: A prompt longer than the context, below), and `options`: `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `num_predict`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, and the later samplers' (`repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta` and the rest: The samplers and their order, below) (`num_ctx` is the server's `--context`; the others have no effect).
 `keep_alive` and `model` are read and ignored by `glyd serve`: it holds one model and every request is answered by it (`glyd service` honours `keep_alive` for each model it holds, and an empty prompt loads or unloads a model there: [the service's page](service.md)); `/api/tags` and `/api/ps` list it by its short name in the model manifest, as Ollama writes one (`qwen3:8b`; the names `glyd pull` takes), or as `REPO:latest` where the manifest has none, (a GGUF served as a checkpoint is named by its file and its quantization, `qwen3:8b-bf16` or `my-model:f16`, and answers to the same names without the tag) and `/api/pull`, `/api/show` and `/api/delete` take those names and `/api/show` says its `capabilities`
 (`completion`, `tools`, `thinking`, `vision`, `insert`: the list `/v1/glyd/info` has), its `context_length`, the server's defaults as `parameters` (`num_ctx`, `temperature`, `top_p`, `repeat_penalty`, and `top_k` and `min_p` where set, a line each) and the chat template's own text in `model_info` under `tokenizer.chat_template`, where a GGUF's metadata has it (`template` stays `{{ .Prompt }}`: the server has no Go template, a prompt is written by the model's own). `/api/pull` of that model says `success`, of another is 404 with what to run; `/api/delete` of the served model is refused.
 Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`.
@@ -227,7 +227,12 @@ Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`.
 ## Tool calls and thinking by family
 
 The server reads each family's tool calls and reasoning from the markup its chat template shows the model, and gives them as OpenAI's `tool_calls` and `reasoning_content` and Anthropic's `tool_use` and `thinking` blocks, whole
-and streamed (a call's name when it is complete, its arguments as they are written; the thinking as it comes). A reader (`glyd-engine/src/reader.rs`) turns a family's own markup into the shape the parsers read; the rest are read as they are.
+and streamed (a call's name when it is complete, its arguments as they are written; the thinking as it comes). One parser reads every family: a family's markup is a row of a table (`tools::Row`: the shape of
+its calls with their marks, how a value is typed, the marks of its thinking), and the opening of a forced call and its grammar come from the same row. Kimi-K3, Gemma 4 and Muse have a reader
+(`glyd-engine/src/reader.rs`) for the channels, messages or tags around their calls; it passes the calls on in their row's shape. [Adding a family's row](tool-call-rows.md) says how a new family is added.
+A template that no row of the table fits gets a row derived from it: the server renders the template with a call in the assistant's turn and without one, and reads the call's marks, its shape
+and the marks of the thinking from the difference (`Chat::derive_row`). A template that takes tools but writes no call the server can read has no row: a request with tools is refused with
+a sentence that says why, and `/v1/glyd/info` says it in `tool_calls.refused`.
 
 | family | tool calls | reasoning | forced calls (`tool_choice`) |
 | :--- | :--- | :--- | :--- |
@@ -235,12 +240,33 @@ and streamed (a call's name when it is complete, its arguments as they are writt
 | Qwen3.5, Qwen3.6, Qwen3.8, Nemotron 3 | XML `<tool_call><function=NAME><parameter=KEY>`, typed by the tool's schema | `<think>` | grammar, or the prompt opens the call |
 | GLM-5.3 | `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>` | `<think>` | grammar, or the prompt opens the call |
 | DeepSeek-V4 | DSML `<｜DSML｜tool_calls>` blocks | `<think>` | grammar, or the prompt opens the call |
-| Kimi-K3 | its tags (`xtml::Xtml`) | the think channel | the prompt opens the call |
+| Kimi-K3 | its tags (`xtml::Xtml`) | the think channel | grammar of its tags; the prompt opens the call |
 | Gemma 4 | `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>` (`reader::Gemma`) | `<|channel>thought\n...<channel|>` | the prompt opens the call |
-| Muse | ATEM `<atem:function_calls>` blocks in a message to the tool (`reader::Muse`), typed by the schema | a message to `self` | the prompt opens the message and the block |
+| Muse | ATEM `<atem:function_calls>` blocks in a message to the tool (`reader::Muse`), typed by the schema | a message to `self` | grammar of the block; the prompt opens the message and the block |
 
-Qwen3.8-27B and Qwen3.8-Flash-Next ship the same chat template. A family's test (`glyd-engine/src/families.rs`) renders a conversation with a call and a reasoning through its real chat template and reads both back, whole and in pieces of every size, and again token by token through the server's reader, reasoning split and tool parser with the deltas a client sees; the GPU job serves Gemma 4 at kestrel and runs the client checks against it. Where a call is forced by the prompt, the
+Qwen3.8-27B and Qwen3.8-Flash-Next ship the same chat template. A family's test (`glyd-engine/src/families.rs`) renders a conversation with a call and a reasoning through its real chat template and reads both back, whole and in pieces of every size, and again token by token through the server's reader, reasoning split and tool parser with the deltas a client sees; the GPU job serves Gemma 4 at kestrel and runs the client checks against it. Where a call is forced by the prompt alone (Gemma 4), the
 model's own arguments are not held to the tool's schema by a grammar.
+
+### Calls held to their schemas: the strict level
+
+A grammar made from the family's row holds a call's arguments to the tool's JSON schema: the function is one of the request's tools (several tools make one grammar
+that is the choice among them), a text value is text up to its closing mark, any other value is JSON of the property's schema. A forced call's grammar goes on from
+the opening the prompt ends with. A call the model makes of its own accord is held from its opening mark: the reply's free text has no mask, the grammar starts at the
+call's opening mark (whatever token writes it), and lets go of the reply at the call's closing mark, so the model may write more text or call again (each call held
+anew); a mark inside the thinking starts nothing. Muse's and Kimi-K3's calls are held this way, forced or not: the grammar lets go after the ATEM block or the tools'
+tags, where the family ends its message with tokens of its own (Kimi-K3's grammar is of its tags as the model writes them, each call's `index` written as 1). Gemma 4's
+calls, inside its markup of its own, have no grammar yet.
+
+`--tool-strict LEVEL` (`tool_strict` in the config file, `GLYD_TOOL_STRICT`) says how strictly the server holds calls:
+
+| level | a forced call (`tool_choice` required or a function) | a call the model makes of its own accord |
+| :--- | :--- | :--- |
+| `off` | opened by the prompt, not held | not held |
+| `forced` (the default) | held | held where a tool of the request says `"strict": true` |
+| `all` | held | held, but where every tool of the request says `"strict": false` |
+
+A request's own `strict` (OpenAI's field on a tool's `function`) is honoured within the level: at `forced` it asks for its calls to be held, at `all` it frees them, and at
+`off` nothing is held. With the level `off` the server holds no call, so a forced call's arguments are the model's own. `/v1/glyd/info` says the level in `tool_calls.strict`.
 
 ## Fill in the middle
 
@@ -276,9 +302,10 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 3. Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 5. Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
-  budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+  budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
+  version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
@@ -292,7 +319,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `bf16`, or `12-bit` where the engine holds them in the lossless 12-bit pages (`GLYD_KV=lossless`, where the plan took them: the plan's `kv_format`). The `costs` profile below counts the keys and values in bf16, its formula, whichever pages are loaded.
 - `fields`: `read` are the request fields this server reads (some values of some are refused, below), `no_effect` change
   nothing here, `refused` are refused when set to anything but null or the value that means "not asked" (false, 0, []). The record's lists had 38, 12 and 38
-  names; this tree's have 54, 12 and 25 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
+  names; this tree's have 70, 12 and 25 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
 - Times are Unix seconds, to the millisecond.
 - `memory.devices` (not in the record above, added after it): the engine's buffers by GPU, one entry a CUDA context the engine opened or held a buffer
   in (`gpu`, `engine_bytes`, `peak_bytes`, `peak_at`); `engine_bytes` and `peak_bytes` above are every GPU's together.
@@ -304,16 +331,16 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 
 ### Server properties
 
-How the model is served, so that a client does not have to guess it (`info_version` 2, the operator's defaults 3; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
+How the model is served, so that a client does not have to guess it (`info_version` 2, the operator's defaults 3, the samplers' order 4, the tool calls' row 5; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
 
 ```json
 {"chat_template":{"text":"{%- if tools %}...","source":"model","bos_token":null,"eos_token":"<|im_end|>","tools":true,"thinking":true,"system_role":true},
  "capabilities":["completion","tools","thinking"],
  "modalities":{"input":["text"],"output":["text"]},
- "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,
+ "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,"samplers":["top_n_sigma","top_k","temperature","typical_p","top_p","min_p","xtc"],
              "max_tokens":null,"completions_max_tokens":16,"thinking":null,"chat_template_kwargs":{},"reasoning_effort_map":{},"reasoning_budget":null},
- "tool_calls":{"reader":"hermes","forced":"grammar"},
- "reply_forms":["json_object","json_schema","regex","choice","grammar"]}
+ "tool_calls":{"reader":"hermes","forced":"grammar","row":"written","refused":null,"strict":"forced"},
+ "reply_forms":["json_object","json_schema","regex","choice","grammar","gbnf"]}
 ```
 
 - `chat_template`: the template's `text` as the server renders it (a client that renders a conversation with it, the special tokens given as `bos_token` and
@@ -330,16 +357,19 @@ How the model is served, so that a client does not have to guess it (`info_versi
   `reasoning_effort` to an effort or to template arguments (both `{}` where none was set: Requests, The chat template's arguments); `reasoning_budget`, the most tokens a reply's thinking may be where the request names
   no budget (`--reasoning-budget`; null: no bound). The context is `limits.context_tokens`.
 - `tool_calls.reader`: which reader takes the model's calls, by the markup its template writes (the table in Tool calls and thinking by family): `hermes`, `xml`,
-  `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's); null where the template has no tools. `forced` says how a call that `tool_choice` asks for is
+  `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's), `derived` (a row derived from the template); null where the template has no tools or its calls are refused.
+  `row` says whose row it is: `written` (the table's) or `derived` (made from the template, since no row of the table fits it). `refused` is the sentence a request with
+  tools is refused with, where the template takes tools and writes no call the server can read (`capabilities` then has no `tools`); else null. `strict` is the
+  server's strict level (`off`, `forced`, `all`: Calls held to their schemas, above). `forced` says how a call that `tool_choice` asks for is
   held: `grammar` (the function is one of the request's and the arguments follow its schema) or `prompt` (the prompt opens the call and the model's own arguments
-  are not held to the schema).
-- `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, and vLLM's `regex`, `choice` and `grammar`).
-- Not there yet: a strict level for tool calls (the server has none yet).
+  are not held to the schema: Gemma 4, and every family at the strict level `off`).
+- `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, vLLM's `regex`, `choice` and `grammar`, and llama.cpp's
+  `gbnf`, since `info_version` 4).
 
 `GET /props` answers the same in the shape llama.cpp's clients read, behind the key:
 
 ```json
-{"default_generation_settings":{"n_ctx":4096,"params":{"n_predict":-1,"temperature":1,"top_k":0,"top_p":1,"min_p":0,"repeat_penalty":1,"presence_penalty":0,"frequency_penalty":0}},
+{"default_generation_settings":{"n_ctx":4096,"params":{"n_predict":-1,"temperature":1,"top_k":0,"top_p":1,"min_p":0,"repeat_penalty":1,"presence_penalty":0,"frequency_penalty":0,"samplers":["top_n_sigma","top_k","temperature","typical_p","top_p","min_p","xtc"]}},
  "total_slots":4,"model_alias":"Qwen/Qwen3.5-9B:linnet","model_path":"Qwen/Qwen3.5-9B:linnet","modalities":{"vision":false,"audio":false},
  "chat_template":"{%- if tools %}...",
  "chat_template_caps":{"supports_tools":true,"supports_tool_calls":true,"supports_system_role":true,"supports_string_content":true,"supports_typed_content":true},
@@ -372,7 +402,8 @@ model's (it is loaded if it is not), and without a name a loaded model's.
   `stream_options` without `stream`, `continuous_usage_stats`, tools where the template has none.
 - A reply can be held to a grammar, on every model the server runs: `response_format` (`json_object`, `json_schema`; the schema holds
   whether or not `strict` is set), vLLM's `structured_outputs` (`json`, `regex`, `choice`, `grammar`, `json_object`) and its
-  `guided_json`, `guided_regex`, `guided_choice` and `guided_grammar` (a Lark grammar, or llguidance's grammar list as JSON), and a
+  `guided_json`, `guided_regex`, `guided_choice` and `guided_grammar` (a Lark grammar, or llguidance's grammar list as JSON, or GBNF where it is written
+  as GBNF, its first rule `name ::=`, as vLLM's xgrammar takes it), llama.cpp's `grammar` (GBNF: A GBNF grammar, below), and a
   forced tool call (`tool_choice` naming a function, or `required`) in the call formats of Qwen, Nemotron, GLM and DeepSeek-V4 (hermes
   JSON, XML, GLM's `<arg_key>` and DSML): the function is one of the request's and the arguments follow its schema. Kimi's, Gemma's
   and Muse's calls are in their own markup and are opened by the prompt only. The tokens the grammar does not allow are taken out of
@@ -394,9 +425,50 @@ model's (it is loaded if it is not), and without a name a loaded model's.
   `max_completion_tokens`), a prompt plus that is refused where it is more than the context, not cut short. Without it, a
   chat may run to the context's end, a plain completion stops at 16 tokens (the legacy default).
 - Sampling: temperature 0 is greedy; seed, top_p, top_k, min_p, the penalties, logit_bias, allowed_token_ids, stop,
-  stop_token_ids, ignore_eos as vLLM takes them.
+  stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
 - Thinking: Qwen3.5's template thinks unless `"chat_template_kwargs":{"enable_thinking":false}` or
   `"reasoning_effort":"none"`, or the server was started with `--no-think` and the request names neither. `"include_reasoning":false` leaves the thinking out of the reply (it is still made and counted).
+
+### The samplers and their order
+
+A step's token is drawn in two parts. First the row of logits is changed: `logit_bias`, `allowed_token_ids`, a grammar's mask, the end tokens held back by
+`min_tokens`, then the penalties (`repetition_penalty` over the prompt and the reply, `presence_penalty` and `frequency_penalty` over the reply) and DRY. Then the
+samplers of the draw's list run in an order, and the token is drawn from what they keep. The fields are llama.cpp's; Ollama's `options` of the same names reach
+them (`repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta`, and the others below).
+
+| Sampler | Fields (the value that is off) | What it keeps |
+|---|---|---|
+| `top_n_sigma` | `top_n_sigma` (-1; 0 or less is off) | the tokens whose logit is within that many standard deviations of the list's largest; the same at any temperature |
+| `top_k` | `top_k` (0) | the k likeliest |
+| `temperature` | `temperature` | not a cut: the probabilities the samplers after it read are at the temperature (before it, at 1); the draw is at the temperature where the order names it, else at 1 |
+| `typical_p` | `typical_p` (1) | locally typical sampling: the tokens whose surprise is nearest the list's entropy, the fewest whose probabilities add to `typical_p` |
+| `top_p` | `top_p` (1) | the fewest likeliest whose probabilities add to `top_p` |
+| `min_p` | `min_p` (0) | the tokens at least `min_p` times as likely as the likeliest |
+| `xtc` | `xtc_probability` (0), `xtc_threshold` (0.1; above 0.5 is off) | with that chance a step, every token of at least the threshold's probability but the least likely of them is taken out |
+
+- Mirostat, `mirostat` 1 or 2 (0: off), with `mirostat_tau` (5, the target surprise in bits) and `mirostat_eta` (0.1), takes the place of the list's samplers: the
+  temperature, then Mirostat's cut, as llama.cpp runs it (version 1 a top-k from the list's Zipf exponent, estimated from the 100 likeliest; version 2 the tokens
+  whose surprise is at most its running bound, which starts at twice the target).
+- DRY, `dry_multiplier` (0: off), `dry_base` (1.75), `dry_allowed_length` (2), `dry_penalty_last_n` (-1: every token so far, the prompt's too; 0: off) and
+  `dry_sequence_breakers` (`["\n", ":", "\"", "*"]`): a token that would go on a run of tokens that the text already has, followed by that token, loses
+  `dry_multiplier * dry_base^(run - dry_allowed_length)` from its logit where the run is `dry_allowed_length` or longer. A run does not go across a token whose
+  text holds one of the breakers, and is counted to 256 tokens at most.
+- `repeat_last_n` (-1: every token, the default; 0: the penalties look at none): the repetition, presence and frequency penalties look back over the last that many
+  tokens alone, the prompt's among them.
+- `samplers` is the order: a list of names (`["top_k", "temperature", "min_p"]`), a string of them separated by commas or semicolons, or a word of llama.cpp's
+  letters (`"kpmt"`). A sampler it does not name does not run, whatever its field says; one named twice runs twice; `penalties` and `dry` may be named, as
+  llama.cpp's lists name them, and act on the row first wherever they are. Another name is refused in words. A request that names no order has the server's,
+  `--samplers LIST` (the config file's `samplers`, `GLYD_SAMPLERS`), else the default: `top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc`.
+  That is today's order for the samplers there were (top-k, the temperature, then top-p and min-p, which give one cut in either order there), so a request that
+  names none of these fields draws the tokens it drew before, seed for seed. `/v1/glyd/info` says the server's order in `defaults.samplers`, `/props` in
+  `params.samplers`.
+- Temperature 0 is the largest logit of the changed row, whatever the order and the samplers of the list: DRY and the penalties move it, the rest do not.
+- Where the logits are made on a GPU, a draw with today's samplers in today's order is made from the GPU's largest logits and their ranges, not the row. A draw that
+  uses `top_n_sigma`, `typical_p`, `xtc` or Mirostat (they read the whole row), DRY (it reads the tokens so far), or another order reads the row on the host. The
+  logarithms and powers these use are libm's, the same on every computer, and XTC's chance comes from a generator of its own, so a seed draws the same tokens
+  everywhere.
+- The tests: `each_sampler_keeps_what_its_definition_keeps`, `dry_and_a_bound_on_the_penalties_look_back`, `an_order_changes_what_runs_and_when`,
+  `the_chain_in_the_default_order_draws_as_before`, `the_later_samplers_are_read_and_checked`.
 
 ### The chat template's arguments
 
@@ -470,6 +542,27 @@ thought channel open). The reply has the thinking in `reasoning_content` and an 
 - A thinking budget (The thinking's budget, above) bounds the wait: the closing mark the budget puts in the reply starts the grammar as the model's own does.
 - The tests: `a_grammar_waits_for_the_thinking_to_close` (each family with reasoning, on a made-up model with a character-level tokenizer and the family's own chat
   template) and `a_grammar_that_fails_to_compile_is_refused_again_without_a_compile`. No family has been checked on a GPU with its real tokenizer yet.
+
+### A GBNF grammar
+
+`"grammar": "root ::= ..."` (llama.cpp's field, on the chat and completions endpoints) holds the reply to a grammar in GBNF, llama.cpp's text form: rules
+`name ::= alternatives`, `root` the whole reply. The server reads it into a Lark grammar and compiles that with llguidance, as it compiles the other forms; the
+grammar cache keeps it by its GBNF text.
+
+- Read: strings (`"..."` with the escapes `\n`, `\t`, `\r`, `\xHH`, `\uHHHH`, `\UHHHHHHHH` and a backslash before a sign), character classes (`[a-z]`, `[^"\\]`),
+  `.` for any character, rules by name (letters, digits, `-` and `_`), groups, `|`, `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, `{,n}` (at most 10,000), comments from
+  `#` to the line's end. A rule goes on over lines inside a group and after `::=` or `|`; a line that begins no new rule (`name ::=`) is the rule's too. A rule
+  written twice is the later, as llama.cpp reads it.
+- Text is read a character at a time, as llama.cpp's engine reads it: each character of a string and each class is a lexeme of one character for llguidance, so no
+  lexeme takes text that a shorter one could, where the grammar allows both.
+- Refused, 400, with the line: a text that does not read (a string, class, group or repetition not closed, `::=` missing, an unknown escape, a repetition of
+  nothing), a rule used and not written, and token references (`<...>`, `<[id]>`), which llguidance's grammars of text cannot hold here. A grammar with no `root`,
+  or a rule that matches only the empty text, is refused in words.
+- `guided_grammar` and `structured_outputs.grammar` are read as GBNF where their text is written as GBNF (its first rule `name ::=`), else as Lark or llguidance's
+  list, as before.
+- The tests: `gbnf_grammars_take_what_they_define` (a set written for them: JSON, a list, arithmetic, chess moves and the form's other parts, each taking the texts
+  its GBNF defines and refusing others, through llguidance), `a_gbnf_that_does_not_read_is_refused_with_its_line`, `a_gbnf_grammar_holds_the_reply`. The reader is
+  in the fuzz targets (`gbnf`, and `constraint`'s sixth form).
 
 ### A prompt longer than the context
 
@@ -608,6 +701,29 @@ data: [DONE]
   comment (`: waiting`) comes each second.
 - An error after the stream began: `data: {"error":{"message":"...","type":"server_error"}}`, then `data: [DONE]`.
 
+### How far the prompt is read
+
+A streamed request with `"return_progress": true` (llama.cpp's field) is told how far its prompt has been read, before its first words: after each chunk of the
+prompt the scheduler runs, and at once where the cache holds some of it. A chat or completions stream has a chunk of no choices for it:
+
+```
+data: {"id":"chatcmpl-1",...,"choices":[],"prompt_progress":{"index":0,"total":154,"cache":0,"processed":32,"time_ms":2}}
+data: {"id":"chatcmpl-1",...,"choices":[],"prompt_progress":{"index":0,"total":154,"cache":0,"processed":64,"time_ms":2}}
+...
+data: {"id":"chatcmpl-1",...,"choices":[],"prompt_progress":{"index":0,"total":154,"cache":0,"processed":154,"time_ms":3}}
+```
+
+- `total` is the prompt's tokens, `cache` those found in the cache (they count as done at once: the first event of a prompt the cache holds most of says them),
+  `processed` those read so far, the cache's among them, rising to `total`; `time_ms` the milliseconds since the request came; `index` the choice (the first
+  of each prompt says it; the others of `n` find its prompt in the cache).
+- The Anthropic stream (`/v1/messages`, the same field) has an event of its own, `event: prompt_progress` with `{"type":"prompt_progress","prompt_progress":{...}}`,
+  among its pings; Ollama's (`/api/chat`, `/api/generate`, the same field at the top of the request) a line with no words, `"done":false` and `prompt_progress`.
+  The Responses API has none.
+- A request that does not ask, or does not stream, gets none of them: its stream is what it was before, byte for byte. The `: waiting` comment stays, for both.
+- The chat page asks for it and shows the share of a long prompt read in place of its dots.
+- The library's stream (`engine_api::Stream`) has the same event (`sched::Ev::Progress`) where the request's `Reply::progress` asks for it.
+- The tests: `a_long_prompt_says_how_far_it_is_read` (the scheduler, on its made-up model), `a_stream_says_how_far_its_prompt_is_read` (the three streams).
+
 Errors before a reply:
 
 ```
@@ -638,7 +754,7 @@ The hash is over what serves and can change a reply:
   format with it);
 - the backend: the GPU's name, compute capability, CUDA version and driver;
 - the settings: the context, the chat template's text (the operator's file's, where one is given) and the special tokens it
-  names, the default sampling (temperature, top_k, top_p, min_p, the penalties, the least length), the operator's defaults for
+  names, the default sampling (temperature, top_k, top_p, min_p, the penalties, the least length, and the samplers' order where it is not the default), the operator's defaults for
   the chat template (thinking, the other default arguments, the table from a reasoning effort), the default budget of a
   reply's thinking, and `GLYD_ENGINE_BATCH_PREFILL`.
 

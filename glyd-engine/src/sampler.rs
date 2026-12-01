@@ -5,6 +5,143 @@
 //! sum of whole numbers: the same in any order, on the host or on a GPU. Where the logits are made on a GPU, the row is not read: the GPU makes the row's largest logits (and, where
 //! the request changes the row, of the row the draw sees: the changes put on it first as `processed` puts them, `Proc`, `Resolved`), and where a cut or the draw's point lies past
 //! them, the weights and the tokens of ranges of the row in the draw's order (`View`, `select`); the host draws from those the token it draws from the whole row, seed for seed.
+//!
+//! The samplers of the draw's list run in an order (`Stage`, `DEFAULT_ORDER`, llama.cpp's chain): top-n-sigma, top-k, the temperature, locally typical, top-p, min-p and
+//! XTC, or Mirostat in the place of all of them; DRY joins the penalties on the row. A request that names none of the later samplers and keeps the default order is drawn
+//! as before, on a GPU's view where there is one; one that names them, or another order, is drawn on the host from the row read (`chain`, `Params::host_reason`).
+
+/// A sampler of the draw's list, in the order a request's `samplers` (or the server's `--samplers`) gives: the penalties, the bias, an allowed list, a grammar and DRY act
+/// on the row before every one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The tokens whose logit is within `top_n_sigma` standard deviations of the largest (the deviation of the list's logits): the same cut at any temperature.
+    TopNSigma,
+    TopK,
+    /// The list's probabilities from here on are at the request's temperature (before it, at 1); the draw is at the temperature where the order names it, else at 1.
+    Temperature,
+    /// Locally typical sampling: the tokens whose surprise is nearest the list's entropy, the fewest whose probabilities add to `typical_p`.
+    Typical,
+    TopP,
+    MinP,
+    /// Exclude the top choices: with the chance `xtc_probability`, every token of at least `xtc_threshold`'s probability but the least likely of them is taken out.
+    Xtc,
+}
+
+/// The order of a request that names none: today's (top-k, the temperature, then top-p and min-p, each a first part of the same list, so that the two give one cut in
+/// either order), with top-n-sigma first (it cuts the logits, whatever the temperature), locally typical after the temperature and XTC last.
+pub const DEFAULT_ORDER: [Stage; 7] = [Stage::TopNSigma, Stage::TopK, Stage::Temperature, Stage::Typical, Stage::TopP, Stage::MinP, Stage::Xtc];
+
+/// The names the samplers go by: a stage's (None for `penalties` and `dry`, which act on the row first wherever a list names them), its name and the others llama.cpp's
+/// lists use, and its letter in llama.cpp's word of letters (`--sampling-seq`).
+const NAMES: &[(Option<Stage>, &[&str], char)] = &[
+    (None, &["penalties"], 'e'),
+    (None, &["dry"], 'd'),
+    (Some(Stage::TopNSigma), &["top_n_sigma", "top-n-sigma"], 's'),
+    (Some(Stage::TopK), &["top_k", "top-k"], 'k'),
+    (Some(Stage::Temperature), &["temperature", "temp"], 't'),
+    (Some(Stage::Typical), &["typical_p", "typ_p", "typical", "typ-p", "typical-p"], 'y'),
+    (Some(Stage::TopP), &["top_p", "top-p", "nucleus"], 'p'),
+    (Some(Stage::MinP), &["min_p", "min-p"], 'm'),
+    (Some(Stage::Xtc), &["xtc"], 'x'),
+];
+
+impl Stage {
+    /// The name a list gives it, as `/v1/glyd/info` and the docs say it.
+    pub fn name(self) -> &'static str {
+        NAMES.iter().find(|n| n.0 == Some(self)).map_or("", |n| n.1[0])
+    }
+
+    /// The names of `order`, as a list says them.
+    pub fn names(order: &[Stage]) -> Vec<&'static str> {
+        order.iter().map(|s| s.name()).collect()
+    }
+}
+
+/// An order of the samplers: names separated by commas, semicolons or white space, or a word of llama.cpp's letters (`kypmxt`). A name may come more than once (the
+/// sampler runs again); `penalties` and `dry` are taken and run on the row first. Err: the first name it does not know, in words.
+pub fn order_of(text: &str) -> Result<Vec<Stage>, String> {
+    let words: Vec<&str> = text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|w| !w.is_empty()).collect();
+    let named = |w: &str| NAMES.iter().find(|n| n.1.iter().any(|x| x.eq_ignore_ascii_case(w))).map(|n| n.0);
+    if let [w] = words[..] {
+        if named(w).is_none() && w.chars().all(|c| NAMES.iter().any(|n| n.2 == c)) {
+            return Ok(w.chars().filter_map(|c| NAMES.iter().find(|n| n.2 == c).and_then(|n| n.0)).collect());
+        }
+    }
+    order_of_names(&words)
+}
+
+/// `order_of` for a list of names (a request's `samplers` array).
+pub fn order_of_names(names: &[&str]) -> Result<Vec<Stage>, String> {
+    let mut out = Vec::new();
+    for w in names {
+        match NAMES.iter().find(|n| n.1.iter().any(|x| x.eq_ignore_ascii_case(w))) {
+            Some(n) => out.extend(n.0),
+            None => {
+                return Err(format!(
+                    "samplers: {w:?} is not a sampler; the names are {} (penalties and dry act on the row first)",
+                    Stage::names(&DEFAULT_ORDER).join(", ")
+                ))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// DRY ("don't repeat yourself"): a token that would go on a run of tokens that the text so far already has, followed by that token, is held back by
+/// `multiplier` times `base` to the power of the run's length past `allowed_length` (a run as long as `allowed_length` or longer). The run ends at a breaker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dry {
+    pub multiplier: f32,
+    pub base: f32,
+    pub allowed_length: usize,
+    /// The tokens it looks back over, the prompt's among them (None: all of them).
+    pub last_n: Option<usize>,
+    /// The tokens a run does not go across, ascending (those whose text holds one of the request's `dry_sequence_breakers`).
+    pub breakers: std::sync::Arc<Vec<u32>>,
+}
+
+/// The longest run DRY counts: a longer one is held back as one of this length (its penalty, at the default base of 1.75, is past any logit long before).
+pub const DRY_MAX_RUN: usize = 256;
+
+impl Dry {
+    /// What each token's logit loses after the tokens `h` (the last of them the one just said): for each place before that the last token is also at, the run
+    /// of tokens that ends there and at the end alike (at most `DRY_MAX_RUN`, across no breaker), its length the penalty of the token that came after it there.
+    pub fn penalties(&self, h: &[u32]) -> Vec<(u32, f32)> {
+        let h = match self.last_n {
+            Some(n) => &h[h.len().saturating_sub(n)..],
+            None => h,
+        };
+        let breaks = |t: u32| self.breakers.binary_search(&t).is_ok();
+        let Some((&last, before)) = h.split_last() else { return Vec::new() };
+        if before.is_empty() || breaks(last) {
+            return Vec::new();
+        }
+        let n = h.len();
+        let mut runs: Vec<(u32, usize)> = Vec::new();
+        for i in (0..n - 1).filter(|&i| h[i] == last) {
+            let next = h[i + 1];
+            if breaks(next) {
+                continue;
+            }
+            // (the run's length: the tokens ending at i that are the tokens ending at the last)
+            let mut len = 1;
+            while len < DRY_MAX_RUN && len <= i && h[i - len] == h[n - 1 - len] && !breaks(h[n - 1 - len]) {
+                len += 1;
+            }
+            match runs.iter_mut().find(|r| r.0 == next) {
+                Some(r) => r.1 = r.1.max(len),
+                None => runs.push((next, len)),
+            }
+        }
+        runs.into_iter()
+            .filter(|&(_, len)| len >= self.allowed_length)
+            .map(|(t, len)| {
+                let p = self.multiplier as f64 * libm::pow(self.base as f64, (len - self.allowed_length) as f64);
+                (t, p.min(f32::MAX as f64) as f32)
+            })
+            .collect()
+    }
+}
 
 /// What a request asks of the sampler.
 #[derive(Clone, Debug)]
@@ -31,9 +168,29 @@ pub struct Params {
     pub min_tokens: usize,
     /// A grammar the answer must follow (a JSON schema, a regular expression ...): the tokens it does not allow are taken out of each row, as `allowed` does (constrain.rs).
     pub constraint: Option<std::sync::Arc<crate::constrain::Constraint>>,
+    /// A grammar that holds the reply's tool calls alone (`constrain::Calls`): its free text is not masked, each call is (#560).
+    pub calls: Option<std::sync::Arc<crate::constrain::Calls>>,
     /// The reply's thinking as the scheduler follows it (`sched::Thinking`: its marks, its budget, its count); None for a reply with no thinking to follow.
     pub thinking: Option<crate::sched::Thinking>,
     pub seed: u64,
+    /// The tokens the repetition, presence and frequency penalties look back over (llama.cpp's `repeat_last_n`; None: all of them, the prompt's too for the repetition
+    /// penalty; 0: none, the penalties do nothing).
+    pub repeat_last_n: Option<usize>,
+    /// DRY (`Dry`); None: off.
+    pub dry: Option<Dry>,
+    /// Locally typical sampling's share (1.0: off).
+    pub typical_p: f32,
+    /// Top-n-sigma's number of deviations (0 or less: off).
+    pub top_n_sigma: f32,
+    /// XTC's chance a step and its threshold (a chance of 0, or a threshold above 0.5: off).
+    pub xtc_probability: f32,
+    pub xtc_threshold: f32,
+    /// Mirostat (1 or 2, the two versions; 0: off) and its target surprise and learning rate: in the place of the list's other samplers.
+    pub mirostat: u8,
+    pub mirostat_tau: f32,
+    pub mirostat_eta: f32,
+    /// The order the list's samplers run in (`DEFAULT_ORDER`); a sampler it does not name does not run.
+    pub order: Vec<Stage>,
 }
 
 impl Default for Params {
@@ -50,8 +207,19 @@ impl Default for Params {
             allowed: Vec::new(),
             min_tokens: 0,
             constraint: None,
+            calls: None,
             thinking: None,
             seed: 0,
+            repeat_last_n: None,
+            dry: None,
+            typical_p: 1.0,
+            top_n_sigma: -1.0,
+            xtc_probability: 0.0,
+            xtc_threshold: 0.1,
+            mirostat: 0,
+            mirostat_tau: 5.0,
+            mirostat_eta: 0.1,
+            order: DEFAULT_ORDER.to_vec(),
         }
     }
 }
@@ -67,8 +235,52 @@ impl Params {
             && self.allowed.is_empty()
             && self.min_tokens == 0
             && self.constraint.is_none()
+            && self.calls.is_none()
+            && self.dry.is_none()
             // (a thinking with a budget: the token that closes it may stand for a step's sample, which the next step must not have read on the GPU)
             && self.thinking.as_ref().is_none_or(|t| t.budget.is_none())
+    }
+
+    /// Whether sampler `s` changes the list (its field is set to more than nothing).
+    pub fn runs(&self, s: Stage) -> bool {
+        match s {
+            Stage::TopNSigma => self.top_n_sigma > 0.0,
+            Stage::TopK => self.top_k > 0,
+            Stage::Temperature => true,
+            Stage::Typical => self.typical_p < 1.0,
+            Stage::TopP => self.top_p < 1.0,
+            Stage::MinP => self.min_p > 0.0,
+            Stage::Xtc => self.xtc_probability > 0.0 && self.xtc_threshold <= 0.5,
+        }
+    }
+
+    /// The samplers that change the list, in the request's order.
+    fn running(&self, order: &[Stage]) -> Vec<Stage> {
+        order.iter().copied().filter(|&s| self.runs(s)).collect()
+    }
+
+    /// Why a draw of these params is made on the host from the row read, not from what a GPU makes of the row (its candidates and their ranges, `View`): the sampler that
+    /// needs the whole row or the tokens so far, by name. None: the GPU's view serves it (#138 keeps the others on the host). Greedy needs no more than the largest logit.
+    pub fn host_reason(&self) -> Option<&'static str> {
+        if self.dry.is_some() {
+            return Some("dry reads the tokens so far");
+        }
+        if self.temperature <= 0.0 {
+            return None;
+        }
+        if self.mirostat != 0 {
+            return Some("mirostat reads the whole row (and its surprise so far)");
+        }
+        for (s, why) in [
+            (Stage::TopNSigma, "top_n_sigma reads the whole row (its deviation)"),
+            (Stage::Typical, "typical_p reads the whole row (its entropy)"),
+            (Stage::Xtc, "xtc reads the probabilities of the list"),
+        ] {
+            if self.runs(s) && self.order.contains(&s) {
+                return Some(why);
+            }
+        }
+        (self.running(&self.order) != self.running(&DEFAULT_ORDER)).then_some("samplers: an order other than the default is drawn from the whole row")
     }
 }
 
@@ -518,6 +730,20 @@ struct Gate {
     tail: Vec<u32>,
 }
 
+/// Where a reply is among its tool calls (`Params::calls`): the reply's last bytes (as many as a mark needs), whether it is inside its thinking, and whether inside a call
+/// (whose grammar is then `Sampler::gram`).
+struct CallState {
+    calls: std::sync::Arc<crate::constrain::Calls>,
+    tail: Vec<u8>,
+    thinking: bool,
+    inside: bool,
+}
+
+/// Where `mark` first is in `hay`.
+fn find(hay: &[u8], mark: &[u8]) -> Option<usize> {
+    (!mark.is_empty()).then(|| hay.windows(mark.len()).position(|w| w == mark)).flatten()
+}
+
 pub struct Sampler {
     p: Params,
     rng: Rng,
@@ -534,11 +760,25 @@ pub struct Sampler {
     /// A grammar that waits for the reply's thinking to close: none of its masks while the model thinks (`gram` is None), and it starts at the token after the
     /// closing mark (#568).
     gate: Option<Gate>,
+    /// The reply's tool calls, where they alone are held to a grammar.
+    calls: Option<CallState>,
     /// The allowed list for a GPU (`Proc`), ascending, each once.
     allowed: Option<std::sync::Arc<Vec<u32>>>,
     /// The tokens whose logits the penalties and the bias change (a token the bias names twice: its last bias), kept as the answer grows (`note`), and where each is.
     entries: Vec<Entry>,
     entry_at: std::collections::HashMap<u32, usize>,
+    /// The penalties' last `repeat_last_n` tokens, where it bounds them (true: a token of the answer), the oldest first: `seen` and `said` count these alone.
+    window: std::collections::VecDeque<(u32, bool)>,
+    /// The tokens so far, the prompt's first, where DRY reads them.
+    history: Vec<u32>,
+    /// The list is made by the chain of the request's samplers (`chain`), not by `dist`'s fixed order: the order is not the default, or a later sampler is on.
+    chain: bool,
+    /// `Params::host_reason` has a reason: the draw reads the row on the host.
+    host: bool,
+    /// XTC's own generator (its chance, each step it is on), so that the draw's takes one number a token as it always has.
+    xtc: Rng,
+    /// Mirostat's largest surprise kept (2 tau at the start), moved after each draw toward the target.
+    mu: f64,
 }
 
 /// The list a draw from a view walks (`Sampler::kept`): all of it among the candidates (its tokens and weights, as `cut` gives them), or the candidates and the tokens of a query
@@ -546,6 +786,77 @@ pub struct Sampler {
 enum Kept {
     List(Vec<u32>, Vec<u64>),
     Past(Query, u64),
+}
+
+/// Top-n-sigma (Tang et al., 2024) on the list `c`: the tokens whose logit is at least the largest less `n` standard deviations of the list's logits (their mean and
+/// deviation over the list, in f64, in its order). The cut is the same at any temperature, which divides the logits and the deviation alike.
+fn top_n_sigma(c: &mut Vec<(u32, f32)>, n: f32) {
+    if c.len() < 2 {
+        return;
+    }
+    let len = c.len() as f64;
+    let max = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max) as f64;
+    let mean = c.iter().map(|x| x.1 as f64).sum::<f64>() / len;
+    let var = c.iter().map(|x| (x.1 as f64 - mean) * (x.1 as f64 - mean)).sum::<f64>() / len;
+    let floor = max - n as f64 * var.sqrt();
+    c.retain(|x| x.1 as f64 >= floor);
+}
+
+/// Locally typical sampling (Meister et al., 2023) on the list `c` (in the draw's order, its weights `w`): each token's probability its share of the list's weight, the
+/// list's entropy H, and the tokens taken by how near their surprise (-ln p) is to H, the nearest first (of equal ones the earlier), until their probabilities add to
+/// `p`; those kept in the draw's order. The logarithms are libm's, the same on every computer.
+fn typical(c: &mut Vec<(u32, f32)>, w: &[u64], p: f32) {
+    let total = w.iter().sum::<u64>() as f64;
+    if c.len() < 2 || total <= 0.0 {
+        return;
+    }
+    let lp: Vec<f64> = w.iter().map(|&x| if x > 0 { libm::log(x as f64 / total) } else { f64::NEG_INFINITY }).collect();
+    let h = -w.iter().zip(&lp).filter(|(&x, _)| x > 0).map(|(&x, l)| x as f64 / total * l).sum::<f64>();
+    let far = |i: usize| (-lp[i] - h).abs();
+    let mut by: Vec<usize> = (0..c.len()).collect();
+    by.sort_by(|&a, &b| far(a).partial_cmp(&far(b)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    let mut acc = 0.0;
+    let mut keep: Vec<usize> = Vec::new();
+    for i in by {
+        keep.push(i);
+        acc += w[i] as f64 / total;
+        if acc >= p as f64 {
+            break;
+        }
+    }
+    keep.sort_unstable();
+    *c = keep.iter().map(|&i| c[i]).collect();
+}
+
+/// The likeliest tokens Mirostat 1 estimates the exponent of the list's Zipf law from (the paper's m).
+pub const MIROSTAT_M: usize = 100;
+
+/// How many of the list's first tokens Mirostat keeps (Basu et al., 2021), its weights `w` in the draw's order and `mu` its largest surprise kept, in bits. Version 2:
+/// the tokens whose surprise, -log2 of their share of the list, is `mu` or less. Version 1: the Zipf exponent s estimated from the likeliest `MIROSTAT_M` tokens' ratios,
+/// and the top-k of k = (e 2^mu / (1 - N^-e))^(1/s), e = s - 1, N the vocabulary. At least one, in f64 with libm's functions.
+fn mirostat_keep(w: &[u64], version: u8, mu: f64, vocab: usize) -> usize {
+    let total = w.iter().sum::<u64>() as f64;
+    if version == 1 {
+        let (mut tb, mut tt) = (0.0f64, 0.0f64);
+        for i in 0..w.len().min(MIROSTAT_M).saturating_sub(1) {
+            if w[i] == 0 || w[i + 1] == 0 {
+                break;
+            }
+            let t = libm::log((i + 2) as f64 / (i + 1) as f64);
+            tb += t * libm::log(w[i] as f64 / w[i + 1] as f64);
+            tt += t * t;
+        }
+        if tt <= 0.0 {
+            return 1;
+        }
+        let (s, n) = (tb / tt, vocab.max(2) as f64);
+        let e = s - 1.0;
+        // (e near 0: the limit, 2^mu / ln N)
+        let base = if e.abs() < 1e-9 { libm::exp2(mu) / libm::log(n) } else { e * libm::exp2(mu) / (1.0 - libm::pow(n, -e)) };
+        let k = libm::pow(base, 1.0 / s);
+        return if k >= 1.0 { (k as usize).clamp(1, w.len()) } else { 1 };
+    }
+    w.iter().take_while(|&&x| x > 0 && total > 0.0 && -libm::log2(x as f64 / total) <= mu).count().max(1)
 }
 
 /// The token of the list `idx` (weights `w`, in the draw's order) that point `r` lands on: the first whose cumulative weight passes it; the first where none does (a list of weight 0).
@@ -564,11 +875,22 @@ impl Sampler {
     /// A sampler for a request whose prompt is `prompt`.
     pub fn new(p: Params, prompt: &[u32]) -> Sampler {
         let mut seen = std::collections::HashMap::new();
+        // (the prompt's tokens the penalties look back over: its last `repeat_last_n`, where that bounds them)
+        let looked = &prompt[prompt.len() - p.repeat_last_n.map_or(prompt.len(), |n| n.min(prompt.len()))..];
         if p.repetition_penalty != 1.0 {
-            for &t in prompt {
+            for &t in looked {
                 *seen.entry(t).or_insert(0) += 1;
             }
         }
+        let window = match p.repeat_last_n {
+            Some(_) => looked.iter().map(|&t| (t, false)).collect(),
+            None => std::collections::VecDeque::new(),
+        };
+        let history = if p.dry.is_some() { prompt.to_vec() } else { Vec::new() };
+        let running = p.running(&p.order);
+        let chain = p.temperature > 0.0
+            && (p.mirostat != 0 || running.iter().any(|s| matches!(s, Stage::TopNSigma | Stage::Typical | Stage::Xtc)) || running != p.running(&DEFAULT_ORDER));
+        let (xtc, mu, host) = (Rng::new(p.seed ^ 0x5854_435F_5854_435F), 2.0 * p.mirostat_tau as f64, p.host_reason().is_some());
         let rng = Rng::new(p.seed);
         // (a reply whose thinking is followed and begins inside it has its grammar wait for the thinking to close: `server::thinking_of` gives a grammar's reply the
         // thinking to follow only so)
@@ -576,7 +898,13 @@ impl Sampler {
             (Some(c), Some(t)) if t.inside && !t.close.is_empty() => Some(Gate { constraint: c.clone(), close: t.close.clone(), tail: Vec::new() }),
             _ => None,
         };
-        let gram = if gate.is_some() { None } else { p.constraint.as_ref().map(|c| c.start()) };
+        let calls =
+            p.calls.as_ref().map(|c| CallState { calls: c.clone(), tail: Vec::new(), thinking: c.think.as_ref().is_some_and(|t| t.2), inside: c.started });
+        let gram = match &calls {
+            Some(c) if c.inside => Some(c.calls.grammar.start()),
+            _ if gate.is_some() => None,
+            _ => p.constraint.as_ref().map(|c| c.start()),
+        };
         let allowed = (!p.allowed.is_empty()).then(|| {
             let mut a = p.allowed.clone();
             a.sort_unstable();
@@ -593,9 +921,16 @@ impl Sampler {
             mask: Vec::new(),
             gram,
             gate,
+            calls,
             allowed,
             entries: Vec::new(),
             entry_at: std::collections::HashMap::new(),
+            window,
+            history,
+            chain,
+            host,
+            xtc,
+            mu,
         };
         for &(t, b) in &s.p.logit_bias.clone() {
             s.entry(t).bias = Some(b);
@@ -653,7 +988,9 @@ impl Sampler {
             argmax(&l)
         } else {
             let (idx, w) = self.dist(&mut l);
-            self.check_list(&idx, &w, draft)
+            let tok = self.check_list(&idx, &w, draft);
+            self.surprised(&idx, &w, tok);
+            tok
         };
         self.note(tok);
         (tok, tok == draft)
@@ -682,7 +1019,9 @@ impl Sampler {
 
     /// The token chosen, held by the answer (the penalties' counts).
     fn note(&mut self, tok: u32) {
-        if let Some(g) = &mut self.gram {
+        if self.calls.is_some() {
+            self.note_call(tok);
+        } else if let Some(g) = &mut self.gram {
             g.consume(tok);
         } else if let Some(gate) = &mut self.gate {
             // (the thinking's closing mark, the last of the reply's tokens: the grammar holds from the next token on)
@@ -695,19 +1034,99 @@ impl Sampler {
             }
         }
         self.n_said += 1;
-        let n = self.said.entry(tok).or_insert(0);
-        *n += 1;
-        let n = *n;
+        *self.said.entry(tok).or_insert(0) += 1;
         let (rep, said) = (self.p.repetition_penalty != 1.0, self.p.presence_penalty != 0.0 || self.p.frequency_penalty != 0.0);
         if rep {
             *self.seen.entry(tok).or_insert(0) += 1;
         }
-        if rep || said {
-            let e = self.entry(tok);
-            e.seen |= rep;
-            if said {
-                e.said = n;
+        // (a bound on the tokens the penalties look back over: the oldest leaves the counts as the new one comes)
+        let mut gone = None;
+        if let Some(n) = self.p.repeat_last_n {
+            self.window.push_back((tok, true));
+            while self.window.len() > n {
+                let Some((t, answer)) = self.window.pop_front() else { break };
+                for (m, on) in [(&mut self.seen, rep), (&mut self.said, answer)] {
+                    if let (true, Some(c)) = (on, m.get_mut(&t)) {
+                        *c -= 1;
+                        if *c == 0 {
+                            m.remove(&t);
+                        }
+                    }
+                }
+                gone = Some(t);
             }
+        }
+        if rep || said {
+            for t in std::iter::once(tok).chain(gone.filter(|&t| t != tok)) {
+                let (s, n) = (self.seen.contains_key(&t), self.said.get(&t).copied().unwrap_or(0));
+                let e = self.entry(t);
+                e.seen = rep && s;
+                if said {
+                    e.said = n;
+                }
+            }
+        }
+        if let Some(d) = &self.p.dry {
+            self.history.push(tok);
+            if let Some(n) = d.last_n.filter(|&n| self.history.len() > 2 * n.max(1)) {
+                self.history.drain(..self.history.len() - n);
+            }
+        }
+    }
+
+    /// The token chosen, where the reply's calls alone are held to a grammar: inside a call the grammar takes it, and is let go where it ends the call's closing mark; outside
+    /// one (and outside the thinking) a token that ends a call's opening mark starts the grammar, given the white space after the mark in the same token (other text there:
+    /// the call goes without the grammar).
+    fn note_call(&mut self, tok: u32) {
+        let Some(cs) = &mut self.calls else { return };
+        let bytes = cs.calls.bytes(tok);
+        cs.tail.extend_from_slice(&bytes);
+        if cs.inside {
+            if cs.tail.ends_with(&cs.calls.close) {
+                self.gram = None;
+                cs.inside = false;
+                cs.tail.clear();
+            } else if let Some(g) = &mut self.gram {
+                g.consume(tok);
+            }
+        } else {
+            loop {
+                let think = cs.calls.think.as_ref();
+                if cs.thinking {
+                    match think.and_then(|t| find(&cs.tail, &t.1).map(|i| i + t.1.len())) {
+                        Some(end) => {
+                            cs.tail.drain(..end);
+                            cs.thinking = false;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                let call = find(&cs.tail, &cs.calls.open);
+                let opens = think.and_then(|t| find(&cs.tail, &t.0));
+                match (call, opens) {
+                    (Some(c), o) if o.is_none_or(|o| c < o) => {
+                        let rest = cs.tail[c + cs.calls.open.len()..].to_vec();
+                        if rest.iter().all(u8::is_ascii_whitespace) {
+                            self.gram = Some(cs.calls.grammar.start_with(if rest.is_empty() { Vec::new() } else { cs.calls.tokens(&rest) }));
+                            cs.inside = true;
+                            cs.tail.clear();
+                            break;
+                        }
+                        cs.tail = rest;
+                    }
+                    (_, Some(o)) => {
+                        cs.tail.drain(..o + think.map_or(0, |t| t.0.len()));
+                        cs.thinking = true;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        // (the bytes a mark that ends in a later token may begin with)
+        let keep = [cs.calls.open.len(), cs.calls.close.len()].into_iter().chain(cs.calls.think.iter().flat_map(|t| [t.0.len(), t.1.len()])).max().unwrap_or(0);
+        if cs.tail.len() > keep {
+            cs.tail.drain(..cs.tail.len() - keep);
         }
     }
 
@@ -766,6 +1185,13 @@ impl Sampler {
                 }
             }
         }
+        if let Some(d) = &self.p.dry {
+            for (t, pen) in d.penalties(&self.history) {
+                if let Some(x) = l.get_mut(t as usize) {
+                    *x -= pen;
+                }
+            }
+        }
         l
     }
 
@@ -780,12 +1206,18 @@ impl Sampler {
             || !p.allowed.is_empty()
             || self.gram.is_some()
             || self.suppressing()
+            || p.dry.is_some()
     }
 
-    /// What a GPU puts on the row before the next draw's candidates (`Proc`): None where the request changes nothing on it (`changes`). A grammar's mask is the one its worker
-    /// makes beside the step (made here where no worker has it).
+    /// Whether the draw is made on the host from the row read (`Params::host_reason`): a GPU's view of the row does not serve it, and is not asked.
+    pub fn host_only(&self) -> bool {
+        self.host
+    }
+
+    /// What a GPU puts on the row before the next draw's candidates (`Proc`): None where the request changes nothing on it (`changes`), or its draw reads the row on the
+    /// host (`host_only`). A grammar's mask is the one its worker makes beside the step (made here where no worker has it).
     pub fn proc(&mut self) -> Option<Proc> {
-        if !self.changes() {
+        if !self.changes() || self.host_only() {
             return None;
         }
         let gram = self.gram.as_mut().map(|g| {
@@ -808,7 +1240,7 @@ impl Sampler {
     /// (whose walk is of the tokens it keeps). None for the largest logit or a top-k.
     pub fn total_need(&self) -> Option<f32> {
         let p = &self.p;
-        (p.temperature > 0.0 && p.top_k == 0 && (p.top_p < 1.0 || p.min_p <= 0.0)).then_some(p.temperature)
+        (p.temperature > 0.0 && p.top_k == 0 && (p.top_p < 1.0 || p.min_p <= 0.0) && !self.host_only()).then_some(p.temperature)
     }
 
     /// What the next draw asks of a GPU before the step: the total's temperature (`total_need`), and what it puts on the row first (`proc`).
@@ -819,6 +1251,9 @@ impl Sampler {
     /// The next token from a GPU's view of the row the draw sees (`View`: its candidates, and past them its weights and tokens by range), never the row: the token `sample` gives
     /// from the row, seed for seed. The view is of the row the request's changes are put on where it `changes` it. None where the view has none (the generator untouched).
     pub fn sample_view(&mut self, v: &mut dyn View) -> Option<u32> {
+        if self.host_only() {
+            return None;
+        }
         let c = v.cands().filter(|c| !c.is_empty())?;
         let tok = self.draw_view(v, &c)?;
         self.note(tok);
@@ -827,6 +1262,9 @@ impl Sampler {
 
     /// `check_draft` from a GPU's view of the drafted row the draw sees (`sample_view`'s): the same token, seed for seed. None where the view has none (the generator untouched).
     pub fn check_view(&mut self, v: &mut dyn View, draft: u32) -> Option<(u32, bool)> {
+        if self.host_only() {
+            return None;
+        }
         let c = v.cands().filter(|c| !c.is_empty())?;
         let tok = if self.p.temperature <= 0.0 {
             c[0].0
@@ -980,11 +1418,111 @@ impl Sampler {
 
     fn draw(&mut self, l: &mut [f32]) -> u32 {
         let (idx, w) = self.dist(l);
-        self.walk(&idx, &w)
+        let tok = self.walk(&idx, &w);
+        self.surprised(&idx, &w, tok);
+        tok
     }
 
-    /// The draw's list and its tokens' weights (in the draw's order: the larger logit first, the smaller token of equal ones): top-k, temperature, min-p and top-p over the processed row.
-    fn dist(&self, l: &mut [f32]) -> (Vec<u32>, Vec<u64>) {
+    /// Mirostat's step after a draw from the list `idx` (weights `w`): its largest surprise kept moves by eta times how far the token's surprise (in bits, of its share of
+    /// the list) was from the target tau.
+    fn surprised(&mut self, idx: &[u32], w: &[u64], tok: u32) {
+        if self.p.mirostat == 0 {
+            return;
+        }
+        let total: u64 = w.iter().sum();
+        if let Some(&x) = idx.iter().position(|&t| t == tok).map(|i| &w[i]).filter(|&&x| x > 0 && total > 0) {
+            let s = -libm::log2(x as f64 / total as f64);
+            self.mu -= self.p.mirostat_eta as f64 * (s - self.p.mirostat_tau as f64);
+        }
+    }
+
+    /// The draw's list and its tokens' weights (in the draw's order: the larger logit first, the smaller token of equal ones): `chained` where the request's samplers are
+    /// not today's in today's order, else `fixed`.
+    fn dist(&mut self, l: &mut [f32]) -> (Vec<u32>, Vec<u64>) {
+        if self.chain {
+            self.chained(l)
+        } else {
+            self.fixed(l)
+        }
+    }
+
+    /// The draw's list by the chain of the request's samplers (`Params::order`; Mirostat after the temperature, in the place of all of them): the row's tokens that are not
+    /// -inf (none: token 0, as `fixed` gives it), in the draw's order, cut by each sampler in turn (each keeps one token at least), with their weights at the temperature
+    /// where the order names it, else at 1. Today's samplers in today's order make `fixed`'s list and weights, token for token.
+    fn chained(&mut self, l: &[f32]) -> (Vec<u32>, Vec<u64>) {
+        let by = |a: &(u32, f32), b: &(u32, f32)| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0));
+        let mut c: Vec<(u32, f32)> = l.iter().enumerate().filter(|(_, &x)| x > f32::NEG_INFINITY).map(|(t, &x)| (t as u32, x)).collect();
+        if c.is_empty() {
+            return (vec![0], vec![0]);
+        }
+        let weights = |c: &[(u32, f32)], t: f32| -> Vec<u64> { c.iter().map(|x| weight((x.1 - c[0].1) / t)).collect() };
+        let (mut sorted, mut t) = (false, 1.0f32);
+        let order = if self.p.mirostat != 0 { vec![Stage::Temperature] } else { self.p.order.clone() };
+        for s in order.into_iter().filter(|&s| self.p.runs(s)) {
+            if s == Stage::TopNSigma {
+                top_n_sigma(&mut c, self.p.top_n_sigma);
+                continue;
+            }
+            if s == Stage::TopK && !sorted && self.p.top_k < c.len() {
+                c.select_nth_unstable_by(self.p.top_k - 1, by);
+                c.truncate(self.p.top_k);
+            }
+            if !sorted {
+                c.sort_by(by);
+                sorted = true;
+            }
+            match s {
+                Stage::TopK => c.truncate(self.p.top_k),
+                Stage::Temperature => t = self.p.temperature,
+                Stage::Typical => {
+                    let w = weights(&c, t);
+                    typical(&mut c, &w, self.p.typical_p);
+                }
+                Stage::TopP => {
+                    let w = weights(&c, t);
+                    let cut = share(self.p.top_p, w.iter().sum());
+                    let mut acc = 0u64;
+                    let keep = w
+                        .iter()
+                        .position(|&x| {
+                            acc += x;
+                            acc >= cut
+                        })
+                        .map_or(w.len(), |i| i + 1);
+                    c.truncate(keep.max(1));
+                }
+                Stage::MinP => {
+                    let (floor, max) = (min_floor(self.p.min_p), c[0].1);
+                    let keep = c.iter().take_while(|x| (x.1 - max) / t >= floor).count();
+                    c.truncate(keep.max(1));
+                }
+                Stage::Xtc => {
+                    // (its chance first, each step it is on, from its own generator)
+                    let u = (self.xtc.u64() >> 11) as f64 / (1u64 << 53) as f64;
+                    if u < self.p.xtc_probability as f64 {
+                        let w = weights(&c, t);
+                        let total = w.iter().sum::<u64>() as f64;
+                        let above = w.iter().take_while(|&&x| x as f64 >= self.p.xtc_threshold as f64 * total).count();
+                        if above >= 2 {
+                            c.drain(..above - 1);
+                        }
+                    }
+                }
+                Stage::TopNSigma => {}
+            }
+        }
+        if !sorted {
+            c.sort_by(by);
+        }
+        if self.p.mirostat != 0 {
+            let keep = mirostat_keep(&weights(&c, t), self.p.mirostat, self.mu, l.len());
+            c.truncate(keep);
+        }
+        (c.iter().map(|x| x.0).collect(), weights(&c, t))
+    }
+
+    /// The draw's list in today's fixed order: top-k, temperature, min-p and top-p over the processed row.
+    fn fixed(&self, l: &mut [f32]) -> (Vec<u32>, Vec<u64>) {
         // the candidates by probability, largest first, cut by top-k, then min-p, then top-p
         if self.gram.is_some() && self.p.top_k > 0 {
             // (a grammar leaves a share of the row, often most of it: the top-k is taken in one pass, the logits with their tokens beside them, a buffer of twice k cut to k each time it fills, and the k-th
@@ -1404,6 +1942,8 @@ mod tests {
             },
             Params { allowed: (0..v as u32).step_by(7).chain([4, 4, 9999]).collect(), presence_penalty: 1.0, ..Params::default() },
             Params { min_tokens: 30, repetition_penalty: 1.1, ..Params::default() },
+            // (the penalties' last 7 tokens alone: a token that leaves them is no longer changed)
+            Params { repeat_last_n: Some(7), repetition_penalty: 1.4, presence_penalty: 0.5, frequency_penalty: 0.3, ..Params::default() },
         ];
         for (i, d) in draws.iter().enumerate() {
             for (j, c) in changes.iter().enumerate() {
@@ -1784,5 +2324,192 @@ mod tests {
         let mut g = Sampler::new(Params::default(), &[]);
         assert_eq!(g.check_draft(&row, 0), (0, true));
         assert_eq!(g.check_draft(&row, 5), (0, false));
+    }
+
+    /// #571: the chain of samplers in the default order with today's samplers alone makes `fixed`'s list: drawn and checked, it gives the same tokens, seed for seed, on
+    /// every kind of row and sampling. A request that names none of the new fields is not drawn by the chain at all, and its draw is a GPU's view's as before.
+    #[test]
+    fn the_chain_in_the_default_order_draws_as_before() {
+        let v = 3000;
+        for (name, row) in kinds_of_rows(v, 0x2545_F491_4F6C_DD1D) {
+            for (i, base) in samplings().into_iter().enumerate() {
+                let p = Params { seed: i as u64 * 13 + 1, ..base };
+                let (mut fixed, mut chain) = (Sampler::new(p.clone(), &[]), Sampler::new(p.clone(), &[]));
+                assert!(!fixed.chain && !fixed.host_only() && p.host_reason().is_none(), "{p:?}");
+                chain.chain = true;
+                for step in 0..6 {
+                    assert_eq!(chain.sample(&row), fixed.sample(&row), "{name}, {p:?}, step {step}");
+                    let draft = (step * 7919 % v) as u32;
+                    assert_eq!(chain.check_draft(&row, draft), fixed.check_draft(&row, draft), "{name}, {p:?}, step {step}, draft {draft}");
+                }
+            }
+        }
+    }
+
+    /// A fixed row of logits, the likeliest first in no order of their tokens.
+    fn eight() -> Vec<f32> {
+        vec![1.5, 4.6, -3.0, 5.0, 2.0, 0.5, 4.1, -1.0]
+    }
+
+    /// The probabilities of `row` at temperature `t`, in f64 (libm's exp: the same on every computer).
+    fn softmax(row: &[f32], t: f64) -> Vec<f64> {
+        let m = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let e: Vec<f64> = row.iter().map(|&x| libm::exp((x as f64 - m) / t)).collect();
+        let s: f64 = e.iter().sum();
+        e.iter().map(|x| x / s).collect()
+    }
+
+    /// The tokens of a list, in token order.
+    fn set(idx: &[u32]) -> Vec<u32> {
+        let mut s = idx.to_vec();
+        s.sort_unstable();
+        s
+    }
+
+    /// #571: each new sampler keeps the tokens its published definition keeps, on a fixed row, against a computation of the definition from the logits (not the draw's
+    /// weights): top-n-sigma (the same set at any temperature), locally typical, XTC, Mirostat 2's cut at its first surprise (2 tau) and Mirostat 1's top-k from the
+    /// Zipf estimate.
+    #[test]
+    fn each_sampler_keeps_what_its_definition_keeps() {
+        let row = eight();
+        let kept = |p: Params| {
+            let mut s = Sampler::new(Params { seed: 3, ..p }, &[]);
+            assert!(s.chain && s.host_only(), "{:?}", s.p);
+            set(&s.dist(&mut row.clone()).0)
+        };
+        let by_p = |t: f64| -> Vec<(u32, f64)> {
+            let p = softmax(&row, t);
+            let mut v: Vec<(u32, f64)> = p.iter().enumerate().map(|(i, &x)| (i as u32, x)).collect();
+            v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            v
+        };
+        // top-n-sigma: logit >= max - n sd
+        let mean = row.iter().map(|&x| x as f64).sum::<f64>() / 8.0;
+        let sd = (row.iter().map(|&x| (x as f64 - mean) * (x as f64 - mean)).sum::<f64>() / 8.0).sqrt();
+        for n in [0.5f32, 1.0, 1.5] {
+            let want = set(&(0..8).filter(|&i| row[i as usize] as f64 >= 5.0 - n as f64 * sd).collect::<Vec<u32>>());
+            for t in [0.5, 1.0, 2.0] {
+                assert_eq!(kept(Params { temperature: t, top_n_sigma: n, ..Params::default() }), want, "top_n_sigma {n} at {t}");
+            }
+        }
+        // locally typical: nearest the entropy first, until the probabilities add to typical_p
+        for (t, tp) in [(1.0, 0.5f32), (1.0, 0.9), (0.7, 0.3), (1.5, 0.95)] {
+            let p = softmax(&row, t);
+            let h = -p.iter().map(|&x| x * libm::log(x)).sum::<f64>();
+            let mut by: Vec<usize> = (0..8).collect();
+            by.sort_by(|&a, &b| (-libm::log(p[a]) - h).abs().partial_cmp(&(-libm::log(p[b]) - h).abs()).unwrap());
+            let (mut acc, mut want) = (0.0, Vec::new());
+            for i in by {
+                want.push(i as u32);
+                acc += p[i];
+                if acc >= tp as f64 {
+                    break;
+                }
+            }
+            assert_eq!(kept(Params { temperature: t as f32, typical_p: tp, ..Params::default() }), set(&want), "typical_p {tp} at {t}");
+        }
+        // XTC, at a chance of 1: all of those at the threshold or above but the least likely of them go (none where only one is)
+        for (t, th) in [(1.0, 0.1f32), (1.0, 0.3), (2.0, 0.1), (1.0, 0.5)] {
+            let s = by_p(t);
+            let above = s.iter().take_while(|x| x.1 >= th as f64).count();
+            let want: Vec<u32> = s.iter().skip(if above >= 2 { above - 1 } else { 0 }).map(|x| x.0).collect();
+            assert_eq!(kept(Params { temperature: t as f32, xtc_probability: 1.0, xtc_threshold: th, ..Params::default() }), set(&want), "xtc {th} at {t}");
+        }
+        // Mirostat 2's first step: the tokens of surprise -log2 p at most 2 tau
+        for tau in [0.5f32, 1.0, 2.0] {
+            let want: Vec<u32> = by_p(1.0).iter().take_while(|x| -libm::log2(x.1) <= 2.0 * tau as f64).map(|x| x.0).collect();
+            let want = if want.is_empty() { vec![3] } else { want };
+            assert_eq!(kept(Params { temperature: 1.0, mirostat: 2, mirostat_tau: tau, ..Params::default() }), set(&want), "mirostat 2, tau {tau}");
+        }
+        // Mirostat 1's first step: s from the ratios of the likeliest, then k = (e 2^mu / (1 - N^-e))^(1/s)
+        let s = by_p(1.0);
+        let (mut tb, mut tt) = (0.0, 0.0);
+        for i in 0..7 {
+            let ti = libm::log((i + 2) as f64 / (i + 1) as f64);
+            tb += ti * libm::log(s[i].1 / s[i + 1].1);
+            tt += ti * ti;
+        }
+        let sh = tb / tt;
+        for tau in [1.0f32, 2.0, 3.0] {
+            let e = sh - 1.0;
+            let k = libm::pow(e * libm::exp2(2.0 * tau as f64) / (1.0 - libm::pow(8.0, -e)), 1.0 / sh);
+            let want: Vec<u32> = s.iter().take((k as usize).clamp(1, 8)).map(|x| x.0).collect();
+            assert_eq!(kept(Params { temperature: 1.0, mirostat: 1, mirostat_tau: tau, ..Params::default() }), set(&want), "mirostat 1, tau {tau}, k {k}");
+        }
+        // off at their neutral values: no chain, the draw a GPU's view's
+        let off = Params { temperature: 1.0, typical_p: 1.0, top_n_sigma: -1.0, xtc_probability: 0.0, mirostat: 0, ..Params::default() };
+        assert!(off.host_reason().is_none() && !Sampler::new(off, &[]).chain);
+        assert!(
+            Params { temperature: 1.0, xtc_probability: 1.0, xtc_threshold: 0.6, ..Params::default() }.host_reason().is_none(),
+            "a threshold above 0.5 is off"
+        );
+    }
+
+    /// #571: DRY holds back the token that would go on a run the text already has (the penalty multiplier * base^(run - allowed_length)), not across a breaker; and
+    /// `repeat_last_n` bounds what the penalties look back over.
+    #[test]
+    fn dry_and_a_bound_on_the_penalties_look_back() {
+        let dry =
+            |breakers: Vec<u32>, last_n: Option<usize>| Dry { multiplier: 0.8, base: 1.75, allowed_length: 2, last_n, breakers: std::sync::Arc::new(breakers) };
+        // 1 2 3 4 9 1 2 3: a run of three (1 2 3) that went on with 4; 3 went on with nothing else
+        let h = [1, 2, 3, 4, 9, 1, 2, 3];
+        assert_eq!(dry(vec![], None).penalties(&h), vec![(4, 0.8 * 1.75)]);
+        assert_eq!(dry(vec![], None).penalties(&h[..7]), vec![(3, 0.8)], "1 2 then 3: a run of two, allowed_length's");
+        assert_eq!(dry(vec![2], None).penalties(&h), vec![], "the run stops at the breaker 2: one token, under allowed_length");
+        assert_eq!(dry(vec![4], None).penalties(&h), vec![], "a breaker is never held back");
+        assert_eq!(dry(vec![], Some(4)).penalties(&h), vec![], "the last four tokens hold no run");
+        // through the sampler, greedy: 4 is the largest by less than the penalty, and DRY reads the prompt too
+        let mut row = vec![0.0f32; 12];
+        row[4] = 1.0;
+        row[5] = 0.5;
+        let p = Params { dry: Some(dry(vec![], None)), ..Params::default() };
+        assert!(!p.greedy() && p.host_reason() == Some("dry reads the tokens so far"));
+        assert_eq!(Sampler::new(p.clone(), &h).sample(&row), 5);
+        assert_eq!(Sampler::new(p, &[7, 8, 3]).sample(&row), 4);
+        // repeat_last_n: the repetition penalty on the prompt's last two tokens alone, and on the answer's as they come and go
+        let p = Params { repetition_penalty: 2.0, repeat_last_n: Some(2), ..Params::default() };
+        let mut s = Sampler::new(p, &[4, 6, 7]);
+        let row = vec![1.0f32; 12];
+        let halved = |s: &mut Sampler| -> Vec<u32> { (0..12).filter(|&t| s.processed(&row)[t as usize] < 1.0).collect() };
+        assert_eq!(halved(&mut s), [6, 7]);
+        s.forced(9);
+        assert_eq!(halved(&mut s), [7, 9]);
+        s.forced(9);
+        assert_eq!(halved(&mut s), [9]);
+        let r = s.proc().unwrap().resolve(12);
+        assert_eq!(r.entries.iter().filter(|e| e.seen).map(|e| e.token).collect::<Vec<_>>(), [9], "the GPU's changes are the window's too");
+    }
+
+    /// #571: a request's order runs the samplers in that order: min-p before the temperature cuts on the probabilities at 1, after it at the temperature; top-p before
+    /// min-p and after it differ; a sampler the order leaves out does not run; and the order is read from names or llama.cpp's letters. Greedy is the largest logit
+    /// whatever the order and the samplers.
+    #[test]
+    fn an_order_changes_what_runs_and_when() {
+        let row = eight();
+        let kept = |p: Params| set(&Sampler::new(Params { seed: 9, ..p }, &[]).dist(&mut row.clone()).0);
+        let base = Params { temperature: 3.0, min_p: 0.3, ..Params::default() };
+        let after = kept(base.clone());
+        let before = kept(Params { order: order_of("min_p,temperature").unwrap(), ..base.clone() });
+        assert_eq!((after, before), (vec![0, 1, 3, 4, 6], vec![1, 3, 6]), "min-p at 3.0, and at 1");
+        let tp = Params { temperature: 1.0, top_p: 0.8, min_p: 0.2, ..Params::default() };
+        assert_ne!(kept(tp.clone()), kept(Params { order: order_of("temperature;min_p;top_p").unwrap(), ..tp.clone() }));
+        assert_eq!(
+            kept(Params { order: order_of("temperature min_p").unwrap(), ..tp.clone() }),
+            kept(Params { top_p: 1.0, ..tp.clone() }),
+            "top_p not named: not run"
+        );
+        assert_eq!(order_of("kypmxt").unwrap(), [Stage::TopK, Stage::Typical, Stage::TopP, Stage::MinP, Stage::Xtc, Stage::Temperature]);
+        assert_eq!(order_of("penalties;dry;top_k;temp").unwrap(), [Stage::TopK, Stage::Temperature]);
+        assert!(order_of("top_k,infill").unwrap_err().contains("\"infill\" is not a sampler"));
+        assert_eq!(Stage::names(&DEFAULT_ORDER), ["top_n_sigma", "top_k", "temperature", "typical_p", "top_p", "min_p", "xtc"]);
+        // another order is drawn on the host from the row read
+        let p = Params { order: order_of("min_p,temperature").unwrap(), ..base };
+        assert!(p.host_reason().is_some());
+        let mut s = Sampler::new(p, &[]);
+        assert_eq!((s.sample_view(&mut emu::Row { row: &row, asks: 0 }), s.gpu_ask().0.is_none()), (None, true));
+        // greedy: the largest logit, whatever the order and the samplers
+        let all = Params { typical_p: 0.2, top_n_sigma: 0.1, xtc_probability: 1.0, mirostat: 2, order: order_of("xtc,min_p").unwrap(), ..Params::default() };
+        assert!(all.greedy() && all.host_reason().is_none());
+        assert_eq!(Sampler::new(all, &[]).sample(&row), 3);
     }
 }

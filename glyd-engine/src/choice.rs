@@ -6,7 +6,7 @@ use crate::ffi::Result;
 use crate::sampler::Lp;
 use crate::sched::Finish;
 use crate::tok::Tok;
-use crate::tools::{self, Call, Format, ToolChoice, ToolEv, ToolStream};
+use crate::tools::{self, Call, Row, ToolChoice, ToolEv, ToolStream};
 use glyd_gpu::json::Value;
 
 /// What a choice is made with.
@@ -28,6 +28,8 @@ pub struct Cfg {
     pub lead: String,
     /// A family's own markup (Kimi-K3's tags, Gemma 4's), read as the other models' replies are (`reader::Reader`).
     pub reader: Option<crate::reader::ReaderKind>,
+    /// The marks of the thinking the split reads (the row's: `tools::Row::split_marks`); None: `<think>` and `</think>`.
+    pub marks: Option<(String, String)>,
 }
 
 /// How the answer is read for tool calls.
@@ -37,8 +39,8 @@ pub struct ToolsCfg {
     pub choice: ToolChoice,
     /// More than one call in the reply (`parallel_tool_calls`).
     pub parallel: bool,
-    /// How the model writes a call (its chat template's format).
-    pub format: Format,
+    /// How the model writes a call: its chat template's row of the table of parsers.
+    pub row: Row,
     /// The request's tools (an XML call's parameters are read by the types their schemas give them).
     pub list: Vec<Value>,
     /// What the prompt ends with where the reply must be a call (it is part of the reply's text for the parser).
@@ -107,14 +109,17 @@ impl Choice {
         }
         let lead_in = |t: &ToolsCfg| if cfg.reader.is_some() { stream.primed().to_string() } else { t.prefix.clone() };
         if let Some(t) = cfg.tools.as_ref().filter(|t| t.stream) {
-            let mut ts = ToolStream::new(t.format, &t.list);
+            let mut ts = ToolStream::new(&t.row, &t.list);
             opening = ts.feed(&lead_in(t));
             tool = Some(ts);
         }
         let mut c = Choice {
             stream,
             stops: Stops::new(&cfg.stops).including(cfg.include_stop),
-            split: Splitter::new(cfg.in_thinking),
+            split: match &cfg.marks {
+                Some((open, close)) => Splitter::with_marks(cfg.in_thinking, open, close),
+                None => Splitter::new(cfg.in_thinking),
+            },
             pending: Vec::new(),
             reasoning: String::new(),
             content: cfg.lead.clone(),
@@ -244,7 +249,7 @@ impl Choice {
                 }
             } else {
                 let lead_in = if self.cfg.reader.is_some() { self.stream.primed() } else { t.prefix.as_str() };
-                let mut ex = tools::extract(&(lead_in.to_string() + &self.content), t.format, &t.list);
+                let mut ex = tools::extract(&(lead_in.to_string() + &self.content), &t.row, &t.list);
                 if ex.called {
                     if !t.parallel {
                         ex.calls.truncate(1);
@@ -425,7 +430,7 @@ mod tests {
             "<|sep|>",
         ];
         for stream in [false, true] {
-            let tools = ToolsCfg { choice: ToolChoice::Auto, parallel: true, format: Format::Hermes, list: Vec::new(), prefix: String::new(), stream };
+            let tools = ToolsCfg { choice: ToolChoice::Auto, parallel: true, row: Row::hermes(), list: Vec::new(), prefix: String::new(), stream };
             let mut c = Choice::new(Cfg { chat: true, tools: Some(tools), reader: Some(crate::reader::ReaderKind::Kimi { in_think: true }), ..Cfg::default() });
             let mut streamed = Vec::new();
             for w in script {
@@ -446,7 +451,7 @@ mod tests {
         let rest = &script[script.iter().position(|w| *w == "argument key=\"city\" type=\"string\"").unwrap() - 1..];
         for stream in [false, true] {
             let prefix = crate::xtml::forced(true, Some("get_weather"));
-            let tools = ToolsCfg { choice: ToolChoice::Named("get_weather".into()), parallel: false, format: Format::Hermes, list: Vec::new(), prefix, stream };
+            let tools = ToolsCfg { choice: ToolChoice::Named("get_weather".into()), parallel: false, row: Row::hermes(), list: Vec::new(), prefix, stream };
             let mut c =
                 Choice::new(Cfg { chat: true, tools: Some(tools), reader: Some(crate::reader::ReaderKind::Kimi { in_think: false }), ..Cfg::default() });
             let mut streamed = Vec::new();

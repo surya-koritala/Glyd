@@ -86,6 +86,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `reasoning_effort_map` | `--reasoning-effort-map JSON` | `GLYD_REASONING_EFFORT_MAP` | a table (or its JSON as a string) | none | What the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({"xhigh": "high"}) or template arguments ({"low": {"enable_thinking": false}}) |
 | `no_think` | `--no-think` | `GLYD_NO_THINK` | true or false | the template's own default | Thinking off unless a request turns it on (the default argument enable_thinking false) |
 | `reasoning_budget` | `--reasoning-budget N` | `GLYD_REASONING_BUDGET` | an integer | -1 (no bound) | The most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound |
+| `tool_strict` | `--tool-strict LEVEL` | `GLYD_TOOL_STRICT` | a string | forced | How strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict) or all (every call, but where every tool says strict false) |
 | `temperature` | `--temperature X` | `GLYD_TEMPERATURE` | a number | the model's generation_config.json, else 1 | The default sampling temperature of a request that names none |
 | `top_p` | `--top-p X` | `GLYD_TOP_P` | a number | the model's generation_config.json, else 1 | The default top_p of a request that names none |
 | `top_k` | `--top-k N` | `GLYD_TOP_K` | an integer | the model's generation_config.json, else 0 | The default top_k of a request that names none (0: no cut) |
@@ -93,6 +94,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `repetition_penalty` | `--repetition-penalty X` | `GLYD_REPETITION_PENALTY` | a number | the model's generation_config.json, else 1 | The default repetition_penalty of a request that names none |
 | `presence_penalty` | `--presence-penalty X` | `GLYD_PRESENCE_PENALTY` | a number | 0 | The default presence_penalty of a request that names none |
 | `frequency_penalty` | `--frequency-penalty X` | `GLYD_FREQUENCY_PENALTY` | a number | 0 | The default frequency_penalty of a request that names none |
+| `samplers` | `--samplers LIST` | `GLYD_SAMPLERS` | a string, or a list | top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc | The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run) |
 | `allowed_origins` | `--allowed-origins LIST` | `GLYD_ALLOWED_ORIGINS` | a string, or a list | none | The pages whose scripts may call the API (CORS answers for exactly these origins) |
 | `allowed_hosts` | `--allowed-hosts LIST` | `GLYD_ALLOWED_HOSTS` | a string, or a list | none | Names the Host header may be, beside this computer's own |
 | `insecure_no_auth` | `--insecure-no-auth` | `GLYD_INSECURE_NO_AUTH` | true or false | off | Serve an address that is not this computer's own with no API key |
@@ -117,6 +119,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `reasoning_effort_map` | a table (or its JSON as a string) | What the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({"xhigh": "high"}) or template arguments ({"low": {"enable_thinking": false}}) |
 | `no_think` | true or false | Thinking off unless a request turns it on (the default argument enable_thinking false) |
 | `reasoning_budget` | an integer | The most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound |
+| `tool_strict` | a string | How strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict) or all (every call, but where every tool says strict false) |
 | `temperature` | a number | The default sampling temperature of a request that names none |
 | `top_p` | a number | The default top_p of a request that names none |
 | `top_k` | an integer | The default top_k of a request that names none (0: no cut) |
@@ -124,6 +127,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `repetition_penalty` | a number | The default repetition_penalty of a request that names none |
 | `presence_penalty` | a number | The default presence_penalty of a request that names none |
 | `frequency_penalty` | a number | The default frequency_penalty of a request that names none |
+| `samplers` | a string, or a list | The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run) |
 
 ## Flags that the file does not set
 

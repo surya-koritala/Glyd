@@ -19,6 +19,8 @@ pub enum Spec {
     Regex(String),
     /// A Lark grammar, or llguidance's own grammar list in JSON (`guided_grammar`).
     Grammar(String),
+    /// A GBNF grammar, llama.cpp's text form (`grammar`): compiled as the Lark grammar `gbnf_to_lark` makes of it, kept in the cache by its own text.
+    Gbnf(String),
     /// One of these strings (`guided_choice`).
     Choice(Vec<String>),
 }
@@ -54,6 +56,8 @@ pub struct Grammars {
     kept: Mutex<Vec<(Spec, Result<Arc<Constraint>, String>)>>,
     /// Grammars compiled here, those that failed among them (`compiled`).
     compiles: std::sync::atomic::AtomicU64,
+    /// The special tokens' names: not text, so no literal of a grammar matches them (`Calls` is made only for marks that are text).
+    specials: Vec<String>,
 }
 
 /// The grammars compiled in this process, those of them that failed, and those found in a cache (compiled or failed) and not compiled again (`counts`).
@@ -79,6 +83,8 @@ impl Grammars {
     /// `new`, with the model's own tokenization of a text (`Tokenize`).
     pub fn with_tokenizer(mut bytes: Vec<Vec<u8>>, ends: &[u32], vocab: usize, tokenize: Tokenize) -> Result<Grammars, String> {
         bytes.resize(vocab.max(bytes.len()), Vec::new());
+        let specials =
+            bytes.iter().filter(|b| b.len() > 1 && b[0] == TokTrie::SPECIAL_TOKEN_MARKER).map(|b| String::from_utf8_lossy(&b[1..]).into_owned()).collect();
         let mut ends: Vec<u32> = ends.iter().copied().filter(|&e| (e as usize) < bytes.len()).collect();
         if ends.is_empty() {
             let name = |b: &Vec<u8>| b.first() == Some(&TokTrie::SPECIAL_TOKEN_MARKER) && END_NAMES.iter().any(|n| b[1..] == *n.as_bytes());
@@ -89,7 +95,24 @@ impl Grammars {
         let trie = TokTrie::from(&info, &bytes).with_eos_tokens(&ends);
         let env: TokEnv = Arc::new(Env(trie, tokenize));
         let factory = ParserFactory::new_simple(&env).map_err(|e| e.to_string())?;
-        Ok(Grammars { factory, ends, vocab: bytes.len(), kept: Mutex::new(Vec::new()), compiles: Default::default() })
+        Ok(Grammars { factory, ends, vocab: bytes.len(), kept: Mutex::new(Vec::new()), compiles: Default::default(), specials })
+    }
+
+    /// Whether `text` holds the name of a special token, which a grammar's literal does not match (the model writes it as its token, not as text).
+    pub fn names_special(&self, text: &str) -> bool {
+        self.specials.iter().any(|n| text.contains(n.as_str()))
+    }
+
+    /// The grammar of a reply's tool calls in auto mode (`Calls`): `lark`, one call's block after its opening mark (`auto_grammar`), held from `open` to `close`.
+    pub fn calls(&self, lark: &str, open: &str, close: &str) -> Result<Calls, String> {
+        Ok(Calls {
+            grammar: self.compile(&Spec::Grammar(lark.to_string()))?,
+            open: open.as_bytes().to_vec(),
+            close: close.as_bytes().to_vec(),
+            env: self.factory.tok_env().clone(),
+            think: None,
+            started: false,
+        })
     }
 
     /// The grammar `spec` compiled; an error in words where it cannot be (a schema with a feature llguidance does not do, a regular expression that does not parse).
@@ -125,6 +148,7 @@ impl Grammars {
             Spec::JsonSchema(s) => TopLevelGrammar::from_json_schema(serde_json::from_str(s).map_err(|e| format!("the JSON schema: {e}"))?),
             Spec::Regex(r) => TopLevelGrammar::from_regex(r),
             Spec::Grammar(g) => TopLevelGrammar::from_lark_or_grammar_list(g).map_err(|e| e.to_string())?,
+            Spec::Gbnf(g) => TopLevelGrammar::from_lark(gbnf_to_lark(g)?),
             Spec::Choice(c) => {
                 if c.is_empty() {
                     return Err("guided_choice: no choices".to_string());
@@ -161,9 +185,48 @@ impl std::fmt::Debug for Constraint {
 impl Constraint {
     /// A matcher at the start of the grammar, independent of the others; a worker makes it, and the first mask, at once (the prompt's prefill runs meanwhile).
     pub fn start(self: &Arc<Self>) -> Gram {
+        self.start_with(Vec::new())
+    }
+
+    /// `start`, the grammar having taken `toks` first (the text after a call's opening mark in the token that wrote the mark: `Calls`).
+    pub fn start_with(self: &Arc<Self>, toks: Vec<u32>) -> Gram {
         let mut g = Gram { m: None, cell: None, current: None, ends: self.ends.clone(), vocab: self.vocab, masks: 0 };
-        g.hand_over(Src::Start(self.clone()), None);
+        g.hand_over(Src::Start(self.clone()), toks);
         g
+    }
+}
+
+/// A reply's tool calls held to their grammar and nothing else of it (auto mode, #560; vLLM's structural tags, llama.cpp's lazy grammar): its free text is not masked; the
+/// grammar starts after a call's opening mark (`open`, the text the model writes, a special token's or not) and is let go after its closing mark (`close`), and starts again at
+/// the next opening (parallel calls). Masks are made for the rows inside a call alone, on the mask threads. A thinking (`think`: its marks) is not looked at for calls.
+#[derive(Clone)]
+pub struct Calls {
+    pub grammar: Arc<Constraint>,
+    pub open: Vec<u8>,
+    pub close: Vec<u8>,
+    /// The model's tokens as bytes, and its tokenization (the text after an opening mark in the token that ended it is given to the grammar as tokens).
+    env: TokEnv,
+    /// The marks of the thinking, and whether the reply begins inside it (`with_thinking`).
+    pub think: Option<(Vec<u8>, Vec<u8>, bool)>,
+    /// The reply begins inside a call (a forced call whose opening the prompt holds): its grammar is held from the first token, and let go after its close.
+    pub started: bool,
+}
+
+impl std::fmt::Debug for Calls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Calls({:?} .. {:?})", String::from_utf8_lossy(&self.open), String::from_utf8_lossy(&self.close))
+    }
+}
+
+impl Calls {
+    /// A token's text, a special token's too.
+    pub fn bytes(&self, tok: u32) -> Vec<u8> {
+        self.env.tok_trie().decode_ext(&[tok], true)
+    }
+
+    /// Text as the model's tokens.
+    pub fn tokens(&self, text: &[u8]) -> Vec<u32> {
+        self.env.tokenize_bytes(text)
     }
 }
 
@@ -176,7 +239,7 @@ enum Src {
 /// A matcher with the token it is to take, where its next mask goes, and what the mask is made of.
 struct Job {
     m: Src,
-    tok: Option<u32>,
+    toks: Vec<u32>,
     out: Arc<MaskCell>,
     ends: Vec<u32>,
     vocab: usize,
@@ -270,13 +333,13 @@ fn workers() -> &'static std::sync::mpsc::Sender<Job> {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("glyd-mask-{i}")).spawn(move || loop {
                 let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok(Job { m, tok, out, ends, vocab }) = job else { return };
+                let Ok(Job { m, toks, out, ends, vocab }) = job else { return };
                 let mut leave = Leave(out, false);
                 let mut m = match m {
                     Src::Matcher(m) => m,
                     Src::Start(c) => c.matcher.lock().unwrap_or_else(|e| e.into_inner()).deep_clone(),
                 };
-                if let Some(t) = tok {
+                for t in toks {
                     let _ = m.consume_token(t);
                 }
                 let made = if m.is_stopped() { None } else { m.compute_mask().ok() };
@@ -303,9 +366,9 @@ pub struct Gram {
 
 impl Gram {
     /// Sends the matcher to a worker with the token it takes (if any); the mask it makes is then in the cell, when `settle` has the matcher back. Where no worker can be had the matcher stays and the mask is made at the draw.
-    fn hand_over(&mut self, m: Src, tok: Option<u32>) {
+    fn hand_over(&mut self, m: Src, toks: Vec<u32>) {
         let out = MaskCell::new();
-        if workers().send(Job { m, tok, out: out.clone(), ends: self.ends.clone(), vocab: self.vocab }).is_ok() {
+        if workers().send(Job { m, toks, out: out.clone(), ends: self.ends.clone(), vocab: self.vocab }).is_ok() {
             self.cell = Some(out);
         }
     }
@@ -385,7 +448,7 @@ impl Gram {
         self.settle();
         self.current = None;
         if let Some(m) = self.m.take() {
-            self.hand_over(Src::Matcher(m), Some(tok));
+            self.hand_over(Src::Matcher(m), vec![tok]);
         }
     }
 
@@ -442,13 +505,102 @@ fn name_of(tool: &glyd_gpu::json::Value) -> Option<&str> {
     tool.get("function").and_then(|f| f.get("name")).and_then(glyd_gpu::json::Value::as_str)
 }
 
-/// The Lark grammar of what a forced call's reply holds after the opening the prompt ends with (`tools::forced_prefix`), for every format: hermes (the arguments are JSON of the tool's schema), XML (each parameter written as
-/// `<parameter=NAME>`, a string as it is, any other value as JSON), GLM (`<arg_key>NAME</arg_key><arg_value>VALUE</arg_value>`), and the blocks of invokes of DeepSeek-V4 (DSML) and Muse (ATEM: a parameter's `string` flag
-/// says whether its value is text or JSON, DSML's). A string is the text up to its closing tag (`text`, a lazy rule: a lexeme of any characters would take the rest of the call too), any other value JSON of the property's
-/// schema; the parameters are the tool's, in any order and any number. `named`: the function, where the call is of one (else the reply names it, among `tools`).
-pub fn call_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, format: crate::tools::Format) -> Option<String> {
-    use crate::tools::Format;
+/// JSON's word for the type of a value of `schema` (a schema's compact text): an integer is a `number`; a schema with no type of its own an `object`.
+fn json_type(schema: &str) -> &'static str {
+    let ty = glyd_gpu::json::parse(schema).ok().and_then(|v| v.get("type").and_then(glyd_gpu::json::Value::as_str).map(str::to_string)).unwrap_or_default();
+    match ty.as_str() {
+        "integer" | "number" => "number",
+        "boolean" => "boolean",
+        "array" => "array",
+        "null" => "null",
+        "string" => "string",
+        _ => "object",
+    }
+}
+
+/// A piece of a call as its grammar writes it (`call_grammar`): text, white space (any, none among it), or a rule.
+#[derive(Clone, Debug)]
+enum Piece {
+    Text(String),
+    Ws,
+    Rule(String),
+}
+
+/// A call's pieces less the text `written` (what the prompt already holds of it): the text it begins with taken off, white space where it has some; None where the call does not
+/// begin with it (it runs into a rule, or the text differs).
+fn less(pieces: &[Piece], written: &str) -> Option<Vec<Piece>> {
+    let (mut rest, mut i) = (written, 0);
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        match pieces.get(i)? {
+            Piece::Text(t) if rest.starts_with(t.as_str()) => rest = &rest[t.len()..],
+            Piece::Text(t) if t.starts_with(rest) => {
+                out.push(Piece::Text(t[rest.len()..].to_string()));
+                rest = "";
+            }
+            Piece::Ws => {
+                rest = rest.trim_start_matches(['\n', ' ']);
+                if rest.is_empty() {
+                    out.push(Piece::Ws);
+                }
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    out.extend(pieces[i..].iter().cloned());
+    Some(out)
+}
+
+/// Pieces as a Lark sequence (the texts next to each other as one literal; `""` where there are none).
+fn lark_of(pieces: &[Piece]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut text = String::new();
+    for p in pieces {
+        if let Piece::Text(t) = p {
+            text.push_str(t);
+            continue;
+        }
+        if !text.is_empty() {
+            out.push(lark_str(&std::mem::take(&mut text)));
+        }
+        out.push(match p {
+            Piece::Ws => "ws".to_string(),
+            Piece::Rule(r) => r.clone(),
+            Piece::Text(_) => unreachable!(),
+        });
+    }
+    if !text.is_empty() {
+        out.push(lark_str(&text));
+    }
+    if out.is_empty() {
+        "\"\"".to_string()
+    } else {
+        out.join(" ")
+    }
+}
+
+/// The Lark grammar of a call in the markup of `row`, from where `written` leaves it inside the call's block (`written`: the text after the block's opening mark that the prompt
+/// already holds: a forced call's opening, `Row::forced`, less the mark; none for a call the model opens itself). Each shape: a JSON object whose arguments are JSON of the tool's
+/// schema; functions of parameters and keys and values, each parameter written with the row's marks, its value text where the reader takes it as text (`tools::is_text`: up to its
+/// closing mark, a lazy rule, since a lexeme of any characters would take the rest of the call too; one of its values where an `enum` or a `const` limits it) and JSON of the
+/// property's schema else, the tool's parameters in any order and any number; a block of the reply's calls together has one or more. `named`: the function, where the call is of one
+/// (else the reply names it, among `tools`). None where the tool is not among them, or `written` is not how the row's call begins.
+pub fn call_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate::tools::Row, written: &str) -> Option<String> {
+    grammar_of(tools, named, row, written, false)
+}
+
+/// The grammar of a call the model opens itself, from its block's opening mark on (auto mode, `Calls`): `call_grammar` with any white space first, in the place of what the
+/// template writes there (the token that ends the mark may hold some of it).
+pub fn auto_grammar(tools: &[glyd_gpu::json::Value], row: &crate::tools::Row) -> Option<String> {
+    grammar_of(tools, None, row, "", true)
+}
+
+fn grammar_of(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate::tools::Row, written: &str, auto: bool) -> Option<String> {
+    use crate::chat::py_dumps;
+    use crate::tools::{Shape, Typing};
     use glyd_gpu::json::Value;
+    use Piece::{Rule, Text, Ws};
     let pick: Vec<&Value> = match named {
         Some(n) => vec![tools.iter().find(|t| name_of(t) == Some(n))?],
         None => tools.iter().collect(),
@@ -477,103 +629,568 @@ pub fn call_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, format
     };
     // (a text value limited to its values, each one a literal)
     let one_of = |values: &[String]| format!("({})", values.iter().map(|v| lark_str(v)).collect::<Vec<_>>().join(" | "));
+    // (the lazy rules of text values, one for each text that ends them: the end of the value and what the template writes after it (the row's `sep`, a new line or nothing),
+    // which a token may run past)
+    let sep = row.sep.as_str();
+    let mut stops: Vec<String> = Vec::new();
+    let mut text_rule = |stop: String| {
+        let i = stops.iter().position(|s| *s == stop).unwrap_or_else(|| {
+            stops.push(stop);
+            stops.len() - 1
+        });
+        format!("text{i}")
+    };
+    // (a parameter: its head, and its value up to and with its end)
+    let mut param = |head: String, end: &str, string: bool, schema: &str, values: Option<Vec<String>>| match (string, values) {
+        (true, Some(vs)) => format!("{} {} {} ws", lark_str(&head), one_of(&vs), lark_str(end)),
+        (true, None) => format!("{} {} ws", lark_str(&head), text_rule(format!("{end}{sep}"))),
+        (false, _) => format!("{} %json{schema} {} ws", lark_str(&head), lark_str(end)),
+    };
     let mut rules = Vec::new();
-    let mut alts = Vec::new();
-    match format {
-        Format::Hermes => {
+    let mut alts: Vec<Vec<Piece>> = Vec::new();
+    let text = |t: &str| Text(t.to_string());
+    match &row.call {
+        Shape::Json { close, name, args, .. } => {
             for t in &pick {
-                let body = format!("%json{}", parameters_of(t));
-                // (named: the prompt holds the name, and the reply begins at the arguments)
-                alts.push(match named {
-                    Some(_) => body,
-                    None => format!("{} {}", lark_str(&format!("{}\", \"arguments\": ", name_of(t)?)), body),
-                });
+                alts.push(vec![
+                    text(sep),
+                    Text(format!(
+                        "{{{}: {}, {}: ",
+                        py_dumps(&Value::from(name.as_str())),
+                        py_dumps(&Value::from(name_of(t)?)),
+                        py_dumps(&Value::from(args.as_str()))
+                    )),
+                    Rule(format!("%json{}", parameters_of(t))),
+                    Text(format!("}}{sep}{close}")),
+                ]);
             }
-            rules.push(format!("start: ({}) \"}}\" \"\\n\" \"</tool_call>\"", alts.join(" | ")));
         }
-        Format::Xml => {
+        Shape::Tagged(tg) => {
+            let mut invokes = Vec::new();
             for (i, t) in pick.iter().enumerate() {
                 let mut params = Vec::new();
                 for (k, string, schema, values) in props(t) {
-                    let head = lark_str(&format!("<parameter={k}>\n"));
-                    let end = lark_str("\n</parameter>\n");
-                    // (the text rule takes the end of the parameter with it)
-                    params.push(match (string, values) {
-                        (true, Some(vs)) => format!("{head} {} {end}", one_of(&vs)),
-                        (true, None) => format!("{head} text"),
-                        (false, _) => format!("{head} %json{schema} {end}"),
-                    });
+                    let (head, nl) = match &tg.typing {
+                        Typing::Schema { key_end, trim } => (format!("{}{k}{key_end}", tg.param), if *trim { "\n" } else { "" }),
+                        Typing::Flag { attr, end, json, text } => {
+                            let flag = match (string, json.as_str()) {
+                                (true, _) => text.as_str(),
+                                (false, "{json-type}") => json_type(&schema),
+                                (false, j) => j,
+                            };
+                            (format!("{}{k}{attr}{flag}{end}", tg.param), "")
+                        }
+                    };
+                    params.push(param(format!("{head}{nl}"), &format!("{nl}{}", tg.param_end), string, &schema, values));
                 }
                 let rule = format!("params{i}");
                 rules.push(if params.is_empty() { format!("{rule}: \"\"") } else { format!("{rule}: ({})*", params.join(" | ")) });
-                let end = lark_str("</function>\n</tool_call>");
-                alts.push(match named {
-                    Some(_) => format!("{rule} {end}"),
-                    None => format!("{} {rule} {end}", lark_str(&format!("{}>\n", name_of(t)?))),
-                });
+                let head = Text(format!("{}{}{}", tg.func, name_of(t)?, tg.name_end));
+                if tg.one_per_block {
+                    alts.push(vec![text(sep), head, text(sep), Rule(rule), Text(format!("{}{sep}{}", tg.func_end, tg.close))]);
+                } else {
+                    invokes.push(lark_of(&[head.clone(), Ws, Rule(rule.clone()), text(&tg.func_end), Ws]));
+                    alts.push(vec![text(sep), head, Ws, Rule(rule), text(&tg.func_end), Ws]);
+                }
             }
-            rules.insert(0, format!("start: {}", alts.join(" | ")));
-            rules.push("text[stop=\"\\n</parameter>\\n\"]: /(?s:.*)/".to_string());
+            if !tg.one_per_block {
+                // (a named call is the one function the prompt opened; else one or more)
+                let more = named.is_none().then(|| {
+                    rules.push(format!("invokes: ({})*", invokes.join(" | ")));
+                    Rule("invokes".to_string())
+                });
+                for a in &mut alts {
+                    a.extend(more.clone());
+                    a.push(text(&tg.close));
+                }
+            }
         }
-        Format::Glm => {
+        Shape::Pairs { close, key, key_end, value, value_end, .. } => {
             for (i, t) in pick.iter().enumerate() {
                 let mut params = Vec::new();
                 for (k, string, schema, values) in props(t) {
-                    let head = format!("ws {} ws \"<arg_value>\"", lark_str(&format!("<arg_key>{k}</arg_key>")));
-                    params.push(match (string, values) {
-                        (true, Some(vs)) => format!("{head} {} \"</arg_value>\"", one_of(&vs)),
-                        (true, None) => format!("{head} text"),
-                        (false, _) => format!("{head} %json{schema} \"</arg_value>\""),
-                    });
+                    params.push(format!("ws {} ws {}", lark_str(&format!("{key}{k}{key_end}")), param(value.clone(), value_end, string, &schema, values)));
                 }
                 let rule = format!("params{i}");
                 rules.push(if params.is_empty() { format!("{rule}: \"\"") } else { format!("{rule}: ({})*", params.join(" | ")) });
-                alts.push(match named {
-                    Some(_) => rule,
-                    None => format!("{} {rule}", lark_str(name_of(t)?)),
-                });
+                alts.push(vec![text(sep), text(name_of(t)?), Rule(rule), Ws, text(close)]);
             }
-            rules.insert(0, format!("start: ({}) ws \"</tool_call>\"", alts.join(" | ")));
-            // (white space as literals: a lexeme of it after a `text` that ends at its stop is not read as one)
-            rules.push("ws: (\"\\n\" | \" \")*".to_string());
-            // (the stop takes the new line the templates write after it: a token may end past the stop, but not a lexeme that is read as ending at it)
-            rules.push("text[stop=\"</arg_value>\\n\"]: /(?s:.*)/".to_string());
-        }
-        Format::Dsml | Format::Atem => {
-            let tg = format.tags();
-            let dsml = format == Format::Dsml;
-            for (i, t) in pick.iter().enumerate() {
-                let mut params = Vec::new();
-                for (k, string, schema, values) in props(t) {
-                    let flag = |s: bool| if dsml { format!("{k}\" string=\"{s}\">") } else { format!("{k}\">") };
-                    params.push(match (string, values) {
-                        (true, Some(vs)) => format!("{} {} {} ws", lark_str(&format!("{}{}", tg.param, flag(true))), one_of(&vs), lark_str(tg.param_end)),
-                        (true, None) => format!("{} text ws", lark_str(&format!("{}{}", tg.param, flag(true)))),
-                        (false, _) => format!("{} %json{schema} {} ws", lark_str(&format!("{}{}", tg.param, flag(false))), lark_str(tg.param_end)),
-                    });
-                }
-                let rule = format!("params{i}");
-                rules.push(if params.is_empty() { format!("{rule}: \"\"") } else { format!("{rule}: ({})*", params.join(" | ")) });
-                let body = format!("ws {rule} {} ws", lark_str(tg.func_end));
-                alts.push(match named {
-                    Some(_) => body,
-                    None => format!("{} {body}", lark_str(&format!("{}{}{}", tg.func, name_of(t)?, tg.named))),
-                });
-            }
-            // (a named call is the one invoke the prompt opened; else one or more)
-            let invokes = if named.is_some() { alts.join(" | ") } else { format!("({})+", alts.join(" | ")) };
-            rules.insert(0, format!("start: {invokes} {}", lark_str(tg.close)));
-            // (white space as literals: a lexeme of it after a `text` that ends at its stop is not read as one)
-            rules.push("ws: (\"\\n\" | \" \")*".to_string());
-            rules.push(format!("text[stop={}]: /(?s:.*)/", lark_str(&format!("{}\n", tg.param_end))));
         }
     }
+    if auto {
+        for a in &mut alts {
+            match a.first() {
+                Some(Text(t)) if t == sep => a[0] = Ws,
+                _ => a.insert(0, Ws),
+            }
+        }
+    }
+    let alts: Vec<String> = alts.iter().filter_map(|a| less(a, written)).map(|a| lark_of(&a)).collect();
+    if alts.is_empty() {
+        return None;
+    }
+    rules.insert(0, format!("start: {}", alts.join(" | ")));
+    // (white space as literals: a lexeme of it after a `text` that ends at its stop is not read as one)
+    rules.push("ws: (\"\\n\" | \" \")*".to_string());
+    for (i, stop) in stops.iter().enumerate() {
+        rules.push(format!("text{i}[stop={}]: /(?s:.*)/", lark_str(stop)));
+    }
     Some(rules.join("\n"))
+}
+
+/// The grammar of a forced call (`call_grammar`) that goes on from `opening`, the opening the prompt ends with (`Row::forced`): None where it does not begin with the row's block.
+pub fn forced_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate::tools::Row, opening: &str) -> Option<String> {
+    call_grammar(tools, named, row, opening.strip_prefix(&format!("{}{}", row.gap, row.call.open()))?)
+}
+
+/// What a GBNF sequence holds: a string, a character class (negated or not, of ranges), any character, a rule by name (and where it is named), or a group of
+/// alternatives.
+#[derive(Clone, Debug)]
+enum Atom {
+    Text(Vec<char>),
+    Class(bool, Vec<(char, char)>),
+    Any,
+    Rule(String, usize),
+    Group(Vec<Vec<Term>>),
+}
+
+/// An atom and how many times it comes: at least `min`, at most `max` (None: any number).
+#[derive(Clone, Debug)]
+struct Term {
+    atom: Atom,
+    min: u32,
+    max: Option<u32>,
+}
+
+/// The reader of a GBNF text, a character at a time (`gbnf_to_lark`).
+struct Gbnf {
+    c: Vec<char>,
+    at: usize,
+}
+
+/// A GBNF rule's name: letters, digits, `-` and `_`.
+fn word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+impl Gbnf {
+    fn peek(&self) -> Option<char> {
+        self.c.get(self.at).copied()
+    }
+
+    fn eat(&mut self, s: &str) -> bool {
+        let n = s.chars().count();
+        if self.c.len() >= self.at + n && self.c[self.at..self.at + n].iter().copied().eq(s.chars()) {
+            self.at += n;
+            return true;
+        }
+        false
+    }
+
+    /// The error at `at`, with its line.
+    fn err<T>(&self, at: usize, what: impl std::fmt::Display) -> Result<T, String> {
+        let line = self.c[..at.min(self.c.len())].iter().filter(|&&c| c == '\n').count() + 1;
+        Err(format!("GBNF line {line}: {what}"))
+    }
+
+    /// Where the spaces, tabs and comments (`#` to the line's end) from `at` end, the lines' ends among them where `lines`.
+    fn past(&self, mut at: usize, lines: bool) -> usize {
+        while let Some(&c) = self.c.get(at) {
+            match c {
+                ' ' | '\t' => at += 1,
+                '\r' | '\n' if lines => at += 1,
+                '#' => {
+                    while self.c.get(at).is_some_and(|&c| c != '\n') {
+                        at += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+        at
+    }
+
+    fn skip(&mut self, lines: bool) {
+        self.at = self.past(self.at, lines);
+    }
+
+    /// Whether a rule begins at `from`: a name, then `::=`.
+    fn rule_at(&self, from: usize) -> bool {
+        let start = self.past(from, false);
+        let mut at = start;
+        while self.c.get(at).is_some_and(|&c| word_char(c)) {
+            at += 1;
+        }
+        let at = self.past(at, false);
+        at > start && self.c.get(at..at + 3).is_some_and(|s| s == [':', ':', '='])
+    }
+
+    /// At a line's end within a rule: whether the rule ends there (the lines after it, past blank ones and comments, end the text or begin a rule). A line that
+    /// does neither goes on with the rule (llama.cpp's reader would refuse it; a grammar that reads with it reads the same here).
+    fn rule_ends(&self) -> bool {
+        let at = self.past(self.at, true);
+        at >= self.c.len() || self.rule_at(at)
+    }
+
+    /// The white space within a rule: at its top level a line's end is the rule's end unless the rule goes on (`rule_ends`); in a group any.
+    fn gap(&mut self, depth: usize) {
+        self.skip(depth > 0);
+        if depth == 0 && matches!(self.peek(), Some('\r' | '\n')) && !self.rule_ends() {
+            self.skip(true);
+        }
+    }
+
+    fn word(&mut self) -> String {
+        let start = self.at;
+        while self.peek().is_some_and(word_char) {
+            self.at += 1;
+        }
+        self.c[start..self.at].iter().collect()
+    }
+
+    fn rules(&mut self) -> Result<Vec<(String, Vec<Vec<Term>>)>, String> {
+        let mut out: Vec<(String, Vec<Vec<Term>>)> = Vec::new();
+        loop {
+            self.skip(true);
+            let Some(c) = self.peek() else { break };
+            let start = self.at;
+            let name = self.word();
+            if name.is_empty() {
+                return self.err(start, format!("a rule's name was expected, not {c:?}"));
+            }
+            self.skip(false);
+            if !self.eat("::=") {
+                return self.err(self.at, format!("::= was expected after the rule's name {name}"));
+            }
+            self.skip(true);
+            let alts = self.alts(0)?;
+            self.skip(false);
+            match self.peek() {
+                None | Some('\r' | '\n') => {}
+                Some(c) => return self.err(self.at, format!("{c:?} was not expected in the rule {name}")),
+            }
+            // (a rule written twice: the later, as llama.cpp's reader takes it)
+            out.retain(|r| r.0 != name);
+            out.push((name, alts));
+        }
+        Ok(out)
+    }
+
+    fn alts(&mut self, depth: usize) -> Result<Vec<Vec<Term>>, String> {
+        let mut alts = vec![self.seq(depth)?];
+        loop {
+            self.gap(depth);
+            if !self.eat("|") {
+                return Ok(alts);
+            }
+            self.skip(true);
+            alts.push(self.seq(depth)?);
+        }
+    }
+
+    fn seq(&mut self, depth: usize) -> Result<Vec<Term>, String> {
+        let mut seq = Vec::new();
+        loop {
+            self.gap(depth);
+            let at = self.at;
+            let atom = match self.peek() {
+                Some('"') => Atom::Text(self.text()?),
+                Some('[') => self.class()?,
+                Some('.') => {
+                    self.at += 1;
+                    Atom::Any
+                }
+                Some('(') => {
+                    self.at += 1;
+                    self.skip(true);
+                    let alts = self.alts(depth + 1)?;
+                    self.skip(true);
+                    if !self.eat(")") {
+                        return self.err(at, "the group opened here is not closed with )");
+                    }
+                    Atom::Group(alts)
+                }
+                Some('<') => return self.err(at, "token references (<...>) are not supported: a grammar of text, its characters and rules, is"),
+                Some(c @ ('*' | '+' | '?' | '{')) => return self.err(at, format!("{c:?} repeats nothing")),
+                Some(c) if word_char(c) => Atom::Rule(self.word(), at),
+                _ => return Ok(seq),
+            };
+            let (min, max) = self.repeat()?;
+            seq.push(Term { atom, min, max });
+        }
+    }
+
+    /// A string's characters, its escapes read (`escape`); a line's end in it is one of them, as llama.cpp reads it.
+    fn text(&mut self) -> Result<Vec<char>, String> {
+        let open = self.at;
+        self.at += 1;
+        let mut out = Vec::new();
+        loop {
+            match self.peek() {
+                None => return self.err(open, "the string opened here is not closed"),
+                Some('"') => {
+                    self.at += 1;
+                    return Ok(out);
+                }
+                Some('\\') => out.push(self.escape()?),
+                Some(c) => {
+                    self.at += 1;
+                    out.push(c);
+                }
+            }
+        }
+    }
+
+    /// An escape: `\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\t`, `\r`, `\n`, or a backslash before a sign that is the sign (`\\`, `\"`, `\]`, `\-` ...).
+    fn escape(&mut self) -> Result<char, String> {
+        let at = self.at;
+        self.at += 1;
+        let Some(c) = self.peek() else { return self.err(at, "an escape at the end of the text") };
+        self.at += 1;
+        let n = match c {
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            't' => return Ok('\t'),
+            'r' => return Ok('\r'),
+            'n' => return Ok('\n'),
+            c if c.is_ascii_punctuation() => return Ok(c),
+            c => return self.err(at, format!("\\{c} is not an escape")),
+        };
+        let digits: String = self.c.get(self.at..self.at + n).map(|d| d.iter().collect()).unwrap_or_default();
+        self.at += n;
+        match u32::from_str_radix(&digits, 16).ok().filter(|_| digits.len() == n && digits.chars().all(|d| d.is_ascii_hexdigit())).and_then(char::from_u32) {
+            Some(x) => Ok(x),
+            None => self.err(at, format!("\\{c}{digits} is not a character")),
+        }
+    }
+
+    fn class(&mut self) -> Result<Atom, String> {
+        let open = self.at;
+        self.at += 1;
+        let not = self.eat("^");
+        let mut ranges = Vec::new();
+        loop {
+            let one = |r: &mut Gbnf| -> Result<Option<char>, String> {
+                match r.peek() {
+                    None => r.err(open, "the character class opened here is not closed with ]"),
+                    Some(']') => Ok(None),
+                    Some('\\') => r.escape().map(Some),
+                    Some(c) => {
+                        r.at += 1;
+                        Ok(Some(c))
+                    }
+                }
+            };
+            let at = self.at;
+            let Some(a) = one(self)? else {
+                self.at += 1;
+                break;
+            };
+            // (a `-` between two characters is a range; at the class's end it is itself)
+            if self.peek() == Some('-') && self.c.get(self.at + 1).is_some_and(|&d| d != ']') {
+                self.at += 1;
+                let Some(b) = one(self)? else { return self.err(at, "a range with no end") };
+                if b < a {
+                    return self.err(at, format!("the range {a:?}-{b:?} runs backwards"));
+                }
+                ranges.push((a, b));
+            } else {
+                ranges.push((a, a));
+            }
+        }
+        if ranges.is_empty() {
+            return self.err(open, "an empty character class []");
+        }
+        Ok(Atom::Class(not, ranges))
+    }
+
+    /// The repetition after an atom: `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, `{,n}`, or once.
+    fn repeat(&mut self) -> Result<(u32, Option<u32>), String> {
+        let at = self.at;
+        let simple = match self.peek() {
+            Some('*') => Some((0, None)),
+            Some('+') => Some((1, None)),
+            Some('?') => Some((0, Some(1))),
+            Some('{') => None,
+            _ => return Ok((1, Some(1))),
+        };
+        self.at += 1;
+        if let Some(r) = simple {
+            return Ok(r);
+        }
+        self.skip(false);
+        let m = self.number(at)?;
+        self.skip(false);
+        let (min, max) = if self.eat(",") {
+            self.skip(false);
+            (m.unwrap_or(0), self.number(at)?)
+        } else {
+            match m {
+                Some(m) => (m, Some(m)),
+                None => return self.err(at, "a repetition {m,n} needs a number"),
+            }
+        };
+        self.skip(false);
+        if !self.eat("}") {
+            return self.err(at, "the repetition opened here is not closed with }");
+        }
+        if let Some(n) = max.filter(|&n| n < min) {
+            return self.err(at, format!("the repetition {{{min},{n}}} has its most below its least"));
+        }
+        Ok((min, max))
+    }
+
+    fn number(&mut self, at: usize) -> Result<Option<u32>, String> {
+        let digits = {
+            let start = self.at;
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.at += 1;
+            }
+            self.c[start..self.at].iter().collect::<String>()
+        };
+        if digits.is_empty() {
+            return Ok(None);
+        }
+        match digits.parse::<u32>() {
+            Ok(n) if n <= GBNF_MAX_REPEAT => Ok(Some(n)),
+            _ => self.err(at, format!("a repetition of {digits} is more than the {GBNF_MAX_REPEAT} a grammar may ask")),
+        }
+    }
+}
+
+/// The most times a GBNF repetition `{m,n}` may name: a larger one is refused, as llguidance would spend its limits on it.
+pub const GBNF_MAX_REPEAT: u32 = 10_000;
+
+/// A character as a Lark string of it.
+fn lark_char(c: char) -> String {
+    lark_str(&c.to_string())
+}
+
+/// A character in a regular expression's class (llguidance's, the `regex-syntax` crate's): a letter or a digit as it is, any other by its code.
+fn class_char(c: char) -> String {
+    if c.is_ascii_alphanumeric() {
+        c.to_string()
+    } else {
+        format!("\\x{{{:x}}}", c as u32)
+    }
+}
+
+/// A GBNF text (llama.cpp's form of a grammar: `name ::= ...` rules, comments from `#`, `root` the whole) as the Lark grammar llguidance compiles: each rule a rule of
+/// its own (`r<N>_<name>`, named so whatever the GBNF name), each character of a string and each character class a lexeme of one character (GBNF reads text a
+/// character at a time: a lexeme of several would take text a shorter one could, where both are allowed), `.` any character, and the repetitions as they are.
+/// Err: where it does not parse, the line and what is wrong there; a rule used and not written, by its name; and token references (`<...>`), which are refused by
+/// name. A rule may go on over several lines: a line that begins no new rule is the rule's.
+pub fn gbnf_to_lark(text: &str) -> Result<String, String> {
+    let mut r = Gbnf { c: text.chars().collect(), at: 0 };
+    let rules = r.rules()?;
+    let index = |name: &str| rules.iter().position(|x| x.0 == name);
+    let Some(root) = index("root") else { return Err("GBNF: the grammar has no rule named root, where it begins".to_string()) };
+    let name =
+        |i: usize| format!("r{i}_{}", rules[i].0.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>());
+    fn alts(a: &[Vec<Term>], name: &dyn Fn(&str) -> Result<String, (String, usize)>) -> Result<String, (String, usize)> {
+        let mut full = Vec::new();
+        let mut empty = false;
+        for s in a {
+            let terms: Vec<String> = s.iter().map(|t| term(t, name)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
+            if terms.is_empty() {
+                empty = true;
+            } else {
+                full.push(terms.join(" "));
+            }
+        }
+        Ok(match (full.is_empty(), empty) {
+            (true, _) => String::new(),
+            (false, false) => full.join(" | "),
+            (false, true) => format!("({})?", full.join(" | ")),
+        })
+    }
+    fn term(t: &Term, name: &dyn Fn(&str) -> Result<String, (String, usize)>) -> Result<Option<String>, (String, usize)> {
+        if t.max == Some(0) {
+            return Ok(None);
+        }
+        let once = (t.min, t.max) == (1, Some(1));
+        let a = match &t.atom {
+            Atom::Text(cs) if cs.is_empty() => return Ok(None),
+            Atom::Text(cs) => {
+                let s = cs.iter().map(|&c| lark_char(c)).collect::<Vec<_>>().join(" ");
+                if cs.len() > 1 && !once {
+                    format!("({s})")
+                } else {
+                    s
+                }
+            }
+            Atom::Class(not, ranges) => {
+                let body: String = ranges.iter().map(|&(a, b)| if a == b { class_char(a) } else { format!("{}-{}", class_char(a), class_char(b)) }).collect();
+                format!("/[{}{body}]/", if *not { "^" } else { "" })
+            }
+            Atom::Any => "/(?s:.)/".to_string(),
+            Atom::Rule(n, _) => name(n)?,
+            Atom::Group(g) => match alts(g, name)? {
+                s if s.is_empty() => return Ok(None),
+                s => format!("({s})"),
+            },
+        };
+        let op = match (t.min, t.max) {
+            (1, Some(1)) => String::new(),
+            (0, None) => "*".to_string(),
+            (1, None) => "+".to_string(),
+            (0, Some(1)) => "?".to_string(),
+            (m, None) => format!("{{{m},}}"),
+            (m, Some(n)) if m == n => format!("{{{m}}}"),
+            (m, Some(n)) => format!("{{{m},{n}}}"),
+        };
+        Ok(Some(format!("{a}{op}")))
+    }
+    // (a rule used and not written: said with the line of its first use)
+    let named = |n: &str| index(n).map(name).ok_or_else(|| (n.to_string(), 0));
+    let mut out = vec![format!("start: {}", name(root))];
+    for (i, (_, body)) in rules.iter().enumerate() {
+        match alts(body, &named) {
+            Ok(b) if b.is_empty() => return Err(format!("GBNF: the rule {} matches nothing but the empty text, which a grammar here cannot hold", rules[i].0)),
+            Ok(b) => out.push(format!("{}: {b}", name(i))),
+            Err((missing, _)) => {
+                let at = uses(&rules, &missing).unwrap_or(0);
+                return r.err(at, format!("the rule {missing} is used but not written"));
+            }
+        }
+    }
+    Ok(out.join("\n"))
+}
+
+/// Where the rule `n` is first used among `rules`.
+fn uses(rules: &[(String, Vec<Vec<Term>>)], n: &str) -> Option<usize> {
+    fn in_alts(a: &[Vec<Term>], n: &str) -> Option<usize> {
+        a.iter().flatten().find_map(|t| match &t.atom {
+            Atom::Rule(x, at) if x == n => Some(*at),
+            Atom::Group(g) => in_alts(g, n),
+            _ => None,
+        })
+    }
+    rules.iter().find_map(|r| in_alts(&r.1, n))
+}
+
+/// Whether a grammar's text is GBNF: its first rule, past blank lines and comments, is written `name ::=` (Lark writes `name:`, llguidance's list is JSON).
+pub fn is_gbnf(text: &str) -> bool {
+    let r = Gbnf { c: text.chars().collect(), at: 0 };
+    r.rule_at(r.past(0, true))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A forced call's grammar as the server makes it: from the opening the prompt ends with (`Row::forced`).
+    fn grammar_of(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate::tools::Row) -> Option<String> {
+        let choice = named.map_or(crate::tools::ToolChoice::Required, |n| crate::tools::ToolChoice::Named(n.into()));
+        forced_grammar(tools, named, row, &row.forced(&choice)?)
+    }
+
+    /// The marks of a row of functions of parameters.
+    fn tags_of(row: crate::tools::Row) -> crate::tools::Tagged {
+        let crate::tools::Shape::Tagged(t) = row.call else { unreachable!() };
+        t
+    }
 
     /// A vocabulary of the 256 bytes, some words and punctuation, a space-led word, and `<|end|>` (the end token): every grammar is checked against it on the CPU.
     fn vocab() -> Vec<Vec<u8>> {
@@ -750,11 +1367,11 @@ mod tests {
         }
     }
 
-    /// Forced calls in every format: the grammar takes the call a model writes after the prompt's opening (`tools::forced_prefix`), each byte allowed and the call whole at its end, and the reader of calls (`tools::extract`)
+    /// Forced calls in every format: the grammar takes the call a model writes after the prompt's opening (`tools::Row::forced`), each byte allowed and the call whole at its end, and the reader of calls (`tools::extract`)
     /// reads from prefix and reply the one call asked for. The tools: one with a string, an integer and an object parameter, and one with none.
     #[test]
     fn forced_calls_of_every_format_are_the_calls_the_reader_reads() {
-        use crate::tools::{extract, forced_prefix, Format, ToolChoice};
+        use crate::tools::{extract, Row, ToolChoice};
         let tools = glyd_gpu::json::parse(
             r#"[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"opts":{"type":"object","properties":{"hourly":{"type":"boolean"}}}},"required":["city"]}}},
                 {"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}]"#,
@@ -763,64 +1380,133 @@ mod tests {
         let tools = tools.as_array().unwrap();
         let g =
             Grammars::new((0..=255u8).map(|b| vec![b]).chain([[&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat()]).collect(), &[256], 300).unwrap();
-        let (dsml, atem) = (Format::Dsml.tags(), Format::Atem.tags());
+        let (dsml, atem) = (tags_of(Row::dsml()), tags_of(Row::atem()));
         let weather = |city: &str| format!("{{\"city\": \"{city}\", \"days\": 3, \"opts\": {{\"hourly\": true}}}}");
         // (what the model writes after the prefix: for get_weather, named and then required, and for ping, named)
-        let cases: Vec<(Format, String, String, String)> = vec![
+        let mut cases: Vec<(Row, String, String, String)> = vec![
             (
-                Format::Hermes,
+                Row::hermes(),
                 format!("{}}}\n</tool_call>", weather("Zürich")),
                 "get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>".into(),
                 "{}}\n</tool_call>".into(),
             ),
             (
-                Format::Xml,
+                Row::xml(),
                 "<parameter=city>\nSão Paulo, \"Brazil\"\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=opts>\n{\"hourly\": true}\n</parameter>\n</function>\n</tool_call>".into(),
                 "get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>".into(),
                 "</function>\n</tool_call>".into(),
             ),
             (
-                Format::Glm,
+                Row::glm(),
                 "\n<arg_key>city</arg_key>\n<arg_value>São Paulo</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n<arg_key>opts</arg_key>\n<arg_value>{\"hourly\": true}</arg_value>\n</tool_call>".into(),
                 "get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>".into(),
                 "</tool_call>".into(),
             ),
             (
-                Format::Dsml,
+                Row::dsml(),
                 format!("<｜DSML｜parameter name=\"city\" string=\"true\">São Paulo</｜DSML｜parameter>\n<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n</｜DSML｜invoke>\n{}", dsml.close),
                 format!("{}get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n{}", dsml.func, dsml.close),
                 format!("\n</｜DSML｜invoke>\n{}", dsml.close),
             ),
             (
-                Format::Atem,
+                Row::atem(),
                 format!("<atem:parameter name=\"city\">São Paulo</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n{}", atem.close),
                 format!("{}get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n{}", atem.func, atem.close),
                 format!("</atem:invoke>\n{}", atem.close),
             ),
         ];
+        // (a markup no family writes, as a row with no code of its own: its grammar too)
+        cases.push((
+            crate::tools::tests::made_up(),
+            "<<arg city as=text>>São Paulo<</arg>>\n<<arg days as=json>>3<</arg>>\n<</fn>>\n<</calls>>".into(),
+            "<<fn get_weather>>\n<<arg city as=text>>Paris<</arg>>\n<</fn>>\n<</calls>>".into(),
+            "<</fn>>\n<</calls>>".into(),
+        ));
         for (format, named_text, required_text, ping_text) in cases {
             let walk_text = |named: Option<&str>, text: &str| {
-                let lark = call_grammar(tools, named, format).unwrap_or_else(|| panic!("{format:?}: no grammar"));
-                let c = g.compile(&Spec::Grammar(lark.clone())).unwrap_or_else(|e| panic!("{format:?} {named:?}: {e}\n{lark}"));
+                let lark = grammar_of(tools, named, &format).unwrap_or_else(|| panic!("{}: no grammar", format.name));
+                let c = g.compile(&Spec::Grammar(lark.clone())).unwrap_or_else(|e| panic!("{} {named:?}: {e}\n{lark}", format.name));
                 let mut gram = c.start();
                 for (i, &b) in text.as_bytes().iter().enumerate() {
-                    assert!(gram.allowed()[b as usize], "{format:?} {named:?}: byte {i} of {text:?} ({:?}) is not allowed", &text[..i]);
+                    assert!(gram.allowed()[b as usize], "{} {named:?}: byte {i} of {text:?} ({:?}) is not allowed", format.name, &text[..i]);
                     gram.consume(b as u32);
                 }
-                assert!(gram.accepting(), "{format:?} {named:?}: {text:?} is not whole");
+                assert!(gram.accepting(), "{} {named:?}: {text:?} is not whole", format.name);
             };
             walk_text(Some("get_weather"), &named_text);
             walk_text(None, &required_text);
             walk_text(Some("ping"), &ping_text);
             // (the reader: the prompt's opening and the reply make the call)
-            let read = |choice: &ToolChoice, text: &str| extract(&format!("{}{text}", forced_prefix(choice, format).unwrap()), format, tools);
+            let read = |choice: &ToolChoice, text: &str| extract(&format!("{}{text}", format.forced(choice).unwrap()), &format, tools);
             let named = ToolChoice::Named("get_weather".into());
             let e = read(&named, &named_text);
-            assert!(e.called && e.calls.len() == 1 && e.calls[0].name == "get_weather", "{format:?}: {e:?}");
-            assert!(e.calls[0].arguments.contains("São Paulo") || e.calls[0].arguments.contains("Zürich"), "{format:?}: {e:?}");
+            assert!(e.called && e.calls.len() == 1 && e.calls[0].name == "get_weather", "{}: {e:?}", format.name);
+            assert!(e.calls[0].arguments.contains("São Paulo") || e.calls[0].arguments.contains("Zürich"), "{}: {e:?}", format.name);
             let e = read(&ToolChoice::Required, &required_text);
-            assert!(e.called && e.calls[0].name == "get_weather" && e.calls[0].arguments.contains("Paris"), "{format:?}: {e:?}");
+            assert!(e.called && e.calls[0].name == "get_weather" && e.calls[0].arguments.contains("Paris"), "{}: {e:?}", format.name);
         }
+    }
+
+    /// #560: a reply's calls alone held to their grammar (auto mode). Before a call's opening mark the sampler makes no mask and draws what it draws without the grammar, seed
+    /// for seed; the mark starts the grammar, which takes a call of the tool's schema and refuses what is not (a function the request has not, a value of another type); after the
+    /// call's close the reply is free again, and the next call is held again.
+    #[test]
+    fn calls_alone_are_held_to_their_grammar() {
+        use crate::sampler::{Params, Sampler};
+        let tools = glyd_gpu::json::parse(
+            r#"[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}}]"#,
+        )
+        .unwrap();
+        let tools = tools.as_array().unwrap();
+        let g =
+            Grammars::new((0..=255u8).map(|b| vec![b]).chain([[&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat()]).collect(), &[256], 300).unwrap();
+        let row = crate::tools::Row::xml();
+        let calls = Arc::new(g.calls(&auto_grammar(tools, &row).unwrap(), "<tool_call>", "</tool_call>").unwrap());
+        // (free text: no mask, and the same draws as with no grammar)
+        for seed in 0..4u64 {
+            let p = Params { temperature: 0.9, seed, ..Params::default() };
+            let (mut with, mut without) = (Sampler::new(Params { calls: Some(calls.clone()), ..p.clone() }, &[]), Sampler::new(p, &[]));
+            for step in 0..64usize {
+                let l: Vec<f32> = (0..300usize).map(|t| ((t * 7919 + step * 31 + seed as usize) % 97) as f32 / 10.0).collect();
+                assert!(with.proc().is_none(), "seed {seed} step {step}: a mask outside a call");
+                assert_eq!(with.sample(&l), without.sample(&l), "seed {seed} step {step}");
+            }
+        }
+        // (the model's wish, a byte at a time: whether the grammar lets it, and what is written)
+        let lets = |s: &mut Sampler, b: u8| {
+            let mut l = vec![0.0f32; 300];
+            l[b as usize] = 10.0;
+            s.processed(&l)[b as usize] > f32::NEG_INFINITY
+        };
+        let write = |s: &mut Sampler, text: &str| {
+            let mut out = Vec::new();
+            for &b in text.as_bytes() {
+                let mut l = vec![0.0f32; 300];
+                l[b as usize] = 10.0;
+                out.push(s.sample(&l) as u8);
+            }
+            String::from_utf8(out).unwrap()
+        };
+        let mut s = Sampler::new(Params { calls: Some(calls.clone()), ..Params::default() }, &[]);
+        assert_eq!(write(&mut s, "Sure. <tool_call>"), "Sure. <tool_call>");
+        assert!(s.proc().is_some() && !lets(&mut s, b'x'), "the call's grammar holds from its opening mark");
+        assert_eq!(write(&mut s, "\n<function="), "\n<function=");
+        assert!(!lets(&mut s, b'p'), "a function the request has not");
+        assert_eq!(
+            write(&mut s, "get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n"),
+            "get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n"
+        );
+        assert!(!lets(&mut s, b't'), "an integer's value is not text");
+        assert_eq!(write(&mut s, "3\n</parameter>\n</function>\n</tool_call>"), "3\n</parameter>\n</function>\n</tool_call>");
+        // (free again after the call, and the next call held again)
+        assert!(s.proc().is_none() && lets(&mut s, b'x'));
+        assert_eq!(write(&mut s, "x\n<tool_call>\n<function="), "x\n<tool_call>\n<function=");
+        assert!(!lets(&mut s, b'p') && lets(&mut s, b'g'));
+        // (a thinking is not read for calls: the mark in it starts no grammar)
+        let think = Arc::new(Calls { think: Some((b"<think>".to_vec(), b"</think>".to_vec(), true)), ..(*calls).clone() });
+        let mut s = Sampler::new(Params { calls: Some(think), ..Params::default() }, &[]);
+        assert_eq!(write(&mut s, "I could write <tool_call> here.</think><tool_call>"), "I could write <tool_call> here.</think><tool_call>");
+        assert!(!lets(&mut s, b'x'), "the call after the thinking is held");
     }
 
     /// A parameter limited by an `enum` and given no `type` (as clients write them) is text to the readers of the XML, GLM, DSML and Atem calls: the grammar lets a model write one
@@ -828,7 +1514,7 @@ mod tests {
     /// matrix's `get_time` found it on a GPU: a random model wrote `"CET"` and the call's zone was the five characters.
     #[test]
     fn an_enum_parameter_is_one_of_its_values_as_text() {
-        use crate::tools::{extract, forced_prefix, Format, ToolChoice};
+        use crate::tools::{extract, Row, ToolChoice};
         let tools = glyd_gpu::json::parse(
             r#"[{"type":"function","function":{"name":"get_time","parameters":{"type":"object","properties":{"zone":{"enum":["UTC","CET"]},"n":{"type":"integer","enum":[1,2]}},"required":["zone"]}}}]"#,
         )
@@ -836,32 +1522,32 @@ mod tests {
         let tools = tools.as_array().unwrap();
         let g =
             Grammars::new((0..=255u8).map(|b| vec![b]).chain([[&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat()]).collect(), &[256], 300).unwrap();
-        let (dsml, atem) = (Format::Dsml.tags(), Format::Atem.tags());
-        let cases: Vec<(Format, String, String)> = vec![
+        let (dsml, atem) = (tags_of(Row::dsml()), tags_of(Row::atem()));
+        let cases: Vec<(Row, String, String)> = vec![
             (
-                Format::Xml,
+                Row::xml(),
                 "<parameter=zone>\nCET\n</parameter>\n<parameter=n>\n2\n</parameter>\n</function>\n</tool_call>".into(),
                 "<parameter=zone>\n\"".into(),
             ),
             (
-                Format::Glm,
+                Row::glm(),
                 "\n<arg_key>zone</arg_key>\n<arg_value>CET</arg_value>\n<arg_key>n</arg_key>\n<arg_value>2</arg_value>\n</tool_call>".into(),
                 "\n<arg_key>zone</arg_key>\n<arg_value>\"".into(),
             ),
             (
-                Format::Dsml,
+                Row::dsml(),
                 format!("<｜DSML｜parameter name=\"zone\" string=\"true\">CET</｜DSML｜parameter>\n<｜DSML｜parameter name=\"n\" string=\"false\">2</｜DSML｜parameter>\n</｜DSML｜invoke>\n{}", dsml.close),
                 "<｜DSML｜parameter name=\"zone\" string=\"true\">\"".into(),
             ),
             (
-                Format::Atem,
+                Row::atem(),
                 format!("<atem:parameter name=\"zone\">CET</atem:parameter>\n<atem:parameter name=\"n\">2</atem:parameter>\n</atem:invoke>\n{}", atem.close),
                 "<atem:parameter name=\"zone\">\"".into(),
             ),
         ];
         for (format, good, quoted) in cases {
-            let lark = call_grammar(tools, Some("get_time"), format).unwrap();
-            let c = g.compile(&Spec::Grammar(lark.clone())).unwrap_or_else(|e| panic!("{format:?}: {e}\n{lark}"));
+            let lark = grammar_of(tools, Some("get_time"), &format).unwrap();
+            let c = g.compile(&Spec::Grammar(lark.clone())).unwrap_or_else(|e| panic!("{}: {e}\n{lark}", format.name));
             // (the bytes of `text` the grammar takes from its start, and whether it is whole there)
             let takes = |text: &str| {
                 let mut gram = c.start();
@@ -873,13 +1559,13 @@ mod tests {
                 }
                 (text.len(), gram.accepting())
             };
-            assert_eq!(takes(&good), (good.len(), true), "{format:?}: {good:?}\n{lark}");
-            assert_eq!(takes(&quoted).0, quoted.len() - 1, "{format:?}: a quote opens the value\n{lark}");
-            let e = extract(&format!("{}{good}", forced_prefix(&ToolChoice::Named("get_time".into()), format).unwrap()), format, tools);
-            assert!(e.called && e.calls.len() == 1, "{format:?}: {e:?}");
+            assert_eq!(takes(&good), (good.len(), true), "{}: {good:?}\n{lark}", format.name);
+            assert_eq!(takes(&quoted).0, quoted.len() - 1, "{}: a quote opens the value\n{lark}", format.name);
+            let e = extract(&format!("{}{good}", format.forced(&ToolChoice::Named("get_time".into())).unwrap()), &format, tools);
+            assert!(e.called && e.calls.len() == 1, "{}: {e:?}", format.name);
             let args = glyd_gpu::json::parse(&e.calls[0].arguments).unwrap();
-            assert_eq!(args.get("zone").and_then(glyd_gpu::json::Value::as_str), Some("CET"), "{format:?}: {e:?}");
-            assert_eq!(args.get("n").map(glyd_gpu::json::to_compact).as_deref(), Some("2"), "{format:?}: {e:?}");
+            assert_eq!(args.get("zone").and_then(glyd_gpu::json::Value::as_str), Some("CET"), "{}: {e:?}", format.name);
+            assert_eq!(args.get("n").map(glyd_gpu::json::to_compact).as_deref(), Some("2"), "{}: {e:?}", format.name);
         }
     }
 
@@ -1062,17 +1748,17 @@ mod tests {
         let tools = tools.as_array().unwrap();
         let g = grammars();
         for (format, named) in [
-            (crate::tools::Format::Hermes, Some("get_weather")),
-            (crate::tools::Format::Hermes, None),
-            (crate::tools::Format::Xml, Some("get_weather")),
-            (crate::tools::Format::Xml, None),
+            (crate::tools::Row::hermes(), Some("get_weather")),
+            (crate::tools::Row::hermes(), None),
+            (crate::tools::Row::xml(), Some("get_weather")),
+            (crate::tools::Row::xml(), None),
         ] {
-            let lark = call_grammar(tools, named, format).unwrap();
-            g.compile(&Spec::Grammar(lark.clone())).unwrap_or_else(|e| panic!("{format:?} {named:?}: {e}\n{lark}"));
+            let lark = grammar_of(tools, named, &format).unwrap();
+            g.compile(&Spec::Grammar(lark.clone())).unwrap_or_else(|e| panic!("{} {named:?}: {e}\n{lark}", format.name));
         }
-        assert!(call_grammar(tools, Some("nope"), crate::tools::Format::Hermes).is_none());
+        assert!(grammar_of(tools, Some("nope"), &crate::tools::Row::hermes()).is_none());
         // a named hermes call, after its opening: the arguments, as the schema says, and the close
-        let lark = call_grammar(tools, Some("get_weather"), crate::tools::Format::Hermes).unwrap();
+        let lark = grammar_of(tools, Some("get_weather"), &crate::tools::Row::hermes()).unwrap();
         let c = g.compile(&Spec::Grammar(lark)).unwrap();
         let (text, ended) = walk(&c, &[id("yes")], 300);
         assert!(ended, "{text}");
@@ -1120,41 +1806,167 @@ mod tests {
             let tools = glyd_gpu::json::parse(r#"[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"opts":{"type":"object","properties":{"hourly":{"type":"boolean"}}}},"required":["city"]}}}]"#).unwrap();
             let tools = tools.as_array().unwrap();
             for (format, named, text) in [
-                (crate::tools::Format::Hermes, Some("get_weather"), "{\"city\": \"Zürich\", \"days\": 3}}\n</tool_call>"),
-                (crate::tools::Format::Hermes, None, "get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>"),
+                (crate::tools::Row::hermes(), Some("get_weather"), "{\"city\": \"Zürich\", \"days\": 3}}\n</tool_call>"),
+                (crate::tools::Row::hermes(), None, "get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>"),
                 (
-                    crate::tools::Format::Xml,
+                    crate::tools::Row::xml(),
                     Some("get_weather"),
                     "<parameter=city>\nSão Paulo, \"Brazil\"\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=opts>\n{\"hourly\": true}\n</parameter>\n</function>\n</tool_call>",
                 ),
-                (crate::tools::Format::Xml, None, "get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"),
+                (crate::tools::Row::xml(), None, "get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"),
                 (
-                    crate::tools::Format::Glm,
+                    crate::tools::Row::glm(),
                     Some("get_weather"),
                     "\n<arg_key>city</arg_key>\n<arg_value>Zürich</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>",
                 ),
-                (crate::tools::Format::Glm, None, "get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>"),
+                (crate::tools::Row::glm(), None, "get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>"),
                 (
-                    crate::tools::Format::Dsml,
+                    crate::tools::Row::dsml(),
                     Some("get_weather"),
                     "<｜DSML｜parameter name=\"city\" string=\"true\">Zürich</｜DSML｜parameter>\n<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
                 ),
                 (
-                    crate::tools::Format::Atem,
+                    crate::tools::Row::atem(),
                     None,
                     "<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
                 ),
             ] {
-                let lark = call_grammar(tools, named, format).unwrap();
-                let c = g.compile(&Spec::Grammar(lark)).unwrap_or_else(|e| panic!("{}: {format:?}: {e}", dir.display()));
+                let lark = grammar_of(tools, named, &format).unwrap();
+                let c = g.compile(&Spec::Grammar(lark)).unwrap_or_else(|e| panic!("{}: {}: {e}", dir.display(), format.name));
                 let ids = tok.encode_with(text, false).unwrap();
                 let mut gram = c.start();
                 for (i, &t) in ids.iter().enumerate() {
-                    assert!(gram.allowed()[t as usize], "{}: {format:?} {named:?}: token {i} ({:?}, after {:?}) is not allowed", dir.display(), tok.decode(&[t]).unwrap(), tok.decode(&ids[..i]).unwrap());
+                    assert!(gram.allowed()[t as usize], "{}: {} {named:?}: token {i} ({:?}, after {:?}) is not allowed", dir.display(), format.name, tok.decode(&[t]).unwrap(), tok.decode(&ids[..i]).unwrap());
                     gram.consume(t);
                 }
-                assert!(gram.accepting(), "{}: {format:?} {named:?}: the call is not whole", dir.display());
+                assert!(gram.accepting(), "{}: {} {named:?}: the call is not whole", dir.display(), format.name);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gbnf_tests {
+    use super::*;
+
+    /// The test vocabulary of the grammar tests: the 256 bytes as tokens 0 to 255, and the end token after them.
+    fn grammars() -> Grammars {
+        let mut v: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        v.push([&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat());
+        Grammars::new(v, &[256], 260).unwrap()
+    }
+
+    /// Whether the grammar takes `s` whole: each of its bytes allowed in turn, then the end token.
+    fn takes(c: &Arc<Constraint>, s: &str) -> bool {
+        let mut g = c.start();
+        for &b in s.as_bytes() {
+            if !g.mask().is_allowed(b as u32) {
+                return false;
+            }
+            g.consume(b as u32);
+        }
+        g.mask().is_allowed(256)
+    }
+
+    /// GBNF grammars written for these tests: JSON, a list, arithmetic, chess moves, and the form's other parts (a repetition's bounds, any character, an empty
+    /// alternative, comments, a rule over several lines, names with dashes), each with texts its GBNF takes and texts it does not.
+    const SET: [(&str, &str, &[&str], &[&str]); 5] = [
+        (
+            "json",
+            r#"# JSON, a character at a time
+root    ::= ws value ws
+value   ::= object | array | string | number | "true" | "false" | "null"
+object  ::= "{" ws ( member ( ws "," ws member )* )? ws "}"
+member  ::= string ws ":" ws value
+array   ::= "[" ws ( value ( ws "," ws value )* )? ws "]"
+string  ::= "\"" ( [^"\\\x00-\x1f] | "\\" ( ["\\/bfnrt] | "u" [0-9a-fA-F]{4} ) )* "\""
+number  ::= "-"? ( "0" | [1-9] [0-9]* ) ( "." [0-9]+ )? ( [eE] [-+]? [0-9]+ )?
+ws      ::= [ \t\n\r]*
+"#,
+            &[r#"{"a": [1, 2.5e3, true, null], "b": {"c": "d\n\u00e9"}}"#, "[]", " -0.5 ", r#""x""#, "{}", "[{\"k\":\"é\"}]"],
+            &["{a: 1}", "[1,]", "01", r#""open"#, r#"{"a" 1}"#, "tru", r#""\x""#, "[1 2]"],
+        ),
+        (
+            "list",
+            "root ::= item+\nitem ::= \"- \" word ( \" \" word )* \"\\n\"\nword ::= [a-zA-Z0-9]+\n",
+            &["- apples\n", "- green pears\n- 2 figs\n"],
+            &["- \n", "apples\n", "- a  b\n", "- x", ""],
+        ),
+        (
+            "arithmetic",
+            "root   ::= expr\nexpr   ::= term ( [-+] term )*\nterm   ::= factor ( [*/] factor )*\nfactor ::= number | \"(\" expr \")\" | \"-\" factor\nnumber ::= [0-9]+ ( \".\" [0-9]+ )?",
+            &["1+2*3", "(4-1)/-2.5", "((7))", "-(-3)"],
+            &["1+", "()", "2**3", "1 + 2", "3."],
+        ),
+        (
+            "chess",
+            r#"# moves in algebraic notation, a space between
+root       ::= move ( " " move )*
+move       ::= ( castle | piece-move | pawn-move ) check?
+castle     ::= "O-O" ( "-O" )?
+piece-move ::= [KQRBN] [a-h]? [1-8]? "x"? square
+pawn-move  ::= ( [a-h] "x" )? square promotion?
+promotion  ::= "=" [QRBN]
+square     ::= [a-h] [1-8]
+check      ::= [+#]
+"#,
+            &["e4 e5 Nf3 Nc6 Bb5 a6 O-O", "exd8=Q+", "Qh4#", "O-O-O", "Rae1", "Nbxd7"],
+            &["e9", "Ki4", "O-O-O-O", "e4  e5", "Px4", "e4 "],
+        ),
+        (
+            "the form's parts",
+            "# the form's other parts\nroot ::= greeting   # a comment after a rule\n  | \"x\"{2,3} .\n  | count\ngreeting ::= ( \"hi\" | ) \"!\"\ncount ::=\n  [0-9]{1,} \"-\"\n  [a]{,2} \";\"\n",
+            &["hi!", "!", "xx?", "xxxé", "12-;", "7-aa;"],
+            &["x!", "xxxxxx", "h!", "-a;", "1-aaa;"],
+        ),
+    ];
+
+    /// #572: each grammar of the set, read as GBNF and compiled through llguidance, takes the texts its GBNF defines and refuses the others; the same text asked
+    /// for again is found in the cache, keyed by its GBNF text as the other forms are by theirs.
+    #[test]
+    fn gbnf_grammars_take_what_they_define() {
+        let g = grammars();
+        for (name, text, yes, no) in SET {
+            let c = g.compile(&Spec::Gbnf(text.to_string())).unwrap_or_else(|e| panic!("{name}: {e}\n{}", gbnf_to_lark(text).unwrap_or_default()));
+            for s in yes {
+                assert!(takes(&c, s), "{name} refused {s:?}");
+            }
+            for s in no {
+                assert!(!takes(&c, s), "{name} took {s:?}");
+            }
+        }
+        let n = g.compiled();
+        assert!(g.compile(&Spec::Gbnf(SET[0].1.to_string())).is_ok() && g.compiled() == n, "the same GBNF text is found in the cache");
+    }
+
+    /// #572: a GBNF text that does not read is refused with its line, a token reference by name; the reason is kept in the cache with the text.
+    #[test]
+    fn a_gbnf_that_does_not_read_is_refused_with_its_line() {
+        for (text, said) in [
+            ("root ::= \"a\"\nnext ::= missing", "GBNF line 2: the rule missing is used but not written"),
+            ("root ::= \"a\n", "GBNF line 1: the string opened here is not closed"),
+            ("root := \"a\"", "GBNF line 1: ::= was expected after the rule's name root"),
+            ("\n\nroot ::= <think> \"a\"", "GBNF line 3: token references (<...>) are not supported"),
+            ("top ::= \"a\"", "no rule named root"),
+            ("root ::= \"a\" )", "GBNF line 1: ')' was not expected in the rule root"),
+            ("root ::= [a-", "GBNF line 1: the character class opened here is not closed"),
+            ("root ::= \"a\"{3,1}", "GBNF line 1: the repetition {3,1} has its most below its least"),
+            ("root ::= ( \"a\"", "GBNF line 1: the group opened here is not closed"),
+            ("root ::= \"\\q\"", "GBNF line 1: \\q is not an escape"),
+            ("root ::= \"a\"\n  *", "GBNF line 2: '*' repeats nothing"),
+        ] {
+            let e = gbnf_to_lark(text).unwrap_err();
+            assert!(e.contains(said), "{text:?}: {e}");
+        }
+        let g = grammars();
+        let bad = Spec::Gbnf("root := x".into());
+        let first = g.compile(&bad).unwrap_err();
+        assert_eq!((g.compile(&bad).unwrap_err(), g.compiled()), (first, 1));
+        // (the Lark it is: a rule each, a lexeme a character)
+        assert_eq!(
+            gbnf_to_lark("root ::= \"ab\"{2} [^a-c/] | sub*\nsub ::= .").unwrap(),
+            "start: r0_root\nr0_root: (\"a\" \"b\"){2} /[^a-c\\x{2f}]/ | r1_sub*\nr1_sub: /(?s:.)/"
+        );
+        assert!(is_gbnf("# a comment\n\nroot ::= \"a\"") && !is_gbnf("start: \"a\"") && !is_gbnf("{\"grammars\": []}"));
     }
 }

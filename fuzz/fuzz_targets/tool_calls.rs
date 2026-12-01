@@ -1,10 +1,11 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 
-use glyd_engine::tools::{self, Format, ToolStream};
+use glyd_engine::tools::{self, Row, ToolStream};
 use glyd_gpu::json;
 
-// A reply's tool calls read back out of the model's text, whole and as the stream's pieces come, in each format's tags, against the tools of a request (after a line holding a NUL).
+// A reply's tool calls read back out of the model's text, whole and as the stream's pieces come, by each row of the table of parsers, against the tools of a request (after a line
+// holding a NUL): nothing a model writes makes the parser panic, and text with no call in it stays text.
 fuzz_target!(|data: &[u8]| {
     let p = glyd_fuzz::parts(data, 2);
     let Ok(text) = std::str::from_utf8(p[0]) else { return };
@@ -13,9 +14,12 @@ fuzz_target!(|data: &[u8]| {
             vec![json::parse(r#"{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}}}"#)
                 .unwrap()]
         });
-    for format in [Format::Hermes, Format::Xml, Format::Dsml, Format::Glm] {
-        let _ = tools::extract(text, format, &tools);
-        let mut s = ToolStream::new(format, &tools);
+    for row in [Row::hermes(), Row::xml(), Row::dsml(), Row::glm(), Row::atem()] {
+        let e = tools::extract(text, &row, &tools);
+        if !text.contains(row.call.open()) && !matches!(&row.call, tools::Shape::Tagged(t) if text.contains(t.func.as_str())) {
+            assert!(!e.called && e.content.as_deref() == Some(text), "{}: a reply with no call is its text", row.name);
+        }
+        let mut s = ToolStream::new(&row, &tools);
         // the text in pieces of up to seven characters, as a stream gives it
         let mut piece = String::new();
         for (i, c) in text.chars().enumerate() {
