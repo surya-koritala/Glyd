@@ -928,7 +928,30 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
     sampling_defaults(a, &mut Params::default())?;
     max_logprobs_of(a)?;
     admission_of(a)?;
+    knobs_of(a)?;
     operator_of(a).map(|_| ())
+}
+
+/// The operator's settings of the scheduler (`sched::Knobs`): vLLM's `--max-num-active-seqs N`, `--long-prefill-token-threshold N` (0: none) and
+/// `--prefill-schedule-interval N` (1: every round), and TensorRT-LLM's `--batch-wait-timeout-ms N` (0: none). Each off where it is not given; a value that is
+/// not a number of its kind is a refusal, before the model loads.
+pub(crate) fn knobs_of(a: &Args) -> Done<crate::sched::Knobs> {
+    let num = |name: &str, least: u64, what: &str| -> Done<Option<u64>> {
+        let Some(t) = a.flag(name) else { return Ok(None) };
+        t.trim().parse::<u64>().ok().filter(|&n| n >= least).map(Some).ok_or_else(|| {
+            Refusal::new(
+                format!("--{name} {t}: not a number of {what}"),
+                format!("Give {least} or more, or leave the flag out (docs/serve-api.md, The scheduler)"),
+            )
+        })
+    };
+    let ms = num("batch-wait-timeout-ms", 0, "milliseconds")?.filter(|&n| n > 0);
+    Ok(crate::sched::Knobs {
+        max_active: num("max-num-active-seqs", 1, "sequences")?.map(|n| n as usize),
+        long_prefill: num("long-prefill-token-threshold", 0, "tokens")?.filter(|&n| n > 0).map(|n| n as usize),
+        prefill_interval: num("prefill-schedule-interval", 1, "rounds")?.filter(|&n| n > 1),
+        batch_wait: ms.map(std::time::Duration::from_millis),
+    })
 }
 
 /// What the operator bounds the requests by (`ops::Admission`): `--max-in-flight N` (8,192 where not given), TGI's `--max-concurrent-requests N` (429), SGLang's
@@ -1257,7 +1280,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             // (the host tier of KV pages, #569: within what the computer has free after the experts' memory; where the engine does not copy its blocks to the host
             // it is off, and the start says why where the operator asked for it)
             let asked = crate::kv_host::asked(a).unwrap_or(None);
-            let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0));
+            // (and the operator's settings of the scheduler, checked before the load)
+            let knobs = knobs_of(a).unwrap_or_default();
+            let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
             if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
                 ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));
             }
@@ -2790,6 +2815,28 @@ mod tests {
         {
             assert!(admission_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
         }
+        // the scheduler's: none unless said; 0 (and an interval of 1) is none
+        assert_eq!(knobs_of(&args(&["--long-prefill-token-threshold", "0", "--prefill-schedule-interval", "1"])).ok(), Some(crate::sched::Knobs::default()));
+        let k = knobs_of(&args(&[
+            "--max-num-active-seqs",
+            "2",
+            "--long-prefill-token-threshold",
+            "512",
+            "--prefill-schedule-interval",
+            "4",
+            "--batch-wait-timeout-ms",
+            "20",
+        ]))
+        .ok()
+        .unwrap();
+        let want = crate::sched::Knobs {
+            max_active: Some(2),
+            long_prefill: Some(512),
+            prefill_interval: Some(4),
+            batch_wait: Some(std::time::Duration::from_millis(20)),
+        };
+        assert_eq!(k, want);
+        assert!(knobs_of(&args(&["--max-num-active-seqs", "0"])).err().unwrap().what.contains("not a number of sequences"));
         // (vLLM's other two levels are refused with why: they hold some calls otherwise than the nearest of Glyd's)
         for (l, nearest) in [("auto", "forced"), ("parameter", "all")] {
             let what = operator_of(&args(&["--tool-strict", l])).err().unwrap().what;

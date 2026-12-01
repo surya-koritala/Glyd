@@ -261,6 +261,30 @@ pub const FLAGS: &[Flag] = &[
         "a sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none",
     )
     .model("0 (none)"),
+    Flag::new(
+        "max-num-active-seqs",
+        "N",
+        "the most sequences let in to run at once, below --users, which sizes the step (vLLM's flag): the others wait their turn",
+    )
+    .model("--users"),
+    Flag::new(
+        "long-prefill-token-threshold",
+        "N",
+        "the most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none",
+    )
+    .model("0 (none)"),
+    Flag::new(
+        "prefill-schedule-interval",
+        "N",
+        "prompts run in one round of every N while a sequence decodes, the rounds between decode alone (vLLM's flag): a steadier time between tokens, a later first token",
+    )
+    .model("1 (every round)"),
+    Flag::new(
+        "batch-wait-timeout-ms",
+        "N",
+        "new requests are let in to run once as many wait as there are places, or once the first has waited this many milliseconds (TensorRT-LLM's flag); 0: none",
+    )
+    .model("0 (none)"),
     Flag::new("max-body-bytes", "N", "the most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413")
         .also(&["payload-limit"])
         .model("16777216 (16 MiB)"),
@@ -360,6 +384,10 @@ pub const CMDS: &[Cmd] = &[
             "waiting-timeout",
             "running-timeout",
             "max-body-bytes",
+            "max-num-active-seqs",
+            "long-prefill-token-threshold",
+            "prefill-schedule-interval",
+            "batch-wait-timeout-ms",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
@@ -466,6 +494,10 @@ pub const CMDS: &[Cmd] = &[
             "waiting-timeout",
             "running-timeout",
             "max-body-bytes",
+            "max-num-active-seqs",
+            "long-prefill-token-threshold",
+            "prefill-schedule-interval",
+            "batch-wait-timeout-ms",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
@@ -1043,10 +1075,12 @@ mod tests {
         assert!(help("nothing").is_none());
         // (a long flag still has a space before what it means, and the variable every flag of serve has is in the same table)
         let s = help("serve").unwrap();
+        let w = cmd("serve").unwrap().flags.iter().filter_map(|n| flag(n)).map(|f| flag_usage(f).len() + 2).max().unwrap();
+        let col = |usage: &str, text: &str| format!("    {usage:<w$}{text}");
         assert!(
-            s.contains("--return-tokens-as-token-ids    every log-probability")
-                && s.contains("--sse-keep-alive-interval SECS  the seconds")
-                && s.contains("--chat-template-kwargs JSON     default arguments")
+            s.contains(&col("--return-tokens-as-token-ids", "every log-probability"))
+                && s.contains(&col("--long-prefill-token-threshold N", "the most tokens"))
+                && s.contains(&col("--chat-template-kwargs JSON", "default arguments"))
                 && s.contains("--reasoning-budget N")
                 && s.contains("    --context N  "),
             "{s}"

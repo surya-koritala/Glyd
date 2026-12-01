@@ -1059,6 +1059,21 @@ the tokens it would have had if they had never left (`a_conversation_whose_pages
   are the scheduler's and run on its own tests' model; the executor's copy of its pages (with a recurrent model's states at their marks), preemption by swap
   (#328) keeping its pages in the same store, and the time to the first token of a resumed conversation on a GPU are still to come (#569).
 
+## The scheduler
+
+The engine's thread runs the sequences of up to `--users` requests at once, a round at a time: waiting sequences are let in while there are places and room,
+a chunk of a prompt is run, and the sequences that decode take a step. Four settings change that, each off where it is not set (each a flag, its `GLYD_`
+variable and its config key; `glyd service` passes them to each model). A reply is the same with or without them; what they change is when its tokens come.
+
+- `--max-num-active-seqs N` (vLLM's): at most N sequences run at once, fewer than `--users`, which sizes the step; the others wait their turn.
+- `--long-prefill-token-threshold N` (vLLM's): a prompt runs at most N tokens in a step where another sequence is there (running or waiting), so a long
+  prompt does not hold the others' steps back for a whole chunk; alone it runs the step's whole chunk. A later prompt of a pass then joins with N of its
+  tokens, not only with its whole rest.
+- `--prefill-schedule-interval N` (vLLM's): while a sequence decodes, prompts run in one round of every N and the rounds between decode alone: a steadier
+  time between tokens, a later first token for the new requests (a long prompt takes up to N times the rounds).
+- `--batch-wait-timeout-ms N` (TensorRT-LLM's): requests that have not run are let in once as many wait as there are places free, or once the first of them has
+  waited N milliseconds: requests that come close together start in one batch. A sequence sent back to wait is not held.
+
 ## Limits
 
 A body of 16 MiB (`--max-body-bytes N`, TGI's `--payload-limit`, sets another: vLLM's is 32 MiB, TGI's 2 MB); a header block of 64 KiB and 256 headers (431 past them, read no further); 50,000 open connections and 8,192 requests in flight (503
