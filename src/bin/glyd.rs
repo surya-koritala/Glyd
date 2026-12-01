@@ -124,9 +124,13 @@ fn is_model_command(cmd: &str) -> bool {
 }
 
 /// The engine's other commands: they are the engine's wherever one is here (linked, beside this program or on PATH).
-/// `pull`, `ls` and `rm` are the models in the cache (glyd-engine/src/models.rs); a file of one of these names (./fit) is still compressed where there is no engine.
+/// `pull`, `ls` and `rm` are the models in the cache (glyd-engine/src/models.rs), `create`, `cp` and `show` its variants (glyd-engine/src/variant.rs); a file of
+/// one of these names (./fit) is still compressed where there is no engine.
 fn is_engine_command(cmd: &str) -> bool {
-    matches!(cmd, "fit" | "pull" | "ls" | "rm" | "service" | "ps" | "stop" | "connect" | "bench" | "names" | "rangeworker" | "config")
+    matches!(
+        cmd,
+        "fit" | "pull" | "ls" | "rm" | "create" | "cp" | "show" | "service" | "ps" | "stop" | "connect" | "bench" | "names" | "rangeworker" | "config"
+    )
 }
 
 /// Whether the engine is linked into this program (the `engine` feature: the release tarballs' glyd).

@@ -784,6 +784,16 @@ struct Seq {
     last_token: Option<std::time::Instant>,
     /// The sequence's clock for its trace (queue, prompt pass, decode).
     trace: crate::otel::Clock,
+    /// The prompt's tokens still to be read a step at a time where the request asks for the prompt's log-probabilities (`Params::prompt_logprobs`, #576): its
+    /// prompt pass runs its first token alone, and each step after stands for the next of these (not drawn), its log-probability and the likeliest at that place
+    /// read from the model's row as a reply's token's are and sent as an `Ev::Lp`, until the prompt is read and the reply begins. A prompt read so is read whole:
+    /// a cached block holds no logits.
+    scoring: VecDeque<u32>,
+}
+
+/// Whether a sequence's next sample is read for log-probabilities (its reply's, or its prompt's while it is read a token a step).
+fn reads_lp(s: &Seq) -> bool {
+    s.reply.logprobs.is_some() || !s.scoring.is_empty()
 }
 
 /// A finished sequence kept in its slot (a slot step that `keeps`): the tokens whose keys and values, and states, the slot holds.
@@ -1389,10 +1399,15 @@ impl<B: ModelStep> Sched<B> {
         if self.trace {
             eprintln!("sched {:.4} submit {} ({} tokens)", crate::monitor::clock(), self.next_id, s.prompt.len());
         }
-        let prompt_len = s.prompt.len();
+        // (the prompt's log-probabilities: its first token is its prompt pass, and the rest are read a step each, `Seq::scoring`; a prompt with images is read whole)
+        let mut prompt = s.prompt;
+        let scoring: VecDeque<u32> =
+            if s.reply.params.prompt_logprobs.is_some() && s.images.is_empty() && prompt.len() > 1 { prompt.split_off(1).into() } else { VecDeque::new() };
+        let prompt_len = prompt.len();
         // (a prompt with images finds in the cache, and leaves there, only what prompts with the same images do: its scope is its images' too)
         let salt = image_scope(s.salt, &s.images);
         self.waiting.push_back(Seq {
+            scoring,
             id: self.next_id,
             out: s.out,
             abort: s.abort,
@@ -1405,7 +1420,7 @@ impl<B: ModelStep> Sched<B> {
             reply: s.reply,
             greedy,
             sampler,
-            tokens: s.prompt,
+            tokens: prompt,
             prompt: prompt_len,
             images: s.images,
             generated: 0,
@@ -2169,6 +2184,11 @@ impl<B: ModelStep> Sched<B> {
                 r.push((s.id, l, choices));
             }
         }
+        // (the prompt read a token a step: its next token stands for the sample, with its log-probability and the likeliest at its place, of the model's row)
+        if let Some(t) = self.active[i].scoring.front().copied() {
+            let k = self.active[i].reply.params.prompt_logprobs.unwrap_or(0);
+            return Ok((t, Some(self.lp_of(row, t, k)?)));
+        }
         // (a token given for the sequence stands for the sample: `forcing`)
         let id = self.active[i].id;
         if let Some(t) = self.forced.as_mut().and_then(|(base, f)| f.get_mut(id.checked_sub(*base + 1)? as usize)).and_then(VecDeque::pop_front) {
@@ -2193,8 +2213,12 @@ impl<B: ModelStep> Sched<B> {
             }
         };
         let Some(k) = want else { return Ok((tok, None)) };
-        // (log-probabilities, of the model's row: the token's logit and the k likeliest from the row's own candidates, the log-sum-exp from the model's row's sum at
-        // temperature 1 about its largest logit, the first's)
+        Ok((tok, Some(self.lp_of(row, tok, k)?)))
+    }
+
+    /// Token `tok`'s log-probability in row `row` of the step, of the model's row, and the `k` likeliest tokens': the token's logit and the k likeliest from the row's own
+    /// candidates, the log-sum-exp from the model's row's sum at temperature 1 about its largest logit, the first's; the whole row read where the backend makes none.
+    fn lp_of(&mut self, row: usize, tok: u32, k: usize) -> Result<Lp> {
         if let Some(c) = self.be.top_raw(row).filter(|c| k <= c.len()) {
             let x = match c.iter().find(|x| x.0 == tok) {
                 Some(x) => Some(x.1),
@@ -2203,13 +2227,13 @@ impl<B: ModelStep> Sched<B> {
             if let (Some(x), Some(m)) = (x, self.be.raw_mass(row)) {
                 if m > 0.0 {
                     let lse = c[0].1 as f64 + m.ln();
-                    return Ok((tok, Some(Lp { token: tok, logprob: x as f64 - lse, top: c[..k].iter().map(|&(u, y)| (u, y as f64 - lse)).collect() })));
+                    return Ok(Lp { token: tok, logprob: x as f64 - lse, top: c[..k].iter().map(|&(u, y)| (u, y as f64 - lse)).collect() });
                 }
             }
         }
         let logits = self.be.logits(row)?;
         self.stats.row_reads += 1;
-        Ok((tok, Some(logprobs_of(&logits, tok, k, None))))
+        Ok(logprobs_of(&logits, tok, k, None))
     }
 
     /// A token chosen for sequence `i`: sent to its request and added; Some(how it ends) where it ends (the end-of-sequence token is not a token of the reply).
@@ -2218,6 +2242,15 @@ impl<B: ModelStep> Sched<B> {
         let s = &mut self.active[i];
         if let Some(lp) = lp {
             self.pending.push((s.out.clone(), Ev::Lp(lp)));
+        }
+        // (a token of the prompt read a step at a time: its log-probability is sent, and it is the prompt's, not the reply's: no token of the reply, no end)
+        if s.scoring.front() == Some(&tok) {
+            s.scoring.pop_front();
+            s.tokens.push(tok);
+            if s.abort.load(Relaxed) {
+                return Some(Finish::Stopped);
+            }
+            return (s.tokens.len() > window).then_some(Finish::Length);
         }
         if (!s.reply.ignore_eos && self.eos.contains(&(tok as i64))) || s.reply.stop_ids.contains(&tok) {
             return Some(Finish::Stop);
@@ -2457,16 +2490,16 @@ impl<B: ModelStep> Sched<B> {
             .collect();
         let sampled: Vec<usize> =
             plan.rows.iter().map(|r| r.0).chain(picks.iter().filter(|p| p.2).map(|p| p.0)).filter_map(|id| at(&self.active, id)).collect();
-        let on_device = sampled.iter().all(|&i| self.active[i].greedy && self.active[i].reply.logprobs.is_none());
+        let on_device = sampled.iter().all(|&i| self.active[i].greedy && !reads_lp(&self.active[i]));
         // (what each sampled row asks of the step beside its token: its candidates (of the row its draw sees where the request changes it: what is put on it, `procs`), and the total
         // of that row's weights a draw with no top-k takes, or the model's row's sum of exponentials for log-probabilities)
         let (mut procs, mut asks) = (Vec::with_capacity(sampled.len()), Vec::with_capacity(sampled.len()));
         for &i in &sampled {
             let s = &mut self.active[i];
             let (total, proc) = if s.greedy { (None, None) } else { s.sampler.gpu_ask() };
-            asks.push((!(s.greedy && s.reply.logprobs.is_none())).then(|| match total {
+            asks.push((!(s.greedy && !reads_lp(s))).then(|| match total {
                 Some(t) => Sum::Total(t),
-                None if s.reply.logprobs.is_some() => Sum::Lse,
+                None if reads_lp(s) => Sum::Lse,
                 None => Sum::None,
             }));
             procs.push(proc);
@@ -2638,7 +2671,7 @@ impl<B: ModelStep> Sched<B> {
     /// whose thinking has a budget (the closing mark is put a token a step): its step is the plain one. False: the step does not draft.
     fn draft_step(&mut self, i: usize, tb: std::time::Instant) -> Result<bool> {
         let s = &mut self.active[i];
-        if s.reply.logprobs.is_some() || s.reply.params.min_tokens > 0 || s.reply.params.thinking.as_ref().is_some_and(|t| t.budget.is_some()) {
+        if reads_lp(s) || s.reply.params.min_tokens > 0 || s.reply.params.thinking.as_ref().is_some_and(|t| t.budget.is_some()) {
             return Ok(false);
         }
         let row = Row::new(s.tokens[s.done], s.done, &s.pages);
@@ -4081,6 +4114,66 @@ pub(crate) mod tests {
             let (got, _) = ask(&mut s, Params { temperature: 0.0, logit_bias: vec![(1500, 16.0)], ..Params::default() });
             assert_eq!(got, vec![1500; 12], "gpu_top {gpu_top}: a bias that overtakes");
         }
+    }
+
+    /// #576: a request that asks for its prompt's log-probabilities has an `Lp` of each of its prompt's tokens after the first before the reply's own, each of the
+    /// model's row after the tokens before it (on the GPU's candidates and on the row), though the cache holds the prompt from a request before: the prompt is read
+    /// a token a step. The reply is the same tokens as without, with its own log-probabilities; the prompt's sum is the same on a second run.
+    #[test]
+    fn the_prompts_log_probabilities_come_first_and_change_no_token() {
+        let p: Vec<u32> = (0..40u32).map(|i| 1 + (i * 37 + 11) % 2000).collect();
+        /// The events of one request for `p` (its prompt's log-probabilities where `prompt_lps` asks, the reply's always) on `s`.
+        fn go<B: ModelStep>(s: &mut Sched<B>, p: &[u32], prompt_lps: Option<usize>) -> (Vec<Lp>, Vec<u32>, Finish) {
+            let (tx, rx) = channel();
+            let params = Params { temperature: 0.0, prompt_logprobs: prompt_lps, ..Params::default() };
+            s.submit(Submit {
+                prompt: p.to_vec(),
+                reply: Reply { params, max_new: 6, logprobs: Some(1), ..reply(6) },
+                out: tx,
+                abort: Arc::new(AtomicBool::new(false)),
+                resumed: Default::default(),
+                cached: Default::default(),
+                created: Default::default(),
+                salt: 0,
+                pin: 0,
+                images: Vec::new(),
+            });
+            run(s);
+            let (mut lps, mut toks) = (Vec::new(), Vec::new());
+            loop {
+                match rx.recv().expect("the sequence ends") {
+                    Ev::Lp(l) => lps.push(l),
+                    Ev::Progress(_) => {}
+                    Ev::Token(t) => toks.push(t),
+                    Ev::End(f) => return (lps, toks, f.expect("no error")),
+                }
+            }
+        }
+        fn check<B: ModelStep>(s: &mut Sched<B>, p: &[u32], what: &str) {
+            let (plain_lps, plain, finish) = go(s, p, None);
+            assert_eq!((plain.clone(), finish), (reference(p, 6), Finish::Length), "{what}");
+            let (lps, toks, _) = go(s, p, Some(2));
+            assert_eq!(toks, plain, "asking for the prompt's log-probabilities changed a token ({what})");
+            let (prompt_part, reply_part) = lps.split_at(p.len() - 1);
+            assert_eq!(reply_part, plain_lps.as_slice(), "the reply's own log-probabilities follow the prompt's ({what})");
+            for (j, lp) in prompt_part.iter().enumerate() {
+                let at = j + 1;
+                assert_eq!(*lp, crate::sampler::logprobs_of(&row_of(next_of(&p[..at])), p[at], 2, None), "place {at} ({what})");
+            }
+            let sum = |l: &[Lp]| l.iter().map(|x| x.logprob).sum::<f64>();
+            assert_eq!(sum(prompt_part), sum(&go(s, p, Some(0)).0[..p.len() - 1]), "a second run scores the text the same ({what})");
+        }
+        for gpu_top in [true, false] {
+            let mut f = Fake::new(64, 32);
+            f.gpu_top = gpu_top;
+            check(&mut Sched::new(f, 4), &p, &format!("two passes, gpu_top {gpu_top}"));
+        }
+        let mut f = Fake::new(64, 32);
+        (f.one_step, f.batch) = (true, 8);
+        check(&mut Sched::new(f, 4), &p, "one step");
+        let mut f = SlotFake::new(2, 256, 16);
+        (f.one_step, f.batch) = (true, 2);
+        check(&mut Sched::new(f, 2), &p, "slots");
     }
 
     /// Every token of a request that asks for log-probabilities comes with its own (an `Ev::Lp` before it, the end-of-sequence token's before the end), from the row as the model made it (the same on the

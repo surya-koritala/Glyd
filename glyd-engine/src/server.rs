@@ -905,7 +905,6 @@ pub fn invalid(v: &Value, chat: bool, vocab: usize) -> Option<String> {
 const NOT_DONE: &[(&str, &str)] = &[
     ("use_beam_search", "false"),
     ("bad_words", "[]"),
-    ("prompt_logprobs", "null"),
     ("logprob_token_ids", "null"),
     ("return_token_ids", "false"),
     ("return_prompt_text", "false"),
@@ -1108,6 +1107,23 @@ struct Api {
     cut: Option<overflow::Cut>,
     /// A streamed reply says how far its prompt has been read (llama.cpp's `return_progress`): `prompt_progress` events (`progress_json`).
     progress: bool,
+    /// The log-probabilities of the prompt's own tokens, with this many likeliest at each place (vLLM's `prompt_logprobs`; a plain completion's `echo` with
+    /// `logprobs` asks for them too, with as many as its `logprobs`): its prompt is then read whole, a token a step (`sched::Seq::scoring`, #576).
+    prompt_logprobs: Option<usize>,
+}
+
+/// Every log-probability answer names its tokens `token_id:N`, where a request does not say otherwise (`--return-tokens-as-token-ids`, vLLM's server flag): a
+/// token that is not whole text alone (a piece of a character) is then had back from its id.
+static TOKEN_IDS: AtomicBool = AtomicBool::new(false);
+
+/// `--return-tokens-as-token-ids` for this process (`TOKEN_IDS`).
+pub fn set_token_ids(on: bool) {
+    TOKEN_IDS.store(on, Ordering::Relaxed);
+}
+
+/// Whether a request's log-probabilities name tokens by their ids: its `return_tokens_as_token_ids`, else the server's (`default`).
+fn as_ids_of(v: &Value, default: bool) -> bool {
+    v.get("return_tokens_as_token_ids").and_then(Value::as_bool).unwrap_or(default)
 }
 
 /// A request's integer field: absent or null is None; a number that is not whole is refused.
@@ -1338,22 +1354,37 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
     if chat && v.get("echo").and_then(Value::as_bool) == Some(true) {
         return Err("echo of a chat reply is not supported by this engine yet".to_string());
     }
-    if !chat && v.get("echo").and_then(Value::as_bool) == Some(true) && logprobs_asked(v, false, vocab)?.is_some() {
-        return Err("logprobs with echo (the prompt's log-probabilities too) is not supported by this engine yet".to_string());
-    }
     let hide_reasoning = v.get("include_reasoning").and_then(Value::as_bool) == Some(false);
     let logprobs = logprobs_asked(v, chat, vocab)?;
+    // (the prompt's log-probabilities: vLLM's field, or a plain completion's echo with logprobs, which lists the prompt's tokens first; a reply in pieces gives
+    // them in none of its chunks yet, so a streamed one is refused)
+    let echo = !chat && v.get("echo").and_then(Value::as_bool) == Some(true);
+    let prompt_logprobs = match int_field(v, "prompt_logprobs")? {
+        None => logprobs.filter(|_| echo),
+        Some(k) if k == -1 || k > MAX_LOGPROBS => {
+            return Err(format!("Requested prompt logprobs of {}, which is greater than max allowed: {MAX_LOGPROBS}", if k == -1 { vocab as i64 } else { k }))
+        }
+        Some(k) if k < 0 => return Err("`prompt_logprobs` must be a positive value or -1.".to_string()),
+        Some(k) => Some(k as usize),
+    };
+    if prompt_logprobs.is_some() && stream {
+        return Err(format!(
+            "{} with stream is not supported by this engine yet: ask without stream",
+            if echo && v.get("prompt_logprobs").is_none() { "logprobs with echo" } else { "prompt_logprobs" }
+        ));
+    }
     Ok(Api {
         stream,
         include_usage: options.and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false),
         n: n as usize,
         logprobs: logprobs.filter(|_| !(chat && hide_reasoning)), // (as vLLM: a chat whose reasoning is hidden has no log-probabilities, which would spell it out token by token)
-        as_ids: v.get("return_tokens_as_token_ids").and_then(Value::as_bool).unwrap_or(false),
+        as_ids: as_ids_of(v, TOKEN_IDS.load(Ordering::Relaxed)),
         hide_reasoning,
+        prompt_logprobs,
         tools: if chat { tools::tools_of(v)? } else { None },
         add_generation_prompt: v.get("add_generation_prompt").and_then(Value::as_bool) != Some(false),
         add_special: v.get("add_special_tokens").and_then(Value::as_bool),
-        echo: !chat && v.get("echo").and_then(Value::as_bool) == Some(true),
+        echo,
         request_id: v.get("request_id").and_then(Value::as_str).filter(|r| !r.is_empty()).map(str::to_string),
         total: n as usize,
         echo_texts: Vec::new(),
@@ -1708,8 +1739,12 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, whole: bool, out: Sender
         }
         let ended = matches!(ev, Ok(Ev::End(_)) | Err(_));
         let step: std::result::Result<Option<Finish>, (String, bool)> = match ev {
+            // (the prompt's own come first, where they were asked for: kept apart from the reply's)
             Ok(Ev::Lp(lp)) => {
-                c.lp(lp);
+                match h.prompt_lps.as_ref().map(|(n, kept)| (n, kept.lock().unwrap_or_else(|e| e.into_inner()))) {
+                    Some((n, mut kept)) if kept.len() < *n => kept.push(lp),
+                    _ => c.lp(lp),
+                }
                 Ok(None)
             }
             Ok(Ev::Progress(_)) => Ok(None),
@@ -1995,6 +2030,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     // (each choice's count of its thinking's tokens, where the server follows the model's thinking: the usage's `reasoning_tokens`)
     let mut thought: Vec<Arc<AtomicU32>> = Vec::new();
     let follows = chat && thinking_marks(sh).is_some();
+    // (each prompt's first token and its other tokens' log-probabilities as they come, where the request asks for them: `prompt_logprobs`, #576)
+    let mut prompt_lps: Vec<(u32, Option<Arc<std::sync::Mutex<Vec<Lp>>>>)> = Vec::new();
     let mut failure: Option<String> = None;
     // (whether the failure is the server's doing: answered 500, where a request's own is 400)
     let mut server_fault = false;
@@ -2054,6 +2091,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 // (each choice's thinking followed, and counted, on its own)
                 reply.params.thinking = thinking_of(sh, chat, pr, &r);
                 reply.params.calls = calls_for(&r.params.calls, pr);
+                // (the prompt's log-probabilities are its first choice's to read, a token a step: the others' are the same)
+                reply.params.prompt_logprobs = api.prompt_logprobs.filter(|_| i == 0);
                 let h = match remote.start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(&v))) {
                     Ok(h) => told(sh, salt, h),
                     Err(e) => {
@@ -2061,6 +2100,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         break 'prompts;
                     }
                 };
+                if i == 0 {
+                    prompt_lps.push((pr.ids.first().copied().unwrap_or(0), h.prompt_lps.as_ref().map(|p| p.1.clone())));
+                }
                 aborts.push(h.abort.clone());
                 thought.extend(h.thought.clone());
                 if i == 0 {
@@ -2184,17 +2226,27 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         let _ = s.write_all(b"0\r\n\r\n");
         return;
     }
+    // (the prompt's log-probabilities of each prompt, as vLLM writes them: a chat's in the reply's own field, a plain completion's in each of its choices)
+    let prompt_of = |i: usize| -> Option<(u32, Vec<Lp>)> {
+        let (first, kept) = prompt_lps.get(i / api.n.max(1))?;
+        Some((*first, kept.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()).clone()))
+    };
+    let asked_prompt = v.get("prompt_logprobs").is_some_and(|x| *x != Value::Null);
     let choices: Vec<String> = acc
         .iter()
         .enumerate()
         .map(|(i, w)| {
             let (lps, (done, reasoning)) = (&w.lps, w.ended.as_ref().expect("a choice that ended"));
-            let logprobs = if api.logprobs.is_none() {
-                "null".to_string()
-            } else if chat {
-                wire::chat_logprobs(tok, lps, api.as_ids)
-            } else {
-                wire::text_logprobs(tok, lps, api.as_ids, &mut 0)
+            let logprobs = match (api.logprobs, prompt_of(i).filter(|_| api.echo)) {
+                (None, _) => "null".to_string(),
+                _ if chat => wire::chat_logprobs(tok, lps, api.as_ids),
+                // (an echo: the prompt's tokens first, as the reply's text begins with the prompt's)
+                (Some(_), Some((first, prompt))) => wire::echo_logprobs(tok, first, &prompt, lps, api.as_ids),
+                (Some(_), None) => wire::text_logprobs(tok, lps, api.as_ids, &mut 0),
+            };
+            let prompt_field = match prompt_of(i).filter(|_| asked_prompt && !chat) {
+                Some((_, p)) => format!(",\"prompt_logprobs\":{}", wire::prompt_logprobs(tok, &p, api.as_ids)),
+                None => String::new(),
             };
             if chat {
                 let think = if reasoning.is_empty() || api.hide_reasoning { String::new() } else { format!(",\"reasoning_content\":{0},\"reasoning\":{0}", jstr(reasoning)) };
@@ -2208,12 +2260,16 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 format!("{{\"index\":{i},\"message\":{{\"role\":\"assistant\",\"content\":{content}{think}{calls}}},\"logprobs\":{logprobs},\"finish_reason\":\"{}\"}}", done.finish_reason)
             } else {
                 let text = format!("{}{}", api.echo_texts.get(i).map_or("", String::as_str), done.content.as_deref().unwrap_or(""));
-                format!("{{\"index\":{i},\"text\":{},\"logprobs\":{logprobs},\"finish_reason\":\"{}\"}}", jstr(&text), done.finish_reason)
+                format!("{{\"index\":{i},\"text\":{},\"logprobs\":{logprobs},\"finish_reason\":\"{}\"{prompt_field}}}", jstr(&text), done.finish_reason)
             }
         })
         .collect();
+    let chat_prompt = match prompt_of(0).filter(|_| asked_prompt && chat) {
+        Some((_, p)) => format!(",\"prompt_logprobs\":{}", wire::prompt_logprobs(tok, &p, api.as_ids)),
+        None => String::new(),
+    };
     let body = format!(
-        "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}{cut},\"choices\":[{}],\"usage\":{}}}",
+        "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}{cut},\"choices\":[{}],\"usage\":{}{chat_prompt}}}",
         jstr(name),
         jstr(fp),
         choices.join(","),
@@ -2644,6 +2700,10 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ctx.rt.figures.refused(401);
         return respond_with(&mut *s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), body.as_bytes());
     }
+    // a variant served (`glyd serve NAME`, src/variant.rs): its system prompt, its messages and its sampling defaults go into each request that does not set them
+    if let (Some(v), "POST") = (crate::variant::served(), req.method.as_str()) {
+        req.body = v.apply(&path, &req.body);
+    }
     // a request for an API that goes to the engine is counted as in flight until its answer ends, and is not taken while the server drains (a 503 that says so: the load balancer's next try goes elsewhere)
     let to_engine = (req.method == "POST"
         && matches!(path.as_str(), "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens"))
@@ -2854,7 +2914,8 @@ pub const API: &str = "glyd-serve/1";
 /// operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), `operator` among the template's sources, and the
 /// default budget of a reply's thinking (`defaults.reasoning_budget`). 4: the order the samplers run in (`defaults.samplers`). 5: whose row reads the tool calls
 /// (`tool_calls.row`: the table's or one derived from the template), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`).
-pub const INFO_VERSION: usize = 5;
+/// 6: whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` taken (#576).
+pub const INFO_VERSION: usize = 6;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -2950,6 +3011,8 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                 ("reasoning_effort_map", sh.operator.json().1),
                 // (the most tokens a reply's thinking may be where the request names no budget; null: no bound)
                 ("reasoning_budget", sh.operator.reasoning_budget.map_or(Value::Null, |b| Value::from(b as u64))),
+                // (log-probabilities name their tokens `token_id:N` where a request does not say: `--return-tokens-as-token-ids`)
+                ("return_tokens_as_token_ids", Value::Bool(TOKEN_IDS.load(Ordering::Relaxed))),
             ]),
         ),
         (
@@ -3239,6 +3302,9 @@ pub struct Handle {
     pub created: Arc<AtomicU32>,
     /// The reply's tokens of thinking as the scheduler counts them (`sched::Thinking::count`), where the request gave it the thinking to follow.
     pub thought: Option<Arc<AtomicU32>>,
+    /// Where the request asks for its prompt's log-probabilities (`sched::Params::prompt_logprobs`): how many of the sequence's first `Ev::Lp`s are its prompt's (a
+    /// token's after its first), and where they are kept as they come (`drive`); the reply's own follow them.
+    pub prompt_lps: Option<(usize, Arc<std::sync::Mutex<Vec<Lp>>>)>,
 }
 
 impl Remote {
@@ -3262,6 +3328,7 @@ impl Remote {
         }
         let (out, events) = std::sync::mpsc::channel();
         let (abort, cached, created) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let no_images = images.is_empty();
         self.tx
             .send(Job::Seq(Submit {
                 prompt: prompt.to_vec(),
@@ -3276,7 +3343,9 @@ impl Remote {
                 images,
             }))
             .map_err(|_| Error("the engine is not running".into()))?;
-        Ok(Handle { events, abort, cached, created, thought: o.params.thinking.as_ref().map(|t| t.count.clone()) })
+        // (the prompt's log-probabilities come first, one for each of its tokens after the first; a prompt with images is not read for them: `sched::Sched::submit`)
+        let prompt_lps = o.params.prompt_logprobs.filter(|_| no_images).map(|_| (prompt.len() - 1, Arc::default()));
+        Ok(Handle { events, abort, cached, created, thought: o.params.thinking.as_ref().map(|t| t.count.clone()), prompt_lps })
     }
 }
 
@@ -6493,14 +6562,16 @@ pub(crate) mod tests {
             (",\"guided_choice\":[]", "guided_choice must be a list of strings"),
             (",\"response_format\":{\"type\":\"xml\"}", "response_format of type xml is not supported"),
             (",\"bad_words\":[\"x\"]", "bad_words is not supported by this engine yet"),
-            (",\"prompt_logprobs\":1", "prompt_logprobs is not supported"),
+            (",\"prompt_logprobs\":21", "Requested prompt logprobs of 21, which is greater than max allowed: 20"),
+            (",\"prompt_logprobs\":-2", "`prompt_logprobs` must be a positive value or -1."),
+            (",\"prompt_logprobs\":1,\"stream\":true", "prompt_logprobs with stream is not supported"),
             (",\"suffix\":\"x\"", "no fill-in-the-middle tokens"),
             (",\"best_of\":3", "best_of more than n is not supported"),
             (",\"use_beam_search\":true", "use_beam_search is not supported"),
             (",\"priority\":2", "priority is not supported"),
             (",\"cache_salt\":7", "cache_salt must be a string that is not empty"),
             (",\"cache_salt\":\"\"", "cache_salt must be a string that is not empty"),
-            (",\"logprobs\":1,\"echo\":true", "logprobs with echo"),
+            (",\"logprobs\":1,\"echo\":true,\"stream\":true", "logprobs with echo with stream is not supported"),
         ] {
             let (st, body) = ask(extra);
             assert!(st == 400 && body.contains(want), "{extra}: {st} {body}");
@@ -6539,6 +6610,49 @@ pub(crate) mod tests {
         // a temperature above 0 and below 0.01 is 0.01 (it is not greedy: n of several is allowed)
         assert_eq!(request_of(&json::parse(r#"{"temperature":0.001}"#).unwrap(), 4096, &Params::default()).params.temperature, 0.01);
         assert_eq!(request_of(&json::parse(r#"{"temperature":0}"#).unwrap(), 4096, &Params::default()).params.temperature, 0.0);
+    }
+
+    /// #576: the prompt's log-probabilities through the API as vLLM's clients read them: a plain completion's in each choice, a chat's in the reply, null for the
+    /// prompt's first token and then an object for each other (the token and the likeliest, each with its logprob, rank and decoded token); a completion's echo
+    /// with logprobs lists the prompt's tokens first; the tokens shown as their ids where asked. (The made-up engine judges where its reply begins by its prompt
+    /// pass, which a prompt read a token a step makes the first token alone: the reply's text is not what these tests read.)
+    #[test]
+    fn the_prompts_log_probabilities_through_the_api() {
+        let addr = serve_script("Hello world");
+        let ask = |path: &str, body: &str| {
+            let (st, b) = call(addr, path, body);
+            assert_eq!(st, 200, "{body}: {b}");
+            json::parse(&b).unwrap()
+        };
+        let d = ask("/v1/completions", r#"{"prompt":"hi there you","max_tokens":2,"temperature":0,"prompt_logprobs":2}"#);
+        let n = at(&d, &["usage", "prompt_tokens"]).as_u64().unwrap() as usize;
+        let pl = at(&d, &["choices", "0", "prompt_logprobs"]).as_array().unwrap().to_vec();
+        assert!(n > 2 && pl.len() == n && pl[0] == Value::Null, "{}", json::to_compact(&d));
+        for place in &pl[1..] {
+            let entries = place.as_object().unwrap();
+            assert!((1..=3).contains(&entries.len()), "{}", json::to_compact(place));
+            for (id, e) in entries.iter() {
+                assert!(id.parse::<u32>().is_ok() && e.get("logprob").is_some_and(|x| f64_of(x) <= 0.0), "{}", json::to_compact(e));
+                assert!(e.get("rank").and_then(Value::as_u64).is_some_and(|r| r >= 1) && e.get("decoded_token").and_then(Value::as_str).is_some());
+            }
+        }
+        // a second run of the same text scores it the same
+        let again = ask("/v1/completions", r#"{"prompt":"hi there you","max_tokens":2,"temperature":0,"prompt_logprobs":2}"#);
+        assert_eq!(json::to_compact(at(&again, &["choices", "0", "prompt_logprobs"])), json::to_compact(&Value::Array(pl.clone())));
+        // echo with logprobs: the prompt's tokens first, its first with none; the ids shown, every token's
+        let e =
+            ask("/v1/completions", r#"{"prompt":"hi there you","max_tokens":2,"temperature":0,"echo":true,"logprobs":1,"return_tokens_as_token_ids":true}"#);
+        let lp = at(&e, &["choices", "0", "logprobs"]);
+        let tokens = at(lp, &["tokens"]).as_array().unwrap();
+        assert!(tokens.len() >= n && tokens.iter().all(|t| t.as_str().is_some_and(|t| t.starts_with("token_id:"))), "{}", json::to_compact(lp));
+        assert_eq!((at(lp, &["token_logprobs", "0"]), at(lp, &["top_logprobs", "0"])), (&Value::Null, &Value::Null));
+        assert_eq!(at(lp, &["token_logprobs"]).as_array().unwrap().len(), tokens.len());
+        assert!(e.get("choices").is_some() && at(&e, &["choices", "0"]).get("prompt_logprobs").is_none(), "an echo's are in its logprobs");
+        // a chat's: in the reply, beside its choices
+        let c = ask("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":2,"temperature":0,"prompt_logprobs":0}"#);
+        let n = at(&c, &["usage", "prompt_tokens"]).as_u64().unwrap() as usize;
+        assert_eq!(at(&c, &["prompt_logprobs"]).as_array().map(<[Value]>::len), Some(n));
+        assert!(at(&c, &["prompt_logprobs", "1"]).as_object().is_some_and(|o| o.len() == 1), "0 likeliest: the token's own alone");
     }
 
     /// The fields that shape a reply, honoured as vLLM's are: the stop string kept in the text, the special tokens left out of it unless asked for, the stop tokens, the tokens allowed, a plain completion that echoes its

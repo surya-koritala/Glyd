@@ -171,9 +171,27 @@ pub const FLAGS: &[Flag] = &[
         "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run)",
     )
     .model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc"),
+    Flag::new(
+        "return-tokens-as-token-ids",
+        "",
+        "every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id",
+    )
+    .model("off"),
     Flag::new("allowed-origins", "LIST", "the pages whose scripts may call the API (CORS answers for exactly these origins)").global("none"),
     Flag::new("allowed-hosts", "LIST", "names the Host header may be, beside this computer's own").global("none"),
     Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off"),
+    Flag::new(
+        "allow-pull",
+        "",
+        "the service fetches a model from the Hub when a request that carries the account's secret asks (POST /api/pull): a Hub model by name, never a path",
+    )
+    .global("off"),
+    Flag::new(
+        "allow-remote-manage",
+        "",
+        "the service takes a request that pulls, deletes, loads or unloads a model, or stops it, from an address that is not this computer's own (it still carries the account's secret)",
+    )
+    .global("off"),
     Flag::new("api-key", "KEY", "the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)"),
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none"),
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30"),
@@ -218,6 +236,7 @@ pub const CMDS: &[Cmd] = &[
             "presence-penalty",
             "frequency-penalty",
             "samplers",
+            "return-tokens-as-token-ids",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
@@ -246,6 +265,23 @@ pub const CMDS: &[Cmd] = &[
         flags: &[],
     },
     Cmd {
+        name: "create",
+        args: "NAME -f MODELFILE",
+        summary: "make a variant: a base model with a system prompt, sampling defaults, a template, a context",
+        detail: "MODELFILE is Ollama's: FROM, PARAMETER, SYSTEM, MESSAGE, a Jinja TEMPLATE and LICENSE (a Go template, an ADAPTER and a parameter Glyd has no field for are refused, \
+                 named). A variant holds no weights; glyd serve NAME serves its base with its settings, and the service serves two variants of one base on one load. glyd rm NAME \
+                 takes it out.",
+        flags: &[],
+    },
+    Cmd { name: "cp", args: "SOURCE DEST", summary: "copy a variant, or give a model a second name, as a variant", detail: "", flags: &[] },
+    Cmd {
+        name: "show",
+        args: "NAME",
+        summary: "a variant's Modelfile, or what a model's name stands for",
+        detail: "",
+        flags: &[],
+    },
+    Cmd {
         name: "ps",
         args: "",
         summary: "what the background service holds, and when each model unloads",
@@ -259,7 +295,8 @@ pub const CMDS: &[Cmd] = &[
         summary: "the background service: models load on request and unload when idle",
         detail: "With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. \
                  The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go \
-                 again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded.",
+                 again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's \
+                 secret pulls (with --allow-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change.",
         flags: &[
             "port",
             "host",
@@ -282,9 +319,12 @@ pub const CMDS: &[Cmd] = &[
             "presence-penalty",
             "frequency-penalty",
             "samplers",
+            "return-tokens-as-token-ids",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
+            "allow-pull",
+            "allow-remote-manage",
             "drain-timeout",
             "json",
         ],
@@ -857,7 +897,13 @@ mod tests {
         assert!(help("nothing").is_none());
         // (a long flag still has a space before what it means, and the variable every flag of serve has is in the same table)
         let s = help("serve").unwrap();
-        assert!(s.contains("--chat-template-kwargs JSON  default arguments") && s.contains("--reasoning-budget N") && s.contains("    --context N  "), "{s}");
+        assert!(
+            s.contains("--return-tokens-as-token-ids  every log-probability")
+                && s.contains("--chat-template-kwargs JSON   default arguments")
+                && s.contains("--reasoning-budget N")
+                && s.contains("    --context N  "),
+            "{s}"
+        );
         let o = overview();
         assert_eq!(o.lines().count(), CMDS.len());
         assert!(o.contains("glyd run MODEL[:LEVEL]") && o.contains("chat with a model in the terminal"), "{o}");

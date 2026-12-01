@@ -191,11 +191,16 @@ pub struct Params {
     pub mirostat_eta: f32,
     /// The order the list's samplers run in (`DEFAULT_ORDER`); a sampler it does not name does not run.
     pub order: Vec<Stage>,
+    /// The log-probabilities of the prompt's own tokens, with this many likeliest at each place (vLLM's `prompt_logprobs`): the scheduler then reads the prompt a
+    /// token a step after its first (`sched::Seq::scoring`), and sends an `Lp` of each of its tokens after the first before the reply's own (#576). Not a sampling
+    /// parameter: what the reply is asked to say, kept with them.
+    pub prompt_logprobs: Option<usize>,
 }
 
 impl Default for Params {
     fn default() -> Params {
         Params {
+            prompt_logprobs: None,
             temperature: 0.0,
             top_k: 0,
             top_p: 1.0,
