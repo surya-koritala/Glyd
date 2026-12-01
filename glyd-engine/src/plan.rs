@@ -5544,7 +5544,12 @@ pub mod sizing {
     ) -> Done<LoadPlan> {
         // (the sequences' keys, values and states: the description's lowered as the loader lowers it, at the context, for the users. A description the executor does
         // not lower (a shape its kernels do not take, which its loader refuses) is sized by the config's estimate of one sequence, `Shape`, a layer its share)
-        let low = crate::dynamic::split::lowered_of(c, ctx + DYN_CHUNK + 16).ok();
+        let low = match crate::dynamic::split::lowered_of(c, ctx + DYN_CHUNK + 16) {
+            Ok(l) => Some(l),
+            // (a part of the description no loader runs, by its name: no plan of a run that is refused, and no count of weights the files hold otherwise)
+            Err(e) if crate::dynamic::split::never_loaded(&e.msg) => return Err(Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix())),
+            Err(_) => None,
+        };
         let bf16 = low.as_ref().map(|l| crate::dynamic::SeqRoom::of(l, ctx, DYN_CHUNK));
         let held = |seq: Option<crate::dynamic::SeqRoom>, pages: bool| {
             size_dynamic_held(a, name, table, dir, c, row, devs, host, reach, ctx, users, low.as_ref(), seq, pages)

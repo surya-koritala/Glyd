@@ -265,6 +265,22 @@ pub fn route_of(m: &Moe, p: &Params, x: &[f32], token: u32, take: Option<&[usize
 
 /// `moe` with the token's experts `take` in the place of the router's own choice where given (`route_taking`), and the token's routing.
 pub fn moe_taking(m: &Moe, p: &Params, x: &[f32], token: u32, take: Option<&[usize]>) -> Result<(Vec<f32>, Routed)> {
+    moe_banked(m, p, None, x, token, take)
+}
+
+/// `moe_taking` of a block whose router and routed experts are another block's (`Moe::experts_from`): `bank`, that block's weights, which the router's
+/// and the experts' roles are read from; the shared expert and its gate are the block's own (`own`), on its own input. With no bank the block's own
+/// weights hold them all. A block that names a bank and is given none, or is given one and names none, is refused.
+pub fn moe_banked(m: &Moe, own: &Params, bank: Option<&Params>, x: &[f32], token: u32, take: Option<&[usize]>) -> Result<(Vec<f32>, Routed)> {
+    let p = match (m.experts_from, bank) {
+        (None, None) => own,
+        (Some(_), Some(b)) => b,
+        (Some(j), None) => return err(format!("experts that read block {j}'s router and experts run with that block's weights (`moe_banked`)")),
+        (None, Some(_)) => return err("a block of experts of its own given another block's weights"),
+    };
+    if m.experts_from.is_some() && (m.latent.is_some() || m.router.hash) {
+        return err("experts of another block's bank with a latent of their own or hash routing: the bank is a router and experts on the model's width");
+    }
     let c = route_of(m, p, x, token, take)?;
     // the experts' input: x, or its latent projection
     let z = match &m.latent {
@@ -311,6 +327,8 @@ pub fn moe_taking(m: &Moe, p: &Params, x: &[f32], token: u32, take: Option<&[usi
         y = p.prod("latent_up", &y)?;
     }
     if let Some(s) = &m.shared {
+        // (the shared expert is the block's own, whichever block's bank its routed experts are)
+        let p = own;
         let mut so = mlp(s, p, "shared_", x)?;
         if m.shared_gate {
             let g = sigmoid(p.prod("shared_router", x)?[0]);
@@ -454,6 +472,7 @@ mod tests {
             shared: None,
             shared_gate: false,
             shared_average: false,
+            experts_from: None,
             latent: None,
         };
         let mut p = Params::new();
@@ -523,6 +542,7 @@ mod tests {
             shared: Some(silu),
             shared_gate: false,
             shared_average: false,
+            experts_from: None,
             latent: None,
         };
         let avg = Moe { shared_average: true, ..sum.clone() };

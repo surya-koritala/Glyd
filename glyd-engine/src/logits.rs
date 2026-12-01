@@ -7268,6 +7268,7 @@ mod tests {
             shared: None,
             shared_gate: false,
             shared_average: false,
+            experts_from: None,
             latent: None,
         };
         // (a router of 2 experts on inputs of 2: the logits are the input's two values)

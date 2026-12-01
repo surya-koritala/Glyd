@@ -1105,9 +1105,25 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     if blocks().any(|b| gated(&b.norm_in) || b.norm_out.as_ref().is_some_and(gated)) {
         return Some(crate::runtime::kinds::NormKind::GATED_NOT_RUN);
     }
+    // (a router and experts several layers read, Intern-S2-Mobius's banks: every block of experts of the executor holds its own, with its shared expert)
+    if blocks().any(|b| matches!(&b.body, Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.experts_from.is_some())) {
+        return Some(crate::runtime::kinds::Moe::BANK_NOT_RUN);
+    }
+    // (a part's output times one plus a scale a channel before its add, the same family's `layer_scale`: a block's norm after it that is no norm)
+    let scale = |n: &crate::runtime::kinds::Norm| n.kind == crate::runtime::kinds::NormKind::Identity && n.weight != crate::runtime::kinds::NormWeight::None;
+    if blocks().any(|b| b.norm_out.as_ref().is_some_and(scale)) {
+        return Some(crate::runtime::kinds::Norm::SCALE_OUT_NOT_RUN);
+    }
     // (a drafter whose targets are read after their layers, ERNIE's, is the drafting's to refuse (`lower::draft_head`, `head::tap`): the model runs without
     // it, as it is read)
     None
+}
+
+/// Whether a lowering's refusal `msg` is of a part of a description that no loader of any route runs and whose weights the files hold otherwise than a
+/// layer's (a router and experts several layers read; a layer scale): the planner refuses such a model by the part's name, where a shape the kernels do
+/// not take is still sized by its config's estimate (src/plan.rs `sizing::size_dynamic_at`).
+pub fn never_loaded(msg: &str) -> bool {
+    [crate::runtime::kinds::Moe::BANK_NOT_RUN, crate::runtime::kinds::Norm::SCALE_OUT_NOT_RUN].contains(&msg)
 }
 
 /// `not_run` as a lowering asks it: the refusal of the first part of `d` the executor has no operation for, by its name.

@@ -63,6 +63,10 @@ pub struct Norm {
 }
 
 impl Norm {
+    /// The refusal of a block's output times one plus a weight a channel before its add (a block's `norm_out` of `NormKind::Identity` with a weight: a
+    /// layer scale): the CPU reference computes it, the executor's blocks add their outputs as they are or through a norm.
+    pub const SCALE_OUT_NOT_RUN: &'static str = "a block's output times one plus a scale a channel before its add, which the executor does not run yet";
+
     pub const fn rms(eps: f32) -> Norm {
         Norm { kind: NormKind::Rms, weight: NormWeight::Plain, eps, rounding: Rounding::F32 }
     }
@@ -956,10 +960,20 @@ pub struct Moe {
     /// The routed experts' sum and the shared expert's output averaged, (routed + shared) / 2, where they are otherwise added (Cohere2 MoE's
     /// `shared_expert_combination_strategy` "average"). Only with a shared expert.
     pub shared_average: bool,
+    /// The router and the routed experts are block `experts_from`'s, an earlier block of experts of the same router and experts (a bank several layers
+    /// read: Intern-S2-Mobius's `meta_mlp`, each read by every `num_blocks`-th layer). This block has no `router`, no `choice_bias` and no `experts_*`
+    /// roles; its shared expert and that expert's gate are its own, on its own input. None: the block's own.
+    pub experts_from: Option<usize>,
 }
 
-/// The derived form, with `shared_average` said only where it is set: the other blocks of experts' descriptions read as they did before the field (the
-/// digests of tests/fixtures/descriptions.json are of this text).
+impl Moe {
+    /// The refusal of a block of experts that reads another block's router and experts (`Moe::experts_from`): the CPU reference computes it, the
+    /// executor's blocks of experts each hold their own, with their shared expert.
+    pub const BANK_NOT_RUN: &'static str = "a router and experts that several layers read (a bank), which the executor does not run yet";
+}
+
+/// The derived form, with `shared_average` and `experts_from` said only where they are set: the other blocks of experts' descriptions read as they did
+/// before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Moe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Moe");
@@ -967,6 +981,9 @@ impl std::fmt::Debug for Moe {
         s.field("shared_gate", &self.shared_gate).field("latent", &self.latent);
         if self.shared_average {
             s.field("shared_average", &self.shared_average);
+        }
+        if let Some(j) = self.experts_from {
+            s.field("experts_from", &j);
         }
         s.finish()
     }
