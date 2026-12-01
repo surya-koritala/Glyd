@@ -154,6 +154,15 @@ fn label(b: &Block) -> (Class, String) {
             if a.sinks {
                 s += ", sinks";
             }
+            if let Some(r) = a.rel {
+                s += &format!(", relative logits of {} over {}", r.dim, r.extent);
+            }
+            if a.log_scale.is_some() {
+                s += ", log-scaled temperature";
+            }
+            if let Some(c) = a.conv {
+                s += &format!(", keys, values and output convolved ({} taps)", c.taps);
+            }
             s += &format!(
                 ", scale {:.4}, {}",
                 a.scale,
@@ -193,9 +202,17 @@ fn label(b: &Block) -> (Class, String) {
         Body::Mixer(Mixer::Mamba2(m)) => (Class::Mamba2, format!("Mamba-2: {} heads of {}, state {}, {} groups", m.heads, m.head_dim, m.state, m.groups)),
         // (the class is its nearest: a convolution over a state a channel, its sums fp32 and its output rounded once)
         Body::Mixer(Mixer::ShortConv(c)) => (Class::Mamba2, format!("short convolution: {} taps{}", c.taps, if c.bias { ", biases" } else { "" })),
-        Body::Ffn(Ffn::Mlp(m)) => {
-            (Class::Mlp, format!("MLP: {:?}{}{}", m.act, if m.gated { ", gated" } else { "" }, m.clamp.map_or(String::new(), |c| format!(", limit {c:?}"))))
-        }
+        Body::Ffn(Ffn::Mlp(m)) => (
+            Class::Mlp,
+            format!(
+                "MLP: {:?}{}{}{}{}",
+                m.act,
+                if m.gated { ", gated" } else { "" },
+                m.clamp.map_or(String::new(), |c| format!(", limit {c:?}")),
+                if m.out_scale { ", times its scalar" } else { "" },
+                m.conv.map_or(String::new(), |c| format!(", its output convolved ({} taps)", c.taps))
+            ),
+        ),
         Body::Ffn(Ffn::Moe(e)) => {
             let r = &e.router;
             let mut s = format!("MoE: {:?} router, top {} of {}", r.score, r.top_k, e.experts);
@@ -216,6 +233,12 @@ fn label(b: &Block) -> (Class, String) {
             }
             if let Some(j) = e.input_of {
                 s += &format!(", on B{j}'s normed input");
+            }
+            if e.sink > 0 {
+                s += &format!(", {} every token takes", e.sink);
+            }
+            if let Some(c) = e.conv {
+                s += &format!(", its output convolved ({} taps)", c.taps);
             }
             s += &format!(", {:?} experts", e.expert.act);
             (Class::Moe, s)
@@ -272,6 +295,8 @@ fn out_slot(op: &Op) -> Result<Slot> {
         Op::Linear { y, .. } | Op::F8Lin { y, .. } | Op::LinearAt { y, .. } => Ok(y),
         Op::Moe(m) => Ok(m.y),
         Op::Mla { .. } => Ok(Slot::O),
+        // (a body's output convolved in place, Inkling's, or times its learned scalar in place)
+        Op::ConvRes { x, .. } | Op::Blend { x, .. } => Ok(x),
         ref o => err(format!("kindcheck: where {o:?} writes a body's output is not known")),
     }
 }
@@ -728,7 +753,7 @@ fn pass(
         for (t, &k) in tok.iter().enumerate() {
             let mut row: Vec<f32> = m.embed_row(k as usize).into_iter().map(|v| v * e.scale).collect();
             if let Some(nm) = e.norm {
-                row = crate::runtime::reference::norm::norm(&nm, &row, None, None);
+                row = crate::runtime::reference::norm::norm(&nm, &row, m.p.opt("embed_norm"), None);
             }
             let x: Vec<f32> = (0..sw / d).flat_map(|_| row.iter().copied()).collect();
             let dp = depth.then(|| Depth { sources: Vec::new(), partial: Some(row.clone()) });
@@ -1164,7 +1189,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 45] = [
+    const ALL: [&str; 46] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1185,6 +1210,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "beam",
         "nanbeige",
         "dory",
+        "inkling",
         "mimo",
         "mimo-released",
         "minimax",

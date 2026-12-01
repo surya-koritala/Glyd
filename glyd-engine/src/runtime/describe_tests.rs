@@ -6146,7 +6146,7 @@ fn dory_reads_its_config_as_its_readers_agree() {
 /// with its residual. The first two layers' MLP is dense (24,576; Small 16,384) times its scalar; the others 256 experts of 3,072 (Small 2,048), 6 a token
 /// by sigmoid scores and the choice bias, beside 2 shared experts the router weighs among them, times 8 and the router's scalar; each feed-forward's
 /// output through a convolution too. The embedding normed by its weight, the head its own, the final state divided by 24 (Small 16). Every tensor of the
-/// checkpoint is read at its shape, each once, but the towers and the 8 draft layers, left by name; the first part the executor does not run is named.
+/// checkpoint is read at its shape, each once, but the towers and the 8 draft layers, left by name.
 #[test]
 fn inkling_describes_its_releases() {
     use super::kinds::{Act, Attn, Body, ConvRes, Ffn, Mixer, Mlp, Norm, RelPos, Rounding};

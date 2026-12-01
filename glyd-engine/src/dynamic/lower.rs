@@ -256,7 +256,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     if super::ngpt::is_normalized(d) {
         return super::ngpt::lower(d, eos, max_pos);
     }
-    super::split::runs_with(d, &[Residual::PARALLEL_NOT_RUN, crate::runtime::kinds::Attn::V_RES_NOT_RUN, crate::runtime::kinds::Looped::NOT_RUN])?;
+    super::split::runs_with(d, super::split::DENSE_RUNS)?;
     let m = &d.desc;
     let what = super::dense::FAMILY;
     if m.blocks.len() % 2 != 0 || m.blocks.is_empty() {
@@ -305,10 +305,22 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     }
     // (an embedding normed with no weight before the first block's norm, Muse Glimmer's: the first operation norms its rows in place, and the first layer's
     // own first operation is that block's norm)
-    let embed_norm = m.embed.norm.filter(|n| n.kind == NormKind::Rms && n.weight == NormWeight::None && m.embed.scale == 1.0).map(|n| n.eps);
+    // (or normed times a weight of the model's, Inkling's: its role `embed_norm`)
+    let embed_norm = m.embed.norm.filter(|n| n.kind == NormKind::Rms && matches!(n.weight, NormWeight::None | NormWeight::Plain) && m.embed.scale == 1.0);
     if m.embed.norm.is_some() != embed_norm.is_some() || m.embed.streams != 1 || m.embed.per_layer.is_some() {
-        return err(format!("{what}: an embedding of {:?}, where the executor's reads the rows as they are, times a scale, or normed with no weight", m.embed));
+        return err(format!(
+            "{what}: an embedding of {:?}, where the executor's reads the rows as they are, times a scale, or normed with no weight or times its own",
+            m.embed
+        ));
     }
+    let embed_weight = match embed_norm.map(|n| n.weight) {
+        Some(NormWeight::Plain) => match role(&d.extra, "embed_norm") {
+            Some(Source::Tensor(n)) => Some(n.clone()),
+            other => return err(format!("{what}: the embedding's norm's weight is {other:?}, where one tensor is (the model's role embed_norm)")),
+        },
+        _ => None,
+    };
+    let embed_norm = embed_norm.map(|n| n.eps);
     if m.head.collapse != Collapse::None {
         return err(format!("{what}: a head of {:?}, where the executor's is the product, then its scale and its cap", m.head));
     }
@@ -377,10 +389,14 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         }
     };
     // (an embedding normed with no weight: its norm's weight, a small tensor of ones the hidden width)
-    let embed_ones = embed_norm.map(|e| {
-        let at = name(&mut small, String::new());
-        forms.push((at, SmallForm::Ones(m.hidden)));
-        (at, e)
+    let embed_ones = embed_norm.map(|e| match &embed_weight {
+        // (its own weight, the small tensor as saved: Inkling's)
+        Some(w) => (name(&mut small, w.clone()), e),
+        None => {
+            let at = name(&mut small, String::new());
+            forms.push((at, SmallForm::Ones(m.hidden)));
+            (at, e)
+        }
     });
     // (a LayerNorm's bias where it has none: a small tensor of zeros the hidden width, made once)
     let zeros = layer_norm.then(|| {
@@ -645,10 +661,24 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                         "{what}: layer {l}'s value residual beside a gate of a value a head, where the executor's is a value a channel or none"
                     ))
                 }
+                // (relative logits, Inkling's: their product's rows after q, k, v and an own gate's, where the attention reads them)
+                (None, false) if a.rel.is_some() && !v_res => {
+                    let gate = if own_gate { vec![one(ar, "g")?] } else { Vec::new() };
+                    item([vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?], gate, vec![one(ar, "rel")?]].concat(), &shape)?
+                }
+                (None, _) if a.rel.is_some() => {
+                    return err(format!(
+                        "{what}: layer {l}'s relative logits beside a value residual or a gate of a value a head, which the executor does not lay out"
+                    ));
+                }
                 (None, false) if own_gate => item(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?, one(ar, "g")?], &shape)?,
                 (None, false) => item(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?], &shape)?,
                 (None, true) => padded(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?, one(ar, "g")?], &shape, 64)?,
             };
+            // (the relative logits' bank of biases by distance, a small tensor as saved)
+            if a.rel.is_some() {
+                attn = attn.with_rel_table(name(&mut small, one(ar, "rel_table")?)).map_err(|e| e.context(&format!("{what}: layer {l}")))?;
+            }
             // (a value residual's values: their own matrix, after the layer's two; their product's rows laid after the other product's)
             let values = match v_res {
                 true => {
@@ -723,7 +753,39 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 ]);
                 index_w = (ih, idim);
             }
+            // (the short convolutions with their residual, Inkling's: the keys' and the values' in place in the product's rows before the attention prepares
+            // them, one operation over their columns side by side, its taps the two tensors joined; the output's in O after its product. A state each, fp32)
+            let conv = match a.conv {
+                None => None,
+                Some(c) => {
+                    let (kw, vw) = (a.kv_heads * a.head_dim, a.kv_heads * a.v_head_dim);
+                    if c.taps == 0
+                        || c.taps > crate::kern::SHORT_CONV_TAPS
+                        || attn.shards != 1
+                        || attn.v_off != Some(attn.k_off + kw)
+                        || a.kv_from.is_some()
+                        || v_res
+                    {
+                        return err(format!(
+                            "{what}: layer {l}'s short convolutions of {} taps on keys and values at {} and {:?}: the kernel takes 1 to {} taps, on the keys' and \
+                             the values' own products side by side",
+                            c.taps,
+                            attn.k_off,
+                            attn.v_off,
+                            crate::kern::SHORT_CONV_TAPS
+                        ));
+                    }
+                    let kv = name(&mut small, format!("{}|{}", one(ar, "k_conv")?, one(ar, "v_conv")?));
+                    forms.push((kv, SmallForm::Joined));
+                    let o = name(&mut small, one(ar, "o_conv")?);
+                    states.extend([c.state(kw + vw) * 4, c.state(m.hidden) * 4]);
+                    let s0 = states.len() - 2;
+                    ops.push(Op::ConvRes { x: Slot::Proj, row: stride, at: attn.k_off, d: kw + vw, w: kv, state: s0, taps: c.taps });
+                    Some(Op::ConvRes { x: Slot::O, row: m.hidden, at: 0, d: m.hidden, w: o, state: s0 + 1, taps: c.taps })
+                }
+            };
             ops.extend([Op::Attn(attn), Op::Linear { w: w + 1, x: Slot::Att, y: Slot::O, name: "attention: o product" }]);
+            ops.extend(conv);
             (ops, stride, a.heads * a.head_dim, a.heads * a.v_head_dim)
         } else {
             let Body::Mixer(Mixer::ShortConv(c)) = &ab.body else { unreachable!() };
@@ -764,17 +826,57 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             // `experts::Held::stored`, each matrix the bf16 it stands for)
             0
         } else {
-            // (the first product: the gate's rows then the up's, or the up's alone where there is no gate)
-            let first = if ungated { item(vec![one(fr, "up")?], &shape)? } else { item(vec![one(fr, "gate")?, one(fr, "up")?], &shape)? };
+            // (the first product: the gate's rows then the up's, or the up's alone where there is no gate; one matrix of both, its rows as they are or
+            // stored interleaved, Inkling's: `weights::halves_member`)
+            let first = match role(fr, "gate_up") {
+                _ if ungated => item(vec![one(fr, "up")?], &shape)?,
+                Some(Source::Tensor(n)) => item(vec![n.clone()], &shape)?,
+                Some(Source::Deinterleaved(n)) => {
+                    let it = item(vec![n.clone()], &shape)?;
+                    crate::weights::Item { members: vec![crate::weights::halves_member(n)], ..it }
+                }
+                Some(other) => return err(format!("{what}: layer {l}'s MLP's gate and up are {other:?}, where one tensor is")),
+                None => item(vec![one(fr, "gate")?, one(fr, "up")?], &shape)?,
+            };
             let inter = if ungated { first.rows } else { first.rows / 2 };
             gu_w = gu_w.max(first.rows);
             mats.push(first);
             mats.push(item(vec![one(fr, "down")?], &shape)?);
             inter
         };
-        // (the feed-forward's operations, its output into `y`: H through the MLP's two products, or through the layer's experts)
+        // (after the feed-forward, Inkling's: a dense MLP's output times its learned scalar (`Op::Blend` of the scalar and 0, fp32, `SmallForm::Scalar`),
+        // then the short convolution with its residual on the block's output, a state of its own)
+        let (out_scale, out_conv) = match &fb.body {
+            Body::Ffn(Ffn::Mlp(mlp)) => (mlp.out_scale, mlp.conv),
+            Body::Ffn(Ffn::Moe(moe)) => (false, moe.conv),
+            _ => (false, None),
+        };
+        let out_scale = match out_scale {
+            true => {
+                let at = name(&mut small, one(fr, "out_scale")?);
+                forms.push((at, SmallForm::Scalar(m.hidden)));
+                Some(at)
+            }
+            false => None,
+        };
+        let out_conv = match out_conv {
+            None => None,
+            Some(c) if c.taps == 0 || c.taps > crate::kern::SHORT_CONV_TAPS => {
+                return err(format!(
+                    "{what}: layer {l}'s feed-forward's short convolution has {} taps, where the kernel takes 1 to {}",
+                    c.taps,
+                    crate::kern::SHORT_CONV_TAPS
+                ));
+            }
+            Some(c) => {
+                let w = name(&mut small, one(fr, "out_conv")?);
+                states.push(c.state(m.hidden) * 4);
+                Some((w, states.len() - 1, c.taps))
+            }
+        };
+        // (the feed-forward's operations, its output into `y`: H through the MLP's two products, or through the layer's experts; then what follows it)
         let mut feed = |y: Slot| -> Vec<Op> {
-            if experts {
+            let mut ops = if experts {
                 n_moe += 1;
                 vec![Op::Moe(MoeOp { y, ..MoeOp::of(n_moe - 1) })]
             } else if let Some(numbers) = xielu {
@@ -792,7 +894,14 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 ]
             } else {
                 vec![Op::GateUpSilu { w: mlp_w, inter }, Op::Linear { w: mlp_w + 1, x: Slot::M, y, name: "MLP: down product" }]
+            };
+            if let Some(factors) = out_scale {
+                ops.push(Op::Blend { x: y, y, factors, width: m.hidden });
             }
+            if let Some((w, state, taps)) = out_conv {
+                ops.push(Op::ConvRes { x: y, row: m.hidden, at: 0, d: m.hidden, w, state, taps });
+            }
+            ops
         };
         let mut layer = Vec::with_capacity(10);
         if let (true, Some(zero)) = (parallel, zeros) {
@@ -4397,6 +4506,60 @@ mod tests {
         }
         let twice = rounds(&deepseek_v4(&kinds, vec![1], 1 << 20, &st, &vo).unwrap());
         assert!(twice.len() == 4 * 43 + 1 && twice.iter().all(|&r| r == Rounding::Twice));
+    }
+
+    /// Inkling's layers lower by the dense lowering (its small model's config, tests/fixtures/inkling_tiny_manifest.json): the embedding normed by its own
+    /// weight in place, then each layer's attention: q, k, v and the relative logits' product one matrix, the keys' and values' short convolution in place in
+    /// its rows (their two tensors' taps joined, a state), the attention reading the relative bank and the temperature on the full layers, its output's
+    /// convolution in O after the product (a state); the feed-forward: the first layer's MLP of its gate and up stored interleaved (read put back, `[~]`), its
+    /// output times its learned scalar (`Op::Blend` of a scalar and 0), the others' experts into D; each feed-forward's output's convolution (a state).
+    #[test]
+    fn inklings_layers_lower() {
+        use super::super::attn::RelAt;
+        let m: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/inkling_tiny_manifest.json")).unwrap();
+        let c: serde_json::Value = serde_json::from_str(m["config"].as_str().unwrap()).unwrap();
+        let k = crate::runtime::describe::describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+        let d = dense(&k, Vec::new(), 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(format!("{d:?}"), format!("{:?}", super::super::split::lowered_described(&k, 4, 4096).unwrap()), "the planner's lowering is the dense one");
+        let Op::RmsNorm { x: Slot::X, w, y: Slot::X, weight: NormW::Plain, .. } = d.first else { panic!("{:?}", d.first) };
+        assert_eq!(d.small[w], "model.llm.embed_norm.weight");
+        // (a state a convolution: the keys' and values' channels, the output's and the feed-forward's 256, each its last 3 inputs, fp32)
+        let kv = |l: usize| if l % 2 == 0 { 256 } else { 128 };
+        let want: Vec<usize> = (0..4).flat_map(|l| [kv(l) * 3 * 4, 256 * 3 * 4, 256 * 3 * 4]).collect();
+        assert_eq!(d.states, want);
+        for (l, ops) in d.layers.iter().enumerate() {
+            let s0 = 3 * l;
+            let (stride, k_off) = if l % 2 == 0 { (576, 256) } else { (448, 256) };
+            let mixer = if l == 0 { &ops[1..6] } else { &ops[1..6] };
+            let [Op::Linear { w: qkv, x: Slot::H, y: Slot::Proj, .. }, Op::ConvRes { x: Slot::Proj, row, at, d: ch, w: kvw, state, taps: 4 }, Op::Attn(a), Op::Linear { x: Slot::Att, y: Slot::O, .. }, Op::ConvRes { x: Slot::O, row: 256, at: 0, d: 256, w: ow, state: so, taps: 4 }] =
+                mixer
+            else {
+                panic!("layer {l}: {ops:?}")
+            };
+            assert_eq!((*row, *at, *ch, *state, *so), (stride, k_off, kv(l), s0, s0 + 1), "layer {l}");
+            assert_eq!(d.mats[*qkv].rows, stride, "layer {l}");
+            assert!(d.mats[*qkv].members[3].ends_with(&format!("layers.{l}.attn.wr_du.weight")), "{:?}", d.mats[*qkv].members);
+            assert_eq!(d.small[*kvw], format!("model.llm.layers.{l}.attn.k_sconv.weight|model.llm.layers.{l}.attn.v_sconv.weight"));
+            assert!(d.forms.contains(&(*kvw, super::super::SmallForm::Joined)) && d.small[*ow].ends_with("attn_sconv.weight"));
+            assert!(super::super::read_at_least(&d).contains(&(*kvw, kv(l) * 4)));
+            let ext = if l % 2 == 0 { 16 } else { 32 };
+            let rel = a.rel.unwrap_or_else(|| panic!("layer {l}: no relative logits"));
+            assert_eq!((rel.off, rel.dim, rel.extent, a.window), (stride - 64, 16, ext, if l % 2 == 0 { 16 } else { 0 }), "layer {l}");
+            assert_eq!((rel, a.log_scale), (RelAt { table: rel.table, ..rel }, (l % 2 == 1).then_some((0.5, 8.0))), "layer {l}");
+            assert!(d.small[rel.table].ends_with(&format!("layers.{l}.attn.rel_logits_proj.proj")) && a.warp_only());
+            let feed = &ops[7..];
+            let conv = match (l, feed) {
+                (0, [Op::GateUpSilu { w: gu, inter: 512 }, Op::Linear { y: Slot::D, .. }, Op::Blend { x: Slot::D, y: Slot::D, factors, width: 256 }, conv]) => {
+                    assert_eq!(d.mats[*gu].members, ["model.llm.layers.0.mlp.w13_dn.weight[~]"]);
+                    assert!(d.forms.contains(&(*factors, super::super::SmallForm::Scalar(256))) && d.small[*factors].ends_with("mlp.global_scale"));
+                    conv
+                }
+                (_, [Op::Moe(MoeOp { y: Slot::D, .. }), conv]) => conv,
+                _ => panic!("layer {l}: {feed:?}"),
+            };
+            assert!(matches!(conv, Op::ConvRes { x: Slot::D, row: 256, at: 0, d: 256, state, taps: 4, .. } if *state == s0 + 2), "layer {l}: {conv:?}");
+        }
+        assert_eq!((d.final_norm.map(|f| f.1), d.logit_mult, d.vocab), (Some(Slot::D), 0.25, 4096));
     }
 
     /// LFM's layers lower by the dense lowering, which the planner's lowering sends them to: a conv layer's input product, `Op::ShortConv` and output product

@@ -565,6 +565,7 @@ pub const LAYERS: &[&str] = &[
     "beam",
     "nanbeige",
     "dory",
+    "inkling_mm_model",
 ];
 
 /// The description of the model whose `config.json` is `cfg`.

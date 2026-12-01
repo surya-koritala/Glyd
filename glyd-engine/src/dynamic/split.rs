@@ -1203,6 +1203,22 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     None
 }
 
+/// The parts the dense lowering runs and no other does (`lower::dense`): a parallel block, a value residual, looped depth, and Inkling's (relative logits,
+/// the log-scaled temperature, short convolutions with their residual, an MLP's and a router's learned scalars, experts every token takes, a gate and up
+/// of rows interleaved). `not_run` refuses them for the other lowerings.
+pub const DENSE_RUNS: &[&str] = &[
+    crate::runtime::kinds::Residual::PARALLEL_NOT_RUN,
+    crate::runtime::kinds::Attn::V_RES_NOT_RUN,
+    crate::runtime::kinds::Looped::NOT_RUN,
+    crate::runtime::kinds::Attn::REL_NOT_RUN,
+    crate::runtime::kinds::Attn::LOG_SCALE_NOT_RUN,
+    crate::runtime::kinds::ConvRes::NOT_RUN,
+    crate::runtime::kinds::Mlp::OUT_SCALE_NOT_RUN,
+    crate::runtime::kinds::Moe::SINK_NOT_RUN,
+    crate::runtime::kinds::Router::LEARNED_SCALE_NOT_RUN,
+    DEINTERLEAVED_NOT_RUN,
+];
+
 /// The refusal of a matrix whose rows the checkpoint stores as two halves interleaved (`describe::Source::Deinterleaved`, Inkling's gate and up) by a
 /// lowering whose loader does not read one so.
 pub const DEINTERLEAVED_NOT_RUN: &str = "a gate and up matrix whose rows are stored interleaved, which the executor's loaders do not read yet";

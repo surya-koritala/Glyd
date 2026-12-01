@@ -276,16 +276,16 @@
     "tensors": 878,
     "kinds": "d74b508e079b6796",
     "weights": "903792eb3e33e280",
-    "plan": "d0d8758f95e03519",
-    "family": "refused: m is a InklingForConditionalGeneration model whose layers hold an attention's relative-position logits (a bias by distance a token's own product mixes from a learned bank), which the executor does not run yet"
+    "plan": "5effa78e70a0567f",
+    "family": "Layers"
   },
   "headers/Inkling.json": {
     "blocks": 132,
     "tensors": 1382,
     "kinds": "0dae072155f1f8b5",
     "weights": "da10bb4146edfe86",
-    "plan": "18a83405b25c5691",
-    "family": "refused: m is a InklingForConditionalGeneration model whose layers hold an attention's relative-position logits (a bias by distance a token's own product mixes from a learned bank), which the executor does not run yet"
+    "plan": "8b1bb2608642dea1",
+    "family": "Layers"
   },
   "headers/Intern-S2-Mobius.json": {
     "blocks": 80,

@@ -307,6 +307,9 @@ fn route_own(m: &Moe, p: &Params, x: &[f32], token: u32, take: Option<&[usize]>)
         let sum: f32 = c.w.iter().chain(&sink).sum();
         c.ids.extend(m.experts..m.experts + m.sink);
         c.w.extend(sink);
+        // (the router's own choice holds them too, ranked past every routed expert: an engine's choice that names them is the same choice there)
+        c.own.extend(m.experts..m.experts + m.sink);
+        c.rank.extend(std::iter::repeat_n(f32::INFINITY, m.sink));
         c.w.iter_mut().for_each(|w| *w = if r.renorm { *w / (sum + 1e-20) } else { *w } * r.scale);
         return Ok(c);
     }
