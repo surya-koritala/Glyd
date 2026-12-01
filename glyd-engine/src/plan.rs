@@ -680,6 +680,20 @@ impl Shape {
         }
         sh.expert_width = expert_width as usize;
         sh.mtp = s.mtp_layers() > 0;
+        // (looped depth, where the config's description has it (`kinds::Looped`; asked of a config with a key that says a loop): the run's layers hold
+        // keys and values a pass, so a token's are the layers' once and the run's again for each later pass; the weights are the layers' once. The
+        // parameters a step reads are left a model with no loop's: its speed here is the estimate of one pass)
+        if c.text.keys().any(|k| k.contains("loop")) {
+            let looped = crate::runtime::describe::describe_config(c).ok().and_then(|d| d.looped.map(|l| (l, d.desc.blocks.len())));
+            if let Some((l, blocks)) = looped.filter(|(l, blocks)| l.held_by(*blocks).is_ok()) {
+                let more = (l.passes - 1) as f64 * (l.blocks.1 - l.blocks.0) as f64 / blocks as f64;
+                for kv in [&mut sh.kv_full, &mut sh.kv_sliding, &mut sh.kv12_full, &mut sh.kv12_sliding] {
+                    *kv *= 1.0 + more;
+                }
+                let again: Vec<_> = sh.kv12_rings.iter().cycle().take((sh.kv12_rings.len() as f64 * more).round() as usize).cloned().collect();
+                sh.kv12_rings.extend(again);
+            }
+        }
         Ok(sh)
     }
 
