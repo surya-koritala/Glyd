@@ -350,12 +350,33 @@ pub fn step(m: &Mla, p: &Params, c: &mut LatentCache, h: &[f32], pos: u32) -> Re
 pub fn step_with(m: &Mla, p: &Params, c: &mut LatentCache, shared: Option<&LatentCache>, h: &[f32], pos: u32) -> Result<Vec<f32>> {
     let (nh, kr, nope, rd, vd) = (m.heads, m.kv_lora, m.nope, m.rope_dim, m.v_dim);
     let qw = nope + rd;
+    // (a gate whose rows are in the queries' product, `GateFrom::InQuery`: per head its queries' rows then its gate's, cut apart here)
+    let in_query = m.gate.is_some_and(|g| g.from == crate::runtime::kinds::GateFrom::InQuery);
+    if (m.q_raw || in_query) && m.q_lora.is_none() {
+        return err("MLA: a product of the raw query latent, or a gate in the queries' product of it, and this layer's queries have no latent");
+    }
     let (q, qr) = match m.q_lora {
         Some(_) => {
-            let qr = norm(&m.q_norm, &p.prod("q_a", h)?, p.opt("q_a_norm"), None);
-            (p.prod("q_b", &qr)?, Some(qr))
+            let raw = p.prod("q_a", h)?;
+            let qr = norm(&m.q_norm, &raw, p.opt("q_a_norm"), None);
+            // (the normed latent and the raw one side by side where the kind says so, `Mla::q_raw`)
+            let q = if m.q_raw { p.prod("q_b", &[&qr[..], &raw[..]].concat())? } else { p.prod("q_b", &qr)? };
+            (q, Some(qr))
         }
         None => (p.prod("q", h)?, None),
+    };
+    let (q, in_gate) = if in_query {
+        if q.len() != nh * (qw + vd) {
+            return err(format!("MLA: {} values of the queries and their gate for {nh} x ({qw} + {vd})", q.len()));
+        }
+        let (mut qs, mut gs) = (Vec::with_capacity(nh * qw), Vec::with_capacity(nh * vd));
+        for head in q.chunks(qw + vd) {
+            qs.extend_from_slice(&head[..qw]);
+            gs.extend_from_slice(&head[qw..]);
+        }
+        (qs, Some(gs))
+    } else {
+        (q, None)
     };
     if q.len() != nh * qw {
         return err(format!("MLA: {} query values for {nh} x {qw}", q.len()));
@@ -441,6 +462,8 @@ pub fn step_with(m: &Mla, p: &Params, c: &mut LatentCache, shared: Option<&Laten
     // (the gate's product: a value a channel of each head's output, or one a head, `GateFrom::Head`)
     let per_head = m.gate.is_some_and(|g| g.from == crate::runtime::kinds::GateFrom::Head);
     let gate = match (m.gate, &qr) {
+        // (in the queries' product, cut from it above: `GateFrom::InQuery`)
+        (Some(_), _) if in_gate.is_some() => in_gate,
         // (of the normed query latent, a value a channel of the heads' outputs: `GateFrom::Latent`)
         (Some(g), Some(qr)) if g.from == crate::runtime::kinds::GateFrom::Latent => Some(p.prod("g", qr)?),
         (Some(g), None) if g.from == crate::runtime::kinds::GateFrom::Latent => {
@@ -605,6 +628,7 @@ mod tests {
             pos_scale: false,
             kv_from: None,
             rope_learned: false,
+            q_raw: false,
         };
         let mut p = Params::new();
         for (role, shape, lo, hi) in [
@@ -922,6 +946,7 @@ mod tests {
             pos_scale: false,
             kv_from: None,
             rope_learned: false,
+            q_raw: false,
         };
         let mut p = Params::new();
         for (role, shape) in [("q", [nh * (nope + rd), D]), ("kv_a", [kr + rd, D]), ("kv_b", [nh * (nope + vd), kr]), ("o", [D, nh * vd]), ("g", [nh, D])] {
@@ -984,6 +1009,7 @@ mod tests {
             pos_scale: false,
             kv_from: None,
             rope_learned: false,
+            q_raw: false,
         };
         let mut p = Params::new();
         for (role, shape) in [("q_a", [ql, D]), ("q_b", [nh * nope, ql]), ("kv_a", [kr, D]), ("kv_b", [nh * (nope + vd), kr]), ("g", [nh * vd, ql])] {
@@ -994,6 +1020,58 @@ mod tests {
         let w = nh * vd;
         p.put("o", &[w, w], (0..w * w).map(|i| (i / w == i % w) as u32 as f32).collect());
         (m, p)
+    }
+
+    /// The queries and the gate in one product of the normed and the raw query latents (`GateFrom::InQuery` with `Mla::q_raw`, A.X-K2's fused
+    /// `q_gate_proj`): per head the head's query rows then its gate rows, each row's first columns the normed latent's and its last the raw one's. With
+    /// the raw columns zero it is, to the bit, the layer whose queries are `q_b` of the normed latent and whose gate is `g` of it (`GateFrom::Latent`);
+    /// with the normed columns zero, that layer with no norm of the latent; with both, another answer than either. The rows are cut a head at a time: the
+    /// same rows laid queries first, then gates, are refused by nothing and give another answer. Without a query latent both are refused; said in a
+    /// description's text only where set.
+    #[test]
+    fn the_queries_and_the_gate_in_one_product_of_the_normed_and_raw_latents() {
+        use crate::runtime::kinds::{GateFrom, OutGate};
+        let (latent, p) = latent_gated("mla.fused");
+        let (nh, qw, vd, ql) = (latent.heads, latent.nope, latent.v_dim, latent.q_lora.unwrap());
+        let fused = Mla { gate: latent.gate.map(|g| OutGate { from: GateFrom::InQuery, ..g }), q_raw: true, ..latent.clone() };
+        let (qb, g) = (p.vec("q_b").unwrap().to_vec(), p.vec("g").unwrap().to_vec());
+        // (the fused matrix [nh (qw + vd), 2 ql]: head h's query rows then its gate rows; `normed` and `raw`: the factor of each half of the columns)
+        let stack = |normed: f32, raw: f32, by_head: bool| -> Params {
+            let row = |src: &[f32], r: usize| -> Vec<f32> {
+                let v = &src[r * ql..][..ql];
+                v.iter().map(|x| x * normed).chain(v.iter().map(|x| x * raw)).collect()
+            };
+            let mut w = Vec::with_capacity(nh * (qw + vd) * 2 * ql);
+            if by_head {
+                for h in 0..nh {
+                    (0..qw).for_each(|r| w.extend(row(&qb, h * qw + r)));
+                    (0..vd).for_each(|r| w.extend(row(&g, h * vd + r)));
+                }
+            } else {
+                (0..nh * qw).for_each(|r| w.extend(row(&qb, r)));
+                (0..nh * vd).for_each(|r| w.extend(row(&g, r)));
+            }
+            let mut q = p.clone();
+            q.t.remove("g");
+            q.put("q_b", &[nh * (qw + vd), 2 * ql], w);
+            q
+        };
+        let of_normed = steps(&latent, &p, 6);
+        assert_eq!(steps(&fused, &stack(1.0, 0.0, true), 6), of_normed, "the raw columns zero: the normed latent's queries and gate");
+        let unnormed = Mla { q_norm: Norm::identity(), ..latent.clone() };
+        let of_raw = steps(&unnormed, &p, 6);
+        assert_eq!(steps(&fused, &stack(0.0, 1.0, true), 6), of_raw, "the normed columns zero: the raw latent's");
+        let both = steps(&fused, &stack(1.0, 1.0, true), 6);
+        assert!(rel(&both[5], &of_normed[5]) > 1e-3 && rel(&both[5], &of_raw[5]) > 1e-3, "both halves are read");
+        assert!(rel(&steps(&fused, &stack(1.0, 0.0, false), 6)[5], &of_normed[5]) > 1e-3, "the rows are a head's queries, then its gate");
+        // (the widths are held: a product of the normed latent alone under `q_raw`, the gate's rows missing, a layer with no latent)
+        let mut c = LatentCache::default();
+        let h = &inputs(1)[0];
+        assert!(step(&fused, &p, &mut c, h, 0).is_err(), "q_b of the normed latent alone");
+        assert!(step(&Mla { q_raw: false, ..fused.clone() }, &p, &mut LatentCache::default(), h, 0).is_err(), "no gate rows in q_b");
+        let (direct, pd) = direct(false);
+        assert!(step(&Mla { q_raw: true, ..direct }, &pd, &mut LatentCache::default(), h, 0).is_err(), "no latent to read raw");
+        assert!(!format!("{latent:?}").contains("q_raw") && format!("{fused:?}").ends_with("indexer: None, q_raw: true }"));
     }
 
     fn steps(m: &Mla, p: &Params, n: usize) -> Vec<Vec<f32>> {
@@ -1372,6 +1450,7 @@ mod tests {
             pos_scale: false,
             kv_from: None,
             rope_learned: false,
+            q_raw: false,
             head_mix: 0,
             sinks: false,
             window: None,

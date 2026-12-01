@@ -235,6 +235,7 @@ fn residual_label(b: Option<&Block>) -> String {
     let rule = match &b.residual {
         Residual::Add => "add".to_string(),
         Residual::AddScaled(s) => format!("add times {s}"),
+        Residual::Mixed { keep, add } => format!("{keep} times the residual plus {add} times the output"),
         Residual::AddThenScale => "add, then the layer's scalar".into(),
         Residual::Gated(_) => "gated".into(),
         Residual::Streams(s) if s.apart.is_some() => format!("{} streams that do not mix", s.streams),
@@ -1110,7 +1111,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 39] = [
+    const ALL: [&str; 41] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1128,6 +1129,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "kolibri",
         "apertus",
         "ricursive",
+        "beam",
         "mimo",
         "mimo-released",
         "minimax",
@@ -1144,6 +1146,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "ling-released",
         "mistral",
         "mistral-released",
+        "axk2",
         "hunyuan",
         "deepseek-v4",
         "deepseek-v41",
@@ -1225,6 +1228,74 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A layer's residual operations before its first body make that body's input from the residual as it stands, the model's first layer's too: kindcheck
+    /// gives a layer a residual of its own and runs those operations alone (`pass`), so an input the description's first operation made of the embedding
+    /// would be judged stale. A.X-K2's small model, whose every layer's first norm is gated: each layer's first run stepped on the host as the kernels
+    /// do it (the RMS norm, the normed value rounded before its weight; the gate's low rank [rank, hidden] rounded, its SiLU rounded, its values [hidden,
+    /// rank] rounded, the sigmoid fp32, one rounding), from a residual drawn anew with H holding another row's, against the reference's input of the block.
+    /// The first layer's norm was the description's first operation once, and its gate alone the layer's run: a GPU's kindcheck then gated the embedding's
+    /// input twice and compared it with another residual's (1.2 apart).
+    #[test]
+    fn a_layers_first_run_makes_its_input_from_the_residual() {
+        use super::super::NormW;
+        let dir = std::env::temp_dir().join(format!("glyd-kindcheck-first-run-{}", std::process::id()));
+        crate::logits::axk2_random(&dir).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap();
+        let d = super::super::lower::latent_moe(&kinds, vec![2], 64, &super::super::Stage::whole(4)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+        let src = described_source(&ck, &kinds);
+        let m = RefModel::load(&kinds, &src).unwrap();
+        let small = |k: usize| src(&d.small[k]).unwrap_or_else(|| panic!("small tensor {k}: {}", d.small[k]));
+        let h = d.hidden;
+        let sig = |x: f32| 1.0 / (1.0 + (-x).exp());
+        let step = |slots: &mut Vec<Vec<f32>>, op: &Op| match *op {
+            Op::Nop => {}
+            Op::Add { x } => {
+                let sum: Vec<f32> = slots[Slot::X as usize].iter().zip(&slots[x as usize]).map(|(a, b)| bf16(a + b)).collect();
+                slots[Slot::X as usize] = sum;
+            }
+            Op::RmsNorm { x, w, y, weight: NormW::Rounded, eps } => {
+                let (v, (shape, w)) = (slots[x as usize].clone(), small(w));
+                assert_eq!(shape, [h]);
+                let r = 1.0 / (v.iter().map(|a| a * a).sum::<f32>() / h as f32 + eps).sqrt();
+                slots[y as usize] = v.iter().zip(&w).map(|(a, w)| bf16(w * bf16(a * r))).collect();
+            }
+            Op::NormGate { x, down, up, rank } => {
+                let ((ds, dn), (us, upm)) = (small(down), small(up));
+                assert_eq!((ds, us), (vec![rank, h], vec![h, rank]), "the low rank's product first, [rank, hidden], then the gate's, [hidden, rank]");
+                let v = slots[x as usize].clone();
+                let t: Vec<f32> = dn.chunks(h).map(|row| bf16(row.iter().zip(&v).map(|(a, b)| a * b).sum())).map(|a| bf16(a * sig(a))).collect();
+                let u: Vec<f32> = upm.chunks(rank).map(|row| bf16(row.iter().zip(&t).map(|(a, b)| a * b).sum())).collect();
+                slots[x as usize] = v.iter().zip(&u).map(|(a, g)| bf16(a * sig(*g))).collect();
+            }
+            ref o => panic!("a residual operation this reading does not run: {o:?}"),
+        };
+        let mut rng = Rng(0x2026_1130_0000_0a11);
+        let mut slots: Vec<Vec<f32>> = vec![Vec::new(); 64];
+        // (the embedding's pass first, as kindcheck runs it: the description's first operation on one residual, which leaves what it leaves in H)
+        slots[Slot::X as usize] = rng.v(h);
+        slots[Slot::H as usize] = rng.v(h);
+        step(&mut slots, &d.first);
+        for (l, ops) in d.layers.iter().enumerate() {
+            let (run, r) = runs(ops).into_iter().next().unwrap();
+            assert_eq!(run, Run::Residual, "layer {l}: its first run is the residual's");
+            assert!(ops[r.clone()].iter().any(|o| matches!(o, Op::RmsNorm { x: Slot::X, y: Slot::H, .. })), "layer {l}: the run norms the residual into H");
+            // (a residual of the layer's own, the block before's output nothing, H as the pass before left it)
+            let x = rng.v(h);
+            (slots[Slot::X as usize], slots[Slot::D as usize]) = (x.clone(), vec![0.0; h]);
+            ops[r].iter().for_each(|op| step(&mut slots, op));
+            let blk = &m.layers[2 * l];
+            let want = blk.norm_in(&blk.pre(&x).unwrap().0);
+            let got = rel(&slots[Slot::H as usize], &want);
+            assert!(got < 2e-2, "layer {l}: its body's input {got:.2e} from the reference's");
+            // (and the gate is in it: the norm alone is another input)
+            let plain = crate::runtime::reference::norm::norm(&blk.block.norm_in, &x, blk.p.opt("norm_in"), None);
+            assert!(rel(&plain, &want) > 0.1, "layer {l}: the gate moves the input");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// Muse Glimmer's residual, run by a plain reading of its lowering's residual operations on the host (the first operation, `Op::RmsNorm`, `Op::NormAdd`,
     /// and the head's add and final norm, each in f32), is its description's residual rule on the CPU reference, given the same body outputs at random:

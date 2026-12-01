@@ -434,6 +434,8 @@ pub(super) fn row_wise(op: &Op) -> bool {
             | Op::EmbedKeep { .. }
             | Op::Rows { .. }
             | Op::Blend { .. }
+            // (a gated norm's gate of each row's own normed values)
+            | Op::NormGate { .. }
             | Op::Nop
     )
 }

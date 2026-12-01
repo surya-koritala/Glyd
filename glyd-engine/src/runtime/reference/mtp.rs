@@ -367,6 +367,7 @@ mod tests {
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
             v_res: false,
         };
         let block = Block {

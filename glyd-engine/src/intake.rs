@@ -361,7 +361,8 @@ mod tests {
 
     /// A release the engine runs describes, and its checkpoint is read whole: nothing to do. Cosmos3-Edge's is the tensors of the shards its root index
     /// names in its folders, the text model's, its vision encoder's and its generator's, the two left by name. Kolibri-1's is its FP8 matrices with
-    /// their block scales. Ripple's is every tensor of it, a value residual's number a layer among them.
+    /// their block scales; A.X-K2's too, with its gated norms' two products beside each norm. Ripple's is every tensor of it, a value residual's number a
+    /// layer among them.
     #[test]
     fn a_supported_release_is_read_whole() {
         for name in [
@@ -373,6 +374,8 @@ mod tests {
             "North-Micro-Vision-Instruct.json",
             "Kolibri-1.json",
             "Ripple-65B-Preview.json",
+            "A.X-K2.json",
+            "Beam-1.0-501B-A23B.json",
         ] {
             let (config, table) = record(name);
             let r = inspect(&config, &table).unwrap();

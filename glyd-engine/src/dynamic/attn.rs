@@ -187,6 +187,13 @@ pub struct AttnOp {
     /// The values' factor (`kinds::Attn::v_scale`; 1: none): the preparation multiplies each value by it as it writes the cache, in fp32, rounded once to the
     /// bf16 the cache holds, where the CPU reference multiplies. Every path reads the cache, so every path takes it.
     pub v_scale: f32,
+    /// The queries' scale by position (`kinds::Attn::q_pos_scale`: base and power; None: none): the preparation multiplies each query value by (1 + (pos +
+    /// 1) / base)^power after its norm and rotary, in fp32, rounded as the prepared queries are (kernels/attn.cu `attn_prep`). Every path reads the
+    /// prepared queries, so every path takes it.
+    pub q_pos_scale: Option<(f32, f32)>,
+    /// The output gate's bias a head (`kinds::GateFrom::OwnBias`): the small tensor, bf16 [nq], whose value a query head is added to each of the head's
+    /// gate values, the sum rounded to bf16, before the sigmoid (kernels/attn.cu `at_gated`). Set by `with_gate_bias`; None: no bias.
+    pub gate_bias: Option<usize>,
     /// The projection's rows are stored in this many shards, `stride` / `shards` apart, each its query heads, then its key heads, then its value heads (a fused
     /// q-k-v matrix as MiMo stores it, `sharded`): `k_off` and `v_off` are then into a shard. 1: every query head, then every key head, then every value head.
     pub shards: usize,
@@ -206,6 +213,9 @@ impl AttnOp {
         let (d, dv, nq, nk) = (a.head_dim, a.v_head_dim, a.heads, a.kv_heads);
         if !a.v_scale.is_finite() || a.v_scale == 0.0 {
             return err(format!("attention whose values are scaled by {}: not a factor", a.v_scale));
+        }
+        if a.q_pos_scale.is_some_and(|(base, power)| !base.is_finite() || base <= 0.0 || !power.is_finite() || power == 0.0) {
+            return err(format!("attention whose queries are scaled by their position with {:?}: a base above 0 and a power that is not", a.q_pos_scale));
         }
         if ![64, 128, 192, 256, 512].contains(&d) || dv == 0 || dv > d {
             return err(format!("attention heads of {d} (values {dv}): the kernels take 64, 128, 192, 256 or 512, the values as wide or narrower"));
@@ -238,7 +248,7 @@ impl AttnOp {
         };
         let stride = after
             + match a.gate.map(|g| g.from) {
-                Some(kinds::GateFrom::Own) => nq * d,
+                Some(kinds::GateFrom::Own | kinds::GateFrom::OwnBias) => nq * d,
                 Some(kinds::GateFrom::Head) => nq,
                 _ => 0,
             };
@@ -303,6 +313,9 @@ impl AttnOp {
             picked: false,
             sinks: None,
             v_scale: a.v_scale,
+            q_pos_scale: a.q_pos_scale,
+            // (a gate with a bias a head: unnamed until the lowering names its small tensor, `with_gate_bias`; an operation left so is refused where it runs)
+            gate_bias: a.gate.is_some_and(|g| g.from == kinds::GateFrom::OwnBias).then_some(usize::MAX),
             shards: 1,
             kept: None,
         })
@@ -375,6 +388,16 @@ impl AttnOp {
     }
 
     /// `of` for a kind with sinks, the small tensor `sinks` holding them [heads].
+    /// `self`, its gate's bias a head the small tensor `bias` (`kinds::GateFrom::OwnBias`, Beam's: bf16 [nq]); refused on an attention with no gate
+    /// of a value a channel of its own product.
+    pub fn with_gate_bias(mut self, bias: usize) -> Result<AttnOp> {
+        if !self.gate.is_some_and(|g| !g.head && g.step == self.d) {
+            return err("a gate's bias a head named for an attention with no gate of its own product, a value a channel");
+        }
+        self.gate_bias = Some(bias);
+        Ok(self)
+    }
+
     pub fn of_sinks(a: &kinds::Attn, src: Slot, ring: usize, table: Option<usize>, qk: Option<(usize, usize)>, sinks: usize) -> Result<AttnOp> {
         if !a.sinks {
             return err("sinks named for an attention that has none");
@@ -453,6 +476,8 @@ impl AttnOp {
             sl2: sl2(self.scale),
             softcap: self.softcap,
             v_scale: self.v_scale,
+            pos_pow: self.q_pos_scale.map_or(0.0, |x| x.1),
+            pos_base: self.q_pos_scale.map_or(0.0, |x| x.0),
             ..AttnArgs::default()
         }
     }
@@ -558,6 +583,11 @@ pub(crate) struct AttnArgs {
     pub v_scale: f32,
     /// The rotary turns the pairs (2i, 2i + 1) (`RopeAt::inter`); 0: (i, i + span / 2).
     pub inter: i32,
+    /// The queries' scale by position (`AttnOp::q_pos_scale`): its power and its base; a power of 0: none.
+    pub pos_pow: f32,
+    pub pos_base: f32,
+    /// The gate's bias a query head, bf16 [nq] (`AttnOp::gate_bias`); 0: none.
+    pub gbias: u64,
 }
 
 /// kernels/attn.cu's kernels, each by its type (`crate::kt`).
@@ -824,6 +854,7 @@ impl Dyn {
         if let Some(g) = a.gate {
             x.gate = p.slot(a.src) + (g.off * 2) as u64;
         }
+        x.gbias = Self::gate_bias_of(p, a)?;
         x.sink = self.sink_of(p, a)?;
         if let Some(block) = a.kept {
             // (the pass's first rows, whose masks the pick before it left at their places)
@@ -884,6 +915,17 @@ impl Dyn {
 
     /// The sinks of `a` for its kernels' arguments (0: none). The 12-bit pages' decode and prompt attention are the GPU library's, which has no sink: an
     /// attention with sinks over such a ring is refused, named.
+    /// The gate's bias a head of `a` (`AttnOp::gate_bias`), where it has one: its small tensor, a value a query head; 0: none.
+    fn gate_bias_of(p: &Part, a: &AttnOp) -> Result<u64> {
+        match a.gate_bias {
+            None => Ok(0),
+            Some(i) if a.gate.is_some_and(|g| !g.head) => {
+                p.small.get(i).map(|b| b.ptr).ok_or_else(|| crate::ffi::Error(format!("a gate's bias at small tensor {i}")))
+            }
+            Some(_) => err("a gate's bias a head on an attention with no gate of a value a channel"),
+        }
+    }
+
     fn sink_of(&self, p: &Part, a: &AttnOp) -> Result<u64> {
         match a.sinks {
             None => Ok(0),
@@ -913,6 +955,7 @@ impl Dyn {
         if let Some(g) = a.gate {
             x.gate = p.slot(a.src) + self.rows_before(a.stride) + (g.off * 2) as u64;
         }
+        x.gbias = Self::gate_bias_of(p, a)?;
         x.sink = self.sink_of(p, a)?;
         if let Some(block) = a.kept {
             // (the sequence's rows in the pass, where the pick before it left their masks)
@@ -1394,6 +1437,7 @@ mod tests {
             rounding: AttnRounding::Flash,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
             v_res: false,
         }
     }
@@ -1501,10 +1545,39 @@ mod tests {
     }
 
     /// kernels/attn.cu's AttnArgs: 16 pointers, a long long, an unsigned long long and a pointer more, 26 ints, 6 floats, no padding.
+    /// Beam's two forms lower to the operation: the queries' scale by position is the kernels' power and base (none: a power of 0), and a gate with a bias
+    /// a head is the own gate's layout with the bias a small tensor the lowering names (`with_gate_bias`); left unnamed it is no tensor an operation can
+    /// read. A bias named for an attention with no gate of its own product, or with a gate a head, is refused; so is a scale of no base or no power.
+    #[test]
+    fn a_scale_by_position_and_a_gates_bias_a_head_lower_to_the_operation() {
+        let plain = AttnOp::of(&kind(128, Some(GateFrom::Own)), Slot::Mix, 0, Some(0), Some((2, 3))).unwrap();
+        let k = Attn { q_pos_scale: Some((2048.0, 0.1)), ..kind(128, Some(GateFrom::OwnBias)) };
+        let m = AttnOp::of(&k, Slot::Mix, 0, Some(0), Some((2, 3))).unwrap();
+        assert_eq!((m.stride, m.gate, m.q_pos_scale, m.gate_bias), (plain.stride, plain.gate, Some((2048.0, 0.1)), Some(usize::MAX)));
+        let (x, p) = (m.args(3, 1e-5), plain.args(3, 1e-5));
+        assert_eq!((x.pos_pow, x.pos_base, p.pos_pow, p.pos_base, x.gbias, x.g_step, x.g_head), (0.1, 2048.0, 0.0, 0.0, 0, 128, 0));
+        let named = m.clone().with_gate_bias(7).unwrap();
+        assert_eq!((named.gate_bias, plain.gate_bias, plain.q_pos_scale), (Some(7), None, None));
+        assert_eq!(AttnOp { gate_bias: Some(usize::MAX), q_pos_scale: Some((2048.0, 0.1)), ..plain.clone() }, m);
+        let none = AttnOp::of(&kind(128, None), Slot::Mix, 0, Some(0), Some((2, 3))).unwrap();
+        assert!(none.with_gate_bias(7).is_err());
+        let head = AttnOp::of(&kind(128, Some(GateFrom::Head)), Slot::Mix, 0, Some(0), Some((2, 3))).unwrap();
+        assert!(head.with_gate_bias(7).is_err());
+        for bad in [(0.0, 0.1), (2048.0, 0.0), (f32::NAN, 0.1)] {
+            let e = AttnOp::of(&Attn { q_pos_scale: Some(bad), ..kind(128, None) }, Slot::Mix, 0, Some(0), Some((2, 3)));
+            assert!(e.is_err_and(|e| e.msg.contains("scaled by their position")), "{bad:?}");
+        }
+    }
+
     #[test]
     fn the_arguments_are_the_kernels_struct() {
         // (the rotary's pairing after the values' factor, then the struct's padding to its pointers' 8 bytes)
-        assert_eq!((std::mem::offset_of!(AttnArgs, inter), std::mem::size_of::<AttnArgs>()), (19 * 8 + 32 * 4, 19 * 8 + 34 * 4));
+        assert_eq!((std::mem::offset_of!(AttnArgs, inter), std::mem::size_of::<AttnArgs>()), (19 * 8 + 32 * 4, 19 * 8 + 38 * 4));
+        // (the queries' scale by position after it, its power in the padding the struct had; then the gate's bias, a pointer, at the next 8 bytes)
+        assert_eq!(
+            (std::mem::offset_of!(AttnArgs, pos_pow), std::mem::offset_of!(AttnArgs, pos_base), std::mem::offset_of!(AttnArgs, gbias)),
+            (19 * 8 + 33 * 4, 19 * 8 + 34 * 4, 19 * 8 + 36 * 4)
+        );
         assert_eq!(
             (
                 std::mem::offset_of!(AttnArgs, gnorm),
@@ -1547,6 +1620,10 @@ mod tests {
         let at = |n: &str| body.find(n).unwrap_or_else(|| panic!("{n}"));
         assert!(at("unsigned long long rax;") < at("const unsigned* pick;") && at("const unsigned* pick;") < at("int d, stride, q_step, k_off, v_off;"));
         assert!(at("int shards;") < at("int pblock, pwords;") && at("int pblock, pwords;") < at("int round, sbf16, S;"));
-        assert!(at("float v_scale;") < at("int inter;"));
+        assert!(
+            at("float v_scale;") < at("int inter;")
+                && at("int inter;") < at("float pos_pow, pos_base;")
+                && at("float pos_pow, pos_base;") < at("const bf16* gbias;")
+        );
     }
 }

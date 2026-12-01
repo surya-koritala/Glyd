@@ -212,6 +212,15 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         (q, Some(g))
     } else {
         let g = match a.gate {
+            // (a bias a head beside the product, `GateFrom::OwnBias`: each of the head's values plus it, rounded as the product is)
+            Some(g) if g.from == GateFrom::OwnBias => {
+                let (mut gv, bias) = (prod("g")?, p.vec("g_head_bias")?);
+                if bias.len() != nh || gv.len() != nh * vd {
+                    return err(format!("attention: an output gate of {} values with a bias of {} for {nh} heads of {vd}", gv.len(), bias.len()));
+                }
+                gv.chunks_mut(vd).zip(bias).for_each(|(head, &b)| head.iter_mut().for_each(|z| *z = r16(*z + b)));
+                Some(gv)
+            }
             Some(_) => Some(prod("g")?),
             None => None,
         };
@@ -257,6 +266,11 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     };
     let scale = if prescale { 1.0 } else { a.scale };
     prep(&mut q, &a.q_norm, "q_norm", hd, true, if prescale { a.scale } else { 1.0 });
+    // (the queries' scale by position, after their norm and rotary: (1 + (pos + 1) / base)^power as the release computes it, exp(power log1p(.)) in f32)
+    if let Some((base, power)) = a.q_pos_scale {
+        let f = (power * ((pos + 1) as f32 / base).lln_1p()).lexp();
+        q.iter_mut().for_each(|x| *x = r16(*x * f));
+    }
     if store.is_none() {
         prep(&mut k, &a.k_norm, "k_norm", hd, true, 1.0);
         prep(&mut v, &a.v_norm, "v_norm", vd, false, 1.0);
@@ -445,6 +459,7 @@ mod tests {
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
             v_res: false,
         };
         let mut p = Params::new();
@@ -831,6 +846,66 @@ mod tests {
         let in_q = run(&q, &pq, hidden, tokens);
         let own_no_norm = run(&Attn { gate: Some(OutGate { norm: None, ..a.gate.unwrap() }), ..a.clone() }, &p, hidden, tokens);
         assert_eq!(in_q, own_no_norm, "an in-query gate is the own gate of the same rows");
+    }
+
+    /// A gate of its own product plus a bias a head (`GateFrom::OwnBias`, Beam's `gate_proj` and `gate_bias`): with a bias of zero it is the own gate, bit
+    /// for bit; a bias moves the output; it is the own gate of a product whose bias a row is the head's value (the reference's `g_bias`, a bias a row of
+    /// the product), where the description's role is one value a head; a bias of another length is refused.
+    #[test]
+    fn a_gate_with_a_bias_a_head() {
+        let (hidden, tokens, nh, hd) = (64, 7, 4, 128);
+        let (mut a, mut p) = layer(nh, 2, hd, hidden);
+        a.v_norm = None;
+        let own = Attn { gate: Some(OutGate { act: crate::runtime::kinds::Act::Sigmoid, from: GateFrom::Own, norm: None }), ..a.clone() };
+        a.gate = Some(OutGate { from: GateFrom::OwnBias, ..own.gate.unwrap() });
+        p.put("g", &[nh * hd, hidden], fill("attn.g_own", nh * hd * hidden, -0.2, 0.2));
+        let plain = run(&own, &p, hidden, tokens);
+        let mut zero = p.clone();
+        zero.put("g_head_bias", &[nh], vec![0.0; nh]);
+        assert_eq!(run(&a, &zero, hidden, tokens), plain, "a bias of zero is no bias");
+        let bias = vec![1.5f32, -2.0, 0.25, -0.75];
+        let mut b = p.clone();
+        b.put("g_head_bias", &[nh], bias.clone());
+        let biased = run(&a, &b, hidden, tokens);
+        assert!(rel(&biased, &plain) > 0.05, "the bias moves the output");
+        let mut rows = p.clone();
+        rows.put("g_bias", &[nh * hd], bias.iter().flat_map(|&x| std::iter::repeat_n(x, hd)).collect());
+        assert_eq!(biased, run(&own, &rows, hidden, tokens), "a head's bias on each of its rows");
+        let mut short = p.clone();
+        short.put("g_head_bias", &[nh - 1], bias[..nh - 1].to_vec());
+        assert!(step(&a, &short, &mut KvCache::default(), &fill("attn.input", hidden, -1.0, 1.0), 0).unwrap_err().msg.contains("with a bias of 3"));
+        assert!(step(&a, &p, &mut KvCache::default(), &fill("attn.input", hidden, -1.0, 1.0), 0).is_err(), "no bias given");
+    }
+
+    /// The queries scaled by their position (`Attn::q_pos_scale`, Beam's layers with no rotary): each query times (1 + (pos + 1) / base)^power. The
+    /// factor by hand, exp(power log1p((pos + 1) / base)); every score of a query is times it, so on one KV token the output is the unscaled one (a
+    /// softmax over one score), and over several the attention sharpens: the layer with the queries' product times a position's factor is that position's
+    /// scaled layer, to a rounding. Said in a description's text only where set.
+    #[test]
+    fn the_queries_scale_with_their_position() {
+        let (hidden, tokens, nh, hd) = (64, 9, 4, 128);
+        let (mut a, p) = layer(nh, 2, hd, hidden);
+        (a.rope, a.q_norm, a.k_norm) = (None, None, None);
+        let scaled = Attn { q_pos_scale: Some((4.0, 0.5)), ..a.clone() };
+        let (plain, got) = (run(&a, &p, hidden, tokens), run(&scaled, &p, hidden, tokens));
+        assert_eq!(got[..hidden], plain[..hidden], "one token: a softmax over one score");
+        assert!(rel(&got[(tokens - 1) * hidden..], &plain[(tokens - 1) * hidden..]) > 1e-3, "the scale changes the answer");
+        // (the last token, at position 8: the factor (1 + 9 / 4)^0.5 on its queries, which the product q times it gives; the keys and values are not scaled)
+        let f = (0.5 * (9.0f32 / 4.0).lln_1p()).lexp();
+        assert!((f - 3.25f32.sqrt()).abs() < 1e-6, "{f}");
+        let mut by_hand = p.clone();
+        by_hand.put("q", &[nh * hd, hidden], p.vec("q").unwrap().iter().map(|w| w * f).collect());
+        let x = fill("attn.input", tokens * hidden, -1.0, 1.0);
+        let last = |a: &Attn, first: &Params, at_last: &Params| {
+            let mut c = KvCache::default();
+            let mut out = Vec::new();
+            for t in 0..tokens {
+                out = step(a, if t + 1 == tokens { at_last } else { first }, &mut c, &x[t * hidden..][..hidden], t as u32).unwrap();
+            }
+            out
+        };
+        assert!(rel(&last(&a, &p, &by_hand), &last(&scaled, &p, &p)) < 1e-5);
+        assert!(!format!("{a:?}").contains("q_pos_scale") && format!("{scaled:?}").ends_with("q_pos_scale: (4.0, 0.5) }"));
     }
 
     /// A gate of one value a head (`GateFrom::Head`, LFM's): each head's output times sigmoid of the head's row of `g` on the layer's input. It moves the

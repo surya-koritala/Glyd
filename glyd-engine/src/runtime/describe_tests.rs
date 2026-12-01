@@ -6080,3 +6080,232 @@ fn apertus1p5_reads_its_config_as_the_classes_do() {
     top["zz_top"] = 1.into();
     assert!(describe(&top).unwrap_err().msg.contains("apertus1p5: config key zz_top is not understood"));
 }
+
+/// A.X-K2 as released (its recorded header): 61 layers of 7,168, each a latent attention and a feed-forward on a plain residual. Every attention's norm
+/// before it is gated (rank 16), and the norm before the experts of the 60 layers that have them; the first layer's MLP's is plain. The attention: 64
+/// heads, a query latent of 1,536 whose normed and raw values one product reads, giving a head its 192 query values and then its 128 gate values; latents of
+/// 512 with a shared key part of 64 under YaRN in interleaved pairs; its indexer of 64 heads of 128 keeping 2,048 tokens, a key a token, turning in halves.
+/// 256 experts of 2,048, 8 a token inside the best 4 of 8 groups, the others at a rank of 0, beside a shared expert. The products FP8 with their block
+/// scales; the gated norms' two products, the indexer's head weights, the routers, the norms, the embedding and the head bf16. Every tensor of the
+/// checkpoint is read at its shape.
+#[test]
+fn axk2_describes_its_release() {
+    use super::kinds::{Act, Body, Ffn, GateFrom, IndexForm, Mixer, Norm, NormKind, OutGate, RopeScaling, RopeStyle, Rounding};
+    let h = fixture("headers/A.X-K2.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.fp8_block), (122, false, 7168, 163_840, Some(128)));
+    let plain = Norm { rounding: Rounding::Twice, ..Norm::rms(1e-6) };
+    let gated = Norm { kind: NormKind::GatedRms, ..plain };
+    assert_eq!((d.desc.final_norm, d.desc.mtp.len(), d.mtp_layers), (plain, 0, 0));
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        assert!(b.norm_out.is_none() && b.residual == super::kinds::Residual::Add, "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Mla(a)) => {
+                assert_eq!(b.norm_in, gated, "block {i}");
+                assert_eq!((a.heads, a.q_lora, a.kv_lora, a.nope, a.rope_dim, a.v_dim, a.q_raw), (64, Some(1536), 512, 128, 64, 128, true), "block {i}");
+                assert_eq!(a.gate, Some(OutGate { act: Act::Sigmoid, from: GateFrom::InQuery, norm: None }), "block {i}");
+                assert_eq!((a.q_norm, a.kv_norm), (plain, plain), "block {i}");
+                let r = a.rope.as_ref().unwrap();
+                assert!(
+                    r.style == RopeStyle::Interleaved
+                        && r.dim == 64
+                        && r.theta == 1e6
+                        && matches!(r.scaling, RopeScaling::Yarn { factor, .. } if factor == 2.0)
+                );
+                // (YaRN's factor of every dimension, at a factor of 2: (0.1 ln 2 + 1)^2 over the root of the key's width)
+                let ms = 0.1 * 2f64.ln() + 1.0;
+                assert_eq!(a.scale, (192f32).powf(-0.5) * (ms * ms) as f32, "block {i}");
+                let x = a.indexer.as_ref().unwrap();
+                assert_eq!((x.heads, x.head_dim, x.top_k, x.block, x.shared, x.rope, x.rope_style), (64, 128, 2048, 1, false, 64, Some(RopeStyle::Half)));
+                assert!(x.form == IndexForm::LAYER_KEYS && x.q_in.is_none() && !x.pos_scale, "block {i}");
+            }
+            Body::Ffn(Ffn::Mlp(m)) => assert!(i == 1 && b.norm_in == plain && m.gated && m.act == Act::Silu, "block {i}"),
+            Body::Ffn(Ffn::Moe(m)) => {
+                let r = &m.router;
+                assert_eq!(b.norm_in, gated, "block {i}");
+                assert_eq!(
+                    (m.experts, r.top_k, r.bias, r.groups, r.groups_zero, r.renorm, r.scale, m.shared.is_some(), m.shared_gate),
+                    (256, 8, true, Some((8, 4)), true, true, 2.5, true, false)
+                );
+            }
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names().iter().filter(|n| !n.ends_with("_scale_inv")) {
+        let r = table.rows.iter().find(|r| &r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(d.names().len(), have.len());
+    // (FP8 with its scales: the attention's five products and its indexer's two, the first layer's MLP's three, each expert's three and the shared
+    // expert's three; the indexer's head weights, the gated norms' products and the router are bf16)
+    assert_eq!(d.scales.len(), 61 * 7 + 3 + 60 * (256 * 3 + 3));
+    assert!(d.scales.contains_key("model.layers.7.self_attn.q_b_proj.weight") && d.scales.contains_key("model.layers.7.self_attn.indexer.wk.weight"));
+    for bf16 in ["self_attn.indexer.weights_proj.weight", "input_layernorm.W_down.weight", "post_attention_layernorm.W_up.weight", "mlp.gate.weight"] {
+        assert!(!d.scales.contains_key(&format!("model.layers.7.{bf16}")) && have.contains(&format!("model.layers.7.{bf16}")), "{bf16}");
+    }
+    assert_eq!(d.shapes["model.layers.7.self_attn.q_b_proj.weight"], vec![64 * (192 + 128), 2 * 1536]);
+    assert_eq!(d.shapes["model.layers.0.post_attention_layernorm.weight"], vec![7168]);
+    // (the lowering of the latent attention on plain residuals takes it whole: a gate after each gated norm, the queries' product with its gate's rows)
+    let low = crate::dynamic::split::lowered_described(&d, 61, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+    let gates = |l: usize| low.layers[l].iter().filter(|o| matches!(o, crate::dynamic::Op::NormGate { rank: 16, .. })).count();
+    assert_eq!(((0..61).map(gates).collect::<Vec<_>>(), low.family), ([vec![1], vec![2; 60]].concat(), "a latent attention model"));
+    for ops in &low.layers {
+        let a = ops.iter().find_map(|o| if let crate::dynamic::Op::Mla(a) = o { Some(a) } else { None }).unwrap();
+        assert!(a.q_raw && a.q_gate && a.parts.index_half && a.rot.is_some_and(|r| r.index == 64) && a.indexer.is_some());
+        assert_eq!((low.mats[a.q_b].rows, low.mats[a.q_b].cols, a.q_rank), (20_480, 3072, 1536));
+    }
+}
+
+/// The A.X-K2 builder reads a config as transformers' class does: unsaid, no groups (the Light releases'), 16 index heads, a rank of 16, the first layer
+/// dense and the others experts; `mlp_layer_types` says each layer's sort itself; what it does not take is refused in words that name it.
+#[test]
+fn axk2_reads_its_config_as_the_class_does() {
+    use super::kinds::{Body, Ffn, Mixer, NormKind};
+    let tiny = |keys: serde_json::Value| {
+        let mut c = serde_json::json!({"architectures": ["AXK2ForCausalLM"], "model_type": "axk2", "hidden_size": 256, "num_hidden_layers": 4,
+            "num_attention_heads": 4, "num_key_value_heads": 4, "vocab_size": 64, "q_lora_rank": 64, "kv_lora_rank": 64, "qk_nope_head_dim": 32,
+            "qk_rope_head_dim": 32, "v_head_dim": 32, "intermediate_size": 512, "moe_intermediate_size": 128, "n_routed_experts": 16,
+            "num_experts_per_tok": 2, "max_position_embeddings": 4096,
+            "rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 2.0, "original_max_position_embeddings": 2048}});
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        c
+    };
+    let d = describe(&tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    let sorts: Vec<(bool, bool)> =
+        d.desc.blocks.chunks(2).map(|b| (matches!(b[1].body, Body::Ffn(Ffn::Moe(_))), b[1].norm_in.kind == NormKind::GatedRms)).collect();
+    assert_eq!(sorts, [(false, false), (true, true), (true, true), (true, true)]);
+    let Body::Ffn(Ffn::Moe(m)) = &d.desc.blocks[3].body else { panic!() };
+    assert_eq!((m.router.groups, m.router.groups_zero, m.router.scale, m.router.renorm), (None, false, 2.5, true));
+    let Body::Mixer(Mixer::Mla(a)) = &d.desc.blocks[0].body else { panic!() };
+    let x = a.indexer.as_ref().unwrap();
+    assert_eq!((x.heads, x.head_dim, x.top_k, a.q_raw), (16, 128, 2048, true));
+    assert_eq!(d.shapes["model.layers.1.post_attention_layernorm.W_down.weight"], vec![16, 256]);
+    assert!(d.scales.is_empty() && d.fp8_block.is_none());
+    let typed = describe(&tiny(serde_json::json!({"mlp_layer_types": ["sparse", "dense", "sparse", "dense"], "n_group": 4, "topk_group": 2})))
+        .unwrap_or_else(|e| panic!("{}", e.msg));
+    let sorts: Vec<bool> = typed.desc.blocks.chunks(2).map(|b| matches!(b[1].body, Body::Ffn(Ffn::Moe(_)))).collect();
+    assert_eq!(sorts, [true, false, true, false]);
+    let Body::Ffn(Ffn::Moe(m)) = &typed.desc.blocks[1].body else { panic!() };
+    assert_eq!((m.router.groups, m.router.groups_zero), (Some((4, 2)), true));
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(tiny(serde_json::json!({"q_lora_rank": null})), "q_lora_rank");
+    refused(tiny(serde_json::json!({"gated_norm": false})), "gated_norm");
+    refused(tiny(serde_json::json!({"attn_gate_fused": false})), "attn_gate_fused");
+    refused(tiny(serde_json::json!({"n_group": 4})), "both or neither");
+    refused(tiny(serde_json::json!({"n_group": 3, "topk_group": 2})), "both or neither");
+    refused(tiny(serde_json::json!({"num_key_value_heads": 2})), "num_key_value_heads");
+    refused(tiny(serde_json::json!({"num_nextn_predict_layers": 1})), "num_nextn_predict_layers");
+    refused(tiny(serde_json::json!({"layer_types": vec!["full_attention"; 4]})), "layer_types");
+    refused(tiny(serde_json::json!({"zz": 1})), "config key zz is not understood");
+}
+
+/// Beam as released (its recorded header): 52 layers of 5,120, each an attention and a feed-forward between two norms, added by a residual of two factors
+/// of its depth. The attention 48 query heads over 8 of 128 with normed queries and keys, gated a channel with a bias a head; its sliding layers windowed
+/// to 512 positions with the rotary, and every sixth layer and the last over the whole context with none, their queries scaled by position. The first
+/// three layers a gated MLP of 20,480, the others 256 experts of 2,560, 8 a token inside the best 4 of 8 groups, with no shared expert; the head
+/// soft-capped at 30. Every tensor of the checkpoint is read at its shape, and the dense lowering takes it.
+#[test]
+fn beam_describes_its_release() {
+    use super::kinds::{Act, Body, Ffn, GateFrom, Mixer, Norm, OutGate, Residual, Rope};
+    let h = fixture("headers/Beam-1.0-501B-A23B.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.desc.head.softcap), (104, false, 5120, 151_936, Some(30.0)));
+    assert!(d.scales.is_empty() && d.fp8_block.is_none());
+    let n = Norm::rms(1e-6);
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        assert!(b.norm_in == n && b.norm_out == Some(n), "block {i}");
+        // (add number i + 2: the layer's attention 2 (layer + 1), its feed-forward one more)
+        let k = (i + 2) as f64;
+        assert_eq!(b.residual, Residual::Mixed { keep: ((k - 1.0) / k).sqrt() as f32, add: (1.0 / k.sqrt()) as f32 }, "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => {
+                let l = i / 2;
+                let sliding = (l + 1) % 6 != 0 && l != 51;
+                assert_eq!((a.heads, a.kv_heads, a.head_dim, a.sinks, a.window), (48, 8, 128, false, sliding.then_some(512)), "block {i}");
+                assert_eq!((a.q_norm, a.k_norm, a.rope.clone()), (Some(n), Some(n), sliding.then(|| Rope::plain(10_000.0, 128))), "block {i}");
+                assert_eq!(a.q_pos_scale, (!sliding).then_some((2048.0, 0.1)), "block {i}");
+                assert_eq!(a.gate, Some(OutGate { act: Act::Sigmoid, from: GateFrom::OwnBias, norm: None }), "block {i}");
+            }
+            Body::Ffn(Ffn::Mlp(m)) => assert!(i / 2 < 3 && m.gated && m.act == Act::Silu, "block {i}"),
+            Body::Ffn(Ffn::Moe(m)) => {
+                let r = &m.router;
+                assert_eq!(
+                    (i / 2 >= 3, m.experts, r.top_k, r.bias, r.groups, r.groups_zero, r.renorm, r.scale, m.shared.is_some()),
+                    (true, 256, 8, true, Some((8, 4)), false, true, 2.5, false)
+                );
+            }
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(d.names().len(), have.len());
+    assert_eq!(d.blocks[0].iter().find(|(r, _)| r == "g_head_bias").map(|(_, s)| s.names()), Some(vec!["model.layers.0.self_attn.gate_bias".to_string()]));
+    // (the dense lowering takes it whole: each layer's two residuals of two factors, a full layer's queries scaled, every gate's bias named)
+    let low = crate::dynamic::lower::dense(&d, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((low.layers.len(), low.softcap, low.final_norm.is_none()), (52, 30.0, true));
+    for (l, ops) in low.layers.iter().enumerate() {
+        let a = ops.iter().find_map(|o| if let crate::dynamic::Op::Attn(a) = o { Some(a) } else { None }).unwrap();
+        let sliding = (l + 1) % 6 != 0 && l != 51;
+        assert_eq!((a.window, a.rope.is_some(), a.q_pos_scale), (if sliding { 512 } else { 0 }, sliding, (!sliding).then_some((2048.0, 0.1))), "layer {l}");
+        assert!(a.gate_bias.is_some_and(|i| low.small[i] == format!("model.layers.{l}.self_attn.gate_bias")), "layer {l}");
+        assert_eq!(ops.iter().filter(|o| matches!(o, crate::dynamic::Op::GatedResidual { .. })).count(), 2, "layer {l}");
+    }
+}
+
+/// The Beam builder reads a config as transformers' class does: unsaid, every sixth layer and the last are full, the first three layers dense, the sliding
+/// layers turn at theta 10,000 and the full ones have no positions, the window 512, 8 groups of which 4 are kept, the head capped at 30; a layer type's
+/// rotary is the config's by the type; what it does not take is refused in words that name it.
+#[test]
+fn beam_reads_its_config_as_the_class_does() {
+    use super::kinds::{Body, Ffn, Mixer};
+    let tiny = |keys: serde_json::Value| {
+        let mut c = serde_json::json!({"architectures": ["BeamForCausalLM"], "model_type": "beam", "hidden_size": 256, "num_hidden_layers": 13,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "vocab_size": 64, "intermediate_size": 512, "num_experts": 16, "num_experts_per_tok": 2,
+            "moe_intermediate_size": 128});
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        c
+    };
+    let attn = |d: &super::describe::Described| -> Vec<(Option<usize>, bool, bool)> {
+        let of = |b: &super::kinds::Block| match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => Some((a.window, a.rope.is_some(), a.q_pos_scale.is_some())),
+            _ => None,
+        };
+        d.desc.blocks.iter().filter_map(of).collect()
+    };
+    let d = describe(&tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    let want: Vec<_> = (0..13).map(|l| if (l + 1) % 6 == 0 || l == 12 { (None, false, true) } else { (Some(512), true, false) }).collect();
+    assert_eq!(attn(&d), want);
+    let sparse: Vec<bool> = d.desc.blocks.chunks(2).map(|b| matches!(b[1].body, Body::Ffn(Ffn::Moe(_)))).collect();
+    assert_eq!(sparse, (0..13).map(|l| l >= 3).collect::<Vec<_>>());
+    let Body::Ffn(Ffn::Moe(m)) = &d.desc.blocks[7].body else { panic!() };
+    assert_eq!((m.router.groups, m.router.scale, m.router.renorm, m.shared.is_none(), d.desc.head.softcap), (Some((8, 4)), 2.5, true, true, Some(30.0)));
+    // (both layer types with a rotary: no layer scales its queries; no cap where the key is null)
+    let both = serde_json::json!({"rope_parameters": {"sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+        "full_attention": {"rope_type": "default", "rope_theta": 500000.0}}, "final_logit_softcapping": null});
+    let d = describe(&tiny(both)).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(attn(&d).iter().all(|a| a.1 && !a.2) && d.desc.head.softcap.is_none());
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(tiny(serde_json::json!({"sliding_window": null})), "sliding_window");
+    refused(tiny(serde_json::json!({"attention_bias": true})), "attention_bias");
+    refused(tiny(serde_json::json!({"n_group": 3})), "n_group = 3");
+    refused(tiny(serde_json::json!({"layer_types": vec!["chunked_attention"; 13]})), "layer_types[0]");
+    refused(tiny(serde_json::json!({"rope_parameters": {"sliding_attention": null, "other": null}})), "other");
+    refused(tiny(serde_json::json!({"zz": 1})), "config key zz is not understood");
+}

@@ -2542,6 +2542,46 @@ pub fn mistral_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/mistral_tiny_manifest.json"), out, seed, true, "Mistral Large model")
 }
 
+/// Beam's small model (six layers 256 wide, a vocabulary of 4096, a head of its own soft-capped at 30; 4 query and 2 key-value heads of 128, the queries
+/// and keys normed a head, the output gated a channel with a bias a head; layers 0, 1, 3 and 4 windowed to 8 positions with the rotary, layers 2 and 5 over
+/// the whole context with no positions, their queries scaled by position; each part between two norms and added by the residual of two factors of its
+/// depth; the first three layers a dense MLP, the others 8 sigmoid-routed experts in 2 groups of which one is kept, 2 a token, with no shared expert): the
+/// family's case, no release's. Its head is drawn at half a head's width (the manifest's `head`). The seed is the one of 64 tried (0x2026_1130_0000_0700
+/// and the 63 after it) whose routers' least gap on the rows its fixture holds is the largest, 3.46e-2 (seven others past 1.3e-2:
+/// `beams_draw_is_far_from_a_tie_on_the_rows_it_holds`).
+pub fn beam_random(out: &Path) -> Result<()> {
+    beam_draw(out, BEAM_SEED)
+}
+
+/// The seed of `beam_random`'s draw.
+pub const BEAM_SEED: u64 = 0x2026_1130_0000_0717;
+
+/// `beam_random` drawn from `seed` (not 0).
+pub fn beam_draw(out: &Path, seed: u64) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/beam_tiny_manifest.json"), out, seed, true, "Beam model")
+}
+
+/// A.X-K2's small model (four layers 256 wide, a vocabulary of 4096, a head of its own; each layer a latent attention of two heads whose queries of 128
+/// and gate of 64 a head are one product of the normed and the raw query latent of 64, over latents of 64 and a shared key part of 64 turned by YaRN's
+/// frequencies; an indexer of four heads of 128 on the query latent keeping 8 tokens, its channels turned in halves; the norm before every attention and
+/// before the experts gated at rank 16; the first layer's feed-forward a dense MLP, the others 16 sigmoid-routed experts in 4 groups of which 2 are
+/// kept and the others left at a rank of 0, 4 a token, beside a shared MLP): the family's case, no release's. Its head is drawn at half a head's width
+/// (the manifest's `head`), as the other latent families' cases'. Its indexers pick on the long prompt alone (48 of its 150 tokens; the other rows keep
+/// every token). The seed is the one of 64 tried (0x2026_1130_0000_0600 and the 63 after it) whose routers' least gap on the rows its fixture holds is
+/// past `kindcheck::NEAR` (1.24e-2) with the largest least gap of its four indexers' picks (4.1e-3: no draw's was past NEAR; the others' 8.4e-4 to
+/// 4.5e-3, their routers' 8.8e-4 to 1.2e-2): `axk2s_draw_is_the_farthest_from_a_tie_of_those_tried`.
+pub fn axk2_random(out: &Path) -> Result<()> {
+    axk2_draw(out, AXK2_SEED)
+}
+
+/// The seed of `axk2_random`'s draw.
+pub const AXK2_SEED: u64 = 0x2026_1130_0000_0633;
+
+/// `axk2_random` drawn from `seed` (not 0).
+pub fn axk2_draw(out: &Path, seed: u64) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/axk2_tiny_manifest.json"), out, seed, true, "A.X-K2 model")
+}
+
 /// Mistral Large's `quantization_config` as its release gives it: FP8 with fp32 scales a block of 128 x 128, every product but the modules it leaves out
 /// (the image path, the head, the key-value latent's two products, the indexer's key product and head weights).
 pub fn mistral_quant() -> Value {
@@ -3160,6 +3200,9 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name.ends_with("ssmax_scaling.b") {
             // (the scale's bias a head: about 1, the first token's factor)
             (0..n).map(|_| (1.0 + gauss(&mut u01) * 0.2) as f32).collect()
+        } else if name.ends_with(".gate_bias") {
+            // (an output gate's bias a head, Beam's: about the gate's own values in size, so that it moves each head's gate without closing it)
+            (0..n).map(|_| (gauss(&mut u01) * 0.5) as f32).collect()
         } else if name.ends_with("_norm.bias") {
             // (a LayerNorm's bias: a tenth of its normed values)
             (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()
@@ -3640,6 +3683,28 @@ pub fn cases() -> Vec<Case> {
             engine: glm_dsa_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "beam",
+            family: "Beam (sliding layers with the rotary and full layers whose queries scale with position, a gate with a bias a head, a residual of two factors of its depth, grouped experts, a capped head)",
+            weights: Weights::Random(beam_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 inside the best group: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "axk2",
+            family: "A.X-K2 (gated RMS norms, the latent attention's queries and gate one product of the normed and raw query latents, an indexer turning in halves, experts in groups whose others rank 0)",
+            weights: Weights::Random(axk2_random),
+            engine: glm_dsa_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 4 experts of 16 and its indexers 8 tokens: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -5378,6 +5443,76 @@ mod tests {
         }
         assert_eq!(picked, 6 * (fx.decode.len() + 1));
         println!("minimax-released: on the rows its fixture holds, the least router gap {router:.3e} and the least index head's {pick:.3e} ({picked} picks)");
+    }
+
+    /// Beam's case is held on its routers' choices, and its draw does not lean on that: on every row its fixture holds (the prompt's last token, each
+    /// decode token, the long prompt's last) each of its three blocks of experts' gap between the last expert chosen and the first left out is past
+    /// `kindcheck::NEAR` of the largest rank (the least 3.46e-2); and on those choices the reference with the storage roundings (`noise_floor`) is
+    /// within a tenth of the bound of the reference without them.
+    #[test]
+    fn beams_draw_is_far_from_a_tie_on_the_rows_it_holds() {
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/beam.json.gz")).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-beam-margin-{}", std::process::id()));
+        beam_random(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        let tenth = Bound::Kl { mean: 1e-5, max: 2.5e-5, top1: 0.85 };
+        let floor = noise_floor(&dir, &fx, true, &tenth).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let held = fx.prompt.len() + fx.decode.len();
+        assert_eq!((base.routed.len(), base.picked.len()), (3, 0));
+        let mut least = f32::INFINITY;
+        for (l, r) in base.routed.iter().enumerate() {
+            assert_eq!(r.len(), held + fx.long.len(), "block {l}");
+            for i in (fx.prompt.len() - 1..held).chain([r.len() - 1]) {
+                assert!(r[i].gap > crate::dynamic::kindcheck::NEAR, "block {l}, token {i}: a gap of {:.2e}", r[i].gap);
+                least = least.min(r[i].gap);
+            }
+        }
+        println!(
+            "beam: the least gap on a row it holds {least:.2e}; on its choices, noise floor KL mean {:.2e} max {:.2e}, best token {}/{}",
+            floor.mean_kl, floor.max_kl, floor.top1.0, floor.top1.1
+        );
+        assert!(least > 3.0e-2 && floor.ok, "{least:.3e} {:?}", floor.notes);
+    }
+
+    /// A.X-K2's case is held on its routers' choices and its indexers' picks. On every row its fixture holds (the prompt's last token, each decode token,
+    /// the long prompt's last) each of its three blocks of experts' gap between the last expert chosen and the first left out is past `kindcheck::NEAR`
+    /// of the largest rank; its four indexers pick on the long prompt's last row alone (48 of 150 tokens), where no draw of the 64 tried was past NEAR from
+    /// a tie: the seed is the draw whose routers are past it with the largest least gap of the picks, 4.1e-3. On those choices the reference with the
+    /// storage roundings (`noise_floor`) is within a tenth of the bound of the reference without them.
+    #[test]
+    fn axk2s_draw_is_the_farthest_from_a_tie_of_those_tried() {
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/axk2.json.gz")).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-axk2-margin-{}", std::process::id()));
+        axk2_random(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        let tenth = Bound::Kl { mean: 1e-5, max: 2.5e-5, top1: 0.85 };
+        let floor = noise_floor(&dir, &fx, true, &tenth).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let held = fx.prompt.len() + fx.decode.len();
+        assert_eq!((base.routed.len(), base.picked.len()), (3, 4));
+        let (mut routers, mut picks) = (f32::INFINITY, f32::INFINITY);
+        for (l, r) in base.routed.iter().enumerate() {
+            assert_eq!(r.len(), held + fx.long.len(), "block {l}");
+            for i in (fx.prompt.len() - 1..held).chain([r.len() - 1]) {
+                assert!(r[i].gap > crate::dynamic::kindcheck::NEAR, "block {l}, token {i}: a gap of {:.2e}", r[i].gap);
+                routers = routers.min(r[i].gap);
+            }
+        }
+        for (l, r) in base.picked.iter().enumerate() {
+            assert_eq!(r.len(), held + fx.long.len(), "indexer {l}");
+            // (the short sequence keeps every token; the long prompt's last row picks 48 of the 150 it sees)
+            assert!(r[..held].iter().all(|x| x.gap == f32::INFINITY), "indexer {l}");
+            let last = &r[r.len() - 1];
+            assert_eq!((last.own.len(), last.score.len()), (48, 150), "indexer {l}");
+            picks = picks.min(last.gap);
+        }
+        println!(
+            "axk2: the least gap on a row it holds {routers:.2e} (routers), {picks:.2e} (indexers); on its choices, noise floor KL mean {:.2e} max {:.2e}, best token {}/{}",
+            floor.mean_kl, floor.max_kl, floor.top1.0, floor.top1.1
+        );
+        assert!((4.0e-3..crate::dynamic::kindcheck::NEAR).contains(&picks), "{picks:.3e}");
+        assert!(floor.ok, "{:?}", floor.notes);
     }
 
     /// The least gap of a released case's routers on the rows its fixture holds (the prompt's last token, each decode token, the long prompt's last):
@@ -7212,6 +7347,7 @@ mod tests {
                 routers: 1,
                 expert_scale: false,
                 bias_on_logits: false,
+                groups_zero: false,
             },
             experts: 2,
             expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
@@ -7307,14 +7443,14 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
-        "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" => crate::dynamic::glm::load_plain(dir, o)?,
+        "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" => crate::dynamic::glm::load_plain(dir, o)?,
         "hunyuan" => crate::dynamic::hunyuan::load(dir, o)?,
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
         "glm" => crate::dynamic::glm::load(dir, &DynOpts { layout: Some(Layout::Tiered), ..o.clone() }, level_layout(level)?.unwrap_or(Layout::Int6))?,
@@ -7416,6 +7552,8 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "ling-released" => ling_released_random(dir),
         "mistral" => mistral_random(dir),
         "mistral-released" => mistral_released_random(dir),
+        "axk2" => axk2_random(dir),
+        "beam" => beam_random(dir),
         "hunyuan" => hunyuan_random(dir),
         "muse" => crate::muse_ref::random(dir),
         "kimi" => crate::kimi_ref::random(dir, 1, true, 8),

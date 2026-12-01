@@ -46,6 +46,7 @@ fn attn(heads: usize, kv_heads: usize, head_dim: usize, rope: Option<Rope>) -> A
         rounding: AttnRounding::F32,
         kv_from: None,
         v_scale: 1.0,
+        q_pos_scale: None,
         v_res: false,
     }
 }
@@ -202,6 +203,7 @@ fn glm53_latent_attention() {
         pos_scale: false,
         kv_from: None,
         rope_learned: false,
+        q_raw: false,
     };
     let p = params(
         &f,
@@ -262,6 +264,7 @@ fn glm53_moe() {
             routers: 1,
             expert_scale: false,
             bias_on_logits: false,
+            groups_zero: false,
         },
         experts: 8,
         expert: silu_mlp(None),
@@ -296,6 +299,7 @@ fn deepseek_v4_moe() {
                 routers: 1,
                 expert_scale: false,
                 bias_on_logits: false,
+                groups_zero: false,
             },
             experts: 8,
             expert: silu_mlp(Some(1.0)),
@@ -331,6 +335,7 @@ fn qwen38_moe() {
             routers: 1,
             expert_scale: false,
             bias_on_logits: false,
+            groups_zero: false,
         },
         experts: 8,
         expert: silu_mlp(None),
@@ -424,6 +429,7 @@ fn glm53_mtp_head() {
         pos_scale: false,
         kv_from: None,
         rope_learned: false,
+        q_raw: false,
     };
     let moe_kind = Moe {
         router: Router {
@@ -438,6 +444,7 @@ fn glm53_mtp_head() {
             routers: 1,
             expert_scale: false,
             bias_on_logits: false,
+            groups_zero: false,
         },
         experts: 8,
         expert: silu_mlp(None),

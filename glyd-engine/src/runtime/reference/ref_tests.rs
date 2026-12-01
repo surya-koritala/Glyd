@@ -104,6 +104,7 @@ fn kimi_k3_mixers_against_kimi_ref() {
         pos_scale: false,
         kv_from: None,
         rope_learned: false,
+        q_raw: false,
     };
     for l in [0usize, 3] {
         let a = format!("language_model.model.layers.{l}.self_attn");
@@ -200,6 +201,7 @@ fn muse_attention_against_muse_ref() {
             rounding: AttnRounding::Sdpa,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
             v_res: false,
         };
         let mut p = Params::new();
@@ -278,6 +280,7 @@ fn kimi_k3_ffns_against_kimi_ref() {
             routers: 1,
             expert_scale: false,
             bias_on_logits: false,
+            groups_zero: false,
         },
         experts: e.experts,
         expert: situ,
@@ -357,6 +360,7 @@ fn muse_moe_against_muse_ref() {
             routers: 1,
             expert_scale: false,
             bias_on_logits: false,
+            groups_zero: false,
         },
         experts: ne,
         expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
