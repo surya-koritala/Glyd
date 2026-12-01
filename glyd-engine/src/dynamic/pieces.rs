@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(count([Op::Nop, Op::Nop].iter()), 0);
         assert_eq!(count([lin(), Op::Nop, lin()].iter()), 1);
         // (an operation that acts row by row but reads the host: a cut)
-        let mix = DepthMixOp { add: false, nb: 1, w_n: 0, w_p: 0, push: None, w: 0, eps: 1e-6 };
+        let mix = DepthMixOp { add: false, nb: 1, w_n: 0, w_p: 0, push: None, w: 0, eps: 1e-6, plus1: false };
         assert_eq!(role(&Op::MoeEarly { block: 0, mix }), Role::Cut);
         assert_eq!(role(&lin()), Role::Piece);
     }

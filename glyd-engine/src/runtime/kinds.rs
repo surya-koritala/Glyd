@@ -65,6 +65,10 @@ pub struct Norm {
 }
 
 impl Norm {
+    /// The refusal of a block's output times one plus a weight a channel before its add (a block's `norm_out` of `NormKind::Identity` with a weight: a
+    /// layer scale): the CPU reference computes it, the executor's blocks add their outputs as they are or through a norm.
+    pub const SCALE_OUT_NOT_RUN: &'static str = "a block's output times one plus a scale a channel before its add, which the executor does not run yet";
+
     pub const fn rms(eps: f32) -> Norm {
         Norm { kind: NormKind::Rms, weight: NormWeight::Plain, eps, rounding: Rounding::F32 }
     }
@@ -1013,10 +1017,20 @@ pub struct Moe {
     /// The routed experts' sum and the shared expert's output averaged, (routed + shared) / 2, where they are otherwise added (Cohere2 MoE's
     /// `shared_expert_combination_strategy` "average"). Only with a shared expert.
     pub shared_average: bool,
+    /// The router and the routed experts are block `experts_from`'s, an earlier block of experts of the same router and experts (a bank several layers
+    /// read: Intern-S2-Mobius's `meta_mlp`, each read by every `num_blocks`-th layer). This block has no `router`, no `choice_bias` and no `experts_*`
+    /// roles; its shared expert and that expert's gate are its own, on its own input. None: the block's own.
+    pub experts_from: Option<usize>,
 }
 
-/// The derived form, with `shared_average` said only where it is set: the other blocks of experts' descriptions read as they did before the field (the
-/// digests of tests/fixtures/descriptions.json are of this text).
+impl Moe {
+    /// The refusal of a block of experts that reads another block's router and experts (`Moe::experts_from`): the CPU reference computes it, the
+    /// executor's blocks of experts each hold their own, with their shared expert.
+    pub const BANK_NOT_RUN: &'static str = "a router and experts that several layers read (a bank), which the executor does not run yet";
+}
+
+/// The derived form, with `shared_average` and `experts_from` said only where they are set: the other blocks of experts' descriptions read as they did
+/// before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Moe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Moe");
@@ -1024,6 +1038,9 @@ impl std::fmt::Debug for Moe {
         s.field("shared_gate", &self.shared_gate).field("latent", &self.latent);
         if self.shared_average {
             s.field("shared_average", &self.shared_average);
+        }
+        if let Some(j) = self.experts_from {
+            s.field("experts_from", &j);
         }
         s.finish()
     }
@@ -1560,6 +1577,101 @@ impl VisionDesc {
     /// A patch's pixels, as the patch product reads them: channels x frames x patch x patch.
     pub fn patch_dim(&self) -> usize {
         self.channels * self.frames * self.patch * self.patch
+    }
+}
+
+/// Looped depth (K4): a run of the description's blocks run more than once, pass after pass, over the same weights. The description names the run's
+/// blocks once, and their tensors once (`describe::Described::looped`, beside the blocks it is of); what runs is the blocks before the run, the run
+/// `passes` times, then the blocks after it (`order`). A pass's blocks are the first pass's in every weight, and in nothing a sequence holds: each pass of
+/// an attention has keys and values of its own (a position's in the second pass are made of the residual the first left), and each pass of a mixer with
+/// a state a state of its own (`PassCache::Own`). The run is whole layers of the model: `blocks.0..blocks.1`, every block of the description for a
+/// model whose whole stack loops (Nanbeige's `num_loops`), a section of it for one that loops its middle (Dory's recurrent layers between its input
+/// and output ones; Inkling 2 Mini's layers 6 to 18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Looped {
+    /// The run: the description's blocks `blocks.0..blocks.1`.
+    pub blocks: (usize, usize),
+    /// How many times the run runs: 2 or more (a run that runs once is no loop, and a builder says none).
+    pub passes: usize,
+    /// What becomes of the residual between one pass and the next.
+    pub between: Between,
+    /// What each pass's attention holds of a sequence's past.
+    pub cache: PassCache,
+}
+
+/// What is done to the residual a pass leaves before the next pass's first block reads it (`Looped::between`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Between {
+    /// Nothing: the next pass's first block reads the residual as the last block's rule left it (Nanbeige's `skip_loop_final_norm`).
+    AsIs,
+    /// The model's final norm, in place: after each pass but the last, the residual is the final norm of itself (its kind, its eps, its weight: the
+    /// one tensor), and the next pass's first block's own norm reads that. After the last pass the final norm is the model's, before the head, as in
+    /// a model with no loop (Nanbeige's: its class norms the hidden state after every loop).
+    FinalNorm,
+    /// Before every pass, the first too: the final norm of the residual plus the final norm of the residual the run was entered with, which each
+    /// pass starts again from (Dory's: `norm(h) + norm(h at the run's start)`). Named so that a builder can say it; neither the CPU reference nor the
+    /// executor runs it yet (`Looped::unbuilt`).
+    FinalNormPlusEntry,
+}
+
+/// What a pass of a looped run holds of a sequence's past (`Looped::cache`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassCache {
+    /// Keys and values of its own, a pass: pass p of a layer attends over what pass p of that layer wrote at the positions before.
+    Own,
+    /// The last pass's alone: the earlier passes attend over the last pass's past and their own tokens and write nothing (Dory's
+    /// `recurrent_kv_cache_mode` "last_loop"). Named so that a builder can say it; not run yet (`Looped::unbuilt`).
+    Last,
+}
+
+impl Looped {
+    /// The refusal of looped depth by a lowering that does not run it: the CPU reference computes it, and the executor runs it in a model of plain
+    /// pre-norm layers of one attention and one MLP (`dynamic::lower::dense`).
+    pub const NOT_RUN: &'static str = "looped depth (a run of layers run more than once over the same weights) outside a model of plain pre-norm layers of \
+                                       one attention and one MLP, which the executor does not run yet";
+    /// The refusal of a pass that starts from the final norm of the residual plus that of the run's entry (`Between::FinalNormPlusEntry`).
+    pub const PLUS_ENTRY_NOT_RUN: &'static str =
+        "looped depth whose every pass starts from the final norm of the residual plus the final norm of the run's entry, which is not run yet";
+    /// The refusal of passes that share the last pass's keys and values (`PassCache::Last`).
+    pub const LAST_CACHE_NOT_RUN: &'static str =
+        "looped depth whose earlier passes attend over the last pass's keys and values and write none of their own, which is not run yet";
+
+    /// The loop over every block of a model of `blocks` blocks.
+    pub fn whole(blocks: usize, passes: usize, between: Between) -> Looped {
+        Looped { blocks: (0, blocks), passes, between, cache: PassCache::Own }
+    }
+
+    /// The form of the loop that neither the CPU reference nor the executor runs yet, as its refusal; None for the forms that run.
+    pub fn unbuilt(&self) -> Option<&'static str> {
+        match (self.between, self.cache) {
+            (Between::FinalNormPlusEntry, _) => Some(Self::PLUS_ENTRY_NOT_RUN),
+            (_, PassCache::Last) => Some(Self::LAST_CACHE_NOT_RUN),
+            (Between::AsIs | Between::FinalNorm, PassCache::Own) => None,
+        }
+    }
+
+    /// Whether the loop is one of a model of `blocks` blocks: a run of at least one block within them, run twice or more; else what is wrong, in words.
+    pub fn held_by(&self, blocks: usize) -> crate::ffi::Result<()> {
+        let (a, b) = self.blocks;
+        if a >= b || b > blocks {
+            return crate::ffi::err(format!("looped depth over blocks {a}..{b} of a model of {blocks}"));
+        }
+        if self.passes < 2 {
+            return crate::ffi::err(format!("looped depth of {} passes, where a loop is two or more", self.passes));
+        }
+        Ok(())
+    }
+
+    /// The blocks in the order they run, each with its pass (0 outside the run): the blocks before the run, the run pass after pass, the blocks after.
+    pub fn order(&self, blocks: usize) -> Vec<(usize, usize)> {
+        let (a, b) = (self.blocks.0.min(blocks), self.blocks.1.min(blocks));
+        let run = (0..self.passes.max(1)).flat_map(|p| (a..b).map(move |i| (i, p)));
+        (0..a).map(|i| (i, 0)).chain(run).chain((b..blocks).map(|i| (i, 0))).collect()
+    }
+
+    /// How many blocks run of a model of `blocks` (`order`'s length).
+    pub fn run(&self, blocks: usize) -> usize {
+        blocks + (self.passes.max(1) - 1) * (self.blocks.1.min(blocks) - self.blocks.0.min(blocks))
     }
 }
 

@@ -517,7 +517,8 @@ context = 4096
         );
         assert!(!r.args.has("no-think"), "the model's section turns the global switch off");
         assert_eq!((get(&r, "temperature"), get(&r, "top-p")), (Some("0.5".into()), Some("0.9".into())));
-        assert_eq!(get(&r, "chat-template").as_deref(), Some("/etc/glyd/templates/t.jinja"));
+        // (compared as paths: Windows joins with its own separator)
+        assert_eq!(get(&r, "chat-template").map(std::path::PathBuf::from), Some(std::path::PathBuf::from("/etc/glyd/templates/t.jinja")));
         assert_eq!(get(&r, "chat-template-kwargs").as_deref(), Some(r#"{"lang":"fr","n":3}"#));
         assert_eq!(get(&r, "reasoning-effort-map").as_deref(), Some(r#"{"xhigh":"high","low":{"enable_thinking":false}}"#));
         assert_eq!(get(&r, "allowed-origins").as_deref(), Some("http://a.example,http://b.example"));

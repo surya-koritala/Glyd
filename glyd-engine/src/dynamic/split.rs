@@ -1105,6 +1105,12 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }) {
         return Some(Indexer::GROUPED_NOT_RUN);
     }
+    // (looped depth is the dense lowering's alone, `lower::dense`)
+    if d.looped.is_some() {
+        if let Some(p) = open(crate::runtime::kinds::Looped::NOT_RUN) {
+            return Some(p);
+        }
+    }
     // (a value residual is the dense lowering's alone, `lower::dense`)
     if mixer(&|m| matches!(m, Mixer::Attention(a) if a.v_res)) {
         if let Some(p) = open(crate::runtime::kinds::Attn::V_RES_NOT_RUN) {
@@ -1117,6 +1123,15 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     if blocks().any(|b| b.norm_out.as_ref().is_some_and(gated)) {
         return Some(crate::runtime::kinds::NormKind::GATED_NOT_RUN);
     }
+    // (a router and experts several layers read, Intern-S2-Mobius's banks: every block of experts of the executor holds its own, with its shared expert)
+    if blocks().any(|b| matches!(&b.body, Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.experts_from.is_some())) {
+        return Some(crate::runtime::kinds::Moe::BANK_NOT_RUN);
+    }
+    // (a part's output times one plus a scale a channel before its add, the same family's `layer_scale`: a block's norm after it that is no norm)
+    let scale = |n: &crate::runtime::kinds::Norm| n.kind == crate::runtime::kinds::NormKind::Identity && n.weight != crate::runtime::kinds::NormWeight::None;
+    if blocks().any(|b| b.norm_out.as_ref().is_some_and(scale)) {
+        return Some(crate::runtime::kinds::Norm::SCALE_OUT_NOT_RUN);
+    }
     if blocks().any(|b| gated(&b.norm_in)) {
         if let Some(p) = open(crate::runtime::kinds::NormKind::GATED_NOT_RUN) {
             return Some(p);
@@ -1125,6 +1140,13 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     // (a drafter whose targets are read after their layers, ERNIE's, is the drafting's to refuse (`lower::draft_head`, `head::tap`): the model runs without
     // it, as it is read)
     None
+}
+
+/// Whether a lowering's refusal `msg` is of a part of a description that no loader of any route runs and whose weights the files hold otherwise than a
+/// layer's (a router and experts several layers read; a layer scale): the planner refuses such a model by the part's name, where a shape the kernels do
+/// not take is still sized by its config's estimate (src/plan.rs `sizing::size_dynamic_at`).
+pub fn never_loaded(msg: &str) -> bool {
+    [crate::runtime::kinds::Moe::BANK_NOT_RUN, crate::runtime::kinds::Norm::SCALE_OUT_NOT_RUN].contains(&msg)
 }
 
 /// `not_run` as a lowering asks it: the refusal of the first part of `d` the executor has no operation for, by its name.
@@ -1151,6 +1173,8 @@ enum Lowering {
     DeltaStreams,
     /// The Kimi delta attention and the latent attention with the blocks' depth mix (`lower::kimi`; Kimi-K3's).
     DeltaDepth,
+    /// The Kimi delta attention and a gated full attention with the blocks' depth mix, every feed-forward experts (`lower::depth_gated`; AliceAI's).
+    DeltaDepthGated,
     /// Gated residuals (`lower::muse`; Muse Spark's).
     GatedResidual,
     /// The gated residuals' streams (`lower::qwen4x`; Qwen3.8-Flash-Next's).
@@ -1165,7 +1189,7 @@ enum Lowering {
 }
 
 /// The lowering of the description `d`, by the layer kinds it holds, in this order: a compressed attention; Mamba-2 with plain residuals; the Kimi delta attention
-/// with residual streams, or with the blocks' depth mix; gated residuals; the gated residuals' streams; the gated delta rule with plain residuals; the latent
+/// with residual streams, or with the blocks' depth mix (beside a gated full attention and no latent one, that layout's own); gated residuals; the gated residuals' streams; the gated delta rule with plain residuals; the latent
 /// attention, or the Kimi delta attention, with plain residuals; the latent attention on streams that do not mix. A description of other kinds is refused in
 /// words: no loader of the dynamic route lowers them.
 fn lowering(d: &crate::runtime::describe::Described) -> Result<Lowering> {
@@ -1198,6 +1222,9 @@ fn lowering(d: &crate::runtime::describe::Described) -> Result<Lowering> {
         Lowering::Mamba2
     } else if linear(LinearKind::KimiDelta) && residual(&|r| matches!(r, Residual::Streams(_))) {
         Lowering::DeltaStreams
+    } else if residual(&|r| matches!(r, Residual::DepthMix(_))) && mixer(&|m| matches!(m, Mixer::Attention(_))) && !mixer(&|m| matches!(m, Mixer::Mla(_))) {
+        // (the depth mix around a gated full attention, with the Kimi delta attention on its other layers and no latent attention)
+        Lowering::DeltaDepthGated
     } else if linear(LinearKind::KimiDelta) && residual(&|r| matches!(r, Residual::DepthMix(_))) {
         Lowering::DeltaDepth
     } else if residual(&|r| matches!(r, Residual::Gated(_))) {
@@ -1242,6 +1269,7 @@ pub fn loader(d: &crate::runtime::describe::Described) -> Result<Loader> {
         }
         Lowering::DeltaStreams => Loader { ends: |dir, m| m.read_with(dir, crate::glm::ConfigGlm::of).map(|c| (c.layers, c.eos)), stage: super::glm::stage },
         Lowering::DeltaDepth => Loader { ends: |dir, m| m.read_with(dir, crate::kimi::ConfigKimi::of).map(|c| (c.layers, c.eos)), stage: super::kimi::stage },
+        Lowering::DeltaDepthGated => Loader { ends: super::alice::ends, stage: super::alice::stage },
         Lowering::GatedResidual => {
             Loader { ends: |dir, m| m.read_with(dir, crate::muse::ConfigMuse::of).map(|c| (c.layers, c.eos)), stage: super::muse::load_stage_hb }
         }
@@ -1288,6 +1316,7 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
         Lowering::Mamba2 => lower::nemotron(d, Vec::new(), max_pos, &st),
         Lowering::DeltaStreams => lower::glm(d, Vec::new(), max_pos, &st),
         Lowering::DeltaDepth => lower::kimi(d, Vec::new(), max_pos, &st, &vec![(true, true); nl], false),
+        Lowering::DeltaDepthGated => lower::depth_gated(d, Vec::new(), max_pos, &st),
         Lowering::GatedResidual => lower::muse(d, Vec::new(), max_pos, &st),
         Lowering::GatedStreams => lower::qwen4x(d, Vec::new(), max_pos),
         Lowering::GatedDelta => lower::qwen35(d, Vec::new(), max_pos, &st),

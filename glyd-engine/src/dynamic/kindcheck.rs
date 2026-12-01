@@ -265,6 +265,14 @@ fn out_slot(op: &Op) -> Result<Slot> {
     }
 }
 
+/// The reference's input of block `b` on the depth mix, from a row's sources and partial sum `dp` (and the partial sum closed into a source where the
+/// block `starts` a group). A block with no mix of its own (AliceAI's first attention) reads the row's embedding as it is, before any group closes:
+/// its two weights are not asked for by role (`RefLayer::mix_weights`).
+fn depth_input(blk: &crate::runtime::reference::RefLayer, b: usize, starts: bool, dp: &mut Depth) -> Result<Vec<f32>> {
+    let (wn, wp) = blk.mix_weights(dp.sources.is_empty() && dp.partial.is_some()).map_err(|e| e.context(format!("block {b}")))?;
+    Ok(dp.input(starts, &wn, &wp, blk.block.norm_in.eps))
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -609,7 +617,7 @@ fn pass(
                 Some(b) => {
                     let blk = &m.layers[b];
                     let input = match (&blk.block.residual, r.depth.as_mut()) {
-                        (Residual::DepthMix(dm), Some(dp)) => dp.input(dm.starts, blk.p.vec("mix_norm")?, blk.p.vec("mix_proj")?, blk.block.norm_in.eps),
+                        (Residual::DepthMix(dm), Some(dp)) => depth_input(blk, b, dm.starts, dp)?,
                         // (lagged mHC: weighed by the block before's weights, this block's own kept for the next)
                         (Residual::Streams(s @ StreamsP { lagged: true, .. }), _) => {
                             let (own, post, comb) = hc_weights(s, &blk.p, &r.x)?;
@@ -1111,7 +1119,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 41] = [
+    const ALL: [&str; 43] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1130,6 +1138,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "apertus",
         "ricursive",
         "beam",
+        "nanbeige",
         "mimo",
         "mimo-released",
         "minimax",
@@ -1146,6 +1155,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "ling-released",
         "mistral",
         "mistral-released",
+        "alice",
         "axk2",
         "hunyuan",
         "deepseek-v4",
@@ -1228,6 +1238,62 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// kindcheck's reading of the reference on the depth mix, on the host: every layer of AliceAI's small model given a residual of its own as a GPU's
+    /// run gives it (the groups closed before the layer drawn as sources, the row's state its partial sum), each block's input made as `pre` makes it
+    /// (`depth_input`), its body run on the reference, its output added as `post` adds it, and the final mix after the last. The first layer's attention
+    /// has no `mix_norm` and no `mix_proj` (it reads the embedding): its input is the row's state as it is, and no other block lacks them. A GPU's
+    /// kindcheck asked every block for both by role once, and stopped at the case with "no weight for role mix_norm" before any layer.
+    #[test]
+    fn a_depth_mix_block_with_no_mix_reads_the_rows_state() {
+        let dir = std::env::temp_dir().join(format!("glyd-kindcheck-alice-mix-{}", std::process::id()));
+        crate::logits::alice_random(&dir).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap();
+        let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+        let mut m = RefModel::load(&kinds, &described_source(&ck, &kinds)).unwrap();
+        let d = m.desc.hidden;
+        let bare: Vec<usize> = (0..m.layers.len()).filter(|&b| m.layers[b].p.opt("mix_norm").is_none() || m.layers[b].p.opt("mix_proj").is_none()).collect();
+        assert_eq!(bare, [0], "the first attention alone has no mix");
+        let mut rng = Rng(0x2026_1201_0000_0a1c);
+        for l in 0..m.layers.len() / 2 {
+            let first = 2 * l;
+            let nb = m.layers[..first].iter().filter(|b| matches!(b.block.residual, Residual::DepthMix(dm) if dm.starts)).count();
+            let x = rng.v(d);
+            let mut dp = Depth { sources: (0..nb).map(|_| rng.v(d)).collect(), partial: Some(x.clone()) };
+            for b in first..first + 2 {
+                let Residual::DepthMix(dm) = m.layers[b].block.residual else { panic!("block {b}: not on the depth mix") };
+                let input = depth_input(&m.layers[b], b, dm.starts, &mut dp).unwrap_or_else(|e| panic!("{}", e.msg));
+                assert_eq!(input.len(), d, "block {b}");
+                if b == 0 {
+                    assert_eq!(input, x, "the first attention's input is the row's state");
+                } else {
+                    assert_ne!(input, x, "block {b}: a mix");
+                }
+                let blk = &mut m.layers[b];
+                let h = blk.norm_in(&input);
+                let o = blk.body_with(None, 0, 0, 5, &h).unwrap_or_else(|e| panic!("block {b}: {}", e.msg));
+                dp.add(&blk.norm_out(o));
+            }
+            let y = m.final_h_with(&x, Some(&dp), &[]).unwrap_or_else(|e| panic!("layer {l}: {}", e.msg));
+            assert!(y.len() == d && y.iter().all(|v| v.is_finite()), "layer {l}: the final mix");
+        }
+        // (a block with no mix after a group closed is refused by name, not by role)
+        let mut closed = Depth { sources: vec![rng.v(d)], partial: Some(rng.v(d)) };
+        let e = depth_input(&m.layers[0], 0, true, &mut closed).unwrap_err().msg;
+        assert_eq!(e, "block 0: a depth mix with no norm weight or projection, after a group of layers closed");
+        let _ = std::fs::remove_dir_all(&dir);
+        // (the release's description, by its recorded header: the same roles, its first attention alone with no mix)
+        let h: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/AliceAI-Foundation-80B-A3B-Base.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let rel = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
+        let has = |b: usize, r: &str| rel.blocks[b].iter().any(|(x, _)| x == r);
+        let bare: Vec<usize> = (0..rel.blocks.len()).filter(|&b| !has(b, "mix_norm") || !has(b, "mix_proj")).collect();
+        assert_eq!((rel.blocks.len(), bare), (96, vec![0]));
+    }
 
     /// A layer's residual operations before its first body make that body's input from the residual as it stands, the model's first layer's too: kindcheck
     /// gives a layer a residual of its own and runs those operations alone (`pass`), so an input the description's first operation made of the embedding

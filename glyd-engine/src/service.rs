@@ -2485,7 +2485,9 @@ mod tests {
         // (the unit of `glyd service install` carries them too)
         let unit = service_flags(&a);
         assert!(
-            unit.windows(2).any(|w| w == ["--chat-template", "/t/x.jinja"]) && unit.contains(&"--no-think".to_string()) && unit.contains(&"5m".to_string()),
+            unit.windows(2).any(|w| w[0] == "--chat-template" && std::path::Path::new(&w[1]).ends_with("t/x.jinja"))
+                && unit.contains(&"--no-think".to_string())
+                && unit.contains(&"5m".to_string()),
             "{unit:?}"
         );
     }

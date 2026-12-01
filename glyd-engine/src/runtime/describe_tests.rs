@@ -1395,7 +1395,9 @@ fn fixture_configs() -> Vec<(String, serde_json::Value)> {
 fn digests(d: &super::describe::Described) -> (String, String) {
     use sha2::{Digest, Sha256};
     let h = |s: String| Sha256::digest(s.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect::<String>();
-    (h(format!("{:?} {}", d.desc, d.mtp_layers)), h(format!("{:?}", (&d.embed, &d.final_norm, &d.head, &d.blocks, &d.extra, &d.scales, &d.shapes))))
+    // (looped depth is said where a description has it: the others' digests are of the text they were)
+    let looped = d.looped.map_or(String::new(), |l| format!(" {l:?}"));
+    (h(format!("{:?} {}{looped}", d.desc, d.mtp_layers)), h(format!("{:?}", (&d.embed, &d.final_norm, &d.head, &d.blocks, &d.extra, &d.scales, &d.shapes))))
 }
 
 /// Each fixture config's description, from its config.json alone, is the one recorded in tests/fixtures/descriptions.json (its blocks, its tensors and the
@@ -5907,6 +5909,90 @@ fn kolibri1_describes_its_release() {
     assert_eq!(d.blocks[1].iter().find(|(r, _)| r == "choice_bias").map(|(_, s)| s.names()), Some(vec!["model.layers.0.moe.router.expert_bias".to_string()]));
 }
 
+/// Nanbeige4.2 as released (its recorded header): 22 layers of 3,072, each a Llama one, an attention of 48 query heads over 8 of 128 (twice the hidden
+/// width) with the plain rotary of its base of 70,000,000, and a gated SiLU MLP of 10,752, after an RMS norm of eps 1e-5 each; looped depth over the whole
+/// stack, two passes, the final norm between them. Every tensor of the checkpoint is read at its shape, each once: the blocks and the weight map name
+/// the 22 layers, and the 44 that run are theirs.
+#[test]
+fn nanbeige_describes_its_release() {
+    use super::kinds::{Act, Between, Body, Ffn, Looped, Mixer, Mlp, Norm, Residual, Rope};
+    let h = fixture("headers/Nanbeige4.2-3B.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.desc.embed.scale), (44, false, 3072, 166_144, 1.0));
+    assert_eq!(d.looped, Some(Looped::whole(44, 2, Between::FinalNorm)));
+    let order = d.order();
+    assert_eq!((order.len(), order[43], order[44], order[87], d.named_layers(44)), (88, (43, 0), (0, 1), (43, 1), 22));
+    let n = Norm::rms(1e-5);
+    assert_eq!(d.desc.final_norm, n);
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        assert!(b.norm_in == n && b.norm_out.is_none() && b.residual == Residual::Add, "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => {
+                assert_eq!((a.heads, a.kv_heads, a.head_dim, a.v_head_dim, a.window, a.bias), (48, 8, 128, 128, None, false), "block {i}");
+                assert_eq!((a.rope.clone(), a.q_norm, a.scale), (Some(Rope::plain(70_000_000.0, 128)), None, 128f32.powf(-0.5)), "block {i}");
+            }
+            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(*m, Mlp { act: Act::Silu, gated: true, bias: false, clamp: None }, "block {i}"),
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.names().len(), have.len()), (201, 201));
+}
+
+/// The Nanbeige builder reads a config as the release's class does: unsaid, 22 layers of 3,072 with 48 heads of 64 over as many key heads, the rotary's
+/// base 50,000, eps 1e-5, two passes and the final norm between them; `skip_loop_final_norm` leaves nothing between the passes; one pass is a model
+/// with no loop; three passes with their two losses' weights are three. What it does not take is refused in words that name it.
+#[test]
+fn nanbeige_reads_its_config_as_the_class_does() {
+    use super::kinds::{Between, Body, Looped, Mixer, Norm, Rope};
+    let tiny = |keys: serde_json::Value| {
+        let mut c = serde_json::json!({"architectures": ["NanbeigeForCausalLM"], "model_type": "nanbeige"});
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        c
+    };
+    let d = describe(&tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.final_norm), (44, 3072, 166_144, Norm::rms(1e-5)));
+    assert_eq!(d.looped, Some(Looped::whole(44, 2, Between::FinalNorm)));
+    let Body::Mixer(Mixer::Attention(a)) = &d.desc.blocks[0].body else { panic!() };
+    assert_eq!((a.heads, a.kv_heads, a.head_dim, a.rope.clone()), (48, 48, 64, Some(Rope::plain(50_000.0, 64))));
+    let small = serde_json::json!({"hidden_size": 256, "num_hidden_layers": 3, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 128,
+        "kv_channels": 128, "vocab_size": 64, "intermediate_size": 512});
+    let with = |keys: serde_json::Value| {
+        let mut c = tiny(small.clone());
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        c
+    };
+    let looped = |keys: serde_json::Value| describe(&with(keys)).unwrap_or_else(|e| panic!("{}", e.msg)).looped;
+    assert_eq!(looped(serde_json::json!({})), Some(Looped::whole(6, 2, Between::FinalNorm)));
+    assert_eq!(looped(serde_json::json!({"skip_loop_final_norm": true})), Some(Looped::whole(6, 2, Between::AsIs)));
+    assert_eq!(looped(serde_json::json!({"num_loops": 1, "skip_loop_final_norm": true})), None);
+    assert_eq!(looped(serde_json::json!({"num_loops": 3, "loop_loss_weights": [0.5, 1.0]})), Some(Looped::whole(6, 3, Between::FinalNorm)));
+    assert_eq!(looped(serde_json::json!({"loop_share_kv": false, "enable_depth_attention": false, "loop_loss_weights": []})).map(|l| l.passes), Some(2));
+    // (the looped model names the tensors of the model with no loop)
+    let (two, one) = (describe(&with(serde_json::json!({}))).unwrap(), describe(&with(serde_json::json!({"num_loops": 1}))).unwrap());
+    assert!(two.names() == one.names() && two.desc == one.desc && two.blocks == one.blocks);
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(with(serde_json::json!({"num_loops": 0})), "num_loops = 0");
+    refused(with(serde_json::json!({"num_loops": 2, "loop_loss_weights": [0.5, 1.0]})), "2 loop_loss_weights beside num_loops = 2");
+    refused(with(serde_json::json!({"loop_share_kv": true})), "loop_share_kv");
+    refused(with(serde_json::json!({"enable_double_loop_split": true})), "enable_double_loop_split");
+    refused(with(serde_json::json!({"enable_depth_attention": true})), "enable_depth_attention");
+    refused(with(serde_json::json!({"kv_channels": 64})), "kv_channels = 64 beside heads of 128");
+    refused(with(serde_json::json!({"hidden_act": "gelu"})), "hidden_act");
+    refused(with(serde_json::json!({"mlp_bias": true})), "mlp_bias");
+    refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
+}
+
 /// Ripple as released (Ricursive's, its recorded header): 80 layers of 5,120, each an attention and a gated MLP of 40,960 between two norms; the attention
 /// 80 query heads over 8 of 128, twice the hidden width, with normed queries and keys, an output gate of its own product and a value residual; its sliding
 /// layers (four of every five) windowed to 1,024 positions with the plain rotary and every fifth over the whole context with no positions; the MLP's gate
@@ -6016,6 +6102,257 @@ fn kolibri1_reads_its_config_as_the_class_does() {
     refused(tiny(serde_json::json!({"head_dtype": "bfloat16"})), "head_dtype");
     refused(tiny(serde_json::json!({"layer_types": vec!["chunked_attention"; 10]})), "layer_types[0]");
     refused(tiny(serde_json::json!({"zz": 1})), "config key zz is not understood");
+}
+
+/// AliceAI as released (its recorded header): 48 layers of 2,048, three of the Kimi delta attention (32 heads of 128, convolutions of 4 taps, the forget
+/// gate with no lower bound) then a gated full attention (16 query heads over 2 of 256, the rotary on a quarter of a head, queries and keys normed by one
+/// plus their weight), each before 512 sigmoid-routed experts of 512, 10 a token with a choice bias, their scores over their sum, beside a gated shared
+/// expert of 512; every block on the depth mix over groups of 4 layers, the first layer's attention with no mix of its own; the draft layer counted and
+/// left by name. Every tensor of the checkpoint is read at its shape, or left.
+#[test]
+fn alice_ai_describes_its_release() {
+    use super::kinds::{Act, Body, Collapse, Decay, DepthMixP, Ffn, GateFrom, LinearKind, Mixer, Norm, Residual, RouterScore};
+    let h = fixture("headers/AliceAI-Foundation-80B-A3B-Base.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.mtp_layers), (96, false, 2048, 129_024, 1));
+    assert_eq!((d.desc.head.collapse, d.desc.final_norm, d.desc.mtp.len()), (Collapse::DepthMix, Norm::rms_plus_one(1e-6), 0));
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        let l = i / 2;
+        assert!(b.norm_in == Norm::rms_plus_one(1e-6) && b.norm_out.is_none(), "block {i}");
+        assert_eq!(b.residual, Residual::DepthMix(DepthMixP { starts: i % 2 == 0 && l % 4 == 0 }), "block {i}");
+        // (the first layer's attention reads the embedding: no mix of its own)
+        assert_eq!(d.blocks[i].iter().any(|(r, _)| r == "mix_norm" || r == "mix_proj"), i != 0, "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Linear(x)) => {
+                assert!(l % 4 != 3, "block {i}");
+                assert_eq!((x.kind, x.k_heads, x.v_heads, x.k_dim, x.v_dim, x.conv), (LinearKind::KimiDelta, 32, 32, 128, 128, 4), "block {i}");
+                assert_eq!((x.decay, x.gate_act, x.norm_eps), (Decay::Softplus, Act::Sigmoid, 1e-6), "block {i}");
+            }
+            Body::Mixer(Mixer::Attention(a)) => {
+                assert!(l % 4 == 3, "block {i}");
+                assert_eq!((a.heads, a.kv_heads, a.head_dim, a.window, a.sinks), (16, 2, 256, None, false), "block {i}");
+                assert_eq!(a.gate.map(|g| (g.act, g.from)), Some((Act::Sigmoid, GateFrom::InQuery)), "block {i}");
+                let r = a.rope.as_ref().unwrap();
+                assert_eq!((r.theta, r.dim, r.freqs, a.q_norm, a.k_norm), (1e6, 64, 32, Some(Norm::rms_plus_one(1e-6)), Some(Norm::rms_plus_one(1e-6))));
+            }
+            Body::Ffn(Ffn::Moe(m)) => {
+                let r = &m.router;
+                assert_eq!((m.experts, r.top_k, r.score, r.bias, r.bias_on_logits, r.renorm, r.scale), (512, 10, RouterScore::Sigmoid, true, false, true, 1.0));
+                assert!(m.shared.is_some() && m.shared_gate && m.latent.is_none() && r.groups.is_none(), "block {i}");
+            }
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (the draft layer's 20 tensors are the checkpoint's the description leaves)
+    assert_eq!((d.names().len(), have.iter().filter(|n| n.starts_with("mtp.")).count(), have.len()), (1287, 20, 1307));
+    assert_eq!(
+        d.extra.iter().map(|(r, s)| (r.as_str(), s.names())).collect::<Vec<_>>(),
+        [("out_mix_norm", vec!["model.attnres_final.res_norm_weight".to_string()]), ("out_mix_proj", vec!["model.attnres_final.res_proj.weight".to_string()])]
+    );
+}
+
+/// The AliceAI builder reads a config as the family's one reader does: the layers' kinds by `layer_types` alone, the delta attention's forget gate with no
+/// lower bound whatever the config says of none, the experts' scores over their sum unless `norm_topk_prob` says not; and what the reader refuses, or
+/// the builder does not take, is refused in words that name it.
+#[test]
+fn alice_ai_reads_its_config_as_its_reader_does() {
+    use super::kinds::{Body, Decay, Ffn, Mixer};
+    let tiny = |keys: serde_json::Value| {
+        let mut c = serde_json::json!({"architectures": ["AliceAIForCausalLM"], "model_type": "alice_ai", "hidden_size": 256, "num_hidden_layers": 4,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 256, "vocab_size": 64, "rope_theta": 1000000.0, "partial_rotary_factor": 0.25,
+            "layer_types": ["linear_attention", "full_attention", "linear_attention", "full_attention"], "block_attn_res_block_size": 2,
+            "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_value_head_dim": 128,
+            "num_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 128, "shared_expert_intermediate_size": 128});
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        c
+    };
+    let d = describe(&tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(d.desc.blocks.len(), 8);
+    assert!(matches!(&d.desc.blocks[0].body, Body::Mixer(Mixer::Linear(x)) if x.decay == Decay::Softplus));
+    assert!(matches!(&d.desc.blocks[2].body, Body::Mixer(Mixer::Attention(a)) if a.rope.as_ref().is_some_and(|r| r.dim == 64)));
+    assert!(matches!(&d.desc.blocks[1].body, Body::Ffn(Ffn::Moe(m)) if m.router.renorm && m.shared_gate));
+    // (no shared expert where its width is 0: no gate of it either)
+    let bare = describe(&tiny(serde_json::json!({"shared_expert_intermediate_size": 0, "norm_topk_prob": false}))).unwrap();
+    assert!(matches!(&bare.desc.blocks[1].body, Body::Ffn(Ffn::Moe(m)) if m.shared.is_none() && !m.shared_gate && !m.router.renorm));
+    assert!(!bare.blocks[1].iter().any(|(r, _)| r.starts_with("shared_")));
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(tiny(serde_json::json!({"kda_allow_negative_eigenvalues": true})), "kda_allow_negative_eigenvalues = true is not supported");
+    refused(tiny(serde_json::json!({"router_score_function": "softmax"})), "router_score_function");
+    refused(tiny(serde_json::json!({"router_bias_correction": false})), "router_bias_correction = false is not supported");
+    refused(tiny(serde_json::json!({"linear_num_value_heads": 4})), "value heads are not its key heads");
+    refused(tiny(serde_json::json!({"layer_types": ["linear_attention"]})), "1 layer_types for 4 layers");
+    refused(
+        tiny(serde_json::json!({"layer_types": ["linear_attention", "sliding_attention", "linear_attention", "full_attention"]})),
+        "layer type sliding_attention at layer 1",
+    );
+    refused(tiny(serde_json::json!({"num_experts": 0})), "no experts");
+    refused(tiny(serde_json::json!({"block_attn_res_block_size": 0})), "block_attn_res_block_size 0");
+    refused(tiny(serde_json::json!({"zz": 1})), "config key zz is not understood");
+}
+
+/// Intern-S2-Mobius as released (its recorded header): the Qwen3.5 layout, 40 layers of 2,048, three Gated DeltaNet layers (16 key heads and 32
+/// value heads of 128) then a gated full attention (16 query heads over 2 of 256), each with its own gated shared expert of 512; its routers and routed
+/// experts in 4 banks of 2,560 experts of 512, 8 a token by the softmax over the experts, layer l reading bank l mod 4. A bank is named once, in its
+/// first reader's feed-forward block (layers 0 to 3), and the others read that block's (`Moe::experts_from`); no layer scale. The vision tower and the
+/// draft layer are left by name. Every tensor of the checkpoint is read at its shape, or left.
+#[test]
+fn interns2_mobius_describes_its_release() {
+    use super::kinds::{Body, Ffn, Mixer, RouterScore};
+    let h = fixture("headers/Intern-S2-Mobius.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.mtp_layers), (80, false, 2048, 251_392, 1));
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        let l = i / 2;
+        assert!(b.norm_out.is_none(), "block {i}: no layer scale in the release");
+        let has = |r: &str| d.blocks[i].iter().any(|(x, _)| x == r);
+        match &b.body {
+            Body::Mixer(Mixer::Linear(x)) => assert_eq!((l % 4 != 3, x.k_heads, x.v_heads, x.k_dim), (true, 16, 32, 128), "block {i}"),
+            Body::Mixer(Mixer::Attention(a)) => assert_eq!((l % 4, a.heads, a.kv_heads, a.head_dim), (3, 16, 2, 256), "block {i}"),
+            Body::Ffn(Ffn::Moe(m)) => {
+                assert_eq!((m.experts, m.router.top_k, m.router.score, m.router.renorm, m.shared_gate), (2560, 8, RouterScore::Softmax, true, true));
+                // (a bank's first reader names it; a later reader names the block that does: the feed-forward block of layer l mod 4)
+                assert_eq!(m.experts_from, (l >= 4).then_some(2 * (l % 4) + 1), "block {i}");
+                assert_eq!((has("router"), has("experts_gate_up"), has("experts_down")), (l < 4, l < 4, l < 4), "block {i}");
+                assert!(has("shared_gate") && has("shared_up") && has("shared_down") && has("shared_router") && has("norm_in"), "block {i}");
+            }
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    let bank = |r: &str| d.blocks[5].iter().find(|(x, _)| x == r).map(|(_, s)| s.names());
+    assert_eq!(bank("router"), Some(vec!["model.language_model.meta_mlp.2.gate.weight".to_string()]));
+    assert_eq!(bank("experts_gate_up"), Some(vec!["model.language_model.meta_mlp.2.experts.gate_up_proj".to_string()]));
+    assert_eq!(d.shapes.get("model.language_model.meta_mlp.2.experts.down_proj"), Some(&vec![2560, 2048, 512]));
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (each bank's three tensors once: 12 of the names, where 40 layers of their own would name 120)
+    assert_eq!(d.names().iter().filter(|n| n.contains(".meta_mlp.")).count(), 12);
+    // (what the executor has no operation for is the bank, by its name)
+    assert_eq!(crate::dynamic::split::not_run(&d), Some(super::kinds::Moe::BANK_NOT_RUN));
+}
+
+/// Intern-S2-Mobius's banks on the CPU reference, by the Qwen3.8 experts fixture's model (four layers of 8 experts, transformers' logits recorded): its
+/// tensors under the banks' names, each bank's experts stacked. With a bank a layer (`num_blocks` 4) the model is the fixture's and its logits are
+/// transformers'. With two banks, layers 2 and 3 read the router and experts of layers 0 and 1 and keep their own shared experts: the logits are those
+/// of the Qwen3.5 layout's description of the same weights with those tensors under both layers' names, bit for bit, and not the fixture's. A layer
+/// scale of zeros changes nothing (each part's output times one plus it), another one does; and no lowering takes a bank or a layer scale.
+#[test]
+fn interns2_mobius_banks_run_on_the_reference() {
+    use super::kinds::{Body, Ffn, Moe, Norm};
+    let f = Fixture::load("qwen38_moe_model");
+    let toks: Vec<u32> = f.j["token_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let (layers, experts) = (4usize, 8usize);
+    let config = |banks: usize, scale: bool| {
+        let mut c = f.j["config"].clone();
+        c["model_type"] = "interns2_mobius_text".into();
+        c["num_blocks"] = banks.into();
+        if scale {
+            c["layer_scale"] = true.into();
+        }
+        c
+    };
+    // (a bank's tensors of the fixture's layer of its number: the router as it is, each expert's gate and up rows and its down matrix stacked)
+    let stack = |b: &str, parts: &[&str]| -> (Vec<usize>, Vec<f32>) {
+        let mut v = Vec::new();
+        let (mut rows, mut cols) = (0, 0);
+        for e in 0..experts {
+            rows = 0;
+            for p in parts {
+                let (s, t) = f.tensor(&format!("model.layers.{b}.mlp.experts.{e}.{p}.weight"));
+                (rows, cols) = (rows + s[0], s[1]);
+                v.extend(t);
+            }
+        }
+        (vec![experts, rows, cols], v)
+    };
+    let scales = std::cell::Cell::new(0.0f32);
+    let src = |n: &str| -> Option<(Vec<usize>, Vec<f32>)> {
+        if n.ends_with("_layer_scale") {
+            return Some((vec![1, 1, 64], vec![scales.get(); 64]));
+        }
+        match n.strip_prefix("model.meta_mlp.").and_then(|r| r.split_once('.')) {
+            Some((b, "gate.weight")) => Some(f.tensor(&format!("model.layers.{b}.mlp.gate.weight"))),
+            Some((b, "experts.gate_up_proj")) => Some(stack(b, &["gate_proj", "up_proj"])),
+            Some((b, "experts.down_proj")) => Some(stack(b, &["down_proj"])),
+            Some(_) => None,
+            None => f.j["tensors"].get(n).map(|_| f.tensor(n)),
+        }
+    };
+    let run = |cfg: &serde_json::Value| -> (super::describe::Described, Vec<f32>) {
+        let mut d = describe(cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        d.desc.f32_arithmetic();
+        let out = RefModel::load(&d, &src).unwrap_or_else(|e| panic!("{}", e.msg)).forward(&toks, 0).unwrap_or_else(|e| panic!("{}", e.msg)).concat();
+        (d, out)
+    };
+    // (a bank a layer: the fixture's model)
+    let (own, got) = run(&config(layers, false));
+    assert!(own.desc.blocks.iter().all(|b| !matches!(&b.body, Body::Ffn(Ffn::Moe(Moe { experts_from: Some(_), .. })))));
+    assert_close(&got, &f.f32s("output"), MODEL_TOL, "a bank a layer");
+    // (two banks: layers 2 and 3 read blocks 1 and 3's)
+    let (two, banked) = run(&config(2, false));
+    let from: Vec<Option<usize>> =
+        two.desc.blocks.iter().filter_map(|b| if let Body::Ffn(Ffn::Moe(m)) = &b.body { Some(m.experts_from) } else { None }).collect();
+    assert_eq!(from, [None, None, Some(1), Some(3)]);
+    assert_eq!(two.names().len() + 2 * 3, own.names().len());
+    // (the same weights as the Qwen3.5 layout's description reads them: layers 2 and 3's routers and experts those of layers 0 and 1)
+    let again = |n: &str| -> Option<(Vec<usize>, Vec<f32>)> {
+        let m = match n.strip_prefix("model.layers.").and_then(|r| r.split_once('.')) {
+            Some((l, rest)) if (rest.starts_with("mlp.experts.") || rest == "mlp.gate.weight") && l.parse::<usize>().is_ok_and(|l| l >= 2) => {
+                format!("model.layers.{}.{rest}", l.parse::<usize>().unwrap() - 2)
+            }
+            _ => n.to_string(),
+        };
+        f.j["tensors"].get(&m).map(|_| f.tensor(&m))
+    };
+    let mut q = describe(&f.j["config"]).unwrap();
+    q.desc.f32_arithmetic();
+    let want = RefModel::load(&q, &again).unwrap().forward(&toks, 0).unwrap().concat();
+    assert!(banked.len() == want.len() && banked.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "two banks against the same weights a layer");
+    assert!(super::reference::testing::rel(&banked, &f.f32s("output")) > 1e-3, "the banks change the model");
+    // (a token at a time, as a decode step runs it: the same rows)
+    let mut m = RefModel::load(&two, &src).unwrap();
+    let steps: Vec<f32> = toks.iter().enumerate().flat_map(|(t, &tok)| m.forward(&[tok], t as u32).unwrap().concat()).collect();
+    assert_close(&steps, &banked, MODEL_TOL, "two banks, a token at a time");
+    // (the layer scale: a part's output times one plus its weight)
+    let (scaled, zeros) = run(&config(2, true));
+    assert!(scaled.desc.blocks.iter().all(|b| b.norm_out == Some(Norm { kind: super::kinds::NormKind::Identity, ..Norm::rms_plus_one(0.0) })));
+    assert!(zeros.iter().zip(&banked).all(|(a, b)| a.to_bits() == b.to_bits()), "a layer scale of zeros");
+    assert_eq!(scaled.names().len(), two.names().len() + 2 * layers);
+    scales.set(0.25);
+    assert!(super::reference::testing::rel(&run(&config(2, true)).1, &banked) > 1e-3, "a layer scale of a quarter");
+    // (the executor: a bank and a layer scale are refused by their names; a bank a layer with no scale is the layout's own blocks of experts)
+    assert_eq!(crate::dynamic::split::not_run(&two), Some(Moe::BANK_NOT_RUN));
+    assert_eq!(crate::dynamic::split::not_run(&describe(&config(layers, true)).unwrap()), Some(Norm::SCALE_OUT_NOT_RUN));
+    assert_eq!(crate::dynamic::split::not_run(&own), None);
+    // (what the builder does not take, in words)
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(config(0, false), "num_blocks 0");
+    refused(config(5, false), "5 banks of experts for 4 layers");
+    let mut bare = config(2, false);
+    bare["shared_expert_intermediate_size"] = 0.into();
+    refused(bare, "no shared expert");
+    let mut qwen = f.j["config"].clone();
+    qwen["num_blocks"] = 2.into();
+    refused(qwen, "config key num_blocks is not understood");
 }
 
 /// The Apertus 1.5 builder reads its wrapper's config as transformers' classes do, the release's (`swiss-ai/Apertus-v1.5-8B`'s, as published beside its

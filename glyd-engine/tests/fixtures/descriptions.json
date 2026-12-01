@@ -191,6 +191,14 @@
     "plan": "d3757f57a63ea8bf",
     "family": "Layers"
   },
+  "headers/AliceAI-Foundation-80B-A3B-Base.json": {
+    "blocks": 96,
+    "tensors": 1287,
+    "kinds": "31c1e6e597506a41",
+    "weights": "31b11cae4666ae49",
+    "plan": "90e2270abeab6872",
+    "family": "Ling"
+  },
   "headers/Beam-1.0-501B-A23B.json": {
     "blocks": 104,
     "tensors": 38366,
@@ -262,6 +270,14 @@
     "weights": "0e41e80411d0b762",
     "plan": "af6bdab47f07e3a8",
     "family": "Hunyuan"
+  },
+  "headers/Intern-S2-Mobius.json": {
+    "blocks": 80,
+    "tensors": 585,
+    "kinds": "9e34f22a9a0461a8",
+    "weights": "16a896a11f2b97e8",
+    "plan": "630436a22d303778",
+    "family": "Qwen35"
   },
   "headers/Kimi-K3.1-Pro.json": {
     "blocks": 186,
@@ -350,6 +366,14 @@
     "weights": "4e85c6f222c9a171",
     "plan": "177571f6bb9e5f4d",
     "family": "NemotronH"
+  },
+  "headers/Nanbeige4.2-3B.json": {
+    "blocks": 44,
+    "tensors": 201,
+    "kinds": "0c2a667a989c10f5",
+    "weights": "c43da3d4371a30c5",
+    "plan": "6770121e19128043",
+    "family": "Layers"
   },
   "headers/North-Micro-Vision-Instruct.json": {
     "blocks": 56,

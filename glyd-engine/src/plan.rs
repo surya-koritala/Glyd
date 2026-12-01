@@ -452,6 +452,9 @@ const ONCE_CHUNK: usize = 4096;
 /// The most layers a config.json may say (the deepest models have a few hundred): every family's parser refuses more, for a layer is an entry of a list it makes.
 pub const MAX_LAYERS: usize = 10_000;
 
+/// The widest a config.json may say a model, a head or a head count is (the widest models are some tens of thousands): the sizes below are products of them.
+pub const MAX_WIDTH: usize = 1 << 20;
+
 impl Shape {
     pub fn params(&self) -> f64 {
         self.embed + self.head + self.dense + self.routed
@@ -523,6 +526,17 @@ impl Shape {
         // (a layer takes a list entry below: a number of them no model has is a file that is not one)
         if layers > MAX_LAYERS {
             return Err(format!("config.json: num_hidden_layers {layers}, where no model has more than {MAX_LAYERS}"));
+        }
+        // (and a width no model has: the page sizes are products of the heads and their widths)
+        for (name, v) in [
+            ("hidden_size", h),
+            ("num_attention_heads", heads),
+            ("num_key_value_heads", s.num_key_value_heads.unwrap_or(0)),
+            ("head_dim", s.head_dim.unwrap_or(0)),
+        ] {
+            if v > MAX_WIDTH {
+                return Err(format!("config.json: {name} {v}, where no model has more than {MAX_WIDTH}"));
+            }
         }
         let (hf, kv_heads) = (h as f64, f(s.num_key_value_heads).unwrap_or(heads as f64));
         let hd = f(s.head_dim).filter(|&d| d > 0.0).unwrap_or(hf / heads as f64);
@@ -680,6 +694,20 @@ impl Shape {
         }
         sh.expert_width = expert_width as usize;
         sh.mtp = s.mtp_layers() > 0;
+        // (looped depth, where the config's description has it (`kinds::Looped`; asked of a config with a key that says a loop): the run's layers hold
+        // keys and values a pass, so a token's are the layers' once and the run's again for each later pass; the weights are the layers' once. The
+        // parameters a step reads are left a model with no loop's: its speed here is the estimate of one pass)
+        if c.text.keys().any(|k| k.contains("loop")) {
+            let looped = crate::runtime::describe::describe_config(c).ok().and_then(|d| d.looped.map(|l| (l, d.desc.blocks.len())));
+            if let Some((l, blocks)) = looped.filter(|(l, blocks)| l.held_by(*blocks).is_ok()) {
+                let more = (l.passes - 1) as f64 * (l.blocks.1 - l.blocks.0) as f64 / blocks as f64;
+                for kv in [&mut sh.kv_full, &mut sh.kv_sliding, &mut sh.kv12_full, &mut sh.kv12_sliding] {
+                    *kv *= 1.0 + more;
+                }
+                let again: Vec<_> = sh.kv12_rings.iter().cycle().take((sh.kv12_rings.len() as f64 * more).round() as usize).cloned().collect();
+                sh.kv12_rings.extend(again);
+            }
+        }
         Ok(sh)
     }
 
@@ -5544,7 +5572,12 @@ pub mod sizing {
     ) -> Done<LoadPlan> {
         // (the sequences' keys, values and states: the description's lowered as the loader lowers it, at the context, for the users. A description the executor does
         // not lower (a shape its kernels do not take, which its loader refuses) is sized by the config's estimate of one sequence, `Shape`, a layer its share)
-        let low = crate::dynamic::split::lowered_of(c, ctx + DYN_CHUNK + 16).ok();
+        let low = match crate::dynamic::split::lowered_of(c, ctx + DYN_CHUNK + 16) {
+            Ok(l) => Some(l),
+            // (a part of the description no loader runs, by its name: no plan of a run that is refused, and no count of weights the files hold otherwise)
+            Err(e) if crate::dynamic::split::never_loaded(&e.msg) => return Err(Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix())),
+            Err(_) => None,
+        };
         let bf16 = low.as_ref().map(|l| crate::dynamic::SeqRoom::of(l, ctx, DYN_CHUNK));
         let held = |seq: Option<crate::dynamic::SeqRoom>, pages: bool| {
             size_dynamic_held(a, name, table, dir, c, row, devs, host, reach, ctx, users, low.as_ref(), seq, pages)
@@ -6188,6 +6221,8 @@ mod tests {
         let qwen35: serde_json::Value = serde_json::from_str(&fixture("qwen35_tiny_manifest.json")).unwrap();
         let q35 = qwen35["config"].as_str().unwrap().to_string();
         let glm = fixture("glm5_next_toy_config.json");
+        // (a manifest's config: the text its `config` holds)
+        let fixture_config = |f: &str| serde_json::from_str::<serde_json::Value>(&fixture(f)).unwrap()["config"].as_str().unwrap().to_string();
         let cases: Vec<(&str, String, crate::dynamic::ModelDesc)> = vec![
             ("plain and sliding attention", crate::logits::GEMMA4_RANDOM_CONFIG.to_string(), {
                 crate::dynamic::gemma4::describe(&crate::gemma4::ConfigG4::parse(crate::logits::GEMMA4_RANDOM_CONFIG, None, false).unwrap())
@@ -6199,6 +6234,11 @@ mod tests {
             ("latent attention and its indexer's keys", glm.clone(), {
                 let c = crate::glm::ConfigGlm::parse(&glm, "GLM-5.3-Flash", None).unwrap();
                 crate::dynamic::glm::describe(&c, &Stage::whole(c.layers)).unwrap()
+            }),
+            ("plain attention in layers run twice (looped depth)", fixture_config("nanbeige_tiny_manifest.json"), {
+                let text = fixture_config("nanbeige_tiny_manifest.json");
+                let kinds = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+                crate::dynamic::lower::dense(&kinds, vec![2], 4096).unwrap()
             }),
             ("compressed entries, a window and an indexer", crate::dsv4_ref::SMALL_CONFIG.to_string(), {
                 let c = crate::deepseek_v4::ConfigV4::parse(crate::dsv4_ref::SMALL_CONFIG, "random", None).unwrap();
@@ -6907,6 +6947,54 @@ mod tests {
         }
     }
 
+    /// Nanbeige4.2 as released (#552), by its recorded header: a family of the described layers with looped depth, its 22 layers run twice over the same
+    /// weights; bf16 as released (8.3 GB of files). Sized from its description as that bf16 model, the weights counted once: penguin 5.6 GB, kestrel 3.4,
+    /// linnet 2.9, wren 2.4. On the dense engine it is 44 layers that run, a ring each: a token's keys and values are 180,224 bytes (two passes of 22
+    /// layers of 8 key heads of 128, keys and values, bf16), twice a model of its layers with no loop. `fit` plans penguin over 32,768 tokens (5.9 GB of
+    /// keys and values) on an A100 of 80 GB, an H100, an RTX 4090, an RTX 4080 SUPER and an L4, and kestrel over 14,477 tokens on a laptop's RTX 4060.
+    #[test]
+    fn nanbeige_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "Nanbeige4.2-3B";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let sizes: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv =
+                    sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16), (Kind::Qwen3, "described layers", 0, None, 8_339_601_408), "{l:?}");
+                // (the layers that run, and the rings: a pass's each)
+                let low = &lv.layers.as_ref().unwrap().low;
+                assert_eq!((low.layers.len(), low.rings.len(), low.mats.len(), lv.experts.is_none()), (44, 44, 22 * 4 + 2, true), "{l:?}");
+                assert!(lv.per[0] == 2 * 22 * 2 * 8 * 128 * 2 && lv.rings[0] == 0, "{l:?}: {:?} {:?}", lv.per, lv.rings);
+                lv.weights
+            })
+            .collect();
+        assert_eq!((released, sizes), (8_339_601_408, vec![5_629_320_752, 3_403_763_424, 2_882_555_616, 2_361_347_808]));
+        let dir = model_dir("described", name, &text);
+        for (machine, level, context, kv) in [
+            ("a100-80g", "penguin", 32_768, 5_905_580_032u64),
+            ("h100", "penguin", 32_768, 5_905_580_032),
+            ("rtx4090", "penguin", 32_768, 5_905_580_032),
+            ("rtx4080s", "penguin", 32_768, 5_905_580_032),
+            ("l4", "penguin", 32_768, 5_905_580_032),
+            ("rtx4060-laptop", "kestrel", 14_477, 2_609_102_848),
+        ] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
+            assert_eq!(
+                p.map(|p| (p.level, p.kind, p.family, p.users, p.context, p.bf16, p.kv, p.spread.is_none(), p.experts.is_none())),
+                Some((level, Kind::Qwen3, "described layers", 1, context, 8_339_601_408, kv, true, true)),
+                "{machine}: {p:?}"
+            );
+            // (a token's keys and values, the passes counted: the plan's bytes over its context)
+            assert_eq!(kv, context as u64 * 180_224, "{machine}");
+        }
+    }
+
     /// Beam as released (#553, #554, #555), by its recorded header: a family of the described layers, bf16 but its routers, 1,002.7 GB of files. Sized from
     /// its description as the bf16 model it is, 1,002.5 GB: penguin 677.8 GB, kestrel 411.2, linnet 348.7, wren 286.3; its 52 layers on the dense engine,
     /// 49 of them 256 experts of which a token takes 8, a ring a layer (its 9 layers over the whole context a token's 36,864 bytes, its 43 windowed ones a
@@ -7365,6 +7453,20 @@ mod tests {
             assert!(Shape::from_config(&c(layers)).unwrap_err().contains("num_hidden_layers"), "{layers}");
         }
         assert_eq!(Shape::from_config(&c("10000")).unwrap().layers, 10_000);
+    }
+
+    /// A width no model has is an error naming it (the 12-bit pages' sizes are products of the heads and their widths: one of 1e19 overflowed them).
+    #[test]
+    fn a_config_with_a_width_no_model_has_is_an_error() {
+        for (key, was) in [("hidden_size", "5120"), ("num_attention_heads", "64")] {
+            let c = DENSE_64L.replace(&format!("\"{key}\": {was}"), &format!("\"{key}\": 11111111111110308024"));
+            assert_ne!(c, DENSE_64L, "{key}");
+            assert!(Shape::from_config(&c).unwrap_err().contains(key), "{key}");
+        }
+        let json = r#"{"architectures": ["Qwen3ForCausalLM"], "hidden_size": 1048576, "num_hidden_layers": 27, "num_attention_heads": 16}"#;
+        if let Ok(shape) = Shape::from_config(json) {
+            let _ = plan(&shape, &Machine::preset("dgx-spark").unwrap(), Ask::default());
+        }
     }
 
     /// Every family's parser refuses a layer count no model has (each layer is an entry of a list the parser makes: a billion of them was an allocation that took the machine's memory, or a loop of minutes), and a Qwen4x
@@ -8409,6 +8511,68 @@ mod tests {
         }
         for (m, p) in &plans[3..] {
             assert!(p.as_ref().is_err_and(|w| w.contains("they take 112.5 GiB")), "{m}: {p:?}");
+        }
+    }
+
+    /// Intern-S2-Mobius as released, by its recorded header: bf16 but its head (fp32), its routers and routed experts in four banks of 2,560 beside its 40
+    /// layers, its vision tower and its draft layer left by name. 73.0 GB of files (0.9 GB of them the tower, 1.7 GB the draft layer), 69.3 GB of bf16 in
+    /// the text model, each bank counted once. No loader runs a bank: `fit` plans no level of it on any machine, each refused by the bank's name (a plan
+    /// from the files' table would count the banks as no layer's).
+    #[test]
+    fn an_interns2_mobius_release_is_sized_and_refused_by_its_bank() {
+        use crate::sizes::Part;
+        let name = "Intern-S2-Mobius";
+        let (text, table) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, "s").unwrap(), crate::support::Family::Qwen35);
+        let parts = table.by_part(40);
+        let d = crate::runtime::describe::describe_config(&mc(&text)).unwrap();
+        assert_eq!((table.total_bytes(), parts[&Part::Vision], parts[&Part::Mtp]), (72_958_512_864, 893_142_496, 1_689_281_536));
+        assert_eq!((text_bf16(&d), d.mtp_layers), (69_346_387_200, 1));
+        // (a bank's experts once: four banks of 2,560 experts of 2 x 512 x 2,048 and 2,048 x 512 values, 64.4 GB of the 69.3)
+        let banks: u64 =
+            d.shapes.iter().filter(|(n, _)| n.contains(".meta_mlp.") && n.contains(".experts.")).map(|(_, s)| s.iter().product::<usize>() as u64 * 2).sum();
+        assert_eq!(banks, 4 * 2560 * (1024 * 2048 + 2048 * 512) * 2);
+        let dir = model_dir(&format!("released-{name}"), name, &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        for m in ["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s", "l4"] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", m])).unwrap_or_else(|e| panic!("{m}: {e:?}")).plan;
+            assert_eq!(plan.options.iter().map(|o| o.level).collect::<Vec<_>>(), ["penguin", "kestrel", "linnet", "wren"], "{m}");
+            assert!(plan.chosen.as_ref().is_none_or(|c| c.load.is_none()), "{m}: {plan:?}");
+            for o in &plan.options {
+                assert!(
+                    o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains(crate::runtime::kinds::Moe::BANK_NOT_RUN)),
+                    "{m} {}: {:?}",
+                    o.level,
+                    o.why
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// AliceAI as released, by its recorded header: bf16, each layer's 512 experts stacked in two tensors, its draft layer (`mtp.`) left by name. 162.6 GB
+    /// of files (3.3 GB of them the draft layer), 159.3 GB of bf16 in the text model. `fit` plans its penguin (the row's one level) on the dynamic route:
+    /// on a machine of H100s its 48 layers cut over seven of them, every expert on the GPUs; on one A100 or H100 of 80 GB with 200 GiB of memory, its 48
+    /// layers of 512 experts (103.7 GiB) in the computer's memory with 311 places a layer on the GPU; on an A6000, 188 places a layer; on two RTX 3090s
+    /// its layers cut at layer 24 with 171 places a layer; an RTX 4090, an RTX 4080 SUPER and an L4 hold none: the experts take 103.7 GiB.
+    #[test]
+    fn an_alice_ai_release_is_planned_from_its_header() {
+        use crate::sizes::Part;
+        let (text, table) = recorded_release("AliceAI-Foundation-80B-A3B-Base");
+        assert_eq!(crate::support::family(&text, "a").unwrap(), crate::support::Family::Ling);
+        let parts = table.by_part(48);
+        let d = crate::runtime::describe::describe_config(&mc(&text)).unwrap();
+        assert_eq!((table.total_bytes(), parts[&Part::Mtp]), (162_572_866_816, 3_300_943_872));
+        assert_eq!((text_bf16(&d), d.desc.mtp.len(), d.mtp_layers), (159_271_914_752, 0, 1));
+        let plans = release_plans("AliceAI-Foundation-80B-A3B-Base", &["8xh100", "h100", "a100-80g", "a6000", "2x3090", "rtx4090", "rtx4080s", "l4"]);
+        assert_eq!(plans[0].1, Ok(("penguin", None, vec![6, 13, 20, 27, 34, 41], vec![0, 1, 2, 3, 4, 5, 6])), "{plans:?}");
+        for (m, p) in &plans[1..3] {
+            assert_eq!(p, &Ok(("penguin", Some((48, 512, 311, 120_602_681_616)), vec![], vec![0])), "{m}");
+        }
+        assert_eq!(plans[3].1, Ok(("penguin", Some((48, 512, 188, 111_325_552_272)), vec![], vec![0])), "{plans:?}");
+        assert_eq!(plans[4].1, Ok(("penguin", Some((48, 512, 171, 111_325_552_272)), vec![24], vec![0, 1])), "{plans:?}");
+        for (m, p) in &plans[5..] {
+            assert!(p.as_ref().is_err_and(|w| w.contains("they take 103.7 GiB")), "{m}: {p:?}");
         }
     }
 
