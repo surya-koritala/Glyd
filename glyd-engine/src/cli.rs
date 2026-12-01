@@ -906,6 +906,8 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
 }
 
 pub fn serve(a: &Args) -> i32 {
+    // (log-probabilities name their tokens by id where a request does not say: the operator's word)
+    crate::server::set_token_ids(a.has("return-tokens-as-token-ids"));
     if let Some(with) = a.flag("with") {
         return serve_two(a, with.to_string());
     }

@@ -171,6 +171,12 @@ pub const FLAGS: &[Flag] = &[
         "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run)",
     )
     .model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc"),
+    Flag::new(
+        "return-tokens-as-token-ids",
+        "",
+        "every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id",
+    )
+    .model("off"),
     Flag::new("allowed-origins", "LIST", "the pages whose scripts may call the API (CORS answers for exactly these origins)").global("none"),
     Flag::new("allowed-hosts", "LIST", "names the Host header may be, beside this computer's own").global("none"),
     Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off"),
@@ -230,6 +236,7 @@ pub const CMDS: &[Cmd] = &[
             "presence-penalty",
             "frequency-penalty",
             "samplers",
+            "return-tokens-as-token-ids",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
@@ -312,6 +319,7 @@ pub const CMDS: &[Cmd] = &[
             "presence-penalty",
             "frequency-penalty",
             "samplers",
+            "return-tokens-as-token-ids",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
@@ -889,7 +897,13 @@ mod tests {
         assert!(help("nothing").is_none());
         // (a long flag still has a space before what it means, and the variable every flag of serve has is in the same table)
         let s = help("serve").unwrap();
-        assert!(s.contains("--chat-template-kwargs JSON  default arguments") && s.contains("--reasoning-budget N") && s.contains("    --context N  "), "{s}");
+        assert!(
+            s.contains("--return-tokens-as-token-ids  every log-probability")
+                && s.contains("--chat-template-kwargs JSON   default arguments")
+                && s.contains("--reasoning-budget N")
+                && s.contains("    --context N  "),
+            "{s}"
+        );
         let o = overview();
         assert_eq!(o.lines().count(), CMDS.len());
         assert!(o.contains("glyd run MODEL[:LEVEL]") && o.contains("chat with a model in the terminal"), "{o}");

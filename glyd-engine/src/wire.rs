@@ -75,6 +75,47 @@ pub fn text_logprobs(tok: &Tok, lps: &[Lp], as_ids: bool, offset: &mut usize) ->
     )
 }
 
+/// The prompt's log-probabilities as vLLM's clients read them (`prompt_logprobs`, #576): `null` for the prompt's first token (nothing comes before it), then for
+/// each of its other tokens an object keyed by token id (a string) of that token and the likeliest at its place, each with its `logprob`, its `rank` (1 the
+/// likeliest; a token that is not among the likeliest given is ranked after them, the least its rank can be) and its `decoded_token`.
+pub fn prompt_logprobs(tok: &Tok, lps: &[Lp], as_ids: bool) -> String {
+    let mut cache = HashMap::new();
+    let mut out = vec!["null".to_string()];
+    for lp in lps {
+        let rank = |x: f64| lp.top.iter().filter(|(_, y)| *y > x).count() + 1;
+        let mut entries = vec![(lp.token, lp.logprob)];
+        entries.extend(lp.top.iter().copied().filter(|(id, _)| *id != lp.token));
+        let fields: Vec<String> = entries
+            .iter()
+            .map(|&(id, x)| {
+                let t = token_text(tok, id, as_ids, &mut cache);
+                format!("\"{id}\":{{\"logprob\":{},\"rank\":{},\"decoded_token\":{}}}", lp_num(x), rank(x), jstr(&t))
+            })
+            .collect();
+        out.push(format!("{{{}}}", fields.join(",")));
+    }
+    format!("[{}]", out.join(","))
+}
+
+/// A plain completion's log-probabilities where it echoes its prompt (`echo` with `logprobs`): the prompt's tokens first, its first token (`first`) with no
+/// log-probability (`null`, and `null` likeliest), its others with theirs (`prompt`), then the reply's (`reply`), the offsets running on from the prompt's.
+pub fn echo_logprobs(tok: &Tok, first: u32, prompt: &[Lp], reply: &[Lp], as_ids: bool) -> String {
+    let mut cache = HashMap::new();
+    let head = token_text(tok, first, as_ids, &mut cache);
+    let mut offset = head.chars().count();
+    let rest: Vec<Lp> = prompt.iter().chain(reply).cloned().collect();
+    let body = text_logprobs(tok, &rest, as_ids, &mut offset);
+    // (the first token's entry put before the others' in each of the four lists)
+    let lists = [("text_offset", "0".to_string()), ("token_logprobs", "null".to_string()), ("tokens", jstr(&head)), ("top_logprobs", "null".to_string())];
+    let mut out = body;
+    for (key, first) in lists {
+        let at = format!("\"{key}\":[");
+        let sep = if out.contains(&format!("{at}]")) { "" } else { "," };
+        out = out.replacen(&at, &format!("{at}{first}{sep}"), 1);
+    }
+    out
+}
+
 /// A usage object: the prompt counted once, the tokens of every choice added.
 pub fn usage(prompt: usize, completion: usize) -> String {
     usage_with(prompt, completion, 0, None)
@@ -126,5 +167,30 @@ mod tests {
             usage_with(10, 5, 8, Some(9)).ends_with("\"prompt_tokens_details\":{\"cached_tokens\":8},\"completion_tokens_details\":{\"reasoning_tokens\":5}}")
         );
         assert!(glyd_gpu::json::parse(&got).is_ok() && glyd_gpu::json::parse(want).is_ok());
+    }
+
+    /// #576: the prompt's log-probabilities as vLLM's clients read them (null for the first token, then the token and the likeliest by id, each with its rank),
+    /// and a plain completion's echo with the prompt's tokens first; with token ids shown, every token is had back from its id, a piece of a character too.
+    #[test]
+    fn the_prompts_log_probabilities_as_vllm_writes_them() {
+        let t = toy(&["Hi", " there", "é"]);
+        let lps = vec![Lp { token: 2, logprob: -1.5, top: vec![(1, -0.25), (2, -1.5)] }, Lp { token: 3, logprob: -3.0, top: vec![(1, -0.5)] }];
+        assert_eq!(
+            prompt_logprobs(&t, &lps, false),
+            "[null,{\"2\":{\"logprob\":-1.5,\"rank\":2,\"decoded_token\":\" there\"},\"1\":{\"logprob\":-0.25,\"rank\":1,\"decoded_token\":\"Hi\"}},\
+             {\"3\":{\"logprob\":-3,\"rank\":2,\"decoded_token\":\"é\"},\"1\":{\"logprob\":-0.5,\"rank\":1,\"decoded_token\":\"Hi\"}}]"
+        );
+        assert!(prompt_logprobs(&t, &lps, true).contains("\"3\":{\"logprob\":-3,\"rank\":2,\"decoded_token\":\"token_id:3\"}"));
+        let reply = [Lp { token: 1, logprob: -0.1, top: vec![] }];
+        assert_eq!(
+            echo_logprobs(&t, 1, &lps, &reply, false),
+            "{\"text_offset\":[0,2,8,9],\"token_logprobs\":[null,-1.5,-3,-0.1],\"tokens\":[\"Hi\",\" there\",\"é\",\"Hi\"],\
+             \"top_logprobs\":[null,{\"Hi\":-0.25,\" there\":-1.5},{\"Hi\":-0.5},{}]}"
+        );
+        assert_eq!(echo_logprobs(&t, 2, &[], &[], false), "{\"text_offset\":[0],\"token_logprobs\":[null],\"tokens\":[\" there\"],\"top_logprobs\":[null]}");
+        // (ids shown: each token is its id, whatever its text is alone)
+        let ids = echo_logprobs(&t, 3, &lps[..1], &[], true);
+        assert!(ids.contains("\"tokens\":[\"token_id:3\",\"token_id:2\"]"), "{ids}");
+        assert!(glyd_gpu::json::parse(&echo_logprobs(&t, 1, &lps, &reply, true)).is_ok());
     }
 }

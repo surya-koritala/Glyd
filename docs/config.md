@@ -95,6 +95,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `presence_penalty` | `--presence-penalty X` | `GLYD_PRESENCE_PENALTY` | a number | 0 | The default presence_penalty of a request that names none |
 | `frequency_penalty` | `--frequency-penalty X` | `GLYD_FREQUENCY_PENALTY` | a number | 0 | The default frequency_penalty of a request that names none |
 | `samplers` | `--samplers LIST` | `GLYD_SAMPLERS` | a string, or a list | top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc | The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run) |
+| `return_tokens_as_token_ids` | `--return-tokens-as-token-ids` | `GLYD_RETURN_TOKENS_AS_TOKEN_IDS` | true or false | off | Every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id |
 | `allowed_origins` | `--allowed-origins LIST` | `GLYD_ALLOWED_ORIGINS` | a string, or a list | none | The pages whose scripts may call the API (CORS answers for exactly these origins) |
 | `allowed_hosts` | `--allowed-hosts LIST` | `GLYD_ALLOWED_HOSTS` | a string, or a list | none | Names the Host header may be, beside this computer's own |
 | `insecure_no_auth` | `--insecure-no-auth` | `GLYD_INSECURE_NO_AUTH` | true or false | off | Serve an address that is not this computer's own with no API key |
@@ -130,6 +131,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `presence_penalty` | a number | The default presence_penalty of a request that names none |
 | `frequency_penalty` | a number | The default frequency_penalty of a request that names none |
 | `samplers` | a string, or a list | The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run) |
+| `return_tokens_as_token_ids` | true or false | Every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id |
 
 ## Flags that the file does not set
 
