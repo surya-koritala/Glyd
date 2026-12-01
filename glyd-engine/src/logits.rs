@@ -1147,8 +1147,14 @@ fn experts_apart(dir: &Path, held: &[(Vec<u16>, Vec<u16>)]) -> Result<usize> {
     }
     let mut apart = 0;
     for (b, ((l, k), (up, down))) in moe.iter().zip(held).enumerate() {
-        let first = l.p.vec(if k.expert.gated { "experts_gate_up" } else { "experts_up" })?;
-        for (what, want, got) in [("first", first, up), ("second", l.p.vec("experts_down")?, down)] {
+        let mut first = l.p.vec(if k.expert.gated { "experts_gate_up" } else { "experts_up" })?.to_vec();
+        let mut second = l.p.vec("experts_down")?.to_vec();
+        // (experts every token takes sit after the routed ones in the engine's stacks: `Moe::sink`)
+        if k.sink > 0 {
+            first.extend_from_slice(l.p.vec("sink_gate_up")?);
+            second.extend_from_slice(l.p.vec("sink_down")?);
+        }
+        for (what, want, got) in [("first", &first, up), ("second", &second, down)] {
             if want.len() != got.len() {
                 return err(format!("block {b}: the experts' {what} products hold {} values on the GPU, {} in the checkpoint", got.len(), want.len()));
             }
