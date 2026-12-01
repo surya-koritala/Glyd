@@ -865,16 +865,20 @@ data: [DONE]
   (the same text), or `content`, or `tool_calls`.
 - `finish_reason`: `stop` (the end token, a stop string or stop token, or a cancel: below), `length` (`max_tokens`, or the
   context full), `tool_calls`.
-- The usage event (`"choices":[]`) comes only with `stream_options.include_usage`. Then `data: [DONE]`, and the chunked
+- The usage event (`"choices":[]`) comes only with `stream_options.include_usage` (or, for every stream, where the operator says
+  `--enable-force-include-usage`, vLLM's flag: every chunk then carries the usage so far too, as with `continuous_usage_stats`). Then `data: [DONE]`, and the chunked
   body ends. With `continuous_usage_stats: true` beside it (vLLM's field), every chunk carries the usage so far in
   place of `"usage": null`: `prompt_tokens`, the choice's `completion_tokens` up to that chunk (0 in the role's chunk) and `total_tokens`; without
   `include_usage` it does nothing, as in vLLM.
 - While a request waits for its turn or its prompt is read for more than a second, the stream's headers go out and an SSE
-  comment (`: waiting`) comes each second.
+  comment (`: waiting`) comes after each second the stream is silent, between its tokens too. `--sse-keep-alive-interval SECS` (vLLM's flag) sets the seconds
+  of silence before a comment, and 0 sends none (the headers still go out after the first second); the Messages stream's `ping`s and Ollama's lines are as
+  they were.
 - `stream_interval: N` (vLLM's field, 1 or more; chat and completions) sends a delta every N tokens instead of every token: the first token's at once, then
   one for each N tokens, and what is left with the last chunk. The text is the same; a delta's thinking, answer and calls stay in their order (where a token
   would put them out of it, what is held goes first). Below 1 is refused (`stream_interval must be at least 1, got 0.`); a reply that is not streamed does
-  not read it. The Anthropic, Responses and Ollama streams send a delta every token.
+  not read it. The Anthropic, Responses and Ollama streams send a delta every token. `--stream-interval N` (vLLM's flag) is the interval of every stream whose
+  request names none, the four APIs' alike; a request's own goes over it.
 - An error after the stream began: `data: {"error":{"message":"...","type":"server_error"}}`, then `data: [DONE]`.
 - Every stream's head (the completions', the Messages', the Responses' and Ollama's lines) has `X-Accel-Buffering: no`, so that a proxy such as nginx passes
   each event on as it comes rather than holding it in its buffer (TGI's streams say the same), and two of TGI's timing headers that are known as a stream
@@ -921,6 +925,10 @@ Every chat, completion and Responses reply has `system_fingerprint`, and so has 
 too; in a Responses stream, each event that carries the response object). It is OpenAI's field, written as vLLM writes its
 own: `glyd-VERSION-HASH`, the build's version and eight hexadecimal digits of a SHA-256. `/v1/glyd/info` says the same
 string. The recorded replies above are from before it was added.
+
+`--fingerprint-mode` (vLLM's flag) says what it is: `full` (the default) and `hash` this fingerprint (vLLM's `full` adds its
+parallelism degrees to `hash`; Glyd's has none to add), `custom` the string `--fingerprint-value TEXT` gives, `none` null (in
+`/v1/glyd/info` too). A value without `custom`, or `custom` without a value, stops the start.
 
 ```
 {"id":"chatcmpl-8","object":"chat.completion","created":1792451404,"model":"DIR","system_fingerprint":"glyd-0.35.1-5d0c2f9a","choices":[...],"usage":{...}}

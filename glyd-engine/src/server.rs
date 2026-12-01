@@ -785,6 +785,42 @@ pub struct Operator {
     pub reasoning_budget: Option<usize>,
     /// How strictly a tool call's arguments are held to the tool's schema by a grammar (`--tool-strict`).
     pub tool_strict: Strict,
+    /// The tokens a streamed reply's delta carries where its request names no `stream_interval` (`--stream-interval N`, vLLM's): None, one.
+    pub stream_interval: Option<usize>,
+    /// Every streamed reply has the usage, in its last chunk and in every chunk, as if its request said `stream_options` with `include_usage` and
+    /// `continuous_usage_stats` (`--enable-force-include-usage`, vLLM's).
+    pub force_usage: bool,
+    /// The seconds of a chat or completions stream's silence after which an SSE comment (`: waiting`) is sent (`--sse-keep-alive-interval`, vLLM's): None, one
+    /// (as Glyd always has); 0, none.
+    pub keep_alive: Option<u64>,
+    /// What the replies' `system_fingerprint` is (`--fingerprint-mode`, `--fingerprint-value`, vLLM's).
+    pub fingerprint: Fingerprint,
+}
+
+/// What a reply's `system_fingerprint` is, as vLLM's `--fingerprint-mode` says it: `full` (the default) and `hash` the fingerprint of what serves the model
+/// (`fingerprint_of`: Glyd's has no parallelism degrees for `full` to add to `hash`), `custom` the operator's own string (`--fingerprint-value`), `none` null.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Fingerprint {
+    #[default]
+    Full,
+    Hash,
+    Custom(String),
+    None,
+}
+
+impl Fingerprint {
+    /// The mode `--fingerprint-mode` names, with `--fingerprint-value`'s string for `custom` (which needs one, and which no other mode reads).
+    pub fn of(mode: &str, value: Option<&str>) -> std::result::Result<Fingerprint, String> {
+        match (mode, value) {
+            ("full", None) => Ok(Fingerprint::Full),
+            ("hash", None) => Ok(Fingerprint::Hash),
+            ("none", None) => Ok(Fingerprint::None),
+            ("custom", Some(v)) if !v.is_empty() => Ok(Fingerprint::Custom(v.to_string())),
+            ("custom", _) => Err("--fingerprint-mode custom needs --fingerprint-value".to_string()),
+            ("full" | "hash" | "none", Some(_)) => Err(format!("--fingerprint-value is read only with --fingerprint-mode custom, not {mode}")),
+            (other, _) => Err(format!("--fingerprint-mode {other}: one of full, hash, custom, none")),
+        }
+    }
 }
 
 /// How strictly the server holds tool calls to their tools' schemas with a grammar (`--tool-strict`; vLLM's strict levels, docs/serve-api.md says how they map). A
@@ -1655,6 +1691,20 @@ fn logprobs_asked(v: &Value, chat: bool, vocab: usize, cap: i64) -> std::result:
     Ok(Some(k as usize))
 }
 
+/// The operator's defaults of a streamed reply (`Operator`) where its request does not say: the tokens a delta carries (`--stream-interval`), and the usage in
+/// every chunk and at the end (`--enable-force-include-usage`, which vLLM gives as if `stream_options` said both).
+fn paced(api: &mut Api, v: &Value, op: &Operator) {
+    if !api.stream {
+        return;
+    }
+    if let (Some(n), None | Some(Value::Null)) = (op.stream_interval, v.get("stream_interval")) {
+        api.stream_interval = n;
+    }
+    if op.force_usage {
+        (api.include_usage, api.continuous_usage) = (true, true);
+    }
+}
+
 fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, String> {
     logit_bias_of(v, vocab)?;
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -2337,7 +2387,8 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
     r.params.logit_bias = logit_bias_of(o, sh.vocab).unwrap_or_default();
     with_breakers(sh, o, &mut r.params);
     r.params.bad_words = bad_words_of(sh, o).map_err(bad)?;
-    let api = api_of(o, chat, sh.vocab).map_err(bad)?;
+    let mut api = api_of(o, chat, sh.vocab).map_err(bad)?;
+    paced(&mut api, o, &sh.operator);
     r.params.logprob_ids = api.logprob_ids.clone();
     r.params.constraint = constraint_of(sh, o, &api).map_err(bad)?;
     r.params.calls = if r.params.constraint.is_none() { calls_of(sh, &api) } else { None };
@@ -2472,6 +2523,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Ok(a) => a,
         Err(m) => return bad(s, &m),
     };
+    paced(&mut api, &v, &sh.operator);
     r.params.logprob_ids = api.logprob_ids.clone();
     match constraint_of(sh, &v, &api) {
         Ok(c) => {
@@ -2569,14 +2621,13 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     // the whole of a reply, where it is not streamed: each choice's log-probabilities, and how it ended with its thinking and its text
     let mut acc: Vec<Whole> = (0..api.total).map(|_| Whole::default()).collect();
     let (kind, stream_kind) = if chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
-    let fp = fingerprint(sh);
+    let fp = fingerprint_json(sh);
     let began = std::time::Instant::now();
     // (a stream's head: the CORS headers, a proxy told not to hold the events back, and the timings known as it begins)
     let stream_cors = format!("{}{}", req.cors, stream_headers(req, prompt_tokens));
     // (a reply whose prompt was cut says what was dropped, in every chunk of a stream)
     let cut = overflow::Truncated::field(truncated);
-    let head =
-        format!("{{\"id\":\"{ident}\",\"object\":\"{stream_kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}{cut}", jstr(name), jstr(fp));
+    let head = format!("{{\"id\":\"{ident}\",\"object\":\"{stream_kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{fp}{cut}", jstr(name));
     let (mut started, mut gone) = (false, false);
     let mut offsets = vec![0usize; api.total];
     let mut completion_tokens = 0usize;
@@ -2667,19 +2718,29 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         }
         drop(out_tx);
         let mut ended = 0;
+        // (the stream's silence after which a comment goes out: a second unless the operator says another, `--sse-keep-alive-interval`; none for 0)
+        let keep_alive = match sh.operator.keep_alive {
+            None => Some(WAIT_TICK),
+            Some(0) => None,
+            Some(n) => Some(Duration::from_secs(n)),
+        };
+        let mut quiet = std::time::Instant::now();
         while ended < aborts.len() && failure.is_none() {
             let out = match out_rx.recv_timeout(WAIT_TICK) {
-                Ok(out) => out,
+                Ok(out) => {
+                    quiet = std::time::Instant::now();
+                    out
+                }
                 Err(RecvTimeoutError::Timeout) => {
-                    // (nothing to send yet: the request waits for its turn or its prompt is read. A streamed reply's headers go out, then a comment each tick, so a client's read timeout does
-                    // not fire while it waits; a client that has gone ends the request before its prompt runs)
-                    if api.stream {
-                        gone = !if started {
-                            sse_comment(s)
-                        } else {
-                            started = true;
-                            start_stream(s, &head, chat, &api, &stream_cors)
-                        };
+                    // (nothing to send yet: the request waits for its turn or its prompt is read, or for its next token. A streamed reply's headers go out, then a comment after
+                    // each `keep_alive` of silence, so a client's read timeout does not fire while it waits; a client that has gone ends the request before its prompt runs)
+                    if api.stream && !started {
+                        started = true;
+                        gone = !start_stream(s, &head, chat, &api, &stream_cors);
+                        quiet = std::time::Instant::now();
+                    } else if api.stream && keep_alive.is_some_and(|k| quiet.elapsed() >= k) {
+                        gone = !sse_comment(s);
+                        quiet = std::time::Instant::now();
                     }
                     gone = gone || client_gone(s);
                     if gone {
@@ -2847,7 +2908,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let body = format!(
         "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}{cut},\"choices\":[{}],\"usage\":{}{chat_prompt}}}",
         jstr(name),
-        jstr(fp),
+        fp,
         choices.join(","),
         wire::usage_with(prompt_tokens, completion_tokens, cached_tokens(&found), follows.then(|| cached_tokens(&thought)))
     );
@@ -4168,8 +4229,18 @@ pub fn describe(sh: &Shared) {
 
 /// The `system_fingerprint` of the server's replies: the same for every reply of a server, the same again after a restart with the same build, model and settings, and
 /// another when one of them changes (`fingerprint_of`). Made at the first reply and kept (the model's runtime context).
-pub(crate) fn fingerprint(sh: &Shared) -> &str {
-    sh.rt.fingerprint.get_or_init(|| fingerprint_of(sh, sh.rt.info.get()))
+pub(crate) fn fingerprint(sh: &Shared) -> Option<&str> {
+    let made = sh.rt.fingerprint.get_or_init(|| match &sh.operator.fingerprint {
+        Fingerprint::Full | Fingerprint::Hash => Some(fingerprint_of(sh, sh.rt.info.get())),
+        Fingerprint::Custom(v) => Some(v.clone()),
+        Fingerprint::None => None,
+    });
+    made.as_deref()
+}
+
+/// A reply's `system_fingerprint` as JSON: the string, or null where the operator said none (`--fingerprint-mode none`).
+pub(crate) fn fingerprint_json(sh: &Shared) -> String {
+    fingerprint(sh).map_or_else(|| "null".to_string(), jstr)
 }
 
 /// `glyd-VERSION-HASH`, as vLLM writes its own (the version, then eight hexadecimal digits of a SHA-256): the hash is over the build (version, commit, whether a
@@ -4298,7 +4369,7 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
         ]),
     ));
     // (the replies' `system_fingerprint`, once a request or the engine's thread has made it)
-    o.push(("system_fingerprint", rt.fingerprint.get().map_or(Value::Null, |f| Value::from(f.as_str()))));
+    o.push(("system_fingerprint", rt.fingerprint.get().and_then(|f| f.as_deref()).map_or(Value::Null, Value::from)));
     o.extend(i.about.iter().cloned());
     o.push((
         "limits",
@@ -5377,6 +5448,44 @@ pub(crate) mod tests {
         assert_eq!(texts(&ask(r#","stream_interval":3"#).1), vec![one[0].clone(), one[1..4].concat(), one[4..7].concat(), one[7..].concat()]);
         let (st, body) = ask(r#","stream_interval":0"#);
         assert!(st == 400 && body.contains("stream_interval must be at least 1, got 0."), "{body}");
+    }
+
+    /// The operator's defaults of a stream (vLLM's flags): `--stream-interval` where a request names none (its own goes over it), `--enable-force-include-usage`
+    /// (the usage in every chunk and at the end, unasked), `--fingerprint-mode` (`custom`, `none`); and `--sse-keep-alive-interval`: a stream silent for more
+    /// than a second between its tokens has a comment unless the operator said 0.
+    #[test]
+    fn the_operators_defaults_of_a_stream() {
+        let rt = crate::runtime::context::Context::new();
+        let op = Operator { stream_interval: Some(3), force_usage: true, fingerprint: Fingerprint::Custom("fp-1".to_string()), ..Operator::default() };
+        let addr = serve_fake_as(Fake::new(64, 32), None, op, 2, false, None, &[], rt);
+        let ask = |extra: &str| events(&call(addr, "/v1/completions", &format!(r#"{{"prompt":"hi","max_tokens":10,"temperature":0,"stream":true{extra}}}"#)).1);
+        let texts = |ev: &[Value]| -> Vec<String> {
+            ev.iter().filter_map(|e| e.get("choices")?.as_array()?.first()?.get("text")?.as_str().map(str::to_string)).filter(|t| !t.is_empty()).collect()
+        };
+        let ev = ask("");
+        assert_eq!(texts(&ev).len(), 4, "{ev:?}");
+        assert_eq!(texts(&ask(r#","stream_interval":1"#)).len(), 10);
+        let chunks: Vec<&Value> = ev.iter().filter(|e| e.get("object").is_some()).collect();
+        assert!(chunks.iter().all(|e| at(e, &["system_fingerprint"]).as_str() == Some("fp-1")), "{ev:?}");
+        assert!(chunks.iter().all(|e| matches!(e.get("usage"), Some(Value::Object(_)))), "the usage in every chunk: {ev:?}");
+        let last = chunks.last().unwrap();
+        assert!(at(last, &["choices"]).as_array().unwrap().is_empty() && f64_of(at(last, &["usage", "completion_tokens"])) == 10.0, "{last:?}");
+        // (none: null, in a whole reply too)
+        let op = Operator { fingerprint: Fingerprint::None, ..Operator::default() };
+        let addr = serve_fake_as(Fake::new(64, 32), None, op, 2, false, None, &[], crate::runtime::context::Context::new());
+        let d = json::parse(&call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2}"#).1).unwrap();
+        assert_eq!(at(&d, &["system_fingerprint"]), &Value::Null);
+        // the keep-alive: a token every 1.1 s
+        let slow = |keep_alive: Option<u64>| {
+            let mut f = Fake::new(64, 32);
+            f.decode_delay = Duration::from_millis(1100);
+            let op = Operator { keep_alive, ..Operator::default() };
+            let addr = serve_fake_as(f, None, op, 2, false, None, &[], crate::runtime::context::Context::new());
+            call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2,"temperature":0,"stream":true}"#).1
+        };
+        assert!(slow(None).contains(": waiting"));
+        let off = slow(Some(0));
+        assert!(!off.contains(": waiting") && off.ends_with("data: [DONE]\n\n"), "{off}");
     }
 
     /// vLLM's `logprob_token_ids`: each place's log-probabilities list the chosen token's, then each id asked for once, in place of the likeliest, of the model's
@@ -9282,7 +9391,10 @@ pub(crate) mod tests {
         };
         let info = whole_get(addr, "/v1/glyd/info");
         let fp = at(&info, &["system_fingerprint"]).as_str().unwrap().to_string();
-        assert!(fp.starts_with(&format!("glyd-{}-", env!("CARGO_PKG_VERSION"))) && Some(fp.as_str()) == rt.fingerprint.get().map(String::as_str), "{fp}");
+        assert!(
+            fp.starts_with(&format!("glyd-{}-", env!("CARGO_PKG_VERSION"))) && Some(fp.as_str()) == rt.fingerprint.get().and_then(|f| f.as_deref()),
+            "{fp}"
+        );
         let chat = |extra: &str| format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"hello there\"}}],\"max_tokens\":3,\"temperature\":0{extra}}}");
         let plain = |extra: &str| format!("{{\"prompt\":\"hello there\",\"max_tokens\":3,\"temperature\":0{extra}}}");
         assert_eq!(at(&whole("/v1/chat/completions", &chat("")), &["system_fingerprint"]).as_str(), Some(fp.as_str()));

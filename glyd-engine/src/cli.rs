@@ -897,6 +897,25 @@ pub fn operator_of(a: &Args) -> Done<server::Operator> {
             }
         })?;
     }
+    // (vLLM's streaming flags: the tokens a delta carries where a request does not say, the usage in every stream, the seconds of silence before a comment)
+    if let Some(t) = a.flag("stream-interval") {
+        op.stream_interval = Some(t.trim().parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+            Refusal::new(format!("--stream-interval {t}: not a number of tokens"), "Give the tokens a streamed delta carries, 1 or more (1 by default)")
+        })?);
+    }
+    op.force_usage = a.has("enable-force-include-usage");
+    if let Some(t) = a.flag("sse-keep-alive-interval") {
+        op.keep_alive = Some(t.trim().parse::<u64>().map_err(|_| {
+            Refusal::new(
+                format!("--sse-keep-alive-interval {t}: not a number of seconds"),
+                "Give the seconds of a stream's silence before a comment, or 0 for none (1 by default)",
+            )
+        })?);
+    }
+    if a.has("fingerprint-mode") || a.has("fingerprint-value") {
+        op.fingerprint = server::Fingerprint::of(a.flag("fingerprint-mode").unwrap_or("full"), a.flag("fingerprint-value"))
+            .map_err(|e| Refusal::new(e, "--fingerprint-mode full, hash, none, or custom with --fingerprint-value TEXT"))?;
+    }
     Ok(op)
 }
 
@@ -2695,6 +2714,23 @@ mod tests {
             assert_eq!(operator_of(&args(&["--tool-strict", l])).ok().unwrap().tool_strict, want);
         }
         assert!(operator_of(&args(&["--tool-strict", "some"])).err().unwrap().what.contains("off, forced, function, all"));
+        // vLLM's streaming flags and its fingerprint's modes: none set unless said
+        let o = operator_of(&args(&["--stream-interval", "4", "--enable-force-include-usage", "--sse-keep-alive-interval", "0", "--fingerprint-mode", "hash"]))
+            .ok()
+            .unwrap();
+        assert_eq!((o.stream_interval, o.force_usage, o.keep_alive, o.fingerprint), (Some(4), true, Some(0), server::Fingerprint::Hash));
+        let d = operator_of(&args(&[])).ok().unwrap();
+        assert_eq!((d.stream_interval, d.force_usage, d.keep_alive, d.fingerprint), (None, false, None, server::Fingerprint::Full));
+        let c = operator_of(&args(&["--fingerprint-mode", "custom", "--fingerprint-value", "mine"])).ok().unwrap();
+        assert_eq!(c.fingerprint, server::Fingerprint::Custom("mine".to_string()));
+        for (words, said) in [
+            (&["--stream-interval", "0"][..], "not a number of tokens"),
+            (&["--fingerprint-mode", "custom"][..], "needs --fingerprint-value"),
+            (&["--fingerprint-value", "mine"][..], "only with --fingerprint-mode custom"),
+            (&["--fingerprint-mode", "some"][..], "one of full, hash, custom, none"),
+        ] {
+            assert!(operator_of(&args(words)).err().unwrap().what.contains(said), "{words:?}");
+        }
         // the cap on a place's log-probabilities: 20 unless said; -1 (the whole vocabulary) refused in words
         assert_eq!((max_logprobs_of(&args(&[])).ok(), max_logprobs_of(&args(&["--max-logprobs", "100"])).ok()), (Some(20), Some(100)));
         assert!(max_logprobs_of(&args(&["--max-logprobs", "-1"])).err().unwrap().what.contains("whole vocabulary"));

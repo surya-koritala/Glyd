@@ -185,6 +185,31 @@ pub const FLAGS: &[Flag] = &[
     )
     .model("off"),
     Flag::new(
+        "stream-interval",
+        "N",
+        "the tokens a streamed reply's delta carries where its request names no stream_interval (vLLM's flag): the first token's at once, then one delta for each N",
+    )
+    .model("1"),
+    Flag::new(
+        "enable-force-include-usage",
+        "",
+        "every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag)",
+    )
+    .model("off"),
+    Flag::new(
+        "sse-keep-alive-interval",
+        "SECS",
+        "the seconds of a chat or completions stream's silence after which an SSE comment (: waiting) goes out, while it waits, its prompt is read or between tokens (vLLM's flag); 0: none",
+    )
+    .model("1"),
+    Flag::new(
+        "fingerprint-mode",
+        "MODE",
+        "what a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (--fingerprint-value), none (null)",
+    )
+    .model("full"),
+    Flag::new("fingerprint-value", "TEXT", "the system_fingerprint of every reply, with --fingerprint-mode custom (vLLM's flag)").model("none"),
+    Flag::new(
         "allowed-media-domains",
         "LIST",
         "the hosts an image URL in a request may name, each hop of its redirects too (vLLM's flag); a data: URL is any request's",
@@ -318,6 +343,11 @@ pub const CMDS: &[Cmd] = &[
             "samplers",
             "max-logprobs",
             "return-tokens-as-token-ids",
+            "stream-interval",
+            "enable-force-include-usage",
+            "sse-keep-alive-interval",
+            "fingerprint-mode",
+            "fingerprint-value",
             "allowed-media-domains",
             "media-allow-private-urls",
             "limit-mm-per-prompt",
@@ -419,6 +449,11 @@ pub const CMDS: &[Cmd] = &[
             "samplers",
             "max-logprobs",
             "return-tokens-as-token-ids",
+            "stream-interval",
+            "enable-force-include-usage",
+            "sse-keep-alive-interval",
+            "fingerprint-mode",
+            "fingerprint-value",
             "allowed-media-domains",
             "media-allow-private-urls",
             "limit-mm-per-prompt",
@@ -1009,8 +1044,9 @@ mod tests {
         // (a long flag still has a space before what it means, and the variable every flag of serve has is in the same table)
         let s = help("serve").unwrap();
         assert!(
-            s.contains("--return-tokens-as-token-ids  every log-probability")
-                && s.contains("--chat-template-kwargs JSON   default arguments")
+            s.contains("--return-tokens-as-token-ids    every log-probability")
+                && s.contains("--sse-keep-alive-interval SECS  the seconds")
+                && s.contains("--chat-template-kwargs JSON     default arguments")
                 && s.contains("--reasoning-budget N")
                 && s.contains("    --context N  "),
             "{s}"
