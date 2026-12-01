@@ -642,6 +642,8 @@ pub const LAYERS: &[&str] = &[
     "nanbeige",
     "dory",
     "inkling_mm_model",
+    "alpamayo2_edge",
+    "alpamayo2_super",
 ];
 
 /// The description of the model whose `config.json` is `cfg`.
@@ -741,6 +743,14 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "apertus1p5" | "apertus1p5_text" => return apertus1p5(c),
         // (dots3.note by its wrapper's type, its text model's keys at the top as released, or its text model's alone)
         "dots3_note" | "dots3_note_text" => return dots3_note(c),
+        // (MiniCPM-V by its wrapper's type, its text model the Qwen3.5 layout's)
+        m if MINICPM_V.contains(&m) => return minicpm_v(c, have),
+        // (Alpamayo 2 by its policy's type, its text model its vision-language model's)
+        m if ALPAMAYO2.contains(&m) => return alpamayo2(c),
+        // (Unlimited OCR, both releases' types: refused by the parts no layer kind holds, its attention's masks)
+        "unlimited_ocr" | "unlimited-ocr" => return err(format!("{}: {UNLIMITED_OCR_NOT_DESCRIBED}", c.model_type)),
+        // (Step5 by its wrapper's type or its text model's: refused by the part no layer kind holds, its full layers' sparse attention)
+        "step5_vl" | "step5" => return err(format!("{}: {STEP5_NOT_DESCRIBED}", c.model_type)),
         _ => {}
     }
     let mt = c.text_type.as_str();
@@ -817,6 +827,12 @@ fn finish(k: &Keys, desc: ModelDesc, cv: &Convention, prefix: &str, blocks: Vec<
 }
 
 fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+    llama_in(tc, prefix, mt, tied_top, &names::HF)
+}
+
+/// `llama`'s reading under the convention `cv` (Alpamayo 2 Super's vision-language model's: its text model Qwen3-VL's, `qwen3_vl_text`, which has
+/// Qwen3's q and k norms).
+fn llama_in(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, cv: &Convention) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
     let (heads, kv) = (k.usize("num_attention_heads")?, k.opt_usize("num_key_value_heads")?.unwrap_or(k.usize("num_attention_heads")?));
@@ -836,7 +852,7 @@ fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
     let max_window_layers = k.opt_usize("max_window_layers")?.unwrap_or(0);
     let layer_types: Option<Vec<String>> =
         k.raw("layer_types").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
-    let qk_norm = mt == "qwen3";
+    let qk_norm = mt == "qwen3" || mt == "qwen3_vl_text";
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
     for l in 0..layers {
         let sliding = match &layer_types {
@@ -876,7 +892,7 @@ fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             token_sinks: false,
             kv_in: false,
         };
-        let p = names::HF.layer(prefix, l);
+        let p = cv.layer(prefix, l);
         let (ar, fr) = (
             names::roles(part::ATTN, &p, 0, |r| (bias || !r.ends_with("_bias")) && (qk_norm || !matches!(r, "q_norm" | "k_norm"))),
             names::roles(part::MLP, &p, 0, all),
@@ -916,7 +932,7 @@ fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
         vision: None,
         rope: Some(rp),
     };
-    let mut out = finish(&k, desc, &names::HF, prefix, roles, 0)?;
+    let mut out = finish(&k, desc, cv, prefix, roles, 0)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
     shapes.insert(out.final_norm.clone(), vec![d]);
     if let Some(h) = &out.head {
@@ -1422,6 +1438,25 @@ pub const GRANITE_SWITCH_NOT_DESCRIBED: &str = "Granite Switch's layers, whose p
      adapters, a token's adapter the one its latest control token switched on, as the switch's codebook of counting heads reads it, its gains \
      `control_token_gain` and `ms_memory_gain`; each of the attention's q, k, v and output products and the shared MLP's three that adapter's low-rank \
      product added to the base one; the control tokens embedded as their substitutes)";
+
+/// The refusal of Unlimited OCR (Baidu's document models: Unlimited-OCR, `unlimited_ocr`; Unlimited-OCR-2, `unlimited-ocr`; UnlimitedOCRForCausalLM). Its
+/// text model's layers are DeepSeek-V2's with plain multi-head attention (`use_mla` false, `qk_nope_head_dim` and `qk_rope_head_dim` 0: `num_attention_heads`
+/// heads of hidden / heads, the rotary over the whole head) and a dense first layer then experts (`n_routed_experts` by the softmax of their logits,
+/// `num_experts_per_tok` a token unrenormalized, `n_shared_experts` beside them), which the kinds hold; its attention's masks are parts no layer kind holds
+/// yet, named here. Its vision encoders (SAM and CLIP) and projector are the towers a model of the kinds would leave.
+pub const UNLIMITED_OCR_NOT_DESCRIBED: &str = "Unlimited OCR's attention, whose parts no layer kind holds yet: its reference sliding window (a token \
+     the model writes attends to the whole prompt and to the last `sliding_window_size` positions, the keys between masked: a window that keeps the \
+     prompt); and Unlimited-OCR-2's DASH sparse attention (`sparse_attention_config`: a block router of its own query and key products a layer, normed by \
+     one plus a weight, with a head class, choosing blocks of `sparse_block_size` keys by entmax beside the first and the local blocks, and an indexer \
+     beside it; its rotary laid out by the prompt's pages, which needs an image a page)";
+
+/// The refusal of Step5 (StepFun's Step-5-Preview: the wrapper `step5_vl` over a `step5` text model, the Step 3.5 line's next release). Its sliding layers
+/// (their own heads, a window, the rotary a layer type's own) and its experts (sigmoid-routed with a choice bias, beside a shared expert, their SwiGLU
+/// limits) are parts the kinds hold; its full layers' sparse attention is not, named here. Its vision encoder and draft layers are left by any description.
+pub const STEP5_NOT_DESCRIBED: &str = "Step5's full layers, whose part no layer kind holds yet: a sparse attention over grouped-query heads \
+     (`sparse_config`): an indexer of `sparse_indexer_num_heads` query heads over `sparse_indexer_num_k_heads` key head of `proxy_dim` values \
+     (`sparse_indexer_rope_dim` of them turned by the rotary, its queries RMS-normed and its keys LayerNormed) scoring the keys compressed a block of \
+     `region_block_size` (`csa_block_compress`), each query attending to its `topk` best";
 
 /// Inkling 2's model types (Inkling-2-Small: `inkling2`; Inkling-2-Mini, its looped layers: `inkling2_loop`), and their text models' types.
 pub const INKLING2: &[&str] = &["inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text"];
@@ -4222,13 +4257,28 @@ fn minimax_quant(q: &Value, mt: &str) -> Result<MinimaxQuant> {
 /// tensors its text model's shards hold beside it (its config is the repo's `transformer/config.json`, which this reads none of).
 /// `allow_patterns_overrides` says which files of the repo its serving code downloads, nothing of the model.
 fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
-    let (top, mt, tc) = (c.model_type.as_str(), c.text_type.as_str(), &c.text);
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
     if !c.nested || mt != "cosmos3_edge_text" {
         return err(format!("{top}: a text model of type {mt:?}, where its text_config is a cosmos3_edge_text model"));
     }
     top_keys(&c.top, top, &["text_config", "vision_config", "projector_config", "projector_hidden_size", "tie_word_embeddings", "allow_patterns_overrides"])?;
+    let tied_top = c.top.get("tie_word_embeddings").and_then(Value::as_bool);
+    cosmos3_edge_text(&c.text, mt, tied_top, &names::COSMOS, "", (part::COSMOS_ATTN, part::COSMOS_MLP))
+}
+
+/// A text model of Cosmos3-Edge's layout (`cosmos3_edge_text`, as `cosmos3_edge` says it), its tensors under the convention `cv` at `prefix`, a layer's
+/// attention and MLP named by the two tables of `parts` (the attention's norm, q, k, v and o; the MLP's norm, up and down): Cosmos3-Edge's release's
+/// diffusers names, or transformers' (Alpamayo 2 Edge's vision-language model's).
+fn cosmos3_edge_text(
+    tc: &Map<String, Value>,
+    mt: &str,
+    tied_top: Option<bool>,
+    cv: &Convention,
+    prefix: &str,
+    parts: (names::Roles, names::Roles),
+) -> Result<Described> {
     let k = Keys::new(tc, mt);
-    let (d, layers, vocab, _, tied) = common(&k, c.top.get("tie_word_embeddings").and_then(Value::as_bool))?;
+    let (d, layers, vocab, _, tied) = common(&k, tied_top)?;
     let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-5) as f32;
     let (heads, kv) = (k.usize("num_attention_heads")?, k.usize("num_key_value_heads")?);
     let hd = k.opt_usize("head_dim")?.unwrap_or(d / heads.max(1));
@@ -4293,8 +4343,8 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
             token_sinks: false,
             kv_in: false,
         };
-        let p = names::COSMOS.layer("", l);
-        let (ar, fr) = (names::roles(part::COSMOS_ATTN, &p, 0, all), names::roles(part::COSMOS_MLP, &p, 0, all));
+        let p = cv.layer(prefix, l);
+        let (ar, fr) = (names::roles(parts.0, &p, 0, |r| matches!(r, "norm_in" | "q" | "k" | "v" | "o")), names::roles(parts.1, &p, 0, all));
         let (q, kvw) = (heads * hd, kv * hd);
         shape_roles(&mut shapes, &ar, &[("norm_in", vec![d]), ("q", vec![q, d]), ("k", vec![kvw, d]), ("v", vec![kvw, d]), ("o", vec![d, q])]);
         shape_roles(&mut shapes, &fr, &[("norm_in", vec![d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
@@ -4314,7 +4364,7 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
         vision: None,
         rope: Some(rp),
     };
-    let mut out = finish(&k, desc, &names::COSMOS, "", roles, 0)?;
+    let mut out = finish(&k, desc, cv, prefix, roles, 0)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
     shapes.insert(out.final_norm.clone(), vec![d]);
     if let Some(h) = &out.head {
@@ -4322,6 +4372,68 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
     }
     out.shapes = shapes;
     Ok(out)
+}
+
+/// Alpamayo 2's model types (NVIDIA's driving policies): Alpamayo 2 Edge (`alpamayo2_edge`, its vision-language model Cosmos3-Edge's) and Alpamayo 2
+/// Super (`alpamayo2_super`, its vision-language model Qwen3-VL's).
+pub const ALPAMAYO2: &[&str] = &["alpamayo2_edge", "alpamayo2_super"];
+
+/// Alpamayo 2 (`ALPAMAYO2`), the text model of its vision-language model alone (`vlm_config`'s `text_config`), which writes every text the policy writes:
+/// its answers, its reasoning and the trajectory tokens of its plan. vLLM's `alpamayo2_super.py` serves Super's as Qwen3-VL's, its checkpoint's
+/// `vlm.model.language_model.` and `vlm.lm_head.` its text model's and head's, and `expert.` not read (`names::ALPAMAYO`).
+///  - Alpamayo 2 Edge's vision-language model is Cosmos3-Edge's (`vlm_config` a `cosmos3_edge` model over a `cosmos3_edge_text` one): its text model read
+///    as `cosmos3_edge` reads Cosmos3-Edge's (an MLP of relu(x)^2 with no gate, its M-RoPE the plain rotary at a text token's one position), under
+///    transformers' names (`q_proj`, `k_proj`, `v_proj`, `o_proj`; `mlp.fc1`, `mlp.fc2`: `names::part::FC_MLP`);
+///  - Alpamayo 2 Super's is Qwen3-VL's (`vlm_config` a `qwen3_vl` model over a `qwen3_vl_text` one): Qwen3's layers as `llama` reads them, with their q and
+///    k norms, its M-RoPE (interleaved sections) the plain rotary at a text token's one position. Its vision tower's deepstack features, added to the
+///    text's hidden states at an image's tokens, have no place in a prompt of text.
+/// Left unread, by name: the vision tower and its projector, and the action expert (`expert_config`: a flow-matching trajectory decoder of its own
+/// layers, `enable_expert`, `cotrain_*`), with the trajectory tokens' tokenizers and ids (`traj_ids`, `*_traj_tokenizer_cfg`, `*_vocab_size`,
+/// `tokens_per_*`), the processor's frames and pixels and training's loss weights. vLLM masks the trajectory tokens' logits (`traj_ids`'s ranges) so that
+/// a reply never samples one; the description holds the head's logits as the model makes them, every token's.
+fn alpamayo2(c: &ModelConfig) -> Result<Described> {
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
+    let (vlm_type, text_type) = if top == "alpamayo2_edge" { ("cosmos3_edge", "cosmos3_edge_text") } else { ("qwen3_vl", "qwen3_vl_text") };
+    let vlm = c.top.get("vlm_config").and_then(Value::as_object).ok_or_else(|| Error(format!("{top}: no vlm_config")))?;
+    let vt = vlm.get("model_type").and_then(Value::as_str).unwrap_or("");
+    if !c.nested || vt != vlm_type || mt != text_type {
+        return err(format!(
+            "{top}: a vision-language model {vt:?} over a text model {mt:?}, where its vlm_config is a {vlm_type} model over a {text_type} one"
+        ));
+    }
+    const EXPERT: [&str; 6] = ["expert_config", "enable_expert", "cotrain_expert_vlm", "cotrain_detach_expert_kv", "loss_weights", "enable_thinking"];
+    const TRAJ: [&str; 11] = [
+        "traj_ids",
+        "traj_vocab_size",
+        "history_vocab_size",
+        "future_vocab_size",
+        "hist_traj_tokenizer_cfg",
+        "future_traj_tokenizer_cfg",
+        "tokens_per_history_traj",
+        "tokens_per_future_traj",
+        "token_layout",
+        "frame_label",
+        "include_camera_ids",
+    ];
+    const FRAMES: [&str; 9] = [
+        "max_pixels",
+        "min_pixels",
+        "video_max_pixels",
+        "video_min_pixels",
+        "video_pixels_per_frame",
+        "encode_as_video",
+        "padding_side",
+        "vlm_class",
+        "vlm_name_or_path",
+    ];
+    let known: Vec<&str> = ["vlm_config"].into_iter().chain(EXPERT).chain(TRAJ).chain(FRAMES).collect();
+    top_keys(&c.top, top, &known)?;
+    top_keys(vlm, &format!("{top}: vlm_config"), &["text_config", "vision_config", "projector_hidden_size", "tie_word_embeddings"])?;
+    let tied_top = vlm.get("tie_word_embeddings").and_then(Value::as_bool);
+    match top {
+        "alpamayo2_edge" => cosmos3_edge_text(&c.text, mt, tied_top, &names::ALPAMAYO, c.prefix(), (part::ATTN, part::FC_MLP)),
+        _ => llama_in(&c.text, c.prefix(), mt, tied_top, &names::ALPAMAYO),
+    }
 }
 
 /// North (the wrapper `cohere_compass`, CohereCompassForConditionalGeneration: Cohere's vision-language model), its text model alone (`cohere_compass_text`),
@@ -5098,6 +5210,31 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
     shapes.insert(out.final_norm.clone(), vec![d]);
     out.shapes = shapes;
     Ok(out)
+}
+
+/// The model types of MiniCPM-V's releases (openbmb's MiniCPM-V 4.6, `minicpmv4_6`; MiniCPM-V 4.7, `minicpmv4_7`; MiniCPM-OCR, `minicpm_ocr`): each a wrapper
+/// over a text model of the Qwen3.5 layout.
+pub const MINICPM_V: &[&str] = &["minicpmv4_6", "minicpmv4_7", "minicpm_ocr"];
+
+/// MiniCPM-V (`MINICPM_V`), its text model alone. transformers' `MiniCPMV4_6Model`, `MiniCPMV4_7Model` and `MiniCPMOcrModel` build their language model
+/// from `text_config` by its own type (`AutoModel`: the Qwen3.5 layout, `qwen3_5_text` dense or `qwen3_5_moe_text` with experts) and put the head beside
+/// it (`lm_head`, tied as `tie_word_embeddings` says), so the text model is read as the Qwen3.5 layout's builder reads it, under `model.language_model.`
+/// (`names::MINICPM`). A text token's three M-RoPE positions are its one position (the canvas positions, `mrope_mode`, are an image's tokens'), at which
+/// M-RoPE is the plain rotary. Left unread, by name: the SigLIP vision tower with its window-attention merger after layer `insert_layer_id` and the merger
+/// into the text model's width (`vision_config`, `image_size`, `downsample_mode`, `merge_kernel_size`, `merger_times`, `drop_vision_last_layer`); the
+/// image, slice and newline ids are the processor's, `version` the release's number.
+fn minicpm_v(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
+    if !c.nested || !matches!(mt, "qwen3_5_text" | "qwen3_5_moe_text") {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is one of the Qwen3.5 layout (qwen3_5_text, qwen3_5_moe_text)"));
+    }
+    let tower = ["vision_config", "image_size", "insert_layer_id", "downsample_mode", "merge_kernel_size", "merger_times", "drop_vision_last_layer"];
+    let ids = ["image_start_id", "image_end_id", "slice_start_id", "slice_end_id", "newline_id"];
+    let known: Vec<&str> = ["text_config", "tie_word_embeddings", "mrope_mode", "version"].into_iter().chain(tower).chain(ids).collect();
+    top_keys(&c.top, top, &known)?;
+    let mut d = qwen35(&c.text, c.prefix(), mt, c.top.get("tie_word_embeddings").and_then(Value::as_bool), have)?;
+    (d.convention, d.unread) = (names::MINICPM.name, names::MINICPM.unread());
+    Ok(d)
 }
 
 /// AliceAI (`alice_ai`): the Qwen3.5 layout's gated attention and experts around the Kimi delta attention, on the blocks' depth mix. A layer is a mixer

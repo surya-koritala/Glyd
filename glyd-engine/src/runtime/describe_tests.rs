@@ -7407,3 +7407,204 @@ fn beam_reads_its_config_as_the_class_does() {
     refused(tiny(serde_json::json!({"rope_parameters": {"sliding_attention": null, "other": null}})), "other");
     refused(tiny(serde_json::json!({"zz": 1})), "config key zz is not understood");
 }
+
+/// MiniCPM-V (its releases' recorded headers: MiniCPM-V 4.7 at 1B and 35B-A3B, MiniCPM-OCR 1.0) describes its text model alone, as the Qwen3.5 layout
+/// reads it under `model.language_model.` (`names::MINICPM`): the 1B and OCR 24 layers of 1,024, three Gated DeltaNet layers then a gated full attention
+/// (8 query heads over 2 of 256, the rotary on a quarter of each head), each with a gated MLP of 3,584; the 35B-A3B 40 layers of 2,048, its feed-forwards
+/// 256 experts of 512, 8 a token, beside a gated shared expert of 512, stacked a layer as released. The 1B's head is its own, the OCR's the embedding. The
+/// checkpoint is read whole but the parts left by name: the vision tower (its window-attention merger inside it) and the merger into the text model's width,
+/// 459 tensors in each; the configs count a draft layer the releases do not hold. Its family is the Qwen3.5 layout's row.
+#[test]
+fn minicpm_v_describes_its_text_model_and_leaves_its_tower() {
+    use super::kinds::{Body, Ffn, Mixer};
+    for (name, layers, hidden, tied, experts, read, total) in [
+        ("MiniCPM-V-4.7-1B", 24, 1024, false, 0, 321, 780),
+        ("MiniCPM-OCR-1.0", 24, 1024, true, 0, 320, 779),
+        ("MiniCPM-V-4.7-35B-A3B", 40, 2048, false, 256, 693, 1152),
+    ] {
+        let h = fixture(&format!("headers/{name}.json"));
+        let text = h["config"].as_str().unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(text).unwrap();
+        let have = header_names(&h);
+        let d = super::describe::describe_held(&cfg, &have).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.head.tied, d.convention), (2 * layers, hidden, tied, "MiniCPM-V"), "{name}");
+        assert_eq!((d.embed.as_str(), d.head.as_deref()), ("model.language_model.embed_tokens.weight", (!tied).then_some("lm_head.weight")), "{name}");
+        assert!(d.desc.vision.is_none() && d.vision.is_none() && d.desc.mtp.is_empty(), "{name}");
+        let count = |f: &dyn Fn(&Body) -> bool| d.desc.blocks.iter().filter(|b| f(&b.body)).count();
+        assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.heads == 8 * hidden / 1024 && a.head_dim == 256)), layers / 4, "{name}");
+        assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Linear(_)))), 3 * layers / 4, "{name}");
+        assert_eq!(
+            count(&|b| matches!(b, Body::Ffn(Ffn::Moe(m)) if m.experts == experts && m.router.top_k == 8 && m.shared.is_some())),
+            layers * (experts > 0) as usize,
+            "{name}"
+        );
+        assert_eq!((d.names().len(), have.len()), (read, total), "{name}");
+        d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        let names = d.names();
+        let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
+        assert!(left.len() == 459 && left.iter().all(|n| n.starts_with("model.vision_tower.") || n.starts_with("model.merger.")), "{name}: {left:?}");
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Qwen35), "{name}");
+    }
+}
+
+/// A small config of MiniCPM-V 4.7's wrapper over a Qwen3.5 text model 1,024 wide (four layers), and `top` over its own keys.
+fn minicpm_tiny(top: serde_json::Value) -> serde_json::Value {
+    let mut c = serde_json::json!({
+        "architectures": ["MiniCPMV4_7ForConditionalGeneration"], "model_type": "minicpmv4_7", "tie_word_embeddings": false, "insert_layer_id": 6,
+        "downsample_mode": "16x", "mrope_mode": "canvas", "image_token_id": 248056, "image_start_id": 248078, "newline_id": 198, "version": 4.7,
+        "vision_config": {"hidden_size": 1152, "model_type": "minicpmv4_7_vision"},
+        "text_config": {"model_type": "qwen3_5_text", "hidden_size": 1024, "num_hidden_layers": 4, "vocab_size": 64, "num_attention_heads": 8,
+            "num_key_value_heads": 2, "head_dim": 256, "intermediate_size": 3584, "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 16, "linear_value_head_dim": 128, "rms_norm_eps": 1e-6, "tie_word_embeddings": false,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"}},
+    });
+    c.as_object_mut().unwrap().extend(top.as_object().unwrap().clone());
+    c
+}
+
+/// The MiniCPM-V builder's text model is the Qwen3.5 layout's description, to the tensor, under its wrapper's names; and what it does not take is refused in
+/// words that name it: a top key of the wrapper no reader takes, and another text model under the wrapper.
+#[test]
+fn minicpm_v_reads_its_wrapper_as_the_releases_code_does() {
+    let d = describe(&minicpm_tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    let mut q = minicpm_tiny(serde_json::json!({}));
+    q["architectures"] = serde_json::json!(["Qwen3_5ForConditionalGeneration"]);
+    q["model_type"] = "qwen3_5".into();
+    let q = describe(&q).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(
+        (format!("{:?}", d.desc), d.names(), d.unread.clone()),
+        (format!("{:?}", q.desc), q.names(), vec!["model.vision_tower.".to_string(), "model.merger.".into(), "mtp.".into()])
+    );
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(minicpm_tiny(serde_json::json!({"zz_top": 1})), "minicpmv4_7: config key zz_top is not understood");
+    let mut other = minicpm_tiny(serde_json::json!({}));
+    other["text_config"]["model_type"] = "qwen3".into();
+    refused(other, "where its text_config is one of the Qwen3.5 layout");
+}
+
+/// Unlimited OCR (its two releases' configs, their shape's keys) is refused by the parts no layer kind holds: its attention's masks, the reference sliding
+/// window that keeps the prompt and Unlimited-OCR-2's DASH sparse attention.
+#[test]
+fn unlimited_ocr_is_refused_by_its_attentions_masks() {
+    for (mt, more) in [
+        ("unlimited_ocr", serde_json::json!({"sliding_window": 128})),
+        (
+            "unlimited-ocr",
+            serde_json::json!({"sliding_window": null, "_ring_window": 128, "sparse_attention_config": {"use_sparse_attention": true, "sparse_block_size": 32}}),
+        ),
+    ] {
+        let mut cfg = serde_json::json!({
+            "architectures": ["UnlimitedOCRForCausalLM"], "model_type": mt, "hidden_size": 1280, "num_hidden_layers": 12, "num_attention_heads": 10,
+            "num_key_value_heads": 10, "use_mla": false, "qk_nope_head_dim": 0, "qk_rope_head_dim": 0, "v_head_dim": 128, "n_routed_experts": 64,
+            "n_shared_experts": 2, "num_experts_per_tok": 6, "first_k_dense_replace": 1, "sliding_window_size": 128, "vocab_size": 129280,
+            "vision_config": {"model_type": "vision", "image_size": 1024}, "projector_config": {"model_type": "mlp_projector", "n_embed": 1280},
+        });
+        cfg.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let e = describe(&cfg).unwrap_err().msg;
+        assert_eq!(e, format!("{mt}: {}", super::describe::UNLIMITED_OCR_NOT_DESCRIBED));
+        assert!(e.contains("keeps the prompt") && e.contains("DASH sparse attention"), "{e}");
+    }
+}
+
+/// Step5 (Step-5-Preview's wrapper and its text model alone, their shape's keys) is refused by the part no layer kind holds: its full layers' sparse
+/// attention over keys compressed a block.
+#[test]
+fn step5_is_refused_by_its_full_layers_sparse_attention() {
+    let text = serde_json::json!({
+        "model_type": "step5", "hidden_size": 4096, "num_hidden_layers": 92, "num_attention_heads": 64, "num_attention_groups": 4, "head_dim": 192,
+        "sliding_window": 512, "moe_num_experts": 352, "moe_top_k": 8, "vocab_size": 128896,
+        "sparse_config": {"enabled": true, "proxy_dim": 256, "sparse_indexer_num_heads": 16, "topk": 512, "region_block_size": 8, "compression_method": "csa_block_compress"},
+    });
+    let wrapped = serde_json::json!({"architectures": ["Step5ForConditionalGeneration"], "model_type": "step5_vl", "image_token_id": 128001, "text_config": text.clone()});
+    for (mt, cfg) in [("step5_vl", wrapped), ("step5", text)] {
+        let e = describe(&cfg).unwrap_err().msg;
+        assert_eq!(e, format!("{mt}: {}", super::describe::STEP5_NOT_DESCRIBED));
+        assert!(e.contains("csa_block_compress"), "{e}");
+    }
+}
+
+/// Alpamayo 2 (its two releases' recorded headers) describes the text model of its vision-language model alone, under `vlm.model.language_model.` with its
+/// head at `vlm.lm_head` (`names::ALPAMAYO`):
+///  - Edge's, Cosmos3-Edge's: 28 layers of 2,048, an attention of 16 query heads over 8 of 128 with no biases and no q or k norm, the rotary M-RoPE of
+///    sections 24, 20 and 20 over the whole head at base 1e8, the MLP fc1, relu(x)^2, fc2 with no gate, 9,216 wide;
+///  - Super's, Qwen3-VL's: 64 layers of 5,120, 64 query heads over 8 of 128 with their q and k norms, its M-RoPE of the same sections at base 5e6, a gated
+///    SiLU MLP of 25,600.
+/// Each tensor it reads is at the checkpoint's shape, and the checkpoint is read whole but the parts left by name: the vision tower and its projector, and the
+/// action expert. Its family is one of described layers.
+#[test]
+fn alpamayo2_describes_its_text_model_and_leaves_its_tower_and_expert() {
+    use super::kinds::{Act, Body, Ffn, Mixer, Rope};
+    for (name, layers, hidden, heads, theta, read, total) in
+        [("Alpamayo2-Edge", 28, 2048, 16, 1e8, 227, 907), ("Alpamayo2-Super", 64, 5120, 64, 5e6, 707, 1775)]
+    {
+        let h = fixture(&format!("headers/{name}.json"));
+        let text = h["config"].as_str().unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(text).unwrap();
+        let d = describe(&cfg).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.head.tied, d.convention), (2 * layers, hidden, false, "Alpamayo 2"), "{name}");
+        assert_eq!(
+            (d.embed.as_str(), d.final_norm.as_str(), d.head.as_deref()),
+            ("vlm.model.language_model.embed_tokens.weight", "vlm.model.language_model.norm.weight", Some("vlm.lm_head.weight")),
+            "{name}"
+        );
+        assert!(d.desc.vision.is_none() && d.vision.is_none() && d.desc.mtp.is_empty() && d.scales.is_empty(), "{name}");
+        let rope = Rope { mrope: Some([24, 20, 20]), ..Rope::plain(theta, 128) };
+        let edge = name.ends_with("Edge");
+        for (i, b) in d.desc.blocks.iter().enumerate() {
+            match &b.body {
+                Body::Mixer(Mixer::Attention(a)) => {
+                    assert_eq!((a.heads, a.kv_heads, a.head_dim, a.bias, a.window, a.q_norm.is_some()), (heads, 8, 128, false, None, !edge), "{name} {i}");
+                    assert_eq!(a.rope.as_ref(), Some(&rope), "{name} {i}");
+                }
+                Body::Ffn(Ffn::Mlp(m)) => assert_eq!((m.act, m.gated), if edge { (Act::Relu2, false) } else { (Act::Silu, true) }, "{name} {i}"),
+                other => panic!("{name} {i}: {other:?}"),
+            }
+        }
+        let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+        let have = header_names(&h);
+        assert_eq!((d.names().len(), have.len()), (read, total), "{name}");
+        for n in d.names() {
+            let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{name}: {n}: not in the checkpoint"));
+            assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{name}: {n}");
+        }
+        d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        let names = d.names();
+        let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
+        let parts = ["vlm.model.visual.", "vlm.model.projector.", "expert."];
+        assert!(left.len() == total - read && left.iter().all(|n| parts.iter().any(|p| n.starts_with(p))), "{name}");
+        assert!(left.iter().any(|n| n.starts_with("expert.expert.layers.")), "{name}: the action expert's layers");
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers), "{name}");
+    }
+}
+
+/// The Alpamayo 2 builder reads its policy's config as the release's code does: a key of the policy, of its vision-language model or of its text model that
+/// no reader takes is refused by name, and so is a vision-language model of another type than its release's.
+#[test]
+fn alpamayo2_reads_its_policys_config_as_the_releases_code_does() {
+    let h = fixture("headers/Alpamayo2-Edge.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    let mut top = cfg.clone();
+    top["zz_top"] = 1.into();
+    refused(top, "alpamayo2_edge: config key zz_top is not understood");
+    let mut vlm = cfg.clone();
+    vlm["vlm_config"]["zz_vlm"] = 1.into();
+    refused(vlm, "alpamayo2_edge: vlm_config: config key zz_vlm is not understood");
+    let mut text = cfg.clone();
+    text["vlm_config"]["text_config"]["zz_text"] = 1.into();
+    refused(text, "config key zz_text is not understood");
+    let mut other = cfg.clone();
+    other["vlm_config"]["model_type"] = "qwen3_vl".into();
+    refused(other, "where its vlm_config is a cosmos3_edge model over a cosmos3_edge_text one");
+    // (the action expert's own text model is not the policy's: a change to it changes nothing of the description)
+    let mut expert = cfg.clone();
+    expert["expert_config"]["llm_config"]["hidden_size"] = 1024.into();
+    assert_eq!(format!("{:?}", describe(&expert).unwrap().desc), format!("{:?}", describe(&cfg).unwrap().desc));
+}

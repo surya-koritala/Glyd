@@ -1528,6 +1528,8 @@ mod tests {
             "mimo",
             "minimax",
             "cosmos",
+            "alpamayo-edge",
+            "alpamayo-super",
             "cohere2-moe",
             "north",
             "kolibri",

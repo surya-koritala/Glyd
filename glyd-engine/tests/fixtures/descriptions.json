@@ -199,6 +199,22 @@
     "plan": "90e2270abeab6872",
     "family": "Ling"
   },
+  "headers/Alpamayo2-Edge.json": {
+    "blocks": 56,
+    "tensors": 227,
+    "kinds": "4374bff11eec9b23",
+    "weights": "d80b71060cb0def3",
+    "plan": "f4e44917f62ddf17",
+    "family": "Layers"
+  },
+  "headers/Alpamayo2-Super.json": {
+    "blocks": 128,
+    "tensors": 707,
+    "kinds": "d67f81311bd483ff",
+    "weights": "c82e9060213b78d7",
+    "plan": "a551b6b306c98dd7",
+    "family": "Layers"
+  },
   "headers/Beam-1.0-501B-A23B.json": {
     "blocks": 104,
     "tensors": 38366,
@@ -366,6 +382,30 @@
     "weights": "a4359dec65860b12",
     "plan": "ab1b183f4358d678",
     "family": "Layers"
+  },
+  "headers/MiniCPM-OCR-1.0.json": {
+    "blocks": 48,
+    "tensors": 320,
+    "kinds": "e9577473a929e9ec",
+    "weights": "d9bb5d6d0974dc8e",
+    "plan": "3fc15fd8502619e3",
+    "family": "Qwen35"
+  },
+  "headers/MiniCPM-V-4.7-1B.json": {
+    "blocks": 48,
+    "tensors": 321,
+    "kinds": "6da6c19ea37342f8",
+    "weights": "322bbf8ab1caa7de",
+    "plan": "c14da9bfee72d123",
+    "family": "Qwen35"
+  },
+  "headers/MiniCPM-V-4.7-35B-A3B.json": {
+    "blocks": 80,
+    "tensors": 31333,
+    "kinds": "bc84aaf4db576de6",
+    "weights": "a4a0c1cb6dcbbfa4",
+    "plan": "c15cd36daad813ea",
+    "family": "Qwen35"
   },
   "headers/MiniMax-M3.1-Flash.json": {
     "blocks": 120,
