@@ -17,6 +17,12 @@ pub struct Context {
     pub failed: Mutex<Option<(f64, String)>>,
     /// What `/v1/glyd/info` says that does not change while the server runs (`serve` sets it once the model is loaded).
     pub info: OnceLock<crate::server::Info>,
+    /// The fingerprint of what serves the model (`server::fingerprint`: the build, the model and its level, the settings that can change a reply), made once: the
+    /// `system_fingerprint` of every reply.
+    pub fingerprint: OnceLock<String>,
+    /// What the server says of how it serves the model (`server::properties`: the chat template, what it can do, the modalities, the defaults), made once: the fields
+    /// `/v1/glyd/info` has of them.
+    pub properties: OnceLock<Vec<(&'static str, glyd_gpu::json::Value)>>,
     /// Whether a request with no cache scope of its own (`cache_salt`) is told, in its usage, how many of its prompt's tokens were found in the cache. Off unless the server's
     /// operator says so (GLYD_ENGINE_CACHED_USAGE=1: every caller is one user): the cache is one for all such requests, and a count would let one caller learn how another's
     /// prompt begins. Not decided by the listener's address: a server on a loopback address may answer callers from anywhere, behind `glyd service` or another proxy.
@@ -42,6 +48,8 @@ impl Context {
             figures: crate::ops::Figures::new(),
             failed: Mutex::new(None),
             info: OnceLock::new(),
+            fingerprint: OnceLock::new(),
+            properties: OnceLock::new(),
             tell_cached: AtomicBool::new(std::env::var_os("GLYD_ENGINE_CACHED_USAGE").is_some_and(|v| v == "1")),
             kv_events: std::env::var_os("GLYD_ENGINE_KV_EVENTS").is_some_and(|v| v == "1").then(crate::kv_events::Log::new),
             tracks: Mutex::new(std::collections::VecDeque::new()),

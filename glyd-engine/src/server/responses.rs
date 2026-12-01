@@ -230,11 +230,13 @@ struct Ctx {
     id: String,
     created: u64,
     model: String,
+    /// The server's `system_fingerprint` (`super::fingerprint`), which every response object carries.
+    fingerprint: String,
     echo: Vec<(&'static str, Value)>,
 }
 
 impl Ctx {
-    fn new(v: &Value, model: &str, id: u64) -> Ctx {
+    fn new(v: &Value, model: &str, fingerprint: &str, id: u64) -> Ctx {
         let get = |k: &str, or: Value| v.get(k).filter(|x| **x != Value::Null).cloned().unwrap_or(or);
         let echo = vec![
             ("background", Value::Bool(false)),
@@ -278,7 +280,7 @@ impl Ctx {
             ("truncation", Value::from("disabled")),
             ("user", get("user", Value::Null)),
         ];
-        Ctx { id: format!("resp_{:016x}{id:08x}", fresh_seed()), created: now(), model: model.to_string(), echo }
+        Ctx { id: format!("resp_{:016x}{id:08x}", fresh_seed()), created: now(), model: model.to_string(), fingerprint: fingerprint.to_string(), echo }
     }
 
     /// The response object: its `status` (`in_progress`, `completed`, `incomplete`), its output items (JSON each), and its usage once it is known.
@@ -291,6 +293,7 @@ impl Ctx {
             format!("\"completed_at\":{}", if status == "in_progress" { "null".to_string() } else { now().to_string() }),
             format!("\"status\":\"{status}\""),
             format!("\"model\":{}", jstr(&self.model)),
+            format!("\"system_fingerprint\":{}", jstr(&self.fingerprint)),
             format!("\"output\":[{}]", output.join(",")),
             format!("\"incomplete_details\":{}", reason.map_or("null".to_string(), |r| format!("{{\"reason\":\"{r}\"}}"))),
         ];
@@ -547,7 +550,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     };
     let found = h.cached.clone();
     let abort = h.abort.clone();
-    let ctx = Ctx::new(&v, &sh.name, id);
+    let ctx = Ctx::new(&v, &sh.name, super::fingerprint(sh), id);
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Out>();
     std::thread::scope(|sc| {
         let (tok, whole) = (&sh.tok, !api.stream);

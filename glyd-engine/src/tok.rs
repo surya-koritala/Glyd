@@ -162,6 +162,11 @@ impl Tok {
         self.t.get_added_tokens_decoder().keys().copied().collect()
     }
 
+    /// The token `id` as the vocabulary names it (`Ġthe`, `<|im_end|>`): its own string, not its text in a reply. None where the vocabulary has no such id.
+    pub fn piece(&self, id: u32) -> Option<String> {
+        self.t.id_to_token(id)
+    }
+
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.decode_with(ids, false)
     }

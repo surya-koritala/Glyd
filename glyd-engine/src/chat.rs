@@ -16,6 +16,8 @@ pub struct Chat {
     src: String,
     /// The tokenizer's special tokens the template can name (`bos_token`, `eos_token`, `pad_token`, `unk_token`): only those the tokenizer sets, as transformers passes them.
     tokens: Vec<(&'static str, String)>,
+    /// Whose the template is (`origin`).
+    origin: &'static str,
 }
 
 /// One turn of a conversation: its role (system, user, assistant) and its text.
@@ -476,7 +478,22 @@ impl Chat {
             Ok(Value::from(s))
         });
         env.add_template_owned("chat", generation_plain(src)).map_err(|e| Error(format!("the chat template: {e}")))?;
-        Ok(Chat { env, src: src.to_string(), tokens: Vec::new() })
+        Ok(Chat { env, src: src.to_string(), tokens: Vec::new(), origin: "model" })
+    }
+
+    /// The template's own text.
+    pub fn source(&self) -> &str {
+        &self.src
+    }
+
+    /// Whose the template is: `model` (the model's own files give it) or `builtin` (Glyd's, for a release whose files give none).
+    pub fn origin(&self) -> &'static str {
+        self.origin
+    }
+
+    /// The special tokens the template may name (`bos_token` ...), as the tokenizer's configuration sets them.
+    pub fn tokens(&self) -> &[(&'static str, String)] {
+        &self.tokens
     }
 
     /// Whether the template's text says `word` (a variable it reads: `tools`, `enable_thinking`).
@@ -517,13 +534,14 @@ impl Chat {
             Ok(text) => Some(json::parse(&text).map_err(|e| Error(format!("{}: {e}", p.display())))?),
             Err(_) => None,
         };
-        let template = match std::fs::read_to_string(dir.join("chat_template.jinja")) {
+        let own = match std::fs::read_to_string(dir.join("chat_template.jinja")) {
             Ok(t) => Some(t),
-            Err(_) => cfg.as_ref().and_then(|v| v.get("chat_template")).and_then(Json::as_str).map(str::to_string).or_else(|| fallback.map(str::to_string)),
+            Err(_) => cfg.as_ref().and_then(|v| v.get("chat_template")).and_then(Json::as_str).map(str::to_string),
         };
-        let Some(template) = template else { return Ok(None) };
+        let origin = if own.is_some() { "model" } else { "builtin" };
+        let Some(template) = own.or_else(|| fallback.map(str::to_string)) else { return Ok(None) };
         let tokens = cfg.as_ref().map_or_else(Vec::new, tokens_of);
-        Chat::from_template(&template).map(|c| Some(c.with_tokens(tokens)))
+        Chat::from_template(&template).map(|c| Some(Chat { origin, ..c.with_tokens(tokens) }))
     }
 
     /// The conversation as text. `thinking`: Some(false) for a template that has `enable_thinking` (Qwen3's) to close its thinking at once.

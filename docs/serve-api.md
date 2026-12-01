@@ -69,8 +69,8 @@ driver's again when the process is gone (the record: 2,223 MiB used before the s
 
 ## The key and the address checks
 
-- With a key, every path under `/v1` needs `Authorization: Bearer KEY` (the scheme in any case), else
-  `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready` and `/stats` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
+- With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names, and `/props`) needs `Authorization: Bearer KEY` (the scheme in any case), else
+  `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready`, `/version` and `/stats` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
 - On this computer's own address (the default, and a loopback `--host`): a Host that is not localhost, 127.0.0.1, [::1], a container's name for this computer (`host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `host.containers.internal`, `host.lima.internal`, `host.minikube.internal`) or a name in `--allowed-hosts` is 421. On every address an Origin that is not the server's own (`http://` and the Host; `https://` too where the server is open to the network, for a proxy that ends TLS) or one in `--allowed-origins` is 403 (a CORS preflight too). A program that sends no Origin (curl, the OpenAI libraries) is answered.
 - Limits: a body of 16 MiB (413), a header block of 64 KiB or 256 headers (431), 50,000 open connections and 8,192 requests in flight (503), the request line and headers within 30 s and the body within 120 s (408), a write to a client that reads nothing 60 s.
 
@@ -111,6 +111,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | :--- | :--- | :--- |
 | `GET /health` | no | `{"status":"ok"}`: the process is up (a load balancer's liveness probe) |
 | `GET /ready` | no | `{"status":"ready"}` where the model is loaded and the server takes requests; 503 `{"status":"loading"}` while it loads (`qwenserve`, which listens while it loads; `serve` binds its port after the load), 503 `{"status":"draining"}` after SIGTERM (readiness probe) |
+| `GET /version` | no | `{"version", "commit", "api"}`: the build's version (vLLM's route and key), the commit it was built from (null where the build was given none) and the API's version |
 | `GET /metrics` | with a key | Prometheus text (version 0.0.4): see Operations |
 | `GET /v1/models`, `GET /v1/models/ID` | yes | the one model: `id` is MODEL as typed (with its tag, or the directory's path), `max_model_len` the context; another id is 404 |
 | `POST /v1/chat/completions` | yes | a chat, JSON or SSE |
@@ -118,8 +119,11 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /v1/responses` | yes | OpenAI's Responses API, stateless: JSON or SSE (see below) |
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/embed` and the model-making calls answer 501 |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | yes | Anthropic's Messages API, JSON or SSE (see below; not tracked by id) |
-| `POST /v1/glyd/tokenize` | yes | a request's prompt counted, nothing run |
-| `GET /v1/glyd/info` | yes | what the server is and holds |
+| `POST /v1/glyd/tokenize`, `/tokenize` | yes | a request's prompt counted and, where asked for, its token ids listed, nothing run (see Counting a prompt) |
+| `POST /apply-template` | yes | a chat's rendered prompt with its ids: the same answer, for a body with `messages` |
+| `POST /v1/glyd/detokenize`, `/detokenize` | yes | token ids as text |
+| `GET /v1/glyd/info` | yes | what the server is and holds, and how it serves the model: the chat template, the defaults, what the model can do |
+| `GET /props` | yes | the same properties in the shape llama.cpp's clients read (see /v1/glyd/info) |
 | `GET /v1/glyd/requests/ID` | yes | how a request stands |
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
@@ -203,7 +207,7 @@ For the programs that talk to Ollama (Open WebUI, Continue, LangChain, the `olla
 and `tool` messages by `tool_name`), `prompt`, `system`, `suffix` (fill in the middle) and `raw`, `tools`, `format` (`"json"` or a JSON schema), `think` (a boolean or a level; the thinking comes in `thinking`),
 and `options`: `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `num_predict`, `repeat_penalty`, `presence_penalty`, `frequency_penalty` (`num_ctx` is the server's `--context`; the others have no effect).
 `keep_alive` and `model` are read and ignored: the server holds one model and every request is answered by it; `/api/tags` and `/api/ps` list it by its short name in the model manifest, as Ollama writes one (`qwen3:8b`; the names `glyd pull` takes), or as `REPO:latest` where the manifest has none, (a GGUF served as a checkpoint is named by its file and its quantization, `qwen3:8b-bf16` or `my-model:f16`, and answers to the same names without the tag) and `/api/pull`, `/api/show` and `/api/delete` take those names and `/api/show` says its `capabilities`
-(`completion`, `tools`, `thinking`, `vision`, `insert`) and its `context_length`. `/api/pull` of that model says `success`, of another is 404 with what to run; `/api/delete` of the served model is refused.
+(`completion`, `tools`, `thinking`, `vision`, `insert`: the list `/v1/glyd/info` has), its `context_length`, the server's defaults as `parameters` (`num_ctx`, `temperature`, `top_p`, `repeat_penalty`, and `top_k` and `min_p` where set, a line each) and the chat template's own text in `model_info` under `tokenizer.chat_template`, where a GGUF's metadata has it (`template` stays `{{ .Prompt }}`: the server has no Go template, a prompt is written by the model's own). `/api/pull` of that model says `success`, of another is 404 with what to run; `/api/delete` of the served model is refused.
 Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`.
 
 ## Tool calls and thinking by family
@@ -258,6 +262,10 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
+- `info_version` (not in the record above; an answer without it is version 1) is 2: the answer has the fields of Server properties, below, and
+  `system_fingerprint`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+- `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
+- `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
 - `model.repo` and `revision` are read from the Hub cache's layout (`models--ORG--NAME/snapshots/REV`); null for another directory.
   `source` and `made_by` are glyd.json's: the model the level was made from, at its revision, and the Glyd that made it.
@@ -278,6 +286,51 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   bytes a token and a session. The fields are in [docs/cost-profile.md](cost-profile.md). Where the profile cannot be made (a family it does not
   describe), `costs` is `{"status": "unavailable", "error": "..."}`. A model on the dynamic route (Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, Muse Spark, Qwen3.8-Flash-Next, and the Qwen3.5
   layout and Nemotron-H at penguin) has no `costs` key: it is there for the models the one-GPU path of the levels loads (Gemma 4, the plain dense kind, the lossy levels of the Qwen3.5 layout and Nemotron-H).
+
+### Server properties
+
+How the model is served, so that a client does not have to guess it (`info_version` 2; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
+
+```json
+{"chat_template":{"text":"{%- if tools %}...","source":"model","bos_token":null,"eos_token":"<|im_end|>","tools":true,"thinking":true,"system_role":true},
+ "capabilities":["completion","tools","thinking"],
+ "modalities":{"input":["text"],"output":["text"]},
+ "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,
+             "max_tokens":null,"completions_max_tokens":16,"thinking":null},
+ "tool_calls":{"reader":"hermes","forced":"grammar"},
+ "reply_forms":["json_object","json_schema","regex","choice","grammar"]}
+```
+
+- `chat_template`: the template's `text` as the server renders it (a client that renders a conversation with it, the special tokens given as `bos_token` and
+  `eos_token`, gets the `prompt` that `/tokenize` answers for the same messages); `source` is `model` (the model's own files give it) or `builtin` (Glyd's, for a
+  release whose files give none); `tools`, `thinking` and `system_role` say whether the template takes tools, has a thinking to turn on or show, and writes a system
+  message (a conversation that begins with one renders, and its text is in the prompt). Null where the model has no template: a chat is then lines of `role: text`.
+- `capabilities`: `completion`, and `tools`, `thinking`, `vision` (the model reads images) and `insert` (it has fill-in-the-middle tokens) where so. The list is
+  `/api/show`'s. A model with no tools or no thinking has no such entry, and `chat_template.tools` or `.thinking` is false
+  (`a_model_with_no_tools_or_no_thinking_says_so`).
+- `modalities`: what a request may carry (`text`, and `image` where the model reads images) and what a reply is.
+- `defaults`: what a request that sets none gets: the sampling; `max_tokens` null (a chat runs to the context's end; a plain completion stops at
+  `completions_max_tokens`); `thinking` null where the template's own default holds, else the server's. The context is `limits.context_tokens`.
+- `tool_calls.reader`: which reader takes the model's calls, by the markup its template writes (the table in Tool calls and thinking by family): `hermes`, `xml`,
+  `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's); null where the template has no tools. `forced` says how a call that `tool_choice` asks for is
+  held: `grammar` (the function is one of the request's and the arguments follow its schema) or `prompt` (the prompt opens the call and the model's own arguments
+  are not held to the schema).
+- `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, and vLLM's `regex`, `choice` and `grammar`).
+- Not there yet: a `source` of `operator` and the operator's default template arguments (the server takes no template file yet), and a strict level for tool calls
+  (the server has none yet).
+
+`GET /props` answers the same in the shape llama.cpp's clients read, behind the key:
+
+```json
+{"default_generation_settings":{"n_ctx":4096,"params":{"n_predict":-1,"temperature":1,"top_k":0,"top_p":1,"min_p":0,"repeat_penalty":1,"presence_penalty":0,"frequency_penalty":0}},
+ "total_slots":4,"model_alias":"Qwen/Qwen3.5-9B:linnet","model_path":"Qwen/Qwen3.5-9B:linnet","modalities":{"vision":false,"audio":false},
+ "chat_template":"{%- if tools %}...",
+ "chat_template_caps":{"supports_tools":true,"supports_tool_calls":true,"supports_system_role":true,"supports_string_content":true,"supports_typed_content":true},
+ "bos_token":"","eos_token":"<|im_end|>","build_info":"glyd 0.35.1"}
+```
+
+`n_ctx` is the context, `total_slots` the requests at once, `model_alias` and `model_path` the model's id as `/v1/models` has it, `chat_template` empty where the model has none. Through `glyd service`, `GET /v1/glyd/info?model=NAME` and `GET /props?model=NAME` are the named
+model's (it is loaded if it is not), and without a name a loaded model's.
 
 ### Memory
 
@@ -325,7 +378,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 - Thinking: Qwen3.5's template thinks unless `"chat_template_kwargs":{"enable_thinking":false}` or
   `"reasoning_effort":"none"`. `"include_reasoning":false` leaves the thinking out of the reply (it is still made and counted).
 
-### Counting a prompt
+### Counting a prompt, its ids and its text
 
 ```
 curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/json' http://127.0.0.1:8238/v1/glyd/tokenize \
@@ -334,9 +387,52 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
 ```
 
 The body is the request's (`messages`: a chat's; else `prompt`: a plain completion's), read by the same code as the
-request: the tokenizer, the chat template, the special tokens and the thinking setting are the reply's. It refuses what the
-request would be refused for, runs nothing, and its count is the reply's `usage.prompt_tokens` (17 and 17 in the record).
-It does not wait for the replies that run: the count is made on the request's own thread, not in the scheduler's.
+request: the tokenizer, the chat template with its arguments and tools, the special tokens and the thinking setting are the
+reply's. It refuses what the request would be refused for, runs nothing, and its count is the reply's `usage.prompt_tokens`
+(17 and 17 in the record). It does not wait for the replies that run: the answer is made on the request's own thread, not in
+the scheduler's.
+
+That answer, the count alone, is what a body gets that asks for no more: a client that reads those two keys and no others
+reads it as before. With `"return_tokens": true` the answer has the ids and, for a chat, the text:
+
+```
+curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/json' http://127.0.0.1:8238/v1/glyd/tokenize \
+  -d '{"messages":[{"role":"user","content":"Name three primary colors."}],"chat_template_kwargs":{"enable_thinking":false},"return_tokens":true}'
+{"prompt_tokens":17,"count":17,"max_model_len":4096,"tokens":[248045,846,198,...],"token_strs":null,
+ "prompt":"<|im_start|>user\nName three primary colors.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"}
+```
+
+(The ids and the text in this sample are an illustration of the shape, not from the record.)
+
+| field | |
+| :--- | :--- |
+| `prompt_tokens`, `count` | how many tokens the prompt is (`count` is vLLM's name for it) |
+| `max_model_len` | the context |
+| `tokens` | the ids the engine runs for this request, in order. A plain completion with several prompts has a list for each, and the count is all of them |
+| `token_strs` | with `"return_token_strs": true`, each token as the vocabulary names it; else null |
+| `prompt` | a chat's only: the text its template made, a forced call's opening at its end where the request has one |
+
+- `POST /tokenize` is the same endpoint under the name vLLM's and llama.cpp's clients ask for, and always answers with the
+  ids. `"return_token_strs": true` and `"with_pieces": true` ask for the ids too.
+- The ids are the ones a chat request with the same body runs: a router that holds the cache's events (below) computes a
+  prompt's block names from `tokens` and finds the server that holds its start. The tests
+  `the_ids_of_a_tokenize_are_the_ids_the_engine_runs` (each family's chat template on a made-up model: the usage, the events'
+  tokens and the names against the events) and `detokenize_of_tokenize_is_the_text` hold this.
+- A model that reads images has each image's place in `tokens` as long as its tokens; `prompt` is the text before that.
+- A prompt longer than the context is counted and listed, not refused: the request it stands for would be.
+- llama.cpp's body is read too: `{"content": "text"}` is a plain prompt with no special tokens added unless `"add_special": true`,
+  and `"with_pieces": true` gives `tokens` as `[{"id", "piece"}]`.
+- `POST /apply-template` (llama.cpp's name) takes a body with `messages` and gives the same answer, the `prompt` in it.
+
+```
+curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/json' http://127.0.0.1:8238/v1/glyd/detokenize \
+  -d '{"tokens":[248045,846,198]}'
+{"prompt":"<|im_start|>user\n","content":"<|im_start|>user\n"}
+```
+
+`POST /v1/glyd/detokenize` (and `/detokenize`) gives the text of `tokens`, a list of ids of the vocabulary, with the special
+tokens in it unless `"skip_special_tokens": true`. The text is under `prompt` (vLLM's name) and `content` (llama.cpp's). A
+body that is not JSON, has no list, or has an id the vocabulary does not hold is 400.
 
 ### Usage
 
@@ -389,6 +485,47 @@ Errors before a reply:
 401 {"error":{"message":"Incorrect API key provided: the server's key is needed as `Authorization: Bearer <key>`.","type":"authentication_error","param":null,"code":"invalid_api_key"}}
 404 {"error":{"message":"no request has this id (the last 64 that ended are kept)","type":"invalid_request_error","param":null,"code":null}}
 421, 403: {"error":{"message":"...","type":"Forbidden","code":421}}     431: a header block past 64 KiB or 256 headers     503: past 50,000 open connections or 8,192 requests in flight
+```
+
+## The fingerprint
+
+Every chat, completion and Responses reply has `system_fingerprint`, and so has each chunk of a stream (the usage chunk
+too; in a Responses stream, each event that carries the response object). It is OpenAI's field, written as vLLM writes its
+own: `glyd-VERSION-HASH`, the build's version and eight hexadecimal digits of a SHA-256. `/v1/glyd/info` says the same
+string. The recorded replies above are from before it was added.
+
+```
+{"id":"chatcmpl-8","object":"chat.completion","created":1792451404,"model":"DIR","system_fingerprint":"glyd-0.35.1-5d0c2f9a","choices":[...],"usage":{...}}
+```
+
+The hash is over what serves and can change a reply:
+
+- the build: its version, the commit it was built from, whether it is a development build, and which kernels it carries
+  (NVIDIA's for a CUDA 12 driver or a newer one, or AMD's);
+- the model: its repository, revision, source, the Glyd that made it and its files with their sizes and digests, as
+  `/v1/glyd/info` has them in `model`; the level loaded and whether it is lossless; the precision (the keys' and values'
+  format with it);
+- the backend: the GPU's name, compute capability, CUDA version and driver;
+- the settings: the context, the chat template's text and the special tokens it names, the default sampling (temperature,
+  top_k, top_p, min_p, the penalties, the least length), the default for thinking, and `GLYD_ENGINE_BATCH_PREFILL`.
+
+Nothing of one run is in it: no time, no port, not the name or tag the model was started under, not the GPU's ordinal. So a
+server started again with the same build, model, GPU and settings says the same fingerprint, and a change of level, of
+template or of a default says another (`the_fingerprint_is_the_builds_the_models_and_the_settings`). `--users` is not in
+it. `glyd service` passes each model's replies through as they are, so a reply through the service carries its model's
+fingerprint.
+
+What it promises: two replies with the same fingerprint came from the same build, model and settings. It does not promise
+that the same request and `seed` give the same bytes: a reply may depend in its last bits on what ran beside it (Requests,
+above: `GLYD_ENGINE_BATCH_PREFILL=0`, and the models whose expert cache computes on the host). The deterministic mode
+(issue 206) is to state what a fingerprint and a seed promise together; until then the fingerprint tells a client when a
+difference between two replies can be the server's doing, and no more.
+
+`GET /version` answers the build's version with no key, as `/health` does:
+
+```
+curl -s http://127.0.0.1:8238/version
+{"version":"0.35.1","commit":null,"api":"glyd-serve/1"}
 ```
 
 ## A request by its id: status and cancel
@@ -461,8 +598,8 @@ What an adapter written for a vLLM-like server must do on purpose here (the adap
 1. Loading: the port is bound only once the model is loaded. Before that a connection is refused; there is no 503 while
    loading. The status file (`--status-file`) says `ready`, or the reason of a refusal.
 2. `/health` is open: it answers 200 with or without the key. The refusal without a key holds for every path under `/v1`.
-3. There is no `/props`. `/v1/glyd/info` has the build, the context per request (`limits.context_tokens`), the requests it runs
-   at once (`limits.concurrency`) and the model; it has no chat-template capability flags.
+3. `/props` is behind the key, and has the fields above and no others. `/v1/glyd/info` has the build, the context per request
+   (`limits.context_tokens`), the requests it runs at once (`limits.concurrency`), the model, and the chat template with what it can do.
 4. `/v1/models`'s id, and every reply's `model`, is MODEL as typed: the directory's path where a directory is served.
    There is no served-model-name flag, and a request's `model` is not checked.
 5. The final usage needs `stream_options: {"include_usage": true}`.

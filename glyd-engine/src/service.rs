@@ -862,6 +862,25 @@ struct Server {
 
 const PAGE: &str = "<!doctype html><meta charset=utf-8><title>glyd</title><body style=\"font:16px system-ui;max-width:40em;margin:3em auto\"><h1>glyd</h1><p>The service is up. It loads a model when a request names one and unloads it when it is idle.</p><p>Models: <a href=\"/v1/models\">/v1/models</a> &middot; what is loaded: <a href=\"/v1/glyd/service\">/v1/glyd/service</a>. Download one with <code>glyd pull qwen3</code>.</p>";
 
+/// A query value as it was typed: `%2F` and `%3A` (a model's name has a slash, and a level's tag a colon) and the other percent escapes read back.
+fn unescape(v: &str) -> String {
+    let (b, mut out, mut i) = (v.as_bytes(), Vec::with_capacity(v.len()), 0);
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| v.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        match hex {
+            Some(c) => {
+                out.push(c);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The `model` of a request body (JSON).
 fn model_of(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(body).ok()?.get("model")?.as_str().map(str::to_string)
@@ -920,7 +939,9 @@ impl Server {
         if let Some((code, why)) = crate::server::refusal(req.header("host").unwrap_or(""), req.header("origin").unwrap_or(""), self.local_only) {
             return error(&mut s, code, &why);
         }
-        let is_api = path.starts_with("/v1/") || path == "/metrics";
+        // (the token endpoints under other servers' names are a model's own, as /v1's are: behind the key, and passed to the model the body names)
+        let tokens = matches!(path.as_str(), "/tokenize" | "/detokenize" | "/apply-template");
+        let is_api = path.starts_with("/v1/") || path == "/metrics" || path == "/props" || tokens;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
             return error(&mut s, 401, "an API key is needed: Authorization: Bearer KEY");
         }
@@ -935,6 +956,8 @@ impl Server {
                 respond(&mut s, 200, "application/json", &serde_json::json!({"status": "ok", "service": "glyd", "proof": proof}).to_string());
             }
             ("GET", "/") => respond(&mut s, 200, "text/html; charset=utf-8", PAGE),
+            // (the build's version, with no key: the service's own, which is the build of every model it starts)
+            ("GET", "/version") => respond(&mut s, 200, "application/json", &crate::server::version_json()),
             // (ready: the service takes requests, it loads a model when one asks; not while it drains)
             ("GET" | "HEAD", "/ready") if self.life.draining() => respond(&mut s, 503, "application/json", "{\"status\":\"draining\"}"),
             ("GET" | "HEAD", "/ready") => respond(&mut s, 200, "application/json", "{\"status\":\"ready\"}"),
@@ -963,7 +986,7 @@ impl Server {
                 respond(&mut s, 200, "application/json", "{\"stopping\":true}");
                 self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            ("POST", p) if p.starts_with("/v1/") => {
+            ("POST", p) if p.starts_with("/v1/") || tokens => {
                 // (a request for a model is in flight until its answer ends, and is not taken while the service drains)
                 crate::ops::request(p);
                 let Some(_inflight) = self.life.enter() else {
@@ -984,8 +1007,20 @@ impl Server {
                     Err((code, why)) => error(&mut s, code, &why),
                 }
             }
-            ("GET", p) if p.starts_with("/v1/") => {
-                // (the model-bound reads of the server: its info, a request's record) go to the model in use last, if one is loaded
+            ("GET", p) if p.starts_with("/v1/") || p == "/props" => {
+                // (the model-bound reads of the server: its info, its properties, a request's record) go to the model `?model=NAME` names, which is loaded if it is
+                // not (as a request that names it loads it), else to the model in use last, if one is loaded
+                let named = query.split('&').find_map(|kv| kv.strip_prefix("model=")).filter(|m| !m.is_empty()).map(unescape);
+                if let Some(name) = named {
+                    let local = (self.local)();
+                    return match spec_of(&name, &self.manifest, &local).and_then(|sp| self.pool.acquire(&sp)) {
+                        Ok(lease) => {
+                            forward(&mut s, &req, lease.port);
+                            self.pool.release(lease);
+                        }
+                        Err((code, why)) => error(&mut s, code, &why),
+                    };
+                }
                 match self.pool.loaded().last().cloned() {
                     Some(name) => {
                         let local = (self.local)();
@@ -2210,6 +2245,9 @@ mod tests {
         let (addr, _sv) = live_service(&f, None, Some("k"), true);
         assert_eq!(http(addr, "GET", "/health", &[], "").0, 200);
         assert_eq!(http(addr, "GET", "/", &[], "").0, 200);
+        // the build's version: open, as /health is
+        let (c, b) = http(addr, "GET", "/version", &[], "");
+        assert!(c == 200 && b.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))), "{b}");
         // v1 needs the key; the page and the health check do not
         assert_eq!(http(addr, "GET", "/v1/models", &[], "").0, 401);
         let auth = [("Authorization", "Bearer k")];
@@ -2229,6 +2267,12 @@ mod tests {
         assert!(c == 404 && b.contains("is not downloaded: glyd pull b/nothere"), "{b}");
         assert_eq!(f.starts.load(Ordering::SeqCst), 0, "nothing was loaded for a refusal");
         assert_eq!(http(addr, "GET", "/nothing", &[], "").0, 404);
+        // the token endpoints under other servers' names: behind the key, and the model's own to answer (the body names it)
+        for path in ["/tokenize", "/detokenize", "/apply-template"] {
+            assert_eq!(http(addr, "POST", path, &[], "{\"model\":\"a/x\"}").0, 401, "{path}");
+            let (c, b) = http(addr, "POST", path, &auth, "{\"model\":\"a/x\",\"tokens\":[1]}");
+            assert!(c == 200 && b.contains("\"id\":\"a/x\"") && b.contains("tokens"), "{path}: {c} {b}");
+        }
         assert_eq!(
             http(addr, "POST", "/v1/glyd/unload", &[("Authorization", "Bearer k"), ("X-Glyd-Auth", &auth_for(addr, "/v1/glyd/unload", "{}"))], "{}").0,
             400
@@ -2355,6 +2399,26 @@ mod tests {
         let (c, b) =
             http(addr, "POST", "/v1/glyd/unload", &[("X-Glyd-Auth", &auth_for(addr, "/v1/glyd/unload", "{\"model\":\"a/x\"}"))], "{\"model\":\"a/x\"}");
         assert!(c == 200 && b.contains("\"unloaded\":1"), "{b}");
+        sv.pool.shutdown();
+    }
+
+    /// #574: a model's own reads (its info, its properties) go to the model `?model=NAME` names, loaded if it is not; with no name, to a loaded model, as
+    /// before; a name that is not downloaded is refused as a request for it is.
+    #[test]
+    fn a_models_info_and_properties_are_read_by_its_name() {
+        let f = Fakes::new();
+        let (addr, sv) = live_service(&f, None, Some("k"), true);
+        let auth = [("Authorization", "Bearer k")];
+        assert_eq!(http(addr, "GET", "/props?model=a/x", &[], "").0, 401);
+        assert_eq!(http(addr, "GET", "/props", &auth, "").0, 404, "no model is loaded and none is named");
+        for (path, model) in [("/v1/glyd/info?model=a/x", "a/x"), ("/props?model=a%2Fy", "a/y"), ("/v1/glyd/info?model=a/x", "a/x"), ("/props", "a/y")] {
+            let (c, b) = http(addr, "GET", path, &auth, "");
+            assert!(c == 200 && b.contains(&format!("\"id\":\"{model}\"")), "{path}: {c} {b}");
+        }
+        assert_eq!((sv.pool.loaded(), f.starts.load(Ordering::SeqCst)), (vec!["a/x".to_string(), "a/y".to_string()], 2));
+        let (c, b) = http(addr, "GET", "/v1/glyd/info?model=b/nothere", &auth, "");
+        assert!(c == 404 && b.contains("is not downloaded"), "{b}");
+        assert_eq!(unescape("a%2Fx%3Alinnet%zz%2"), "a/x:linnet%zz%2");
         sv.pool.shutdown();
     }
 
