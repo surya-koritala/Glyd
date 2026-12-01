@@ -27,6 +27,7 @@ use std::time::Duration;
 mod anthropic;
 mod frontend;
 mod ollama;
+mod overflow;
 mod responses;
 
 const PAGE: &str = include_str!("../data/chat.html");
@@ -795,8 +796,6 @@ const NOT_DONE: &[(&str, &str)] = &[
     ("bad_words", "[]"),
     ("prompt_logprobs", "null"),
     ("logprob_token_ids", "null"),
-    ("truncate_prompt_tokens", "null"),
-    ("truncation_side", "null"),
     ("return_token_ids", "false"),
     ("return_prompt_text", "false"),
     ("return_token_offsets", "false"),
@@ -942,6 +941,8 @@ struct Api {
     /// How many choices the request makes in all (its prompts times `n`), and the text each prompt's choices begin with where they echo it.
     total: usize,
     echo_texts: Vec<String>,
+    /// How the prompt is cut where it is too long (`truncate_prompt_tokens`; Ollama's `truncate`): None, it is refused.
+    cut: Option<overflow::Cut>,
 }
 
 /// A request's integer field: absent or null is None; a number that is not whole is refused.
@@ -1147,6 +1148,7 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
         request_id: v.get("request_id").and_then(Value::as_str).filter(|r| !r.is_empty()).map(str::to_string),
         total: n as usize,
         echo_texts: Vec::new(),
+        cut: overflow::cut_of(v, chat)?,
     })
 }
 
@@ -1528,6 +1530,10 @@ struct Started {
     cfg: Cfg,
     prompt_tokens: usize,
     api: Api,
+    /// What was dropped from the prompt to fit (`overflow::fitted`).
+    truncated: Option<overflow::Truncated>,
+    /// What the reply needs to go on past the context's end, where the request asks for that (the chat form's `shift`, Ollama's) and it can be shifted.
+    again: Option<overflow::Again>,
 }
 
 /// What a request is refused with: the status and the words.
@@ -1538,6 +1544,8 @@ struct Prepared {
     pr: Prompt,
     r: Request,
     api: Api,
+    /// What was dropped from the prompt to fit, where the request asked for that (`overflow::fitted`).
+    truncated: Option<overflow::Truncated>,
 }
 
 fn prepare(sh: &Shared, o: &Value) -> std::result::Result<Prepared, Refused> {
@@ -1558,7 +1566,9 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
     if api.n > 1 {
         return Err(bad("n must be 1: this API makes one choice".to_string()));
     }
-    let pr = prompts_of(sh, o, chat, &api, &r).map_err(|e| bad(e.to_string()))?.remove(0);
+    let prompts = prompts_of(sh, o, chat, &api, &r).map_err(|e| bad(e.to_string()))?;
+    let (mut prompts, truncated) = overflow::fitted(sh, o, chat, &api, &r, prompts).map_err(|e| bad(e.to_string()))?;
+    let pr = prompts.remove(0);
     if pr.ids.len() + 1 > sh.window {
         return Err(bad(format!(
             "This prompt has {} tokens, longer than the model's context of {} tokens: maximum context length (a longer one: --context N)",
@@ -1566,7 +1576,7 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
             sh.window
         )));
     }
-    Ok(Prepared { pr, r, api })
+    Ok(Prepared { pr, r, api, truncated })
 }
 
 fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
@@ -1575,7 +1585,7 @@ fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) ->
 
 /// `start_chat` for a chat or, where `chat` is false, a plain prompt.
 fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
-    let Prepared { pr, r, api } = prepare_as(sh, o, chat)?;
+    let Prepared { pr, r, api, truncated } = prepare_as(sh, o, chat)?;
     let reading = api.tools.as_ref().filter(|t| t.choice != ToolChoice::None);
     let tools_cfg = reading.map(|t| ToolsCfg {
         choice: t.choice.clone(),
@@ -1607,8 +1617,24 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         stop_ids: r.stop_ids.clone(),
     };
     let salt = salt_of(o);
+    // (a reply that may go on past the context's end: not one held to a grammar, whose place in it is not read again, nor one with images)
+    let shift = o.get("shift").and_then(Value::as_bool) == Some(true) && r.params.constraint.is_none() && pr.images.is_empty();
+    let again = shift.then(|| overflow::Again {
+        ids: pr.ids.clone(),
+        reply: reply.clone(),
+        // (the length asked for, which the request's own bound holds to the context: a shift goes past it; with none asked, ten contexts at most)
+        want: int_field(o, "max_completion_tokens")
+            .ok()
+            .flatten()
+            .or_else(|| int_field(o, "max_tokens").ok().flatten())
+            .filter(|&n| n > 0)
+            .map_or(10 * sh.window, |n| n as usize),
+        scope: (salt, pin_of(o)),
+        keep: if chat { overflow::kept_head(sh, o, &r, &pr.ids) } else { 0 },
+        tell: salt != 0 || sh.rt.tell_cached.load(Ordering::Relaxed),
+    });
     let h = (Remote { tx: tx.clone(), window: sh.window }).start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(o))).map_err(|e| (500, e.to_string()))?;
-    Ok(Started { h: told(sh, salt, h), cfg, prompt_tokens: pr.ids.len(), api })
+    Ok(Started { h: told(sh, salt, h), cfg, prompt_tokens: pr.ids.len(), api, truncated, again })
 }
 
 /// One completions request on `s`: chat (messages) or plain (a prompt); or, at /v1/glyd/tokenize (`counts`), its prompt's tokens alone, counted and, where asked for, listed (a chat's where it has
@@ -1661,6 +1687,11 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         };
         return respond_with(s, 200, "application/json", &req.cors, body.as_bytes());
     }
+    // (a prompt too long for the context is cut where the request asks for it: else it is refused below)
+    let (prompts, truncated) = match overflow::fitted(sh, &v, chat, &api, &r, prompts) {
+        Ok(x) => x,
+        Err(e) => return bad(s, &e.to_string()),
+    };
     if let Some(p) = prompts.iter().find(|p| p.ids.len() + 1 > sh.window) {
         return bad(
             s,
@@ -1711,7 +1742,10 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let mut acc: Vec<Whole> = (0..api.total).map(|_| Whole::default()).collect();
     let (kind, stream_kind) = if chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
     let fp = fingerprint(sh);
-    let head = format!("{{\"id\":\"{ident}\",\"object\":\"{stream_kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}", jstr(name), jstr(fp));
+    // (a reply whose prompt was cut says what was dropped, in every chunk of a stream)
+    let cut = overflow::Truncated::field(truncated);
+    let head =
+        format!("{{\"id\":\"{ident}\",\"object\":\"{stream_kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}{cut}", jstr(name), jstr(fp));
     let (mut started, mut gone) = (false, false);
     let mut offsets = vec![0usize; api.total];
     let mut completion_tokens = 0usize;
@@ -1898,7 +1932,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         })
         .collect();
     let body = format!(
-        "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{},\"choices\":[{}],\"usage\":{}}}",
+        "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}{cut},\"choices\":[{}],\"usage\":{}}}",
         jstr(name),
         jstr(fp),
         choices.join(","),
@@ -2037,6 +2071,8 @@ const DONE: &[&str] = &[
     "suffix",
     "cache_salt",
     "cache_pin_seconds",
+    "truncate_prompt_tokens",
+    "truncation_side",
 ];
 
 /// The fields that change nothing on a server of one model on this computer.

@@ -235,6 +235,11 @@ impl Splitter {
         Splitter { phase: if in_thinking { Phase::Thinking } else { Phase::Start }, buf: String::new(), fresh: in_thinking }
     }
 
+    /// Whether the reply is inside its thinking now.
+    pub fn thinking(&self) -> bool {
+        matches!(self.phase, Phase::Thinking)
+    }
+
     fn held_tag(buf: &str, tag: &str) -> usize {
         (1..tag.len()).rev().find(|&k| buf.ends_with(&tag[..k])).unwrap_or(0)
     }
