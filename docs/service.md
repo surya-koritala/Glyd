@@ -47,7 +47,7 @@ chat_template_kwargs = { enable_thinking = false }
 ```
 
 Each model's `glyd serve` is started with its section over `[global]`; a flag of the service, or its environment variable (`GLYD_` and the flag's name:
-`GLYD_KEEP_ALIVE=10m`, `GLYD_CONTEXT=8192`), goes over the file for every model. A key the file does not have stops the start, named. `glyd config show service`
+`GLYD_KEEP_ALIVE=10m`, `GLYD_CONTEXT=8192`), goes over the file for every model. A key the file does not have stops the start, named; so does a model's section that its server would refuse (a chat template file that does not parse, with its line; a keep-alive that is no time). `glyd config show service`
 prints what the service would start with and where each value came from; `glyd config show serve NAME` the same for one model. `glyd service install` writes a
 `--config FILE` given to it into the unit with its whole path; the default file needs nothing. `glyd ps`, `stop` and `run` find a service whose port the file sets.
 

@@ -328,6 +328,21 @@ impl Models {
         Ok(spec)
     }
 
+    /// What every model's section of the file would be refused for when its server starts, found at the service's start: a chat template file that does not parse
+    /// or render (with its line), a default for the template or the sampling that is not one, a keep-alive that is no time. Err: the section, and why.
+    pub fn check(&self, ident: crate::config::Ident) -> Result<(), String> {
+        for section in &self.file.models {
+            let label = format!("[model.{}]", serde_json::Value::from(section.name.as_str()));
+            let own = self.own(&section.name, ident);
+            let as_serve = Args { pos: vec!["serve".to_string(), section.name.clone()], flags: own.flags };
+            crate::cli::template_check(&as_serve).map_err(|r| format!("the config file's {label}: {}", r.what))?;
+            if let Some((_, Some(k))) = section.set.iter().rev().find(|(n, _)| *n == "keep-alive") {
+                parse_duration(k).map_err(|e| format!("the config file's {label}: keep_alive {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// What `model` (as a request names it) has of its own: each of its server's flags from the service's command line or environment, else from its section of
     /// the file, else from `[global]`; its keep-alive from its section, unless the service's was set by a flag or the environment; `pin` from its section.
     pub fn own(&self, model: &str, ident: crate::config::Ident) -> Own {
@@ -342,11 +357,9 @@ impl Models {
         if !self.keep_alive_fixed {
             let keep = crate::cmdtable::flag("keep-alive").and_then(|f| self.file.value(f, Some(model), ident));
             // (a section's alone: `[global]`'s is the service's own, read at its start)
-            if let Some((Some(v), section)) = keep.filter(|(_, section)| section != "[global]") {
-                match parse_duration(&v) {
-                    Ok(k) => own.keep_alive = Some(k),
-                    Err(e) => eprintln!("glyd service: {section} keep_alive {e}: the service's own holds for this model"),
-                }
+            if let Some((Some(v), _)) = keep.filter(|(_, section)| section != "[global]") {
+                // (a time that is none was refused at the service's start: `check`)
+                own.keep_alive = parse_duration(&v).ok();
             }
         }
         own
@@ -1300,6 +1313,12 @@ pub fn run(a: &Args) -> i32 {
         eprintln!("glyd service: {}{}", r.what, if r.fix.is_empty() { String::new() } else { format!(". {}", r.fix) });
         return 1;
     }
+    // (and each model's section of the config file, for the same)
+    let models = Models::of(crate::config::current(), a);
+    if let Err(why) = models.check(&crate::config::ident) {
+        eprintln!("glyd service: {why}");
+        return 1;
+    }
     let pool =
         Pool::new(Box::new(Processes), Box::new(NvidiaSmi), Config { keep_alive, max_loaded, margin: DEFAULT_MARGIN, wait_for_room: DEFAULT_WAIT_FOR_ROOM });
     let secret = match ensure_secret() {
@@ -1312,7 +1331,6 @@ pub fn run(a: &Args) -> i32 {
     let manifest = Manifest::load();
     let scan_with = manifest.clone();
     let local = Box::new(move || models::scan(&crate::hub::hub_cache(), &scan_with));
-    let models = Models::of(crate::config::current(), a);
     let (bound, stop, sv) = match serve(&format!("{host}:{port}"), pool, manifest, local, key.clone(), secret, local_only, models) {
         Ok(x) => x,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -2286,6 +2304,21 @@ mod tests {
         assert_eq!(models.spec("a/x:linnet", &m, &have, &id).map(|s| s.arg), Ok("a/x:linnet".to_string()));
         assert_eq!(Models::default().spec("a/x", &m, &have, &id).map(|s| (s.arg, s.own)), Ok(("a/x".to_string(), Own::default())));
         assert_eq!(models.spec("", &m, &have, &id).unwrap_err().0, 404);
+        // what a model's server would refuse at its start is found at the service's: its template file's line, a default that is not one, a time that is none
+        assert_eq!(models.check(&id), Ok(()));
+        let dir = std::env::temp_dir().join(format!("glyd-service-sections-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bad.jinja"), "one\n{% if %}\n").unwrap();
+        for (section, says) in [
+            ("chat_template = \"bad.jinja\"", "bad.jinja: line 2: the template does not parse"),
+            ("reasoning_effort_map = { extreme = \"high\" }", "extreme is not a reasoning effort"),
+            ("keep_alive = \"soon\"", "keep_alive"),
+        ] {
+            let file = crate::config::File::parse(&format!("[model.\"a/x\"]\n{section}\n"), &dir.join("config.toml")).unwrap();
+            let e = Models { file, ..Models::default() }.check(&id).unwrap_err();
+            assert!(e.starts_with("the config file's [model.\"a/x\"]: ") && e.contains(says), "{section}: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #566: a model with a keep-alive of its own is unloaded by it and not by the service's, and a pinned model is not unloaded when idle nor to make room for
