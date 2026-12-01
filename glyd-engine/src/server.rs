@@ -1884,6 +1884,8 @@ struct Started {
     truncated: Option<overflow::Truncated>,
     /// What the reply needs to go on past the context's end, where the request asks for that (the chat form's `shift`, Ollama's) and it can be shifted.
     again: Option<overflow::Again>,
+    /// The context the request is held to (`window_of`).
+    window: usize,
 }
 
 /// What a request is refused with: the status and the words.
@@ -1896,10 +1898,25 @@ struct Prepared {
     api: Api,
     /// What was dropped from the prompt to fit, where the request asked for that (`overflow::fitted`).
     truncated: Option<overflow::Truncated>,
+    /// The context the request is held to (`window_of`).
+    window: usize,
 }
 
 fn prepare(sh: &Shared, o: &Value) -> std::result::Result<Prepared, Refused> {
     prepare_as(sh, o, true)
+}
+
+/// Ollama's `num_ctx` of a request (its `options`' field, which the Ollama API passes on as `num_ctx`), where it names one above 0 (0: the server's, as Ollama's
+/// default; below 4 is 4, as Ollama holds it).
+pub(crate) fn num_ctx_of(o: &Value) -> Option<usize> {
+    o.get("num_ctx").and_then(Value::as_i64).filter(|&n| n > 0).map(|n| (n as usize).max(4))
+}
+
+/// The context a request is held to: the server's, or the request's own `num_ctx` where that is less (its prompt fits it or is cut to it as the request asks, and
+/// its reply ends where it does). A `num_ctx` past the server's is the server's: the model is not loaded again for a request (Ollama loads it again with that
+/// context), and the Ollama API's reply says what it asked and what it had.
+fn window_of(sh: &Shared, o: &Value) -> usize {
+    num_ctx_of(o).map_or(sh.window, |n| n.min(sh.window))
 }
 
 /// `prepare` for a chat (messages) or, where `chat` is false, a plain prompt (`prompt`, and `suffix` for a fill in the middle).
@@ -1909,7 +1926,8 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
     if let Some(why) = unsupported(o).or_else(not_here).or_else(|| invalid(o, chat, sh.vocab)) {
         return Err(bad(why));
     }
-    let mut r = request_with(o, sh.window, &sh.defaults, &sh.operator);
+    let window = window_of(sh, o);
+    let mut r = request_with(o, window, &sh.defaults, &sh.operator);
     r.params.logit_bias = logit_bias_of(o, sh.vocab).unwrap_or_default();
     with_breakers(sh, o, &mut r.params);
     let api = api_of(o, chat, sh.vocab).map_err(bad)?;
@@ -1919,16 +1937,23 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
         return Err(bad("n must be 1: this API makes one choice".to_string()));
     }
     let prompts = prompts_of(sh, o, chat, &api, &r).map_err(|e| bad(e.to_string()))?;
-    let (mut prompts, truncated) = overflow::fitted(sh, o, chat, &api, &r, prompts).map_err(|e| bad(e.to_string()))?;
+    let (mut prompts, truncated) = overflow::fitted(sh, o, chat, &api, &r, prompts, window).map_err(|e| bad(e.to_string()))?;
     let pr = prompts.remove(0);
-    if pr.ids.len() + 1 > sh.window {
+    if pr.ids.len() + 1 > window && window < sh.window {
+        return Err(bad(format!(
+            "This prompt has {} tokens, longer than the request's context of {window} tokens (num_ctx; the server's is {}): maximum context length",
+            pr.ids.len(),
+            sh.window
+        )));
+    }
+    if pr.ids.len() + 1 > window {
         return Err(bad(format!(
             "This prompt has {} tokens, longer than the model's context of {} tokens: maximum context length (a longer one: --context N)",
             pr.ids.len(),
             sh.window
         )));
     }
-    Ok(Prepared { pr, r, api, truncated })
+    Ok(Prepared { pr, r, api, truncated, window })
 }
 
 fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
@@ -1937,7 +1962,7 @@ fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) ->
 
 /// `start_chat` for a chat or, where `chat` is false, a plain prompt.
 fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
-    let Prepared { pr, r, api, truncated } = prepare_as(sh, o, chat)?;
+    let Prepared { pr, r, api, truncated, window } = prepare_as(sh, o, chat)?;
     let reading = api.tools.as_ref().filter(|t| t.choice != ToolChoice::None);
     let tools_cfg = reading.map(|t| ToolsCfg {
         choice: t.choice.clone(),
@@ -1965,7 +1990,7 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
     };
     let reply = Reply {
         params: Params { thinking: thinking_of(sh, chat, &pr, &r), calls: calls_for(&r.params.calls, &pr), ..r.params.clone() },
-        max_new: r.max_new.min(sh.window - pr.ids.len()).max(1),
+        max_new: r.max_new.min(window - pr.ids.len()).max(1),
         ignore_eos: r.ignore_eos,
         logprobs: None,
         stop_ids: r.stop_ids.clone(),
@@ -1983,13 +2008,13 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
             .flatten()
             .or_else(|| int_field(o, "max_tokens").ok().flatten())
             .filter(|&n| n > 0)
-            .map_or(10 * sh.window, |n| n as usize),
+            .map_or(10 * window, |n| n as usize),
         scope: (salt, pin_of(o)),
         keep: if chat { overflow::kept_head(sh, o, &r, &pr.ids) } else { 0 },
         tell: salt != 0 || sh.rt.tell_cached.load(Ordering::Relaxed),
     });
-    let h = (Remote { tx: tx.clone(), window: sh.window }).start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(o))).map_err(|e| (500, e.to_string()))?;
-    Ok(Started { h: told(sh, salt, h), cfg, prompt_tokens: pr.ids.len(), api, truncated, again })
+    let h = (Remote { tx: tx.clone(), window }).start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(o))).map_err(|e| (500, e.to_string()))?;
+    Ok(Started { h: told(sh, salt, h), cfg, prompt_tokens: pr.ids.len(), api, truncated, again, window })
 }
 
 /// One completions request on `s`: chat (messages) or plain (a prompt); or, at /v1/glyd/tokenize (`counts`), its prompt's tokens alone, counted and, where asked for, listed (a chat's where it has
@@ -2047,7 +2072,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         return respond_with(s, 200, "application/json", &req.cors, body.as_bytes());
     }
     // (a prompt too long for the context is cut where the request asks for it: else it is refused below)
-    let (prompts, truncated) = match overflow::fitted(sh, &v, chat, &api, &r, prompts) {
+    let (prompts, truncated) = match overflow::fitted(sh, &v, chat, &api, &r, prompts, sh.window) {
         Ok(x) => x,
         Err(e) => return bad(s, &e.to_string()),
     };

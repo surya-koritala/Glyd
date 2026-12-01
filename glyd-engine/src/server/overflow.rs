@@ -72,12 +72,21 @@ fn room(v: &Value, window: usize) -> usize {
     asked.filter(|&n| n > 0).map_or(window / 4, |n| (n as usize).min(window / 2))
 }
 
-/// The request's prompts, cut as it asks (`Api::cut`): none is then longer than the tokens asked for, or than the context less the reply's room (`room`). A chat loses
-/// its oldest turns, the fewest that make it fit; a plain prompt its start (its end where `right`), but one with a `suffix`, whose parts the model's own tokens hold
-/// together, is not cut. What was dropped, where anything was. Err where a chat's system messages and newest turn alone are too long.
-pub(super) fn fitted(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request, prompts: Vec<Prompt>) -> Result<(Vec<Prompt>, Option<Truncated>)> {
+/// The request's prompts, cut as it asks (`Api::cut`): none is then longer than the tokens asked for, or than the context (`window`: the server's, or the request's
+/// own `num_ctx` where less) less the reply's room (`room`). A chat loses its oldest turns, the fewest that make it fit; a plain prompt its start (its end where
+/// `right`), but one with a `suffix`, whose parts the model's own tokens hold together, is not cut. What was dropped, where anything was. Err where a chat's system
+/// messages and newest turn alone are too long.
+pub(super) fn fitted(
+    sh: &Shared,
+    v: &Value,
+    chat: bool,
+    api: &Api,
+    r: &Request,
+    prompts: Vec<Prompt>,
+    window: usize,
+) -> Result<(Vec<Prompt>, Option<Truncated>)> {
     let Some(cut) = api.cut else { return Ok((prompts, None)) };
-    let most = cut.most.unwrap_or_else(|| sh.window.saturating_sub(room(v, sh.window))).min(sh.window.saturating_sub(1)).max(1);
+    let most = cut.most.unwrap_or_else(|| window.saturating_sub(room(v, window))).min(window.saturating_sub(1)).max(1);
     if prompts.iter().all(|p| p.ids.len() <= most) {
         return Ok((prompts, None));
     }
@@ -384,6 +393,38 @@ mod tests {
         assert_eq!(st, 400);
         let (st, body) = call(addr, "/v1/messages", &long_chat_as(r#","max_tokens":4,"truncate_prompt_tokens":-1"#, true));
         assert!(st == 200 && json::parse(&body).unwrap().get("truncated").is_some(), "{body}");
+    }
+
+    /// Ollama's `num_ctx` of a request, the model not loaded again: at most the server's context (128 here), the request is held to it: its chat loses its oldest
+    /// turns to fit it with room for the reply, and is refused past it with `truncate: false`; its reply ends where that context does, or goes on past it with
+    /// `shift`. Past the server's context, the server's holds and the reply says so (`num_ctx`: what it asked, what it had); 0 is the server's.
+    #[test]
+    fn a_requests_num_ctx_holds_it_within_the_servers_context() {
+        use crate::server::tests::{at, call, serve_fake, Fake};
+        let addr = serve_fake(Fake::new(8, 32), None, 2);
+        let o = |body: &str| json::parse(&call(addr, "/api/chat", body).1).unwrap();
+        let d = o(&long_chat(r#","stream":false,"options":{"num_predict":4,"num_ctx":64}"#));
+        let ran = at(&d, &["prompt_eval_count"]).as_u64().unwrap();
+        assert!(at(&d, &["truncated", "messages"]).as_u64() > Some(2) && ran + 4 <= 64 && d.get("num_ctx").is_none(), "{d:?}");
+        let (st, body) = call(addr, "/api/chat", &long_chat(r#","stream":false,"truncate":false,"options":{"num_ctx":64}"#));
+        assert!(st == 400 && body.contains("the request's context of 64 tokens (num_ctx; the server's is 128)"), "{body}");
+        let short = |options: &str, shift: bool| {
+            o(&format!(
+                r#"{{"model":"fake","stream":false,"shift":{shift},"messages":[{{"role":"user","content":"go on"}}],"options":{{"num_predict":300{options}}}}}"#
+            ))
+        };
+        let made = |d: &Value| at(d, &["eval_count"]).as_u64().unwrap() + at(d, &["prompt_eval_count"]).as_u64().unwrap();
+        for (num_ctx, ends) in [(40, 40), (0, 128)] {
+            let d = short(&format!(r#","num_ctx":{num_ctx}"#), false);
+            assert_eq!((made(&d), at(&d, &["done_reason"]).as_str(), d.get("num_ctx").is_none()), (ends, Some("length"), true), "num_ctx {num_ctx}: {d:?}");
+        }
+        let d = short(r#","num_ctx":40"#, true);
+        assert_eq!(at(&d, &["eval_count"]).as_u64(), Some(300), "{d:?}");
+        // (the sequence never holds more than 40 tokens: of the 300 and the prompt, all but fewer than 40 were dropped)
+        assert!(at(&d, &["truncated", "shifted_tokens"]).as_u64().is_some_and(|n| n >= 260), "shifted within a context of 40: {d:?}");
+        // (past the server's: its context, and the reply says what was asked)
+        let d = short(r#","num_ctx":100000"#, false);
+        assert_eq!((made(&d), at(&d, &["num_ctx", "asked"]).as_u64(), at(&d, &["num_ctx", "used"]).as_u64()), (128, Some(100000), Some(128)), "{d:?}");
     }
 
     /// #562: a reply that goes on past the context's end with Ollama's `shift`: asked for 300 tokens on a context of 128, it has them all, and says how many
