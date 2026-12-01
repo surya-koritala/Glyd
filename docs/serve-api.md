@@ -184,6 +184,19 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 
 A method an API path does not take is 405 (the health, readiness, metrics, stats and events paths answer 404 to it), a path there is not 404.
 
+A route another server has and Glyd will not is 501, behind the key as the API is, with one sentence of why and what to use instead (`NOT_HERE` in
+`glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): embeddings, classification, scores and reranking
+(`/v1/embeddings`, `/v2/embed`, `/pooling`, `/encode`, `/classify`, `/score`, `/rerank` and their `/v1` and `/v2` forms, `/generative_scoring`,
+`/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters,
+weight updates, sleep and memory release (vLLM's and SGLang's `load_lora_adapter` and `unload_lora_adapter`, `/update_weights...`, `/sleep`, `/wake_up`,
+`/is_sleeping`, `/release_memory...`, `/resume_memory...`, `/checkpoint/...`); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
+`/reset_encoder_cache`, `/flush_cache`); sessions (`/open_session`, `/close_session`); pausing (`/pause_generation`, `/continue_generation`, `/pause`,
+`/resume`); profiling (`/start_profile`, `/stop_profile`); render (`/v1/chat/completions/render`, `/v1/completions/render`, `/v1/messages/render`,
+`/v1/responses/render`); native generate routes (`/generate`, `/generate_stream`, `/inference/v1/generate`); Vertex AI (`/vertex`, `/vertex_generate`);
+Cohere (`/cohere/...`); batches (`/v1/messages/batches`, `/v1/batches`, `/v1/chat/completions/batch`); KServe's tensor routes (`/v2/models/...`,
+`/v2/repository/...`); and TensorRT-LLM's, vLLM's and SGLang's own (`/kv_cache_events`, `/kv_event_sources`, `/energy_metrics`, `/_internal/tokenize`,
+`/scale_elastic_ep`, `/collective_rpc`, `/set_internal_state`, `/set_trace_level`, `/configure_logging`).
+
 Every error is OpenAI's: `{"error": {"message", "type", "param", "code"}}` with the status a client keys on. `type` is `invalid_request_error` (400, 404, 405, 413),
 `authentication_error` (401), `rate_limit_error` (429) or `server_error` (5xx); `code` is null except `invalid_api_key` (401) and
 `context_length_exceeded` (a prompt, or a prompt and its length, past the context). The Host and Origin refusals (421 and 403) have a body of their own, `{"error": {"message", "type": "Forbidden", "code": 421}}`

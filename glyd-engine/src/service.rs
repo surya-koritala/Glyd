@@ -1883,7 +1883,7 @@ impl Server {
         // (the description under other servers' names is a model's, as /v1/glyd/info is)
         let info = crate::server::INFO_PATHS.contains(&path.as_str());
         // (the routes outside /v1 that other servers' clients call: behind the key, as glyd serve has them)
-        let other = crate::server::OTHER_GUARDED.contains(&path.as_str());
+        let other = crate::server::OTHER_GUARDED.contains(&path.as_str()) || crate::server::not_here(&path).is_some();
         let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info || other;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
             return error(&mut s, 401, "an API key is needed: Authorization: Bearer KEY");
@@ -2001,6 +2001,8 @@ impl Server {
                     Err((code, why)) => error(&mut s, code, &why),
                 }
             }
+            // (another server's route that Glyd has not: what to use instead, before a model is loaded for it)
+            (_, p) if crate::server::not_here(p).is_some() => error(&mut s, 501, crate::server::not_here(p).unwrap_or("")),
             // (what Ollama's clients ask of the service itself: the models loaded, each with its own expiry)
             ("GET" | "HEAD", "/api/ps") => respond(&mut s, 200, "application/json", &self.pool.ollama_ps()),
             ("POST", p)
@@ -3819,6 +3821,9 @@ pub(crate) mod tests {
         // (KServe's health and metadata: open, as /health is)
         assert_eq!((http(addr, "GET", "/v2/health/live", &[], "").0, http(addr, "GET", "/v2/health/ready", &[], "").0), (200, 200));
         assert!(http(addr, "GET", "/v2", &[], "").1.starts_with("{\"name\":\"glyd\""));
+        // (another server's route that Glyd has not: 501, and no model loaded for it)
+        let (c, b) = http(addr, "POST", "/v1/embeddings", &[key], "{\"model\":\"a/x\",\"input\":\"hi\"}");
+        assert!(c == 501 && b.contains("embeddings") && f.starts.load(Ordering::SeqCst) == 0, "{c} {b}");
         assert_eq!(http(addr, "GET", "/load", &[], "").0, 401);
         assert_eq!(http(addr, "GET", "/load", &[key], ""), (200, "{\"server_load\":0}".to_string()));
         for m in ["a/x", "a/y"] {

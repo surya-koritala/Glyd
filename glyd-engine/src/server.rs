@@ -2943,7 +2943,7 @@ pub(crate) const OTHER_GUARDED: [&str; 8] =
     ["/invocations", "/load", "/health_generate", "/tokenizer_info", "/chat_tokenize", "/abort_request", "/parse_function_call", "/separate_reasoning"];
 
 /// Whether the key guards `path` where the server has one: everything under `/v1` and `/api/`, the metrics, and the paths outside `/v1` that say what a prompt is or
-/// what the model is (`/props`, the description's other names), or that run it or end its requests (`OTHER_GUARDED`).
+/// what the model is (`/props`, the description's other names), or that run it or end its requests (`OTHER_GUARDED`), and the other servers' routes Glyd has not.
 fn guarded(path: &str) -> bool {
     path.starts_with("/v1")
         || path.starts_with("/api/")
@@ -2952,6 +2952,114 @@ fn guarded(path: &str) -> bool {
         || TOKEN_PATHS.contains(&path)
         || INFO_PATHS.contains(&path)
         || OTHER_GUARDED.contains(&path)
+        || not_here(path).is_some()
+}
+
+const POOLING: &str = "Glyd runs generative models: it serves no embeddings, classification, scores or reranking.";
+const AUDIO: &str = "Glyd serves text and images in: it has no audio, transcription or realtime API.";
+const PICTURES: &str = "Glyd writes text: it makes no images or videos.";
+const ADAPTERS: &str = "Glyd serves the model it was started with: it loads no LoRA adapters; glyd create makes a variant (a system prompt, defaults) instead.";
+const WEIGHTS: &str = "Glyd's weights are the model's it was started with: start the server again for others (glyd service loads and unloads models by name).";
+const MEMORY: &str = "Glyd does not sleep or give its memory back while it runs: stop the server (glyd service unloads an idle model) to free the GPU.";
+const CACHE: &str = "Glyd's prefix cache lets go of what is not used as room is needed: it has no route that empties it.";
+const SESSIONS: &str = "Glyd has no sessions: a conversation's next turn finds its start in the prefix cache, and cache_pin_seconds holds it there longer.";
+const PAUSE: &str = "Glyd does not pause its engine: a request is cancelled by its id (POST /v1/glyd/requests/ID/cancel, or /abort_request).";
+const PROFILE: &str = "Glyd's profiling is a development build's (GLYD_PROF=1 and GET /v1/glyd/prof), not a route of a release.";
+const RENDER: &str = "Glyd has no render or derender routes: POST /apply-template and /tokenize give a chat's prompt and its tokens.";
+const NATIVE: &str = "Glyd has no native generate route: POST /v1/completions takes a prompt or token ids and streams with \"stream\": true.";
+const BATCHES: &str = "Glyd has no batch API: send the requests themselves; it runs several at once.";
+const KSERVE: &str =
+    "Glyd does not speak KServe's tensor protocol: only its health (/v2/health/live, /v2/health/ready) and metadata (/v2); the OpenAI API serves the model.";
+
+/// The routes other servers have that Glyd will not, by path (one that ends in `/` stands for every path under it), each with why in one sentence: answered 501
+/// with it, not 404, so a client of another server learns the route is not here and what to use, not that it mistyped.
+const NOT_HERE: &[(&str, &str)] = &[
+    ("/v1/embeddings", POOLING),
+    ("/embeddings", POOLING),
+    ("/v2/embed", POOLING),
+    ("/pooling", POOLING),
+    ("/encode", POOLING),
+    ("/classify", POOLING),
+    ("/v1/classify", POOLING),
+    ("/score", POOLING),
+    ("/v1/score", POOLING),
+    ("/rerank", POOLING),
+    ("/v1/rerank", POOLING),
+    ("/v2/rerank", POOLING),
+    ("/generative_scoring", POOLING),
+    ("/v1/decisions", POOLING),
+    ("/v1/systemone", POOLING),
+    ("/v1/audio/", AUDIO),
+    ("/v1/realtime", AUDIO),
+    ("/v1/images/", PICTURES),
+    ("/v1/videos", PICTURES),
+    ("/v1/load_lora_adapter", ADAPTERS),
+    ("/v1/unload_lora_adapter", ADAPTERS),
+    ("/load_lora_adapter", ADAPTERS),
+    ("/load_lora_adapter_from_tensors", ADAPTERS),
+    ("/unload_lora_adapter", ADAPTERS),
+    ("/update_weights", WEIGHTS),
+    ("/update_weights_from_disk", WEIGHTS),
+    ("/update_weights_from_tensor", WEIGHTS),
+    ("/update_weights_from_distributed", WEIGHTS),
+    ("/update_weights_from_ipc", WEIGHTS),
+    ("/init_weights_update_group", WEIGHTS),
+    ("/destroy_weights_update_group", WEIGHTS),
+    ("/begin_weight_update", WEIGHTS),
+    ("/end_weight_update", WEIGHTS),
+    ("/update_weight_version", WEIGHTS),
+    ("/get_weights_by_name", WEIGHTS),
+    ("/weights_checker", WEIGHTS),
+    ("/sleep", MEMORY),
+    ("/wake_up", MEMORY),
+    ("/is_sleeping", MEMORY),
+    ("/release_memory_occupation", MEMORY),
+    ("/resume_memory_occupation", MEMORY),
+    ("/release_memory", MEMORY),
+    ("/resume_memory", MEMORY),
+    ("/release_kv_cache_memory", MEMORY),
+    ("/checkpoint/", MEMORY),
+    ("/reset_prefix_cache", CACHE),
+    ("/reset_mm_cache", CACHE),
+    ("/reset_encoder_cache", CACHE),
+    ("/flush_cache", CACHE),
+    ("/open_session", SESSIONS),
+    ("/close_session", SESSIONS),
+    ("/pause_generation", PAUSE),
+    ("/continue_generation", PAUSE),
+    ("/pause", PAUSE),
+    ("/resume", PAUSE),
+    ("/start_profile", PROFILE),
+    ("/stop_profile", PROFILE),
+    ("/v1/chat/completions/render", RENDER),
+    ("/v1/completions/render", RENDER),
+    ("/v1/messages/render", RENDER),
+    ("/v1/responses/render", RENDER),
+    ("/generate", NATIVE),
+    ("/generate_stream", NATIVE),
+    ("/inference/v1/generate", NATIVE),
+    ("/vertex", "Glyd has no Vertex AI route: its API is OpenAI's, Anthropic's and Ollama's."),
+    ("/vertex_generate", "Glyd has no Vertex AI route: its API is OpenAI's, Anthropic's and Ollama's."),
+    ("/cohere/", "Glyd has no Cohere API: its API is OpenAI's, Anthropic's and Ollama's."),
+    ("/v1/messages/batches", BATCHES),
+    ("/v1/batches", BATCHES),
+    ("/v1/chat/completions/batch", BATCHES),
+    ("/v2/models/", KSERVE),
+    ("/v2/repository/", KSERVE),
+    ("/kv_cache_events", "Glyd's cache events are GET /v1/glyd/kv/events (on where the operator sets GLYD_ENGINE_KV_EVENTS=1)."),
+    ("/kv_event_sources", "Glyd's cache events are GET /v1/glyd/kv/events (on where the operator sets GLYD_ENGINE_KV_EVENTS=1)."),
+    ("/energy_metrics", "Glyd measures no energy: GET /metrics has its requests, tokens, latencies and memory."),
+    ("/_internal/tokenize", "Glyd's tokens are POST /tokenize (and /v1/glyd/tokenize)."),
+    ("/scale_elastic_ep", "Glyd's GPUs are the ones it was started on: it does not scale its experts' parallelism while it runs."),
+    ("/collective_rpc", "Glyd runs no workers to call: its engine is one process."),
+    ("/set_internal_state", "Glyd's settings are its start's (flags, the environment, the config file): they are not changed while it runs."),
+    ("/set_trace_level", "Glyd's traces are OpenTelemetry's, set by its OTEL_ variables at the start."),
+    ("/configure_logging", "Glyd's logs are set at the start (--access-log): they are not changed while it runs."),
+];
+
+/// Why Glyd has not `path`, a route of another server's (`NOT_HERE`): None where it is none of them.
+pub(crate) fn not_here(path: &str) -> Option<&'static str> {
+    NOT_HERE.iter().find(|(p, _)| if p.ends_with('/') { path.starts_with(p) } else { path == *p }).map(|x| x.1)
 }
 
 /// Whether `path` asks for a prompt's tokens and runs nothing: the count, the ids and the rendered prompt (`tokenized`), and TGI's chat rendered with its tokens.
@@ -3229,6 +3337,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         }
         (_, "/props") => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
         (_, p) if counts(p) || decodes(p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
+        // (another server's route that Glyd has not: what to use instead, not a 404)
+        (_, p) if not_here(p).is_some() => respond_with(&mut *s, 501, "application/json", &cors, error_body(not_here(p).unwrap_or(""), 501).as_bytes()),
         _ => respond_with(&mut *s, 404, "application/json", &cors, error_body(&format!("Invalid URL ({} {path})", req.method), 404).as_bytes()),
     }
 }
@@ -7510,6 +7620,13 @@ pub(crate) mod tests {
         assert!(st == 501 && b.contains("embeddings"), "{st} {b}");
         assert_eq!(post("/invocations", "{}", true).0, 400);
         assert_eq!(ask(addr, "GET", "/invocations", &[("Host", "x"), key]).0, 405);
+        // another server's route that Glyd has not: 501 with what to use, behind the key as the API is
+        for p in ["/v1/embeddings", "/generate", "/v2/models/m/infer", "/sleep", "/v1/audio/transcriptions", "/cohere/v2/chat"] {
+            assert_eq!(post(p, "{}", false).0, 401, "{p}");
+            let (st, b) = post(p, "{}", true);
+            assert!(st == 501 && at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().is_some_and(|m| m.starts_with("Glyd")), "{p}: {st} {b}");
+        }
+        assert_eq!(ask(addr, "GET", "/v2/health/live", &[("Host", "x")]).0, 200, "KServe's health is not among them");
         // SGLang's readers of a text: behind the key, and a body with no text is 400
         for p in ["/parse_function_call", "/separate_reasoning"] {
             assert_eq!(post(p, r#"{"text":"hi"}"#, false).0, 401, "{p}");
