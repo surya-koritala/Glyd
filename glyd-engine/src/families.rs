@@ -374,6 +374,148 @@ fn recorded(family: &str) -> (Option<crate::reader::ReaderKind>, Format, bool, S
     }
 }
 
+// ---- what a client is sent of each family's saved replies, byte for byte: the record the table of parsers was checked against ----
+
+/// The second call of a reply with two.
+const ARGS2: &str = r#"{"city":"Bern","days":1}"#;
+
+/// The conversation of `rendered` with `calls` calls in the assistant's turn (the first with `ARGS`, the second with `ARGS2`), and the assistant's turn as the
+/// template writes it: from the user's question to the end of the last call.
+fn turn_with(template: &str, kwargs: Vec<(&str, Value)>, calls: usize, last: &str) -> String {
+    let chat = Chat::from_template(template).unwrap();
+    let call = |i: usize, args: &str| {
+        format!(r#"{{"id":"call_{i}","type":"function","function":{{"name":"plan_trip","arguments":{}}}}}"#, crate::server::jstr(args))
+    };
+    let list: Vec<String> = [ARGS, ARGS2].iter().take(calls).enumerate().map(|(i, a)| call(i + 1, a)).collect();
+    let req = parse(&format!(
+        r#"{{"messages":[{{"role":"user","content":"Plan a trip."}},{{"role":"assistant","content":"","reasoning_content":{reason},"tool_calls":[{list}]}},{{"role":"tool","tool_call_id":"call_1","name":"plan_trip","content":"TOOL-ANSWER"}}],"tools":[{TOOL}]}}"#,
+        reason = crate::server::jstr(THOUGHT),
+        list = list.join(",")
+    ));
+    let messages = tools::template_messages(&req).unwrap();
+    let mut o = Options::new(false);
+    o.tools = req.get("tools").and_then(|t| t.as_array()).map(<[Value]>::to_vec);
+    o.kwargs = kwargs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let t = chat.render_json(&Value::Array(messages), &o).unwrap();
+    let turn = &t[t.find("Plan a trip.").unwrap()..t.find("TOOL-ANSWER").unwrap()];
+    turn[..turn.rfind(last).unwrap_or_else(|| panic!("no {last} in {turn}")) + last.len()].to_string()
+}
+
+/// A family's saved replies (the text its model writes from where the prompt ends): its call, two calls, and an answer after its thinking.
+fn saved(family: &str) -> Vec<(&'static str, String)> {
+    let from = |turn: &str, mark: &str| turn[turn.find(mark).unwrap_or_else(|| panic!("no {mark} in {turn}")) + mark.len()..].to_string();
+    let answer = "Three days in Zürich.";
+    let two = match family {
+        "qwen" => from(&turn_with(QWEN38, vec![], 2, "</tool_call>"), "<think>").trim_start_matches('\n').to_string(),
+        "glm" => from(&turn_with(GLM53, vec![], 2, "</tool_call>"), "<think>").trim_start_matches('\n').to_string(),
+        "gemma" => {
+            let t = turn_with(GEMMA4, vec![("preserve_thinking", Value::Bool(true))], 2, "<tool_call|>");
+            t[t.find("<|channel>thought\n").unwrap()..].to_string()
+        }
+        "muse" => from(&turn_with(MUSE, vec![], 2, "</atem:function_calls>"), "<|start|>assistant"),
+        "kimi" => from(&turn_with(crate::chat::KIMI_CHAT, vec![], 2, "<|close|>tools<|sep|>"), "<|open|>think<|sep|>"),
+        "dsv4" => {
+            let t = turn_with(crate::chat::DSV4_CHAT, vec![], 2, "</｜DSML｜tool_calls>");
+            format!("{THOUGHT}</think>\n\n{}", &t[t.find("<｜DSML｜tool_calls>").unwrap()..])
+        }
+        other => panic!("{other}"),
+    };
+    let said = match family {
+        "qwen" | "glm" | "dsv4" => format!("{THOUGHT}\n</think>\n\n{answer}"),
+        "gemma" => format!("<|channel>thought\n{THOUGHT}<channel|>{answer}<turn|>"),
+        "muse" => format!(" to=self<|message|>{THOUGHT}<|eom|><|start|>assistant to=user<|message|>{answer}<|eot|>"),
+        "kimi" => format!("{THOUGHT}<|close|>think<|sep|><|open|>response<|sep|>{answer}<|close|>response<|sep|><|close|>message<|sep|>"),
+        other => panic!("{other}"),
+    };
+    vec![("call", recorded(family).3), ("two", two), ("answer", said)]
+}
+
+/// Everything a client is sent of `reply` as tokens of `n` characters through the server's choice, streamed or whole: each delta's reasoning, content and call
+/// events (a call's id left out: it is random), then the finish, the calls and the content of the reply's end.
+fn transcript(family: &str, reply: &str, n: usize, stream: bool) -> String {
+    use crate::choice::{Cfg, Choice, ToolsCfg};
+    use crate::sched::Finish;
+    use crate::tools::ToolChoice;
+    let (kind, format, in_thinking, _) = recorded(family);
+    let chars: Vec<char> = reply.chars().collect();
+    let pieces: Vec<String> = chars.chunks(n).map(|c| c.iter().collect()).collect();
+    let mut words: Vec<&str> = Vec::new();
+    for p in &pieces {
+        if !words.contains(&p.as_str()) {
+            words.push(p);
+        }
+    }
+    let tok = crate::tok::tests::toy(&words);
+    let tools = ToolsCfg { choice: ToolChoice::Auto, parallel: true, format, list: tools(), prefix: String::new(), stream };
+    let mut c = Choice::new(Cfg { chat: true, in_thinking, tools: Some(tools), reader: kind, ..Cfg::default() });
+    let mut out = String::new();
+    let take = |d: crate::choice::Delta, out: &mut String| {
+        if !d.reasoning.is_empty() {
+            out.push_str(&format!("R {:?}\n", d.reasoning));
+        }
+        if !d.content.is_empty() {
+            out.push_str(&format!("C {:?}\n", d.content));
+        }
+        for e in d.calls {
+            out.push_str(&match e {
+                ToolEv::Start { index, name, .. } => format!("S {index} {name:?}\n"),
+                ToolEv::Args { index, args } => format!("A {index} {args:?}\n"),
+                ToolEv::Content(t) => format!("T {t:?}\n"),
+            });
+        }
+    };
+    for p in &pieces {
+        let id = words.iter().position(|w| w == p).unwrap() as u32 + 1;
+        let d = c.token(&tok, id).unwrap();
+        take(d, &mut out);
+    }
+    let (d, done) = c.end(&tok, Finish::Stop).unwrap();
+    take(d, &mut out);
+    out.push_str(&format!("F {} {:?} {:?}\n", done.finish_reason, done.calls, done.content));
+    out
+}
+
+/// FNV-1a, 64 bits: a transcript's digest in the record.
+fn digest(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// Every family's saved replies, token by token in tokens of several sizes, streamed and whole: what a client is sent is what the record says, byte for byte
+/// (`tests/fixtures/family_streams.txt`: a digest of each transcript, made by the parsers before the table of rows replaced them; GLYD_WRITE_RECORD=1 writes it again).
+#[test]
+fn every_family_streams_as_recorded() {
+    let mut lines = Vec::new();
+    for family in ["qwen", "glm", "gemma", "muse", "kimi", "dsv4"] {
+        for (what, reply) in saved(family) {
+            for n in [1, 3, 7, 1000] {
+                for stream in [true, false] {
+                    let t = transcript(family, &reply, n, stream);
+                    // (what the record covers: two calls are two, an answer is no call and its text)
+                    let calls = if stream { t.matches("\nS ").count() + t.starts_with("S ") as usize } else { t.matches("Call {").count() };
+                    assert_eq!(calls, [("call", 1), ("two", 2), ("answer", 0)].iter().find(|w| w.0 == what).unwrap().1, "{family} {what} {n} {stream}: {t}");
+                    assert!(what != "answer" || t.contains("Zürich."), "{family} {n} {stream}: {t}");
+                    lines.push(format!("{family} {what} {n} {stream} {:016x}", digest(&t)));
+                }
+            }
+        }
+    }
+    let got = lines.join("\n") + "\n";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("family_streams.txt");
+    if std::env::var_os("GLYD_WRITE_RECORD").is_some() {
+        std::fs::write(&path, &got).unwrap();
+    }
+    let want = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    for (g, w) in got.lines().zip(want.lines()) {
+        if g != w {
+            let mut f = g.split(' ');
+            let (family, what, n, stream) = (f.next().unwrap(), f.next().unwrap(), f.next().unwrap(), f.next().unwrap());
+            let reply = saved(family).into_iter().find(|(x, _)| *x == what).unwrap().1;
+            panic!("{g} is not {w}:\n{}", transcript(family, &reply, n.parse().unwrap(), stream == "true"));
+        }
+    }
+    assert_eq!(got.lines().count(), want.lines().count());
+}
+
 /// Each family's reply, token by token: the reasoning arrives as deltas and is the reasoning, the answer is empty, the call is `plan_trip` with the arguments it was written with, and the reply ends as a call's does.
 /// Where a family writes its arguments as it goes (XML, DSML, ATEM, Gemma's), they arrive in pieces that make the arguments; where it writes a call whole (GLM's, Kimi's), in one.
 #[test]
