@@ -90,6 +90,9 @@ pub enum Family {
     /// Apertus 1.5 is one, by its wrapper's model type (`apertus1p5`), its text model alone: Llama-style attention with its queries and keys normed and an
     /// MLP of no gate whose activation is the xIELU, its four numbers each layer's own (`Op::Xielu`); its head holds the text's rows of the vocabulary alone
     /// (a token past them, an image's or an audio's code, is refused), and its image and audio tokenizers are not read.
+    /// Ricursive is one (`ricursive`, Ripple): each part between two norms, heads of a width of their own, windowed layers with the rotary and layers over
+    /// the whole context with no positions, an output gate of a value a channel, a gated MLP whose gate and up are held to a limit, and a value residual:
+    /// each layer's values a product of the blend of its input and the scaled embedding (`Op::Blend`).
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
@@ -754,6 +757,11 @@ mod tests {
         let text = kolibri.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "k").unwrap(), Family::Layers);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Kolibri-1", "Kolibri-1", l).is_ok()));
+        // (Ripple by its model type, Ricursive's: a family of described layers too)
+        let ripple: Value = json::parse(&fixture("headers/Ripple-65B-Preview.json")).unwrap();
+        let text = ripple.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "r").unwrap(), Family::Layers);
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "ricursiveAI/Ripple-65B-Preview", "Ripple-65B-Preview", l).is_ok()));
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();
         assert!(

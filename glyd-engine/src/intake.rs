@@ -51,7 +51,8 @@ const SIGNS: &[(&str, &str, bool)] = &[
     ("kv_source", "latents shared across layers (Mla's kv_from)", true),
     ("num_loops", "looped depth: no kind yet", false),
     ("loop", "looped depth: no kind yet", false),
-    ("value_residual", "a value residual: no residual form yet", false),
+    ("value_residual", "a value residual (Attn's v_res): check whose input is blended, and with what, against the kind's", true),
+    ("valres", "a value residual (Attn's v_res): check whose input is blended, and with what, against the kind's", true),
     ("rel_pos", "relative-position attention scores: no option yet", false),
     ("vision", "a vision tower: read by few families' builders", false),
     ("audio", "an audio tower: not built", false),
@@ -360,7 +361,7 @@ mod tests {
 
     /// A release the engine runs describes, and its checkpoint is read whole: nothing to do. Cosmos3-Edge's is the tensors of the shards its root index
     /// names in its folders, the text model's, its vision encoder's and its generator's, the two left by name. Kolibri-1's is its FP8 matrices with
-    /// their block scales.
+    /// their block scales. Ripple's is every tensor of it, a value residual's number a layer among them.
     #[test]
     fn a_supported_release_is_read_whole() {
         for name in [
@@ -371,6 +372,7 @@ mod tests {
             "North-Mini-Code-1.0.json",
             "North-Micro-Vision-Instruct.json",
             "Kolibri-1.json",
+            "Ripple-65B-Preview.json",
         ] {
             let (config, table) = record(name);
             let r = inspect(&config, &table).unwrap();

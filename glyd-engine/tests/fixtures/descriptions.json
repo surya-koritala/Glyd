@@ -367,6 +367,14 @@
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
   },
+  "headers/Ripple-65B-Preview.json": {
+    "blocks": 160,
+    "tensors": 1203,
+    "kinds": "4448fc252d3007a9",
+    "weights": "b016912410b0c844",
+    "plan": "d382414c8345adac",
+    "family": "Layers"
+  },
   "headers/flint.json": {
     "blocks": 98,
     "tensors": 36734,
