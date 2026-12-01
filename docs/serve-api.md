@@ -278,7 +278,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 
 - `info_version` (not in the record above; an answer without it is version 1) is 4. Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
-  budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+  budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
@@ -292,7 +292,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `bf16`, or `12-bit` where the engine holds them in the lossless 12-bit pages (`GLYD_KV=lossless`, where the plan took them: the plan's `kv_format`). The `costs` profile below counts the keys and values in bf16, its formula, whichever pages are loaded.
 - `fields`: `read` are the request fields this server reads (some values of some are refused, below), `no_effect` change
   nothing here, `refused` are refused when set to anything but null or the value that means "not asked" (false, 0, []). The record's lists had 38, 12 and 38
-  names; this tree's have 68, 12 and 25 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
+  names; this tree's have 69, 12 and 25 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
 - Times are Unix seconds, to the millisecond.
 - `memory.devices` (not in the record above, added after it): the engine's buffers by GPU, one entry a CUDA context the engine opened or held a buffer
   in (`gpu`, `engine_bytes`, `peak_bytes`, `peak_at`); `engine_bytes` and `peak_bytes` above are every GPU's together.
@@ -313,7 +313,7 @@ How the model is served, so that a client does not have to guess it (`info_versi
  "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,"samplers":["top_n_sigma","top_k","temperature","typical_p","top_p","min_p","xtc"],
              "max_tokens":null,"completions_max_tokens":16,"thinking":null,"chat_template_kwargs":{},"reasoning_effort_map":{},"reasoning_budget":null},
  "tool_calls":{"reader":"hermes","forced":"grammar"},
- "reply_forms":["json_object","json_schema","regex","choice","grammar"]}
+ "reply_forms":["json_object","json_schema","regex","choice","grammar","gbnf"]}
 ```
 
 - `chat_template`: the template's `text` as the server renders it (a client that renders a conversation with it, the special tokens given as `bos_token` and
@@ -333,7 +333,8 @@ How the model is served, so that a client does not have to guess it (`info_versi
   `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's); null where the template has no tools. `forced` says how a call that `tool_choice` asks for is
   held: `grammar` (the function is one of the request's and the arguments follow its schema) or `prompt` (the prompt opens the call and the model's own arguments
   are not held to the schema).
-- `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, and vLLM's `regex`, `choice` and `grammar`).
+- `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, vLLM's `regex`, `choice` and `grammar`, and llama.cpp's
+  `gbnf`, since `info_version` 4).
 - Not there yet: a strict level for tool calls (the server has none yet).
 
 `GET /props` answers the same in the shape llama.cpp's clients read, behind the key:
@@ -372,7 +373,8 @@ model's (it is loaded if it is not), and without a name a loaded model's.
   `stream_options` without `stream`, `continuous_usage_stats`, tools where the template has none.
 - A reply can be held to a grammar, on every model the server runs: `response_format` (`json_object`, `json_schema`; the schema holds
   whether or not `strict` is set), vLLM's `structured_outputs` (`json`, `regex`, `choice`, `grammar`, `json_object`) and its
-  `guided_json`, `guided_regex`, `guided_choice` and `guided_grammar` (a Lark grammar, or llguidance's grammar list as JSON), and a
+  `guided_json`, `guided_regex`, `guided_choice` and `guided_grammar` (a Lark grammar, or llguidance's grammar list as JSON, or GBNF where it is written
+  as GBNF, its first rule `name ::=`, as vLLM's xgrammar takes it), llama.cpp's `grammar` (GBNF: A GBNF grammar, below), and a
   forced tool call (`tool_choice` naming a function, or `required`) in the call formats of Qwen, Nemotron, GLM and DeepSeek-V4 (hermes
   JSON, XML, GLM's `<arg_key>` and DSML): the function is one of the request's and the arguments follow its schema. Kimi's, Gemma's
   and Muse's calls are in their own markup and are opened by the prompt only. The tokens the grammar does not allow are taken out of
@@ -511,6 +513,27 @@ thought channel open). The reply has the thinking in `reasoning_content` and an 
 - A thinking budget (The thinking's budget, above) bounds the wait: the closing mark the budget puts in the reply starts the grammar as the model's own does.
 - The tests: `a_grammar_waits_for_the_thinking_to_close` (each family with reasoning, on a made-up model with a character-level tokenizer and the family's own chat
   template) and `a_grammar_that_fails_to_compile_is_refused_again_without_a_compile`. No family has been checked on a GPU with its real tokenizer yet.
+
+### A GBNF grammar
+
+`"grammar": "root ::= ..."` (llama.cpp's field, on the chat and completions endpoints) holds the reply to a grammar in GBNF, llama.cpp's text form: rules
+`name ::= alternatives`, `root` the whole reply. The server reads it into a Lark grammar and compiles that with llguidance, as it compiles the other forms; the
+grammar cache keeps it by its GBNF text.
+
+- Read: strings (`"..."` with the escapes `\n`, `\t`, `\r`, `\xHH`, `\uHHHH`, `\UHHHHHHHH` and a backslash before a sign), character classes (`[a-z]`, `[^"\\]`),
+  `.` for any character, rules by name (letters, digits, `-` and `_`), groups, `|`, `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, `{,n}` (at most 10,000), comments from
+  `#` to the line's end. A rule goes on over lines inside a group and after `::=` or `|`; a line that begins no new rule (`name ::=`) is the rule's too. A rule
+  written twice is the later, as llama.cpp reads it.
+- Text is read a character at a time, as llama.cpp's engine reads it: each character of a string and each class is a lexeme of one character for llguidance, so no
+  lexeme takes text that a shorter one could, where the grammar allows both.
+- Refused, 400, with the line: a text that does not read (a string, class, group or repetition not closed, `::=` missing, an unknown escape, a repetition of
+  nothing), a rule used and not written, and token references (`<...>`, `<[id]>`), which llguidance's grammars of text cannot hold here. A grammar with no `root`,
+  or a rule that matches only the empty text, is refused in words.
+- `guided_grammar` and `structured_outputs.grammar` are read as GBNF where their text is written as GBNF (its first rule `name ::=`), else as Lark or llguidance's
+  list, as before.
+- The tests: `gbnf_grammars_take_what_they_define` (a set written for them: JSON, a list, arithmetic, chess moves and the form's other parts, each taking the texts
+  its GBNF defines and refusing others, through llguidance), `a_gbnf_that_does_not_read_is_refused_with_its_line`, `a_gbnf_grammar_holds_the_reply`. The reader is
+  in the fuzz targets (`gbnf`, and `constraint`'s sixth form).
 
 ### A prompt longer than the context
 

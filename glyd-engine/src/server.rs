@@ -518,9 +518,11 @@ fn json_rule(v: &Value) -> Option<String> {
 }
 
 /// What a request asks of the reply's form: OpenAI's `response_format` (`json_object`, `json_schema`, whose schema holds whether or not it says `strict`: vLLM's does), vLLM's `structured_outputs` (one of `json`, `regex`,
-/// `choice`, `grammar`, `json_object`) and its older `guided_json`, `guided_regex`, `guided_choice` and `guided_grammar`. An error in words where the request names more than one, or one wrongly.
+/// `choice`, `grammar`, `json_object`) and its older `guided_json`, `guided_regex`, `guided_choice` and `guided_grammar` (a grammar of theirs is GBNF where it is written so, `name ::=`:
+/// vLLM's xgrammar takes GBNF there; else Lark), and llama.cpp's `grammar` (GBNF). An error in words where the request names more than one, or one wrongly.
 pub fn constraint_spec(v: &Value) -> std::result::Result<Option<Spec>, String> {
     let mut specs: Vec<(String, Spec)> = Vec::new();
+    let grammar = |g: String| if crate::constrain::is_gbnf(&g) { Spec::Gbnf(g) } else { Spec::Grammar(g) };
     let text = |x: &Value, what: &str| x.as_str().map(str::to_string).ok_or_else(|| format!("{what} must be a string"));
     let schema = |x: &Value, what: &str| -> std::result::Result<Spec, String> {
         match x {
@@ -559,7 +561,7 @@ pub fn constraint_spec(v: &Value) -> std::result::Result<Option<Spec>, String> {
                 "json" => schema(x, &what)?,
                 "regex" => Spec::Regex(text(x, &what)?),
                 "choice" => choice(x, &what)?,
-                "grammar" => Spec::Grammar(text(x, &what)?),
+                "grammar" => grammar(text(x, &what)?),
                 "json_object" if x.as_bool() == Some(true) => Spec::JsonObject,
                 "json_object" | "disable_fallback" | "disable_any_whitespace" | "disable_additional_properties" | "whitespace_pattern" | "backend" => continue,
                 _ => return Err(format!("{what} is not supported")),
@@ -571,7 +573,8 @@ pub fn constraint_spec(v: &Value) -> std::result::Result<Option<Spec>, String> {
         ("guided_json", &schema as &dyn Fn(&Value, &str) -> std::result::Result<Spec, String>),
         ("guided_regex", &|x: &Value, w: &str| text(x, w).map(Spec::Regex)),
         ("guided_choice", &choice),
-        ("guided_grammar", &|x: &Value, w: &str| text(x, w).map(Spec::Grammar)),
+        ("guided_grammar", &|x: &Value, w: &str| text(x, w).map(grammar)),
+        ("grammar", &|x: &Value, w: &str| text(x, w).map(Spec::Gbnf)),
     ] {
         if let Some(x) = set(v, k) {
             specs.push((k.to_string(), f(&x, k)?));
@@ -2174,6 +2177,7 @@ const DONE: &[&str] = &[
     "guided_regex",
     "guided_choice",
     "guided_grammar",
+    "grammar",
     "guided_decoding_backend",
     "seed",
     "stop",
@@ -2710,8 +2714,8 @@ pub const API: &str = "glyd-serve/1";
 /// default budget of a reply's thinking (`defaults.reasoning_budget`). 4: the order the samplers run in (`defaults.samplers`).
 pub const INFO_VERSION: usize = 4;
 
-/// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, and vLLM's `structured_outputs` and `guided_*`.
-const REPLY_FORMS: [&str; 5] = ["json_object", "json_schema", "regex", "choice", "grammar"];
+/// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
+const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
 
 /// How the model is served, for `/v1/glyd/info` (and `/props` and `/api/show`, which say the same in their shapes): made once and kept (the model's runtime context).
 pub(crate) fn properties(sh: &Shared) -> &[(&'static str, Value)] {
@@ -3475,6 +3479,10 @@ pub(crate) mod tests {
         assert_eq!(spec(r#"{"structured_outputs":{"regex":"a+"}}"#), Ok(Some(Spec::Regex("a+".to_string()))));
         assert_eq!(spec(r#"{"guided_choice":["yes","no"]}"#), Ok(Some(Spec::Choice(vec!["yes".to_string(), "no".to_string()]))));
         assert_eq!(spec(r#"{"guided_grammar":"start: \"a\""}"#), Ok(Some(Spec::Grammar("start: \"a\"".to_string()))));
+        // (#572: llama.cpp's `grammar` is GBNF; vLLM's grammar fields are where it is written as GBNF)
+        assert_eq!(spec(r#"{"grammar":"root ::= \"a\""}"#), Ok(Some(Spec::Gbnf("root ::= \"a\"".to_string()))));
+        assert_eq!(spec(r#"{"guided_grammar":"root ::= \"a\""}"#), Ok(Some(Spec::Gbnf("root ::= \"a\"".to_string()))));
+        assert_eq!(spec(r#"{"structured_outputs":{"grammar":"root ::= \"a\""}}"#), Ok(Some(Spec::Gbnf("root ::= \"a\"".to_string()))));
         assert_eq!(spec(r#"{"structured_outputs":{"json_object":true,"disable_fallback":true}}"#), Ok(Some(Spec::JsonObject)));
         // what is wrong is said
         let bad = |t: &str| spec(t).unwrap_err();
@@ -7382,6 +7390,26 @@ pub(crate) mod tests {
     #[cfg(feature = "dev")]
     fn serve_thinker(tag: &str, template: &str, reply: &str, budget: Option<usize>) -> std::net::SocketAddr {
         serve_family(tag, template, &[], reply, ("</think>", "Yes."), budget)
+    }
+
+    /// #572: llama.cpp's `grammar`, in GBNF, holds a reply: the made-up model would say something else, and the reply is what the grammar allows; vLLM's
+    /// `guided_grammar` written in GBNF is read as GBNF; a GBNF that does not read is refused with its line.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_gbnf_grammar_holds_the_reply() {
+        let addr = serve_thinker("gbnf", &qwen3_template(), "hello there", None);
+        let body = |field: &str| {
+            format!(
+                r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":40,"temperature":0,"chat_template_kwargs":{{"enable_thinking":false}},{field}}}"#
+            )
+        };
+        for field in [r#""grammar":"root ::= (\"yes\" | \"no\") \"!\"""#, r#""guided_grammar":"root ::= (\"yes\" | \"no\") \"!\"""#] {
+            let d = post_k(addr, "/v1/chat/completions", &body(field));
+            let content = at(&d, &["choices", "0", "message", "content"]).as_str().unwrap_or("").to_string();
+            assert!(content == "yes!" || content == "no!", "{field}: {content:?}");
+        }
+        let (st, said) = ask_k(addr, "/v1/chat/completions", &body(r#""grammar":"root ::= \"a\"\nnext ::= gone""#));
+        assert!(st == 400 && said.contains("GBNF line 2: the rule gone is used but not written"), "{said}");
     }
 
     /// `serve_thinker` for a family's own markup: `marks` are tokens of their own beside `<think>` and `</think>`, and once the reply holds the last token of

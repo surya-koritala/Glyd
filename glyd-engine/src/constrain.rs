@@ -19,6 +19,8 @@ pub enum Spec {
     Regex(String),
     /// A Lark grammar, or llguidance's own grammar list in JSON (`guided_grammar`).
     Grammar(String),
+    /// A GBNF grammar, llama.cpp's text form (`grammar`): compiled as the Lark grammar `gbnf_to_lark` makes of it, kept in the cache by its own text.
+    Gbnf(String),
     /// One of these strings (`guided_choice`).
     Choice(Vec<String>),
 }
@@ -125,6 +127,7 @@ impl Grammars {
             Spec::JsonSchema(s) => TopLevelGrammar::from_json_schema(serde_json::from_str(s).map_err(|e| format!("the JSON schema: {e}"))?),
             Spec::Regex(r) => TopLevelGrammar::from_regex(r),
             Spec::Grammar(g) => TopLevelGrammar::from_lark_or_grammar_list(g).map_err(|e| e.to_string())?,
+            Spec::Gbnf(g) => TopLevelGrammar::from_lark(gbnf_to_lark(g)?),
             Spec::Choice(c) => {
                 if c.is_empty() {
                     return Err("guided_choice: no choices".to_string());
@@ -569,6 +572,439 @@ pub fn call_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, format
         }
     }
     Some(rules.join("\n"))
+}
+
+/// What a GBNF sequence holds: a string, a character class (negated or not, of ranges), any character, a rule by name (and where it is named), or a group of
+/// alternatives.
+#[derive(Clone, Debug)]
+enum Atom {
+    Text(Vec<char>),
+    Class(bool, Vec<(char, char)>),
+    Any,
+    Rule(String, usize),
+    Group(Vec<Vec<Term>>),
+}
+
+/// An atom and how many times it comes: at least `min`, at most `max` (None: any number).
+#[derive(Clone, Debug)]
+struct Term {
+    atom: Atom,
+    min: u32,
+    max: Option<u32>,
+}
+
+/// The reader of a GBNF text, a character at a time (`gbnf_to_lark`).
+struct Gbnf {
+    c: Vec<char>,
+    at: usize,
+}
+
+/// A GBNF rule's name: letters, digits, `-` and `_`.
+fn word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+impl Gbnf {
+    fn peek(&self) -> Option<char> {
+        self.c.get(self.at).copied()
+    }
+
+    fn eat(&mut self, s: &str) -> bool {
+        let n = s.chars().count();
+        if self.c.len() >= self.at + n && self.c[self.at..self.at + n].iter().copied().eq(s.chars()) {
+            self.at += n;
+            return true;
+        }
+        false
+    }
+
+    /// The error at `at`, with its line.
+    fn err<T>(&self, at: usize, what: impl std::fmt::Display) -> Result<T, String> {
+        let line = self.c[..at.min(self.c.len())].iter().filter(|&&c| c == '\n').count() + 1;
+        Err(format!("GBNF line {line}: {what}"))
+    }
+
+    /// Where the spaces, tabs and comments (`#` to the line's end) from `at` end, the lines' ends among them where `lines`.
+    fn past(&self, mut at: usize, lines: bool) -> usize {
+        while let Some(&c) = self.c.get(at) {
+            match c {
+                ' ' | '\t' => at += 1,
+                '\r' | '\n' if lines => at += 1,
+                '#' => {
+                    while self.c.get(at).is_some_and(|&c| c != '\n') {
+                        at += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+        at
+    }
+
+    fn skip(&mut self, lines: bool) {
+        self.at = self.past(self.at, lines);
+    }
+
+    /// Whether a rule begins at `from`: a name, then `::=`.
+    fn rule_at(&self, from: usize) -> bool {
+        let start = self.past(from, false);
+        let mut at = start;
+        while self.c.get(at).is_some_and(|&c| word_char(c)) {
+            at += 1;
+        }
+        let at = self.past(at, false);
+        at > start && self.c.get(at..at + 3).is_some_and(|s| s == [':', ':', '='])
+    }
+
+    /// At a line's end within a rule: whether the rule ends there (the lines after it, past blank ones and comments, end the text or begin a rule). A line that
+    /// does neither goes on with the rule (llama.cpp's reader would refuse it; a grammar that reads with it reads the same here).
+    fn rule_ends(&self) -> bool {
+        let at = self.past(self.at, true);
+        at >= self.c.len() || self.rule_at(at)
+    }
+
+    /// The white space within a rule: at its top level a line's end is the rule's end unless the rule goes on (`rule_ends`); in a group any.
+    fn gap(&mut self, depth: usize) {
+        self.skip(depth > 0);
+        if depth == 0 && matches!(self.peek(), Some('\r' | '\n')) && !self.rule_ends() {
+            self.skip(true);
+        }
+    }
+
+    fn word(&mut self) -> String {
+        let start = self.at;
+        while self.peek().is_some_and(word_char) {
+            self.at += 1;
+        }
+        self.c[start..self.at].iter().collect()
+    }
+
+    fn rules(&mut self) -> Result<Vec<(String, Vec<Vec<Term>>)>, String> {
+        let mut out: Vec<(String, Vec<Vec<Term>>)> = Vec::new();
+        loop {
+            self.skip(true);
+            let Some(c) = self.peek() else { break };
+            let start = self.at;
+            let name = self.word();
+            if name.is_empty() {
+                return self.err(start, format!("a rule's name was expected, not {c:?}"));
+            }
+            self.skip(false);
+            if !self.eat("::=") {
+                return self.err(self.at, format!("::= was expected after the rule's name {name}"));
+            }
+            self.skip(true);
+            let alts = self.alts(0)?;
+            self.skip(false);
+            match self.peek() {
+                None | Some('\r' | '\n') => {}
+                Some(c) => return self.err(self.at, format!("{c:?} was not expected in the rule {name}")),
+            }
+            // (a rule written twice: the later, as llama.cpp's reader takes it)
+            out.retain(|r| r.0 != name);
+            out.push((name, alts));
+        }
+        Ok(out)
+    }
+
+    fn alts(&mut self, depth: usize) -> Result<Vec<Vec<Term>>, String> {
+        let mut alts = vec![self.seq(depth)?];
+        loop {
+            self.gap(depth);
+            if !self.eat("|") {
+                return Ok(alts);
+            }
+            self.skip(true);
+            alts.push(self.seq(depth)?);
+        }
+    }
+
+    fn seq(&mut self, depth: usize) -> Result<Vec<Term>, String> {
+        let mut seq = Vec::new();
+        loop {
+            self.gap(depth);
+            let at = self.at;
+            let atom = match self.peek() {
+                Some('"') => Atom::Text(self.text()?),
+                Some('[') => self.class()?,
+                Some('.') => {
+                    self.at += 1;
+                    Atom::Any
+                }
+                Some('(') => {
+                    self.at += 1;
+                    self.skip(true);
+                    let alts = self.alts(depth + 1)?;
+                    self.skip(true);
+                    if !self.eat(")") {
+                        return self.err(at, "the group opened here is not closed with )");
+                    }
+                    Atom::Group(alts)
+                }
+                Some('<') => return self.err(at, "token references (<...>) are not supported: a grammar of text, its characters and rules, is"),
+                Some(c @ ('*' | '+' | '?' | '{')) => return self.err(at, format!("{c:?} repeats nothing")),
+                Some(c) if word_char(c) => Atom::Rule(self.word(), at),
+                _ => return Ok(seq),
+            };
+            let (min, max) = self.repeat()?;
+            seq.push(Term { atom, min, max });
+        }
+    }
+
+    /// A string's characters, its escapes read (`escape`); a line's end in it is one of them, as llama.cpp reads it.
+    fn text(&mut self) -> Result<Vec<char>, String> {
+        let open = self.at;
+        self.at += 1;
+        let mut out = Vec::new();
+        loop {
+            match self.peek() {
+                None => return self.err(open, "the string opened here is not closed"),
+                Some('"') => {
+                    self.at += 1;
+                    return Ok(out);
+                }
+                Some('\\') => out.push(self.escape()?),
+                Some(c) => {
+                    self.at += 1;
+                    out.push(c);
+                }
+            }
+        }
+    }
+
+    /// An escape: `\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\t`, `\r`, `\n`, or a backslash before a sign that is the sign (`\\`, `\"`, `\]`, `\-` ...).
+    fn escape(&mut self) -> Result<char, String> {
+        let at = self.at;
+        self.at += 1;
+        let Some(c) = self.peek() else { return self.err(at, "an escape at the end of the text") };
+        self.at += 1;
+        let n = match c {
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            't' => return Ok('\t'),
+            'r' => return Ok('\r'),
+            'n' => return Ok('\n'),
+            c if c.is_ascii_punctuation() => return Ok(c),
+            c => return self.err(at, format!("\\{c} is not an escape")),
+        };
+        let digits: String = self.c.get(self.at..self.at + n).map(|d| d.iter().collect()).unwrap_or_default();
+        self.at += n;
+        match u32::from_str_radix(&digits, 16).ok().filter(|_| digits.len() == n && digits.chars().all(|d| d.is_ascii_hexdigit())).and_then(char::from_u32) {
+            Some(x) => Ok(x),
+            None => self.err(at, format!("\\{c}{digits} is not a character")),
+        }
+    }
+
+    fn class(&mut self) -> Result<Atom, String> {
+        let open = self.at;
+        self.at += 1;
+        let not = self.eat("^");
+        let mut ranges = Vec::new();
+        loop {
+            let one = |r: &mut Gbnf| -> Result<Option<char>, String> {
+                match r.peek() {
+                    None => r.err(open, "the character class opened here is not closed with ]"),
+                    Some(']') => Ok(None),
+                    Some('\\') => r.escape().map(Some),
+                    Some(c) => {
+                        r.at += 1;
+                        Ok(Some(c))
+                    }
+                }
+            };
+            let at = self.at;
+            let Some(a) = one(self)? else {
+                self.at += 1;
+                break;
+            };
+            // (a `-` between two characters is a range; at the class's end it is itself)
+            if self.peek() == Some('-') && self.c.get(self.at + 1).is_some_and(|&d| d != ']') {
+                self.at += 1;
+                let Some(b) = one(self)? else { return self.err(at, "a range with no end") };
+                if b < a {
+                    return self.err(at, format!("the range {a:?}-{b:?} runs backwards"));
+                }
+                ranges.push((a, b));
+            } else {
+                ranges.push((a, a));
+            }
+        }
+        if ranges.is_empty() {
+            return self.err(open, "an empty character class []");
+        }
+        Ok(Atom::Class(not, ranges))
+    }
+
+    /// The repetition after an atom: `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, `{,n}`, or once.
+    fn repeat(&mut self) -> Result<(u32, Option<u32>), String> {
+        let at = self.at;
+        let simple = match self.peek() {
+            Some('*') => Some((0, None)),
+            Some('+') => Some((1, None)),
+            Some('?') => Some((0, Some(1))),
+            Some('{') => None,
+            _ => return Ok((1, Some(1))),
+        };
+        self.at += 1;
+        if let Some(r) = simple {
+            return Ok(r);
+        }
+        self.skip(false);
+        let m = self.number(at)?;
+        self.skip(false);
+        let (min, max) = if self.eat(",") {
+            self.skip(false);
+            (m.unwrap_or(0), self.number(at)?)
+        } else {
+            match m {
+                Some(m) => (m, Some(m)),
+                None => return self.err(at, "a repetition {m,n} needs a number"),
+            }
+        };
+        self.skip(false);
+        if !self.eat("}") {
+            return self.err(at, "the repetition opened here is not closed with }");
+        }
+        if let Some(n) = max.filter(|&n| n < min) {
+            return self.err(at, format!("the repetition {{{min},{n}}} has its most below its least"));
+        }
+        Ok((min, max))
+    }
+
+    fn number(&mut self, at: usize) -> Result<Option<u32>, String> {
+        let digits = {
+            let start = self.at;
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.at += 1;
+            }
+            self.c[start..self.at].iter().collect::<String>()
+        };
+        if digits.is_empty() {
+            return Ok(None);
+        }
+        match digits.parse::<u32>() {
+            Ok(n) if n <= GBNF_MAX_REPEAT => Ok(Some(n)),
+            _ => self.err(at, format!("a repetition of {digits} is more than the {GBNF_MAX_REPEAT} a grammar may ask")),
+        }
+    }
+}
+
+/// The most times a GBNF repetition `{m,n}` may name: a larger one is refused, as llguidance would spend its limits on it.
+pub const GBNF_MAX_REPEAT: u32 = 10_000;
+
+/// A character as a Lark string of it.
+fn lark_char(c: char) -> String {
+    lark_str(&c.to_string())
+}
+
+/// A character in a regular expression's class (llguidance's, the `regex-syntax` crate's): a letter or a digit as it is, any other by its code.
+fn class_char(c: char) -> String {
+    if c.is_ascii_alphanumeric() {
+        c.to_string()
+    } else {
+        format!("\\x{{{:x}}}", c as u32)
+    }
+}
+
+/// A GBNF text (llama.cpp's form of a grammar: `name ::= ...` rules, comments from `#`, `root` the whole) as the Lark grammar llguidance compiles: each rule a rule of
+/// its own (`r<N>_<name>`, named so whatever the GBNF name), each character of a string and each character class a lexeme of one character (GBNF reads text a
+/// character at a time: a lexeme of several would take text a shorter one could, where both are allowed), `.` any character, and the repetitions as they are.
+/// Err: where it does not parse, the line and what is wrong there; a rule used and not written, by its name; and token references (`<...>`), which are refused by
+/// name. A rule may go on over several lines: a line that begins no new rule is the rule's.
+pub fn gbnf_to_lark(text: &str) -> Result<String, String> {
+    let mut r = Gbnf { c: text.chars().collect(), at: 0 };
+    let rules = r.rules()?;
+    let index = |name: &str| rules.iter().position(|x| x.0 == name);
+    let Some(root) = index("root") else { return Err("GBNF: the grammar has no rule named root, where it begins".to_string()) };
+    let name =
+        |i: usize| format!("r{i}_{}", rules[i].0.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>());
+    fn alts(a: &[Vec<Term>], name: &dyn Fn(&str) -> Result<String, (String, usize)>) -> Result<String, (String, usize)> {
+        let mut full = Vec::new();
+        let mut empty = false;
+        for s in a {
+            let terms: Vec<String> = s.iter().map(|t| term(t, name)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
+            if terms.is_empty() {
+                empty = true;
+            } else {
+                full.push(terms.join(" "));
+            }
+        }
+        Ok(match (full.is_empty(), empty) {
+            (true, _) => String::new(),
+            (false, false) => full.join(" | "),
+            (false, true) => format!("({})?", full.join(" | ")),
+        })
+    }
+    fn term(t: &Term, name: &dyn Fn(&str) -> Result<String, (String, usize)>) -> Result<Option<String>, (String, usize)> {
+        if t.max == Some(0) {
+            return Ok(None);
+        }
+        let once = (t.min, t.max) == (1, Some(1));
+        let a = match &t.atom {
+            Atom::Text(cs) if cs.is_empty() => return Ok(None),
+            Atom::Text(cs) => {
+                let s = cs.iter().map(|&c| lark_char(c)).collect::<Vec<_>>().join(" ");
+                if cs.len() > 1 && !once {
+                    format!("({s})")
+                } else {
+                    s
+                }
+            }
+            Atom::Class(not, ranges) => {
+                let body: String = ranges.iter().map(|&(a, b)| if a == b { class_char(a) } else { format!("{}-{}", class_char(a), class_char(b)) }).collect();
+                format!("/[{}{body}]/", if *not { "^" } else { "" })
+            }
+            Atom::Any => "/(?s:.)/".to_string(),
+            Atom::Rule(n, _) => name(n)?,
+            Atom::Group(g) => match alts(g, name)? {
+                s if s.is_empty() => return Ok(None),
+                s => format!("({s})"),
+            },
+        };
+        let op = match (t.min, t.max) {
+            (1, Some(1)) => String::new(),
+            (0, None) => "*".to_string(),
+            (1, None) => "+".to_string(),
+            (0, Some(1)) => "?".to_string(),
+            (m, None) => format!("{{{m},}}"),
+            (m, Some(n)) if m == n => format!("{{{m}}}"),
+            (m, Some(n)) => format!("{{{m},{n}}}"),
+        };
+        Ok(Some(format!("{a}{op}")))
+    }
+    // (a rule used and not written: said with the line of its first use)
+    let named = |n: &str| index(n).map(name).ok_or_else(|| (n.to_string(), 0));
+    let mut out = vec![format!("start: {}", name(root))];
+    for (i, (_, body)) in rules.iter().enumerate() {
+        match alts(body, &named) {
+            Ok(b) if b.is_empty() => return Err(format!("GBNF: the rule {} matches nothing but the empty text, which a grammar here cannot hold", rules[i].0)),
+            Ok(b) => out.push(format!("{}: {b}", name(i))),
+            Err((missing, _)) => {
+                let at = uses(&rules, &missing).unwrap_or(0);
+                return r.err(at, format!("the rule {missing} is used but not written"));
+            }
+        }
+    }
+    Ok(out.join("\n"))
+}
+
+/// Where the rule `n` is first used among `rules`.
+fn uses(rules: &[(String, Vec<Vec<Term>>)], n: &str) -> Option<usize> {
+    fn in_alts(a: &[Vec<Term>], n: &str) -> Option<usize> {
+        a.iter().flatten().find_map(|t| match &t.atom {
+            Atom::Rule(x, at) if x == n => Some(*at),
+            Atom::Group(g) => in_alts(g, n),
+            _ => None,
+        })
+    }
+    rules.iter().find_map(|r| in_alts(&r.1, n))
+}
+
+/// Whether a grammar's text is GBNF: its first rule, past blank lines and comments, is written `name ::=` (Lark writes `name:`, llguidance's list is JSON).
+pub fn is_gbnf(text: &str) -> bool {
+    let r = Gbnf { c: text.chars().collect(), at: 0 };
+    r.rule_at(r.past(0, true))
 }
 
 #[cfg(test)]
@@ -1156,5 +1592,131 @@ mod tests {
                 assert!(gram.accepting(), "{}: {format:?} {named:?}: the call is not whole", dir.display());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gbnf_tests {
+    use super::*;
+
+    /// The test vocabulary of the grammar tests: the 256 bytes as tokens 0 to 255, and the end token after them.
+    fn grammars() -> Grammars {
+        let mut v: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        v.push([&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat());
+        Grammars::new(v, &[256], 260).unwrap()
+    }
+
+    /// Whether the grammar takes `s` whole: each of its bytes allowed in turn, then the end token.
+    fn takes(c: &Arc<Constraint>, s: &str) -> bool {
+        let mut g = c.start();
+        for &b in s.as_bytes() {
+            if !g.mask().is_allowed(b as u32) {
+                return false;
+            }
+            g.consume(b as u32);
+        }
+        g.mask().is_allowed(256)
+    }
+
+    /// GBNF grammars written for these tests: JSON, a list, arithmetic, chess moves, and the form's other parts (a repetition's bounds, any character, an empty
+    /// alternative, comments, a rule over several lines, names with dashes), each with texts its GBNF takes and texts it does not.
+    const SET: [(&str, &str, &[&str], &[&str]); 5] = [
+        (
+            "json",
+            r#"# JSON, a character at a time
+root    ::= ws value ws
+value   ::= object | array | string | number | "true" | "false" | "null"
+object  ::= "{" ws ( member ( ws "," ws member )* )? ws "}"
+member  ::= string ws ":" ws value
+array   ::= "[" ws ( value ( ws "," ws value )* )? ws "]"
+string  ::= "\"" ( [^"\\\x00-\x1f] | "\\" ( ["\\/bfnrt] | "u" [0-9a-fA-F]{4} ) )* "\""
+number  ::= "-"? ( "0" | [1-9] [0-9]* ) ( "." [0-9]+ )? ( [eE] [-+]? [0-9]+ )?
+ws      ::= [ \t\n\r]*
+"#,
+            &[r#"{"a": [1, 2.5e3, true, null], "b": {"c": "d\n\u00e9"}}"#, "[]", " -0.5 ", r#""x""#, "{}", "[{\"k\":\"é\"}]"],
+            &["{a: 1}", "[1,]", "01", r#""open"#, r#"{"a" 1}"#, "tru", r#""\x""#, "[1 2]"],
+        ),
+        (
+            "list",
+            "root ::= item+\nitem ::= \"- \" word ( \" \" word )* \"\\n\"\nword ::= [a-zA-Z0-9]+\n",
+            &["- apples\n", "- green pears\n- 2 figs\n"],
+            &["- \n", "apples\n", "- a  b\n", "- x", ""],
+        ),
+        (
+            "arithmetic",
+            "root   ::= expr\nexpr   ::= term ( [-+] term )*\nterm   ::= factor ( [*/] factor )*\nfactor ::= number | \"(\" expr \")\" | \"-\" factor\nnumber ::= [0-9]+ ( \".\" [0-9]+ )?",
+            &["1+2*3", "(4-1)/-2.5", "((7))", "-(-3)"],
+            &["1+", "()", "2**3", "1 + 2", "3."],
+        ),
+        (
+            "chess",
+            r#"# moves in algebraic notation, a space between
+root       ::= move ( " " move )*
+move       ::= ( castle | piece-move | pawn-move ) check?
+castle     ::= "O-O" ( "-O" )?
+piece-move ::= [KQRBN] [a-h]? [1-8]? "x"? square
+pawn-move  ::= ( [a-h] "x" )? square promotion?
+promotion  ::= "=" [QRBN]
+square     ::= [a-h] [1-8]
+check      ::= [+#]
+"#,
+            &["e4 e5 Nf3 Nc6 Bb5 a6 O-O", "exd8=Q+", "Qh4#", "O-O-O", "Rae1", "Nbxd7"],
+            &["e9", "Ki4", "O-O-O-O", "e4  e5", "Px4", "e4 "],
+        ),
+        (
+            "the form's parts",
+            "# the form's other parts\nroot ::= greeting   # a comment after a rule\n  | \"x\"{2,3} .\n  | count\ngreeting ::= ( \"hi\" | ) \"!\"\ncount ::=\n  [0-9]{1,} \"-\"\n  [a]{,2} \";\"\n",
+            &["hi!", "!", "xx?", "xxxé", "12-;", "7-aa;"],
+            &["x!", "xxxxxx", "h!", "-a;", "1-aaa;"],
+        ),
+    ];
+
+    /// #572: each grammar of the set, read as GBNF and compiled through llguidance, takes the texts its GBNF defines and refuses the others; the same text asked
+    /// for again is found in the cache, keyed by its GBNF text as the other forms are by theirs.
+    #[test]
+    fn gbnf_grammars_take_what_they_define() {
+        let g = grammars();
+        for (name, text, yes, no) in SET {
+            let c = g.compile(&Spec::Gbnf(text.to_string())).unwrap_or_else(|e| panic!("{name}: {e}\n{}", gbnf_to_lark(text).unwrap_or_default()));
+            for s in yes {
+                assert!(takes(&c, s), "{name} refused {s:?}");
+            }
+            for s in no {
+                assert!(!takes(&c, s), "{name} took {s:?}");
+            }
+        }
+        let n = g.compiled();
+        assert!(g.compile(&Spec::Gbnf(SET[0].1.to_string())).is_ok() && g.compiled() == n, "the same GBNF text is found in the cache");
+    }
+
+    /// #572: a GBNF text that does not read is refused with its line, a token reference by name; the reason is kept in the cache with the text.
+    #[test]
+    fn a_gbnf_that_does_not_read_is_refused_with_its_line() {
+        for (text, said) in [
+            ("root ::= \"a\"\nnext ::= missing", "GBNF line 2: the rule missing is used but not written"),
+            ("root ::= \"a\n", "GBNF line 1: the string opened here is not closed"),
+            ("root := \"a\"", "GBNF line 1: ::= was expected after the rule's name root"),
+            ("\n\nroot ::= <think> \"a\"", "GBNF line 3: token references (<...>) are not supported"),
+            ("top ::= \"a\"", "no rule named root"),
+            ("root ::= \"a\" )", "GBNF line 1: ')' was not expected in the rule root"),
+            ("root ::= [a-", "GBNF line 1: the character class opened here is not closed"),
+            ("root ::= \"a\"{3,1}", "GBNF line 1: the repetition {3,1} has its most below its least"),
+            ("root ::= ( \"a\"", "GBNF line 1: the group opened here is not closed"),
+            ("root ::= \"\\q\"", "GBNF line 1: \\q is not an escape"),
+            ("root ::= \"a\"\n  *", "GBNF line 2: '*' repeats nothing"),
+        ] {
+            let e = gbnf_to_lark(text).unwrap_err();
+            assert!(e.contains(said), "{text:?}: {e}");
+        }
+        let g = grammars();
+        let bad = Spec::Gbnf("root := x".into());
+        let first = g.compile(&bad).unwrap_err();
+        assert_eq!((g.compile(&bad).unwrap_err(), g.compiled()), (first, 1));
+        // (the Lark it is: a rule each, a lexeme a character)
+        assert_eq!(
+            gbnf_to_lark("root ::= \"ab\"{2} [^a-c/] | sub*\nsub ::= .").unwrap(),
+            "start: r0_root\nr0_root: (\"a\" \"b\"){2} /[^a-c\\x{2f}]/ | r1_sub*\nr1_sub: /(?s:.)/"
+        );
+        assert!(is_gbnf("# a comment\n\nroot ::= \"a\"") && !is_gbnf("start: \"a\"") && !is_gbnf("{\"grammars\": []}"));
     }
 }
