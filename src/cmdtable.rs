@@ -926,6 +926,10 @@ mod tests {
             assert!(s.contains("chat-template-kwargs") && s.contains("keep-alive") && s.contains("uninstall"), "{sh}");
         }
         assert!(completion("tcsh").is_none());
+        // (the shells themselves run where they are the system's: on Windows `bash` may be the launcher of a subsystem with nothing installed)
+        if cfg!(windows) {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("glyd-completion-{}-{}", std::process::id(), module_path!().replace("::", "-")));
         std::fs::create_dir_all(&dir).unwrap();
         let (bash, zsh) = (dir.join("glyd.bash"), dir.join("_glyd"));
