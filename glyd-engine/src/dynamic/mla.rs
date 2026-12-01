@@ -297,6 +297,11 @@ pub struct MlaOp {
     /// rows then its v gate rows; the queries are read in place at that stride a head, and each channel of a head's output takes the sigmoid, fp32, of
     /// its gate value, the product rounded once (kernels/mla.cu `mla_gate_in`). No small tensor and no matrix of its own.
     pub q_gate: bool,
+    /// The shared key part normed by a weight of its own before its rotary (`kinds::Mla::k_rope_norm`, dots3.note's `k_rope_only_layernorm`): the small
+    /// tensor [rope] and the norm's eps. The operation's last small tensor, after ERNIE's parts (which no such layer has). kernels/mla.cu `rms2_rows` in
+    /// place on the key-value latent product's last `rope` columns of each row, before the rotary turns them (transformers' RMSNorm in bf16: the normed
+    /// value rounded, times the weight, rounded).
+    pub k_rope_norm: Option<(usize, f32)>,
 }
 
 /// A latent attention's parts beyond the others' (`MlaOp::with_parts`, ERNIE 5.5's latent layers), each where the kind has it: a window of the row's last
@@ -574,6 +579,28 @@ impl MlaOp {
             mix: (k.head_mix > 0).then_some((0, 0, k.head_mix)),
         }
         .at(scaled + 2 * k.pos_scale as usize + k.sinks as usize);
+        // (the shared key part's own norm before its rotary, dots3.note's: an RMS norm with a weight, rounded as transformers' bf16 one, of a layer that makes
+        // its own latents and has a shared key part; its small tensor the operation's last)
+        let k_rope_norm = match k.k_rope_norm {
+            None => None,
+            Some(n)
+                if n.kind == kinds::NormKind::Rms
+                    && n.weight == kinds::NormWeight::Plain
+                    && n.rounding == kinds::Rounding::Twice
+                    && k.rope_dim > 0
+                    && borrowed.is_none() =>
+            {
+                Some((scaled + 2 * k.pos_scale as usize + k.sinks as usize + own.small_count(), n.eps))
+            }
+            Some(n) => {
+                return err(format!(
+                    "a latent attention's norm of its shared key part of {n:?} ({} channels, another layer's latents {}): the kernels take an RMS norm with a \
+                     weight, rounded as transformers' bf16 one, of a shared key part of the layer's own",
+                    k.rope_dim,
+                    borrowed.is_some()
+                ))
+            }
+        };
         let a = MlaOp {
             heads: k.heads,
             nope: k.nope,
@@ -602,6 +629,7 @@ impl MlaOp {
             parts: own,
             q_raw: k.q_raw,
             q_gate,
+            k_rope_norm,
         };
         a.check()?;
         Ok(a)
@@ -642,6 +670,7 @@ impl MlaOp {
             + 2 * self.pos_scale.is_some() as usize
             + self.sinks.is_some() as usize
             + self.parts.small_count()
+            + self.k_rope_norm.is_some() as usize
     }
 
     /// The small tensors of ERNIE's parts it reads in fp32 (`MlaParts`: the heads' mix's factors), a bf16 one widened; its sinks are `read_f32`'s with every
@@ -688,8 +717,9 @@ impl MlaOp {
         let pos_scale = self.pos_scale.map(|_| (scaled, scaled + 1));
         let sinks = self.sinks.map(|_| scaled + 2 * pos_scale.is_some() as usize);
         let parts = self.parts.at(scaled + 2 * pos_scale.is_some() as usize + sinks.is_some() as usize);
+        let k_rope_norm = self.k_rope_norm.map(|(_, eps)| (scaled + 2 * pos_scale.is_some() as usize + sinks.is_some() as usize + parts.small_count(), eps));
         let kv_norm = (s0 + base).saturating_sub(2).max(s0);
-        MlaOp { input, q_b, o, q_norm: s0, kv_norm, kv_b: s0 + base - 1, ring: own, indexer, head_gate, pos_scale, sinks, parts, ..self.clone() }
+        MlaOp { input, q_b, o, q_norm: s0, kv_norm, kv_b: s0 + base - 1, ring: own, indexer, head_gate, pos_scale, sinks, parts, k_rope_norm, ..self.clone() }
     }
 
     /// Its caches as rings of the description: the latents' (none where they are another layer's), and an indexer's [key | gate score] a token; keys alone.
@@ -709,14 +739,14 @@ impl MlaOp {
         if self.nope == 0
             || self.nope > 256
             || self.kv_rank == 0
-            || self.kv_rank > 512
+            || self.kv_rank > 1024
             || !self.kv_rank.is_multiple_of(64)
             || !ks.is_multiple_of(64)
             || self.q_rank > 8192
         {
             return err(format!(
-                "latent attention of heads of {}, latents of {} + {} and a query latent of {}: the kernels take heads up to 256, latents of 64s up to 512 (with the \
-                 shared part, in 64s) and a query latent up to 8,192",
+                "latent attention of heads of {}, latents of {} + {} and a query latent of {}: the kernels take heads up to 256, latents of 64s up to 1,024 (with \
+                 the shared part, in 64s) and a query latent up to 8,192",
                 self.nope, self.kv_rank, self.rope, self.q_rank
             ));
         }
@@ -1307,6 +1337,11 @@ impl Dyn {
             }
             MlaIn::Borrowed { .. } => (0, 0),
         };
+        // (the shared key part normed by its own weight in place first, dots3.note's: each row's last `rope` columns of the product)
+        if let Some((w, eps)) = a.k_rope_norm.filter(|_| !borrowed) {
+            let at = kv + (kr * 2) as u64;
+            launch!(k.rms2, [nr, 1, 1], [256, 1, 1], s; at, kv_row as i32, p.small[w].ptr, at, kv_row as i32, 0u64, 0u64, 0i64, a.rope as i32, eps)?;
+        }
         // (a rotary: the shared key part, after the latent, turned at the row's position before it is cached)
         if let Some(rt) = a.rot.filter(|_| !borrowed) {
             self.mla_rope(kv, kv_row, (1, 0), kr, pos, rt.table, a.rope / 2, n, false)?;
@@ -1697,6 +1732,7 @@ mod tests {
             rope_learned: false,
             q_raw: false,
             lora_scales: None,
+            k_rope_norm: None,
         }
     }
 

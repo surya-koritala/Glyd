@@ -664,10 +664,14 @@ pub struct Mla {
     /// normed latent's columns first (A.X-K2's `q_gate_proj(cat[q_resid, q_compressed])`). An indexer's queries, and a gate of the query latent, read the
     /// normed latent alone, as without it. Only with a query latent (`q_lora`).
     pub q_raw: bool,
-    /// The normed latents scaled (LongCat-Flash's `mla_scale_q_lora` and `mla_scale_kv_lora`): the query latent after its norm times the first factor
-    /// (sqrt(hidden / q_lora): every query value after `q_b`, which is linear, so scaled), the key-value latent after its norm times the second (sqrt(hidden
-    /// / kv_lora)); the shared key part is not scaled. In fp32. None elsewhere.
+    /// The normed latents scaled (LongCat-Flash's `mla_scale_q_lora` and `mla_scale_kv_lora`, dots3.note's `apply_mla_qkv_lora_rescale`): the query latent
+    /// after its norm times the first factor (sqrt(hidden / q_lora): every query value after `q_b`, which is linear, so scaled, and an indexer's queries,
+    /// which read the scaled latent), the key-value latent after its norm times the second (sqrt(hidden / kv_lora)); the shared key part is not scaled. In
+    /// fp32. None elsewhere.
     pub lora_scales: Option<(f32, f32)>,
+    /// The shared key part RMS-normed by a weight of its own before its rotary (dots3.note's `k_rope_only_layernorm`, role `k_rope_norm` [rope_dim]): the
+    /// key-value latent's product's last `rope_dim` values normed, then turned and cached. None elsewhere.
+    pub k_rope_norm: Option<Norm>,
 }
 
 impl Mla {
@@ -677,8 +681,9 @@ impl Mla {
         "a latent attention that reads a window of its last tokens beside its indexer's picks, which the executor does not run yet";
 }
 
-/// The derived form, with `head_mix`, `sinks`, `window`, `pos_scale`, `kv_from`, `rope_learned` and `q_raw` said only where they are set: the other latent
-/// attentions' descriptions read as they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
+/// The derived form, with `head_mix`, `sinks`, `window`, `pos_scale`, `kv_from`, `rope_learned`, `q_raw`, `lora_scales` and `k_rope_norm` said only where
+/// they are set: the other latent attentions' descriptions read as they did before the fields (the digests of tests/fixtures/descriptions.json are of this
+/// text).
 impl std::fmt::Debug for Mla {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Mla");
@@ -710,6 +715,9 @@ impl std::fmt::Debug for Mla {
         if let Some(f) = &self.lora_scales {
             s.field("lora_scales", f);
         }
+        if let Some(n) = &self.k_rope_norm {
+            s.field("k_rope_norm", n);
+        }
         s.finish()
     }
 }
@@ -736,6 +744,11 @@ impl Mla {
     /// scaled at load, `SmallForm::Scaled`).
     pub const LORA_SCALES_NOT_RUN: &'static str =
         "a latent attention whose normed latents are scaled, outside a model of the latent attention on plain residuals, which the executor does not run yet";
+
+    /// The refusal of a latent attention whose shared key part is normed before its rotary (`Mla::k_rope_norm`) by a lowering that does not run one: the
+    /// CPU reference computes it, and the executor runs it in a model of the latent attention on plain residuals (`dynamic::lower::latent_moe`).
+    pub const K_ROPE_NORM_NOT_RUN: &'static str = "a latent attention whose shared key part is normed before its rotary, outside a model of the latent \
+                                                   attention on plain residuals, which the executor does not run yet";
 
     pub const PLAIN_ONLY: &'static str = "a latent attention whose queries are scaled by their position, whose latents are another layer's, whose rotary's \
                                           frequencies are learned or whose indexer reads the block's input, outside a model of plain residuals, which the \

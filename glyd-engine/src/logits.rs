@@ -2338,6 +2338,16 @@ pub fn inkling_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/inkling_tiny_manifest.json"), out, 0x2026_1201_0000_1553, true, "Inkling model")
 }
 
+/// dots3.note's small text model (four layers 256 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; the first and last layers' latent
+/// attention over the whole context through an indexer of 4 heads of 64 keeping 48 tokens, 4 heads of 64 + 64 and values of 64 over latents of 128 and
+/// 128, at base 8e7; the middle two's sliding over 9 positions, 2 heads of 64 + 64 over latents of 128 and 1,024 (the release's sliding layers' width,
+/// the attention's second pair of columns a thread), at base 5e4; both latents scaled after their norms, the shared key part normed before its rotary, a
+/// sigmoid gate a head; the first layer's feed-forward a dense MLP of 512, the others 8 experts of 128 by sigmoid scores and a choice bias, 2 a token,
+/// beside a shared one): the family's case, no release's, its tensors at the release's names and types.
+pub fn dots3_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/dots3_tiny_manifest.json"), out, 0x2026_1201_0000_0550, true, "dots3.note text model")
+}
+
 /// LongCat-Flash's small model (two layers 256 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; each layer two latent attentions
 /// of 2 heads (64 + 64, values of 64) over a query latent of 64 and a key-value latent of 128, scaled after their norms by 2 and sqrt(2) (the release's query
 /// factor, and a factor that is no power of two as its key-value one is), turning interleaved pairs at the release's base; two gated SiLU MLPs of 512;
@@ -3881,6 +3891,17 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 4 experts of 16 and its indexers 8 tokens: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "dots3",
+            family: "dots3.note (two sorts of latent attention, indexed or sliding with latents of 1,024, their latents scaled, the shared key part normed, a gate a head; sigmoid-routed experts beside a shared one)",
+            weights: Weights::Random(dots3_random),
+            engine: glm_dsa_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 and its indexers 48 tokens: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -7697,7 +7718,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
-        "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" => crate::dynamic::glm::load_plain(dir, o)?,
+        "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "dots3" => crate::dynamic::glm::load_plain(dir, o)?,
         "alice" => crate::dynamic::alice::load(dir, o)?,
         "hunyuan" => crate::dynamic::hunyuan::load(dir, o)?,
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
@@ -7803,6 +7824,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "mistral-released" => mistral_released_random(dir),
         "alice" => alice_random(dir),
         "axk2" => axk2_random(dir),
+        "dots3" => dots3_random(dir),
         "longcat" => longcat_random(dir),
         "beam" => beam_random(dir),
         "nanbeige" => nanbeige_random(dir),

@@ -34,6 +34,10 @@ pub enum Family {
     /// in the expert cache as released (FP8 experts each packed on its own: src/tiering.rs). A.X-K2 (`axk2`) is in this row: the same layers by its
     /// description, each norm before a part an RMS norm times a low-rank gate of its value, the queries and a gate a channel of the attention's output
     /// one product of the normed and the raw query latent, the indexer's rotary in halves, and the experts of the groups not kept at a rank of 0.
+    /// dots3.note (`dots3_note`) is in this row, its text model alone: the latent attention of two sorts, over the whole context through the indexer or
+    /// sliding over a window with latents of 1,024, each sort with its own rotary base, both latents scaled after their norms, the shared key part normed
+    /// before its rotary and each head's output gated by a value of its own; a dense first layer, then sigmoid-routed experts beside a shared one; bf16 as
+    /// released. Its vision and audio encoders and its draft layer are left by name.
     GlmDsa,
     /// Mistral Large (`mistral_large4_text`, the text model of `mistral_large4` or alone: the latent attention scaled by position with learned rotary
     /// frequencies and latents shared across layers, an indexer on the layer's input, softmax-routed experts beside a shared MLP; Mistral's consolidated
@@ -941,6 +945,15 @@ mod tests {
         let text = a.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "a").unwrap(), Family::GlmDsa);
         assert!(check(text, "skt/A.X-K2", "A.X-K2", "penguin").is_ok() && check(text, "skt/A.X-K2", "A.X-K2", "kestrel").is_err());
+        assert_eq!(crate::dynamic::split::family(text), Some("GLM-5.3"));
+        let d = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap();
+        assert!(crate::dynamic::split::loader(&d).is_ok());
+        // (dots3.note by its model type, in the same row: the latent attention of two sorts, indexed or sliding, which the same loader's lowering runs)
+        let h: Value = json::parse(&fixture("headers/dots3-note-prev.json")).unwrap();
+        let text = h.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "d").unwrap(), Family::GlmDsa);
+        assert!(check(text, "dots-studio/dots3-note-prev", "dots3-note-prev", "penguin").is_ok());
+        assert!(check(text, "dots-studio/dots3-note-prev", "dots3-note-prev", "kestrel").is_err());
         assert_eq!(crate::dynamic::split::family(text), Some("GLM-5.3"));
         let d = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap();
         assert!(crate::dynamic::split::loader(&d).is_ok());

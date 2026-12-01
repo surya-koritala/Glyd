@@ -578,6 +578,7 @@ fn roles(b: &Block) -> Vec<String> {
         "v_norm",
         "q_a_norm",
         "kv_a_norm",
+        "k_rope_norm",
         "sinks",
         "conv",
         "conv_bias",

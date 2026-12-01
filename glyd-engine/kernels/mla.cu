@@ -491,6 +491,8 @@ extern "C" __global__ void __launch_bounds__(256) idx_inside(float* scores, int 
 // `window` above 0, with sel null: the row's last `window` positions alone, the row's own the last of them (a sliding layer's: positions cnt[i] - window to cnt[i] - 1, from 0 while
 // the sequence is shorter), in order, cut into the same runs. `sinks` (fp32 [NH]; null: none): head h's sink is one more logit of its softmax, the value as it is beside the scaled
 // scores, and weighs nothing: with one split it joins the sum of the exponentials here (the largest score and the sums rescaled where the sink is the larger); with more, mla_merge adds it.
+// KR up to 1024: a thread's pair of columns j2, and where KR is past 512 (dots3.note's sliding layers' latents of 1,024) a second pair 512 on (k2), summed in a loop of its own after the
+// first's, the same tokens in the same order; at KR up to 512 the second pair is no column and that loop does not run, the first's arithmetic as it was.
 extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, const bf16* lat, int ls, const int* tab, long long ts, const int* sel, const int* cnt, float* olat, float* part, int Tmax, int NH, int KR,
                                                            int KS, float scale, int splits, int tile, const float* sinks, int window) {
     GM_DYN_FLOATS(sma)
@@ -506,8 +508,8 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, cons
     for (int j = tid; j < KS; j += blockDim.x) qh[j] = qa[((size_t)i * NH + h) * KS + j];
     // the block's tokens a tile at a time (the most the shared memory holds), the softmax's largest score, its sum and the weighted sum carried over and
     // rescaled where a tile's largest is larger: one tile, the arithmetic of a single pass
-    float m = -INFINITY, z = 0.f, a0 = 0.f, a1 = 0.f;
-    const int j2 = 2 * tid;
+    float m = -INFINITY, z = 0.f, a0 = 0.f, a1 = 0.f, b0 = 0.f, b1 = 0.f;
+    const int j2 = 2 * tid, k2 = j2 + 512;
     for (int c0 = 0; c0 < m_n; c0 += tile) {
         const int cn = min(tile, m_n - c0);
         for (int t = tid; t < cn; t += blockDim.x) idm[t] = (int)ml_place(tab, ids ? ids[c0 + t] : skip + t0 + c0 + t);
@@ -545,8 +547,10 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, cons
         z = z * r + block_sum(zt);
         a0 *= r;
         a1 *= r;
+        b0 *= r;
+        b1 *= r;
         m = mt;
-        // the weighted sum: a thread a pair of columns (KR <= 512), eight tokens' loads in flight
+        // the weighted sum: a thread a pair of columns (the first 512), eight tokens' loads in flight
         for (int tb = 0; tb < cn; tb += 8) {
             float2 v[8];
             float p[8];
@@ -562,6 +566,24 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, cons
                 a1 = fmaf(p[u], v[u].y, a1);
             }
         }
+        // (the second pair of columns, where KR is past 512: the same weights, eight tokens' loads in flight)
+        if (KR > 512) {
+            for (int tb = 0; tb < cn; tb += 8) {
+                float2 v[8];
+                float p[8];
+#pragma unroll
+                for (int u = 0; u < 8; u++) {
+                    const bool ok = tb + u < cn;
+                    p[u] = ok ? sc[tb + u] : 0.f;
+                    v[u] = k2 < KR ? bf2(*reinterpret_cast<const uint32_t*>(lat + (size_t)idm[ok ? tb + u : cn - 1] * ls + k2)) : make_float2(0.f, 0.f);
+                }
+#pragma unroll
+                for (int u = 0; u < 8; u++) {
+                    b0 = fmaf(p[u], v[u].x, b0);
+                    b1 = fmaf(p[u], v[u].y, b1);
+                }
+            }
+        }
         __syncthreads();
     }
     if (splits == 1) {
@@ -572,6 +594,8 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, cons
             z = z * r + expf(sk - ms);
             a0 *= r;
             a1 *= r;
+            b0 *= r;
+            b1 *= r;
         }
         const float inv = z > 0.f ? 1.f / z : 0.f;  // (no tokens at all: zeros, as the reference's)
         float* o = olat + ((size_t)i * NH + h) * KR;
@@ -579,11 +603,19 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn(const float* qa, cons
             o[j2] = a0 * inv;
             o[j2 + 1] = a1 * inv;
         }
+        if (k2 < KR) {
+            o[k2] = b0 * inv;
+            o[k2 + 1] = b1 * inv;
+        }
     } else {
         float* o = part + (((size_t)i * NH + h) * splits + sp) * (KR + 2);
         if (j2 < KR) {
             o[j2] = a0;
             o[j2 + 1] = a1;
+        }
+        if (k2 < KR) {
+            o[k2] = b0;
+            o[k2 + 1] = b1;
         }
         if (tid == 0) {
             o[KR] = m;

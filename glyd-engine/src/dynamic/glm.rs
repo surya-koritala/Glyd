@@ -230,6 +230,7 @@ pub(crate) fn latent(c: &ConfigGlm) -> MlaOp {
         parts: Default::default(),
         q_raw: false,
         q_gate: false,
+        k_rope_norm: None,
         indexer: Some(MlaIndexer {
             pick: IdxPick {
                 heads: ix.heads,

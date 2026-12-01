@@ -2257,6 +2257,75 @@ fn rows_of_a_tensor_are_each_read_once() {
     }
 }
 
+/// #550, dots3.note's text model: the released dots3-note-prev (its recorded header) describes as 46 layers of the latent attention, 13 over the whole
+/// context through GLM-5's indexer (128 heads over latents of 1,024 and 512, heads of 128 + 64, values of 128) and 33 sliding over 513 positions (64 heads
+/// over latents of 1,024 and 1,024, heads of 192 + 64), each sort with its own base (8e7, 5e4), both latents scaled after their norms, the shared key part
+/// normed before its rotary, a sigmoid gate a head; a dense first layer, then 256 experts of 1,536 by sigmoid scores and a choice bias, 8 a token, beside
+/// one shared expert. Every tensor of the text model is read at its shape, each once; the encoders and the draft layer are left by name.
+#[test]
+fn dots3_note_describes_its_two_sorts_of_latent_attention() {
+    use super::kinds::{Body, Ffn, GateFrom, Mixer, RouterScore};
+    let h = fixture("headers/dots3-note-prev.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    let types: Vec<&str> = cfg["layer_types"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.head.is_some()), (92, false, true));
+    let (mut indexed, mut sliding, mut experts) = (0, 0, 0);
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        match &b.body {
+            Body::Mixer(Mixer::Mla(m)) => {
+                let swa = types[i / 2] == "sliding_attention";
+                let want = if swa { (64, 1024, 192, None, 50_000.0) } else { (128, 512, 128, Some(2048), 80_000_000.0) };
+                let r = m.rope.as_ref().unwrap();
+                assert_eq!((m.heads, m.kv_lora, m.nope, m.indexer.as_ref().map(|x| x.top_k), r.theta), want, "block {i}");
+                assert_eq!((m.q_lora, m.rope_dim, m.v_dim, m.window, r.dim), (Some(1024), 64, 128, swa.then_some(513), 64), "block {i}");
+                assert_eq!(m.lora_scales, Some((5f32.sqrt(), (5120.0f64 / m.kv_lora as f64).sqrt() as f32)), "block {i}");
+                assert!(m.k_rope_norm.is_some() && m.gate.is_some_and(|g| g.from == GateFrom::Head), "block {i}");
+                assert_eq!(m.scale, ((m.nope + 64) as f32).powf(-0.5), "block {i}");
+                (indexed, sliding) = (indexed + !swa as usize, sliding + swa as usize);
+            }
+            Body::Ffn(Ffn::Moe(m)) => {
+                assert_eq!(
+                    (m.experts, m.router.top_k, m.router.score, m.router.bias, m.router.renorm, m.shared.is_some()),
+                    (256, 8, RouterScore::Sigmoid, true, true, true)
+                );
+                experts += 1;
+            }
+            Body::Ffn(Ffn::Mlp(_)) => assert_eq!(i, 1, "the first layer's MLP alone is dense"),
+            _ => panic!("block {i}"),
+        }
+    }
+    assert_eq!((indexed, sliding, experts), (13, 33, 45));
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let have = header_names(&h);
+    let read = d.names();
+    for r in table.rows.iter().filter(|r| read.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(d.unread.iter().any(|u| u == "model.layers.46.") && d.unread.iter().any(|u| u == "audio_encoder."));
+    // (what the class always does, said otherwise, is refused by name)
+    for (key, value) in [("attention_gate_type", serde_json::json!("elementwise")), ("apply_mla_qkv_lora_rescale", serde_json::json!(false))] {
+        let mut c = cfg.clone();
+        c[key] = value;
+        assert!(describe(&c).unwrap_err().msg.contains(key), "{key}");
+    }
+}
+
+/// Granite Switch (granite-switch-4.1-8b's config, its shape's keys) is refused by the part no layer kind holds: the control-token LoRA switch.
+#[test]
+fn granite_switch_is_refused_by_its_switch() {
+    let cfg = serde_json::json!({
+        "architectures": ["GraniteSwitchForCausalLM"], "model_type": "granite_switch", "hidden_size": 4096, "num_hidden_layers": 42,
+        "num_attention_heads": 32, "num_key_value_heads": 8, "num_adapters": 2, "adapter_token_ids": [100352, 100353], "control_token_gain": 15.0,
+        "lora_target_modules": ["o_proj", "qkv_proj", "shared_input_linear", "shared_output_linear"], "vocab_size": 100355,
+    });
+    let e = describe(&cfg).unwrap_err().msg;
+    assert_eq!(e, format!("granite_switch: {}", super::describe::GRANITE_SWITCH_NOT_DESCRIBED));
+    assert!(e.contains("control-token LoRA switch"), "{e}");
+}
+
 /// A small config of the dense Granite Swash layout with `keys` over the class's defaults.
 fn granite_tiny(keys: serde_json::Value) -> serde_json::Value {
     let mut c = serde_json::json!({

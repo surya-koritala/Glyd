@@ -8735,6 +8735,32 @@ mod tests {
         }
     }
 
+    /// dots3.note as released (dots3-note-prev, its recorded header: bf16, its choice biases fp32), by its text model: the files hold 576.9 GB, of which its
+    /// encoders and its draft layer (`model.layers.46.`, `model.mtp.`), 17.8 GB, are left by name, and its text model is 559.1 GB of bf16. Its keys and
+    /// values a token are its description's: 13 indexed layers' latents of 512 + 64 and their indexers' keys of 128 (with their gates' room), 33 sliding
+    /// layers' latents of 1,024 + 64. `fit` plans its penguin (the row's one level) on the dynamic route: on a machine of eight H100s its 46 layers cut
+    /// over the eight GPUs, every expert on them; one H100 or A100 of 80 GB and an RTX 4090 hold none of it: the experts the GPU does not hold take more of
+    /// the computer's memory than it has free (an H100's machine: 394.9 GiB, where 200 GiB is free).
+    #[test]
+    fn a_dots3_note_release_is_planned_from_its_header() {
+        let name = "dots3-note-prev";
+        let (text, table) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::GlmDsa);
+        let c = mc(&text);
+        let d = crate::runtime::describe::describe_config(&c).unwrap();
+        let left = |n: &str| ["vision_encoder.", "audio_encoder.", "model.layers.46.", "model.mtp."].iter().any(|p| n.starts_with(p));
+        let unread: u64 = table.rows.iter().filter(|r| left(&r.name)).map(|r| r.bytes).sum();
+        assert_eq!((table.total_bytes(), unread, text_bf16(&d)), (576_886_825_984, 17_783_343_872, 559_103_459_072));
+        let low = crate::dynamic::split::lowered_of(&c, 8192).unwrap();
+        let widths: Vec<usize> = low.rings.iter().map(|r| r.token_bytes() / 2).collect();
+        assert_eq!((low.layers.len(), widths.iter().filter(|&&w| w == 576).count(), widths.iter().filter(|&&w| w == 1088).count()), (46, 13, 33), "{widths:?}");
+        let plans = release_plans(name, &["8xh100", "h100", "a100-80g", "rtx4090"]);
+        assert_eq!(plans[0].1, Ok(("penguin", None, vec![7, 13, 19, 25, 31, 37, 43], (0..8).collect())), "{plans:?}");
+        for (m, p) in &plans[1..] {
+            assert!(p.as_ref().is_err_and(|w| w.contains("keeps the experts its GPUs do not hold in the computer's memory: they take")), "{m}: {p:?}");
+        }
+    }
+
     /// A model of the dynamic route whose files are here (GLM-5.3-Flash, from its real header): `fit` prints the plan `run` loads, with the layers cut over the
     /// GPUs of each machine as their room holds them (each stage's bytes and the route's work and reserve inside its GPU's free memory, every layer in exactly
     /// one stage), and refuses where `run` refuses, in its words.

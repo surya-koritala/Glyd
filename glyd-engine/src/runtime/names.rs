@@ -836,6 +836,8 @@ pub mod part {
         ("g", "self_attn.g_proj.weight"),
         ("o", "self_attn.o_proj.weight"),
     ];
+    /// dots3.note's latent attention's norm of its shared key part before its rotary (`k_rope_only_layernorm`).
+    pub const DOTS_K_ROPE_NORM: Roles = &[("k_rope_norm", "self_attn.k_rope_only_layernorm.weight")];
     /// The sparse attention's indexer (GLM-5.3), with the pooled keys' tensors of GLM-5.3-Flash's.
     pub const MLA_INDEXER: Roles = &[
         ("indexer_wq_b", "self_attn.indexer.wq_b.weight"),
