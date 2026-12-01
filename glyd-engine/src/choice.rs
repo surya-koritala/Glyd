@@ -60,6 +60,9 @@ pub struct Delta {
     /// Tool calls begun or continued (a streamed reply's: `ToolEv::Start` and `ToolEv::Args`).
     pub calls: Vec<ToolEv>,
     pub lps: Vec<Lp>,
+    /// The reply's tokens so far, where the delta was made (the end's: all of them, the end token counted): what a streamed chunk's usage says where a request asks
+    /// for it in every chunk (vLLM's `continuous_usage_stats`).
+    pub made: usize,
 }
 
 impl Delta {
@@ -96,6 +99,7 @@ impl Delta {
             }
         }
         self.lps.extend(d.lps);
+        self.made = self.made.max(d.made);
         Ok(())
     }
 }
@@ -254,7 +258,7 @@ impl Choice {
         self.tokens += 1;
         let piece = self.stream.push(tok, id)?;
         let shown = self.stops.feed(&piece);
-        let mut d = Delta { calls: std::mem::take(&mut self.opening), content: std::mem::take(&mut self.lead), ..Delta::default() };
+        let mut d = Delta { calls: std::mem::take(&mut self.opening), content: std::mem::take(&mut self.lead), made: self.tokens, ..Delta::default() };
         self.route(&shown, &mut d);
         if d.has_text() {
             d.lps = std::mem::take(&mut self.pending);
@@ -315,6 +319,7 @@ impl Choice {
         // the end-of-sequence token is not in the reply's text and is one of its tokens
         let tokens = self.tokens + (finish == Finish::Stop && !self.stops.hit) as usize;
         let stop = self.stops.matched.as_deref().map(|s| self.cfg.by_id.show(s, true));
+        d.made = tokens;
         Ok((d, Done { finish_reason, tokens, calls, content, stop }))
     }
 }

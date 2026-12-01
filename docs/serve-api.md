@@ -473,7 +473,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 
 - A field a request sets that `fields.refused` lists is refused, 400, in words. So are: `response_format` of a type other than
   text, json_object and json_schema, `echo` of a chat, `best_of` over `n`, `n` over 64, prompts times `n` over 64, `n` over 1 at temperature 0,
-  `stream_options` without `stream`, `continuous_usage_stats`, tools where the template has none.
+  `stream_options` without `stream`, tools where the template has none.
 - A reply can be held to a grammar, on every model the server runs: `response_format` (`json_object`, `json_schema`; the schema holds
   whether or not `strict` is set), vLLM's `structured_outputs` (`json`, `regex`, `choice`, `grammar`, `json_object`) and its
   `guided_json`, `guided_regex`, `guided_choice` and `guided_grammar` (a Lark grammar, or llguidance's grammar list as JSON, or GBNF where it is written
@@ -794,7 +794,9 @@ data: [DONE]
 - `finish_reason`: `stop` (the end token, a stop string or stop token, or a cancel: below), `length` (`max_tokens`, or the
   context full), `tool_calls`.
 - The usage event (`"choices":[]`) comes only with `stream_options.include_usage`. Then `data: [DONE]`, and the chunked
-  body ends.
+  body ends. With `continuous_usage_stats: true` beside it (vLLM's field), every chunk carries the usage so far in
+  place of `"usage": null`: `prompt_tokens`, the choice's `completion_tokens` up to that chunk (0 in the role's chunk) and `total_tokens`; without
+  `include_usage` it does nothing, as in vLLM.
 - While a request waits for its turn or its prompt is read for more than a second, the stream's headers go out and an SSE
   comment (`: waiting`) comes each second.
 - `stream_interval: N` (vLLM's field, 1 or more; chat and completions) sends a delta every N tokens instead of every token: the first token's at once, then

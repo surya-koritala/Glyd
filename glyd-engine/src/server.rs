@@ -1169,12 +1169,26 @@ struct Api {
     /// A streamed reply's deltas are sent every this many tokens (vLLM's `stream_interval`: the first token's at once, then each so many, and the end; `Held`); 1
     /// where the request does not say, or does not stream.
     stream_interval: usize,
+    /// Every chunk of a streamed reply carries the usage so far (vLLM's `stream_options.continuous_usage_stats`, with `include_usage`), and each choice's prompt's
+    /// tokens for it (set once the prompts are made).
+    continuous_usage: bool,
+    prompt_counts: Vec<usize>,
 }
 
 impl Api {
     /// How the request's choices hand their replies on (`drive`).
     fn pace(&self) -> Pace {
         Pace { whole: !self.stream, every: self.stream_interval }
+    }
+
+    /// What a streamed chunk of choice `i` says of the usage, its reply `made` tokens so far: nothing, null where the last chunk has the usage (`include_usage`),
+    /// or the usage so far where the request asks for it in every chunk (`continuous_usage_stats`, as vLLM sends it: the prompt's tokens and the choice's own).
+    fn chunk_usage(&self, i: usize, made: usize) -> String {
+        match (self.include_usage, self.continuous_usage) {
+            (true, true) => format!(",\"usage\":{}", wire::usage_with(self.prompt_counts.get(i).copied().unwrap_or(0), made, 0, None)),
+            (true, false) => ",\"usage\":null".to_string(),
+            _ => String::new(),
+        }
     }
 }
 
@@ -1408,9 +1422,6 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
     if options.is_some() && !stream {
         return Err("Stream options can only be defined when `stream=True`.".to_string());
     }
-    if options.and_then(|o| o.get("continuous_usage_stats")).and_then(Value::as_bool) == Some(true) {
-        return Err("stream_options.continuous_usage_stats is not supported by this server".to_string());
-    }
     let n = int_field(v, "n")?.unwrap_or(1);
     if n < 1 {
         return Err(format!("n must be at least 1, got {n}."));
@@ -1450,10 +1461,14 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
         Some(n) if n >= 1 => n as usize,
         Some(n) => return Err(format!("stream_interval must be at least 1, got {n}.")),
     };
+    let include_usage = options.and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     Ok(Api {
         stream_interval: if stream { stream_interval } else { 1 },
         stream,
-        include_usage: options.and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false),
+        include_usage,
+        // (vLLM's: with `include_usage` alone; without it the field does nothing)
+        continuous_usage: include_usage && options.and_then(|o| o.get("continuous_usage_stats")).and_then(Value::as_bool) == Some(true),
+        prompt_counts: Vec::new(),
         n: n as usize,
         logprobs: logprobs.filter(|_| !(chat && hide_reasoning)), // (as vLLM: a chat whose reasoning is hidden has no log-probabilities, which would spell it out token by token)
         as_ids: as_ids_of(v, TOKEN_IDS.load(Ordering::Relaxed)),
@@ -2184,6 +2199,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     if api.echo {
         api.echo_texts = (0..api.total).map(|i| prompts[i / api.n].text.clone()).collect();
     }
+    api.prompt_counts = (0..api.total).map(|i| prompts[i / api.n].ids.len()).collect();
     let prompt_tokens: usize = prompts.iter().map(|p| p.ids.len()).sum();
     let remote = Remote { tx: tx.clone(), window: sh.window };
     let ident = format!("{}-{}", if chat { "chatcmpl" } else { "cmpl" }, api.request_id.clone().unwrap_or_else(|| id.to_string()));
@@ -2334,7 +2350,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     }
                     if api.stream && !gone {
                         let (lp, text) = (&d.lps, delta_fields(&d));
-                        gone = !stream_chunk(s, &req.cors, &mut started, &head, chat, &api, tok, i, &text, lp, &mut offsets[i], None);
+                        gone = !stream_chunk(s, &req.cors, &mut started, &head, chat, &api, tok, i, &text, lp, &mut offsets[i], None, d.made);
                     }
                 }
                 Out::Done { i, last, done, thinking } => {
@@ -2346,7 +2362,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     if api.stream && !gone {
                         let text = delta_fields(&last);
                         gone =
-                            !stream_chunk(s, &req.cors, &mut started, &head, chat, &api, tok, i, &text, &last.lps, &mut offsets[i], Some(done.finish_reason));
+                            !stream_chunk(s, &req.cors, &mut started, &head, chat, &api, tok, i, &text, &last.lps, &mut offsets[i], Some(done.finish_reason), done.tokens);
                     }
                     if let Some(reasoning) = thinking {
                         acc[i].ended = Some((done, reasoning));
@@ -2645,9 +2661,10 @@ fn start_stream(s: &mut dyn Conn, head: &str, chat: bool, api: &Api, cors: &str)
     if s.write_all(h.as_bytes()).is_err() {
         return false;
     }
-    // (OpenAI's chunks carry `"usage": null` where the stream's last chunk has the usage: `stream_options.include_usage`)
-    let usage = if api.include_usage { ",\"usage\":null" } else { "" };
     for i in 0..api.total {
+        // (OpenAI's chunks carry `"usage": null` where the stream's last chunk has the usage: `stream_options.include_usage`; the usage so far with
+        // `continuous_usage_stats`, none of the reply's tokens yet)
+        let usage = api.chunk_usage(i, 0);
         let first = if chat {
             format!("{head},\"choices\":[{{\"index\":{i},\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"logprobs\":null,\"finish_reason\":null}}]{usage}}}")
         } else if let Some(t) = api.echo_texts.get(i) {
@@ -2679,6 +2696,7 @@ fn stream_chunk(
     lps: &[Lp],
     offset: &mut usize,
     finish: Option<&str>,
+    made: usize,
 ) -> bool {
     if !*started {
         *started = true;
@@ -2701,7 +2719,7 @@ fn stream_chunk(
         let text = fields.strip_prefix("\"content\":").unwrap_or("\"\"");
         format!("{{\"index\":{i},\"text\":{text},\"logprobs\":{logprobs},\"finish_reason\":{finish}}}")
     };
-    sse(s, &format!("{head},\"choices\":[{choice}]{}}}", if api.include_usage { ",\"usage\":null" } else { "" })).is_ok()
+    sse(s, &format!("{head},\"choices\":[{choice}]{}}}", api.chunk_usage(i, made))).is_ok()
 }
 
 /// How long a request's thread waits for its reply's next piece before it looks at its client.
@@ -4266,6 +4284,23 @@ pub(crate) mod tests {
         assert_eq!(texts(&ask(r#","stream_interval":3"#).1), vec![one[0].clone(), one[1..4].concat(), one[4..7].concat(), one[7..].concat()]);
         let (st, body) = ask(r#","stream_interval":0"#);
         assert!(st == 400 && body.contains("stream_interval must be at least 1, got 0."), "{body}");
+    }
+
+    /// vLLM's `stream_options.continuous_usage_stats` (with `include_usage`; refused before): every chunk says the usage so far, the role's chunk none of the
+    /// reply's tokens, each delta's the tokens up to it, then the last chunk's as before; without `include_usage` it does nothing.
+    #[test]
+    fn continuous_usage_stats_say_the_usage_in_every_chunk() {
+        let addr = serve_fake(Fake::new(64, 32), None, 2);
+        let ask = |options: &str| {
+            let q = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":4,"temperature":0,"stream":true,"stream_options":{options}}}"#);
+            events(&call(addr, "/v1/chat/completions", &q).1)
+        };
+        let ev = ask(r#"{"include_usage":true,"continuous_usage_stats":true}"#);
+        let usage = |k: &str| -> Vec<u64> { ev.iter().filter_map(|e| e.get("usage")?.get(k)?.as_u64()).collect() };
+        assert_eq!(usage("completion_tokens"), vec![0, 1, 2, 3, 4, 4, 4], "{ev:?}");
+        let prompt = usage("prompt_tokens");
+        assert!(prompt.len() == 7 && prompt.iter().all(|&p| p == prompt[0] && p > 0), "{prompt:?}");
+        assert!(ask(r#"{"continuous_usage_stats":true}"#).iter().all(|e| e.get("usage").is_none()));
     }
 
     /// Log-probabilities as vLLM gives them (`raw_logprobs`): of the model's own row, whatever the draw; a chat's list per token with the likeliest tokens, a plain completion's in the legacy form; the same streamed and not; the end-of-sequence
