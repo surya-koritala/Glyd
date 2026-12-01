@@ -1498,15 +1498,21 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
     Ok(Started { h: told(sh, salt, h), cfg, prompt_tokens: pr.ids.len(), api })
 }
 
-/// One completions request on `s`: chat (messages) or plain (a prompt); or, at /v1/glyd/tokenize, the count of its prompt's tokens alone (a chat's where it has messages), made as its reply's would be.
+/// One completions request on `s`: chat (messages) or plain (a prompt); or, at /v1/glyd/tokenize (`counts`), its prompt's tokens alone, counted and, where asked for, listed (a chat's where it has
+/// messages), made as its reply's would be.
 fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, chat: bool, id: u64) {
     let bad = |s: &mut dyn Conn, msg: &str| respond_with(s, 400, "application/json", &req.cors, error_body(msg, 400).as_bytes());
-    let v = match std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok()) {
+    let mut v = match std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok()) {
         Some(v) => v,
         None => return bad(s, "the body is not JSON"),
     };
-    let count = req.path.split('?').next() == Some("/v1/glyd/tokenize");
+    let path = req.path.split('?').next().unwrap_or("");
+    let count = counts(path);
+    let form = if count { token_form(&mut v) } else { TokenForm::default() };
     let chat = if count { v.get("messages").is_some() } else { chat };
+    if path == "/apply-template" && !chat {
+        return bad(s, "`messages` is needed: the conversation the chat template is to write");
+    }
     warn_unknown(&v, chat);
     let not_here = || sh.refused.iter().find(|(n, d)| asked(&v, n, d)).map(|(n, _)| format!("{n} is not supported by the engine this model runs on yet"));
     if let Some(why) = unsupported(&v).or_else(not_here).or_else(|| invalid(&v, chat, sh.vocab)) {
@@ -1535,8 +1541,13 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Err(e) => return bad(s, &e.to_string()),
     };
     if count {
-        let n: usize = prompts.iter().map(|p| p.ids.len()).sum();
-        return respond_with(s, 200, "application/json", &req.cors, format!("{{\"prompt_tokens\":{n},\"max_model_len\":{}}}", sh.window).as_bytes());
+        // (the count alone at /v1/glyd/tokenize unless the body asks for the ids: a client that reads that answer strictly, as Glyd-Compute's adapter does, reads it as before)
+        let body = if path == "/v1/glyd/tokenize" && !(form.ids || form.strs || form.pieces) {
+            format!("{{\"prompt_tokens\":{},\"max_model_len\":{}}}", prompts.iter().map(|p| p.ids.len()).sum::<usize>(), sh.window)
+        } else {
+            tokenized(sh, &prompts, chat, &form)
+        };
+        return respond_with(s, 200, "application/json", &req.cors, body.as_bytes());
     }
     if let Some(p) = prompts.iter().find(|p| p.ids.len() + 1 > sh.window) {
         return bad(
@@ -1584,7 +1595,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     // the whole of a reply, where it is not streamed: each choice's log-probabilities, and how it ended with its thinking and its text
     let mut acc: Vec<Whole> = (0..api.total).map(|_| Whole::default()).collect();
     let (kind, stream_kind) = if chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
-    let head = format!("{{\"id\":\"{ident}\",\"object\":\"{stream_kind}\",\"created\":{created},\"model\":{}", jstr(name));
+    let fp = fingerprint(sh);
+    let head = format!("{{\"id\":\"{ident}\",\"object\":\"{stream_kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}", jstr(name), jstr(fp));
     let (mut started, mut gone) = (false, false);
     let mut offsets = vec![0usize; api.total];
     let mut completion_tokens = 0usize;
@@ -1766,12 +1778,88 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         })
         .collect();
     let body = format!(
-        "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"choices\":[{}],\"usage\":{}}}",
+        "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{},\"choices\":[{}],\"usage\":{}}}",
         jstr(name),
+        jstr(fp),
         choices.join(","),
         wire::usage_with(prompt_tokens, completion_tokens, cached_tokens(&found))
     );
     respond_with(s, 200, "application/json", &req.cors, body.as_bytes());
+}
+
+/// What a request for a prompt's tokens asks of the answer besides the prompt: the ids (`return_tokens`), each token's own string beside them (vLLM's
+/// `return_token_strs`), or the ids with their strings as llama.cpp writes them (`with_pieces`).
+#[derive(Default)]
+struct TokenForm {
+    /// The ids are asked for (`return_tokens`): without it `/v1/glyd/tokenize` answers the count alone, as it did before it had ids to give.
+    ids: bool,
+    strs: bool,
+    pieces: bool,
+}
+
+/// The form of a tokens request read off its body and its own fields taken out, so that the rest is read as the request it stands for is. llama.cpp's body is a plain
+/// prompt under other names: `content` is the `prompt`, and `add_special` (off unless set, as there) is `add_special_tokens`.
+fn token_form(v: &mut Value) -> TokenForm {
+    let Value::Object(m) = v else { return TokenForm::default() };
+    let mut take = |k: &str| m.iter().position(|(n, _)| n == k).map(|i| m.remove(i).1);
+    let form = TokenForm {
+        ids: take("return_tokens").and_then(|x| x.as_bool()) == Some(true),
+        strs: take("return_token_strs").and_then(|x| x.as_bool()) == Some(true),
+        pieces: take("with_pieces").and_then(|x| x.as_bool()) == Some(true),
+    };
+    let (content, special) = (take("content"), take("add_special"));
+    take("parse_special");
+    if let (Some(text), false) = (content, m.iter().any(|(n, _)| n == "prompt" || n == "messages")) {
+        m.push(("prompt".to_string(), text));
+        if !m.iter().any(|(n, _)| n == "add_special_tokens") {
+            m.push(("add_special_tokens".to_string(), Value::Bool(special.and_then(|x| x.as_bool()) == Some(true))));
+        }
+    }
+    form
+}
+
+/// The answer to a request for a prompt's tokens: the count (`prompt_tokens`, and `count` as vLLM names it), the context, the ids the engine would run (`tokens`; of several
+/// prompts, a list each), each token's string where asked for (`token_strs`, else null), and, for a chat, the text its template made (`prompt`).
+fn tokenized(sh: &Shared, prompts: &[Prompt], chat: bool, form: &TokenForm) -> String {
+    let piece = |id: u32| jstr(&sh.tok.piece(id).unwrap_or_default());
+    let ids = |p: &Prompt| {
+        let l: Vec<String> = match form.pieces {
+            true => p.ids.iter().map(|&id| format!("{{\"id\":{id},\"piece\":{}}}", piece(id))).collect(),
+            false => p.ids.iter().map(u32::to_string).collect(),
+        };
+        format!("[{}]", l.join(","))
+    };
+    let strs = |p: &Prompt| format!("[{}]", p.ids.iter().map(|&id| piece(id)).collect::<Vec<_>>().join(","));
+    // (one prompt: its list; several, as a plain completion may have: a list of theirs)
+    let each = |f: &dyn Fn(&Prompt) -> String| match prompts {
+        [one] => f(one),
+        many => format!("[{}]", many.iter().map(f).collect::<Vec<_>>().join(",")),
+    };
+    let n: usize = prompts.iter().map(|p| p.ids.len()).sum();
+    let token_strs = if form.strs { each(&strs) } else { "null".to_string() };
+    let prompt = if chat { format!(",\"prompt\":{}", each(&|p| jstr(&p.text))) } else { String::new() };
+    format!("{{\"prompt_tokens\":{n},\"count\":{n},\"max_model_len\":{},\"tokens\":{},\"token_strs\":{token_strs}{prompt}}}", sh.window, each(&ids))
+}
+
+/// `POST /v1/glyd/detokenize` (and `/detokenize`): the text of `tokens`, a list of the vocabulary's ids, as the tokenizer writes them together, the special tokens with them
+/// unless `skip_special_tokens` is true. The text is in `prompt` (vLLM's name) and in `content` (llama.cpp's).
+fn detokenize(sh: &Shared, s: &mut dyn Conn, req: &Req) {
+    let bad = |s: &mut dyn Conn, msg: &str| respond_with(s, 400, "application/json", &req.cors, error_body(msg, 400).as_bytes());
+    let Some(v) = std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok()) else {
+        return bad(s, "the body is not JSON");
+    };
+    let Some(list) = v.get("tokens").and_then(Value::as_array) else {
+        return bad(s, "`tokens` must be a list of token ids");
+    };
+    let ids: Option<Vec<u32>> = list.iter().map(|x| x.as_u64().filter(|&t| (t as usize) < sh.vocab).map(|t| t as u32)).collect();
+    let Some(ids) = ids else {
+        return bad(s, &format!("`tokens` has one that is not a token of the vocabulary (size {})", sh.vocab));
+    };
+    let skip = v.get("skip_special_tokens").and_then(Value::as_bool) == Some(true);
+    match sh.tok.decode_with(&ids, skip) {
+        Ok(text) => respond_with(s, 200, "application/json", &req.cors, format!("{{\"prompt\":{0},\"content\":{0}}}", jstr(&text)).as_bytes()),
+        Err(e) => bad(s, &e.to_string()),
+    }
 }
 
 /// The fields a request may carry that this server reads (a value of some is refused, in words: `unsupported`, `invalid`), with NO_EFFECT's, NOT_DONE's and CONSTRAINED's the ones it knows: another is said once on the
@@ -2044,6 +2132,26 @@ impl Default for Times {
     }
 }
 
+/// The token endpoints under the names other servers' clients ask for (vLLM's and llama.cpp's `/tokenize` and `/detokenize`, llama.cpp's `/apply-template`), beside
+/// `/v1/glyd/tokenize` and `/v1/glyd/detokenize`.
+const TOKEN_PATHS: [&str; 3] = ["/tokenize", "/detokenize", "/apply-template"];
+
+/// Whether the key guards `path` where the server has one: everything under `/v1` and `/api/`, the metrics, and the paths outside `/v1` that say what a prompt is or
+/// what the model is (`/props`).
+fn guarded(path: &str) -> bool {
+    path.starts_with("/v1") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || TOKEN_PATHS.contains(&path)
+}
+
+/// Whether `path` asks for a prompt's tokens and runs nothing: the count, the ids and the rendered prompt (`tokenized`).
+fn counts(path: &str) -> bool {
+    matches!(path, "/v1/glyd/tokenize" | "/tokenize" | "/apply-template")
+}
+
+/// Whether `path` asks for the text of token ids (`detokenize`).
+fn decodes(path: &str) -> bool {
+    matches!(path, "/v1/glyd/detokenize" | "/detokenize")
+}
+
 /// The job sent to the engine's thread, and where it fails to go (the engine is not running) the connection given back, to say so.
 fn send_job(tx: &Sender<Job>, job: Job) -> std::result::Result<(), Box<dyn Conn>> {
     tx.send(job).map_err(|e| match e.0 {
@@ -2068,10 +2176,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     let path = req.path.split('?').next().unwrap_or("").to_string();
     let cors = req.cors.clone();
     // the API wants the key where there is one (the page and the health check do not; nor does an OPTIONS)
-    if (path.starts_with("/v1") || path.starts_with("/api/") || path == "/metrics")
-        && req.method != "OPTIONS"
-        && key.as_ref().is_some_and(|k| !key_matches(k, req.auth.as_deref()))
-    {
+    if guarded(&path) && req.method != "OPTIONS" && key.as_ref().is_some_and(|k| !key_matches(k, req.auth.as_deref())) {
         // (the Messages API's clients, the Anthropic SDKs and Claude Code, read Anthropic's error: it says `invalid x-api-key`, and the key is `x-api-key` or a bearer token)
         let body = if path.starts_with("/v1/messages") {
             anthropic::anthropic_body(401, "invalid x-api-key: the server's key is needed as `x-api-key: <key>` or `Authorization: Bearer <key>`")
@@ -2176,6 +2281,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             respond_with(&mut *s, 200, crate::ops::CONTENT_TYPE, &cors, text.as_bytes())
         }
         ("GET", "/stats") => respond_with(&mut *s, 200, "application/json", &cors, crate::sched::stats_json_of(&ctx.rt).as_bytes()),
+        // (the build's version, with no key, as /health is: what a script asks before it knows the key; vLLM's route)
+        ("GET" | "HEAD", "/version") => respond_with(&mut *s, 200, "application/json", &cors, version_json().as_bytes()),
         // (a development build's GLYD_PROF=1: the executor's GPU time by operation and its steps' host time (src/dynamic/prof.rs); ?reset=1 starts the figures again)
         ("GET", "/v1/glyd/prof") if crate::dynamic::prof::on() => {
             let reset = req.path.split_once('?').is_some_and(|(_, q)| q.split('&').any(|kv| kv == "reset=1"));
@@ -2201,7 +2308,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 format!("{{\"object\":\"list\",\"data\":[{}],\"has_more\":false,\"first_id\":{1},\"last_id\":{1}}}", model_json(name, window), jstr(name));
             respond_with(&mut *s, 200, "application/json", &cors, body.as_bytes());
         }
-        ("POST", p @ ("/v1/chat/completions" | "/v1/completions" | "/v1/glyd/tokenize")) => {
+        ("POST", p) if matches!(p, "/v1/chat/completions" | "/v1/completions") || counts(p) || decodes(p) => {
             let chat = p == "/v1/chat/completions";
             if let Err(mut s) = send_job(tx, Job::Http { s, req, chat, id }) {
                 respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
@@ -2236,9 +2343,17 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         (_, "/v1/messages" | "/v1/messages/count_tokens") => {
             respond_with(&mut *s, 405, "application/json", &cors, anthropic::anthropic_body(405, "method not allowed").as_bytes())
         }
-        (_, "/v1/chat/completions") | (_, "/v1/completions") | (_, "/v1/models") | (_, "/v1/responses") | (_, "/v1/glyd/tokenize") | (_, "/v1/glyd/info") => {
+        (_, "/v1/chat/completions") | (_, "/v1/completions") | (_, "/v1/models") | (_, "/v1/responses") | (_, "/v1/glyd/info") => {
             respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
         }
+        // (the server's properties as llama.cpp's clients ask for them: the template is the model's thread's to read)
+        ("GET", "/props") => {
+            if let Err(mut s) = send_job(tx, Job::Http { s, req, chat: false, id }) {
+                respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
+            }
+        }
+        (_, "/props") => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
+        (_, p) if counts(p) || decodes(p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
         _ => respond_with(&mut *s, 404, "application/json", &cors, error_body(&format!("Invalid URL ({} {path})", req.method), 404).as_bytes()),
     }
 }
@@ -2275,8 +2390,230 @@ pub struct Info {
     pub started: f64,
 }
 
-/// The version of what /v1/glyd/info, /v1/glyd/requests/ID and /v1/glyd/tokenize say (docs/serve-api.md).
+/// The version of what /v1/glyd/info, /v1/glyd/requests/ID, /v1/glyd/tokenize and /v1/glyd/detokenize say (docs/serve-api.md).
 pub const API: &str = "glyd-serve/1";
+
+/// The version of /v1/glyd/info's answer within `API` (`info_version`): raised when the answer gains fields, which breaks no client of the fields before. 2: the
+/// fingerprint, the chat template, the capabilities, the modalities, the defaults, the tool calls' reader and the forms of a reply (an answer without the key is 1).
+pub const INFO_VERSION: usize = 2;
+
+/// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, and vLLM's `structured_outputs` and `guided_*`.
+const REPLY_FORMS: [&str; 5] = ["json_object", "json_schema", "regex", "choice", "grammar"];
+
+/// How the model is served, for `/v1/glyd/info` (and `/props` and `/api/show`, which say the same in their shapes): made once and kept (the model's runtime context).
+pub(crate) fn properties(sh: &Shared) -> &[(&'static str, Value)] {
+    sh.rt.properties.get_or_init(|| properties_of(sh))
+}
+
+/// A number of the sampler as JSON, written as it is typed (`0.7`, not the double nearest it).
+fn float(x: f32) -> Value {
+    Value::Number(x.to_string())
+}
+
+/// Whether the template writes a system message: a conversation that begins with one renders, and its text is in the prompt.
+fn takes_system(c: &Chat) -> bool {
+    const MARK: &str = "glyd-system-role-probe";
+    let messages = [crate::chat::Message::new("system", MARK), crate::chat::Message::new("user", "hi")];
+    c.render(&messages, true, None).is_ok_and(|t| t.contains(MARK))
+}
+
+/// The reader of the model's tool calls by the markup its template writes (docs/serve-api.md, "Tool calls and thinking by family"): None where the template has no tools.
+fn call_reader(c: &Chat) -> Option<&'static str> {
+    if !c.mentions("tools") {
+        return None;
+    }
+    Some(if c.is_xtml() {
+        "xtml"
+    } else if c.is_gemma() {
+        "gemma"
+    } else {
+        match Format::of(c) {
+            Format::Hermes => "hermes",
+            Format::Xml => "xml",
+            Format::Dsml => "dsml",
+            Format::Glm => "glm",
+            Format::Atem => "atem",
+        }
+    })
+}
+
+/// `properties`' fields: `chat_template` (its text, whose it is, the special tokens it names, and whether it takes tools, thinking and a system message; null where
+/// the model has none), `capabilities` (the list `/api/show` gives), `modalities`, `defaults` (the sampling and the length of a request that sets none, and the
+/// thinking), `tool_calls` (the reader of the model's calls, and whether a forced call is held by a grammar or opened by the prompt alone) and `reply_forms`.
+fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
+    use tools::obj;
+    let caps = ollama::capabilities(sh);
+    let template = sh.chat.as_ref().map_or(Value::Null, |c| {
+        let token = |name: &str| c.tokens().iter().find(|(k, _)| *k == name).map_or(Value::Null, |(_, t)| Value::from(t.as_str()));
+        obj(vec![
+            ("text", Value::from(c.source())),
+            ("source", Value::from(c.origin())),
+            ("bos_token", token("bos_token")),
+            ("eos_token", token("eos_token")),
+            ("tools", Value::Bool(caps.contains(&"tools"))),
+            ("thinking", Value::Bool(caps.contains(&"thinking"))),
+            ("system_role", Value::Bool(takes_system(c))),
+        ])
+    });
+    let reader = sh.chat.as_ref().and_then(call_reader);
+    // (the formats the grammars know hold a forced call's arguments to the tool's schema; the others' calls are opened by the prompt: `constraint_of`)
+    let forced = reader.map(|r| if matches!(r, "xtml" | "gemma" | "atem") { "prompt" } else { "grammar" });
+    let d = &sh.defaults;
+    let image = crate::vision::PREP.get().is_some();
+    vec![
+        ("chat_template", template),
+        ("capabilities", names(caps.iter().copied())),
+        ("modalities", obj(vec![("input", names(["text"].into_iter().chain(image.then_some("image")))), ("output", names(["text"].into_iter()))])),
+        (
+            "defaults",
+            obj(vec![
+                ("temperature", float(d.temperature)),
+                ("top_p", float(d.top_p)),
+                ("top_k", Value::from(d.top_k as u64)),
+                ("min_p", float(d.min_p)),
+                ("repetition_penalty", float(d.repetition_penalty)),
+                ("presence_penalty", float(d.presence_penalty)),
+                ("frequency_penalty", float(d.frequency_penalty)),
+                // (a chat with no `max_tokens` may run to the context's end; a plain completion stops at 16)
+                ("max_tokens", Value::Null),
+                ("completions_max_tokens", Value::from(16u64)),
+                ("thinking", sh.thinking.map_or(Value::Null, Value::Bool)),
+            ]),
+        ),
+        ("tool_calls", obj(vec![("reader", reader.map_or(Value::Null, Value::from)), ("forced", forced.map_or(Value::Null, Value::from))])),
+        ("reply_forms", names(REPLY_FORMS.into_iter())),
+    ]
+}
+
+/// `GET /props`' answer, in the shape llama.cpp's clients read: the default generation settings (the context as `n_ctx`, the sampling under llama.cpp's names), the
+/// sequences at once (`total_slots`), the model's name, the modalities, the chat template's text with what it can do (`chat_template_caps`) and its special tokens, and
+/// the build.
+fn props_json(sh: &Shared) -> String {
+    use tools::obj;
+    let (d, caps) = (&sh.defaults, ollama::capabilities(sh));
+    let chat = sh.chat.as_ref();
+    let token = |name: &str| chat.and_then(|c| c.tokens().iter().find(|(k, _)| *k == name)).map_or("", |(_, t)| t.as_str());
+    let params = obj(vec![
+        ("n_predict", Value::Number("-1".to_string())),
+        ("temperature", float(d.temperature)),
+        ("top_k", Value::from(d.top_k as u64)),
+        ("top_p", float(d.top_p)),
+        ("min_p", float(d.min_p)),
+        ("repeat_penalty", float(d.repetition_penalty)),
+        ("presence_penalty", float(d.presence_penalty)),
+        ("frequency_penalty", float(d.frequency_penalty)),
+    ]);
+    let tools = caps.contains(&"tools");
+    json::to_compact(&obj(vec![
+        ("default_generation_settings", obj(vec![("n_ctx", Value::from(sh.window as u64)), ("params", params)])),
+        ("total_slots", Value::from(sh.rt.info.get().map_or(1, |i| i.concurrency) as u64)),
+        ("model_alias", Value::from(sh.name.as_str())),
+        ("model_path", Value::from(sh.name.as_str())),
+        ("modalities", obj(vec![("vision", Value::Bool(caps.contains(&"vision"))), ("audio", Value::Bool(false))])),
+        ("chat_template", Value::from(chat.map_or("", Chat::source))),
+        (
+            "chat_template_caps",
+            obj(vec![
+                ("supports_tools", Value::Bool(tools)),
+                ("supports_tool_calls", Value::Bool(tools)),
+                ("supports_system_role", Value::Bool(chat.is_some_and(takes_system))),
+                ("supports_string_content", Value::Bool(true)),
+                ("supports_typed_content", Value::Bool(true)),
+            ]),
+        ),
+        ("bos_token", Value::from(token("bos_token"))),
+        ("eos_token", Value::from(token("eos_token"))),
+        ("build_info", Value::from(format!("glyd {}", env!("CARGO_PKG_VERSION")).as_str())),
+    ]))
+}
+
+/// `GET /version`'s answer: the build's version (`version`, the key vLLM's route has), the commit it was built from where the build was given one, and the API's version.
+pub fn version_json() -> String {
+    let commit = option_env!("GLYD_SOURCE_COMMIT").filter(|c| !c.is_empty()).map_or("null".to_string(), jstr);
+    format!("{{\"version\":\"{}\",\"commit\":{commit},\"api\":\"{API}\"}}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The kernels the build carries: AMD's code objects, or NVIDIA's for a CUDA 12 driver or a newer one (build.rs).
+const KERNELS: &str = if cfg!(glyd_hip) {
+    "hip"
+} else if crate::machine::KERNELS12 {
+    "cuda12"
+} else {
+    "cuda"
+};
+
+/// What the server says of itself beyond its description, made and kept (`fingerprint`, `properties`): `serve` calls it once the description is set and before it
+/// listens, so that /v1/glyd/info is whole from its first answer; the engine's thread calls it too, for a server that did not.
+pub fn describe(sh: &Shared) {
+    fingerprint(sh);
+    properties(sh);
+}
+
+/// The `system_fingerprint` of the server's replies: the same for every reply of a server, the same again after a restart with the same build, model and settings, and
+/// another when one of them changes (`fingerprint_of`). Made at the first reply and kept (the model's runtime context).
+pub(crate) fn fingerprint(sh: &Shared) -> &str {
+    sh.rt.fingerprint.get_or_init(|| fingerprint_of(sh, sh.rt.info.get()))
+}
+
+/// `glyd-VERSION-HASH`, as vLLM writes its own (the version, then eight hexadecimal digits of a SHA-256): the hash is over the build (version, commit, whether a
+/// development build, the kernels' build), the model (its repository, revision, source, maker and files with their digests, as /v1/glyd/info has them; its name where the
+/// server has no description), the level, the precision (the keys' and values' format with it), the device and its driver, the context, the chat template's text and the
+/// special tokens it names, the default sampling, the default for thinking and GLYD_ENGINE_BATCH_PREFILL. Nothing of a run is in it: no time, port, name or tag the model was started under, or GPU ordinal.
+fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let mut put = |k: &str, v: &str| {
+        // (each part with its length: no two lists of parts read as the same bytes)
+        h.update(format!("{k}\0{}\0", v.len()));
+        h.update(v);
+    };
+    put("version", env!("CARGO_PKG_VERSION"));
+    put("commit", option_env!("GLYD_SOURCE_COMMIT").unwrap_or(""));
+    put("development", if cfg!(feature = "dev") { "1" } else { "0" });
+    put("kernels", KERNELS);
+    // (a description's parts without what names this run of it: the name typed, the level's tag as typed, the GPU's ordinal)
+    let without = |v: &Value, drop: &str| match v {
+        Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| k != drop).cloned().collect()),
+        other => other.clone(),
+    };
+    match info {
+        Some(i) => {
+            for (k, v) in &i.about {
+                let v = match *k {
+                    "model" => without(v, "id"),
+                    "level" => without(v, "requested"),
+                    "device" => without(v, "ordinal"),
+                    _ => v.clone(),
+                };
+                put(k, &json::to_compact(&v));
+            }
+        }
+        None => put("name", &sh.name),
+    }
+    put("context", &sh.window.to_string());
+    match &sh.chat {
+        Some(c) => {
+            put("template", c.source());
+            for (name, token) in c.tokens() {
+                put(name, token);
+            }
+        }
+        None => put("no template", ""),
+    }
+    let d = &sh.defaults;
+    put(
+        "sampling",
+        &format!(
+            "{} {} {} {} {} {} {} {}",
+            d.temperature, d.top_k, d.top_p, d.min_p, d.repetition_penalty, d.presence_penalty, d.frequency_penalty, d.min_tokens
+        ),
+    );
+    put("thinking", &format!("{:?}", sh.thinking));
+    // (prompts one a pass and decode steps a sequence each where it is 0: another reply in the last bits)
+    put("batch prefill", &std::env::var("GLYD_ENGINE_BATCH_PREFILL").unwrap_or_default());
+    let digest: [u8; 32] = h.finalize().into();
+    format!("glyd-{}-{:08x}", env!("CARGO_PKG_VERSION"), u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]))
+}
 
 fn names<'a>(l: impl Iterator<Item = &'a str>) -> Value {
     Value::Array(l.map(Value::from).collect())
@@ -2297,7 +2634,7 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
     let (running, cancelling) = track_counts(rt);
     let here: Vec<&str> = i.refused.iter().map(|(n, _)| *n).collect();
     let held = |f: fn(&crate::dev::Held) -> u64| i.held.as_ref().map_or(Value::Null, |h| Value::from(f(h)));
-    let mut o = vec![("object", Value::from("glyd.info")), ("api", Value::from(API))];
+    let mut o = vec![("object", Value::from("glyd.info")), ("api", Value::from(API)), ("info_version", num(INFO_VERSION))];
     o.push((
         "build",
         obj(vec![
@@ -2306,11 +2643,15 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("development", Value::Bool(cfg!(feature = "dev"))),
         ]),
     ));
+    // (the replies' `system_fingerprint`, once a request or the engine's thread has made it)
+    o.push(("system_fingerprint", rt.fingerprint.get().map_or(Value::Null, |f| Value::from(f.as_str()))));
     o.extend(i.about.iter().cloned());
     o.push((
         "limits",
         obj(vec![
             ("context_tokens", num(i.window)),
+            // (a reply's most: the context but the one token a prompt is at least)
+            ("max_output_tokens", num(i.window.saturating_sub(1))),
             ("concurrency", num(i.concurrency)),
             ("max_choices", num(MAX_CHOICES)),
             ("max_body_bytes", num(MAX_BODY)),
@@ -2328,6 +2669,8 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("refused", names(NOT_DONE.iter().map(|(n, _)| *n).chain(CONSTRAINED.iter().copied()).chain(here.iter().copied()))),
         ]),
     ));
+    // (how the model is served: its template, what it can do, its defaults; there once the engine's thread has begun)
+    o.extend(rt.properties.get().into_iter().flatten().cloned());
     o.push(("state", Value::from(if failed.is_some() { "failed" } else { "ready" })));
     o.push(("error", failed.map_or(Value::Null, |(t, e)| obj(vec![("at", secs(t)), ("message", Value::String(e))]))));
     o.push(("requests", obj(vec![("running", num(running)), ("cancelling", num(cancelling))])));
@@ -2485,7 +2828,11 @@ fn spawn_handler(s: Box<dyn Conn>, run: impl FnOnce(&mut dyn Conn) + Send + 'sta
 pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
     let (sh, tx) = (shared.clone(), tx.clone());
     match job {
-        Job::Http { s, req, chat, id } => spawn_handler(s, move |s| handle_completion(&sh, &tx, s, &req, chat, id)),
+        Job::Http { s, req, chat, id } => spawn_handler(s, move |s| match req.path.split('?').next() {
+            Some(p) if decodes(p) => detokenize(&sh, s, &req),
+            Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
+            _ => handle_completion(&sh, &tx, s, &req, chat, id),
+        }),
         Job::Messages { s, req, count, id } => spawn_handler(s, move |s| anthropic::handle(&sh, &tx, s, &req, count, id)),
         Job::Api { s, req, kind, id } => spawn_handler(s, move |s| match kind {
             Endpoint::Responses => responses::handle(&sh, &tx, s, &req, id),
@@ -2510,6 +2857,7 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
     // (the scheduler's figures and its sequences' counts go where the server's own do: the model's runtime context)
     let rt = shared.rt.clone();
     sched.set_context(rt.clone());
+    describe(&shared);
     // A thread of its own takes the jobs off the queue as they come: the requests' threads (which parse, tokenize and apply the chat template) start at once, and not at the end of the prompt pass or decode
     // step the scheduler is in (20 ms of every first token with eight requests at once), and the sequences they make are passed on; the scheduler takes them in at its next round.
     let (wtx, wrx) = std::sync::mpsc::channel::<Job>();
@@ -2992,6 +3340,7 @@ pub(crate) mod tests {
             refused,
             rt: rt.clone(),
         });
+        describe(&shared);
         let (tx, rx) = std::sync::mpsc::channel();
         let life = crate::ops::Life::global();
         let addr =
@@ -5888,6 +6237,505 @@ pub(crate) mod tests {
         }
         let (st, body) = chat(&format!(",\"max_tokens\":{}", window - used));
         assert_eq!(st, 200, "{body}");
+    }
+
+    /// A server on the made-up step `step` with the tokenizer `tok` and the chat template `chat`, as the model of the context `rt`: what a client sees of a model whose
+    /// tokens are real ones.
+    pub(crate) fn serve_step<B: ModelStep + Send + 'static>(
+        step: B,
+        users: usize,
+        tok: Tok,
+        chat: Option<Chat>,
+        key: Option<&str>,
+        rt: Arc<crate::runtime::context::Context>,
+    ) -> std::net::SocketAddr {
+        let window = step.window();
+        let shared = Arc::new(Shared {
+            vocab: tok.vocab_size().max(2048),
+            tok,
+            chat,
+            name: "fake".to_string(),
+            defaults: Params { temperature: 1.0, ..Params::default() },
+            window,
+            thinking: None,
+            refused: &[],
+            rt: rt.clone(),
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let life = crate::ops::Life::global();
+        let addr = listen_in("127.0.0.1:0", "fake", window, key.map(str::to_string), false, tx.clone(), Arc::new(AtomicBool::new(false)), life, rt).unwrap();
+        std::thread::spawn(move || work_with(&mut Sched::new(step, users), shared, &rx, &tx));
+        addr
+    }
+
+    fn u32s(v: &Value) -> Vec<u32> {
+        v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect()
+    }
+
+    /// #561: /v1/glyd/tokenize with `return_tokens` (and /tokenize always) lists a prompt's ids beside its count, each token's string where asked for (vLLM's `return_token_strs`, llama.cpp's
+    /// `with_pieces`), and a chat's rendered prompt; llama.cpp's `content` is a plain prompt; several prompts are a list each; /apply-template is a chat's alone.
+    /// /v1/glyd/detokenize (and /detokenize) gives ids back as text and refuses what is not a list of the vocabulary's ids. All of them are behind the key, take POST
+    /// alone, and answer errors in OpenAI's shape.
+    #[test]
+    fn a_prompts_tokens_are_listed_and_ids_are_read_back() {
+        let words = ["user", "assistant", ":", "hello", "there", "<|end|>"];
+        let addr = serve_step(Fake::new(64, 32), 2, crate::tok::tests::toy(&words), None, Some("k"), crate::runtime::context::Context::new());
+        let post = |path: &str, body: &str| {
+            let h = [("Host", "x"), ("Authorization", "Bearer k"), ("Content-Type", "application/json"), ("Content-Length", &body.len().to_string())];
+            let mut c = TcpStream::connect(addr).unwrap();
+            let head: String = h.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+            c.write_all(format!("POST {path} HTTP/1.1\r\n{head}Connection: close\r\n\r\n{body}").as_bytes()).unwrap();
+            let mut raw = String::new();
+            c.read_to_string(&mut raw).unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            (head.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap(), json::parse(body).unwrap_or(Value::Null))
+        };
+        let chat = |extra: &str| format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"hello there\"}}]{extra}}}");
+        // the count alone where the ids are not asked for: the answer a client of the count reads, key for key
+        let (st, d) = post("/v1/glyd/tokenize", &chat(""));
+        assert_eq!((st, json::to_compact(&d)), (200, format!("{{\"prompt_tokens\":6,\"max_model_len\":{}}}", 64 * crate::kv::PAGE)));
+        for (path, extra) in [("/v1/glyd/tokenize", ",\"return_tokens\":true"), ("/tokenize", ""), ("/apply-template", "")] {
+            let (st, d) = post(path, &chat(extra));
+            assert_eq!(st, 200, "{path}: {d:?}");
+            // (no template: lines of `role: text`, the assistant's opened)
+            assert_eq!(at(&d, &["prompt"]).as_str(), Some("user: hello there\nassistant:"), "{path}");
+            assert_eq!(u32s(at(&d, &["tokens"])), [1, 3, 4, 5, 2, 3], "{path}");
+            assert_eq!(
+                (f64_of(at(&d, &["prompt_tokens"])), f64_of(at(&d, &["count"])), f64_of(at(&d, &["max_model_len"]))),
+                (6.0, 6.0, (64 * crate::kv::PAGE) as f64)
+            );
+            assert_eq!(at(&d, &["token_strs"]), &Value::Null);
+        }
+        // each token's own string, as vLLM gives them and as llama.cpp does
+        let (_, d) = post("/tokenize", r#"{"prompt":"hello there <|end|>","return_token_strs":true}"#);
+        let strs: Vec<&str> = at(&d, &["token_strs"]).as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!((u32s(at(&d, &["tokens"])), strs, d.get("prompt")), (vec![4, 5, 6], vec!["hello", "there", "<|end|>"], None));
+        let (_, d) = post("/tokenize", r#"{"content":"hello there","with_pieces":true}"#);
+        assert_eq!((f64_of(at(&d, &["tokens", "1", "id"])), at(&d, &["tokens", "1", "piece"]).as_str(), f64_of(at(&d, &["count"]))), (5.0, Some("there"), 2.0));
+        // several prompts: a list each, the count all of them
+        let (_, d) = post("/v1/glyd/tokenize", r#"{"prompt":["hello there","user"],"return_token_strs":true}"#);
+        assert_eq!(f64_of(at(&d, &["count"])), 3.0);
+        assert_eq!((u32s(at(&d, &["tokens", "0"])), u32s(at(&d, &["tokens", "1"])), f64_of(at(&d, &["prompt_tokens"]))), (vec![4, 5], vec![1], 3.0));
+        assert_eq!(at(&d, &["token_strs", "1", "0"]).as_str(), Some("user"));
+        let (st, d) = post("/apply-template", r#"{"prompt":"hello"}"#);
+        assert!(st == 400 && at(&d, &["error", "type"]).as_str() == Some("invalid_request_error"), "{d:?}");
+        // ids back to text, under vLLM's name and llama.cpp's
+        for path in ["/v1/glyd/detokenize", "/detokenize"] {
+            let (st, d) = post(path, r#"{"tokens":[4,5,6]}"#);
+            assert_eq!(
+                (st, at(&d, &["prompt"]).as_str(), at(&d, &["content"]).as_str()),
+                (200, Some("hellothere<|end|>"), Some("hellothere<|end|>")),
+                "{path}"
+            );
+            let (_, d) = post(path, r#"{"tokens":[4,5,6],"skip_special_tokens":true}"#);
+            assert_eq!(at(&d, &["prompt"]).as_str(), Some("hellothere"));
+            assert_eq!(post(path, r#"{"tokens":[]}"#).1.get("prompt").and_then(Value::as_str), Some(""));
+            for (bad, why) in [
+                ("nope", "not JSON"),
+                (r#"{"prompt":"hello"}"#, "`tokens` must be a list"),
+                (r#"{"tokens":[4,"x"]}"#, "not a token of the vocabulary"),
+                (r#"{"tokens":[4,-1]}"#, "not a token of the vocabulary"),
+                (r#"{"tokens":[4,2048]}"#, "not a token of the vocabulary (size 2048)"),
+            ] {
+                let (st, d) = post(path, bad);
+                let e = at(&d, &["error"]);
+                assert!(
+                    st == 400 && at(e, &["message"]).as_str().unwrap().contains(why) && at(e, &["type"]).as_str() == Some("invalid_request_error"),
+                    "{bad}: {d:?}"
+                );
+            }
+        }
+        // behind the key, as /v1 is; POST alone
+        for path in ["/v1/glyd/tokenize", "/tokenize", "/apply-template", "/v1/glyd/detokenize", "/detokenize"] {
+            let (st, head, body) = ask(addr, "POST", path, &[("Host", "x"), ("Content-Length", "0")]);
+            assert!(st == 401 && head.contains("www-authenticate: bearer") && body.contains("invalid_api_key"), "{path}: {st} {body}");
+            assert_eq!(ask(addr, "GET", path, &[("Host", "x"), ("Authorization", "Bearer k")]).0, 405, "{path}");
+        }
+    }
+
+    /// The directory of a servable random model's tokenizer (one token a character, the chat markers one each) with `template` as its chat template.
+    #[cfg(feature = "dev")]
+    fn serving_dir(tag: &str, template: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("glyd-tokens-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::logits::write_serving_files(&dir, template).unwrap();
+        dir
+    }
+
+    /// #561: on a tokenizer whose tokens are real ones (a character each, the chat markers one each), the text of a prompt's ids is the prompt, on a fixed set of
+    /// texts: plain ones, ones with the markers in them, a chat's rendered prompt.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn detokenize_of_tokenize_is_the_text() {
+        let dir = serving_dir("round", &qwen3_template());
+        let (tok, chat) = (Tok::load(&dir).unwrap(), Chat::load(&dir).unwrap());
+        let addr = serve_step(Fake::new(64, 32), 2, tok, chat, None, crate::runtime::context::Context::new());
+        let back = |tokens: &Value| {
+            let (st, body) = call(addr, "/v1/glyd/detokenize", &format!("{{\"tokens\":{}}}", json::to_compact(tokens)));
+            assert_eq!(st, 200, "{body}");
+            at(&json::parse(&body).unwrap(), &["prompt"]).as_str().unwrap().to_string()
+        };
+        for text in [
+            "Hello, world!",
+            "  two  spaces\tand a tab\nand a line  ",
+            "{\"a\": [1, 2.5, true], \"b\": null}",
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            "fn main() { println!(\"{}\", 1 + 2); } // ~`^|\\",
+        ] {
+            let (st, body) = call(addr, "/v1/glyd/tokenize", &format!("{{\"prompt\":{},\"add_special_tokens\":false,\"return_tokens\":true}}", jstr(text)));
+            assert_eq!(st, 200, "{body}");
+            let d = json::parse(&body).unwrap();
+            assert!(!u32s(at(&d, &["tokens"])).contains(&0), "{text}: a character the tokenizer does not know");
+            assert_eq!(back(at(&d, &["tokens"])), text);
+        }
+        let (_, body) = call(addr, "/tokenize", r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Name a color."}]}"#);
+        let d = json::parse(&body).unwrap();
+        let prompt = at(&d, &["prompt"]).as_str().unwrap();
+        assert!(prompt.starts_with("<|im_start|>system\nBe brief.<|im_end|>") && prompt.ends_with("<|im_start|>assistant\n"), "{prompt}");
+        assert_eq!(back(at(&d, &["tokens"])), prompt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #561: the ids /v1/glyd/tokenize returns are the ids the engine runs for the same chat request, for each family's own chat template, with tools: the request's
+    /// usage counts as many, the cache's events (`GET /v1/glyd/kv/events`) hold the prompt's full blocks with those tokens, and the blocks' names computed from the
+    /// returned ids (`kv::block_names` from the scope's root) are the names the events give. A `cache_salt` changes the names and not the ids.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_ids_of_a_tokenize_are_the_ids_the_engine_runs() {
+        use crate::sched::tests::SlotFake;
+        let families: Vec<(&str, String)> = vec![
+            ("qwen3", qwen3_template()),
+            ("qwen35", qwen35_template().to_string()),
+            ("qwen38", include_str!("../tests/fixtures/chat_qwen38_tools.jinja").to_string()),
+            ("nemotron3", include_str!("../tests/fixtures/chat_nemotron3_tools.jinja").to_string()),
+            ("glm53", include_str!("../tests/fixtures/chat_glm53_tools.jinja").to_string()),
+            ("deepseek-v4", crate::chat::DSV4_CHAT.to_string()),
+            ("gemma4", gemma_template().to_string()),
+            ("muse", muse_template().to_string()),
+        ];
+        for (name, template) in families {
+            let dir = serving_dir(name, &template);
+            let (tok, chat) = (Tok::load(&dir).unwrap(), Chat::load(&dir).unwrap());
+            let rt = crate::runtime::context::Context::with_kv_events();
+            let mut f = SlotFake::new(2, 16384, 256);
+            f.keeps = true;
+            let addr = serve_step(f, 2, tok, chat, None, rt.clone());
+            for salt in ["", ",\"cache_salt\":\"tenant-7\""] {
+                let body = chat_body(&format!(",\"temperature\":0{salt}")).replace("\"max_tokens\":200", "\"max_tokens\":2");
+                let (st, t) = call(addr, "/v1/glyd/tokenize", &body.replacen('{', "{\"return_tokens\":true,", 1));
+                assert_eq!(st, 200, "{name}: {t}");
+                let t = json::parse(&t).unwrap();
+                let ids = u32s(at(&t, &["tokens"]));
+                assert!(ids.len() > 4 * crate::kv::PAGE && at(&t, &["prompt"]).as_str().unwrap().contains("get_weather"), "{name}: {t:?}");
+                let before = rt.kv_events.as_ref().unwrap().since(0, Duration::ZERO).2;
+                let (st, reply) = call(addr, "/v1/chat/completions", &body);
+                assert_eq!(st, 200, "{name}: {reply}");
+                assert_eq!(f64_of(at(&json::parse(&reply).unwrap(), &["usage", "prompt_tokens"])) as usize, ids.len(), "{name}");
+                // the events as a router reads them, over HTTP
+                let full = ids.len() / crate::kv::PAGE;
+                let (mut names, mut tokens): (Vec<String>, Vec<u32>) = (Vec::new(), Vec::new());
+                for _ in 0..100 {
+                    let ev = json::parse(&ask(addr, "GET", &format!("/v1/glyd/kv/events?after={before}"), &[("Host", "x")]).2).unwrap();
+                    (names, tokens) = (Vec::new(), Vec::new());
+                    for b in at(&ev, &["batches"]).as_array().unwrap() {
+                        for e in at(b, &["events"]).as_array().unwrap().iter().filter(|e| at(e, &["type"]).as_str() == Some("stored")) {
+                            names.extend(at(e, &["blocks"]).as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()));
+                            tokens.extend(u32s(at(e, &["tokens"])));
+                        }
+                    }
+                    if names.len() >= full {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(names.len() >= full, "{name}: {} blocks stored of the prompt's {full}", names.len());
+                assert_eq!(&tokens[..full * crate::kv::PAGE], &ids[..full * crate::kv::PAGE], "{name}: the tokens the engine ran");
+                let want: Vec<String> =
+                    crate::kv::block_names(crate::kv::block_root(salt_of(&json::parse(&body).unwrap())), &ids).iter().map(|k| format!("{k:032x}")).collect();
+                assert_eq!((want.len(), &names[..full]), (full, &want[..]), "{name}: the blocks' names");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A made-up server's `Shared` over the words `user` and `hi`, with `template` and the default `temperature`, and a description that says `level`.
+    fn described(template: Option<&str>, temperature: f32, window: usize, level: &str) -> (Shared, Info) {
+        let sh = Shared {
+            tok: crate::tok::tests::toy(&["user", "hi"]),
+            chat: template.map(|t| Chat::from_template(t).unwrap()),
+            name: "fake".to_string(),
+            defaults: Params { temperature, ..Params::default() },
+            window,
+            vocab: 2048,
+            thinking: None,
+            refused: &[],
+            rt: crate::runtime::context::Context::new(),
+        };
+        let about = vec![
+            ("model", tools::obj(vec![("id", Value::from("org/m:linnet")), ("revision", Value::from("073a2132"))])),
+            ("level", tools::obj(vec![("requested", Value::from(level)), ("effective", Value::from(level)), ("lossless", Value::Bool(level == "penguin"))])),
+            ("device", tools::obj(vec![("ordinal", Value::from(0u64)), ("name", Value::from("a GPU"))])),
+        ];
+        (sh, Info { about, gpu: None, held: None, concurrency: 2, window, refused: &[], started: 0.0 })
+    }
+
+    /// #575: the fingerprint is `glyd-VERSION-` and eight hexadecimal digits; the same for a server started again with the same build, model and settings (whatever
+    /// name it is started under and whichever GPU it is given); another when the level, the model's revision, the chat template, a sampling default, the thinking
+    /// default or the context changes.
+    #[test]
+    fn the_fingerprint_is_the_builds_the_models_and_the_settings() {
+        const T: &str = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}";
+        let of = |template: Option<&str>, temperature: f32, window: usize, level: &str| {
+            let (sh, info) = described(template, temperature, window, level);
+            fingerprint_of(&sh, Some(&info))
+        };
+        let base = of(Some(T), 1.0, 4096, "linnet");
+        let (head, hash) = base.rsplit_once('-').unwrap();
+        assert_eq!(head, format!("glyd-{}", env!("CARGO_PKG_VERSION")));
+        assert!(hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "{base}");
+        assert_eq!(of(Some(T), 1.0, 4096, "linnet"), base, "a restart with the same build and settings");
+        for (what, other) in [
+            ("the level", of(Some(T), 1.0, 4096, "kestrel")),
+            ("the template", of(Some(&T.replace(": ", " says ")), 1.0, 4096, "linnet")),
+            ("no template", of(None, 1.0, 4096, "linnet")),
+            ("a sampling default", of(Some(T), 0.7, 4096, "linnet")),
+            ("the context", of(Some(T), 1.0, 8192, "linnet")),
+        ] {
+            assert_ne!(other, base, "{what}");
+        }
+        let (sh, mut info) = described(Some(T), 1.0, 4096, "linnet");
+        info.about[2] = ("device", tools::obj(vec![("ordinal", Value::from(0u64)), ("name", Value::from("another GPU"))]));
+        assert_ne!(fingerprint_of(&sh, Some(&info)), base, "the device");
+        let (mut sh, mut info) = described(Some(T), 1.0, 4096, "linnet");
+        sh.thinking = Some(false);
+        assert_ne!(fingerprint_of(&sh, Some(&info)), base, "the thinking default");
+        sh.thinking = None;
+        sh.defaults.top_p = 0.9;
+        assert_ne!(fingerprint_of(&sh, Some(&info)), base, "top_p");
+        sh.defaults.top_p = 1.0;
+        // what names a run and not what serves: the name typed, the level's tag as typed, the GPU's ordinal
+        sh.name = "another name".to_string();
+        info.about[0] = ("model", tools::obj(vec![("id", Value::from("/a/path")), ("revision", Value::from("073a2132"))]));
+        info.about[1] = ("level", tools::obj(vec![("requested", Value::Null), ("effective", Value::from("linnet")), ("lossless", Value::Bool(false))]));
+        info.about[2] = ("device", tools::obj(vec![("ordinal", Value::from(3u64)), ("name", Value::from("a GPU"))]));
+        assert_eq!(fingerprint_of(&sh, Some(&info)), base);
+        info.about[0] = ("model", tools::obj(vec![("id", Value::from("/a/path")), ("revision", Value::from("c2022362"))]));
+        assert_ne!(fingerprint_of(&sh, Some(&info)), base, "the model's revision");
+        // a server with no description: its name stands for the model
+        assert_ne!(fingerprint_of(&sh, None), fingerprint_of(&Shared { name: "fake".to_string(), ..sh }, None));
+    }
+
+    /// #575: every chat, completion and Responses reply carries the server's `system_fingerprint`, whole and in each chunk of a stream (the usage chunk too), the
+    /// same one, which /v1/glyd/info says as well; and `GET /version` answers the build's version with no key.
+    #[test]
+    fn every_reply_carries_the_fingerprint_and_the_version_is_open() {
+        let rt = crate::runtime::context::Context::new();
+        let (_, info) = described(None, 1.0, 64 * crate::kv::PAGE, "linnet");
+        assert!(rt.info.set(info).is_ok());
+        let addr = serve_fake_in(Fake::new(64, 32), None, 2, false, Some("k"), &[], rt.clone());
+        let post = |path: &str, body: &str| -> String {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut raw = String::new();
+            c.read_to_string(&mut raw).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 200"), "{path}: {raw}");
+            raw
+        };
+        let whole = |path: &str, body: &str| json::parse(post(path, body).split_once("\r\n\r\n").unwrap().1).unwrap();
+        // (a stream's events: each `data:` line that is JSON)
+        let stream = |path: &str, body: &str| -> Vec<Value> {
+            post(path, body).lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]").map(|d| json::parse(d).unwrap()).collect()
+        };
+        let info = whole_get(addr, "/v1/glyd/info");
+        let fp = at(&info, &["system_fingerprint"]).as_str().unwrap().to_string();
+        assert!(fp.starts_with(&format!("glyd-{}-", env!("CARGO_PKG_VERSION"))) && Some(fp.as_str()) == rt.fingerprint.get().map(String::as_str), "{fp}");
+        let chat = |extra: &str| format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"hello there\"}}],\"max_tokens\":3,\"temperature\":0{extra}}}");
+        let plain = |extra: &str| format!("{{\"prompt\":\"hello there\",\"max_tokens\":3,\"temperature\":0{extra}}}");
+        assert_eq!(at(&whole("/v1/chat/completions", &chat("")), &["system_fingerprint"]).as_str(), Some(fp.as_str()));
+        assert_eq!(at(&whole("/v1/completions", &plain("")), &["system_fingerprint"]).as_str(), Some(fp.as_str()));
+        let streamed = ",\"stream\":true,\"stream_options\":{\"include_usage\":true}";
+        for (path, body) in [("/v1/chat/completions", chat(streamed)), ("/v1/completions", plain(streamed))] {
+            let events = stream(path, &body);
+            assert!(events.len() >= 3 && events.last().unwrap().get("usage").is_some_and(|u| *u != Value::Null), "{path}: {events:?}");
+            for e in &events {
+                assert_eq!(at(e, &["system_fingerprint"]).as_str(), Some(fp.as_str()), "{path}: {e:?}");
+            }
+        }
+        let responses = |extra: &str| format!("{{\"input\":\"hello there\",\"max_output_tokens\":3,\"temperature\":0{extra}}}");
+        assert_eq!(at(&whole("/v1/responses", &responses("")), &["system_fingerprint"]).as_str(), Some(fp.as_str()));
+        let events = stream("/v1/responses", &responses(",\"stream\":true"));
+        let carried: Vec<&Value> = events.iter().filter_map(|e| e.get("response")).collect();
+        assert!(carried.len() >= 3, "created, in progress and the end: {events:?}");
+        for r in carried {
+            assert_eq!(at(r, &["system_fingerprint"]).as_str(), Some(fp.as_str()), "{r:?}");
+        }
+        // the version: open, as /health is; the build's
+        let (st, _, body) = ask(addr, "GET", "/version", &[("Host", "x")]);
+        let v = json::parse(&body).unwrap();
+        assert_eq!((st, at(&v, &["version"]).as_str(), at(&v, &["api"]).as_str()), (200, Some(env!("CARGO_PKG_VERSION")), Some(API)));
+        assert!(v.get("commit").is_some());
+    }
+
+    /// A GET with the test server's key `k`, its body as JSON.
+    fn whole_get(addr: std::net::SocketAddr, path: &str) -> Value {
+        let (st, _, body) = ask(addr, "GET", path, &[("Host", "x"), ("Authorization", "Bearer k")]);
+        assert_eq!(st, 200, "{path}: {body}");
+        json::parse(&body).unwrap()
+    }
+
+    /// A made-up server with the chat template `template` and the key `k`, described (so that /v1/glyd/info answers).
+    fn serve_described(template: Option<&str>) -> std::net::SocketAddr {
+        let rt = crate::runtime::context::Context::new();
+        let (_, info) = described(None, 1.0, 64 * crate::kv::PAGE, "linnet");
+        assert!(rt.info.set(info).is_ok());
+        serve_fake_in(Fake::new(64, 32), template, 2, false, Some("k"), &[], rt)
+    }
+
+    fn strs(v: &Value) -> Vec<&str> {
+        v.as_array().unwrap().iter().filter_map(Value::as_str).collect()
+    }
+
+    fn post_k(addr: std::net::SocketAddr, path: &str, body: &str) -> Value {
+        let len = body.len().to_string();
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(
+            format!("POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}")
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200"), "{path}: {raw}");
+        json::parse(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    /// #574: /v1/glyd/info says how the model is served: the chat template's text and whose it is, what the template can do, the modalities, the defaults, the
+    /// context and the most a reply may be, the reader of the tool calls and the forms a reply can be held to, under a raised `info_version`. A client that renders a
+    /// chat with the template from the info gets the text of the server's rendered prompt (/tokenize). `/props` says the same in the shape llama.cpp's clients read,
+    /// behind the key, and `/api/show` in Ollama's, with the same list of capabilities.
+    #[test]
+    fn the_server_says_its_template_its_defaults_and_what_it_can_do() {
+        let template = qwen3_template();
+        let addr = serve_described(Some(&template));
+        let d = whole_get(addr, "/v1/glyd/info");
+        assert_eq!((at(&d, &["api"]).as_str(), f64_of(at(&d, &["info_version"]))), (Some(API), INFO_VERSION as f64));
+        let t = at(&d, &["chat_template"]);
+        assert_eq!((at(t, &["text"]).as_str(), at(t, &["source"]).as_str()), (Some(template.as_str()), Some("model")));
+        assert_eq!((at(t, &["tools"]), at(t, &["thinking"]), at(t, &["system_role"])), (&Value::Bool(true), &Value::Bool(true), &Value::Bool(true)));
+        assert_eq!(strs(at(&d, &["capabilities"])), ["completion", "tools", "thinking"]);
+        assert_eq!((strs(at(&d, &["modalities", "input"])), strs(at(&d, &["modalities", "output"]))), (vec!["text"], vec!["text"]));
+        let window = 64 * crate::kv::PAGE;
+        assert_eq!((f64_of(at(&d, &["limits", "context_tokens"])), f64_of(at(&d, &["limits", "max_output_tokens"]))), (window as f64, (window - 1) as f64));
+        let defaults = at(&d, &["defaults"]);
+        assert_eq!(
+            (f64_of(at(defaults, &["temperature"])), f64_of(at(defaults, &["top_p"])), f64_of(at(defaults, &["top_k"])), at(defaults, &["max_tokens"])),
+            (1.0, 1.0, 0.0, &Value::Null)
+        );
+        assert_eq!((at(defaults, &["thinking"]), f64_of(at(defaults, &["repetition_penalty"]))), (&Value::Null, 1.0));
+        assert_eq!((at(&d, &["tool_calls", "reader"]).as_str(), at(&d, &["tool_calls", "forced"]).as_str()), (Some("hermes"), Some("grammar")));
+        assert!(strs(at(&d, &["reply_forms"])).contains(&"json_schema") && strs(at(&d, &["reply_forms"])).contains(&"regex"));
+        // a client's own render of the template the info gave is the server's rendered prompt
+        let messages = [crate::chat::Message::new("system", "Be brief."), crate::chat::Message::new("user", "Name a color.")];
+        let own = Chat::from_template(at(t, &["text"]).as_str().unwrap()).unwrap().render(&messages, true, None).unwrap();
+        let body = r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Name a color."}]}"#;
+        assert_eq!(at(&post_k(addr, "/tokenize", body), &["prompt"]).as_str(), Some(own.as_str()));
+        // llama.cpp's shape
+        assert_eq!(ask(addr, "GET", "/props", &[("Host", "x")]).0, 401);
+        assert_eq!(ask(addr, "POST", "/props", &[("Host", "x"), ("Authorization", "Bearer k"), ("Content-Length", "0")]).0, 405);
+        let p = whole_get(addr, "/props");
+        assert_eq!(
+            (f64_of(at(&p, &["default_generation_settings", "n_ctx"])), f64_of(at(&p, &["default_generation_settings", "params", "temperature"]))),
+            (window as f64, 1.0)
+        );
+        assert_eq!(
+            (at(&p, &["chat_template"]).as_str(), f64_of(at(&p, &["total_slots"])), at(&p, &["model_alias"]).as_str()),
+            (Some(template.as_str()), 2.0, Some("fake"))
+        );
+        let caps = at(&p, &["chat_template_caps"]);
+        assert_eq!(
+            (at(caps, &["supports_tools"]), at(caps, &["supports_system_role"]), at(&p, &["modalities", "vision"])),
+            (&Value::Bool(true), &Value::Bool(true), &Value::Bool(false))
+        );
+        assert!(at(&p, &["build_info"]).as_str().unwrap().contains(env!("CARGO_PKG_VERSION")));
+        // Ollama's: the same capabilities, the defaults as its parameters, the template's text as a GGUF's metadata has it
+        let show = post_k(addr, "/api/show", r#"{"model":"fake"}"#);
+        assert_eq!(strs(at(&show, &["capabilities"])), strs(at(&d, &["capabilities"])));
+        assert_eq!(at(&show, &["model_info", "tokenizer.chat_template"]).as_str(), Some(template.as_str()));
+        let params = at(&show, &["parameters"]).as_str().unwrap();
+        assert!(params.contains(&format!("{:<30} {window}", "num_ctx")) && params.contains(&format!("{:<30} 1", "temperature")), "{params}");
+    }
+
+    /// #574: a model with no thinking and no tools says so, in the info, in `/props` and in `/api/show` alike; so does one whose template refuses a system message,
+    /// and one with no template at all.
+    #[test]
+    fn a_model_with_no_tools_or_no_thinking_says_so() {
+        const PLAIN: &str = "{% for m in messages %}{% if m.role == 'system' %}{{ raise_exception('no system message') }}{% endif %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant:";
+        let addr = serve_described(Some(PLAIN));
+        let d = whole_get(addr, "/v1/glyd/info");
+        let t = at(&d, &["chat_template"]);
+        assert_eq!((at(t, &["tools"]), at(t, &["thinking"]), at(t, &["system_role"])), (&Value::Bool(false), &Value::Bool(false), &Value::Bool(false)));
+        assert_eq!(strs(at(&d, &["capabilities"])), ["completion"]);
+        assert_eq!((at(&d, &["tool_calls", "reader"]), at(&d, &["tool_calls", "forced"])), (&Value::Null, &Value::Null));
+        let show = post_k(addr, "/api/show", r#"{"model":"fake"}"#);
+        assert_eq!(strs(at(&show, &["capabilities"])), ["completion"]);
+        let caps = whole_get(addr, "/props");
+        let caps = at(&caps, &["chat_template_caps"]);
+        assert_eq!(
+            (at(caps, &["supports_tools"]), at(caps, &["supports_tool_calls"]), at(caps, &["supports_system_role"])),
+            (&Value::Bool(false), &Value::Bool(false), &Value::Bool(false))
+        );
+        // tools and no thinking, thinking and no tools: each says its own
+        for (template, want) in [
+            ("{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}", vec!["completion", "tools"]),
+            ("{% for m in messages %}{{ m.content }}{% endfor %}{% if enable_thinking %}<think>{% endif %}", vec!["completion", "thinking"]),
+        ] {
+            let addr = serve_described(Some(template));
+            let d = whole_get(addr, "/v1/glyd/info");
+            assert_eq!(strs(at(&d, &["capabilities"])), want);
+            assert_eq!(strs(at(&post_k(addr, "/api/show", r#"{"model":"fake"}"#), &["capabilities"])), want);
+            let t = at(&d, &["chat_template"]);
+            assert_eq!((at(t, &["tools"]), at(t, &["thinking"])), (&Value::Bool(want.contains(&"tools")), &Value::Bool(want.contains(&"thinking"))));
+        }
+        // no template: none to say, and no chat ability beyond the plain lines
+        let addr = serve_described(None);
+        let d = whole_get(addr, "/v1/glyd/info");
+        assert_eq!((at(&d, &["chat_template"]), strs(at(&d, &["capabilities"]))), (&Value::Null, vec!["completion"]));
+        let p = whole_get(addr, "/props");
+        assert_eq!((at(&p, &["chat_template"]).as_str(), at(&p, &["bos_token"]).as_str()), (Some(""), Some("")));
+        assert!(post_k(addr, "/api/show", r#"{"model":"fake"}"#).get("model_info").is_some_and(|m| m.get("tokenizer.chat_template").is_none()));
+    }
+
+    /// #574: each family's own template says its reader and how a forced call is held, and a template Glyd gives a release that ships none says it is Glyd's.
+    #[test]
+    fn each_familys_template_names_its_reader() {
+        let sh = |c: Chat| Shared { chat: Some(c), ..described(None, 1.0, 4096, "linnet").0 };
+        let field = |p: &[(&'static str, Value)], k: &str, f: &str| p.iter().find(|(n, _)| *n == k).map(|(_, v)| at(v, &[f]).clone()).unwrap();
+        for (template, reader, forced) in [
+            (qwen3_template(), "hermes", "grammar"),
+            (qwen35_template().to_string(), "xml", "grammar"),
+            (include_str!("../tests/fixtures/chat_glm53_tools.jinja").to_string(), "glm", "grammar"),
+            (crate::chat::DSV4_CHAT.to_string(), "dsml", "grammar"),
+            (gemma_template().to_string(), "gemma", "prompt"),
+            (muse_template().to_string(), "atem", "prompt"),
+        ] {
+            let p = properties_of(&sh(Chat::from_template(&template).unwrap()));
+            assert_eq!((field(&p, "tool_calls", "reader").as_str(), field(&p, "tool_calls", "forced").as_str()), (Some(reader), Some(forced)));
+            assert_eq!((field(&p, "chat_template", "tools"), field(&p, "chat_template", "source").as_str()), (Value::Bool(true), Some("model")));
+        }
+        // (a directory with no template of its own: the one given in its place is Glyd's)
+        let dir = std::env::temp_dir().join(format!("glyd-no-template-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Chat::load_or(&dir, Some(crate::chat::DSV4_CHAT)).unwrap().unwrap();
+        assert_eq!(field(&properties_of(&sh(c)), "chat_template", "source").as_str(), Some("builtin"));
+        assert!(Chat::load_or(&dir, None).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

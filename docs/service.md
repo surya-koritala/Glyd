@@ -27,13 +27,13 @@ kept KV cache) and leaves the GPU by its program ending, which frees all of its 
 
 ## Probes, metrics and stopping
 
-`GET /health` (up) and `GET /ready` (takes requests; 503 while draining) are open; `GET /metrics` (Prometheus text: models loaded, requests, refusals, in flight) needs the key where one is set. SIGTERM drains: no new request for a model is taken (503), the ones in flight finish, up to `--drain-timeout SECS` (30), then the models are unloaded and the service exits 0 (1 if some were still running at the bound). `glyd service stop` is the immediate stop.
+`GET /health` (up), `GET /ready` (takes requests; 503 while draining) and `GET /version` (the build's version, which is every model's) are open; `GET /metrics` (Prometheus text: models loaded, requests, refusals, in flight) needs the key where one is set. SIGTERM drains: no new request for a model is taken (503), the ones in flight finish, up to `--drain-timeout SECS` (30), then the models are unloaded and the service exits 0 (1 if some were still running at the bound). `glyd service stop` is the immediate stop.
 
 ## What is open
 
 - It listens on 127.0.0.1 unless `--host` says otherwise. On its own address, a loopback `--host` too, it refuses a Host that is not a loopback or container name and an Origin that is not its own, as `glyd serve` does; CORS is off. Requests are bounded as `glyd serve`'s are (headers 64 KiB and 30 s, body 128 MB and 120 s).
 - It loads only models that are downloaded already (`glyd pull`): a request cannot make it fetch a model, and it takes no path.
-- `GLYD_API_KEY` (in the unit's environment) guards `/v1`, as for `glyd serve`.
+- `GLYD_API_KEY` (in the unit's environment) guards `/v1`, as for `glyd serve`. The token endpoints under other servers' names (`POST /tokenize`, `/detokenize`, `/apply-template`) are behind it too, and go to the model the body's `model` names, as a `/v1` request does. A model's own reads, `GET /v1/glyd/info?model=NAME` and `GET /props?model=NAME`, are the named model's (loaded if it is not); with no name they are a loaded model's.
 - `glyd stop` and `glyd service stop` carry a MAC (HMAC-SHA256, good for one request and a minute) made with a secret in a file only your account can read
   (`~/.local/state/glyd/service.secret`, mode 0600; the secret is never sent), so another user of the computer cannot stop your models. The same secret lets `glyd ps`, `stop` and
   `run` know that the program on the port is your service, for that port, before they send it a key or a prompt: a program that took the port first cannot prove it (and `glyd run` then runs a copy of its own).

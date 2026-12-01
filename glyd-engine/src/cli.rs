@@ -955,13 +955,26 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         },
         _ => None,
     };
+    // (what the server says of itself is whole before it listens: the description, and with it the fingerprint and the properties its first answer may be asked for)
+    if let Some(i) = info {
+        let _ = crate::runtime::context::Context::current().info.set(i);
+    }
+    let shared = Arc::new(server::Shared {
+        vocab,
+        tok,
+        chat,
+        name: name.clone(),
+        defaults,
+        window,
+        thinking: None,
+        refused: &[],
+        rt: crate::runtime::context::Context::current(),
+    });
+    server::describe(&shared);
     let addr = match listen_after(a, &name, window, tx.clone(), after) {
         Ok(x) => x,
         Err(r) => return fail(ui, &r),
     };
-    if let Some(i) = info {
-        let _ = crate::runtime::context::Context::current().info.set(i);
-    }
     if let Some(p) = pair {
         p.tell(addr.port());
     }
@@ -978,8 +991,6 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     }
     access_notes(ui, a);
     ui.borrow_mut().line(&format!("{name} is served at http://{addr}: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it."));
-    let shared =
-        Arc::new(server::Shared { vocab, tok, chat, name, defaults, window, thinking: None, refused: &[], rt: crate::runtime::context::Context::current() });
     match e.as_step(users) {
         Ok(Some((k, step))) => server::work_with(&mut crate::sched::Sched::new(step, k), shared, &rx, &tx),
         Ok(None) => return fail(ui, &cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
