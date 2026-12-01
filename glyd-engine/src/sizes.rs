@@ -125,18 +125,17 @@ impl Table {
         Ok(Table { rows })
     }
 
-    /// A GGUF file's tensors (its header's table) under the Hugging Face names the engine loads where it knows them, the shape as Hugging Face lists it and the bytes
-    /// a run holds of each (bf16: what `materialize` makes of the file's types).
-    pub fn from_gguf(g: &crate::gguf::Gguf) -> Table {
-        let mut rows: Vec<Row> = g
-            .tensors
+    /// A GGUF file's tensors (its header's table) as the release's tensors they are (`gguf_arch::plan`: the Hugging Face names the engine loads, the shapes
+    /// as Hugging Face lists them) and the bytes a run holds of each (bf16: what `gguf::materialize` makes of the file's types).
+    pub fn from_gguf(outs: &[crate::gguf_arch::Out]) -> Table {
+        let mut rows: Vec<Row> = outs
             .iter()
-            .map(|t| Row {
-                name: crate::gguf::hf_name(&t.name).unwrap_or_else(|| t.name.clone()),
-                // (a run holds every tensor of the file as bf16: src/gguf.rs `materialize`)
+            .map(|o| Row {
+                name: o.name.clone(),
+                // (a run holds every tensor of the file as bf16 but a few vectors: src/gguf.rs `materialize`)
                 dtype: "BF16".to_string(),
-                shape: t.shape(),
-                bytes: t.elements() * 2,
+                shape: o.shape.clone(),
+                bytes: o.rows * o.cols * 2,
             })
             .collect();
         rows.sort_by(|a, b| a.name.cmp(&b.name));
