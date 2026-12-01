@@ -300,6 +300,10 @@ fn set_options(o: &mut Vec<(&'static str, Value)>, opts: Option<&Value>) -> std:
         ("dry_allowed_length", "dry_allowed_length"),
         ("dry_penalty_last_n", "dry_penalty_last_n"),
         ("dry_sequence_breakers", "dry_sequence_breakers"),
+        ("dynatemp_range", "dynatemp_range"),
+        ("dynatemp_exponent", "dynatemp_exponent"),
+        ("adaptive_target", "adaptive_target"),
+        ("adaptive_decay", "adaptive_decay"),
         ("samplers", "samplers"),
     ] {
         if let Some(x) = opts.get(from).filter(|x| **x != Value::Null) {

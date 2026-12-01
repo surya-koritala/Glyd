@@ -520,7 +520,12 @@ them (`repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta`, 
 | `top_p` | `top_p` (1) | the fewest likeliest whose probabilities add to `top_p` |
 | `min_p` | `min_p` (0) | the tokens at least `min_p` times as likely as the likeliest |
 | `xtc` | `xtc_probability` (0), `xtc_threshold` (0.1; above 0.5 is off) | with that chance a step, every token of at least the threshold's probability but the least likely of them is taken out |
+| `adaptive_p` | `adaptive_target` (-1; below 0 is off), `adaptive_decay` (0.9, at most 0.99) | not a cut: it chooses the token, after the others wherever the order names it (as llama.cpp runs it last). Each token is weighed again by how near its probability is to a target that moves (the logit `5 - 10 d^2 / (1 + d)`, `d` its distance in units of 0.3), so that the probabilities drawn average `adaptive_target` (the average decays by `adaptive_decay` a token). It runs only where the order names it |
 
+- Dynamic temperature, `dynatemp_range` (0: off) and `dynatemp_exponent` (1), as llama.cpp's: where the order names `temperature`, the list is drawn at a
+  temperature between `temperature - dynatemp_range` (0 at least) and `temperature + dynatemp_range`, by the list's entropy at 1 over the most a list of its
+  length has (ln N), to the power of the exponent: a list the model is sure of is drawn colder, an even one hotter; a temperature of 0 keeps the likeliest token
+  alone. At `temperature` 0 the reply is the largest logit whatever the range (llama.cpp draws between 0 and the range there).
 - Mirostat, `mirostat` 1 or 2 (0: off), with `mirostat_tau` (5, the target surprise in bits) and `mirostat_eta` (0.1), takes the place of the list's samplers: the
   temperature, then Mirostat's cut, as llama.cpp runs it (version 1 a top-k from the list's Zipf exponent, estimated from the 100 likeliest; version 2 the tokens
   whose surprise is at most its running bound, which starts at twice the target).
@@ -530,20 +535,25 @@ them (`repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta`, 
   text holds one of the breakers, and is counted to 256 tokens at most.
 - `repeat_last_n` (-1: every token, the default; 0: the penalties look at none): the repetition, presence and frequency penalties look back over the last that many
   tokens alone, the prompt's among them.
-- `samplers` is the order: a list of names (`["top_k", "temperature", "min_p"]`), a string of them separated by commas or semicolons, or a word of llama.cpp's
-  letters (`"kpmt"`). A sampler it does not name does not run, whatever its field says; one named twice runs twice; `penalties` and `dry` may be named, as
+- `samplers` is the order: a list of names (`["top_k", "temperature", "min_p"]`), a string of them separated by commas or semicolons, a word of llama.cpp's
+  letters (`"kpmt"`: `e` penalties, `d` DRY, `s` top_n_sigma, `k` top_k, `y` typical_p, `p` top_p, `m` min_p, `x` xtc, `t` temperature, `a` adaptive_p), or a
+  preset's name: `glyd` (the default below) or `llama.cpp` (llama.cpp's default order, `edskypmxt`: `top_n_sigma, top_k, typical_p, top_p, min_p, xtc,
+  temperature`, the cuts on the probabilities at 1 and the temperature last; a request that wants llama.cpp's draws sends it, with llama.cpp's defaults of
+  `top_k` 40, `top_p` 0.95 and `min_p` 0.05, which Glyd does not set for it). A sampler it does not name does not run, whatever its field says; one named twice runs twice; `penalties` and `dry` may be named, as
   llama.cpp's lists name them, and act on the row first wherever they are. Another name is refused in words. A request that names no order has the server's,
-  `--samplers LIST` (the config file's `samplers`, `GLYD_SAMPLERS`), else the default: `top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc`.
+  `--samplers LIST` (llama.cpp's `--sampling-seq` and `--sampler-seq` too; the config file's `samplers`, `GLYD_SAMPLERS`), else the default: `top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc`.
   That is today's order for the samplers there were (top-k, the temperature, then top-p and min-p, which give one cut in either order there), so a request that
   names none of these fields draws the tokens it drew before, seed for seed. `/v1/glyd/info` says the server's order in `defaults.samplers`, `/props` in
   `params.samplers`.
 - Temperature 0 is the largest logit of the changed row, whatever the order and the samplers of the list: DRY and the penalties move it, the rest do not.
 - Where the logits are made on a GPU, a draw with today's samplers in today's order is made from the GPU's largest logits and their ranges, not the row. A draw that
-  uses `top_n_sigma`, `typical_p`, `xtc` or Mirostat (they read the whole row), DRY (it reads the tokens so far), or another order reads the row on the host. The
+  uses `top_n_sigma`, `typical_p`, `xtc`, `adaptive_p`, a dynamic temperature or Mirostat (they read the whole row), DRY (it reads the tokens so far), or another
+  order reads the row on the host. The
   logarithms and powers these use are libm's, the same on every computer, and XTC's chance comes from a generator of its own, so a seed draws the same tokens
   everywhere.
 - The tests: `each_sampler_keeps_what_its_definition_keeps`, `dry_and_a_bound_on_the_penalties_look_back`, `an_order_changes_what_runs_and_when`,
-  `the_chain_in_the_default_order_draws_as_before`, `the_later_samplers_are_read_and_checked`.
+  `the_chain_in_the_default_order_draws_as_before`, `the_later_samplers_are_read_and_checked`, `llama_cpps_order_is_a_preset_and_its_letters`,
+  `a_dynamic_temperature_follows_the_lists_entropy`, `adaptive_p_draws_near_its_target`.
 
 ### The chat template's arguments
 

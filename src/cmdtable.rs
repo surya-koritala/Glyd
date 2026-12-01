@@ -168,9 +168,10 @@ pub const FLAGS: &[Flag] = &[
     Flag::new(
         "samplers",
         "LIST",
-        "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run)",
+        "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last)",
     )
-    .model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc"),
+    .also(&["sampling-seq", "sampler-seq"])
+    .model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc (the preset glyd)"),
     Flag::new(
         "return-tokens-as-token-ids",
         "",

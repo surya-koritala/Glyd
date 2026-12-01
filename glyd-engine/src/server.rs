@@ -815,7 +815,8 @@ pub const DRY_BREAKERS: [&str; 4] = ["\n", ":", "\"", "*"];
 
 /// The request's later samplers, by llama.cpp's fields (Ollama's options share them): `typical_p`, `top_n_sigma`, `xtc_probability` and `xtc_threshold`, `mirostat`
 /// with `mirostat_tau` and `mirostat_eta`, `repeat_last_n` (-1: all the tokens), DRY's `dry_multiplier` (0: off), `dry_base`, `dry_allowed_length` and
-/// `dry_penalty_last_n` (-1: all; 0: off), and `samplers`, their order. DRY's breakers are made tokens by `with_breakers`. The values are checked by `check_values`.
+/// `dry_penalty_last_n` (-1: all; 0: off), the dynamic temperature's `dynatemp_range` (0: off) and `dynatemp_exponent`, adaptive-p's `adaptive_target` (below 0:
+/// off) and `adaptive_decay`, and `samplers`, their order. DRY's breakers are made tokens by `with_breakers`. The values are checked by `check_values`.
 fn samplers_into(v: &Value, p: &mut Params) {
     for (k, x) in [
         ("typical_p", &mut p.typical_p),
@@ -824,6 +825,10 @@ fn samplers_into(v: &Value, p: &mut Params) {
         ("xtc_threshold", &mut p.xtc_threshold),
         ("mirostat_tau", &mut p.mirostat_tau),
         ("mirostat_eta", &mut p.mirostat_eta),
+        ("dynatemp_range", &mut p.dynatemp_range),
+        ("dynatemp_exponent", &mut p.dynatemp_exponent),
+        ("adaptive_target", &mut p.adaptive_target),
+        ("adaptive_decay", &mut p.adaptive_decay),
     ] {
         if let Some(n) = num(v, k) {
             *x = n as f32;
@@ -1198,6 +1203,10 @@ fn check_samplers(v: &Value) -> std::result::Result<(), String> {
         ("dry_base", 1.0, f64::MAX, "[1, inf)"),
         ("mirostat_tau", 0.0, f64::MAX, "[0, inf)"),
         ("mirostat_eta", 0.0, f64::MAX, "[0, inf)"),
+        ("dynatemp_range", 0.0, f64::MAX, "[0, inf)"),
+        ("dynatemp_exponent", 0.0, f64::MAX, "[0, inf)"),
+        ("adaptive_target", f64::MIN, 1.0, "(-inf, 1] (below 0: off)"),
+        ("adaptive_decay", 0.0, 0.99, "[0, 0.99]"),
     ] {
         if let Some(x) = float_field(v, k)? {
             if !(x >= lo && x <= hi) || (k == "typical_p" && x == 0.0) {
@@ -2446,6 +2455,10 @@ const DONE: &[&str] = &[
     "dry_allowed_length",
     "dry_penalty_last_n",
     "dry_sequence_breakers",
+    "dynatemp_range",
+    "dynatemp_exponent",
+    "adaptive_target",
+    "adaptive_decay",
     "samplers",
     "stop_token_ids",
     "include_stop_str_in_output",
@@ -3953,6 +3966,17 @@ pub(crate) mod tests {
             request_of(&json::parse(r#"{"dry_multiplier":0.8,"dry_penalty_last_n":0,"repeat_last_n":-1,"samplers":"kt"}"#).unwrap(), 4096, &Params::default())
                 .params;
         assert_eq!((p.dry, p.repeat_last_n, p.order), (None, None, vec![Stage::TopK, Stage::Temperature]));
+        // (the dynamic temperature and adaptive-p by llama.cpp's fields; llama.cpp's default order by its letters and by the preset's name)
+        let p = request_of(
+            &json::parse(r#"{"dynatemp_range":0.5,"dynatemp_exponent":2,"adaptive_target":0.3,"adaptive_decay":0.5,"samplers":"edskypmxta"}"#).unwrap(),
+            4096,
+            &Params::default(),
+        )
+        .params;
+        assert_eq!((p.dynatemp_range, p.dynatemp_exponent, p.adaptive_target, p.adaptive_decay), (0.5, 2.0, 0.3, 0.5));
+        assert_eq!(p.order, [&crate::sampler::LLAMA_CPP_ORDER[..], &[Stage::AdaptiveP]].concat());
+        let p = request_of(&json::parse(r#"{"samplers":["llama.cpp"]}"#).unwrap(), 4096, &Params::default()).params;
+        assert_eq!(p.order, crate::sampler::LLAMA_CPP_ORDER);
         let p = request_of(&json::parse("{}").unwrap(), 4096, &Params { temperature: 1.0, ..Params::default() }).params;
         assert!(p.dry.is_none() && p.order == DEFAULT_ORDER && p.host_reason().is_none());
         for (field, said) in [
@@ -3962,6 +3986,8 @@ pub(crate) mod tests {
             (r#""repeat_last_n":-2"#, "repeat_last_n must be -1 (all the tokens), 0 (off) or more, got -2."),
             (r#""dry_sequence_breakers":"\n""#, "`dry_sequence_breakers` must be a list of strings."),
             (r#""samplers":["top_k","bogus"]"#, "samplers: \"bogus\" is not a sampler"),
+            (r#""adaptive_decay":1"#, "adaptive_decay must be in [0, 0.99], got 1."),
+            (r#""dynatemp_range":-1"#, "dynatemp_range must be in [0, inf), got -1."),
         ] {
             let why = invalid(&json::parse(&format!("{{{field}}}")).unwrap(), true, 100).unwrap_or_default();
             assert!(why.contains(said), "{field}: {why}");

@@ -252,7 +252,7 @@ the default presence_penalty of a request that names none
 the default frequency_penalty of a request that names none
 .TP
 .B \-\-samplers LIST
-the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run)
+the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last)
 .TP
 .B \-\-return\-tokens\-as\-token\-ids
 every log\-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id

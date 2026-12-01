@@ -826,9 +826,13 @@ pub fn sampling_defaults(a: &Args, d: &mut Params) -> Done<()> {
     if let Some(x) = number(&["frequency-penalty"])? {
         d.frequency_penalty = x;
     }
-    if let Some(s) = a.flag("samplers") {
+    // (llama.cpp's two names too: `--samplers` and the word of letters' `--sampling-seq`, `--sampler-seq`; each takes names, letters or a preset here)
+    if let Some(s) = ["samplers", "sampling-seq", "sampler-seq"].iter().find_map(|n| a.flag(n)) {
         d.order = crate::sampler::order_of(s).map_err(|e| {
-            Refusal::new(format!("--{e}"), "Give the samplers' names in the order they are to run, as --samplers top_k,temperature,top_p,min_p")
+            Refusal::new(
+                format!("--{e}"),
+                "Give the samplers' names in the order they are to run (--samplers top_k,temperature,top_p,min_p), llama.cpp's letters (kypmxt) or a preset (glyd, llama.cpp)",
+            )
         })?;
     }
     Ok(())
