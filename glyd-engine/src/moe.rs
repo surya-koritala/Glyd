@@ -86,6 +86,11 @@ pub struct Router {
     pub bias_on_logits: bool,
     /// with groups: the experts of the groups not kept at a choice score of 0, not out of the choice (`kinds::Router::groups_zero`, A.X-K2's)
     pub groups_zero: bool,
+    /// Experts that are the identity, scored after the routed ones (`kinds::Moe::zero_experts`, LongCat-Flash's; 0: none): the router's logits, scores,
+    /// bias and choice are of `MoeCfg::experts` + this many experts, and a chosen one (its id at or past `MoeCfg::experts`) is routed nowhere by the
+    /// products and adds its weight times the layer's input to the sum (`MoeLayer::identity_sum`). Such a router is the release's fp32 product: its
+    /// weights fp32 (`MoeWeights::router`), its logits unrounded (`MoeLayer::route_f32`).
+    pub zero: usize,
 }
 
 impl Router {
@@ -101,6 +106,7 @@ impl Router {
             routers: 1,
             bias_on_logits: false,
             groups_zero: false,
+            zero: 0,
         }
     }
 
@@ -116,7 +122,13 @@ impl Router {
             routers: 1,
             bias_on_logits: false,
             groups_zero: false,
+            zero: 0,
         }
+    }
+
+    /// The experts the router scores and chooses among: the routed ones and those that are the identity (`zero`) after them.
+    pub fn scored(&self, experts: usize) -> usize {
+        experts + self.zero
     }
 
     /// moe_select's flags.
@@ -206,11 +218,30 @@ impl MoeCfg {
     /// Whether the layer's shapes are ones the kernels and the library's products take (the block layouts: rows a multiple of 64, columns of 32): why not, else Ok.
     pub fn check(&self) -> Result<()> {
         let (e, k) = (self.experts, self.router.top_k);
-        if e == 0 || e > MAX_EXPERTS {
-            return err(format!("{e} experts: the router takes 1 to {MAX_EXPERTS}"));
+        // (the experts the router scores: the routed ones and those that are the identity after them)
+        let scored = self.router.scored(e);
+        if e == 0 || scored > MAX_EXPERTS {
+            return err(format!("{e} experts and {} that are the identity: the router takes 1 to {MAX_EXPERTS}", self.router.zero));
         }
-        if k == 0 || k > e.min(MAX_TOPK) {
-            return err(format!("{k} experts a token of {e}: 1 to {} are taken", e.min(MAX_TOPK)));
+        if k == 0 || k > scored.min(MAX_TOPK) {
+            return err(format!("{k} experts a token of {scored}: 1 to {} are taken", scored.min(MAX_TOPK)));
+        }
+        // (experts that are the identity: one router's fp32 logits, no groups, no bias on the logits and no softmax over the chosen alone; an identity's
+        // output is the layer's input, so the experts read the router's width)
+        let r = &self.router;
+        if r.zero > 0
+            && (r.routers != 1
+                || r.bf16_logits
+                || r.groups.is_some()
+                || r.bias_on_logits
+                || r.scoring == Scoring::SoftmaxChosen
+                || self.hidden != self.router_hidden)
+        {
+            return err(format!(
+                "{} experts that are the identity beside a router of {r:?} and experts of {} over a router of {}: one router's fp32 logits with no groups, \
+                 the experts on the router's width",
+                r.zero, self.hidden, self.router_hidden
+            ));
         }
         if !self.router_hidden.is_multiple_of(8) || self.router_hidden == 0 {
             return err(format!("a router over {} values: not divisible by 8", self.router_hidden));
@@ -1016,12 +1047,23 @@ impl MoeLayer {
             Down::Block(d) => shape(d, "second matrix", hidden, inter)?,
             rows => rows.check(&cfg)?,
         }
-        if w.router.bytes < e * cfg.router_hidden * 2 || w.bias.as_ref().is_some_and(|b| b.bytes < e * 4) || w.escale.as_ref().is_some_and(|b| b.bytes < e * 4)
-        {
+        // (a router of experts that are the identity: fp32 weights of every expert it scores, its bias of them all)
+        let (scored, zero) = (cfg.router.scored(e), cfg.router.zero);
+        let router_bytes = if zero > 0 { scored * cfg.router_hidden * 4 } else { e * cfg.router_hidden * 2 };
+        if w.router.bytes < router_bytes || w.bias.as_ref().is_some_and(|b| b.bytes < scored * 4) || w.escale.as_ref().is_some_and(|b| b.bytes < e * 4) {
             return err("the router's weights, bias or per-expert scale are smaller than the layer's experts take");
         }
-        if matches!(cfg.router.scoring, Scoring::Softmax | Scoring::SoftmaxChosen) && w.bias.is_some() {
-            return err("a selection bias with softmax scores: only the sigmoid scores take one");
+        // (a softmax's bias picks as a sigmoid's does: added to the scores, LongCat-Flash's; over the chosen logits alone it has no meaning)
+        if cfg.router.scoring == Scoring::SoftmaxChosen && w.bias.is_some() {
+            return err("a selection bias with the softmax of the chosen logits alone: the selection adds one to the other scores");
+        }
+        // (an identity expert's weight times the input joins the routed sum where each pair's weighted row is kept (`identity_sum`): a block layout's second
+        // product on one GPU, its per-expert scale none)
+        if zero > 0 && (w.escale.is_some() || w.up.tp_rows > 0 || !matches!(&w.down, Down::Block(d) if d.tp_rows == 0)) {
+            return err(format!(
+                "{zero} experts that are the identity beside a per-expert scale, experts sliced across GPUs or a second matrix in a row layout: their sum \
+                 is a block layout's on one GPU"
+            ));
         }
         if let Some(sx) = &shared {
             let (rows, in_, out) = (if cfg.act.gated() { 2 * sx.inter } else { sx.inter }, sx.up.pack.cols as usize, sx.down.whole_rows());
@@ -1085,6 +1127,9 @@ impl MoeLayer {
     /// wider of the two: `Shape::f8`), so an expert's first matrices may have fewer rows than the layer is wide (GLM-5.3's: 4,096 of 6,144, SwiGLU with no limit).
     pub fn new_f8(cfg: MoeCfg, router: Buf, bias: Option<Buf>, f8: crate::f8::F8Experts, shared: Option<Shared>) -> Result<MoeLayer> {
         let (e, up_rows) = (cfg.experts, cfg.up_rows());
+        if cfg.router.zero > 0 {
+            return err("FP8 experts beside experts that are the identity: their sum is a block layout's (`identity_sum`)");
+        }
         if !cfg.act.gated() || !cfg.hidden.is_multiple_of(8) {
             return err("FP8 experts: a gated activation, a width divisible by 8");
         }
@@ -1126,6 +1171,9 @@ impl MoeLayer {
     /// config's (their number, the width they work in, the intermediate size, a gate where the activation has one). The layer's forwards (`experts_products` and `experts_sum`, `forward_normed`, `forward_weighed`) run `HbgKern`'s products in
     /// place of the library's: the router, the activation and the sum of each family as they are, R once a token before the first product, R^T once a token after the weighted sum (once a pair for Muse Spark, whose sum is not linear).
     pub fn new_hb(cfg: MoeCfg, router: Buf, bias: Option<Buf>, escale: Option<Buf>, hb: HbgExperts, shared: Option<Shared>) -> Result<MoeLayer> {
+        if cfg.router.zero > 0 {
+            return err("hummingbird experts beside experts that are the identity: their sum is a block layout's (`identity_sum`)");
+        }
         hb.shape.check(&cfg)?;
         let (e, up_rows) = (cfg.experts, cfg.up_rows());
         let w = MoeWeights {
@@ -1163,6 +1211,10 @@ impl MoeLayer {
     pub fn with_cache(mut self, cache: ExpertCache) -> Result<MoeLayer> {
         // (FP8 experts: their matrices the places, `F8Places::places`)
         let slots = self.f8.as_ref().map_or(self.w.up.slots, |f| f.up.places());
+        // (the store places the router's choices: an identity expert is none of its experts)
+        if self.cfg.router.zero > 0 {
+            return err(format!("an expert cache for a layer with {} experts that are the identity, which the store does not place", self.cfg.router.zero));
+        }
         if self.hb.is_some() || slots >= self.cfg.experts || slots == 0 {
             return err(format!(
                 "an expert cache for a layer whose experts are not in places of its own ({slots} places for {} experts{})",
@@ -1671,10 +1723,11 @@ impl MoeLayer {
     /// # Safety
     /// Live device buffers of the sizes the kernels read and write; the stream is the one the layer's other calls are on.
     pub unsafe fn route(&self, sc: &MoeScratch, s: Stream, x: u64, xs: usize, t: usize) -> Result<()> {
-        // (two routers whose scores add: their fp32 weights' logits side by side, `route_f32`)
-        if self.cfg.router.routers != 1 {
+        // (two routers whose scores add: their fp32 weights' logits side by side; a router of experts that are the identity, its fp32 weights' logits:
+        // `route_f32`)
+        if self.cfg.router.routers != 1 || self.cfg.router.zero > 0 {
             if xs != self.cfg.router_hidden {
-                return err(format!("two routers over rows {xs} apart, where their product reads rows of {}", self.cfg.router_hidden));
+                return err(format!("a router of fp32 weights over rows {xs} apart, where its product reads rows of {}", self.cfg.router_hidden));
             }
             return self.route_f32(sc, s, x, t);
         }
@@ -1682,19 +1735,21 @@ impl MoeLayer {
     }
 
     /// `route` of a layer whose router's weights are fp32 (`MoeWeights::router` then [routers experts, router_hidden] fp32, the routers one above the
-    /// other): each router's logits of x [t, router_hidden] (rows next to each other) in fp32 (kernels/muse.cu `muse_router`), a token's side by side,
-    /// then the selection of them (two routers' sigmoid scores added, `Router::routers`), the bias and the scale an expert where the layer has them.
+    /// other; with experts that are the identity, [experts + zero, router_hidden]): each router's logits of x [t, router_hidden] (rows next to each other)
+    /// in fp32 (kernels/muse.cu `muse_router`), a token's side by side, then the selection of them (two routers' sigmoid scores added,
+    /// `Router::routers`; the routed and the identity experts' one softmax, `Router::zero`), the bias and the scale an expert where the layer has them.
     ///
     /// # Safety
     /// As `route`.
     pub unsafe fn route_f32(&self, sc: &MoeScratch, s: Stream, x: u64, t: usize) -> Result<()> {
         self.check_tokens(sc, t)?;
         let (c, routers) = (&self.cfg, self.cfg.router.routers.max(1));
-        let all = routers * c.experts;
+        let scored = c.router.scored(c.experts);
+        let all = routers * scored;
         if self.w.router.bytes < all * c.router_hidden * 4 || sc.logits.bytes < t * all * 4 {
             return err(format!(
-                "{routers} routers of fp32 weights over {} values for {} experts: {} bytes of weights and room for {} bytes of logits",
-                c.router_hidden, c.experts, self.w.router.bytes, sc.logits.bytes
+                "{routers} routers of fp32 weights over {} values for {scored} experts: {} bytes of weights and room for {} bytes of logits",
+                c.router_hidden, self.w.router.bytes, sc.logits.bytes
             ));
         }
         if t == 0 {
@@ -1702,7 +1757,7 @@ impl MoeLayer {
         }
         launch!(sc.k.router_f32, [t as u32, (all as u32).div_ceil(8), 1], [256, 1, 1], s; x, self.w.router.ptr, sc.logits.ptr, all as i32, c.router_hidden as i32, 1f32)?;
         let (bias, escale) = (self.w.bias.as_ref().map_or(0, |b| b.ptr), self.w.escale.as_ref().map_or(0, |b| b.ptr));
-        sc.k.select(s, sc.logits.ptr, bias, escale, sc.ids.ptr, sc.wts.ptr, t, c.experts, c.router.top_k, &c.router)
+        sc.k.select(s, sc.logits.ptr, bias, escale, sc.ids.ptr, sc.wts.ptr, t, scored, c.router.top_k, &c.router)
     }
 
     /// The experts' sum of `t` tokens into y [t, hidden]: the pairs sorted by expert, the first product (with the activation where the library applies it), the activation, the second product with the weights.
@@ -1734,7 +1789,38 @@ impl MoeLayer {
             return self.cached(sc, s, x, t, y, &mut |waves| self.experts_products(lib, sc, s, x, t, y, Some(sc.way.ptr), waves));
         }
         self.experts_products(lib, sc, s, x, t, y, way, calls)?;
-        self.experts_sum(sc, s, t, y, 0, 0)
+        self.experts_sum(sc, s, t, y, 0, 0)?;
+        // (experts that are the identity: the routed sum again with their weights times x in their places, `identity_sum`)
+        if self.cfg.router.zero > 0 {
+            if way.is_some() || calls > 1 {
+                return err("experts that are the identity in a call of the expert cache's places: the store does not place them");
+            }
+            self.identity_sum(sc, s, x, t, y)?;
+        }
+        Ok(())
+    }
+
+    /// The sum of a layer whose router chooses experts that are the identity too (`Router::zero`), after `experts_products`: y [t, hidden] = each token's
+    /// pairs added in the order of its choices, a routed expert's weighted row as the second product kept it in the workspace (`sums_rows`), an identity
+    /// expert's (its id at or past `MoeCfg::experts`, which the products routed nowhere) its weight times x's row (the layer's input, [t, hidden]), all in
+    /// fp32 and rounded once (kernels/moe.cu `moe_sum_host` given the weights and x): the release's sum of every chosen expert, written over the routed sum
+    /// the product left in y.
+    ///
+    /// # Safety
+    /// As `experts_via`; the workspace holds the rows of the call's routed pairs, the router's `ids` and `wts` are the call's.
+    pub unsafe fn identity_sum(&self, sc: &MoeScratch, s: Stream, x: u64, t: usize, y: u64) -> Result<()> {
+        self.check_tokens(sc, t)?;
+        let (o, k) = self.rows_shape(sc, t)?;
+        if self.cfg.router.zero == 0 || o != self.cfg.router_hidden {
+            return err(format!(
+                "the sum of experts that are the identity: {} of them, the experts' width {o} the router's {}",
+                self.cfg.router.zero, self.cfg.router_hidden
+            ));
+        }
+        if t == 0 {
+            return Ok(());
+        }
+        launch!(sc.k.sum_host, [((t * o / 4) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.ws.ptr, sc.ids.ptr, self.cfg.experts as i32, t as i64, k as i64, o as i64, 0u64, sc.wts.ptr, x, y)
     }
 
     /// A call computed in `waves` (calls that share a layer's pairs) keeps the sums of the earlier ones in the scratch's workspace, the weighted second product's rows, where a first product (activation `act`) whose K
@@ -1857,7 +1943,7 @@ impl MoeLayer {
                 if t == 0 {
                     return Ok(());
                 }
-                launch!(sc.k.sum_host, [((t * o / 4) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.ws.ptr, ids, self.cfg.experts as i32, t as i64, k as i64, o as i64, extra, y)
+                launch!(sc.k.sum_host, [((t * o / 4) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.ws.ptr, ids, self.cfg.experts as i32, t as i64, k as i64, o as i64, extra, 0u64, 0u64, y)
             }
             Down::Block(_) if extra != 0 => sc.k.add_f32(s, y, extra, t * self.cfg.hidden),
             Down::Block(_) => Ok(()),
@@ -1897,7 +1983,7 @@ impl MoeLayer {
             return Ok(());
         }
         let ids = if ids == 0 { sc.ids.ptr } else { ids };
-        launch!(sc.k.sum_host, [((t * o / 4) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.ws.ptr, ids, self.cfg.experts as i32, t as i64, k as i64, o as i64, 0u64, y)
+        launch!(sc.k.sum_host, [((t * o / 4) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.ws.ptr, ids, self.cfg.experts as i32, t as i64, k as i64, o as i64, 0u64, 0u64, 0u64, y)
     }
 
     /// A hummingbird layer in the expert cache (`hb_cache`), for `t` tokens of x [t, hidden] (bf16) whose choices `route` (or the family's router) made: in calls of at most `offload::CPU_TOKENS` tokens, each R x (the host reads it
@@ -2094,8 +2180,8 @@ impl MoeLayer {
             return Ok(());
         }
         let (c, e, k) = (&self.cfg, self.cfg.experts, self.cfg.router.top_k);
-        if c.router.routers != 1 {
-            return err("normed experts with routers whose scores add: their router is one product");
+        if c.router.routers != 1 || c.router.zero > 0 {
+            return err("normed experts with routers whose scores add or experts that are the identity: their router is one product of routed experts");
         }
         let Down::Block(down) = &self.w.down else { return err("normed experts' second matrix in a row layout") };
         launch!(sc.k.router_f32, [t as u32, (e as u32).div_ceil(8), 1], [256, 1, 1], s; h, router, sc.logits.ptr, e as i32, c.router_hidden as i32, mult)?;
@@ -2177,8 +2263,8 @@ impl MoeLayer {
             return Ok(());
         }
         let (c, e, k) = (&self.cfg, self.cfg.experts, self.cfg.router.top_k);
-        if c.router.routers != 1 {
-            return err("weighed experts with routers whose scores add: their router is one product");
+        if c.router.routers != 1 || c.router.zero > 0 {
+            return err("weighed experts with routers whose scores add or experts that are the identity: their router is one product of routed experts");
         }
         let Act::SwiGlu { limit } = c.act else { return err("weighed experts are SwiGLU") };
         if self.shared.as_ref().is_some_and(|sx| sx.act.is_some()) {
@@ -2403,10 +2489,10 @@ pub unsafe fn route_with(
     if t > sc.max_tokens {
         return err(format!("{t} tokens, where the scratch is made for {}", sc.max_tokens));
     }
-    if c.router.routers != 1 {
+    if c.router.routers != 1 || c.router.zero > 0 {
         return err(format!(
-            "{} routers whose scores add: a layer's own fp32 product of them routes (`MoeLayer::route`), not one bf16 router",
-            c.router.routers
+            "{} routers whose scores add, or {} experts that are the identity: a layer's own fp32 product routes (`MoeLayer::route`), not one bf16 router",
+            c.router.routers, c.router.zero
         ));
     }
     sc.k.logits(s, x, xs, router.ptr, sc.logits.ptr, t, c.experts, c.router_hidden)?;
@@ -2421,7 +2507,7 @@ pub unsafe fn select_with(c: &MoeCfg, bias: Option<&Buf>, sc: &MoeScratch, s: St
     if t > sc.max_tokens {
         return err(format!("{t} tokens, where the scratch is made for {}", sc.max_tokens));
     }
-    sc.k.select(s, sc.logits.ptr, bias.map_or(0, |b| b.ptr), 0, sc.ids.ptr, sc.wts.ptr, t, c.experts, c.router.top_k, &c.router)
+    sc.k.select(s, sc.logits.ptr, bias.map_or(0, |b| b.ptr), 0, sc.ids.ptr, sc.wts.ptr, t, c.router.scored(c.experts), c.router.top_k, &c.router)
 }
 
 /// `MoeLayer::add_shared` for a layer whose shared expert is given apart from its experts: the shared expert's output for x [t, in] added into y [t, out], nothing where it has none.
@@ -2609,7 +2695,8 @@ impl Sizes {
             // (hummingbird's and the FP8 experts' first product writes the rows the activation's kernel reads, whatever the activation)
             let (hb, fused) = (sh.hb > 0, if sh.hb > 0 || sh.f8 { 0 } else { sh.cfg.fused() });
             let pairs = max_tokens * c.router.top_k;
-            z.logits = z.logits.max(max_tokens * c.experts * c.router.routers.max(1) * 4);
+            // (the router's logits of every expert it scores: those that are the identity too)
+            z.logits = z.logits.max(max_tokens * c.router.scored(c.experts) * c.router.routers.max(1) * 4);
             z.pairs = z.pairs.max(pairs);
             z.plan = z.plan.max((2 + 2 * c.experts + pairs) * 4);
             let (a, h) = pair_bytes(sh);

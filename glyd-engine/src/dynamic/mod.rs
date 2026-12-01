@@ -607,7 +607,8 @@ pub enum MtpFront {
 }
 
 /// A mixture of experts (the part's block `block`): the router reads H, the experts and the shared expert `x` (H; the release's FP8-rounded H, Hq; a latent
-/// MoE's normed latent, Xc), their sum into `y` (O, or the latent's M). The kind's variants: hash routing by the token (`Router::hash`: the table, small
+/// MoE's normed latent, Xc), their sum into `y` (O, or the latent's M); plain experts read `x` whole, their router too (`router_input`: the shortcut slot
+/// of LongCat-Flash's experts, the normed input of the layer's first MLP). The kind's variants: hash routing by the token (`Router::hash`: the table, small
 /// int64 [vocab, k]); the router's logits times `logit_scale` (`Router::logit_scale`; its weights fp32 then); each expert's output normed before it is
 /// weighed (`Latent::expert_norm`: the small input-scaling weight and its eps); each pair's weight applied to its activation before the second product,
 /// which then sums with weights of one, the activation rounded as that product's input (`weigh_act`: the release's arithmetic; `fp8`: rounded to E4M3 in
@@ -628,6 +629,16 @@ impl MoeOp {
     /// The block's experts of H into O, routed by their scores alone.
     pub const fn of(block: usize) -> MoeOp {
         MoeOp { block, x: Slot::H, y: Slot::O, hash: None, logit_scale: 1.0, expert_norm: None, weigh_act: false, fp8: 0 }
+    }
+
+    /// The slot the router reads: H, but for plain experts (no norm of their outputs, their weights not in the activation), whose router, experts and
+    /// shared expert all read `x` (H, or the normed input an earlier block left in its slot: `lower::SHORTCUT`).
+    pub fn router_input(&self) -> Slot {
+        if self.expert_norm.is_none() && !self.weigh_act {
+            self.x
+        } else {
+            Slot::H
+        }
     }
 }
 
@@ -944,6 +955,10 @@ pub enum SmallForm {
     /// A weightless L2 norm's weight as the RMS norm's (`kinds::NormKind::L2` on `Op::RmsNorm` at eps / n: x / sqrt(sum x^2 + eps) is the RMS norm's
     /// value times 1 / sqrt(n)): n times 1 / sqrt(n), bf16, no tensor read.
     L2(usize),
+    /// A norm's weight w (bf16 as stored) times a factor, bf16(w f): a latent attention's normed latent scaled after its norm
+    /// (`kinds::Mla::lora_scales`, LongCat-Flash's), the norm's output and every product of it linear in its weight. Exact where w f is a bf16 value
+    /// (f a power of two), else rounded once.
+    Scaled(f32),
 }
 
 /// What the head does to the logits after the LM head's product.
@@ -1467,6 +1482,7 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
             s.chain(std::iter::repeat_n(0.0, n)).collect()
         }
         SmallForm::L2(n) => vec![1.0 / (n as f32).sqrt(); n],
+        SmallForm::Scaled(k) => vals()?.iter().map(|&x| x * k).collect(),
     };
     let bf16: Vec<u16> = if form_f32(f) { Vec::new() } else { v.iter().map(|&x| crate::weights::bf16_bits(x)).collect() };
     Ok(if form_f32(f) { crate::weights::as_bytes(&v) } else { crate::weights::as_bytes(&bf16) }.to_vec())
@@ -2375,16 +2391,18 @@ impl Dyn {
         Ok((!v.is_empty()).then_some(v))
     }
 
-    /// The router's input of `op` on n rows, read before it runs, where `trace_routes` records its call (`MoeBlock::top_k`): H's rows, bf16, which
-    /// the router reads whatever its experts read (`Dyn::moe`: a latent block's experts read the normed latent, Muse Spark's Xc).
+    /// The router's input of `op` on n rows, read before it runs, where `trace_routes` records its call (`MoeBlock::top_k`): its slot's rows
+    /// (`MoeOp::router_input`: H, which the router reads whatever its experts read, a latent block's the normed latent, Muse Spark's Xc; plain experts'
+    /// slot, the shortcut's for LongCat-Flash's), bf16.
     fn route_input(&self, p: &Part, op: &Op, n: usize) -> Result<Option<Vec<u16>>> {
-        let Op::Moe(MoeOp { block, .. }) = *op else { return Ok(None) };
-        if !std::ptr::eq(p, &self.big) || !self.routes_traced() || p.moe[block].top_k().is_none() {
+        let Op::Moe(m) = *op else { return Ok(None) };
+        if !std::ptr::eq(p, &self.big) || !self.routes_traced() || p.moe[m.block].top_k().is_none() {
             return Ok(None);
         }
         self.dev.sync()?;
-        let mut v = vec![0u16; n * p.d.width(Slot::H)];
-        p.slots[Slot::H as usize].read(0, &mut v)?;
+        let at = m.router_input();
+        let mut v = vec![0u16; n * p.d.width(at)];
+        p.slots[at as usize].read(0, &mut v)?;
         Ok(Some(v))
     }
 
@@ -3813,12 +3831,13 @@ impl Dyn {
     unsafe fn moe(&self, p: &Part, m: &MoeOp, n: usize) -> Result<()> {
         let s = self.dev.stream;
         let b = &p.moe[m.block];
-        let (h, x, y) = (p.slot(Slot::H), p.slot(m.x), p.slot(m.y));
+        let (x, y) = (p.slot(m.x), p.slot(m.y));
         let plain = m.expert_norm.is_none() && !m.weigh_act;
-        if (plain && (m.x != Slot::H || m.logit_scale != 1.0)) || (m.hash.is_some() && !m.weigh_act) {
-            return err(format!(
-                "{m:?}: an experts' input apart from the router's, a router's logit scale and hash routing are the normed or the weighed experts'"
-            ));
+        // (the router's input: H, or the slot plain experts read whole, their router too (`MoeOp::router_input`: LongCat-Flash's shortcut experts, on the
+        // normed input an earlier block left there))
+        let h = p.slot(m.router_input());
+        if (plain && m.logit_scale != 1.0) || (m.hash.is_some() && !m.weigh_act) {
+            return err(format!("{m:?}: a router's logit scale and hash routing are the normed or the weighed experts'"));
         }
         let Some((layer, fc)) = b.resident() else {
             if !plain {

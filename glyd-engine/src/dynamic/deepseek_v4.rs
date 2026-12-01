@@ -707,6 +707,7 @@ fn experts(x: &ExpertsAt, ml: &MoeLoad, d: usize, pack: PackFn, dense: DenseFn) 
             routers: 1,
             bias_on_logits: false,
             groups_zero: false,
+            zero: 0,
         },
         act,
     };

@@ -384,14 +384,24 @@ extern "C" __global__ void moe_add_f32(bf16* y, const float* x, long long n) {
 // The routed sum of a block layout's weighted second product: y [T, O] = each token's pairs that `ids` [T k] names (an id below E) added in the order of its choices in fp32 from their weighted
 // rows y32 [T k, O] (the product's, kept in its workspace, and the expert cache's host's put beside them), as the product's own sum adds them (the library's moe_sum_body, which an AMD build
 // does not carry), then, where x is given, the host's sums by token of the pairs it computed (x [T, O], fp32), rounded once: not the product's sum rounded and the host's added and rounded
-// again. 4 columns a thread; O a multiple of 4.
-extern "C" __global__ void moe_sum_host(const float* y32, const long long* ids, int E, long long T, long long k, long long O, const float* x, bf16* y) {
+// again. Where z is given (bf16 [T, O], the layer's input; wts [T k] the choices' weights), a pair whose id is E or past it is an expert that is the identity
+// (src/moe.rs `Router::zero`, which the products routed nowhere): its weight times the token's row of z is added in its place in the order. 4 columns a thread;
+// O a multiple of 4.
+extern "C" __global__ void moe_sum_host(const float* y32, const long long* ids, int E, long long T, long long k, long long O, const float* x, const float* wts, const bf16* z, bf16* y) {
     const long long i = ((long long)blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (i >= T * O) return;
     const long long tok = i / O, c = i - tok * O;
     float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
     for (long long j = tok * k; j < tok * k + k; j++) {
         const long long e = ids[j];
+        if (z && e >= E) {
+            const float g = wts[j];
+            v.x += g * b2f(z[i]);
+            v.y += g * b2f(z[i + 1]);
+            v.z += g * b2f(z[i + 2]);
+            v.w += g * b2f(z[i + 3]);
+            continue;
+        }
         if (e < 0 || e >= E) continue;
         const float4 u = *reinterpret_cast<const float4*>(y32 + j * O + c);
         v.x += u.x;

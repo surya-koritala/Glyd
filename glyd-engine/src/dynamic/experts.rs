@@ -177,8 +177,16 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
         RouterScore::SqrtSoftplus => Scoring::SqrtSoftplus,
         RouterScore::SoftmaxChosen => Scoring::SoftmaxChosen,
     };
-    if r.bias && matches!(scoring, Scoring::Softmax | Scoring::SoftmaxChosen) {
-        return err("a softmax router with a choice bias: the kernels add the bias to sigmoid and sqrt-softplus scores");
+    // (a softmax's choice bias is added to its scores as a sigmoid's is (LongCat-Flash's); the softmax over the chosen logits alone takes none)
+    if r.bias && scoring == Scoring::SoftmaxChosen {
+        return err("a router of the softmax over the chosen logits with a choice bias: the kernels add the bias to the other scores");
+    }
+    // (experts that are the identity: scored by the router after the routed ones, its fp32 product's one softmax, an identity's output the block's input;
+    // not beside a latent of the experts' own, a learned scale an expert, hash routing or groups)
+    if m.zero_experts > 0 && (m.latent.is_some() || r.expert_scale || r.hash || r.groups.is_some() || r.bias_on_logits || scoring == Scoring::SoftmaxChosen) {
+        return err(format!(
+            "experts of {m:?}: experts that are the identity beside a latent of the experts' own, a learned scale an expert, groups or a bias on the logits"
+        ));
     }
     // (a choice bias on the logits, Kolibri-1's: the selection's MOE_LBIAS, beside one router's sigmoid scores with no groups)
     if r.bias_on_logits && (scoring != Scoring::Sigmoid || !r.bias || r.groups.is_some()) {
@@ -210,9 +218,10 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
         (kinds::Act::SwigluOai { alpha }, true, None) if !after => Act::SwiGluOai { alpha, limit },
         _ => return err(format!("experts of {:?}: the kernels take SwiGLU (the gpt-oss form too), GeGLU, relu squared and SiTU", m.expert)),
     };
-    // (a softmax router is a bf16 product, its logits rounded before the scores; the others' scores are made in fp32)
+    // (a softmax router is a bf16 product, its logits rounded before the scores; the others' scores are made in fp32, and a router of experts that are the
+    // identity is the release's fp32 product, its logits unrounded: `moe::Router::zero`)
     // (the choice within the best groups is the selection's own: `moe::Router::groups`)
-    let soft = matches!(scoring, Scoring::Softmax | Scoring::SoftmaxChosen);
+    let soft = matches!(scoring, Scoring::Softmax | Scoring::SoftmaxChosen) && m.zero_experts == 0;
     let scale = if m.shared_average { r.scale * 0.5 } else { r.scale };
     let router = Router {
         scoring,
@@ -224,6 +233,7 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
         routers: r.routers,
         bias_on_logits: r.bias_on_logits,
         groups_zero: r.groups_zero,
+        zero: m.zero_experts,
     };
     if r.groups_zero && r.groups.is_none() {
         return err(format!("experts of {m:?}: groups not kept at a rank of 0, with no groups"));
@@ -795,10 +805,11 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         }
         upload_bytes(&b)
     };
+    // (a router of experts that are the identity: the release's fp32 product of every expert's row, the routed ones' then the identity ones', `moe::Router::zero`)
     let router = match (find("router"), norm) {
         (Some(Source::Rows(v)), None) if m.router.routers > 1 => f32s(v)?,
         (_, Some(_)) => f32s(&[one("router")?])?,
-        (_, None) if m.router.routers > 1 => f32s(&[one("router")?])?,
+        (_, None) if m.router.routers > 1 || m.zero_experts > 0 => f32s(&[one("router")?])?,
         (_, None) => {
             let n = one("router")?;
             upload_bytes(&router_bf16(&dtype(&n)?, &read(&n)?).map_err(|e| e.context(&n))?)?
@@ -2225,7 +2236,15 @@ mod tests {
         refused(&|m| (m.experts, m.router.groups) = (32, Some((32, 4))), "groups of two experts or more");
         refused(&|m| (m.experts, m.router.top_k, m.router.groups) = (32, 10, Some((8, 2))), "the kept ones holding a token's experts");
         refused(&|m| m.router.logit_scale = 2.0, "logit scale");
-        refused(&|m| m.router.bias = true, "choice bias");
+        // (a softmax's choice bias is added to its scores, LongCat-Flash's; beside the softmax over the chosen logits alone it is refused)
+        refused(&|m| (m.router.score, m.router.bias) = (RouterScore::SoftmaxChosen, true), "choice bias");
+        let biased = Moe { router: kinds::Router { bias: true, ..qwen().router }, ..qwen() };
+        assert!(super::cfg(&biased, 1024, 256).is_ok_and(|c| c.router.scoring == crate::moe::Scoring::Softmax && c.router.bf16_logits));
+        // (experts that are the identity: the router's fp32 logits of them all, its logits unrounded; not beside a latent of the experts' own)
+        let zero = Moe { zero_experts: 4, ..biased.clone() };
+        let c = super::cfg(&zero, 1024, 256).unwrap();
+        assert_eq!((c.router.zero, c.router.scored(c.experts), c.router.bf16_logits), (4, 516, false));
+        refused(&|m| (m.zero_experts, m.router.groups) = (4, Some((8, 4))), "identity");
         refused(&|m| m.expert.bias = true, "no biases");
         refused(
             &|m| {

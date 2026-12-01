@@ -101,7 +101,9 @@ pub fn stage_plain(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Op
 /// The layers and end tokens of the model in `dir`, as `load_plain` reads them (the dynamic route's `Loader::ends`).
 pub fn plain_ends(dir: &Path, m: &ModelConfig) -> Result<(usize, Vec<i64>)> {
     let (kinds, _, eos, _) = plain_config(dir, m)?;
-    Ok((kinds.desc.blocks.len() / 2, eos))
+    // (a layer's blocks: a mixer and a feed-forward, or LongCat-Flash's five: `lower::latent_layer`)
+    let (per, _) = super::lower::latent_layer(&kinds)?;
+    Ok((kinds.desc.blocks.len() / per, eos))
 }
 
 /// The model's description, its label, its end tokens (generation_config.json's, else the config's) and its most positions.
@@ -137,7 +139,9 @@ fn plain(dir: &Path, m: &ModelConfig, o: &Opts, st: Option<Stage>, draft: Option
     if draft.is_some() && kinds.desc.blocks.iter().any(|b| matches!(b.body, Body::Mixer(Mixer::Linear(_)))) {
         return err(DRAFT_BESIDE_DELTA_NOT_RUN);
     }
-    let layers = kinds.desc.blocks.len() / 2;
+    // (a layer's blocks: a mixer and a feed-forward, or LongCat-Flash's five, its experts last: `lower::latent_layer`)
+    let (per, _) = super::lower::latent_layer(&kinds).map_err(|e| e.context(&label))?;
+    let layers = kinds.desc.blocks.len() / per;
     let st = st.unwrap_or(Stage::whole(layers));
     let d = super::lower::latent_moe(&kinds, eos.clone(), max_pos, &st).map_err(|e| e.context(&label))?;
     let head = match draft {
@@ -166,7 +170,7 @@ fn plain(dir: &Path, m: &ModelConfig, o: &Opts, st: Option<Stage>, draft: Option
         stored: Some(&stored),
     };
     let experts = |ck: &Checkpoint, level: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
-        super::experts::of_layers(&kinds, st.layers, 2)
+        super::experts::of_layers(&kinds, st.layers, per)
             .map(|(ix, m, roles)| {
                 crate::status::STATUS.beat(); // (a block of experts takes seconds to read)
                 Ok(Box::new(ResidentMoe(super::experts::held(m, roles, hidden, ck, level, Some((ix, &held)))?)) as Box<dyn MoeBlock>)
@@ -175,7 +179,7 @@ fn plain(dir: &Path, m: &ModelConfig, o: &Opts, st: Option<Stage>, draft: Option
     };
     // (the head's experts as the model's, its layer the one after the model's)
     // (its block of experts numbered after the model's: the expert cache's next layer)
-    let model_moe = super::experts::of_layers(&kinds, (0, layers), 2).count();
+    let model_moe = super::experts::of_layers(&kinds, (0, layers), per).count();
     let head_experts = |ck: &Checkpoint, level: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
         super::experts::of_head(&kinds, 0)
             .map(|(b, m, roles)| {

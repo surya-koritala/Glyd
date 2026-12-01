@@ -211,6 +211,12 @@ fn label(b: &Block) -> (Class, String) {
             if e.latent.is_some() {
                 s += ", latent";
             }
+            if e.zero_experts > 0 {
+                s += &format!(", {} identity", e.zero_experts);
+            }
+            if let Some(j) = e.input_of {
+                s += &format!(", on B{j}'s normed input");
+            }
             s += &format!(", {:?} experts", e.expert.act);
             (Class::Moe, s)
         }
@@ -245,7 +251,11 @@ fn residual_label(b: Option<&Block>) -> String {
         Residual::Parallel => "add, the next block on this one's normed input: a parallel block".into(),
         Residual::Lerp { scale } => format!("the residual normed, then toward the normed output at a rate a channel times {scale}"),
     };
-    format!("residual ({rule}) and the {norm} norm{}", if b.norm_out.is_some() { ", with the block's post-norm" } else { "" })
+    let read = match &b.body {
+        Body::Ffn(Ffn::Moe(e)) => e.input_of.map_or(String::new(), |j| format!(", the block reading B{j}'s normed input")),
+        _ => String::new(),
+    };
+    format!("residual ({rule}) and the {norm} norm{}{read}", if b.norm_out.is_some() { ", with the block's post-norm" } else { "" })
 }
 
 /// Where a body's last operation writes its output.
@@ -302,6 +312,9 @@ struct Row {
     /// A looped run's entry where the model's passes start from it (`RefLayer::enter`): the pass's start reads it (the first pass's takes it anew), as the
     /// executor's reads Blk.
     entry: Option<Vec<f32>>,
+    /// The normed input of a block a later block of the layer reads (`Moe::input_of`, LongCat-Flash's shortcut experts), as the reference made it from
+    /// this row's residual: that later block's input, which the executor keeps in `lower::SHORTCUT`.
+    held: Option<Vec<f32>>,
 }
 
 impl Dyn {
@@ -615,17 +628,28 @@ fn pass(
         let dp = depth.then(|| Depth { sources: (0..nb).map(|j| blk[t * bw + j * d..][..d].to_vec()).collect(), partial: Some(x.clone()) });
         let lw = lag.as_ref().map(|w| w[t * 4..][..4].to_vec());
         let entry = entered.then(|| blk[t * bw..][..d].to_vec());
-        rows.push(Row { x, depth: dp, hc: None, lag: lw, normed: None, entry });
+        rows.push(Row { x, depth: dp, hc: None, lag: lw, normed: None, entry, held: None });
     }
     let mut got: Got = Vec::new();
     let mut put = |at: String, kind: String, class: Class, v: f32, near: Vec<String>, apart: Vec<String>| got.push((at, kind, class, v, near, apart));
+    // (the blocks whose normed input a later block reads, and each block's input on the GPU: H, or `lower::SHORTCUT` where its normed input is kept for a
+    // later block of its layer and for the block that reads it there)
+    let sources: Vec<usize> = m.layers.iter().filter_map(crate::runtime::reference::RefLayer::input_of).collect();
+    let in_slot: Vec<Slot> =
+        (0..m.layers.len()).map(|b| if sources.contains(&b) || m.layers[b].input_of().is_some() { super::lower::SHORTCUT } else { Slot::H }).collect();
     // the reference's input to block b (or the final norm's, b = None), from each row's residual: H as the reference makes it (after a parallel block, the
-    // normed input that block's norm made of the residual before its add, which the reference's model hands on: `RefModel::forward_seen`)
+    // normed input that block's norm made of the residual before its add, which the reference's model hands on: `RefModel::forward_seen`; for a block that
+    // reads an earlier block's normed input, that input as the row's pass held it)
     let pre = |m: &RefModel, rows: &mut Vec<Row>, b: Option<usize>| -> Result<Vec<f32>> {
         let mut h = Vec::with_capacity(n * d);
         for r in rows.iter_mut() {
             match b {
                 None => h.extend(m.final_h_with(&r.x, r.depth.as_ref(), r.lag.as_deref().unwrap_or(&[]))?),
+                Some(b) if m.layers[b].input_of().is_some() => {
+                    let held =
+                        r.held.clone().ok_or_else(|| Error(format!("block {b} reads an earlier block's normed input, which the row's pass has not made")))?;
+                    h.extend(held);
+                }
                 Some(b) if b > 0 && m.layers[b - 1].block.residual == Residual::Parallel => {
                     let held = r.normed.take().ok_or_else(|| Error(format!("block {b}: after a parallel block, with no normed input of it")))?;
                     h.extend(m.layers[b].norm_in(&held));
@@ -652,6 +676,9 @@ fn pass(
                     let normed = blk.norm_in(&input);
                     if blk.block.residual == Residual::Parallel {
                         r.normed = Some(normed.clone());
+                    }
+                    if sources.contains(&b) {
+                        r.held = Some(normed.clone());
                     }
                     h.extend(normed);
                 }
@@ -705,7 +732,7 @@ fn pass(
             }
             let x: Vec<f32> = (0..sw / d).flat_map(|_| row.iter().copied()).collect();
             let dp = depth.then(|| Depth { sources: Vec::new(), partial: Some(row.clone()) });
-            er.push(Row { x, depth: dp, hc: None, lag: lag.as_ref().map(|w| w[t * 4..][..4].to_vec()), normed: None, entry: None });
+            er.push(Row { x, depth: dp, hc: None, lag: lag.as_ref().map(|w| w[t * 4..][..4].to_vec()), normed: None, entry: None, held: None });
         }
         reset(&vec![0.0; n * sw], &vec![0.0; blk.len()])?;
         seam.run(dy, Piece::Embed, None, n, at, tok)?;
@@ -716,7 +743,7 @@ fn pass(
             state_rel(&er)?
         } else {
             let h = pre(m, &mut er, Some(first))?;
-            state_rel(&er)?.max(rel(&dy.kc_get(Slot::H, n)?, &h))
+            state_rel(&er)?.max(rel(&dy.kc_get(in_slot[first], n)?, &h))
         };
         let kind = format!(
             "embedding: scale {}{}, {} streams, and the {}",
@@ -750,7 +777,7 @@ fn pass(
                 state_rel(&rows)?
             } else {
                 let h = pre(m, &mut rows, Some(b))?;
-                state_rel(&rows)?.max(rel(&dy.kc_get(Slot::H, n)?, &h))
+                state_rel(&rows)?.max(rel(&dy.kc_get(in_slot[b], n)?, &h))
             };
             put(format!("L{l} before B{b}"), residual_label(Some(&m.layers[b].block)), Class::Residual, v, Vec::new(), Vec::new());
             continue;
@@ -788,9 +815,9 @@ fn pass(
         if k == 0 {
             // (a layer that begins with a body reads the H the layer before made: the reference's, rounded as a slot holds it)
             let h = pre(m, &mut rows, Some(b))?;
-            dy.kc_put(Slot::H, &h)?;
+            dy.kc_put(in_slot[b], &h)?;
         }
-        let h = dy.kc_get(Slot::H, n)?;
+        let h = dy.kc_get(in_slot[b], n)?;
         // (a latent attention with an indexer of its own: the engine's picks traced with the inputs it made them from, and the reference taking them, so
         // that each row is compared on the engine's choice and each choice apart is judged on the engine's own input: `indexer_apart`)
         let ix = own_indexer(&m.layers[b]);
@@ -904,7 +931,7 @@ fn pass(
             Some(b) if ngram(m, b) => state_rel(&rows)?,
             _ => {
                 let h = pre(m, &mut rows, b)?;
-                state_rel(&rows)?.max(rel(&dy.kc_get(Slot::H, n)?, &h))
+                state_rel(&rows)?.max(rel(&dy.kc_get(b.map_or(Slot::H, |b| in_slot[b]), n)?, &h))
             }
         };
         let what = b.map_or("the final norm".to_string(), |b| format!("B{b}"));
@@ -1137,7 +1164,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 44] = [
+    const ALL: [&str; 45] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1176,6 +1203,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "mistral-released",
         "alice",
         "axk2",
+        "longcat",
         "hunyuan",
         "deepseek-v4",
         "deepseek-v41",

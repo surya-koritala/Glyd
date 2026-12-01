@@ -6119,16 +6119,18 @@ fn dory_reads_its_config_as_its_readers_agree() {
 /// 6,144, each five blocks: a latent attention (64 heads, query latent 1,536 and key-value latent 512 each normed at 1e-5 and scaled by sqrt(6144 /
 /// rank), heads of 128 + 64 rotated in interleaved pairs at 10,000,000, values of 128), a gated SiLU MLP of 12,288, the second attention and MLP, then
 /// the shortcut experts on the first MLP's normed input: 512 gated SiLU experts of 2,048 and 256 identity experts, the softmax of the router's logits,
-/// the best 12 of the scores plus the choice bias, unnormalized, times 6. Every tensor of the checkpoint but the draft layer's is read at its shape, each
-/// once; the description is refused by every lowering by the first kind none runs, the identity experts.
+/// the best 12 of the scores plus the choice bias, unnormalized, times 6. Every norm is the release's (the normed value cast to bf16, then times the
+/// weight) and the head's logits bf16. Every tensor of the checkpoint but the draft layer's is read at its shape, each once; the lowering of the latent
+/// attention on plain residuals is the one that runs it (its parts the others refuse by name), a family of its own.
 #[test]
 fn longcat_flash_describes_its_release() {
-    use super::kinds::{Act, Body, Ffn, Mixer, Mlp, Norm, NormKind, Residual, RopeStyle, RouterScore};
+    use super::kinds::{Act, Body, Ffn, Mixer, Mlp, Norm, NormKind, Residual, RopeStyle, Rounding, RouterScore};
     let h = fixture("headers/LongCat-Flash-Chat.json");
     let text = h["config"].as_str().unwrap();
     let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.looped), (140, false, 6144, 131_072, None));
-    let n = Norm::rms(1e-5);
+    assert_eq!((d.desc.head.rounding, d.desc.final_norm.rounding), (Rounding::Once, Rounding::Twice));
+    let n = Norm { rounding: Rounding::Twice, ..Norm::rms(1e-5) };
     for (i, b) in d.desc.blocks.iter().enumerate() {
         assert_eq!((b.norm_out, b.residual.clone()), (None, Residual::Add), "block {i}");
         match (i % 5, &b.body) {
@@ -6173,9 +6175,11 @@ fn longcat_flash_describes_its_release() {
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     let drafts = have.iter().filter(|n| n.starts_with("model.mtp.")).count();
     assert_eq!((d.names().len(), have.len() - drafts), (43_739, 43_739));
+    // (its parts no other lowering runs: the identity experts first, by name; the latent attention on plain residuals runs them)
     assert_eq!(crate::dynamic::split::not_run(&d), Some(super::kinds::Moe::ZERO_NOT_RUN));
-    let e = crate::support::family(text, "LongCat-Flash-Chat").unwrap_err().what;
-    assert!(e.contains(super::kinds::Moe::ZERO_NOT_RUN) && e.contains("LongcatFlashForCausalLM"), "{e}");
+    assert_eq!(crate::dynamic::split::not_run_except(&d, crate::dynamic::split::PLAIN_RUNS), None);
+    assert!(crate::dynamic::split::loader(&d).is_ok());
+    assert_eq!(crate::support::family(text, "LongCat-Flash-Chat").unwrap(), crate::support::Family::LongCat);
 }
 
 /// The LongCat-Flash builder refuses in words what its readers read apart or what no kind holds: Flash-Lite's and Flash-Lite-Sparse's n-gram
