@@ -947,7 +947,6 @@ const NOT_DONE: &[(&str, &str)] = &[
     ("chat_template", "null"),
     ("media_io_kwargs", "null"),
     ("mm_processor_kwargs", "null"),
-    ("continue_final_message", "false"),
     ("prompt_embeds", "null"),
     ("functions", "null"),
     ("function_call", "null"),
@@ -1173,6 +1172,8 @@ struct Api {
     /// tokens for it (set once the prompts are made).
     continuous_usage: bool,
     prompt_counts: Vec<usize>,
+    /// The chat's last message is left open and the reply goes on with it (vLLM's `continue_final_message`: `Chat::render_continuing`).
+    continuing: bool,
 }
 
 impl Api {
@@ -1462,7 +1463,28 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
         Some(n) => return Err(format!("stream_interval must be at least 1, got {n}.")),
     };
     let include_usage = options.and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
+    // (vLLM's `continue_final_message`: a chat's last message left open for the model to go on with, as a prefill of its reply; no generation prompt then)
+    let continuing = match v.get("continue_final_message") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => chat,
+        Some(_) => return Err("`continue_final_message` must be true or false.".to_string()),
+    };
+    if continuing && v.get("add_generation_prompt").and_then(Value::as_bool) == Some(true) {
+        return Err("Cannot set both `continue_final_message` and `add_generation_prompt` to True.".to_string());
+    }
+    let tools = if chat { tools::tools_of(v)? } else { None };
+    if continuing {
+        if tools.as_ref().is_some_and(|t| matches!(t.choice, ToolChoice::Required | ToolChoice::Named(_))) {
+            return Err("continue_final_message with a call that tool_choice requires is not supported: the reply would begin with the call".to_string());
+        }
+        if constraint_spec(v).ok().flatten().is_some() {
+            return Err("continue_final_message with a grammar for the reply (response_format, structured_outputs, a guided_ field, grammar) is not supported yet: \
+                        the grammar would begin where the final message ends, not where it began"
+                .to_string());
+        }
+    }
     Ok(Api {
+        continuing,
         stream_interval: if stream { stream_interval } else { 1 },
         stream,
         include_usage,
@@ -1474,8 +1496,8 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
         as_ids: as_ids_of(v, TOKEN_IDS.load(Ordering::Relaxed)),
         hide_reasoning,
         prompt_logprobs,
-        tools: if chat { tools::tools_of(v)? } else { None },
-        add_generation_prompt: v.get("add_generation_prompt").and_then(Value::as_bool) != Some(false),
+        tools,
+        add_generation_prompt: !continuing && v.get("add_generation_prompt").and_then(Value::as_bool) != Some(false),
         add_special: v.get("add_special_tokens").and_then(Value::as_bool),
         echo,
         request_id: v.get("request_id").and_then(Value::as_str).filter(|r| !r.is_empty()).map(str::to_string),
@@ -1592,9 +1614,14 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
             .map(|m| format!("{}: {}", m.get("role").and_then(Value::as_str).unwrap_or(""), m.get("content").and_then(Value::as_str).unwrap_or("")))
             .collect::<Vec<_>>()
             .join("\n");
-        t.push_str("\nassistant:");
+        // (a last message left open: its line is where the reply goes on)
+        if !api.continuing {
+            t.push_str("\nassistant:");
+        }
         return Ok((t, false, String::new(), urls));
     };
+    // (the conversation as the template writes it, its last message left open where the request asks: `Chat::render_continuing`)
+    let render = |m: &Value, o: &crate::chat::Options| if api.continuing { c.render_continuing(m, o) } else { c.render_json(m, o) };
     let mut o = r.template_options();
     o.add_generation_prompt = api.add_generation_prompt;
     let mut prefix = String::new();
@@ -1671,7 +1698,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
         close_thinking(&mut o);
     }
     let kept = wait.then(|| messages.clone());
-    let mut text = c.render_json(&Value::Array(messages), &o)?;
+    let mut text = render(&Value::Array(messages), &o)?;
     // (the row's marks of the thinking: `<think>`, or what a row derived from the template found)
     let (think_open, think_close) = c.row().split_marks();
     let mut in_thinking = text.trim_end().ends_with(think_open.as_str());
@@ -1685,7 +1712,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
                 in_thinking = true;
             } else {
                 close_thinking(&mut o);
-                text = c.render_json(&Value::Array(messages), &o)?;
+                text = render(&Value::Array(messages), &o)?;
                 in_thinking = text.trim_end().ends_with(think_open.as_str());
                 wait = false;
             }
@@ -2606,6 +2633,7 @@ const DONE: &[&str] = &[
     "allowed_token_ids",
     "echo",
     "add_generation_prompt",
+    "continue_final_message",
     "add_special_tokens",
     "documents",
     "chat_template_kwargs",
@@ -5509,6 +5537,54 @@ pub(crate) mod tests {
 
     const WEATHER: &str = r#"{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}"#;
 
+    /// vLLM's `continue_final_message`: the last message left open as transformers renders it (the turn's end cut where its text ends; a template that strips the
+    /// text, cut at the text's own end), no generation prompt (Qwen3's writes a last answer after its empty thinking); with no template, the last line open.
+    /// Refused in words: with `add_generation_prompt` true, a value that is not true or false, a call `tool_choice` requires, a grammar, a template that drops it.
+    #[test]
+    fn continue_final_message_leaves_the_last_message_open() {
+        let shared = |template: Option<&str>| Shared {
+            tok: crate::tok::tests::toy(&["x"]),
+            chat: template.map(|t| Chat::from_template(t).unwrap()),
+            name: "m".into(),
+            defaults: Params::default(),
+            window: 4096,
+            vocab: 2048,
+            operator: Operator::default(),
+            refused: &[],
+            rt: crate::runtime::context::Context::process().clone(),
+        };
+        let text = |sh: &Shared, extra: &str| -> std::result::Result<String, String> {
+            let v = json::parse(&format!(r#"{{"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":"The answer is "}}]{extra}}}"#)).unwrap();
+            let api = api_of(&v, true, 2048)?;
+            chat_text_of(sh, &v, &api, &request_of(&v, 4096, &Params::default())).map(|t| t.0).map_err(|e| e.to_string())
+        };
+        let open = r#","continue_final_message":true"#;
+        let qwen = shared(Some(&qwen3_template()));
+        assert_eq!(text(&qwen, open).unwrap(), "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe answer is ");
+        assert!(text(&qwen, "").unwrap().ends_with("The answer is <|im_end|>\n<|im_start|>assistant\n"));
+        let trims = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content | trim }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+        assert_eq!(text(&shared(Some(trims)), open).unwrap(), "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nThe answer is");
+        assert_eq!(text(&shared(None), open).unwrap(), "user: hi\nassistant: The answer is ");
+        let drops = "{% for m in messages %}{% if m.role == 'user' %}{{ m.content }}{% endif %}{% endfor %}";
+        assert!(text(&shared(Some(drops)), open).unwrap_err().contains("does not appear"));
+        let required = format!(r#","tools":[{WEATHER}],"tool_choice":"required""#);
+        for (extra, said) in [
+            (r#","add_generation_prompt":true"#, "Cannot set both `continue_final_message` and `add_generation_prompt` to True."),
+            (required.as_str(), "a call that tool_choice requires"),
+            (r#","guided_regex":"a+""#, "a grammar for the reply"),
+        ] {
+            assert!(text(&qwen, &format!("{open}{extra}")).unwrap_err().contains(said), "{extra}");
+        }
+        assert!(text(&qwen, r#","continue_final_message":"yes""#).unwrap_err().contains("must be true or false"));
+        let addr = serve_fake(Fake::new(64, 32), Some(&qwen3_template()), 2);
+        let (st, body) = call(
+            addr,
+            "/v1/chat/completions",
+            r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"so"}],"continue_final_message":true,"max_tokens":3,"temperature":0}"#,
+        );
+        assert!(st == 200 && at(&json::parse(&body).unwrap(), &["usage", "completion_tokens"]).as_u64() == Some(3), "{body}");
+    }
+
     /// A reply held to a grammar begins at once: the prompt closes the thinking and puts no `{` or call opening of its own (the grammar writes it).
     #[test]
     fn the_prompt_of_a_request_held_to_a_grammar() {
@@ -6875,7 +6951,7 @@ pub(crate) mod tests {
         }
         for (extra, want) in [
             (",\"echo\":true", "echo of a chat reply is not supported"),
-            (",\"continue_final_message\":true", "continue_final_message is not supported"),
+            (",\"continue_final_message\":true,\"add_generation_prompt\":true", "Cannot set both `continue_final_message` and `add_generation_prompt` to True."),
             (",\"functions\":[{\"name\":\"f\"}]", "functions is not supported"),
             (",\"tool_choice\":\"auto\"", "`tools` must be set"),
             (",\"reasoning_effort\":\"extreme\"", "reasoning_effort"),
