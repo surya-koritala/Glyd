@@ -7321,14 +7321,14 @@ pub(crate) mod tests {
             let m = post_k(
                 addr,
                 "/v1/messages",
-                r#"{"max_tokens":200,"thinking":{"type":"enabled","budget_tokens":10},"messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"max_tokens":200,"temperature":0,"thinking":{"type":"enabled","budget_tokens":10},"messages":[{"role":"user","content":"hi"}]}"#,
             );
             assert_eq!(
                 (at(&m, &["content", "0", "thinking"]).as_str(), at(&m, &["content", "1", "text"]).as_str()),
                 (Some(&THOUGHT[..10]), Some("Yes.")),
                 "{name}: {m:?}"
             );
-            let r = post_k(addr, "/v1/responses", r#"{"input":"hi","max_output_tokens":200,"thinking_token_budget":10}"#);
+            let r = post_k(addr, "/v1/responses", r#"{"input":"hi","max_output_tokens":200,"temperature":0,"thinking_token_budget":10}"#);
             assert_eq!(f64_of(at(&r, &["usage", "output_tokens_details", "reasoning_tokens"])), bounded.4, "{name}: {r:?}");
             // what is not a budget is said
             for bad in ["-2", "1.5", "\"ten\"", "true"] {
