@@ -84,6 +84,11 @@ pub const MUSE_GLIMMER: Convention =
 /// tokenizer (the codes' encoders and decoders), which the text model does not run.
 pub const APERTUS: Convention = Convention { name: "Apertus 1.5", unread: &["model.vision_tokenizer.", "model.audio_tokenizer."], ..HF };
 
+/// MiniCPM-V's (its wrappers `minicpmv4_6`, `minicpmv4_7` and `minicpm_ocr`): Hugging Face's, the text model under `model.language_model.`, its head
+/// `lm_head` beside it; the SigLIP vision tower (its window-attention merger inside it, `vit_merger`) and the merger into the text model's width, which
+/// the text model does not run, and a draft layer its config counts (`mtp.`; the releases hold none, their drafters are repos of their own).
+pub const MINICPM: Convention = Convention { name: "MiniCPM-V", unread: &["model.vision_tower.", "model.merger.", "mtp."], ..HF };
+
 /// MiMo V2's: Hugging Face's, with its audio encoder, the speech codes' embeddings and the vision tower, which the text model does not run. Its draft
 /// layers (`model.mtp.layers.`) are read as draft heads.
 pub const MIMO: Convention = Convention { name: "MiMo V2", unread: &["audio_encoder.", "speech_embeddings.", "visual."], ..HF };

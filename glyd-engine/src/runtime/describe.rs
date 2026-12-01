@@ -741,6 +741,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "apertus1p5" | "apertus1p5_text" => return apertus1p5(c),
         // (dots3.note by its wrapper's type, its text model's keys at the top as released, or its text model's alone)
         "dots3_note" | "dots3_note_text" => return dots3_note(c),
+        // (MiniCPM-V by its wrapper's type, its text model the Qwen3.5 layout's)
+        m if MINICPM_V.contains(&m) => return minicpm_v(c, have),
         _ => {}
     }
     let mt = c.text_type.as_str();
@@ -4699,6 +4701,31 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
     shapes.insert(out.final_norm.clone(), vec![d]);
     out.shapes = shapes;
     Ok(out)
+}
+
+/// The model types of MiniCPM-V's releases (openbmb's MiniCPM-V 4.6, `minicpmv4_6`; MiniCPM-V 4.7, `minicpmv4_7`; MiniCPM-OCR, `minicpm_ocr`): each a wrapper
+/// over a text model of the Qwen3.5 layout.
+pub const MINICPM_V: &[&str] = &["minicpmv4_6", "minicpmv4_7", "minicpm_ocr"];
+
+/// MiniCPM-V (`MINICPM_V`), its text model alone. transformers' `MiniCPMV4_6Model`, `MiniCPMV4_7Model` and `MiniCPMOcrModel` build their language model
+/// from `text_config` by its own type (`AutoModel`: the Qwen3.5 layout, `qwen3_5_text` dense or `qwen3_5_moe_text` with experts) and put the head beside
+/// it (`lm_head`, tied as `tie_word_embeddings` says), so the text model is read as the Qwen3.5 layout's builder reads it, under `model.language_model.`
+/// (`names::MINICPM`). A text token's three M-RoPE positions are its one position (the canvas positions, `mrope_mode`, are an image's tokens'), at which
+/// M-RoPE is the plain rotary. Left unread, by name: the SigLIP vision tower with its window-attention merger after layer `insert_layer_id` and the merger
+/// into the text model's width (`vision_config`, `image_size`, `downsample_mode`, `merge_kernel_size`, `merger_times`, `drop_vision_last_layer`); the
+/// image, slice and newline ids are the processor's, `version` the release's number.
+fn minicpm_v(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
+    if !c.nested || !matches!(mt, "qwen3_5_text" | "qwen3_5_moe_text") {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is one of the Qwen3.5 layout (qwen3_5_text, qwen3_5_moe_text)"));
+    }
+    let tower = ["vision_config", "image_size", "insert_layer_id", "downsample_mode", "merge_kernel_size", "merger_times", "drop_vision_last_layer"];
+    let ids = ["image_start_id", "image_end_id", "slice_start_id", "slice_end_id", "newline_id"];
+    let known: Vec<&str> = ["text_config", "tie_word_embeddings", "mrope_mode", "version"].into_iter().chain(tower).chain(ids).collect();
+    top_keys(&c.top, top, &known)?;
+    let mut d = qwen35(&c.text, c.prefix(), mt, c.top.get("tie_word_embeddings").and_then(Value::as_bool), have)?;
+    (d.convention, d.unread) = (names::MINICPM.name, names::MINICPM.unread());
+    Ok(d)
 }
 
 /// AliceAI (`alice_ai`): the Qwen3.5 layout's gated attention and experts around the Kimi delta attention, on the blocks' depth mix. A layer is a mixer

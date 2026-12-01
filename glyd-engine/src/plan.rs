@@ -6492,6 +6492,56 @@ mod tests {
     /// penguin, kestrel, linnet and wren: 2.63, 1.59, 1.35 and 1.10 GB; no state; a token's keys and values 28 layers of 8 heads of 128, 114,688 bytes
     /// in bf16 (87,780 in the 12-bit pages). `fit` plans it at penguin, one user over 32,768 tokens (its keys and values 3.76 GB), on the 16 and 24 GB
     /// cards, an L4 and an H100 alike; on a laptop's RTX 4060 of 8 GB at penguin too, over 29,518 tokens.
+    /// MiniCPM-V as released, by its recorded headers, is the Qwen3.5 layout's row by its wrapper's model type, sized as the text model it runs: its vision
+    /// tower and merger (1.10 GB in the 1B's files, 1.11 GB in the 35B-A3B's) at no level. MiniCPM-V 4.7 1B: 3.11 GB of files, 2.01 GB of bf16 in its text
+    /// model; `fit` plans its penguin on the dynamic route, one GPU, over 32,768 tokens on the 16 and 24 GB cards, an L4 and a laptop's RTX 4060 (its
+    /// matrices in the 12-bit layout, 1.49 GB) and an H100 (1.61 GB), its keys and values 422 MB. MiniCPM-V 4.7 35B-A3B: 70.4 GB of files, 69.3 GB of bf16;
+    /// penguin on one H100 or A100 of 80 GB (68.3 GB), on one GPU of a machine of eight H100s, and on an RTX 4080 SUPER with its 40 layers of 256 experts
+    /// in the computer's memory and 44 places a layer on the GPU; wren on an RTX 4090 (21.1 GB).
+    #[test]
+    fn minicpm_v_is_planned_as_its_text_model() {
+        type Got = (&'static str, u64, Option<(usize, usize, usize, u64)>, Vec<i32>);
+        let plan = |name: &str, machines: &[&str]| -> (u64, u64, u64, Vec<Got>) {
+            let (text, table) = recorded_release(name);
+            assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Qwen35);
+            let d = crate::runtime::describe::describe_config(&mc(&text)).unwrap();
+            let left = |n: &str| n.starts_with("model.vision_tower.") || n.starts_with("model.merger.");
+            let tower: u64 = table.rows.iter().filter(|r| left(&r.name)).map(|r| r.bytes).sum();
+            let dir = model_dir(&format!("released-{name}"), name, &text);
+            table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+            let got = machines
+                .iter()
+                .map(|m| {
+                    let f = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", m])).unwrap_or_else(|e| panic!("{name} on {m}: {e:?}"));
+                    assert_eq!(f.plan.options.iter().map(|o| o.level).collect::<Vec<_>>(), ["penguin", "kestrel", "linnet", "wren"], "{name} on {m}");
+                    let lp = f.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{name} on {m}: no plan"));
+                    assert_eq!((lp.family, lp.users, lp.context), ("Qwen3.5", 1, 32_768), "{name} on {m}");
+                    let ex = lp.experts.as_ref().map(|x| (x.layers, x.experts, x.slots, x.ram));
+                    (lp.level, lp.weights, ex, lp.spread.map_or_else(Vec::new, |s| s.devices))
+                })
+                .collect();
+            let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+            (table.total_bytes(), tower, text_bf16(&d), got)
+        };
+        let (files, tower, text, got) = plan("MiniCPM-V-4.7-1B", &["rtx4080s", "rtx4090", "l4", "rtx4060-laptop", "h100"]);
+        assert_eq!((files, tower, text), (3_108_952_544, 1_096_532_832, 2_012_419_712));
+        let twelve = ("penguin", 1_486_952_530, None, vec![0]);
+        assert_eq!(got, [twelve.clone(), twelve.clone(), twelve.clone(), twelve, ("penguin", 1_610_681_364, None, vec![0])]);
+        let (files, tower, text, got) = plan("MiniCPM-V-4.7-35B-A3B", &["8xh100", "h100", "a100-80g", "rtx4080s", "rtx4090"]);
+        assert_eq!((files, tower, text), (70_425_751_648, 1_105_972_064, 69_319_779_584));
+        let whole = |gpu: i32| ("penguin", 68_292_974_766, None, vec![gpu]);
+        assert_eq!(
+            got,
+            [
+                whole(7),
+                whole(0),
+                whole(0),
+                ("penguin", 57_929_868_756, Some((40, 256, 44, 46_385_646_760)), vec![0]),
+                ("wren", 21_120_913_574, None, Vec::new())
+            ]
+        );
+    }
+
     #[test]
     fn cosmos3_edge_is_planned_from_its_description_not_its_files() {
         use crate::weights::Layout;

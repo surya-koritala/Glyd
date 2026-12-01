@@ -359,6 +359,30 @@
     "plan": "ab1b183f4358d678",
     "family": "Layers"
   },
+  "headers/MiniCPM-OCR-1.0.json": {
+    "blocks": 48,
+    "tensors": 320,
+    "kinds": "e9577473a929e9ec",
+    "weights": "d9bb5d6d0974dc8e",
+    "plan": "3fc15fd8502619e3",
+    "family": "Qwen35"
+  },
+  "headers/MiniCPM-V-4.7-1B.json": {
+    "blocks": 48,
+    "tensors": 321,
+    "kinds": "6da6c19ea37342f8",
+    "weights": "322bbf8ab1caa7de",
+    "plan": "c14da9bfee72d123",
+    "family": "Qwen35"
+  },
+  "headers/MiniCPM-V-4.7-35B-A3B.json": {
+    "blocks": 80,
+    "tensors": 31333,
+    "kinds": "bc84aaf4db576de6",
+    "weights": "a4a0c1cb6dcbbfa4",
+    "plan": "c15cd36daad813ea",
+    "family": "Qwen35"
+  },
   "headers/MiniMax-M3.1-Flash.json": {
     "blocks": 120,
     "tensors": 67221,

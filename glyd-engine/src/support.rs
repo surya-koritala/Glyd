@@ -23,6 +23,9 @@ pub enum Family {
     /// Intern-S2-Mobius (`interns2_mobius_text`, the text model of `interns2_mobius`) is in this row by its description: the same layers, each with
     /// its own gated shared expert, and its routers and routed experts in banks beside the layers, each read by several of them. No loader runs a bank
     /// yet (`kinds::Moe::BANK_NOT_RUN`): `fit`, `run` and `pack` refuse the release by that name.
+    /// MiniCPM-V (`minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr`: MiniCPM-V 4.6 and 4.7, MiniCPM-OCR) is in this row by its wrapper's model type, its text model
+    /// alone: the Qwen3.5 layout, dense or with experts, under `model.language_model.`, read as that layout is. Its vision tower and the merger into the
+    /// text model's width are left by name: it reads no images.
     Qwen35,
     NemotronH,
     /// Gemma 4 dense (12B, 31B); the 26B-A4B mixture of experts and the E models are refused.

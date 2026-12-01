@@ -7221,3 +7221,81 @@ fn beam_reads_its_config_as_the_class_does() {
     refused(tiny(serde_json::json!({"rope_parameters": {"sliding_attention": null, "other": null}})), "other");
     refused(tiny(serde_json::json!({"zz": 1})), "config key zz is not understood");
 }
+
+/// MiniCPM-V (its releases' recorded headers: MiniCPM-V 4.7 at 1B and 35B-A3B, MiniCPM-OCR 1.0) describes its text model alone, as the Qwen3.5 layout
+/// reads it under `model.language_model.` (`names::MINICPM`): the 1B and OCR 24 layers of 1,024, three Gated DeltaNet layers then a gated full attention
+/// (8 query heads over 2 of 256, the rotary on a quarter of each head), each with a gated MLP of 3,584; the 35B-A3B 40 layers of 2,048, its feed-forwards
+/// 256 experts of 512, 8 a token, beside a gated shared expert of 512, stacked a layer as released. The 1B's head is its own, the OCR's the embedding. The
+/// checkpoint is read whole but the parts left by name: the vision tower (its window-attention merger inside it) and the merger into the text model's width,
+/// 459 tensors in each; the configs count a draft layer the releases do not hold. Its family is the Qwen3.5 layout's row.
+#[test]
+fn minicpm_v_describes_its_text_model_and_leaves_its_tower() {
+    use super::kinds::{Body, Ffn, Mixer};
+    for (name, layers, hidden, tied, experts, read, total) in [
+        ("MiniCPM-V-4.7-1B", 24, 1024, false, 0, 321, 780),
+        ("MiniCPM-OCR-1.0", 24, 1024, true, 0, 320, 779),
+        ("MiniCPM-V-4.7-35B-A3B", 40, 2048, false, 256, 693, 1152),
+    ] {
+        let h = fixture(&format!("headers/{name}.json"));
+        let text = h["config"].as_str().unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(text).unwrap();
+        let have = header_names(&h);
+        let d = super::describe::describe_held(&cfg, &have).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.head.tied, d.convention), (2 * layers, hidden, tied, "MiniCPM-V"), "{name}");
+        assert_eq!((d.embed.as_str(), d.head.as_deref()), ("model.language_model.embed_tokens.weight", (!tied).then_some("lm_head.weight")), "{name}");
+        assert!(d.desc.vision.is_none() && d.vision.is_none() && d.desc.mtp.is_empty(), "{name}");
+        let count = |f: &dyn Fn(&Body) -> bool| d.desc.blocks.iter().filter(|b| f(&b.body)).count();
+        assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.heads == 8 * hidden / 1024 && a.head_dim == 256)), layers / 4, "{name}");
+        assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Linear(_)))), 3 * layers / 4, "{name}");
+        assert_eq!(
+            count(&|b| matches!(b, Body::Ffn(Ffn::Moe(m)) if m.experts == experts && m.router.top_k == 8 && m.shared.is_some())),
+            layers * (experts > 0) as usize,
+            "{name}"
+        );
+        assert_eq!((d.names().len(), have.len()), (read, total), "{name}");
+        d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        let names = d.names();
+        let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
+        assert!(left.len() == 459 && left.iter().all(|n| n.starts_with("model.vision_tower.") || n.starts_with("model.merger.")), "{name}: {left:?}");
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Qwen35), "{name}");
+    }
+}
+
+/// A small config of MiniCPM-V 4.7's wrapper over a Qwen3.5 text model 1,024 wide (four layers), and `top` over its own keys.
+fn minicpm_tiny(top: serde_json::Value) -> serde_json::Value {
+    let mut c = serde_json::json!({
+        "architectures": ["MiniCPMV4_7ForConditionalGeneration"], "model_type": "minicpmv4_7", "tie_word_embeddings": false, "insert_layer_id": 6,
+        "downsample_mode": "16x", "mrope_mode": "canvas", "image_token_id": 248056, "image_start_id": 248078, "newline_id": 198, "version": 4.7,
+        "vision_config": {"hidden_size": 1152, "model_type": "minicpmv4_7_vision"},
+        "text_config": {"model_type": "qwen3_5_text", "hidden_size": 1024, "num_hidden_layers": 4, "vocab_size": 64, "num_attention_heads": 8,
+            "num_key_value_heads": 2, "head_dim": 256, "intermediate_size": 3584, "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 16, "linear_value_head_dim": 128, "rms_norm_eps": 1e-6, "tie_word_embeddings": false,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"}},
+    });
+    c.as_object_mut().unwrap().extend(top.as_object().unwrap().clone());
+    c
+}
+
+/// The MiniCPM-V builder's text model is the Qwen3.5 layout's description, to the tensor, under its wrapper's names; and what it does not take is refused in
+/// words that name it: a top key of the wrapper no reader takes, and another text model under the wrapper.
+#[test]
+fn minicpm_v_reads_its_wrapper_as_the_releases_code_does() {
+    let d = describe(&minicpm_tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    let mut q = minicpm_tiny(serde_json::json!({}));
+    q["architectures"] = serde_json::json!(["Qwen3_5ForConditionalGeneration"]);
+    q["model_type"] = "qwen3_5".into();
+    let q = describe(&q).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(
+        (format!("{:?}", d.desc), d.names(), d.unread.clone()),
+        (format!("{:?}", q.desc), q.names(), vec!["model.vision_tower.".to_string(), "model.merger.".into(), "mtp.".into()])
+    );
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(minicpm_tiny(serde_json::json!({"zz_top": 1})), "minicpmv4_7: config key zz_top is not understood");
+    let mut other = minicpm_tiny(serde_json::json!({}));
+    other["text_config"]["model_type"] = "qwen3".into();
+    refused(other, "where its text_config is one of the Qwen3.5 layout");
+}

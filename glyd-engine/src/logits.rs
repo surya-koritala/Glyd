@@ -3151,6 +3151,17 @@ fn ties_of_head_weights(tensors: &mut [(String, &str, Vec<u64>, Vec<u8>)]) -> Re
     Ok(())
 }
 
+/// MiniCPM-V's small model, its text model alone, in the release's layout (MiniCPM-OCR's wrapper, `minicpm_ocr`): `qwen35_random`'s text model (three Gated
+/// DeltaNet layers and a gated full attention, 1,024 wide, the head the embedding) under `model.language_model.`, beside a tensor of the vision tower and one
+/// of the merger, which the description leaves; the final norm's (1 + w) times `QWEN35_HEAD`, as `qwen35_random`'s. The family's case, no release's.
+pub fn minicpm_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/minicpm_tiny_manifest.json"), out, MINICPM_SEED, false, "MiniCPM-V model")?;
+    head_scaled(out, "model.language_model.norm.weight", QWEN35_HEAD)
+}
+
+/// The seed of `minicpm_random`'s draw.
+pub const MINICPM_SEED: u64 = 0x2026_1201_0000_0047;
+
 /// The Qwen3.5 family's layout in the shape its larger checkpoints have and `qwen35_random` lacks (Qwen3_5ForConditionalGeneration: the text model under `text_config`, its
 /// tensors under `model.language_model.`): three Gated DeltaNet layers and a gated full-attention one, twice; three value heads to a key head in the linear attention and
 /// six query heads to a key-value head; a head of its own (no tied embedding); an MTP layer and a part of a vision tower in the checkpoint, which the engine counts or leaves.
@@ -3941,6 +3952,16 @@ pub fn cases() -> Vec<Case> {
             id: "qwen35-wide",
             family: "Qwen3.5 family, the wide shape (three value heads to a key head, a head of its own, the text model of a checkpoint with a vision tower)",
             weights: Weights::Random(qwen35_wide_random),
+            engine: qwen35_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "minicpm",
+            family: "MiniCPM-V's text model (the Qwen3.5 layout under its wrapper's names, its vision tower and merger left)",
+            weights: Weights::Random(minicpm_random),
             engine: qwen35_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -7710,7 +7731,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             let c = crate::gemma4::ConfigG4::load(dir)?;
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
-        "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
+        "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" => crate::dynamic::qwen35::load(dir, o)?,
         "dense" | "domynedge" | "granite-swa" | "granite-moe" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" => {
@@ -7798,6 +7819,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "gemma4-kv" => gemma4_kv_random(dir),
         "qwen35" => qwen35_random(dir),
         "qwen35-wide" => qwen35_wide_random(dir),
+        "minicpm" => minicpm_random(dir),
         "qwen35moe" => qwen35moe_random(dir),
         "qwen35moe-st" => qwen35moe_stacked(dir, None),
         "dense" => dense_random(dir),

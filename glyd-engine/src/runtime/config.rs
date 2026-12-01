@@ -316,6 +316,8 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         _ if crate::runtime::describe::LAYERS.contains(&m) => Family::Layers,
         // (Intern-S2-Mobius by its text model's type: the Qwen3.5 layout with its routed experts in banks several layers read)
         _ if nested == Some("interns2_mobius_text") => Family::Qwen35,
+        // (MiniCPM-V by its wrapper's model type: its text model the Qwen3.5 layout's, dense or with experts)
+        _ if crate::runtime::describe::MINICPM_V.contains(&m) => Family::Qwen35,
         // (the Qwen3.5 layout, dense or with experts: one family, its loader the one for both, src/dynamic/qwen35.rs)
         _ if matches!(a, "Qwen3_5ForCausalLM" | "Qwen3_5ForConditionalGeneration" | "Qwen3_5MoeForCausalLM" | "Qwen3_5MoeForConditionalGeneration") => {
             Family::Qwen35

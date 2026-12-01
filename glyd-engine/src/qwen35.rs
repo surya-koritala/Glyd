@@ -51,7 +51,7 @@ pub struct Config35 {
     pub mtp_layers: usize,
     /// What the text model's tensor names begin with: `model.language_model.` (the model with a vision tower) or `model.`.
     pub prefix: &'static str,
-    /// The checkpoint has a vision tower (`model.visual.*`), which this engine does not load yet.
+    /// The checkpoint has a vision tower (`model.visual.*`; MiniCPM-V's `model.vision_tower.*`), which this engine does not load yet.
     pub vision: bool,
 }
 
@@ -105,7 +105,11 @@ impl Config35 {
         let v = &c.top;
         let arch = v.get("architectures").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str).unwrap_or("");
         let (t, prefix, vision) = match arch {
-            "Qwen3_5ForConditionalGeneration" => {
+            // (MiniCPM-V's wrappers too: the text model of the Qwen3.5 layout under `model.language_model.`, its head `lm_head`, its own vision tower beside it)
+            "Qwen3_5ForConditionalGeneration"
+            | "MiniCPMV4_6ForConditionalGeneration"
+            | "MiniCPMV4_7ForConditionalGeneration"
+            | "MiniCPMOcrForConditionalGeneration" => {
                 (v.get("text_config").and_then(Value::as_object).ok_or_else(|| Error(format!("{label}: no text_config")))?, "model.language_model.", true)
             }
             "Qwen3_5ForCausalLM" => (v, "model.", false),
@@ -302,9 +306,9 @@ pub struct Tensor35 {
     pub shape: Vec<u64>,
 }
 
-/// The tensors of a checkpoint this engine does not load yet: the vision tower's and the MTP head's.
+/// The tensors of a checkpoint this engine does not load yet: the vision tower's (MiniCPM-V's and its merger's too) and the MTP head's.
 pub fn skipped(name: &str) -> bool {
-    name.starts_with("model.visual.") || name.starts_with("mtp.")
+    ["model.visual.", "model.vision_tower.", "model.merger.", "mtp."].iter().any(|p| name.starts_with(p))
 }
 
 impl Config35 {

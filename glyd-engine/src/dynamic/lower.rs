@@ -3953,6 +3953,33 @@ mod tests {
         assert_eq!(format!("{own:#?}"), format!("{lowered:#?}"));
     }
 
+    /// MiniCPM-V's small model (the logits checks' random one, MiniCPM-OCR's wrapper over the Qwen3.5 layout): the dense layout's reader takes its wrapper,
+    /// its text model under `model.language_model.`, and its lowering is the executor's own description of it, as the Qwen3.5 layout's is. The description
+    /// reads every tensor of the checkpoint but the tower's and the merger's, which it leaves by name, and the lowering names exactly what it reads.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_random_minicpm_lowers_as_its_text_model() {
+        let dir = std::env::temp_dir().join(format!("glyd-lower-minicpm-{}", std::process::id()));
+        crate::logits::minicpm_random(&dir).unwrap();
+        let c = crate::qwen35::Config35::load(&dir).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((c.prefix, c.layers, c.tie), ("model.language_model.", 4, true));
+        let st = super::super::Stage::whole(c.layers);
+        let (own, lowered) =
+            (super::super::qwen35::describe(&c, &st).unwrap(), super::super::qwen35::lowered(&dir, &c, &st).unwrap_or_else(|e| panic!("{}", e.msg)));
+        assert_eq!(format!("{own:#?}"), format!("{lowered:#?}"));
+        let (kinds, _) = crate::runtime::describe::describe_dir(&dir).unwrap();
+        let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+        let have: std::collections::BTreeSet<String> = ck.names().map(str::to_string).collect();
+        drop(ck);
+        let _ = std::fs::remove_dir_all(&dir);
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        let left: Vec<&String> = have.iter().filter(|n| !kinds.names().contains(*n)).collect();
+        assert_eq!(left, ["model.merger.mlp.0.linear_2.weight", "model.vision_tower.post_layernorm.weight"]);
+        let named: std::collections::BTreeSet<String> =
+            lowered.mats.iter().flat_map(|it| it.members.iter()).chain(&lowered.small).filter(|n| !n.is_empty()).cloned().collect();
+        assert_eq!(named, kinds.names());
+    }
+
     /// Nemotron-H lowered from Nemotron 3 Super's released config and from the mixture-of-experts toy's, whole and as a split's stages, is the executor's own
     /// description of it with its names left out, and names only the description's tensors.
     #[test]
