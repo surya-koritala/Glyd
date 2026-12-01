@@ -159,6 +159,12 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("repetition-penalty", "X", "the default repetition_penalty of a request that names none").model("the model's generation_config.json, else 1"),
     Flag::new("presence-penalty", "X", "the default presence_penalty of a request that names none").model("0"),
     Flag::new("frequency-penalty", "X", "the default frequency_penalty of a request that names none").model("0"),
+    Flag::new(
+        "samplers",
+        "LIST",
+        "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run)",
+    )
+    .model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc"),
     Flag::new("allowed-origins", "LIST", "the pages whose scripts may call the API (CORS answers for exactly these origins)").global("none"),
     Flag::new("allowed-hosts", "LIST", "names the Host header may be, beside this computer's own").global("none"),
     Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off"),
@@ -204,6 +210,7 @@ pub const CMDS: &[Cmd] = &[
             "repetition-penalty",
             "presence-penalty",
             "frequency-penalty",
+            "samplers",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
@@ -266,6 +273,7 @@ pub const CMDS: &[Cmd] = &[
             "repetition-penalty",
             "presence-penalty",
             "frequency-penalty",
+            "samplers",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",

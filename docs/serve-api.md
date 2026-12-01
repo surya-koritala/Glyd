@@ -219,7 +219,7 @@ server holds of its prompt whatever it marks. A request with a marker has what i
 For the programs that talk to Ollama (Open WebUI, Continue, LangChain, the `ollama` libraries). `POST /api/chat` and `/api/generate` stream JSON lines (`application/x-ndjson`; `stream` is on unless it is false) and end with
 `done`, `done_reason`, the durations (nanoseconds) and `prompt_eval_count` and `eval_count`; with `tools` the reply comes whole (a call is sent at once, its arguments an object). Read: `messages` (with `images` in base64, `tool_calls`,
 and `tool` messages by `tool_name`), `prompt`, `system`, `suffix` (fill in the middle) and `raw`, `tools`, `format` (`"json"` or a JSON schema), `think` (a boolean or a level; the thinking comes in `thinking`),
-`truncate` and `shift` (a chat too long for the context loses its oldest turns unless `truncate` is false; `shift` lets a reply go on past the context: A prompt longer than the context, below), and `options`: `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `num_predict`, `repeat_penalty`, `presence_penalty`, `frequency_penalty` (`num_ctx` is the server's `--context`; the others have no effect).
+`truncate` and `shift` (a chat too long for the context loses its oldest turns unless `truncate` is false; `shift` lets a reply go on past the context: A prompt longer than the context, below), and `options`: `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `num_predict`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, and the later samplers' (`repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta` and the rest: The samplers and their order, below) (`num_ctx` is the server's `--context`; the others have no effect).
 `keep_alive` and `model` are read and ignored by `glyd serve`: it holds one model and every request is answered by it (`glyd service` honours `keep_alive` for each model it holds, and an empty prompt loads or unloads a model there: [the service's page](service.md)); `/api/tags` and `/api/ps` list it by its short name in the model manifest, as Ollama writes one (`qwen3:8b`; the names `glyd pull` takes), or as `REPO:latest` where the manifest has none, (a GGUF served as a checkpoint is named by its file and its quantization, `qwen3:8b-bf16` or `my-model:f16`, and answers to the same names without the tag) and `/api/pull`, `/api/show` and `/api/delete` take those names and `/api/show` says its `capabilities`
 (`completion`, `tools`, `thinking`, `vision`, `insert`: the list `/v1/glyd/info` has), its `context_length`, the server's defaults as `parameters` (`num_ctx`, `temperature`, `top_p`, `repeat_penalty`, and `top_k` and `min_p` where set, a line each) and the chat template's own text in `model_info` under `tokenizer.chat_template`, where a GGUF's metadata has it (`template` stays `{{ .Prompt }}`: the server has no Go template, a prompt is written by the model's own). `/api/pull` of that model says `success`, of another is 404 with what to run; `/api/delete` of the served model is refused.
 Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`.
@@ -276,9 +276,9 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 3. Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 4. Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
-  budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+  budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
@@ -292,7 +292,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `bf16`, or `12-bit` where the engine holds them in the lossless 12-bit pages (`GLYD_KV=lossless`, where the plan took them: the plan's `kv_format`). The `costs` profile below counts the keys and values in bf16, its formula, whichever pages are loaded.
 - `fields`: `read` are the request fields this server reads (some values of some are refused, below), `no_effect` change
   nothing here, `refused` are refused when set to anything but null or the value that means "not asked" (false, 0, []). The record's lists had 38, 12 and 38
-  names; this tree's have 54, 12 and 25 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
+  names; this tree's have 68, 12 and 25 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
 - Times are Unix seconds, to the millisecond.
 - `memory.devices` (not in the record above, added after it): the engine's buffers by GPU, one entry a CUDA context the engine opened or held a buffer
   in (`gpu`, `engine_bytes`, `peak_bytes`, `peak_at`); `engine_bytes` and `peak_bytes` above are every GPU's together.
@@ -304,13 +304,13 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 
 ### Server properties
 
-How the model is served, so that a client does not have to guess it (`info_version` 2, the operator's defaults 3; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
+How the model is served, so that a client does not have to guess it (`info_version` 2, the operator's defaults 3, the samplers' order 4; `the_server_says_its_template_its_defaults_and_what_it_can_do`):
 
 ```json
 {"chat_template":{"text":"{%- if tools %}...","source":"model","bos_token":null,"eos_token":"<|im_end|>","tools":true,"thinking":true,"system_role":true},
  "capabilities":["completion","tools","thinking"],
  "modalities":{"input":["text"],"output":["text"]},
- "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,
+ "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,"samplers":["top_n_sigma","top_k","temperature","typical_p","top_p","min_p","xtc"],
              "max_tokens":null,"completions_max_tokens":16,"thinking":null,"chat_template_kwargs":{},"reasoning_effort_map":{},"reasoning_budget":null},
  "tool_calls":{"reader":"hermes","forced":"grammar"},
  "reply_forms":["json_object","json_schema","regex","choice","grammar"]}
@@ -339,7 +339,7 @@ How the model is served, so that a client does not have to guess it (`info_versi
 `GET /props` answers the same in the shape llama.cpp's clients read, behind the key:
 
 ```json
-{"default_generation_settings":{"n_ctx":4096,"params":{"n_predict":-1,"temperature":1,"top_k":0,"top_p":1,"min_p":0,"repeat_penalty":1,"presence_penalty":0,"frequency_penalty":0}},
+{"default_generation_settings":{"n_ctx":4096,"params":{"n_predict":-1,"temperature":1,"top_k":0,"top_p":1,"min_p":0,"repeat_penalty":1,"presence_penalty":0,"frequency_penalty":0,"samplers":["top_n_sigma","top_k","temperature","typical_p","top_p","min_p","xtc"]}},
  "total_slots":4,"model_alias":"Qwen/Qwen3.5-9B:linnet","model_path":"Qwen/Qwen3.5-9B:linnet","modalities":{"vision":false,"audio":false},
  "chat_template":"{%- if tools %}...",
  "chat_template_caps":{"supports_tools":true,"supports_tool_calls":true,"supports_system_role":true,"supports_string_content":true,"supports_typed_content":true},
@@ -394,9 +394,50 @@ model's (it is loaded if it is not), and without a name a loaded model's.
   `max_completion_tokens`), a prompt plus that is refused where it is more than the context, not cut short. Without it, a
   chat may run to the context's end, a plain completion stops at 16 tokens (the legacy default).
 - Sampling: temperature 0 is greedy; seed, top_p, top_k, min_p, the penalties, logit_bias, allowed_token_ids, stop,
-  stop_token_ids, ignore_eos as vLLM takes them.
+  stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
 - Thinking: Qwen3.5's template thinks unless `"chat_template_kwargs":{"enable_thinking":false}` or
   `"reasoning_effort":"none"`, or the server was started with `--no-think` and the request names neither. `"include_reasoning":false` leaves the thinking out of the reply (it is still made and counted).
+
+### The samplers and their order
+
+A step's token is drawn in two parts. First the row of logits is changed: `logit_bias`, `allowed_token_ids`, a grammar's mask, the end tokens held back by
+`min_tokens`, then the penalties (`repetition_penalty` over the prompt and the reply, `presence_penalty` and `frequency_penalty` over the reply) and DRY. Then the
+samplers of the draw's list run in an order, and the token is drawn from what they keep. The fields are llama.cpp's; Ollama's `options` of the same names reach
+them (`repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta`, and the others below).
+
+| Sampler | Fields (the value that is off) | What it keeps |
+|---|---|---|
+| `top_n_sigma` | `top_n_sigma` (-1; 0 or less is off) | the tokens whose logit is within that many standard deviations of the list's largest; the same at any temperature |
+| `top_k` | `top_k` (0) | the k likeliest |
+| `temperature` | `temperature` | not a cut: the probabilities the samplers after it read are at the temperature (before it, at 1); the draw is at the temperature where the order names it, else at 1 |
+| `typical_p` | `typical_p` (1) | locally typical sampling: the tokens whose surprise is nearest the list's entropy, the fewest whose probabilities add to `typical_p` |
+| `top_p` | `top_p` (1) | the fewest likeliest whose probabilities add to `top_p` |
+| `min_p` | `min_p` (0) | the tokens at least `min_p` times as likely as the likeliest |
+| `xtc` | `xtc_probability` (0), `xtc_threshold` (0.1; above 0.5 is off) | with that chance a step, every token of at least the threshold's probability but the least likely of them is taken out |
+
+- Mirostat, `mirostat` 1 or 2 (0: off), with `mirostat_tau` (5, the target surprise in bits) and `mirostat_eta` (0.1), takes the place of the list's samplers: the
+  temperature, then Mirostat's cut, as llama.cpp runs it (version 1 a top-k from the list's Zipf exponent, estimated from the 100 likeliest; version 2 the tokens
+  whose surprise is at most its running bound, which starts at twice the target).
+- DRY, `dry_multiplier` (0: off), `dry_base` (1.75), `dry_allowed_length` (2), `dry_penalty_last_n` (-1: every token so far, the prompt's too; 0: off) and
+  `dry_sequence_breakers` (`["\n", ":", "\"", "*"]`): a token that would go on a run of tokens that the text already has, followed by that token, loses
+  `dry_multiplier * dry_base^(run - dry_allowed_length)` from its logit where the run is `dry_allowed_length` or longer. A run does not go across a token whose
+  text holds one of the breakers, and is counted to 256 tokens at most.
+- `repeat_last_n` (-1: every token, the default; 0: the penalties look at none): the repetition, presence and frequency penalties look back over the last that many
+  tokens alone, the prompt's among them.
+- `samplers` is the order: a list of names (`["top_k", "temperature", "min_p"]`), a string of them separated by commas or semicolons, or a word of llama.cpp's
+  letters (`"kpmt"`). A sampler it does not name does not run, whatever its field says; one named twice runs twice; `penalties` and `dry` may be named, as
+  llama.cpp's lists name them, and act on the row first wherever they are. Another name is refused in words. A request that names no order has the server's,
+  `--samplers LIST` (the config file's `samplers`, `GLYD_SAMPLERS`), else the default: `top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc`.
+  That is today's order for the samplers there were (top-k, the temperature, then top-p and min-p, which give one cut in either order there), so a request that
+  names none of these fields draws the tokens it drew before, seed for seed. `/v1/glyd/info` says the server's order in `defaults.samplers`, `/props` in
+  `params.samplers`.
+- Temperature 0 is the largest logit of the changed row, whatever the order and the samplers of the list: DRY and the penalties move it, the rest do not.
+- Where the logits are made on a GPU, a draw with today's samplers in today's order is made from the GPU's largest logits and their ranges, not the row. A draw that
+  uses `top_n_sigma`, `typical_p`, `xtc` or Mirostat (they read the whole row), DRY (it reads the tokens so far), or another order reads the row on the host. The
+  logarithms and powers these use are libm's, the same on every computer, and XTC's chance comes from a generator of its own, so a seed draws the same tokens
+  everywhere.
+- The tests: `each_sampler_keeps_what_its_definition_keeps`, `dry_and_a_bound_on_the_penalties_look_back`, `an_order_changes_what_runs_and_when`,
+  `the_chain_in_the_default_order_draws_as_before`, `the_later_samplers_are_read_and_checked`.
 
 ### The chat template's arguments
 
@@ -638,7 +679,7 @@ The hash is over what serves and can change a reply:
   format with it);
 - the backend: the GPU's name, compute capability, CUDA version and driver;
 - the settings: the context, the chat template's text (the operator's file's, where one is given) and the special tokens it
-  names, the default sampling (temperature, top_k, top_p, min_p, the penalties, the least length), the operator's defaults for
+  names, the default sampling (temperature, top_k, top_p, min_p, the penalties, the least length, and the samplers' order where it is not the default), the operator's defaults for
   the chat template (thinking, the other default arguments, the table from a reasoning effort), the default budget of a
   reply's thinking, and `GLYD_ENGINE_BATCH_PREFILL`.
 

@@ -9,7 +9,7 @@ use crate::conn::Conn;
 use crate::constrain::Spec;
 use crate::conv::{Gen, Outcome, Request, Talk};
 use crate::ffi::{err, Error, Result};
-use crate::sampler::{fresh_seed, Lp, Params};
+use crate::sampler::{fresh_seed, Dry, Lp, Params};
 use crate::sched::{Ev, ModelStep, Sched, Submit, Thinking};
 use crate::sched::{Finish, Reply};
 use crate::tok::Tok;
@@ -684,6 +684,7 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
     r.skip_special = v.get("skip_special_tokens").and_then(Value::as_bool) != Some(false);
     p.min_tokens = num(v, "min_tokens").map_or(0, |x| x.max(0.0) as usize);
     p.allowed = ids_of(v, "allowed_token_ids");
+    samplers_into(v, p);
     // the operator's default arguments first: whatever the request gives goes over them (`enable_thinking` is the engine's own flag, as below)
     let mut by_default = None;
     for (k, x) in &op.template_kwargs {
@@ -737,6 +738,70 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
         r.template_kwargs.push(("documents".to_string(), d.clone()));
     }
     r
+}
+
+/// llama.cpp's breakers of a DRY run, where a request names none.
+pub const DRY_BREAKERS: [&str; 4] = ["\n", ":", "\"", "*"];
+
+/// The request's later samplers, by llama.cpp's fields (Ollama's options share them): `typical_p`, `top_n_sigma`, `xtc_probability` and `xtc_threshold`, `mirostat`
+/// with `mirostat_tau` and `mirostat_eta`, `repeat_last_n` (-1: all the tokens), DRY's `dry_multiplier` (0: off), `dry_base`, `dry_allowed_length` and
+/// `dry_penalty_last_n` (-1: all; 0: off), and `samplers`, their order. DRY's breakers are made tokens by `with_breakers`. The values are checked by `check_values`.
+fn samplers_into(v: &Value, p: &mut Params) {
+    for (k, x) in [
+        ("typical_p", &mut p.typical_p),
+        ("top_n_sigma", &mut p.top_n_sigma),
+        ("xtc_probability", &mut p.xtc_probability),
+        ("xtc_threshold", &mut p.xtc_threshold),
+        ("mirostat_tau", &mut p.mirostat_tau),
+        ("mirostat_eta", &mut p.mirostat_eta),
+    ] {
+        if let Some(n) = num(v, k) {
+            *x = n as f32;
+        }
+    }
+    if let Some(m) = num(v, "mirostat") {
+        p.mirostat = m.clamp(0.0, 2.0) as u8;
+    }
+    if let Some(n) = num(v, "repeat_last_n") {
+        p.repeat_last_n = (n >= 0.0).then_some(n as usize);
+    }
+    if let Some(m) = num(v, "dry_multiplier") {
+        let last_n = num(v, "dry_penalty_last_n").unwrap_or(-1.0);
+        p.dry = (m > 0.0 && last_n != 0.0).then(|| Dry {
+            multiplier: m as f32,
+            base: num(v, "dry_base").map_or(1.75, |x| x as f32),
+            allowed_length: num(v, "dry_allowed_length").map_or(2, |x| x.max(0.0) as usize),
+            last_n: (last_n > 0.0).then_some(last_n as usize),
+            breakers: Default::default(),
+        });
+    }
+    if let Ok(Some(order)) = samplers_of(v) {
+        p.order = order;
+    }
+}
+
+/// A request's `samplers`: a list of names, or a string of them (or of llama.cpp's letters); None where it has none.
+fn samplers_of(v: &Value) -> std::result::Result<Option<Vec<crate::sampler::Stage>>, String> {
+    match v.get("samplers") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => crate::sampler::order_of(s).map(Some),
+        Some(Value::Array(a)) => match a.iter().map(Value::as_str).collect::<Option<Vec<&str>>>() {
+            Some(names) => crate::sampler::order_of_names(&names).map(Some),
+            None => Err("`samplers` must be a list of sampler names.".to_string()),
+        },
+        Some(_) => Err("`samplers` must be a list of sampler names, or a string of them.".to_string()),
+    }
+}
+
+/// DRY's breakers (`dry_sequence_breakers`, else llama.cpp's) as the vocabulary's tokens whose text holds one, where the request has DRY on.
+fn with_breakers(sh: &Shared, v: &Value, p: &mut Params) {
+    if let Some(d) = p.dry.as_mut() {
+        let words: Vec<String> = match v.get("dry_sequence_breakers").and_then(Value::as_array) {
+            Some(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            None => DRY_BREAKERS.iter().map(|s| s.to_string()).collect(),
+        };
+        d.breakers = sh.tok.breakers(&words);
+    }
 }
 
 /// A request's list of token ids (absent or null: none).
@@ -968,6 +1033,49 @@ fn float_field(v: &Value, k: &str) -> std::result::Result<Option<f64>, String> {
     }
 }
 
+/// The ranges and types of the later samplers' fields (`samplers_into`), and their order's names.
+fn check_samplers(v: &Value) -> std::result::Result<(), String> {
+    for (k, lo, hi, range) in [
+        ("typical_p", 0.0, 1.0, "(0, 1]"),
+        ("xtc_probability", 0.0, 1.0, "[0, 1]"),
+        ("xtc_threshold", 0.0, 1.0, "[0, 1]"),
+        ("dry_multiplier", 0.0, f64::MAX, "[0, inf)"),
+        ("dry_base", 1.0, f64::MAX, "[1, inf)"),
+        ("mirostat_tau", 0.0, f64::MAX, "[0, inf)"),
+        ("mirostat_eta", 0.0, f64::MAX, "[0, inf)"),
+    ] {
+        if let Some(x) = float_field(v, k)? {
+            if !(x >= lo && x <= hi) || (k == "typical_p" && x == 0.0) {
+                return Err(format!("{k} must be in {range}, got {x}."));
+            }
+        }
+    }
+    float_field(v, "top_n_sigma")?;
+    if let Some(m) = int_field(v, "mirostat")? {
+        if !(0..=2).contains(&m) {
+            return Err(format!("mirostat must be 0 (off), 1 or 2, got {m}."));
+        }
+    }
+    for k in ["repeat_last_n", "dry_penalty_last_n"] {
+        if let Some(n) = int_field(v, k)? {
+            if n < -1 {
+                return Err(format!("{k} must be -1 (all the tokens), 0 (off) or more, got {n}."));
+            }
+        }
+    }
+    if let Some(n) = int_field(v, "dry_allowed_length")? {
+        if n < 0 {
+            return Err(format!("dry_allowed_length must be 0 or more, got {n}."));
+        }
+    }
+    match v.get("dry_sequence_breakers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) if a.iter().all(|x| x.as_str().is_some()) => {}
+        Some(_) => return Err("`dry_sequence_breakers` must be a list of strings.".to_string()),
+    }
+    samplers_of(v).map(|_| ())
+}
+
 /// The ranges and types of the sampling fields, in vLLM's words (SamplingParams' own checks).
 fn check_values(v: &Value, vocab: usize) -> std::result::Result<(), String> {
     if let Some(t) = float_field(v, "temperature")? {
@@ -1005,6 +1113,7 @@ fn check_values(v: &Value, vocab: usize) -> std::result::Result<(), String> {
             return Err(format!("repetition_penalty must be greater than zero, got {x}."));
         }
     }
+    check_samplers(v)?;
     let max = match (int_field(v, "max_completion_tokens")?, int_field(v, "max_tokens")?) {
         (Some(m), _) | (None, Some(m)) => Some(m),
         _ => None,
@@ -1588,6 +1697,7 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
     }
     let mut r = request_with(o, sh.window, &sh.defaults, &sh.operator);
     r.params.logit_bias = logit_bias_of(o, sh.vocab).unwrap_or_default();
+    with_breakers(sh, o, &mut r.params);
     let api = api_of(o, chat, sh.vocab).map_err(bad)?;
     r.params.constraint = constraint_of(sh, o, &api).map_err(bad)?;
     if api.n > 1 {
@@ -1687,6 +1797,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let mut r = request_with(&v, sh.window, &sh.defaults, &sh.operator);
     // (the whole row is read for a draw with a bias: its tokens are the vocabulary's, which the engine's logits are as wide as)
     r.params.logit_bias = logit_bias_of(&v, sh.vocab).unwrap_or_default();
+    with_breakers(sh, &v, &mut r.params);
     if !chat && int_field(&v, "max_tokens").ok().flatten().is_none() {
         r.max_new = 16; // (a plain completion's default, the legacy API's and vLLM's)
     }
@@ -2081,6 +2192,20 @@ const DONE: &[&str] = &[
     "top_k",
     "min_p",
     "repetition_penalty",
+    "repeat_last_n",
+    "typical_p",
+    "top_n_sigma",
+    "xtc_probability",
+    "xtc_threshold",
+    "mirostat",
+    "mirostat_tau",
+    "mirostat_eta",
+    "dry_multiplier",
+    "dry_base",
+    "dry_allowed_length",
+    "dry_penalty_last_n",
+    "dry_sequence_breakers",
+    "samplers",
     "stop_token_ids",
     "include_stop_str_in_output",
     "ignore_eos",
@@ -2582,8 +2707,8 @@ pub const API: &str = "glyd-serve/1";
 /// The version of /v1/glyd/info's answer within `API` (`info_version`): raised when the answer gains fields, which breaks no client of the fields before. 2: the
 /// fingerprint, the chat template, the capabilities, the modalities, the defaults, the tool calls' reader and the forms of a reply (an answer without the key is 1). 3: the
 /// operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), `operator` among the template's sources, and the
-/// default budget of a reply's thinking (`defaults.reasoning_budget`).
-pub const INFO_VERSION: usize = 3;
+/// default budget of a reply's thinking (`defaults.reasoning_budget`). 4: the order the samplers run in (`defaults.samplers`).
+pub const INFO_VERSION: usize = 4;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, and vLLM's `structured_outputs` and `guided_*`.
 const REPLY_FORMS: [&str; 5] = ["json_object", "json_schema", "regex", "choice", "grammar"];
@@ -2662,6 +2787,8 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                 ("repetition_penalty", float(d.repetition_penalty)),
                 ("presence_penalty", float(d.presence_penalty)),
                 ("frequency_penalty", float(d.frequency_penalty)),
+                // (the order the samplers of the draw's list run in: `--samplers`, else the default)
+                ("samplers", names(crate::sampler::Stage::names(&d.order).into_iter())),
                 // (a chat with no `max_tokens` may run to the context's end; a plain completion stops at 16)
                 ("max_tokens", Value::Null),
                 ("completions_max_tokens", Value::from(16u64)),
@@ -2695,6 +2822,7 @@ fn props_json(sh: &Shared) -> String {
         ("repeat_penalty", float(d.repetition_penalty)),
         ("presence_penalty", float(d.presence_penalty)),
         ("frequency_penalty", float(d.frequency_penalty)),
+        ("samplers", names(crate::sampler::Stage::names(&d.order).into_iter())),
     ]);
     let tools = caps.contains(&"tools");
     json::to_compact(&obj(vec![
@@ -2814,6 +2942,10 @@ fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
     }
     if let Some(b) = sh.operator.reasoning_budget {
         put("reasoning budget", &b.to_string());
+    }
+    // (an order of the samplers other than the default: said only where set, as the others)
+    if sh.defaults.order != crate::sampler::DEFAULT_ORDER {
+        put("samplers", &crate::sampler::Stage::names(&sh.defaults.order).join(","));
     }
     // (prompts one a pass and decode steps a sequence each where it is 0: another reply in the last bits)
     put("batch prefill", &std::env::var("GLYD_ENGINE_BATCH_PREFILL").unwrap_or_default());
@@ -3501,6 +3633,53 @@ pub(crate) mod tests {
         // vLLM's ignore_eos: a reply of the length asked for
         assert!(request_of(&json::parse(r#"{"prompt":"p","ignore_eos":true,"max_tokens":8}"#).unwrap(), 4096, &Params::default()).ignore_eos);
         assert!(tools::template_messages(&json::parse(r#"{"messages":[]}"#).unwrap()).is_err());
+    }
+
+    /// #571: the later samplers' fields, as llama.cpp names them (Ollama's options pass them on): read into the request's sampling, their ranges checked in words,
+    /// `samplers` read from names or llama.cpp's letters; DRY's breakers are the tokens whose text holds one. A request that names none samples as before.
+    #[test]
+    fn the_later_samplers_are_read_and_checked() {
+        use crate::sampler::{Stage, DEFAULT_ORDER};
+        let v = json::parse(
+            r#"{"typical_p":0.5,"top_n_sigma":1.5,"xtc_probability":0.4,"xtc_threshold":0.2,"mirostat":2,"mirostat_tau":3,"mirostat_eta":0.2,"repeat_last_n":64,"dry_multiplier":0.8,"samplers":["top_k","temperature"]}"#,
+        )
+        .unwrap();
+        let p = request_of(&v, 4096, &Params::default()).params;
+        assert_eq!(
+            (p.typical_p, p.top_n_sigma, p.xtc_probability, p.xtc_threshold, p.mirostat, p.mirostat_tau, p.mirostat_eta, p.repeat_last_n),
+            (0.5, 1.5, 0.4, 0.2, 2, 3.0, 0.2, Some(64))
+        );
+        assert_eq!(p.order, [Stage::TopK, Stage::Temperature]);
+        let d = p.dry.unwrap();
+        assert_eq!((d.multiplier, d.base, d.allowed_length, d.last_n), (0.8, 1.75, 2, None));
+        let p =
+            request_of(&json::parse(r#"{"dry_multiplier":0.8,"dry_penalty_last_n":0,"repeat_last_n":-1,"samplers":"kt"}"#).unwrap(), 4096, &Params::default())
+                .params;
+        assert_eq!((p.dry, p.repeat_last_n, p.order), (None, None, vec![Stage::TopK, Stage::Temperature]));
+        let p = request_of(&json::parse("{}").unwrap(), 4096, &Params { temperature: 1.0, ..Params::default() }).params;
+        assert!(p.dry.is_none() && p.order == DEFAULT_ORDER && p.host_reason().is_none());
+        for (field, said) in [
+            (r#""typical_p":0"#, "typical_p must be in (0, 1], got 0."),
+            (r#""mirostat":3"#, "mirostat must be 0 (off), 1 or 2, got 3."),
+            (r#""dry_base":0.5"#, "dry_base must be in [1, inf), got 0.5."),
+            (r#""repeat_last_n":-2"#, "repeat_last_n must be -1 (all the tokens), 0 (off) or more, got -2."),
+            (r#""dry_sequence_breakers":"\n""#, "`dry_sequence_breakers` must be a list of strings."),
+            (r#""samplers":["top_k","bogus"]"#, "samplers: \"bogus\" is not a sampler"),
+        ] {
+            let why = invalid(&json::parse(&format!("{{{field}}}")).unwrap(), true, 100).unwrap_or_default();
+            assert!(why.contains(said), "{field}: {why}");
+        }
+        let tok = crate::tok::tests::toy(&["a", "b:", "\n", "<|im_end|>", "c*d"]);
+        assert_eq!(*tok.breakers(&DRY_BREAKERS.map(str::to_string)), vec![2, 3, 5]);
+        // through the server: greedy is the largest logit whatever the later samplers say, and a draw with them is made from the row on the host
+        let addr = serve_fake_in(Fake::new(64, 32), None, 2, false, Some("k"), &[], crate::runtime::context::Context::new());
+        let text = |extra: &str| {
+            let r = post_k(addr, "/v1/completions", &format!(r#"{{"prompt":"hi","max_tokens":6,"seed":5{extra}}}"#));
+            at(&r, &["choices", "0", "text"]).as_str().unwrap().to_string()
+        };
+        let greedy = text(r#","temperature":0"#);
+        assert_eq!(text(r#","temperature":0,"typical_p":0.5,"mirostat":2,"samplers":["xtc"]"#), greedy);
+        assert!(!text(r#","temperature":0.8,"typical_p":0.5,"dry_multiplier":0.8,"samplers":"min_p;typical_p;temperature""#).is_empty());
     }
 
     pub(crate) use crate::sched::tests::Fake;
@@ -6868,6 +7047,7 @@ pub(crate) mod tests {
         assert_eq!((strs(at(&d, &["modalities", "input"])), strs(at(&d, &["modalities", "output"]))), (vec!["text"], vec!["text"]));
         let window = 64 * crate::kv::PAGE;
         assert_eq!((f64_of(at(&d, &["limits", "context_tokens"])), f64_of(at(&d, &["limits", "max_output_tokens"]))), (window as f64, (window - 1) as f64));
+        assert_eq!(strs(at(&d, &["defaults", "samplers"])), crate::sampler::Stage::names(&crate::sampler::DEFAULT_ORDER));
         let defaults = at(&d, &["defaults"]);
         assert_eq!(
             (f64_of(at(defaults, &["temperature"])), f64_of(at(defaults, &["top_p"])), f64_of(at(defaults, &["top_k"])), at(defaults, &["max_tokens"])),
