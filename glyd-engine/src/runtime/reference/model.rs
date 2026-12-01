@@ -449,7 +449,9 @@ impl RefModel {
                 }
                 continue;
             };
-            let (wn, wp) = (l.p.vec("mix_norm")?.to_vec(), l.p.vec("mix_proj")?.to_vec());
+            // (a block with no mix of its own reads the embedding as it is, before any group closes: AliceAI's first attention)
+            let open = depth.iter().all(|dt| dt.sources.is_empty() && dt.partial.is_some());
+            let (wn, wp) = l.mix_weights(open).map_err(|e| e.context(format!("block {b}")))?;
             for (t, dt) in depth.iter_mut().enumerate() {
                 let input = dt.input(dm.starts, &wn, &wp, l.block.norm_in.eps);
                 let o = l.output(seqs[t], pos[t], tokens[t], &input)?;

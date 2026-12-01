@@ -27,11 +27,15 @@
 #endif
 
 __device__ __forceinline__ float gm_sig(float x) { return 1.f / (1.f + expf(-x)); }
+// The Kimi delta rule's forget gate of one key channel, the log of the factor its state decays by: x the gate's second product plus dt_bias, Ah = exp(A_log).
+// bound < 0: bound * sigmoid(Ah x), the gate with a lower bound. bound = 0 (no bound; the flag is the value, which no bounded gate has):
+// -Ah * softplus(x), torch's softplus (x itself above 20).
+__device__ __forceinline__ float kda_gate(float bound, float Ah, float x) { return bound < 0.f ? bound * gm_sig(Ah * x) : -Ah * (x > 20.f ? x : log1pf(expf(x))); }
 
 // ---- Kimi delta attention --------------------------------------------------------------------------------------------------------------------------------------------------------------
 // The delta rule with a decay for each key channel, one token after another, for the n rows of a sequence: xc [n, 3 H 128] the convolution's output (q, k, v: H heads of 128 each), fg [n, H 128] the forget gate's second
 // product (bf16), dtb [H 128] and alog [H] fp32, bb [n, H] the input gate's product (bf16), state fp32 [H, 128, 128] (S[i][j]), read and written back; core [n, H 128] the outputs (bf16, before the gated norm). Per token
-// and head: q and k l2-normed (x / sqrt(sum x^2 + 1e-6); q times 128^-0.5), beta = sigmoid(b) rounded to bf16, g[i] = bound * sigmoid(exp(A_log) * (fg[i] + dt_bias[i])) (fp32, the bound -5), S = diag(exp(g)) S;
+// and head: q and k l2-normed (x / sqrt(sum x^2 + 1e-6); q times 128^-0.5), beta = sigmoid(b) rounded to bf16, g[i] = bound * sigmoid(exp(A_log) * (fg[i] + dt_bias[i])) (fp32, the bound -5; a bound of 0: the gate with none, kda_gate), S = diag(exp(g)) S;
 // S += k (beta (v - S^T k))^T; o = S^T q. A block a head, a thread a column of S (in registers); the heads' gates are one a thread, shared through shared memory.
 __device__ __forceinline__ void kda_rec_of(int h, const bf16* xc, const bf16* fg, const float* dtb, const float* alog, const bf16* bb, float* state, bf16* core, int n, int H, float bound) {
     const int j = threadIdx.x, lane = j & 31, w = j >> 5;
@@ -51,7 +55,7 @@ __device__ __forceinline__ void kda_rec_of(int h, const bf16* xc, const bf16* fg
             red[0][w] = sq;
             red[1][w] = sk;
         }
-        const float gj = bound * gm_sig(Ah * (b2f(fg[(size_t)t * qd + h * GM_D + j]) + dtj));
+        const float gj = kda_gate(bound, Ah, b2f(fg[(size_t)t * qd + h * GM_D + j]) + dtj);
         const float beta = b2f(f2b(gm_sig(b2f(bb[(size_t)t * H + h]))));
         __syncthreads();
         sq = (red[0][0] + red[0][1]) + (red[0][2] + red[0][3]);
@@ -148,7 +152,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) glm_kda_chunk(const bf16* x
                 const bool ok = t < tc;
                 qv[e] = ok ? b2f(xc[(size_t)(t0 + t) * 3 * qd + h * GM_D + i]) : 0.f;
                 kv[e] = ok ? b2f(xc[(size_t)(t0 + t) * 3 * qd + qd + h * GM_D + i]) : 0.f;
-                gv[e] = ok ? bound * gm_sig(Ah * (b2f(fg[(size_t)(t0 + t) * qd + h * GM_D + i]) + dtb[h * GM_D + i])) : 0.f;
+                gv[e] = ok ? kda_gate(bound, Ah, b2f(fg[(size_t)(t0 + t) * qd + h * GM_D + i]) + dtb[h * GM_D + i]) : 0.f;
                 sq += qv[e] * qv[e];
                 sk += kv[e] * kv[e];
             }

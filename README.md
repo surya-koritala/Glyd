@@ -119,6 +119,7 @@ Glyd supports model families, not individual models: any size or fine-tune of th
 | Kolibri | penguin, kestrel, linnet, wren |
 | Beam | penguin, kestrel, linnet, wren |
 | A.X | penguin |
+| AliceAI | penguin |
 | Ricursive | penguin, kestrel, linnet, wren |
 | Nanbeige | penguin, kestrel, linnet, wren |
 

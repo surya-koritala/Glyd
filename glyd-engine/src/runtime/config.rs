@@ -272,6 +272,8 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         _ if nested.unwrap_or(m) == "mistral_large4_text" => Family::MistralLarge,
         // (Ling by its text model's type, in the vision-language wrapper `bailing_moe_v3_vl` or alone)
         _ if nested.unwrap_or(m) == "bailing_hybrid" => Family::Ling,
+        // (AliceAI beside it: groups of layers of the Kimi delta attention closed by an attention, with experts, penguin on the dynamic route by its description)
+        _ if m == "alice_ai" => Family::Ling,
         _ if a == "NemotronHForCausalLM" => Family::NemotronH,
         _ if m == "deepseek_v4" => Family::DeepSeekV4,
         _ if m == "deepseek_v41" => Family::DeepSeekV41,
@@ -283,6 +285,8 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         _ if super::describe::LLAMA.contains(&nested.unwrap_or(m)) => Family::Qwen3,
         // (the families a description is the whole of: Domyn Edge, Granite Swash, Mellum 2, ..., MiniMax M3 by its wrapper's model type)
         _ if crate::runtime::describe::LAYERS.contains(&m) => Family::Layers,
+        // (Intern-S2-Mobius by its text model's type: the Qwen3.5 layout with its routed experts in banks several layers read)
+        _ if nested == Some("interns2_mobius_text") => Family::Qwen35,
         // (the Qwen3.5 layout, dense or with experts: one family, its loader the one for both, src/dynamic/qwen35.rs)
         _ if matches!(a, "Qwen3_5ForCausalLM" | "Qwen3_5ForConditionalGeneration" | "Qwen3_5MoeForCausalLM" | "Qwen3_5MoeForConditionalGeneration") => {
             Family::Qwen35

@@ -662,8 +662,10 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
     let tied_top = c.top.get("tie_word_embeddings").and_then(|v| v.as_bool());
     match mt {
         t if LLAMA.contains(&t) => llama(tc, prefix, mt, tied_top),
-        "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" => qwen35(tc, prefix, mt, tied_top, have),
+        // (Intern-S2-Mobius's text model: the same layout, its routed experts in banks beside the layers)
+        "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" | "interns2_mobius_text" => qwen35(tc, prefix, mt, tied_top, have),
         "qwen4_exp_text" => qwen4x(tc, prefix, mt, tied_top).and_then(|d| with_tower(d, c)),
+        "alice_ai" => alice_ai(tc, prefix, mt, tied_top),
         "gemma4_text" | "gemma4_unified_text" => gemma4(tc, prefix, mt, tied_top),
         "domynedge" => domyn_edge(tc, prefix, mt, tied_top),
         "granite_swa" => granite_swa(tc, prefix, mt, tied_top),
@@ -1354,6 +1356,7 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         shared: None,
         shared_gate: false,
         shared_average: false,
+        experts_from: None,
         latent: None,
     };
     let window = k.opt_usize("sliding_window")?.unwrap_or(f.window);
@@ -1556,6 +1559,7 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
         shared: Some(gated(act)),
         shared_gate: false,
         shared_average: false,
+        experts_from: None,
         latent: None,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
@@ -1768,6 +1772,7 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         shared_gate: false,
         latent: None,
         shared_average: average,
+        experts_from: None,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
     for l in 0..layers {
@@ -2069,6 +2074,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         shared_gate: false,
         latent: None,
         shared_average: false,
+        experts_from: None,
     };
     let n = Norm::rms(eps);
     let (mut blocks, mut roles, mut shapes, mut scales) = (Vec::new(), Vec::new(), BTreeMap::new(), BTreeMap::new());
@@ -2619,6 +2625,7 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
         shared: None,
         shared_gate: false,
         shared_average: false,
+        experts_from: None,
         latent: None,
     };
     k.raw("quantization_config");
@@ -3280,6 +3287,7 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
         shared: (n_shared > 0).then_some(mlp),
         shared_gate: false,
         shared_average: false,
+        experts_from: None,
         latent: None,
     };
     k.raw("quantization_config");
@@ -3473,6 +3481,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             shared: shared.then(|| gated(act)),
             shared_gate: shared,
             shared_average: false,
+            experts_from: None,
             latent: None,
         })
     } else {
@@ -3482,6 +3491,25 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
     k.expect("mlp_only_layers", &Value::Array(Vec::new()))?;
     let mtp_layers = k.opt_usize("mtp_num_hidden_layers")?.unwrap_or(0);
     k.bool("mtp_use_dedicated_embeddings", false)?;
+    // Intern-S2-Mobius (`interns2_mobius_text`): the layout with its routers and routed experts in `num_blocks` banks beside the layers, layer l
+    // reading bank l mod `num_blocks`, and each layer's own gated shared expert; with `layer_scale`, each part's output times one plus a weight a
+    // channel before its add. Its draft layer's experts (`mtp_num_experts`, `mtp_num_experts_per_tok`) are the draft layer's, left by name
+    let s2 = mt == "interns2_mobius_text";
+    let banks = if s2 { Some(k.usize("num_blocks")?) } else { None };
+    let scaled = s2 && k.bool("layer_scale", false)?;
+    if s2 {
+        k.opt_usize("mtp_num_experts")?;
+        k.opt_usize("mtp_num_experts_per_tok")?;
+        match (banks, &moe) {
+            (Some(0), _) => return err(format!("{mt}: num_blocks 0")),
+            (Some(n), _) if n > layers => return err(format!("{mt}: {n} banks of experts for {layers} layers")),
+            (_, None) => return err(format!("{mt}: no experts, where every layer reads a bank of them")),
+            (_, Some(m)) if m.shared.is_none() => return err(format!("{mt}: no shared expert, where every layer has its own")),
+            _ => {}
+        }
+    }
+    // (a part's output times one plus its scale: no norm, the weight added to one)
+    let scale_out = scaled.then_some(Norm { kind: NormKind::Identity, weight: NormWeight::PlusOne, eps: 0.0, rounding: Rounding::F32 });
     let pn = Norm::rms_plus_one(eps);
     let (mut blocks, mut roles) = (Vec::new(), Vec::new());
     // (the shapes of the tensors, as the heads and widths make them: a mixture of experts' each expert's, the router's and the gated shared expert's too)
@@ -3542,18 +3570,38 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             }
             other => return err(format!("{mt}: layer type {other} at layer {l}")),
         };
-        blocks.push(Block { norm_in: pn, body: Body::Mixer(mixer), norm_out: None, residual: Residual::Add });
-        let f = match &moe {
-            None => {
+        let mut r = r;
+        if scaled {
+            r.extend(names::roles(part::S2_ATTN_SCALE, &p, 0, all));
+        }
+        blocks.push(Block { norm_in: pn, body: Body::Mixer(mixer), norm_out: scale_out, residual: Residual::Add });
+        let f = match (&moe, banks) {
+            (None, _) => {
                 blocks.push(Block { norm_in: pn, body: Body::Ffn(Ffn::Mlp(gated(act))), norm_out: None, residual: Residual::Add });
                 names::roles(part::MLP, &p, 0, all)
             }
-            Some(m) => {
+            (Some(m), None) => {
                 blocks.push(Block { norm_in: pn, body: Body::Ffn(Ffn::Moe(m.clone())), norm_out: None, residual: Residual::Add });
                 names::roles(if stacked { part::QWEN_MOE_STACKED } else { part::QWEN_MOE }, &p, m.experts, |r| m.shared.is_some() || !r.starts_with("shared_"))
             }
+            // (a bank is named once, by the first layer that reads it: its feed-forward block holds the bank's router and experts beside its own
+            // shared expert, and the later layers of the bank read that block's)
+            (Some(m), Some(n)) => {
+                let own = l < n;
+                let m = Moe { experts_from: (!own).then_some(2 * (l % n) + 1), ..m.clone() };
+                blocks.push(Block { norm_in: pn, body: Body::Ffn(Ffn::Moe(m)), norm_out: scale_out, residual: Residual::Add });
+                let mut f = names::roles(part::QWEN_MOE_STACKED, &p, 0, |r| r == "norm_in" || r.starts_with("shared_"));
+                if own {
+                    f.extend(names::roles(part::S2_BANK, &format!("{prefix}meta_mlp.{l}"), 0, all));
+                }
+                if scaled {
+                    f.extend(names::roles(part::S2_FFN_SCALE, &p, 0, all));
+                }
+                f
+            }
         };
-        shape_roles(&mut shapes, &r, &[sh, vec![("norm_in", vec![d])]].concat());
+        let stacked = stacked || banks.is_some();
+        shape_roles(&mut shapes, &r, &[sh, vec![("norm_in", vec![d]), ("norm_out", vec![1, 1, d])]].concat());
         match (dense_inter, &moe) {
             (Some(inter), _) => {
                 shape_roles(&mut shapes, &f, &[("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])])
@@ -3571,6 +3619,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                     ("shared_up", vec![shared_inter, d]),
                     ("shared_down", vec![d, shared_inter]),
                     ("shared_router", vec![1, d]),
+                    ("norm_out", vec![1, 1, d]),
                 ],
             ),
             (None, None) => unreachable!("a dense width or experts"),
@@ -3594,6 +3643,200 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         shapes.insert(n.clone(), vec![vocab, d]);
     }
     shapes.insert(out.final_norm.clone(), vec![d]);
+    out.shapes = shapes;
+    Ok(out)
+}
+
+/// AliceAI (`alice_ai`): the Qwen3.5 layout's gated attention and experts around the Kimi delta attention, on the blocks' depth mix. A layer is a mixer
+/// block and a block of experts (`layer_types`): the Kimi delta attention (`linear_attention`: one decay a key channel, its forget gate with no lower
+/// bound, g = -exp(A_log) softplus(f + dt_bias) (`Decay::Softplus`: the family's one reader gives the layer no `gate_lower_bound`); the forget gate and
+/// the sigmoid output gate each two products of a head's rank; beta the sigmoid of its product, `kda_allow_negative_eigenvalues` false) or the gated
+/// full attention (heads of `head_dim`, the gate's rows beside the queries', queries and keys normed a head by (1 + w), the rotary on
+/// `partial_rotary_factor` of a head). The experts are sigmoid-routed (`router_score_function`), chosen by their scores plus a choice bias
+/// (`router_bias_correction`), the chosen scores over their sum, beside a shared expert whose output is times the sigmoid of a product of its own. Every
+/// block's input is the depth mix of the embedding, the groups of `block_attn_res_block_size` layers closed so far and the open group's partial sum
+/// (`Residual::DepthMix`, Kimi-K3's rule), normed by (1 + w); the first layer's attention reads the embedding and has no mix of its own (no roles). The
+/// final norm follows the depth mix of every source (`Collapse::DepthMix`). The routed experts are stored stacked, a layer's two tensors. The draft layer
+/// (`mtp_num_hidden_layers`, `mtp.`) is counted and left by name: the family's one reader does not run it.
+fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+    let k = Keys::new(tc, mt);
+    let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
+    let (heads, kv, hd) = (k.usize("num_attention_heads")?, k.usize("num_key_value_heads")?, k.opt_usize("head_dim")?.unwrap_or(QWEN35_HEAD));
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    let rp = standard_rope_of(&k, hd, max_pos, Some(QWEN35_PARTIAL))?;
+    let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
+    let types: Vec<&str> = match k.raw("layer_types").and_then(|v| v.as_array()) {
+        Some(a) => a.iter().map(|x| x.as_str().unwrap_or("")).collect(),
+        None => return err(format!("{mt}: no layer_types")),
+    };
+    if types.len() != layers {
+        return err(format!("{mt}: {} layer_types for {layers} layers", types.len()));
+    }
+    // (the reader's refusals: beta doubled for negative eigenvalues, a router of another score or with no choice bias)
+    k.expect("kda_allow_negative_eigenvalues", &Value::Bool(false))?;
+    k.expect("router_score_function", &Value::from("sigmoid"))?;
+    k.expect("router_bias_correction", &Value::Bool(true))?;
+    // (the queries', keys' and values' convolutions, each its own state)
+    k.expect("number_of_conv_states", &Value::from(3))?;
+    let (kh, kd) = (k.usize("linear_num_key_heads")?, k.usize("linear_key_head_dim")?);
+    if (k.usize("linear_num_value_heads")?, k.usize("linear_value_head_dim")?) != (kh, kd) {
+        return err(format!("{mt}: the delta attention's value heads are not its key heads ({kh} of {kd})"));
+    }
+    let lin = Linear {
+        kind: LinearKind::KimiDelta,
+        k_heads: kh,
+        v_heads: kh,
+        k_dim: kd,
+        v_dim: kd,
+        conv: k.usize("linear_conv_kernel_dim")?,
+        decay: Decay::Softplus,
+        gate_act: Act::Sigmoid,
+        norm_eps: eps,
+        state_f32: true,
+    };
+    let (ne, moe_inter, shared_inter) = (k.usize("num_experts")?, k.usize("moe_intermediate_size")?, k.usize("shared_expert_intermediate_size")?);
+    if ne == 0 {
+        return err(format!("{mt}: no experts, where every layer's feed-forward is a mixture of experts"));
+    }
+    let shared = shared_inter > 0;
+    let moe = Moe {
+        router: Router {
+            score: RouterScore::Sigmoid,
+            logit_scale: 1.0,
+            bias: true,
+            groups: None,
+            top_k: k.usize("num_experts_per_tok")?,
+            renorm: k.bool("norm_topk_prob", true)?,
+            scale: 1.0,
+            hash: false,
+            routers: 1,
+            expert_scale: false,
+            bias_on_logits: false,
+            groups_zero: false,
+        },
+        experts: ne,
+        expert: gated(act),
+        shared: shared.then(|| gated(act)),
+        shared_gate: shared,
+        shared_average: false,
+        experts_from: None,
+        latent: None,
+    };
+    let group = k.usize("block_attn_res_block_size")?;
+    if group == 0 {
+        return err(format!("{mt}: block_attn_res_block_size 0"));
+    }
+    let mtp_layers = k.opt_usize("mtp_num_hidden_layers")?.unwrap_or(0);
+    let pn = Norm::rms_plus_one(eps);
+    let a = Attn {
+        v_res: false,
+        q_pos_scale: None,
+        heads,
+        kv_heads: kv,
+        head_dim: hd,
+        v_head_dim: hd,
+        window: None,
+        sinks: false,
+        rope: Some(rp.clone()),
+        q_norm: Some(pn),
+        k_norm: Some(pn),
+        v_norm: None,
+        gate: Some(OutGate { act: Act::Sigmoid, from: GateFrom::InQuery, norm: None }),
+        softcap: None,
+        bias: false,
+        scale: (hd as f32).powf(-0.5),
+        k_eq_v: false,
+        indexer: None,
+        rounding: AttnRounding::Flash,
+        kv_from: None,
+        v_scale: 1.0,
+    };
+    let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
+    let qd = kh * kd;
+    for (l, ty) in types.iter().enumerate() {
+        let p = names::ALICE.layer(prefix, l);
+        // (the first layer's attention reads the embedding: it has no mix)
+        let mut r = names::roles(part::ALICE_ATTN_MIX, &p, 0, |x| l > 0 || !x.starts_with("mix_"));
+        let (mixer, x, sh) = match *ty {
+            "linear_attention" => (
+                Mixer::Linear(lin.clone()),
+                names::roles(part::ALICE_KDA, &p, 0, all),
+                vec![
+                    ("q", vec![qd, d]),
+                    ("k", vec![qd, d]),
+                    ("v", vec![qd, d]),
+                    ("o", vec![d, qd]),
+                    ("decay_a", vec![kd, d]),
+                    ("decay_b", vec![qd, kd]),
+                    ("gate_a", vec![kd, d]),
+                    ("gate_b", vec![qd, kd]),
+                    ("beta", vec![kh, d]),
+                    ("a_log", vec![kh]),
+                    ("dt_bias", vec![qd]),
+                    ("norm", vec![kd]),
+                ],
+            ),
+            "full_attention" => (
+                Mixer::Attention(a.clone()),
+                names::roles(part::ALICE_ATTN, &p, 0, all),
+                vec![
+                    ("q", vec![2 * heads * hd, d]),
+                    ("k", vec![kv * hd, d]),
+                    ("v", vec![kv * hd, d]),
+                    ("o", vec![d, heads * hd]),
+                    ("q_norm", vec![hd]),
+                    ("k_norm", vec![hd]),
+                ],
+            ),
+            other => return err(format!("{mt}: layer type {other} at layer {l}")),
+        };
+        r.extend(x);
+        shape_roles(&mut shapes, &r, &[sh, vec![("norm_in", vec![d]), ("mix_norm", vec![d]), ("mix_proj", vec![1, d])]].concat());
+        // (the three convolutions, each a tensor of a tap's weights a channel)
+        if let Some((_, Source::Rows(convs))) = r.iter().find(|(x, _)| x == "conv") {
+            shapes.extend(convs.iter().map(|n| (n.clone(), vec![qd, 1, lin.conv])));
+        }
+        blocks.push(Block { norm_in: pn, body: Body::Mixer(mixer), norm_out: None, residual: Residual::DepthMix(DepthMixP { starts: l % group == 0 }) });
+        roles.push(r);
+        let mut f = names::roles(part::ALICE_FFN_MIX, &p, 0, all);
+        f.extend(names::roles(part::ALICE_MOE, &p, 0, |x| shared || !x.starts_with("shared_")));
+        shape_roles(
+            &mut shapes,
+            &f,
+            &[
+                ("norm_in", vec![d]),
+                ("mix_norm", vec![d]),
+                ("mix_proj", vec![1, d]),
+                ("router", vec![ne, d]),
+                ("choice_bias", vec![ne]),
+                ("experts_gate_up", vec![ne, 2 * moe_inter, d]),
+                ("experts_down", vec![ne, d, moe_inter]),
+                ("shared_gate", vec![shared_inter, d]),
+                ("shared_up", vec![shared_inter, d]),
+                ("shared_down", vec![d, shared_inter]),
+                ("shared_router", vec![1, d]),
+            ],
+        );
+        blocks.push(Block { norm_in: pn, body: Body::Ffn(Ffn::Moe(moe.clone())), norm_out: None, residual: Residual::DepthMix(DepthMixP { starts: false }) });
+        roles.push(f);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: pn,
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::DepthMix, rounding: Rounding::F32, correction: false },
+        mtp: Vec::new(),
+        vision: None,
+        rope: Some(rp),
+    };
+    let mut out = finish(&k, desc, &names::ALICE, prefix, roles, mtp_layers)?;
+    for n in [Some(&out.embed), out.head.as_ref()].into_iter().flatten() {
+        shapes.insert(n.clone(), vec![vocab, d]);
+    }
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    shape_roles(&mut shapes, &out.extra, &[("out_mix_norm", vec![d]), ("out_mix_proj", vec![1, d])]);
     out.shapes = shapes;
     Ok(out)
 }
@@ -3691,6 +3934,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         shared: (shared_inter > 0).then(|| gated(act)),
         shared_gate: shared_inter > 0,
         shared_average: false,
+        experts_from: None,
         latent: None,
     };
     let (hc, rank) = (k.opt_usize("hc_count")?.unwrap_or(4), k.opt_usize("hc_lowrank")?.unwrap_or(320));
@@ -4504,6 +4748,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
         shared: (k.opt_usize("n_shared_experts")?.unwrap_or(0) > 0).then_some(mlp),
         shared_gate: false,
         shared_average: false,
+        experts_from: None,
         latent: None,
     };
     let shared_inter = moe_inter * k.opt_usize("n_shared_experts")?.unwrap_or(0);
@@ -4898,7 +5143,16 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
                 &fr,
                 &[("router", vec![ne, d]), ("choice_bias", vec![ne]), ("experts_gate_up", vec![moe_inter, d]), ("experts_down", vec![d, moe_inter])],
             );
-            let moe = Moe { router: router.clone(), experts: ne, expert: silu, shared: None, shared_gate: false, latent: None, shared_average: false };
+            let moe = Moe {
+                router: router.clone(),
+                experts: ne,
+                expert: silu,
+                shared: None,
+                shared_gate: false,
+                latent: None,
+                shared_average: false,
+                experts_from: None,
+            };
             (fr, Ffn::Moe(moe))
         } else {
             let fr = names::roles(part::BEAM_MLP, &p, 0, all);
@@ -5180,7 +5434,16 @@ fn axk2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
                     ("shared_down", vec![d, shared_inter]),
                 ],
             );
-            let moe = Moe { router: router.clone(), experts: ne, expert: silu, shared: Some(silu), shared_gate: false, latent: None, shared_average: false };
+            let moe = Moe {
+                router: router.clone(),
+                experts: ne,
+                expert: silu,
+                shared: Some(silu),
+                shared_gate: false,
+                latent: None,
+                shared_average: false,
+                experts_from: None,
+            };
             (fr, Ffn::Moe(moe))
         } else {
             let mut fr = names::roles(part::NORM_POST, &p, 0, all);
@@ -5424,6 +5687,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         shared: shared.then_some(mlp),
         shared_gate: false,
         shared_average: false,
+        experts_from: None,
         latent: Some(Latent { dim: lat, norm_in: None, expert_norm: None, norm_out: Some(twice(eps)) }),
     };
     let group = k.usize("attn_res_block_size")?;
@@ -5900,6 +6164,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
                 shared: Some(silu(limit(&shared_limits))),
                 shared_gate: false,
                 shared_average: false,
+                experts_from: None,
                 latent: None,
             })
         } else {
@@ -6305,7 +6570,16 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
                     ("shared_down", vec![d, shared_inter]),
                 ],
             );
-            Ffn::Moe(Moe { router: router.clone(), experts: ne, expert: silu, shared: Some(silu), shared_gate: false, latent: None, shared_average: false })
+            Ffn::Moe(Moe {
+                router: router.clone(),
+                experts: ne,
+                expert: silu,
+                shared: Some(silu),
+                shared_gate: false,
+                latent: None,
+                shared_average: false,
+                experts_from: None,
+            })
         } else {
             fr.extend(names::roles(part::MISTRAL_MLP, &p, 0, all));
             shape_roles(&mut shapes, &fr, &[("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
@@ -6414,6 +6688,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         shared: None,
         shared_gate: false,
         shared_average: false,
+        experts_from: None,
         latent: Some(Latent {
             dim: lat,
             norm_in: Some(Norm::rms_plus_one(eps)),
@@ -6835,6 +7110,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
             shared: Some(mlp),
             shared_gate: false,
             shared_average: false,
+            experts_from: None,
             latent: None,
         };
         moe_template = Some(moe.clone());
@@ -7230,6 +7506,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
             shared: Some(mlp),
             shared_gate: false,
             shared_average: false,
+            experts_from: None,
             latent: None,
         };
         moe_template = Some(moe.clone());
@@ -7668,6 +7945,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         shared: Some(situ),
         shared_gate: false,
         shared_average: false,
+        experts_from: None,
         latent: Some(Latent { dim: latent, norm_in: None, expert_norm: None, norm_out: Some(norm) }),
     };
     // each block's roles, and every tensor's shape as the checkpoint stores it
@@ -8351,6 +8629,7 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
         shared: (shared > 0).then_some(dense_mlp),
         shared_gate: false,
         shared_average: false,
+        experts_from: None,
         latent: latent.map(|dim| Latent { dim, norm_in: None, expert_norm: None, norm_out: None }),
     };
     // each block's roles, and every tensor's shape as the checkpoint stores it (the compressed vocabulary's length is the checkpoint's own: no shape)
@@ -8644,6 +8923,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             shared: Some(mlp),
             shared_gate: false,
             shared_average: false,
+            experts_from: None,
             latent: k.opt_usize("moe_latent_size")?.filter(|&l| l > 0).map(|dim| Latent { dim, norm_in: None, expert_norm: None, norm_out: None }),
         })
     } else {

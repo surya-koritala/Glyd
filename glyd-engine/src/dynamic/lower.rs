@@ -2340,6 +2340,16 @@ pub fn glm(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> R
     Ok(out)
 }
 
+/// The Kimi delta rule's forget gate as its operation takes it (`Op::KdaDelta`'s `bound`): the gate's lower bound (below 0), or 0 for the gate with none,
+/// its softplus decay (`Decay::Softplus`: kernels/glm.cu `kda_gate`).
+pub(crate) fn kda_bound(decay: crate::runtime::kinds::Decay) -> Result<f32> {
+    match decay {
+        crate::runtime::kinds::Decay::Bounded(b) if b < 0.0 => Ok(b),
+        crate::runtime::kinds::Decay::Bounded(b) => err(format!("Kimi delta attention with a forget gate bounded at {b}: a bound is below 0")),
+        crate::runtime::kinds::Decay::Softplus => Ok(0.0),
+    }
+}
+
 /// The latent attention model's name in its refusals.
 pub(crate) const LATENT: &str = "a latent attention model";
 
@@ -2389,7 +2399,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     use super::mla::{MlaIn, MlaOp};
     use crate::kern::GM_D;
     use crate::moe::Act;
-    use crate::runtime::kinds::{Clamp, Collapse, Decay, LinearKind, NormKind, NormWeight, Residual, RopeScaling, Rounding};
+    use crate::runtime::kinds::{Clamp, Collapse, LinearKind, NormKind, NormWeight, Residual, RopeScaling, Rounding};
     let m = &d.desc;
     let h = m.hidden;
     let what = LATENT;
@@ -2525,7 +2535,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                 (Some((x, op)), None)
             }
             Body::Mixer(Mixer::Linear(x)) => {
-                // (the forms kernels/glm.cu's delta rule takes: a decay a key channel, bounded; heads of 128 for q, k and v alike; convolutions of 4 taps,
+                // (the forms kernels/glm.cu's delta rule takes: a decay a key channel, bounded or not; heads of 128 for q, k and v alike; convolutions of 4 taps,
                 // whose state is a channel's last three inputs; the gated norm at the model's epsilon under a sigmoid)
                 if x.kind != LinearKind::KimiDelta || x.k_dim != GM_D || x.v_dim != GM_D || x.k_heads != x.v_heads || x.k_heads == 0 {
                     return err(format!(
@@ -2534,9 +2544,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                         x.kind, x.k_heads, x.k_dim, x.v_heads, x.v_dim
                     ));
                 }
-                let Decay::Bounded(bound) = x.decay else {
-                    return err(format!("{what}: layer {l}'s Kimi delta attention with a forget gate of {:?}: this engine runs the bounded gate", x.decay));
-                };
+                // (its forget gate with a lower bound or with none: the delta rule's kernels take both, `kda_bound`)
+                let bound = kda_bound(x.decay).map_err(|e| e.context(format!("{what}: layer {l}")))?;
                 if x.conv != 4 || x.gate_act != crate::runtime::kinds::Act::Sigmoid || x.norm_eps != eps {
                     return err(format!(
                         "{what}: layer {l}'s Kimi delta attention with convolutions of {} taps and an output norm at {} under {:?}: this engine runs 4 taps and \
@@ -3355,6 +3364,281 @@ fn kimi_names(d: &Described, st: &super::Stage) -> Result<(Vec<Item>, Vec<String
     Ok((mats, small, forms))
 }
 
+/// The name of `depth_gated`'s model in its refusals and its description.
+pub(crate) const DEPTH_GATED: &str = "a delta and gated attention model on the depth mix";
+
+/// The Kimi delta attention or a gated full attention, then a block of experts, every block's input the depth mix over the groups of layers before it
+/// (AliceAI's layout: the Qwen3.5 layout's attention and experts, Kimi-K3's residual). A delta layer is the delta attention's operations with each gate two
+/// products (`dynamic::glm::kda_ops`: q, k and v one product, the forget gate's and the output gate's two each, beta), its forget gate bounded or not
+/// (`kda_bound`); a full layer the attention kind's (heads of 256, the gate's rows in the queries' product, the rotary's table). The depth mix is Kimi-K3's
+/// operation, its norm the block's: a weight added to one where the norm's is (`DepthMixOp::plus1`). A first layer's attention with no mix of its own
+/// (AliceAI's, which reads the embedding) takes its norm's weight in the mix's two places: with no group closed the mix is the embedding, whatever scores
+/// it. Small tensors, in the order the operations index them: a layer's two norms, its attention's mix's norm weight and projection (where it has them),
+/// its experts' mix's; a delta layer's three convolutions as one (`SmallForm::Joined`), A_log, dt_bias and gated norm, or a full layer's queries' and
+/// keys' norms; the last stage's output mix's two and the final norm. Matrices: a delta layer's seven, a full layer's two; the embedding, then the head
+/// where it is not the embedding. A layer's experts are its block's (`dynamic::experts`).
+pub fn depth_gated(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> Result<ModelDesc> {
+    super::split::runs(d)?;
+    use super::DepthMixOp;
+    use crate::kern::GM_D;
+    use crate::runtime::kinds::{Act, Collapse, LinearKind, Norm, NormKind, NormWeight, Residual, Rounding};
+    let what = DEPTH_GATED;
+    let m = &d.desc;
+    let h = m.hidden;
+    if m.blocks.len() % 2 != 0 || m.blocks.is_empty() {
+        return err(format!("{what}: {} blocks, where each layer is a mixer block and a block of experts", m.blocks.len()));
+    }
+    let layers = m.blocks.len() / 2;
+    if m.head.collapse != Collapse::DepthMix
+        || m.head.softcap.is_some()
+        || m.head.scale != 1.0
+        || m.head.correction
+        || m.embed.streams != 1
+        || m.embed.scale != 1.0
+        || m.embed.norm.is_some()
+    {
+        return err(format!(
+            "{what}: a head of {:?} over {} streams, where the depth mix of every source is normed into the head's product",
+            m.head, m.embed.streams
+        ));
+    }
+    // (the blocks' norm: an RMS norm of one epsilon, its weight as it is and rounded twice (KimiRMSNorm) or added to one and rounded once)
+    let n0 = m.final_norm;
+    let plus1 = match (n0.kind, n0.weight, n0.rounding) {
+        (NormKind::Rms, NormWeight::PlusOne, Rounding::F32 | Rounding::Once) => true,
+        (NormKind::Rms, NormWeight::Plain, Rounding::Twice) => false,
+        _ => return err(format!("{what}: norms of {n0:?}, where the depth mix's norm is an RMS norm times its weight, rounded twice, or times one plus it")),
+    };
+    let same = |n: &Norm| (n.kind, n.weight, n.eps) == (n0.kind, n0.weight, n0.eps);
+    if let Some(b) = m.blocks.iter().position(|b| !same(&b.norm_in) || b.norm_out.is_some()) {
+        return err(format!(
+            "{what}: block {b}'s norms are {:?} and {:?}, where every block has the model's one norm before it",
+            m.blocks[b].norm_in, m.blocks[b].norm_out
+        ));
+    }
+    let eps = n0.eps;
+    let shape = |n: &str| d.shapes.get(n).cloned();
+    let one = |roles: &[(String, Source)], r: &str| match role(roles, r) {
+        Some(Source::Tensor(n)) => Ok(n.clone()),
+        x => err(format!("{what}: the role {r} is {x:?}, where one tensor is")),
+    };
+    let rows = |n: &str| d.shapes.get(n).map(|s| s[0]).ok_or_else(|| Error(format!("{what}: no shape for {n}")));
+    let (mut lin, mut att) = (None, None);
+    let mut starts = Vec::with_capacity(layers);
+    for l in 0..layers {
+        let (mx, ff) = (&m.blocks[2 * l], &m.blocks[2 * l + 1]);
+        match (&mx.residual, &ff.residual) {
+            (Residual::DepthMix(a), Residual::DepthMix(b)) if !b.starts => starts.push(a.starts),
+            r => return err(format!("{what}: layer {l}'s residuals are {r:?}, not the depth mix")),
+        }
+        match &mx.body {
+            Body::Mixer(Mixer::Linear(x)) => {
+                // (the forms kernels/glm.cu's delta rule takes: a decay a key channel; heads of 128 for q, k and v alike; convolutions of 4 taps; the gated
+                // norm at the model's epsilon under a sigmoid; each gate's first product of a head's rank)
+                if x.kind != LinearKind::KimiDelta || x.k_dim != GM_D || x.v_dim != GM_D || x.k_heads != x.v_heads || x.k_heads == 0 {
+                    return err(format!(
+                        "{what}: layer {l}'s linear attention of {:?} with {} key heads of {} and {} value heads of {}: this engine runs the Kimi delta attention                          with heads of {GM_D}, as many for the values as for the keys",
+                        x.kind, x.k_heads, x.k_dim, x.v_heads, x.v_dim
+                    ));
+                }
+                if x.conv != 4 || x.gate_act != Act::Sigmoid || x.norm_eps != eps {
+                    return err(format!(
+                        "{what}: layer {l}'s Kimi delta attention with convolutions of {} taps and an output norm at {} under {:?}: this engine runs 4 taps and                          the norm at the model's epsilon ({eps}) under a sigmoid",
+                        x.conv, x.norm_eps, x.gate_act
+                    ));
+                }
+                for r in ["decay_a", "gate_a"] {
+                    let rank = rows(&one(&d.blocks[2 * l], r)?)?;
+                    if rank != GM_D {
+                        return err(format!("{what}: layer {l}'s {r} of rank {rank}, where the delta heads are {GM_D}: this engine runs the rank of a head"));
+                    }
+                }
+                if lin.is_some_and(|y: &crate::runtime::kinds::Linear| y != x) {
+                    return err(format!("{what}: layer {l}'s Kimi delta attention is {x:?}, another than an earlier layer's"));
+                }
+                lin = Some(x);
+            }
+            Body::Mixer(Mixer::Attention(a)) => {
+                if att.is_some_and(|y: &crate::runtime::kinds::Attn| y != a) {
+                    return err(format!("{what}: layer {l}'s attention is {a:?}, another than an earlier layer's"));
+                }
+                att = Some(a);
+            }
+            b => return err(format!("{what}: layer {l}'s mixer is {b:?}, not the Kimi delta attention or an attention")),
+        }
+        match &ff.body {
+            Body::Ffn(Ffn::Moe(e)) if e.latent.is_none() => {
+                super::experts::cfg(e, h, 0).map_err(|x| x.context(format!("{what}: layer {l}")))?;
+            }
+            b => return err(format!("{what}: layer {l}'s feed-forward is {b:?}, not a mixture of experts on the model's width")),
+        }
+    }
+    let groups = starts.iter().filter(|&&s| s).count();
+    if !starts[0] || groups > 15 {
+        return err(format!(
+            "{what}: {groups} groups of layers, the first layer opening one or not ({}): the depth mix takes up to 15, from the first layer",
+            starts[0]
+        ));
+    }
+    let (nh, qd, bound) = match lin {
+        Some(x) => (x.k_heads, x.k_heads * GM_D, kda_bound(x.decay)?),
+        None => (0, 0, 0.0),
+    };
+    // (the attention's products and rotary: heads of 256 in a ring of keys and values, the plain rotary's table)
+    let (mut ropes, mut q_w, mut full_w) = (Vec::new(), 0, 0);
+    if let Some(a) = att {
+        let rope = a.rope.as_ref().ok_or_else(|| Error(format!("{what}: attention with no rotary")))?;
+        if a.head_dim != 256 || rope.not_plain().is_some() || rope.mrope.is_some() {
+            return err(format!("{what}: attention heads of {} with a rotary of {rope:?}: this engine runs heads of 256 and the plain rotary", a.head_dim));
+        }
+        ropes.push(Rope { theta: rope.theta, dim: 2 * rope.freqs, pairs: rope.freqs, trig64: false, scaled: None, learned: None });
+        (q_w, full_w) = (a.heads * 256, AttnOp::of(a, Slot::Mix, 0, Some(0), Some((0, 0)))?.stride);
+    }
+    let (mut mats, mut small, mut forms) = (Vec::new(), Vec::<String>::new(), Vec::new());
+    let (mut n_moe, mut states, mut rings, mut ops_all) = (0, Vec::new(), Vec::new(), Vec::with_capacity(layers));
+    for l in 0..layers {
+        // (the depth mix's groups closed before this layer: a group closes where the next one's first layer starts)
+        let before = starts[..l].iter().filter(|&&s| s).count();
+        if !(st.layers.0..st.layers.1).contains(&l) {
+            ops_all.push(Vec::new());
+            continue;
+        }
+        let (a, f) = (&d.blocks[2 * l], &d.blocks[2 * l + 1]);
+        let (in_n, post_n) = (small.len(), small.len() + 1);
+        small.extend([one(a, "norm_in")?, one(f, "norm_in")?]);
+        // (a layer whose attention has no mix: the first, which reads the embedding before any group closes)
+        let (an, ap) = match (role(a, "mix_norm"), role(a, "mix_proj")) {
+            (None, None) if before == 0 && starts[l] => (in_n, in_n),
+            (None, None) => return err(format!("{what}: layer {l}'s attention has no mix, after a group of layers closed")),
+            _ => {
+                small.extend([one(a, "mix_norm")?, one(a, "mix_proj")?]);
+                (small.len() - 2, small.len() - 1)
+            }
+        };
+        let (mn, mp) = (small.len(), small.len() + 1);
+        small.extend([one(f, "mix_norm")?, one(f, "mix_proj")?]);
+        let nb = before + usize::from(starts[l]);
+        let mix =
+            |add: bool, nb: usize, w_n: usize, w_p: usize, push: Option<usize>, w: usize| Op::DepthMix(DepthMixOp { add, nb, w_n, w_p, push, w, eps, plus1 });
+        let mut ops = vec![mix(l > st.layers.0, before, an, ap, starts[l].then_some(before), in_n)];
+        let m0 = mats.len();
+        match &m.blocks[2 * l].body {
+            Body::Mixer(Mixer::Linear(_)) => {
+                mats.extend([
+                    item(vec![one(a, "q")?, one(a, "k")?, one(a, "v")?], &shape)?,
+                    item(vec![one(a, "o")?], &shape)?,
+                    item(vec![one(a, "decay_a")?], &shape)?,
+                    item(vec![one(a, "decay_b")?], &shape)?,
+                    item(vec![one(a, "gate_a")?], &shape)?,
+                    item(vec![one(a, "gate_b")?], &shape)?,
+                    item(vec![one(a, "beta")?], &shape)?,
+                ]);
+                let conv = match role(a, "conv") {
+                    Some(Source::Rows(v)) => v.join("|"),
+                    x => return err(format!("{what}: layer {l}'s convolutions are {x:?}, where the three are")),
+                };
+                let s0 = small.len();
+                forms.push((s0, super::SmallForm::Joined));
+                small.push(conv);
+                for r in ["a_log", "dt_bias", "norm"] {
+                    small.push(one(a, r)?);
+                }
+                let (conv, ssm) = (states.len(), states.len() + 1);
+                states.push(3 * 3 * qd * 2);
+                states.push(nh * GM_D * GM_D * 4);
+                ops.extend(super::glm::kda_ops(m0, s0, conv, ssm, qd, nh, bound));
+            }
+            Body::Mixer(Mixer::Attention(x)) => {
+                mats.extend([item(vec![one(a, "q")?, one(a, "k")?, one(a, "v")?], &shape)?, item(vec![one(a, "o")?], &shape)?]);
+                let s0 = small.len();
+                small.extend([one(a, "q_norm")?, one(a, "k_norm")?]);
+                let ring = rings.len();
+                rings.push(Ring::kv(256, x.kv_heads, 0));
+                let op = AttnOp::of(x, Slot::Mix, ring, Some(0), Some((s0, s0 + 1)))?;
+                if op.stride != mats[m0].rows {
+                    return err(format!("{what}: layer {l}'s attention product of {} rows where its attention reads {}", mats[m0].rows, op.stride));
+                }
+                ops.extend([
+                    Op::Linear { w: m0, x: Slot::H, y: Slot::Mix, name: "attention: qkv product" },
+                    Op::Attn(op),
+                    Op::Linear { w: m0 + 1, x: Slot::Att, y: Slot::O, name: "attention: o product" },
+                ]);
+            }
+            b => return err(format!("{what}: layer {l}'s mixer is {b:?}")),
+        }
+        // (the experts read the mix of the groups, this layer's attention in the partial sum, normed; their sum is the layer's second add)
+        ops.extend([mix(true, nb, mn, mp, None, post_n), Op::Moe(MoeOp::of(n_moe))]);
+        n_moe += 1;
+        if l + 1 == st.layers.1 && !st.last {
+            ops.push(Op::Add { x: Slot::O });
+        }
+        ops_all.push(ops);
+    }
+    if st.last {
+        let n = small.len();
+        small.extend([one(&d.extra, "out_mix_norm")?, one(&d.extra, "out_mix_proj")?, d.final_norm.clone()]);
+        let last = ops_all.last_mut().ok_or_else(|| Error(format!("{what}: no layers")))?;
+        last.push(Op::DepthMix(DepthMixOp { add: st.layers.1 > st.layers.0, nb: groups, w_n: n, w_p: n + 1, push: None, w: n + 2, eps, plus1 }));
+    }
+    let e = mats.len();
+    mats.push(item(vec![d.embed.clone()], &shape)?);
+    let lm = match &d.head {
+        Some(head) => {
+            mats.push(item(vec![head.clone()], &shape)?);
+            e + 1
+        }
+        None => e,
+    };
+    let mut widths = [0usize; SLOTS];
+    for (s, w) in [
+        (Slot::X, h),
+        (Slot::H, h),
+        (Slot::O, h),
+        (Slot::Blk, groups * h),
+        (Slot::Mix, (3 * qd).max(full_w).max(h)),
+        (Slot::Xc, (3 * qd).max(h)),
+        (Slot::Proj, GM_D),
+        (Slot::Qo, qd.max(q_w)),
+        (Slot::Iq, qd),
+        (Slot::Ba, nh.max(8)),
+        (Slot::Core, qd),
+        (Slot::Att, qd.max(q_w)),
+    ] {
+        widths[s as usize] = w;
+    }
+    Ok(ModelDesc {
+        family: what,
+        hidden: h,
+        vocab: m.vocab,
+        eps,
+        max_pos,
+        widths,
+        mats,
+        small,
+        forms,
+        ropes,
+        rings,
+        first: Op::Nop,
+        layers: ops_all,
+        states,
+        final_norm: None,
+        decoded: false,
+        skinny: false,
+        embed: e,
+        lm,
+        softcap: 0.0,
+        eos,
+        post: None,
+        v4: None,
+        hc: (0.0, 0),
+        logit_mult: 0.0,
+        host: Vec::new(),
+        context: Vec::new(),
+        stored: Default::default(),
+        correction: None,
+    })
+}
+
 /// A model of compressed attention layers (DeepSeek-V4's and V4.1's forms of the kind; `lower_comp::lower`, which gives its loader's plan too). `vo` what the level and
 /// the switches make of its products and caches.
 pub fn deepseek_v4(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage, vo: &super::deepseek_v4::V4Opts) -> Result<ModelDesc> {
@@ -4171,6 +4455,132 @@ mod tests {
         assert!(latent_moe(&once, vec![2], 4096, &Stage::whole(8)).unwrap_err().msg.contains("with a soft cap rounds each of its operations"));
     }
 
+    /// AliceAI as released (its recorded header) lowers whole by the planner's choice of a lowering (`split::lowered_described`: the depth mix around
+    /// a gated full attention and no latent one is `depth_gated`'s): its 48 layers, 36 of the Kimi delta attention (the seven matrices and four small
+    /// tensors of the operations whose gates are two products each, the forget gate with no bound: a bound of 0) and 12 of the gated attention of
+    /// heads of 256 in rings of two key-value heads, each before its block of experts; every depth mix's norm one plus its weight; 12 groups of 4
+    /// layers, the first layer's attention with no mix of its own (its norm's weight in the mix's two places, the mix of no closed group being the
+    /// embedding); two states a delta layer. Every tensor of the description is named at the checkpoint's shape, and a split's stages hold their own
+    /// layers. The small model of the logits checks lowers the same way; what the kernels do not take is refused by name.
+    #[test]
+    fn alice_ai_lowers_on_the_depth_mix() {
+        use super::super::{DepthMixOp, Stage};
+        let (text, shapes) = header("AliceAI-Foundation-80B-A3B-Base.json");
+        assert_eq!(crate::runtime::config::ModelConfig::parse(&text).unwrap().family(), Some(crate::support::Family::Ling));
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        for (name, s) in &kinds.shapes {
+            assert_eq!(Some(s), shapes.get(name), "{name}");
+        }
+        let d = super::super::split::lowered_described(&kinds, 48, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((d.family, super::super::unnamed(&d), d.layers.len()), (DEPTH_GATED, None, 48));
+        assert_eq!((d.mats.len(), d.small.len(), d.states.len(), d.rings.len(), d.ropes.len()), (36 * 7 + 12 * 2 + 2, 8 + 35 * 10 + 12 * 8 + 3, 72, 12, 1));
+        assert_eq!((d.embed, d.lm, d.final_norm, d.width(Slot::Blk), d.width(Slot::Mix)), (276, 277, None, 12 * 2048, 3 * 4096));
+        assert_eq!((d.ropes[0].dim, d.ropes[0].pairs, d.ropes[0].theta), (64, 32, 1e6));
+        for (l, ops) in d.layers.iter().enumerate() {
+            let mixes: Vec<&DepthMixOp> = ops.iter().filter_map(|o| if let Op::DepthMix(m) = o { Some(m) } else { None }).collect();
+            assert_eq!(mixes.len(), if l == 47 { 3 } else { 2 }, "layer {l}");
+            assert!(mixes.iter().all(|m| m.plus1 && m.eps == 1e-6), "layer {l}");
+            // (the groups closed before the layer; a layer that opens one closes the partial sum into the next source)
+            let (before, starts) = (l.div_ceil(4), l % 4 == 0);
+            assert_eq!((mixes[0].add, mixes[0].nb, mixes[0].push), (l > 0, before, starts.then_some(before)), "layer {l}");
+            assert_eq!((mixes[1].add, mixes[1].nb, mixes[1].push), (true, l / 4 + 1, None), "layer {l}");
+            let p = format!("model.layers.{l}.");
+            assert_eq!(d.small[mixes[0].w], format!("{p}input_layernorm.weight"), "layer {l}");
+            assert_eq!(d.small[mixes[1].w], format!("{p}post_attention_layernorm.weight"), "layer {l}");
+            assert_eq!(
+                (d.small[mixes[1].w_n].as_str(), d.small[mixes[1].w_p].as_str()),
+                (format!("{p}mlp_res_norm_weight").as_str(), format!("{p}mlp_res_proj.weight").as_str())
+            );
+            if l == 0 {
+                assert_eq!((mixes[0].w_n, mixes[0].w_p), (mixes[0].w, mixes[0].w), "the first attention reads the embedding");
+            } else {
+                assert_eq!(
+                    (d.small[mixes[0].w_n].as_str(), d.small[mixes[0].w_p].as_str()),
+                    (format!("{p}attn_res_norm_weight").as_str(), format!("{p}attn_res_proj.weight").as_str())
+                );
+            }
+            assert!(matches!(ops[ops.len() - if l == 47 { 2 } else { 1 }], Op::Moe(m) if m.block == l && m.x == Slot::H && m.y == Slot::O), "layer {l}");
+            if l % 4 == 3 {
+                assert_eq!(ops.len() - usize::from(l == 47), 6, "layer {l}");
+                let Some(Op::Attn(a)) = ops.get(2) else { panic!("layer {l}: {:?}", ops.get(2)) };
+                assert_eq!((a.d, a.nq, a.nk, a.stride, a.q_step, a.ring), (256, 16, 2, 2 * 16 * 256 + 2 * 2 * 256, 512, l / 4), "layer {l}");
+                let Op::Linear { w, .. } = ops[1] else { panic!("layer {l}") };
+                assert_eq!(d.mats[w].members, ["q", "k", "v"].map(|x| format!("{p}self_attn.{x}_proj.weight")), "layer {l}");
+                assert_eq!((d.mats[w].rows, d.mats[w + 1].members.as_slice()), (9216, [format!("{p}self_attn.o_proj.weight")].as_slice()), "layer {l}");
+            } else {
+                assert_eq!(ops.len(), 13, "layer {l}");
+                let Some(&Op::KdaDelta { a_log, dt_bias, heads, bound, .. }) = ops.iter().find(|o| matches!(o, Op::KdaDelta { .. })) else {
+                    panic!("layer {l}")
+                };
+                assert_eq!((heads, bound), (32, 0.0), "layer {l}: the forget gate with no bound");
+                assert_eq!(
+                    (d.small[a_log].as_str(), d.small[dt_bias].as_str()),
+                    (format!("{p}linear_attn.a_log_bias").as_str(), format!("{p}linear_attn.dt_bias").as_str())
+                );
+                let Op::Linear { w, .. } = ops[1] else { panic!("layer {l}") };
+                let at = |x: &str| format!("{p}linear_attn.{x}.weight");
+                let named: Vec<Vec<String>> = d.mats[w..w + 7].iter().map(|m| m.members.clone()).collect();
+                assert_eq!(
+                    named,
+                    [
+                        vec![at("q_proj"), at("k_proj"), at("v_proj")],
+                        vec![at("o_proj")],
+                        vec![at("f_a_proj")],
+                        vec![at("f_b_proj")],
+                        vec![at("g_a_proj")],
+                        vec![at("g_b_proj")],
+                        vec![at("b_proj")]
+                    ],
+                    "layer {l}"
+                );
+                assert_eq!(
+                    d.mats[w..w + 7].iter().map(|m| (m.rows, m.cols)).collect::<Vec<_>>(),
+                    [(12288, 2048), (2048, 4096), (128, 2048), (4096, 128), (128, 2048), (4096, 128), (32, 2048)]
+                );
+                let Some(&Op::KdaConv { w: conv, c, row, w32, .. }) = ops.iter().find(|o| matches!(o, Op::KdaConv { .. })) else { panic!("layer {l}") };
+                assert_eq!((c, row, w32, d.forms.contains(&(conv, super::super::SmallForm::Joined))), (12288, 12288, false, true), "layer {l}");
+                assert_eq!(d.small[conv], ["q", "k", "v"].map(|x| format!("{p}linear_attn.{x}_conv1d.weight")).join("|"), "layer {l}");
+            }
+        }
+        let Some(Op::DepthMix(last)) = d.layers[47].last() else { panic!("no final mix") };
+        assert_eq!((last.add, last.nb, last.push, d.small[last.w].as_str()), (true, 12, None, "model.norm.weight"));
+        assert_eq!((d.small[last.w_n].as_str(), d.small[last.w_p].as_str()), ("model.attnres_final.res_norm_weight", "model.attnres_final.res_proj.weight"));
+        assert_eq!(d.states.iter().step_by(2).copied().collect::<Vec<_>>(), vec![3 * 3 * 4096 * 2; 36]);
+        assert_eq!(d.states.iter().skip(1).step_by(2).copied().collect::<Vec<_>>(), vec![32 * 128 * 128 * 4; 36]);
+        // (a split's second stage: its layers' tensors and states alone, the first of them not adding a layer's output it does not have, and no head before it)
+        let tail = depth_gated(&kinds, vec![2], 4096, &Stage { layers: (24, 48), first: false, last: true }).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((tail.states.len(), tail.rings.len(), tail.layers[..24].iter().all(Vec::is_empty), super::super::unnamed(&tail)), (36, 6, true, None));
+        assert!(matches!(tail.layers[24][0], Op::DepthMix(m) if !m.add && m.nb == 6 && m.push == Some(6)));
+        let head = depth_gated(&kinds, vec![2], 4096, &Stage { layers: (0, 24), first: true, last: false }).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(matches!(head.layers[23].last(), Some(Op::Add { x: Slot::O })) && head.small.iter().all(|n| !n.contains("attnres_final")));
+        // (the small model of the logits checks: four layers, the third the attention, groups of two)
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/alice_tiny_manifest.json")).unwrap()).unwrap();
+        let tiny = |keys: serde_json::Value| {
+            let mut cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+            cfg.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+            crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg))
+        };
+        let small = tiny(serde_json::json!({}));
+        let named: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        assert_eq!(small.names().into_iter().collect::<std::collections::BTreeSet<_>>(), named);
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(small.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let s = super::super::split::lowered_described(&small, 4, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((s.family, super::super::unnamed(&s), s.states.len(), s.rings.len(), s.width(Slot::Blk)), (DEPTH_GATED, None, 6, 1, 2 * 256));
+        // (what the kernels do not take, by name)
+        let refused = |keys: serde_json::Value, what: &str| {
+            let e = depth_gated(&tiny(keys), vec![2], 4096, &Stage::whole(4)).unwrap_err().msg;
+            assert!(e.contains(what), "{e}");
+        };
+        refused(serde_json::json!({"linear_key_head_dim": 64, "linear_value_head_dim": 64}), "heads of 128");
+        refused(serde_json::json!({"linear_conv_kernel_dim": 3}), "convolutions of 3 taps");
+        refused(serde_json::json!({"head_dim": 128}), "heads of 256");
+    }
+
     /// Ling's small model's config (tests/fixtures/ling_tiny_manifest.json) with `keys` over it, described.
     fn ling_tiny(keys: serde_json::Value) -> Described {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -4185,8 +4595,8 @@ mod tests {
     /// three convolutions one small tensor, the decay's, beta's and the output gate's products of the layer's input, the rule, the gated norm, o; its two
     /// states a sequence are the description's (the convolutions' last three inputs in bf16, the rule's [heads, 128, 128] in fp32), so the plan counts
     /// them. A latent layer's queries are one product of the layer's input and its gate one value a head, a small tensor after kv_b. Every tensor of the
-    /// description is named, and a stage of a split holds its own layers' states alone. Heads of another size, convolutions of other taps and the softplus
-    /// decay are refused by name.
+    /// description is named, and a stage of a split holds its own layers' states alone. Heads of another size and convolutions of other taps are refused
+    /// by name; a forget gate with no lower bound (the softplus decay) is the rule's own option, a bound of 0 to its operation.
     #[test]
     fn the_delta_attention_lowers_on_plain_residuals() {
         use super::super::mla::{MlaIn, MlaOp};
@@ -4256,7 +4666,10 @@ mod tests {
         };
         refused(serde_json::json!({"first_k_dense_replace": 6, "head_dim": 64}), "heads of 128");
         refused(serde_json::json!({"first_k_dense_replace": 6, "short_conv_kernel_size": 3}), "convolutions of 3 taps");
-        refused(serde_json::json!({"first_k_dense_replace": 6, "kda_safe_gate": false}), "this engine runs the bounded gate");
+        // (a forget gate with no lower bound, its softplus decay, is the delta rule's own option: the bound its operation takes is 0)
+        let free = latent_moe(&ling_tiny(serde_json::json!({"first_k_dense_replace": 6, "kda_safe_gate": false})), vec![2], 4096, &Stage::whole(6)).unwrap();
+        assert!(free.layers.iter().flatten().any(|op| matches!(op, Op::KdaDelta { bound, .. } if *bound == 0.0)));
+        assert!(d.layers.iter().flatten().any(|op| matches!(op, Op::KdaDelta { bound, .. } if *bound == -5.0)));
         // (a gate a channel on the latent attention is its own product, which no fused input product of this lowering holds)
         refused(serde_json::json!({"first_k_dense_replace": 6, "gated_attention_proj_granularity_type": "element_wise"}), "a latent attention's gate of");
     }
