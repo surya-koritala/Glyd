@@ -1080,6 +1080,11 @@ impl Gbnf {
                     Atom::Any
                 }
                 Some('(') => {
+                    // (each group is a call of this reader inside the last, and of every walk of the rules after it: a bound, or a line of
+                    // some thousands of "(" ends the process's stack)
+                    if depth >= GBNF_MAX_DEPTH {
+                        return self.err(at, format!("groups are nested more than the {GBNF_MAX_DEPTH} deep a grammar may ask"));
+                    }
                     self.at += 1;
                     self.skip(true);
                     let alts = self.alts(depth + 1)?;
@@ -1240,6 +1245,9 @@ impl Gbnf {
 
 /// The most times a GBNF repetition `{m,n}` may name: a larger one is refused, as llguidance would spend its limits on it.
 pub const GBNF_MAX_REPEAT: u32 = 10_000;
+
+/// The deepest groups may sit inside each other in a GBNF grammar (the grammars llama.cpp's clients send nest a few deep).
+pub const GBNF_MAX_DEPTH: usize = 64;
 
 /// A character as a Lark string of it.
 fn lark_char(c: char) -> String {
@@ -2311,6 +2319,18 @@ check      ::= [+#]
         }
         let n = g.compiled();
         assert!(g.compile(&Spec::Gbnf(SET[0].1.to_string())).is_ok() && g.compiled() == n, "the same GBNF text is found in the cache");
+    }
+
+    /// Groups nested past the bound are refused in words, at any depth a request can send (the reader calls itself a group: a hundred thousand "(" was
+    /// the end of the stack, found by the fuzzer), and groups at the bound are read.
+    #[test]
+    fn a_gbnf_of_groups_nested_without_end_is_refused() {
+        let nested = |n: usize| format!("root ::= {}\"a\"{}", "(".repeat(n), ")".repeat(n));
+        assert!(gbnf_to_lark(&nested(GBNF_MAX_DEPTH)).is_ok());
+        for n in [GBNF_MAX_DEPTH + 1, 100_000] {
+            assert!(gbnf_to_lark(&nested(n)).unwrap_err().contains("nested more than"), "{n}");
+        }
+        assert!(gbnf_to_lark(&format!("root ::= {}", "(".repeat(100_000))).is_err());
     }
 
     /// #572: a GBNF text that does not read is refused with its line, a token reference by name; the reason is kept in the cache with the text.
