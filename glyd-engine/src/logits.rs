@@ -2381,6 +2381,29 @@ pub const KOLIBRI_SEED: u64 = 0x2026_1130_0000_0116;
 pub fn kolibri_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/kolibri_tiny_manifest.json"), out, seed, true, "Kolibri-1 model")
 }
+/// Alpamayo 2 Edge's small model, the text model of its vision-language model alone (`cosmos_random`'s: four layers 512 wide, each an attention over the whole
+/// context of 4 query and 2 key-value heads of 128 with no q or k norm, the M-RoPE of sections 24, 20 and 20 at base 1e8, then the MLP fc1, relu(x)^2, fc2
+/// with no gate, 1536 wide; the head its own, a vocabulary of 4096) under the policy's names (`vlm.model.language_model.`, `vlm.lm_head`). Its config is the
+/// release's with a small vision tower's and action expert's keys, whose tensors it has none of (a save holds only what the description reads). The
+/// family's case, no release's.
+pub fn alpamayo_edge_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/alpamayo2_edge_tiny_manifest.json"), out, ALPAMAYO_EDGE_SEED, true, "Alpamayo 2 Edge model")
+}
+
+/// The seed of `alpamayo_edge_random`'s draw.
+pub const ALPAMAYO_EDGE_SEED: u64 = 0x2026_1201_0000_00a2;
+
+/// Alpamayo 2 Super's small model, the text model of its vision-language model alone (Qwen3-VL's: four layers 512 wide, each an attention of 4 query and 2
+/// key-value heads of 128 with their q and k norms, the M-RoPE of sections 24, 20 and 20 at base 5e6, then a gated SiLU MLP 1536 wide; the head its own, a
+/// vocabulary of 4096) under the policy's names; its config the release's with a small vision tower's and action expert's keys, whose tensors it has none
+/// of. The family's case, no release's.
+pub fn alpamayo_super_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/alpamayo2_super_tiny_manifest.json"), out, ALPAMAYO_SUPER_SEED, true, "Alpamayo 2 Super model")
+}
+
+/// The seed of `alpamayo_super_random`'s draw.
+pub const ALPAMAYO_SUPER_SEED: u64 = 0x2026_1201_0000_05a2;
+
 /// MiMo's small model (four layers 512 wide, a vocabulary of 4096, the head its own matrix; queries and keys of 192 with their first 64 channels turned,
 /// values of 128 times 0.707, the three products one matrix stored in 2 shards: the first and last layers attend over the whole context, 8 query heads over
 /// 2, the rotary's base 1e7; the middle two slide over 8 positions and the query's own, 8 over 4, a sink a head, base 1e4; the first layer's feed-forward a
@@ -3151,6 +3174,17 @@ fn ties_of_head_weights(tensors: &mut [(String, &str, Vec<u64>, Vec<u8>)]) -> Re
     Ok(())
 }
 
+/// MiniCPM-V's small model, its text model alone, in the release's layout (MiniCPM-OCR's wrapper, `minicpm_ocr`): `qwen35_random`'s text model (three Gated
+/// DeltaNet layers and a gated full attention, 1,024 wide, the head the embedding) under `model.language_model.`, beside a tensor of the vision tower and one
+/// of the merger, which the description leaves; the final norm's (1 + w) times `QWEN35_HEAD`, as `qwen35_random`'s. The family's case, no release's.
+pub fn minicpm_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/minicpm_tiny_manifest.json"), out, MINICPM_SEED, false, "MiniCPM-V model")?;
+    head_scaled(out, "model.language_model.norm.weight", QWEN35_HEAD)
+}
+
+/// The seed of `minicpm_random`'s draw.
+pub const MINICPM_SEED: u64 = 0x2026_1201_0000_0047;
+
 /// The Qwen3.5 family's layout in the shape its larger checkpoints have and `qwen35_random` lacks (Qwen3_5ForConditionalGeneration: the text model under `text_config`, its
 /// tensors under `model.language_model.`): three Gated DeltaNet layers and a gated full-attention one, twice; three value heads to a key head in the linear attention and
 /// six query heads to a key-value head; a head of its own (no tied embedding); an MTP layer and a part of a vision tower in the checkpoint, which the engine counts or leaves.
@@ -3789,6 +3823,26 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "alpamayo-edge",
+            family: "Alpamayo 2 Edge's text model (Cosmos3-Edge's layout under the policy's names, on the executor)",
+            weights: Weights::Random(alpamayo_edge_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "alpamayo-super",
+            family: "Alpamayo 2 Super's text model (Qwen3-VL's layers with their q and k norms under the policy's names, on the executor)",
+            weights: Weights::Random(alpamayo_super_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
             id: "ling",
             family: "Ling (groups of the Kimi delta attention closed by a latent attention gated a head, on plain residuals; grouped experts with limits on the activated gate)",
             weights: Weights::Random(ling_random),
@@ -3941,6 +3995,16 @@ pub fn cases() -> Vec<Case> {
             id: "qwen35-wide",
             family: "Qwen3.5 family, the wide shape (three value heads to a key head, a head of its own, the text model of a checkpoint with a vision tower)",
             weights: Weights::Random(qwen35_wide_random),
+            engine: qwen35_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "minicpm",
+            family: "MiniCPM-V's text model (the Qwen3.5 layout under its wrapper's names, its vision tower and merger left)",
+            weights: Weights::Random(minicpm_random),
             engine: qwen35_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -7710,10 +7774,10 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             let c = crate::gemma4::ConfigG4::load(dir)?;
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
-        "qwen35" | "qwen35-wide" | "qwen35moe" => crate::dynamic::qwen35::load(dir, o)?,
+        "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" => crate::dynamic::qwen35::load(dir, o)?,
         "dense" | "domynedge" | "granite-swa" | "granite-moe" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
-        | "minimax-released" | "cosmos" => {
+        | "minimax-released" | "cosmos" | "alpamayo-edge" | "alpamayo-super" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
@@ -7798,6 +7862,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "gemma4-kv" => gemma4_kv_random(dir),
         "qwen35" => qwen35_random(dir),
         "qwen35-wide" => qwen35_wide_random(dir),
+        "minicpm" => minicpm_random(dir),
         "qwen35moe" => qwen35moe_random(dir),
         "qwen35moe-st" => qwen35moe_stacked(dir, None),
         "dense" => dense_random(dir),
@@ -7818,6 +7883,8 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "minimax" => minimax_random(dir),
         "minimax-released" => minimax_released_random(dir),
         "cosmos" => cosmos_random(dir),
+        "alpamayo-edge" => alpamayo_edge_random(dir),
+        "alpamayo-super" => alpamayo_super_random(dir),
         "ling" => ling_random(dir),
         "ling-released" => ling_released_random(dir),
         "mistral" => mistral_random(dir),
