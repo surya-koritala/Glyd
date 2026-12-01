@@ -422,7 +422,8 @@ extern "C" __global__ void __launch_bounds__(256) rmsnorm_in(const bf16* x, cons
 // A block's start as one kernel: where o is given, x [n, D] = bf16(x + o) (the partial sum's add); out = the depth mix of the nb completed groups' sums
 // (blk: row i's source s at blk + i rs + s D) and x: u = wn wp (fp32), each source's score (u . v) / rms(v) (eps: the model's, as vLLM's score norm's), the softmax over the sources
 // weighting their sum, rounded once; where push is given (blk's place for the next source), x made that source and then zeros (the next partial sum starts
-// empty); y (rows ys apart) = the RMS norm of the mix by w, the normed value rounded, times the weight, rounded again. A block a row of 512 threads, thread
+// empty); y (rows ys apart) = the RMS norm of the mix by w, the normed value rounded, times the weight, rounded again; with plus1, the normed value times
+// (1 + w) in fp32, rounded once (a norm whose weight is added to one: AliceAI's). A block a row of 512 threads, thread
 // t's eight-value chunks t and t + 512 (16-byte loads), the sources read four at a time with every source's sums in registers, each sum a warp's butterfly
 // and then the warps' in order. One kernel where four ran before (the add, the mix on one SM reading a source at a time, the push, the norm): a launch
 // and a pass over the rows in place of four. D a multiple of 8, up to 8,192.
@@ -448,7 +449,8 @@ __device__ __forceinline__ void dm_store(bf16* r, int t, int D, int j, const flo
     for (int e = 0; e < 8; e++) h[e] = f2b(v[e]);
     *(uint4*)(r + c) = q;
 }
-extern "C" __global__ void __launch_bounds__(DM_T) depth_mix(const bf16* blk, long long rs, int nb, bf16* x, const bf16* o, const bf16* wn, const bf16* wp, bf16* push, const bf16* w, bf16* y, int ys, int D, float eps) {
+extern "C" __global__ void __launch_bounds__(DM_T) depth_mix(const bf16* blk, long long rs, int nb, bf16* x, const bf16* o, const bf16* wn, const bf16* wp, bf16* push, const bf16* w, bf16* y, int ys, int D, float eps,
+                                                              int plus1) {
     const size_t i = blockIdx.x;
     const int tid = threadIdx.x, wi = tid >> 5, lane = tid & 31;
     __shared__ float red[DM_T / 32][2 * DM_SOURCES];
@@ -577,7 +579,7 @@ extern "C" __global__ void __launch_bounds__(DM_T) depth_mix(const bf16* blk, lo
     for (int j = 0; j < DM_CH; j++) {
         float h[8];
 #pragma unroll
-        for (int e = 0; e < 8; e++) h[e] = ww[j][e] * b2f(f2b(acc[j][e] * r));
+        for (int e = 0; e < 8; e++) h[e] = plus1 ? acc[j][e] * r * (1.f + ww[j][e]) : ww[j][e] * b2f(f2b(acc[j][e] * r));
         dm_store(y + i * ys, tid, D, j, h);
     }
 }

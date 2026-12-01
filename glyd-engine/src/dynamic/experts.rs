@@ -1907,6 +1907,7 @@ mod tests {
             shared: Some(mlp),
             shared_gate: true,
             shared_average: false,
+            experts_from: None,
             latent: None,
         }
     }

@@ -193,6 +193,14 @@ pub const KIMI: Convention = Convention {
 };
 
 /// DeepSeek-V4 as released: no prefix, the weighted hyper-head's roles.
+/// AliceAI: Hugging Face's names, the final depth mix's norm weight and projection under `attnres_final`; its draft layer (`mtp.`) is left by name.
+pub const ALICE: Convention = Convention {
+    name: "AliceAI",
+    extra: &[("out_mix_norm", "attnres_final.res_norm_weight"), ("out_mix_proj", "attnres_final.res_proj.weight")],
+    unread: &["mtp."],
+    ..HF
+};
+
 pub const DEEPSEEK: Convention = Convention {
     name: "DeepSeek (release)",
     layers: "layers.",
@@ -582,6 +590,14 @@ pub mod part {
         ("shared_router", "mlp.shared_expert_gate.weight"),
     ];
 
+    // ---- Intern-S2-Mobius: the Qwen3.5 layout's layers, each with its own gated shared expert (`QWEN_MOE_STACKED`'s norm and `shared_*` roles), and
+    // the routers and routed experts in banks beside the layers (`meta_mlp.{b}`), stacked
+    /// A bank's router and experts, under the bank's path.
+    pub const S2_BANK: Roles = &[("router", "gate.weight"), ("experts_gate_up", "experts.gate_up_proj"), ("experts_down", "experts.down_proj")];
+    /// A layer's two scales a channel, where the config has them (`layer_scale`): the attention's output's and the feed-forward's.
+    pub const S2_ATTN_SCALE: Roles = &[("norm_out", "attn_layer_scale")];
+    pub const S2_FFN_SCALE: Roles = &[("norm_out", "ffn_layer_scale")];
+
     // ---- Qwen3.8-Flash-Next (Ibis): the gated residuals around each block, the indexer, the experts stacked, the n-gram embedding
     pub const QX_GR_ATTN: Roles = &[
         ("norm_in", "attn_hyper_connection.hc_norm.weight"),
@@ -744,6 +760,47 @@ pub mod part {
         ("dt_bias", "self_attn.dt_bias"),
         ("norm", "self_attn.o_norm.weight"),
     ];
+    // ---- AliceAI: the Kimi delta attention under `linear_attn` (its forget gate and its output gate each two products of a head's rank, A_log saved as
+    // `a_log_bias`), the depth mix's norm weight and projection beside each layer's two norms (the first layer's attention has none: it reads the
+    // embedding), the Qwen3.5 layout's stacked experts with a choice bias
+    pub const ALICE_KDA: Roles = &[
+        ("q", "linear_attn.q_proj.weight"),
+        ("k", "linear_attn.k_proj.weight"),
+        ("v", "linear_attn.v_proj.weight"),
+        ("o", "linear_attn.o_proj.weight"),
+        ("decay_a", "linear_attn.f_a_proj.weight"),
+        ("decay_b", "linear_attn.f_b_proj.weight"),
+        ("gate_a", "linear_attn.g_a_proj.weight"),
+        ("gate_b", "linear_attn.g_b_proj.weight"),
+        ("beta", "linear_attn.b_proj.weight"),
+        ("conv", "linear_attn.q_conv1d.weight|linear_attn.k_conv1d.weight|linear_attn.v_conv1d.weight"),
+        ("a_log", "linear_attn.a_log_bias"),
+        ("dt_bias", "linear_attn.dt_bias"),
+        ("norm", "linear_attn.o_norm.weight"),
+    ];
+    /// The gated attention's products and its queries' and keys' norms (the layer's norm is `ALICE_ATTN_MIX`'s).
+    pub const ALICE_ATTN: Roles = &[
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("o", "self_attn.o_proj.weight"),
+        ("q_norm", "self_attn.q_norm.weight"),
+        ("k_norm", "self_attn.k_norm.weight"),
+    ];
+    pub const ALICE_ATTN_MIX: Roles = &[("norm_in", "input_layernorm.weight"), ("mix_norm", "attn_res_norm_weight"), ("mix_proj", "attn_res_proj.weight")];
+    pub const ALICE_FFN_MIX: Roles =
+        &[("norm_in", "post_attention_layernorm.weight"), ("mix_norm", "mlp_res_norm_weight"), ("mix_proj", "mlp_res_proj.weight")];
+    pub const ALICE_MOE: Roles = &[
+        ("router", "mlp.gate.weight"),
+        ("choice_bias", "mlp.gate.e_score_correction_bias"),
+        ("experts_gate_up", "mlp.experts.gate_up_proj"),
+        ("experts_down", "mlp.experts.down_proj"),
+        ("shared_gate", "mlp.shared_expert.gate_proj.weight"),
+        ("shared_up", "mlp.shared_expert.up_proj.weight"),
+        ("shared_down", "mlp.shared_expert.down_proj.weight"),
+        ("shared_router", "mlp.shared_expert_gate.weight"),
+    ];
+
     pub const NORM_IN: Roles = &[("norm_in", "input_layernorm.weight")];
     pub const NORM_POST: Roles = &[("norm_in", "post_attention_layernorm.weight")];
     pub const KIMI_ATTN_MIX: Roles =

@@ -373,6 +373,8 @@ mod tests {
             "North-Mini-Code-1.0.json",
             "North-Micro-Vision-Instruct.json",
             "Kolibri-1.json",
+            "AliceAI-Foundation-80B-A3B-Base.json",
+            "Intern-S2-Mobius.json",
             "Ripple-65B-Preview.json",
             "A.X-K2.json",
             "Beam-1.0-501B-A23B.json",

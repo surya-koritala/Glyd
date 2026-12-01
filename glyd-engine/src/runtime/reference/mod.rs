@@ -814,6 +814,17 @@ pub struct RefLayer {
 }
 
 impl RefLayer {
+    /// The depth mix's norm weight and projection of a block whose input is the mix (`Residual::DepthMix`). A block with neither reads the embedding
+    /// as it is before any group closes (AliceAI's first attention): `open` says no group has closed for any row this block runs, and the two are then
+    /// empty, which `Depth::input` never reads. With one of the two alone, or with neither after a group closed, the block is refused.
+    pub fn mix_weights(&self, open: bool) -> Result<(Vec<f32>, Vec<f32>)> {
+        match (self.p.opt("mix_norm"), self.p.opt("mix_proj")) {
+            (Some(n), Some(p)) => Ok((n.to_vec(), p.to_vec())),
+            (None, None) if open => Ok((Vec::new(), Vec::new())),
+            _ => err("a depth mix with no norm weight or projection, after a group of layers closed"),
+        }
+    }
+
     pub fn new(block: Block, hidden: usize, p: Params) -> RefLayer {
         RefLayer { block, hidden, p, seqs: HashMap::new(), routes: None, margin: f32::INFINITY, take: Default::default(), routed: None, v0: Default::default() }
     }
@@ -929,7 +940,13 @@ impl RefLayer {
             Body::Ffn(Ffn::Mlp(m)) => ffn::mlp(m, p, "", h),
             Body::Ffn(Ffn::Moe(m)) => {
                 let take = self.take.pop_front();
-                let (y, c) = ffn::moe_taking(m, p, h, token, take.as_deref())?;
+                // (a block that reads an earlier block's router and experts: that block's weights, `store`'s)
+                let bank = match (m.experts_from, store) {
+                    (None, _) => None,
+                    (Some(_), Some(s)) => Some(&s.p),
+                    (Some(j), None) => return err(format!("experts that read block {j}'s router and experts run with that block (`body_with`)")),
+                };
+                let (y, c) = ffn::moe_banked(m, p, bank, h, token, take.as_deref())?;
                 if let Some(r) = self.routes.as_mut() {
                     r.extend(c.ids.iter().copied());
                 }
@@ -1067,11 +1084,13 @@ impl RefLayer {
         Ok(self.norm_out(o))
     }
 
-    /// The block whose keys and values this one's attention shares (`Attn::kv_from`), or whose latents its latent attention does (`Mla::kv_from`).
+    /// The block whose keys and values this one's attention shares (`Attn::kv_from`), or whose latents its latent attention does (`Mla::kv_from`), or
+    /// whose router and experts its experts read (`Moe::experts_from`).
     pub fn kv_from(&self) -> Option<usize> {
         match &self.block.body {
             Body::Mixer(Mixer::Attention(a)) => a.kv_from,
             Body::Mixer(Mixer::Mla(m)) => m.kv_from,
+            Body::Ffn(Ffn::Moe(m)) => m.experts_from,
             _ => None,
         }
     }

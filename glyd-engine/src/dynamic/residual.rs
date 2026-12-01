@@ -256,7 +256,8 @@ impl KernRes {
 
     /// A block's start in a depth mix: x [n, d] = bf16(x + o) where o is given (0: none); the depth mix of the `nb` sources at blk (a row's sources side by side, rows
     /// `rs` values apart) and x, scored by wn wp (each source normed by its RMS with `eps`); x made the source at `push` (blk's place for it; 0: none) and then
-    /// zeros; y (rows ys apart) = the norm of the mix by w (`eps`; the normed value rounded, times the weight, rounded again).
+    /// zeros; y (rows ys apart) = the norm of the mix by w (`eps`; the normed value rounded, times the weight, rounded again; with `plus1`, the normed
+    /// value times 1 + w, rounded once).
     ///
     /// # Safety
     /// As `streams`.
@@ -276,6 +277,7 @@ impl KernRes {
         ys: usize,
         d: usize,
         eps: f32,
+        plus1: bool,
         n: u32,
     ) -> Result<()> {
         if nb + 1 > 16 || d > 8192 || d % 8 != 0 || rs % 8 != 0 || ys % 8 != 0 {
@@ -284,7 +286,7 @@ impl KernRes {
                 nb + 1
             ));
         }
-        launch!(self.depth, [n, 1, 1], [512, 1, 1], s; blk, rs as i64, nb as i32, x, o, wn, wp, push, w, y, ys as i32, d as i32, eps)
+        launch!(self.depth, [n, 1, 1], [512, 1, 1], s; blk, rs as i64, nb as i32, x, o, wn, wp, push, w, y, ys as i32, d as i32, eps, plus1 as i32)
     }
 }
 

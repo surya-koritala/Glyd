@@ -1440,6 +1440,11 @@ fn glm_dsa_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     boxed(crate::dynamic::glm::load_plain(dir, &dyn_opts(level_layout(level)?)))
 }
 
+/// AliceAI's layout on the description executor (`dynamic::alice`), every expert on the GPU.
+fn alice_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
+    boxed(crate::dynamic::alice::load(dir, &dyn_opts(level_layout(level)?)))
+}
+
 /// Hunyuan's layout on the description executor (`dynamic::hunyuan`), every expert on the GPU.
 fn hunyuan_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     boxed(crate::dynamic::hunyuan::load(dir, &dyn_opts(level_layout(level)?)))
@@ -2724,6 +2729,27 @@ pub fn hunyuan_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/hunyuan_tiny_manifest.json"), out, seed, true, "Hunyuan model")
 }
 
+/// AliceAI's small model (four layers 256 wide, a vocabulary of 4096, a head of its own; the first, second and fourth layers the Kimi delta attention,
+/// two heads of 128 with each of q, k and v through its own convolution of 4 taps, the forget gate with no lower bound and both gates two products of
+/// rank 128; the third a gated full attention of two heads of 256 over one key-value head, the rotary on a quarter of a head; every layer's
+/// feed-forward 8 sigmoid-routed experts of 128 with a choice bias, 2 a token, beside a gated shared expert of 128; each block's input the depth mix
+/// over groups of two layers, normed by one plus its weight; the first layer's attention with no mix of its own): the family's case, no release's.
+/// Its head is drawn at half a head's width (the manifest's `head`), as the other cases held on choices'. The seed is the one of 256 tried
+/// (0x2026_1130_0000_0a00 and the 255 after it) whose four routers' least gap on the rows its fixture holds is the widest, 1.46e-2: one other was
+/// past `kindcheck::NEAR` (1.31e-2), the rest 1.1e-2 and under (`alices_draw_is_far_from_a_tie_on_the_rows_it_holds`). With eight layers no draw of
+/// 96 was past it (5.4e-3 at the most).
+pub fn alice_random(out: &Path) -> Result<()> {
+    alice_draw(out, ALICE_SEED)
+}
+
+/// The seed of `alice_random`'s draw.
+pub const ALICE_SEED: u64 = 0x2026_1130_0000_0a7d;
+
+/// `alice_random` drawn from `seed` (not 0).
+pub fn alice_draw(out: &Path, seed: u64) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/alice_tiny_manifest.json"), out, seed, false, "AliceAI model")
+}
+
 /// A small Qwen3.5-family text model (Qwen3_5ForCausalLM: three Gated DeltaNet layers and a gated full-attention one, 1024 wide, a vocabulary of 4096): the layout of Qwen3.8-27B and the releases of its family at 0.8B's widths.
 /// Drawn by `manifest_random`'s rules, then the final norm's (1 + w) times `QWEN35_HEAD` (`head_scaled`): its head's logits that much smaller, which every row's
 /// KL from a last-place difference goes as a power of. As first drawn, the GPU against itself (each prompt served alone against all 64 at once, its sums in another
@@ -3152,9 +3178,12 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             || name.ends_with("layernorm.weight")
             || ["hc_norm", "norm_key", "norm_query", "norm_conv", "pre_fc_norm", "lookup_per_head_norms"].iter().any(|k| name.contains(k))
         {
-            let plus = norm_plus.unwrap_or(if name.contains(".linear_attn.norm.") || dense_norms { 1.0 } else { 0.0 });
+            let plus = norm_plus.unwrap_or(if name.contains(".linear_attn.norm.") || name.contains(".linear_attn.o_norm.") || dense_norms { 1.0 } else { 0.0 });
             (0..n).map(|_| (u01() - 0.5 + plus) as f32).collect()
-        } else if name.ends_with("A_log") {
+        } else if name.ends_with("res_norm_weight") {
+            // (a depth mix's norm weight, AliceAI's: a factor a channel of the query that scores the sources, about 1, where the class begins it)
+            (0..n).map(|_| (u01() + 0.5) as f32).collect()
+        } else if name.ends_with("A_log") || name.ends_with(".a_log_bias") {
             (0..n).map(|_| (u01() * 15.0 + 1.0).ln() as f32).collect()
         } else if name.ends_with("dt_bias") {
             (0..n).map(|_| (gauss(&mut u01) + dt_bias) as f32).collect()
@@ -3683,6 +3712,17 @@ pub fn cases() -> Vec<Case> {
             engine: glm_dsa_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "alice",
+            family: "AliceAI (the Kimi delta attention with no bound on its forget gate, closed by a gated full attention, on the blocks' depth mix; sigmoid-routed experts beside a gated shared expert)",
+            weights: Weights::Random(alice_random),
+            engine: alice_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by sigmoid scores plus a choice bias: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -4548,6 +4588,8 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
         Some(F::GlmDsa) => "glm-dsa",
         // (the latent attention's loader, GLM-5.3's: `glm::load_plain`)
         Some(F::MistralLarge) => "mistral",
+        // (AliceAI is in Ling's row with a loader of its own layout, `dynamic::alice`)
+        Some(F::Ling) if text.contains("\"alice_ai\"") => "alice",
         Some(F::Ling) => "ling",
         Some(F::DeepSeekV4) => "deepseek-v4",
         Some(F::DeepSeekV41) => "deepseek-v41",
@@ -5278,6 +5320,36 @@ mod tests {
             least.0, least.1, floor.mean_kl, floor.max_kl, floor.top1.0, floor.top1.1
         );
         assert!(floor.ok, "{:?}", floor.notes);
+    }
+
+    /// AliceAI's case is held on its routers' choices, and its draw does not lean on that: on every row its fixture holds (the prompt's last token, each
+    /// decode token, the long prompt's last), each of its four routers' gap between the last expert chosen and the first left out is past
+    /// `kindcheck::NEAR` of its largest rank; and with the routers free, the reference with the storage roundings (`noise_floor`) is within a tenth of
+    /// the bound of the reference without them.
+    #[test]
+    fn alices_draw_is_far_from_a_tie_on_the_rows_it_holds() {
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/alice.json.gz")).unwrap();
+        let dir = std::env::temp_dir().join(format!("glyd-alice-margin-{}", std::process::id()));
+        alice_random(&dir).unwrap();
+        let base = ref_drive(&dir, &fx, None, None).unwrap();
+        let tenth = Bound::Kl { mean: 1e-5, max: 2.5e-5, top1: 0.85 };
+        let free = noise_floor(&dir, &fx, false, &tenth).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let held = fx.prompt.len() + fx.decode.len();
+        assert_eq!((base.routed.len(), base.picked.len()), (4, 0));
+        let mut least = f32::INFINITY;
+        for (l, rows) in base.routed.iter().enumerate() {
+            assert_eq!(rows.len(), held + fx.long.len(), "block {l}");
+            for i in (fx.prompt.len() - 1..held).chain([rows.len() - 1]) {
+                assert!(rows[i].gap > crate::dynamic::kindcheck::NEAR, "block {l}, token {i}: a gap of {:.2e}", rows[i].gap);
+                least = least.min(rows[i].gap);
+            }
+        }
+        println!(
+            "alice: the least gap on a row it holds {least:.2e}; with free choices, noise floor KL mean {:.2e} max {:.2e}, best token {}/{}",
+            free.mean_kl, free.max_kl, free.top1.0, free.top1.1
+        );
+        assert!(free.ok, "{:?}", free.notes);
     }
 
     /// MiMo's released case is held on its routers' choices, and its draw does not lean on that: on every row its fixture holds (the prompt's last
@@ -7354,6 +7426,7 @@ mod tests {
             shared: None,
             shared_gate: false,
             shared_average: false,
+            experts_from: None,
             latent: None,
         };
         // (a router of 2 experts on inputs of 2: the logits are the input's two values)
@@ -7451,6 +7524,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
         "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" => crate::dynamic::glm::load_plain(dir, o)?,
+        "alice" => crate::dynamic::alice::load(dir, o)?,
         "hunyuan" => crate::dynamic::hunyuan::load(dir, o)?,
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
         "glm" => crate::dynamic::glm::load(dir, &DynOpts { layout: Some(Layout::Tiered), ..o.clone() }, level_layout(level)?.unwrap_or(Layout::Int6))?,
@@ -7552,6 +7626,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "ling-released" => ling_released_random(dir),
         "mistral" => mistral_random(dir),
         "mistral-released" => mistral_released_random(dir),
+        "alice" => alice_random(dir),
         "axk2" => axk2_random(dir),
         "beam" => beam_random(dir),
         "hunyuan" => hunyuan_random(dir),
