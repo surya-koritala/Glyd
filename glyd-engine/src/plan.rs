@@ -6921,6 +6921,54 @@ mod tests {
         }
     }
 
+    /// Nanbeige4.2 as released (#552), by its recorded header: a family of the described layers with looped depth, its 22 layers run twice over the same
+    /// weights; bf16 as released (8.3 GB of files). Sized from its description as that bf16 model, the weights counted once: penguin 5.6 GB, kestrel 3.4,
+    /// linnet 2.9, wren 2.4. On the dense engine it is 44 layers that run, a ring each: a token's keys and values are 180,224 bytes (two passes of 22
+    /// layers of 8 key heads of 128, keys and values, bf16), twice a model of its layers with no loop. `fit` plans penguin over 32,768 tokens (5.9 GB of
+    /// keys and values) on an A100 of 80 GB, an H100, an RTX 4090, an RTX 4080 SUPER and an L4, and kestrel over 14,477 tokens on a laptop's RTX 4060.
+    #[test]
+    fn nanbeige_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "Nanbeige4.2-3B";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let sizes: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv =
+                    sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16), (Kind::Qwen3, "described layers", 0, None, 8_339_601_408), "{l:?}");
+                // (the layers that run, and the rings: a pass's each)
+                let low = &lv.layers.as_ref().unwrap().low;
+                assert_eq!((low.layers.len(), low.rings.len(), low.mats.len(), lv.experts.is_none()), (44, 44, 22 * 4 + 2, true), "{l:?}");
+                assert!(lv.per[0] == 2 * 22 * 2 * 8 * 128 * 2 && lv.rings[0] == 0, "{l:?}: {:?} {:?}", lv.per, lv.rings);
+                lv.weights
+            })
+            .collect();
+        assert_eq!((released, sizes), (8_339_601_408, vec![5_629_320_752, 3_403_763_424, 2_882_555_616, 2_361_347_808]));
+        let dir = model_dir("described", name, &text);
+        for (machine, level, context, kv) in [
+            ("a100-80g", "penguin", 32_768, 5_905_580_032u64),
+            ("h100", "penguin", 32_768, 5_905_580_032),
+            ("rtx4090", "penguin", 32_768, 5_905_580_032),
+            ("rtx4080s", "penguin", 32_768, 5_905_580_032),
+            ("l4", "penguin", 32_768, 5_905_580_032),
+            ("rtx4060-laptop", "kestrel", 14_477, 2_609_102_848),
+        ] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
+            assert_eq!(
+                p.map(|p| (p.level, p.kind, p.family, p.users, p.context, p.bf16, p.kv, p.spread.is_none(), p.experts.is_none())),
+                Some((level, Kind::Qwen3, "described layers", 1, context, 8_339_601_408, kv, true, true)),
+                "{machine}: {p:?}"
+            );
+            // (a token's keys and values, the passes counted: the plan's bytes over its context)
+            assert_eq!(kv, context as u64 * 180_224, "{machine}");
+        }
+    }
+
     /// Beam as released (#553, #554, #555), by its recorded header: a family of the described layers, bf16 but its routers, 1,002.7 GB of files. Sized from
     /// its description as the bf16 model it is, 1,002.5 GB: penguin 677.8 GB, kestrel 411.2, linnet 348.7, wren 286.3; its 52 layers on the dense engine,
     /// 49 of them 256 experts of which a token takes 8, a ring a layer (its 9 layers over the whole context a token's 36,864 bytes, its 43 windowed ones a

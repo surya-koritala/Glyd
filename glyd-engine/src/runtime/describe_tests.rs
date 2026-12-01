@@ -5909,6 +5909,90 @@ fn kolibri1_describes_its_release() {
     assert_eq!(d.blocks[1].iter().find(|(r, _)| r == "choice_bias").map(|(_, s)| s.names()), Some(vec!["model.layers.0.moe.router.expert_bias".to_string()]));
 }
 
+/// Nanbeige4.2 as released (its recorded header): 22 layers of 3,072, each a Llama one, an attention of 48 query heads over 8 of 128 (twice the hidden
+/// width) with the plain rotary of its base of 70,000,000, and a gated SiLU MLP of 10,752, after an RMS norm of eps 1e-5 each; looped depth over the whole
+/// stack, two passes, the final norm between them. Every tensor of the checkpoint is read at its shape, each once: the blocks and the weight map name
+/// the 22 layers, and the 44 that run are theirs.
+#[test]
+fn nanbeige_describes_its_release() {
+    use super::kinds::{Act, Between, Body, Ffn, Looped, Mixer, Mlp, Norm, Residual, Rope};
+    let h = fixture("headers/Nanbeige4.2-3B.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.desc.embed.scale), (44, false, 3072, 166_144, 1.0));
+    assert_eq!(d.looped, Some(Looped::whole(44, 2, Between::FinalNorm)));
+    let order = d.order();
+    assert_eq!((order.len(), order[43], order[44], order[87], d.named_layers(44)), (88, (43, 0), (0, 1), (43, 1), 22));
+    let n = Norm::rms(1e-5);
+    assert_eq!(d.desc.final_norm, n);
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        assert!(b.norm_in == n && b.norm_out.is_none() && b.residual == Residual::Add, "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => {
+                assert_eq!((a.heads, a.kv_heads, a.head_dim, a.v_head_dim, a.window, a.bias), (48, 8, 128, 128, None, false), "block {i}");
+                assert_eq!((a.rope.clone(), a.q_norm, a.scale), (Some(Rope::plain(70_000_000.0, 128)), None, 128f32.powf(-0.5)), "block {i}");
+            }
+            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(*m, Mlp { act: Act::Silu, gated: true, bias: false, clamp: None }, "block {i}"),
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.names().len(), have.len()), (201, 201));
+}
+
+/// The Nanbeige builder reads a config as the release's class does: unsaid, 22 layers of 3,072 with 48 heads of 64 over as many key heads, the rotary's
+/// base 50,000, eps 1e-5, two passes and the final norm between them; `skip_loop_final_norm` leaves nothing between the passes; one pass is a model
+/// with no loop; three passes with their two losses' weights are three. What it does not take is refused in words that name it.
+#[test]
+fn nanbeige_reads_its_config_as_the_class_does() {
+    use super::kinds::{Between, Body, Looped, Mixer, Norm, Rope};
+    let tiny = |keys: serde_json::Value| {
+        let mut c = serde_json::json!({"architectures": ["NanbeigeForCausalLM"], "model_type": "nanbeige"});
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        c
+    };
+    let d = describe(&tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.final_norm), (44, 3072, 166_144, Norm::rms(1e-5)));
+    assert_eq!(d.looped, Some(Looped::whole(44, 2, Between::FinalNorm)));
+    let Body::Mixer(Mixer::Attention(a)) = &d.desc.blocks[0].body else { panic!() };
+    assert_eq!((a.heads, a.kv_heads, a.head_dim, a.rope.clone()), (48, 48, 64, Some(Rope::plain(50_000.0, 64))));
+    let small = serde_json::json!({"hidden_size": 256, "num_hidden_layers": 3, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 128,
+        "kv_channels": 128, "vocab_size": 64, "intermediate_size": 512});
+    let with = |keys: serde_json::Value| {
+        let mut c = tiny(small.clone());
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        c
+    };
+    let looped = |keys: serde_json::Value| describe(&with(keys)).unwrap_or_else(|e| panic!("{}", e.msg)).looped;
+    assert_eq!(looped(serde_json::json!({})), Some(Looped::whole(6, 2, Between::FinalNorm)));
+    assert_eq!(looped(serde_json::json!({"skip_loop_final_norm": true})), Some(Looped::whole(6, 2, Between::AsIs)));
+    assert_eq!(looped(serde_json::json!({"num_loops": 1, "skip_loop_final_norm": true})), None);
+    assert_eq!(looped(serde_json::json!({"num_loops": 3, "loop_loss_weights": [0.5, 1.0]})), Some(Looped::whole(6, 3, Between::FinalNorm)));
+    assert_eq!(looped(serde_json::json!({"loop_share_kv": false, "enable_depth_attention": false, "loop_loss_weights": []})).map(|l| l.passes), Some(2));
+    // (the looped model names the tensors of the model with no loop)
+    let (two, one) = (describe(&with(serde_json::json!({}))).unwrap(), describe(&with(serde_json::json!({"num_loops": 1}))).unwrap());
+    assert!(two.names() == one.names() && two.desc == one.desc && two.blocks == one.blocks);
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(with(serde_json::json!({"num_loops": 0})), "num_loops = 0");
+    refused(with(serde_json::json!({"num_loops": 2, "loop_loss_weights": [0.5, 1.0]})), "2 loop_loss_weights beside num_loops = 2");
+    refused(with(serde_json::json!({"loop_share_kv": true})), "loop_share_kv");
+    refused(with(serde_json::json!({"enable_double_loop_split": true})), "enable_double_loop_split");
+    refused(with(serde_json::json!({"enable_depth_attention": true})), "enable_depth_attention");
+    refused(with(serde_json::json!({"kv_channels": 64})), "kv_channels = 64 beside heads of 128");
+    refused(with(serde_json::json!({"hidden_act": "gelu"})), "hidden_act");
+    refused(with(serde_json::json!({"mlp_bias": true})), "mlp_bias");
+    refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
+}
+
 /// Ripple as released (Ricursive's, its recorded header): 80 layers of 5,120, each an attention and a gated MLP of 40,960 between two norms; the attention
 /// 80 query heads over 8 of 128, twice the hidden width, with normed queries and keys, an output gate of its own product and a value residual; its sliding
 /// layers (four of every five) windowed to 1,024 positions with the plain rotary and every fifth over the whole context with no positions; the MLP's gate
