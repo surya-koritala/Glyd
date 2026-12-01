@@ -45,7 +45,13 @@ jobs:
     steps:
       - name: Tools
         run: |
-          apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential pkg-config curl git ca-certificates python3 python3-venv > /dev/null
+          # (the package servers are sometimes out of reach from this machine for a minute: five tries, half a minute apart)
+          n=0
+          until apt-get update -qq -o Acquire::Retries=3 && apt-get install -y -qq --no-install-recommends build-essential pkg-config curl git ca-certificates python3 python3-venv > /dev/null; do
+            n=$((n + 1))
+            if [ "$n" -ge 5 ]; then echo "the package servers were out of reach five times" >&2; exit 1; fi
+            sleep 30
+          done
           [ -x "$CARGO_HOME/bin/cargo" ] || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
           echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
           nvidia-smi
