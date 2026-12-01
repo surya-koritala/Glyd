@@ -807,6 +807,7 @@ impl Chat {
             sep: sep.to_string(),
             gap: gap.clone(),
             turn: None,
+            raw: None,
         };
         // (a JSON object of the name and the arguments, between marks)
         if let Some((start, end, name, args)) = json_call(t, PROBE_FN, PROBE_TEXT.0) {

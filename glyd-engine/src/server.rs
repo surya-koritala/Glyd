@@ -1028,36 +1028,51 @@ fn constraint_of(sh: &Shared, v: &Value, api: &Api) -> std::result::Result<Optio
 }
 
 /// The grammar of a request's tool calls where they alone are held (`constrain::Calls`): a call the model makes of its own accord, where the strict level holds it (`Strict`), in
-/// the markup of the template's row; and Muse's forced call, whose block the prompt opens (a named one's: the grammar holds the reply from its first token) or the model
-/// does (a required one's), and which the grammar lets go after its close, so that Muse ends its message as it does. None where nothing is held, the row has a reader of its
-/// own (Kimi-K3's, Gemma 4's: their markup has no grammar here yet), or the grammar cannot be made for the model (the call then goes without it).
+/// the markup of the template's row as the model writes it; and Muse's and Kimi-K3's forced calls, whose call the prompt opens (the grammar holds the reply from its first token;
+/// a required call of Muse's is opened by the model, its block held from its mark), and which the grammar lets go after the block, so that the family ends its message as it
+/// does. None where nothing is held, the family is Gemma 4 (its markup has no grammar here yet), or the grammar cannot be made for the model (the call then goes without it).
 fn calls_of(sh: &Shared, api: &Api) -> Option<Arc<crate::constrain::Calls>> {
     let t = api.tools.as_ref()?;
-    let row = sh.chat.as_ref()?.row();
+    let whole = sh.chat.as_ref()?.row();
     let (forced, auto) = sh.operator.tool_strict.holds(t);
-    let muse = row.turn == Some(tools::Turn::Muse);
-    if row.turn.is_some() && !muse {
+    let (muse, kimi) = (whole.turn == Some(tools::Turn::Muse), whole.turn == Some(tools::Turn::Kimi));
+    if whole.turn.is_some() && !muse && !kimi {
         return None;
     }
+    // (the markup as the model writes it: Kimi-K3's tags, which its reader passes on as hermes calls)
+    let row = whole.markup();
     let (open, close) = (row.call.open(), row.call.close());
     let (lark, started) = match &t.choice {
         ToolChoice::Auto if auto => (crate::constrain::auto_grammar(&t.list, row)?, false),
         ToolChoice::Required if muse && forced => (crate::constrain::auto_grammar(&t.list, row)?, false),
         ToolChoice::Named(n) if muse && forced => (crate::constrain::forced_grammar(&t.list, Some(n), row, &row.forced(&t.choice)?)?, true),
+        // (Kimi-K3's forced call: the prompt opens it, to its name or to the tool's: `xtml::forced`)
+        ToolChoice::Required | ToolChoice::Named(_) if kimi && forced => {
+            let named = match &t.choice {
+                ToolChoice::Named(n) => Some(n.as_str()),
+                _ => None,
+            };
+            let opening = crate::xtml::forced(false, named);
+            (crate::constrain::forced_grammar(&t.list, named, row, &opening[opening.find(open)?..])?, true)
+        }
         _ => return None,
     };
     let g = sh.tok.grammars(sh.vocab).ok()?;
+    // (a mark that is a special token of the model's is not text, which the grammar's literals are: such a call goes without the grammar)
+    if g.names_special(&row.marks()) {
+        return None;
+    }
     let mut calls = g.calls(&lark, open, close).ok()?;
     calls.started = started;
     calls.think = row.reasoning.as_ref().map(|(o, c)| (o.as_bytes().to_vec(), c.as_bytes().to_vec(), false));
     Some(Arc::new(calls))
 }
 
-/// `calls` for a prompt: the reply begins inside its thinking where the prompt ends inside it.
+/// `calls` for a prompt: the reply begins inside its thinking where the prompt ends inside it (with the thinking's own mark: Kimi-K3's think channel too).
 fn calls_for(calls: &Option<Arc<crate::constrain::Calls>>, pr: &Prompt) -> Option<Arc<crate::constrain::Calls>> {
     let c = calls.as_ref()?;
     match &c.think {
-        Some((o, cl, _)) if pr.in_thinking => {
+        Some((o, cl, _)) if pr.in_thinking || pr.text.trim_end().as_bytes().ends_with(o) => {
             let mut inside = (**c).clone();
             inside.think = Some((o.clone(), cl.clone(), true));
             Some(Arc::new(inside))
@@ -2904,7 +2919,9 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
     let reader = sh.chat.as_ref().and_then(call_reader);
     // (the rows the grammars know hold a forced call's arguments to the tool's schema, Muse's by the calls' grammar; Kimi-K3's and Gemma 4's are opened by the prompt alone, and
     // every family's where the strict level is off: `constraint_of`, `calls_of`)
-    let held = |c: &Chat| sh.operator.tool_strict != Strict::Off && matches!(c.row().turn, None | Some(tools::Turn::Muse));
+    // (Kimi-K3's tags, where its tokenizer has them as special tokens, are not text for the grammar: its forced calls are then opened by the prompt alone)
+    let text = |c: &Chat| c.row().raw.is_none() || sh.tok.grammars(sh.vocab).is_ok_and(|g| !g.names_special(&c.row().markup().marks()));
+    let held = |c: &Chat| sh.operator.tool_strict != Strict::Off && matches!(c.row().turn, None | Some(tools::Turn::Muse | tools::Turn::Kimi)) && text(c);
     let forced = sh.chat.as_ref().filter(|c| call_reader(c).is_some()).map(|c| if held(c) { "grammar" } else { "prompt" });
     let d = &sh.defaults;
     let image = crate::vision::PREP.get().is_some();
@@ -5190,7 +5207,7 @@ pub(crate) mod tests {
 
     /// #560: which calls a request has held, by the server's strict level and the request's own `strict`: (a grammar of the whole reply, for a forced call; the calls' grammar
     /// that holds a call from its opening mark, and whether it holds from the reply's first token). At `forced` an auto call is held where a tool says strict; at `all` unless
-    /// every tool says not; at `off` none, the forced one neither. Muse's forced calls are held by the calls' grammar; Gemma 4's are not held.
+    /// every tool says not; at `off` none, the forced one neither. Muse's and Kimi-K3's forced calls are held by the calls' grammar; Gemma 4's are not held.
     #[test]
     fn the_strict_level_says_which_calls_are_held() {
         let words: Vec<String> = (32u8..127).map(|b| (b as char).to_string()).chain(["\n".to_string(), "<|im_end|>".to_string()]).collect();
@@ -5225,6 +5242,11 @@ pub(crate) mod tests {
         let s = sh(Strict::Forced, muse_template());
         assert_eq!((held(&s, named, ""), held(&s, required, ""), held(&s, "", "")), ((false, Some(true)), (false, Some(false)), (false, None)));
         assert_eq!(held(&sh(Strict::All, gemma_template()), named, ""), (false, None));
+        let s = sh(Strict::Forced, crate::chat::KIMI_CHAT);
+        assert_eq!(
+            (held(&s, named, ""), held(&s, required, ""), held(&s, "", r#","strict":true"#)),
+            ((false, Some(true)), (false, Some(true)), (false, Some(false)))
+        );
     }
 
     /// What the model is shown: the tools in the template as vLLM's chat path gives them (`tojson` as Python writes it), a conversation with a call and its result, and the opening of a forced call at the end of the
@@ -8033,6 +8055,9 @@ pub(crate) mod tests {
             (gemma_template().to_string(), "gemma", "prompt"),
             // (Muse's calls' grammar lets go of the reply after the block: #560)
             (muse_template().to_string(), "atem", "grammar"),
+            // (Kimi-K3's grammar is of its tags as text: a tokenizer that makes no grammar, or has them as special tokens, has its forced calls opened by the prompt alone;
+            // `the_strict_level_says_which_calls_are_held` holds them where it can)
+            (crate::chat::KIMI_CHAT.to_string(), "xtml", "prompt"),
         ] {
             let p = properties_of(&sh(Chat::from_template(&template).unwrap()));
             assert_eq!((field(&p, "tool_calls", "reader").as_str(), field(&p, "tool_calls", "forced").as_str()), (Some(reader), Some(forced)));

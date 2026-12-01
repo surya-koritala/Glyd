@@ -56,6 +56,8 @@ pub struct Grammars {
     kept: Mutex<Vec<(Spec, Result<Arc<Constraint>, String>)>>,
     /// Grammars compiled here, those that failed among them (`compiled`).
     compiles: std::sync::atomic::AtomicU64,
+    /// The special tokens' names: not text, so no literal of a grammar matches them (`Calls` is made only for marks that are text).
+    specials: Vec<String>,
 }
 
 /// The grammars compiled in this process, those of them that failed, and those found in a cache (compiled or failed) and not compiled again (`counts`).
@@ -81,6 +83,8 @@ impl Grammars {
     /// `new`, with the model's own tokenization of a text (`Tokenize`).
     pub fn with_tokenizer(mut bytes: Vec<Vec<u8>>, ends: &[u32], vocab: usize, tokenize: Tokenize) -> Result<Grammars, String> {
         bytes.resize(vocab.max(bytes.len()), Vec::new());
+        let specials =
+            bytes.iter().filter(|b| b.len() > 1 && b[0] == TokTrie::SPECIAL_TOKEN_MARKER).map(|b| String::from_utf8_lossy(&b[1..]).into_owned()).collect();
         let mut ends: Vec<u32> = ends.iter().copied().filter(|&e| (e as usize) < bytes.len()).collect();
         if ends.is_empty() {
             let name = |b: &Vec<u8>| b.first() == Some(&TokTrie::SPECIAL_TOKEN_MARKER) && END_NAMES.iter().any(|n| b[1..] == *n.as_bytes());
@@ -91,7 +95,12 @@ impl Grammars {
         let trie = TokTrie::from(&info, &bytes).with_eos_tokens(&ends);
         let env: TokEnv = Arc::new(Env(trie, tokenize));
         let factory = ParserFactory::new_simple(&env).map_err(|e| e.to_string())?;
-        Ok(Grammars { factory, ends, vocab: bytes.len(), kept: Mutex::new(Vec::new()), compiles: Default::default() })
+        Ok(Grammars { factory, ends, vocab: bytes.len(), kept: Mutex::new(Vec::new()), compiles: Default::default(), specials })
+    }
+
+    /// Whether `text` holds the name of a special token, which a grammar's literal does not match (the model writes it as its token, not as text).
+    pub fn names_special(&self, text: &str) -> bool {
+        self.specials.iter().any(|n| text.contains(n.as_str()))
     }
 
     /// The grammar of a reply's tool calls in auto mode (`Calls`): `lark`, one call's block after its opening mark (`auto_grammar`), held from `open` to `close`.
@@ -496,6 +505,19 @@ fn name_of(tool: &glyd_gpu::json::Value) -> Option<&str> {
     tool.get("function").and_then(|f| f.get("name")).and_then(glyd_gpu::json::Value::as_str)
 }
 
+/// JSON's word for the type of a value of `schema` (a schema's compact text): an integer is a `number`; a schema with no type of its own an `object`.
+fn json_type(schema: &str) -> &'static str {
+    let ty = glyd_gpu::json::parse(schema).ok().and_then(|v| v.get("type").and_then(glyd_gpu::json::Value::as_str).map(str::to_string)).unwrap_or_default();
+    match ty.as_str() {
+        "integer" | "number" => "number",
+        "boolean" => "boolean",
+        "array" => "array",
+        "null" => "null",
+        "string" => "string",
+        _ => "object",
+    }
+}
+
 /// A piece of a call as its grammar writes it (`call_grammar`): text, white space (any, none among it), or a rule.
 #[derive(Clone, Debug)]
 enum Piece {
@@ -650,7 +672,14 @@ fn grammar_of(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate:
                 for (k, string, schema, values) in props(t) {
                     let (head, nl) = match &tg.typing {
                         Typing::Schema { key_end, trim } => (format!("{}{k}{key_end}", tg.param), if *trim { "\n" } else { "" }),
-                        Typing::Flag { attr, end, json, text } => (format!("{}{k}{attr}{}{end}", tg.param, if string { text } else { json }), ""),
+                        Typing::Flag { attr, end, json, text } => {
+                            let flag = match (string, json.as_str()) {
+                                (true, _) => text.as_str(),
+                                (false, "{json-type}") => json_type(&schema),
+                                (false, j) => j,
+                            };
+                            (format!("{}{k}{attr}{flag}{end}", tg.param), "")
+                        }
                     };
                     params.push(param(format!("{head}{nl}"), &format!("{nl}{}", tg.param_end), string, &schema, values));
                 }

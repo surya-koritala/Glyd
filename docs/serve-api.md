@@ -240,11 +240,11 @@ a sentence that says why, and `/v1/glyd/info` says it in `tool_calls.refused`.
 | Qwen3.5, Qwen3.6, Qwen3.8, Nemotron 3 | XML `<tool_call><function=NAME><parameter=KEY>`, typed by the tool's schema | `<think>` | grammar, or the prompt opens the call |
 | GLM-5.3 | `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>` | `<think>` | grammar, or the prompt opens the call |
 | DeepSeek-V4 | DSML `<｜DSML｜tool_calls>` blocks | `<think>` | grammar, or the prompt opens the call |
-| Kimi-K3 | its tags (`xtml::Xtml`) | the think channel | the prompt opens the call |
+| Kimi-K3 | its tags (`xtml::Xtml`) | the think channel | grammar of its tags; the prompt opens the call |
 | Gemma 4 | `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>` (`reader::Gemma`) | `<|channel>thought\n...<channel|>` | the prompt opens the call |
 | Muse | ATEM `<atem:function_calls>` blocks in a message to the tool (`reader::Muse`), typed by the schema | a message to `self` | grammar of the block; the prompt opens the message and the block |
 
-Qwen3.8-27B and Qwen3.8-Flash-Next ship the same chat template. A family's test (`glyd-engine/src/families.rs`) renders a conversation with a call and a reasoning through its real chat template and reads both back, whole and in pieces of every size, and again token by token through the server's reader, reasoning split and tool parser with the deltas a client sees; the GPU job serves Gemma 4 at kestrel and runs the client checks against it. Where a call is forced by the prompt alone (Kimi-K3, Gemma 4), the
+Qwen3.8-27B and Qwen3.8-Flash-Next ship the same chat template. A family's test (`glyd-engine/src/families.rs`) renders a conversation with a call and a reasoning through its real chat template and reads both back, whole and in pieces of every size, and again token by token through the server's reader, reasoning split and tool parser with the deltas a client sees; the GPU job serves Gemma 4 at kestrel and runs the client checks against it. Where a call is forced by the prompt alone (Gemma 4), the
 model's own arguments are not held to the tool's schema by a grammar.
 
 ### Calls held to their schemas: the strict level
@@ -253,8 +253,9 @@ A grammar made from the family's row holds a call's arguments to the tool's JSON
 that is the choice among them), a text value is text up to its closing mark, any other value is JSON of the property's schema. A forced call's grammar goes on from
 the opening the prompt ends with. A call the model makes of its own accord is held from its opening mark: the reply's free text has no mask, the grammar starts at the
 call's opening mark (whatever token writes it), and lets go of the reply at the call's closing mark, so the model may write more text or call again (each call held
-anew); a mark inside the thinking starts nothing. Muse's calls are held this way, forced or not: its grammar lets go after the ATEM block, where Muse ends its message
-with tokens of its own. Kimi-K3's and Gemma 4's calls, inside their markup of their own, have no grammar yet.
+anew); a mark inside the thinking starts nothing. Muse's and Kimi-K3's calls are held this way, forced or not: the grammar lets go after the ATEM block or the tools'
+tags, where the family ends its message with tokens of its own (Kimi-K3's grammar is of its tags as the model writes them, each call's `index` written as 1). Gemma 4's
+calls, inside its markup of its own, have no grammar yet.
 
 `--tool-strict LEVEL` (`tool_strict` in the config file, `GLYD_TOOL_STRICT`) says how strictly the server holds calls:
 
@@ -361,7 +362,7 @@ How the model is served, so that a client does not have to guess it (`info_versi
   tools is refused with, where the template takes tools and writes no call the server can read (`capabilities` then has no `tools`); else null. `strict` is the
   server's strict level (`off`, `forced`, `all`: Calls held to their schemas, above). `forced` says how a call that `tool_choice` asks for is
   held: `grammar` (the function is one of the request's and the arguments follow its schema) or `prompt` (the prompt opens the call and the model's own arguments
-  are not held to the schema: Kimi-K3, Gemma 4, and every family at the strict level `off`).
+  are not held to the schema: Gemma 4, and every family at the strict level `off`).
 - `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, vLLM's `regex`, `choice` and `grammar`, and llama.cpp's
   `gbnf`, since `info_version` 4).
 

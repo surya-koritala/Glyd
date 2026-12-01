@@ -30,6 +30,8 @@ pub struct Row {
     /// A family whose replies are turns of a markup of its own (channels, messages, tags), read first by its reader (`reader::Reader`), which writes the thinking as
     /// `<think>` ... `</think>` and passes its calls on in `call`'s shape.
     pub turn: Option<Turn>,
+    /// The markup of the calls as the model writes it, where the family's reader passes them on in another shape (`call`): the row its grammar is made from (Kimi-K3's tags).
+    pub raw: Option<Box<Row>>,
 }
 
 /// The families whose turns have a markup of their own, each read by its reader (`reader::ReaderKind`).
@@ -78,7 +80,7 @@ pub enum Typing {
     /// By the tool's schema (`typed`): `KEY{key_end}VALUE`; `trim`: the value loses one new line at each end.
     Schema { key_end: String, trim: bool },
     /// By a flag the parameter carries: `KEY{attr}FLAG{end}VALUE`, JSON where the flag is `json` and the value is JSON, else text (a forced call's grammar writes `text` for
-    /// a text value).
+    /// a text value, and `json` for another, or, where `json` is `{json-type}`, the JSON type of the value: `number`, `boolean`, `object` ...).
     Flag { attr: String, end: String, json: String, text: String },
 }
 
@@ -186,8 +188,44 @@ impl Row {
         r
     }
 
+    /// Kimi-K3's calls as the model writes them, for their grammar (its reader writes them as hermes ones): `<|open|>tools<|sep|>`, in it `<|open|>call tool="NAME" index="1"<|sep|>`,
+    /// in that `<|open|>argument key="KEY" type="TYPE"<|sep|>VALUE<|close|>argument<|sep|>`, a string's value as it is and any other's JSON, its type JSON's word for it
+    /// (`{json-type}`). The grammar writes each call's index as 1 (the reader does not read it).
+    pub fn kimi_tags() -> Row {
+        let mut r = Row::plain(
+            "xtml",
+            Shape::Tagged(Tagged {
+                open: s("<|open|>tools<|sep|>"),
+                close: s("<|close|>tools<|sep|>"),
+                func: s("<|open|>call tool=\""),
+                name_end: s("\" index=\"1\"<|sep|>"),
+                func_end: s("<|close|>call<|sep|>"),
+                param: s("<|open|>argument key=\""),
+                param_end: s("<|close|>argument<|sep|>"),
+                typing: Typing::Flag { attr: s("\" type=\""), end: s("\"<|sep|>"), json: s("{json-type}"), text: s("string") },
+                one_per_block: false,
+            }),
+        );
+        r.sep = String::new();
+        r
+    }
+
+    /// The marks of a call, its block's and its parts', as one text (what a grammar writes as literals).
+    pub fn marks(&self) -> String {
+        match &self.call {
+            Shape::Json { open, close, .. } => format!("{open} {close}"),
+            Shape::Pairs { open, close, key, key_end, value, value_end } => format!("{open} {close} {key} {key_end} {value} {value_end}"),
+            Shape::Tagged(t) => format!("{} {} {} {} {} {} {}", t.open, t.close, t.func, t.name_end, t.func_end, t.param, t.param_end),
+        }
+    }
+
+    /// The row a call's grammar is made from: the markup as the model writes it (`raw`), else the row's own.
+    pub fn markup(&self) -> &Row {
+        self.raw.as_deref().unwrap_or(self)
+    }
+
     fn plain(name: &str, call: Shape) -> Row {
-        Row { name: s(name), derived: false, reasoning: None, call, sep: s("\n"), gap: String::new(), turn: None }
+        Row { name: s(name), derived: false, reasoning: None, call, sep: s("\n"), gap: String::new(), turn: None, raw: None }
     }
 
     /// The written rows, each with the marks that tell its markup in a chat template (a template names them where it shows its model a call), in the order they are
@@ -228,7 +266,10 @@ impl Row {
             None => (Row::hermes(), None),
         };
         match turn {
-            Some(Turn::Kimi) => row.name = s("xtml"),
+            Some(Turn::Kimi) => {
+                row.name = s("xtml");
+                row.raw = Some(Box::new(Row::kimi_tags()));
+            }
             Some(Turn::Gemma) => row.name = s("gemma"),
             _ => {}
         }

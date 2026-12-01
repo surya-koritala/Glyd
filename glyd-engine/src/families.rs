@@ -630,8 +630,9 @@ fn a_made_up_template_gets_its_calls_read() {
 
 /// Every family's calls have a grammar in its own markup, Muse's among them (its calls' grammar lets go of the reply after the block, where Muse ends its message with tokens of
 /// its own): the forced call's grammar, from the opening the prompt ends with, and the grammar of a call the model opens itself, from the call's opening mark, take the call as
-/// the family's template writes it, a byte at a time, whole at its end; and a value of the wrong type is refused where it begins (the tool's `days` is an integer). Gemma 4's
-/// and Kimi-K3's calls, inside their markup of their own, have no grammar yet: their forced calls are opened by the prompt, their other calls go free.
+/// the family's template writes it, a byte at a time, whole at its end; and a value of the wrong type is refused where it begins (the tool's `days` is an integer). Kimi-K3's
+/// grammar is of its tags as the model writes them (`Row::markup`). Gemma 4's calls, inside its markup of its own, have no grammar yet: its forced calls are opened by the
+/// prompt, its other calls go free.
 #[test]
 fn every_family_has_a_grammar_of_its_calls() {
     use crate::constrain::{auto_grammar, forced_grammar, Grammars, Spec};
@@ -664,7 +665,20 @@ fn every_family_has_a_grammar_of_its_calls() {
         let three = at + after_open[at..].find('3').unwrap();
         assert_eq!(takes(&auto, &format!("{}three", &after_open[..three])).0, three, "{family}: an integer is not text");
     }
-    for src in [GEMMA4, crate::chat::KIMI_CHAT] {
-        assert!(Chat::from_template(src).unwrap().row().turn.is_some());
-    }
+    // (Kimi-K3: its tags as the model writes them, the forced call's opening the one the prompt ends with)
+    let chat = Chat::from_template(crate::chat::KIMI_CHAT).unwrap();
+    let row = chat.row().markup();
+    let block = cut(&rendered(crate::chat::KIMI_CHAT, vec![]), row.call.open(), row.call.close()).to_string();
+    let after_open = &block[row.call.open().len()..];
+    let auto = auto_grammar(&tools(), row).unwrap();
+    assert_eq!(takes(&auto, after_open), (after_open.len(), true), "Kimi-K3: {after_open:?}\n{auto}");
+    let opening = crate::xtml::forced(false, Some("plan_trip"));
+    let opening = &opening[opening.find(row.call.open()).unwrap()..];
+    let forced = forced_grammar(&tools(), Some("plan_trip"), row, opening).unwrap();
+    let rest = block.strip_prefix(opening).unwrap();
+    assert_eq!(takes(&forced, rest), (rest.len(), true), "Kimi-K3: {rest:?}\n{forced}");
+    let at = after_open.find("days").unwrap();
+    let three = at + after_open[at..].find('3').unwrap();
+    assert_eq!(takes(&auto, &format!("{}three", &after_open[..three])).0, three, "Kimi-K3: an integer is not text");
+    assert!(Chat::from_template(GEMMA4).unwrap().row().turn.is_some());
 }
