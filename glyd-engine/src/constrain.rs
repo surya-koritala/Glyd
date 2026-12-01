@@ -25,6 +25,67 @@ pub enum Spec {
     Choice(Vec<String>),
 }
 
+/// The JSON a reply's schema holds made stricter, as vLLM's grammar options ask (`structured_outputs`): `compact`, no white space between the JSON's tokens
+/// (`disable_any_whitespace`: llguidance's `whitespace_flexible` off, in the schema's `x-guidance`); `closed`, an object schema that lists its properties and says
+/// nothing of others takes none (`disable_additional_properties`: `additionalProperties: false` put on each such schema, the nested ones too). The schema's text
+/// back as compact JSON; an error in words where it is not JSON.
+pub fn json_options(schema: &str, compact: bool, closed: bool) -> Result<String, String> {
+    use serde_json::Value as J;
+    /// The keywords whose value is an object of schemas, and those whose value is a schema or a list of schemas (where a nested schema can be).
+    const MAPS: [&str; 6] = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"];
+    const SUBS: [&str; 16] = [
+        "additionalProperties",
+        "unevaluatedProperties",
+        "propertyNames",
+        "contains",
+        "additionalItems",
+        "unevaluatedItems",
+        "not",
+        "if",
+        "then",
+        "else",
+        "contentSchema",
+        "items",
+        "prefixItems",
+        "allOf",
+        "anyOf",
+        "oneOf",
+    ];
+    fn close(s: &mut J) {
+        match s {
+            J::Array(l) => l.iter_mut().for_each(close),
+            J::Object(o) => {
+                for k in MAPS {
+                    if let Some(J::Object(m)) = o.get_mut(k) {
+                        m.values_mut().for_each(close);
+                    }
+                }
+                for k in SUBS {
+                    if let Some(x) = o.get_mut(k) {
+                        close(x);
+                    }
+                }
+                let lists = ["properties", "patternProperties"].iter().any(|k| o.get(*k).is_some_and(J::is_object));
+                if lists && !o.contains_key("additionalProperties") {
+                    o.insert("additionalProperties".to_string(), J::Bool(false));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut s: J = serde_json::from_str(schema).map_err(|e| format!("the JSON schema: {e}"))?;
+    if closed {
+        close(&mut s);
+    }
+    if let (true, Some(o)) = (compact, s.as_object_mut()) {
+        let x = o.entry("x-guidance").or_insert_with(|| J::Object(Default::default()));
+        if let Some(x) = x.as_object_mut() {
+            x.insert("whitespace_flexible".to_string(), J::Bool(false));
+        }
+    }
+    Ok(s.to_string())
+}
+
 /// How the model's tokenizer tokenizes a text (no special tokens, no token added at the start): where the grammar forces some bytes, llguidance allows the tokens that tokenize them as the model does.
 pub type Tokenize = Box<dyn Fn(&str) -> Option<Vec<u32>> + Send + Sync>;
 
@@ -1019,6 +1080,11 @@ impl Gbnf {
                     Atom::Any
                 }
                 Some('(') => {
+                    // (each group is a call of this reader inside the last, and of every walk of the rules after it: a bound, or a line of
+                    // some thousands of "(" ends the process's stack)
+                    if depth >= GBNF_MAX_DEPTH {
+                        return self.err(at, format!("groups are nested more than the {GBNF_MAX_DEPTH} deep a grammar may ask"));
+                    }
                     self.at += 1;
                     self.skip(true);
                     let alts = self.alts(depth + 1)?;
@@ -1179,6 +1245,9 @@ impl Gbnf {
 
 /// The most times a GBNF repetition `{m,n}` may name: a larger one is refused, as llguidance would spend its limits on it.
 pub const GBNF_MAX_REPEAT: u32 = 10_000;
+
+/// The deepest groups may sit inside each other in a GBNF grammar (the grammars llama.cpp's clients send nest a few deep).
+pub const GBNF_MAX_DEPTH: usize = 64;
 
 /// A character as a Lark string of it.
 fn lark_char(c: char) -> String {
@@ -2165,6 +2234,22 @@ mod gbnf_tests {
         g.mask().is_allowed(256)
     }
 
+    /// vLLM's grammar options on a schema (`json_options`): `disable_any_whitespace` takes the white space out between the JSON's tokens; `disable_additional_properties`
+    /// closes each object that lists its properties and says nothing of others, the nested ones too, and leaves one that says alone.
+    #[test]
+    fn the_grammar_options_hold_json_compact_and_closed() {
+        let g = grammars();
+        let schema = r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"object","properties":{"c":{"type":"string"}}}},"required":["a"]}"#;
+        let with = |compact: bool, closed: bool| g.compile(&Spec::JsonSchema(json_options(schema, compact, closed).unwrap())).unwrap();
+        let (free, compact, closed) = (with(false, false), with(true, false), with(false, true));
+        assert!(takes(&free, r#"{"a": 1}"#) && takes(&free, r#"{"a":1,"z":2}"#));
+        assert!(!takes(&compact, r#"{"a": 1}"#) && takes(&compact, r#"{"a":1,"b":{"c":"x"}}"#));
+        assert!(!takes(&closed, r#"{"a":1,"z":2}"#) && !takes(&closed, r#"{"a":1,"b":{"c":"x","z":2}}"#) && takes(&closed, r#"{"a": 1, "b": {"c": "x"}}"#));
+        let open = json_options(r#"{"type":"object","properties":{"a":{}},"additionalProperties":true}"#, false, true).unwrap();
+        assert!(open.contains(r#""additionalProperties":true"#), "{open}");
+        assert!(json_options("{", true, true).unwrap_err().contains("the JSON schema"));
+    }
+
     /// GBNF grammars written for these tests: JSON, a list, arithmetic, chess moves, and the form's other parts (a repetition's bounds, any character, an empty
     /// alternative, comments, a rule over several lines, names with dashes), each with texts its GBNF takes and texts it does not.
     const SET: [(&str, &str, &[&str], &[&str]); 5] = [
@@ -2234,6 +2319,18 @@ check      ::= [+#]
         }
         let n = g.compiled();
         assert!(g.compile(&Spec::Gbnf(SET[0].1.to_string())).is_ok() && g.compiled() == n, "the same GBNF text is found in the cache");
+    }
+
+    /// Groups nested past the bound are refused in words, at any depth a request can send (the reader calls itself a group: a hundred thousand "(" was
+    /// the end of the stack, found by the fuzzer), and groups at the bound are read.
+    #[test]
+    fn a_gbnf_of_groups_nested_without_end_is_refused() {
+        let nested = |n: usize| format!("root ::= {}\"a\"{}", "(".repeat(n), ")".repeat(n));
+        assert!(gbnf_to_lark(&nested(GBNF_MAX_DEPTH)).is_ok());
+        for n in [GBNF_MAX_DEPTH + 1, 100_000] {
+            assert!(gbnf_to_lark(&nested(n)).unwrap_err().contains("nested more than"), "{n}");
+        }
+        assert!(gbnf_to_lark(&format!("root ::= {}", "(".repeat(100_000))).is_err());
     }
 
     /// #572: a GBNF text that does not read is refused with its line, a token reference by name; the reason is kept in the cache with the text.

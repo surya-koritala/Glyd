@@ -204,7 +204,9 @@ weight updates, sleep and memory release (vLLM's and SGLang's `load_lora_adapter
 `/v1/responses/render`); native generate routes (`/generate`, `/generate_stream`, `/inference/v1/generate`); Vertex AI (`/vertex`, `/vertex_generate`);
 Cohere (`/cohere/...`); batches (`/v1/messages/batches`, `/v1/batches`, `/v1/chat/completions/batch`); KServe's tensor routes (`/v2/models/...`,
 `/v2/repository/...`); and TensorRT-LLM's, vLLM's and SGLang's own (`/kv_cache_events`, `/kv_event_sources`, `/energy_metrics`, `/_internal/tokenize`,
-`/scale_elastic_ep`, `/collective_rpc`, `/set_internal_state`, `/set_trace_level`, `/configure_logging`).
+`/scale_elastic_ep`, `/collective_rpc`, `/set_internal_state`, `/set_trace_level`, `/configure_logging`); and vLLM's routes of a kept response
+(`/v1/responses/...`: `GET /v1/responses/{id}`, `POST /v1/responses/{id}/cancel`): the Responses API here keeps none, and a running one is found and
+cancelled by its `resp_...` id at `/v1/glyd/requests/ID`.
 
 Every error is OpenAI's: `{"error": {"message", "type", "param", "code"}}` with the status a client keys on. `type` is `invalid_request_error` (400, 404, 405, 413),
 `authentication_error` (401), `rate_limit_error` (429) or `server_error` (5xx); `code` is null except `invalid_api_key` (401) and
@@ -425,7 +427,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `bf16`, or `12-bit` where the engine holds them in the lossless 12-bit pages (`GLYD_KV=lossless`, where the plan took them: the plan's `kv_format`). The `costs` profile below counts the keys and values in bf16, its formula, whichever pages are loaded.
 - `fields`: `read` are the request fields this server reads (some values of some are refused, below), `no_effect` change
   nothing here, `refused` are refused when set to anything but null or the value that means "not asked" (false, 0, []). The record's lists had 38, 12 and 38
-  names; this tree's have 70, 12 and 25 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
+  names; this tree's have 79, 12 and 19 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
 - Times are Unix seconds, to the millisecond.
 - `memory.devices` (not in the record above, added after it): the engine's buffers by GPU, one entry a CUDA context the engine opened or held a buffer
   in (`gpu`, `engine_bytes`, `peak_bytes`, `peak_at`); `engine_bytes` and `peak_bytes` above are every GPU's together.
@@ -510,7 +512,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 
 - A field a request sets that `fields.refused` lists is refused, 400, in words. So are: `response_format` of a type other than
   text, json_object and json_schema, `echo` of a chat, `best_of` over `n`, `n` over 64, prompts times `n` over 64, `n` over 1 at temperature 0,
-  `stream_options` without `stream`, `continuous_usage_stats`, tools where the template has none.
+  `stream_options` without `stream`, tools where the template has none.
 - A reply can be held to a grammar, on every model the server runs: `response_format` (`json_object`, `json_schema`; the schema holds
   whether or not `strict` is set), vLLM's `structured_outputs` (`json`, `regex`, `choice`, `grammar`, `json_object`) and its
   `guided_json`, `guided_regex`, `guided_choice` and `guided_grammar` (a Lark grammar, or llguidance's grammar list as JSON, or GBNF where it is written
@@ -522,6 +524,12 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   be compiled, and two forms at once, are 400 in words; the last 32 grammars asked for are kept compiled, a failed one with its reason, so the same one asked
   for again is not compiled again (`glyd_grammar_compiles_total`, `glyd_grammar_cache_hits_total` in `/metrics`). Where the model thinks first, the grammar
   waits for its thinking to close (A grammar after the thinking, below). A request with none is sampled as before. `guided_whitespace_pattern` is refused.
+- vLLM's grammar options, read from a request's `structured_outputs` (vLLM reads them from its server's settings; true or false, else refused in words):
+  `disable_any_whitespace` holds JSON (a schema, `json_object`) to no white space between its tokens; `disable_additional_properties` closes each object
+  schema that lists its properties and says nothing of others (`additionalProperties: false`, the nested ones too); `enable_in_reasoning` holds the reply to
+  its grammar from its first token, the thinking's too: the prompt is left as the template writes it (the thinking not closed), and a reply whose prompt ends
+  inside the thinking is held there, as vLLM holds it (its thinking is then not followed: no budget, no count of it). They do nothing to a regular
+  expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
   (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `GLYD_ENGINE_BATCH_PREFILL=0` makes every reply the one the same
   request alone gets: prompts run one a pass, and a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
@@ -535,6 +543,14 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   `-1` (the whole vocabulary). Up to 64 at a place come from the GPU's largest logits; past 64 a step of such a request reads the model's whole row, which is
   slower. vLLM's `--max-logprobs -1` (no cap, so a request may ask for the whole vocabulary) is refused at the start: each token would carry a list of the
   vocabulary's size, megabytes of JSON a token, read from the whole row each step.
+- `logprob_token_ids: [ids]` (vLLM's field, with `logprobs`): each place's log-probabilities list the chosen token's, then each id asked for once, in place of
+  the likeliest (a chat's `top_logprobs`, a plain completion's `top_logprobs` object), of the model's row as the others are: their logits are gathered where
+  the GPU makes the row's candidates, else the row is read. Refused in vLLM's words: without `logprobs`, more than 256 ids, an id outside the vocabulary.
+- `return_token_ids: true` (vLLM's field; chat and completions): the reply carries its tokens' ids and its prompt's, as vLLM places them. A chat: each
+  choice's `token_ids` and the reply's `prompt_token_ids`; streamed, the role's chunk has `prompt_token_ids` and each chunk's choice the ids of its own tokens
+  (a token whose text is held back, as at a stop string's start, has its chunk all the same, with an empty delta). A plain completion: `prompt_token_ids` and
+  `token_ids` in each choice; streamed, `prompt_token_ids` in a choice's first chunk (its echo's where it echoes). The end-of-sequence or stop token that
+  ended the reply is the last of its ids, as it is counted in `completion_tokens`; a stop string's end is not cut from the ids.
 - The prompt's log-probabilities (`prompt_logprobs: N`, 0 to the cap above, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token outside the N
   likeliest is ranked N + 1, the least its rank can be) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
@@ -543,6 +559,12 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   choice reads it for all of a prompt's choices. A streamed request that asks for them is refused (400). Each token is named `token_id:N` where the request says
   `return_tokens_as_token_ids`, or where the server was started with `--return-tokens-as-token-ids` and the request does not say otherwise
   (`defaults.return_tokens_as_token_ids` in /v1/glyd/info): every token is then had back from its id, a piece of a character too.
+- `continue_final_message: true` (vLLM's field; a chat's) leaves the conversation's last message open: the reply goes on with it, a prefill of the answer. The
+  prompt is what transformers makes of it: the message's text (its last text part) marked, the conversation rendered with no generation prompt, and cut where
+  the mark is, so the end of the turn the template writes after it is not there (a template that strips the text's end is cut at the text's own end). The
+  reply is what comes after the message, not the message again. `add_generation_prompt` is false with it; both true is refused in vLLM's words. Refused too:
+  a template that does not write the message's text (in transformers' words), a call `tool_choice` requires, and a grammar for the reply (it would begin
+  where the message ends). A model with no template has the last line open. The Anthropic, Responses and Ollama APIs do not continue a last assistant message.
 - A field this server does not know is answered without it, and said once on stderr.
 - `model` is not checked: one model is served, and the reply names it.
 - The context holds the prompt and the reply. A prompt of the context's size or more is refused, unless the request asks for its oldest turns to be dropped
@@ -551,6 +573,10 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   chat may run to the context's end, a plain completion stops at 16 tokens (the legacy default).
 - Sampling: temperature 0 is greedy; seed, top_p, top_k, min_p, the penalties, logit_bias, allowed_token_ids, stop,
   stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
+- `bad_words` (vLLM's field, chat and completions): a list of words the reply may not write. Each is made tokens as vLLM makes them (its start's white
+  space taken off, as it begins a text, and after a space where that is another first token of as many tokens), and a word's last token is taken out of
+  each step's row where the reply's tokens so far end with the rest of the word (a word of one token: always), on the host's row and on what a GPU puts on
+  its row alike. vLLM's bounds, in its words: 128 words, 128 token sequences, 1,024 tokens in all; a word that makes no token is refused.
 - Thinking: Qwen3.5's template thinks unless `"chat_template_kwargs":{"enable_thinking":false}` or
   `"reasoning_effort":"none"`, or the server was started with `--no-think` and the request names neither. `"include_reasoning":false` leaves the thinking out of the reply (it is still made and counted).
 
@@ -732,7 +758,13 @@ are gone from its context, and it answers from what is left. The last line says 
 counts the tokens read again that the cache did not hold. A reply held to a grammar, or with images, is not shifted (it ends at the context's end, `length`), and a
 thinking's budget (above) is counted again from a shift.
 
-The tests: `a_chat_longer_than_the_context_loses_its_oldest_turns_where_it_asks`, `a_reply_shifted_past_the_context_goes_on`, `a_chat_is_cut_by_whole_turns`
+What a shift keeps and drops can be said as llama.cpp's request says it: `n_keep` (Ollama's `options.num_keep`; llama.cpp's name at the top of the request
+goes over it) keeps the prompt's first N tokens in place of the system prompt, the BOS token beside them where the prompt begins with the template's, -1 the
+whole prompt, at most the context less 4; `n_discard` drops N tokens a shift in place of half of what is not kept: at least two blocks' worth (32 tokens, what the context needs to
+read the rest again and go on: Glyd reads it again where llama.cpp moves its cache), at most all of them but one. Below -1 and
+below 0 they are refused in words. Ollama's own default `num_keep` of 4 is not taken where a request names none: the system prompt is kept, as before.
+
+The tests: `a_chat_longer_than_the_context_loses_its_oldest_turns_where_it_asks`, `a_reply_shifted_past_the_context_goes_on`, `a_chat_is_cut_by_whole_turns`, `a_shift_keeps_and_drops_what_the_request_says`
 (`glyd-engine/src/server/overflow.rs`).
 
 ### Counting a prompt, its ids and its text
@@ -831,9 +863,15 @@ data: [DONE]
 - `finish_reason`: `stop` (the end token, a stop string or stop token, or a cancel: below), `length` (`max_tokens`, or the
   context full), `tool_calls`.
 - The usage event (`"choices":[]`) comes only with `stream_options.include_usage`. Then `data: [DONE]`, and the chunked
-  body ends.
+  body ends. With `continuous_usage_stats: true` beside it (vLLM's field), every chunk carries the usage so far in
+  place of `"usage": null`: `prompt_tokens`, the choice's `completion_tokens` up to that chunk (0 in the role's chunk) and `total_tokens`; without
+  `include_usage` it does nothing, as in vLLM.
 - While a request waits for its turn or its prompt is read for more than a second, the stream's headers go out and an SSE
   comment (`: waiting`) comes each second.
+- `stream_interval: N` (vLLM's field, 1 or more; chat and completions) sends a delta every N tokens instead of every token: the first token's at once, then
+  one for each N tokens, and what is left with the last chunk. The text is the same; a delta's thinking, answer and calls stay in their order (where a token
+  would put them out of it, what is held goes first). Below 1 is refused (`stream_interval must be at least 1, got 0.`); a reply that is not streamed does
+  not read it. The Anthropic, Responses and Ollama streams send a delta every token.
 - An error after the stream began: `data: {"error":{"message":"...","type":"server_error"}}`, then `data: [DONE]`.
 - Every stream's head (the completions', the Messages', the Responses' and Ollama's lines) has `X-Accel-Buffering: no`, so that a proxy such as nginx passes
   each event on as it comes rather than holding it in its buffer (TGI's streams say the same), and two of TGI's timing headers that are known as a stream
@@ -919,7 +957,12 @@ curl -s http://127.0.0.1:8238/version
 ## A request by its id: status and cancel
 
 A reply's `id` is `chatcmpl-` (a chat) or `cmpl-` (a plain completion) and the request's `request_id`, or a number the
-process counts where it gave none. A request whose id is running refuses a second one with it (400).
+process counts where it gave none. A request whose id is running refuses a second one with it (400). The other APIs' requests are found the same way: an
+Anthropic request by its message's `id` (`msg_...`, in `message_start` and the reply), a Responses request by its response's `id` (`resp_...`, in
+`response.created` and the reply), and an Ollama request (`/api/chat`, `/api/generate`, whose replies carry no id) by `ollama-` and the `request_id` it
+sends (not Ollama's field; one that sends none has a number of its own, not told). `POST /v1/glyd/requests/cancel` cancels every request that runs, as
+each one's cancel does, and answers `{"cancelled":[...]}` with the status of each it asked; it is held as an abort of all is (below: this computer's own
+address and `X-Glyd-Auth` for that path). A request refused before it ran is ended, `failed: ` and why.
 
 ```
 curl -s -H "Authorization: Bearer $GLYD_API_KEY" http://127.0.0.1:8238/v1/glyd/requests/chatcmpl-rec-1
@@ -953,7 +996,8 @@ curl -s -X POST -H "Authorization: Bearer $GLYD_API_KEY" http://127.0.0.1:8238/v
   (docs/service.md, Managing models over HTTP): beside the key it comes from this computer's own address (`glyd serve` has no `--allow-remote-manage`), and it
   carries `X-Glyd-Auth: TS.MAC`, the HMAC-SHA256 of this account's secret over the server's port, the method, the path, the time and the body's SHA-256, good for a
   minute. A request without it, with one made for another port or body, or from another address is 403, and a server whose account has no secret yet
-  (`glyd service` makes it) refuses every abort of all. The requests are the ones tracked by id (the completions'); the rest end when their clients go.
+  (`glyd service` makes it) refuses every abort of all. The requests are every request tracked by id: the completions', Messages, Responses and Ollama's; an
+  Ollama request's own `request_id` names it too (`{"rid": "o-1"}` for `ollama-o-1`).
 
 ## The cache's events
 
@@ -1008,6 +1052,24 @@ the tokens it would have had if they had never left (`a_conversation_whose_pages
 A body of 16 MiB; a header block of 64 KiB and 256 headers (431 past them, read no further); 50,000 open connections and 8,192 requests in flight (503
 past them); the request's head is read within 30 s and its body within 120 s. No time limit on a reply: cancel it, or close the connection.
 
+- A body may come compressed: `Content-Encoding: gzip` or `deflate` (SGLang's `x-body-compressed` header is read as the same). It is read as the body it
+  inflates to, never past 16 MiB once inflated (413 past it: a small body that inflates to much is refused, not held); another coding is 415, a body that does
+  not inflate 400. Through `glyd service` a compressed body is passed on, but the service does not read it for the model's name or a variant's settings.
+- A JSON request (chat, completions, Responses, Messages, the token endpoints) that gives a Content-Type gives JSON's (`application/json`, its parameters
+  aside), as vLLM holds it; another is refused, 400, in vLLM's words (`Unsupported Media Type: Only 'application/json' is allowed`). One that gives none is
+  read as JSON. Ollama's API takes any, as Ollama does.
+- At most 64 stop strings and 128 stop tokens a request, each counted once (`Too many stop strings: 65. The max number is 64.`, vLLM's words; vLLM's own
+  bound on stop strings is 4, which the stop words of a variant's or an Ollama client's requests can pass).
+- A request for a prompt's tokens (`/tokenize`, `/v1/glyd/tokenize`, `/apply-template`) or for their text (`/detokenize`) takes at most twice the context,
+  and at least 131,072 tokens (vLLM's `max_tokenize_tokens` where it is not set); more is refused in words. A prompt for a reply is held to the context.
+- The images of a model that reads them (an `image_url` part, an Anthropic `image` block, Ollama's `images`): an http(s) URL is fetched within 30 s and 64
+  MiB, its redirects one at a time, each hop's host checked; a host on this computer or its network is never fetched, nor a file; a prompt carries at most 16.
+  The operator sets them (each a flag, its `GLYD_` variable and its config key, as the table has them): `--allowed-media-domains a.org,b.org` (vLLM's:
+  only these hosts, else `The URL must be from one of the allowed domains: [...]. Input URL domain: ...`), `--media-allow-private-urls` (llama.cpp's: hosts
+  on this computer or its network too), `--limit-mm-per-prompt '{"image": 4}'` (vLLM's: `At most 4 image(s) may be provided in one prompt.`; another
+  modality is refused at the start), `--image-fetch-timeout SECS`, `--max-image-fetch-size BYTES` (a data: URL's image too). A model with no vision tower
+  leaves a request's images out, as before, and fetches none.
+
 ## Differences from Glyd-Compute's service adapter
 
 What an adapter written for a vLLM-like server must do on purpose here (the adapter's own contract is
@@ -1035,7 +1097,6 @@ What an adapter written for a vLLM-like server must do on purpose here (the adap
 
 - A model across several GPUs gives no memory parts or KV and state
   precision (null); its `engine_bytes` and peak are counted.
-- `/v1/messages` requests are not tracked by id; they stop when their client goes.
 - A Hub name needs the network only where the base model's config.json is not in the Hugging Face cache (and a level's pre-packed repo is not either); offline, serve the directory.
 - A model split across GPUs is served one request at a time.
 - The thinking's share of `completion_tokens` is given for the OpenAI chat and Responses replies; the Anthropic and Ollama replies count it in their output tokens and do not give it apart.

@@ -8,10 +8,12 @@ use tools::obj;
 
 /// A body of one JSON object, as Ollama's server reads it.
 fn parse_body(req: &Req) -> std::result::Result<Value, String> {
-    let v = std::str::from_utf8(&req.body).ok().and_then(|t| json::parse(t).ok());
+    // (a compressed body inflated, as the other APIs'; any Content-Type, as Ollama takes it)
+    let body = super::body_of(req).map_err(|e| e.1)?;
+    let v = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok());
     match v {
         Some(v @ Value::Object(_)) => Ok(v),
-        _ if req.body.iter().all(u8::is_ascii_whitespace) => Ok(Value::Object(vec![])),
+        _ if body.iter().all(u8::is_ascii_whitespace) => Ok(Value::Object(vec![])),
         _ => Err("invalid JSON".to_string()),
     }
 }
@@ -305,6 +307,8 @@ fn set_options(o: &mut Vec<(&'static str, Value)>, opts: Option<&Value>) -> std:
         ("adaptive_target", "adaptive_target"),
         ("adaptive_decay", "adaptive_decay"),
         ("samplers", "samplers"),
+        // (the prompt's tokens a shift keeps: llama.cpp's `n_keep`, `overflow::kept`)
+        ("num_keep", "n_keep"),
     ] {
         if let Some(x) = opts.get(from).filter(|x| **x != Value::Null) {
             o.push((to, x.clone()));
@@ -366,6 +370,13 @@ fn set_overflow(o: &mut Vec<(&'static str, Value)>, v: &Value) {
     // (not Ollama's: llama.cpp's `return_progress`, a line with `prompt_progress` while the prompt is read)
     if let Some(x) = v.get("return_progress") {
         o.push(("return_progress", x.clone()));
+    }
+    // (not Ollama's either: llama.cpp's `n_keep` and `n_discard`, what a shift keeps and drops; `options.num_keep` is Ollama's `n_keep`)
+    for k in ["n_keep", "n_discard"] {
+        if let Some(x) = v.get(k).filter(|x| **x != Value::Null) {
+            o.retain(|(n, _)| *n != k);
+            o.push((k, x.clone()));
+        }
     }
 }
 
@@ -558,10 +569,21 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
         m.push(("stream".to_string(), Value::Bool(live)));
     }
     let begun = std::time::Instant::now();
+    // (the request named for its status and its cancel, `/v1/glyd/requests/ID`: `ollama-` and its `request_id`, which is not Ollama's field, else a
+    // number of its own; Ollama's replies carry no id)
+    let rid = match v.get("request_id").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+        Some(r) => format!("ollama-{r}"),
+        None => format!("ollama-{:016x}", fresh_seed()),
+    };
+    let Some(tracked) = super::Tracked::begin(&sh.rt, &rid) else { return fail(s, cors, 400, &format!("a request with the id {rid} is running")) };
     let Started { h, cfg, prompt_tokens, api, truncated, again, window } = match start_as(sh, tx, &o, as_chat, false) {
         Ok(st) => st,
-        Err((code, m)) => return fail(s, cors, if code == 500 { 500 } else { 400 }, &m),
+        Err((code, m)) => {
+            tracked.failed(&m);
+            return fail(s, cors, if code == 500 { 500 } else { 400 }, &m);
+        }
     };
+    tracked.seq(&h.abort);
     let abort = h.abort.clone();
     // (a stream's head: the CORS headers, a proxy told not to hold the lines back, and the timings known as it begins)
     let lines_cors = format!("{cors}{}", super::stream_headers(req, prompt_tokens));
@@ -574,17 +596,18 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
         (prompt_tokens + ran.load(Ordering::Relaxed), super::overflow::Truncated::field(Some(t)))
     };
     std::thread::scope(|sc| {
-        let (tok, whole) = (&sh.tok, !api.stream);
+        let (tok, pace) = (&sh.tok, api.pace());
         let counts = (&shifted, &ran);
         let remote = Remote { tx: tx.clone(), window };
         sc.spawn(move || match again {
-            Some(a) => super::overflow::drive_shifting(h, Choice::new(cfg), tok, whole, out_tx, a, remote, counts),
-            None => drive(0, h, Choice::new(cfg), tok, whole, out_tx, None),
+            Some(a) => super::overflow::drive_shifting(h, Choice::new(cfg), tok, pace, out_tx, a, remote, counts),
+            None => drive(0, h, Choice::new(cfg), tok, pace, out_tx, None),
         });
         let (mut first, mut started) = (None, false);
         loop {
             match out_rx.recv_timeout(WAIT_TICK) {
                 Err(RecvTimeoutError::Timeout) if client_gone(s) => {
+                    tracked.gone();
                     abort.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -595,6 +618,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                         started = started || start_lines(s, &lines_cors);
                         let piece = shape.piece("", "", &[], None);
                         if !(started && line(s, &format!("{piece},\"prompt_progress\":{}}}", super::progress_json(0, &p, begun)))) {
+                            tracked.gone();
                             abort.store(true, Ordering::Relaxed);
                             return;
                         }
@@ -607,6 +631,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                         if !(started
                             && (d.content.is_empty() && d.reasoning.is_empty() || line(s, &format!("{}}}", shape.piece(&d.content, &d.reasoning, &[], None)))))
                         {
+                            tracked.gone();
                             abort.store(true, Ordering::Relaxed);
                             return;
                         }
@@ -647,6 +672,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                 }
                 Ok(Out::Failed(e, server)) => {
                     eprintln!("glyd: a request failed: {e}");
+                    tracked.failed(&e);
                     if started {
                         let _ = line(s, &format!("{{\"error\":{}}}", jstr(&e))) && s.write_all(b"0\r\n\r\n").is_ok();
                     } else {
@@ -654,7 +680,10 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                     }
                     return;
                 }
-                Err(RecvTimeoutError::Disconnected) => return fail(s, cors, 500, "the engine stopped"),
+                Err(RecvTimeoutError::Disconnected) => {
+                    tracked.failed("the engine stopped");
+                    return fail(s, cors, 500, "the engine stopped");
+                }
             }
         }
     });
