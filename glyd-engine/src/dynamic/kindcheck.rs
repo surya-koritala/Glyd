@@ -242,6 +242,9 @@ fn label(b: &Block) -> (Class, String) {
             if let Some(c) = e.conv {
                 s += &format!(", its output convolved ({} taps)", c.taps);
             }
+            if e.out_norm.is_some() {
+                s += ", each output normed by its own weight";
+            }
             s += &format!(", {:?} experts", e.expert.act);
             (Class::Moe, s)
         }
@@ -268,6 +271,7 @@ fn residual_label(b: Option<&Block>) -> String {
         Residual::AddScaled(s) => format!("add times {s}"),
         Residual::Mixed { keep, add } => format!("{keep} times the residual plus {add} times the output"),
         Residual::AddThenScale => "add, then the layer's scalar".into(),
+        Residual::Gated(g) if g.unfloored => "gated a channel, no floor".into(),
         Residual::Gated(_) => "gated".into(),
         Residual::Streams(s) if s.apart.is_some() => format!("{} streams that do not mix", s.streams),
         Residual::Streams(s) => format!("mHC over {} streams", s.streams),
@@ -1231,7 +1235,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 52] = [
+    const ALL: [&str; 53] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1262,6 +1266,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "cosmos",
         "alpamayo-edge",
         "alpamayo-super",
+        "ergo",
         "nemotron-h",
         "muse",
         "kimi",

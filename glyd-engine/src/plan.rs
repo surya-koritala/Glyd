@@ -6943,6 +6943,55 @@ mod tests {
         }
     }
 
+    /// Ergo as released, Ergo-bf16 by its recorded header: a family of the described layers, sized from its description at penguin, 1,492.9 GB of the
+    /// release's 2,211.4 GB of bf16 (its files 2,215.7 GB, the embedding fp32): its 64 layers on the dense engine, 63 of them 256 experts of which a token
+    /// takes 8, beside a shared expert; a ring a layer (its 16 full layers a token's 8 x 128 keys and values, its 48 windowed ones a sequence's). Its lossy
+    /// levels are saves the packer does not write of experts stacked in one tensor a layer: refused by name. `fit` plans it on no preset machine: its
+    /// penguin takes 1,393.1 GiB of GPU memory at 4,096 tokens of context, and its row's route is one GPU's (an H100's 79 GiB, a GB10's 112). Its MXFP8
+    /// release is refused at every level by its experts' stored form, FP8 stacked a layer, which no loader reads.
+    #[test]
+    fn ergo_is_sized_and_refused_from_its_releases() {
+        use crate::weights::Layout;
+        let name = "Ergo-bf16";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let lv = sizing::level_of(&args(&["run", "m"]), "m", name, Layout::Tiered, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft), (Kind::Qwen3, "described layers", 0, None));
+        assert_eq!((released, lv.bf16, lv.weights), (2_215_668_481_024, 2_211_368_238_080, 1_492_934_287_998));
+        assert_eq!((lv.layers.as_ref().unwrap().low.layers.len(), lv.per[0]), (64, 16 * 2 * 8 * 128 * 2));
+        let c = lv.experts.as_ref().unwrap().as_ref().unwrap_or_else(|m| panic!("its experts: {m}"));
+        assert_eq!((c.experts, c.top_k, c.moe.iter().filter(|x| **x).count()), (256, 8, 63));
+        for l in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let e = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).map(|_| ()).unwrap_err();
+            assert!(e.what.contains("experts stacked in one tensor a layer, which the packer does not write yet"), "{l:?}: {}", e.what);
+        }
+        let release = |name: &str| {
+            let (text, header) = recorded_release(name);
+            let dir = model_dir("released-ergo", name, &text);
+            header.write(&dir.join(crate::sizes::GGUF_TENSORS));
+            dir
+        };
+        let dir = release(name);
+        for machine in ["rtx4080s", "rtx4090", "l4", "a100-80g", "h100", "8xh100", "dgx-spark"] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert!(plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none(), "{machine}: {plan:?}");
+            let why = plan.options[0].why.clone().unwrap_or_default();
+            assert!(why.contains("at the penguin level takes about 1393.1 GiB of GPU memory"), "{machine}: {why}");
+        }
+        let fp8 = release("Ergo-mxfp8");
+        for machine in ["h100", "8xh100"] {
+            let plan = planned(&args(&["fit", fp8.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            assert!(
+                plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains(crate::dynamic::split::STACKED_QUANTIZED_NOT_RUN))),
+                "{machine}: {plan:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let _ = std::fs::remove_dir_all(fp8.parent().unwrap());
+    }
+
     /// Command A+ (Cohere2 MoE) as released (#556), North-Mini-Code-1.0 by its recorded header: a family of the described layers, sized from its description at
     /// each level (its 61.0 GB of bf16): penguin 41.2 GB, kestrel 24.9, linnet 21.1, wren 17.3, its 49 layers parallel blocks on the dense engine, 48 of them 128
     /// experts of which a token takes 8, a ring a layer (its 13 full layers a token's 4 x 128 keys and values, its 36 windowed ones a sequence's). `fit` plans it

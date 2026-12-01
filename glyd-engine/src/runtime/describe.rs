@@ -645,6 +645,7 @@ pub const LAYERS: &[&str] = &[
     "inkling_mm_model",
     "alpamayo2_edge",
     "alpamayo2_super",
+    "ergo",
 ];
 
 /// The description of the model whose `config.json` is `cfg`.
@@ -2718,7 +2719,7 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
                 &[
                     ("norm_in", vec![d]),
                     ("choice_bias", vec![ne]),
-                    ("experts_out_norm", vec![ne, d]),
+                    ("expert_out_norm", vec![ne, d]),
                     ("shared_out_norm", vec![d]),
                     ("norm_out", vec![d]),
                     ("res_gate", vec![d]),

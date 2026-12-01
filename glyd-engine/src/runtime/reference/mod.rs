@@ -615,7 +615,7 @@ fn roles(b: &Block) -> Vec<String> {
         "mix_v",
         "expert_scale",
         // (each expert's output's own norm's weights, Ergo's: the routed experts' a row an expert, the shared expert's)
-        "experts_out_norm",
+        "expert_out_norm",
         "shared_out_norm",
         // (the xIELU's four numbers, `Act::Xielu`, of an MLP's activation)
         "act_alpha_p",

@@ -132,6 +132,12 @@ pub enum Family {
     /// Alpamayo 2 is one, by its policy's model type (`alpamayo2_edge`, `alpamayo2_super`), the text model of its vision-language model alone: Edge's
     /// Cosmos3-Edge's (relu(x)^2 with no gate), Super's Qwen3-VL's (Qwen3's layers with their q and k norms), each M-RoPE the plain rotary at a text
     /// token's one position. Its vision tower and its action expert are left by name: it reads no images and writes no trajectory but as tokens.
+    /// Ergo is one (`ergo`): sliding and full attention of one stored q, k and v matrix (heads cut from its rows), each part between two norms and added by
+    /// a gate a channel with no floor; a dense MLP of relu(x)^2 then relu(x)^2 experts, each one's output normed by its own weight, beside a shared expert
+    /// normed so, which the lowering runs as its own operations. Its router, its shared expert and each expert's matrices are stored [in, out] and read
+    /// turned; its embedding and norms, fp32 as released, are held as bf16 (the residual the executor holds rounds a row of the embedding alike). It runs
+    /// lossless: its lossy levels are saves the packer does not write of experts stacked in one tensor (`pack::STACKED_NOT_SAVED`). Its MXFP8 release's
+    /// experts, FP8 stacked a layer, are a form no loader reads: refused by name. The release is 2.2 TB of bf16, which no one GPU holds.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
@@ -848,6 +854,13 @@ mod tests {
         let text = g.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "g").unwrap(), Family::Layers);
         assert!(check(text, "ibm-granite/granite-swash-3b-a600m", "granite-swash-3b-a600m", "penguin").is_ok());
+        // (Ergo by its model type, both releases: a family of described layers too; its lossy levels and its MXFP8 release the planner's to refuse, by name)
+        for f in ["headers/Ergo-bf16.json", "headers/Ergo-mxfp8.json"] {
+            let e: Value = json::parse(&fixture(f)).unwrap();
+            let text = e.get("config").and_then(Value::as_str).unwrap();
+            assert_eq!(family(text, "e").unwrap(), Family::Layers, "{f}");
+            assert!(check(text, "Amazon-FMR/Ergo-bf16", "Ergo-bf16", "penguin").is_ok(), "{f}");
+        }
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();
         assert!(

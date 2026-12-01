@@ -1307,7 +1307,7 @@ pub struct Moe {
     /// `out_conv` [hidden, taps]. None elsewhere.
     pub conv: Option<ConvRes>,
     /// Each expert's output normed by this norm and its own weight before it is weighed (Ergo's `post_expert_norm`): routed expert e's output (after its
-    /// `down`) normed and times row e of role `experts_out_norm` [experts, out], then times its weight in the sum; and the shared expert's output normed
+    /// `down`) normed and times row e of role `expert_out_norm` [experts, out], then times its weight in the sum; and the shared expert's output normed
     /// and times role `shared_out_norm` [out] before it is added, where the block has a shared expert. Not with a latent (whose `Latent::expert_norm` is
     /// the norm of a latent's experts) or experts every token takes. None elsewhere.
     pub out_norm: Option<Norm>,
@@ -1315,9 +1315,10 @@ pub struct Moe {
 
 impl Moe {
     /// The refusal of experts whose outputs are each normed by a weight of their own (`Moe::out_norm`) by a lowering that does not run them: the CPU
-    /// reference computes them.
+    /// reference computes them, and the executor runs them in a model of described layers (`dynamic::lower::dense`: `MoeOp::out_norm`).
     pub const OUT_NORM_NOT_RUN: &'static str =
-        "experts whose outputs are each normed by a weight of their own before they are weighed, which the executor does not run yet";
+        "experts whose outputs are each normed by a weight of their own before they are weighed, outside a model of described layers, which the executor \
+         does not run yet";
     /// The refusal of a block of experts that reads another block's router and experts (`Moe::experts_from`): the CPU reference computes it, the
     /// executor's blocks of experts each hold their own, with their shared expert.
     pub const BANK_NOT_RUN: &'static str = "a router and experts that several layers read (a bank), which the executor does not run yet";

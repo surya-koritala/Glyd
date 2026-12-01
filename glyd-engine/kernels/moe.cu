@@ -471,6 +471,41 @@ extern "C" __global__ void moe_wsum(const bf16* rows, const int* inv, const floa
     *(uint4*)(y + (size_t)t * H + c) = o;
 }
 
+// Each token's weighted sum of experts whose outputs are each normed by a weight of their own (Ergo's `post_expert_norm`; src/moe.rs `forward_out_normed`): pair j's row of
+// `rows` [P, L] (its second product, unweighted, at row inv[t k + j]) RMS-normed in fp32, times its expert's own weights (`w` fp32 [E, L], the row of ids[t k + j]) and rounded to
+// bf16, then times its weight wts[t k + j]; the pairs added in fp32 in the order of the token's choices and rounded once into out [T, L]. A pair whose expert is past E adds nothing.
+// Block a token, 256 threads (L up to 256 x 32).
+extern "C" __global__ void __launch_bounds__(256) moe_out_norm_sum(const bf16* rows, const int* inv, const long long* ids, const float* wts, const float* w, bf16* out, int k, int L, int E, float eps) {
+    const int t = blockIdx.x;
+    float acc[32];
+#pragma unroll
+    for (int j = 0; j < 32; j++) acc[j] = 0.f;
+    for (int c = 0; c < k; c++) {
+        const long long e = ids[(size_t)t * k + c];
+        if (e < 0 || e >= E) continue;
+        const bf16* xr = rows + (size_t)inv[t * k + c] * L;
+        const float* wr = w + (size_t)e * L;
+        float v[32], ss = 0.f;
+#pragma unroll
+        for (int j = 0; j < 32; j++) {
+            const int i = threadIdx.x + j * 256;
+            v[j] = i < L ? b2f(xr[i]) : 0.f;
+            ss += v[j] * v[j];
+        }
+        const float r = rsqrtf(block_sum(ss) / L + eps), wt = wts[(size_t)t * k + c];
+#pragma unroll
+        for (int j = 0; j < 32; j++) {
+            const int i = threadIdx.x + j * 256;
+            if (i < L) acc[j] += b2f(f2b(v[j] * r * wr[i])) * wt;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 32; j++) {
+        const int i = threadIdx.x + j * 256;
+        if (i < L) out[(size_t)t * L + i] = f2b(acc[j]);
+    }
+}
+
 // ---- the expert cache planned on the GPU (src/devplan.rs, `DevPlan`): a decode call's choices looked up in its layer's table of places, each miss either copied into a place or sent to
 // the host's thread, so that no host waits inside a call and a step of such calls is one graph. One block: the tables in shared memory while the first thread decides, then written back.
 // A layer's table: place_of [experts] int, expert_of [slots] int, last [slots] uint (the step a place was last used in), hostlast [experts] uint (the step the host last computed an expert), refb [slots]

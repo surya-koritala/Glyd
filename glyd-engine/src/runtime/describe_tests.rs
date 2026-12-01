@@ -2314,7 +2314,7 @@ fn ergo_describes_from_its_released_header() {
     ] {
         assert_eq!(role(11, r), Source::Transposed(format!("layers.5.feed_forward.{n}")), "{r}");
     }
-    assert_eq!(role(11, "experts_out_norm"), Source::Tensor("layers.5.feed_forward.expert_output_norm.scale".into()));
+    assert_eq!(role(11, "expert_out_norm"), Source::Tensor("layers.5.feed_forward.expert_output_norm.scale".into()));
     let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
     let have = header_names(&h);
     assert_eq!((d.names().len(), have.len()), (1149, 1149));

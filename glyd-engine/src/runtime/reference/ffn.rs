@@ -430,7 +430,7 @@ pub fn moe_banked(m: &Moe, own: &Params, bank: Option<&Params>, x: &[f32], token
         }
         // (the expert's output normed and times its own row of the weights, before its weight in the sum: `Moe::out_norm`)
         if let Some(n) = &m.out_norm {
-            let w = p.vec("experts_out_norm")?;
+            let w = p.vec("expert_out_norm")?;
             if w.len() != m.experts * out {
                 return err(format!("the experts' output norms of {} values for {} experts of {out}", w.len(), m.experts));
             }
@@ -724,7 +724,7 @@ mod tests {
 
     /// Ergo's experts whose outputs are each normed by a weight of their own (`Moe::out_norm`) by hand: the chosen experts by their sigmoid scores plus the
     /// choice bias, each weighed by its score over the chosen ones' sum times the router's scale; each expert's output (up, relu(x)^2, down) RMS-normed and
-    /// times its own row of `experts_out_norm` before its weight; the shared expert's output normed and times `shared_out_norm`, then added. A weight
+    /// times its own row of `expert_out_norm` before its weight; the shared expert's output normed and times `shared_out_norm`, then added. A weight
     /// an expert is read: two experts' rows that differ give another output than one row for both. Said in the description's text only where set, and
     /// refused beside experts every token takes.
     #[test]
@@ -753,7 +753,7 @@ mod tests {
         p.put("choice_bias", &[ne], vec![0.0, 3.0, 0.0, 0.0]);
         p.put("experts_up", &[ne, inter, d], fill("ergo.up", ne * inter * d, -0.8, 0.8));
         p.put("experts_down", &[ne, d, inter], fill("ergo.down", ne * d * inter, -0.8, 0.8));
-        p.put("experts_out_norm", &[ne, d], fill("ergo.out_norm", ne * d, 0.5, 1.5));
+        p.put("expert_out_norm", &[ne, d], fill("ergo.out_norm", ne * d, 0.5, 1.5));
         p.put("shared_up", &[si, d], fill("ergo.shared_up", si * d, -0.8, 0.8));
         p.put("shared_down", &[d, si], fill("ergo.shared_down", d * si, -0.8, 0.8));
         p.put("shared_out_norm", &[d], fill("ergo.shared_out_norm", d, 0.5, 1.5));
@@ -775,7 +775,7 @@ mod tests {
             let r = 1.0 / (v.iter().map(|a| a * a).sum::<f32>() / v.len() as f32 + eps).sqrt();
             v.iter().zip(w).map(|(a, b)| a * r * b).collect()
         };
-        let (up, down, on) = (p.vec("experts_up").unwrap(), p.vec("experts_down").unwrap(), p.vec("experts_out_norm").unwrap());
+        let (up, down, on) = (p.vec("experts_up").unwrap(), p.vec("experts_down").unwrap(), p.vec("expert_out_norm").unwrap());
         let expert = |e: usize| normed(&mlp_by_hand(&up[e * inter * d..][..inter * d], &down[e * d * inter..][..d * inter], inter), &on[e * d..][..d]);
         let shared = normed(&mlp_by_hand(p.vec("shared_up").unwrap(), p.vec("shared_down").unwrap(), si), p.vec("shared_out_norm").unwrap());
         let (a, b) = (expert(1), expert(best));
@@ -785,7 +785,7 @@ mod tests {
         }
         // (each expert's own row: the first expert's row for every expert is another output)
         let mut one = p.clone();
-        one.put("experts_out_norm", &[ne, d], on[..d].repeat(ne));
+        one.put("expert_out_norm", &[ne, d], on[..d].repeat(ne));
         assert_ne!(moe_taking(&m, &one, &x, 0, None).unwrap().0, y);
         assert!(format!("{m:?}").contains("out_norm: Norm {") && !format!("{:?}", Moe { out_norm: None, ..m.clone() }).contains("out_norm"));
         assert!(moe_taking(&Moe { sink: 1, ..m.clone() }, &p, &x, 0, None).is_err());

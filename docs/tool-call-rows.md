@@ -18,7 +18,9 @@ The server reads every family's tool calls and thinking with one parser. A famil
 A call has one of three shapes:
 
 - `Shape::Json`: each block holds one JSON object of the name and the arguments. Its fields are `open`, `close`, and the keys of the name and the
-  arguments. This is Qwen3's `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`, vLLM's `hermes`.
+  arguments. This is Qwen3's `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`, vLLM's `hermes`. Ergo's row is this shape between its control
+  tokens, `<ctrl3>{"name":...,"arguments":{...}}<ctrl4>`, with nothing between the marks and the object (`sep` empty); its thinking is `<ctrl1>` ...
+  `<ctrl2>`, which its generation prompt opens.
 - `Shape::Tagged`: blocks of functions of parameters. Its fields are `open`, `close`, `func` and `name_end` around a function's name, `func_end`, and
   `param` and `param_end` around a parameter. `typing` says how a value is read: by the tool's schema (`Typing::Schema`, where the key ends at
   `key_end`; `trim` takes one new line off each end of the value), or by a flag the parameter carries (`Typing::Flag`, DSML's `string="true|false"`).

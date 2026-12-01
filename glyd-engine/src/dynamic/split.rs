@@ -1173,7 +1173,7 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
-    // (each expert's output normed by a weight of its own, Ergo's: the dense lowering runs it (`DENSE_RUNS`), no other)
+    // (each expert's output normed by a weight of its own, Ergo's: the dense lowering runs it (`DENSE_RUNS`, `MoeOp::out_norm`), no other)
     if moe(&|m| m.out_norm.is_some()) {
         if let Some(p) = open(crate::runtime::kinds::Moe::OUT_NORM_NOT_RUN) {
             return Some(p);
@@ -1243,10 +1243,13 @@ pub fn inkling2_parts(d: &crate::runtime::describe::Described) -> [(bool, &'stat
     ]
 }
 
-/// The parts the dense lowering runs and no other does (`lower::dense`): a parallel block, a value residual, looped depth, and Inkling's (relative logits,
+/// The parts the dense lowering runs and no other does (`lower::dense`): a parallel block, a value residual, looped depth, Inkling's (relative logits,
 /// the log-scaled temperature, short convolutions with their residual, an MLP's and a router's learned scalars, experts every token takes, a gate and up
-/// of rows interleaved). `not_run` refuses them for the other lowerings.
+/// of rows interleaved), and Ergo's (matrices stored turned, which its loader turns as it reads them; each expert's output normed by its own weight).
+/// `not_run` refuses them for the other lowerings.
 pub const DENSE_RUNS: &[&str] = &[
+    STORED_FORM_NOT_RUN,
+    crate::runtime::kinds::Moe::OUT_NORM_NOT_RUN,
     crate::runtime::kinds::Residual::PARALLEL_NOT_RUN,
     crate::runtime::kinds::Attn::V_RES_NOT_RUN,
     crate::runtime::kinds::Looped::NOT_RUN,
@@ -1289,8 +1292,19 @@ fn inkling_parts(d: &crate::runtime::describe::Described) -> [(bool, &'static st
 /// layer's (a router and experts several layers read; a layer scale; Inkling 2's FP8 experts in stacks of interleaved rows): the planner refuses such a model by the part's name, where a shape the kernels do
 /// not take is still sized by its config's estimate (src/plan.rs `sizing::size_dynamic_at`).
 pub fn never_loaded(msg: &str) -> bool {
-    [crate::runtime::kinds::Moe::BANK_NOT_RUN, crate::runtime::kinds::Norm::SCALE_OUT_NOT_RUN, super::inkling2::QUANTIZED_STACK_NOT_RUN].contains(&msg)
+    [
+        crate::runtime::kinds::Moe::BANK_NOT_RUN,
+        crate::runtime::kinds::Norm::SCALE_OUT_NOT_RUN,
+        super::inkling2::QUANTIZED_STACK_NOT_RUN,
+        STACKED_QUANTIZED_NOT_RUN,
+    ]
+    .contains(&msg)
 }
+
+/// The refusal of routed experts stored quantized in one stack a layer (`Described::scales` of a three-dimensional stack: Ergo's MXFP8 release, FP8 E4M3 with
+/// a byte's scale a run of 32 of a row) by the dense lowering, whose loader reads a stack's bf16 rows alone.
+pub const STACKED_QUANTIZED_NOT_RUN: &str =
+    "routed experts stored quantized (FP8 with a byte's scale a run of 32) in one stack a layer, which the executor's loaders do not read yet";
 
 /// `not_run` as a lowering asks it: the refusal of the first part of `d` the executor has no operation for, by its name.
 pub fn runs(d: &crate::runtime::describe::Described) -> Result<()> {
@@ -1459,8 +1473,18 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
     use crate::runtime::kinds::{Body, Mixer, Residual};
     let plain_attention =
         |b: &crate::runtime::kinds::Block| !matches!(b.body, Body::Mixer(_)) || matches!(b.body, Body::Mixer(Mixer::Attention(_) | Mixer::ShortConv(_)));
+    // (and Ergo's residual gate, which has no floor: `GateP::unfloored`)
     if d.desc.blocks.iter().all(|b| {
-        plain_attention(b) && matches!(b.residual, Residual::Add | Residual::AddScaled(_) | Residual::Mixed { .. } | Residual::Parallel | Residual::Lerp { .. })
+        plain_attention(b)
+            && matches!(
+                b.residual,
+                Residual::Add
+                    | Residual::AddScaled(_)
+                    | Residual::Mixed { .. }
+                    | Residual::Parallel
+                    | Residual::Lerp { .. }
+                    | Residual::Gated(crate::runtime::kinds::GateP { unfloored: true, .. })
+            )
     }) {
         return lower::dense(d, Vec::new(), max_pos);
     }
