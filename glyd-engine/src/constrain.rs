@@ -577,11 +577,13 @@ fn less(pieces: &[Piece], written: &str) -> Option<Vec<Piece>> {
     Some(out)
 }
 
-/// How a call's grammar writes the call's markup: the special tokens the marks name (`ids`: each name with its id, the longest name first, `tools::Marks`) as their tokens
-/// (`<[id]>`), not as text.
+/// How a call's grammar holds the call beside its markup and its function: the special tokens the marks name (`ids`: each name with its id, the longest name first,
+/// `tools::Marks`) as their tokens (`<[id]>`), not as text; and whether the arguments are free (`free`: any keys and values the markup can hold, the call's envelope alone,
+/// but a tool's that says `"strict": true`, which follow its schema: `--tool-strict function`), else every tool's follow its schema.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Hold<'a> {
     pub ids: &'a [(String, u32)],
+    pub free: bool,
 }
 
 /// `text` as a Lark sequence: its text as literals, each special token of `ids` it names as that token by its id (llguidance's `<[ID]>`), which no text matches.
@@ -703,13 +705,14 @@ fn grammar_of(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate:
     // which a token may run past; where that end has a special token, the value is any text and the special token ends it, since no text has the token: the text before the
     // token is the value's too, and the special token and the rest are written as they are)
     let sep = row.sep.as_str();
-    let mut stops: Vec<String> = Vec::new();
-    let mut any_text = false;
-    let mut text_rule = |stop: String| -> String {
+    let stops: std::cell::RefCell<Vec<String>> = Default::default();
+    let any_text = std::cell::Cell::new(false);
+    let text_rule = |stop: String| -> String {
         if let Some(i) = first_special(&stop, ids) {
-            any_text = true;
+            any_text.set(true);
             return format!("anytext {}", lark_lit(&stop[i..], ids));
         }
+        let mut stops = stops.borrow_mut();
         let i = stops.iter().position(|s| *s == stop).unwrap_or_else(|| {
             stops.push(stop);
             stops.len() - 1
@@ -717,11 +720,13 @@ fn grammar_of(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate:
         format!("text{i}")
     };
     // (a parameter: its head, and its value up to and with its end)
-    let mut param = |head: String, end: &str, string: bool, schema: &str, values: Option<Vec<String>>| match (string, values) {
+    let param = |head: String, end: &str, string: bool, schema: &str, values: Option<Vec<String>>| match (string, values) {
         (true, Some(vs)) => format!("{} {} {} ws", lit(&head), one_of(&vs), lit(end)),
         (true, None) => format!("{} {} ws", lit(&head), text_rule(format!("{end}{sep}"))),
         (false, _) => format!("{} %json{schema} {} ws", lit(&head), lit(end)),
     };
+    // (a tool whose arguments follow its schema: all of them, else those that say `"strict": true`)
+    let pinned = |t: &Value| !hold.free || t.get("function").and_then(|f| f.get("strict")).and_then(Value::as_bool) == Some(true);
     let mut rules = Vec::new();
     let mut alts: Vec<Vec<Piece>> = Vec::new();
     let text = |t: &str| Text(t.to_string());
@@ -736,7 +741,7 @@ fn grammar_of(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate:
                         py_dumps(&Value::from(name_of(t)?)),
                         py_dumps(&Value::from(args.as_str()))
                     )),
-                    Rule(format!("%json{}", parameters_of(t))),
+                    Rule(format!("%json{}", if pinned(t) { parameters_of(t) } else { "{\"type\":\"object\"}".to_string() })),
                     Text(format!("}}{sep}{close}")),
                 ]);
             }
@@ -745,7 +750,31 @@ fn grammar_of(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate:
             let mut invokes = Vec::new();
             for (i, t) in pick.iter().enumerate() {
                 let mut params = Vec::new();
-                for (k, string, schema, values) in props(t) {
+                if !pinned(t) {
+                    // (free arguments: a key is text up to its end; a value text up to its closing mark, or, where the parameter's flag says JSON, any JSON)
+                    match &tg.typing {
+                        Typing::Schema { key_end, trim } => {
+                            let nl = if *trim { "\n" } else { "" };
+                            let key = text_rule(key_end.clone());
+                            params.push(format!("{} {key} {}", lit(&tg.param), param(nl.to_string(), &format!("{nl}{}", tg.param_end), true, "", None)));
+                        }
+                        Typing::Flag { attr, end, json, text } => {
+                            let key = text_rule(attr.clone());
+                            let mut values = vec![param(format!("{text}{end}"), &tg.param_end, true, "", None)];
+                            let flags: Vec<(&str, &str)> = if json == "{json-type}" {
+                                ["number", "boolean", "object", "array", "null"].iter().map(|f| (*f, *f)).collect()
+                            } else {
+                                vec![(json.as_str(), "")]
+                            };
+                            for (f, ty) in flags {
+                                let any = if ty.is_empty() { "{}".to_string() } else { format!("{{\"type\":\"{ty}\"}}") };
+                                values.push(param(format!("{f}{end}"), &tg.param_end, false, &any, None));
+                            }
+                            params.push(format!("{} {key} ({})", lit(&tg.param), values.join(" | ")));
+                        }
+                    }
+                }
+                for (k, string, schema, values) in props(t).into_iter().filter(|_| pinned(t)) {
                     let (head, nl) = match &tg.typing {
                         Typing::Schema { key_end, trim } => (format!("{}{k}{key_end}", tg.param), if *trim { "\n" } else { "" }),
                         Typing::Flag { attr, end, json, text } => {
@@ -784,7 +813,12 @@ fn grammar_of(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate:
         Shape::Pairs { close, key, key_end, value, value_end, .. } => {
             for (i, t) in pick.iter().enumerate() {
                 let mut params = Vec::new();
-                for (k, string, schema, values) in props(t) {
+                if !pinned(t) {
+                    // (free arguments: a key is text up to its end, a value text up to its closing mark)
+                    let k = text_rule(key_end.clone());
+                    params.push(format!("ws {} {k} ws {}", lit(key), param(value.clone(), value_end, true, "", None)));
+                }
+                for (k, string, schema, values) in props(t).into_iter().filter(|_| pinned(t)) {
                     params.push(format!("ws {} ws {}", lit(&format!("{key}{k}{key_end}")), param(value.clone(), value_end, string, &schema, values)));
                 }
                 let rule = format!("params{i}");
@@ -808,10 +842,10 @@ fn grammar_of(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate:
     rules.insert(0, format!("start: {}", alts.join(" | ")));
     // (white space as literals: a lexeme of it after a `text` that ends at its stop is not read as one)
     rules.push("ws: (\"\\n\" | \" \")*".to_string());
-    for (i, stop) in stops.iter().enumerate() {
+    for (i, stop) in stops.borrow().iter().enumerate() {
         rules.push(format!("text{i}[stop={}]: /(?s:.*)/", lark_str(stop)));
     }
-    if any_text {
+    if any_text.get() {
         rules.push("anytext: /(?s:.*)/".to_string());
     }
     Some(rules.join("\n"))
@@ -1612,7 +1646,7 @@ mod tests {
         let ids: Vec<(String, u32)> = marks[..6].iter().map(|m| (m.to_string(), id(m))).collect();
         let mut ids_longest = ids.clone();
         ids_longest.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        let hold = Hold { ids: &ids_longest };
+        let hold = Hold { ids: &ids_longest, free: false };
         let lark = auto_grammar_with(tools, &row, hold).unwrap();
         assert!(lark.contains(&format!("<[{}]>", id("</tool_call>"))) && !lark.contains("\"</tool_call>\""), "{lark}");
         // (a token of the text, or a mark's token)
@@ -1689,6 +1723,87 @@ mod tests {
             gram.consume(t);
         }
         assert!(gram.accepting());
+    }
+
+    /// The envelope alone (`--tool-strict function`, `Hold::free`): in every family's markup the grammar holds the call's marks and a function of the request (a function it
+    /// has not is refused where its name goes wrong), and takes arguments its schema would not (a key the schema has not, an integer written as text), which the reader
+    /// reads; a tool that says `"strict": true` has its arguments held to its schema still.
+    #[test]
+    fn the_envelope_alone_holds_the_markup_and_the_function() {
+        use crate::tools::{extract, Row};
+        let tools = |strict: &str| {
+            glyd_gpu::json::parse(&format!(
+                r#"[{{"type":"function","function":{{"name":"get_weather"{strict},"parameters":{{"type":"object","properties":{{"city":{{"type":"string"}},"days":{{"type":"integer"}}}},"required":["city"]}}}}}}]"#
+            ))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .to_vec()
+        };
+        let (free, pinned) = (tools(""), tools(r#","strict":true"#));
+        let g =
+            Grammars::new((0..=255u8).map(|b| vec![b]).chain([[&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat()]).collect(), &[256], 300).unwrap();
+        let (dsml, atem, made_up) = (tags_of(Row::dsml()), tags_of(Row::atem()), tags_of(crate::tools::tests::made_up()));
+        let kimi = Row::kimi_tags();
+        // (each family's call after its opening mark, with a key the schema has not and an integer as text; where the call goes wrong for a function it has not)
+        let cases: Vec<(Row, String, String)> = vec![
+            (Row::hermes(), "\n{\"name\": \"get_weather\", \"arguments\": {\"town\": \"Paris\", \"days\": \"three\"}}\n</tool_call>".into(), "\n{\"name\": \"get_t".into()),
+            (
+                Row::xml(),
+                "\n<function=get_weather>\n<parameter=town>\nParis\n</parameter>\n<parameter=days>\nthree\n</parameter>\n</function>\n</tool_call>".into(),
+                "\n<function=get_t".into(),
+            ),
+            (
+                Row::glm(),
+                "get_weather\n<arg_key>town</arg_key>\n<arg_value>Paris</arg_value>\n<arg_key>days</arg_key>\n<arg_value>three</arg_value>\n</tool_call>".into(),
+                "get_t".into(),
+            ),
+            (
+                Row::dsml(),
+                format!("\n{}get_weather\">\n<｜DSML｜parameter name=\"town\" string=\"true\">Paris</｜DSML｜parameter>\n<｜DSML｜parameter name=\"days\" string=\"true\">three</｜DSML｜parameter>\n</｜DSML｜invoke>\n{}", dsml.func, dsml.close),
+                format!("\n{}get_t", dsml.func),
+            ),
+            (
+                Row::atem(),
+                format!("\n{}get_weather\">\n<atem:parameter name=\"town\">Paris</atem:parameter>\n<atem:parameter name=\"days\">three</atem:parameter>\n</atem:invoke>\n{}", atem.func, atem.close),
+                format!("\n{}get_t", atem.func),
+            ),
+            (
+                kimi.clone(),
+                "<|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"town\" type=\"string\"<|sep|>Paris<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"string\"<|sep|>three<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>".into(),
+                "<|open|>call tool=\"get_t".into(),
+            ),
+            (
+                crate::tools::tests::made_up(),
+                format!("\n{}get_weather>>\n<<arg town as=text>>Paris<</arg>>\n<<arg days as=json>>\"three\"<</arg>>\n<</fn>>\n{}", made_up.func, made_up.close),
+                format!("\n{}get_t", made_up.func),
+            ),
+        ];
+        let takes = |lark: &str, text: &str| {
+            let mut gram = g.compile(&Spec::Grammar(lark.to_string())).unwrap_or_else(|e| panic!("{e}\n{lark}")).start();
+            for (i, &b) in text.as_bytes().iter().enumerate() {
+                if !gram.allowed()[b as usize] {
+                    return (i, false);
+                }
+                gram.consume(b as u32);
+            }
+            (text.len(), gram.accepting())
+        };
+        for (row, call, wrong) in cases {
+            let envelope = auto_grammar_with(&free, &row, Hold { ids: &[], free: true }).unwrap();
+            assert_eq!(takes(&envelope, &call), (call.len(), true), "{}: {call:?}\n{envelope}", row.name);
+            assert_eq!(takes(&envelope, &wrong).0, wrong.len() - 1, "{}: a function the request has not\n{envelope}", row.name);
+            // (the schema's grammar refuses the same call, and so does the envelope's of a tool that says strict)
+            for (tools, hold) in [(&free, Hold::default()), (&pinned, Hold { ids: &[], free: true })] {
+                let lark = auto_grammar_with(tools, &row, hold).unwrap();
+                assert!(takes(&lark, &call).0 < call.len(), "{}: {call:?} is not the schema's\n{lark}", row.name);
+            }
+            // (the reader reads what the envelope let through, the call's own key among its arguments)
+            if row.raw.is_none() && row.name != "xtml" {
+                let e = extract(&format!("{}{call}", row.call.open()), &row, &free);
+                assert!(e.called && e.calls[0].name == "get_weather" && e.calls[0].arguments.contains("\"town\": \"Paris\""), "{}: {e:?}", row.name);
+            }
+        }
     }
 
     /// A parameter limited by an `enum` and given no `type` (as clients write them) is text to the readers of the XML, GLM, DSML and Atem calls: the grammar lets a model write one

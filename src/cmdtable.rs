@@ -155,7 +155,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new(
         "tool-strict",
         "LEVEL",
-        "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict) or all (every call, but where every tool says strict false)",
+        "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false)",
     )
     .model("forced"),
     Flag::new("temperature", "X", "the default sampling temperature of a request that names none").also(&["temp"]).model("the model's generation_config.json, else 1"),

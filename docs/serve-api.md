@@ -304,10 +304,25 @@ calls, inside its markup of its own, have no grammar yet.
 | :--- | :--- | :--- |
 | `off` | opened by the prompt, not held | not held |
 | `forced` (the default) | held | held where a tool of the request says `"strict": true` |
+| `function` | held | held to its envelope: the call's markup and a function of the request, its arguments free (a tool that says `"strict": true` has its arguments held to its schema) |
 | `all` | held | held, but where every tool of the request says `"strict": false` |
 
-A request's own `strict` (OpenAI's field on a tool's `function`) is honoured within the level: at `forced` it asks for its calls to be held, at `all` it frees them, and at
-`off` nothing is held. With the level `off` the server holds no call, so a forced call's arguments are the model's own. `/v1/glyd/info` says the level in `tool_calls.strict`.
+A request's own `strict` (OpenAI's field on a tool's `function`) is honoured within the level: at `forced` it asks for its calls to be held, at `function` it holds its
+tool's arguments too, at `all` it frees them, and at `off` nothing is held. With the level `off` the server holds no call, so a forced call's arguments are the model's own.
+At `function` an argument the schema has not, or a value of another type, goes through, and the reader reads it as it reads any (a value of a key the schema has not is
+text); a function the request has not cannot be written. `/v1/glyd/info` says the level in `tool_calls.strict`.
+
+vLLM's `--tool-strict-level` has three levels, `auto`, `function` and `parameter`, each a floor over a tool's own `strict`. Glyd's map to them so:
+
+| vLLM | Glyd | where they differ |
+| :--- | :--- | :--- |
+| `auto` | `forced`, the nearest | vLLM's family grammars (its structural tags) hold a forced call's envelope, and its arguments only where the tool says `"strict": true`; Glyd's `forced` holds a forced call's arguments to the schema always |
+| `function` | `function` | the same level: every call's envelope, a strict tool's arguments; Glyd's `function` holds a forced call's arguments to the schema as `forced` does, where vLLM's holds them only where the tool says strict |
+| `parameter` | `all`, the nearest | vLLM holds every call's arguments to the schema even where a tool says `"strict": false`; Glyd's `all` frees the calls where every tool says so |
+| (none) | `off` | vLLM turns its family grammars off in its environment (`VLLM_ENFORCE_STRICT_TOOL_CALLING=0`), not with a level |
+
+`--tool-strict function` is vLLM's name and level. vLLM's `auto` and `parameter` are not read as `forced` and `all`: they would hold some calls otherwise than vLLM
+does, so a server given them refuses to start and says why and which level is nearest.
 
 ## Fill in the middle
 
@@ -408,7 +423,7 @@ How the model is served, so that a client does not have to guess it (`info_versi
   `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's), `derived` (a row derived from the template); null where the template has no tools or its calls are refused.
   `row` says whose row it is: `written` (the table's) or `derived` (made from the template, since no row of the table fits it). `refused` is the sentence a request with
   tools is refused with, where the template takes tools and writes no call the server can read (`capabilities` then has no `tools`); else null. `strict` is the
-  server's strict level (`off`, `forced`, `all`: Calls held to their schemas, above). `forced` says how a call that `tool_choice` asks for is
+  server's strict level (`off`, `forced`, `function`, `all`: Calls held to their schemas, above). `forced` says how a call that `tool_choice` asks for is
   held: `grammar` (the function is one of the request's and the arguments follow its schema) or `prompt` (the prompt opens the call and the model's own arguments
   are not held to the schema: Gemma 4, and every family at the strict level `off`). `by_id` (`info_version` 8) lists the marks of the calls and the thinking that
   are special tokens of the model's tokenizer, which the reader, the sampler and the grammar find by their ids (Tool calls and thinking by family, above); `[]` where

@@ -886,10 +886,11 @@ pub fn operator_of(a: &Args) -> Done<server::Operator> {
     }
     if let Some(l) = a.flag("tool-strict") {
         op.tool_strict = server::Strict::of(l).ok_or_else(|| {
-            Refusal::new(
-                format!("--tool-strict {l}: not a strict level ({})", server::Strict::NAMES.join(", ")),
-                "Give how strictly tool calls are held to their tools' schemas: off, forced (the calls tool_choice forces) or all",
-            )
+            let fix = "Give how strictly tool calls are held to their tools' schemas: off, forced (the calls tool_choice forces), function (every call's envelope too) or all";
+            match server::Strict::not_vllm(l) {
+                Some(why) => Refusal::new(format!("--tool-strict {l}: {why} (docs/serve-api.md, the strict level)"), fix),
+                None => Refusal::new(format!("--tool-strict {l}: not a strict level ({})", server::Strict::NAMES.join(", ")), fix),
+            }
         })?;
     }
     Ok(op)
@@ -2571,10 +2572,17 @@ mod tests {
         assert!(operator_of(&args(&["--reasoning-budget", "lots"])).err().unwrap().what.contains("--reasoning-budget lots"));
         // the strict level of tool calls: forced unless said
         assert_eq!(operator_of(&args(&[])).ok().unwrap().tool_strict, server::Strict::Forced);
-        for (l, want) in [("off", server::Strict::Off), ("ALL", server::Strict::All), ("forced", server::Strict::Forced)] {
+        for (l, want) in
+            [("off", server::Strict::Off), ("ALL", server::Strict::All), ("forced", server::Strict::Forced), ("function", server::Strict::Function)]
+        {
             assert_eq!(operator_of(&args(&["--tool-strict", l])).ok().unwrap().tool_strict, want);
         }
-        assert!(operator_of(&args(&["--tool-strict", "some"])).err().unwrap().what.contains("off, forced, all"));
+        assert!(operator_of(&args(&["--tool-strict", "some"])).err().unwrap().what.contains("off, forced, function, all"));
+        // (vLLM's other two levels are refused with why: they hold some calls otherwise than the nearest of Glyd's)
+        for (l, nearest) in [("auto", "forced"), ("parameter", "all")] {
+            let what = operator_of(&args(&["--tool-strict", l])).err().unwrap().what;
+            assert!(what.contains(&format!("vLLM's {l} is not read as {nearest}")), "{what}");
+        }
         // the template file: checked before anything is loaded, its line named
         let file = std::env::temp_dir().join(format!("glyd-cli-template-{}.jinja", std::process::id()));
         std::fs::write(&file, "{% for m in messages %}{{ m.content }}{% endfor %}").unwrap();

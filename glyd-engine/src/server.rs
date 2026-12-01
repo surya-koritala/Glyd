@@ -622,8 +622,8 @@ pub struct Operator {
     pub tool_strict: Strict,
 }
 
-/// How strictly the server holds tool calls to their tools' schemas with a grammar (`--tool-strict`; vLLM's strict levels). A request's own `strict` (on a tool's
-/// function, OpenAI's field) is honoured within it.
+/// How strictly the server holds tool calls to their tools' schemas with a grammar (`--tool-strict`; vLLM's strict levels, docs/serve-api.md says how they map). A
+/// request's own `strict` (on a tool's function, OpenAI's field) is honoured within it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Strict {
     /// No call is held: a forced call is opened by the prompt alone.
@@ -631,18 +631,35 @@ pub enum Strict {
     /// A forced call (`tool_choice` required or a function) is held; a call the model makes of its own accord is held where a tool of the request says `strict: true`.
     #[default]
     Forced,
+    /// A forced call is held as at `Forced`; every other call is held to its envelope (vLLM's `function`): the call's markup and a function of the request, its
+    /// arguments free but a tool's that says `strict: true`, which follow its schema.
+    Function,
     /// Every call is held, forced or not, but where every tool of the request says `strict: false` (its own calls are then free).
     All,
 }
 
 impl Strict {
-    pub const NAMES: [&'static str; 3] = ["off", "forced", "all"];
+    pub const NAMES: [&'static str; 4] = ["off", "forced", "function", "all"];
 
     pub fn of(s: &str) -> Option<Strict> {
         match s.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Strict::Off),
             "forced" => Some(Strict::Forced),
+            "function" => Some(Strict::Function),
             "all" => Some(Strict::All),
+            _ => None,
+        }
+    }
+
+    /// Why one of vLLM's other levels is not read as a level of Glyd's (they hold some calls otherwise), and the nearest: None for a name that is not vLLM's.
+    pub fn not_vllm(s: &str) -> Option<&'static str> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(
+                "vLLM's auto is not read as forced, the nearest: vLLM holds a forced call's arguments to the schema only where the tool says strict, Glyd's forced holds them always",
+            ),
+            "parameter" => Some(
+                "vLLM's parameter is not read as all, the nearest: vLLM holds every call's arguments to the schema even where every tool says strict false, Glyd's all frees those calls",
+            ),
             _ => None,
         }
     }
@@ -651,15 +668,22 @@ impl Strict {
         Strict::NAMES[self as usize]
     }
 
-    /// Whether a forced call of a request with `tools` is held, and whether the calls the model makes of its own accord are.
+    /// Whether a forced call of a request with `tools` is held, and whether the calls the model makes of its own accord are (to their envelope alone at `Function`:
+    /// `envelope`).
     fn holds(self, tools: &Tools) -> (bool, bool) {
         let says = |b: bool| tools.list.iter().filter_map(|t| t.get("function").and_then(|f| f.get("strict")).and_then(Value::as_bool)).any(|x| x == b);
         let all_false = tools.list.iter().all(|t| t.get("function").and_then(|f| f.get("strict")).and_then(Value::as_bool) == Some(false));
         match self {
             Strict::Off => (false, false),
             Strict::Forced => (true, says(true)),
+            Strict::Function => (true, true),
             Strict::All => (true, !all_false),
         }
+    }
+
+    /// Whether the calls the model makes of its own accord are held to their envelope alone, their arguments free but a strict tool's (`constrain::Hold::free`).
+    fn envelope(self) -> bool {
+        self == Strict::Function
     }
 }
 
@@ -1009,7 +1033,7 @@ fn constraint_of(sh: &Shared, v: &Value, api: &Api) -> std::result::Result<Optio
             ToolChoice::Named(n) => Some(n.as_str()),
             _ => None,
         };
-        crate::constrain::forced_grammar_with(&t.list, named, row, &opening?, Hold { ids: marks(sh).ids() }).map(Spec::Grammar)
+        crate::constrain::forced_grammar_with(&t.list, named, row, &opening?, Hold { ids: marks(sh).ids(), free: false }).map(Spec::Grammar)
     });
     // (a form the request names is refused where it cannot be held; a forced call is opened by the prompt all the same, and goes without the grammar)
     let call = spec.is_none();
@@ -1042,10 +1066,11 @@ fn calls_of(sh: &Shared, api: &Api) -> Option<Arc<crate::constrain::Calls>> {
     let row = whole.markup();
     let marks = marks(sh);
     let ids = marks.ids();
-    let hold = Hold { ids };
+    let hold = Hold { ids, free: false };
     let (open, close) = (row.call.open(), row.call.close());
+    let envelope = Hold { free: sh.operator.tool_strict.envelope(), ..hold };
     let (lark, started) = match &t.choice {
-        ToolChoice::Auto if auto => (crate::constrain::auto_grammar_with(&t.list, row, hold)?, false),
+        ToolChoice::Auto if auto => (crate::constrain::auto_grammar_with(&t.list, row, envelope)?, false),
         ToolChoice::Required if muse && forced => (crate::constrain::auto_grammar_with(&t.list, row, hold)?, false),
         ToolChoice::Named(n) if muse && forced => (crate::constrain::forced_grammar_with(&t.list, Some(n), row, &row.forced(&t.choice)?, hold)?, true),
         // (Kimi-K3's forced call: the prompt opens it, to its name or to the tool's: `xtml::forced`)
@@ -5332,6 +5357,9 @@ pub(crate) mod tests {
         assert_eq!((held(&s, named, ""), held(&s, required, "")), ((true, None), (true, None)));
         let s = sh(Strict::All, xml);
         assert_eq!((held(&s, "", ""), held(&s, "", r#","strict":false"#)), ((false, Some(false)), (false, None)));
+        // (`function`: a forced call as at `forced`, every other call held to its envelope, a tool's `strict: false` too)
+        let s = sh(Strict::Function, xml);
+        assert_eq!((held(&s, named, ""), held(&s, "", ""), held(&s, "", r#","strict":false"#)), ((true, None), (false, Some(false)), (false, Some(false))));
         let s = sh(Strict::Off, xml);
         assert_eq!((held(&s, named, ""), held(&s, "", r#","strict":true"#)), ((false, None), (false, None)));
         let s = sh(Strict::Forced, muse_template());
