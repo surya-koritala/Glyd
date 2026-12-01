@@ -897,6 +897,8 @@ pub fn operator_of(a: &Args) -> Done<server::Operator> {
             }
         })?;
     }
+    // (llama.cpp's: what is put in before the closing mark where a budget ends the thinking)
+    op.budget_message = a.flag("reasoning-budget-message").filter(|m| !m.is_empty()).map(str::to_string);
     // (vLLM's streaming flags: the tokens a delta carries where a request does not say, the usage in every stream, the seconds of silence before a comment)
     if let Some(t) = a.flag("stream-interval") {
         op.stream_interval = Some(t.trim().parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(|| {
@@ -2731,6 +2733,9 @@ mod tests {
             assert_eq!(operator_of(&args(&words)).ok().unwrap().reasoning_budget, want, "{words:?}");
         }
         assert!(operator_of(&args(&["--reasoning-budget", "lots"])).err().unwrap().what.contains("--reasoning-budget lots"));
+        // (llama.cpp's message where the budget ends the thinking)
+        let m = operator_of(&args(&["--reasoning-budget", "64", "--reasoning-budget-message", "Time to answer."])).ok().unwrap();
+        assert_eq!((m.reasoning_budget, m.budget_message.as_deref()), (Some(64), Some("Time to answer.")));
         // the strict level of tool calls: forced unless said
         assert_eq!(operator_of(&args(&[])).ok().unwrap().tool_strict, server::Strict::Forced);
         for (l, want) in

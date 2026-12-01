@@ -86,6 +86,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `reasoning_effort_map` | `--reasoning-effort-map JSON` | `GLYD_REASONING_EFFORT_MAP` | a table (or its JSON as a string) | none | What the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({"xhigh": "high"}) or template arguments ({"low": {"enable_thinking": false}}) |
 | `no_think` | `--no-think` | `GLYD_NO_THINK` | true or false | the template's own default | Thinking off unless a request turns it on (the default argument enable_thinking false) |
 | `reasoning_budget` | `--reasoning-budget N` | `GLYD_REASONING_BUDGET` | an integer | -1 (no bound) | The most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound |
+| `reasoning_budget_message` | `--reasoning-budget-message TEXT` | `GLYD_REASONING_BUDGET_MESSAGE` | a string | none | A text put in before the mark that closes the thinking where a budget ends it (llama.cpp's flag): the model reads it as its own words, as "Let me answer now." |
 | `tool_strict` | `--tool-strict LEVEL` | `GLYD_TOOL_STRICT` | a string | forced | How strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false) |
 | `temperature` | `--temperature X` | `GLYD_TEMPERATURE` | a number | the model's generation_config.json, else 1 | The default sampling temperature of a request that names none |
 | `top_p` | `--top-p X` | `GLYD_TOP_P` | a number | the model's generation_config.json, else 1 | The default top_p of a request that names none |
@@ -147,6 +148,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `reasoning_effort_map` | a table (or its JSON as a string) | What the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({"xhigh": "high"}) or template arguments ({"low": {"enable_thinking": false}}) |
 | `no_think` | true or false | Thinking off unless a request turns it on (the default argument enable_thinking false) |
 | `reasoning_budget` | an integer | The most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound |
+| `reasoning_budget_message` | a string | A text put in before the mark that closes the thinking where a budget ends it (llama.cpp's flag): the model reads it as its own words, as "Let me answer now." |
 | `tool_strict` | a string | How strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false) |
 | `temperature` | a number | The default sampling temperature of a request that names none |
 | `top_p` | a number | The default top_p of a request that names none |

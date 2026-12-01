@@ -140,6 +140,8 @@ pub struct Thinking {
     pub inside: bool,
     pub budget: Option<usize>,
     pub count: Arc<AtomicU32>,
+    /// Tokens put in before the closing mark where the budget ends the thinking (llama.cpp's `--reasoning-budget-message`): none, the mark alone.
+    pub message: Vec<u32>,
 }
 
 /// Where a sequence is in its thinking (`Thinking`), token by token.
@@ -164,12 +166,17 @@ impl Think {
         t
     }
 
-    /// The budget is spent: the closing mark is put next (what the reply has already written of it, at its very end, is not written again).
+    /// The budget is spent: the closing mark is put next (what the reply has already written of it, at its very end, is not written again), the operator's
+    /// message before it where there is one (then the mark is put whole, as llama.cpp puts it).
     fn arm(&mut self) {
         if self.inside && !self.over && !self.forcing && self.spec.budget.is_some_and(|b| self.thought >= b) {
             let close = &self.spec.close;
-            let written = (1..close.len()).rev().find(|&k| self.tail.ends_with(&close[..k])).unwrap_or(0);
-            self.closing = close[written..].iter().copied().collect();
+            self.closing = if self.spec.message.is_empty() {
+                let written = (1..close.len()).rev().find(|&k| self.tail.ends_with(&close[..k])).unwrap_or(0);
+                close[written..].iter().copied().collect()
+            } else {
+                self.spec.message.iter().chain(close).copied().collect()
+            };
             self.forcing = true;
         }
     }
@@ -3639,7 +3646,7 @@ pub(crate) mod tests {
     /// whether the prompt left it open or the model opens it.
     #[test]
     fn the_thinking_is_followed_token_by_token() {
-        let spec = |inside, budget| Thinking { open: vec![7], close: vec![8, 9], inside, budget, count: Arc::default() };
+        let spec = |inside, budget| Thinking { open: vec![7], close: vec![8, 9], inside, budget, count: Arc::default(), message: Vec::new() };
         // what the reply holds where the model would say `model`: each token, or the mark's where it is put
         let says = |spec: Thinking, model: &[u32]| {
             let mut t = Think::new(&spec);
@@ -3680,7 +3687,7 @@ pub(crate) mod tests {
             f.answer = Some((9, vec![60, 61]));
             f
         };
-        let thinking = |budget| Thinking { open: vec![7], close: vec![8, 9], inside: false, budget, count: Arc::default() };
+        let thinking = |budget| Thinking { open: vec![7], close: vec![8, 9], inside: false, budget, count: Arc::default(), message: Vec::new() };
         let with = |t: Option<Thinking>, logprobs| Reply { params: Params { thinking: t, ..Params::default() }, logprobs, ..reply(40) };
         let (own, bounded) = (vec![7, 11, 12, 13, 14, 15, 16, 8, 9, 60, 61], vec![7, 11, 12, 13, 8, 9, 60, 61]);
         // no word of the thinking, the thinking followed with no budget, and budgets it is within: the model's own reply
@@ -3701,6 +3708,13 @@ pub(crate) mod tests {
             run(&mut s);
             assert_eq!((collect(&rx), count.load(Relaxed)), ((want, Finish::Stop), counted), "a budget of {budget}");
         }
+        // the operator's message before the closing mark (llama.cpp's --reasoning-budget-message), counted as the thinking's
+        let t = Thinking { message: vec![40, 41], ..thinking(Some(3)) };
+        let count = t.count.clone();
+        let mut s = Sched::new(model(), 2);
+        let rx = add_reply(&mut s, vec![100, 101], with(Some(t), None));
+        run(&mut s);
+        assert_eq!((collect(&rx), count.load(Relaxed)), ((vec![7, 11, 12, 13, 40, 41, 8, 9, 60, 61], Finish::Stop), 8));
         // the prompt ends inside the thinking (the template opened it), and the reply's length is reached while the mark is put: it ends there
         let mut f = model();
         f.script = Some(vec![11, 12, 13, 14, 15, 16, 8, 9, 99]);

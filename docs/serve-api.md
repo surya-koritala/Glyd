@@ -677,6 +677,9 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
 - After N tokens of thinking the scheduler puts the family's closing mark in the reply in the place of the next samples, one token a step, and the model goes on
   from there to its answer: the thinking is never longer than the budget and the mark. A reply whose thinking ends by itself before that is as it would be with
   no budget. What the model had already written of the mark when the budget ran out is not written twice.
+- `--reasoning-budget-message TEXT` (llama.cpp's flag) puts TEXT's tokens in before the closing mark where a budget ends the thinking ("Time to answer."): the
+  model goes on from them as from its own words, and they count among the thinking's tokens (past the budget, as the mark does). The mark is then put whole.
+  Where the thinking ends by itself nothing is put in. It is in the fingerprint where set.
 - The closing mark by family: `</think>` (Qwen, Nemotron 3, GLM-5.3, DeepSeek-V4), `<|close|>think<|sep|>` (Kimi-K3's think channel), `<channel|>` (Gemma 4's
   thought channel), `<|eom|>` (Muse's message to itself). The marks are followed as token ids, so the budget holds where the mark begins and ends with a token of
   its own, as each of these does; a model with no reasoning marks, or with marks its tokenizer writes in ordinary pieces, takes the field and ignores it.

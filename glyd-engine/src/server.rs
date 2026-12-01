@@ -783,6 +783,8 @@ pub struct Operator {
     pub effort_map: Vec<(String, Value)>,
     /// The most tokens a reply's thinking may be where the request does not say (`--reasoning-budget N`, llama.cpp's flag; 0: no thinking): None, no bound.
     pub reasoning_budget: Option<usize>,
+    /// What is put in before the closing mark where a budget ends the thinking (`--reasoning-budget-message TEXT`, llama.cpp's flag): None, the mark alone.
+    pub budget_message: Option<String>,
     /// How strictly a tool call's arguments are held to the tool's schema by a grammar (`--tool-strict`).
     pub tool_strict: Strict,
     /// The tokens a streamed reply's delta carries where its request names no `stream_interval` (`--stream-interval N`, vLLM's): None, one.
@@ -2091,7 +2093,9 @@ fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request, held_in_reason
     if r.params.constraint.is_some() && (!inside || held_in_reasoning) {
         return None;
     }
-    Some(Thinking { open: open.clone(), close: close.clone(), inside, budget: r.thinking_budget, count: Arc::default() })
+    // (the operator's message where the budget ends the thinking: its tokens before the closing mark)
+    let message = sh.operator.budget_message.as_deref().and_then(|m| sh.tok.encode_with(m, false).ok()).unwrap_or_default();
+    Some(Thinking { open: open.clone(), close: close.clone(), inside, budget: r.thinking_budget, count: Arc::default(), message })
 }
 
 /// A request's cache scope: the digest of its `cache_salt` (vLLM's field: a string a caller, or the gateway before the callers, gives; the same string, the same scope), 0
@@ -4313,6 +4317,9 @@ fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
     }
     if let Some(b) = sh.operator.reasoning_budget {
         put("reasoning budget", &b.to_string());
+    }
+    if let Some(m) = &sh.operator.budget_message {
+        put("reasoning budget message", m);
     }
     // (an order of the samplers other than the default: said only where set, as the others)
     if sh.defaults.order != crate::sampler::DEFAULT_ORDER {

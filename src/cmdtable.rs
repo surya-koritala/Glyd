@@ -153,6 +153,12 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default"),
     Flag::new("reasoning-budget", "N", "the most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound").model("-1 (no bound)"),
     Flag::new(
+        "reasoning-budget-message",
+        "TEXT",
+        "a text put in before the mark that closes the thinking where a budget ends it (llama.cpp's flag): the model reads it as its own words, as \"Let me answer now.\"",
+    )
+    .model("none"),
+    Flag::new(
         "tool-strict",
         "LEVEL",
         "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false)",
@@ -356,6 +362,7 @@ pub const CMDS: &[Cmd] = &[
             "reasoning-effort-map",
             "no-think",
             "reasoning-budget",
+            "reasoning-budget-message",
             "tool-strict",
             "temperature",
             "top-p",
@@ -466,6 +473,7 @@ pub const CMDS: &[Cmd] = &[
             "reasoning-effort-map",
             "no-think",
             "reasoning-budget",
+            "reasoning-budget-message",
             "tool-strict",
             "temperature",
             "top-p",
