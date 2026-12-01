@@ -5939,6 +5939,103 @@ fn kolibri1_reads_its_config_as_the_class_does() {
     refused(tiny(serde_json::json!({"zz": 1})), "config key zz is not understood");
 }
 
+/// AliceAI as released (its recorded header): 48 layers of 2,048, three of the Kimi delta attention (32 heads of 128, convolutions of 4 taps, the forget
+/// gate with no lower bound) then a gated full attention (16 query heads over 2 of 256, the rotary on a quarter of a head, queries and keys normed by one
+/// plus their weight), each before 512 sigmoid-routed experts of 512, 10 a token with a choice bias, their scores over their sum, beside a gated shared
+/// expert of 512; every block on the depth mix over groups of 4 layers, the first layer's attention with no mix of its own; the draft layer counted and
+/// left by name. Every tensor of the checkpoint is read at its shape, or left.
+#[test]
+fn alice_ai_describes_its_release() {
+    use super::kinds::{Act, Body, Collapse, Decay, DepthMixP, Ffn, GateFrom, LinearKind, Mixer, Norm, Residual, RouterScore};
+    let h = fixture("headers/AliceAI-Foundation-80B-A3B-Base.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.mtp_layers), (96, false, 2048, 129_024, 1));
+    assert_eq!((d.desc.head.collapse, d.desc.final_norm, d.desc.mtp.len()), (Collapse::DepthMix, Norm::rms_plus_one(1e-6), 0));
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        let l = i / 2;
+        assert!(b.norm_in == Norm::rms_plus_one(1e-6) && b.norm_out.is_none(), "block {i}");
+        assert_eq!(b.residual, Residual::DepthMix(DepthMixP { starts: i % 2 == 0 && l % 4 == 0 }), "block {i}");
+        // (the first layer's attention reads the embedding: no mix of its own)
+        assert_eq!(d.blocks[i].iter().any(|(r, _)| r == "mix_norm" || r == "mix_proj"), i != 0, "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Linear(x)) => {
+                assert!(l % 4 != 3, "block {i}");
+                assert_eq!((x.kind, x.k_heads, x.v_heads, x.k_dim, x.v_dim, x.conv), (LinearKind::KimiDelta, 32, 32, 128, 128, 4), "block {i}");
+                assert_eq!((x.decay, x.gate_act, x.norm_eps), (Decay::Softplus, Act::Sigmoid, 1e-6), "block {i}");
+            }
+            Body::Mixer(Mixer::Attention(a)) => {
+                assert!(l % 4 == 3, "block {i}");
+                assert_eq!((a.heads, a.kv_heads, a.head_dim, a.window, a.sinks), (16, 2, 256, None, false), "block {i}");
+                assert_eq!(a.gate.map(|g| (g.act, g.from)), Some((Act::Sigmoid, GateFrom::InQuery)), "block {i}");
+                let r = a.rope.as_ref().unwrap();
+                assert_eq!((r.theta, r.dim, r.freqs, a.q_norm, a.k_norm), (1e6, 64, 32, Some(Norm::rms_plus_one(1e-6)), Some(Norm::rms_plus_one(1e-6))));
+            }
+            Body::Ffn(Ffn::Moe(m)) => {
+                let r = &m.router;
+                assert_eq!((m.experts, r.top_k, r.score, r.bias, r.bias_on_logits, r.renorm, r.scale), (512, 10, RouterScore::Sigmoid, true, false, true, 1.0));
+                assert!(m.shared.is_some() && m.shared_gate && m.latent.is_none() && r.groups.is_none(), "block {i}");
+            }
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (the draft layer's 20 tensors are the checkpoint's the description leaves)
+    assert_eq!((d.names().len(), have.iter().filter(|n| n.starts_with("mtp.")).count(), have.len()), (1287, 20, 1307));
+    assert_eq!(
+        d.extra.iter().map(|(r, s)| (r.as_str(), s.names())).collect::<Vec<_>>(),
+        [("out_mix_norm", vec!["model.attnres_final.res_norm_weight".to_string()]), ("out_mix_proj", vec!["model.attnres_final.res_proj.weight".to_string()])]
+    );
+}
+
+/// The AliceAI builder reads a config as the family's one reader does: the layers' kinds by `layer_types` alone, the delta attention's forget gate with no
+/// lower bound whatever the config says of none, the experts' scores over their sum unless `norm_topk_prob` says not; and what the reader refuses, or
+/// the builder does not take, is refused in words that name it.
+#[test]
+fn alice_ai_reads_its_config_as_its_reader_does() {
+    use super::kinds::{Body, Decay, Ffn, Mixer};
+    let tiny = |keys: serde_json::Value| {
+        let mut c = serde_json::json!({"architectures": ["AliceAIForCausalLM"], "model_type": "alice_ai", "hidden_size": 256, "num_hidden_layers": 4,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 256, "vocab_size": 64, "rope_theta": 1000000.0, "partial_rotary_factor": 0.25,
+            "layer_types": ["linear_attention", "full_attention", "linear_attention", "full_attention"], "block_attn_res_block_size": 2,
+            "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_value_head_dim": 128,
+            "num_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 128, "shared_expert_intermediate_size": 128});
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        c
+    };
+    let d = describe(&tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(d.desc.blocks.len(), 8);
+    assert!(matches!(&d.desc.blocks[0].body, Body::Mixer(Mixer::Linear(x)) if x.decay == Decay::Softplus));
+    assert!(matches!(&d.desc.blocks[2].body, Body::Mixer(Mixer::Attention(a)) if a.rope.as_ref().is_some_and(|r| r.dim == 64)));
+    assert!(matches!(&d.desc.blocks[1].body, Body::Ffn(Ffn::Moe(m)) if m.router.renorm && m.shared_gate));
+    // (no shared expert where its width is 0: no gate of it either)
+    let bare = describe(&tiny(serde_json::json!({"shared_expert_intermediate_size": 0, "norm_topk_prob": false}))).unwrap();
+    assert!(matches!(&bare.desc.blocks[1].body, Body::Ffn(Ffn::Moe(m)) if m.shared.is_none() && !m.shared_gate && !m.router.renorm));
+    assert!(!bare.blocks[1].iter().any(|(r, _)| r.starts_with("shared_")));
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(tiny(serde_json::json!({"kda_allow_negative_eigenvalues": true})), "kda_allow_negative_eigenvalues = true is not supported");
+    refused(tiny(serde_json::json!({"router_score_function": "softmax"})), "router_score_function");
+    refused(tiny(serde_json::json!({"router_bias_correction": false})), "router_bias_correction = false is not supported");
+    refused(tiny(serde_json::json!({"linear_num_value_heads": 4})), "value heads are not its key heads");
+    refused(tiny(serde_json::json!({"layer_types": ["linear_attention"]})), "1 layer_types for 4 layers");
+    refused(
+        tiny(serde_json::json!({"layer_types": ["linear_attention", "sliding_attention", "linear_attention", "full_attention"]})),
+        "layer type sliding_attention at layer 1",
+    );
+    refused(tiny(serde_json::json!({"num_experts": 0})), "no experts");
+    refused(tiny(serde_json::json!({"block_attn_res_block_size": 0})), "block_attn_res_block_size 0");
+    refused(tiny(serde_json::json!({"zz": 1})), "config key zz is not understood");
+}
+
 /// The Apertus 1.5 builder reads its wrapper's config as transformers' classes do, the release's (`swiss-ai/Apertus-v1.5-8B`'s, as published beside its
 /// processor) and a small one: 32 layers of 4,096, 32 query heads over 8 of 128 with normed queries and keys, the llama3 rotary at a base of 4e6 (factor 32
 /// over 8,192), the MLP up, xIELU, down of 21,504 with its four numbers a layer, the embedding of 266,752 rows and the head of the first 131,072; and what

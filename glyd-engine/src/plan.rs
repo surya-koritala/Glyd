@@ -8325,6 +8325,32 @@ mod tests {
         }
     }
 
+    /// AliceAI as released, by its recorded header: bf16, each layer's 512 experts stacked in two tensors, its draft layer (`mtp.`) left by name. 162.6 GB
+    /// of files (3.3 GB of them the draft layer), 159.3 GB of bf16 in the text model. `fit` plans its penguin (the row's one level) on the dynamic route:
+    /// on a machine of H100s its 48 layers cut over seven of them, every expert on the GPUs; on one A100 or H100 of 80 GB with 200 GiB of memory, its 48
+    /// layers of 512 experts (103.7 GiB) in the computer's memory with 311 places a layer on the GPU; on an A6000, 188 places a layer; on two RTX 3090s
+    /// its layers cut at layer 24 with 171 places a layer; an RTX 4090, an RTX 4080 SUPER and an L4 hold none: the experts take 103.7 GiB.
+    #[test]
+    fn an_alice_ai_release_is_planned_from_its_header() {
+        use crate::sizes::Part;
+        let (text, table) = recorded_release("AliceAI-Foundation-80B-A3B-Base");
+        assert_eq!(crate::support::family(&text, "a").unwrap(), crate::support::Family::Ling);
+        let parts = table.by_part(48);
+        let d = crate::runtime::describe::describe_config(&mc(&text)).unwrap();
+        assert_eq!((table.total_bytes(), parts[&Part::Mtp]), (162_572_866_816, 3_300_943_872));
+        assert_eq!((text_bf16(&d), d.desc.mtp.len(), d.mtp_layers), (159_271_914_752, 0, 1));
+        let plans = release_plans("AliceAI-Foundation-80B-A3B-Base", &["8xh100", "h100", "a100-80g", "a6000", "2x3090", "rtx4090", "rtx4080s", "l4"]);
+        assert_eq!(plans[0].1, Ok(("penguin", None, vec![6, 13, 20, 27, 34, 41], vec![0, 1, 2, 3, 4, 5, 6])), "{plans:?}");
+        for (m, p) in &plans[1..3] {
+            assert_eq!(p, &Ok(("penguin", Some((48, 512, 311, 120_602_681_616)), vec![], vec![0])), "{m}");
+        }
+        assert_eq!(plans[3].1, Ok(("penguin", Some((48, 512, 188, 111_325_552_272)), vec![], vec![0])), "{plans:?}");
+        assert_eq!(plans[4].1, Ok(("penguin", Some((48, 512, 171, 111_325_552_272)), vec![24], vec![0, 1])), "{plans:?}");
+        for (m, p) in &plans[5..] {
+            assert!(p.as_ref().is_err_and(|w| w.contains("they take 103.7 GiB")), "{m}: {p:?}");
+        }
+    }
+
     /// A model of the dynamic route whose files are here (GLM-5.3-Flash, from its real header): `fit` prints the plan `run` loads, with the layers cut over the
     /// GPUs of each machine as their room holds them (each stage's bytes and the route's work and reserve inside its GPU's free memory, every layer in exactly
     /// one stage), and refuses where `run` refuses, in its words.

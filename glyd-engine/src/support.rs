@@ -43,7 +43,10 @@ pub enum Family {
     /// description (src/dynamic/glm.rs `stage_plain`), on one GPU or its layers cut over several, a stage's experts on its GPU or in the expert cache as
     /// released. As released its products are FP8 with fp32 scales a block of 128 (`X.weight_scale_inv`), held as released. Its draft layer is left by
     /// name: the release runs without drafting (the draft head beside the delta attention is not run, `glm::DRAFT_BESIDE_DELTA_NOT_RUN`); its vision
-    /// tower and its projector are not read.
+    /// tower and its projector are not read. AliceAI (`alice_ai`) is in this row: groups of layers of the Kimi delta attention, its forget gate with
+    /// no lower bound, closed by a gated full attention of heads of 256, every feed-forward sigmoid-routed experts beside a gated shared expert, each
+    /// block's input the depth mix of the groups before it normed by one plus its weight; bf16 as released, its experts stacked a layer; its loader
+    /// the description's own (src/dynamic/alice.rs `stage`), and its draft layer left by name.
     Ling,
     DeepSeekV4,
     /// DeepSeek-V4.1 (`deepseek_v41`: CSA2's compressed attention sharing its parts across layers, lagged mHC, Engram): penguin on the dynamic route, on one
@@ -887,6 +890,19 @@ mod tests {
         }
         let r = check(text, "inclusionAI/Ling-3.2-air", "Ling-3.2-air", "wren").unwrap_err();
         assert_eq!(r.what, "Ling-3.2-air (Ling) runs at the penguin level in this engine, not wren", "{r:?}");
+        // (AliceAI by its model type, in the same row: groups of delta attention layers closed by a gated full attention on the depth mix, which the
+        // dynamic route opens by the loader of that layout)
+        let a: Value = json::parse(&fixture("headers/AliceAI-Foundation-80B-A3B-Base.json")).unwrap();
+        let text = a.get("config").and_then(Value::as_str).unwrap();
+        let small: Value = json::parse(&fixture("alice_tiny_manifest.json")).unwrap();
+        for t in [text, small.get("config").and_then(Value::as_str).unwrap()] {
+            assert_eq!(family(t, "a").unwrap(), Family::Ling);
+            assert!(check(t, "yandex/AliceAI-Foundation-80B-A3B-Base", "AliceAI-Foundation-80B-A3B-Base", "penguin").is_ok());
+            assert!(check(t, "yandex/AliceAI-Foundation-80B-A3B-Base", "AliceAI-Foundation-80B-A3B-Base", "kestrel").is_err());
+            assert_eq!(crate::dynamic::split::family(t), Some("Ling"));
+            let d = crate::runtime::describe::describe(&serde_json::from_str(t).unwrap()).unwrap();
+            assert!(crate::dynamic::split::loader(&d).is_ok());
+        }
         let r = row(Family::Ling);
         assert_eq!(
             (r.split_levels, r.experts_in_ram_levels, r.route.expert_cache, r.route.sizing, r.drafts),

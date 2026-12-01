@@ -271,6 +271,8 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         _ if nested.unwrap_or(m) == "mistral_large4_text" => Family::MistralLarge,
         // (Ling by its text model's type, in the vision-language wrapper `bailing_moe_v3_vl` or alone)
         _ if nested.unwrap_or(m) == "bailing_hybrid" => Family::Ling,
+        // (AliceAI beside it: groups of layers of the Kimi delta attention closed by an attention, with experts, penguin on the dynamic route by its description)
+        _ if m == "alice_ai" => Family::Ling,
         _ if a == "NemotronHForCausalLM" => Family::NemotronH,
         _ if m == "deepseek_v4" => Family::DeepSeekV4,
         _ if m == "deepseek_v41" => Family::DeepSeekV41,

@@ -2,6 +2,7 @@
 //! rotary tables, its key/value rings and its layers as lists of operations), and one executor (`Dyn`) runs any description on the shared kernels.
 //! A family adds a description (`gemma4.rs`), not an engine; an operation is added once, when a family needs one no other has.
 
+pub mod alice;
 pub mod attn;
 mod comp;
 pub mod deepseek_v4;
