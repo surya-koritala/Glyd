@@ -151,6 +151,18 @@ pub const FLAGS: &[Flag] = &[
         "a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads",
     )
     .global("off: a request loads its model"),
+    Flag::new(
+        "max-queue",
+        "N",
+        "the most requests that wait for their model, to be loaded or for room (Ollama's OLLAMA_MAX_QUEUE): the next is answered 503 at once",
+    )
+    .global("none (Ollama's is 512)"),
+    Flag::new(
+        "busy-timeout",
+        "SECS",
+        "a model busy with one request this long is ended, its requests' answers cut, and loaded again by the next request (LocalAI's watchdog); 0: never",
+    )
+    .global("0 (never)"),
     Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file"),
     Flag::new("chat-template", "FILE", "a chat template file (Jinja) in place of the model's own, or for a model that has none")
         .also(&["chat-template-file"])
@@ -484,6 +496,8 @@ pub const CMDS: &[Cmd] = &[
             "models-memory-margin",
             "stop-timeout",
             "no-models-autoload",
+            "max-queue",
+            "busy-timeout",
             "context",
             "users",
             "load-mode",

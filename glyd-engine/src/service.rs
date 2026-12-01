@@ -702,6 +702,8 @@ struct Entry {
     requests: u64,
     /// The keep-alive its last request set (`keep_alive`; None: the model's own, `Pool::keep_alive_of`): how long it stays loaded when idle (None: no end).
     keep: Option<Option<Duration>>,
+    /// The requests it serves now, each by its lease's number with when it began: it has been busy since the oldest's start (`Config::busy_timeout`).
+    open: Vec<(u64, Instant)>,
 }
 
 #[derive(Default)]
@@ -715,6 +717,9 @@ struct State {
     pins: std::collections::HashMap<String, bool>,
     /// The repos whose files are being deleted: no model of them is loaded meanwhile (`Pool::hold_out`).
     held_out: HashSet<String>,
+    /// The requests waiting for their model: for its load, or for room (`Config::max_queue`); and the number the next lease takes.
+    pending: usize,
+    leases: u64,
 }
 
 /// The repo of a loaded model's key (`Qwen/Qwen3.5-9B:linnet`: `Qwen/Qwen3.5-9B`; a pre-packed repo is its own; a variant's own server, `BASE@NAME`, its base's).
@@ -767,12 +772,23 @@ pub struct Config {
     pub wait_for_room: Duration,
     /// Whether a request for a model that is not loaded loads it (llama.cpp's router: `--no-models-autoload` says not, and a request's `?autoload=` goes over it).
     pub autoload: bool,
+    /// The most requests that wait for their model, to be loaded or for room (Ollama's `OLLAMA_MAX_QUEUE`, `--max-queue`): the next is answered 503 at once in
+    /// Ollama's words. None: no bound.
+    pub max_queue: Option<usize>,
+    /// A model whose oldest request in flight has run this long is ended (LocalAI's busy timeout, `--busy-timeout`), its requests' answers cut: a model that
+    /// is stuck frees its memory, and the next request loads it again. None: never.
+    pub busy_timeout: Option<Duration>,
 }
+
+/// Ollama's words for a request past the bound of those that wait (`Config::max_queue`), answered 503.
+pub const MAX_QUEUE: &str = "server busy, please try again.  maximum pending requests exceeded";
 
 /// A model held for a request: its port, until it is released.
 pub struct Lease {
     pub port: u16,
     key: String,
+    /// Its number among the model's requests (`Entry::open`).
+    id: u64,
 }
 
 pub struct Pool {
@@ -843,28 +859,44 @@ impl Pool {
     fn acquire_as(&self, spec: &Spec, load: bool) -> Result<Lease, (u16, String)> {
         let key = spec.arg.clone();
         let mut st = self.lock();
+        // (whether this request is counted among those that wait for their model: `Config::max_queue`)
+        let mut queued = false;
         loop {
             if st.held_out.contains(repo_of_key(&key)) {
+                st.pending -= queued as usize;
                 return Err((409, format!("{} is being deleted", spec.name)));
             }
             if let Some(i) = st.entries.iter().position(|e| e.spec.arg == key) {
                 if st.entries[i].handle.alive() {
+                    st.pending -= queued as usize;
+                    st.leases += 1;
+                    let id = st.leases;
                     let e = &mut st.entries[i];
                     e.in_flight += 1;
                     e.last_used = Instant::now();
-                    return Ok(Lease { port: e.handle.port(), key });
+                    e.open.push((id, e.last_used));
+                    return Ok(Lease { port: e.handle.port(), key, id });
                 }
                 let dead = st.entries.remove(i);
                 // (it ended by itself: the next request loads it again)
                 self.stop_all(vec![dead], "unloaded", serde_json::json!({"reason": "ended"}));
                 continue;
             }
+            if !load && !st.loading.contains(&key) {
+                st.pending -= queued as usize;
+                return Err((400, "model is not loaded".to_string()));
+            }
+            // (it waits for its model from here: past the bound of those that wait, it is refused at once, as Ollama's pending queue refuses)
+            if !queued {
+                if self.cfg.max_queue.is_some_and(|n| st.pending >= n) {
+                    return Err((503, MAX_QUEUE.to_string()));
+                }
+                st.pending += 1;
+                queued = true;
+            }
             if st.loading.contains(&key) {
                 st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
                 continue;
-            }
-            if !load {
-                return Err((400, "model is not loaded".to_string()));
             }
             st.loading.insert(key.clone());
             break;
@@ -883,6 +915,7 @@ impl Pool {
                 }
                 None => {
                     st.loading.remove(&key);
+                    st.pending -= 1;
                     self.changed.notify_all();
                     return Err((503, format!("{} models are loaded and all are busy: try again when one has finished", st.entries.len())));
                 }
@@ -928,6 +961,7 @@ impl Pool {
         let free_after = self.probe.free_bytes();
         let mut st = self.lock();
         st.loading.remove(&key);
+        st.pending -= 1;
         let out = match result {
             Ok(handle) => {
                 let port = handle.port();
@@ -937,10 +971,21 @@ impl Pool {
                         st.footprints.insert(key.clone(), b - a);
                     }
                 }
-                st.entries.push(Entry { spec: spec.clone(), handle, started: now, last_used: now, in_flight: 1, requests: 0, keep: None });
+                st.leases += 1;
+                let id = st.leases;
+                st.entries.push(Entry {
+                    spec: spec.clone(),
+                    handle,
+                    started: now,
+                    last_used: now,
+                    in_flight: 1,
+                    requests: 0,
+                    keep: None,
+                    open: vec![(id, now)],
+                });
                 let gpu = st.footprints.get(&key).copied();
                 self.events.emit("ready", &spec.name, &key, serde_json::json!({"load_secs": t0.elapsed().as_secs_f64(), "gpu_bytes": gpu}));
-                Ok(Lease { port, key })
+                Ok(Lease { port, key, id })
             }
             Err(why) => {
                 self.events.emit("load_failed", &spec.name, &key, serde_json::json!({"error": why}));
@@ -1000,6 +1045,7 @@ impl Pool {
             if let Some(i) = st.entries.iter().position(|e| e.spec.arg == lease.key) {
                 let e = &mut st.entries[i];
                 e.in_flight = e.in_flight.saturating_sub(1);
+                e.open.retain(|x| x.0 != lease.id);
                 e.last_used = Instant::now();
                 e.requests += 1;
                 match keep {
@@ -1049,8 +1095,30 @@ impl Pool {
         }
     }
 
-    /// The models idle for the keep-alive are unloaded; how many.
+    /// The models idle for the keep-alive are unloaded, and those busy past the busy timeout ended (`Config::busy_timeout`); how many.
     pub fn reap(&self) -> usize {
+        let stuck: Vec<Entry> = match self.cfg.busy_timeout {
+            None => Vec::new(),
+            Some(t) => {
+                let mut st = self.lock();
+                let now = Instant::now();
+                let (stuck, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut st.entries)
+                    .into_iter()
+                    .partition(|e| e.open.iter().map(|x| x.1).min().is_some_and(|since| now.duration_since(since) >= t));
+                st.entries = kept;
+                stuck
+            }
+        };
+        let busy = stuck.len();
+        for e in &stuck {
+            eprintln!("glyd service: {} has been busy past the busy timeout: it is ended (its requests' answers are cut)", e.spec.name);
+        }
+        self.stop_all(stuck, "unloaded", serde_json::json!({"reason": "busy"}));
+        busy + self.reap_idle()
+    }
+
+    /// The models idle for the keep-alive unloaded; how many.
+    fn reap_idle(&self) -> usize {
         let gone: Vec<Entry> = {
             let mut st = self.lock();
             let now = Instant::now();
@@ -2342,10 +2410,18 @@ pub fn run(a: &Args) -> i32 {
             return 1;
         }
     };
+    // (Ollama's bound of the requests that wait for their model, and LocalAI's busy timeout)
+    let (max_queue, busy_timeout) = match queue_options(a) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("glyd service: {e}");
+            return 1;
+        }
+    };
     let pool = Pool::new(
         Box::new(Processes { stop: stop_grace }),
         Box::new(NvidiaSmi),
-        Config { keep_alive, max_loaded, margin, wait_for_room: DEFAULT_WAIT_FOR_ROOM, autoload },
+        Config { keep_alive, max_loaded, margin, wait_for_room: DEFAULT_WAIT_FOR_ROOM, autoload, max_queue, busy_timeout },
     );
     let secret = match ensure_secret() {
         Ok(s) => s,
@@ -2424,6 +2500,22 @@ fn router_options(a: &Args) -> Result<(u64, Duration, bool), String> {
         Some(t) => Duration::from_secs(t.trim().parse::<u64>().map_err(|_| format!("--stop-timeout {t}: not a number of seconds"))?),
     };
     Ok((margin, stop, !a.has("no-models-autoload")))
+}
+
+/// `--max-queue N` (Ollama's `OLLAMA_MAX_QUEUE`: the most requests that wait for their model; none where not given) and `--busy-timeout SECS` (LocalAI's: a
+/// model busy with a request that long is ended; none where not given, or 0). Err: the refusal, in words.
+fn queue_options(a: &Args) -> Result<(Option<usize>, Option<Duration>), String> {
+    let queue = match a.flag("max-queue") {
+        None => None,
+        Some(t) => Some(t.trim().parse::<usize>().ok().filter(|&n| n >= 1).ok_or(format!("--max-queue {t}: not a number of requests, 1 or more"))?),
+    };
+    let busy = match a.flag("busy-timeout") {
+        None => None,
+        Some(t) => {
+            Some(t.trim().parse::<u64>().map_err(|_| format!("--busy-timeout {t}: not a number of seconds"))?).filter(|&n| n > 0).map(Duration::from_secs)
+        }
+    };
+    Ok((queue, busy))
 }
 
 fn service_key(a: &Args) -> Option<String> {
@@ -3542,7 +3634,7 @@ pub(crate) mod tests {
         Pool::new(
             Box::new(f.clone()),
             Box::new(NoProbe),
-            Config { keep_alive: keep, max_loaded: max, margin: 0, wait_for_room: Duration::ZERO, autoload: true },
+            Config { keep_alive: keep, max_loaded: max, margin: 0, wait_for_room: Duration::ZERO, autoload: true, max_queue: None, busy_timeout: None },
         )
     }
 
@@ -3555,7 +3647,7 @@ pub(crate) mod tests {
         let p = Pool::new(
             Box::new(f.clone()),
             Box::new(NoProbe),
-            Config { keep_alive: None, max_loaded: 2, margin: 0, wait_for_room: Duration::ZERO, autoload: false },
+            Config { keep_alive: None, max_loaded: 2, margin: 0, wait_for_room: Duration::ZERO, autoload: false, max_queue: None, busy_timeout: None },
         );
         assert_eq!(p.acquire_asked(&spec("a/x"), None).err(), Some((400, "model is not loaded".to_string())));
         assert_eq!(f.starts.load(Ordering::SeqCst), 0);
@@ -3580,6 +3672,50 @@ pub(crate) mod tests {
                 assert_eq!(c.child.try_wait().unwrap().and_then(|s| s.signal()), Some(signal), "{grace:?}");
             }
         }
+    }
+
+    /// Ollama's bound of the requests that wait for their model (one waits for a load, and the next for another model is refused 503 at once, in Ollama's
+    /// words), and LocalAI's busy timeout (a model with a request open past it is ended; an idle one is not, and the late request's release is no fault).
+    #[test]
+    fn the_requests_that_wait_are_bounded_and_a_stuck_model_is_ended() {
+        let f = Arc::new(Fakes { delay: Duration::from_secs(1), ..Arc::try_unwrap(Fakes::new()).ok().unwrap() });
+        let cfg = |max_queue, busy_timeout| Config {
+            keep_alive: None,
+            max_loaded: 4,
+            margin: 0,
+            wait_for_room: Duration::ZERO,
+            autoload: true,
+            max_queue,
+            busy_timeout,
+        };
+        let p = Arc::new(Pool::new(Box::new(f.clone()), Box::new(NoProbe), cfg(Some(1), None)));
+        let p2 = p.clone();
+        let first = std::thread::spawn(move || p2.acquire(&spec("a/x")).map(|l| p2.release(l)));
+        let t = Instant::now();
+        while p.status("a/x") != "loading" {
+            assert!(t.elapsed() < Duration::from_secs(10), "the first load did not begin");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(p.acquire(&spec("a/y")).err(), Some((503, MAX_QUEUE.to_string())));
+        first.join().unwrap().unwrap();
+        // (a model that is loaded is served whatever waits)
+        let l = p.acquire(&spec("a/x")).unwrap();
+        p.release(l);
+        p.shutdown();
+        let f = Fakes::new();
+        let p = Pool::new(Box::new(f.clone()), Box::new(NoProbe), cfg(None, Some(Duration::from_millis(1))));
+        let idle = p.acquire(&spec("a/y")).unwrap();
+        p.release(idle);
+        let stuck = p.acquire(&spec("a/x")).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!((p.reap(), p.loaded()), (1, vec!["a/y".to_string()]));
+        p.release(stuck);
+        assert_eq!(p.loaded(), ["a/y"]);
+        let opts = |w: &[&str]| queue_options(&Args::from(["service"].iter().chain(w).map(|x| x.to_string())));
+        assert_eq!(opts(&["--max-queue", "512", "--busy-timeout", "300"]), Ok((Some(512), Some(Duration::from_secs(300)))));
+        assert_eq!(opts(&["--busy-timeout", "0"]), Ok((None, None)));
+        assert!(opts(&["--max-queue", "0"]).unwrap_err().contains("1 or more"));
+        p.shutdown();
     }
 
     #[test]
@@ -3674,7 +3810,7 @@ pub(crate) mod tests {
         let p = Arc::new(Pool::new(
             Box::new(f.clone()),
             Box::new(NoProbe),
-            Config { keep_alive: None, max_loaded: 1, margin: 0, wait_for_room: Duration::from_secs(5), autoload: true },
+            Config { keep_alive: None, max_loaded: 1, margin: 0, wait_for_room: Duration::from_secs(5), autoload: true, max_queue: None, busy_timeout: None },
         ));
         let ts: Vec<_> = ["a/a", "a/b"]
             .iter()
@@ -4324,7 +4460,7 @@ pub(crate) mod tests {
         let pool = Pool::new(
             Box::new(OnGpu { inner: Fakes::new(), gpu: gpu.clone() }),
             Box::new(gpu.clone()),
-            Config { keep_alive: None, max_loaded: max, margin: 0, wait_for_room: Duration::ZERO, autoload: true },
+            Config { keep_alive: None, max_loaded: max, margin: 0, wait_for_room: Duration::ZERO, autoload: true, max_queue: None, busy_timeout: None },
         );
         (pool, gpu)
     }
