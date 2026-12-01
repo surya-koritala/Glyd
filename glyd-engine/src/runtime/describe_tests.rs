@@ -616,7 +616,7 @@ fn released_nemotron_config() {
         let of = |role: &str| match &roles.iter().find(|(r, _)| r == role).unwrap_or_else(|| panic!("no role {role}")).1 {
             Source::Tensor(n) => shape(n),
             Source::Experts(e) => [vec![e.len()], shape(&e[0][0])].concat(),
-            Source::Rows(_) | Source::RowsOf(..) | Source::Transposed(_) => panic!("{role}"),
+            Source::Rows(_) | Source::RowsOf(..) | Source::Transposed(_) | Source::Deinterleaved(_) => panic!("{role}"),
         };
         assert_eq!(of("norm_in"), [h]);
         match &b.body {
@@ -1963,7 +1963,7 @@ fn deepseek_v41s_tiny_model_runs_on_the_reference() {
     for (b, roles) in d.blocks.iter().enumerate() {
         for (role, src) in roles {
             let names = match src {
-                Source::Tensor(x) | Source::RowsOf(x, _) | Source::Transposed(x) => vec![x.clone()],
+                Source::Tensor(x) | Source::RowsOf(x, _) | Source::Transposed(x) | Source::Deinterleaved(x) => vec![x.clone()],
                 Source::Rows(v) => v.clone(),
                 Source::Experts(v) => v.iter().flatten().cloned().collect(),
             };
@@ -4206,7 +4206,16 @@ fn minimax_m3_1_flash_describes_its_sparse_attention_its_experts_and_its_stored_
     assert!(cfg["text_config"].get("model_type").is_none() && cfg["model_type"] == "minimax_m3_vl");
     let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
     let pn = Norm::rms_plus_one(1e-6);
-    let mlp = super::kinds::Mlp { act: Act::SwigluOai { alpha: 1.702 }, gated: true, bias: false, clamp: Some(Clamp::Gate(7.0)), scales: None, norm: None };
+    let mlp = super::kinds::Mlp {
+        act: Act::SwigluOai { alpha: 1.702 },
+        gated: true,
+        bias: false,
+        clamp: Some(Clamp::Gate(7.0)),
+        scales: None,
+        norm: None,
+        out_scale: false,
+        conv: None,
+    };
     assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.final_norm, d.desc.embed.scale, d.fp8_block), (120, false, pn, 1.0, None));
     assert_eq!((d.desc.hidden, d.desc.vocab, d.desc.rope.as_ref()), (6144, 200_064, Some(&Rope::plain(1e7, 64))));
     assert!(d.desc.mtp.is_empty() && d.desc.vision.is_none() && d.mtp_layers == 0);
@@ -5554,7 +5563,11 @@ fn cosmos3_edge_describes_its_text_model_and_leaves_its_tower_and_generator() {
                 assert!(a.q_norm.is_none() && a.k_norm.is_none() && a.gate.is_none() && a.scale == 128f32.powf(-0.5), "block {i}");
                 assert_eq!(a.rope.as_ref(), Some(&rope), "block {i}");
             }
-            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(*m, Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None, scales: None, norm: None }, "block {i}"),
+            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(
+                *m,
+                Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None },
+                "block {i}"
+            ),
             other => panic!("block {i}: {other:?}"),
         }
     }
@@ -5667,7 +5680,10 @@ fn cohere2_moe_describes_its_release_as_parallel_blocks() {
         assert_eq!(at.rope.as_ref(), (l == 0 || !full).then_some(&rope), "layer {l}");
         match &f.body {
             Body::Ffn(Ffn::Mlp(m)) => {
-                assert!(l == 0 && *m == Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None }, "layer {l}")
+                assert!(
+                    l == 0 && *m == Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None },
+                    "layer {l}"
+                )
             }
             Body::Ffn(Ffn::Moe(m)) => {
                 let r = &m.router;
@@ -5776,7 +5792,11 @@ fn north_describes_its_text_model_as_parallel_blocks_and_leaves_its_tower() {
         assert_eq!((at.heads, at.kv_heads, at.head_dim, at.window, at.bias, at.sinks), (16, 8, 128, (!full).then_some(4096), false, false), "layer {l}");
         assert!(at.q_norm.is_none() && at.k_norm.is_none() && at.gate.is_none() && at.scale == 128f32.powf(-0.5), "layer {l}");
         assert_eq!(at.rope.as_ref(), (!full).then_some(&rope), "layer {l}");
-        assert_eq!(f.body, Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None })), "layer {l}");
+        assert_eq!(
+            f.body,
+            Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None })),
+            "layer {l}"
+        );
     }
     assert_eq!(d.blocks[0].iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["norm_in", "q", "k", "v", "o"]);
     assert_eq!(d.blocks[1].iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["gate", "up", "down"]);
@@ -5934,7 +5954,11 @@ fn nanbeige_describes_its_release() {
                 assert_eq!((a.heads, a.kv_heads, a.head_dim, a.v_head_dim, a.window, a.bias), (48, 8, 128, 128, None, false), "block {i}");
                 assert_eq!((a.rope.clone(), a.q_norm, a.scale), (Some(Rope::plain(70_000_000.0, 128)), None, 128f32.powf(-0.5)), "block {i}");
             }
-            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(*m, Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None }, "block {i}"),
+            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(
+                *m,
+                Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None },
+                "block {i}"
+            ),
             other => panic!("block {i}: {other:?}"),
         }
     }
@@ -6115,6 +6139,158 @@ fn dory_reads_its_config_as_its_readers_agree() {
     refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
 }
 
+/// Inkling as released (its recorded headers; its wrapper `inkling_mm_model`, its text model of no type): Inkling, 66 layers of 6,144, and Inkling-Small, 42
+/// of 4,096. Every sixth layer attends over the whole context (64 query heads over 8 of 128; Small 32 over 8), the others over a window of 512 (64 over 16;
+/// Small 32 over 8); no rotary: relative-position logits of 16 values a head over the window or 1,024 positions, q and k normed a head, scores times
+/// 1/128, the log-scaled temperature from position 128,000 on the full layers; the keys, values and output each through a short convolution of 4 taps
+/// with its residual. The first two layers' MLP is dense (24,576; Small 16,384) times its scalar; the others 256 experts of 3,072 (Small 2,048), 6 a token
+/// by sigmoid scores and the choice bias, beside 2 shared experts the router weighs among them, times 8 and the router's scalar; each feed-forward's
+/// output through a convolution too. The embedding normed by its weight, the head its own, the final state divided by 24 (Small 16). Every tensor of the
+/// checkpoint is read at its shape, each once, but the towers and the 8 draft layers, left by name; the first part the executor does not run is named.
+#[test]
+fn inkling_describes_its_releases() {
+    use super::kinds::{Act, Attn, Body, ConvRes, Ffn, Mixer, Mlp, Norm, RelPos, Rounding};
+    let conv = Some(ConvRes { taps: 4 });
+    for (name, layers, hidden, full, sliding, mup, (inter, moe_inter), names) in
+        [("Inkling", 66, 6144, (64, 8), (64, 16), 24.0f32, (24_576, 3072), 1_382), ("Inkling-Small", 42, 4096, (32, 8), (32, 8), 16.0, (16_384, 2048), 878)]
+    {
+        let h = fixture(&format!("headers/{name}.json"));
+        let text = h["config"].as_str().unwrap();
+        let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.head.tied, d.mtp_layers), (2 * layers, hidden, 201_024, false, 8), "{name}");
+        assert_eq!(
+            (d.desc.head.scale, d.desc.head.rounding, d.desc.embed.norm, d.desc.final_norm),
+            (1.0 / mup, Rounding::Once, Some(Norm::rms(1e-6)), Norm::rms(1e-6))
+        );
+        assert_eq!(d.extra.iter().map(|(r, s)| (r.as_str(), s.names())).collect::<Vec<_>>(), [("embed_norm", vec!["model.llm.embed_norm.weight".to_string()])]);
+        for (i, b) in d.desc.blocks.iter().enumerate() {
+            let l = i / 2;
+            let sl = (l + 1) % 6 != 0;
+            assert_eq!(b.norm_in, Norm::rms(1e-6), "{name} block {i}");
+            match &b.body {
+                Body::Mixer(Mixer::Attention(a)) => {
+                    let (nq, nk) = if sl { sliding } else { full };
+                    let Attn { heads, kv_heads, head_dim, window, rope, q_norm, k_norm, scale, rel, log_scale, conv: c, .. } = a.clone();
+                    assert_eq!(
+                        (heads, kv_heads, head_dim, window, rope, q_norm, k_norm, scale),
+                        (nq, nk, 128, sl.then_some(512), None, Some(Norm::rms(1e-6)), Some(Norm::rms(1e-6)), 1.0 / 128.0),
+                        "{name} block {i}"
+                    );
+                    assert_eq!(
+                        (rel, log_scale, c),
+                        (Some(RelPos { dim: 16, extent: if sl { 512 } else { 1024 } }), (!sl).then_some((0.1, 128_000.0)), conv),
+                        "{name} block {i}"
+                    );
+                }
+                Body::Ffn(Ffn::Mlp(m)) => assert!(l < 2 && *m == Mlp { out_scale: true, conv, ..Mlp::gated(Act::Silu) }, "{name} block {i}"),
+                Body::Ffn(Ffn::Moe(m)) => {
+                    let r = &m.router;
+                    assert!(l >= 2 && m.shared.is_none() && m.expert == Mlp::gated(Act::Silu), "{name} block {i}");
+                    assert_eq!(
+                        (m.experts, m.sink, m.conv, r.top_k, r.scale, r.bias, r.renorm, r.learned_scale),
+                        (256, 2, conv, 6, 8.0, true, true, true),
+                        "{name} block {i}"
+                    );
+                }
+                other => panic!("{name} block {i}: {other:?}"),
+            }
+        }
+        // (the widths: the checkpoint's `intermediate_size` is the experts', `dense_intermediate_size` the dense MLP's)
+        assert_eq!(d.shapes.get("model.llm.layers.0.mlp.w13_dn.weight"), Some(&vec![2 * inter, hidden]), "{name}");
+        assert_eq!(d.shapes.get("model.llm.layers.2.mlp.experts.w2_weight"), Some(&vec![256, hidden, moe_inter]), "{name}");
+        let have = header_names(&h);
+        let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+        for n in d.names() {
+            let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+            assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+        }
+        d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!(d.names().len(), names, "{name}");
+    }
+}
+
+/// The Inkling builder reads a config as transformers' reader does: the sliding layers by `layer_types`, else `local_layer_ids`, else every layer but each
+/// sixth; the dense layers by `mlp_layer_types`, else the first `dense_mlp_idx`; the widths by `dense_intermediate_size` (the checkpoints' form, beside which
+/// `intermediate_size` is the experts') or by `intermediate_size` and `moe_intermediate_size`; no log-scaled temperature where `log_scaling_n_floor` is
+/// unsaid; no shared experts with none. It refuses in words a part transformers builds whatever its key says turned off, a soft-cap transformers does not
+/// apply, a tied head and a key it does not know.
+#[test]
+fn inkling_reads_its_config_as_transformers_does() {
+    use super::kinds::{Body, Ffn, Mixer};
+    let base = serde_json::json!({"architectures": ["InklingForConditionalGeneration"], "model_type": "inkling_mm_model", "eos_token_id": 2,
+        "text_config": {"hidden_size": 256, "num_hidden_layers": 4, "vocab_size": 64, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
+        "swa_num_attention_heads": 4, "swa_num_key_value_heads": 2, "swa_head_dim": 64, "sliding_window_size": 8, "d_rel": 4, "rel_extent": 16,
+        "log_scaling_n_floor": 4, "log_scaling_alpha": 0.5, "local_layer_ids": [0, 2], "dense_mlp_idx": 1, "sconv_kernel_size": 3,
+        "dense_intermediate_size": 512, "intermediate_size": 64, "n_routed_experts": 8, "num_experts_per_tok": 2, "n_shared_experts": 1,
+        "route_scale": 2.0, "logits_mup_width_multiplier": 4.0, "use_embed_norm": true, "use_sconv": true}});
+    let with = |keys: serde_json::Value| {
+        let mut c = base.clone();
+        for (k, v) in keys.as_object().unwrap() {
+            let t = c["text_config"].as_object_mut().unwrap();
+            match v {
+                serde_json::Value::Null => t.remove(k),
+                v => t.insert(k.clone(), v.clone()),
+            };
+        }
+        c
+    };
+    let attn = |d: &super::describe::Described| -> Vec<(usize, Option<usize>, Option<(f32, f32)>)> {
+        d.desc
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.body {
+                Body::Mixer(Mixer::Attention(a)) => Some((a.heads, a.window, a.log_scale)),
+                _ => None,
+            })
+            .collect()
+    };
+    let ffn = |d: &super::describe::Described| -> Vec<(bool, usize)> {
+        d.desc
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.body {
+                Body::Ffn(Ffn::Mlp(_)) => Some((true, 0)),
+                Body::Ffn(Ffn::Moe(m)) => Some((false, m.sink)),
+                _ => None,
+            })
+            .collect()
+    };
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let (sl, fl) = ((4, Some(8), None), (2, None, Some((0.5, 4.0))));
+    assert_eq!(attn(&d), [sl, fl, sl, fl]);
+    assert_eq!(ffn(&d), [(true, 0), (false, 1), (false, 1), (false, 1)]);
+    assert_eq!(d.shapes.get("model.llm.layers.0.mlp.w13_dn.weight"), Some(&vec![1024, 256]));
+    assert_eq!(d.shapes.get("model.llm.layers.1.mlp.experts.w13_weight"), Some(&vec![8, 128, 256]));
+    assert_eq!(d.shapes.get("model.llm.layers.1.mlp.gate.weight"), Some(&vec![9, 256]));
+    // (`layer_types` over `local_layer_ids`; neither: each sixth layer full)
+    let typed = describe(&with(serde_json::json!({"layer_types": ["hybrid", "hybrid_sliding", "hybrid", "hybrid"]}))).unwrap();
+    assert_eq!(attn(&typed), [fl, sl, fl, fl]);
+    assert_eq!(attn(&describe(&with(serde_json::json!({"local_layer_ids": null}))).unwrap()), [sl, sl, sl, sl]);
+    // (`mlp_layer_types` over `dense_mlp_idx`; the widths without `dense_intermediate_size`; no shared experts)
+    let m = describe(&with(serde_json::json!({"mlp_layer_types": ["sparse", "dense", "sparse", "dense"], "dense_intermediate_size": null,
+        "intermediate_size": 384, "moe_intermediate_size": 32, "n_shared_experts": 0})))
+    .unwrap();
+    assert_eq!(ffn(&m), [(false, 0), (true, 0), (false, 0), (true, 0)]);
+    assert_eq!(m.shapes.get("model.llm.layers.1.mlp.w13_dn.weight"), Some(&vec![768, 256]));
+    assert_eq!(m.shapes.get("model.llm.layers.0.mlp.experts.w13_weight"), Some(&vec![8, 64, 256]));
+    assert!(m.blocks[1].iter().all(|(r, _)| !r.starts_with("sink_")));
+    assert!(attn(&describe(&with(serde_json::json!({"log_scaling_n_floor": null}))).unwrap()).iter().all(|a| a.2.is_none()));
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    for key in ["use_embed_norm", "use_sconv", "shared_expert_sink", "norm_after_topk", "use_global_scale", "use_gate_bias"] {
+        refused(with(serde_json::json!({ key: false })), &format!("{key} = false"));
+    }
+    refused(with(serde_json::json!({"final_logit_softcapping": 30.0})), "final_logit_softcapping");
+    refused(with(serde_json::json!({"moe_intermediate_size": 32})), "moe_intermediate_size = 32 beside dense_intermediate_size");
+    refused(with(serde_json::json!({"conv_kernel_size": 4})), "two names of one width");
+    refused(with(serde_json::json!({"local_layer_ids": [0, 9]})), "past the 4 layers");
+    refused(with(serde_json::json!({"tie_word_embeddings": true})), "tied");
+    refused(with(serde_json::json!({"hidden_act": "gelu"})), "hidden_act");
+    refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
+}
+
 /// LongCat-Flash-Chat as released (its recorded header; its config names no model type, its architecture `LongcatFlashForCausalLM` does): 28 layers of
 /// 6,144, each five blocks: a latent attention (64 heads, query latent 1,536 and key-value latent 512 each normed at 1e-5 and scaled by sqrt(6144 /
 /// rank), heads of 128 + 64 rotated in interleaved pairs at 10,000,000, values of 128), a gated SiLU MLP of 12,288, the second attention and MLP, then
@@ -6237,7 +6413,11 @@ fn ricursive_describes_its_release() {
                 assert_eq!(a.gate, Some(OutGate { act: Act::Sigmoid, from: GateFrom::Own, norm: None }), "block {i}");
             }
             Body::Ffn(Ffn::Mlp(m)) => {
-                assert_eq!(*m, Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(Clamp::Gate(20.0)), scales: None, norm: None }, "block {i}")
+                assert_eq!(
+                    *m,
+                    Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(Clamp::Gate(20.0)), scales: None, norm: None, out_scale: false, conv: None },
+                    "block {i}"
+                )
             }
             other => panic!("block {i}: {other:?}"),
         }
@@ -6608,7 +6788,7 @@ fn apertus1p5_reads_its_config_as_the_classes_do() {
             assert_eq!((a.heads, a.kv_heads, a.head_dim, a.q_norm.is_some(), a.k_norm.is_some(), a.window), (32, 8, 128, true, true, None));
             let r = a.rope.as_ref().unwrap();
             assert!(r.theta == 4e6 && r.dim == 128 && matches!(r.scaling, RopeScaling::Llama3 { factor, original_max: 8192, .. } if factor == 32.0), "{r:?}");
-            assert_eq!(*m, Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None, scales: None, norm: None });
+            assert_eq!(*m, Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None });
         }
         other => panic!("{other:?}"),
     }

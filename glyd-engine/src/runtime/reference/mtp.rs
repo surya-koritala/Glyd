@@ -299,7 +299,16 @@ mod tests {
             gate: None,
             head_mix: 0,
         };
-        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(crate::runtime::kinds::Clamp::Gate(10.0)), scales: None, norm: None };
+        let mlp = Mlp {
+            act: Act::Silu,
+            gated: true,
+            bias: false,
+            clamp: Some(crate::runtime::kinds::Clamp::Gate(10.0)),
+            scales: None,
+            norm: None,
+            out_scale: false,
+            conv: None,
+        };
         let blk = |body: Body| Block { norm_in: Norm::rms(1e-6), body, norm_out: None, residual: Residual::Streams(s) };
         let blocks = vec![blk(Body::Mixer(Mixer::Compressed(c))), blk(Body::Ffn(Ffn::Mlp(mlp)))];
         let mut layers = Vec::new();
@@ -372,6 +381,9 @@ mod tests {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         };
         let block = Block {
             norm_in: Norm::rms_plus_one(1e-6),

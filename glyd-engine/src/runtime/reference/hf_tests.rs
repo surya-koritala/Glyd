@@ -51,6 +51,9 @@ fn attn(heads: usize, kv_heads: usize, head_dim: usize, rope: Option<Rope>) -> A
         q_chan: None,
         gate_scale: None,
         o_norm: None,
+        rel: None,
+        log_scale: None,
+        conv: None,
     }
 }
 
@@ -228,7 +231,7 @@ fn glm53_latent_attention() {
 #[test]
 fn gemma4_mlp() {
     let f = Fixture::load("gemma4_mlp");
-    let m = Mlp { act: Act::GeluTanh, gated: true, bias: false, clamp: None, scales: None, norm: None };
+    let m = Mlp { act: Act::GeluTanh, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
     let p = params(&f, &[("gate", "gate_proj.weight"), ("up", "up_proj.weight"), ("down", "down_proj.weight")]);
     check(&f, "gemma-4 MLP", |h, _| ffn::mlp(&m, &p, "", h).unwrap());
 }
@@ -249,7 +252,16 @@ fn moe_params(f: &Fixture, shared: &str, more: &[(&str, &str)]) -> Params {
 }
 
 fn silu_mlp(clamp: Option<f32>) -> Mlp {
-    Mlp { act: Act::Silu, gated: true, bias: false, clamp: clamp.map(crate::runtime::kinds::Clamp::Gate), scales: None, norm: None }
+    Mlp {
+        act: Act::Silu,
+        gated: true,
+        bias: false,
+        clamp: clamp.map(crate::runtime::kinds::Clamp::Gate),
+        scales: None,
+        norm: None,
+        out_scale: false,
+        conv: None,
+    }
 }
 
 #[test]
@@ -269,6 +281,7 @@ fn glm53_moe() {
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: 8,
         expert: silu_mlp(None),
@@ -279,6 +292,8 @@ fn glm53_moe() {
         latent: None,
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let p = moe_params(&f, "shared_experts", &[("choice_bias", "gate.e_score_correction_bias")]);
     check(&f, "GLM-5.3 MoE", |h, _| ffn::moe(&m, &p, h, 0).unwrap());
@@ -307,6 +322,7 @@ fn deepseek_v4_moe() {
                 expert_scale: false,
                 bias_on_logits: false,
                 groups_zero: false,
+                learned_scale: false,
             },
             experts: 8,
             expert: silu_mlp(Some(1.0)),
@@ -317,6 +333,8 @@ fn deepseek_v4_moe() {
             latent: None,
             zero_experts: 0,
             input_of: None,
+            sink: 0,
+            conv: None,
         };
         let mut p = moe_params(&f, "shared_experts", if hash { &[] } else { &[("choice_bias", "gate.e_score_correction_bias")] });
         if hash {
@@ -346,6 +364,7 @@ fn qwen38_moe() {
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: 8,
         expert: silu_mlp(None),
@@ -356,6 +375,8 @@ fn qwen38_moe() {
         latent: None,
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let p = moe_params(&f, "shared_expert", &[("shared_router", "shared_expert_gate.weight")]);
     check(&f, "Qwen3.8 MoE", |h, _| ffn::moe(&m, &p, h, 0).unwrap());
@@ -459,6 +480,7 @@ fn glm53_mtp_head() {
             expert_scale: false,
             bias_on_logits: false,
             groups_zero: false,
+            learned_scale: false,
         },
         experts: 8,
         expert: silu_mlp(None),
@@ -469,6 +491,8 @@ fn glm53_mtp_head() {
         latent: None,
         zero_experts: 0,
         input_of: None,
+        sink: 0,
+        conv: None,
     };
     let block = |body: Body| Block { norm_in: Norm::rms(1e-5), body, norm_out: None, residual: Residual::Add };
     let twice = Norm { rounding: Rounding::Twice, ..Norm::rms(1e-5) };

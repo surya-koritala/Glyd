@@ -6209,7 +6209,9 @@ mod tests {
         for b in 0..d.desc.blocks.len() {
             match &mut d.desc.blocks[b].body {
                 Body::Mixer(Mixer::Attention(a)) => a.rope.as_mut().unwrap().mrope = Some([12, 10, 10]),
-                Body::Ffn(Ffn::Mlp(m)) => *m = Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None, scales: None, norm: None },
+                Body::Ffn(Ffn::Mlp(m)) => {
+                    *m = Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None }
+                }
                 _ => {}
             }
             d.blocks[b].retain(|(r, _)| r != "gate");
@@ -6243,7 +6245,8 @@ mod tests {
         });
         let e = dense(&seen, vec![2], 4096).unwrap_err().msg;
         assert!(e.contains("layer 0's rotary is M-RoPE of sections Some([12, 10, 10]) beside a vision tower") && e.contains(MROPE_IMAGES_NOT_RUN), "{e}");
-        d.desc.blocks[1].body = Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: false, bias: false, clamp: None, scales: None, norm: None }));
+        d.desc.blocks[1].body =
+            Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: false, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None }));
         let e = dense(&d, vec![2], 4096).unwrap_err().msg;
         assert!(e.contains("layer 0's second block is") && e.contains("one of relu(x)^2 with no gate"), "{e}");
     }

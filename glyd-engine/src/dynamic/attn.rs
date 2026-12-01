@@ -1499,6 +1499,9 @@ mod tests {
             q_chan: None,
             gate_scale: None,
             o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
         }
     }
 

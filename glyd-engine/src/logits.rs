@@ -7526,9 +7526,10 @@ mod tests {
                 expert_scale: false,
                 bias_on_logits: false,
                 groups_zero: false,
+                learned_scale: false,
             },
             experts: 2,
-            expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None },
+            expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None },
             shared: None,
             shared_gate: false,
             shared_average: false,
@@ -7536,6 +7537,8 @@ mod tests {
             latent: None,
             zero_experts: 0,
             input_of: None,
+            sink: 0,
+            conv: None,
         };
         // (a router of 2 experts on inputs of 2: the logits are the input's two values)
         let mut p = crate::runtime::reference::Params::new();

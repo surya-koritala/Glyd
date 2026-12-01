@@ -499,6 +499,52 @@ pub struct Attn {
     /// A norm of the attention's whole output (every head, after the gate), before the output product (Dory's `attn_sub_norm`: a weightless L2 norm over
     /// heads v_head_dim values). None elsewhere.
     pub o_norm: Option<Norm>,
+    /// Relative-position logits (Inkling's): a bias added to each scaled score by the distance from the key to the query (`RelPos`). None elsewhere.
+    pub rel: Option<RelPos>,
+    /// A log-scaled temperature (Inkling's `log_scaling_n_floor` and `log_scaling_alpha`, (alpha, floor)): each query value after its norm and rotary times
+    /// tau = 1 + alpha ln(max(1, (pos + 1) / floor)), pos the query's position (the first token's 0), computed in f32 and the product rounded where the
+    /// attention rounds; the relative-position bias of the query's scores times tau too, so that a score is tau (q . k scale + bias). The keys are not
+    /// scaled. No state: a prompt's rows and a step's are the same. None elsewhere.
+    pub log_scale: Option<(f32, f32)>,
+    /// A short convolution of this many taps on the keys, the values and the output (Inkling's `k_sconv`, `v_sconv` and the layer's `attn_sconv`): the keys
+    /// and the values after their products, before the keys' norm, and the attention's output after `o`, each channel through its own causal depthwise
+    /// convolution with its residual, y = conv(u) + u (no bias, no activation; zeros before the sequence's first token), in f32, the result rounded where
+    /// the attention rounds. Roles `k_conv` and `v_conv` [kv_heads head_dim, taps], `o_conv` [hidden, taps] (each channel's taps, the oldest first). A
+    /// sequence's state: each convolution's last taps - 1 inputs a channel (`ConvRes`). None elsewhere.
+    pub conv: Option<ConvRes>,
+}
+
+/// Relative-position logits (Inkling's `rel_logits_proj`): head h's bias of the score of the key at distance r = (the query's position) - (the key's) is
+/// sum_j s[h][j] table[j][r] for 0 <= r < `extent`, and 0 farther away; s = `rel` x, the query token's own product of the block's input ([heads dim, hidden],
+/// `dim` values a head), `rel_table` [dim, extent] the learned bank of biases by distance. The product's values are rounded where the attention rounds; the
+/// bias is summed in f32 and added to the scaled score (times the log-scaled temperature, `Attn::log_scale`, where the attention has one). A key past the
+/// query's window is masked as without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelPos {
+    pub dim: usize,
+    pub extent: usize,
+}
+
+/// A causal depthwise short convolution with its residual (Inkling's `InklingShortConvolution`), an option of a kind on one of its activations
+/// (`Attn::conv`, `Mlp::conv`, `Moe::conv`): u [channels] each token, y = conv(u) + u, a channel's convolution its `taps` taps over the token's u and the
+/// taps - 1 before it (zeros before the sequence's first), the oldest tap first, no bias and no activation, in f32. A sequence's state: the last taps - 1
+/// inputs a channel, zeros at its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvRes {
+    pub taps: usize,
+}
+
+impl ConvRes {
+    /// The values a sequence's state holds over `channels` channels: the last taps - 1 inputs of each.
+    pub fn state(&self, channels: usize) -> usize {
+        channels * self.taps.saturating_sub(1)
+    }
+
+    /// The refusal of a short convolution with its residual on an attention's keys, values or output, or on a feed-forward's output, by a lowering that does
+    /// not run one: the CPU reference computes it.
+    pub const NOT_RUN: &'static str =
+        "a short convolution with its residual on an attention's keys, values or output, or on a feed-forward's output (a state a \
+                                       sequence), which the executor does not run yet";
 }
 
 impl Attn {
@@ -510,9 +556,17 @@ impl Attn {
     /// The refusal of a value residual (`Attn::v_res`) where the executor does not blend the values' input: it runs one in a model of plain residuals with
     /// a norm after each block, the values a product of their own and an output gate of a value a channel or none (`dynamic::lower::dense`).
     pub const V_RES_NOT_RUN: &'static str = "an attention whose values read a blend of the block's input and the embedding (a value residual), outside a                                              model of plain residuals with a norm after each block, which the executor does not run yet";
+
+    /// The refusal of relative-position logits (`Attn::rel`) by a lowering that does not run them: the CPU reference computes them.
+    pub const REL_NOT_RUN: &'static str =
+        "an attention's relative-position logits (a bias by distance a token's own product mixes from a learned bank), which the executor does not run yet";
+
+    /// The refusal of a log-scaled temperature (`Attn::log_scale`) by a lowering that does not run one: the CPU reference computes it.
+    pub const LOG_SCALE_NOT_RUN: &'static str =
+        "an attention whose queries and relative bias are scaled by a log of their position (a log-scaled temperature), which the executor does not run yet";
 }
 
-/// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale` and `o_norm` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
+/// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale`, `o_norm`, `rel`, `log_scale` and `conv` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
 /// they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Attn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -541,6 +595,15 @@ impl std::fmt::Debug for Attn {
         }
         if let Some(n) = &self.o_norm {
             s.field("o_norm", n);
+        }
+        if let Some(r) = &self.rel {
+            s.field("rel", r);
+        }
+        if let Some(l) = &self.log_scale {
+            s.field("log_scale", l);
+        }
+        if let Some(c) = &self.conv {
+            s.field("conv", c);
         }
         s.finish()
     }
@@ -884,13 +947,22 @@ pub struct Mlp {
     /// A norm of the activated product before `down` (Dory's `ffn_sub_norm`: a weightless L2 norm over its inter values). A dense MLP's alone. None
     /// elsewhere.
     pub norm: Option<Norm>,
+    /// The output (after `down`) times a learned scalar, role `out_scale` [1] (Inkling's dense MLP's `global_scale`): the product rounded where the model's
+    /// tensors are bf16. A dense MLP's alone. False elsewhere.
+    pub out_scale: bool,
+    /// The output (after `down`, and its scalar where it has one) through a short convolution with its residual (`ConvRes`; Inkling's `mlp_sconv`), role
+    /// `out_conv` [out, taps]. A dense MLP's alone (a block of experts has its own, `Moe::conv`). None elsewhere.
+    pub conv: Option<ConvRes>,
 }
 
 impl Mlp {
     /// A gated MLP of `act`, no bias, no limit, none of the normalized MLP's parts.
     pub const fn gated(act: Act) -> Mlp {
-        Mlp { act, gated: true, bias: false, clamp: None, scales: None, norm: None }
+        Mlp { act, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None }
     }
+
+    /// The refusal of an MLP's learned output scalar (`Mlp::out_scale`) by a lowering that does not run one: the CPU reference computes it.
+    pub const OUT_SCALE_NOT_RUN: &'static str = "an MLP whose output is times a learned scalar, which the executor does not run yet";
 
     /// The refusal of the normalized MLP's parts (`scales`, `norm`) outside a dense MLP of a model of the normalized residual (`dynamic::ngpt`): the CPU
     /// reference computes them in a dense MLP; an expert's are no model's.
@@ -899,8 +971,8 @@ impl Mlp {
          does not run yet";
 }
 
-/// The derived form, with `scales` and `norm` said only where they are set: the other MLPs' descriptions read as they did before the fields (the digests of
-/// tests/fixtures/descriptions.json are of this text).
+/// The derived form, with `scales`, `norm`, `out_scale` and `conv` said only where they are set: the other MLPs' descriptions read as they did before the
+/// fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Mlp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Mlp");
@@ -910,6 +982,12 @@ impl std::fmt::Debug for Mlp {
         }
         if let Some(n) = &self.norm {
             s.field("norm", n);
+        }
+        if self.out_scale {
+            s.field("out_scale", &self.out_scale);
+        }
+        if let Some(c) = &self.conv {
+            s.field("conv", c);
         }
         s.finish()
     }
@@ -1015,9 +1093,14 @@ pub struct Router {
     /// weighed by its own score as any chosen one. Only with `groups`. Where every kept expert ranks above 0 (a sigmoid's scores beside a small bias) the
     /// choice is the one without it.
     pub groups_zero: bool,
+    /// Every weight times a learned scalar after `scale`, role `router_scale` [1], read in fp32 (Inkling's `gate.global_scale`). False elsewhere.
+    pub learned_scale: bool,
 }
 
 impl Router {
+    /// The refusal of a router's learned scalar (`Router::learned_scale`) by a lowering that does not run one: the CPU reference computes it.
+    pub const LEARNED_SCALE_NOT_RUN: &'static str = "a router whose weights are times a learned scalar, which the executor does not run yet";
+
     /// The refusal of several routers whose scores add: the CPU reference computes them, the executor's routers score an expert by one product.
     pub const ROUTERS_NOT_RUN: &'static str = "routers whose scores of the same experts add, which the executor does not run yet";
     /// The refusal of a learned scale an expert: the CPU reference computes it, the executor's routers weigh by one factor.
@@ -1057,6 +1140,9 @@ impl std::fmt::Debug for Router {
         }
         if self.groups_zero {
             s.field("groups_zero", &self.groups_zero);
+        }
+        if self.learned_scale {
+            s.field("learned_scale", &self.learned_scale);
         }
         s.finish()
     }
@@ -1101,6 +1187,15 @@ pub struct Moe {
     /// identity): LongCat-Flash's shortcut-connected experts, which read the normed input of the layer's first MLP and whose output the layer adds after its
     /// second attention and MLP (the block is last in its layer, its rule the plain add). None: the block's own norm of the residual.
     pub input_of: Option<usize>,
+    /// Experts every token takes, scored by the router after the routed ones (Inkling's shared experts in its router, `shared_expert_sink`): the router's
+    /// `router` [experts + sink, hidden]; the choice is of the routed experts alone (their scores plus the choice bias, `choice_bias` [experts]); each chosen
+    /// expert's weight and each of these experts' is its score, divided by the sum over them all where the router renormalizes, times the router's scale;
+    /// the block's output is the weighted sum of the chosen experts' and these experts' outputs. Their gated MLPs are of the routed experts' kind and width,
+    /// roles `sink_gate_up` [sink, 2 inter, hidden] (the gate's rows first) and `sink_down` [sink, hidden, inter]. 0 elsewhere.
+    pub sink: usize,
+    /// The block's output (the weighted sum, a shared expert added) through a short convolution with its residual (`ConvRes`; Inkling's `mlp_sconv`), role
+    /// `out_conv` [hidden, taps]. None elsewhere.
+    pub conv: Option<ConvRes>,
 }
 
 impl Moe {
@@ -1117,9 +1212,13 @@ impl Moe {
     /// (`dynamic::lower::latent_moe`, `SHORTCUT`), its other lowerings' blocks reading the norm of the residual they are handed.
     pub const INPUT_OF_NOT_RUN: &'static str = "experts that read an earlier block's normed input and are added after the blocks between (a shortcut), \
                                                 outside a model of the latent attention on plain residuals, which the executor does not run yet";
+    /// The refusal of experts every token takes, scored by the router after the routed ones (`Moe::sink`) by a lowering that does not run them: the CPU
+    /// reference computes them.
+    pub const SINK_NOT_RUN: &'static str =
+        "experts every token takes, weighed by the router beside the routed ones (shared experts in the router), which the executor does not run yet";
 }
 
-/// The derived form, with `shared_average`, `experts_from`, `zero_experts` and `input_of` said only where they are set: the other blocks of experts' descriptions read as they did
+/// The derived form, with `shared_average`, `experts_from`, `zero_experts`, `input_of`, `sink` and `conv` said only where they are set: the other blocks of experts' descriptions read as they did
 /// before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Moe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1137,6 +1236,12 @@ impl std::fmt::Debug for Moe {
         }
         if let Some(j) = self.input_of {
             s.field("input_of", &j);
+        }
+        if self.sink != 0 {
+            s.field("sink", &self.sink);
+        }
+        if let Some(c) = &self.conv {
+            s.field("conv", c);
         }
         s.finish()
     }
@@ -1294,6 +1399,8 @@ impl Body {
             Body::Mixer(Mixer::Attention(a)) if a.v_res => &[&["q", "k", "g"], &["v"], &["o"]],
             // (a gate scaled a channel before its activation, Dory's: its own product, which the lowering multiplies apart from q, k and v)
             Body::Mixer(Mixer::Attention(a)) if a.gate_scale.is_some() => &[&["q", "k", "v"], &["g"], &["o"]],
+            // (relative-position logits, Inkling's: their product of the block's input stacked after q, k and v, where the lowering reads it)
+            Body::Mixer(Mixer::Attention(a)) if a.rel.is_some() => &[&["q", "k", "v", "rel"], &["o"]],
             Body::Mixer(Mixer::Attention(_)) => &[&["q", "k", "v"], &["o"]],
             Body::Mixer(Mixer::Linear(l)) if l.kind == LinearKind::GatedDeltaNet => &[&["qkv", "gate"], &["beta", "decay"], &["o"]],
             Body::Mixer(Mixer::Linear(_)) => {
@@ -1483,7 +1590,7 @@ pub struct Block {
 pub struct Embed {
     /// Gemma: x sqrt(hidden).
     pub scale: f32,
-    /// A norm of the embedding (Muse: weightless RMS).
+    /// A norm of the embedding (Muse: weightless RMS; Inkling: RMS times its weight, the model's role `embed_norm` [hidden]).
     pub norm: Option<Norm>,
     /// Residual streams the embedding is copied into (mHC: 4); 1 for a plain residual.
     pub streams: usize,

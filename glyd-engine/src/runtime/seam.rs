@@ -74,7 +74,7 @@ mod check {
     pub fn check_mlp<B: Backend<Tensor = Vec<f32>>>(b: &B, hidden: usize, inter: usize, tokens: usize) -> Result<f32> {
         let block = Block {
             norm_in: Norm::rms(1e-6),
-            body: Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None })),
+            body: Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None })),
             norm_out: None,
             residual: Residual::Add,
         };
