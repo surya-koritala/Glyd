@@ -65,7 +65,8 @@ sections fit, the one that names the level goes over the one that does not.
 - `glyd serve MODEL` reads MODEL's section over `[global]`.
 - `glyd service` reads `[global]` for itself, and starts each model's server with that model's section over `[global]`. A flag or an environment variable of the
   service goes over both, for every model: `glyd service --context 4096` serves every model with 4,096 tokens whatever the file says.
-- `keep_alive` and `pin` in a model's section are the service's: how long that model stays loaded when idle, and whether it is kept until `glyd stop` names it.
+- `keep_alive` and `pin` in a model's section are the service's: how long that model stays loaded when idle (until a request's own `keep_alive` says
+  another), and whether it is kept until `glyd stop` names it (`glyd service pin` and `unpin` change that while the service runs).
 
 ## The keys of `[global]`
 

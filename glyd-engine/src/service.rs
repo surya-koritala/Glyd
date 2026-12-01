@@ -545,6 +545,8 @@ struct Entry {
     last_used: Instant,
     in_flight: usize,
     requests: u64,
+    /// The keep-alive its last request set (`keep_alive`; None: the model's own, `Pool::keep_alive_of`): how long it stays loaded when idle (None: no end).
+    keep: Option<Option<Duration>>,
 }
 
 #[derive(Default)]
@@ -554,6 +556,8 @@ struct State {
     footprints: std::collections::HashMap<String, u64>,
     /// Models being loaded now: a second request for one waits for the first's load.
     loading: HashSet<String>,
+    /// Pins set while the service runs (`glyd service pin`, `/v1/glyd/pin`), by the model's key: over its section's `pin`, for as long as the service runs.
+    pins: std::collections::HashMap<String, bool>,
 }
 
 /// How much of the GPU's memory is free, where the system says: the service holds models by memory (each one's footprint is measured when it loads) and keeps `max_loaded` as a ceiling.
@@ -622,8 +626,24 @@ fn victim(entries: &[(Instant, usize)]) -> Option<usize> {
 }
 
 /// The loaded models as `victim` reads them: when each was last used and the requests it runs; a pinned model reads as one in use, so it is never the one unloaded.
-fn view(entries: &[Entry]) -> Vec<(Instant, usize)> {
-    entries.iter().map(|e| (e.last_used, if e.spec.own.pin { e.in_flight.max(1) } else { e.in_flight })).collect()
+fn view(st: &State) -> Vec<(Instant, usize)> {
+    st.entries.iter().map(|e| (e.last_used, if st.pinned(e) { e.in_flight.max(1) } else { e.in_flight })).collect()
+}
+
+impl State {
+    /// Whether a loaded model is pinned: by `glyd service pin` while the service runs, else by its section of the config file.
+    fn pinned(&self, e: &Entry) -> bool {
+        self.pins.get(&e.spec.arg).copied().unwrap_or(e.spec.own.pin)
+    }
+}
+
+/// What a request says of its model's keep-alive (Ollama's `keep_alive`): nothing (a read of the model's own info), the model's own (a request with no
+/// `keep_alive`), or a time it stays loaded when idle (None: no end; 0: it is unloaded when the request is done).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Keep {
+    Leave,
+    Own,
+    For(Option<Duration>),
 }
 
 impl Pool {
@@ -663,7 +683,7 @@ impl Pool {
         let wait_until = Instant::now() + self.cfg.wait_for_room;
         // (models being loaded count too: two different models that arrive together must not both pass for the last place)
         while st.entries.len() + st.loading.len() > self.cfg.max_loaded.max(1) {
-            let view = view(&st.entries);
+            let view = view(&st);
             match victim(&view) {
                 Some(i) => stopped.push(st.entries.remove(i)),
                 // (every place is a model in use or one that is loading: wait for one to be done, then look again, for a while)
@@ -682,7 +702,7 @@ impl Pool {
         if let (Some(need), Some(free)) = (st.footprints.get(&key).copied(), free_before) {
             let mut projected = free;
             while projected < need + self.cfg.margin {
-                let view = view(&st.entries);
+                let view = view(&st);
                 let Some(i) = victim(&view) else { break };
                 let e = st.entries.remove(i);
                 projected += st.footprints.get(&e.spec.arg).copied().unwrap_or(0);
@@ -702,7 +722,7 @@ impl Pool {
             let idle: Vec<Entry> = {
                 let mut st = self.lock();
                 let mut out = Vec::new();
-                while let Some(i) = victim(&view(&st.entries)) {
+                while let Some(i) = victim(&view(&st)) {
                     out.push(st.entries.remove(i));
                 }
                 out
@@ -727,7 +747,7 @@ impl Pool {
                         st.footprints.insert(key.clone(), b - a);
                     }
                 }
-                st.entries.push(Entry { spec: spec.clone(), handle, started: now, last_used: now, in_flight: 1, requests: 0 });
+                st.entries.push(Entry { spec: spec.clone(), handle, started: now, last_used: now, in_flight: 1, requests: 0, keep: None });
                 Ok(Lease { port, key })
             }
             Err(why) => Err((503, why)),
@@ -738,13 +758,55 @@ impl Pool {
 
     /// The request is done with its model.
     pub fn release(&self, lease: Lease) {
-        let mut st = self.lock();
-        if let Some(e) = st.entries.iter_mut().find(|e| e.spec.arg == lease.key) {
-            e.in_flight = e.in_flight.saturating_sub(1);
-            e.last_used = Instant::now();
-            e.requests += 1;
+        self.release_with(lease, Keep::Leave);
+    }
+
+    /// `release`, with what the request said of its model's keep-alive (`Keep`): it holds for the model from now on, until a request says another. A model a
+    /// request with a keep-alive of 0 leaves idle is unloaded at once (a pinned one stays).
+    pub fn release_with(&self, lease: Lease, keep: Keep) {
+        let gone = {
+            let mut st = self.lock();
+            let mut gone = None;
+            if let Some(i) = st.entries.iter().position(|e| e.spec.arg == lease.key) {
+                let e = &mut st.entries[i];
+                e.in_flight = e.in_flight.saturating_sub(1);
+                e.last_used = Instant::now();
+                e.requests += 1;
+                match keep {
+                    Keep::Leave => {}
+                    Keep::Own => e.keep = None,
+                    Keep::For(k) => e.keep = Some(k),
+                }
+                // (a request that says 0 has its model unloaded as it ends; a keep-alive of 0 from elsewhere is the reaper's, at its next look)
+                let now_out = keep == Keep::For(Some(Duration::ZERO)) && st.entries[i].in_flight == 0 && !st.pinned(&st.entries[i]);
+                if now_out {
+                    gone = Some(st.entries.remove(i));
+                }
+            }
+            self.changed.notify_all();
+            gone
+        };
+        if let Some(mut e) = gone {
+            e.handle.stop();
         }
+    }
+
+    /// How long a loaded model stays when idle (None: no end): what its last request set (`keep_alive`), else its section of the config file's, else the service's.
+    /// A pinned model has no end (`State::pinned`), whatever this says.
+    fn keep_alive_of(&self, e: &Entry) -> Option<Duration> {
+        e.keep.unwrap_or_else(|| e.spec.own.keep_alive.unwrap_or(self.cfg.keep_alive))
+    }
+
+    /// Pins a model (`on`) or unpins it, by its key (`Spec::arg`), for as long as the service runs: a pinned model is not unloaded when idle, nor to make room
+    /// (`glyd stop` still unloads it). It holds for the model whether it is loaded now or later.
+    pub fn pin(&self, key: &str, on: bool) {
+        self.lock().pins.insert(key.to_string(), on);
         self.changed.notify_all();
+    }
+
+    /// Whether the model with this key is loaded now.
+    pub fn is_loaded(&self, key: &str) -> bool {
+        self.lock().entries.iter().any(|e| e.spec.arg == key)
     }
 
     /// The models idle for the keep-alive are unloaded; how many.
@@ -752,11 +814,14 @@ impl Pool {
         let gone: Vec<Entry> = {
             let mut st = self.lock();
             let now = Instant::now();
-            // (each model by its own keep-alive where its section of the config file gives one, else the service's; a pinned model stays)
-            let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut st.entries).into_iter().partition(|e| {
-                let keep = if e.spec.own.pin { None } else { e.spec.own.keep_alive.unwrap_or(self.cfg.keep_alive) };
+            // (each model by its own keep-alive: its last request's, else its section's, else the service's; a pinned model stays)
+            let idle = |e: &Entry, pinned: bool| {
+                let keep = if pinned { None } else { self.keep_alive_of(e) };
                 keep.is_some_and(|keep| e.in_flight == 0 && now.duration_since(e.last_used) >= keep)
-            });
+            };
+            let out: Vec<bool> = st.entries.iter().map(|e| idle(e, st.pinned(e))).collect();
+            let mut out = out.into_iter();
+            let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut st.entries).into_iter().partition(|_| out.next().unwrap_or(false));
             st.entries = kept;
             gone
         };
@@ -799,12 +864,15 @@ impl Pool {
             .iter()
             .map(|e| {
                 let idle = now.duration_since(e.last_used);
+                let (pinned, keep) = (st.pinned(e), self.keep_alive_of(e));
+                // (when it is unloaded: its keep-alive after its last request, once it is idle; none for a pinned model, one with no end, or one in use)
+                let unload_in = keep.filter(|_| !pinned && e.in_flight == 0).map(|k| k.saturating_sub(idle));
                 serde_json::json!({
                     "name": e.spec.name, "model": e.spec.arg, "loaded_secs": now.duration_since(e.started).as_secs(), "idle_secs": idle.as_secs(),
                     "in_flight": e.in_flight, "requests": e.requests, "gpu_bytes": st.footprints.get(&e.spec.arg),
-                    "unload_in_secs": (if e.spec.own.pin { None } else { e.spec.own.keep_alive.unwrap_or(self.cfg.keep_alive) })
-                        .filter(|_| e.in_flight == 0)
-                        .map(|k| k.saturating_sub(idle).as_secs()),
+                    "pinned": pinned, "keep_alive_secs": keep.filter(|_| !pinned).map(|k| k.as_secs()),
+                    "unload_in_secs": unload_in.map(|d| d.as_secs()),
+                    "expires_at": unload_in.map(|d| crate::server::rfc3339(now_secs() + d.as_secs())),
                 })
             })
             .collect();
@@ -817,6 +885,81 @@ impl Pool {
 
     pub fn loaded(&self) -> Vec<String> {
         self.lock().entries.iter().map(|e| e.spec.name.clone()).collect()
+    }
+
+    /// A request's word to unload the model with this key now (`keep_alive: 0` and no prompt): Some(true) where it was unloaded, Some(false) where it stays (a
+    /// pinned model, or one in use, which then goes when its last request is done), None where it is not loaded.
+    pub fn unload_now(&self, key: &str) -> Option<bool> {
+        let gone = {
+            let mut st = self.lock();
+            let i = st.entries.iter().position(|e| e.spec.arg == key)?;
+            if st.pinned(&st.entries[i]) {
+                return Some(false);
+            }
+            if st.entries[i].in_flight > 0 {
+                st.entries[i].keep = Some(Some(Duration::ZERO));
+                return Some(false);
+            }
+            st.entries.remove(i)
+        };
+        let mut e = gone;
+        e.handle.stop();
+        self.changed.notify_all();
+        Some(true)
+    }
+
+    /// `GET /api/ps` as Ollama's API has it: each loaded model with its own expiry (`expires_at`, when it is unloaded if no request comes; for a pinned model, or
+    /// one with no end, the far time Ollama writes for no end), its memory where it is known (`size_vram`), and whether it is pinned (`pinned`, Glyd's own).
+    pub fn ollama_ps(&self) -> String {
+        /// Ollama's longest keep-alive, in seconds: what it writes for one with no end.
+        const NO_END: u64 = 9_223_372_036;
+        let st = self.lock();
+        let now = Instant::now();
+        let models: Vec<serde_json::Value> = st
+            .entries
+            .iter()
+            .map(|e| {
+                let pinned = st.pinned(e);
+                let left =
+                    self.keep_alive_of(e).filter(|_| !pinned).map(|k| if e.in_flight > 0 { k } else { k.saturating_sub(now.duration_since(e.last_used)) });
+                let size = st.footprints.get(&e.spec.arg).copied().unwrap_or(0);
+                serde_json::json!({
+                    "name": e.spec.name, "model": e.spec.name, "size": size, "digest": "",
+                    "details": {"parent_model": "", "format": "glyd", "family": "", "families": null, "parameter_size": "", "quantization_level": ""},
+                    "expires_at": crate::server::rfc3339(now_secs() + left.map_or(NO_END, |d| d.as_secs())), "size_vram": size, "pinned": pinned,
+                })
+            })
+            .collect();
+        serde_json::json!({ "models": models }).to_string()
+    }
+}
+
+/// A request's `keep_alive` (Ollama's field, in any request that names a model): how long its model stays loaded when idle from this request on. A time as a
+/// string (`"10m"`, `"1h30m"`, `"90s"`; `"-1"`, `"never"` or any negative: no end; `"0"`: unloaded when the request is done) or a number of seconds (negative: no
+/// end); none, the model's own (`Keep::Own`). Err in words for what is not a time.
+pub fn keep_of(body: &[u8]) -> Result<Keep, String> {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    match v.get("keep_alive") {
+        None | Some(serde_json::Value::Null) => Ok(Keep::Own),
+        Some(serde_json::Value::Number(n)) => match n.as_f64() {
+            Some(x) if x < 0.0 => Ok(Keep::For(None)),
+            Some(x) if x.is_finite() => Ok(Keep::For(Some(Duration::from_secs_f64(x)))),
+            _ => Err(format!("keep_alive {n}: not a time")),
+        },
+        Some(serde_json::Value::String(t)) if t.trim().starts_with('-') => Ok(Keep::For(None)),
+        Some(serde_json::Value::String(t)) => parse_duration(t).map(Keep::For).map_err(|e| format!("keep_alive {e}")),
+        Some(other) => Err(format!("keep_alive {other}: a time as a string (\"5m\") or a number of seconds")),
+    }
+}
+
+/// Whether an Ollama request has no prompt (`/api/chat` with no messages, `/api/generate` with no prompt and no suffix): it loads its model, or with `keep_alive: 0`
+/// unloads it, and runs nothing.
+fn no_prompt(path: &str, body: &[u8]) -> bool {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    match path {
+        "/api/chat" => v.get("messages").and_then(|m| m.as_array()).is_some_and(|m| m.is_empty()),
+        "/api/generate" => v.get("prompt").and_then(|p| p.as_str()).is_none_or(str::is_empty) && v.get("suffix").is_none(),
+        _ => false,
     }
 }
 
@@ -1065,7 +1208,7 @@ impl Server {
         }
         // (the token endpoints under other servers' names are a model's own, as /v1's are: behind the key, and passed to the model the body names)
         let tokens = matches!(path.as_str(), "/tokenize" | "/detokenize" | "/apply-template");
-        let is_api = path.starts_with("/v1/") || path == "/metrics" || path == "/props" || tokens;
+        let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
             return error(&mut s, 401, "an API key is needed: Authorization: Bearer KEY");
         }
@@ -1089,7 +1232,7 @@ impl Server {
             ("GET", "/v1/models") => respond(&mut s, 200, "application/json", &self.models_json()),
             ("GET", "/v1/glyd/service") => respond(&mut s, 200, "application/json", &self.pool.status_json(self.port)),
             // (stopping the service and unloading a model are this account's to do: they carry the secret; another user of the computer who reaches the port is refused)
-            ("POST", "/v1/glyd/unload" | "/v1/glyd/shutdown") if !self.control_ok(&req, &path) => {
+            ("POST", "/v1/glyd/unload" | "/v1/glyd/shutdown" | "/v1/glyd/pin") if !self.control_ok(&req, &path) => {
                 error(&mut s, 403, "this is for the account that runs the service: glyd stop and glyd service stop carry its secret")
             }
             ("POST", "/v1/glyd/unload") => {
@@ -1110,12 +1253,35 @@ impl Server {
                 respond(&mut s, 200, "application/json", "{\"stopping\":true}");
                 self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            ("POST", p) if p.starts_with("/v1/") || tokens => {
+            ("POST", "/v1/glyd/pin") => {
+                // (a model pinned, or unpinned, while the service runs: `glyd service pin MODEL`, `glyd service unpin MODEL`)
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                let (Some(name), Some(on)) = (v.get("model").and_then(|m| m.as_str()), v.get("pin").and_then(|p| p.as_bool())) else {
+                    return error(&mut s, 400, "\"model\": a downloaded model's name, and \"pin\": true or false");
+                };
+                let local = (self.local)();
+                match self.models.spec(name, &self.manifest, &local, &crate::config::ident) {
+                    Ok(sp) => {
+                        self.pool.pin(&sp.arg, on);
+                        let body = serde_json::json!({"model": sp.name, "pinned": on, "loaded": self.pool.is_loaded(&sp.arg)});
+                        respond(&mut s, 200, "application/json", &body.to_string());
+                    }
+                    Err((code, why)) => error(&mut s, code, &why),
+                }
+            }
+            // (what Ollama's clients ask of the service itself: the models loaded, each with its own expiry)
+            ("GET" | "HEAD", "/api/ps") => respond(&mut s, 200, "application/json", &self.pool.ollama_ps()),
+            ("POST", p) if p.starts_with("/v1/") || p.starts_with("/api/") || tokens => {
                 // (a request for a model is in flight until its answer ends, and is not taken while the service drains)
                 crate::ops::request(p);
                 let Some(_inflight) = self.life.enter() else {
                     crate::ops::refused(503);
                     return error(&mut s, 503, "the service is shutting down: it takes no new requests");
+                };
+                // (how long the model stays loaded from this request on: its `keep_alive`, else the model's own)
+                let keep = match keep_of(&req.body) {
+                    Ok(k) => k,
+                    Err(why) => return error(&mut s, 400, &why),
                 };
                 let name = model_of(&req.body).unwrap_or_default();
                 let local = (self.local)();
@@ -1123,10 +1289,21 @@ impl Server {
                     Ok(sp) => sp,
                     Err((code, why)) => return error(&mut s, code, &why),
                 };
+                // (no prompt and a keep-alive of 0: Ollama's word to unload the model, which is not loaded for it; a pinned model stays)
+                if keep == Keep::For(Some(Duration::ZERO)) && no_prompt(p, &req.body) {
+                    let reason = if self.pool.unload_now(&spec.arg) == Some(false) { "load" } else { "unload" };
+                    let mut line =
+                        serde_json::json!({"model": spec.name, "created_at": crate::server::rfc3339(now_secs()), "done": true, "done_reason": reason});
+                    match p {
+                        "/api/chat" => line["message"] = serde_json::json!({"role": "assistant", "content": ""}),
+                        _ => line["response"] = serde_json::json!(""),
+                    }
+                    return respond(&mut s, 200, "application/json", &line.to_string());
+                }
                 match self.pool.acquire(&spec) {
                     Ok(lease) => {
                         forward(&mut s, &req, lease.port);
-                        self.pool.release(lease);
+                        self.pool.release_with(lease, keep);
                     }
                     Err((code, why)) => error(&mut s, code, &why),
                 }
@@ -1255,8 +1432,10 @@ pub fn run(a: &Args) -> i32 {
         Some("uninstall") => return uninstall(),
         Some("status") => return ps(a),
         Some("stop") => return stop_service(a),
+        Some("pin") => return pin(a, true),
+        Some("unpin") => return pin(a, false),
         Some(other) => {
-            eprintln!("glyd service: {other}: install, uninstall, status or stop (no word: run the service here)");
+            eprintln!("glyd service: {other}: install, uninstall, status, stop, pin MODEL or unpin MODEL (no word: run the service here)");
             return 1;
         }
         None => {}
@@ -1439,7 +1618,12 @@ pub fn ps(a: &Args) -> i32 {
             m["requests"].to_string(),
             m["in_flight"].to_string(),
             m["gpu_bytes"].as_u64().map_or("-".to_string(), |b| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64)),
-            secs(m.get("unload_in_secs")).unwrap_or("-".into())
+            match (m["pinned"].as_bool(), secs(m.get("unload_in_secs")), m["keep_alive_secs"].is_null(), m["in_flight"].as_u64()) {
+                (Some(true), ..) => "pinned".to_string(),
+                (_, Some(t), ..) => t,
+                (_, None, true, Some(0)) => "never".to_string(),
+                _ => "-".to_string(),
+            }
         );
     }
     0
@@ -1487,6 +1671,48 @@ pub fn stop(a: &Args) -> i32 {
         }
         Err(_) => {
             eprintln!("glyd stop: the service is not running on port {port}");
+            1
+        }
+    }
+}
+
+/// `glyd service pin MODEL` and `glyd service unpin MODEL [--port N]`: the model kept loaded once it is loaded (not unloaded when idle, nor to make room), or let go
+/// of again, for as long as the service runs; the config file's `pin` is what holds from its start. The request carries this account's secret, as `glyd stop`'s.
+fn pin(a: &Args, on: bool) -> i32 {
+    let word = if on { "pin" } else { "unpin" };
+    let Some(m) = a.pos.get(2) else {
+        eprintln!("glyd service {word}: a model's name (glyd ls shows the downloaded ones)");
+        return 1;
+    };
+    let port = match port_of(a) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("glyd service {word}: {e}");
+            return 1;
+        }
+    };
+    let Some(secret) = read_secret().filter(|_| verified(port)) else {
+        eprintln!("glyd service {word}: the service of this account is not running on port {port}");
+        return 1;
+    };
+    let body = serde_json::json!({"model": m, "pin": on}).to_string();
+    let auth = control_auth(&secret, port, "POST", "/v1/glyd/pin", &body, now_secs());
+    match send_as(("127.0.0.1", port), "POST", "/v1/glyd/pin", Some(&body), service_key(a).as_deref(), Some(&auth), Duration::from_secs(10)) {
+        Ok((200, b)) => {
+            let loaded = serde_json::from_str::<serde_json::Value>(&b).ok().and_then(|v| v["loaded"].as_bool()).unwrap_or(false);
+            match (on, loaded) {
+                (true, true) => println!("{m} is pinned: it stays loaded until glyd stop names it or glyd service unpin {m}"),
+                (true, false) => println!("{m} is pinned: once a request loads it, it stays loaded until glyd stop names it or glyd service unpin {m}"),
+                (false, _) => println!("{m} is unpinned: it is unloaded when it has been idle for its keep-alive"),
+            }
+            0
+        }
+        Ok((code, b)) => {
+            eprintln!("glyd service {word}: the service answered {code}: {}", b.trim());
+            1
+        }
+        Err(_) => {
+            eprintln!("glyd service {word}: the service is not running on port {port}");
             1
         }
     }
@@ -2352,6 +2578,75 @@ mod tests {
         assert_eq!((p.reap(), p.loaded()), (1, vec!["a/pinned".to_string()]));
         assert_eq!((p.unload(Some("a/pinned")), p.loaded().len()), (1, 0), "named to glyd stop, a pinned model is unloaded");
         p.shutdown();
+    }
+
+    /// #564: a request's `keep_alive` is its model's from then on: two models told different times unload at their own, one told no end stays, a request that
+    /// names none gives the model its own again, and one that says 0 has its model unloaded as it ends. What the service says of each model is that model's own:
+    /// its keep-alive, when it unloads and whether it is pinned. A model pinned while the service runs stays through the idle check, through a load that needs its
+    /// place, and through a request's 0; unpinned, it goes by its keep-alive again.
+    #[test]
+    fn each_model_unloads_at_the_time_its_requests_set_and_a_pinned_one_stays() {
+        let f = Fakes::new();
+        let p = pool(&f, Some(Duration::from_secs(3600)), 3);
+        let ask = |m: &str, keep: Keep| {
+            let l = p.acquire(&spec(m)).unwrap();
+            p.release_with(l, keep);
+        };
+        ask("a/short", Keep::For(Some(Duration::from_millis(100))));
+        ask("a/long", Keep::For(Some(Duration::from_secs(600))));
+        ask("a/ever", Keep::For(None));
+        let st: serde_json::Value = serde_json::from_str(&p.status_json(1)).unwrap();
+        let of = |i: usize, k: &str| st["models"][i][k].clone();
+        assert_eq!((of(0, "keep_alive_secs"), of(1, "keep_alive_secs"), of(2, "keep_alive_secs")), (0.into(), 600.into(), serde_json::Value::Null));
+        assert!(of(1, "expires_at").as_str().is_some_and(|t| t.ends_with('Z')) && of(2, "expires_at").is_null() && of(2, "pinned") == false, "{st}");
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!((p.reap(), p.loaded()), (1, vec!["a/long".to_string(), "a/ever".to_string()]), "the short one goes at its own time");
+        // a request with no keep_alive: the model's own again (the service's hour); one that says 0: unloaded as it ends
+        ask("a/ever", Keep::Own);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&p.status_json(1)).unwrap()["models"][1]["keep_alive_secs"], 3600);
+        ask("a/long", Keep::For(Some(Duration::ZERO)));
+        assert_eq!(p.loaded(), ["a/ever"]);
+        // pinned while the service runs: through a request's 0, the idle check, and a load that needs a place
+        p.pin("a/ever", true);
+        ask("a/ever", Keep::For(Some(Duration::ZERO)));
+        assert_eq!((p.unload_now("a/ever"), p.reap(), p.loaded()), (Some(false), 0, vec!["a/ever".to_string()]));
+        for m in ["a/x", "a/y", "a/z"] {
+            ask(m, Keep::Own);
+        }
+        assert!(p.loaded().contains(&"a/ever".to_string()), "{:?}", p.loaded());
+        let ps: serde_json::Value = serde_json::from_str(&p.ollama_ps()).unwrap();
+        let ever = ps["models"].as_array().unwrap().iter().find(|m| m["name"] == "a/ever").unwrap().clone();
+        assert!(ever["pinned"] == true && ever["expires_at"].as_str().is_some_and(|t| t.starts_with("23")), "{ps}");
+        // unpinned: its keep-alive (0, the last request's) holds again at the next look
+        p.pin("a/ever", false);
+        assert_eq!((p.reap(), p.loaded().contains(&"a/ever".to_string())), (1, false));
+        p.shutdown();
+    }
+
+    /// #564: Ollama's requests through the service: `keep_alive` is read from the body (a time, a number of seconds, a negative for no end; what is not a time is
+    /// refused); a chat with no messages loads its model and runs nothing, and with `keep_alive: 0` unloads it without loading it; `/api/ps` lists what is loaded
+    /// with each one's expiry; a pin needs the account's secret.
+    #[test]
+    fn an_empty_chat_loads_its_model_and_keep_alive_0_unloads_it() {
+        assert_eq!(keep_of(br#"{"keep_alive":"10m"}"#), Ok(Keep::For(Some(Duration::from_secs(600)))));
+        assert_eq!(keep_of(br#"{"keep_alive":30}"#), Ok(Keep::For(Some(Duration::from_secs(30)))));
+        assert_eq!((keep_of(br#"{"keep_alive":-1}"#), keep_of(br#"{"keep_alive":"-5m"}"#)), (Ok(Keep::For(None)), Ok(Keep::For(None))));
+        assert_eq!(keep_of(br#"{"model":"m"}"#), Ok(Keep::Own));
+        assert!(keep_of(br#"{"keep_alive":"soon"}"#).unwrap_err().contains("keep_alive"));
+        let f = Fakes::new();
+        let (addr, sv) = live_service(&f, Some(Duration::from_secs(3600)), None, true);
+        let (c, _) = http(addr, "POST", "/api/chat", &[], r#"{"model":"a/x","messages":[],"keep_alive":"10m"}"#);
+        assert_eq!((c, sv.pool.loaded()), (200, vec!["a/x".to_string()]), "an empty chat loads its model");
+        let ps: serde_json::Value = serde_json::from_str(&http(addr, "GET", "/api/ps", &[], "").1).unwrap();
+        assert!(ps["models"][0]["name"] == "a/x" && ps["models"][0]["expires_at"].as_str().is_some_and(|t| t.ends_with('Z')), "{ps}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&sv.pool.status_json(1)).unwrap()["models"][0]["keep_alive_secs"], 600);
+        let (c, b) = http(addr, "POST", "/api/chat", &[], r#"{"model":"a/x","messages":[],"keep_alive":0}"#);
+        assert!(c == 200 && b.contains("\"done_reason\":\"unload\"") && sv.pool.loaded().is_empty(), "{b}");
+        let (c, _) = http(addr, "POST", "/api/generate", &[], r#"{"model":"a/y","keep_alive":0}"#);
+        assert_eq!((c, f.starts.load(Ordering::SeqCst)), (200, 1), "a model that is not loaded is not loaded to be unloaded");
+        assert_eq!(http(addr, "POST", "/api/chat", &[], r#"{"model":"a/x","messages":[],"keep_alive":"soon"}"#).0, 400);
+        assert_eq!(http(addr, "POST", "/v1/glyd/pin", &[], r#"{"model":"a/x","pin":true}"#).0, 403);
+        sv.pool.shutdown();
     }
 
     fn pool(f: &Arc<Fakes>, keep: Option<Duration>, max: usize) -> Pool {

@@ -862,7 +862,7 @@ fn model_json(name: &str, window: usize) -> String {
 }
 
 /// A time in seconds since 1970 as RFC 3339 in UTC (`2026-11-20T12:00:00Z`).
-fn rfc3339(secs: u64) -> String {
+pub(crate) fn rfc3339(secs: u64) -> String {
     let (days, rest) = ((secs / 86400) as i64, secs % 86400);
     // (the civil date of a day count: Howard Hinnant's algorithm)
     let z = days + 719_468;

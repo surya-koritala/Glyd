@@ -8,7 +8,8 @@ every login, with no command typed (`GLYD_NO_SERVICE=1` in front of `sh` leaves 
 glyd pull gemma4:12b:wren                      # download a model (by name or Hub id)
 curl localhost:11434/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"gemma4:12b:wren","messages":[{"role":"user","content":"hi"}]}'    # loads it; the answer streams as with glyd serve
-glyd ps                              # what is loaded, for how long, and when it is unloaded
+glyd ps                              # what is loaded, for how long, and when it is unloaded (or that it is pinned)
+glyd service pin gemma4:12b:wren               # keep it loaded once it is loaded (glyd service unpin to let it go)
 glyd stop gemma4:12b:wren                      # unload it now (glyd stop --all)
 glyd run gemma4:12b:wren                       # a chat through the service (its model, no second copy on the GPU)
 glyd service install | uninstall | status | stop
@@ -20,7 +21,7 @@ kept KV cache) and leaves the GPU by its program ending, which frees all of its 
 | | |
 |---|---|
 | `--port N` | The port. Fixed (11434, where Ollama's clients also look). A port in use is an error that names the program that has it, never a move to another port. `glyd ps`, `stop` and `run` read `--port N` or `GLYD_SERVICE_PORT=N`. |
-| `--keep-alive T` | How long a model stays loaded after its last request: `90s`, `5m` (the default), `2h`, `0` (unload at once), `never`. |
+| `--keep-alive T` | How long a model stays loaded after its last request: `90s`, `5m` (the default), `2h`, `0` (unload at once), `never`. A model's section of the config file, and a request's `keep_alive`, go over it for that model (below). |
 | `--max-loaded N` | The most models held at once. Where the GPU's memory can be read (nvidia-smi) models are held by memory: a load first unloads the least recently used idle models until the model's footprint (measured when it first loaded) fits beside what is free, and this is only a ceiling (16). Where it cannot (a Mac, AMD), it is the count (2). A request for a model when every loaded one is busy waits up to 30 s, then is answered 503; a load that fails for want of memory is tried again once with the idle models unloaded. |
 | `--context N`, `--users N`, `--temperature X` and the other sampling defaults | Passed to each model's `glyd serve`. |
 | `--config FILE` | The config file, in place of the default one (below); `none` reads no file. |
@@ -50,6 +51,33 @@ Each model's `glyd serve` is started with its section over `[global]`; a flag of
 `GLYD_KEEP_ALIVE=10m`, `GLYD_CONTEXT=8192`), goes over the file for every model. A key the file does not have stops the start, named; so does a model's section that its server would refuse (a chat template file that does not parse, with its line; a keep-alive that is no time). `glyd config show service`
 prints what the service would start with and where each value came from; `glyd config show serve NAME` the same for one model. `glyd service install` writes a
 `--config FILE` given to it into the unit with its whole path; the default file needs nothing. `glyd ps`, `stop` and `run` find a service whose port the file sets.
+
+## Each model's keep-alive, loading and pins
+
+A request sets how long its model stays loaded when it is idle, from that request on: Ollama's `keep_alive`, in the body of any request that names a model
+(`/api/chat`, `/api/generate` and the `/v1` ones alike). A time as a string (`"10m"`, `"1h30m"`, `"90s"`), a number of seconds, `0` (unloaded as the request
+ends), or a negative number or `"-1"` (no end). A request with none gives the model its own again: its section's `keep_alive` in the config file, else the
+service's `--keep-alive`. So two models told different times unload at their own times. What is not a time is refused (400).
+
+```
+curl localhost:11434/api/chat -d '{"model":"gemma4:12b:wren","messages":[]}'                    # loads the model, runs nothing
+curl localhost:11434/api/chat -d '{"model":"gemma4:12b:wren","messages":[],"keep_alive":-1}'    # loads it, kept until told otherwise
+curl localhost:11434/api/chat -d '{"model":"gemma4:12b:wren","messages":[],"keep_alive":0}'     # unloads it now (not loaded for that)
+```
+
+A chat with no messages, or a generate with no prompt, loads its model through the service and runs nothing (`done_reason` `load`); with `keep_alive: 0` it
+unloads the model at once, or as its last request ends where one is running, and loads nothing (`done_reason` `unload`). The service passes Ollama's `/api`
+requests that name a model to that model's server as it passes `/v1`'s, and answers `GET /api/ps` itself: each loaded model with its own `expires_at` (when it
+is unloaded if no request comes; for a pinned model, or one with no end, the far date Ollama writes for no end), `size_vram` where its memory was measured, and
+`pinned`.
+
+A pinned model is kept once it is loaded: it is never unloaded when idle, nor to make room for another (the least recently used model that is not pinned goes
+instead), nor by a request's `keep_alive: 0`. `glyd stop` still unloads it. Pins come from the config file (`pin = true` in a model's section) and, while the
+service runs, from `glyd service pin MODEL` and `glyd service unpin MODEL`, which carry this account's secret as `glyd stop` does (`POST /v1/glyd/pin` with
+`{"model": NAME, "pin": true}`; a pin set so lasts until the service stops). An unpinned model goes by its keep-alive again.
+
+`glyd ps` shows when each model unloads, `pinned`, or `never`; `/v1/glyd/service` has for each model `keep_alive_secs` (null: no end), `unload_in_secs`,
+`expires_at` and `pinned`.
 
 ## Probes, metrics and stopping
 
