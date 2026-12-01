@@ -131,7 +131,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /v1/chat/completions` | yes | a chat, JSON or SSE |
 | `POST /v1/completions` | yes | a plain completion, JSON or SSE; `suffix` makes it a fill in the middle (see below) |
 | `POST /v1/responses` | yes | OpenAI's Responses API, stateless: JSON or SSE (see below) |
-| `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete`, `/api/create`, `/api/copy` | yes | Ollama's API (see below; create and copy keep a variant); `/api/embed` and `/api/push` answer 501 |
+| `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/embed`, `/api/push`, `/api/create` and `/api/copy` answer 501 (`glyd service` takes the last two, with the account's secret) |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | yes | Anthropic's Messages API, JSON or SSE (see below; not tracked by id) |
 | `POST /v1/glyd/tokenize`, `/tokenize` | yes | a request's prompt counted and, where asked for, its token ids listed, nothing run (see Counting a prompt) |
 | `POST /apply-template` | yes | a chat's rendered prompt with its ids: the same answer, for a body with `messages` |
@@ -224,9 +224,10 @@ and `tool` messages by `tool_name`), `prompt`, `system`, `suffix` (fill in the m
 (`completion`, `tools`, `thinking`, `vision`, `insert`: the list `/v1/glyd/info` has), its `context_length`, the server's defaults as `parameters` (`num_ctx`, `temperature`, `top_p`, `repeat_penalty`, and `top_k` and `min_p` where set, a line each) and the chat template's own text in `model_info` under `tokenizer.chat_template`, where a GGUF's metadata has it (`template` stays `{{ .Prompt }}`: the server has no Go template, a prompt is written by the model's own). `/api/pull` of that model says `success`, of another is 404 with what to run; `/api/delete` of the served model is refused.
 Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`. `glyd service` pulls a model with its progress and deletes one through `/api/pull` and `/api/delete`
 (with the account's secret, and a pull where the operator turned pulls on), and loads one and follows every change of state over `/v1/glyd/load` and
-`/v1/glyd/events`: [the service's page](service.md), Managing the models over HTTP. `POST /api/create` and `/api/copy` keep a variant (a name over a model with a
-system prompt, sampling defaults and a template: the service's page, Variants) in Glyd's store, a field Glyd does not take named in the refusal; `glyd serve NAME` of
-a variant serves its base with them, its defaults written into each request that does not set them, and `/api/show` says its Modelfile.
+`/v1/glyd/events`: [the service's page](service.md), Managing the models over HTTP. A variant (a name over a model with a system prompt, sampling defaults and a
+template: the service's page, Variants) is made with `glyd create` or `glyd cp`, or through `glyd service`'s `/api/create` and `/api/copy` with the account's secret;
+`glyd serve`, which has no such secret, writes nothing in the store, and answers `/api/create` and `/api/copy` with 501 and where to make one. `glyd serve NAME` of a
+variant serves its base with its settings, its defaults written into each request that does not set them, and `/api/show` says its Modelfile.
 
 ## Tool calls and thinking by family
 

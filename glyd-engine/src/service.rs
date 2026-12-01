@@ -3526,6 +3526,37 @@ mod tests {
         (addr, sv)
     }
 
+    /// Every request that writes or removes something in the store of variants (a create, a copy, a delete) is refused without the account's secret, or with a
+    /// secret's MAC of another request, and changes nothing on disk.
+    #[test]
+    fn a_create_copy_or_delete_without_the_secret_changes_nothing_in_the_store() {
+        let m = Manifest::load();
+        let dir = std::env::temp_dir().join(format!("glyd-service-unsigned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::variant::save_in(&dir, &crate::variant::Variant { name: "kept".into(), from: "a/x".into(), ..Default::default() }, &m).unwrap();
+        let on_disk = || {
+            let mut files: Vec<(String, Vec<u8>)> =
+                std::fs::read_dir(&dir).unwrap().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap())).collect();
+            files.sort();
+            files
+        };
+        let before = on_disk();
+        let (addr, _sv) = live_with(&Fakes::new(), None, None, true, Models { variants: Some(dir.clone()), ..Models::default() });
+        let wrong = control_auth(SECRET, addr.port(), "POST", "/v1/glyd/unload", "{}", now_secs());
+        for (method, path, body) in [
+            ("POST", "/api/create", r#"{"model":"new","from":"a/x","stream":false}"#),
+            ("POST", "/api/copy", r#"{"source":"kept","destination":"copied"}"#),
+            ("DELETE", "/api/delete", r#"{"model":"kept"}"#),
+        ] {
+            for headers in [vec![], vec![("X-Glyd-Auth", wrong.as_str())]] {
+                let (c, b) = http(addr, method, path, &headers, body);
+                assert!(c == 403 && b.contains("secret"), "{path} {headers:?}: {c} {b}");
+            }
+        }
+        assert_eq!(on_disk(), before, "nothing was written or removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #565: two variants of one base load the base once, and each request has its own variant's defaults written in; a variant that sets a context has a
     /// server of its own, started with it. The variants are listed by /v1/models and /api/tags, marked; /api/create (a field Glyd does not take, and a Go
     /// template, named) and /api/copy carry the account's secret; /api/show says the variant's Modelfile and its base; /api/delete takes a variant out alone.

@@ -75,7 +75,6 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     // among the models
     match (a.pos.first().map(String::as_str), a.pos.get(1)) {
         (Some("serve"), Some(_)) if !a.has("help") => {
-            crate::variant::open_store();
             if let Some((b, v)) = crate::variant::serve_args(&a, &crate::variant::dir(), &crate::models::Manifest::load()) {
                 eprintln!("{prog}: {} is a variant over {}", v.name, v.from);
                 crate::variant::set_served(v);

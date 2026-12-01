@@ -1,7 +1,7 @@
 //! Model variants (#565): a name that carries a base model and what a request to it gets where it says nothing itself: a system prompt, messages before the
 //! conversation, sampling defaults, and for the server that runs it a chat template, a context and a number of users. A variant holds no weights: it is a small
-//! file in Glyd's store (`variants/NAME.json`, and `NAME.jinja` beside it where it has a template), made by `glyd create NAME -f Modelfile`, `/api/create` or
-//! `/api/copy`, and served over its base: `glyd serve NAME` serves the base with the variant's settings, and `glyd service` passes a request for it to the base's
+//! file in Glyd's store (`variants/NAME.json`, and `NAME.jinja` beside it where it has a template), made by `glyd create NAME -f Modelfile`, `glyd cp`, or the
+//! service's `/api/create` and `/api/copy` (which carry the account's secret; `glyd serve` writes nothing in the store), and served over its base: `glyd serve NAME` serves the base with the variant's settings, and `glyd service` passes a request for it to the base's
 //! server with the variant's defaults written into the request, so two variants of one base load the base once (one that sets a context, users or a template
 //! needs a server of its own).
 //!
@@ -55,19 +55,6 @@ pub struct Variant {
 /// Where the variants are kept: `variants/` in Glyd's cache (`store::cache_root`).
 pub fn dir() -> PathBuf {
     crate::store::cache_root().join("variants")
-}
-
-static STORE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-/// The store of variants `glyd serve`'s `/api/create`, `/api/copy` and `/api/delete` write (`open_store`, at its start; a test's server has none, and touches
-/// no file of the user's).
-pub fn store() -> Option<&'static Path> {
-    STORE.get().map(PathBuf::as_path)
-}
-
-/// `glyd serve`'s store of variants from now on: `dir()`.
-pub fn open_store() {
-    let _ = STORE.set(dir());
 }
 
 /// A variant's name as it is kept: letters, digits, `.`, `_` and `-` (Ollama's `:latest` taken off); never a model's short name, a Hub id or a path. Err: why not.
