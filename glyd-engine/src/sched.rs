@@ -33,7 +33,19 @@ pub const FUSED_ROWS: usize = 64;
 pub enum Ev {
     Token(u32),
     Lp(Lp),
+    /// How far the prompt has been read, where the reply asks (`Reply::progress`): after each of its chunks, and as the sequence is let in where the cache holds
+    /// some of it. Never after the reply's first token.
+    Progress(Progress),
     End(std::result::Result<Finish, crate::ffi::Error>),
+}
+
+/// How far a sequence's prompt has been read (`Ev::Progress`): its tokens whose keys and values are in the cache, of the prompt's `total`, and `cached` of them found
+/// in the cache as the sequence was let in (no pass of its own ran them: they count as done at once).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub done: usize,
+    pub total: usize,
+    pub cached: usize,
 }
 
 /// A sequence to run: its prompt, what the reply is asked to be, where its tokens go, and a flag that ends it (the request has all it wants, or has gone).
@@ -112,6 +124,8 @@ pub struct Reply {
     pub logprobs: Option<usize>,
     /// Tokens besides the end-of-sequence tokens that end the reply (vLLM's `stop_token_ids`); not part of its text.
     pub stop_ids: Vec<u32>,
+    /// Progress events asked for while the prompt is read (`Ev::Progress`; llama.cpp's `return_progress`).
+    pub progress: bool,
 }
 
 /// A reply's thinking as the scheduler follows it: the tokens of the mark that opens it and of the mark that closes it (the family's own: `reader::reasoning_marks`),
@@ -750,6 +764,8 @@ struct Seq {
     pages: Vec<i32>,
     /// Tokens whose keys and values are in the pages.
     done: usize,
+    /// The prompt's tokens the last progress event said were done (`tell`).
+    told: usize,
     /// Full pages given to the cache (a slot step that finds blocks by name: full blocks told to it), and the name of the last (`kv::block_hash`; the scope's root with none).
     published: usize,
     chain: u128,
@@ -1201,6 +1217,18 @@ impl<B: ModelStep> Sched<B> {
         self.active.is_empty() && self.waiting.is_empty() && self.loading.is_empty() && self.flight.is_none()
     }
 
+    /// A progress event for running sequence `i` (`Ev::Progress`), where its reply asks for them and more of its prompt is done than it was last told; none once
+    /// it has a token (a sequence sent back runs its tokens again unseen).
+    fn tell(&mut self, i: usize) {
+        let s = &mut self.active[i];
+        let done = s.done.min(s.prompt);
+        if s.reply.progress && s.generated == 0 && done > s.told {
+            s.told = done;
+            let p = Progress { done, total: s.prompt, cached: s.cached.load(Relaxed) as usize };
+            self.pending.push((s.out.clone(), Ev::Progress(p)));
+        }
+    }
+
     /// Running sequence `i` taken out of the running ones: its output in the step in flight is not taken.
     fn unrun(&mut self, i: usize) -> Seq {
         let s = self.active.remove(i);
@@ -1383,6 +1411,7 @@ impl<B: ModelStep> Sched<B> {
             generated: 0,
             pages: Vec::new(),
             done: 0,
+            told: 0,
             published: 0,
             chain: 0,
             head_names: None,
@@ -1665,6 +1694,7 @@ impl<B: ModelStep> Sched<B> {
             self.stats.prompt += s.tokens.len() as u64;
             self.stats.hit += s.done as u64;
             self.active.push(s);
+            self.tell(self.active.len() - 1);
         }
         Ok(())
     }
@@ -1732,6 +1762,7 @@ impl<B: ModelStep> Sched<B> {
         self.stats.prompt += s.tokens.len() as u64;
         self.stats.hit += held as u64;
         self.active.push(s);
+        self.tell(self.active.len() - 1);
         Ok(true)
     }
 
@@ -2290,6 +2321,7 @@ impl<B: ModelStep> Sched<B> {
             }
             let Some(i) = at(&self.active, id) else { continue };
             self.active[i].done += n;
+            self.tell(i);
             self.publish(i)?;
             if let Some(sample) = sample {
                 self.active[i].prefilling = false;
@@ -2527,6 +2559,7 @@ impl<B: ModelStep> Sched<B> {
             }
             let Some(i) = at(&self.active, id) else { continue };
             self.active[i].done += n;
+            self.tell(i);
             self.publish(i)?;
             if let Some(sample) = sample {
                 self.active[i].prefilling = false;
@@ -2959,7 +2992,7 @@ pub(crate) mod tests {
     }
 
     fn reply(max_new: usize) -> Reply {
-        Reply { params: Params { temperature: 0.0, ..Params::default() }, max_new, ignore_eos: false, logprobs: None, stop_ids: Vec::new() }
+        Reply { params: Params { temperature: 0.0, ..Params::default() }, max_new, ignore_eos: false, logprobs: None, stop_ids: Vec::new(), progress: false }
     }
 
     pub fn add<B: ModelStep>(s: &mut Sched<B>, prompt: Vec<u32>, max_new: usize) -> (Receiver<Ev>, Arc<AtomicBool>) {
@@ -2986,7 +3019,7 @@ pub(crate) mod tests {
         loop {
             match rx.recv().expect("the sequence ends") {
                 Ev::Token(t) => out.push(t),
-                Ev::Lp(_) => {}
+                Ev::Lp(_) | Ev::Progress(_) => {}
                 Ev::End(f) => return (out, f.expect("no error")),
             }
         }
@@ -3003,6 +3036,56 @@ pub(crate) mod tests {
 
     fn prompt(seed: u32, n: usize) -> Vec<u32> {
         (0..n as u32).map(|i| 1 + (seed * 7919 + i * 104_729) % 4000).collect()
+    }
+
+    /// #573: a reply that asks for progress has an event after each chunk of its prompt, rising to the prompt's length before its first token; the tokens found in
+    /// the cache count as done at once (an event as the sequence is let in, before any pass of its own); a reply that does not ask has none, and the same tokens.
+    #[test]
+    fn a_long_prompt_says_how_far_it_is_read() {
+        let p = prompt(3, 100);
+        let mut s = Sched::new(Fake::new(64, 32), 4);
+        let mut ask = |progress: bool| -> (Vec<Progress>, Vec<u32>) {
+            let (tx, rx) = channel();
+            s.submit(Submit {
+                prompt: p.clone(),
+                reply: Reply { progress, ..reply(5) },
+                out: tx,
+                abort: Default::default(),
+                resumed: Default::default(),
+                cached: Default::default(),
+                created: Default::default(),
+                salt: 0,
+                pin: 0,
+                images: Vec::new(),
+            });
+            run(&mut s);
+            let (mut told, mut toks) = (Vec::new(), Vec::new());
+            loop {
+                match rx.recv().expect("the sequence ends") {
+                    Ev::Progress(x) => {
+                        assert!(toks.is_empty(), "progress after a token: {x:?}");
+                        told.push(x);
+                    }
+                    Ev::Token(t) => toks.push(t),
+                    Ev::Lp(_) => {}
+                    Ev::End(f) => {
+                        f.expect("no error");
+                        return (told, toks);
+                    }
+                }
+            }
+        };
+        // the first: nothing in the cache, a chunk of 32 tokens a pass
+        let (told, toks) = ask(true);
+        assert_eq!(told.iter().map(|x| (x.done, x.total, x.cached)).collect::<Vec<_>>(), [(32, 100, 0), (64, 100, 0), (96, 100, 0), (100, 100, 0)]);
+        assert_eq!(toks, reference(&p, 5));
+        // the same prompt again: its full pages are in the cache, told at once, then the rest
+        let (told, again) = ask(true);
+        assert_eq!(told.iter().map(|x| (x.done, x.total, x.cached)).collect::<Vec<_>>(), [(96, 100, 96), (100, 100, 96)]);
+        assert_eq!(again, toks);
+        // not asked: none
+        let (told, plain) = ask(false);
+        assert_eq!((told, plain), (Vec::new(), toks));
     }
 
     /// Prompts run several to a pass give every sequence the tokens it has alone, whatever the mix of lengths, a shared start, sampling from the logits' rows, and a pool too small for all of them.
@@ -3064,6 +3147,7 @@ pub(crate) mod tests {
                         match r.recv().unwrap() {
                             Ev::Token(t) => toks.push(t),
                             Ev::Lp(l) => lps.push((l.token, l.logprob, l.top)),
+                            Ev::Progress(_) => {}
                             Ev::End(_) => return (toks, lps),
                         }
                     }
@@ -3241,6 +3325,7 @@ pub(crate) mod tests {
             match ev {
                 Ev::Token(t) => tokens.push(t),
                 Ev::Lp(lp) => lps.push(lp.token),
+                Ev::Progress(_) => {}
                 Ev::End(_) => break,
             }
         }
@@ -3709,7 +3794,7 @@ pub(crate) mod tests {
         loop {
             match rx.recv().expect("the sequence ends") {
                 Ev::Token(t) => out.push(t),
-                Ev::Lp(_) => {}
+                Ev::Lp(_) | Ev::Progress(_) => {}
                 Ev::End(f) => return (out, f.map_err(|e| e.msg)),
             }
         }
@@ -3966,7 +4051,7 @@ pub(crate) mod tests {
                 let (tx, rx) = channel();
                 s.submit(Submit {
                     prompt: p.clone(),
-                    reply: Reply { params, max_new: 12, ignore_eos: false, logprobs: None, stop_ids: Vec::new() },
+                    reply: Reply { params, max_new: 12, ignore_eos: false, logprobs: None, stop_ids: Vec::new(), progress: false },
                     out: tx,
                     abort: Arc::new(AtomicBool::new(false)),
                     resumed: Default::default(),
@@ -4007,6 +4092,7 @@ pub(crate) mod tests {
             loop {
                 match rx.recv().expect("the sequence ends") {
                     Ev::Lp(l) => lps.push(l),
+                    Ev::Progress(_) => {}
                     Ev::Token(t) => toks.push(t),
                     Ev::End(f) => return (lps, toks, f.expect("no error")),
                 }
@@ -4023,7 +4109,7 @@ pub(crate) mod tests {
                 let (tx, rx) = channel();
                 s.submit(Submit {
                     prompt: p.clone(),
-                    reply: Reply { params, max_new: 10, ignore_eos: false, logprobs, stop_ids: Vec::new() },
+                    reply: Reply { params, max_new: 10, ignore_eos: false, logprobs, stop_ids: Vec::new(), progress: false },
                     out: tx,
                     abort: Arc::new(AtomicBool::new(false)),
                     resumed: Default::default(),
@@ -4075,6 +4161,7 @@ pub(crate) mod tests {
                 ignore_eos: false,
                 logprobs: None,
                 stop_ids: Vec::new(),
+                progress: false,
             },
             out: tx,
             abort: Arc::new(AtomicBool::new(false)),
@@ -4103,6 +4190,7 @@ pub(crate) mod tests {
                     ignore_eos: true,
                     logprobs: None,
                     stop_ids: Vec::new(),
+                    progress: false,
                 },
                 out: tx,
                 abort: Arc::new(AtomicBool::new(false)),
@@ -4147,7 +4235,7 @@ pub(crate) mod tests {
             let rxs: Vec<_> = which
                 .iter()
                 .map(|&k| {
-                    let reply = Reply { params: kinds[k].clone(), max_new: 12, ignore_eos: false, logprobs: None, stop_ids: Vec::new() };
+                    let reply = Reply { params: kinds[k].clone(), max_new: 12, ignore_eos: false, logprobs: None, stop_ids: Vec::new(), progress: false };
                     add_reply(&mut s, prompt(k as u32 + 3, 9 + 4 * k), reply)
                 })
                 .collect();
@@ -4182,7 +4270,14 @@ pub(crate) mod tests {
             let (tx, rx) = channel();
             s.submit(Submit {
                 prompt: p.clone(),
-                reply: Reply { params: Params { temperature: 0.0, min_tokens, ..Params::default() }, max_new: 12, ignore_eos: false, logprobs: None, stop_ids },
+                reply: Reply {
+                    params: Params { temperature: 0.0, min_tokens, ..Params::default() },
+                    max_new: 12,
+                    ignore_eos: false,
+                    logprobs: None,
+                    stop_ids,
+                    progress: false,
+                },
                 out: tx,
                 abort: Arc::new(AtomicBool::new(false)),
                 resumed: Default::default(),

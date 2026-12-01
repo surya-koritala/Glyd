@@ -150,7 +150,7 @@ pub fn openai_of_with(v: &Value, images: bool) -> std::result::Result<Value, Str
         }
     }
     // (a prompt too long for the context: refused unless the request asks for its oldest turns to be dropped, as the OpenAI API's request does)
-    for k in ["max_tokens", "temperature", "top_p", "top_k", "stream", "cache_salt", "truncate_prompt_tokens", "truncation_side"] {
+    for k in ["max_tokens", "temperature", "top_p", "top_k", "stream", "cache_salt", "truncate_prompt_tokens", "truncation_side", "return_progress"] {
         if let Some(x) = v.get(k) {
             o.push((k, x.clone()));
         }
@@ -336,7 +336,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Ok(o) => o,
         Err(m) => return fail(s, cors, 400, &m),
     };
-    let thinking = thinking_on(&v);
+    let (thinking, began) = (thinking_on(&v), std::time::Instant::now());
     if count {
         return match prepare(sh, &o) {
             Ok(p) => respond_with(s, 200, "application/json", cors, format!("{{\"input_tokens\":{}}}", p.pr.ids.len()).as_bytes()),
@@ -371,6 +371,8 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 match out_rx.recv_timeout(WAIT_TICK) {
                     // (waiting for its turn or its prompt: a ping, as Anthropic's API sends them, and a look at the client)
                     Err(RecvTimeoutError::Timeout) => ok = event(s, "ping", "") && !client_gone(s),
+                    // (how far the prompt is read, where the request asked: an event of its own, which a client that does not know it passes over as a ping)
+                    Ok(Out::Progress(_, p)) => ok = event(s, "prompt_progress", &format!("\"prompt_progress\":{}", super::progress_json(0, &p, began))),
                     Ok(Out::Delta(_, d)) => ok = blocks.delta(s, &d),
                     Ok(Out::Done { last, done, .. }) => {
                         let _ = blocks.delta(s, &last)
@@ -409,7 +411,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     abort.store(true, Ordering::Relaxed);
                     return;
                 }
-                Err(RecvTimeoutError::Timeout) | Ok(Out::Delta(..)) => {}
+                Err(RecvTimeoutError::Timeout) | Ok(Out::Delta(..) | Out::Progress(..)) => {}
                 Ok(Out::Done { done, thinking: reasoning, .. }) => {
                     let mut content: Vec<String> = Vec::new();
                     // (the thinking block first wherever thinking was asked for, empty where the model wrote none, as the stream's)

@@ -738,6 +738,7 @@ fn sched(a: &Args) -> Result<()> {
         ignore_eos: true,
         logprobs: None,
         stop_ids: Vec::new(),
+        progress: false,
     };
     // each alone, on the engine's own sequence (`conv::Gen::reply`)
     let mut alone = Vec::new();
@@ -780,7 +781,7 @@ fn sched(a: &Args) -> Result<()> {
         while let Ok(ev) = rx.recv() {
             match ev {
                 Ev::Token(t) => out.push(t),
-                Ev::Lp(_) => {}
+                Ev::Lp(_) | Ev::Progress(_) => {}
                 Ev::End(Ok(Finish::Length)) => break,
                 Ev::End(f) => return err(format!("a sequence ended {f:?}")),
             }

@@ -428,7 +428,14 @@ impl Talk<'_> {
             ));
         }
         let budget = self.e.capacity().saturating_sub(prompt.len());
-        let opts = Reply { params: r.params.clone(), max_new: r.max_new.min(budget).max(1), ignore_eos: r.ignore_eos, logprobs: None, stop_ids: Vec::new() };
+        let opts = Reply {
+            params: r.params.clone(),
+            max_new: r.max_new.min(budget).max(1),
+            ignore_eos: r.ignore_eos,
+            logprobs: None,
+            stop_ids: Vec::new(),
+            progress: false,
+        };
         let tok = self.tok;
         // (a family's markup, Kimi-K3's tags or Gemma 4's, through its reader, from inside the think channel where the prompt ends in it)
         let reader = self.chat.and_then(|c| crate::reader::ReaderKind::of(c, &tok.decode(&prompt[prompt.len().saturating_sub(6)..]).unwrap_or_default()));

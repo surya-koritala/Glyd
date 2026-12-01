@@ -292,7 +292,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `bf16`, or `12-bit` where the engine holds them in the lossless 12-bit pages (`GLYD_KV=lossless`, where the plan took them: the plan's `kv_format`). The `costs` profile below counts the keys and values in bf16, its formula, whichever pages are loaded.
 - `fields`: `read` are the request fields this server reads (some values of some are refused, below), `no_effect` change
   nothing here, `refused` are refused when set to anything but null or the value that means "not asked" (false, 0, []). The record's lists had 38, 12 and 38
-  names; this tree's have 69, 12 and 25 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
+  names; this tree's have 70, 12 and 25 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
 - Times are Unix seconds, to the millisecond.
 - `memory.devices` (not in the record above, added after it): the engine's buffers by GPU, one entry a CUDA context the engine opened or held a buffer
   in (`gpu`, `engine_bytes`, `peak_bytes`, `peak_at`); `engine_bytes` and `peak_bytes` above are every GPU's together.
@@ -671,6 +671,29 @@ data: [DONE]
 - While a request waits for its turn or its prompt is read for more than a second, the stream's headers go out and an SSE
   comment (`: waiting`) comes each second.
 - An error after the stream began: `data: {"error":{"message":"...","type":"server_error"}}`, then `data: [DONE]`.
+
+### How far the prompt is read
+
+A streamed request with `"return_progress": true` (llama.cpp's field) is told how far its prompt has been read, before its first words: after each chunk of the
+prompt the scheduler runs, and at once where the cache holds some of it. A chat or completions stream has a chunk of no choices for it:
+
+```
+data: {"id":"chatcmpl-1",...,"choices":[],"prompt_progress":{"index":0,"total":154,"cache":0,"processed":32,"time_ms":2}}
+data: {"id":"chatcmpl-1",...,"choices":[],"prompt_progress":{"index":0,"total":154,"cache":0,"processed":64,"time_ms":2}}
+...
+data: {"id":"chatcmpl-1",...,"choices":[],"prompt_progress":{"index":0,"total":154,"cache":0,"processed":154,"time_ms":3}}
+```
+
+- `total` is the prompt's tokens, `cache` those found in the cache (they count as done at once: the first event of a prompt the cache holds most of says them),
+  `processed` those read so far, the cache's among them, rising to `total`; `time_ms` the milliseconds since the request came; `index` the choice (the first
+  of each prompt says it; the others of `n` find its prompt in the cache).
+- The Anthropic stream (`/v1/messages`, the same field) has an event of its own, `event: prompt_progress` with `{"type":"prompt_progress","prompt_progress":{...}}`,
+  among its pings; Ollama's (`/api/chat`, `/api/generate`, the same field at the top of the request) a line with no words, `"done":false` and `prompt_progress`.
+  The Responses API has none.
+- A request that does not ask, or does not stream, gets none of them: its stream is what it was before, byte for byte. The `: waiting` comment stays, for both.
+- The chat page asks for it and shows the share of a long prompt read in place of its dots.
+- The library's stream (`engine_api::Stream`) has the same event (`sched::Ev::Progress`) where the request's `Reply::progress` asks for it.
+- The tests: `a_long_prompt_says_how_far_it_is_read` (the scheduler, on its made-up model), `a_stream_says_how_far_its_prompt_is_read` (the three streams).
 
 Errors before a reply:
 

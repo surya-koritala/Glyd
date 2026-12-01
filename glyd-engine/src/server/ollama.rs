@@ -345,6 +345,10 @@ fn set_overflow(o: &mut Vec<(&'static str, Value)>, v: &Value) {
     if v.get("shift").and_then(Value::as_bool) == Some(true) {
         o.push(("shift", Value::Bool(true)));
     }
+    // (not Ollama's: llama.cpp's `return_progress`, a line with `prompt_progress` while the prompt is read)
+    if let Some(x) = v.get("return_progress") {
+        o.push(("return_progress", x.clone()));
+    }
 }
 
 /// The images of a message (base64, as the Ollama libraries send them) as image parts after its text.
@@ -565,6 +569,17 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                     return;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
+                // (how far the prompt is read, where the request asked: a line with no words and `prompt_progress`)
+                Ok(Out::Progress(_, p)) => {
+                    if live {
+                        started = started || start_lines(s, cors);
+                        let piece = shape.piece("", "", &[], None);
+                        if !(started && line(s, &format!("{piece},\"prompt_progress\":{}}}", super::progress_json(0, &p, begun)))) {
+                            abort.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
                 Ok(Out::Delta(_, d)) => {
                     first.get_or_insert_with(|| begun.elapsed());
                     if live {

@@ -54,7 +54,8 @@ impl Cancel {
     }
 }
 
-/// A request's reply as it is made: events until `Ev::End`. Dropping it, or cancelling, ends the sequence.
+/// A request's reply as it is made: events until `Ev::End`. Dropping it, or cancelling, ends the sequence. A reply that asks (`Reply::progress`) has `Ev::Progress`
+/// events while its prompt is read, before its first token: what a library caller's progress callback reads (#249).
 pub struct Stream {
     events: Receiver<Ev>,
     cancel: Cancel,

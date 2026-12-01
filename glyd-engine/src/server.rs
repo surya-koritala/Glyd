@@ -1011,6 +1011,8 @@ struct Api {
     echo_texts: Vec<String>,
     /// How the prompt is cut where it is too long (`truncate_prompt_tokens`; Ollama's `truncate`): None, it is refused.
     cut: Option<overflow::Cut>,
+    /// A streamed reply says how far its prompt has been read (llama.cpp's `return_progress`): `prompt_progress` events (`progress_json`).
+    progress: bool,
 }
 
 /// A request's integer field: absent or null is None; a number that is not whole is refused.
@@ -1261,6 +1263,11 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
         total: n as usize,
         echo_texts: Vec::new(),
         cut: overflow::cut_of(v, chat)?,
+        progress: match v.get("return_progress") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b && stream,
+            Some(_) => return Err("`return_progress` must be true or false.".to_string()),
+        },
     })
 }
 
@@ -1572,6 +1579,14 @@ enum Out {
     },
     /// The request cannot go on: why, and whether it is the server's doing (the model's step failed, the engine stopped) and not the request's own (a prompt the cache does not hold).
     Failed(String, bool),
+    /// How far choice i's prompt has been read (`sched::Ev::Progress`), where the request asked (`return_progress`).
+    Progress(usize, crate::sched::Progress),
+}
+
+/// How far choice `i`'s prompt has been read, as llama.cpp's streams say it (`prompt_progress`): its tokens (`total`), those found in the cache (`cache`), those read
+/// so far, the cache's among them (`processed`), and the milliseconds since the request began (`time_ms`).
+pub(crate) fn progress_json(i: usize, p: &crate::sched::Progress, began: std::time::Instant) -> String {
+    format!("{{\"index\":{i},\"total\":{},\"cache\":{},\"processed\":{},\"time_ms\":{}}}", p.total, p.cached, p.done, began.elapsed().as_millis())
 }
 
 /// The sequence of `h` asked to end, and waited for until the engine has let it go (its end comes last; a closed channel is an engine that has stopped): what it held is the engine's to use again
@@ -1590,6 +1605,13 @@ fn settle(h: &Handle) {
 fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, whole: bool, out: Sender<Out>, mut first: Option<Sender<()>>) {
     loop {
         let ev = h.events.recv();
+        // (how far the prompt is: passed on, and not the first event the others wait for, which comes once the prompt has run)
+        if let Ok(Ev::Progress(p)) = ev {
+            if out.send(Out::Progress(i, p)).is_err() {
+                return settle(&h);
+            }
+            continue;
+        }
         if let Some(f) = first.take() {
             let _ = f.send(());
         }
@@ -1599,6 +1621,7 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, whole: bool, out: Sender
                 c.lp(lp);
                 Ok(None)
             }
+            Ok(Ev::Progress(_)) => Ok(None),
             Ok(Ev::Token(t)) => match c.token(tok, t) {
                 Ok(d) => {
                     if !d.is_empty() && out.send(Out::Delta(i, d)).is_err() {
@@ -1755,6 +1778,7 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         ignore_eos: r.ignore_eos,
         logprobs: None,
         stop_ids: r.stop_ids.clone(),
+        progress: api.progress,
     };
     let salt = salt_of(o);
     // (a reply that may go on past the context's end: not one held to a grammar, whose place in it is not read again, nor one with images)
@@ -1883,6 +1907,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let mut acc: Vec<Whole> = (0..api.total).map(|_| Whole::default()).collect();
     let (kind, stream_kind) = if chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
     let fp = fingerprint(sh);
+    let began = std::time::Instant::now();
     // (a reply whose prompt was cut says what was dropped, in every chunk of a stream)
     let cut = overflow::Truncated::field(truncated);
     let head =
@@ -1920,7 +1945,14 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             };
             for i in 0..api.n {
                 let idx = pi * api.n + i;
-                let mut reply = Reply { params: r.params.clone(), max_new, ignore_eos: r.ignore_eos, logprobs: api.logprobs, stop_ids: r.stop_ids.clone() };
+                let mut reply = Reply {
+                    params: r.params.clone(),
+                    max_new,
+                    ignore_eos: r.ignore_eos,
+                    logprobs: api.logprobs,
+                    stop_ids: r.stop_ids.clone(),
+                    progress: api.progress && i == 0,
+                };
                 reply.params.seed = r.params.seed.wrapping_add(i as u64);
                 // (each choice's thinking followed, and counted, on its own)
                 reply.params.thinking = thinking_of(sh, chat, pr, &r);
@@ -1974,6 +2006,16 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 Out::Failed(e, server) => {
                     failure = Some(e);
                     server_fault = server;
+                }
+                // (how far a prompt is read, where the request asked: a chunk of no choices, as the usage's, with `prompt_progress`)
+                Out::Progress(i, p) => {
+                    if api.stream && !gone {
+                        if !started {
+                            started = true;
+                            gone = !start_stream(s, &head, chat, &api, &req.cors);
+                        }
+                        gone = gone || sse(s, &format!("{head},\"choices\":[],\"prompt_progress\":{}}}", progress_json(i, &p, began))).is_err();
+                    }
                 }
                 Out::Delta(i, d) => {
                     if !api.stream {
@@ -2223,6 +2265,7 @@ const DONE: &[&str] = &[
     "chat_template_kwargs",
     "request_id",
     "return_tokens_as_token_ids",
+    "return_progress",
     "best_of",
     "suffix",
     "cache_salt",
@@ -3132,7 +3175,7 @@ impl Gen for Remote {
                         return Ok((tokens, Finish::Stopped));
                     }
                 }
-                Ok(Ev::Lp(_)) => {}
+                Ok(Ev::Lp(_) | Ev::Progress(_)) => {}
                 Ok(Ev::End(Ok(f))) => return Ok((tokens, f)),
                 Ok(Ev::End(Err(e))) => return Err(e),
                 Err(_) => return err("the engine stopped"),
@@ -7390,6 +7433,47 @@ pub(crate) mod tests {
     #[cfg(feature = "dev")]
     fn serve_thinker(tag: &str, template: &str, reply: &str, budget: Option<usize>) -> std::net::SocketAddr {
         serve_family(tag, template, &[], reply, ("</think>", "Yes."), budget)
+    }
+
+    /// #573: a streamed reply that asks (`return_progress`, llama.cpp's field) says how far its long prompt is read before its first words: chunks of no choices
+    /// with `prompt_progress` rising to the prompt's tokens, and on a second ask the tokens found in the cache counted at once. A stream that does not ask has none
+    /// of them, and the same words. The Anthropic stream says it as an event of its own, Ollama's as a line with no words.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_stream_says_how_far_its_prompt_is_read() {
+        let addr = serve_fake_in(Fake::new(64, 32), None, 2, false, Some("k"), &[], crate::runtime::context::Context::new());
+        let long = |w: &str| format!(r#"[{{"role":"user","content":"{}"}}]"#, format!("{w} ").repeat(150));
+        let body = |w: &str, extra: &str| format!(r#"{{"messages":{},"max_tokens":4,"temperature":0,"stream":true{extra}}}"#, long(w));
+        let told = |stream: &str| -> Vec<(u64, u64, u64)> {
+            stream
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: ").or(Some(l)))
+                .filter_map(|d| json::parse(d).ok())
+                .filter_map(|v| {
+                    let p = v.get("prompt_progress")?.clone();
+                    Some((f64_of(at(&p, &["processed"])) as u64, f64_of(at(&p, &["total"])) as u64, f64_of(at(&p, &["cache"])) as u64))
+                })
+                .collect()
+        };
+        let (st, asked) = ask_k(addr, "/v1/chat/completions", &body("one", r#","return_progress":true"#));
+        let first = told(&asked);
+        assert!(st == 200 && first.len() >= 3, "{asked}");
+        assert!(first.windows(2).all(|w| w[0].0 < w[1].0) && first.iter().all(|x| x.1 == first[0].1 && x.2 == 0), "{first:?}");
+        assert_eq!(first.last().map(|x| x.0), Some(first[0].1), "{first:?}");
+        assert!(asked.rfind("prompt_progress") < asked.find("\"content\":\" w"), "the progress before the first words: {asked}");
+        let (_, plain) = ask_k(addr, "/v1/chat/completions", &body("one", ""));
+        assert!(!plain.contains("prompt_progress") && put_together(&plain).1 == put_together(&asked).1, "{plain}");
+        let again = told(&ask_k(addr, "/v1/chat/completions", &body("one", r#","return_progress":true"#)).1);
+        assert!(again[0].0 == again[0].2 && again[0].2 > 0 && again.last().map(|x| x.0) == Some(first[0].1), "{again:?}");
+        // the Anthropic stream's event, and Ollama's line
+        let (_, msgs) =
+            ask_k(addr, "/v1/messages", &format!(r#"{{"model":"fake","max_tokens":4,"stream":true,"return_progress":true,"messages":{}}}"#, long("two")));
+        assert!(msgs.contains("event: prompt_progress") && told(&msgs).last().is_some_and(|x| x.0 == x.1), "{msgs}");
+        let (_, lines) = ask_k(addr, "/api/chat", &format!(r#"{{"model":"fake","stream":true,"return_progress":true,"messages":{}}}"#, long("three")));
+        assert!(told(&lines).last().is_some_and(|x| x.0 == x.1) && lines.contains("\"done\":false"), "{lines}");
+        // (asked where nothing is streamed: nothing to say it in)
+        let (st, whole) = ask_k(addr, "/v1/chat/completions", &body("one", r#","return_progress":true"#).replace("\"stream\":true", "\"stream\":false"));
+        assert!(st == 200 && !whole.contains("prompt_progress"), "{whole}");
     }
 
     /// #572: llama.cpp's `grammar`, in GBNF, holds a reply: the made-up model would say something else, and the reply is what the grammar allows; vLLM's

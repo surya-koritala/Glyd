@@ -286,7 +286,7 @@ async function send(text) {
   try {
     const r = await fetch('/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctl.signal,
-      body: JSON.stringify({ model: S.model, messages: S.messages, stream: true, stream_options: { include_usage: true }, chat_template_kwargs: { enable_thinking: $('#think').checked } }),
+      body: JSON.stringify({ model: S.model, messages: S.messages, stream: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: $('#think').checked } }),
     });
     if (!r.ok) {
       let msg = 'HTTP ' + r.status;
@@ -305,6 +305,9 @@ async function send(text) {
         try { j = JSON.parse(data); } catch (e) { cut('a message arrived cut in two'); return; }
         if (j.error) { failure = { status: 0, cut: true, serverError: true, message: (j.error && j.error.message) || String(j.error) }; return; }
         if (j.usage && j.usage.total_tokens) usage = j.usage.total_tokens;
+        // (how far the prompt is read: said in place of the dots until the answer begins)
+        const pp = j.prompt_progress;
+        if (pp && pp.total > 0 && !reasoning && !content) waiting.textContent = 'Reading the prompt: ' + Math.floor(100 * pp.processed / pp.total) + '% of ' + pp.total + ' tokens';
         for (const ch of j.choices || []) {
           const d = ch.delta || {};
           const r1 = d.reasoning_content || d.reasoning;
