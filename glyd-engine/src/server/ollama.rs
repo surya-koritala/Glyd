@@ -321,6 +321,17 @@ fn set_think(o: &mut Vec<(&'static str, Value)>, think: Option<&Value>) {
     }
 }
 
+/// `truncate` and `shift`, as Ollama's requests have them: a prompt too long for the context loses its oldest turns unless `truncate` is false (the chat form's
+/// `truncate_prompt_tokens` -1), and a reply goes on past the context's end where `shift` is true (`overflow::drive_shifting`; off unless asked for).
+fn set_overflow(o: &mut Vec<(&'static str, Value)>, v: &Value) {
+    if v.get("truncate").and_then(Value::as_bool) != Some(false) {
+        o.push(("truncate_prompt_tokens", Value::Number("-1".to_string())));
+    }
+    if v.get("shift").and_then(Value::as_bool) == Some(true) {
+        o.push(("shift", Value::Bool(true)));
+    }
+}
+
 /// The images of a message (base64, as the Ollama libraries send them) as image parts after its text.
 fn with_images(text: &str, images: Option<&Value>) -> Value {
     let list = images.and_then(Value::as_array).unwrap_or(&[]);
@@ -387,6 +398,7 @@ pub(super) fn chat_of(v: &Value) -> std::result::Result<Value, String> {
     set_options(&mut o, v.get("options"))?;
     set_format(&mut o, v.get("format"))?;
     set_think(&mut o, v.get("think"));
+    set_overflow(&mut o, v);
     Ok(obj(o))
 }
 
@@ -413,6 +425,7 @@ pub(super) fn generate_of(v: &Value) -> std::result::Result<(Value, bool), Strin
     set_options(&mut o, v.get("options"))?;
     set_format(&mut o, v.get("format"))?;
     set_think(&mut o, v.get("think"));
+    set_overflow(&mut o, v);
     Ok((obj(o), !raw))
 }
 
@@ -508,15 +521,27 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
         m.push(("stream".to_string(), Value::Bool(live)));
     }
     let begun = std::time::Instant::now();
-    let Started { h, cfg, prompt_tokens, api } = match start_as(sh, tx, &o, as_chat, false) {
+    let Started { h, cfg, prompt_tokens, api, truncated, again } = match start_as(sh, tx, &o, as_chat, false) {
         Ok(st) => st,
         Err((code, m)) => return fail(s, cors, if code == 500 { 500 } else { 400 }, &m),
     };
     let abort = h.abort.clone();
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Out>();
+    // (the tokens a shift dropped, and those it read again that the cache did not hold: the reply and its prompt count say them)
+    let (shifted, ran) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+    let report = |prompt_tokens: usize| {
+        let mut t = truncated.unwrap_or_default();
+        t.shifted = shifted.load(Ordering::Relaxed);
+        (prompt_tokens + ran.load(Ordering::Relaxed), super::overflow::Truncated::field(Some(t)))
+    };
     std::thread::scope(|sc| {
         let (tok, whole) = (&sh.tok, !api.stream);
-        sc.spawn(move || drive(0, h, Choice::new(cfg), tok, whole, out_tx, None));
+        let counts = (&shifted, &ran);
+        let remote = Remote { tx: tx.clone(), window: sh.window };
+        sc.spawn(move || match again {
+            Some(a) => super::overflow::drive_shifting(h, Choice::new(cfg), tok, whole, out_tx, a, remote, counts),
+            None => drive(0, h, Choice::new(cfg), tok, whole, out_tx, None),
+        });
         let (mut first, mut started) = (None, false);
         loop {
             match out_rx.recv_timeout(WAIT_TICK) {
@@ -538,7 +563,9 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
                     }
                 }
                 Ok(Out::Done { last, done, thinking, .. }) => {
-                    let end = stats(&done, prompt_tokens, begun, first);
+                    // (the prompt's tokens as they ran, those a shift read again among them, and what was dropped)
+                    let (prompt_tokens, cut) = report(prompt_tokens);
+                    let end = stats(&done, prompt_tokens, begun, first) + &cut;
                     if live {
                         started = started || start_lines(s, cors);
                         let more = last.content.is_empty() && last.reasoning.is_empty()

@@ -201,6 +201,12 @@ pub(super) fn chat_of(v: &Value) -> std::result::Result<Value, String> {
             o.push((to, x.clone()));
         }
     }
+    // (`truncation: "auto"`: an input too long for the context loses its oldest turns, as the chat form's `truncate_prompt_tokens` -1; else it is refused)
+    match set("truncation").map(|t| t.as_str()) {
+        None | Some(Some("disabled")) => {}
+        Some(Some("auto")) => o.push(("truncate_prompt_tokens", Value::Number("-1".to_string()))),
+        Some(_) => return Err("truncation must be auto or disabled".to_string()),
+    }
     if let Some(e) = v.get("reasoning").and_then(|r| r.get("effort")).and_then(Value::as_str) {
         // (`minimal` is as little as the model's template has: none)
         o.push(("reasoning_effort", Value::from(if e == "minimal" { "none" } else { e })));
@@ -279,7 +285,7 @@ impl Ctx {
             ("service_tier", Value::from("default")),
             ("safety_identifier", get("safety_identifier", Value::Null)),
             ("prompt_cache_key", get("prompt_cache_key", Value::Null)),
-            ("truncation", Value::from("disabled")),
+            ("truncation", Value::from(if v.get("truncation").and_then(Value::as_str) == Some("auto") { "auto" } else { "disabled" })),
             ("user", get("user", Value::Null)),
         ];
         Ctx { id: format!("resp_{:016x}{id:08x}", fresh_seed()), created: now(), model: model.to_string(), fingerprint: fingerprint.to_string(), echo }
@@ -547,7 +553,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Ok(o) => o,
         Err(m) => return fail(s, cors, 400, &m),
     };
-    let Started { h, cfg, prompt_tokens, api } = match start_chat(sh, tx, &o, false) {
+    let Started { h, cfg, prompt_tokens, api, truncated, .. } = match start_chat(sh, tx, &o, false) {
         Ok(st) => st,
         Err((code, m)) => return fail(s, cors, code, &m),
     };
@@ -555,7 +561,11 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let thought = h.thought.clone();
     let thought = move || thought.as_ref().map_or(0, |t| t.load(Ordering::Relaxed) as usize);
     let abort = h.abort.clone();
-    let ctx = Ctx::new(&v, &sh.name, super::fingerprint(sh), id);
+    let mut ctx = Ctx::new(&v, &sh.name, super::fingerprint(sh), id);
+    // (what was dropped from the input to fit, where the request asked for that: `truncation: "auto"`)
+    if let Some(t) = truncated.filter(|t| *t != super::overflow::Truncated::default()) {
+        ctx.echo.push(("truncated", obj(vec![("messages", Value::from(t.messages as u64)), ("tokens", Value::from(t.tokens as u64))])));
+    }
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Out>();
     std::thread::scope(|sc| {
         let (tok, whole) = (&sh.tok, !api.stream);

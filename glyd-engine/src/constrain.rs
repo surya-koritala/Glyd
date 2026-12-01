@@ -49,8 +49,22 @@ pub struct Grammars {
     factory: ParserFactory,
     ends: Vec<u32>,
     vocab: usize,
-    /// Grammars compiled, by what asked for them (a client sends one schema again and again): the last `KEPT`.
-    kept: Mutex<Vec<(Spec, Arc<Constraint>)>>,
+    /// Grammars compiled, by what asked for them (a client sends one schema again and again): the last `KEPT`, a grammar that could not be compiled with the
+    /// reason, so that it is refused again without a compile.
+    kept: Mutex<Vec<(Spec, Result<Arc<Constraint>, String>)>>,
+    /// Grammars compiled here, those that failed among them (`compiled`).
+    compiles: std::sync::atomic::AtomicU64,
+}
+
+/// The grammars compiled in this process, those of them that failed, and those found in a cache (compiled or failed) and not compiled again (`counts`).
+static COMPILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (compiled, failed, found): the grammars compiled in this process, the failures among them, and those found in a cache and not compiled again (/metrics).
+pub fn counts() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (COMPILED.load(Relaxed), FAILED.load(Relaxed), FOUND.load(Relaxed))
 }
 
 /// How many compiled grammars are kept.
@@ -75,21 +89,34 @@ impl Grammars {
         let trie = TokTrie::from(&info, &bytes).with_eos_tokens(&ends);
         let env: TokEnv = Arc::new(Env(trie, tokenize));
         let factory = ParserFactory::new_simple(&env).map_err(|e| e.to_string())?;
-        Ok(Grammars { factory, ends, vocab: bytes.len(), kept: Mutex::new(Vec::new()) })
+        Ok(Grammars { factory, ends, vocab: bytes.len(), kept: Mutex::new(Vec::new()), compiles: Default::default() })
     }
 
     /// The grammar `spec` compiled; an error in words where it cannot be (a schema with a feature llguidance does not do, a regular expression that does not parse).
+    /// A grammar asked for again is found in the cache, compiled or failed, and is not compiled again.
     pub fn compile(&self, spec: &Spec) -> Result<Arc<Constraint>, String> {
+        use std::sync::atomic::Ordering::Relaxed;
         if let Some((_, c)) = self.kept.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(s, _)| s == spec) {
-            return Ok(c.clone());
+            FOUND.fetch_add(1, Relaxed);
+            return c.clone();
         }
-        let c = self.compile_new(spec)?;
+        let c = self.compile_new(spec);
+        COMPILED.fetch_add(1, Relaxed);
+        self.compiles.fetch_add(1, Relaxed);
+        if c.is_err() {
+            FAILED.fetch_add(1, Relaxed);
+        }
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if kept.len() >= KEPT {
-            kept.remove(0);
+            drop(kept.remove(0));
         }
         kept.push((spec.clone(), c.clone()));
-        Ok(c)
+        c
+    }
+
+    /// How many grammars this has compiled (a grammar found in its cache, compiled or failed, is not compiled again).
+    pub fn compiled(&self) -> u64 {
+        self.compiles.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn compile_new(&self, spec: &Spec) -> Result<Arc<Constraint>, String> {
@@ -564,6 +591,18 @@ mod tests {
 
     fn grammars() -> Grammars {
         Grammars::new(vocab(), &[end()], vocab().len() + 5).unwrap()
+    }
+
+    /// #568: a grammar that cannot be compiled is kept in the cache with its reason: the same one asked for again is refused, in the same words, without a
+    /// compile; one that compiles is compiled once too.
+    #[test]
+    fn a_grammar_that_fails_to_compile_is_refused_again_without_a_compile() {
+        let g = grammars();
+        let bad = Spec::Regex("(".to_string());
+        let first = g.compile(&bad).unwrap_err();
+        assert_eq!((g.compile(&bad).unwrap_err(), g.compiled()), (first, 1));
+        let good = Spec::Regex("a+".to_string());
+        assert!(g.compile(&good).is_ok() && g.compile(&good).is_ok() && g.compiled() == 2);
     }
 
     fn id(s: &str) -> u32 {

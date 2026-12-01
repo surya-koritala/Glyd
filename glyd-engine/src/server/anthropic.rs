@@ -149,7 +149,8 @@ pub fn openai_of_with(v: &Value, images: bool) -> std::result::Result<Value, Str
             o.push(("parallel_tool_calls", Value::Bool(false)));
         }
     }
-    for k in ["max_tokens", "temperature", "top_p", "top_k", "stream", "cache_salt"] {
+    // (a prompt too long for the context: refused unless the request asks for its oldest turns to be dropped, as the OpenAI API's request does)
+    for k in ["max_tokens", "temperature", "top_p", "top_k", "stream", "cache_salt", "truncate_prompt_tokens", "truncation_side"] {
         if let Some(x) = v.get(k) {
             o.push((k, x.clone()));
         }
@@ -342,13 +343,15 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             Err((code, m)) => fail(s, cors, code, &m),
         };
     }
-    let Started { h, cfg, prompt_tokens, api } = match start_chat(sh, tx, &o, !thinking) {
+    let Started { h, cfg, prompt_tokens, api, truncated, .. } = match start_chat(sh, tx, &o, !thinking) {
         Ok(st) => st,
         Err((code, m)) => return fail(s, cors, code, &m),
     };
     let (abort, found, made) = (h.abort.clone(), h.cached.clone(), h.created.clone());
     let mid = format!("msg_{:016x}{id:08x}", fresh_seed());
     let (name, n_in) = (jstr(&sh.name), prompt_tokens);
+    // (what was dropped from the prompt to fit, where the request asked for that: in the message)
+    let cut = super::overflow::Truncated::field(truncated);
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Out>();
     std::thread::scope(|sc| {
         let tok = &sh.tok;
@@ -356,7 +359,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         if api.stream {
             let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{cors}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
             let mut ok = s.write_all(head.as_bytes()).is_ok()
-                && event(s, "message_start", &format!("\"message\":{{\"id\":\"{mid}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{name},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{}}}", usage(n_in, 1, 0, 0)))
+                && event(s, "message_start", &format!("\"message\":{{\"id\":\"{mid}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{name},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null{cut},\"usage\":{}}}", usage(n_in, 1, 0, 0)))
                 && event(s, "ping", "");
             let mut blocks = Blocks::default();
             // (a reply to a request for thinking begins with its thinking block, as Anthropic's API has it, empty where the model wrote none: a client reads it
@@ -424,7 +427,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         ));
                     }
                     let body = format!(
-                        "{{\"id\":\"{mid}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{name},\"content\":[{}],\"stop_reason\":\"{}\",\"stop_sequence\":{},\"usage\":{}}}",
+                        "{{\"id\":\"{mid}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":{name},\"content\":[{}],\"stop_reason\":\"{}\",\"stop_sequence\":{}{cut},\"usage\":{}}}",
                         content.join(","),
                         stop_reason(&done, !done.calls.is_empty()),
                         done.stop.as_deref().map_or("null".to_string(), jstr),

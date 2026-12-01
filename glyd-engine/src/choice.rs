@@ -150,6 +150,11 @@ impl Choice {
         self.pending.push(lp);
     }
 
+    /// Whether the reply is inside its thinking now (a chat's).
+    pub fn in_thinking(&self) -> bool {
+        self.cfg.chat && self.split.thinking()
+    }
+
     /// Whether a stop string was found: the sequence is to be ended, what follows the string is not shown.
     pub fn stopped(&self) -> bool {
         self.stops.hit
