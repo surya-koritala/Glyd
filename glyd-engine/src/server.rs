@@ -254,10 +254,11 @@ fn body_of(req: &Req) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Refused
 }
 
 /// Where a JSON request gives a Content-Type, it is JSON's (`application/json`, its parameters aside), as vLLM's endpoints hold it: else it is refused in vLLM's
-/// words. A request that gives none is read as JSON, as it always was.
+/// words. A request that gives none is read as JSON, as it always was; so is one that says `application/x-www-form-urlencoded`, which is what `curl -d` says of a
+/// body where no header is given (the body is still held to JSON by its reader).
 fn json_type(req: &Req) -> Option<String> {
     let t = req.ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    (!t.is_empty() && t != "application/json").then(|| "Unsupported Media Type: Only 'application/json' is allowed".to_string())
+    (!t.is_empty() && t != "application/json" && t != "application/x-www-form-urlencoded").then(|| "Unsupported Media Type: Only 'application/json' is allowed".to_string())
 }
 
 /// A JSON request's body, read as `body_of` and `json_type` say: the bytes, or the status and the words it is refused with.
@@ -4706,6 +4707,8 @@ pub(crate) mod tests {
             plain
         );
         assert_eq!(text(post("/v1/chat/completions", "Content-Encoding: deflate\r\n", &packed(chat, false))), plain);
+        // (`curl -d` with no header says a form of its body: read as JSON all the same)
+        assert_eq!(text(post("/v1/chat/completions", "Content-Type: application/x-www-form-urlencoded\r\n", chat)), plain);
         for (headers, body, code, said) in [
             ("x-body-compressed: zstd\r\n", chat.to_vec(), 415, "\\\"zstd\\\" is not read here"),
             ("Content-Encoding: gzip\r\n", packed(&vec![b' '; MAX_BODY + 1], true), 413, "over 16 MiB once inflated"),
