@@ -563,7 +563,12 @@ pub fn constraint_spec(v: &Value) -> std::result::Result<Option<Spec>, String> {
                 "choice" => choice(x, &what)?,
                 "grammar" => grammar(text(x, &what)?),
                 "json_object" if x.as_bool() == Some(true) => Spec::JsonObject,
-                "json_object" | "disable_fallback" | "disable_any_whitespace" | "disable_additional_properties" | "whitespace_pattern" | "backend" => continue,
+                // (vLLM's grammar options, read below and in `in_reasoning`)
+                "disable_any_whitespace" | "disable_additional_properties" | "enable_in_reasoning" if x.as_bool().is_none() => {
+                    return Err(format!("{what} must be true or false"));
+                }
+                "json_object" | "disable_fallback" | "disable_any_whitespace" | "disable_additional_properties" | "enable_in_reasoning" | "whitespace_pattern"
+                | "backend" => continue,
                 _ => return Err(format!("{what} is not supported")),
             };
             specs.push((what, spec));
@@ -580,11 +585,26 @@ pub fn constraint_spec(v: &Value) -> std::result::Result<Option<Spec>, String> {
             specs.push((k.to_string(), f(&x, k)?));
         }
     }
-    match specs.len() {
-        0 => Ok(None),
-        1 => Ok(specs.pop().map(|s| s.1)),
-        _ => Err(format!("one form of reply at a time: {} are all set", specs.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", "))),
-    }
+    let spec = match specs.len() {
+        0 => return Ok(None),
+        1 => specs.pop().map(|s| s.1),
+        _ => return Err(format!("one form of reply at a time: {} are all set", specs.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", "))),
+    };
+    // (vLLM's grammar options for JSON, from `structured_outputs`: no white space between its tokens, an object that lists its properties takes no others; vLLM
+    // reads them from its server's settings, this server from the request)
+    let option = |k: &str| v.get("structured_outputs").and_then(|o| o.get(k)).and_then(Value::as_bool) == Some(true);
+    let (compact, closed) = (option("disable_any_whitespace"), option("disable_additional_properties"));
+    Ok(match spec {
+        Some(Spec::JsonObject) if compact => Some(Spec::JsonSchema(crate::constrain::json_options(r#"{"type":"object"}"#, true, false)?)),
+        Some(Spec::JsonSchema(s)) if compact || closed => Some(Spec::JsonSchema(crate::constrain::json_options(&s, compact, closed)?)),
+        other => other,
+    })
+}
+
+/// Whether a request's grammar holds its reply from its first token, the thinking's too (vLLM's `enable_in_reasoning`, read from `structured_outputs`): the prompt
+/// is left as the template writes it, and a reply whose prompt ends inside the thinking is held there. Else the grammar waits for the thinking to close.
+fn in_reasoning(v: &Value) -> bool {
+    v.get("structured_outputs").and_then(|o| o.get("enable_in_reasoning")).and_then(Value::as_bool) == Some(true)
 }
 
 fn num(v: &Value, k: &str) -> Option<f64> {
@@ -1751,7 +1771,9 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     // follows) the grammar waits for the thinking to close (#568, `sampler::Gate`); else it begins at once, and the thinking is closed)
     let grammar_reply = r.params.constraint.is_some() && api.tools.as_ref().map_or(true, |t| t.choice == ToolChoice::None || t.choice == ToolChoice::Auto);
     // (not Kimi-K3's, whose answer opens a channel of its own after the thinking, which the grammar would not let it write)
-    let mut wait = grammar_reply && r.thinking != Some(false) && thinking_marks(sh).is_some() && !c.is_xtml();
+    // (vLLM's `enable_in_reasoning`: the grammar holds the reply from its first token and the prompt is left as the template writes it, the thinking open)
+    let held_in_reasoning = grammar_reply && in_reasoning(v);
+    let mut wait = grammar_reply && r.thinking != Some(false) && thinking_marks(sh).is_some() && !c.is_xtml() && !held_in_reasoning;
     if let Some(rule) = json_rule(v) {
         if api.tools.is_some() {
             return err("response_format with tools is not supported yet: send one or the other");
@@ -1775,7 +1797,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
             o.kwargs.push(("enable_thinking".to_string(), Value::Bool(false)));
         }
     };
-    if (grammar_reply && !wait) || (!prefix.is_empty() && xtml_call.is_none() && api.tools.is_none()) {
+    if (grammar_reply && !wait && !held_in_reasoning) || (!prefix.is_empty() && xtml_call.is_none() && api.tools.is_none()) {
         close_thinking(&mut o);
     }
     let kept = wait.then(|| messages.clone());
@@ -1801,7 +1823,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     }
     // (a reply that must begin with a call or a JSON object, where the template has no switch for the thinking and opens it, as GLM-5.3-Flash's: closed
     // empty, as the template writes a turn without reasoning)
-    if in_thinking && (!prefix.is_empty() || (grammar_reply && !wait)) && xtml_call.is_none() {
+    if in_thinking && (!prefix.is_empty() || (grammar_reply && !wait && !held_in_reasoning)) && xtml_call.is_none() {
         text.push_str(&think_close);
         in_thinking = false;
     }
@@ -1836,7 +1858,7 @@ fn thinking_marks(sh: &Shared) -> Option<&(Vec<u32>, Vec<u32>)> {
 /// a count of its own for the request's usage. None: a plain completion, a model with no marks to follow, or a reply begun by a forced call or held to a grammar
 /// from its first token (its thinking is closed in the prompt, and the reply is the answer from its first token). A reply held to a grammar that waits for the
 /// thinking to close begins inside it: its grammar starts at the closing mark (`sampler::Gate`), which a budget puts where the thinking runs past it.
-fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request) -> Option<Thinking> {
+fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request, held_in_reasoning: bool) -> Option<Thinking> {
     if !chat || !pr.prefix.is_empty() {
         return None;
     }
@@ -1846,7 +1868,7 @@ fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request) -> Option<Thin
     let left_open =
         matches!(ReaderKind::of(sh.chat.as_ref()?.row(), &pr.text), Some(ReaderKind::Kimi { in_think: true } | ReaderKind::Gemma { in_think: true }));
     let inside = pr.in_thinking || left_open;
-    if r.params.constraint.is_some() && !inside {
+    if r.params.constraint.is_some() && (!inside || held_in_reasoning) {
         return None;
     }
     Some(Thinking { open: open.clone(), close: close.clone(), inside, budget: r.thinking_budget, count: Arc::default() })
@@ -2207,7 +2229,7 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
     };
     let reply = Reply {
         params: Params {
-            thinking: thinking_of(sh, chat, &pr, &r),
+            thinking: thinking_of(sh, chat, &pr, &r, in_reasoning(o)),
             calls: calls_for(&r.params.calls, &pr),
             end_token: api.token_ids.then(|| Arc::new(AtomicU32::new(u32::MAX))),
             ..r.params.clone()
@@ -2421,7 +2443,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 };
                 reply.params.seed = r.params.seed.wrapping_add(i as u64);
                 // (each choice's thinking followed, and counted, on its own)
-                reply.params.thinking = thinking_of(sh, chat, pr, &r);
+                reply.params.thinking = thinking_of(sh, chat, pr, &r, in_reasoning(&v));
                 reply.params.calls = calls_for(&r.params.calls, pr);
                 // (the prompt's log-probabilities are its first choice's to read, a token a step: the others' are the same)
                 reply.params.prompt_logprobs = api.prompt_logprobs.filter(|_| i == 0);
@@ -4108,6 +4130,16 @@ pub(crate) mod tests {
         assert_eq!(spec(r#"{"guided_grammar":"root ::= \"a\""}"#), Ok(Some(Spec::Gbnf("root ::= \"a\"".to_string()))));
         assert_eq!(spec(r#"{"structured_outputs":{"grammar":"root ::= \"a\""}}"#), Ok(Some(Spec::Gbnf("root ::= \"a\"".to_string()))));
         assert_eq!(spec(r#"{"structured_outputs":{"json_object":true,"disable_fallback":true}}"#), Ok(Some(Spec::JsonObject)));
+        // (vLLM's grammar options for JSON: compact, closed; not for a regular expression)
+        let schema_with = |t: &str, has: &str| matches!(spec(t), Ok(Some(Spec::JsonSchema(s))) if s.contains(has));
+        assert!(schema_with(r#"{"structured_outputs":{"json_object":true,"disable_any_whitespace":true}}"#, r#""x-guidance":{"whitespace_flexible":false}"#));
+        assert_eq!(
+            spec(r#"{"response_format":{"type":"json_object"},"structured_outputs":{"disable_additional_properties":true}}"#),
+            Ok(Some(Spec::JsonObject))
+        );
+        assert!(schema_with(r#"{"guided_json":{"properties":{"a":{}}},"structured_outputs":{"disable_additional_properties":true}}"#, r#""additionalProperties":false"#));
+        assert_eq!(spec(r#"{"structured_outputs":{"regex":"a+","disable_any_whitespace":true}}"#), Ok(Some(Spec::Regex("a+".to_string()))));
+        assert!(spec(r#"{"structured_outputs":{"regex":"a+","enable_in_reasoning":"yes"}}"#).unwrap_err().contains("enable_in_reasoning must be true or false"));
         // what is wrong is said
         let bad = |t: &str| spec(t).unwrap_err();
         assert!(bad(r#"{"response_format":{"type":"json_schema"}}"#).contains("json_schema.schema"));
@@ -5861,6 +5893,10 @@ pub(crate) mod tests {
         let (t, _, prefix) = text(&body, false);
         assert!(t.ends_with("<|im_start|>assistant\n"), "{t}");
         assert_eq!(prefix, "");
+        // (vLLM's `enable_in_reasoning`: the grammar holds the reply from its first token, the prompt as the template writes it, its thinking not closed)
+        let held = format!("{{{msgs},\"structured_outputs\":{{\"regex\":\"[0-9]+\",\"enable_in_reasoning\":true}},\"chat_template_kwargs\":{{\"enable_thinking\":true}}}}");
+        let (t, _, prefix) = text(&held, true);
+        assert!(t.ends_with("<|im_start|>assistant\n") && prefix.is_empty(), "{t}");
         // (the grammar of a request is the one the request names: forms that name none, and calls where the tools' format has no grammar, have none)
         let api = |b: &str| api_of(&json::parse(b).unwrap(), true, 2048).unwrap();
         let g = |b: &str| constraint_of(&shared, &json::parse(b).unwrap(), &api(b)).unwrap().is_some();

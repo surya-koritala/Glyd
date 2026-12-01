@@ -485,6 +485,12 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   be compiled, and two forms at once, are 400 in words; the last 32 grammars asked for are kept compiled, a failed one with its reason, so the same one asked
   for again is not compiled again (`glyd_grammar_compiles_total`, `glyd_grammar_cache_hits_total` in `/metrics`). Where the model thinks first, the grammar
   waits for its thinking to close (A grammar after the thinking, below). A request with none is sampled as before. `guided_whitespace_pattern` is refused.
+- vLLM's grammar options, read from a request's `structured_outputs` (vLLM reads them from its server's settings; true or false, else refused in words):
+  `disable_any_whitespace` holds JSON (a schema, `json_object`) to no white space between its tokens; `disable_additional_properties` closes each object
+  schema that lists its properties and says nothing of others (`additionalProperties: false`, the nested ones too); `enable_in_reasoning` holds the reply to
+  its grammar from its first token, the thinking's too: the prompt is left as the template writes it (the thinking not closed), and a reply whose prompt ends
+  inside the thinking is held there, as vLLM holds it (its thinking is then not followed: no budget, no count of it). They do nothing to a regular
+  expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
   (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `GLYD_ENGINE_BATCH_PREFILL=0` makes every reply the one the same
   request alone gets: prompts run one a pass, and a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
