@@ -289,6 +289,14 @@ pub struct MlaOp {
     pub window: Option<usize>,
     /// The parts of ERNIE's latent layers (`MlaOp::with_parts`); none of them elsewhere.
     pub parts: MlaParts,
+    /// The queries' product reads the normed query latent and the raw one side by side (`kinds::Mla::q_raw`, A.X-K2's): `q_b` has 2 `q_rank` columns, the
+    /// normed latent's first; the raw latent's row is copied beside its normed one (kernels/mla.cu `scatter_rows`). An indexer's queries and a gate of the
+    /// query latent read the normed half alone.
+    pub q_raw: bool,
+    /// The output gate's rows are the queries' product's (`kinds::GateFrom::InQuery`, A.X-K2's): `q_b` has heads (nope + rope + v) rows, a head's query
+    /// rows then its v gate rows; the queries are read in place at that stride a head, and each channel of a head's output takes the sigmoid, fp32, of
+    /// its gate value, the product rounded once (kernels/mla.cu `mla_gate_in`). No small tensor and no matrix of its own.
+    pub q_gate: bool,
 }
 
 /// A latent attention's parts beyond the others' (`MlaOp::with_parts`, ERNIE 5.5's latent layers), each where the kind has it: a window of the row's last
@@ -344,18 +352,36 @@ impl MlaOp {
     /// then the sinks.
     #[allow(clippy::too_many_arguments)]
     pub fn of(k: &kinds::Mla, input: MlaIn, q_b: usize, o: usize, s0: usize, ring: usize, tail: bool, table: Option<usize>) -> Result<MlaOp> {
-        MlaOp::of_with(k, input, q_b, o, s0, ring, tail, table, false)
+        MlaOp::of_with(k, input, q_b, o, s0, ring, tail, table, false, false)
+    }
+
+    /// `of`, an indexer's rotary in halves taken (`kinds::Indexer::rope_style` `Half`, DeepSeek-V3.2's indexer as A.X-K2 has it: channels j and j +
+    /// rope / 2 by the attention's angles, `MlaParts::index_half`), which needs no tensor of its own; ERNIE's other parts stay refused by name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn of_halves(k: &kinds::Mla, input: MlaIn, q_b: usize, o: usize, s0: usize, ring: usize, tail: bool, table: Option<usize>) -> Result<MlaOp> {
+        MlaOp::of_with(k, input, q_b, o, s0, ring, tail, table, false, true)
     }
 
     /// `of`, the parts of ERNIE's latent layers taken (`MlaParts`: the window beside the picks of an indexer of the layer's own of a key a token, the
     /// indexer's rotary in halves, the gate of the query latent, the heads' mix), their small tensors after every other of the operation's.
     #[allow(clippy::too_many_arguments)]
     pub fn with_parts(k: &kinds::Mla, input: MlaIn, q_b: usize, o: usize, s0: usize, ring: usize, tail: bool, table: Option<usize>) -> Result<MlaOp> {
-        MlaOp::of_with(k, input, q_b, o, s0, ring, tail, table, true)
+        MlaOp::of_with(k, input, q_b, o, s0, ring, tail, table, true, true)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn of_with(k: &kinds::Mla, input: MlaIn, q_b: usize, o: usize, s0: usize, ring: usize, tail: bool, table: Option<usize>, parts: bool) -> Result<MlaOp> {
+    fn of_with(
+        k: &kinds::Mla,
+        input: MlaIn,
+        q_b: usize,
+        o: usize,
+        s0: usize,
+        ring: usize,
+        tail: bool,
+        table: Option<usize>,
+        parts: bool,
+        halves: bool,
+    ) -> Result<MlaOp> {
         // (another layer's latents: the kind and the input say so together)
         let borrowed = match (k.kv_from, input) {
             (Some(_), MlaIn::Borrowed { from }) => Some(from),
@@ -373,7 +399,7 @@ impl MlaOp {
             (k.head_mix != 0 && !parts, kinds::HEAD_MIX_NOT_RUN),
             // (a window alone is the attention's own; beside an indexer's picks it is ERNIE's part)
             (k.window.is_some() && k.indexer.is_some() && !(parts && own_keys), kinds::Mla::WINDOW_NOT_RUN),
-            (k.indexer.as_ref().is_some_and(|x| x.rope_style.is_some_and(|st| !parts || st != kinds::RopeStyle::Half)), kinds::Indexer::ROPE_STYLE_NOT_RUN),
+            (k.indexer.as_ref().is_some_and(|x| x.rope_style.is_some_and(|st| !halves || st != kinds::RopeStyle::Half)), kinds::Indexer::ROPE_STYLE_NOT_RUN),
             (k.indexer.as_ref().is_some_and(|x| matches!(x.form, kinds::IndexForm::Grouped { .. }) && x.shared), kinds::Indexer::GROUPED_NOT_RUN),
             (k.gate.is_some_and(|g| g.from == kinds::GateFrom::Latent) && !parts, kinds::GateFrom::LATENT_NOT_RUN),
         ];
@@ -422,9 +448,24 @@ impl MlaOp {
             }
             _ => false,
         };
+        // (the gate in the queries' product of the query latent, A.X-K2's: a sigmoid, no norm, on a layer whose queries have a latent)
+        let q_gate = match k.gate {
+            Some(g) if g.from == kinds::GateFrom::InQuery => {
+                if g.act != kinds::Act::Sigmoid || g.norm.is_some() || k.q_lora.is_none() {
+                    return err(format!(
+                        "a latent attention's gate of {g:?}: the kernels gate by the sigmoid of its rows in the queries' product of a query latent, with no norm"
+                    ));
+                }
+                true
+            }
+            _ => false,
+        };
+        if k.q_raw && k.q_lora.is_none() {
+            return err("a latent attention whose queries' product reads a raw query latent, and whose queries have no latent");
+        }
         let (gate, by_head) = match (k.gate, input) {
             (None, _) => (false, false),
-            (Some(_), _) if latent_gate => (false, false),
+            (Some(_), _) if latent_gate || q_gate => (false, false),
             (Some(g), _) if g.from == kinds::GateFrom::Latent => return err(format!("a latent attention: {}", kinds::GateFrom::LATENT_NOT_RUN)),
             (Some(g), _) if g.from == kinds::GateFrom::Head && g.act == kinds::Act::Sigmoid && g.norm.is_none() => (false, true),
             (Some(g), MlaIn::Fused { .. }) if g.from != kinds::GateFrom::Head && g.act == kinds::Act::Sigmoid && g.norm.is_none() => (true, false),
@@ -559,6 +600,8 @@ impl MlaOp {
             sinks,
             window: if beside { None } else { k.window },
             parts: own,
+            q_raw: k.q_raw,
+            q_gate,
         };
         a.check()?;
         Ok(a)
@@ -572,6 +615,17 @@ impl MlaOp {
             MlaIn::Direct { .. } => 2,
             MlaIn::Borrowed { .. } => 1,
         }
+    }
+
+    /// The values a head has in the queries' product's row: its queries', and its gate's after them where the gate is there (`q_gate`).
+    pub fn q_head(&self) -> usize {
+        self.nope + self.rope + if self.q_gate { self.v } else { 0 }
+    }
+
+    /// The columns of the queries' product of the query latent: the latent's, twice where it reads the raw latent beside the normed one (`q_raw`); the
+    /// row stride of the normed latents the operation keeps.
+    pub fn q_in(&self) -> usize {
+        self.q_rank * (1 + self.q_raw as usize)
     }
 
     /// Whether its latents are another layer's (`MlaIn::Borrowed`): it reads `ring` and writes none.
@@ -671,6 +725,12 @@ impl MlaOp {
         }
         if self.gate && self.head_gate.is_some() {
             return err("a latent attention with a gate a channel and a gate a head");
+        }
+        if self.q_gate && (self.gate || self.head_gate.is_some() || self.parts.gate.is_some()) {
+            return err("a latent attention with a gate in its queries' product and another gate");
+        }
+        if (self.q_gate || self.q_raw) && self.q_rank == 0 {
+            return err("a latent attention whose queries' product holds a gate or reads a raw latent, with no query latent");
         }
         // (an indexer's queries are a product of the normed query latent, which queries of one product do not have: theirs read the layer's input)
         let one = matches!(self.input, MlaIn::Direct { .. } | MlaIn::Borrowed { .. });
@@ -803,6 +863,10 @@ pub(crate) struct KernMla {
     expand: crate::kt::mla_expand_v,
     gate: crate::kt::mla_gate,
     gate_head: crate::kt::mla_gate_head,
+    /// a gate whose values are bf16 rows read at a stride a head, its sigmoid fp32 (`MlaOp::q_gate`, `Op::NormGate`)
+    gate_in: crate::kt::mla_gate_in,
+    /// SiLU of bf16 rows in place (`Op::NormGate`)
+    silu: crate::kt::silu_rows,
     /// the heads' mix (`Op::HeadMix`, `MlaParts::mix`)
     mix: crate::kt::head_mix,
     dense_cnt: crate::kt::mla_dense_cnt,
@@ -841,6 +905,8 @@ impl KernMla {
             expand: dev.typed()?,
             gate: dev.typed()?,
             gate_head: dev.typed()?,
+            gate_in: dev.typed()?,
+            silu: dev.typed()?,
             mix: dev.typed()?,
             dense_cnt: dev.typed()?,
             rope: dev.typed()?,
@@ -958,8 +1024,10 @@ impl MlaRun {
         Ok(Some(MlaRun {
             x: b(ch * x * 2)?,
             hn: b(ch * most(&|a| if a.indexer.as_ref().is_some_and(|x| x.q_in.is_some()) { d.hidden } else { 0 }) * 2)?,
-            qr: b(ch * most(&|a| a.q_rank) * 2)?,
-            q: b(ch * most(&|a| a.heads * (a.nope + a.rope)) * 2)?,
+            // (the normed query latent, the raw one beside it where the queries' product reads both; the queries, a head's gate rows after its own
+            // where they are in that product)
+            qr: b(ch * most(&|a| a.q_in()) * 2)?,
+            q: b(ch * most(&|a| a.heads * a.q_head()) * 2)?,
             ov: b(ch * most(&|a| a.heads * a.v) * 2)?,
             ix: b(ch * most(&|a| ix(a, &|x| x.dim)) * 2)?,
             iq: b(ch * most(&|a| ix(a, &|x| x.pick.heads * x.dim)) * 2)?,
@@ -1180,6 +1248,9 @@ impl Dyn {
         let r = self.mla.as_ref().ok_or_else(|| Error("a latent attention in a model loaded without its buffers".into()))?;
         let (s, k) = (self.dev.stream, &self.km);
         let (nh, kr, ks, qw, nr) = (a.heads, a.kv_rank, a.kv_rank + a.rope, a.nope + a.rope, n as u32);
+        // (a head's values in the queries' rows, its gate's after its queries' where the gate is in that product; the normed latents' row stride, the raw
+        // latent beside each where the product reads both)
+        let (qh, qs) = (a.q_head(), a.q_in());
         let h = p.slot(Slot::H);
         // (12-bit pages: a row of the call to its staging row, `pw` wide, the channels past the latent's zero; then the rows into their pages)
         let staged = self.pages12(p, a.ring).map(|rp| (rp.shape.heads * rp.shape.channels, self.lossless.as_ref().expect("pages").rows_k.ptr));
@@ -1205,9 +1276,13 @@ impl Dyn {
             self.mark("latent attention: q latent product")?;
             let qn = p.small[a.q_norm].ptr;
             if a.q_round == kinds::Rounding::Twice {
-                launch!(k.rms2_512, [nr, 1, 1], [512, 1, 1], s; x, q_row as i32, qn, r.qr.ptr, a.q_rank as i32, a.q_rank as i32, a.eps)?;
+                launch!(k.rms2_512, [nr, 1, 1], [512, 1, 1], s; x, q_row as i32, qn, r.qr.ptr, qs as i32, a.q_rank as i32, a.eps)?;
             } else {
-                launch!(k.rms2, [nr, 1, 1], [256, 1, 1], s; x, q_row as i32, qn, r.qr.ptr, a.q_rank as i32, 0u64, 0u64, 0i64, a.q_rank as i32, a.eps)?;
+                launch!(k.rms2, [nr, 1, 1], [256, 1, 1], s; x, q_row as i32, qn, r.qr.ptr, qs as i32, 0u64, 0u64, 0i64, a.q_rank as i32, a.eps)?;
+            }
+            // (the raw latent beside its normed one, row by row: the queries' product reads both, the normed first)
+            if a.q_raw {
+                launch!(k.scatter, [nr, 1, 1], [256, 1, 1], s; x, q_row as i32, r.qr.ptr + (a.q_rank * 2) as u64, qs as i32, 0u64, 0u64, 0i64, a.q_rank as i32)?;
             }
             self.lin(&p.mats[a.q_b], r.qr.ptr, n, r.q.ptr)?;
         } else {
@@ -1216,11 +1291,11 @@ impl Dyn {
         }
         // (a rotary: each head's rope channels, after its nope ones, turned at the row's position)
         if let Some(rt) = a.rot {
-            self.mla_rope(r.q.ptr, nh * qw, (nh, qw), a.nope, pos, rt.table, a.rope / 2, n, false)?;
+            self.mla_rope(r.q.ptr, nh * qh, (nh, qh), a.nope, pos, rt.table, a.rope / 2, n, false)?;
         }
         // (the queries' scale by position, after the rotary: every channel of head h times s[h] ln(pos + 1) + b[h])
         if let Some((ss, sb)) = a.pos_scale {
-            launch!(k.pos_scale, [nr, nh as u32, 1], [256, 1, 1], s; r.q.ptr, (nh * qw) as i32, qw as i32, qw as i32, pos, p.small[ss].ptr, p.small[sb].ptr)?;
+            launch!(k.pos_scale, [nr, nh as u32, 1], [256, 1, 1], s; r.q.ptr, (nh * qh) as i32, qh as i32, qw as i32, pos, p.small[ss].ptr, p.small[sb].ptr)?;
         }
         self.mark("latent attention: q")?;
         // the key-value latent normed into the cache, the shared key part after it
@@ -1277,7 +1352,7 @@ impl Dyn {
                     launch!(k.layernorm_wide, [nr, 1, 1], [256, 1, 1], s; h, hid as i32, sm(ix.q_norm), sm(ix.q_bias), r.hn.ptr, hid as i32, hid as i32, eps)?;
                     k.small_linear(s, r.hn.ptr, hid, wt(ix.q_b), r.iq.ptr, ih * id, n, ih * id, hid)?;
                 }
-                None => k.small_linear(s, r.qr.ptr, a.q_rank, wt(ix.q_b), r.iq.ptr, ih * id, n, ih * id, a.q_rank)?,
+                None => k.small_linear(s, r.qr.ptr, qs, wt(ix.q_b), r.iq.ptr, ih * id, n, ih * id, a.q_rank)?,
             }
             // (its queries' scale by position, before their rotary: every channel of head h times s[h] ln(pos + 1) + b[h])
             if ix.pos_scale {
@@ -1378,7 +1453,7 @@ impl Dyn {
             // (the rows' picks and counts at their rows' places in the pass: a layer whose indexer is shared reads the ones the latent attention before it left)
             let (sel_at, cnt_at) = (r.sel.ptr + (r0 * tmax * 4) as u64, r.cnt.ptr + (r0 * 4) as u64);
             launch!(k.absorb, [nh as u32, (m as u32).div_ceil(8), 1], [256, 1, 1], s;
-                r.q.ptr + (r0 * nh * qw * 2) as u64, (nh * qw) as i32, qw as i32, wkv, wsc, r.qa.ptr, m as i32, nh as i32, a.nope as i32, a.v as i32, kr as i32, ks as i32)?;
+                r.q.ptr + (r0 * nh * qh * 2) as u64, (nh * qh) as i32, qh as i32, wkv, wsc, r.qa.ptr, m as i32, nh as i32, a.nope as i32, a.v as i32, kr as i32, ks as i32)?;
             let sel = match &a.indexer {
                 Some(ix) => {
                     let (ih, id) = (ix.pick.heads, ix.dim);
@@ -1452,12 +1527,19 @@ impl Dyn {
         }
         if let Some(g) = a.parts.gate {
             let w = nh * a.v;
-            k.small_linear(s, r.qr.ptr, a.q_rank, (p.small[g].ptr, p.scales(g)), r.g.ptr, w, n, w, a.q_rank)?;
+            k.small_linear(s, r.qr.ptr, qs, (p.small[g].ptr, p.scales(g)), r.g.ptr, w, n, w, a.q_rank)?;
             launch!(k.gate, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; r.ov.ptr, r.g.ptr, w as i32, w as i32, n as i32)?;
         }
         if a.gate {
             let w = nh * a.v;
             launch!(k.gate, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; r.ov.ptr, x + (a.q_rank * 2) as u64, q_row as i32, w as i32, n as i32)?;
+        }
+        if a.q_gate {
+            // (the gate in the queries' product: head h's v values after its queries' in its row of q, which the rotary and the scale by position left
+            // as the product made them; the sigmoid fp32, the product rounded once)
+            let w = nh * a.v;
+            launch!(k.gate_in, [((n * w) as u32).div_ceil(256), 1, 1], [256, 1, 1], s;
+                r.ov.ptr, r.q.ptr, (nh * qh) as i32, qh as i32, qw as i32, nh as i32, a.v as i32, n as i32)?;
         }
         if let Some(g) = a.head_gate {
             // (a gate a head: its product of the layer's input in fp32, a value a head (its block scales where it is released in FP8), into the indexer's
@@ -1468,6 +1550,27 @@ impl Dyn {
         }
         self.lin(&p.mats[a.o], r.ov.ptr, n, p.slot(Slot::O))?;
         self.mark("latent attention: o product")
+    }
+
+    /// `Op::NormGate` on n rows of `x` (the model's width, normed already): each row times the sigmoid of `up` (silu(`down` row)), the two small bf16
+    /// matrices [rank, hidden] and [hidden, rank]; the low rank in Mid and the gate's values in Hq, each product rounded as the kernel makes it, the SiLU
+    /// rounded, the sigmoid fp32 and the row's product with it rounded once (`reference::norm::gated`'s roundings).
+    pub(super) unsafe fn norm_gate(&self, p: &Part, x: Slot, (down, up): (usize, usize), rank: usize, n: usize) -> Result<()> {
+        let (hid, s, k) = (p.d.hidden, self.dev.stream, &self.km);
+        if rank == 0 || p.d.width(x) < hid || p.d.width(Slot::Mid) < rank || p.d.width(Slot::Hq) < hid {
+            return err(format!(
+                "a gated norm of rank {rank} on rows of {hid}: slots of {} (the rows), {} (the low rank) and {} (the gate)",
+                p.d.width(x),
+                p.d.width(Slot::Mid),
+                p.d.width(Slot::Hq)
+            ));
+        }
+        let (h, mid, g) = (p.slot(x), p.slot(Slot::Mid), p.slot(Slot::Hq));
+        k.small_linear(s, h, hid, (p.small[down].ptr, 0), mid, rank, n, rank, hid)?;
+        launch!(k.silu, [((n * rank) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; mid, rank as i32, rank as i32, n as i32)?;
+        k.small_linear(s, mid, rank, (p.small[up].ptr, 0), g, hid, n, hid, rank)?;
+        launch!(k.gate_in, [((n * hid) as u32).div_ceil(256), 1, 1], [256, 1, 1], s; h, g, hid as i32, 0i32, 0i32, 1i32, hid as i32, n as i32)?;
+        self.mark("norm: gate")
     }
 
     /// `Op::HeadMix` on n rows of Att: `heads` heads of `width` channels, `hpg` a group in the grouped low rank's order, mixed at `rank` by the small U and V.
@@ -1592,7 +1695,41 @@ mod tests {
             pos_scale: false,
             kv_from: None,
             rope_learned: false,
+            q_raw: false,
         }
+    }
+
+    /// A.X-K2's forms lower to the operation: the gate's rows in the queries' product (`GateFrom::InQuery`: a head's values in a row of that product its
+    /// queries' and its gate's, no small tensor and no matrix more) and that product of the normed and the raw latent side by side (`Mla::q_raw`: twice
+    /// the latent's columns, the row stride of the normed latents the operation keeps); each on its own too, and placed elsewhere as they are. A gate in
+    /// the queries' product that is no sigmoid, has a norm, or is of a layer with no query latent, is refused; so is a raw latent with none.
+    #[test]
+    fn the_queries_product_of_two_latents_with_the_gates_rows_lowers_to_the_operation() {
+        let gate = |act| Some(OutGate { act, from: kinds::GateFrom::InQuery, norm: None });
+        let k = kinds::Mla { gate: gate(kinds::Act::Sigmoid), q_raw: true, ..kind(64, false, true) };
+        let a = MlaOp::of(&k, MlaIn::Apart { q_a: 1, kv_a: 3 }, 2, 4, 20, 6, true, None).unwrap();
+        let plain = MlaOp::of(&kind(64, false, true), MlaIn::Apart { q_a: 1, kv_a: 3 }, 2, 4, 20, 6, true, None).unwrap();
+        assert_eq!((a.q_gate, a.q_raw, a.gate, a.head_gate, a.parts.gate), (true, true, false, None, None));
+        assert_eq!((a.q_head(), a.q_in(), plain.q_head(), plain.q_in()), (64 + 64 + 64, 2 * 128, 64 + 64, 128));
+        assert_eq!((a.small_count(), a.mat_count(), a.f8_small()), (plain.small_count(), plain.mat_count(), plain.f8_small()));
+        assert_eq!(a, MlaOp { q_gate: true, q_raw: true, ..plain.clone() });
+        let moved = a.placed(40, 50, 9);
+        assert_eq!((moved.q_gate, moved.q_raw, moved.q_b), (true, true, 41));
+        let only_gate = MlaOp::of(&kinds::Mla { q_raw: false, ..k.clone() }, MlaIn::Fused { w: 0 }, 1, 2, 20, 6, true, None).unwrap();
+        assert_eq!((only_gate.q_gate, only_gate.q_raw, only_gate.q_head(), only_gate.q_in()), (true, false, 192, 128));
+        let only_raw = MlaOp::of(&kinds::Mla { gate: None, ..k.clone() }, MlaIn::Apart { q_a: 1, kv_a: 3 }, 2, 4, 20, 6, true, None).unwrap();
+        assert_eq!((only_raw.q_gate, only_raw.q_raw, only_raw.q_head(), only_raw.q_in()), (false, true, 128, 256));
+        let e = |k: &kinds::Mla, input: MlaIn| MlaOp::of(k, input, 2, 4, 20, 6, true, None).map(|_| ()).unwrap_err().msg;
+        let apart = MlaIn::Apart { q_a: 1, kv_a: 3 };
+        assert!(e(&kinds::Mla { gate: gate(kinds::Act::Silu), ..k.clone() }, apart).contains("in the queries' product"));
+        let normed = Some(OutGate { norm: Some(Norm::rms_bare(1e-6)), ..gate(kinds::Act::Sigmoid).unwrap() });
+        assert!(e(&kinds::Mla { gate: normed, ..k.clone() }, apart).contains("in the queries' product"));
+        let none = kinds::Mla { q_lora: None, indexer: None, ..k.clone() };
+        assert!(e(&none, MlaIn::Direct { kv_a: 1 }).contains("query latent"));
+        assert!(e(&kinds::Mla { gate: None, ..none }, MlaIn::Direct { kv_a: 1 }).contains("no latent"));
+        // (the checks hold an operation made by hand to the same)
+        assert!(MlaOp { gate: true, input: MlaIn::Fused { w: 0 }, ..a.clone() }.check().is_err());
+        assert!(MlaOp { q_rank: 0, input: MlaIn::Direct { kv_a: 1 }, indexer: None, ..a }.check().is_err());
     }
 
     /// ERNIE's latent layers' parts (`MlaOp::with_parts`): a window beside the picks of an indexer of a key a token, the indexer's rotary in halves, the
@@ -1832,6 +1969,7 @@ mod tests {
         let turning = |ix_rope: usize| kinds::Mla {
             rope: Some(yarn.clone()),
             rope_learned: true,
+            q_raw: false,
             indexer: one(64).indexer.map(|x| Indexer { rope: ix_rope, head_dim: 128, ..x }),
             ..one(64)
         };

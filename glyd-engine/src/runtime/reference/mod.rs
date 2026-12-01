@@ -622,6 +622,8 @@ fn roles(b: &Block) -> Vec<String> {
         "norm_in_gate_up",
         "norm_out_gate_down",
         "norm_out_gate_up",
+        // (an output gate's bias a head, `GateFrom::OwnBias`)
+        "g_head_bias",
     ];
     let mut r: Vec<String> = Vec::new();
     for p in prods {
@@ -963,6 +965,7 @@ impl RefLayer {
             // executor hands it on, `RefModel::forward_seen`)
             Residual::Add | Residual::Parallel => xt.iter_mut().zip(o).for_each(|(x, &o)| *x += o),
             Residual::AddScaled(s) => xt.iter_mut().zip(o).for_each(|(x, &o)| *x += s * o),
+            Residual::Mixed { keep, add } => xt.iter_mut().zip(o).for_each(|(x, &o)| *x = keep * *x + add * o),
             Residual::AddThenScale => {
                 let s = self.p.vec("res_scale")?[0];
                 xt.iter_mut().zip(o).for_each(|(x, &o)| *x = (*x + o) * s);
@@ -1276,6 +1279,28 @@ mod tests {
             }
             assert_eq!(bits(matvec(&w, cols, &x)), want, "{rows} x {cols} (+{extra}) as matvec splits it");
         }
+    }
+
+    /// Both terms times a constant (`Residual::Mixed`, Beam's depth-scaled residual): x = keep x + add o, by hand; with 1 and a scale it is the scaled
+    /// add, and it names no role.
+    #[test]
+    fn a_residual_of_two_factors() {
+        use crate::runtime::kinds::Mlp;
+        use crate::runtime::reference::testing::fill;
+        let d = 8;
+        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+        let block = |residual| Block { norm_in: Norm::rms(1e-6), body: Body::Ffn(Ffn::Mlp(mlp)), norm_out: None, residual };
+        let (keep, add) = ((2.0f32 / 3.0).sqrt(), (1.0f32 / 3.0).sqrt());
+        let l = RefLayer::new(block(Residual::Mixed { keep, add }), d, Params::new());
+        let (x, o) = (fill("mixed.x", d, -2.0, 2.0), fill("mixed.o", d, -2.0, 2.0));
+        let mut got = x.clone();
+        l.post(&mut got, &o, None).unwrap();
+        assert_eq!(got, x.iter().zip(&o).map(|(x, o)| keep * x + add * o).collect::<Vec<_>>());
+        let (mut a, mut b) = (x.clone(), x.clone());
+        RefLayer::new(block(Residual::Mixed { keep: 1.0, add: 0.28 }), d, Params::new()).post(&mut a, &o, None).unwrap();
+        RefLayer::new(block(Residual::AddScaled(0.28)), d, Params::new()).post(&mut b, &o, None).unwrap();
+        assert_eq!(a, b);
+        assert!(Residual::Mixed { keep, add }.roles().is_empty());
     }
 
     /// A block whose norms are gated (`NormKind::GatedRms`, A.X-K2's): its norm before it and after it each the RMS norm times the gate of its own two

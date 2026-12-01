@@ -146,6 +146,8 @@ pub(crate) fn attention(nq: usize, nk: usize, ring: usize) -> AttnOp {
         kept: None,
         sinks: None,
         v_scale: 1.0,
+        q_pos_scale: None,
+        gate_bias: None,
         shards: 1,
     }
 }

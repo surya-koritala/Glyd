@@ -11,6 +11,7 @@
 #define MOE_TWO 16     // with MOE_SIGMOID: two routers' logits a token, [2 E], an expert's score sigmoid(l) + sigmoid(l') (ERNIE's)
 #define MOE_CHOSEN 32  // with softmax scores and MOE_RENORM: the softmax over the chosen logits alone, the scores exp(l - max) not divided by their sum (Cohere2 MoE's)
 #define MOE_LBIAS 64   // with MOE_SIGMOID: the bias added to the logits for the choice, not to the scores: the k largest of l + bias, weighed by sigmoid(l) (Kolibri-1's)
+#define MOE_GZERO 128  // with groups: an expert of a group not kept has a choice score of 0, not of minus infinity: chosen where fewer than k kept ones are above 0 (A.X-K2's)
 #define MOE_GROUPS_SHIFT 8  // the flags' bits 8 to 15: the experts' groups, the choice made inside the best of them (0: no groups); at most 32
 #define MOE_KEEP_SHIFT 16   // bits 16 to 23: the groups kept
 #define MOE_SILU 0     // moe_act's modes: silu(gate) up, gelu_tanh(gate) up, relu(x)^2 without a gate
@@ -88,7 +89,8 @@ extern "C" __global__ void __launch_bounds__(256) moe_logits(const bf16* x, int 
 // k at most 32. With groups in the flags (MOE_GROUPS_SHIFT: G groups of E / G experts one after another, at most 32; MOE_KEEP_SHIFT: how many are kept) the
 // choice is made inside the best groups: a group's score is the sum of its two largest choice scores (the scores + bias), the groups of the largest sums are
 // kept (equal sums: the smaller group), and an expert of another group is never chosen (DeepSeek-V3's noaux_tc with n_group and topk_group, as Ling runs it);
-// the weights are the chosen experts' own scores as without groups.
+// the weights are the chosen experts' own scores as without groups. With MOE_GZERO an expert of another group has a choice score of 0 and is chosen where
+// fewer than k experts of the kept groups are above 0 (the reference's masked_fill of 0.0), the smaller expert first.
 template <int N>
 __device__ __forceinline__ void moe_select_row(const float* row, const float* bias, const float* escale, long long* ids, float* wts, int t, int E, int k, int flags, float scale);
 
@@ -198,7 +200,7 @@ __device__ __forceinline__ void moe_select_row(const float* row, const float* bi
 #pragma unroll
         for (int i = 0; i < N; i++) {
             const int e = lane + 32 * i;
-            if (e < E && !((kept >> (e / per)) & 1u)) c[i] = -INFINITY;
+            if (e < E && !((kept >> (e / per)) & 1u)) c[i] = (flags & MOE_GZERO) ? 0.f : -INFINITY;
         }
     }
     float sw = 0.f;  // lane r keeps the r-th choice and its score

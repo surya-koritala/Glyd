@@ -52,7 +52,8 @@ pub fn route(r: &Router, logits: &[f32], bias: Option<&[f32]>, escale: Option<&[
             false => s[e],
         })
         .collect();
-    // (the choice within the best groups: a group's score the sum of its two largest ranks, equal sums the smaller group; the other groups' experts out)
+    // (the choice within the best groups: a group's score the sum of its two largest ranks, equal sums the smaller group; the other groups' experts out,
+    // or at a rank of 0 where the router says so: kernels/moe.cu MOE_GZERO)
     if let Some((groups, keep)) = r.groups {
         let per = s.len() / groups.max(1);
         let mut sums: Vec<(usize, f32)> = (0..groups)
@@ -64,7 +65,7 @@ pub fn route(r: &Router, logits: &[f32], bias: Option<&[f32]>, escale: Option<&[
             .collect();
         sums.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         for &(g, _) in sums.iter().skip(keep) {
-            rank[g * per..(g + 1) * per].fill(f32::NEG_INFINITY);
+            rank[g * per..(g + 1) * per].fill(if r.groups_zero { 0.0 } else { f32::NEG_INFINITY });
         }
     }
     let mut ord: Vec<usize> = (0..s.len()).collect();
@@ -330,6 +331,7 @@ mod tests {
             routers: 2,
             expert_scale: true,
             bias_on_logits: false,
+            groups_zero: false,
         };
         let r = Router { routers: 2, ..Router::sigmoid(3, 1.0) };
         let logits: Vec<f32> = (0..16).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.37).collect();
@@ -359,6 +361,7 @@ mod tests {
             routers: 1,
             expert_scale: false,
             bias_on_logits: true,
+            groups_zero: false,
         };
         let r = Router { renorm: false, bias_on_logits: true, ..Router::sigmoid(3, 1.0) };
         let logits: Vec<f32> = (0..8).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.61).collect();
@@ -368,6 +371,38 @@ mod tests {
         assert_eq!((&ids, &w), (&want.ids, &want.w));
         assert_ne!(route(&Router { bias_on_logits: false, ..r }, &logits, Some(&bias), None).0, ids);
         assert_eq!(r.flags(), 64 | 1);
+    }
+
+    /// Groups not kept at a choice score of 0 (kernels/moe.cu MOE_GZERO, A.X-K2's): the kinds' reference's choice and weights on the same logits, where a
+    /// kept expert below 0 gives way to an expert of a group not kept, which leaving those groups out does not choose; and the flag the selection is given.
+    #[test]
+    fn groups_not_kept_at_zero_are_the_kinds() {
+        use crate::runtime::kinds::{Router as Kind, RouterScore};
+        let kind = Kind {
+            score: RouterScore::Sigmoid,
+            logit_scale: 1.0,
+            bias: true,
+            groups: Some((2, 1)),
+            top_k: 3,
+            renorm: true,
+            scale: 2.5,
+            hash: false,
+            routers: 1,
+            expert_scale: false,
+            bias_on_logits: false,
+            groups_zero: true,
+        };
+        let r = Router { groups: Some((2, 1)), groups_zero: true, ..Router::sigmoid(3, 2.5) };
+        let logits: Vec<f32> = (0..8).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.61).collect();
+        let bias: Vec<f32> = (0..8).map(|i| if i % 2 == 0 { 0.4 } else { -1.2 }).collect();
+        let (ids, w) = route(&r, &logits, Some(&bias), None);
+        let want = crate::runtime::reference::ffn::route_scaled(&kind, &logits, Some(&bias), None, None, None).unwrap();
+        assert_eq!((&ids, &w), (&want.ids, &want.w));
+        let out = route(&Router { groups_zero: false, ..r }, &logits, Some(&bias), None).0;
+        assert_ne!(out, ids);
+        let kept = ids[0] / 4;
+        assert!(out.iter().all(|e| e / 4 == kept) && ids.iter().any(|e| e / 4 != kept), "{out:?} {ids:?}");
+        assert_eq!(r.flags(), 128 | 1 | 2 | (2 << 8) | (1 << 16));
     }
 
     /// Equal scores: the smaller expert first, whatever the scoring; and bf16 logits that round to the same value are equal.

@@ -28,7 +28,9 @@ pub enum Family {
     Glm,
     /// GLM-5.3 (`glm_moe_dsa`: the latent attention on every layer, its indexer its own or shared, plain residuals; FP8 as released): penguin on the dynamic
     /// route (src/dynamic/glm.rs `load_plain`), on one GPU or its layers cut over several, a stage's experts on its GPU or, where the GPUs do not hold them,
-    /// in the expert cache as released (FP8 experts each packed on its own: src/tiering.rs).
+    /// in the expert cache as released (FP8 experts each packed on its own: src/tiering.rs). A.X-K2 (`axk2`) is in this row: the same layers by its
+    /// description, each norm before a part an RMS norm times a low-rank gate of its value, the queries and a gate a channel of the attention's output
+    /// one product of the normed and the raw query latent, the indexer's rotary in halves, and the experts of the groups not kept at a rank of 0.
     GlmDsa,
     /// Mistral Large (`mistral_large4_text`, the text model of `mistral_large4` or alone: the latent attention scaled by position with learned rotary
     /// frequencies and latents shared across layers, an indexer on the layer's input, softmax-routed experts beside a shared MLP; Mistral's consolidated
@@ -90,6 +92,9 @@ pub enum Family {
     /// Apertus 1.5 is one, by its wrapper's model type (`apertus1p5`), its text model alone: Llama-style attention with its queries and keys normed and an
     /// MLP of no gate whose activation is the xIELU, its four numbers each layer's own (`Op::Xielu`); its head holds the text's rows of the vocabulary alone
     /// (a token past them, an image's or an audio's code, is refused), and its image and audio tokenizers are not read.
+    /// Beam is one: sliding layers with the rotary and full layers with none, whose queries are scaled by their position; the attention's output gated
+    /// a channel with a bias a head; each part between two norms and added by a residual of two factors of its depth; experts in groups with no shared
+    /// expert, and a soft-capped head. Its routers, fp32 as released, are held as bf16.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
@@ -754,6 +759,11 @@ mod tests {
         let text = kolibri.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "k").unwrap(), Family::Layers);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Kolibri-1", "Kolibri-1", l).is_ok()));
+        // (Beam by its model type: a family of described layers too)
+        let beam: Value = json::parse(&fixture("headers/Beam-1.0-501B-A23B.json")).unwrap();
+        let text = beam.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "b").unwrap(), Family::Layers);
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "reflection/Beam-1.0-501B-A23B", "Beam-1.0-501B-A23B", l).is_ok()));
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();
         assert!(
@@ -843,6 +853,15 @@ mod tests {
         assert_eq!((row(Family::GlmDsa).split_levels, row(Family::GlmDsa).route.sizing), (PENGUIN, Sizing::Dynamic));
         assert_eq!(crate::dynamic::split::family(&g), Some("GLM-5.3"), "opened by the dynamic route from its release's directory");
         let d = crate::runtime::describe::describe(&serde_json::from_str(&g).unwrap()).unwrap();
+        assert!(crate::dynamic::split::loader(&d).is_ok());
+        // (A.X-K2 by its model type, in the same row: DeepSeek-V3.2's layers with a gated norm and the queries and their gate in one product, which the
+        // same loader's lowering runs)
+        let a: Value = json::parse(&fixture("headers/A.X-K2.json")).unwrap();
+        let text = a.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "a").unwrap(), Family::GlmDsa);
+        assert!(check(text, "skt/A.X-K2", "A.X-K2", "penguin").is_ok() && check(text, "skt/A.X-K2", "A.X-K2", "kestrel").is_err());
+        assert_eq!(crate::dynamic::split::family(text), Some("GLM-5.3"));
+        let d = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap();
         assert!(crate::dynamic::split::loader(&d).is_ok());
     }
 

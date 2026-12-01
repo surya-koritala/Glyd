@@ -175,12 +175,28 @@
     "plan": "f9d4f83870b03b00",
     "family": "FlashNext"
   },
+  "headers/A.X-K2.json": {
+    "blocks": 122,
+    "tensors": 94172,
+    "kinds": "72a39e73458ed779",
+    "weights": "1034951b75751dba",
+    "plan": "a76949f7c8fd1314",
+    "family": "GlmDsa"
+  },
   "headers/Aion-1.0-Instruct-2.3B.json": {
     "blocks": 56,
     "tensors": 310,
     "kinds": "65f43919c4501857",
     "weights": "ce737b0d091ada50",
     "plan": "d3757f57a63ea8bf",
+    "family": "Layers"
+  },
+  "headers/Beam-1.0-501B-A23B.json": {
+    "blocks": 104,
+    "tensors": 38366,
+    "kinds": "5611c24bee4d6ddf",
+    "weights": "f4acb3595c1a994f",
+    "plan": "734633de4db01699",
     "family": "Layers"
   },
   "headers/Cosmos3-Edge.json": {
