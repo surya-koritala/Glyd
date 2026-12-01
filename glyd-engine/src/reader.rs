@@ -61,6 +61,24 @@ impl ReaderKind {
     }
 }
 
+/// The marks of a family's thinking in its reply's own text, by the markup its chat template writes: what opens it and what closes it (None: the template has no
+/// thinking). The closing one is what a thinking past its budget is ended with (`sched::Thinking`). Until the one table of tool-call and reasoning parsers has a row
+/// for each family, the rows are here: `<think>` ... `</think>` (Qwen, Nemotron, GLM, DeepSeek), Kimi-K3's think channel, Gemma 4's thought channel, and Muse's
+/// message to itself, which ends as any of its messages does.
+pub fn reasoning_marks(chat: &Chat) -> Option<(&'static str, &'static str)> {
+    if chat.is_xtml() {
+        Some((crate::conv::XTML_THINK, "<|close|>think<|sep|>"))
+    } else if chat.is_gemma() {
+        Some((CH_OPEN, CH_CLOSE))
+    } else if chat.is_muse() {
+        Some(("self<|message|>", "<|eom|>"))
+    } else if chat.mentions("enable_thinking") || chat.mentions("<think>") || chat.mentions("</think>") {
+        Some(("<think>", "</think>"))
+    } else {
+        None
+    }
+}
+
 /// Where Gemma 4's generation prompt ends inside the thought channel (after a tool's answer, with thinking on).
 pub const GEMMA_THINK: &str = "<|channel>thought\n";
 const CH_OPEN: &str = "<|channel>";

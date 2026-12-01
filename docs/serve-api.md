@@ -54,7 +54,8 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   also gives a model that ships none its template. The file is parsed and rendered once, for a conversation of one user message, before the model loads: one that
   does not parse or render is refused with the file and the line (exit 1). `--chat-template-kwargs JSON` (`--default-chat-template-kwargs`, vLLM's name) sets default
   template arguments, `--no-think` is the one argument `enable_thinking: false`, and `--reasoning-effort-map JSON` says what the template is given for each
-  `reasoning_effort` (Requests, below: The chat template's arguments).
+  `reasoning_effort` (Requests, below: The chat template's arguments). `--reasoning-budget N` (llama.cpp's flag) is the most tokens a reply's thinking may be where
+  the request names no budget: 0 is no thinking, -1 (the default) no bound (Requests, below: The thinking's budget).
 - Every flag the command table gives `serve` (`glyd help serve`) is read in one order: the flag, then its environment variable (`GLYD_` and the flag's name in
   capitals, `_` for `-`: `GLYD_CONTEXT`, `GLYD_CHAT_TEMPLATE_KWARGS`), then the config file (the served model's section, then `[global]`), then the default.
   [docs/config.md](config.md) has the file, its keys and its place; `glyd config show serve MODEL` prints the merged settings with where each came from. The three
@@ -194,7 +195,7 @@ checks an Open WebUI container. Claude Code and Open WebUI were run against Qwen
 
 The request is read as the chat request it is the same as and run as any chat request is, so its refusals, its grammar and its tools are the chat path's. Read: `input` (a string, or a list
 of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts), `instructions`, `tools` (`function` only),
-`tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `stream`. The server
+`tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `stream`. The server
 keeps no conversations: `previous_response_id`, `conversation`, `background`, `item_reference` and the tools that run at OpenAI's end (search, code, computer) are 400 with the reason, and
 `store` is ignored (the response says `store: false`). The response has the thinking as a `reasoning` item (`content[].reasoning_text`), the answer as a `message`, each call as a
 `function_call`; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the length cut it. A stream is the events `response.created`, `response.in_progress`,
@@ -206,7 +207,7 @@ keeps no conversations: `previous_response_id`, `conversation`, `background`, `i
 Anthropic's Messages API for the Anthropic SDKs and Claude Code (`ANTHROPIC_BASE_URL=http://127.0.0.1:8238 ANTHROPIC_API_KEY=any`; with a server key, `x-api-key: KEY` or a bearer token). The request is read as the chat
 request it is the same as and run as any chat request is. Read: `system` (a string or blocks), `messages` (`text`, `image`, `tool_use`, `tool_result` blocks; `thinking` blocks of an earlier turn are skipped),
 `tools` (custom tools; the ones Anthropic runs, `web_search` and the like, are left out), `tool_choice` (`auto`, `any`, `tool`, `none`, `disable_parallel_tool_use`), `thinking` (`enabled` or `adaptive` shows the model's thinking in
-a `thinking` block with an empty signature, which this server cannot make; else it is off), `stop_sequences`, `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stream`; `cache_control` does not choose what is cached: a request finds what the
+a `thinking` block with an empty signature, which this server cannot make; else it is off; `budget_tokens` of an `enabled` thinking is the most tokens it may be, as `thinking_token_budget`), `stop_sequences`, `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stream`; `cache_control` does not choose what is cached: a request finds what the
 server holds of its prompt whatever it marks. A request with a marker has what it leaves held before other requests' for the marker's time (5 minutes, an hour with
 `ttl: "1h"`) when the server needs a place; never so long that another request waits. The usage says how many tokens a request found (`cache_read_input_tokens`) and, for a request with a `cache_control` marker, how many more it left that a request with the same start would find (`cache_creation_input_tokens`: the cache keeps every prompt, at no price), with `input_tokens` the rest; in a stream, in `message_delta`. Both are told as the cached count is (below). A stream is `message_start`, `ping`, each block's `content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta`, `signature_delta`, `input_json_delta`) and
 `content_block_stop`, `message_delta` (the `stop_reason`: `end_turn`, `max_tokens`, `stop_sequence` with the string, `tool_use`; the usage) and `message_stop`, with a `ping` while a request waits for its turn. Errors are
@@ -275,8 +276,8 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 ```
 
 - `info_version` (not in the record above; an answer without it is version 1) is 3. Version 2 gave the answer the fields of Server properties, below, and
-  `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`) and `operator`
-  among the values of `chat_template.source`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+  `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
+  budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
@@ -290,7 +291,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `bf16`, or `12-bit` where the engine holds them in the lossless 12-bit pages (`GLYD_KV=lossless`, where the plan took them: the plan's `kv_format`). The `costs` profile below counts the keys and values in bf16, its formula, whichever pages are loaded.
 - `fields`: `read` are the request fields this server reads (some values of some are refused, below), `no_effect` change
   nothing here, `refused` are refused when set to anything but null or the value that means "not asked" (false, 0, []). The record's lists had 38, 12 and 38
-  names; this tree's have 49, 12 and 28 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
+  names; this tree's have 52, 12 and 27 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
 - Times are Unix seconds, to the millisecond.
 - `memory.devices` (not in the record above, added after it): the engine's buffers by GPU, one entry a CUDA context the engine opened or held a buffer
   in (`gpu`, `engine_bytes`, `peak_bytes`, `peak_at`); `engine_bytes` and `peak_bytes` above are every GPU's together.
@@ -309,7 +310,7 @@ How the model is served, so that a client does not have to guess it (`info_versi
  "capabilities":["completion","tools","thinking"],
  "modalities":{"input":["text"],"output":["text"]},
  "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,
-             "max_tokens":null,"completions_max_tokens":16,"thinking":null,"chat_template_kwargs":{},"reasoning_effort_map":{}},
+             "max_tokens":null,"completions_max_tokens":16,"thinking":null,"chat_template_kwargs":{},"reasoning_effort_map":{},"reasoning_budget":null},
  "tool_calls":{"reader":"hermes","forced":"grammar"},
  "reply_forms":["json_object","json_schema","regex","choice","grammar"]}
 ```
@@ -325,7 +326,8 @@ How the model is served, so that a client does not have to guess it (`info_versi
 - `defaults`: what a request that sets none gets: the sampling; `max_tokens` null (a chat runs to the context's end; a plain completion stops at
   `completions_max_tokens`); `thinking` null where the template's own default holds, else the operator's (`--no-think`, or `enable_thinking` among the default
   arguments); `chat_template_kwargs`, the operator's default template arguments as they were given, and `reasoning_effort_map`, the operator's table from a
-  `reasoning_effort` to an effort or to template arguments (both `{}` where none was set: Requests, The chat template's arguments). The context is `limits.context_tokens`.
+  `reasoning_effort` to an effort or to template arguments (both `{}` where none was set: Requests, The chat template's arguments); `reasoning_budget`, the most tokens a reply's thinking may be where the request names
+  no budget (`--reasoning-budget`; null: no bound). The context is `limits.context_tokens`.
 - `tool_calls.reader`: which reader takes the model's calls, by the markup its template writes (the table in Tool calls and thinking by family): `hermes`, `xml`,
   `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's); null where the template has no tools. `forced` says how a call that `tool_choice` asks for is
   held: `grammar` (the function is one of the request's and the arguments follow its schema) or `prompt` (the prompt opens the call and the model's own arguments
@@ -417,6 +419,39 @@ glyd serve MODEL --chat-template-kwargs '{"enable_thinking": false, "lang": "fr"
 `/v1/glyd/info` lists what the operator set (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`) and whose the template is
 (`chat_template.source`). The tests: `the_operators_defaults_and_effort_table_reach_the_template`, `the_operators_template_and_defaults_are_said`.
 
+### The thinking's budget
+
+A request can bound its reply's thinking: `"thinking_token_budget": N` (vLLM's field; llama.cpp's `reasoning_budget_tokens` and `thinking_budget_tokens` are read as
+the same), a whole number of tokens, or -1 for no bound. The Anthropic endpoint's `thinking.budget_tokens` sets the same budget. A request that names none has the
+server's, `--reasoning-budget N` (none unless set). `/v1/glyd/info` says the server's in `defaults.reasoning_budget`.
+
+```
+curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/json' http://127.0.0.1:8238/v1/chat/completions \
+  -d '{"messages":[{"role":"user","content":"What is 17 times 23?"}],"max_tokens":512,"thinking_token_budget":64}'
+{"id":"chatcmpl-12",...,"choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"...(at most 64 tokens)","content":"391"},"finish_reason":"stop"}],
+ "usage":{"prompt_tokens":20,"completion_tokens":83,"total_tokens":103,"completion_tokens_details":{"reasoning_tokens":66}}}
+```
+
+(The numbers in this sample are an illustration of the shape, not from a record.)
+
+- After N tokens of thinking the scheduler puts the family's closing mark in the reply in the place of the next samples, one token a step, and the model goes on
+  from there to its answer: the thinking is never longer than the budget and the mark. A reply whose thinking ends by itself before that is as it would be with
+  no budget. What the model had already written of the mark when the budget ran out is not written twice.
+- The closing mark by family: `</think>` (Qwen, Nemotron 3, GLM-5.3, DeepSeek-V4), `<|close|>think<|sep|>` (Kimi-K3's think channel), `<channel|>` (Gemma 4's
+  thought channel), `<|eom|>` (Muse's message to itself). The marks are followed as token ids, so the budget holds where the mark begins and ends with a token of
+  its own, as each of these does; a model with no reasoning marks, or with marks its tokenizer writes in ordinary pieces, takes the field and ignores it.
+- A budget of 0 is no thinking: the template is given `enable_thinking: false` where the request's own `chat_template_kwargs` do not name it, and a thinking the
+  prompt or the model opens all the same is closed at once.
+- A reply held to a grammar, or begun by a forced tool call, has its thinking closed in the prompt (above), so there is none to bound; a grammar that waits for the
+  thinking to close will start at the forced close as at any other.
+- A request with a budget has each step's token chosen on the host before its next step is launched, since the mark may take a sample's place: no step is launched
+  ahead of it, and a model with a draft model takes plain steps for it. A request with none runs as before, token for token.
+- The usage of a chat on a model whose thinking the server follows has `completion_tokens_details.reasoning_tokens`: the reply's tokens of thinking, from the
+  opening mark where the model wrote it to the closing mark, among `completion_tokens`. The Responses API has them as `output_tokens_details.reasoning_tokens`.
+- The tests: `a_thinking_past_its_budget_is_closed_and_the_answer_follows` and `the_thinking_is_followed_token_by_token` (the scheduler),
+  `a_budget_bounds_the_thinking_through_the_api` and `every_family_with_reasoning_is_held_to_its_budget` (the server, on a made-up model with a character-level
+  tokenizer and each family's own chat template and marks). No family has been checked on a GPU with its real tokenizer yet.
+
 ### Counting a prompt, its ids and its text
 
 ```
@@ -476,7 +511,9 @@ body that is not JSON, has no list, or has an id the vocabulary does not hold is
 ### Usage
 
 `prompt_tokens`: the prompt's tokens as the template made it. `completion_tokens`: every token made, the thinking, the
-answer and the end token where the reply ends by it. The thinking's share is not given apart.
+answer and the end token where the reply ends by it. The thinking's share is `completion_tokens_details.reasoning_tokens`, for a
+chat on a model whose thinking the server follows (The thinking's budget, above); a plain completion, and a model with no
+reasoning marks, have no such key.
 
 ## Replies
 
@@ -547,7 +584,8 @@ The hash is over what serves and can change a reply:
 - the backend: the GPU's name, compute capability, CUDA version and driver;
 - the settings: the context, the chat template's text (the operator's file's, where one is given) and the special tokens it
   names, the default sampling (temperature, top_k, top_p, min_p, the penalties, the least length), the operator's defaults for
-  the chat template (thinking, the other default arguments, the table from a reasoning effort), and `GLYD_ENGINE_BATCH_PREFILL`.
+  the chat template (thinking, the other default arguments, the table from a reasoning effort), the default budget of a
+  reply's thinking, and `GLYD_ENGINE_BATCH_PREFILL`.
 
 Nothing of one run is in it: no time, no port, not the name or tag the model was started under, not the GPU's ordinal. So a
 server started again with the same build, model, GPU and settings says the same fingerprint, and a change of level, of
@@ -660,4 +698,4 @@ What an adapter written for a vLLM-like server must do on purpose here (the adap
 - `/v1/messages` requests are not tracked by id; they stop when their client goes.
 - A Hub name needs the network only where the base model's config.json is not in the Hugging Face cache (and a level's pre-packed repo is not either); offline, serve the directory.
 - A model split across GPUs is served one request at a time.
-- `completion_tokens` is not split into the thinking and the answer.
+- The thinking's share of `completion_tokens` is given for the OpenAI chat and Responses replies; the Anthropic and Ollama replies count it in their output tokens and do not give it apart.

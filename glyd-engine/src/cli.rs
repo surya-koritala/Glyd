@@ -866,6 +866,19 @@ pub fn operator_of(a: &Args) -> Done<server::Operator> {
             return Err(Refusal::new(format!("--reasoning-effort-map: the value of {effort} is neither an effort nor an object of template arguments"), fix));
         }
     }
+    // (llama.cpp's flag and its values: -1 no bound, 0 no thinking, N the most tokens of thinking)
+    if let Some(b) = a.flag("reasoning-budget") {
+        op.reasoning_budget = match b.parse::<i64>() {
+            Ok(-1) => None,
+            Ok(n) if n >= 0 => Some(n as usize),
+            _ => {
+                return Err(Refusal::new(
+                    format!("--reasoning-budget {b}: not a number of tokens"),
+                    "Give the most tokens a reply's thinking may be: 0 for no thinking, -1 for no bound",
+                ))
+            }
+        };
+    }
     Ok(op)
 }
 
@@ -2507,6 +2520,16 @@ mod tests {
             let r = operator_of(&args(&bad)).err().unwrap();
             assert!(r.what.contains(says), "{bad:?}: {}", r.what);
         }
+        // the default budget of a reply's thinking, with llama.cpp's values
+        for (words, want) in [
+            (vec!["--reasoning-budget", "256"], Some(256)),
+            (vec!["--reasoning-budget", "0"], Some(0)),
+            (vec!["--reasoning-budget", "-1"], None),
+            (vec![], None),
+        ] {
+            assert_eq!(operator_of(&args(&words)).ok().unwrap().reasoning_budget, want, "{words:?}");
+        }
+        assert!(operator_of(&args(&["--reasoning-budget", "lots"])).err().unwrap().what.contains("--reasoning-budget lots"));
         // the template file: checked before anything is loaded, its line named
         let file = std::env::temp_dir().join(format!("glyd-cli-template-{}.jinja", std::process::id()));
         std::fs::write(&file, "{% for m in messages %}{{ m.content }}{% endfor %}").unwrap();

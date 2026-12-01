@@ -151,6 +151,7 @@ pub const FLAGS: &[Flag] = &[
     )
     .model("none"),
     Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default"),
+    Flag::new("reasoning-budget", "N", "the most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound").model("-1 (no bound)"),
     Flag::new("temperature", "X", "the default sampling temperature of a request that names none").also(&["temp"]).model("the model's generation_config.json, else 1"),
     Flag::new("top-p", "X", "the default top_p of a request that names none").model("the model's generation_config.json, else 1"),
     Flag::new("top-k", "N", "the default top_k of a request that names none (0: no cut)").model("the model's generation_config.json, else 0"),
@@ -195,6 +196,7 @@ pub const CMDS: &[Cmd] = &[
             "chat-template-kwargs",
             "reasoning-effort-map",
             "no-think",
+            "reasoning-budget",
             "temperature",
             "top-p",
             "top-k",
@@ -255,6 +257,7 @@ pub const CMDS: &[Cmd] = &[
             "chat-template-kwargs",
             "reasoning-effort-map",
             "no-think",
+            "reasoning-budget",
             "temperature",
             "top-p",
             "top-k",
@@ -394,9 +397,11 @@ pub fn help(name: &str) -> Option<String> {
     }
     if !c.flags.is_empty() {
         s.push_str("\nFlags:\n");
+        // (a column as wide as the command's longest flag needs: no flag runs into its words)
+        let w = c.flags.iter().filter_map(|n| flag(n)).map(|f| flag_usage(f).len() + 2).max().unwrap_or(0).max(24);
         for n in c.flags {
             if let Some(f) = flag(n) {
-                s.push_str(&format!("    {:<24}{}\n", flag_usage(f), f.text));
+                s.push_str(&format!("    {:<w$}{}\n", flag_usage(f), f.text));
             }
         }
     }
@@ -832,6 +837,9 @@ mod tests {
             "{h}"
         );
         assert!(help("nothing").is_none());
+        // (a long flag still has a space before what it means, and the variable every flag of serve has is in the same table)
+        let s = help("serve").unwrap();
+        assert!(s.contains("--chat-template-kwargs JSON  default arguments") && s.contains("--reasoning-budget N") && s.contains("    --context N  "), "{s}");
         let o = overview();
         assert_eq!(o.lines().count(), CMDS.len());
         assert!(o.contains("glyd run MODEL[:LEVEL]") && o.contains("chat with a model in the terminal"), "{o}");

@@ -10,7 +10,7 @@ use crate::constrain::Spec;
 use crate::conv::{Gen, Outcome, Request, Talk};
 use crate::ffi::{err, Error, Result};
 use crate::sampler::{fresh_seed, Lp, Params};
-use crate::sched::{Ev, ModelStep, Sched, Submit};
+use crate::sched::{Ev, ModelStep, Sched, Submit, Thinking};
 use crate::sched::{Finish, Reply};
 use crate::tok::Tok;
 use crate::tools::{self, Format, ToolChoice, ToolEv, Tools};
@@ -595,6 +595,9 @@ pub fn request_of(v: &Value, window: usize, defaults: &Params) -> Request {
     request_with(v, window, defaults, &Operator::default())
 }
 
+/// The request fields that bound the reply's thinking, the first a request has: vLLM's `thinking_token_budget`, and llama.cpp's two names for the same.
+const BUDGET_FIELDS: [&str; 3] = ["thinking_token_budget", "reasoning_budget_tokens", "thinking_budget_tokens"];
+
 /// The efforts a request's `reasoning_effort` may name (and the keys of the operator's table from them to template arguments).
 pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -609,6 +612,8 @@ pub struct Operator {
     /// `--reasoning-effort-map`, for a template that knows fewer efforts), an object is template arguments given for it. An effort it does not list goes to the
     /// template as it is.
     pub effort_map: Vec<(String, Value)>,
+    /// The most tokens a reply's thinking may be where the request does not say (`--reasoning-budget N`, llama.cpp's flag; 0: no thinking): None, no bound.
+    pub reasoning_budget: Option<usize>,
 }
 
 impl Operator {
@@ -706,6 +711,7 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
             }
         }
     }
+    let named = r.thinking.is_some();
     // vLLM gives the template `reasoning_effort` and, where `enable_thinking` is not given, thinking on unless the effort is none; `documents` go to the template as they are
     if let Some(e) = effort.filter(|_| !matches!(mapped, Some(Value::Object(_)))) {
         let e = mapped.and_then(Value::as_str).unwrap_or(e);
@@ -715,6 +721,17 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
         }
     }
     r.thinking = r.thinking.or(by_default);
+    // the thinking's budget: the request's (-1: no bound, whatever the server's), else the operator's. A budget of 0 is no thinking: the template is told so, unless
+    // the request's own `chat_template_kwargs` say otherwise (a thinking the template still opens is closed at once: `thinking_of`)
+    let asked = BUDGET_FIELDS.iter().find_map(|k| num(v, k));
+    r.thinking_budget = match asked {
+        Some(b) if b < 0.0 => None,
+        Some(b) => Some(b as usize),
+        None => op.reasoning_budget,
+    };
+    if r.thinking_budget == Some(0) && !named {
+        r.thinking = Some(false);
+    }
     if let Some(d @ Value::Array(_)) = v.get("documents") {
         r.template_kwargs.push(("documents".to_string(), d.clone()));
     }
@@ -778,7 +795,6 @@ const NOT_DONE: &[(&str, &str)] = &[
     ("bad_words", "[]"),
     ("prompt_logprobs", "null"),
     ("logprob_token_ids", "null"),
-    ("thinking_token_budget", "null"),
     ("truncate_prompt_tokens", "null"),
     ("truncation_side", "null"),
     ("return_token_ids", "false"),
@@ -1038,6 +1054,13 @@ fn check_values(v: &Value, vocab: usize) -> std::result::Result<(), String> {
     if let Some(e) = v.get("reasoning_effort").filter(|e| **e != Value::Null) {
         if !matches!(e.as_str(), Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")) {
             return Err("`reasoning_effort` must be one of none, minimal, low, medium, high, xhigh, max.".to_string());
+        }
+    }
+    for name in BUDGET_FIELDS {
+        match v.get(name) {
+            None | Some(Value::Null) => {}
+            Some(Value::Number(n)) if n.parse::<i64>().is_ok_and(|b| b >= -1) => {}
+            Some(_) => return Err(format!("`{name}` must be a non-negative integer or -1 for unlimited.")),
         }
     }
     match v.get("documents") {
@@ -1328,6 +1351,36 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     Ok((text, in_thinking, prefix, urls))
 }
 
+/// The tokens of the marks that open and close the model's thinking (`reader::reasoning_marks`), made once and kept: None for a model with no chat template or no
+/// thinking, and for one whose closing mark does not begin and end with a token of its own (an added token), since a mark written in the vocabulary's ordinary
+/// pieces is split otherwise by what stands beside it and cannot be told by its tokens. Such a model takes a budget and is not held to it.
+fn thinking_marks(sh: &Shared) -> Option<&(Vec<u32>, Vec<u32>)> {
+    sh.rt
+        .thinking_marks
+        .get_or_init(|| {
+            let (open, close) = crate::reader::reasoning_marks(sh.chat.as_ref()?)?;
+            let ids = |t: &str| sh.tok.encode_with(t, false).ok().filter(|i| !i.is_empty());
+            let (open, close, own) = (ids(open)?, ids(close)?, sh.tok.added_ids());
+            (own.contains(close.first()?) && own.contains(close.last()?) && own.contains(open.last()?)).then_some((open, close))
+        })
+        .as_ref()
+}
+
+/// What the scheduler follows of a chat reply's thinking (`sched::Thinking`): the marks' tokens, whether the prompt ends inside the thinking, the request's budget, and
+/// a count of its own for the request's usage. None: a plain completion, a model with no marks to follow, or a reply held to a grammar or begun by a forced call
+/// (its thinking is closed in the prompt, and the reply is the answer from its first token).
+fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request) -> Option<Thinking> {
+    if !chat || r.params.constraint.is_some() || !pr.prefix.is_empty() {
+        return None;
+    }
+    let (open, close) = thinking_marks(sh)?;
+    // (inside where the prompt ends in the opening mark: Qwen3.5's `<think>\n`, or the think channel of Kimi-K3 or the thought channel of Gemma 4 left open)
+    use crate::reader::ReaderKind;
+    let left_open = matches!(ReaderKind::of(sh.chat.as_ref()?, &pr.text), Some(ReaderKind::Kimi { in_think: true } | ReaderKind::Gemma { in_think: true }));
+    let inside = pr.in_thinking || left_open;
+    Some(Thinking { open: open.clone(), close: close.clone(), inside, budget: r.thinking_budget, count: Arc::default() })
+}
+
 /// A request's cache scope: the digest of its `cache_salt` (vLLM's field: a string a caller, or the gateway before the callers, gives; the same string, the same scope), 0
 /// where it has none. Never 0 for a salt, so no salt is the scope of the requests that have none.
 fn salt_of(v: &Value) -> u64 {
@@ -1547,7 +1600,7 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         reader: reader_kind,
     };
     let reply = Reply {
-        params: r.params.clone(),
+        params: Params { thinking: thinking_of(sh, chat, &pr, &r), ..r.params.clone() },
         max_new: r.max_new.min(sh.window - pr.ids.len()).max(1),
         ignore_eos: r.ignore_eos,
         logprobs: None,
@@ -1647,6 +1700,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let mut aborts: Vec<Arc<AtomicBool>> = Vec::new();
     // (each prompt's first choice: what it found in the cache is what the request's prompt tokens did not cost; the other choices of a prompt find the first one's)
     let mut found: Vec<Arc<AtomicU32>> = Vec::new();
+    // (each choice's count of its thinking's tokens, where the server follows the model's thinking: the usage's `reasoning_tokens`)
+    let mut thought: Vec<Arc<AtomicU32>> = Vec::new();
+    let follows = chat && thinking_marks(sh).is_some();
     let mut failure: Option<String> = None;
     // (whether the failure is the server's doing: answered 500, where a request's own is 400)
     let mut server_fault = false;
@@ -1691,6 +1747,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 let idx = pi * api.n + i;
                 let mut reply = Reply { params: r.params.clone(), max_new, ignore_eos: r.ignore_eos, logprobs: api.logprobs, stop_ids: r.stop_ids.clone() };
                 reply.params.seed = r.params.seed.wrapping_add(i as u64);
+                // (each choice's thinking followed, and counted, on its own)
+                reply.params.thinking = thinking_of(sh, chat, pr, &r);
                 let h = match remote.start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(&v))) {
                     Ok(h) => told(sh, salt, h),
                     Err(e) => {
@@ -1699,6 +1757,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     }
                 };
                 aborts.push(h.abort.clone());
+                thought.extend(h.thought.clone());
                 if i == 0 {
                     found.push(h.cached.clone());
                 }
@@ -1802,7 +1861,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             start_stream(s, &head, chat, &api, &req.cors);
         }
         if api.include_usage {
-            let _ = sse(s, &format!("{head},\"choices\":[],\"usage\":{}}}", wire::usage_with(prompt_tokens, completion_tokens, cached_tokens(&found))));
+            let reasoning = follows.then(|| cached_tokens(&thought));
+            let _ =
+                sse(s, &format!("{head},\"choices\":[],\"usage\":{}}}", wire::usage_with(prompt_tokens, completion_tokens, cached_tokens(&found), reasoning)));
         }
         let _ = sse(s, "[DONE]");
         let _ = s.write_all(b"0\r\n\r\n");
@@ -1841,7 +1902,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         jstr(name),
         jstr(fp),
         choices.join(","),
-        wire::usage_with(prompt_tokens, completion_tokens, cached_tokens(&found))
+        wire::usage_with(prompt_tokens, completion_tokens, cached_tokens(&found), follows.then(|| cached_tokens(&thought)))
     );
     respond_with(s, 200, "application/json", &req.cors, body.as_bytes());
 }
@@ -1951,6 +2012,9 @@ const DONE: &[&str] = &[
     "tools",
     "tool_choice",
     "reasoning_effort",
+    "thinking_token_budget",
+    "reasoning_budget_tokens",
+    "thinking_budget_tokens",
     "include_reasoning",
     "parallel_tool_calls",
     "top_k",
@@ -2454,7 +2518,8 @@ pub const API: &str = "glyd-serve/1";
 
 /// The version of /v1/glyd/info's answer within `API` (`info_version`): raised when the answer gains fields, which breaks no client of the fields before. 2: the
 /// fingerprint, the chat template, the capabilities, the modalities, the defaults, the tool calls' reader and the forms of a reply (an answer without the key is 1). 3: the
-/// operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), and `operator` among the template's sources.
+/// operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), `operator` among the template's sources, and the
+/// default budget of a reply's thinking (`defaults.reasoning_budget`).
 pub const INFO_VERSION: usize = 3;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, and vLLM's `structured_outputs` and `guided_*`.
@@ -2541,6 +2606,8 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                 // (the operator's: the template arguments a request that names none gets, and what its table gives each `reasoning_effort`)
                 ("chat_template_kwargs", sh.operator.json().0),
                 ("reasoning_effort_map", sh.operator.json().1),
+                // (the most tokens a reply's thinking may be where the request names no budget; null: no bound)
+                ("reasoning_budget", sh.operator.reasoning_budget.map_or(Value::Null, |b| Value::from(b as u64))),
             ]),
         ),
         ("tool_calls", obj(vec![("reader", reader.map_or(Value::Null, Value::from)), ("forced", forced.map_or(Value::Null, Value::from))])),
@@ -2682,6 +2749,9 @@ fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
     if !sh.operator.effort_map.is_empty() {
         put("effort map", &json::to_compact(&sh.operator.json().1));
     }
+    if let Some(b) = sh.operator.reasoning_budget {
+        put("reasoning budget", &b.to_string());
+    }
     // (prompts one a pass and decode steps a sequence each where it is 0: another reply in the last bits)
     put("batch prefill", &std::env::var("GLYD_ENGINE_BATCH_PREFILL").unwrap_or_default());
     let digest: [u8; 32] = h.finalize().into();
@@ -2799,6 +2869,8 @@ pub struct Handle {
     pub cached: Arc<AtomicU32>,
     /// A request with a cache marker: the prompt tokens it left findable in the cache that it did not find (`sched::Submit::created`), read with `cached`.
     pub created: Arc<AtomicU32>,
+    /// The reply's tokens of thinking as the scheduler counts them (`sched::Thinking::count`), where the request gave it the thinking to follow.
+    pub thought: Option<Arc<AtomicU32>>,
 }
 
 impl Remote {
@@ -2836,7 +2908,7 @@ impl Remote {
                 images,
             }))
             .map_err(|_| Error("the engine is not running".into()))?;
-        Ok(Handle { events, abort, cached, created })
+        Ok(Handle { events, abort, cached, created, thought: o.params.thinking.as_ref().map(|t| t.count.clone()) })
     }
 }
 
@@ -6336,6 +6408,19 @@ pub(crate) mod tests {
         key: Option<&str>,
         rt: Arc<crate::runtime::context::Context>,
     ) -> std::net::SocketAddr {
+        serve_step_as(step, users, tok, chat, Operator::default(), key, rt)
+    }
+
+    /// `serve_step` with what the operator set (the default budget of a reply's thinking).
+    pub(crate) fn serve_step_as<B: ModelStep + Send + 'static>(
+        step: B,
+        users: usize,
+        tok: Tok,
+        chat: Option<Chat>,
+        operator: Operator,
+        key: Option<&str>,
+        rt: Arc<crate::runtime::context::Context>,
+    ) -> std::net::SocketAddr {
         let window = step.window();
         let shared = Arc::new(Shared {
             vocab: tok.vocab_size().max(2048),
@@ -6344,7 +6429,7 @@ pub(crate) mod tests {
             name: "fake".to_string(),
             defaults: Params { temperature: 1.0, ..Params::default() },
             window,
-            operator: Operator::default(),
+            operator,
             refused: &[],
             rt: rt.clone(),
         });
@@ -6808,7 +6893,7 @@ pub(crate) mod tests {
     fn operator_567() -> Operator {
         let kwargs = json::parse(r#"{"enable_thinking":false,"lang":"fr"}"#).unwrap();
         let map = json::parse(r#"{"xhigh":"high","low":{"enable_thinking":true,"thinking_budget":256}}"#).unwrap();
-        Operator { template_kwargs: kwargs.as_object().unwrap().to_vec(), effort_map: map.as_object().unwrap().to_vec() }
+        Operator { template_kwargs: kwargs.as_object().unwrap().to_vec(), effort_map: map.as_object().unwrap().to_vec(), ..Operator::default() }
     }
 
     /// A made-up server (key `k`, described) with the chat template `chat` and what the operator set for it.
@@ -7042,6 +7127,290 @@ pub(crate) mod tests {
     fn env_of(vars: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
         let vars = vars.to_vec();
         move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    /// The thinking of the #570 tests' made-up model: thirty characters, a token each.
+    #[cfg(feature = "dev")]
+    const THOUGHT: &str = "abcdefghijklmnopqrstuvwxyz0123";
+
+    /// A server on a made-up model with a character-level tokenizer (`<think>` and `</think>` tokens of their own) and `template`: it writes `reply` after any
+    /// prompt, and once its thinking is closed it writes `Yes.` and ends, as a model that goes on to its answer does. With the key `k`; the operator's default
+    /// budget is `budget`.
+    #[cfg(feature = "dev")]
+    fn serve_thinker(tag: &str, template: &str, reply: &str, budget: Option<usize>) -> std::net::SocketAddr {
+        serve_family(tag, template, &[], reply, ("</think>", "Yes."), budget)
+    }
+
+    /// `serve_thinker` for a family's own markup: `marks` are tokens of their own beside `<think>` and `</think>`, and once the reply holds the last token of
+    /// `close` the model writes `answer` and ends.
+    #[cfg(feature = "dev")]
+    fn serve_family(tag: &str, template: &str, marks: &[&str], reply: &str, (close, answer): (&str, &str), budget: Option<usize>) -> std::net::SocketAddr {
+        let dir = std::env::temp_dir().join(format!("glyd-tokens-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::logits::write_serving_files_with(&dir, template, marks).unwrap();
+        let (tok, chat) = (Tok::load(&dir).unwrap(), Chat::load(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut f = Fake::new(64, 32);
+        f.script = Some(tok.encode_with(reply, false).unwrap());
+        f.answer = Some((*tok.encode_with(close, false).unwrap().last().unwrap(), tok.encode_with(answer, false).unwrap()));
+        let rt = crate::runtime::context::Context::new();
+        let (_, info) = described(None, 1.0, f.window(), "linnet");
+        assert!(rt.info.set(info).is_ok());
+        serve_step_as(f, 2, tok, chat, Operator { reasoning_budget: budget, ..Operator::default() }, Some("k"), rt)
+    }
+
+    /// #570: for each family with reasoning, by its own chat template and its own marks, the thinking is never longer than the budget and the closing mark, and
+    /// the answer follows the forced close and is well formed: the reply read back through the family's reader has the thinking cut where the budget says and the
+    /// answer whole. The think-tag families (Qwen3, Qwen3.5, Qwen3.8, Nemotron 3, GLM-5.3, DeepSeek-V4), Kimi-K3's think channel, Gemma 4's thought channel and
+    /// Muse's message to itself. Without a budget each reply is the model's own.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn every_family_with_reasoning_is_held_to_its_budget() {
+        let tags = |template: String| {
+            // (the prompt opens the thinking, or the model does: the made-up model writes the mark where the prompt has not)
+            let chat = Chat::from_template(&template).unwrap();
+            let opened = chat.render(&[crate::chat::Message::new("user", "hi")], true, Some(true)).unwrap().trim_end().ends_with("<think>");
+            (
+                template,
+                vec![],
+                format!("{}{THOUGHT}</think>never said", if opened { "" } else { "<think>" }),
+                "</think>",
+                "Yes.".to_string(),
+                10,
+                if opened { 0 } else { 1 },
+            )
+        };
+        let families: Vec<(&str, (String, Vec<&str>, String, &str, String, usize, usize))> = vec![
+            ("qwen3", tags(qwen3_template())),
+            ("qwen35", tags(qwen35_template().to_string())),
+            ("qwen38", tags(include_str!("../tests/fixtures/chat_qwen38_tools.jinja").to_string())),
+            ("nemotron3", tags(include_str!("../tests/fixtures/chat_nemotron3_tools.jinja").to_string())),
+            ("glm53", tags(include_str!("../tests/fixtures/chat_glm53_tools.jinja").to_string())),
+            ("dsv4", tags(crate::chat::DSV4_CHAT.to_string())),
+            // Kimi-K3: the prompt leaves the think channel open; the mark is three of its tags' tokens and a word between them
+            (
+                "kimi",
+                (
+                    crate::chat::KIMI_CHAT.to_string(),
+                    vec!["<|open|>", "<|sep|>", "<|close|>", "<|end_of_msg|>"],
+                    format!("{THOUGHT}<|close|>think<|sep|>never said"),
+                    "<|close|>think<|sep|>",
+                    "<|open|>response<|sep|>Yes.<|close|>response<|sep|><|close|>message<|sep|>".to_string(),
+                    10,
+                    0,
+                ),
+            ),
+            // Gemma 4: the model opens the thought channel, whose name is the thinking's first tokens (eight of the budget's ten)
+            (
+                "gemma4",
+                (
+                    gemma_template().to_string(),
+                    vec!["<|channel>", "<channel|>"],
+                    format!("<|channel>thought\n{THOUGHT}<channel|>never said"),
+                    "<channel|>",
+                    "Yes.".to_string(),
+                    2,
+                    1,
+                ),
+            ),
+            // Muse: a message to itself, ended as any message; the answer is a message to the user
+            (
+                "muse",
+                (
+                    muse_template().to_string(),
+                    vec!["<|message|>", "<|eom|>", "<|eot|>", "<|start|>"],
+                    format!(" to=self<|message|>{THOUGHT}<|eom|>never said"),
+                    "<|eom|>",
+                    "<|start|>assistant to=user<|message|>Yes.".to_string(),
+                    10,
+                    5,
+                ),
+            ),
+        ];
+        for (name, (template, marks, reply, close, answer, shown, open)) in families {
+            let addr = serve_family(&format!("family-{name}"), &template, &marks, &reply, (close, &answer), None);
+            let chat = |extra: &str| {
+                // (the made-up tokenizer's marks are special tokens, which Kimi-K3's own tags are not: kept in the text for the family's reader, as its real ones are)
+                let body = format!(
+                    r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":200,"temperature":0,"skip_special_tokens":false,"chat_template_kwargs":{{"enable_thinking":true}}{extra}}}"#
+                );
+                let d = post_k(addr, "/v1/chat/completions", &body);
+                let m = at(&d, &["choices", "0", "message"]);
+                (
+                    m.get("reasoning_content").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+                    m.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
+                    at(&d, &["choices", "0", "finish_reason"]).as_str().unwrap().to_string(),
+                    f64_of(at(&d, &["usage", "completion_tokens_details", "reasoning_tokens"])) as usize,
+                )
+            };
+            let own = chat("");
+            assert_eq!((own.0.as_str(), own.1.as_str(), own.2.as_str()), (THOUGHT, "Yes.", "stop"), "{name}: the model's own reply");
+            let (thinking, content, finish, counted) = chat(r#","thinking_token_budget":10"#);
+            assert_eq!((thinking.as_str(), content.as_str(), finish.as_str()), (&THOUGHT[..shown], "Yes.", "stop"), "{name}: a budget of ten");
+            // (the count is the thinking's with its marks: never more than the budget and the two marks)
+            let closing = marks.iter().chain(&["</think>"]).fold(close.to_string(), |c, m| c.replace(m, "\u{1}")).chars().count();
+            assert_eq!(counted, open + 10 + closing, "{name}: the opening mark where the model wrote it, ten tokens, the closing mark");
+            assert_eq!(chat(r#","thinking_token_budget":4096"#), own, "{name}: a budget the thinking is within");
+        }
+    }
+
+    /// #570: a budget bounds the thinking, through the server. On a model that thinks for thirty tokens: with `thinking_token_budget` 10 (vLLM's field, or either of
+    /// llama.cpp's) the reply's thinking is its first ten tokens, the closing mark follows and the answer after it, well formed and ended by the model; the usage
+    /// counts the thinking's tokens with its marks. Whole and streamed alike, where the model opens its thinking itself (Qwen3's template) and where the prompt
+    /// opens it (Qwen3.8's). Without a budget, or with one the thinking is within, the reply is the model's own. The server's default (`--reasoning-budget`) holds
+    /// for a request that names none, and -1 lifts it. The Anthropic API's `thinking.budget_tokens` and the Responses API set and count the same.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_budget_bounds_the_thinking_through_the_api() {
+        let q38 = include_str!("../tests/fixtures/chat_qwen38_tools.jinja");
+        // (the tokens of the thinking's marks in a reply: the opening one where the model writes it, and the closing one)
+        for (name, template, reply, marks) in [
+            ("q3", qwen3_template(), format!("<think>{THOUGHT}</think>never said"), 2.0),
+            ("q38", q38.to_string(), format!("{THOUGHT}</think>never said"), 1.0),
+        ] {
+            let addr = serve_thinker(&format!("budget-{name}"), &template, &reply, None);
+            let chat = |extra: &str| {
+                post_k(addr, "/v1/chat/completions", &format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":200,"temperature":0{extra}}}"#))
+            };
+            let said = |d: &Value| {
+                let m = at(d, &["choices", "0", "message"]);
+                (
+                    m.get("reasoning_content").and_then(Value::as_str).unwrap_or("").to_string(),
+                    m.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
+                    at(d, &["choices", "0", "finish_reason"]).as_str().unwrap().to_string(),
+                    f64_of(at(d, &["usage", "completion_tokens"])),
+                    f64_of(at(d, &["usage", "completion_tokens_details", "reasoning_tokens"])),
+                )
+            };
+            // the model's own reply: thirty tokens of thinking, the answer, the end token
+            let own = said(&chat(""));
+            assert_eq!(own, (THOUGHT.to_string(), "Yes.".to_string(), "stop".to_string(), 30.0 + marks + 5.0, 30.0 + marks), "{name}");
+            for within in
+                [r#","thinking_token_budget":30"#, r#","thinking_token_budget":4096"#, r#","thinking_token_budget":-1"#, r#","thinking_token_budget":null"#]
+            {
+                assert_eq!(said(&chat(within)), own, "{name} {within}");
+            }
+            // a budget of ten: ten tokens of thinking, the mark, the answer
+            let bounded = (THOUGHT[..10].to_string(), "Yes.".to_string(), "stop".to_string(), 10.0 + marks + 5.0, 10.0 + marks);
+            for field in ["thinking_token_budget", "reasoning_budget_tokens", "thinking_budget_tokens"] {
+                assert_eq!(said(&chat(&format!(",\"{field}\":10"))), bounded, "{name} {field}");
+            }
+            assert_eq!(said(&chat(r#","thinking_token_budget":1"#)).0, "a", "{name}");
+            // streamed: the same thinking and answer, and the usage's count in its chunk
+            let body = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":200,"temperature":0,"stream":true,"stream_options":{"include_usage":true},"thinking_token_budget":10}"#;
+            let (st, stream) = ask_k(addr, "/v1/chat/completions", body);
+            let (think, content, _, finishes, tokens) = put_together(&stream);
+            assert_eq!(
+                (st, think.as_str(), content.as_str(), finishes, tokens),
+                (200, &THOUGHT[..10], "Yes.", vec!["stop".to_string()], Some(bounded.3)),
+                "{name}: {stream}"
+            );
+            assert!(stream.contains(&format!("\"completion_tokens_details\":{{\"reasoning_tokens\":{}}}", bounded.4)), "{name}: {stream}");
+            // no thinking: the template is told so (the prompt closes it, or does not open it), unless the request's own arguments keep it on, and then it is
+            // closed at once: no thinking in the reply, the answer alone
+            let prompt = |extra: &str| {
+                let d = post_k(addr, "/apply-template", &format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#));
+                at(&d, &["prompt"]).as_str().unwrap().to_string()
+            };
+            assert_eq!(prompt(r#","thinking_token_budget":0"#), prompt(r#","chat_template_kwargs":{"enable_thinking":false}"#), "{name}");
+            let kept = r#","thinking_token_budget":0,"chat_template_kwargs":{"enable_thinking":true}"#;
+            assert_eq!(prompt(kept), prompt(""), "{name}");
+            let d = said(&chat(kept));
+            assert_eq!((d.0.as_str(), d.1.as_str(), d.2.as_str(), d.3, d.4), ("", "Yes.", "stop", marks + 5.0, marks), "{name}");
+            // the Anthropic API's budget, and the Responses API's count
+            let m = post_k(
+                addr,
+                "/v1/messages",
+                r#"{"max_tokens":200,"thinking":{"type":"enabled","budget_tokens":10},"messages":[{"role":"user","content":"hi"}]}"#,
+            );
+            assert_eq!(
+                (at(&m, &["content", "0", "thinking"]).as_str(), at(&m, &["content", "1", "text"]).as_str()),
+                (Some(&THOUGHT[..10]), Some("Yes.")),
+                "{name}: {m:?}"
+            );
+            let r = post_k(addr, "/v1/responses", r#"{"input":"hi","max_output_tokens":200,"thinking_token_budget":10}"#);
+            assert_eq!(f64_of(at(&r, &["usage", "output_tokens_details", "reasoning_tokens"])), bounded.4, "{name}: {r:?}");
+            // what is not a budget is said
+            for bad in ["-2", "1.5", "\"ten\"", "true"] {
+                let (st, body) =
+                    ask_k(addr, "/v1/chat/completions", &format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"thinking_token_budget":{bad}}}"#));
+                assert!(st == 400 && body.contains("`thinking_token_budget` must be a non-negative integer or -1 for unlimited."), "{name} {bad}: {body}");
+            }
+            // the server's default: for a request that names no budget; a request's own goes over it, and -1 lifts it
+            let limited = serve_thinker(&format!("default-{name}"), &template, &reply, Some(10));
+            let chat = |extra: &str| {
+                post_k(
+                    limited,
+                    "/v1/chat/completions",
+                    &format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":200,"temperature":0{extra}}}"#),
+                )
+            };
+            assert_eq!((said(&chat("")), said(&chat(r#","thinking_token_budget":-1"#))), (bounded.clone(), own.clone()), "{name}");
+            assert_eq!(said(&chat(r#","thinking_token_budget":3"#)).0, &THOUGHT[..3], "{name}");
+            let info = whole_get(limited, "/v1/glyd/info");
+            assert_eq!(
+                (f64_of(at(&info, &["defaults", "reasoning_budget"])), at(&whole_get(addr, "/v1/glyd/info"), &["defaults", "reasoning_budget"])),
+                (10.0, &Value::Null)
+            );
+            assert!(
+                strs(at(&info, &["fields", "read"])).contains(&"thinking_token_budget")
+                    && !strs(at(&info, &["fields", "refused"])).contains(&"thinking_token_budget")
+            );
+            assert_ne!(
+                at(&info, &["system_fingerprint"]),
+                at(&whole_get(addr, "/v1/glyd/info"), &["system_fingerprint"]),
+                "{name}: the default budget changes replies"
+            );
+        }
+    }
+
+    /// #570: a family with no reasoning marks takes the field and ignores it: the reply is the one a request without it gets, and its usage says nothing of a
+    /// thinking. So does a plain completion on a model that has them.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_model_with_no_reasoning_marks_ignores_the_budget() {
+        const PLAIN: &str = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant:";
+        let addr = serve_thinker("budget-plain", PLAIN, "just an answer, at some length", None);
+        let chat = |extra: &str| {
+            post_k(addr, "/v1/chat/completions", &format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":200,"temperature":0{extra}}}"#))
+        };
+        let (with, without) = (chat(r#","thinking_token_budget":3"#), chat(""));
+        assert_eq!(at(&with, &["choices", "0", "message", "content"]).as_str(), Some("just an answer, at some length"));
+        assert_eq!((at(&with, &["choices"]), at(&with, &["usage"])), (at(&without, &["choices"]), at(&without, &["usage"])));
+        assert!(at(&with, &["usage"]).get("completion_tokens_details").is_none());
+        // a plain completion of a model with marks: no chat, no thinking to follow
+        let thinker = serve_thinker("budget-completion", &qwen3_template(), &format!("<think>{THOUGHT}</think>"), Some(3));
+        let d = post_k(thinker, "/v1/completions", r#"{"prompt":"hi","max_tokens":12,"temperature":0}"#);
+        assert_eq!(at(&d, &["choices", "0", "text"]).as_str(), Some(&format!("<think>{THOUGHT}")[..18]));
+        assert!(at(&d, &["usage"]).get("completion_tokens_details").is_none());
+    }
+
+    /// A POST with the test server's key `k`: the status and the body (a chunked one put together).
+    #[cfg(feature = "dev")]
+    fn ask_k(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(
+            format!("POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        let (head, rest) = raw.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        if !head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+            return (status, rest.to_string());
+        }
+        let (mut out, mut at) = (String::new(), rest);
+        while let Some((size, tail)) = at.split_once("\r\n") {
+            let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            out.push_str(&tail[..n]);
+            at = &tail[n + 2..];
+        }
+        (status, out)
     }
 
     /// #574: each family's own template says its reader and how a forced call is held, and a template Glyd gives a release that ships none says it is Glyd's.

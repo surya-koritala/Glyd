@@ -1755,7 +1755,8 @@ fn uninstall() -> i32 {
 // ---- `glyd run` attached to the service ------------------------------------------------------------------------------------------------------------------------
 
 /// The flags of `glyd run` that are one process's own (its context, its GPU, its address): a run with one of them is not the service's.
-const OWN_FLAGS: [&str; 14] = [
+const OWN_FLAGS: [&str; 15] = [
+    "reasoning-budget",
     "context",
     "ctx",
     "users",

@@ -35,6 +35,7 @@ The service loads only models already pulled, and `glyd run` chats through it wh
 | `--chat-template FILE` | A chat template file (Jinja) in place of the model's own, or for a model that ships none. A file that does not parse stops the start, with its line. |
 | `--chat-template-kwargs JSON` | Default arguments for the chat template, as `'{"enable_thinking": false}'`. A request's `chat_template_kwargs` go over them key by key. |
 | `--no-think` | Thinking off unless a request turns it on: the default argument `enable_thinking` false. |
+| `--reasoning-budget N` | The most tokens a reply's thinking may be where the request names no budget (`thinking_token_budget`): after N the thinking is closed and the answer follows. 0 is no thinking, -1 no bound. |
 | `--reasoning-effort-map JSON` | What the template is given for a request's `reasoning_effort`: another effort (`'{"xhigh": "high"}'`) or template arguments (`'{"low": {"enable_thinking": false}}'`). |
 | `MODEL:LEVEL` | A level: [Choosing a level](levels.md). |
 
@@ -97,7 +98,8 @@ settings that can change a reply are the same, across restarts too. [The API ref
 
 A thinking model thinks before it answers. To turn that off for a request, send
 `"chat_template_kwargs": {"enable_thinking": false}`; `run` and `serve` take `--no-think`, which turns it off for every
-request that does not ask for it.
+request that does not ask for it. To bound it, send `"thinking_token_budget": 256` (or start the server with
+`--reasoning-budget 256`): after that many tokens of thinking the server closes it and the model goes on to its answer.
 
 Errors are OpenAI's shape: `{"error": {"message", "type", "param", "code"}}`. A prompt past the context is 400 with the code
 `context_length_exceeded`; a wrong key is 401 `invalid_api_key`.

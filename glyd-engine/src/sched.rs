@@ -114,6 +114,85 @@ pub struct Reply {
     pub stop_ids: Vec<u32>,
 }
 
+/// A reply's thinking as the scheduler follows it: the tokens of the mark that opens it and of the mark that closes it (the family's own: `reader::reasoning_marks`),
+/// whether the prompt ends inside it, and the most tokens it may be. Past `budget` tokens of thinking the closing mark's tokens stand for the steps' samples, one a
+/// step, and the reply goes on from there to its answer (llama.cpp's `--reasoning-budget`, vLLM's `thinking_token_budget`); a budget of 0 closes a thinking the
+/// moment it is open. With no budget nothing is put in the reply: its thinking is counted alone. `count` is that count, for the request's usage: every token from
+/// the opening mark (where the reply wrote it) to the closing mark.
+#[derive(Clone, Debug, Default)]
+pub struct Thinking {
+    pub open: Vec<u32>,
+    pub close: Vec<u32>,
+    pub inside: bool,
+    pub budget: Option<usize>,
+    pub count: Arc<AtomicU32>,
+}
+
+/// Where a sequence is in its thinking (`Thinking`), token by token.
+struct Think {
+    spec: Thinking,
+    inside: bool,
+    /// The thinking has closed: the rest of the reply is its answer, and nothing more is followed.
+    over: bool,
+    /// The tokens of thinking so far, the marks not among them.
+    thought: usize,
+    /// The reply's last tokens, as many as the longer mark has.
+    tail: Vec<u32>,
+    /// The closing mark's tokens still to be put in the reply, once the budget is spent.
+    closing: VecDeque<u32>,
+    forcing: bool,
+}
+
+impl Think {
+    fn new(spec: &Thinking) -> Think {
+        let mut t = Think { spec: spec.clone(), inside: spec.inside, over: false, thought: 0, tail: Vec::new(), closing: VecDeque::new(), forcing: false };
+        t.arm();
+        t
+    }
+
+    /// The budget is spent: the closing mark is put next (what the reply has already written of it, at its very end, is not written again).
+    fn arm(&mut self) {
+        if self.inside && !self.over && !self.forcing && self.spec.budget.is_some_and(|b| self.thought >= b) {
+            let close = &self.spec.close;
+            let written = (1..close.len()).rev().find(|&k| self.tail.ends_with(&close[..k])).unwrap_or(0);
+            self.closing = close[written..].iter().copied().collect();
+            self.forcing = true;
+        }
+    }
+
+    /// The token that stands for the step's sample, where the closing mark is being put.
+    fn force(&mut self) -> Option<u32> {
+        self.closing.pop_front()
+    }
+
+    /// A token the reply now holds.
+    fn saw(&mut self, tok: u32) {
+        if self.over {
+            return;
+        }
+        let keep = self.spec.open.len().max(self.spec.close.len());
+        self.tail.push(tok);
+        if self.tail.len() > keep {
+            self.tail.remove(0);
+        }
+        if self.inside {
+            self.spec.count.fetch_add(1, Relaxed);
+            if self.tail.ends_with(&self.spec.close) {
+                (self.inside, self.over) = (false, true);
+                self.closing.clear();
+            } else if !self.forcing {
+                self.thought += 1;
+                self.arm();
+            }
+        } else if self.tail.ends_with(&self.spec.open) {
+            self.inside = true;
+            self.spec.count.fetch_add(self.spec.open.len() as u32, Relaxed);
+            self.tail.clear();
+            self.arm();
+        }
+    }
+}
+
 /// How a reply ended: the model ended it, `max_new` or the context was reached, or the caller stopped it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finish {
@@ -660,6 +739,8 @@ struct Seq {
     reply: Reply,
     greedy: bool,
     sampler: Sampler,
+    /// Its thinking, followed where the request gives its marks (`Thinking`).
+    think: Option<Think>,
     /// The prompt and what has been chosen so far. While decoding, the last token is the one the next step takes (its keys and values are not in the cache yet).
     tokens: Vec<u32>,
     /// The prompt's tokens (the first of `tokens`), and its images in order (`Submit::images`), told to the step each time the sequence takes a slot.
@@ -1292,6 +1373,7 @@ impl<B: ModelStep> Sched<B> {
             created: s.created,
             salt,
             pin: s.pin,
+            think: s.reply.params.thinking.as_ref().filter(|t| !t.open.is_empty() && !t.close.is_empty()).map(Think::new),
             reply: s.reply,
             greedy,
             sampler,
@@ -2065,9 +2147,15 @@ impl<B: ModelStep> Sched<B> {
         if self.active[i].greedy && want.is_none() {
             return Ok((sample.token, None));
         }
-        let tok = match self.active[i].greedy {
-            true => sample.token,
-            false => {
+        // (a thinking past its budget: the next token of the mark that closes it stands for the sample; its log-probability is the model's row's, as any token's)
+        let closing = self.active[i].think.as_mut().and_then(Think::force);
+        let tok = match (closing, self.active[i].greedy) {
+            (Some(t), _) => {
+                self.active[i].sampler.forced(t);
+                t
+            }
+            (None, true) => sample.token,
+            (None, false) => {
                 let (t, read) = draw_row(&mut Step(&mut self.be), row, &mut self.active[i].sampler)?;
                 self.stats.row_reads += read as u64;
                 t
@@ -2111,6 +2199,9 @@ impl<B: ModelStep> Sched<B> {
         s.trace.token();
         s.tokens.push(tok);
         s.generated += 1;
+        if let Some(t) = s.think.as_mut() {
+            t.saw(tok);
+        }
         if s.generated >= s.reply.max_new || s.tokens.len() > window {
             return Some(Finish::Length);
         }
@@ -2510,11 +2601,11 @@ impl<B: ModelStep> Sched<B> {
     }
 
     /// The decode step of the one sequence `i` that decodes, where the step drafts (`ModelStep::draft`): the tokens a drafting round gives, each sent and added as a step's
-    /// would be, up to the sequence's end. Not for a sequence that asks for log-probabilities or a least length (the round reads no row's whole logits): its step is the
-    /// plain one. False: the step does not draft.
+    /// would be, up to the sequence's end. Not for a sequence that asks for log-probabilities or a least length (the round reads no row's whole logits), nor for one
+    /// whose thinking has a budget (the closing mark is put a token a step): its step is the plain one. False: the step does not draft.
     fn draft_step(&mut self, i: usize, tb: std::time::Instant) -> Result<bool> {
         let s = &mut self.active[i];
-        if s.reply.logprobs.is_some() || s.reply.params.min_tokens > 0 {
+        if s.reply.logprobs.is_some() || s.reply.params.min_tokens > 0 || s.reply.params.thinking.as_ref().is_some_and(|t| t.budget.is_some()) {
             return Ok(false);
         }
         let row = Row::new(s.tokens[s.done], s.done, &s.pages);
@@ -2578,6 +2669,9 @@ pub(crate) mod tests {
         /// A model that says these tokens after any prompt (then the end token 0), for the tests of what is made of a reply's text; `script_from` is the length of the prompt it was begun after.
         pub script: Option<Vec<u32>>,
         pub script_from: usize,
+        /// A model that goes on to its answer once its thinking is closed: after the reply's first of these tokens (the closing mark's last), it says the tokens
+        /// that follow here, then the end token 0, whatever the script holds for those places.
+        pub answer: Option<(u32, Vec<u32>)>,
         /// How many sequences' prompt chunks `prefill_many` takes in one pass (1: one at a time), and the passes of more than one it has made.
         pub batch: usize,
         pub batches: usize,
@@ -2641,6 +2735,7 @@ pub(crate) mod tests {
                 prefilled: Default::default(),
                 script: None,
                 script_from: 0,
+                answer: None,
                 batch: 1,
                 batches: 0,
                 one_step: false,
@@ -2651,6 +2746,11 @@ pub(crate) mod tests {
         }
         /// The token after `toks` (`n` of them): the hash, or the script's word for this place.
         fn said(&self, toks: &[u32], n: usize) -> u32 {
+            if let Some((mark, answer)) = &self.answer {
+                if let Some(at) = toks[self.script_from.min(n)..n].iter().position(|t| t == mark) {
+                    return answer.get(n - self.script_from - at - 1).copied().unwrap_or(0);
+                }
+            }
             match &self.script {
                 Some(s) => s.get(n - self.script_from).copied().unwrap_or(0),
                 None => next_of(toks),
@@ -3044,6 +3144,115 @@ pub(crate) mod tests {
     }
 
     /// A request with its own reply's asks.
+    /// #570: a sequence's thinking followed token by token. With no budget nothing is put in the reply and the thinking is counted, its marks with it. With a
+    /// budget, the closing mark's tokens stand for the samples once that many tokens of thinking are written, a token a step: the whole mark, or what the model
+    /// had not yet written of it; a thinking that closes by itself within the budget is left as it is. A budget of 0 closes a thinking the moment it is open,
+    /// whether the prompt left it open or the model opens it.
+    #[test]
+    fn the_thinking_is_followed_token_by_token() {
+        let spec = |inside, budget| Thinking { open: vec![7], close: vec![8, 9], inside, budget, count: Arc::default() };
+        // what the reply holds where the model would say `model`: each token, or the mark's where it is put
+        let says = |spec: Thinking, model: &[u32]| {
+            let mut t = Think::new(&spec);
+            let said: Vec<u32> = model
+                .iter()
+                .map(|&m| {
+                    let tok = t.force().unwrap_or(m);
+                    t.saw(tok);
+                    tok
+                })
+                .collect();
+            (said, spec.count.load(Relaxed))
+        };
+        assert_eq!(
+            says(spec(false, None), &[1, 7, 2, 3, 8, 9, 4, 7, 5]),
+            (vec![1, 7, 2, 3, 8, 9, 4, 7, 5], 5),
+            "counted: the mark, two tokens, the closing mark's two"
+        );
+        assert_eq!(says(spec(true, Some(3)), &[1, 2, 3, 4, 5, 6, 7]), (vec![1, 2, 3, 8, 9, 6, 7], 5), "three tokens of thinking, then the mark");
+        assert_eq!(says(spec(true, Some(3)), &[1, 2, 8, 4, 5]), (vec![1, 2, 8, 9, 5], 4), "the model had begun the mark: its rest alone");
+        assert_eq!(says(spec(true, Some(3)), &[1, 8, 9, 2, 3, 4, 5]), (vec![1, 8, 9, 2, 3, 4, 5], 3), "closed by itself within the budget");
+        assert_eq!(says(spec(false, Some(2)), &[1, 7, 2, 3, 4, 5, 6]), (vec![1, 7, 2, 3, 8, 9, 6], 5), "the model opens its thinking itself");
+        assert_eq!(says(spec(true, Some(0)), &[1, 2, 3]), (vec![8, 9, 3], 2), "no thinking: closed at once");
+        assert_eq!(says(spec(false, Some(0)), &[7, 1, 2, 3]), (vec![7, 8, 9, 3], 3), "no thinking: closed as soon as it is opened");
+        assert_eq!(says(spec(false, Some(3)), &[1, 2, 3, 4, 5]), (vec![1, 2, 3, 4, 5], 0), "a reply with no thinking");
+    }
+
+    /// #570: through the scheduler, on a model that thinks for six tokens and answers once its thinking is closed. With a budget of three the reply is three
+    /// tokens of thinking, the closing mark and the answer, well formed and ended by the model: the thinking is never longer than the budget and the mark. With
+    /// no budget, or with one the thinking is within, the reply is that of a request that says nothing of its thinking, token for token. Log-probabilities come
+    /// with every token, the mark's too; the count for the usage is the thinking's with its marks; and a request with no budget that runs beside one with a
+    /// budget is not touched.
+    #[test]
+    fn a_thinking_past_its_budget_is_closed_and_the_answer_follows() {
+        let model = || {
+            let mut f = Fake::new(64, 32);
+            f.script = Some(vec![7, 11, 12, 13, 14, 15, 16, 8, 9, 99, 99, 99]);
+            f.answer = Some((9, vec![60, 61]));
+            f
+        };
+        let thinking = |budget| Thinking { open: vec![7], close: vec![8, 9], inside: false, budget, count: Arc::default() };
+        let with = |t: Option<Thinking>, logprobs| Reply { params: Params { thinking: t, ..Params::default() }, logprobs, ..reply(40) };
+        let (own, bounded) = (vec![7, 11, 12, 13, 14, 15, 16, 8, 9, 60, 61], vec![7, 11, 12, 13, 8, 9, 60, 61]);
+        // no word of the thinking, the thinking followed with no budget, and budgets it is within: the model's own reply
+        for t in [None, Some(thinking(None)), Some(thinking(Some(6))), Some(thinking(Some(50)))] {
+            let count = t.as_ref().map(|t| t.count.clone());
+            let mut s = Sched::new(model(), 2);
+            let rx = add_reply(&mut s, vec![100, 101], with(t, None));
+            run(&mut s);
+            assert_eq!(collect(&rx), (own.clone(), Finish::Stop));
+            assert_eq!(count.map_or(9, |c| c.load(Relaxed)), 9, "the mark, six tokens, the closing mark's two");
+        }
+        // a budget of three, and of none at all
+        for (budget, want, counted) in [(3, bounded.clone(), 6), (0, vec![7, 8, 9, 60, 61], 3), (1, vec![7, 11, 8, 9, 60, 61], 4)] {
+            let t = thinking(Some(budget));
+            let count = t.count.clone();
+            let mut s = Sched::new(model(), 2);
+            let rx = add_reply(&mut s, vec![100, 101], with(Some(t), None));
+            run(&mut s);
+            assert_eq!((collect(&rx), count.load(Relaxed)), ((want, Finish::Stop), counted), "a budget of {budget}");
+        }
+        // the prompt ends inside the thinking (the template opened it), and the reply's length is reached while the mark is put: it ends there
+        let mut f = model();
+        f.script = Some(vec![11, 12, 13, 14, 15, 16, 8, 9, 99]);
+        let mut s = Sched::new(f, 2);
+        let rx = add_reply(&mut s, vec![100, 7], with(Some(Thinking { inside: true, ..thinking(Some(2)) }), None));
+        let cut = add_reply(&mut s, vec![100, 7], Reply { max_new: 3, ..with(Some(Thinking { inside: true, ..thinking(Some(2)) }), None) });
+        run(&mut s);
+        assert_eq!((collect(&rx), collect(&cut)), ((vec![11, 12, 8, 9, 60, 61], Finish::Stop), (vec![11, 12, 8], Finish::Length)));
+        // log-probabilities: one with every token of the reply, the mark's two among them, and the end token's
+        let mut s = Sched::new(model(), 2);
+        let (tx, rx) = channel();
+        s.submit(Submit {
+            prompt: vec![100, 101],
+            reply: with(Some(thinking(Some(3))), Some(1)),
+            out: tx,
+            abort: Arc::new(AtomicBool::new(false)),
+            resumed: Default::default(),
+            cached: Default::default(),
+            created: Default::default(),
+            salt: 0,
+            pin: 0,
+            images: Vec::new(),
+        });
+        run(&mut s);
+        let (mut tokens, mut lps) = (Vec::new(), Vec::new());
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                Ev::Token(t) => tokens.push(t),
+                Ev::Lp(lp) => lps.push(lp.token),
+                Ev::End(_) => break,
+            }
+        }
+        assert_eq!((tokens, lps), (bounded.clone(), bounded.iter().copied().chain([0]).collect::<Vec<u32>>()));
+        // beside a request with no budget: each as alone
+        let mut s = Sched::new(model(), 2);
+        let a = add_reply(&mut s, vec![100, 101], with(Some(thinking(Some(3))), None));
+        let b = add_reply(&mut s, vec![102, 103], with(None, None));
+        run(&mut s);
+        assert_eq!((collect(&a).0, collect(&b).0), (bounded, own));
+    }
+
     fn add_reply<B: ModelStep>(s: &mut Sched<B>, prompt: Vec<u32>, reply: Reply) -> Receiver<Ev> {
         let (tx, rx) = channel();
         s.submit(Submit {
