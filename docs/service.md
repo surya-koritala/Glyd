@@ -160,7 +160,7 @@ client's `modelfile`; `files`, `adapters` and `quantize` are refused by name) an
 
 ## Probes, metrics and stopping
 
-`GET /health` (up), `GET /ready` (takes requests; 503 while draining) and `GET /version` (the build's version, which is every model's) are open; `GET /metrics` (Prometheus text: models loaded, requests, refusals, in flight) needs the key where one is set. SIGTERM drains: no new request for a model is taken (503), the ones in flight finish, up to `--drain-timeout SECS` (30), then the models are unloaded and the service exits 0 (1 if some were still running at the bound). `glyd service stop` is the immediate stop.
+`GET /health` (up), `GET /ready` (takes requests; 503 while draining), `GET /version` (the build's version, which is every model's), and KServe's `GET /v2/health/live`, `/v2/health/ready` (400 while draining, as the protocol has a false) and `/v2` (the server's metadata) are open; `GET /metrics` (Prometheus text: models loaded, requests, refusals, in flight) needs the key where one is set. SIGTERM drains: no new request for a model is taken (503), the ones in flight finish, up to `--drain-timeout SECS` (30), then the models are unloaded and the service exits 0 (1 if some were still running at the bound). `glyd service stop` is the immediate stop.
 
 ## What is open
 

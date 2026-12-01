@@ -1220,6 +1220,7 @@ fn reason(code: u16) -> &'static str {
         421 => "Misdirected Request",
         422 => "Unprocessable Content",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         507 => "Insufficient Storage",
@@ -1932,6 +1933,10 @@ impl Server {
             // (ready: the service takes requests, it loads a model when one asks; not while it drains)
             ("GET" | "HEAD", "/ready") if self.life.draining() => respond(&mut s, 503, "application/json", "{\"status\":\"draining\"}"),
             ("GET" | "HEAD", "/ready") => respond(&mut s, 200, "application/json", "{\"status\":\"ready\"}"),
+            // (KServe's v2 protocol: live, ready as /ready (a false is 400, as the protocol has it), the server's metadata)
+            ("GET", "/v2/health/live") => respond(&mut s, 200, "text/plain; charset=utf-8", ""),
+            ("GET", "/v2/health/ready") => respond(&mut s, if self.life.draining() { 400 } else { 200 }, "text/plain; charset=utf-8", ""),
+            ("GET", "/v2") => respond(&mut s, 200, "application/json", &crate::server::kserve_metadata()),
             ("GET", "/metrics") => respond(&mut s, 200, crate::ops::CONTENT_TYPE, &self.metrics()),
             ("GET", "/v1/models") => respond(&mut s, 200, "application/json", &self.models_json()),
             ("GET", "/v1/glyd/service") => respond(&mut s, 200, "application/json", &self.pool.status_json(self.port)),
@@ -3806,6 +3811,9 @@ pub(crate) mod tests {
         let (addr, sv) = live_service(&f, None, Some("k"), true);
         let key = ("Authorization", "Bearer k");
         assert_eq!(http(addr, "GET", "/ping", &[], "").0, 200);
+        // (KServe's health and metadata: open, as /health is)
+        assert_eq!((http(addr, "GET", "/v2/health/live", &[], "").0, http(addr, "GET", "/v2/health/ready", &[], "").0), (200, 200));
+        assert!(http(addr, "GET", "/v2", &[], "").1.starts_with("{\"name\":\"glyd\""));
         assert_eq!(http(addr, "GET", "/load", &[], "").0, 401);
         assert_eq!(http(addr, "GET", "/load", &[key], ""), (200, "{\"server_load\":0}".to_string()));
         for m in ["a/x", "a/y"] {

@@ -240,6 +240,7 @@ fn status_text(code: u16) -> &'static str {
         413 => "Payload Too Large",
         421 => "Misdirected Request",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
@@ -3079,6 +3080,13 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET" | "HEAD", "/ready") if loading.load(Ordering::Relaxed) => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"loading\"}"),
         ("GET" | "HEAD", "/ready") if life.draining() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"draining\"}"),
         ("GET" | "HEAD", "/ready") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ready\"}"),
+        // (KServe's v2 protocol, as TGI's kserve build has it: the server live, and ready (a false is 400, as the protocol has it; the body empty), and its metadata)
+        ("GET", "/v2/health/live") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
+        ("GET", "/v2/health/ready") if loading.load(Ordering::Relaxed) || life.draining() => {
+            respond_with(&mut *s, 400, "text/plain; charset=utf-8", &cors, b"")
+        }
+        ("GET", "/v2/health/ready") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
+        ("GET", "/v2") => respond_with(&mut *s, 200, "application/json", &cors, kserve_metadata().as_bytes()),
         ("GET", "/metrics") => {
             let ready = !loading.load(Ordering::Relaxed);
             let text = crate::ops::render_of(&ctx.rt, &crate::ops::State { model: name, ready, life, engine: true });
@@ -3378,6 +3386,11 @@ fn props_json(sh: &Shared) -> String {
         ("eos_token", Value::from(token("eos_token"))),
         ("build_info", Value::from(format!("glyd {}", env!("CARGO_PKG_VERSION")).as_str())),
     ]))
+}
+
+/// `GET /v2`'s answer, KServe's server metadata: the server's name and version, and the protocol's extensions it has (none).
+pub(crate) fn kserve_metadata() -> String {
+    format!("{{\"name\":\"glyd\",\"version\":\"{}\",\"extensions\":[]}}", env!("CARGO_PKG_VERSION"))
 }
 
 /// `GET /version`'s answer: the build's version (`version`, the key vLLM's route has), the commit it was built from where the build was given one, and the API's version.
@@ -4009,9 +4022,19 @@ pub(crate) mod tests {
         assert!(get(addr, "/v1/health", None).starts_with("HTTP/1.1 401"));
         assert!(get(addr, "/v1/health", Some("secret")).starts_with("HTTP/1.1 503"));
         assert!(get(addr, "/v1/models", Some("secret")).starts_with("HTTP/1.1 200"), "the model list is not changed");
+        // (KServe's: live while it loads, ready not; a false is 400, the body empty)
+        assert!(get(addr, "/v2/health/live", None).starts_with("HTTP/1.1 200"));
+        assert!(get(addr, "/v2/health/ready", None).starts_with("HTTP/1.1 400"));
         loading.store(false, Ordering::Relaxed);
         let h = get(addr, "/health", None);
         assert!(h.starts_with("HTTP/1.1 200 OK") && h.ends_with("{\"status\":\"ok\"}"), "{h}");
+        let r = get(addr, "/v2/health/ready", None);
+        assert!(r.starts_with("HTTP/1.1 200") && r.ends_with("\r\n\r\n"), "{r}");
+        let m = get(addr, "/v2", None);
+        assert!(
+            m.starts_with("HTTP/1.1 200") && m.ends_with(&format!("{{\"name\":\"glyd\",\"version\":\"{}\",\"extensions\":[]}}", env!("CARGO_PKG_VERSION"))),
+            "{m}"
+        );
         assert!(get(addr, "/v1/health", Some("secret")).starts_with("HTTP/1.1 200"));
     }
 
