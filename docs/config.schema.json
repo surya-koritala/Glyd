@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "The config file of glyd serve and glyd service",
+  "description": "UNSTABLE: keys may still change before 1.0, which freezes this schema (issue 209). Generated from the table of flags (src/cmdtable.rs) by glyd config schema: do not edit.",
+  "x-glyd-stability": "unstable",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {
+      "type": "object",
+      "description": "What every model is served with, and the server's own settings: each key is a flag of glyd serve or glyd service.",
+      "additionalProperties": false,
+      "properties": {
+        "context": {"type": "integer", "description": "The context window in tokens (--context, GLYD_CONTEXT; default: what fits the GPU's memory)"},
+        "users": {"type": "integer", "description": "How many users the server holds at once (--users, GLYD_USERS; default: 4)"},
+        "devices": {"type": ["string", "array"], "items": {"type": ["string", "integer"]}, "description": "The GPUs to use, as the driver numbers them (0,1) (--devices, GLYD_DEVICES; default: the GPU with the most free memory)"},
+        "port": {"type": "integer", "description": "The port (a port in use is an error, not a move, where it is the service's) (--port, GLYD_PORT; default: 8000 for glyd serve, 11434 for glyd service)"},
+        "host": {"type": "string", "description": "The address to listen on (127.0.0.1 unless said; another address opens it to the network) (--host, GLYD_HOST; default: 127.0.0.1)"},
+        "keep_alive": {"type": ["string", "integer"], "description": "How long an idle model stays loaded: 90s, 5m, 2h, 0, never (--keep-alive, GLYD_KEEP_ALIVE; default: 5m)"},
+        "max_loaded": {"type": "integer", "description": "How many models the service holds at once (--max-loaded, GLYD_MAX_LOADED; default: 16 where the GPU's memory can be read, else 2)"},
+        "chat_template": {"type": "string", "description": "A chat template file (Jinja) in place of the model's own, or for a model that has none (--chat-template, GLYD_CHAT_TEMPLATE; default: the model's own template)"},
+        "chat_template_kwargs": {"type": ["object", "string"], "description": "Default arguments for the chat template, a JSON object ({\"enable_thinking\": false}); a request's chat_template_kwargs go over them key by key (--chat-template-kwargs, GLYD_CHAT_TEMPLATE_KWARGS; default: none)"},
+        "reasoning_effort_map": {"type": ["object", "string"], "description": "What the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({\"xhigh\": \"high\"}) or template arguments ({\"low\": {\"enable_thinking\": false}}) (--reasoning-effort-map, GLYD_REASONING_EFFORT_MAP; default: none)"},
+        "no_think": {"type": "boolean", "description": "Thinking off unless a request turns it on (the default argument enable_thinking false) (--no-think, GLYD_NO_THINK; default: the template's own default)"},
+        "reasoning_budget": {"type": "integer", "description": "The most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound (--reasoning-budget, GLYD_REASONING_BUDGET; default: -1 (no bound))"},
+        "temperature": {"type": "number", "description": "The default sampling temperature of a request that names none (--temperature, GLYD_TEMPERATURE; default: the model's generation_config.json, else 1)"},
+        "top_p": {"type": "number", "description": "The default top_p of a request that names none (--top-p, GLYD_TOP_P; default: the model's generation_config.json, else 1)"},
+        "top_k": {"type": "integer", "description": "The default top_k of a request that names none (0: no cut) (--top-k, GLYD_TOP_K; default: the model's generation_config.json, else 0)"},
+        "min_p": {"type": "number", "description": "The default min_p of a request that names none (--min-p, GLYD_MIN_P; default: 0)"},
+        "repetition_penalty": {"type": "number", "description": "The default repetition_penalty of a request that names none (--repetition-penalty, GLYD_REPETITION_PENALTY; default: the model's generation_config.json, else 1)"},
+        "presence_penalty": {"type": "number", "description": "The default presence_penalty of a request that names none (--presence-penalty, GLYD_PRESENCE_PENALTY; default: 0)"},
+        "frequency_penalty": {"type": "number", "description": "The default frequency_penalty of a request that names none (--frequency-penalty, GLYD_FREQUENCY_PENALTY; default: 0)"},
+        "allowed_origins": {"type": ["string", "array"], "items": {"type": ["string", "integer"]}, "description": "The pages whose scripts may call the API (CORS answers for exactly these origins) (--allowed-origins, GLYD_ALLOWED_ORIGINS; default: none)"},
+        "allowed_hosts": {"type": ["string", "array"], "items": {"type": ["string", "integer"]}, "description": "Names the Host header may be, beside this computer's own (--allowed-hosts, GLYD_ALLOWED_HOSTS; default: none)"},
+        "insecure_no_auth": {"type": "boolean", "description": "Serve an address that is not this computer's own with no API key (--insecure-no-auth, GLYD_INSECURE_NO_AUTH; default: off)"},
+        "ollama_port": {"type": "integer", "description": "Also listen on this port, where it is free (Ollama's own is 11434) (--ollama-port, GLYD_OLLAMA_PORT; default: none)"},
+        "drain_timeout": {"type": "integer", "description": "How long a SIGTERM waits for the requests in flight (--drain-timeout, GLYD_DRAIN_TIMEOUT; default: 30)"},
+        "host_memory": {"type": "number", "description": "The computer's memory a mixture of experts may use for its experts (--host-memory, GLYD_HOST_MEMORY; default: what the plan finds free)"},
+        "yes": {"type": "boolean", "description": "Take the steps a level that does not load as asked needs, without asking (--yes, GLYD_YES; default: off)"}
+      }
+    },
+    "model": {
+      "type": "object",
+      "description": "A section for each model, by the name it is asked for (a short name, a Hub id; with :LEVEL for one level of it): its keys go over [global]'s for that model.",
+      "additionalProperties": {"$ref": "#/$defs/model"}
+    }
+  },
+  "$defs": {
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "context": {"type": "integer", "description": "The context window in tokens (--context, GLYD_CONTEXT; default: what fits the GPU's memory)"},
+        "users": {"type": "integer", "description": "How many users the server holds at once (--users, GLYD_USERS; default: 4)"},
+        "keep_alive": {"type": ["string", "integer"], "description": "How long an idle model stays loaded: 90s, 5m, 2h, 0, never (--keep-alive, GLYD_KEEP_ALIVE; default: 5m)"},
+        "chat_template": {"type": "string", "description": "A chat template file (Jinja) in place of the model's own, or for a model that has none (--chat-template, GLYD_CHAT_TEMPLATE; default: the model's own template)"},
+        "chat_template_kwargs": {"type": ["object", "string"], "description": "Default arguments for the chat template, a JSON object ({\"enable_thinking\": false}); a request's chat_template_kwargs go over them key by key (--chat-template-kwargs, GLYD_CHAT_TEMPLATE_KWARGS; default: none)"},
+        "reasoning_effort_map": {"type": ["object", "string"], "description": "What the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({\"xhigh\": \"high\"}) or template arguments ({\"low\": {\"enable_thinking\": false}}) (--reasoning-effort-map, GLYD_REASONING_EFFORT_MAP; default: none)"},
+        "no_think": {"type": "boolean", "description": "Thinking off unless a request turns it on (the default argument enable_thinking false) (--no-think, GLYD_NO_THINK; default: the template's own default)"},
+        "reasoning_budget": {"type": "integer", "description": "The most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound (--reasoning-budget, GLYD_REASONING_BUDGET; default: -1 (no bound))"},
+        "temperature": {"type": "number", "description": "The default sampling temperature of a request that names none (--temperature, GLYD_TEMPERATURE; default: the model's generation_config.json, else 1)"},
+        "top_p": {"type": "number", "description": "The default top_p of a request that names none (--top-p, GLYD_TOP_P; default: the model's generation_config.json, else 1)"},
+        "top_k": {"type": "integer", "description": "The default top_k of a request that names none (0: no cut) (--top-k, GLYD_TOP_K; default: the model's generation_config.json, else 0)"},
+        "min_p": {"type": "number", "description": "The default min_p of a request that names none (--min-p, GLYD_MIN_P; default: 0)"},
+        "repetition_penalty": {"type": "number", "description": "The default repetition_penalty of a request that names none (--repetition-penalty, GLYD_REPETITION_PENALTY; default: the model's generation_config.json, else 1)"},
+        "presence_penalty": {"type": "number", "description": "The default presence_penalty of a request that names none (--presence-penalty, GLYD_PRESENCE_PENALTY; default: 0)"},
+        "frequency_penalty": {"type": "number", "description": "The default frequency_penalty of a request that names none (--frequency-penalty, GLYD_FREQUENCY_PENALTY; default: 0)"},
+        "level": {"type": "string", "description": "The level the model is served at where its name gives none: penguin, kestrel, linnet, wren or hummingbird"},
+        "pin": {"type": "boolean", "description": "The service keeps the model once it is loaded: it is not unloaded when idle, nor to make room for another (glyd stop still unloads it)"}
+      }
+    }
+  }
+}

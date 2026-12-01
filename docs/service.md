@@ -22,8 +22,34 @@ kept KV cache) and leaves the GPU by its program ending, which frees all of its 
 | `--port N` | The port. Fixed (11434, where Ollama's clients also look). A port in use is an error that names the program that has it, never a move to another port. `glyd ps`, `stop` and `run` read `--port N` or `GLYD_SERVICE_PORT=N`. |
 | `--keep-alive T` | How long a model stays loaded after its last request: `90s`, `5m` (the default), `2h`, `0` (unload at once), `never`. |
 | `--max-loaded N` | The most models held at once. Where the GPU's memory can be read (nvidia-smi) models are held by memory: a load first unloads the least recently used idle models until the model's footprint (measured when it first loaded) fits beside what is free, and this is only a ceiling (16). Where it cannot (a Mac, AMD), it is the count (2). A request for a model when every loaded one is busy waits up to 30 s, then is answered 503; a load that fails for want of memory is tried again once with the idle models unloaded. |
-| `--context N`, `--users N` | Passed to each model's `glyd serve`. |
+| `--context N`, `--users N`, `--temperature X` and the other sampling defaults | Passed to each model's `glyd serve`. |
+| `--config FILE` | The config file, in place of the default one (below); `none` reads no file. |
+| `--chat-template FILE`, `--chat-template-kwargs JSON`, `--no-think`, `--reasoning-effort-map JSON`, `--reasoning-budget N` | The chat template's file and defaults and the default budget of a reply's thinking, passed to each model's `glyd serve` ([its page](serve-api.md) says what each does). A template file that does not parse stops the service's start, with its line. `GET /v1/glyd/info?model=NAME` says what a model is served with. |
 | `--host H` | An address of your choice. One that is not this computer's own needs `GLYD_API_KEY` or `--insecure-no-auth` (else the service does not start), and gives the warning `glyd serve` gives. `--allowed-origins` and `--allowed-hosts` as for `glyd serve`. |
+
+## The config file
+
+The service reads [the config file](config.md) at its start (`glyd/config.toml` in `$XDG_CONFIG_HOME`, else `~/.config`; on Windows `%APPDATA%`; `--config FILE` or
+`GLYD_CONFIG` names another): `[global]` holds the flags above under their names with `_` for `-`, and each model has a section of its own, by the name a request asks
+for it under.
+
+```toml
+[global]
+keep_alive = "10m"
+max_loaded = 2
+
+[model."gemma4:12b"]
+level = "wren"            # a request for gemma4:12b is served at wren
+context = 16384
+keep_alive = "1h"         # this model's own, over the service's
+pin = true                # kept once loaded: not unloaded when idle, nor to make room (glyd stop still unloads it)
+chat_template_kwargs = { enable_thinking = false }
+```
+
+Each model's `glyd serve` is started with its section over `[global]`; a flag of the service, or its environment variable (`GLYD_` and the flag's name:
+`GLYD_KEEP_ALIVE=10m`, `GLYD_CONTEXT=8192`), goes over the file for every model. A key the file does not have stops the start, named; so does a model's section that its server would refuse (a chat template file that does not parse, with its line; a keep-alive that is no time). `glyd config show service`
+prints what the service would start with and where each value came from; `glyd config show serve NAME` the same for one model. `glyd service install` writes a
+`--config FILE` given to it into the unit with its whole path; the default file needs nothing. `glyd ps`, `stop` and `run` find a service whose port the file sets.
 
 ## Probes, metrics and stopping
 

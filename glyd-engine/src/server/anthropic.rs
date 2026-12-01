@@ -162,6 +162,12 @@ pub fn openai_of_with(v: &Value, images: bool) -> std::result::Result<Value, Str
         o.push(("stop", x.clone()));
     }
     o.push(("chat_template_kwargs", obj(vec![("enable_thinking", Value::Bool(thinking_on(v)))])));
+    // (`thinking.budget_tokens`: the most tokens the thinking may be, as the chat form's `thinking_token_budget`)
+    if let Some(b @ Value::Number(_)) =
+        v.get("thinking").filter(|t| t.get("type").and_then(Value::as_str) == Some("enabled")).and_then(|t| t.get("budget_tokens"))
+    {
+        o.push(("thinking_token_budget", b.clone()));
+    }
     Ok(obj(o))
 }
 

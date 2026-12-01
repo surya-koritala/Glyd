@@ -32,7 +32,33 @@ The service loads only models already pulled, and `glyd run` chats through it wh
 | `--users N` | How many requests run at once, 4 by default: 1 to 64 for a model on one GPU, as many as its memory holds (the server says how many). A model with a draft model, a model split across GPUs, or one with an operation that takes one sequence runs one request at a time, and the rest wait in order. |
 | `--with MODEL2` | A second model served by the same process on the same GPU, on `--with-port N` (else the next free port after the first's). Each has its own server; the first loads and takes up to half of the memory left for its sequences, then the second loads in the rest. |
 | `--host-memory GIB` | The computer's memory a mixture of experts may use for its experts. |
+| `--chat-template FILE` | A chat template file (Jinja) in place of the model's own, or for a model that ships none. A file that does not parse stops the start, with its line. |
+| `--chat-template-kwargs JSON` | Default arguments for the chat template, as `'{"enable_thinking": false}'`. A request's `chat_template_kwargs` go over them key by key. |
+| `--no-think` | Thinking off unless a request turns it on: the default argument `enable_thinking` false. |
+| `--reasoning-budget N` | The most tokens a reply's thinking may be where the request names no budget (`thinking_token_budget`): after N the thinking is closed and the answer follows. 0 is no thinking, -1 no bound. |
+| `--reasoning-effort-map JSON` | What the template is given for a request's `reasoning_effort`: another effort (`'{"xhigh": "high"}'`) or template arguments (`'{"low": {"enable_thinking": false}}'`). |
 | `MODEL:LEVEL` | A level: [Choosing a level](levels.md). |
+
+The sampling a request gets where it names none is the model's own (`generation_config.json`), or the server's: `--temperature X`, `--top-p X`,
+`--top-k N`, `--min-p X`, `--repetition-penalty X`, `--presence-penalty X`, `--frequency-penalty X`.
+
+## The config file and the environment
+
+Every flag above can also be an environment variable, `GLYD_` and the flag's name in capitals (`GLYD_CONTEXT=8192`, `GLYD_NO_THINK=1`), or a key of one
+config file that `glyd serve` and `glyd service` both read, with a section for each model:
+
+```toml
+[global]
+context = 8192
+
+[model."gemma4:12b"]
+level = "wren"
+temperature = 0.7
+chat_template_kwargs = { enable_thinking = false }
+```
+
+A flag goes over the environment, the environment over the file, the file over the default. `glyd config show serve MODEL` prints the merged settings and where
+each came from. [The config file](config.md) has every key, the file's place and the shell completion (`glyd completion bash`).
 
 ## The key
 
@@ -71,7 +97,9 @@ Every reply has a `system_fingerprint` (`glyd-VERSION-HASH`): the same for as lo
 settings that can change a reply are the same, across restarts too. [The API reference](api.md) says what it covers.
 
 A thinking model thinks before it answers. To turn that off for a request, send
-`"chat_template_kwargs": {"enable_thinking": false}`; `run` takes `--no-think`.
+`"chat_template_kwargs": {"enable_thinking": false}`; `run` and `serve` take `--no-think`, which turns it off for every
+request that does not ask for it. To bound it, send `"thinking_token_budget": 256` (or start the server with
+`--reasoning-budget 256`): after that many tokens of thinking the server closes it and the model goes on to its answer.
 
 Errors are OpenAI's shape: `{"error": {"message", "type", "param", "code"}}`. A prompt past the context is 400 with the code
 `context_length_exceeded`; a wrong key is 401 `invalid_api_key`.

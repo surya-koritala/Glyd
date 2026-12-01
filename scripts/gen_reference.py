@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Put the API reference and the service reference into the guide, from the files in docs/.
+"""Put the API reference, the service reference and the config file's page into the guide, from the files in docs/.
 
     python3 scripts/gen_reference.py [OUT_DIR]        (default: docs/guide/src)
 
-docs/serve-api.md becomes docs/guide/src/api.md and docs/service.md becomes docs/guide/src/service.md, so the site's reference
-is the repository's file and cannot drift. Links are rewritten: one to the other of the two goes to its page on the site, any
+docs/serve-api.md becomes docs/guide/src/api.md, docs/service.md becomes docs/guide/src/service.md and docs/config.md (itself
+made from the table of flags by `glyd config page`) becomes docs/guide/src/config.md, so the site's reference is the
+repository's file and cannot drift. Links are rewritten: one to the other of the two goes to its page on the site, any
 other relative link goes to the file on GitHub (main). Nothing else is changed.
 """
 import posixpath
@@ -14,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 GH = "https://github.com/surya-koritala/Glyd"
-PAGES = {"docs/serve-api.md": "api.md", "docs/service.md": "service.md"}
+PAGES = {"docs/serve-api.md": "api.md", "docs/service.md": "service.md", "docs/config.md": "config.md"}
 
 
 def rewrite(text, src):

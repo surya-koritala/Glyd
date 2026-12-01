@@ -2,13 +2,113 @@
 //! docs/glyd.1) and the refusal of a flag a command does not take are all made from it. The engine (glyd-engine/src/entry.rs) includes this file by its path, so the program
 //! that has the engine linked and the one that has not say the same. It has no dependencies.
 
+/// Where the config file (docs/config.md) may set a flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Not in the file: the command line and the environment alone.
+    None,
+    /// In the file's `[global]` section.
+    Global,
+    /// In `[global]`, and in a model's own section, which goes over it for that model.
+    Model,
+}
+
 /// A flag that more than one command takes, with what it means everywhere it is taken.
 pub struct Flag {
     pub name: &'static str,
     /// The value it takes, empty for a switch.
     pub value: &'static str,
     pub text: &'static str,
+    /// The other names the same flag is taken by (`--ctx` for `--context`).
+    pub also: &'static [&'static str],
+    /// Whether the config file may set it, and where.
+    pub scope: Scope,
+    /// What holds where nothing sets it, in words (for `glyd config show` and the file's page).
+    pub default: &'static str,
 }
+
+impl Flag {
+    const fn new(name: &'static str, value: &'static str, text: &'static str) -> Flag {
+        Flag { name, value, text, also: &[], scope: Scope::None, default: "" }
+    }
+
+    const fn also(self, also: &'static [&'static str]) -> Flag {
+        Flag { also, ..self }
+    }
+
+    /// In the file's `[global]` section; `default`: what holds where nothing sets it.
+    const fn global(self, default: &'static str) -> Flag {
+        Flag { scope: Scope::Global, default, ..self }
+    }
+
+    /// In `[global]` and in a model's section.
+    const fn model(self, default: &'static str) -> Flag {
+        Flag { scope: Scope::Model, default, ..self }
+    }
+
+    /// The flag's environment variable, by the one rule: `GLYD_` and the name in capitals, `_` for `-` (`--keep-alive`: `GLYD_KEEP_ALIVE`).
+    pub fn env(&self) -> String {
+        format!("GLYD_{}", self.name.to_ascii_uppercase().replace('-', "_"))
+    }
+
+    /// The flag's key in the config file, by the one rule: the name with `_` for `-` (`--keep-alive`: `keep_alive`).
+    pub fn key(&self) -> String {
+        self.name.replace('-', "_")
+    }
+
+    /// What kind of value it takes, from the word that stands for its value.
+    pub fn kind(&self) -> Kind {
+        match self.value {
+            "" => Kind::Switch,
+            "N" | "SECS" => Kind::Integer,
+            "X" | "GIB" => Kind::Number,
+            "JSON" => Kind::Object,
+            "LIST" => Kind::List,
+            "TIME" => Kind::Time,
+            "FILE" => Kind::File,
+            _ => Kind::Text,
+        }
+    }
+}
+
+/// The kinds of value a flag takes (`Flag::kind`): what the config file's key may hold, and how the schema says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// No value: true or false in the file.
+    Switch,
+    Integer,
+    Number,
+    /// A JSON object: a table in the file (or its JSON text as a string).
+    Object,
+    /// Items between commas: a string, or a list of strings or integers in the file.
+    List,
+    /// A time (`90s`, `5m`, `never`): a string, or a number of seconds in the file.
+    Time,
+    /// A file's path: in the file, one that is not absolute is from the config file's own directory.
+    File,
+    Text,
+}
+
+/// A key of a model's section of the config file that is no flag: what it holds, and what it says.
+pub struct ModelKey {
+    pub name: &'static str,
+    pub kind: Kind,
+    pub text: &'static str,
+}
+
+/// The keys of a model's section besides the flags whose scope is `Scope::Model`.
+pub const MODEL_KEYS: &[ModelKey] = &[
+    ModelKey {
+        name: "level",
+        kind: Kind::Text,
+        text: "the level the model is served at where its name gives none: penguin, kestrel, linnet, wren or hummingbird",
+    },
+    ModelKey {
+        name: "pin",
+        kind: Kind::Switch,
+        text: "the service keeps the model once it is loaded: it is not unloaded when idle, nor to make room for another (glyd stop still unloads it)",
+    },
+];
 
 /// One command.
 pub struct Cmd {
@@ -23,16 +123,51 @@ pub struct Cmd {
 }
 
 pub const FLAGS: &[Flag] = &[
-    Flag { name: "context", value: "N", text: "the context window in tokens" },
-    Flag { name: "users", value: "N", text: "how many users the server holds at once" },
-    Flag { name: "devices", value: "LIST", text: "the GPUs to use, as the driver numbers them (0,1)" },
-    Flag { name: "machine", value: "NAME|FILE", text: "plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on" },
-    Flag { name: "json", value: "", text: "the answer as JSON on the standard output, for a program to read" },
-    Flag { name: "port", value: "N", text: "the port (a port in use is an error, not a move, where it is the service's)" },
-    Flag { name: "host", value: "ADDRESS", text: "the address to listen on (127.0.0.1 unless said; another address opens it to the network)" },
-    Flag { name: "all", value: "", text: "everything, not only what is downloaded or loaded" },
-    Flag { name: "keep-alive", value: "TIME", text: "how long an idle model stays loaded: 90s, 5m, 2h, 0, never" },
-    Flag { name: "max-loaded", value: "N", text: "how many models the service holds at once" },
+    Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory"),
+    Flag::new("users", "N", "how many users the server holds at once").model("4"),
+    Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").global("the GPU with the most free memory"),
+    Flag::new("machine", "NAME|FILE", "plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on"),
+    Flag::new("json", "", "the answer as JSON on the standard output, for a program to read"),
+    Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service"),
+    Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1"),
+    Flag::new("all", "", "everything, not only what is downloaded or loaded"),
+    Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m"),
+    Flag::new("max-loaded", "N", "how many models the service holds at once").global("16 where the GPU's memory can be read, else 2"),
+    Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file"),
+    Flag::new("chat-template", "FILE", "a chat template file (Jinja) in place of the model's own, or for a model that has none")
+        .also(&["chat-template-file"])
+        .model("the model's own template"),
+    Flag::new(
+        "chat-template-kwargs",
+        "JSON",
+        "default arguments for the chat template, a JSON object ({\"enable_thinking\": false}); a request's chat_template_kwargs go over them key by key",
+    )
+    .also(&["default-chat-template-kwargs"])
+    .model("none"),
+    Flag::new(
+        "reasoning-effort-map",
+        "JSON",
+        "what the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({\"xhigh\": \"high\"}) or template arguments ({\"low\": {\"enable_thinking\": false}})",
+    )
+    .model("none"),
+    Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default"),
+    Flag::new("reasoning-budget", "N", "the most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound").model("-1 (no bound)"),
+    Flag::new("temperature", "X", "the default sampling temperature of a request that names none").also(&["temp"]).model("the model's generation_config.json, else 1"),
+    Flag::new("top-p", "X", "the default top_p of a request that names none").model("the model's generation_config.json, else 1"),
+    Flag::new("top-k", "N", "the default top_k of a request that names none (0: no cut)").model("the model's generation_config.json, else 0"),
+    Flag::new("min-p", "X", "the default min_p of a request that names none").model("0"),
+    Flag::new("repetition-penalty", "X", "the default repetition_penalty of a request that names none").model("the model's generation_config.json, else 1"),
+    Flag::new("presence-penalty", "X", "the default presence_penalty of a request that names none").model("0"),
+    Flag::new("frequency-penalty", "X", "the default frequency_penalty of a request that names none").model("0"),
+    Flag::new("allowed-origins", "LIST", "the pages whose scripts may call the API (CORS answers for exactly these origins)").global("none"),
+    Flag::new("allowed-hosts", "LIST", "names the Host header may be, beside this computer's own").global("none"),
+    Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off"),
+    Flag::new("api-key", "KEY", "the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)"),
+    Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none"),
+    Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30"),
+    Flag::new("status-file", "FILE", "a file the start writes its state to: ready, or the reason of a refusal"),
+    Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free"),
+    Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off"),
 ];
 
 pub const CMDS: &[Cmd] = &[
@@ -48,8 +183,37 @@ pub const CMDS: &[Cmd] = &[
         name: "serve",
         args: "MODEL[:LEVEL]",
         summary: "the OpenAI-compatible API and the chat page",
-        detail: "Also the Anthropic and Ollama request shapes (docs/serve-api.md). GLYD_API_KEY, in the environment, guards /v1.",
-        flags: &["context", "users", "devices", "port", "host"],
+        detail: "Also the Anthropic and Ollama request shapes (docs/serve-api.md). GLYD_API_KEY, in the environment, guards /v1. Every flag below has an environment variable (GLYD_ and \
+                 its name) and the config file sets most of them (docs/config.md): a flag goes over the environment, the environment over the file.",
+        flags: &[
+            "context",
+            "users",
+            "devices",
+            "port",
+            "host",
+            "config",
+            "chat-template",
+            "chat-template-kwargs",
+            "reasoning-effort-map",
+            "no-think",
+            "reasoning-budget",
+            "temperature",
+            "top-p",
+            "top-k",
+            "min-p",
+            "repetition-penalty",
+            "presence-penalty",
+            "frequency-penalty",
+            "allowed-origins",
+            "allowed-hosts",
+            "insecure-no-auth",
+            "api-key",
+            "ollama-port",
+            "drain-timeout",
+            "status-file",
+            "host-memory",
+            "yes",
+        ],
     },
     Cmd {
         name: "pull",
@@ -79,8 +243,50 @@ pub const CMDS: &[Cmd] = &[
         name: "service",
         args: "[install | uninstall | status | stop]",
         summary: "the background service: models load on request and unload when idle",
-        detail: "With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md.",
-        flags: &["port", "host", "keep-alive", "max-loaded", "context", "users", "json"],
+        detail: "With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. \
+                 The config file (docs/config.md) sets these flags and has a section for each model.",
+        flags: &[
+            "port",
+            "host",
+            "keep-alive",
+            "max-loaded",
+            "context",
+            "users",
+            "config",
+            "chat-template",
+            "chat-template-kwargs",
+            "reasoning-effort-map",
+            "no-think",
+            "reasoning-budget",
+            "temperature",
+            "top-p",
+            "top-k",
+            "min-p",
+            "repetition-penalty",
+            "presence-penalty",
+            "frequency-penalty",
+            "allowed-origins",
+            "allowed-hosts",
+            "insecure-no-auth",
+            "drain-timeout",
+            "json",
+        ],
+    },
+    Cmd {
+        name: "config",
+        args: "show | path | schema | page",
+        summary: "the settings glyd serve and glyd service would start with, and where each comes from",
+        detail: "show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the \
+                 command's own). path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).",
+        flags: &["config", "json"],
+    },
+    Cmd {
+        name: "completion",
+        args: "bash | zsh | fish | powershell",
+        summary: "a shell's completion script for glyd, made from the table of commands and flags",
+        detail: "bash: source <(glyd completion bash). zsh: glyd completion zsh > a file named _glyd in a directory of $fpath. fish: glyd completion fish > \
+                 ~/.config/fish/completions/glyd.fish. PowerShell: glyd completion powershell | Out-String | Invoke-Expression.",
+        flags: &[],
     },
     Cmd {
         name: "fit",
@@ -191,9 +397,11 @@ pub fn help(name: &str) -> Option<String> {
     }
     if !c.flags.is_empty() {
         s.push_str("\nFlags:\n");
+        // (a column as wide as the command's longest flag needs: no flag runs into its words)
+        let w = c.flags.iter().filter_map(|n| flag(n)).map(|f| flag_usage(f).len() + 2).max().unwrap_or(0).max(24);
         for n in c.flags {
             if let Some(f) = flag(n) {
-                s.push_str(&format!("    {:<24}{}\n", flag_usage(f), f.text));
+                s.push_str(&format!("    {:<w$}{}\n", flag_usage(f), f.text));
             }
         }
     }
@@ -222,6 +430,331 @@ pub fn refuse_flag(command: &str, given: &[&str]) -> Option<String> {
     }
     None
 }
+
+/// The words a command takes after its name that are not a model or a file (`glyd service install`), for the completion scripts.
+pub const WORDS: &[(&str, &[&str])] = &[
+    ("service", &["install", "uninstall", "status", "stop"]),
+    ("config", &["show", "path", "schema", "page"]),
+    ("completion", SHELLS),
+    ("names", &["update"]),
+];
+
+/// The shells `glyd completion` writes a script for.
+pub const SHELLS: &[&str] = &["bash", "zsh", "fish", "powershell"];
+
+fn words_of(command: &str) -> &'static [&'static str] {
+    WORDS.iter().find(|(c, _)| *c == command).map_or(&[], |(_, w)| *w)
+}
+
+/// The first words `glyd` completes: the table's commands, then `help` and `man`.
+fn first_words() -> Vec<(&'static str, &'static str)> {
+    CMDS.iter().map(|c| (c.name, c.summary)).chain([("help", "what a command does and the flags it takes"), ("man", "the manual page")]).collect()
+}
+
+/// `glyd completion SHELL`: the shell's completion script for glyd, made from the table (the commands with their summaries, each command's flags, the words some take
+/// after their name); a file's name is completed where nothing else is. None for a shell that is not one of `SHELLS`.
+pub fn completion(shell: &str) -> Option<String> {
+    let flags = |c: &Cmd| -> Vec<&'static Flag> { c.flags.iter().filter_map(|n| flag(n)).collect() };
+    let note = "generated by `glyd completion SHELL` from the table of commands and flags (src/cmdtable.rs): do not edit";
+    let mut s = String::new();
+    match shell {
+        "bash" => {
+            s.push_str(&format!("# bash completion for glyd: {note}\n# install: source <(glyd completion bash), or save it as a file in ~/.local/share/bash-completion/completions/glyd\n"));
+            s.push_str("_glyd() {\n    local cur cmd flags words\n    COMPREPLY=()\n    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n    cmd=\"${COMP_WORDS[1]}\"\n");
+            s.push_str(&format!(
+                "    if [ \"$COMP_CWORD\" -eq 1 ]; then\n        COMPREPLY=($(compgen -W \"{}\" -- \"$cur\"))\n        return 0\n    fi\n",
+                first_words().iter().map(|w| w.0).collect::<Vec<_>>().join(" ")
+            ));
+            s.push_str("    flags=\"\"\n    words=\"\"\n    case \"$cmd\" in\n");
+            for c in CMDS {
+                let f: Vec<String> = flags(c).iter().map(|f| format!("--{}", f.name)).collect();
+                s.push_str(&format!("        {}) flags=\"{}\"; words=\"{}\" ;;\n", c.name, f.join(" "), words_of(c.name).join(" ")));
+            }
+            s.push_str(&format!("        help) words=\"{}\" ;;\n    esac\n", CMDS.iter().map(|c| c.name).collect::<Vec<_>>().join(" ")));
+            s.push_str("    case \"$cur\" in\n        -*) COMPREPLY=($(compgen -W \"$flags\" -- \"$cur\")) ;;\n        *) COMPREPLY=($(compgen -W \"$words\" -- \"$cur\")) ;;\n    esac\n    return 0\n}\n");
+            // (a file's name where the function gives nothing: a model's directory, a GGUF file, a template)
+            s.push_str("complete -o default -F _glyd glyd\n");
+        }
+        "zsh" => {
+            // (inside a single-quoted `_arguments` spec: the quote, and the characters the spec reads)
+            let q = |t: &str| t.replace('\'', "'\\''").replace('[', "\\[").replace(']', "\\]").replace(':', "\\:");
+            s.push_str(&format!("#compdef glyd\n# zsh completion for glyd: {note}\n# install: save it as a file named _glyd in a directory of $fpath (or: source <(glyd completion zsh), after compinit)\n"));
+            s.push_str("_glyd() {\n    local -a commands\n    commands=(\n");
+            for (name, summary) in first_words() {
+                s.push_str(&format!("        '{name}:{}'\n", summary.replace('\'', "'\\''")));
+            }
+            s.push_str("    )\n    if (( CURRENT == 2 )); then\n        _describe -t commands 'glyd command' commands\n        return\n    fi\n    case \"$words[2]\" in\n");
+            for c in CMDS {
+                s.push_str(&format!("        {})\n            _arguments -s", c.name));
+                for f in flags(c) {
+                    let value =
+                        if f.value.is_empty() { String::new() } else { format!(":{}:{}", q(f.value), if f.kind() == Kind::File { "_files" } else { "" }) };
+                    s.push_str(&format!(" \\\n                '--{}[{}]{value}'", f.name, q(f.text)));
+                }
+                let w = words_of(c.name);
+                let rest = if w.is_empty() { "'*:file:_files'".to_string() } else { format!("'*:word:({})'", w.join(" ")) };
+                s.push_str(&format!(" \\\n                {rest}\n            ;;\n"));
+            }
+            s.push_str(&format!(
+                "        help)\n            _arguments '*:command:({})'\n            ;;\n",
+                CMDS.iter().map(|c| c.name).collect::<Vec<_>>().join(" ")
+            ));
+            s.push_str("        *)\n            _files\n            ;;\n    esac\n}\n");
+            s.push_str("if [ \"$funcstack[1]\" = \"_glyd\" ]; then\n    _glyd \"$@\"\nelse\n    compdef _glyd glyd\nfi\n");
+        }
+        "fish" => {
+            let q = |t: &str| t.replace('\\', "\\\\").replace('\'', "\\'");
+            s.push_str(&format!("# fish completion for glyd: {note}\n# install: glyd completion fish > ~/.config/fish/completions/glyd.fish\n"));
+            for (name, summary) in first_words() {
+                s.push_str(&format!("complete -c glyd -n '__fish_use_subcommand' -a {name} -d '{}'\n", q(summary)));
+            }
+            for c in CMDS {
+                for f in flags(c) {
+                    let takes = if f.value.is_empty() {
+                        ""
+                    } else if f.kind() == Kind::File {
+                        " -r -F"
+                    } else {
+                        " -x"
+                    };
+                    s.push_str(&format!("complete -c glyd -n '__fish_seen_subcommand_from {}' -l {}{takes} -d '{}'\n", c.name, f.name, q(f.text)));
+                }
+                let w = words_of(c.name);
+                if !w.is_empty() {
+                    s.push_str(&format!("complete -c glyd -n '__fish_seen_subcommand_from {}' -x -a '{}'\n", c.name, w.join(" ")));
+                }
+            }
+            s.push_str(&format!(
+                "complete -c glyd -n '__fish_seen_subcommand_from help' -x -a '{}'\n",
+                CMDS.iter().map(|c| c.name).collect::<Vec<_>>().join(" ")
+            ));
+        }
+        "powershell" => {
+            let list = |w: Vec<String>| w.iter().map(|x| format!("'{x}'")).collect::<Vec<_>>().join(", ");
+            s.push_str(&format!(
+                "# PowerShell completion for glyd: {note}\n# install: glyd completion powershell | Out-String | Invoke-Expression (in $PROFILE to keep it)\n"
+            ));
+            s.push_str("Register-ArgumentCompleter -Native -CommandName glyd -ScriptBlock {\n    param($wordToComplete, $commandAst, $cursorPosition)\n");
+            s.push_str(&format!("    $commands = @({})\n    $flags = @{{\n", list(first_words().iter().map(|w| w.0.to_string()).collect())));
+            for c in CMDS {
+                let all: Vec<String> = flags(c).iter().map(|f| format!("--{}", f.name)).chain(words_of(c.name).iter().map(|w| w.to_string())).collect();
+                s.push_str(&format!("        '{}' = @({})\n", c.name, list(all)));
+            }
+            s.push_str(&format!("        'help' = @({})\n    }}\n", list(CMDS.iter().map(|c| c.name.to_string()).collect())));
+            s.push_str("    $elements = @($commandAst.CommandElements | ForEach-Object { $_.ToString() })\n");
+            s.push_str("    $typed = $elements.Count\n    if ($wordToComplete -ne '') { $typed = $typed - 1 }\n");
+            s.push_str("    if ($typed -le 1) { $candidates = $commands } elseif ($flags.ContainsKey($elements[1])) { $candidates = $flags[$elements[1]] } else { $candidates = @() }\n");
+            s.push_str("    $candidates | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object {\n        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n    }\n}\n");
+        }
+        _ => return None,
+    }
+    Some(s)
+}
+
+/// A string as JSON writes it.
+fn json_str(t: &str) -> String {
+    let mut o = String::from("\"");
+    for c in t.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// The flags the config file may set: all of them (`[global]`), or those a model's section may too.
+pub fn file_flags(model: bool) -> impl Iterator<Item = &'static Flag> {
+    FLAGS.iter().filter(move |f| if model { f.scope == Scope::Model } else { f.scope != Scope::None })
+}
+
+/// What the schema says a key of `kind` may hold.
+fn schema_type(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Switch => "\"type\": \"boolean\"",
+        Kind::Integer => "\"type\": \"integer\"",
+        Kind::Number => "\"type\": \"number\"",
+        Kind::Object => "\"type\": [\"object\", \"string\"]",
+        Kind::List => "\"type\": [\"string\", \"array\"], \"items\": {\"type\": [\"string\", \"integer\"]}",
+        Kind::Time => "\"type\": [\"string\", \"integer\"]",
+        Kind::File | Kind::Text => "\"type\": \"string\"",
+    }
+}
+
+/// What a key of `kind` holds, in words (the file's page).
+fn kind_words(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Switch => "true or false",
+        Kind::Integer => "an integer",
+        Kind::Number => "a number",
+        Kind::Object => "a table (or its JSON as a string)",
+        Kind::List => "a string, or a list",
+        Kind::Time => "a string (`\"5m\"`), or seconds",
+        Kind::File => "a path (from the file's directory where not absolute)",
+        Kind::Text => "a string",
+    }
+}
+
+/// `glyd config schema`: the JSON schema of the config file (docs/config.schema.json is this text, and a test holds them equal), made from the table: the keys of
+/// `[global]` are the flags the file may set, a model's section has those of the model's scope and `MODEL_KEYS`. Marked unstable until 1.0 freezes it.
+pub fn config_schema() -> String {
+    let props = |model: bool, pad: &str| -> String {
+        let mut rows: Vec<String> = file_flags(model)
+            .map(|f| {
+                let d = format!("{} (--{}, {}; default: {})", capital(f.text), f.name, f.env(), f.default);
+                format!("{pad}{}: {{{}, \"description\": {}}}", json_str(&f.key()), schema_type(f.kind()), json_str(&d))
+            })
+            .collect();
+        if model {
+            rows.extend(
+                MODEL_KEYS.iter().map(|k| format!("{pad}{}: {{{}, \"description\": {}}}", json_str(k.name), schema_type(k.kind), json_str(&capital(k.text)))),
+            );
+        }
+        rows.join(",\n")
+    };
+    let mut s = String::from("{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n");
+    s.push_str("  \"title\": \"The config file of glyd serve and glyd service\",\n");
+    s.push_str("  \"description\": \"UNSTABLE: keys may still change before 1.0, which freezes this schema (issue 209). Generated from the table of flags (src/cmdtable.rs) by glyd config schema: do not edit.\",\n");
+    s.push_str("  \"x-glyd-stability\": \"unstable\",\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"properties\": {\n");
+    s.push_str("    \"global\": {\n      \"type\": \"object\",\n      \"description\": \"What every model is served with, and the server's own settings: each key is a flag of glyd serve or glyd service.\",\n");
+    s.push_str("      \"additionalProperties\": false,\n      \"properties\": {\n");
+    s.push_str(&props(false, "        "));
+    s.push_str("\n      }\n    },\n    \"model\": {\n      \"type\": \"object\",\n      \"description\": \"A section for each model, by the name it is asked for (a short name, a Hub id; with :LEVEL for one level of it): its keys go over [global]'s for that model.\",\n");
+    s.push_str("      \"additionalProperties\": {\"$ref\": \"#/$defs/model\"}\n    }\n  },\n  \"$defs\": {\n    \"model\": {\n      \"type\": \"object\",\n      \"additionalProperties\": false,\n      \"properties\": {\n");
+    s.push_str(&props(true, "        "));
+    s.push_str("\n      }\n    }\n  }\n}\n");
+    s
+}
+
+/// `glyd config page`: the config file's page (docs/config.md is this text, and a test holds them equal): the rules in words, and the tables of keys, flags and
+/// environment variables from the table of flags.
+pub fn config_page() -> String {
+    let mut s = String::from("<!-- Generated from the table of flags (src/cmdtable.rs) by `glyd config page`: edit the table, then run  cargo run -p glyd --bin glyd -- config page > docs/config.md -->\n\n");
+    s.push_str(CONFIG_INTRO);
+    s.push_str("\n## The keys of `[global]`\n\nEach is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`. A command reads the keys of the flags it takes and leaves the rest.\n\n");
+    s.push_str("| Key | Flag | Environment | Holds | Where nothing sets it | What |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n");
+    let cell = |t: &str| t.replace('|', "\\|");
+    for f in file_flags(false) {
+        s.push_str(&format!(
+            "| `{}` | `{}` | `{}` | {} | {} | {} |\n",
+            f.key(),
+            flag_usage(f),
+            f.env(),
+            kind_words(f.kind()),
+            cell(f.default),
+            cell(&capital(f.text))
+        ));
+    }
+    s.push_str("\n## The keys of a model's section\n\n`[model.\"NAME\"]` takes these, each over `[global]`'s for that model; the others are the server's own and stay in `[global]`.\n\n");
+    s.push_str("| Key | Holds | What |\n| :--- | :--- | :--- |\n");
+    for k in MODEL_KEYS {
+        s.push_str(&format!("| `{}` | {} | {} |\n", k.name, kind_words(k.kind), cell(&capital(k.text))));
+    }
+    for f in file_flags(true) {
+        s.push_str(&format!("| `{}` | {} | {} |\n", f.key(), kind_words(f.kind()), cell(&capital(f.text))));
+    }
+    s.push_str("\n## Flags that the file does not set\n\nThese are a command line's or the environment's alone.\n\n| Flag | Environment | What |\n| :--- | :--- | :--- |\n");
+    let taken = |f: &Flag| ["serve", "service"].iter().any(|c| cmd(c).is_some_and(|c| c.flags.contains(&f.name)));
+    for f in FLAGS.iter().filter(|f| f.scope == Scope::None && taken(f) && f.name != "json") {
+        s.push_str(&format!("| `{}` | `{}` | {} |\n", flag_usage(f), f.env(), cell(&capital(f.text))));
+    }
+    s.push_str(CONFIG_OUTRO);
+    s
+}
+
+const CONFIG_INTRO: &str = r#"# The config file
+
+`glyd serve` and `glyd service` read one TOML file: a `[global]` section, and a section for each model. Everything in it can also be given as a flag or as an
+environment variable, and the file is never needed: with none, the commands start as they always have.
+
+```toml
+[global]
+host = "127.0.0.1"
+keep_alive = "10m"
+max_loaded = 2
+context = 8192
+
+[model."gemma4:12b"]
+level = "wren"                      # glyd serve gemma4:12b, and a request for gemma4:12b, mean gemma4:12b:wren
+context = 16384
+users = 2
+keep_alive = "1h"
+pin = true
+temperature = 0.7
+top_p = 0.9
+chat_template = "templates/gemma.jinja"
+chat_template_kwargs = { enable_thinking = false }
+
+[model."gemma4:12b".reasoning_effort_map]
+xhigh = "high"
+low = { enable_thinking = false }
+```
+
+## Where it is
+
+`--config FILE` (or `GLYD_CONFIG=FILE`) names it. Without that, the file is `glyd/config.toml` in `$XDG_CONFIG_HOME`, else in `~/.config`; on Windows,
+`%APPDATA%\glyd\config.toml`. A default file that is not there is no file; one named with `--config` that is not there is an error. `--config none` reads no
+file. `glyd config path` prints the place.
+
+## Which value holds
+
+One order, for every setting: a flag, then the flag's environment variable, then the file (a model's section, then `[global]`), then the default.
+
+- The environment variable of a flag is `GLYD_` and the flag's name in capitals with `_` for `-`: `--keep-alive` is `GLYD_KEEP_ALIVE`. A switch is on for `1`,
+  `true`, `yes` or `on` and off for `0`, `false`, `no` or `off`.
+- The key of a flag is its name with `_` for `-`: `--keep-alive` is `keep_alive`. A switch is `true` or `false`.
+- A key the file does not have a meaning for stops the start, and the message names it, with its section. So does a value of the wrong kind.
+- `glyd config show` prints the merged settings and where each came from: `glyd config show service`, `glyd config show serve MODEL`, with `--json` for a program.
+  Flags after the words are read as the command's own, so `glyd config show serve MODEL --context 4096` shows what that command line would start with.
+
+```
+$ GLYD_USERS=2 glyd config show serve gemma4:12b
+config file: /home/me/.config/glyd/config.toml
+glyd serve gemma4:12b:wren
+  context               16384                   file [model."gemma4:12b"]
+  users                 2                       environment GLYD_USERS
+  host                  127.0.0.1               file [global]
+  top-k                 the model's generation_config.json, else 0 default
+  ...
+```
+
+## A model's section
+
+`[model."NAME"]` is for the model a command or a request names NAME: a short name (`gemma4:12b`), a Hub id (`google/gemma-4-12B-it`), or either with a level
+(`gemma4:12b:wren`), which is then for that level alone. A short name and the Hub id it stands for are the same model: either finds the section. Where two
+sections fit, the one that names the level goes over the one that does not.
+
+- `glyd serve MODEL` reads MODEL's section over `[global]`.
+- `glyd service` reads `[global]` for itself, and starts each model's server with that model's section over `[global]`. A flag or an environment variable of the
+  service goes over both, for every model: `glyd service --context 4096` serves every model with 4,096 tokens whatever the file says.
+- `keep_alive` and `pin` in a model's section are the service's: how long that model stays loaded when idle, and whether it is kept until `glyd stop` names it.
+"#;
+
+const CONFIG_OUTRO: &str = r#"
+## The schema
+
+[docs/config.schema.json](config.schema.json) is the file's JSON schema (`glyd config schema` prints it), made from the same table as this page. It is marked
+unstable: keys may still change before 1.0, which freezes it.
+
+## Shell completion
+
+`glyd completion bash | zsh | fish | powershell` prints a completion script made from the same table: the commands, each command's flags, and the words some
+commands take.
+
+```
+source <(glyd completion bash)                                  # bash, in ~/.bashrc
+glyd completion zsh > ~/.zfunc/_glyd                             # zsh: a directory of $fpath, before compinit
+glyd completion fish > ~/.config/fish/completions/glyd.fish     # fish
+glyd completion powershell | Out-String | Invoke-Expression     # PowerShell, in $PROFILE
+```
+
+## See also
+
+[The API reference](serve-api.md) for what each setting does to a request, [the background service](service.md) for the service's own flags.
+"#;
 
 fn roff(s: &str) -> String {
     s.replace('\\', "\\\\").replace('-', "\\-")
@@ -255,6 +788,8 @@ pub fn man() -> String {
         s.push_str(&format!(".TP\n.B {c}\n{}\n", roff(t)));
     }
     s.push_str(".SH ENVIRONMENT\n.TP\n.B GLYD_API_KEY\nThe API key that guards /v1 of glyd serve and the service.\n.TP\n.B GLYD_CACHE\nWhere packed models are kept.\n.TP\n.B HF_TOKEN\nA Hugging Face token.\n.TP\n.B GLYD_SERVICE_PORT\nThe service's port, for glyd ps, stop and run.\n");
+    s.push_str(".TP\n.B GLYD_FLAG_NAME\nEvery flag of glyd serve and glyd service: GLYD_ and the flag's name in capitals, _ for \\- (GLYD_KEEP_ALIVE is \\-\\-keep\\-alive). A flag goes over it, and it goes over the config file.\n");
+    s.push_str(".SH FILES\n.TP\n.B glyd/config.toml\nThe config file of glyd serve and glyd service, in $XDG_CONFIG_HOME, else ~/.config (on Windows, %APPDATA%); \\-\\-config FILE names another. docs/config.md.\n");
     s.push_str(".SH SEE ALSO\nhttps://github.com/surya-koritala/Glyd\n");
     s
 }
@@ -302,6 +837,9 @@ mod tests {
             "{h}"
         );
         assert!(help("nothing").is_none());
+        // (a long flag still has a space before what it means, and the variable every flag of serve has is in the same table)
+        let s = help("serve").unwrap();
+        assert!(s.contains("--chat-template-kwargs JSON  default arguments") && s.contains("--reasoning-budget N") && s.contains("    --context N  "), "{s}");
         let o = overview();
         assert_eq!(o.lines().count(), CMDS.len());
         assert!(o.contains("glyd run MODEL[:LEVEL]") && o.contains("chat with a model in the terminal"), "{o}");
@@ -311,6 +849,121 @@ mod tests {
     fn the_man_page_in_docs_is_the_tables() {
         // docs/glyd.1 is `glyd man`: regenerate it with  cargo run -p glyd --bin glyd -- man > docs/glyd.1
         assert_eq!(include_str!("../docs/glyd.1"), man(), "docs/glyd.1 is not what the table says: regenerate it with glyd man > docs/glyd.1");
+    }
+
+    #[test]
+    fn the_config_schema_and_page_in_docs_are_the_tables() {
+        // regenerate them with  cargo run -p glyd --bin glyd -- config schema > docs/config.schema.json  and  ... config page > docs/config.md
+        assert_eq!(
+            include_str!("../docs/config.schema.json"),
+            config_schema(),
+            "docs/config.schema.json is not what the table says: glyd config schema > docs/config.schema.json"
+        );
+        assert_eq!(include_str!("../docs/config.md"), config_page(), "docs/config.md is not what the table says: glyd config page > docs/config.md");
+    }
+
+    /// Every flag has one environment variable and one key, by the one rule, and no two flags share a name, another name, a variable or a key; the flags `serve`
+    /// and `service` take are all in the table; the schema and the page have every key the file may set, and the schema says it is not frozen.
+    #[test]
+    fn every_flag_has_an_environment_variable_and_a_key_by_one_rule() {
+        let mut names: Vec<&str> = Vec::new();
+        for f in FLAGS {
+            assert_eq!((f.env(), f.key()), (format!("GLYD_{}", f.name.to_uppercase().replace('-', "_")), f.name.replace('-', "_")));
+            assert!(f.env().bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'), "{}", f.env());
+            assert_eq!(f.scope == Scope::None, f.default.is_empty(), "--{}: a flag the file may set says what holds where nothing sets it", f.name);
+            for n in std::iter::once(f.name).chain(f.also.iter().copied()) {
+                assert!(!names.contains(&n), "--{n} is two flags");
+                names.push(n);
+            }
+        }
+        assert_eq!((flag("keep-alive").unwrap().env().as_str(), flag("keep-alive").unwrap().key().as_str()), ("GLYD_KEEP_ALIVE", "keep_alive"));
+        assert_eq!(
+            (flag("context").unwrap().kind(), flag("no-think").unwrap().kind(), flag("chat-template-kwargs").unwrap().kind()),
+            (Kind::Integer, Kind::Switch, Kind::Object)
+        );
+        let (schema, page) = (config_schema(), config_page());
+        assert!(schema.contains("\"x-glyd-stability\": \"unstable\"") && schema.contains("UNSTABLE"), "the schema is marked unstable until 1.0 freezes it");
+        for f in file_flags(false) {
+            assert!(
+                schema.contains(&format!("\"{}\": {{", f.key())) && page.contains(&format!("| `{}` | `--{}", f.key(), f.name)) && page.contains(&f.env()),
+                "{}",
+                f.name
+            );
+        }
+        for k in MODEL_KEYS {
+            assert!(schema.contains(&format!("\"{}\": {{", k.name)) && page.contains(&format!("| `{}` |", k.name)), "{}", k.name);
+        }
+        // (what a model's section may set is what a model's server takes or the service holds it by)
+        let model: Vec<&str> = file_flags(true).map(|f| f.name).collect();
+        assert!(
+            model.contains(&"context")
+                && model.contains(&"keep-alive")
+                && model.contains(&"chat-template")
+                && !model.contains(&"port")
+                && !model.contains(&"host"),
+            "{model:?}"
+        );
+    }
+
+    /// A shell with `script` (the words after its name), where the shell is on this computer: its standard output, or None where it is not (the check is then
+    /// not made here).
+    fn shell(name: &str, args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new(name).args(args).output().ok()?;
+        assert!(out.status.success(), "{name} {args:?}: {}\n{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The completion scripts are made for the four shells from the table, and the bash and zsh ones install: bash sources its script, registers the function for
+    /// `glyd` and completes a command, a command's flags and a command's words with it; zsh parses its script, finds it for `glyd` as a file named `_glyd` in a
+    /// directory of `fpath`, and registers it when the script is sourced.
+    #[test]
+    fn the_completion_scripts_install_in_bash_and_zsh() {
+        for sh in SHELLS {
+            let s = completion(sh).unwrap();
+            for c in CMDS {
+                assert!(s.contains(c.name), "{sh}: {}", c.name);
+            }
+            assert!(s.contains("chat-template-kwargs") && s.contains("keep-alive") && s.contains("uninstall"), "{sh}");
+        }
+        assert!(completion("tcsh").is_none());
+        // (the shells themselves run where they are the system's: on Windows `bash` may be the launcher of a subsystem with nothing installed)
+        if cfg!(windows) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("glyd-completion-{}-{}", std::process::id(), module_path!().replace("::", "-")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bash, zsh) = (dir.join("glyd.bash"), dir.join("_glyd"));
+        std::fs::write(&bash, completion("bash").unwrap()).unwrap();
+        std::fs::write(&zsh, completion("zsh").unwrap()).unwrap();
+        let script = format!(
+            "source '{}' || exit 1; complete -p glyd || exit 1; \
+             COMP_WORDS=(glyd se); COMP_CWORD=1; _glyd; echo \"1 ${{COMPREPLY[*]}}\"; \
+             COMP_WORDS=(glyd serve --chat); COMP_CWORD=2; _glyd; echo \"2 ${{COMPREPLY[*]}}\"; \
+             COMP_WORDS=(glyd service ''); COMP_CWORD=2; _glyd; echo \"3 ${{COMPREPLY[*]}}\"; \
+             COMP_WORDS=(glyd completion z); COMP_CWORD=2; _glyd; echo \"4 ${{COMPREPLY[*]}}\"",
+            bash.display()
+        );
+        match shell("bash", &["--norc", "--noprofile", "-c", &script]) {
+            Some(out) => {
+                assert!(out.contains("-F _glyd") && out.contains("glyd"), "{out}");
+                for line in ["1 serve service", "2 --chat-template --chat-template-kwargs", "3 install uninstall status stop", "4 zsh"] {
+                    assert!(out.lines().any(|l| l == line), "{line:?} is not in:\n{out}");
+                }
+            }
+            None => eprintln!("no bash here: its completion script is not installed by this test"),
+        }
+        let d = dir.display();
+        let installed = format!("fpath=('{d}' $fpath); autoload -Uz compinit && compinit -u -D; print -r -- \"fpath ${{_comps[glyd]}}\"");
+        let sourced =
+            format!("autoload -Uz compinit && compinit -u -D; source '{}'; print -r -- \"sourced ${{_comps[glyd]}} ${{+functions[_glyd]}}\"", zsh.display());
+        match shell("zsh", &["-n", &zsh.to_string_lossy()]) {
+            Some(_) => {
+                assert_eq!(shell("zsh", &["-f", "-c", &installed]).unwrap().trim(), "fpath _glyd");
+                assert_eq!(shell("zsh", &["-f", "-c", &sourced]).unwrap().trim(), "sourced _glyd 1");
+            }
+            None => eprintln!("no zsh here: its completion script is not installed by this test"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

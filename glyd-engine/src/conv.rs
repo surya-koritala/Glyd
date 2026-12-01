@@ -16,6 +16,8 @@ pub struct Request {
     pub thinking: Option<bool>,
     /// The other variables the request gives the chat template (`chat_template_kwargs`: `reasoning_effort`, `date_string` ...), as they were given.
     pub template_kwargs: Vec<(String, glyd_gpu::json::Value)>,
+    /// The most tokens the reply's thinking may be (vLLM's `thinking_token_budget`, else the server's `--reasoning-budget`); None: no bound.
+    pub thinking_budget: Option<usize>,
     /// Go on past the end-of-sequence token (vLLM's `ignore_eos`, for a run of a set length).
     pub ignore_eos: bool,
     /// Tokens besides the end tokens that end the reply (vLLM's `stop_token_ids`), kept in the text or not (`include_stop_str_in_output`), and whether the text leaves out the special tokens (`skip_special_tokens`: yes).
@@ -41,6 +43,7 @@ impl Default for Request {
             stop: Vec::new(),
             thinking: None,
             template_kwargs: Vec::new(),
+            thinking_budget: None,
             ignore_eos: false,
             stop_ids: Vec::new(),
             include_stop: false,
