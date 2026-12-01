@@ -2343,10 +2343,11 @@ pub fn inkling_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/inkling_tiny_manifest.json"), out, 0x2026_1201_0000_1553, true, "Inkling model")
 }
 
-/// Inkling 2's small model (four layers 256 wide, a vocabulary of 4096, its head its own drawn at twice a head's size, the logits capped at 30; layers 0
+/// Inkling 2's small model (four layers 256 wide, a vocabulary of 4096, its head its own drawn at half a head's size (at twice, its logits move with the
+/// norms' roundings past a tenth of the bound), the logits capped at 30; layers 0
 /// and 2 sliding over 16 positions with 4 query heads over 2 of 64, layers 1 and 3 over the whole context with 4 over 1 of 64, their query, key and value
 /// inputs three mixes each normed by its own weight; no rotary: relative logits of 16 values a head over the window and over 32 positions; queries, keys
-/// and relative states clipped at 6 and 3 after their scales, the values normed with no weight, the scores times 1/8, the log-scaled temperature from
+/// and relative states clipped at 3 after their scales, the values normed with no weight, the scores times 1/8, the log-scaled temperature from
 /// position 8 (alpha 0.5) on the full layers; a sink a token and a sigmoid output gate; the keys', values' and output's convolutions of 4 taps scaled by
 /// 1/sqrt(5), the full layers' keys' and values' dynamic (1/sqrt(9)); 8 experts of 128 a layer, the capped SwiGLU (4, 25), 2 a token by sigmoid scores and
 /// a choice bias, times 2, their output through a scaled convolution; every block of the block attention residuals over groups of 3 layers (layer 3, a full

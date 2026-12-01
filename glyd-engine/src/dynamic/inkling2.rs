@@ -63,15 +63,26 @@ pub fn ends(dir: &Path, m: &ModelConfig) -> Result<(usize, Vec<i64>)> {
     Ok((kinds.desc.blocks.len() / 2, eos))
 }
 
-/// The dynamic route's stage of the model (src/dynamic/split.rs `StageLoad`): stage `st`'s layers, each block of experts the Moe kind's at the options' level,
-/// every expert on its GPU (the expert cache holds none of a stack of interleaved rows yet).
+/// The dynamic route's stage of the model (src/dynamic/split.rs `StageLoad`): stage `st`'s layers, each block of experts the Moe kind's (`experts::block`: its
+/// router with its choice bias, its experts as the checkpoint stacks them, their interleaved rows put back as they are read) at the options' level, every expert
+/// on its GPU, or in the expert cache as `caching` says where it is given, as AliceAI's (`alice::stage`). No GPU has run this layout.
 pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
     let (kinds, label, eos, max_pos) = config(dir, m)?;
     let d = lower(&kinds, eos, max_pos, &st).map_err(|e| e.context(&label))?;
-    if caching.is_some() {
-        return err(format!("{label}: the expert cache, which places none of a stack of interleaved gate and up rows yet"));
+    if caching.is_some() && super::experts::of_layers(&kinds, st.layers, 2).next().is_none() {
+        return err(format!("{label}: it has no experts to keep in the expert cache"));
     }
-    let held = super::experts::Held { hb: None, cache: None, ordinal: o.device, f8: None, dense: None, codebooks: None, codes: None, stored: None };
+    let store = caching.map(crate::hbg_store::store_for);
+    let held = super::experts::Held {
+        hb: None,
+        cache: caching.zip(store.as_ref()),
+        ordinal: o.device,
+        f8: None,
+        dense: None,
+        codebooks: None,
+        codes: None,
+        stored: None,
+    };
     let hidden = kinds.desc.hidden;
     let experts = |ck: &glyd_gpu::safetensors::Checkpoint, level: crate::weights::Layout| -> Result<Vec<Box<dyn super::experts::MoeBlock>>> {
         super::experts::of_layers(&kinds, st.layers, 2)
@@ -81,7 +92,7 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
             })
             .collect()
     };
-    let placing = Placing { across: false, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, 0), hi: None };
+    let placing = Placing { across: false, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
     Dyn::new_placed(dir, m, d, None, st, o, &experts, &placing).map_err(|e| e.context(&label))
 }
 
@@ -130,7 +141,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
     }
     // (the release's FP8 experts: their scales named beside stacks of interleaved rows, which no loader reads)
     if d.blocks.iter().flatten().any(|(r, s)| r.starts_with("experts_") && matches!(s, Source::Deinterleaved(n) if d.scales.contains_key(n))) {
-        return err(format!("{what}: {QUANTIZED_STACK_NOT_RUN}"));
+        return err(QUANTIZED_STACK_NOT_RUN);
     }
     let eps = n0.eps;
     let shape = |n: &str| d.shapes.get(n).cloned();

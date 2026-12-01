@@ -8727,10 +8727,17 @@ mod tests {
         let small: serde_json::Value = serde_json::from_str(&fixture("inkling2_tiny_manifest.json")).unwrap();
         let low = crate::dynamic::split::lowered_of(&mc(small["config"].as_str().unwrap()), 4096).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((low.layers.len(), low.rings.len(), low.states.len()), (4, 4, 14));
-        let plans = release_plans("Inkling-2-Small-MXFP8", &["8xh100", "h100", "rtx4080s"]);
-        for (m, p) in &plans {
-            assert!(p.as_ref().is_err_and(|w| w.contains(crate::dynamic::inkling2::QUANTIZED_STACK_NOT_RUN)), "{m}: {p:?}");
+        let (_, table) = recorded_release("Inkling-2-Small-MXFP8");
+        let e = crate::dynamic::split::lowered_of(&mc(&text), 4096).map(|_| ()).unwrap_err();
+        assert_eq!(e.msg, crate::dynamic::inkling2::QUANTIZED_STACK_NOT_RUN);
+        let dir = model_dir("released-inkling2", "Inkling-2-Small-MXFP8", &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        for m in ["8xh100", "h100", "rtx4080s"] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", m])).unwrap_or_else(|e| panic!("{m}: {e:?}")).plan;
+            assert_eq!((plan.options.len(), plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none()), (1, true), "{m}: {plan:?}");
+            assert!(plan.options[0].why.as_deref().is_some_and(|w| w.contains(crate::dynamic::inkling2::QUANTIZED_STACK_NOT_RUN)), "{m}: {plan:?}");
         }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     /// A.X-K2 as released, by its recorded header: its products FP8 with fp32 scales a block of 128 (`X.weight_scale_inv`), held as released; the gated

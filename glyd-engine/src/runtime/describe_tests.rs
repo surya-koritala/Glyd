@@ -6520,7 +6520,7 @@ fn inkling2_reads_its_config_as_transformers_does() {
     assert_eq!(starts(&d), [true, false, false, false, false, false, true, false]);
     assert!(!d.blocks[0].iter().any(|(r, _)| r == "mix_query") && d.blocks[2].iter().any(|(r, _)| r == "mix_query"));
     let Body::Mixer(Mixer::Attention(a)) = &d.desc.blocks[2].body else { panic!() };
-    assert_eq!((a.clip, a.rel.map(|r| r.extent), a.conv.map(|c| (c.taps, c.scaled))), (Some(L2Clip { qk: 6.0, rel: 3.0 }), Some(32), Some((4, true))));
+    assert_eq!((a.clip, a.rel.map(|r| r.extent), a.conv.map(|c| (c.taps, c.scaled))), (Some(L2Clip { qk: 3.0, rel: 3.0 }), Some(32), Some((4, true))));
     assert_eq!(d.shapes.get("model.llm.layers.1.mlp.experts.w13_weight"), Some(&vec![8, 256, 256]));
     assert_eq!(d.shapes.get("model.llm.attn_res.attn_queries.0"), Some(&vec![3, 256]));
     // (`layer_types` over `local_layer_ids`; neither: each sixth layer full; groups of 2)
