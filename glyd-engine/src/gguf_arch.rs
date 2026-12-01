@@ -70,6 +70,14 @@ pub enum Get {
     /// Per layer, the window [w - 1, 0] where the list of booleans `p` is true (`w` the key's window, which counts the query's own position), else the
     /// whole context [-1, 0].
     Windows(&'static str, &'static str),
+    /// The layers `0..n`, `n` the count (the leading dense layers as a list of them).
+    Range(&'static str),
+    /// The layers where a list of booleans is `want` (the layers with no rotary as a list of them).
+    Where(&'static str, bool),
+    /// The largest of a count or a list of one a layer (a family's KV heads, 0 at its layers with no attention).
+    Max(&'static str),
+    /// Per layer, `none` where the list of counts `kv` is 0 (a layer with no attention), else `yes` where the list of booleans `p` is true, else `no`.
+    Mixers(&'static str, &'static str, &'static str, &'static str, &'static str),
     /// The rope scaling the file's `rope.scaling.*` keys say, as the keys of `rope_parameters` (merged into the object at the path): linear and YaRN;
     /// another kind is refused by name.
     Scaling,
@@ -266,6 +274,13 @@ const GRANITE_KEYS: Keys = &[
 
 /// Granite Swash's attention sinks, one a head.
 const GRANITE_SINKS: Names = &[("blk.{L}.attn_sinks.weight", "model.layers.{L}.self_attn.sinks", &[])];
+
+/// A layer's routed experts stacked, a tensor an expert again (`mlp.experts.N.*_proj`).
+const EXPERTS: Names = &[
+    ("blk.{L}.ffn_gate_exps.weight", "model.layers.{L}.mlp.experts.{E}.gate_proj.weight", &[Op::Experts]),
+    ("blk.{L}.ffn_up_exps.weight", "model.layers.{L}.mlp.experts.{E}.up_proj.weight", &[Op::Experts]),
+    ("blk.{L}.ffn_down_exps.weight", "model.layers.{L}.mlp.experts.{E}.down_proj.weight", &[Op::Experts]),
+];
 
 /// The families whose GGUF form the engine reads.
 pub const ROWS: &[Row] = &[
@@ -633,6 +648,240 @@ pub const ROWS: &[Row] = &[
         ],
         refuse: &[],
     },
+    // Beam: a norm before and after each part, sliding layers with the rotary and full ones with none (llama.cpp writes the sliding layers' rotary for both),
+    // the output gate with its bias, its leading dense layers and its experts (stacked, chosen in groups, their routers f32 as released).
+    Row {
+        archs: &["beam"],
+        when: None,
+        family: "Beam",
+        architecture: "BeamForCausalLM",
+        model_type: "beam",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_hidden_layers", Get::U("block_count")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count_kv")),
+            ("head_dim", Get::U("attention.key_length")),
+            ("intermediate_size", Get::U("feed_forward_length")),
+            ("max_position_embeddings", Get::U("context_length")),
+            ("hidden_act", Get::Lit("\"silu\"")),
+            ("attention_bias", Get::Lit("false")),
+            ("sliding_window", Get::U("attention.sliding_window")),
+            ("layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+            ("mlp_layer_types", Get::KindsOf("ffn_gate_inp.weight", "sparse", "dense")),
+            ("moe_intermediate_size", Get::U("expert_feed_forward_length")),
+            ("num_experts", Get::U("expert_count")),
+            ("num_experts_per_tok", Get::U("expert_used_count")),
+            ("n_group", Get::Uo("expert_group_count")),
+            ("topk_group", Get::Uo("expert_group_used_count")),
+            ("norm_topk_prob", Get::Bo("expert_weights_norm")),
+            ("routed_scaling_factor", Get::F("expert_weights_scale")),
+            ("final_logit_softcapping", Get::Fo("final_logit_softcapping")),
+            ("rope_parameters.sliding_attention.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.sliding_attention.rope_theta", Get::F("rope.freq_base_swa")),
+            ("rope_parameters.full_attention", Get::Lit("null")),
+        ]],
+        splits: &[],
+        tensors: &[
+            LLAMA_LAYER,
+            &[
+                ("output_norm.weight", "model.norm.weight", &[]),
+                ("blk.{L}.attn_norm.weight", "model.layers.{L}.input_layernorm.weight", &[]),
+                ("blk.{L}.post_attention_norm.weight", "model.layers.{L}.post_attention_layernorm.weight", &[]),
+                ("blk.{L}.ffn_norm.weight", "model.layers.{L}.pre_feedforward_layernorm.weight", &[]),
+                ("blk.{L}.post_ffw_norm.weight", "model.layers.{L}.post_feedforward_layernorm.weight", &[]),
+                ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[]),
+                ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[]),
+                ("blk.{L}.attn_q_norm.weight", "model.layers.{L}.self_attn.q_norm.weight", &[]),
+                ("blk.{L}.attn_k_norm.weight", "model.layers.{L}.self_attn.k_norm.weight", &[]),
+                ("blk.{L}.attn_gate.weight", "model.layers.{L}.self_attn.gate_proj.weight", &[]),
+                ("blk.{L}.attn_gate.bias", "model.layers.{L}.self_attn.gate_bias", &[]),
+                ("blk.{L}.ffn_gate_inp.weight", "model.layers.{L}.mlp.gate.weight", &[]),
+                ("blk.{L}.exp_probs_b.bias", "model.layers.{L}.mlp.gate.e_score_correction_bias", &[]),
+            ],
+            EXPERTS,
+        ],
+        refuse: &[],
+    },
+    // Flint: Qwen's layer with attention sinks, sliding layers, layers with no rotary, its leading dense layers and its experts (stacked) with a shared
+    // expert, sigmoid-routed.
+    Row {
+        archs: &["flint"],
+        when: None,
+        family: "Flint",
+        architecture: "FlintForCausalLM",
+        model_type: "flint",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_hidden_layers", Get::U("block_count")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count_kv")),
+            ("head_dim", Get::U("attention.key_length")),
+            ("intermediate_size", Get::U("feed_forward_length")),
+            ("max_position_embeddings", Get::U("context_length")),
+            ("hidden_act", Get::Lit("\"silu\"")),
+            ("attention_bias", Get::Lit("false")),
+            ("rope_theta", Get::F("rope.freq_base")),
+            ("sliding_window", Get::U("attention.sliding_window")),
+            ("use_sliding_window", Get::Lit("true")),
+            ("layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+            ("no_rope_layer_indices", Get::Where("attention.rope_pattern", false)),
+            ("mlp_only_layers", Get::Range("leading_dense_block_count")),
+            ("moe_intermediate_size", Get::U("expert_feed_forward_length")),
+            ("shared_expert_intermediate_size", Get::Uo("expert_shared_feed_forward_length")),
+            ("num_experts", Get::U("expert_count")),
+            ("num_experts_per_tok", Get::U("expert_used_count")),
+            ("norm_topk_prob", Get::Bo("expert_weights_norm")),
+            ("router_score_function", Get::Lit("\"sigmoid\"")),
+            ("softmax_type", Get::Lit("\"learnable\"")),
+            ("decoder_sparse_step", Get::Lit("1")),
+        ]],
+        splits: &[(
+            "blk.{L}.attn_qkv.weight",
+            &[
+                ("blk.{L}.attn_q.weight", &["num_attention_heads", "head_dim"]),
+                ("blk.{L}.attn_k.weight", &["num_key_value_heads", "head_dim"]),
+                ("blk.{L}.attn_v.weight", &[]),
+            ],
+        )],
+        tensors: &[
+            LLAMA_LAYER,
+            DENSE_NORMS,
+            &[
+                ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[]),
+                ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[]),
+                ("blk.{L}.attn_q_norm.weight", "model.layers.{L}.self_attn.q_norm.weight", &[]),
+                ("blk.{L}.attn_k_norm.weight", "model.layers.{L}.self_attn.k_norm.weight", &[]),
+                ("blk.{L}.attn_sinks.weight", "model.layers.{L}.self_attn.softmax_offset", &[]),
+                ("blk.{L}.ffn_gate_inp.weight", "model.layers.{L}.mlp.gate.weight", &[]),
+                ("blk.{L}.exp_probs_b.bias", "model.layers.{L}.mlp.gate.expert_bias", &[]),
+                ("blk.{L}.ffn_gate_shexp.weight", "model.layers.{L}.mlp.shared_expert.gate_proj.weight", &[]),
+                ("blk.{L}.ffn_up_shexp.weight", "model.layers.{L}.mlp.shared_expert.up_proj.weight", &[]),
+                ("blk.{L}.ffn_down_shexp.weight", "model.layers.{L}.mlp.shared_expert.down_proj.weight", &[]),
+            ],
+            EXPERTS,
+        ],
+        refuse: &[],
+    },
+    // Kolibri: a norm after each part besides the one before it, sliding layers, its experts (stacked) with a shared expert, sigmoid-routed with a choice
+    // bias.
+    Row {
+        archs: &["kolibri1"],
+        when: None,
+        family: "Kolibri",
+        architecture: "Kolibri1ForCausalLM",
+        model_type: "kolibri1",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_hidden_layers", Get::U("block_count")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count_kv")),
+            ("head_dim", Get::U("attention.key_length")),
+            ("max_position_embeddings", Get::U("context_length")),
+            ("hidden_act", Get::Lit("\"silu\"")),
+            ("attention_bias", Get::Lit("false")),
+            ("head_dtype", Get::Lit("\"float32\"")),
+            ("rope_theta", Get::F("rope.freq_base")),
+            ("sliding_window", Get::Uo("attention.sliding_window")),
+            ("use_sliding_window", Get::Lit("true")),
+            ("layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+            ("moe_intermediate_size", Get::U("expert_feed_forward_length")),
+            ("shared_expert_intermediate_size", Get::Uo("expert_shared_feed_forward_length")),
+            ("num_experts", Get::U("expert_count")),
+            ("num_experts_per_tok", Get::U("expert_used_count")),
+            ("norm_topk_prob", Get::Bo("expert_weights_norm")),
+        ]],
+        splits: &[],
+        tensors: &[
+            LLAMA_LAYER,
+            DENSE_NORMS,
+            &[
+                ("blk.{L}.post_attention_norm.weight", "model.layers.{L}.post_attn_norm.weight", &[]),
+                ("blk.{L}.post_ffw_norm.weight", "model.layers.{L}.post_ffn_norm.weight", &[]),
+                ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[]),
+                ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[]),
+                ("blk.{L}.attn_q_norm.weight", "model.layers.{L}.self_attn.q_norm.weight", &[]),
+                ("blk.{L}.attn_k_norm.weight", "model.layers.{L}.self_attn.k_norm.weight", &[]),
+                ("blk.{L}.ffn_gate_inp.weight", "model.layers.{L}.mlp.gate.weight", &[]),
+                ("blk.{L}.exp_probs_b.bias", "model.layers.{L}.moe.router.expert_bias", &[]),
+                ("blk.{L}.ffn_gate_shexp.weight", "model.layers.{L}.mlp.shared_experts.gate_proj.weight", &[]),
+                ("blk.{L}.ffn_up_shexp.weight", "model.layers.{L}.mlp.shared_experts.up_proj.weight", &[]),
+                ("blk.{L}.ffn_down_shexp.weight", "model.layers.{L}.mlp.shared_experts.down_proj.weight", &[]),
+            ],
+            EXPERTS,
+        ],
+        refuse: &[],
+    },
+    // LFM3: layers of short convolutions and of attention (sliding or full, gated), a norm after each part besides the one before it, the final norm under
+    // the release's name of it; the converter makes the full layers' table of rotary frequencies, which gives their rotated share.
+    Row {
+        archs: &["lfm3"],
+        when: None,
+        family: "LFM",
+        architecture: "Lfm3ForCausalLM",
+        model_type: "lfm3",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_hidden_layers", Get::U("block_count")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::Max("attention.head_count_kv")),
+            ("head_dim", Get::U("attention.key_length")),
+            ("intermediate_size", Get::U("feed_forward_length")),
+            ("max_position_embeddings", Get::U("context_length")),
+            ("attention_bias", Get::Lit("false")),
+            ("sliding_window", Get::Uo("attention.sliding_window")),
+            ("layer_types", Get::Mixers("attention.head_count_kv", "attention.sliding_window_pattern", "conv", "sliding_attention", "full_attention")),
+            ("conv_L_cache", Get::U("shortconv.l_cache")),
+            ("conv_bias", Get::Has("shortconv.in_proj.bias")),
+            ("use_attention_gate", Get::Has("attn_gate.weight")),
+            ("use_sandwich_norm", Get::Has("post_ffw_norm.weight")),
+            ("rope_parameters.sliding_attention.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.sliding_attention.rope_theta", Get::F("rope.freq_base_swa")),
+            ("rope_parameters.full_attention.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.full_attention.rope_theta", Get::F("rope.freq_base")),
+            ("rope_parameters.full_attention.partial_rotary_factor", Get::Rotated("rope_freqs.weight", "attention.key_length")),
+        ]],
+        splits: &[],
+        tensors: &[&[
+            ("rope_freqs.weight", "", &[]),
+            ("token_embd.weight", "model.embed_tokens.weight", &[]),
+            ("output.weight", "lm_head.weight", &[]),
+            ("output_norm.weight", "model.embedding_norm.weight", &[]),
+            ("blk.{L}.attn_norm.weight", "model.layers.{L}.operator_norm.weight", &[]),
+            ("blk.{L}.post_attention_norm.weight", "model.layers.{L}.post_operator_norm.weight", &[]),
+            ("blk.{L}.ffn_norm.weight", "model.layers.{L}.ffn_norm.weight", &[]),
+            ("blk.{L}.post_ffw_norm.weight", "model.layers.{L}.post_ffn_norm.weight", &[]),
+            ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[]),
+            ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[]),
+            ("blk.{L}.attn_v.weight", "model.layers.{L}.self_attn.v_proj.weight", &[]),
+            ("blk.{L}.attn_output.weight", "model.layers.{L}.self_attn.o_proj.weight", &[]),
+            ("blk.{L}.attn_q_norm.weight", "model.layers.{L}.self_attn.q_norm.weight", &[]),
+            ("blk.{L}.attn_k_norm.weight", "model.layers.{L}.self_attn.k_norm.weight", &[]),
+            ("blk.{L}.attn_gate.weight", "model.layers.{L}.self_attn.gate_proj.weight", &[]),
+            ("blk.{L}.shortconv.in_proj.weight", "model.layers.{L}.conv.in_proj.weight", &[]),
+            ("blk.{L}.shortconv.in_proj.bias", "model.layers.{L}.conv.in_proj.bias", &[]),
+            ("blk.{L}.shortconv.out_proj.weight", "model.layers.{L}.conv.out_proj.weight", &[]),
+            ("blk.{L}.shortconv.out_proj.bias", "model.layers.{L}.conv.out_proj.bias", &[]),
+            ("blk.{L}.shortconv.conv.weight", "model.layers.{L}.conv.conv.weight", &[]),
+            ("blk.{L}.shortconv.conv.bias", "model.layers.{L}.conv.conv.bias", &[]),
+            ("blk.{L}.ffn_gate.weight", "model.layers.{L}.feed_forward.w1.weight", &[]),
+            ("blk.{L}.ffn_up.weight", "model.layers.{L}.feed_forward.w3.weight", &[]),
+            ("blk.{L}.ffn_down.weight", "model.layers.{L}.feed_forward.w2.weight", &[]),
+        ]],
+        refuse: &[],
+    },
 ];
 
 /// The families of the engine whose GGUF form the engine does not read, by the architecture names llama.cpp writes: the family and why.
@@ -665,10 +914,6 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
     (&["dots3note"], "dots", "its GGUF form is not mapped yet"),
     (&["mimo2"], "MiMo", "its GGUF form is not mapped yet"),
     (&["minimax-m3"], "MiniMax", "its GGUF form is not mapped yet"),
-    (&["lfm3"], "LFM", "its GGUF form is not mapped yet"),
-    (&["beam"], "Beam", "its GGUF form is not mapped yet"),
-    (&["flint"], "Flint", "its GGUF form is not mapped yet"),
-    (&["kolibri1"], "Kolibri", "its GGUF form is not mapped yet"),
 ];
 
 /// The row of the file `g`: its architecture's, the first whose stored name it has where a row asks one; else the refusal (`row`).
@@ -860,6 +1105,38 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                     let left = |s: bool| if s { Value::from(w - 1) } else { Value::from(-1) };
                     Some(Value::Array(pattern.iter().map(|&s| Value::Array(vec![left(s), Value::from(0)])).collect()))
                 }
+            },
+            Get::Range(k) => match u(k)? {
+                None => None,
+                Some(n) if n > g.tensors.len() as u64 => return Err(Refusal::new(format!("{arch}.{k}: {n} layers, more than the file's tensors"), "")),
+                Some(n) => Some(Value::Array((0..n).map(Value::from).collect())),
+            },
+            Get::Where(k, want) => key(k).and_then(bools).map(|b| {
+                let n = layers.map_or(b.len(), |n| (n as usize).min(b.len()));
+                Value::Array(b[..n].iter().enumerate().filter(|(_, x)| **x == want).map(|(i, _)| Value::from(i)).collect())
+            }),
+            Get::Max(k) => key(k).and_then(counts).and_then(|v| v.into_iter().max()).map(Value::from),
+            Get::Mixers(kv, p, none, yes, no_) => match (key(kv).and_then(counts), key(p).and_then(bools)) {
+                (Some(heads), Some(pattern)) => {
+                    let n = layers.map_or(pattern.len(), |n| n as usize);
+                    if heads.len() < n || pattern.len() < n {
+                        return Err(Refusal::new(format!("{arch}.{kv} and {arch}.{p}: fewer than the {n} layers"), ""));
+                    }
+                    Some(Value::Array(
+                        (0..n)
+                            .map(|l| {
+                                Value::from(if heads[l] == 0 {
+                                    none
+                                } else if pattern[l] {
+                                    yes
+                                } else {
+                                    no_
+                                })
+                            })
+                            .collect(),
+                    ))
+                }
+                _ => None,
             },
             Get::Scaling => {
                 let ty = key("rope.scaling.type").and_then(M::as_str);
@@ -1433,6 +1710,23 @@ mod tests {
                             }
                         }
                     }
+                    (Get::Range(k), 0) => {
+                        if let Some(a) = v.and_then(Value::as_array) {
+                            assert!(a.iter().enumerate().all(|(i, x)| x.as_u64() == Some(i as u64)), "{path}: not the layers 0..n");
+                            m.insert(k.into(), Meta::U32(a.len() as u32));
+                        }
+                    }
+                    (Get::Where(k, want), 0) => {
+                        let a: Vec<u64> = v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+                        m.insert(k.into(), Meta::Bools((0..layers as u64).map(|l| a.contains(&l) == want).collect()));
+                    }
+                    (Get::Mixers(kv, p, none, yes, _), 0) => {
+                        if let Some(a) = v.and_then(Value::as_array) {
+                            let heads = cu(cfg, "num_key_value_heads") as i32;
+                            m.insert(kv.into(), Meta::Ints(a.iter().map(|x| if x.as_str() == Some(none) { 0 } else { heads }).collect()));
+                            m.insert(p.into(), Meta::Bools(a.iter().map(|x| x.as_str() == Some(yes)).collect()));
+                        }
+                    }
                     (Get::Windows(p, k), 1) => {
                         if let Some(list) = v.and_then(Value::as_array) {
                             for (l, s) in kinds(&m, p).iter().enumerate() {
@@ -1587,7 +1881,7 @@ mod tests {
                     }
                 }
                 // (the converter squeezes a convolution's [C, 1, K])
-                let shape: Vec<u64> = if gname.contains("conv1d") { shape.into_iter().filter(|d| *d != 1).collect() } else { shape };
+                let shape: Vec<u64> = if shape.len() == 3 && shape[1] == 1 && gname.contains("conv") { vec![shape[0], shape[2]] } else { shape };
                 out.insert(gname, (shape, v));
             }
         }
@@ -1899,6 +2193,28 @@ mod tests {
     #[test]
     fn a_nanbeige_gguf_is_its_release() {
         round_trip("nanbeige", manifest("nanbeige"), &[], &[], false);
+    }
+
+    #[test]
+    fn a_beam_gguf_is_its_release() {
+        // (its routers and their choice biases f32 as released)
+        round_trip("beam", manifest("beam"), &["mlp.gate.weight", "e_score_correction_bias"], &[], false);
+    }
+
+    #[test]
+    fn a_flint_gguf_is_its_release() {
+        round_trip("flint", manifest("flint"), &[], &[], false);
+        round_trip("flint", manifest("flint"), &[], &["blk.{L}.attn_qkv.weight"], false);
+    }
+
+    #[test]
+    fn a_kolibri_gguf_is_its_release() {
+        round_trip("kolibri1", manifest("kolibri"), &[], &[], false);
+    }
+
+    #[test]
+    fn an_lfm3_gguf_is_its_release() {
+        round_trip("lfm3", manifest("lfm3"), &[], &[], false);
     }
 
     #[test]
