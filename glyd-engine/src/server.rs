@@ -3455,8 +3455,8 @@ pub const API: &str = "glyd-serve/1";
 /// 6: whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` taken (#576).
 /// 7: how the weights were read and held (`load`: the load mode, its choice, the bytes locked in RAM and pinned, the system's limit of locked memory; #577).
 /// 8: the marks of the calls and the thinking that are special tokens, found by their ids (`tool_calls.by_id`), and the cap on a place's log-probabilities
-/// (`defaults.max_logprobs`).
-pub const INFO_VERSION: usize = 8;
+/// (`defaults.max_logprobs`). 9: the process's own id (`instance_id`), and the cap on open connections said (`limits.max_connections`).
+pub const INFO_VERSION: usize = 9;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
