@@ -251,7 +251,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     use super::SmallForm;
     use crate::runtime::kinds::{Act, Collapse, IndexForm, NormKind, NormWeight, Residual, RopeScaling};
-    super::split::runs_with(d, &[Residual::PARALLEL_NOT_RUN])?;
+    super::split::runs_with(d, &[Residual::PARALLEL_NOT_RUN, crate::runtime::kinds::Attn::V_RES_NOT_RUN])?;
     let m = &d.desc;
     let what = super::dense::FAMILY;
     if m.blocks.len() % 2 != 0 || m.blocks.is_empty() {
@@ -307,6 +307,20 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     if m.head.collapse != Collapse::None {
         return err(format!("{what}: a head of {:?}, where the executor's is the product, then its scale and its cap", m.head));
     }
+    // (a value residual, every attention's or none's (Ricursive's): the first operation keeps the embedding's rows as the first norm reads them, the value
+    // source, in Blk; each layer blends its normed input with them in place, once its queries', keys' and gate's product has read it, for the values'
+    // product. In a sandwich whose one operation norms and adds: its add writes the next block's input anew)
+    let v_res = m.blocks.iter().any(|b| matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if a.v_res));
+    if v_res && (!sandwich || own_post || parallel || embed_norm.is_some() || !matches!(m.blocks[0].residual, Residual::Add)) {
+        return err(format!(
+            "{what}: {}: here a residual of {:?}, a norm after each block {sandwich} (of its own eps or weight {own_post}), an embedding of {:?}",
+            crate::runtime::kinds::Attn::V_RES_NOT_RUN,
+            m.blocks[0].residual,
+            m.embed
+        ));
+    }
+    // (the widest product of queries, keys and gate, and of values, of a value residual's layers)
+    let (mut qkg_w, mut vp_w) = (0, 0);
     let one = |roles: &[(String, Source)], r: &str| -> Result<String> {
         match role(roles, r) {
             Some(Source::Tensor(n)) => Ok(n.clone()),
@@ -368,6 +382,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     // (the first operation: the embedding's rows times its scale where it has one, and the first block's norm; where the embedding is normed with no weight,
     // its rows normed in place, and the first block's norm the first layer's first operation, in `layer`)
     let begin = |norm: usize, layer: &mut Vec<Op>| match embed_ones {
+        // (a value residual's model: the scaled rows kept beside the first norm, `Op::EmbedKeep`)
+        _ if v_res => Op::EmbedKeep { scale: bf16_round(m.embed.scale), norm },
         Some((ones, e)) => {
             layer.push(Op::RmsNorm { x: Slot::X, w: norm, y: Slot::H, weight: nw, eps });
             Op::RmsNorm { x: Slot::X, w: ones, y: Slot::X, weight: NormW::Plain, eps: e }
@@ -399,6 +415,15 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             }
             Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None })) => {
                 own_act = Some(crate::moe::Act::Relu2);
+                false
+            }
+            // (the gated SiLU MLP with a limit, Ricursive's `ffn_clamp_threshold`: the gate held to it before its activation or after, the up within it;
+            // the experts' kernel's modes between the MLP's two products)
+            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(c) })) => {
+                own_act = Some(match *c {
+                    crate::runtime::kinds::Clamp::Gate(l) => crate::moe::Act::SwiGlu { limit: Some(l) },
+                    crate::runtime::kinds::Clamp::Activated(l) => crate::moe::Act::SwiGluAfter { limit: l },
+                });
                 false
             }
             // (its four numbers one small tensor, the four as stored one after another: `SmallForm::Joined`)
@@ -547,6 +572,13 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             };
             // (a gate of one value a head, LFM's: its matrix's rows, one a query head, stacked after q, k and v, the product's rows then padded with zero rows to
             // rows the library packs; the attention reads its rows that far apart)
+            if a.v_res != v_res || (a.v_res && (a.indexer.is_some() || a.sinks || a.k_eq_v || a.kv_from.is_some())) {
+                return err(format!(
+                    "{what}: layer {l}'s attention has a value residual {} (the model's first has {v_res}), beside an indexer, sinks, the keys as the values or \
+                     another layer's values: the executor blends the input of a values' product of the layer's own, in every layer or in none",
+                    a.v_res
+                ));
+            }
             let head_gate = a.gate.is_some_and(|g| g.from == crate::runtime::kinds::GateFrom::Head);
             // (a gate of a value a channel, its own product (Muse Glimmer's): its matrix's rows stacked after q, k and v, where the attention reads them)
             let own_gate = a.gate.is_some_and(|g| g.from == crate::runtime::kinds::GateFrom::Own);
@@ -585,20 +617,58 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                     attn = attn.sharded(shards).map_err(|e| e.context(&format!("{what}: layer {l}")))?;
                     it
                 }
+                // (a value residual: the queries, the keys and the gate one product, of the block's input; the values another, of the blend, below)
+                (None, false) if v_res && own_gate => item(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "g")?], &shape)?,
+                (None, false) if v_res => item(vec![one(ar, "q")?, one(ar, "k")?], &shape)?,
+                (None, true) if v_res => {
+                    return err(format!(
+                        "{what}: layer {l}'s value residual beside a gate of a value a head, where the executor's is a value a channel or none"
+                    ))
+                }
                 (None, false) if own_gate => item(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?, one(ar, "g")?], &shape)?,
                 (None, false) => item(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?], &shape)?,
                 (None, true) => padded(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?, one(ar, "g")?], &shape, 64)?,
             };
-            let stride = qkv.rows;
+            // (a value residual's values: their own matrix, after the layer's two; their product's rows laid after the other product's)
+            let values = match v_res {
+                true => {
+                    if fused.is_some() {
+                        return err(format!("{what}: layer {l}'s value residual with q, k and v cut from one stored matrix, where the values' is its own"));
+                    }
+                    attn = attn.values_last().map_err(|e| e.context(&format!("{what}: layer {l}")))?;
+                    Some(item(vec![one(ar, "v")?], &shape)?)
+                }
+                false => None,
+            };
+            let stride = qkv.rows + values.as_ref().map_or(0, |v| v.rows);
             if head_gate && stride >= attn.stride {
                 attn.stride = stride;
             }
-            if stride != attn.stride {
+            if stride != attn.stride || values.as_ref().is_some_and(|v| v.rows != a.kv_heads * a.v_head_dim || v.cols != m.hidden) {
                 return err(format!("{what}: layer {l}'s q, k and v product is {stride} wide, where its attention reads {}", attn.stride));
             }
+            let own_rows = qkv.rows;
             mats.push(qkv);
             mats.push(item(vec![one(ar, "o")?], &shape)?);
-            let mut ops = vec![Op::Linear { w, x: Slot::H, y: Slot::Proj, name: "attention: qkv product" }];
+            let mut ops = match values {
+                None => vec![Op::Linear { w, x: Slot::H, y: Slot::Proj, name: "attention: qkv product" }],
+                Some(v) => {
+                    let vw = v.rows;
+                    mats.push(v);
+                    // (the blend's two factors of the layer's number, fp32 the hidden width each: s for the block's input, then 1 - s for the value source)
+                    let factors = name(&mut small, one(ar, "v_res")?);
+                    forms.push((factors, SmallForm::Blend(m.hidden)));
+                    (qkg_w, vp_w) = (qkg_w.max(own_rows), vp_w.max(vw));
+                    vec![
+                        Op::Linear { w, x: Slot::H, y: Slot::Mix, name: "attention: q, k and gate product" },
+                        Op::Rows { x: Slot::Mix, from: own_rows, y: Slot::Proj, to: stride, at: 0, width: own_rows },
+                        // (H is this block's alone from here: the norm after the attention writes the next block's input)
+                        Op::Blend { x: Slot::H, y: Slot::Blk, factors, width: m.hidden },
+                        Op::Linear { w: w + 2, x: Slot::H, y: Slot::Kv, name: "attention: v product" },
+                        Op::Rows { x: Slot::Kv, from: vw, y: Slot::Proj, to: stride, at: own_rows, width: vw },
+                    ]
+                }
+            };
             if let Some((ix, local, table)) = sparse {
                 let (ih, idim) = (ix.heads, ix.head_dim);
                 let index = item(vec![one(ar, "index_q")?, one(ar, "index_k")?], &shape)?;
@@ -828,6 +898,10 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         (Slot::Qr, qr_w),
         (Slot::Iq, iq_w),
         (Slot::Hlast, m.hidden),
+        // (a value residual's: the product of queries, keys and gate, the values' product, and the value source)
+        (Slot::Mix, qkg_w),
+        (Slot::Kv, vp_w),
+        (Slot::Blk, if v_res { m.hidden } else { 0 }),
     ] {
         widths[s as usize] = w;
     }

@@ -1100,6 +1100,12 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }) {
         return Some(Indexer::GROUPED_NOT_RUN);
     }
+    // (a value residual is the dense lowering's alone, `lower::dense`)
+    if mixer(&|m| matches!(m, Mixer::Attention(a) if a.v_res)) {
+        if let Some(p) = open(crate::runtime::kinds::Attn::V_RES_NOT_RUN) {
+            return Some(p);
+        }
+    }
     // (a block's norm times a low-rank gate of its normed value, A.X-K2's: no lowering runs it)
     let gated = |n: &crate::runtime::kinds::Norm| n.kind == crate::runtime::kinds::NormKind::GatedRms;
     if blocks().any(|b| gated(&b.norm_in) || b.norm_out.as_ref().is_some_and(gated)) {
