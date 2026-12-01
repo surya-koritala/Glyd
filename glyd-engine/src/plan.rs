@@ -6582,6 +6582,129 @@ mod tests {
         );
     }
 
+    /// The dense Granite layout as released, by the recorded headers of its releases of the last six months: a family of described layers, each sized as its
+    /// text model from its description, a token's keys and values its layers' (bf16, and the 12-bit pages' where they take heads of 128), no state. Granite
+    /// 4.2 3B (7.32 GB of bf16: penguin 4.94 GB, wren 2.07) is planned at penguin on every preset GPU, over 13,088 tokens on a laptop's RTX 4060; 8B (17.6
+    /// GB) at penguin on the 24 GB cards, an L4 and an H100, over 14,065 tokens on an RTX 4080 SUPER, and at wren on the laptop; 30B (58.6 GB) at penguin
+    /// on an H100, linnet on an RTX 4090 (8,813 tokens), wren on an L4 (18,677), and on no 16 GB card (wren takes about 18.4 GiB). Granite Speech 5.0 2B:
+    /// 5.04 GB of files, 3.67 GB of them its text model (the speech encoder, its projector and the encoder's projection onto the vocabulary held at no
+    /// level), penguin over its 16,384 positions on every preset GPU. Granite Docling v2 500M and 2B: 1.15 and 5.37 GB of files, 0.77 and 3.47 GB their text
+    /// models (the vision encoder, the router, the draft layers and the 2B's copy of its tied head held at no level), penguin over 32,768 tokens everywhere.
+    #[test]
+    fn granite_dense_releases_are_sized_as_their_text_models() {
+        use crate::weights::Layout;
+        type Fit = Result<(&'static str, usize, u64), String>;
+        let fit = |name: &str, text: &str, machine: &str| -> Fit {
+            let dir = model_dir("described", name, text);
+            let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap_or_else(|e| panic!("{name} {machine}: {e:?}"));
+            match p.plan.chosen.and_then(|c| c.load) {
+                Some(lp) => {
+                    assert_eq!((lp.kind, lp.family, lp.users), (Kind::Qwen3, "described layers", 1), "{name} {machine}");
+                    Ok((lp.level, lp.context, lp.weights))
+                }
+                None => Err(p.plan.options.last().and_then(|o| o.why.clone()).unwrap_or_default()),
+            }
+        };
+        let machines = ["rtx4060-laptop", "rtx4080s", "rtx4090", "l4", "h100"];
+        // (each release: its files, its text model's bf16, its weights at penguin, kestrel, linnet and wren, its layers, a token's keys and values (bf16, the
+        // 12-bit pages'), and its plan on each machine)
+        let releases: [(&str, u64, u64, [u64; 4], usize, [u64; 2], [Fit; 5]); 6] = [
+            (
+                "granite-4.2-3b",
+                7_319_475_200,
+                7_319_475_200,
+                [4_940_780_544, 2_987_506_238, 2_530_064_958, 2_072_623_678],
+                40,
+                [81_920, 81_920],
+                [
+                    Ok(("penguin", 13_088, 4_940_780_544)),
+                    Ok(("penguin", 32_768, 4_940_780_544)),
+                    Ok(("penguin", 32_768, 4_940_780_544)),
+                    Ok(("penguin", 32_768, 4_940_780_544)),
+                    Ok(("penguin", 32_768, 4_940_780_544)),
+                ],
+            ),
+            (
+                "granite-4.2-8b",
+                17_583_185_920,
+                17_583_185_920,
+                [11_868_866_110, 7_176_530_436, 6_077_622_788, 4_978_715_140],
+                40,
+                [163_840, 125_400],
+                [
+                    Ok(("wren", 6_312, 4_978_715_140)),
+                    Ok(("penguin", 14_065, 11_868_866_110)),
+                    Ok(("penguin", 32_768, 11_868_866_110)),
+                    Ok(("penguin", 32_768, 11_868_866_110)),
+                    Ok(("penguin", 32_768, 11_868_866_110)),
+                ],
+            ),
+            (
+                "granite-4.2-30b",
+                58_553_540_608,
+                58_553_540_608,
+                [39_523_983_206, 23_897_789_052, 20_238_258_812, 16_578_728_572],
+                64,
+                [262_144, 200_640],
+                [
+                    Err("granite-4.2-30b at the wren level takes about 18.4 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4060 Laptop GPU has 7.6 GiB free".into()),
+                    Err("granite-4.2-30b at the wren level takes about 18.4 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.2 GiB free".into()),
+                    Ok(("linnet", 8_813, 20_238_258_812)),
+                    Ok(("wren", 18_677, 16_578_728_572)),
+                    Ok(("penguin", 32_768, 39_523_983_206)),
+                ],
+            ),
+            (
+                "granite-speech-5.0-2b",
+                5_037_861_692,
+                3_674_550_272,
+                [2_747_608_992, 1_986_447_672, 1_808_189_752, 1_629_931_832],
+                40,
+                [81_920, 63_040],
+                [0; 5].map(|_| Ok(("penguin", 16_384, 2_747_608_992))),
+            ),
+            (
+                "granite-docling-v2-500m",
+                1_153_149_444,
+                773_261_312,
+                [611_046_560, 477_843_336, 446_648_200, 415_453_064],
+                28,
+                [28_672, 28_672],
+                [0; 5].map(|_| Ok(("penguin", 32_768, 611_046_560))),
+            ),
+            (
+                "granite-docling-v2-2b",
+                5_367_045_088,
+                3_467_481_088,
+                [2_518_729_480, 1_739_658_472, 1_557_206_248, 1_374_754_024],
+                24,
+                [49_152, 37_824],
+                [0; 5].map(|_| Ok(("penguin", 32_768, 2_518_729_480))),
+            ),
+        ];
+        for (name, files, bf16, levels, layers, per, fits) in releases {
+            let (text, table) = recorded_release(name);
+            assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers, "{name}");
+            let d = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+            let names = d.names();
+            let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name)).map(|r| r.bytes).sum();
+            assert_eq!((table.total_bytes(), read), (files, bf16), "{name}");
+            for (l, want) in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4].into_iter().zip(levels) {
+                let lv = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX))
+                    .unwrap_or_else(|e| panic!("{name} {l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.draft, lv.experts.is_none(), lv.state), (Kind::Qwen3, "described layers", None, true, 0), "{name}");
+                assert_eq!(
+                    (lv.weights, lv.bf16, [lv.per[0], lv.per[1]], lv.layers.as_ref().unwrap().low.layers.len()),
+                    (want, bf16, per, layers),
+                    "{name} {l:?}"
+                );
+            }
+            for (machine, want) in machines.iter().zip(fits) {
+                assert_eq!(fit(name, &text, machine), want, "{name} {machine}");
+            }
+        }
+    }
+
     /// Alpamayo 2 as released, by its recorded headers, is a family of described layers sized as the text model of its vision-language model, its vision tower
     /// and its action expert held at no level. Edge: 5.30 GB of files (0.40 GB of them the action expert), 3.93 GB of bf16 in its text model; its weights at
     /// penguin, kestrel, linnet and wren 2.65, 1.60, 1.36 and 1.11 GB, no state, a token's keys and values 28 layers of 8 heads of 128 (114,688 bytes in bf16,
