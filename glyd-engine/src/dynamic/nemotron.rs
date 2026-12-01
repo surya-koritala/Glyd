@@ -149,6 +149,7 @@ pub(crate) fn attention(nq: usize, nk: usize, ring: usize) -> AttnOp {
         q_pos_scale: None,
         gate_bias: None,
         shards: 1,
+        q_chan: None,
     }
 }
 
@@ -253,5 +254,6 @@ pub fn describe(c: &crate::nemotron::ConfigNemotronH, st: &Stage) -> Result<Mode
         context: Vec::new(),
         stored: Default::default(),
         correction: None,
+        logit_chan: None,
     })
 }

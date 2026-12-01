@@ -178,6 +178,7 @@ pub(crate) fn attention(d: usize, nq: usize, nk: usize, rotary: usize, qk: (usiz
         q_pos_scale: None,
         gate_bias: None,
         shards: 1,
+        q_chan: None,
     }
 }
 
@@ -313,6 +314,7 @@ pub fn describe(c: &crate::qwen35::Config35, st: &Stage) -> Result<ModelDesc> {
         context: Vec::new(),
         stored: Default::default(),
         correction: None,
+        logit_chan: None,
     })
 }
 

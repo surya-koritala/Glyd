@@ -432,5 +432,6 @@ pub(crate) fn glm_desc(
         context: Vec::new(),
         stored: Default::default(),
         correction: None,
+        logit_chan: None,
     }
 }

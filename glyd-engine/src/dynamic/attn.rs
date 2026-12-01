@@ -153,7 +153,7 @@ pub struct GateAt {
 /// from `v_off`, each `dv` wide, or none: K = V, the keys' projection normed without a weight), then the causal attention of the queries over ring `ring`
 /// (`window` 0: every position) into Att (head h at h `dv`), gated where `gate`. `writes`: the layer writes its keys and values (a draft model's layers read
 /// the big model's ring and write none).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AttnOp {
     pub src: Slot,
     pub stride: usize,
@@ -201,6 +201,51 @@ pub struct AttnOp {
     /// many positions: each key-value head's query heads score the keys of the blocks its index head's mask holds, and no other (`picked::KeptRun`; kernels/attn.cu
     /// `at_kept`). The warp kernels alone read the mask (`warp_only`).
     pub kept: Option<usize>,
+    /// The queries scaled a channel after the preparation (`kinds::Attn::q_chan`, Dory's): the small tensor, fp32 [2 nq d] as `Op::Blend` reads its
+    /// factors (each channel's scale, then zeros: `SmallForm::Chan`), by which the prepared queries are multiplied in place, the product in fp32 rounded
+    /// to the bf16 they are held in (kernels/residual.cu `res_gate`), once a pass's preparation has written them (`Dyn::attn_prep`; a decode row's,
+    /// `Dyn::attn_lead`). Every path reads the prepared queries, so every path takes it. None: none.
+    pub q_chan: Option<usize>,
+}
+
+/// The derived form, with `q_chan` said only where it is set: the other attentions' operations read as they did before the field (a lowering's digest is of
+/// this text).
+impl std::fmt::Debug for AttnOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("AttnOp");
+        s.field("src", &self.src)
+            .field("stride", &self.stride)
+            .field("q_step", &self.q_step)
+            .field("k_off", &self.k_off)
+            .field("v_off", &self.v_off)
+            .field("d", &self.d)
+            .field("dv", &self.dv)
+            .field("nq", &self.nq)
+            .field("nk", &self.nk)
+            .field("writes", &self.writes)
+            .field("ring", &self.ring)
+            .field("window", &self.window)
+            .field("norm", &self.norm)
+            .field("v_norm", &self.v_norm)
+            .field("rope", &self.rope)
+            .field("q_scale", &self.q_scale)
+            .field("scale", &self.scale)
+            .field("softcap", &self.softcap)
+            .field("gate", &self.gate)
+            .field("round", &self.round)
+            .field("sbf16", &self.sbf16)
+            .field("picked", &self.picked)
+            .field("sinks", &self.sinks)
+            .field("v_scale", &self.v_scale)
+            .field("q_pos_scale", &self.q_pos_scale)
+            .field("gate_bias", &self.gate_bias)
+            .field("shards", &self.shards)
+            .field("kept", &self.kept);
+        if let Some(q) = &self.q_chan {
+            s.field("q_chan", q);
+        }
+        s.finish()
+    }
 }
 
 impl AttnOp {
@@ -318,6 +363,7 @@ impl AttnOp {
             gate_bias: a.gate.is_some_and(|g| g.from == kinds::GateFrom::OwnBias).then_some(usize::MAX),
             shards: 1,
             kept: None,
+            q_chan: None,
         })
     }
 
@@ -847,6 +893,7 @@ impl Dyn {
             let (nx, m) = Self::next_linear(p, l, i, rows.1, head);
             let pf = self.pf(nx, m, self.pf_kib[0], (a.d / 2) as u32);
             self.ka.prep(s, &x, a.nq + if a.writes { a.nk } else { 0 }, pf)?;
+            self.q_chan(p, a, x.qo, k)?;
             self.mark("attention: preparation (norms, rotary, cache write)")?;
         }
         let mut x = a.args(k, p.d.eps);
@@ -907,10 +954,20 @@ impl Dyn {
         let (nx, rows) = Self::next_linear(p, l, i, n, head);
         let pf = self.pf(nx, rows, self.pf_kib[0], (a.d / 2) as u32);
         self.ka.prep(self.dev.stream, &x, a.nq + if a.writes { a.nk } else { 0 }, pf)?;
+        self.q_chan(p, a, x.qo, n)?;
         if twelve {
             self.kv12_write(a.ring, n)?;
         }
         self.mark("attention: preparation (norms, rotary, cache write)")
+    }
+
+    /// The prepared queries of `n` rows at `qo` (rows nq d wide) scaled a channel in place where the attention has the scale (`AttnOp::q_chan`): x =
+    /// bf16(f x), f the small tensor's channel scales (`Op::Blend`'s kernel, its second factors zeros).
+    unsafe fn q_chan(&self, p: &Part, a: &AttnOp, qo: u64, n: usize) -> Result<()> {
+        let Some(i) = a.q_chan else { return Ok(()) };
+        let f = p.small.get(i).map(|b| b.ptr).ok_or_else(|| crate::ffi::Error(format!("the queries' scale at small tensor {i}")))?;
+        let w = a.nq * a.d;
+        self.kres.gate(self.dev.stream, qo, qo, f, f + (w * 4) as u64, n as u32, w as i32)
     }
 
     /// The sinks of `a` for its kernels' arguments (0: none). The 12-bit pages' decode and prompt attention are the GPU library's, which has no sink: an
@@ -1439,6 +1496,9 @@ mod tests {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         }
     }
 

@@ -34,12 +34,12 @@ pub fn agree(lowered: ModelDesc, own: &ModelDesc, what: &str) -> Result<ModelDes
 }
 
 /// The names of a block's role (one tensor, or rows stacked).
-fn role<'a>(roles: &'a [(String, Source)], r: &str) -> Option<&'a Source> {
+pub(super) fn role<'a>(roles: &'a [(String, Source)], r: &str) -> Option<&'a Source> {
     roles.iter().find(|(n, _)| n == r).map(|(_, s)| s)
 }
 
 /// The matrix of `members` stacked by rows: its rows, its columns (every member's the same).
-fn item(members: Vec<String>, shape: Shape) -> Result<Item> {
+pub(super) fn item(members: Vec<String>, shape: Shape) -> Result<Item> {
     let mut rows = 0;
     let mut cols = None;
     for m in &members {
@@ -215,6 +215,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         context: Vec::new(),
         stored: Default::default(),
         correction: None,
+        logit_chan: None,
     })
 }
 
@@ -251,6 +252,10 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     use super::SmallForm;
     use crate::runtime::kinds::{Act, Collapse, IndexForm, NormKind, NormWeight, Residual, RopeScaling};
+    // (a model of the normalized residual: its own lowering, `dynamic::ngpt`)
+    if super::ngpt::is_normalized(d) {
+        return super::ngpt::lower(d, eos, max_pos);
+    }
     super::split::runs_with(d, &[Residual::PARALLEL_NOT_RUN, crate::runtime::kinds::Attn::V_RES_NOT_RUN, crate::runtime::kinds::Looped::NOT_RUN])?;
     let m = &d.desc;
     let what = super::dense::FAMILY;
@@ -411,19 +416,23 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         // (an MLP's xIELU with no gate, Apertus's: its up product into Gu, `Op::Xielu` of its four numbers into M, its down product)
         let mut xielu = None;
         let experts = match &fb.body {
-            Body::Ffn(Ffn::Mlp(mlp)) if mlp.act == Act::Silu && mlp.gated && !mlp.bias && mlp.clamp.is_none() => false,
+            Body::Ffn(Ffn::Mlp(mlp)) if mlp.act == Act::Silu && mlp.gated && !mlp.bias && mlp.clamp.is_none() && mlp.scales.is_none() && mlp.norm.is_none() => false,
+            // (an MLP of the normalized residual's model: its scales and its norm are that lowering's, `dynamic::ngpt`)
+            Body::Ffn(Ffn::Mlp(mlp)) if mlp.scales.is_some() || mlp.norm.is_some() => {
+                return err(format!("{what}: layer {l}'s MLP: {}", crate::runtime::kinds::Mlp::NORMED_NOT_RUN))
+            }
             Body::Ffn(Ffn::Mlp(mlp)) if mlp.not_run().is_some() => return err(format!("{what}: layer {l}'s MLP: {}", mlp.not_run().unwrap_or_default())),
-            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::SwigluOai { alpha }, gated: true, bias: false, clamp })) => {
+            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::SwigluOai { alpha }, gated: true, bias: false, clamp, .. })) => {
                 own_act = Some(crate::moe::Act::SwiGluOai { alpha: *alpha, limit: clamp.map(|c| c.limit()) });
                 false
             }
-            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None })) => {
+            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None, .. })) => {
                 own_act = Some(crate::moe::Act::Relu2);
                 false
             }
             // (the gated SiLU MLP with a limit, Ricursive's `ffn_clamp_threshold`: the gate held to it before its activation or after, the up within it;
             // the experts' kernel's modes between the MLP's two products)
-            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(c) })) => {
+            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(c), .. })) => {
                 own_act = Some(match *c {
                     crate::runtime::kinds::Clamp::Gate(l) => crate::moe::Act::SwiGlu { limit: Some(l) },
                     crate::runtime::kinds::Clamp::Activated(l) => crate::moe::Act::SwiGluAfter { limit: l },
@@ -431,7 +440,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 false
             }
             // (its four numbers one small tensor, the four as stored one after another: `SmallForm::Joined`)
-            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None })) => {
+            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None, .. })) => {
                 let numbers = ["act_alpha_p", "act_alpha_n", "act_beta", "act_eps"].map(|r| one(fr, r)).into_iter().collect::<Result<Vec<_>>>()?;
                 let at = name(&mut small, numbers.join("|"));
                 forms.push((at, SmallForm::Joined));
@@ -932,6 +941,10 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         if let Some(why) = lp.unbuilt() {
             return err(format!("{what}: {why}"));
         }
+        // (a pass that starts from the entry's norm: the normalized residual's lowering's, `dynamic::ngpt`)
+        if lp.between == Between::FinalNormPlusEntry {
+            return err(format!("{what}: {}", Looped::PLUS_ENTRY_NOT_RUN));
+        }
         let plain = !(parallel || sandwich || mixed || scaled.is_some() || v_res || layer_norm || embed_ones.is_some());
         if !plain || lp.blocks.0 % 2 != 0 || lp.blocks.1 % 2 != 0 {
             return err(format!(
@@ -1064,6 +1077,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         // (the stored formats the description names: its loader reads a matrix held quantized by them)
         stored: d.stored(),
         correction: None,
+        logit_chan: None,
     })
 }
 
@@ -1368,6 +1382,7 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
         context: Vec::new(),
         stored: Default::default(),
         correction: None,
+        logit_chan: None,
     })
 }
 
@@ -1804,6 +1819,7 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
         context: Vec::new(),
         stored: Default::default(),
         correction: None,
+        logit_chan: None,
     })
 }
 
@@ -1973,6 +1989,7 @@ pub fn nemotron(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage)
         context: Vec::new(),
         stored: Default::default(),
         correction: None,
+        logit_chan: None,
     })
 }
 
@@ -2145,6 +2162,7 @@ pub fn muse(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> 
         context: Vec::new(),
         stored: Default::default(),
         correction: None,
+        logit_chan: None,
     })
 }
 
@@ -2808,6 +2826,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         // penguin and dequantised to bf16 at a block level)
         stored: d.stored(),
         correction: None,
+        logit_chan: None,
     })
 }
 
@@ -3191,6 +3210,7 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
         context: Vec::new(),
         stored: Default::default(),
         correction: None,
+        logit_chan: None,
     })
 }
 
@@ -3636,6 +3656,7 @@ pub fn depth_gated(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Sta
         context: Vec::new(),
         stored: Default::default(),
         correction: None,
+        logit_chan: None,
     })
 }
 
@@ -5995,7 +6016,7 @@ mod tests {
         for b in 0..d.desc.blocks.len() {
             match &mut d.desc.blocks[b].body {
                 Body::Mixer(Mixer::Attention(a)) => a.rope.as_mut().unwrap().mrope = Some([12, 10, 10]),
-                Body::Ffn(Ffn::Mlp(m)) => *m = Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None },
+                Body::Ffn(Ffn::Mlp(m)) => *m = Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None, scales: None, norm: None },
                 _ => {}
             }
             d.blocks[b].retain(|(r, _)| r != "gate");
@@ -6029,7 +6050,7 @@ mod tests {
         });
         let e = dense(&seen, vec![2], 4096).unwrap_err().msg;
         assert!(e.contains("layer 0's rotary is M-RoPE of sections Some([12, 10, 10]) beside a vision tower") && e.contains(MROPE_IMAGES_NOT_RUN), "{e}");
-        d.desc.blocks[1].body = Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: false, bias: false, clamp: None }));
+        d.desc.blocks[1].body = Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: false, bias: false, clamp: None, scales: None, norm: None }));
         let e = dense(&d, vec![2], 4096).unwrap_err().msg;
         assert!(e.contains("layer 0's second block is") && e.contains("one of relu(x)^2 with no gate"), "{e}");
     }

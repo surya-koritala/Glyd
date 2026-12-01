@@ -106,6 +106,9 @@ pub enum Family {
     /// expert, and a soft-capped head. Its routers, fp32 as released, are held as bf16.
     /// Nanbeige is one (`nanbeige`): Llama layers run more than once over the same weights (looped depth, `kinds::Looped`), each pass's attention with
     /// keys and values of its own and the residual through the final norm between passes; its weights are held once and its keys and values a pass.
+    /// Nemotron-Labs Dory is one (`dory`), on a lowering of its own the dense lowering hands it (`dynamic::ngpt`): nGPT's layers, every norm a weightless
+    /// L2 norm and each block's output moved into the residual at a learned rate a channel, its queries, its gate and its MLP's sums scaled a channel and
+    /// its logits a vocabulary entry; its middle layers run twice, each pass from the entry's norm, keys and values a pass.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
@@ -653,12 +656,17 @@ pub fn family_in(c: &ModelConfig, name: &str) -> Result<Family, Refusal> {
         }
     }
     let arch = c.arch.as_str();
+    let lacks = || crate::runtime::describe::describe_config(c).ok().and_then(|d| crate::dynamic::split::not_run(&d));
     match c.family() {
         Some(f) => Ok(f),
         None if arch.is_empty() => Err(Refusal::unsupported(
             format!("{name}: its config.json does not say what kind of model it is"),
             "Run a model whose config.json names its architecture, as google/gemma-4-12B-it's does",
         )),
+        // (a model the description builder reads whose layers hold a part no loader runs, LongCat-Flash's: that part, by its name)
+        None if lacks().is_some() => {
+            Err(Refusal::unsupported(format!("{name} is a {arch} model whose layers hold {}", lacks().unwrap_or_default()), crate::machine::ANOTHER_MODEL))
+        }
         // (what is missing is said, not a list of what runs: the description of this architecture's layers)
         _ => Err(Refusal::unsupported(
             format!("{name} is a {arch} model, which this engine does not support yet: it has no description of it"),
@@ -785,6 +793,11 @@ mod tests {
         let text = nanbeige.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "n").unwrap(), Family::Layers);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Nanbeige/Nanbeige4.2-3B", "Nanbeige4.2-3B", l).is_ok()));
+        // (Dory by its model type, its layers the normalized ones, its middle looped: a family of described layers too)
+        let dory: Value = json::parse(&fixture("headers/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json")).unwrap();
+        let text = dory.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(text, "d").unwrap(), Family::Layers);
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16", "NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16", l).is_ok()));
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();
         assert!(

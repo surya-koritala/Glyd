@@ -818,6 +818,10 @@ pub struct RefLayer {
     /// Where the block ends a pass of a looped run that is not the last, and the loop norms the residual between passes (`kinds::Between::FinalNorm`):
     /// the model's final norm and its weight, which `post` takes the residual through in place once the block's rule has run. None elsewhere.
     pub after: Option<(crate::runtime::kinds::Norm, Vec<f32>)>,
+    /// Where the block starts a pass of a looped run whose every pass starts from the final norm of the residual plus that of the run's entry
+    /// (`kinds::Between::FinalNormPlusEntry`): the model's final norm, its weight (empty where it has none) and whether this is the first pass, which
+    /// takes the entry, the final norm of the residual it is handed (`enter`). None elsewhere.
+    pub enters: Option<(crate::runtime::kinds::Norm, Vec<f32>, bool)>,
 }
 
 impl RefLayer {
@@ -845,12 +849,38 @@ impl RefLayer {
             v0: Default::default(),
             pass: 0,
             after: None,
+            enters: None,
         }
+    }
+
+    /// The start of a pass of a looped run that starts every pass from its entry (`enters`), on one token's residual `xt`, before the block's own work:
+    /// the first pass takes the token's `entry` (the final norm of the residual it is handed); every pass's residual is then the final norm of itself plus
+    /// the entry, in fp32. Nothing where the block starts no such pass.
+    pub fn enter(&self, xt: &mut [f32], entry: &mut Option<Vec<f32>>) -> Result<()> {
+        let Some((nm, w, first)) = &self.enters else { return Ok(()) };
+        if xt.len() != self.hidden {
+            return err(format!("a looped run's entry on a residual of {} values, where one stream is {}", xt.len(), self.hidden));
+        }
+        let n = norm::norm(nm, xt, (!w.is_empty()).then_some(&w[..]), None);
+        if *first {
+            *entry = Some(n.clone());
+        }
+        let e = entry.as_ref().ok_or_else(|| Error("a later pass of a looped run that starts from its entry, before its first pass took one".into()))?;
+        xt.iter_mut().zip(n.iter().zip(e)).for_each(|(x, (n, e))| *x = n + e);
+        Ok(())
     }
 
     /// The layer of pass `pass` of this one's block in a looped run: the block, its weights shared with this one, and nothing of a sequence.
     pub fn again(&self, pass: usize) -> RefLayer {
         RefLayer { pass, ..RefLayer::new(self.block.clone(), self.hidden, self.p.clone()) }
+    }
+
+    /// The earlier block whose normed input this one reads in the place of a norm of its own (`Moe::input_of`), where it does.
+    pub fn input_of(&self) -> Option<usize> {
+        match &self.block.body {
+            Body::Ffn(Ffn::Moe(m)) => m.input_of,
+            _ => None,
+        }
     }
 
     /// Whether the block is an attention with a value residual (`Attn::v_res`), whose body reads a token's value source (`v0`).
@@ -1023,7 +1053,7 @@ impl RefLayer {
             if xt.len() != self.hidden {
                 return err(format!("a looped run's norm between passes on a residual of {} values, where one stream is {}", xt.len(), self.hidden));
             }
-            let normed = norm::norm(nm, xt, Some(w), None);
+            let normed = norm::norm(nm, xt, (!w.is_empty()).then_some(&w[..]), None);
             xt.copy_from_slice(&normed);
         }
         Ok(())
@@ -1080,6 +1110,23 @@ impl RefLayer {
                 }
             }
             Residual::DepthMix(_) => return err("a depth-mix block runs in the model's executor (its sources span blocks)"),
+            // (the normalized residual: the residual's norm by the block's own `norm_in`, moved toward the output at the rate a channel, in fp32)
+            Residual::Lerp { scale } => {
+                let n = norm::norm(&self.block.norm_in, xt, self.p.opt("norm_in"), None);
+                let rate = self.p.vec("rate")?;
+                if rate.len() != d || xt.len() != d || o.len() != d {
+                    return err(format!(
+                        "the normalized residual: a rate of {} values, a residual of {} and an output of {}, where each is {d}",
+                        rate.len(),
+                        xt.len(),
+                        o.len()
+                    ));
+                }
+                for (i, x) in xt.iter_mut().enumerate() {
+                    let a = (rate[i] * scale).abs();
+                    *x = n[i] + a * (o[i] - n[i]);
+                }
+            }
         }
         Ok(())
     }
@@ -1092,6 +1139,10 @@ impl RefLayer {
 
     /// `forward`, with the block whose keys and values the attention shares (`body_with`).
     pub fn forward_with(&mut self, store: Option<&RefLayer>, positions: &[u32], seqs: &[u32], tokens: &[u32], x: &mut [f32]) -> Result<()> {
+        // (a block that reads an earlier block's normed input runs in the model, which holds that input)
+        if let Some(j) = self.input_of() {
+            return err(format!("a block that reads block {j}'s normed input runs in the model's executor (`RefModel::forward_seen`), which holds it"));
+        }
         // (a parallel block alone would leave the next block the residual after its add: the model's executor hands that block its normed input)
         if self.block.residual == Residual::Parallel {
             return err("a parallel block runs in the model's executor (`RefModel::forward_seen`), which hands the next block its normed input");
@@ -1319,7 +1370,7 @@ mod tests {
         assert_close(&gi, &input, 1e-6, "the block's input");
         assert_close(&gw, &inj, 1e-6, "the streams' weights");
         // the block: the MLP on the mix (no second norm), its output into each stream by its weight
-        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
         let block =
             Block { norm_in: nm, body: Body::Ffn(Ffn::Mlp(mlp)), norm_out: None, residual: Residual::GatedStreams(GatedStreamsP { streams: n, lowrank: r }) };
         let mut layer = RefLayer::new(block, d, p.clone());
@@ -1362,7 +1413,7 @@ mod tests {
         use crate::runtime::kinds::Mlp;
         use crate::runtime::reference::testing::fill;
         let d = 8;
-        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
         let block = |residual| Block { norm_in: Norm::rms(1e-6), body: Body::Ffn(Ffn::Mlp(mlp)), norm_out: None, residual };
         let (keep, add) = ((2.0f32 / 3.0).sqrt(), (1.0f32 / 3.0).sqrt());
         let l = RefLayer::new(block(Residual::Mixed { keep, add }), d, Params::new());
@@ -1385,7 +1436,7 @@ mod tests {
         use crate::runtime::reference::testing::fill;
         let (d, rank) = (8, 2);
         let g = Norm { kind: NormKind::GatedRms, ..Norm::rms(1e-6) };
-        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+        let mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
         let mut p = Params::new();
         for (role, shape) in [("norm_in", vec![d]), ("norm_out", vec![d]), ("gate", vec![4, d]), ("up", vec![4, d]), ("down", vec![d, 4])] {
             let n = shape.iter().product();

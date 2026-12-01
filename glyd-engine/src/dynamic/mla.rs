@@ -1696,6 +1696,7 @@ mod tests {
             kv_from: None,
             rope_learned: false,
             q_raw: false,
+            lora_scales: None,
         }
     }
 

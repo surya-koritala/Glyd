@@ -773,7 +773,7 @@ mod tests {
     #[test]
     fn the_kind_the_codes_block_takes() {
         use crate::runtime::kinds::{Latent, Mlp, Moe, Router, RouterScore};
-        let mlp = Mlp { act: kinds::Act::Silu, gated: true, bias: false, clamp: None };
+        let mlp = Mlp { act: kinds::Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
         let router = Router {
             score: RouterScore::Softmax,
             logit_scale: 1.0,
@@ -788,7 +788,18 @@ mod tests {
             bias_on_logits: false,
             groups_zero: false,
         };
-        let m = Moe { router, experts: 512, expert: mlp, shared: Some(mlp), shared_gate: true, latent: None, shared_average: false, experts_from: None };
+        let m = Moe {
+            router,
+            experts: 512,
+            expert: mlp,
+            shared: Some(mlp),
+            shared_gate: true,
+            latent: None,
+            shared_average: false,
+            experts_from: None,
+            zero_experts: 0,
+            input_of: None,
+        };
         let c = cfg_of(&m, 2560, 640).unwrap();
         assert_eq!((c.experts, c.hidden, c.inter, c.router.top_k, c.act), (512, 2560, 640, 10, Act::SwiGlu { limit: None }));
         let refused = |edit: &dyn Fn(&mut Moe), (h, i): (usize, usize), word: &str| {

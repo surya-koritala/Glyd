@@ -6995,6 +6995,51 @@ mod tests {
         }
     }
 
+    /// Nemotron-Labs Dory as released, by its recorded header: a family of the described layers on the normalized layers' lowering (`dynamic::ngpt`),
+    /// its 36 layers' middle 20 run twice over the same weights, each pass from the entry's norm; bf16 as released (7.95 GB of tensors). Sized from its
+    /// description, the weights counted once, 7.95 GB in bf16 (the release's 2.25 MB more: the rates and scales a channel, which the loader makes fp32
+    /// factors of, kept as fp32): penguin 5.4 GB, kestrel 3.2, linnet 2.8, wren 2.3. On the dense engine it is 56 layers that run, a ring each: the 14
+    /// over the whole context hold a token's keys and values (4 key heads of 256, bf16) at 57,344 bytes a token, the 42 windowed ones 1,024 positions
+    /// each and a chunk. `fit` plans penguin over 32,768 tokens (2.4 GB of keys and values) on an A100 of 80 GB, an H100, an RTX 4090, an RTX 4080
+    /// SUPER and an L4, and kestrel over as many on a laptop's RTX 4060.
+    #[test]
+    fn dory_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let sizes: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv =
+                    sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16), (Kind::Qwen3, "described layers", 0, None, 7_952_711_680), "{l:?}");
+                // (the layers that run, and the rings: a pass's each)
+                let low = &lv.layers.as_ref().unwrap().low;
+                assert_eq!((low.layers.len(), low.rings.len(), low.mats.len(), lv.experts.is_none()), (56, 56, 36 * 5 + 2, true), "{l:?}");
+                assert!(lv.per[0] == 14 * 2 * 4 * 256 * 2 && lv.rings[0] == 531_234_816, "{l:?}: {:?} {:?}", lv.per, lv.rings);
+                lv.weights
+            })
+            .collect();
+        assert_eq!((released, sizes), (7_950_458_880, vec![5_369_544_704, 3_248_367_098, 2_751_604_218, 2_254_841_338]));
+        let dir = model_dir("described", name, &text);
+        for (machine, level) in
+            [("a100-80g", "penguin"), ("h100", "penguin"), ("rtx4090", "penguin"), ("rtx4080s", "penguin"), ("l4", "penguin"), ("rtx4060-laptop", "kestrel")]
+        {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
+            assert_eq!(
+                p.map(|p| (p.level, p.kind, p.family, p.users, p.context, p.bf16, p.kv, p.spread.is_none(), p.experts.is_none())),
+                Some((level, Kind::Qwen3, "described layers", 1, 32_768, 7_952_711_680, 2_410_283_008, true, true)),
+                "{machine}: {p:?}"
+            );
+            // (a token's keys and values over the whole context, the passes counted, and the windowed rings' fixed bytes: the plan's over its context)
+            assert_eq!(2_410_283_008u64, 32_768 * 57_344 + 531_234_816, "{machine}");
+        }
+    }
+
     /// Beam as released (#553, #554, #555), by its recorded header: a family of the described layers, bf16 but its routers, 1,002.7 GB of files. Sized from
     /// its description as the bf16 model it is, 1,002.5 GB: penguin 677.8 GB, kestrel 411.2, linnet 348.7, wren 286.3; its 52 layers on the dense engine,
     /// 49 of them 256 experts of which a token takes 8, a ring a layer (its 9 layers over the whole context a token's 36,864 bytes, its 43 windowed ones a

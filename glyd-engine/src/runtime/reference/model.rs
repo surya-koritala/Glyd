@@ -83,13 +83,21 @@ pub fn described_source<'a>(ck: &'a glyd_gpu::safetensors::Checkpoint, d: &Descr
 
 /// One logit from the head's product `z`: times the head's scale, through its soft-cap, rounded where the head rounds (`Head::rounding`).
 pub fn logit(h: &Head, z: f32) -> f32 {
+    logit_scaled(h, z, None)
+}
+
+/// `logit`, the product (rounded where the head rounds it) times `chan` where given: a vocabulary entry's own factor (`Head::vocab_scale`), in fp32,
+/// before the head's scale and its soft-cap.
+pub fn logit_scaled(h: &Head, z: f32, chan: Option<f32>) -> f32 {
     let (product, ops) = match h.rounding {
         Rounding::F32 => (false, false),
         Rounding::Once => (true, false),
         Rounding::Twice => (true, true),
     };
     let r = |v: f32, at: bool| if at { super::bf16(v) } else { v };
-    let z = r(r(z, product) * h.scale, ops);
+    let z = r(z, product);
+    let z = chan.map_or(z, |c| r(z * c, ops));
+    let z = r(z * h.scale, ops);
     h.softcap.map_or(z, |c| r(c * r(r(z / c, ops).ltanh(), ops), ops))
 }
 
@@ -114,6 +122,8 @@ pub fn correct(h: &Head, ranges: &[f32], ts: &[f32], x: f32) -> f32 {
 pub struct Logits {
     pub head: Head,
     pub fix: Option<(Vec<f32>, Vec<f32>)>,
+    /// Each vocabulary entry's factor where the head scales the logits so (`Head::vocab_scale`): the model's role `logit_scale` times the factor, fp32.
+    pub chan: Option<Vec<f32>>,
 }
 
 impl Logits {
@@ -128,12 +138,24 @@ impl Logits {
         } else {
             None
         };
-        Ok(Logits { head: *h, fix })
+        let chan = match h.vocab_scale {
+            Some(f) => Some(p.vec("logit_scale")?.iter().map(|&v| v * f).collect()),
+            None => None,
+        };
+        Ok(Logits { head: *h, fix, chan })
     }
 
     /// One logit from the head's product `z`.
     pub fn one(&self, z: f32) -> f32 {
         let x = logit(&self.head, z);
+        self.fix.as_ref().map_or(x, |(r, t)| correct(&self.head, r, t, x))
+    }
+
+    /// The logit of vocabulary entry `v` from the head's product `z`: `one`, with the entry's own factor where the head scales the logits a vocabulary
+    /// entry (`chan`).
+    pub fn one_at(&self, v: usize, z: f32) -> f32 {
+        let Some(c) = &self.chan else { return self.one(z) };
+        let x = logit_scaled(&self.head, z, Some(c.get(v).copied().unwrap_or(f32::NAN)));
         self.fix.as_ref().map_or(x, |(r, t)| correct(&self.head, r, t, x))
     }
 }
@@ -222,7 +244,8 @@ impl RefModel {
             let (shape, v) = load(src, role, s)?;
             p.put(role, &shape, v);
         }
-        let final_norm = get(src, &d.final_norm)?.1;
+        // (a final norm with no weight names no tensor, Dory's: it holds none)
+        let final_norm = if d.final_norm.is_empty() { Vec::new() } else { get(src, &d.final_norm)?.1 };
         let layers = match &d.looped {
             Some(lp) => Self::passes(lp, layers, &desc, &final_norm)?,
             None => layers,
@@ -267,6 +290,10 @@ impl RefModel {
             };
             if lp.between == Between::FinalNorm && b + 1 == lp.blocks.1 && pass < last {
                 l.after = Some((desc.final_norm, final_norm.to_vec()));
+            }
+            // (every pass, the first too, starts from the final norm of the residual plus the entry's: the run's first block, `RefLayer::enter`)
+            if lp.between == Between::FinalNormPlusEntry && b == lp.blocks.0 {
+                l.enters = Some((desc.final_norm, final_norm.to_vec(), pass == 0));
             }
             out.push(l);
         }
@@ -375,8 +402,27 @@ impl RefModel {
         let mut lag: Vec<Vec<f32>> = vec![(0..n).map(|j| (j == 0) as u32 as f32).collect(); tokens.len()];
         // (a parallel block's normed input, each token's, which the next block reads: `Residual::Parallel`)
         let mut parallel: Option<Vec<Vec<f32>>> = None;
+        // (each token's entry of a looped run that starts every pass from it: the first pass's start takes it, `RefLayer::enter`)
+        let mut entries: Vec<Option<Vec<f32>>> = vec![None; tokens.len()];
+        // (the normed inputs of the blocks a later block reads, `Moe::input_of`: each token's, held when the block runs)
+        let sources: std::collections::BTreeSet<usize> = self.layers.iter().filter_map(RefLayer::input_of).collect();
+        let mut held: std::collections::BTreeMap<usize, Vec<Vec<f32>>> = std::collections::BTreeMap::new();
         for b in 0..self.layers.len() {
             seen(&mut x);
+            if self.layers[b].enters.is_some() {
+                if n != 1 {
+                    return err(format!("block {b}: a looped run's entry on {n} residual streams, where it is the one stream's"));
+                }
+                for (t, xt) in x.chunks_mut(d).enumerate() {
+                    self.layers[b].enter(xt, &mut entries[t])?;
+                }
+            }
+            if sources.contains(&b) {
+                if n != 1 {
+                    return err(format!("block {b}: a block whose normed input a later one reads, on {n} residual streams"));
+                }
+                held.insert(b, x.chunks(d).map(|xt| self.layers[b].norm_in(xt)).collect());
+            }
             if let Some(SeqState::Mla(c)) = self.layers[b].seqs.get_mut(&0) {
                 c.made.clear();
             }
@@ -419,6 +465,19 @@ impl RefModel {
                 if held.is_none() {
                     parallel = Some(normed);
                 } else if let Some(r) = self.record.as_mut() {
+                    r.push(x.clone());
+                }
+                continue;
+            }
+            // (a block that reads an earlier block's normed input (LongCat-Flash's shortcut experts): that block's, as it held it, its output added by its own
+            // rule)
+            if let Some(j) = l.input_of() {
+                let h = held.get(&j).filter(|_| j < b).ok_or_else(|| Error(format!("block {b} reads the normed input of block {j}, not an earlier one")))?;
+                for (t, xt) in x.chunks_mut(d).enumerate() {
+                    let o = l.output_with(store, seqs[t], pos[t], tokens[t], &h[t])?;
+                    l.post(xt, &o, None)?;
+                }
+                if let Some(r) = self.record.as_mut() {
                     r.push(x.clone());
                 }
                 continue;
@@ -474,7 +533,7 @@ impl RefModel {
     /// four-part correction where it has one (`Logits`).
     pub fn logits_of(&self, y: &[f32]) -> Result<Vec<f32>> {
         let l = Logits::of(&self.desc.head, &self.p)?;
-        Ok(super::matvec_w(self.head_w(), self.desc.hidden, y).into_iter().map(|z| l.one(z)).collect())
+        Ok(super::matvec_w(self.head_w(), self.desc.hidden, y).into_iter().enumerate().map(|(v, z)| l.one_at(v, z)).collect())
     }
 
     /// The token's per-layer inputs (`kinds::PerLayerIn`), every layer's in order (none where the model has none): its row of `ple_embed` times sqrt(dim),
@@ -635,7 +694,12 @@ impl RefModel {
                 return Ok(super::gated_mix(n, &self.desc.final_norm, &self.final_norm, down, up, None, xt)?.0);
             }
         };
-        Ok(norm(&self.desc.final_norm, &r, Some(&self.final_norm), None))
+        Ok(norm(&self.desc.final_norm, &r, self.final_w(), None))
+    }
+
+    /// The final norm's weight where it has one (a weightless norm's tensor is none: Dory's).
+    fn final_w(&self) -> Option<&[f32]> {
+        (!self.final_norm.is_empty()).then_some(&self.final_norm[..])
     }
 }
 
@@ -653,7 +717,7 @@ mod tests {
     }
 
     fn mlp() -> Mlp {
-        Mlp { act: Act::Silu, gated: true, bias: false, clamp: None }
+        Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None }
     }
 
     /// A block of a gated MLP over `N` streams, its weights by `k`.
@@ -676,7 +740,7 @@ mod tests {
             embed: Embed { scale: 1.0, norm: None, streams: N, per_layer: None, table: TableAt::Gpu },
             blocks: layers.iter().map(|l| l.block.clone()).collect(),
             final_norm: Norm::rms(1e-6),
-            head: Head { tied: false, softcap: None, scale: 1.0, collapse, rounding: Rounding::F32, correction: false },
+            head: Head { tied: false, softcap: None, scale: 1.0, collapse, rounding: Rounding::F32, correction: false, vocab_scale: None },
             mtp: Vec::new(),
             vision: None,
             rope: None,
@@ -780,6 +844,9 @@ mod tests {
             v_scale: 1.0,
             q_pos_scale: None,
             v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
         };
         let mut layers = Vec::new();
         for k in 0..2 {
@@ -810,7 +877,7 @@ mod tests {
             embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
             blocks: layers.iter().map(|l| l.block.clone()).collect(),
             final_norm: Norm::rms(1e-6),
-            head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+            head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
             mtp: Vec::new(),
             vision: None,
             rope: None,
@@ -824,6 +891,106 @@ mod tests {
             p: Params::new(),
             record: None,
         }
+    }
+
+    /// LongCat-Flash's shortcut experts (`Moe::input_of`) with experts that are the identity (`Moe::zero_experts`): a model of the parallel model's two
+    /// layers (plain blocks) and a block of experts after them that reads the normed input of the first layer's MLP and adds its output last. By hand,
+    /// token by token: the experts' router scores two routed experts and two identity ones by one softmax, chooses the best three of the scores plus the
+    /// choice bias (which keeps an identity expert among them on every token), weighs each by its score times 2 with no renormalisation, and an identity
+    /// expert adds its weight times that input; the logits over three tokens are the model's to the bit. The block run alone is refused (its input is
+    /// another block's), and so is one that reads a later block's.
+    #[test]
+    fn shortcut_experts_read_an_earlier_input_and_identity_experts_add_it() {
+        use crate::runtime::kinds::{Moe, Router, RouterScore};
+        let (ne, nz, inter) = (2, 2, 6);
+        let moe = Moe {
+            router: Router {
+                score: RouterScore::Softmax,
+                logit_scale: 1.0,
+                bias: true,
+                groups: None,
+                top_k: 3,
+                renorm: false,
+                scale: 2.0,
+                hash: false,
+                routers: 1,
+                expert_scale: false,
+                bias_on_logits: false,
+                groups_zero: false,
+            },
+            experts: ne,
+            expert: mlp(),
+            shared: None,
+            shared_gate: false,
+            latent: None,
+            shared_average: false,
+            experts_from: None,
+            zero_experts: nz,
+            input_of: Some(1),
+        };
+        let mut p = Params::new();
+        p.put("router", &[ne + nz, D], fill("sc.router", (ne + nz) * D, -1.0, 1.0));
+        // (expert 3, an identity one, always among the chosen)
+        p.put("choice_bias", &[ne + nz], vec![0.0, 0.0, 0.0, 1.0]);
+        p.put("experts_gate_up", &[ne, 2 * inter, D], fill("sc.gu", ne * 2 * inter * D, -0.5, 0.5));
+        p.put("experts_down", &[ne, D, inter], fill("sc.down", ne * D * inter, -0.5, 0.5));
+        let block = Block { norm_in: Norm::identity(), body: Body::Ffn(Ffn::Moe(moe.clone())), norm_out: None, residual: Residual::Add };
+        let mut m = parallel_model(false);
+        m.layers.push(RefLayer::new(block.clone(), D, p.clone()));
+        m.desc.blocks.push(block.clone());
+        let tokens = [3u32, 9, 4];
+        let got = m.forward(&tokens, 0).unwrap();
+        let hand = parallel_model(false);
+        let mut caches = [super::super::attention::KvCache::default(), super::super::attention::KvCache::default()];
+        let rms = Norm::rms(1e-6);
+        let mut zero_taken = 0;
+        for (t, &id) in tokens.iter().enumerate() {
+            let mut x = hand.embed_row(id as usize);
+            let mut shortcut = Vec::new();
+            for l in 0..2 {
+                let (ab, fb) = (&hand.layers[2 * l], &hand.layers[2 * l + 1]);
+                let Body::Mixer(Mixer::Attention(a)) = &ab.block.body else { unreachable!() };
+                let h = norm(&rms, &x, ab.p.opt("norm_in"), None);
+                let o = super::super::attention::step_valued(a, &ab.p, &mut caches[l], None, &h, None, t as u32).unwrap();
+                x.iter_mut().zip(&o).for_each(|(x, o)| *x += o);
+                let h = norm(&rms, &x, fb.p.opt("norm_in"), None);
+                if l == 0 {
+                    shortcut = h.clone();
+                }
+                let f = ffn::mlp(&mlp(), &fb.p, "", &h).unwrap();
+                x.iter_mut().zip(&f).for_each(|(x, f)| *x += f);
+            }
+            // (the experts on the first MLP's input: the softmax over all four, the choice by score plus bias, the weights unnormalized times 2)
+            let logits = p.prod("router", &shortcut).unwrap();
+            let mut sc = logits.clone();
+            super::super::softmax(&mut sc);
+            let bias = p.vec("choice_bias").unwrap();
+            let mut ids: Vec<usize> = (0..ne + nz).collect();
+            ids.sort_by(|&a, &b| (sc[b] + bias[b]).total_cmp(&(sc[a] + bias[a])).then(a.cmp(&b)));
+            ids.truncate(3);
+            let mut y = vec![0f64; D];
+            for &e in &ids {
+                let w = (sc[e] * 2.0) as f64;
+                let out: Vec<f32> = if e >= ne {
+                    zero_taken += 1;
+                    shortcut.clone()
+                } else {
+                    let first = matvec_w(p.w("experts_gate_up").unwrap().part(e * 2 * inter * D, 2 * inter * D), D, &shortcut);
+                    let hh: Vec<f32> = (0..inter).map(|j| super::super::gated(Act::Silu, first[j], first[inter + j])).collect();
+                    matvec_w(p.w("experts_down").unwrap().part(e * D * inter, D * inter), inter, &hh)
+                };
+                y.iter_mut().zip(&out).for_each(|(a, &v)| *a += w * v as f64);
+            }
+            x.iter_mut().zip(&y).for_each(|(x, &v)| *x += v as f32);
+            assert_eq!(got[t], matvec_w(hand.head_w(), D, &norm(&rms, &x, Some(&hand.final_norm), None)), "token {t}");
+        }
+        assert!(zero_taken >= tokens.len(), "an identity expert on every token");
+        // (alone, or reading a later block, refused)
+        assert!(RefLayer::new(block.clone(), D, p.clone()).forward(&[0], &[0], &[3], &mut vec![0.5; D]).unwrap_err().msg.contains("normed input"));
+        let mut later = parallel_model(false);
+        let late = Block { body: Body::Ffn(Ffn::Moe(Moe { input_of: Some(7), ..moe })), ..block };
+        later.layers.insert(0, RefLayer::new(late, D, p));
+        assert!(later.forward(&tokens, 0).unwrap_err().msg.contains("not an earlier one"));
     }
 
     /// A parallel block (`Residual::Parallel`, Cohere's): the attention and the MLP both read the attention's norm of the residual as it was before either,
@@ -912,8 +1079,9 @@ mod tests {
     /// layer, against the model's logits over four tokens, to the bit: the whole stack of two layers three times with the norm between passes (Nanbeige's
     /// rule), the same with nothing between, and the second layer alone twice (a section). A sequence fed a token at a time gives the same logits as
     /// the whole prompt (each pass reads its own cache of the positions before). The looped model's logits are not the model's with no loop, nor the
-    /// other rule's. Its weights are held once (`bytes`). A loop that is not the model's, one of a single pass, a form not run yet and a run with a
-    /// block that names another by its place are refused in words.
+    /// other rule's. Its weights are held once (`bytes`). Every pass starting from the final norm of the residual plus that of the run's entry (Dory's
+    /// rule) is the same by hand, the second layer alone run three times so. A loop that is not the model's, one of a single pass, a form not run yet
+    /// and a run with a block that names another by its place are refused in words.
     #[test]
     fn a_looped_run_runs_its_blocks_again_with_a_cache_a_pass() {
         use super::super::attention::{step_valued, KvCache};
@@ -931,6 +1099,7 @@ mod tests {
             Looped::whole(4, 3, Between::FinalNorm),
             Looped::whole(4, 3, Between::AsIs),
             Looped { blocks: (2, 4), passes: 2, between: Between::FinalNorm, cache: PassCache::Own },
+            Looped { blocks: (2, 4), passes: 3, between: Between::FinalNormPlusEntry, cache: PassCache::Own },
         ] {
             let mut m = looped(lp).unwrap_or_else(|e| panic!("{lp:?}: {}", e.msg));
             assert_eq!(m.layers.len(), lp.run(4), "{lp:?}");
@@ -952,7 +1121,11 @@ mod tests {
                     x.iter_mut().zip(&f).for_each(|(x, f)| *x += f);
                 };
                 (0..first).for_each(|l| layer(&mut x, l, 0));
+                let entry = norm(&rms, &x, Some(&hand.final_norm), None);
                 for pass in 0..lp.passes {
+                    if lp.between == Between::FinalNormPlusEntry {
+                        x = norm(&rms, &x, Some(&hand.final_norm), None).iter().zip(&entry).map(|(a, b)| a + b).collect();
+                    }
                     (first..last).for_each(|l| layer(&mut x, l, pass));
                     if lp.between == Between::FinalNorm && pass + 1 < lp.passes {
                         x = norm(&rms, &x, Some(&hand.final_norm), None);
@@ -976,7 +1149,6 @@ mod tests {
         };
         refused(Looped { blocks: (2, 6), ..Looped::whole(4, 2, Between::AsIs) }, "blocks 2..6 of a model of 4");
         refused(Looped::whole(4, 1, Between::AsIs), "two or more");
-        refused(Looped::whole(4, 2, Between::FinalNormPlusEntry), Looped::PLUS_ENTRY_NOT_RUN);
         refused(Looped { cache: PassCache::Last, ..Looped::whole(4, 2, Between::FinalNorm) }, Looped::LAST_CACHE_NOT_RUN);
         let mut shares = parallel_model(false);
         if let Body::Mixer(Mixer::Attention(a)) = &mut shares.layers[2].block.body {
@@ -1171,7 +1343,7 @@ mod tests {
     #[test]
     fn the_logits_correction_is_the_formula_and_rounds_every_operation_where_the_head_does() {
         use crate::runtime::reference::bf16;
-        let h = |rounding| Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::Mean, rounding, correction: true };
+        let h = |rounding| Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::Mean, rounding, correction: true, vocab_scale: None };
         let (r, t) = ([-3.0f32, 5.0, -8.0, 10.0], [0.25f32, -0.125, 0.0625, -0.03125]);
         let f = h(Rounding::F32);
         assert_eq!(correct(&f, &r, &t, 1.0), 1.0);
@@ -1230,7 +1402,7 @@ mod tests {
     #[test]
     fn the_head_rounds_where_it_says() {
         use crate::runtime::reference::bf16;
-        let h = |rounding, scale| Head { tied: true, softcap: Some(30.0), scale, collapse: Collapse::None, rounding, correction: false };
+        let h = |rounding, scale| Head { tied: true, softcap: Some(30.0), scale, collapse: Collapse::None, rounding, correction: false, vocab_scale: None };
         let z = 23.456_79f32;
         assert_eq!(logit(&h(Rounding::F32, 1.0), z), 30.0 * (z / 30.0).ltanh());
         assert_eq!(logit(&h(Rounding::Once, 1.0), z), 30.0 * (bf16(z) / 30.0).ltanh());

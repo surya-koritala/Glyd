@@ -462,6 +462,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
         context: Vec::new(),
         stored: Default::default(),
         correction,
+        logit_chan: None,
     })
 }
 
