@@ -12,7 +12,7 @@ use std::ops::Range;
 /// output in place) and not a body's.
 pub(crate) fn residual_op(op: &Op) -> bool {
     match *op {
-        Op::AddNorm { .. } | Op::NormAdd { .. } | Op::EmbedNorm { .. } | Op::GatedResidual { .. } | Op::Nop => true,
+        Op::AddNorm { .. } | Op::NormAdd { .. } | Op::EmbedNorm { .. } | Op::EmbedKeep { .. } | Op::GatedResidual { .. } | Op::Nop => true,
         Op::RmsNorm { x, y, .. } | Op::LayerNorm { x, y, .. } => x == Slot::X || x == y,
         // (a gated norm's gate of the block's normed input, in place)
         Op::NormGate { .. } => true,

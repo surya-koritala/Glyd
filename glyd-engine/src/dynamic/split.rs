@@ -1105,6 +1105,12 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }) {
         return Some(Indexer::GROUPED_NOT_RUN);
     }
+    // (a value residual is the dense lowering's alone, `lower::dense`)
+    if mixer(&|m| matches!(m, Mixer::Attention(a) if a.v_res)) {
+        if let Some(p) = open(crate::runtime::kinds::Attn::V_RES_NOT_RUN) {
+            return Some(p);
+        }
+    }
     // (a block's norm times a low-rank gate of its normed value, A.X-K2's: the lowering of the latent attention on plain residuals runs it before a
     // block (`PLAIN_RUNS`, `Op::NormGate`); after a block, no lowering does)
     let gated = |n: &crate::runtime::kinds::Norm| n.kind == crate::runtime::kinds::NormKind::GatedRms;

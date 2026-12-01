@@ -502,6 +502,33 @@ pub enum Op {
         g: Slot,
         width: usize,
     },
+    /// `EmbedNorm` for a model with a value residual (`kinds::Attn::v_res`): x = bf16(x scale) where the embedding has a scale, h = bf16(rmsnorm(x) norm),
+    /// and the rows of x, the embedding as the first norm reads it, kept in Blk: the value source every layer's blend reads (`Op::Blend`), which a cut
+    /// between two layers hands on with the residual (`handed_over`).
+    EmbedKeep {
+        scale: f32,
+        norm: usize,
+    },
+    /// `width` values a row copied from `x`'s rows (`from` values apart) into `y`'s (`to` apart) from column `at` on (kernels/engine.cu `parts_rows`): a
+    /// product's rows laid beside another's where an operation reads both as one row (a value residual's attention: its queries, keys and gate from one
+    /// product, its values from another).
+    Rows {
+        x: Slot,
+        from: usize,
+        y: Slot,
+        to: usize,
+        at: usize,
+        width: usize,
+    },
+    /// x = bf16(alpha x + beta y) on the first `width` channels of a row of each, the factors the small tensor `factors` (fp32 [2 width]: alpha's, then
+    /// beta's), the products and their sum fp32, one rounding (kernels/residual.cu `res_gate`, the gated residual's): a value residual's blend of the
+    /// block's normed input, in place, with the value source (`SmallForm::Blend`: s and 1 - s of the layer's number).
+    Blend {
+        x: Slot,
+        y: Slot,
+        factors: usize,
+        width: usize,
+    },
     /// The gate of a gated RMS norm (`kinds::NormKind::GatedRms`, A.X-K2's), after the norm's own operation, on `x`'s rows of the model's width in place:
     /// x = bf16(x sigmoid(u)), u = bf16(`up` bf16(silu(bf16(`down` x)))), the small tensors `down` (bf16 [rank, hidden]) and `up` (bf16 [hidden, rank]),
     /// the sigmoid fp32 (kernels/mla.cu `small_linear`, `silu_rows`, `mla_gate_in`); the low rank in Mid and the gate's values in Hq.
@@ -892,6 +919,9 @@ pub enum SmallForm {
     /// A matrix of this many rows that the checkpoint stores transposed, [cols, rows] (bf16 or fp32), turned as it is read: fp32 [rows, cols], each value
     /// its own (`describe::Source::Transposed`: ERNIE's mixing projections).
     Turned(usize),
+    /// A value residual's two factors of its layer's number v (a tensor of one value, bf16 or fp32 as stored: `kinds::Attn::v_res`), fp32 [2 n]: s =
+    /// bf16(sigmoid(v)) n times, the block's input's, then 1 - s n times, the value source's (`Op::Blend`).
+    Blend(usize),
 }
 
 /// What the head does to the logits after the LM head's product.
@@ -1334,7 +1364,7 @@ fn learned_freqs(ck: &Checkpoint, name: &str, inv: &[f32]) -> Result<Vec<f32>> {
 
 /// Whether form `f` makes fp32 values (a residual gate's factors, a matrix turned), not bf16.
 fn form_f32(f: SmallForm) -> bool {
-    matches!(f, SmallForm::GateAlpha(_) | SmallForm::GateBeta(_) | SmallForm::Const(..) | SmallForm::Turned(_))
+    matches!(f, SmallForm::GateAlpha(_) | SmallForm::GateBeta(_) | SmallForm::Const(..) | SmallForm::Turned(_) | SmallForm::Blend(_))
 }
 
 /// Small tensor `name` made in form `f` from its checkpoint's values (bf16; a residual gate's parameter bf16 or fp32): its bytes, bf16 words or, where the
@@ -1381,6 +1411,13 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
         SmallForm::Joined => return err(format!("{name}: several tensors as one are read as saved, not made from their values")),
         SmallForm::TokenMap(_) | SmallForm::NgramHash(..) => unreachable!("made above"),
         SmallForm::Turned(rows) => turned(&vals()?, rows).ok_or_else(|| Error(format!("{name}: stored transposed, and its values are not {rows} a row")))?,
+        SmallForm::Blend(n) => match vals()?[..] {
+            [v] => {
+                let s = crate::runtime::reference::bf16(crate::runtime::reference::sigmoid(v));
+                [vec![s; n], vec![1.0 - s; n]].concat()
+            }
+            ref v => return err(format!("{name}: {} values, where a value residual's number is one a layer", v.len())),
+        },
     };
     let bf16: Vec<u16> = if form_f32(f) { Vec::new() } else { v.iter().map(|&x| crate::weights::bf16_bits(x)).collect() };
     Ok(if form_f32(f) { crate::weights::as_bytes(&v) } else { crate::weights::as_bytes(&bf16) }.to_vec())
@@ -2056,15 +2093,20 @@ fn state_type(d: &ModelDesc) -> &'static str {
 /// that begins with the depth mix (`Op::DepthMix`) reads the residual X and the completed blocks Blk; one whose residual add waits for the next layer (the
 /// description's `final_norm` adds that slot on the last rows; each layer's first operation is `Op::NormAdd` of it) reads X and that slot; another hands X, H,
 /// D, O, S and lagged mHC's weights (Lag) where the model has them (what a layer may read first: its own first operation reads one of them; a lagged block
-/// collapses the streams by the weights of the block before it, on the stage before).
+/// collapses the streams by the weights of the block before it, on the stage before); and with them the value source (Blk) of a model with a value residual
+/// (`Op::EmbedKeep`), which every layer reads and none writes.
 fn handed_over(d: &ModelDesc) -> Vec<(Slot, usize)> {
-    let slots: Vec<Slot> = if d.layers.iter().flatten().any(|op| matches!(op, Op::DepthMix(_))) {
+    let mut slots: Vec<Slot> = if d.layers.iter().flatten().any(|op| matches!(op, Op::DepthMix(_))) {
         vec![Slot::X, Slot::Blk]
     } else if let Some((_, y, _)) = d.final_norm {
         vec![Slot::X, y]
     } else {
         vec![Slot::X, Slot::H, Slot::D, Slot::O, Slot::S, Slot::Lag]
     };
+    // (a value residual's source, which the first operation keeps in Blk and every layer's blend reads)
+    if matches!(d.first, Op::EmbedKeep { .. }) && !slots.contains(&Slot::Blk) {
+        slots.push(Slot::Blk);
+    }
     slots.into_iter().map(|s| (s, d.widths[s as usize])).filter(|&(_, w)| w > 0).collect()
 }
 
@@ -3663,6 +3705,25 @@ impl Dyn {
                 self.mark("MLP: xIELU")
             }
             Op::Nop => Ok(()),
+            Op::EmbedKeep { scale, norm } => {
+                let x = p.slot(Slot::X);
+                match scale == 1.0 {
+                    true => self.kern.rmsnorm(s, x, p.small[norm].ptr, p.slot(Slot::H), nu, hid, eps)?,
+                    false => launch!(self.kg.embed_norm, [nu, 1, 1], [nt, 1, 1], s; x, scale, p.small[norm].ptr, p.slot(Slot::H), hid, eps)?,
+                }
+                let k = hid as usize;
+                self.kern.parts_rows(s, x, k, p.slot(Slot::Blk), k, k, n)?;
+                self.mark("norms")
+            }
+            Op::Rows { x, from, y, to, at, width } => {
+                self.kern.parts_rows(s, p.slot(x), from, p.slot(y) + (at * 2) as u64, to, width, n)?;
+                self.mark("rows laid side by side")
+            }
+            Op::Blend { x, y, factors, width } => {
+                let f = p.small[factors].ptr;
+                self.kres.gate(s, p.slot(x), p.slot(y), f, f + (width * 4) as u64, nu, width as i32)?;
+                self.mark("value residual: blend")
+            }
             Op::GatedResidual { alpha, beta } => {
                 self.kres.gate(s, p.slot(Slot::X), p.slot(Slot::O), p.small[alpha].ptr, p.small[beta].ptr, nu, hid)?;
                 self.mark("residual gates")
@@ -5031,6 +5092,41 @@ mod tests {
         }
         assert_eq!(small_of(&ck, "g16", SmallForm::PlusOne).unwrap().len(), 8);
         assert!(small_of(&ck, "g32", SmallForm::PlusOne).unwrap_err().msg.contains("F32, where bf16 is read"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A value residual's two factors as the loader makes them of the layer's number (`SmallForm::Blend`): fp32, s = bf16(sigmoid(v)) the width's times
+    /// then 1 - s the width's times, which `Op::Blend` reads as the block's input's factor and the value source's; from a number stored bf16 or fp32; with
+    /// the two the blend is the CPU reference's rounded one (`reference::attention::value_input`) to within one bf16 place. A tensor of more values than
+    /// one is refused.
+    #[test]
+    fn a_value_residuals_factors_are_its_numbers_sigmoid_and_the_rest() {
+        use crate::runtime::reference::{attention::value_input, bf16, sigmoid};
+        let dir = std::env::temp_dir().join(format!("glyd-blend-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = 0.4375f32;
+        let (b16, b32) = (crate::weights::bf16_bits(v).to_le_bytes().to_vec(), v.to_le_bytes().to_vec());
+        let two: Vec<u8> = [b32.clone(), b32.clone()].concat();
+        crate::pack::write_safetensors(
+            &dir.join("model.safetensors"),
+            &[("format", "pt".to_string())],
+            &[("v16", "BF16", vec![1], &b16), ("v32", "F32", vec![1], &b32), ("two", "F32", vec![2], &two)],
+        )
+        .unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        let s = bf16(sigmoid(v));
+        let want: Vec<f32> = [vec![s; 3], vec![1.0 - s; 3]].concat();
+        for name in ["v16", "v32"] {
+            assert_eq!(small_of(&ck, name, SmallForm::Blend(3)).unwrap(), crate::weights::as_bytes(&want), "{name}");
+        }
+        assert!(form_f32(SmallForm::Blend(3)));
+        assert!(small_of(&ck, "two", SmallForm::Blend(3)).unwrap_err().msg.contains("one a layer"));
+        // (the operation's arithmetic, s h + (1 - s) x0 rounded once, beside the reference's x0 + s (h - x0) rounded once)
+        let (h, x0) = ([0.75f32, -1.5, 0.03125, 2.25], [4.0f32, 0.5, -3.0, -0.125]);
+        let got: Vec<f32> = h.iter().zip(&x0).map(|(&h, &x)| bf16(s * h + (1.0 - s) * x)).collect();
+        for (g, w) in got.iter().zip(value_input(&h, &x0, v, true)) {
+            assert!((g - w).abs() <= w.abs() * 2f32.powi(-7), "{g} {w}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

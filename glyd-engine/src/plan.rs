@@ -6828,6 +6828,49 @@ mod tests {
         }
     }
 
+    /// Ripple as released (#554), Ricursive's, by its recorded header: a family of the described layers, bf16 as released (129.6 GB of files). Sized from
+    /// its description as that bf16 model: penguin 87.5 GB, kestrel 52.9, linnet 44.8, wren 36.7 (its attention's gate matrix is packed with the queries
+    /// and keys it is one product with); its 80 layers on the dense engine, a ring a layer: its 16 layers over the whole context a token's 65,536 bytes
+    /// (8 key heads of 128, keys and values, bf16), its 64 windowed ones a sequence's 1,024 positions each. `fit` plans it where a level's weights have
+    /// room on one GPU: on an A100 of 80 GB and an H100 at kestrel over 32,768 tokens (penguin's weights are past their 79.0 GiB); an RTX 4090, an RTX
+    /// 4080 SUPER, an L4 and a laptop's RTX 4060 none, wren's weights past each.
+    #[test]
+    fn ripple_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "Ripple-65B-Preview";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let sizes: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv =
+                    sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16), (Kind::Qwen3, "described layers", 0, None, 129_565_378_880), "{l:?}");
+                assert_eq!((lv.layers.as_ref().unwrap().low.layers.len(), lv.experts.is_none()), (80, true), "{l:?}");
+                assert!(lv.per[0] == 16 * 2 * 8 * 128 * 2 && lv.rings[0] > 0, "{l:?}: {:?} {:?}", lv.per, lv.rings);
+                lv.weights
+            })
+            .collect();
+        assert_eq!((released, sizes), (129_565_378_720, vec![87_457_712_448, 52_880_840_076, 44_783_211_916, 36_685_583_756]));
+        let dir = model_dir("described", name, &text);
+        for (machine, want) in
+            [("a100-80g", Some("kestrel")), ("h100", Some("kestrel")), ("rtx4090", None), ("rtx4080s", None), ("l4", None), ("rtx4060-laptop", None)]
+        {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
+            assert_eq!(
+                p.map(|p| (p.level, p.kind, p.family, p.users, p.context, p.bf16, p.kv, p.spread.is_none(), p.experts.is_none())),
+                want.map(|w| (w, Kind::Qwen3, "described layers", 1, 32_768, 129_565_378_880, 2_956_984_320, true, true)),
+                "{machine}: {p:?}"
+            );
+            if want.is_none() {
+                assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+            }
+        }
+    }
+
     /// Apertus 1.5's 8B layout (#555), by the config its release publishes beside its processor (its weights are gated, so no header of them is recorded): a
     /// family of the described layers, sized from its description as the bf16 model it makes, 17.2 GB (its embedding of 266,752 rows, its head of the
     /// first 131,072): penguin 11.6 GB, kestrel 7.0, linnet 6.0, wren 4.9; its 32 layers on the dense engine, a token's keys and values 32 layers of 8

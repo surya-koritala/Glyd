@@ -494,6 +494,30 @@ pub mod part {
         ("norm_out", "post_feedforward_norm.weight"),
     ];
 
+    // ---- Ricursive: Llama-style parts each between two norms, the queries and keys normed a head, an output gate of its own product and a value
+    // residual's number a layer
+    /// Attention between its two norms; `g` where the config gates the output, `v_res` where it has a value residual.
+    pub const RICURSIVE_ATTN: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("o", "self_attn.o_proj.weight"),
+        ("q_norm", "self_attn.q_norm.weight"),
+        ("k_norm", "self_attn.k_norm.weight"),
+        ("g", "self_attn.g_proj.weight"),
+        ("v_res", "self_attn.value_res_lambda"),
+        ("norm_out", "post_attention_layernorm.weight"),
+    ];
+    /// The gated MLP between its two norms.
+    pub const RICURSIVE_MLP: Roles = &[
+        ("norm_in", "pre_feedforward_layernorm.weight"),
+        ("gate", "mlp.gate_proj.weight"),
+        ("up", "mlp.up_proj.weight"),
+        ("down", "mlp.down_proj.weight"),
+        ("norm_out", "post_feedforward_layernorm.weight"),
+    ];
+
     // ---- LFM: a layer's mixer (a gated short convolution or an attention) and its MLP, each between two norms where the config has the second
     /// The gated short convolution (`kinds::ShortConv`), its biases where the config has them.
     pub const LFM_CONV: Roles = &[

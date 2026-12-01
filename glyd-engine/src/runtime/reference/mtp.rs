@@ -368,6 +368,7 @@ mod tests {
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let block = Block {
             norm_in: Norm::rms_plus_one(1e-6),

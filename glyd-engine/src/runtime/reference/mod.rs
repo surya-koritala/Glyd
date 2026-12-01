@@ -808,11 +808,19 @@ pub struct RefLayer {
     pub take: std::collections::VecDeque<Vec<usize>>,
     /// A MoE block's routing of each token in turn (`ffn::Routed`: the experts taken, the router's own, its ranks), where a check reads them.
     pub routed: Option<Vec<ffn::Routed>>,
+    /// The value source of each token to come, in turn, of an attention with a value residual (`Attn::v_res`): the model's, which holds the embedding
+    /// (`RefModel::value_source`), puts a token's before the block's body runs on it. Empty elsewhere.
+    pub v0: std::collections::VecDeque<Vec<f32>>,
 }
 
 impl RefLayer {
     pub fn new(block: Block, hidden: usize, p: Params) -> RefLayer {
-        RefLayer { block, hidden, p, seqs: HashMap::new(), routes: None, margin: f32::INFINITY, take: Default::default(), routed: None }
+        RefLayer { block, hidden, p, seqs: HashMap::new(), routes: None, margin: f32::INFINITY, take: Default::default(), routed: None, v0: Default::default() }
+    }
+
+    /// Whether the block is an attention with a value residual (`Attn::v_res`), whose body reads a token's value source (`v0`).
+    pub fn v_res(&self) -> bool {
+        matches!(&self.block.body, Body::Mixer(Mixer::Attention(a)) if a.v_res)
     }
 
     /// The body on the normed inputs of one token (the sequence's state advanced).
@@ -859,9 +867,18 @@ impl RefLayer {
                     (Some(_), Some(s)) => Some(s.kv_cache(seq).ok_or_else(|| Error(format!("sequence {seq}: no keys and values in the block it shares")))?),
                     (Some(j), None) => return err(format!("an attention that shares block {j}'s keys and values runs with that block (`body_with`)")),
                 };
+                // (a value residual's source for this token, which the model put: `RefModel::body`, `RefModel::forward_seen`)
+                let x0 = match a.v_res {
+                    true => Some(
+                        self.v0
+                            .pop_front()
+                            .ok_or_else(|| Error("an attention with a value residual runs in the model, which gives it each token's value source".into()))?,
+                    ),
+                    false => None,
+                };
                 let st = self.seqs.entry(seq).or_insert_with(|| SeqState::Attention(attention::KvCache::default()));
                 let SeqState::Attention(c) = st else { return err("a sequence's state is not an attention cache") };
-                let y = attention::step_with(a, p, c, shared, h, pos);
+                let y = attention::step_valued(a, p, c, shared, h, x0.as_deref(), pos);
                 self.margin = c.margin;
                 y
             }

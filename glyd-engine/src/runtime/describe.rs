@@ -536,6 +536,7 @@ pub const LAYERS: &[&str] = &[
     "cohere_compass",
     "kolibri1",
     "apertus1p5",
+    "ricursive",
     "beam",
 ];
 
@@ -648,6 +649,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "gemma4_text" | "gemma4_unified_text" => gemma4(tc, prefix, mt, tied_top),
         "domynedge" => domyn_edge(tc, prefix, mt, tied_top),
         "granite_swa" => granite_swa(tc, prefix, mt, tied_top),
+        "ricursive" => ricursive(tc, prefix, mt, tied_top),
         "mellum" => layer_typed(tc, prefix, mt, tied_top, &MELLUM),
         "aion_instruct" => layer_typed(tc, prefix, mt, tied_top, &AION),
         "lfm3" => lfm3(tc, prefix, mt, tied_top),
@@ -743,6 +745,7 @@ fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = names::HF.layer(prefix, l);
         let (ar, fr) = (
@@ -873,6 +876,7 @@ fn domyn_edge(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = names::HF.layer(prefix, l);
         let (ar, fr) = (names::roles(part::DOMYN_ATTN, &p, 0, all), names::roles(part::DOMYN_MLP, &p, 0, all));
@@ -1011,6 +1015,7 @@ fn granite_swa(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -1039,6 +1044,158 @@ fn granite_swa(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         mtp: Vec::new(),
         vision: None,
         rope: first_rope,
+    };
+    let mut out = finish(&k, desc, &names::HF, prefix, roles, 0)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    out.shapes = shapes;
+    Ok(out)
+}
+
+/// Ricursive (`ricursive`, RicursiveForCausalLM; Ripple): a dense decoder of Llama-style parts, each between two RMS norms with a weight (the part's
+/// output is normed, then added), with these of its own:
+///  - `layer_types` says a layer "sliding_attention" or "full_attention" (unsaid: every fifth layer, the fifth first, is full). A sliding layer's query
+///    sees `sliding_window` positions, its own among them (1,024 unsaid; null: every position), and its queries and keys turn by the plain rotary of
+///    `rope_theta` over the whole head; a full layer has no positions at all. `is_hybrid_swa` and `hybrid_layer_pattern`, which a release writes, are
+///    the class's own restatement of `layer_types`, and the second must agree with it;
+///  - the queries and keys are normed a head, each norm with a weight, before the rotation; the scores scaled by 1 / sqrt(`head_dim`), the heads of
+///    `head_dim` whatever the hidden width (Ripple's 80 heads of 128 are twice its 5,120);
+///  - `use_gated_attention` (unsaid: true): each channel of the heads' outputs times the sigmoid of its value of a product of the block's input
+///    (`self_attn.g_proj`), before the output product. `gate_full_precision` says where the release rounds that sigmoid and selects nothing here;
+///  - `use_valres` (unsaid: false): the value residual (`Attn::v_res`), the values' product of the blend of the block's input and the scaled embedding by
+///    the sigmoid of the layer's `self_attn.value_res_lambda`;
+///  - `ffn_clamp_threshold` (unsaid, null or 0: none): the gated MLP's gate held to it above and its up within it of zero, before the gate's SiLU
+///    (`Clamp::Gate`); `hidden_act` must be silu;
+///  - `embed_scale` (unsaid or null: none) multiplies the embedding. The release multiplies its bf16 rows by the number as bf16 holds it, so the
+///    description's scale is that bf16 (Ripple's 71.554 is 71.5); a reader that multiplies in fp32 uses the number itself.
+/// No biases. The head is its own unless `tie_word_embeddings`. The defaults are the release's configuration class's.
+fn ricursive(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+    let k = Keys::new(tc, mt);
+    let (d, layers) = (k.opt_usize("hidden_size")?.unwrap_or(3072), k.opt_usize("num_hidden_layers")?.unwrap_or(50));
+    let vocab = k.opt_usize("vocab_size")?.unwrap_or(100_352);
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-6) as f32;
+    let tied = k.bool("tie_word_embeddings", tied_top.unwrap_or(false))?;
+    let (heads, kv) = (k.opt_usize("num_attention_heads")?.unwrap_or(48), k.opt_usize("num_key_value_heads")?.unwrap_or(8));
+    let hd = k.opt_usize("head_dim")?.unwrap_or(128);
+    if heads == 0 || kv == 0 || hd == 0 || heads % kv != 0 {
+        return err(format!("{mt}: {heads} heads of {hd} over {kv} key heads are not whole heads a key head"));
+    }
+    let inter = k.opt_usize("intermediate_size")?.unwrap_or(24_576);
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    k.expect("hidden_act", &Value::from("silu"))?;
+    let theta = k.opt_f64("rope_theta")?.unwrap_or(10_000.0);
+    // (null: a sliding layer sees every position, and still turns; unsaid: the class's 1,024)
+    let window = match k.m.get("sliding_window") {
+        Some(Value::Null) => k.raw("sliding_window").and(None),
+        _ => Some(k.opt_usize("sliding_window")?.unwrap_or(1024)).filter(|&w| w > 0),
+    };
+    let sliding: Vec<bool> = match k.raw("layer_types") {
+        None => (0..layers).map(|l| l % 5 != 4).collect(),
+        Some(_) => per_layer(&k, "layer_types", layers)?
+            .iter()
+            .enumerate()
+            .map(|(l, t)| match t.as_str() {
+                Some("full_attention") => Ok(false),
+                Some("sliding_attention") => Ok(true),
+                _ => err(format!("{mt}: layer_types[{l}] = {t} is not supported (full_attention or sliding_attention)")),
+            })
+            .collect::<Result<_>>()?,
+    };
+    // (the class recomputes these two from layer_types; a pattern that says otherwise is another model than the one the class builds)
+    k.raw("is_hybrid_swa");
+    if let Some(p) = k.raw("hybrid_layer_pattern") {
+        let said: Option<Vec<bool>> = p.as_array().map(|v| v.iter().map(|x| x.as_u64() == Some(1)).collect());
+        if said.as_ref() != Some(&sliding) {
+            return err(format!("{mt}: hybrid_layer_pattern = {p} does not agree with layer_types (1 a sliding layer, 0 a full one)"));
+        }
+    }
+    let gated_out = k.bool("use_gated_attention", true)?;
+    k.bool("gate_full_precision", true)?;
+    let v_res = k.bool("use_valres", false)?;
+    let clamp = match k.opt_f64("ffn_clamp_threshold")? {
+        None | Some(0.0) => None,
+        Some(c) if c > 0.0 && c.is_finite() => Some(Clamp::Gate(c as f32)),
+        Some(c) => return err(format!("{mt}: ffn_clamp_threshold = {c} is not a limit")),
+    };
+    let scale = match k.opt_f64("embed_scale")? {
+        None => 1.0,
+        Some(x) if x != 0.0 && x.is_finite() => crate::runtime::reference::bf16(x as f32),
+        Some(x) => return err(format!("{mt}: embed_scale = {x} is not a factor")),
+    };
+    let rope = rope(
+        &Map::from_iter([("rope_type".to_string(), Value::from("default")), ("rope_theta".to_string(), Value::from(theta))]),
+        hd,
+        max_pos,
+        &format!("{mt} rope_theta"),
+    )?;
+    let (n, mlp) = (Norm::rms(eps), Mlp { act: Act::Silu, gated: true, bias: false, clamp });
+    let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
+    for (l, &slides) in sliding.iter().enumerate() {
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: window.filter(|_| slides),
+            sinks: false,
+            rope: slides.then(|| rope.clone()),
+            q_norm: Some(n),
+            k_norm: Some(n),
+            v_norm: None,
+            gate: gated_out.then_some(OutGate { act: Act::Sigmoid, from: GateFrom::Own, norm: None }),
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+            q_pos_scale: None,
+            v_res,
+        };
+        let p = names::HF.layer(prefix, l);
+        let ar = names::roles(part::RICURSIVE_ATTN, &p, 0, |r| (r != "g" || gated_out) && (r != "v_res" || v_res));
+        let fr = names::roles(part::RICURSIVE_MLP, &p, 0, all);
+        let (q, kvw) = (heads * hd, kv * hd);
+        shape_roles(
+            &mut shapes,
+            &ar,
+            &[
+                ("norm_in", vec![d]),
+                ("q", vec![q, d]),
+                ("k", vec![kvw, d]),
+                ("v", vec![kvw, d]),
+                ("o", vec![d, q]),
+                ("q_norm", vec![hd]),
+                ("k_norm", vec![hd]),
+                ("g", vec![q, d]),
+                ("v_res", vec![1]),
+                ("norm_out", vec![d]),
+            ],
+        );
+        shape_roles(
+            &mut shapes,
+            &fr,
+            &[("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter]), ("norm_out", vec![d])],
+        );
+        blocks.push(Block { norm_in: n, body: Body::Mixer(Mixer::Attention(a)), norm_out: Some(n), residual: Residual::Add });
+        blocks.push(Block { norm_in: n, body: Body::Ffn(Ffn::Mlp(mlp)), norm_out: Some(n), residual: Residual::Add });
+        roles.extend([ar, fr]);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: n,
+        head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false },
+        mtp: Vec::new(),
+        vision: None,
+        rope: sliding.iter().any(|s| *s).then_some(rope),
     };
     let mut out = finish(&k, desc, &names::HF, prefix, roles, 0)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
@@ -1186,6 +1343,7 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -1338,6 +1496,7 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -1551,6 +1710,7 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -1701,6 +1861,7 @@ fn apertus1p5(c: &ModelConfig) -> Result<Described> {
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = cv.layer(prefix, l);
         let (ar, fr) = (names::roles(part::APERTUS_ATTN, &p, 0, all), names::roles(part::APERTUS_MLP, &p, 0, all));
@@ -1851,6 +2012,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::KOLIBRI_ATTN, &p, 0, all);
@@ -2089,6 +2251,7 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
                     kv_from: None,
                     v_scale: 1.0,
                     q_pos_scale: None,
+                    v_res: false,
                 };
                 first_rope = first_rope.or(a.rope.clone());
                 let r = names::roles(part::LFM_ATTN, &p, 0, |r| (gate || r != "g") && (sandwich || r != "norm_out"));
@@ -2411,6 +2574,7 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
             kv_from: None,
             v_scale,
             q_pos_scale: None,
+            v_res: false,
         };
         let (q, kw, vw) = (s.heads * s.hd, s.kv * s.hd, s.kv * s.vd);
         let mut ar = Vec::new();
@@ -2635,6 +2799,7 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = names::COSMOS.layer("", l);
         let (ar, fr) = (names::roles(part::COSMOS_ATTN, &p, 0, all), names::roles(part::COSMOS_MLP, &p, 0, all));
@@ -2780,6 +2945,7 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -3063,6 +3229,7 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let ar = names::roles(part::MINIMAX_ATTN, &p, 0, |r| indexed[l] || !r.starts_with("index_"));
         shape_roles(
@@ -3300,6 +3467,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                     kv_from: None,
                     v_scale: 1.0,
                     q_pos_scale: None,
+                    v_res: false,
                 };
                 let sh = vec![
                     ("q", vec![heads * hd * if gate { 2 } else { 1 }, d]),
@@ -3472,6 +3640,7 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
     let mtp_layers = k.opt_usize("mtp_num_hidden_layers")?.unwrap_or(0);
     let pn = Norm::rms_plus_one(eps);
     let a = Attn {
+        v_res: false,
         q_pos_scale: None,
         heads,
         kv_heads: kv,
@@ -3789,6 +3958,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
             indexer: Some(ix.clone()),
         };
         let mut r = names::roles(part::ATTN, p, 0, |r| r != "norm_in" && !r.ends_with("_bias"));
@@ -4165,6 +4335,7 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             kv_from,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = names::GEMMA.layer(prefix, l);
         let own_kv = kv_from.is_none();
@@ -4842,6 +5013,7 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
             sinks: false,
             // (a layer with no rotary scales its queries by their position: the class makes one where it does not make the other)
             q_pos_scale: rope.is_none().then_some((2048.0, 0.1)),
+            v_res: false,
             rope,
             q_norm: Some(n),
             k_norm: Some(n),
@@ -6464,6 +6636,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = names::MUSE.layer(prefix, l);
         blocks.push(Block {
@@ -6589,6 +6762,7 @@ fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let p = names::MUSE_GLIMMER.layer(prefix, l);
         let (ar, fr) = (names::roles(part::GLIMMER_ATTN, &p, 0, all), names::roles(part::GEMMA_MLP, &p, 0, |r| r != "res_scale"));
@@ -8623,6 +8797,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         }
     };
     let moe_keys =

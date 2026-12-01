@@ -251,7 +251,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     use super::SmallForm;
     use crate::runtime::kinds::{Act, Collapse, IndexForm, NormKind, NormWeight, Residual, RopeScaling};
-    super::split::runs_with(d, &[Residual::PARALLEL_NOT_RUN])?;
+    super::split::runs_with(d, &[Residual::PARALLEL_NOT_RUN, crate::runtime::kinds::Attn::V_RES_NOT_RUN])?;
     let m = &d.desc;
     let what = super::dense::FAMILY;
     if m.blocks.len() % 2 != 0 || m.blocks.is_empty() {
@@ -307,6 +307,20 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     if m.head.collapse != Collapse::None {
         return err(format!("{what}: a head of {:?}, where the executor's is the product, then its scale and its cap", m.head));
     }
+    // (a value residual, every attention's or none's (Ricursive's): the first operation keeps the embedding's rows as the first norm reads them, the value
+    // source, in Blk; each layer blends its normed input with them in place, once its queries', keys' and gate's product has read it, for the values'
+    // product. In a sandwich whose one operation norms and adds: its add writes the next block's input anew)
+    let v_res = m.blocks.iter().any(|b| matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if a.v_res));
+    if v_res && (!sandwich || own_post || parallel || embed_norm.is_some() || !matches!(m.blocks[0].residual, Residual::Add)) {
+        return err(format!(
+            "{what}: {}: here a residual of {:?}, a norm after each block {sandwich} (of its own eps or weight {own_post}), an embedding of {:?}",
+            crate::runtime::kinds::Attn::V_RES_NOT_RUN,
+            m.blocks[0].residual,
+            m.embed
+        ));
+    }
+    // (the widest product of queries, keys and gate, and of values, of a value residual's layers)
+    let (mut qkg_w, mut vp_w) = (0, 0);
     let one = |roles: &[(String, Source)], r: &str| -> Result<String> {
         match role(roles, r) {
             Some(Source::Tensor(n)) => Ok(n.clone()),
@@ -370,6 +384,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     // (the first operation: the embedding's rows times its scale where it has one, and the first block's norm; where the embedding is normed with no weight,
     // its rows normed in place, and the first block's norm the first layer's first operation, in `layer`)
     let begin = |norm: usize, layer: &mut Vec<Op>| match embed_ones {
+        // (a value residual's model: the scaled rows kept beside the first norm, `Op::EmbedKeep`)
+        _ if v_res => Op::EmbedKeep { scale: bf16_round(m.embed.scale), norm },
         Some((ones, e)) => {
             layer.push(Op::RmsNorm { x: Slot::X, w: norm, y: Slot::H, weight: nw, eps });
             Op::RmsNorm { x: Slot::X, w: ones, y: Slot::X, weight: NormW::Plain, eps: e }
@@ -401,6 +417,15 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             }
             Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None })) => {
                 own_act = Some(crate::moe::Act::Relu2);
+                false
+            }
+            // (the gated SiLU MLP with a limit, Ricursive's `ffn_clamp_threshold`: the gate held to it before its activation or after, the up within it;
+            // the experts' kernel's modes between the MLP's two products)
+            Body::Ffn(Ffn::Mlp(crate::runtime::kinds::Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(c) })) => {
+                own_act = Some(match *c {
+                    crate::runtime::kinds::Clamp::Gate(l) => crate::moe::Act::SwiGlu { limit: Some(l) },
+                    crate::runtime::kinds::Clamp::Activated(l) => crate::moe::Act::SwiGluAfter { limit: l },
+                });
                 false
             }
             // (its four numbers one small tensor, the four as stored one after another: `SmallForm::Joined`)
@@ -551,6 +576,13 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             };
             // (a gate of one value a head, LFM's: its matrix's rows, one a query head, stacked after q, k and v, the product's rows then padded with zero rows to
             // rows the library packs; the attention reads its rows that far apart)
+            if a.v_res != v_res || (a.v_res && (a.indexer.is_some() || a.sinks || a.k_eq_v || a.kv_from.is_some())) {
+                return err(format!(
+                    "{what}: layer {l}'s attention has a value residual {} (the model's first has {v_res}), beside an indexer, sinks, the keys as the values or \
+                     another layer's values: the executor blends the input of a values' product of the layer's own, in every layer or in none",
+                    a.v_res
+                ));
+            }
             let head_gate = a.gate.is_some_and(|g| g.from == crate::runtime::kinds::GateFrom::Head);
             // (a gate of a value a channel, its own product (Muse Glimmer's): its matrix's rows stacked after q, k and v, where the attention reads them)
             let own_gate = a.gate.is_some_and(|g| matches!(g.from, crate::runtime::kinds::GateFrom::Own | crate::runtime::kinds::GateFrom::OwnBias));
@@ -593,20 +625,58 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                     attn = attn.sharded(shards).map_err(|e| e.context(&format!("{what}: layer {l}")))?;
                     it
                 }
+                // (a value residual: the queries, the keys and the gate one product, of the block's input; the values another, of the blend, below)
+                (None, false) if v_res && own_gate => item(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "g")?], &shape)?,
+                (None, false) if v_res => item(vec![one(ar, "q")?, one(ar, "k")?], &shape)?,
+                (None, true) if v_res => {
+                    return err(format!(
+                        "{what}: layer {l}'s value residual beside a gate of a value a head, where the executor's is a value a channel or none"
+                    ))
+                }
                 (None, false) if own_gate => item(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?, one(ar, "g")?], &shape)?,
                 (None, false) => item(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?], &shape)?,
                 (None, true) => padded(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?, one(ar, "g")?], &shape, 64)?,
             };
-            let stride = qkv.rows;
+            // (a value residual's values: their own matrix, after the layer's two; their product's rows laid after the other product's)
+            let values = match v_res {
+                true => {
+                    if fused.is_some() {
+                        return err(format!("{what}: layer {l}'s value residual with q, k and v cut from one stored matrix, where the values' is its own"));
+                    }
+                    attn = attn.values_last().map_err(|e| e.context(&format!("{what}: layer {l}")))?;
+                    Some(item(vec![one(ar, "v")?], &shape)?)
+                }
+                false => None,
+            };
+            let stride = qkv.rows + values.as_ref().map_or(0, |v| v.rows);
             if head_gate && stride >= attn.stride {
                 attn.stride = stride;
             }
-            if stride != attn.stride {
+            if stride != attn.stride || values.as_ref().is_some_and(|v| v.rows != a.kv_heads * a.v_head_dim || v.cols != m.hidden) {
                 return err(format!("{what}: layer {l}'s q, k and v product is {stride} wide, where its attention reads {}", attn.stride));
             }
+            let own_rows = qkv.rows;
             mats.push(qkv);
             mats.push(item(vec![one(ar, "o")?], &shape)?);
-            let mut ops = vec![Op::Linear { w, x: Slot::H, y: Slot::Proj, name: "attention: qkv product" }];
+            let mut ops = match values {
+                None => vec![Op::Linear { w, x: Slot::H, y: Slot::Proj, name: "attention: qkv product" }],
+                Some(v) => {
+                    let vw = v.rows;
+                    mats.push(v);
+                    // (the blend's two factors of the layer's number, fp32 the hidden width each: s for the block's input, then 1 - s for the value source)
+                    let factors = name(&mut small, one(ar, "v_res")?);
+                    forms.push((factors, SmallForm::Blend(m.hidden)));
+                    (qkg_w, vp_w) = (qkg_w.max(own_rows), vp_w.max(vw));
+                    vec![
+                        Op::Linear { w, x: Slot::H, y: Slot::Mix, name: "attention: q, k and gate product" },
+                        Op::Rows { x: Slot::Mix, from: own_rows, y: Slot::Proj, to: stride, at: 0, width: own_rows },
+                        // (H is this block's alone from here: the norm after the attention writes the next block's input)
+                        Op::Blend { x: Slot::H, y: Slot::Blk, factors, width: m.hidden },
+                        Op::Linear { w: w + 2, x: Slot::H, y: Slot::Kv, name: "attention: v product" },
+                        Op::Rows { x: Slot::Kv, from: vw, y: Slot::Proj, to: stride, at: own_rows, width: vw },
+                    ]
+                }
+            };
             if let Some((ix, local, table)) = sparse {
                 let (ih, idim) = (ix.heads, ix.head_dim);
                 let index = item(vec![one(ar, "index_q")?, one(ar, "index_k")?], &shape)?;
@@ -872,6 +942,10 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         (Slot::Qr, qr_w),
         (Slot::Iq, iq_w),
         (Slot::Hlast, m.hidden),
+        // (a value residual's: the product of queries, keys and gate, the values' product, and the value source)
+        (Slot::Mix, qkg_w),
+        (Slot::Kv, vp_w),
+        (Slot::Blk, if v_res { m.hidden } else { 0 }),
     ] {
         widths[s as usize] = w;
     }
@@ -5096,6 +5170,105 @@ mod tests {
             assert_eq!((c.experts, c.router.top_k, c.router.renorm, c.router.scoring), (8, 2, true, crate::moe::Scoring::Sigmoid), "{ix:?}");
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// Ricursive's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense
+    /// lowering names every one of them, a matrix's member or a small tensor. The first operation keeps the scaled embedding beside the first norm
+    /// (`Op::EmbedKeep`, the scale the bf16 of the config's). Each layer: its queries', keys' and gate's product of the block's input into Mix, laid at the
+    /// front of the attention's rows; the block's input blended in place with the value source by the layer's number's two factors (one small tensor,
+    /// `SmallForm::Blend`); the values' product, its own matrix, of the blend, laid after the gate's rows, where the attention reads them (`values_last`);
+    /// the attention, windowed with the rotary or whole with none; the output product; the norm after it and the add; the MLP's two products with its
+    /// limit's activation between them. A cut between two layers hands the value source on with the residual. Without the value residual the lowering
+    /// is the one a sandwich always had: q, k, v and the gate one product. A value residual outside such a model is refused by its name.
+    #[test]
+    fn the_random_ricursive_lowers_with_every_tensor_named() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/ricursive_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let named: Vec<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).flat_map(|n| n.split('|')).filter(|n| !n.is_empty()).map(str::to_string).collect();
+        assert_eq!(named.iter().cloned().collect::<std::collections::BTreeSet<_>>(), have);
+        // (a layer's number is named once: its two factors are one small tensor)
+        assert_eq!(named.iter().filter(|n| n.ends_with("value_res_lambda")).count(), 4);
+        assert!(matches!(d.first, Op::EmbedKeep { scale: 5.65625, .. }), "{:?}", d.first);
+        let (q, k, v, g) = (8 * 128, 2 * 128, 2 * 128, 8 * 128);
+        let w = |s: Slot| d.widths[s as usize];
+        assert_eq!((w(Slot::Mix), w(Slot::Kv), w(Slot::Proj), w(Slot::Blk), w(Slot::Qo), w(Slot::Att)), (q + k + g, v, q + k + g + v, 512, q, q));
+        assert_eq!((d.layers.len(), d.rings.len(), d.ropes.len(), d.final_norm), (4, 4, 1, None));
+        for (l, ops) in d.layers.iter().enumerate() {
+            let kind = |o: &Op| match o {
+                Op::Linear { name, .. } => name.to_string(),
+                o => format!("{o:?}").split([' ', '(', '{']).next().unwrap_or("").to_string(),
+            };
+            assert_eq!(
+                ops.iter().map(kind).collect::<Vec<_>>(),
+                [
+                    "attention: q, k and gate product",
+                    "Rows",
+                    "Blend",
+                    "attention: v product",
+                    "Rows",
+                    "Attn",
+                    "attention: o product",
+                    "AddNorm",
+                    "MLP: gate and up product",
+                    "GatedAct",
+                    "MLP: down product",
+                    "AddNorm"
+                ],
+                "layer {l}"
+            );
+            let p = format!("model.layers.{l}.self_attn.");
+            let (Op::Linear { w: own, x: Slot::H, y: Slot::Mix, .. }, Op::Linear { w: values, x: Slot::H, y: Slot::Kv, .. }) = (&ops[0], &ops[3]) else {
+                panic!("layer {l}: {:?} {:?}", ops[0], ops[3])
+            };
+            assert_eq!(d.mats[*own].members, ["q_proj", "k_proj", "g_proj"].map(|x| format!("{p}{x}.weight")));
+            assert_eq!((d.mats[*values].members.clone(), d.mats[*values].rows), (vec![format!("{p}v_proj.weight")], v));
+            assert!(matches!(ops[1], Op::Rows { x: Slot::Mix, from: 2304, y: Slot::Proj, to: 2560, at: 0, width: 2304 }), "layer {l}: {:?}", ops[1]);
+            assert!(matches!(ops[4], Op::Rows { x: Slot::Kv, from: 256, y: Slot::Proj, to: 2560, at: 2304, width: 256 }), "layer {l}: {:?}", ops[4]);
+            let Op::Blend { x: Slot::H, y: Slot::Blk, factors, width: 512 } = ops[2] else { panic!("layer {l}: {:?}", ops[2]) };
+            assert_eq!(d.small[factors], format!("{p}value_res_lambda"));
+            assert!(d.forms.contains(&(factors, super::super::SmallForm::Blend(512))), "layer {l}");
+            let Op::Attn(a) = &ops[5] else { panic!("layer {l}") };
+            let gate = a.gate.unwrap();
+            assert_eq!(
+                (a.src, a.stride, a.q_step, a.k_off, gate.off, gate.step, a.v_off),
+                (Slot::Proj, 2560, 128, q, q + k, 128, Some(q + k + g)),
+                "layer {l}"
+            );
+            assert_eq!((a.window, a.rope.is_some(), a.nq, a.nk, a.d, a.dv), (if l % 2 == 0 { 8 } else { 0 }, l % 2 == 0, 8, 2, 128, 128), "layer {l}");
+            assert!(ops.iter().any(|o| matches!(o, Op::GatedAct { inter: 1024, act: crate::moe::Act::SwiGlu { limit: Some(1.5) } })), "layer {l}");
+        }
+        assert!(super::super::handed_over(&d).contains(&(Slot::Blk, 512)));
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+        // (without the value residual: the sandwich's one product of q, k, v and the gate, no value source, nothing more handed on)
+        let mut plain: serde_json::Value = serde_json::from_str(text).unwrap();
+        plain["use_valres"] = false.into();
+        let pk = crate::runtime::describe::describe(&plain).unwrap();
+        let pd = dense(&pk, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(matches!(pd.first, Op::EmbedNorm { scale: 5.65625, .. }) && pd.widths[Slot::Blk as usize] == 0 && pd.widths[Slot::Mix as usize] == 0);
+        assert!(pd.layers[0].iter().all(|o| !matches!(o, Op::Rows { .. } | Op::Blend { .. })) && pd.mats[0].members.len() == 4);
+        assert!(!super::super::handed_over(&pd).iter().any(|(s, _)| *s == Slot::Blk));
+        // (a value residual in a model with no norm after each block, or in some layers alone, is refused by its name)
+        let mut bare = kinds.clone();
+        bare.desc.blocks.iter_mut().for_each(|b| b.norm_out = None);
+        let e = dense(&bare, vec![2], 4096).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(crate::runtime::kinds::Attn::V_RES_NOT_RUN), "{e}");
+        let mut some = kinds.clone();
+        if let Body::Mixer(Mixer::Attention(a)) = &mut some.desc.blocks[2].body {
+            a.v_res = false;
+        }
+        let e = dense(&some, vec![2], 4096).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("in every layer or in none"), "{e}");
     }
 
     /// Apertus 1.5's small model (the logits checks' random one), in its wrapper: the description reads every tensor of its manifest at the manifest's

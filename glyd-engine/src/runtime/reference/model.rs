@@ -231,6 +231,20 @@ impl RefModel {
         self.embed.w().row(t * d, d)
     }
 
+    /// Token `t`'s value source (`Attn::v_res`): its embedding as the first block's norm reads it, times the embedding's scale and through the embedding's
+    /// norm where it has one; the row every layer's value residual blends with.
+    pub fn value_source(&self, t: u32) -> Result<Vec<f32>> {
+        let e = &self.desc.embed;
+        if t as usize >= self.desc.vocab {
+            return err(format!("token {t} past the vocabulary of {}", self.desc.vocab));
+        }
+        let row: Vec<f32> = self.embed_row(t as usize).into_iter().map(|x| x * e.scale).collect();
+        Ok(match e.norm {
+            Some(nm) => norm(&nm, &row, None, None),
+            None => row,
+        })
+    }
+
     /// The LM head's matrix as a product reads it: its own, or the embedding where the head is tied.
     pub fn head_w(&self) -> super::W<'_> {
         self.head.as_ref().unwrap_or(&self.embed).w()
@@ -295,6 +309,8 @@ impl RefModel {
         }
         let pos: Vec<u32> = (0..tokens.len() as u32).map(|i| start + i).collect();
         let seqs = vec![0; tokens.len()];
+        // (the value source of the attentions with a value residual: the embedding's rows, kept where a block has one)
+        let x0: Vec<f32> = if self.layers.iter().any(RefLayer::v_res) { x.clone() } else { Vec::new() };
         let ple: Vec<Vec<f32>> = tokens.iter().map(|&t| self.per_layer_input(t)).collect::<Result<_>>()?;
         let ple_dim = e.per_layer.map_or(0, |p| p.dim);
         // the depth mix's sources per token, and the open group's partial sum (the embedding to begin with)
@@ -362,6 +378,13 @@ impl RefModel {
                 continue;
             }
             let Residual::DepthMix(dm) = l.block.residual else {
+                // (a value residual: each token's value source, the embedding's rows as the first block read them)
+                if l.v_res() {
+                    if n != 1 {
+                        return err(format!("block {b}: a value residual on {n} residual streams, where its source is the one stream's embedding"));
+                    }
+                    l.v0 = x0.chunks(d).map(<[f32]>::to_vec).collect();
+                }
                 l.forward_with(store, &pos, &seqs, tokens, &mut x)?;
                 if matches!(l.block.body, Body::Ffn(_)) {
                     if let Some(r) = self.record.as_mut() {
@@ -435,6 +458,11 @@ impl RefModel {
             let input = self.per_layer_input(token)?;
             return super::ffn::per_layer(&pl, &self.layers[b].p, h, &input[pl.layer * dim..][..dim]);
         }
+        // (a value residual's source, the token's)
+        let v0 = match self.layers.get(b).is_some_and(RefLayer::v_res) {
+            true => Some(self.value_source(token)?),
+            false => None,
+        };
         let (before, rest) = self.layers.split_at_mut(b);
         let l = rest.first_mut().ok_or_else(|| Error(format!("no block {b}")))?;
         let store = match l.kv_from() {
@@ -442,6 +470,7 @@ impl RefModel {
             Some(j) => return err(format!("block {b} shares the keys and values of block {j}, not an earlier one")),
             None => None,
         };
+        l.v0 = v0.into_iter().collect();
         l.body_with(store, seq, pos, token, h)
     }
 
@@ -697,6 +726,7 @@ mod tests {
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,
+            v_res: false,
         };
         let mut layers = Vec::new();
         for k in 0..2 {
@@ -771,6 +801,57 @@ mod tests {
         assert!(last.forward(&tokens, 0).is_err());
         // (and a parallel block alone, whose next block would read the residual after its add)
         assert!(parallel_model(true).layers[0].forward(&[0], &[0], &[3], &mut vec![0.5; D]).is_err());
+    }
+
+    /// A value residual in the model (`Attn::v_res`, Ricursive's): every layer's values read the blend of the layer's normed input and the token's value
+    /// source, its embedding times the embedding's scale, the same row at every depth. By hand, token by token (the attention given the source), against
+    /// the model's logits over three tokens of two layers, to the bit; `body`, which a check runs a block at a time, puts the token's source itself.
+    /// The logits are not the model's without the residual; a layer alone, which has no embedding, is refused.
+    #[test]
+    fn a_value_residual_reads_the_scaled_embedding_at_every_depth() {
+        let with = |on: bool| {
+            let mut m = parallel_model(false);
+            m.desc.embed.scale = 3.0;
+            for (k, l) in m.layers.iter_mut().enumerate() {
+                if let Body::Mixer(Mixer::Attention(a)) = &mut l.block.body {
+                    a.v_res = on;
+                    l.p.put("v_res", &[1], vec![0.3 - 0.5 * k as f32]);
+                }
+            }
+            m.desc.blocks = m.layers.iter().map(|l| l.block.clone()).collect();
+            m
+        };
+        let tokens = [3u32, 7, 1];
+        let got = with(true).forward(&tokens, 0).unwrap();
+        let (hand, mut by_body) = (with(true), with(true));
+        let rms = Norm::rms(1e-6);
+        let mut caches = [super::super::attention::KvCache::default(), super::super::attention::KvCache::default()];
+        for (t, &id) in tokens.iter().enumerate() {
+            let x0: Vec<f32> = hand.embed_row(id as usize).into_iter().map(|v| v * 3.0).collect();
+            assert_eq!(hand.value_source(id).unwrap(), x0);
+            let (mut x, mut y) = (x0.clone(), x0.clone());
+            for l in 0..2 {
+                let (ab, fb) = (&hand.layers[2 * l], &hand.layers[2 * l + 1]);
+                let Body::Mixer(Mixer::Attention(a)) = &ab.block.body else { unreachable!() };
+                let h = norm(&rms, &x, ab.p.opt("norm_in"), None);
+                let o = super::super::attention::step_valued(a, &ab.p, &mut caches[l], None, &h, Some(&x0), t as u32).unwrap();
+                x.iter_mut().zip(&o).for_each(|(x, o)| *x += o);
+                let f = ffn::mlp(&mlp(), &fb.p, "", &norm(&rms, &x, fb.p.opt("norm_in"), None)).unwrap();
+                x.iter_mut().zip(&f).for_each(|(x, f)| *x += f);
+                // (and a block at a time through the model's `body`)
+                let h = by_body.layers[2 * l].norm_in(&y);
+                let o = by_body.body(2 * l, 0, t as u32, id, &h).unwrap();
+                y.iter_mut().zip(&o).for_each(|(y, o)| *y += o);
+                let h = by_body.layers[2 * l + 1].norm_in(&y);
+                let f = by_body.body(2 * l + 1, 0, t as u32, id, &h).unwrap();
+                y.iter_mut().zip(&f).for_each(|(y, f)| *y += f);
+            }
+            assert_eq!(got[t], matvec_w(hand.head_w(), D, &norm(&rms, &x, Some(&hand.final_norm), None)), "token {t}");
+            assert_eq!(x, y, "token {t}");
+        }
+        let without = with(false).forward(&tokens, 0).unwrap();
+        assert!(without.iter().zip(&got).all(|(a, b)| a != b));
+        assert!(with(true).layers[0].forward(&[0], &[0], &[3], &mut vec![0.5; D]).is_err());
     }
 
     /// Lagged mHC (DeepSeek-V4.1): a block's input is the streams weighed by the previous block's own input weights, the first block's by
