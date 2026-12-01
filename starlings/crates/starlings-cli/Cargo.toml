@@ -43,4 +43,4 @@ workspace = true
 [dev-dependencies]
 tempfile = "3"
 socket2 = "0.6.5"
-rusqlite = { version = "0.41.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
