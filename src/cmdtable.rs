@@ -173,6 +173,12 @@ pub const FLAGS: &[Flag] = &[
     .also(&["sampling-seq", "sampler-seq"])
     .model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc (the preset glyd)"),
     Flag::new(
+        "max-logprobs",
+        "N",
+        "the most likeliest tokens a request's log-probabilities may list at a place (top_logprobs, a completion's logprobs, prompt_logprobs; vLLM's flag): past 64 a step reads the model's whole row; -1, the whole vocabulary, is not served",
+    )
+    .model("20"),
+    Flag::new(
         "return-tokens-as-token-ids",
         "",
         "every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id",
@@ -249,6 +255,7 @@ pub const CMDS: &[Cmd] = &[
             "presence-penalty",
             "frequency-penalty",
             "samplers",
+            "max-logprobs",
             "return-tokens-as-token-ids",
             "allowed-origins",
             "allowed-hosts",
@@ -336,6 +343,7 @@ pub const CMDS: &[Cmd] = &[
             "presence-penalty",
             "frequency-penalty",
             "samplers",
+            "max-logprobs",
             "return-tokens-as-token-ids",
             "allowed-origins",
             "allowed-hosts",

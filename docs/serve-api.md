@@ -363,7 +363,8 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
   version 6 whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` leaves
-  `refused`; version 7 how the weights were read and held (`load`, below); version 8 the marks found by their ids (`tool_calls.by_id`). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+  `refused`; version 7 how the weights were read and held (`load`, below); version 8 the marks found by their ids (`tool_calls.by_id`) and the cap on a place's
+  log-probabilities (`defaults.max_logprobs`). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
 - `load` (version 7): the load mode (`mode`: `auto`, `mmap`, `lock`, `direct`; Load modes, above) and what it chose (`uncached`: the GPU's weights read past the page
   cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now) and `lock_refused_bytes` (what a lock was not taken
   for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the driver's, page-locked whatever the mode),
@@ -418,7 +419,8 @@ How the model is served, so that a client does not have to guess it (`info_versi
   `completions_max_tokens`); `thinking` null where the template's own default holds, else the operator's (`--no-think`, or `enable_thinking` among the default
   arguments); `chat_template_kwargs`, the operator's default template arguments as they were given, and `reasoning_effort_map`, the operator's table from a
   `reasoning_effort` to an effort or to template arguments (both `{}` where none was set: Requests, The chat template's arguments); `reasoning_budget`, the most tokens a reply's thinking may be where the request names
-  no budget (`--reasoning-budget`; null: no bound). The context is `limits.context_tokens`.
+  no budget (`--reasoning-budget`; null: no bound); `max_logprobs` (version 8), the most likeliest tokens a place's log-probabilities may list
+  (`--max-logprobs`, 20 unless set). The context is `limits.context_tokens`.
 - `tool_calls.reader`: which reader takes the model's calls, by the markup its template writes (the table in Tool calls and thinking by family): `hermes`, `xml`,
   `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's), `derived` (a row derived from the template); null where the template has no tools or its calls are refused.
   `row` says whose row it is: `written` (the table's) or `derived` (made from the template, since no row of the table fits it). `refused` is the sentence a request with
@@ -485,7 +487,13 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   some misses (Kimi-K3 at penguin, a Ibis codes pack). There, which pairs the host computes follows the copy link's timing. Such a
   reply holds within the kind's bound from one run to the next, not to the bit (docs/design/runtime.md, the expert cache's
   "Run to run").
-- The prompt's log-probabilities (`prompt_logprobs: N`, 0 to 20, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
+- How many likeliest tokens a place's log-probabilities may list (`top_logprobs`, a plain completion's `logprobs`, `prompt_logprobs`): 20 unless the server
+  was started with `--max-logprobs N` (vLLM's flag; `max_logprobs` in the config file, `GLYD_MAX_LOGPROBS`), which `/v1/glyd/info` says in
+  `defaults.max_logprobs`. A request past it is refused in vLLM's words (`Requested sample logprobs of 30, which is greater than max allowed: 20`), as is
+  `-1` (the whole vocabulary). Up to 64 at a place come from the GPU's largest logits; past 64 a step of such a request reads the model's whole row, which is
+  slower. vLLM's `--max-logprobs -1` (no cap, so a request may ask for the whole vocabulary) is refused at the start: each token would carry a list of the
+  vocabulary's size, megabytes of JSON a token, read from the whole row each step.
+- The prompt's log-probabilities (`prompt_logprobs: N`, 0 to the cap above, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token outside the N
   likeliest is ranked N + 1, the least its rank can be) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
   own `prompt_logprobs`. A plain completion's `echo` with `logprobs` takes the same path: its `logprobs` list the prompt's tokens first, the first with `null`.

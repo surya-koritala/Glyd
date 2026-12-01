@@ -907,12 +907,32 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
         Chat::from_file(f, None).map_err(|e| Refusal::new(e.msg, "Fix the template, or leave the flag out to serve the model's own"))?;
     }
     sampling_defaults(a, &mut Params::default())?;
+    max_logprobs_of(a)?;
     operator_of(a).map(|_| ())
 }
 
+/// `--max-logprobs N`: the most likeliest tokens a request's log-probabilities may list at a place (20 where not given, vLLM's default). -1, vLLM's word for the whole
+/// vocabulary, is refused: each token would carry a list of the vocabulary's size (megabytes of JSON a token), read from the model's whole row each step.
+pub(crate) fn max_logprobs_of(a: &Args) -> Done<i64> {
+    let Some(t) = a.flag("max-logprobs") else { return Ok(crate::server::MAX_LOGPROBS) };
+    let fix = "Give the most likeliest tokens a request may ask for at a place, as a number (20 by default)";
+    match t.trim().parse::<i64>() {
+        Ok(n) if n >= 0 => Ok(n),
+        Ok(-1) => Err(Refusal::new(
+            "--max-logprobs -1: the whole vocabulary at every place is not served (each token would list every token of the vocabulary, megabytes of JSON a token, read from the model's whole row each step)",
+            fix,
+        )),
+        _ => Err(Refusal::new(format!("--max-logprobs {t}: not a number of tokens"), fix)),
+    }
+}
+
 pub fn serve(a: &Args) -> i32 {
-    // (log-probabilities name their tokens by id where a request does not say: the operator's word)
+    // (log-probabilities name their tokens by id where a request does not say, and list at most so many at a place: the operator's word)
     crate::server::set_token_ids(a.has("return-tokens-as-token-ids"));
+    match max_logprobs_of(a) {
+        Ok(n) => crate::server::set_max_logprobs(n),
+        Err(r) => return fail(&RefCell::new(Ui::new()), &r),
+    }
     if let Some(with) = a.flag("with") {
         return serve_two(a, with.to_string());
     }
@@ -2582,6 +2602,10 @@ mod tests {
             assert_eq!(operator_of(&args(&["--tool-strict", l])).ok().unwrap().tool_strict, want);
         }
         assert!(operator_of(&args(&["--tool-strict", "some"])).err().unwrap().what.contains("off, forced, function, all"));
+        // the cap on a place's log-probabilities: 20 unless said; -1 (the whole vocabulary) refused in words
+        assert_eq!((max_logprobs_of(&args(&[])).ok(), max_logprobs_of(&args(&["--max-logprobs", "100"])).ok()), (Some(20), Some(100)));
+        assert!(max_logprobs_of(&args(&["--max-logprobs", "-1"])).err().unwrap().what.contains("whole vocabulary"));
+        assert!(max_logprobs_of(&args(&["--max-logprobs", "many"])).err().unwrap().what.contains("not a number"));
         // (vLLM's other two levels are refused with why: they hold some calls otherwise than the nearest of Glyd's)
         for (l, nearest) in [("auto", "forced"), ("parameter", "all")] {
             let what = operator_of(&args(&["--tool-strict", l])).err().unwrap().what;

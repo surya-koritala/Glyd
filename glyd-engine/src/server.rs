@@ -1020,8 +1020,21 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The OpenAI limit on the likeliest tokens a step's log-probabilities list (vLLM's default `--max-logprobs`).
-const MAX_LOGPROBS: i64 = 20;
+/// The most likeliest tokens a step's log-probabilities may list where the operator sets no other (vLLM's default `--max-logprobs`, OpenAI's limit).
+pub const MAX_LOGPROBS: i64 = 20;
+
+/// The most likeliest tokens a request's log-probabilities may ask for at a place (`top_logprobs`, a completion's `logprobs`, `prompt_logprobs`): `--max-logprobs`.
+static MAX_LP: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(MAX_LOGPROBS);
+
+/// `--max-logprobs` for this process (`MAX_LP`).
+pub fn set_max_logprobs(n: i64) {
+    MAX_LP.store(n, Ordering::Relaxed);
+}
+
+/// The server's cap on the likeliest tokens a place's log-probabilities list.
+pub fn max_logprobs() -> i64 {
+    MAX_LP.load(Ordering::Relaxed)
+}
 
 /// The grammar the reply must follow, compiled: its form (`constraint_spec`), or, where the call is forced (`tool_choice` a function or required) and the model's call format is one the grammars know, the call.
 /// None where the request asks for neither.
@@ -1346,7 +1359,7 @@ fn check_values(v: &Value, vocab: usize) -> std::result::Result<(), String> {
 }
 
 /// How many likeliest tokens a request asks each token's log-probabilities to list: a chat's `logprobs: true` with `top_logprobs`, a plain completion's `logprobs: N`, as vLLM reads them (and refuses the rest).
-fn logprobs_asked(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Option<usize>, String> {
+fn logprobs_asked(v: &Value, chat: bool, vocab: usize, cap: i64) -> std::result::Result<Option<usize>, String> {
     let (on, k) = if chat {
         let on = match v.get("logprobs") {
             None | Some(Value::Null) | Some(Value::Bool(false)) => false,
@@ -1373,8 +1386,8 @@ fn logprobs_asked(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Op
     if !on {
         return Ok(None);
     }
-    if k == -1 || k > MAX_LOGPROBS {
-        return Err(format!("Requested sample logprobs of {}, which is greater than max allowed: {MAX_LOGPROBS}", if k == -1 { vocab as i64 } else { k }));
+    if k == -1 || k > cap {
+        return Err(format!("Requested sample logprobs of {}, which is greater than max allowed: {cap}", if k == -1 { vocab as i64 } else { k }));
     }
     Ok(Some(k as usize))
 }
@@ -1403,14 +1416,15 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
         return Err("echo of a chat reply is not supported by this engine yet".to_string());
     }
     let hide_reasoning = v.get("include_reasoning").and_then(Value::as_bool) == Some(false);
-    let logprobs = logprobs_asked(v, chat, vocab)?;
+    let cap = max_logprobs();
+    let logprobs = logprobs_asked(v, chat, vocab, cap)?;
     // (the prompt's log-probabilities: vLLM's field, or a plain completion's echo with logprobs, which lists the prompt's tokens first; a reply in pieces gives
     // them in none of its chunks yet, so a streamed one is refused)
     let echo = !chat && v.get("echo").and_then(Value::as_bool) == Some(true);
     let prompt_logprobs = match int_field(v, "prompt_logprobs")? {
         None => logprobs.filter(|_| echo),
-        Some(k) if k == -1 || k > MAX_LOGPROBS => {
-            return Err(format!("Requested prompt logprobs of {}, which is greater than max allowed: {MAX_LOGPROBS}", if k == -1 { vocab as i64 } else { k }))
+        Some(k) if k == -1 || k > cap => {
+            return Err(format!("Requested prompt logprobs of {}, which is greater than max allowed: {cap}", if k == -1 { vocab as i64 } else { k }))
         }
         Some(k) if k < 0 => return Err("`prompt_logprobs` must be a positive value or -1.".to_string()),
         Some(k) => Some(k as usize),
@@ -2970,7 +2984,8 @@ pub const API: &str = "glyd-serve/1";
 /// (`tool_calls.row`: the table's or one derived from the template), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`).
 /// 6: whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` taken (#576).
 /// 7: how the weights were read and held (`load`: the load mode, its choice, the bytes locked in RAM and pinned, the system's limit of locked memory; #577).
-/// 8: the marks of the calls and the thinking that are special tokens, found by their ids (`tool_calls.by_id`).
+/// 8: the marks of the calls and the thinking that are special tokens, found by their ids (`tool_calls.by_id`), and the cap on a place's log-probabilities
+/// (`defaults.max_logprobs`).
 pub const INFO_VERSION: usize = 8;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
@@ -3069,6 +3084,8 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                 ("reasoning_budget", sh.operator.reasoning_budget.map_or(Value::Null, |b| Value::from(b as u64))),
                 // (log-probabilities name their tokens `token_id:N` where a request does not say: `--return-tokens-as-token-ids`)
                 ("return_tokens_as_token_ids", Value::Bool(TOKEN_IDS.load(Ordering::Relaxed))),
+                // (the most likeliest tokens a place's log-probabilities may list: `--max-logprobs`)
+                ("max_logprobs", Value::from(max_logprobs() as u64)),
             ]),
         ),
         (
@@ -4192,6 +4209,22 @@ pub(crate) mod tests {
                 assert!(st == 400 && body.contains(want), "{extra}: {st} {body}");
             }
         }
+    }
+
+    /// `--max-logprobs`: the cap on the likeliest tokens a place's log-probabilities list (20 unless the operator sets one), a request past it refused in vLLM's words,
+    /// a chat's `top_logprobs` and a completion's `logprobs` alike; -1 asks for the whole vocabulary, past any cap.
+    #[test]
+    fn the_operator_caps_the_log_probabilities() {
+        let v = |t: &str| json::parse(t).unwrap();
+        assert_eq!(max_logprobs(), MAX_LOGPROBS);
+        assert_eq!(logprobs_asked(&v(r#"{"logprobs":true,"top_logprobs":30}"#), true, 1000, 50), Ok(Some(30)));
+        assert_eq!(
+            logprobs_asked(&v(r#"{"logprobs":true,"top_logprobs":6}"#), true, 1000, 5).unwrap_err(),
+            "Requested sample logprobs of 6, which is greater than max allowed: 5"
+        );
+        assert!(logprobs_asked(&v(r#"{"logprobs":7}"#), false, 1000, 5).unwrap_err().ends_with("max allowed: 5"));
+        assert!(logprobs_asked(&v(r#"{"logprobs":true,"top_logprobs":-1}"#), true, 1000, 500).unwrap_err().contains("of 1000"));
+        assert_eq!(logprobs_asked(&v(r#"{"logprobs":true}"#), true, 1000, 0), Ok(Some(0)), "a cap of 0: the chosen token's alone");
     }
 
     /// The end-of-sequence token is a token of the reply with a log-probability of its own, and counted in the usage, as vLLM counts it; the text has none of it.
