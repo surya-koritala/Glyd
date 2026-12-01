@@ -243,6 +243,7 @@ fn residual_label(b: Option<&Block>) -> String {
         Residual::GatedStreams(g) => format!("gated residuals over {} streams", g.streams),
         Residual::DepthMix(_) => "depth mix".into(),
         Residual::Parallel => "add, the next block on this one's normed input: a parallel block".into(),
+        Residual::Lerp { scale } => format!("the residual normed, then toward the normed output at a rate a channel times {scale}"),
     };
     format!("residual ({rule}) and the {norm} norm{}", if b.norm_out.is_some() { ", with the block's post-norm" } else { "" })
 }
@@ -298,6 +299,9 @@ struct Row {
     hc: Option<Hc>,
     lag: Option<Vec<f32>>,
     normed: Option<Vec<f32>>,
+    /// A looped run's entry where the model's passes start from it (`RefLayer::enter`): the pass's start reads it (the first pass's takes it anew), as the
+    /// executor's reads Blk.
+    entry: Option<Vec<f32>>,
 }
 
 impl Dyn {
@@ -560,9 +564,20 @@ fn pass(
     let depth = matches!(m.layers[first].block.residual, Residual::DepthMix(_));
     let (bw, nb) = (dy.kc_width(Slot::Blk), m.layers[..first].iter().filter(|b| matches!(b.block.residual, Residual::DepthMix(dm) if dm.starts)).count());
     let mut rows: Vec<Row> = Vec::with_capacity(n);
-    // (a model with a value residual holds each row's value source there, the reference's of the row's token: `RefModel::value_source`)
+    // (a model with a value residual holds each row's value source there, the reference's of the row's token: `RefModel::value_source`; a model whose looped
+    // passes start from the entry, each row's entry made at random, which a later pass's start reads)
     let v_res = m.layers.iter().any(crate::runtime::reference::RefLayer::v_res);
-    let blk = if bw > 0 && v_res {
+    let entered = m.layers.iter().any(|x| x.enters.is_some());
+    let blk = if bw > 0 && entered {
+        let mut b = vec![0f32; n * bw];
+        for t in 0..n {
+            // (a unit vector, as an entry's norm is, rounded as the slot holds it)
+            let v = rng.v(d);
+            let r = 1.0 / v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-30);
+            b[t * bw..][..d].iter_mut().zip(v).for_each(|(b, x)| *b = bf16(x * r));
+        }
+        b
+    } else if bw > 0 && v_res {
         let mut b = vec![0f32; n * bw];
         for t in 0..n {
             b[t * bw..][..d].copy_from_slice(&m.value_source(tok[t])?);
@@ -599,7 +614,8 @@ fn pass(
         let x = x0[t * sw..][..sw].to_vec();
         let dp = depth.then(|| Depth { sources: (0..nb).map(|j| blk[t * bw + j * d..][..d].to_vec()).collect(), partial: Some(x.clone()) });
         let lw = lag.as_ref().map(|w| w[t * 4..][..4].to_vec());
-        rows.push(Row { x, depth: dp, hc: None, lag: lw, normed: None });
+        let entry = entered.then(|| blk[t * bw..][..d].to_vec());
+        rows.push(Row { x, depth: dp, hc: None, lag: lw, normed: None, entry });
     }
     let mut got: Got = Vec::new();
     let mut put = |at: String, kind: String, class: Class, v: f32, near: Vec<String>, apart: Vec<String>| got.push((at, kind, class, v, near, apart));
@@ -616,6 +632,8 @@ fn pass(
                 }
                 Some(b) => {
                     let blk = &m.layers[b];
+                    // (a looped pass's start: the residual the final norm of itself plus the entry's, as the executor's first run makes it)
+                    blk.enter(&mut r.x, &mut r.entry)?;
                     let input = match (&blk.block.residual, r.depth.as_mut()) {
                         (Residual::DepthMix(dm), Some(dp)) => depth_input(blk, b, dm.starts, dp)?,
                         // (lagged mHC: weighed by the block before's weights, this block's own kept for the next)
@@ -687,7 +705,7 @@ fn pass(
             }
             let x: Vec<f32> = (0..sw / d).flat_map(|_| row.iter().copied()).collect();
             let dp = depth.then(|| Depth { sources: Vec::new(), partial: Some(row.clone()) });
-            er.push(Row { x, depth: dp, hc: None, lag: lag.as_ref().map(|w| w[t * 4..][..4].to_vec()), normed: None });
+            er.push(Row { x, depth: dp, hc: None, lag: lag.as_ref().map(|w| w[t * 4..][..4].to_vec()), normed: None, entry: None });
         }
         reset(&vec![0.0; n * sw], &vec![0.0; blk.len()])?;
         seam.run(dy, Piece::Embed, None, n, at, tok)?;
@@ -1119,7 +1137,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 43] = [
+    const ALL: [&str; 44] = [
         "gemma4",
         "gemma4-kv",
         "qwen35",
@@ -1139,6 +1157,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         "ricursive",
         "beam",
         "nanbeige",
+        "dory",
         "mimo",
         "mimo-released",
         "minimax",

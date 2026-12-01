@@ -4206,7 +4206,7 @@ fn minimax_m3_1_flash_describes_its_sparse_attention_its_experts_and_its_stored_
     assert!(cfg["text_config"].get("model_type").is_none() && cfg["model_type"] == "minimax_m3_vl");
     let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
     let pn = Norm::rms_plus_one(1e-6);
-    let mlp = super::kinds::Mlp { act: Act::SwigluOai { alpha: 1.702 }, gated: true, bias: false, clamp: Some(Clamp::Gate(7.0)) };
+    let mlp = super::kinds::Mlp { act: Act::SwigluOai { alpha: 1.702 }, gated: true, bias: false, clamp: Some(Clamp::Gate(7.0)), scales: None, norm: None };
     assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.final_norm, d.desc.embed.scale, d.fp8_block), (120, false, pn, 1.0, None));
     assert_eq!((d.desc.hidden, d.desc.vocab, d.desc.rope.as_ref()), (6144, 200_064, Some(&Rope::plain(1e7, 64))));
     assert!(d.desc.mtp.is_empty() && d.desc.vision.is_none() && d.mtp_layers == 0);
@@ -5554,7 +5554,7 @@ fn cosmos3_edge_describes_its_text_model_and_leaves_its_tower_and_generator() {
                 assert!(a.q_norm.is_none() && a.k_norm.is_none() && a.gate.is_none() && a.scale == 128f32.powf(-0.5), "block {i}");
                 assert_eq!(a.rope.as_ref(), Some(&rope), "block {i}");
             }
-            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(*m, Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None }, "block {i}"),
+            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(*m, Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None, scales: None, norm: None }, "block {i}"),
             other => panic!("block {i}: {other:?}"),
         }
     }
@@ -5666,7 +5666,9 @@ fn cohere2_moe_describes_its_release_as_parallel_blocks() {
         assert!(at.q_norm.is_none() && at.k_norm.is_none() && at.gate.is_none() && at.scale == 128f32.powf(-0.5), "layer {l}");
         assert_eq!(at.rope.as_ref(), (l == 0 || !full).then_some(&rope), "layer {l}");
         match &f.body {
-            Body::Ffn(Ffn::Mlp(m)) => assert!(l == 0 && *m == Mlp { act: Act::Silu, gated: true, bias: false, clamp: None }, "layer {l}"),
+            Body::Ffn(Ffn::Mlp(m)) => {
+                assert!(l == 0 && *m == Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None }, "layer {l}")
+            }
             Body::Ffn(Ffn::Moe(m)) => {
                 let r = &m.router;
                 assert!(l > 0 && m.shared.is_none() && !m.shared_average && !m.shared_gate && m.latent.is_none(), "layer {l}");
@@ -5774,7 +5776,7 @@ fn north_describes_its_text_model_as_parallel_blocks_and_leaves_its_tower() {
         assert_eq!((at.heads, at.kv_heads, at.head_dim, at.window, at.bias, at.sinks), (16, 8, 128, (!full).then_some(4096), false, false), "layer {l}");
         assert!(at.q_norm.is_none() && at.k_norm.is_none() && at.gate.is_none() && at.scale == 128f32.powf(-0.5), "layer {l}");
         assert_eq!(at.rope.as_ref(), (!full).then_some(&rope), "layer {l}");
-        assert_eq!(f.body, Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: true, bias: false, clamp: None })), "layer {l}");
+        assert_eq!(f.body, Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None })), "layer {l}");
     }
     assert_eq!(d.blocks[0].iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["norm_in", "q", "k", "v", "o"]);
     assert_eq!(d.blocks[1].iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["gate", "up", "down"]);
@@ -5932,7 +5934,7 @@ fn nanbeige_describes_its_release() {
                 assert_eq!((a.heads, a.kv_heads, a.head_dim, a.v_head_dim, a.window, a.bias), (48, 8, 128, 128, None, false), "block {i}");
                 assert_eq!((a.rope.clone(), a.q_norm, a.scale), (Some(Rope::plain(70_000_000.0, 128)), None, 128f32.powf(-0.5)), "block {i}");
             }
-            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(*m, Mlp { act: Act::Silu, gated: true, bias: false, clamp: None }, "block {i}"),
+            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(*m, Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None }, "block {i}"),
             other => panic!("block {i}: {other:?}"),
         }
     }
@@ -5993,6 +5995,222 @@ fn nanbeige_reads_its_config_as_the_class_does() {
     refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
 }
 
+/// Nemotron-Labs Dory as released (its recorded header): 72 blocks of 2,560, an attention's then an MLP's in turn, every norm a weightless L2 norm; the
+/// attention 16 query heads over 4 of 256, sliding over 1,024 positions with the rotary of base 10,000 but every fourth layer's over the whole context at
+/// 10,000,000, unit queries and keys, the queries scaled a channel after the rotary (sqrt(256) / 0.0177), a gate of its own product scaled a channel
+/// (2560^0.25 / 0.0177), the output normed before its product; the MLP of 7,168 scaled a channel (sqrt(2560)) and normed before `down`; the residual
+/// normalized at rates times 0.05 / 0.0177; the head its own, the logits scaled a vocabulary entry (1 / 0.0177). Blocks 16 to 56 run twice, each pass from
+/// the final norm of the residual plus the entry's, keys and values a pass. Every tensor of the checkpoint is read at its shape, each once.
+#[test]
+fn dory_describes_its_release() {
+    use super::kinds::{Act, Attn, Between, Body, Ffn, GateFrom, Looped, Mixer, Mlp, Norm, NormKind, NormWeight, PassCache, Residual, Rope, Rounding};
+    let h = fixture("headers/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.desc.embed.scale), (72, false, 2560, 131_072, 1.0));
+    assert_eq!(d.looped, Some(Looped { blocks: (16, 56), passes: 2, between: Between::FinalNormPlusEntry, cache: PassCache::Own }));
+    assert_eq!((d.order().len(), d.named_layers(56)), (112, 36));
+    let l2 = Norm { kind: NormKind::L2, weight: NormWeight::None, eps: 1e-6, rounding: Rounding::F32 };
+    assert_eq!(
+        (d.desc.final_norm, d.final_norm.as_str(), d.desc.head.vocab_scale, d.desc.head.rounding),
+        (l2, "", Some((1.0 / 0.0177f64) as f32), Rounding::Once)
+    );
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        assert!(b.norm_in == l2 && b.norm_out == Some(l2) && b.residual == Residual::Lerp { scale: (0.05f64 / 0.0177) as f32 }, "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => {
+                let full = (i / 2 + 1) % 4 == 0;
+                let Attn { heads, kv_heads, head_dim, window, rope, q_norm, k_norm, gate, q_chan, gate_scale, o_norm, scale, .. } = a.clone();
+                assert_eq!(
+                    (heads, kv_heads, head_dim, window, q_norm, k_norm, o_norm),
+                    (16, 4, 256, (!full).then_some(1024), Some(l2), Some(l2), Some(l2)),
+                    "block {i}"
+                );
+                assert_eq!(rope, Some(Rope::plain(if full { 10_000_000.0 } else { 10_000.0 }, 256)), "block {i}");
+                assert_eq!((gate.map(|g| (g.act, g.from, g.norm)), scale), (Some((Act::Sigmoid, GateFrom::Own, None)), 1.0 / 16.0), "block {i}");
+                assert_eq!((q_chan, gate_scale), (Some((16.0 / 0.0177f64) as f32), Some((2560f64.powf(0.25) / 0.0177) as f32)), "block {i}");
+            }
+            Body::Ffn(Ffn::Mlp(m)) => {
+                assert_eq!(*m, Mlp { scales: Some(2560f64.sqrt() as f32), norm: Some(l2), ..Mlp::gated(Act::Silu) }, "block {i}");
+            }
+            other => panic!("block {i}: {other:?}"),
+        }
+    }
+    assert_eq!(d.blocks[16].iter().find(|(r, _)| r == "rate").map(|(_, s)| s.names()), Some(vec!["backbone.layers.16.attn_alpha".to_string()]));
+    assert_eq!(d.extra.iter().map(|(r, s)| (r.as_str(), s.names())).collect::<Vec<_>>(), [("logit_scale", vec!["lm_head.logit_scale".to_string()])]);
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.names().len(), have.len()), (507, 507));
+}
+
+/// The Dory builder reads a config as its two readers agree on it, and refuses in words what they read apart: the keys they default differently
+/// unsaid (`initializer_range`, the sections, the passes), a partial rotary, a gate's scale of its own, odd sections, blocks out of their turn. One pass is
+/// a model with no loop; "last_loop" is the passes sharing the last one's keys and values; `n_recurrent_layers` unsaid is the blocks between the others.
+#[test]
+fn dory_reads_its_config_as_its_readers_agree() {
+    use super::kinds::{Between, Looped, PassCache};
+    let types: Vec<&str> = (0..8)
+        .map(|i| {
+            if i % 2 == 1 {
+                "mlp"
+            } else if i == 6 {
+                "full_attention"
+            } else {
+                "sliding_attention"
+            }
+        })
+        .collect();
+    let base = serde_json::json!({"architectures": ["DoryForCausalLM"], "model_type": "dory", "vocab_size": 64, "hidden_size": 256,
+        "num_hidden_layers": 8, "intermediate_size": 512, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "initializer_range": 0.02,
+        "n_input_layers": 2, "n_recurrent_layers": 4, "n_output_layers": 2, "n_recurrent_loops": 3, "sliding_window": 8, "layer_types": types,
+        "rope_parameters": {"sliding_attention": {"rope_type": "default", "rope_theta": 10000.0}, "full_attention": {"rope_type": "default", "rope_theta": 1e6}}});
+    let with = |keys: serde_json::Value| {
+        let mut c = base.clone();
+        for (k, v) in keys.as_object().unwrap() {
+            match v {
+                serde_json::Value::Null => c.as_object_mut().unwrap().remove(k),
+                v => c.as_object_mut().unwrap().insert(k.clone(), v.clone()),
+            };
+        }
+        c
+    };
+    let looped = |keys: serde_json::Value| describe(&with(keys)).unwrap_or_else(|e| panic!("{}", e.msg)).looped;
+    let run = |passes, cache| Some(Looped { blocks: (2, 6), passes, between: Between::FinalNormPlusEntry, cache });
+    assert_eq!(looped(serde_json::json!({})), run(3, PassCache::Own));
+    assert_eq!(looped(serde_json::json!({"n_recurrent_layers": null})), run(3, PassCache::Own));
+    assert_eq!(looped(serde_json::json!({"recurrent_kv_cache_mode": "last_loop"})), run(3, PassCache::Last));
+    assert_eq!(looped(serde_json::json!({"n_recurrent_loops": 1})), None);
+    // (the looped model names the tensors of the model with no loop)
+    let (three, one) = (describe(&with(serde_json::json!({}))).unwrap(), describe(&with(serde_json::json!({"n_recurrent_loops": 1}))).unwrap());
+    assert!(three.names() == one.names() && three.desc == one.desc && three.blocks == one.blocks);
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    for key in ["initializer_range", "n_input_layers", "n_output_layers", "n_recurrent_loops"] {
+        refused(with(serde_json::json!({ key: null })), &format!("no {key}"));
+    }
+    refused(with(serde_json::json!({"rope_parameters": null})), "no rope_parameters");
+    refused(with(serde_json::json!({"layer_types": null})), "no list layer_types");
+    refused(with(serde_json::json!({"attention_output_gate_logit_scale_init": 16.0})), "attention_output_gate_logit_scale_init");
+    refused(with(serde_json::json!({"n_input_layers": 1, "n_recurrent_layers": 5})), "whole layers");
+    refused(with(serde_json::json!({"n_recurrent_layers": 2})), "blocks 2 + 2 + 2 of num_hidden_layers 8");
+    refused(
+        with(serde_json::json!({"layer_types": ["mlp", "sliding_attention", "mlp", "sliding_attention", "mlp", "full_attention", "mlp", "mlp"]})),
+        "layer_types[0]",
+    );
+    refused(
+        with(serde_json::json!({"rope_parameters": {"sliding_attention": {"rope_type": "default", "rope_theta": 1e4, "partial_rotary_factor": 0.5},
+            "full_attention": {"rope_type": "default", "rope_theta": 1e6}}})),
+        "a partial rotary",
+    );
+    refused(with(serde_json::json!({"recurrent_kv_cache_mode": "loop1"})), "loop1");
+    refused(with(serde_json::json!({"tie_word_embeddings": true})), "tied");
+    refused(with(serde_json::json!({"hidden_act": "gelu"})), "hidden_act");
+    refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
+}
+
+/// LongCat-Flash-Chat as released (its recorded header; its config names no model type, its architecture `LongcatFlashForCausalLM` does): 28 layers of
+/// 6,144, each five blocks: a latent attention (64 heads, query latent 1,536 and key-value latent 512 each normed at 1e-5 and scaled by sqrt(6144 /
+/// rank), heads of 128 + 64 rotated in interleaved pairs at 10,000,000, values of 128), a gated SiLU MLP of 12,288, the second attention and MLP, then
+/// the shortcut experts on the first MLP's normed input: 512 gated SiLU experts of 2,048 and 256 identity experts, the softmax of the router's logits,
+/// the best 12 of the scores plus the choice bias, unnormalized, times 6. Every tensor of the checkpoint but the draft layer's is read at its shape, each
+/// once; the description is refused by every lowering by the first kind none runs, the identity experts.
+#[test]
+fn longcat_flash_describes_its_release() {
+    use super::kinds::{Act, Body, Ffn, Mixer, Mlp, Norm, NormKind, Residual, RopeStyle, RouterScore};
+    let h = fixture("headers/LongCat-Flash-Chat.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.looped), (140, false, 6144, 131_072, None));
+    let n = Norm::rms(1e-5);
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        assert_eq!((b.norm_out, b.residual.clone()), (None, Residual::Add), "block {i}");
+        match (i % 5, &b.body) {
+            (0 | 2, Body::Mixer(Mixer::Mla(m))) => {
+                assert_eq!(b.norm_in, n, "block {i}");
+                assert_eq!(
+                    (m.heads, m.q_lora, m.kv_lora, m.nope, m.rope_dim, m.v_dim, m.q_norm, m.kv_norm),
+                    (64, Some(1536), 512, 128, 64, 128, n, n),
+                    "block {i}"
+                );
+                let r = m.rope.as_ref().unwrap();
+                assert_eq!(
+                    (r.theta, r.dim, r.style, m.scale, m.indexer.is_none()),
+                    (10_000_000.0, 64, RopeStyle::Interleaved, 192f32.powf(-0.5), true),
+                    "block {i}"
+                );
+                assert_eq!(m.lora_scales, Some((2.0, 12f64.sqrt() as f32)), "block {i}");
+            }
+            (1 | 3, Body::Ffn(Ffn::Mlp(m))) => assert!(b.norm_in == n && *m == Mlp::gated(Act::Silu), "block {i}"),
+            (4, Body::Ffn(Ffn::Moe(m))) => {
+                assert_eq!(
+                    (b.norm_in.kind, m.input_of, m.experts, m.zero_experts, m.shared.is_none()),
+                    (NormKind::Identity, Some(i - 3), 512, 256, true),
+                    "block {i}"
+                );
+                let r = &m.router;
+                assert_eq!((r.score, r.bias, r.top_k, r.renorm, r.scale, r.groups), (RouterScore::Softmax, true, 12, false, 6.0, None), "block {i}");
+            }
+            (_, other) => panic!("block {i}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        d.blocks[4].iter().map(|(r, s)| (r.as_str(), s.names().len())).collect::<Vec<_>>(),
+        [("router", 1), ("choice_bias", 1), ("experts_gate_up", 1024), ("experts_down", 512)]
+    );
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let drafts = have.iter().filter(|n| n.starts_with("model.mtp.")).count();
+    assert_eq!((d.names().len(), have.len() - drafts), (43_739, 43_739));
+    assert_eq!(crate::dynamic::split::not_run(&d), Some(super::kinds::Moe::ZERO_NOT_RUN));
+    let e = crate::support::family(text, "LongCat-Flash-Chat").unwrap_err().what;
+    assert!(e.contains(super::kinds::Moe::ZERO_NOT_RUN) && e.contains("LongcatFlashForCausalLM"), "{e}");
+}
+
+/// The LongCat-Flash builder refuses in words what its readers read apart or what no kind holds: Flash-Lite's and Flash-Lite-Sparse's n-gram
+/// embedding (by their architectures), `num_hidden_layers`, a scale of the latents turned off, an attention other than the latent one, a draft key
+/// left alone; unsaid, the routed experts' scale is 6 and no identity expert is a model without them.
+#[test]
+fn longcat_flash_reads_its_config_as_its_readers_agree() {
+    let base = serde_json::json!({"architectures": ["LongcatFlashForCausalLM"], "vocab_size": 64, "hidden_size": 256, "ffn_hidden_size": 512,
+        "expert_ffn_hidden_size": 128, "num_layers": 2, "num_attention_heads": 2, "kv_lora_rank": 64, "q_lora_rank": 128, "qk_rope_head_dim": 32,
+        "v_head_dim": 64, "qk_nope_head_dim": 64, "n_routed_experts": 4, "zero_expert_num": 2, "moe_topk": 2, "rope_theta": 1e6});
+    let with = |keys: serde_json::Value| {
+        let mut c = base.clone();
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        c
+    };
+    let moe = |c: serde_json::Value| match describe(&c).unwrap_or_else(|e| panic!("{}", e.msg)).desc.blocks[4].body.clone() {
+        super::kinds::Body::Ffn(super::kinds::Ffn::Moe(m)) => (m.router.scale, m.zero_experts, m.input_of),
+        b => panic!("{b:?}"),
+    };
+    assert_eq!(moe(with(serde_json::json!({}))), (6.0, 2, Some(1)));
+    assert_eq!(moe(with(serde_json::json!({"zero_expert_num": 0, "routed_scaling_factor": 2.5}))), (2.5, 0, Some(1)));
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(with(serde_json::json!({"architectures": ["LongcatFlashNgramForCausalLM"]})), super::describe::LONGCAT_NGRAM_NOT_DESCRIBED);
+    refused(with(serde_json::json!({"architectures": ["LongcatCausalLM"]})), super::describe::LONGCAT_NGRAM_NOT_DESCRIBED);
+    refused(with(serde_json::json!({"num_hidden_layers": 4})), "num_hidden_layers");
+    refused(with(serde_json::json!({"mla_scale_kv_lora": false})), "mla_scale_kv_lora = false");
+    refused(with(serde_json::json!({"attention_method": "LSA"})), "attention_method");
+    refused(with(serde_json::json!({"zero_expert_type": "zero"})), "zero_expert_type");
+    refused(with(serde_json::json!({"moe_topk": 7})), "moe_topk = 7");
+    refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
+}
+
 /// Ripple as released (Ricursive's, its recorded header): 80 layers of 5,120, each an attention and a gated MLP of 40,960 between two norms; the attention
 /// 80 query heads over 8 of 128, twice the hidden width, with normed queries and keys, an output gate of its own product and a value residual; its sliding
 /// layers (four of every five) windowed to 1,024 positions with the plain rotary and every fifth over the whole context with no positions; the MLP's gate
@@ -6014,7 +6232,9 @@ fn ricursive_describes_its_release() {
                 assert_eq!((a.q_norm, a.k_norm, a.rope.clone()), (Some(n), Some(n), sliding.then(|| Rope::plain(10_000.0, 128))), "block {i}");
                 assert_eq!(a.gate, Some(OutGate { act: Act::Sigmoid, from: GateFrom::Own, norm: None }), "block {i}");
             }
-            Body::Ffn(Ffn::Mlp(m)) => assert_eq!(*m, Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(Clamp::Gate(20.0)) }, "block {i}"),
+            Body::Ffn(Ffn::Mlp(m)) => {
+                assert_eq!(*m, Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(Clamp::Gate(20.0)), scales: None, norm: None }, "block {i}")
+            }
             other => panic!("block {i}: {other:?}"),
         }
     }
@@ -6384,7 +6604,7 @@ fn apertus1p5_reads_its_config_as_the_classes_do() {
             assert_eq!((a.heads, a.kv_heads, a.head_dim, a.q_norm.is_some(), a.k_norm.is_some(), a.window), (32, 8, 128, true, true, None));
             let r = a.rope.as_ref().unwrap();
             assert!(r.theta == 4e6 && r.dim == 128 && matches!(r.scaling, RopeScaling::Llama3 { factor, original_max: 8192, .. } if factor == 32.0), "{r:?}");
-            assert_eq!(*m, Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None });
+            assert_eq!(*m, Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None, scales: None, norm: None });
         }
         other => panic!("{other:?}"),
     }

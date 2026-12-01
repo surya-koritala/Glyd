@@ -459,6 +459,7 @@ mod tests {
                 collapse: crate::runtime::kinds::Collapse::None,
                 rounding: crate::runtime::kinds::Rounding::F32,
                 correction: false,
+                vocab_scale: None,
             },
             mtp: Vec::new(),
             vision: None,

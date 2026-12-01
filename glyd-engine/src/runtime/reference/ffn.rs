@@ -28,7 +28,7 @@ fn finish(m: &Mlp, first: &[f32], down: impl FnOnce(&[f32]) -> Result<Vec<f32>>)
 
 /// The dense MLP of roles `{prefix}gate`, `{prefix}up` (or `{prefix}gate_up`), `{prefix}down`.
 pub fn mlp(m: &Mlp, p: &Params, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
-    let first = if p.has_prod(&format!("{prefix}gate_up")) {
+    let mut first = if p.has_prod(&format!("{prefix}gate_up")) {
         p.prod(&format!("{prefix}gate_up"), x)?
     } else if m.gated {
         let mut v = p.prod(&format!("{prefix}gate"), x)?;
@@ -37,6 +37,18 @@ pub fn mlp(m: &Mlp, p: &Params, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
     } else {
         p.prod(&format!("{prefix}up"), x)?
     };
+    // (the gate's and the up's sums scaled a channel before the activation, nGPT's `suv` (Dory's): each times its scale times the factor, in fp32)
+    if let Some(f) = m.scales {
+        let (g, u) = (p.vec(&format!("{prefix}gate_scale"))?, p.vec(&format!("{prefix}up_scale"))?);
+        let i = first.len() / 2;
+        if !m.gated || g.len() != i || u.len() != i {
+            return err(format!("an MLP's scales of {} and {} values for a gate and an up of {i} (gated {})", g.len(), u.len(), m.gated));
+        }
+        for j in 0..i {
+            first[j] *= g[j] * f;
+            first[i + j] *= u[j] * f;
+        }
+    }
     // (the xIELU: its four numbers its own roles, an MLP of no gate, bias or limit)
     if m.act == crate::runtime::kinds::Act::Xielu {
         if let Some(why) = m.not_run() {
@@ -46,7 +58,11 @@ pub fn mlp(m: &Mlp, p: &Params, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
         let h: Vec<f32> = first.iter().map(|&u| super::xielu(x, u)).collect();
         return p.prod(&format!("{prefix}down"), &h);
     }
-    finish(m, &first, |h| p.prod(&format!("{prefix}down"), h))
+    // (the activated product normed before `down`, Dory's)
+    finish(m, &first, |h| match &m.norm {
+        Some(n) => p.prod(&format!("{prefix}down"), &norm(n, h, None, None)),
+        None => p.prod(&format!("{prefix}down"), h),
+    })
 }
 
 /// An xIELU's four numbers as its MLP's roles hold them (`kinds::Act::Xielu`): [alpha_p, alpha_n, beta, eps], each one value.
@@ -249,8 +265,15 @@ pub fn moe_routed(m: &Moe, p: &Params, x: &[f32], token: u32) -> Result<(Vec<f32
 /// input row (`logits::held_on_choices`).
 pub fn route_of(m: &Moe, p: &Params, x: &[f32], token: u32, take: Option<&[usize]>) -> Result<Routed> {
     let logits = p.prod("router", x)?;
-    if logits.len() != m.router.routers.max(1) * m.experts {
-        return err(format!("a router of {} logits for {} experts by {} routers", logits.len(), m.experts, m.router.routers));
+    // (experts that are the identity are scored after the routed ones: `Moe::zero_experts`)
+    if logits.len() != m.router.routers.max(1) * (m.experts + m.zero_experts) {
+        return err(format!(
+            "a router of {} logits for {} experts and {} identity experts by {} routers",
+            logits.len(),
+            m.experts,
+            m.zero_experts,
+            m.router.routers
+        ));
     }
     let hash = if m.router.hash {
         let t = p.vec("hash")?;
@@ -287,6 +310,9 @@ pub fn moe_banked(m: &Moe, own: &Params, bank: Option<&Params>, x: &[f32], token
         return err("experts of another block's bank with a latent of their own or hash routing: the bank is a router and experts on the model's width");
     }
     let c = route_of(m, p, x, token, take)?;
+    if m.zero_experts > 0 && (m.latent.is_some() || m.router.hash) {
+        return err("experts that are the identity beside a latent of the experts' own or hash routing: the identity adds the block's input");
+    }
     // the experts' input: x, or its latent projection
     let z = match &m.latent {
         Some(l) => {
@@ -311,6 +337,14 @@ pub fn moe_banked(m: &Moe, own: &Params, bank: Option<&Params>, x: &[f32], token
     let z = if sim { p.fp8(&z) } else { z };
     let mut acc = vec![0f64; out];
     for (&e, &we) in c.ids.iter().zip(&c.w) {
+        // (an identity expert: its weight times the block's input, `Moe::zero_experts`)
+        if e >= m.experts {
+            if x.len() != out {
+                return err(format!("an identity expert on an input of {} values, where the experts' output is {out}", x.len()));
+            }
+            acc.iter_mut().zip(x).for_each(|(a, &v)| *a += we as f64 * v as f64);
+            continue;
+        }
         let first = matvec_w(gu.part(e * rows * z.len(), rows * z.len()), z.len(), &z);
         let dn = down.part(e * out * inter, out * inter);
         let mut y = if sim {
@@ -499,12 +533,14 @@ mod tests {
         let m = Moe {
             router: Router { bias: true, routers: 2, expert_scale: true, ..r(RouterScore::Sigmoid, 2) },
             experts: ne,
-            expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None },
+            expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None },
             shared: None,
             shared_gate: false,
             shared_average: false,
             experts_from: None,
             latent: None,
+            zero_experts: 0,
+            input_of: None,
         };
         let mut p = Params::new();
         p.put("router", &[2 * ne, d], fill("two.router", 2 * ne * d, -1.0, 1.0));
@@ -565,7 +601,7 @@ mod tests {
     fn a_shared_expert_averaged_with_the_routed_sum() {
         use crate::runtime::reference::testing::fill;
         let (d, inter, ne) = (6, 4, 4);
-        let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None };
+        let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None };
         let sum = Moe {
             router: r(RouterScore::SoftmaxChosen, 2),
             experts: ne,
@@ -575,6 +611,8 @@ mod tests {
             shared_average: false,
             experts_from: None,
             latent: None,
+            zero_experts: 0,
+            input_of: None,
         };
         let avg = Moe { shared_average: true, ..sum.clone() };
         let mut p = Params::new();
@@ -645,7 +683,7 @@ mod tests {
         }
         // (past eps the exponential's argument is held at eps: expm1(-1e-6) - x, for a small x near 0 from below)
         assert!((xielu(x, -1e-8) - ((libm::expm1f(-1e-6) + 1e-8) * 0.8 - 0.5e-8)).abs() < 1e-9);
-        let m = Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None };
+        let m = Mlp { act: Act::Xielu, gated: false, bias: false, clamp: None, scales: None, norm: None };
         let mut p = Params::new();
         p.put("up", &[3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         p.put("down", &[2, 3], vec![1.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
@@ -663,7 +701,7 @@ mod tests {
 
     #[test]
     fn activations() {
-        let m = Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(Clamp::Gate(1.0)) };
+        let m = Mlp { act: Act::Silu, gated: true, bias: false, clamp: Some(Clamp::Gate(1.0)), scales: None, norm: None };
         assert_eq!(activate(&m, Some(3.0), -5.0), -super::super::silu(1.0));
         // (the limit on the activated gate, Ling's: silu(3) is over 1 and held to it, where the gate held first gives silu(1); under the limit the two agree,
         // and the up is held both ways in both)

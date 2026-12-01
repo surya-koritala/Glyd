@@ -253,6 +253,18 @@ pub const NEMOTRON: Convention = Convention {
     unread: &["mtp."],
 };
 
+/// Dory's (`backbone.`): Nemotron-H's layout, each of its layers one block (an attention's or an MLP's, `mixer.` the block's body), no final norm's
+/// tensor (the final norm has no weight), the logits' scale a vocabulary entry beside the head (`lm_head.logit_scale`).
+pub const DORY: Convention = Convention {
+    name: "Dory",
+    layers: "backbone.layers.",
+    embed: "backbone.embeddings.weight",
+    final_norm: "",
+    head: "lm_head.weight",
+    extra: &[("logit_scale", "lm_head.logit_scale")],
+    unread: &[],
+};
+
 /// The parts' tables.
 pub mod part {
     use super::Roles;
@@ -384,6 +396,50 @@ pub mod part {
         ("experts_gate_up", "mlp.experts.{E}.gate_proj.weight|mlp.experts.{E}.up_proj.weight"),
         ("experts_down", "mlp.experts.{E}.down_proj.weight"),
         ("norm_out", "post_feedforward_layernorm.weight"),
+    ];
+
+    // ---- Dory: a layer of the checkpoint is a block, its body under `mixer.`; no norm has a weight
+    /// An attention block: q, k, v and o, its gate's product (`g_proj`), the queries' scale a channel (`sqk`), the gate's (`s_gate`), the residual's rate
+    /// (`attn_alpha`).
+    pub const DORY_ATTN: Roles = &[
+        ("q", "mixer.q_proj.weight"),
+        ("k", "mixer.k_proj.weight"),
+        ("v", "mixer.v_proj.weight"),
+        ("o", "mixer.o_proj.weight"),
+        ("g", "mixer.g_proj.weight"),
+        ("q_chan", "mixer.sqk"),
+        ("g_scale", "mixer.s_gate"),
+        ("rate", "attn_alpha"),
+    ];
+    /// An MLP block: the gated MLP's three products, its gate's and up's scales a channel (`suv_gate`, `suv_up`), the residual's rate (`mlp_alpha`).
+    pub const DORY_MLP: Roles = &[
+        ("gate", "mixer.gate_proj.weight"),
+        ("up", "mixer.up_proj.weight"),
+        ("down", "mixer.down_proj.weight"),
+        ("gate_scale", "mixer.suv_gate"),
+        ("up_scale", "mixer.suv_up"),
+        ("rate", "mlp_alpha"),
+    ];
+
+    // ---- LongCat-Flash: Hugging Face's layout, a layer's two latent attentions, two MLPs and one block of experts each under an index of its own
+    /// A latent attention under `self_attn.{0,1}`: DeepSeek-V3's names (its norm before it is the layer's `input_layernorm.{0,1}`).
+    pub const LONGCAT_MLA: Roles = &[
+        ("q_a", "q_a_proj.weight"),
+        ("q_a_norm", "q_a_layernorm.weight"),
+        ("q_b", "q_b_proj.weight"),
+        ("kv_a", "kv_a_proj_with_mqa.weight"),
+        ("kv_a_norm", "kv_a_layernorm.weight"),
+        ("kv_b", "kv_b_proj.weight"),
+        ("o", "o_proj.weight"),
+    ];
+    /// A dense MLP under `mlps.{0,1}` (its norm before it is the layer's `post_attention_layernorm.{0,1}`).
+    pub const LONGCAT_MLP: Roles = &[("gate", "gate_proj.weight"), ("up", "up_proj.weight"), ("down", "down_proj.weight")];
+    /// The block of experts: its router (`classifier`, the routed experts' rows then the identity ones') with the choice bias, the routed experts.
+    pub const LONGCAT_MOE: Roles = &[
+        ("router", "mlp.router.classifier.weight"),
+        ("choice_bias", "mlp.router.e_score_correction_bias"),
+        ("experts_gate_up", "mlp.experts.{E}.gate_proj.weight|mlp.experts.{E}.up_proj.weight"),
+        ("experts_down", "mlp.experts.{E}.down_proj.weight"),
     ];
 
     // ---- A.X-K2: DeepSeek-V3.2's names (`MLA`, `MLA_INDEXER`, `MOE`, `MLP_BODY`), a gated norm's RMS norm under `.norm` and its gate's two products beside

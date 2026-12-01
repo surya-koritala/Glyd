@@ -1108,6 +1108,33 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }) {
         return Some(Indexer::GROUPED_NOT_RUN);
     }
+    // (the normalized residual and its parts are the normalized layers' lowering's alone, `dynamic::ngpt`)
+    use crate::runtime::kinds::{Attn, Head, Mlp};
+    if blocks().any(|b| matches!(b.residual, Residual::Lerp { .. })) {
+        if let Some(p) = open(Residual::LERP_NOT_RUN) {
+            return Some(p);
+        }
+    }
+    if mixer(&|m| matches!(m, Mixer::Attention(a) if a.q_chan.is_some() || a.gate_scale.is_some() || a.o_norm.is_some())) {
+        if let Some(p) = open(Attn::NORMED_NOT_RUN) {
+            return Some(p);
+        }
+    }
+    let normed_mlp = |m: &Mlp| m.scales.is_some() || m.norm.is_some();
+    if blocks().any(|b| match &b.body {
+        Body::Ffn(crate::runtime::kinds::Ffn::Mlp(m)) => normed_mlp(m),
+        Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) => normed_mlp(&m.expert) || m.shared.as_ref().is_some_and(normed_mlp),
+        _ => false,
+    }) {
+        if let Some(p) = open(Mlp::NORMED_NOT_RUN) {
+            return Some(p);
+        }
+    }
+    if d.desc.head.vocab_scale.is_some() {
+        if let Some(p) = open(Head::VOCAB_SCALE_NOT_RUN) {
+            return Some(p);
+        }
+    }
     // (looped depth is the dense lowering's alone, `lower::dense`)
     if d.looped.is_some() {
         if let Some(p) = open(crate::runtime::kinds::Looped::NOT_RUN) {
@@ -1129,6 +1156,18 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     // (a router and experts several layers read, Intern-S2-Mobius's banks: every block of experts of the executor holds its own, with its shared expert)
     if blocks().any(|b| matches!(&b.body, Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.experts_from.is_some())) {
         return Some(crate::runtime::kinds::Moe::BANK_NOT_RUN);
+    }
+    // (LongCat-Flash's: experts that are the identity, experts that read an earlier block's normed input, and latents scaled after their norms: no lowering
+    // runs them)
+    let moe = |f: &dyn Fn(&crate::runtime::kinds::Moe) -> bool| blocks().any(|b| matches!(&b.body, Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if f(m)));
+    if moe(&|m| m.zero_experts > 0) {
+        return Some(crate::runtime::kinds::Moe::ZERO_NOT_RUN);
+    }
+    if moe(&|m| m.input_of.is_some()) {
+        return Some(crate::runtime::kinds::Moe::INPUT_OF_NOT_RUN);
+    }
+    if mixer(&|m| matches!(m, Mixer::Mla(x) if x.lora_scales.is_some())) {
+        return Some(crate::runtime::kinds::Mla::LORA_SCALES_NOT_RUN);
     }
     // (a part's output times one plus a scale a channel before its add, the same family's `layer_scale`: a block's norm after it that is no norm)
     let scale = |n: &crate::runtime::kinds::Norm| n.kind == crate::runtime::kinds::NormKind::Identity && n.weight != crate::runtime::kinds::NormWeight::None;
@@ -1305,11 +1344,9 @@ pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max
     use crate::runtime::kinds::{Body, Mixer, Residual};
     let plain_attention =
         |b: &crate::runtime::kinds::Block| !matches!(b.body, Body::Mixer(_)) || matches!(b.body, Body::Mixer(Mixer::Attention(_) | Mixer::ShortConv(_)));
-    if d.desc
-        .blocks
-        .iter()
-        .all(|b| plain_attention(b) && matches!(b.residual, Residual::Add | Residual::AddScaled(_) | Residual::Mixed { .. } | Residual::Parallel))
-    {
+    if d.desc.blocks.iter().all(|b| {
+        plain_attention(b) && matches!(b.residual, Residual::Add | Residual::AddScaled(_) | Residual::Mixed { .. } | Residual::Parallel | Residual::Lerp { .. })
+    }) {
         return lower::dense(d, Vec::new(), max_pos);
     }
     let st = Stage::whole(nl);
