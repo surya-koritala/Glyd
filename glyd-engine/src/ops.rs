@@ -64,9 +64,9 @@ pub struct Figures {
     /// Tokens written to replies, sequences ended by how they ended (stop, length, stopped by the client or a cancel, error).
     tokens_out: AtomicU64,
     ended: [AtomicU64; 4],
-    /// Requests taken, by the API they are for, and requests refused before any work, by status.
+    /// Requests taken, by the API they are for, and requests refused before any work, by status and why.
     requests: [AtomicU64; 6],
-    refused: Mutex<BTreeMap<u16, u64>>,
+    refused: Mutex<BTreeMap<(u16, &'static str), u64>>,
     /// The cache's pages: all, and those a running sequence holds (set by the scheduler each round; 0 where the engine has no paged cache).
     pub kv_pages: AtomicU64,
     pub kv_pages_held: AtomicU64,
@@ -115,9 +115,15 @@ impl Figures {
         self.requests[i].fetch_add(1, Relaxed);
     }
 
-    /// A request is refused before any work is done for it (the key, the Host, the Origin, a limit, a drain): by its status.
+    /// A request is refused before any work is done for it (the key, the Host, the Origin, a limit, a drain): by its status, and why as its status says it
+    /// (`reason_of`; a 503's is `unavailable` unless `refused_for` says which limit).
     pub fn refused(&self, code: u16) {
-        *self.refused.lock().unwrap_or_else(|e| e.into_inner()).entry(code).or_insert(0) += 1;
+        self.refused_for(code, reason_of(code))
+    }
+
+    /// `refused` with why (`reason`: one word of `REASONS`, the label the scrape gives it).
+    pub fn refused_for(&self, code: u16, reason: &'static str) {
+        *self.refused.lock().unwrap_or_else(|e| e.into_inner()).entry((code, reason)).or_insert(0) += 1;
     }
 
     /// A token of a reply written at `now`: the first of a sequence (its `last` is None) is the time since `began`, a later one the time since the last.
@@ -167,9 +173,29 @@ pub fn request(path: &str) {
     figures().request(path)
 }
 
+/// Why a request is refused, by the status it is refused with where that says it: the key (401), the Origin (403), the Host (421), the time to send it (408),
+/// its size (413, 431), a request that is not one (400); a 503's limit is the caller's to say (`Figures::refused_for`).
+pub fn reason_of(code: u16) -> &'static str {
+    match code {
+        400 => "malformed",
+        401 => "key",
+        403 => "origin",
+        408 => "timeout",
+        413 => "body_size",
+        421 => "host",
+        431 => "header_size",
+        _ => "unavailable",
+    }
+}
+
 /// `Figures::refused` of the process's.
 pub fn refused(code: u16) {
     figures().refused(code)
+}
+
+/// `Figures::refused_for` of the process's.
+pub fn refused_for(code: u16, reason: &'static str) {
+    figures().refused_for(code, reason)
 }
 
 /// `Figures::token` of the process's.
@@ -432,8 +458,15 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
     family(&mut o, "glyd_requests_in_flight", "gauge", "Requests taken and not yet answered to their end.", &one(s.life.inflight()));
     let reqs: Vec<_> = ROUTES.iter().zip(&f.requests).map(|(r, c)| (format!("{{api=\"{r}\"}}"), c.load(Relaxed).to_string())).collect();
     family(&mut o, "glyd_requests_total", "counter", "Requests taken for an API (chat_completions, completions, messages, responses, ollama).", &reqs);
-    let refused: Vec<_> = f.refused.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(c, n)| (format!("{{code=\"{c}\"}}"), n.to_string())).collect();
-    family(&mut o, "glyd_requests_refused_total", "counter", "Requests refused before any work (key, Host, Origin, size, time, drain), by status.", &refused);
+    let refused: Vec<_> =
+        f.refused.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|((c, r), n)| (format!("{{code=\"{c}\",reason=\"{r}\"}}"), n.to_string())).collect();
+    family(
+        &mut o,
+        "glyd_requests_refused_total",
+        "counter",
+        "Requests refused before any work, by status and why: key, origin, host, secret, timeout, body_size, header_size, malformed, draining, in_flight, connections, bodies, threads, unavailable.",
+        &refused,
+    );
     let ends: Vec<_> = ENDS.iter().zip(&f.ended).map(|(r, c)| (format!("{{reason=\"{r}\"}}"), c.load(Relaxed).to_string())).collect();
     family(
         &mut o,
@@ -445,7 +478,7 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
     if !s.engine {
         return o;
     }
-    let v: Vec<u64> = rt.sched.iter().take(7).map(|a| a.load(Relaxed)).collect();
+    let v: Vec<u64> = rt.sched.iter().map(|a| a.load(Relaxed)).collect();
     family(&mut o, "glyd_prompt_tokens_total", "counter", "Prompt tokens run or found in the prefix cache.", &one(v[0] + f.prompt_tokens.load(Relaxed)));
     // (told only where the server tells its requests what they found: `Context::tell_cached`, as /stats)
     if rt.tell_cached.load(Relaxed) {
@@ -461,6 +494,38 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
     f.request_time.render(&mut o, "glyd_request_duration_seconds", "Seconds from a sequence being sent to the scheduler to its end.");
     family(&mut o, "glyd_queue_depth", "gauge", "Sequences waiting for room in the scheduler.", &one(v[6]));
     family(&mut o, "glyd_sequences_running", "gauge", "Sequences the scheduler is running.", &one(v[5]));
+    // (what a router compares engines by: the prompt work still waiting, and the time it would take at the rate prompts have run at)
+    family(
+        &mut o,
+        "glyd_queue_prompt_tokens",
+        "gauge",
+        "Prompt tokens still to run before their first tokens: of the sequences waiting and of those whose prompt is being read (a start the prefix cache holds is counted until it is found).",
+        &one(v[30]),
+    );
+    if v[32] > 0 {
+        family(
+            &mut o,
+            "glyd_queue_prefill_seconds",
+            "gauge",
+            "An estimate of the seconds to run the queue's prompt tokens: glyd_queue_prompt_tokens at the rate the server's prompt passes have run at.",
+            &one(v[30] as f64 * v[33] as f64 / v[32] as f64 / 1e9),
+        );
+    }
+    family(&mut o, "glyd_batch_tokens", "gauge", "Tokens the running sequences hold in the KV cache now: their prompts and replies so far.", &one(v[31]));
+    family(
+        &mut o,
+        "glyd_sequences_preempted_total",
+        "counter",
+        "Sequences sent back to wait for room (their tokens run again, or their cache swapped to the host).",
+        &one(v[2]),
+    );
+    family(
+        &mut o,
+        "glyd_sequences_swapped_total",
+        "counter",
+        "Of the sequences sent back for room, those whose cache was swapped to the host and copied back.",
+        &one(v[29]),
+    );
     let pages = f.kv_pages.load(Relaxed);
     if pages > 0 {
         let held = f.kv_pages_held.load(Relaxed);
@@ -595,12 +660,24 @@ mod tests {
             "glyd_request_duration_seconds",
             "glyd_queue_depth",
             "glyd_sequences_running",
+            "glyd_queue_prompt_tokens",
+            "glyd_batch_tokens",
+            "glyd_sequences_preempted_total",
+            "glyd_sequences_swapped_total",
             "glyd_kv_cache_pages_used",
             "glyd_kv_cache_usage_ratio",
         ] {
             assert!(text.contains(&format!("# TYPE {name} ")) && text.contains(&format!("# HELP {name} ")), "{name} in {text}");
         }
-        assert!(text.contains("glyd_requests_total{api=\"chat_completions\"} ") && text.contains("glyd_requests_refused_total{code=\"401\"} "), "{text}");
+        assert!(
+            text.contains("glyd_requests_total{api=\"chat_completions\"} ") && text.contains("glyd_requests_refused_total{code=\"401\",reason=\"key\"} "),
+            "{text}"
+        );
+        // (a 503's reason is its limit's, where the caller says it)
+        refused_for(503, "draining");
+        assert!(
+            render(&State { model: "m", ready: true, life: &life, engine: true }).contains("glyd_requests_refused_total{code=\"503\",reason=\"draining\"} ")
+        );
         assert!(text.contains("glyd_build_info{version=\"") && text.contains("model=\"Qwen/Qwen3-8B\""), "{text}");
         assert!(text.contains("glyd_ready 1\n") && text.contains("glyd_draining 0\n"), "{text}");
         life.begin_drain();

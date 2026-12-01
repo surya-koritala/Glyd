@@ -2032,7 +2032,7 @@ impl Server {
                 // (a request for a model is in flight until its answer ends, and is not taken while the service drains)
                 crate::ops::request(p);
                 let Some(_inflight) = self.life.enter() else {
-                    crate::ops::refused(503);
+                    crate::ops::refused_for(503, "draining");
                     return error(&mut s, 503, "the service is shutting down: it takes no new requests");
                 };
                 // (how long the model stays loaded from this request on: its `keep_alive`, else the model's own)

@@ -119,7 +119,7 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | metric | kind | what |
 |---|---|---|
 | `glyd_requests_total{api}` | counter | requests taken for `chat_completions`, `completions`, `messages`, `responses`, `ollama` |
-| `glyd_requests_refused_total{code}` | counter | requests refused before any work: 401, 403, 421, 408, 413, 431, 503 (a drain) |
+| `glyd_requests_refused_total{code,reason}` | counter | requests refused before any work, by status and why: `key` (401), `origin` (403), `secret` (403: a management request without the account's secret), `host` (421), `timeout` (408), `body_size` (413), `header_size` (431), `malformed` (400), and the 503s by their limit: `draining`, `in_flight` (8,192 requests), `connections` (50,000), `bodies` (the bodies' 1 GiB), `threads` (no thread to answer on) |
 | `glyd_requests_in_flight` | gauge | requests taken and not yet answered to their end |
 | `glyd_prompt_tokens_total`, `glyd_prefix_cache_hit_tokens_total`, `glyd_generated_tokens_total` | counter | prompt tokens run or found in the prefix cache, those found, tokens written |
 | `glyd_sequences_finished_total{reason}` | counter | `stop`, `length`, `stopped` (the client left or cancelled), `error` |
@@ -127,6 +127,10 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | `glyd_time_per_output_token_seconds` | histogram | between two tokens of one reply |
 | `glyd_request_duration_seconds` | histogram | a sequence from the scheduler to its end |
 | `glyd_queue_depth`, `glyd_sequences_running` | gauge | sequences waiting for room, sequences running |
+| `glyd_queue_prompt_tokens` | gauge | prompt tokens still to run before their first tokens, of the sequences waiting and of those whose prompt is being read (a start the prefix cache holds is counted until it is found, as vLLM's admission counts it): what a router compares engines by |
+| `glyd_queue_prefill_seconds` | gauge | an estimate of the time those tokens take: `glyd_queue_prompt_tokens` at the rate the server's prompt passes have run at (there once a prompt has run) |
+| `glyd_batch_tokens` | gauge | the tokens the running sequences hold in the KV cache now: their prompts and replies so far |
+| `glyd_sequences_preempted_total`, `glyd_sequences_swapped_total` | counter | sequences sent back to wait for room (their tokens run again, or their cache swapped to the host), and of them the swapped ones (`/stats`' `preemptions` and `swapped`) |
 | `glyd_kv_cache_pages`, `glyd_kv_cache_pages_used`, `glyd_kv_cache_usage_ratio` | gauge | the KV cache's pages (for a model whose sequences are slots, its slots) |
 | `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` | gauge | the host tier of KV pages: its bound, the bytes and blocks it holds (where it is on: The host tier of KV pages, below) |
 | `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` | counter | blocks kept on the host as they left the GPU, copied back for a prompt, and let go for room |

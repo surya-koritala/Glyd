@@ -2640,7 +2640,7 @@ fn abort_request(s: &mut dyn Conn, req: &Req, ctx: &Ctx) {
         Err(why) => return respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
         Ok(None) => {
             if let Err(why) = crate::service::manage_check(req.peer, ctx.port, "POST", "/abort_request", &req.body, req.control.as_deref()) {
-                ctx.rt.figures.refused(403);
+                ctx.rt.figures.refused_for(403, "secret");
                 return respond_with(s, 403, "application/json", &req.cors, error_body(&why, 403).as_bytes());
             }
             track_cancel_all(&ctx.rt, "asked")
@@ -3174,14 +3174,14 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ctx.rt.figures.request(&path);
         // (requests being answered are bounded as the connections are: each holds a thread of its own while the engine makes its reply)
         if life.inflight() >= MAX_IN_FLIGHT {
-            ctx.rt.figures.refused(503);
+            ctx.rt.figures.refused_for(503, "in_flight");
             let body = error_body("the server is answering as many requests as it takes: try again", 503);
             return respond_with(&mut *s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), body.as_bytes());
         }
         match life.enter() {
             Some(g) => req.inflight = Some(g),
             None => {
-                ctx.rt.figures.refused(503);
+                ctx.rt.figures.refused_for(503, "draining");
                 let body = error_body("the server is shutting down: it takes no new requests", 503);
                 return respond_with(&mut *s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), body.as_bytes());
             }
@@ -3921,7 +3921,7 @@ fn spawn_handler(s: Box<dyn Conn>, run: impl FnOnce(&mut dyn Conn) + Send + 'sta
         }
     });
     if spawned.is_err() {
-        crate::ops::refused(503);
+        crate::ops::refused_for(503, "threads");
         if let Some(mut s) = cell.lock().ok().and_then(|mut g| g.take()) {
             respond_with(
                 &mut *s,
@@ -5593,7 +5593,7 @@ pub(crate) mod tests {
             assert!(text.contains(name), "{name} in {text}");
         }
         // a refusal is counted: the 401 above
-        assert!(text.contains("glyd_requests_refused_total{code=\"401\"} "), "{text}");
+        assert!(text.contains("glyd_requests_refused_total{code=\"401\",reason=\"key\"} "), "{text}");
         // without a key the metrics are open (this computer's own address, no key)
         let (tx, _rx2) = std::sync::mpsc::channel();
         let open = listen("127.0.0.1:0", "m", 4096, None, true, tx).unwrap();

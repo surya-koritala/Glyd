@@ -59,7 +59,7 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                     Ok((mut sock, _)) => {
                         if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_OPEN {
                             OPEN.fetch_sub(1, Ordering::SeqCst);
-                            crate::ops::refused(503);
+                            crate::ops::refused_for(503, "connections");
                             let out = response_bytes(503, "application/json", "Retry-After: 1\r\n", error_body("too many connections", 503).as_bytes());
                             let _ = timeout(Duration::from_secs(1), sock.write_all(&out)).await;
                             continue;
@@ -219,7 +219,7 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
                         None => share = Some(p),
                     },
                     _ => {
-                        crate::ops::refused(503);
+                        crate::ops::refused_for(503, "bodies");
                         let out = response_bytes(
                             503,
                             "application/json",
