@@ -35,6 +35,7 @@ const FLAG_SQRTSP: i32 = 8;
 const FLAG_TWO: i32 = 16;
 const FLAG_CHOSEN: i32 = 32;
 const FLAG_LBIAS: i32 = 64;
+const FLAG_GZERO: i32 = 128;
 const GROUPS_SHIFT: i32 = 8;
 const KEEP_SHIFT: i32 = 16;
 /// Groups a router's choice takes at most (`Router::groups`): a lane of the selection's warp a group.
@@ -83,17 +84,39 @@ pub struct Router {
     /// the bias added to the logits for the choice, not to the scores (Kolibri-1's: the k largest of logit + bias, each weighed by its sigmoid score):
     /// with sigmoid scores and one router (`kinds::Router::bias_on_logits`)
     pub bias_on_logits: bool,
+    /// with groups: the experts of the groups not kept at a choice score of 0, not out of the choice (`kinds::Router::groups_zero`, A.X-K2's)
+    pub groups_zero: bool,
 }
 
 impl Router {
     /// Qwen3.5 and 3.6 MoE (8 of 256), Gemma 4 (8 of 128; with its per-expert scale in `MoeWeights::escale`): softmax, the k largest, renormalized.
     pub const fn softmax(top_k: usize) -> Router {
-        Router { scoring: Scoring::Softmax, top_k, renorm: true, scale: 1.0, bf16_logits: true, groups: None, routers: 1, bias_on_logits: false }
+        Router {
+            scoring: Scoring::Softmax,
+            top_k,
+            renorm: true,
+            scale: 1.0,
+            bf16_logits: true,
+            groups: None,
+            routers: 1,
+            bias_on_logits: false,
+            groups_zero: false,
+        }
     }
 
     /// DeepSeek's noaux_tc as GLM-5.3-Flash (8 of 288, `scale` 2.5) and Nemotron 3 Super (22 of 512, `scale` 5.0) run it: sigmoid scores in fp32, the selection bias in `MoeWeights::bias`, renormalized, times `scale`.
     pub const fn sigmoid(top_k: usize, scale: f32) -> Router {
-        Router { scoring: Scoring::Sigmoid, top_k, renorm: true, scale, bf16_logits: false, groups: None, routers: 1, bias_on_logits: false }
+        Router {
+            scoring: Scoring::Sigmoid,
+            top_k,
+            renorm: true,
+            scale,
+            bf16_logits: false,
+            groups: None,
+            routers: 1,
+            bias_on_logits: false,
+            groups_zero: false,
+        }
     }
 
     /// moe_select's flags.
@@ -107,6 +130,7 @@ impl Router {
             | (if self.bf16_logits { FLAG_BF16 } else { 0 })
             | (if self.routers == 2 { FLAG_TWO } else { 0 })
             | (if self.bias_on_logits { FLAG_LBIAS } else { 0 })
+            | (if self.groups_zero { FLAG_GZERO } else { 0 })
             | self.groups.map_or(0, |(g, keep)| ((g as i32) << GROUPS_SHIFT) | ((keep as i32) << KEEP_SHIFT))
     }
 }
@@ -216,6 +240,9 @@ impl MoeCfg {
                 "a choice bias on the logits of {} routers of {:?}, groups {:?}: the selection adds it to one router's beside sigmoid scores",
                 r.routers, r.scoring, r.groups
             ));
+        }
+        if r.groups_zero && r.groups.is_none() {
+            return err("groups not kept at a choice score of 0, with no groups");
         }
         if let Act::SwiGluOai { alpha, .. } = self.act {
             if !alpha.is_finite() {
@@ -766,7 +793,7 @@ impl MoeKern {
                     }
                 }
                 row.iter_mut().zip(&b).for_each(|(l, b)| *l += b);
-                // (the choice within the best groups: an expert of a group that is not kept is out of it)
+                // (the choice within the best groups: an expert of a group that is not kept is out of it, or at a key of 0 where the router says so)
                 if let Some((g, keep)) = r.groups {
                     let per = e / g.max(1);
                     let mut sums: Vec<(usize, f32)> = (0..g)
@@ -778,7 +805,7 @@ impl MoeKern {
                         .collect();
                     sums.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
                     for &(j, _) in sums.iter().skip(keep) {
-                        row[j * per..(j + 1) * per].fill(f32::NEG_INFINITY);
+                        row[j * per..(j + 1) * per].fill(if r.groups_zero { 0.0 } else { f32::NEG_INFINITY });
                     }
                 }
             }
@@ -3009,6 +3036,7 @@ mod tests {
             ("MOE_TWO", FLAG_TWO),
             ("MOE_CHOSEN", FLAG_CHOSEN),
             ("MOE_LBIAS", FLAG_LBIAS),
+            ("MOE_GZERO", FLAG_GZERO),
             ("MOE_GROUPS_SHIFT", GROUPS_SHIFT),
             ("MOE_KEEP_SHIFT", KEEP_SHIFT),
         ] {

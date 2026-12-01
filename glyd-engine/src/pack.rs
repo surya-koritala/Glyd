@@ -1462,7 +1462,8 @@ mod tests {
     /// casts it) or in one of its packs. LFM's attention has a gate matrix of its own (a value a head, `kinds::GateFrom::Head`), which the lowering stacks
     /// after q, k and v with zero rows to 64: the save packs q, k and v and keeps the gate in bf16 (rows the library does not pack alone), and the loader
     /// joins the two (`weights::read_v7_joined`). Before it did, such a save was refused at its load (q's pack, q, k and v's 1,024 rows, read as the
-    /// lowering's 1,088). Muse Glimmer's attention has one too (a value a channel), stacked the same way.
+    /// lowering's 1,088). Muse Glimmer's attention has one too (a value a channel), stacked the same way, and Beam's (a value
+    /// a channel, its bias a head a tensor the save keeps).
     #[cfg(feature = "dev")]
     #[test]
     fn a_dense_loaders_save_loads_as_its_source() {
@@ -1484,6 +1485,7 @@ mod tests {
             "north",
             "kolibri",
             "apertus",
+            "beam",
         ];
         let (mut differ, mut types, mut refused, mut joined) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for case in cases {
@@ -1594,8 +1596,8 @@ mod tests {
         // (LFM's two attention layers at each block level: q, k and v as saved, the gate and the zero rows joined to them)
         assert_eq!(
             joined,
-            (2 + 4) * 3,
-            "the matrices read as a pack and the rows after it: LFM's two attention layers and Muse Glimmer's four, at three levels"
+            (2 + 4 + 6) * 3,
+            "the matrices read as a pack and the rows after it: LFM's two attention layers, Muse Glimmer's four and Beam's six, at three levels"
         );
         let refused = refused.iter().map(|r| r.replace(&root.display().to_string(), "ROOT")).collect::<Vec<_>>().join("\n");
         println!("refused:\n{refused}");

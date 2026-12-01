@@ -430,6 +430,8 @@ pub(super) fn row_wise(op: &Op) -> bool {
             // (an attention's heads' mix over the pass's rows as its output lays them out, and its gate of its own product)
             | Op::HeadMix { .. }
             | Op::SigmoidGate { .. }
+            // (a gated norm's gate of each row's own normed values)
+            | Op::NormGate { .. }
             | Op::Nop
     )
 }

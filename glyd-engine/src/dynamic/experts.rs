@@ -214,8 +214,20 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
     // (the choice within the best groups is the selection's own: `moe::Router::groups`)
     let soft = matches!(scoring, Scoring::Softmax | Scoring::SoftmaxChosen);
     let scale = if m.shared_average { r.scale * 0.5 } else { r.scale };
-    let router =
-        Router { scoring, top_k: r.top_k, renorm: r.renorm, scale, bf16_logits: soft, groups: r.groups, routers: r.routers, bias_on_logits: r.bias_on_logits };
+    let router = Router {
+        scoring,
+        top_k: r.top_k,
+        renorm: r.renorm,
+        scale,
+        bf16_logits: soft,
+        groups: r.groups,
+        routers: r.routers,
+        bias_on_logits: r.bias_on_logits,
+        groups_zero: r.groups_zero,
+    };
+    if r.groups_zero && r.groups.is_none() {
+        return err(format!("experts of {m:?}: groups not kept at a rank of 0, with no groups"));
+    }
     if let Some((g, keep)) = r.groups {
         if g == 0
             || g > crate::moe::MAX_GROUPS
@@ -1888,6 +1900,7 @@ mod tests {
                 routers: 1,
                 expert_scale: false,
                 bias_on_logits: false,
+                groups_zero: false,
             },
             experts: 512,
             expert: mlp,
@@ -2111,6 +2124,12 @@ mod tests {
         let (c, own) = super::cfg_shared(&m, 2560, 768).unwrap();
         assert_eq!((c.router.groups, c.router.flags() >> 8, c.act, own), (Some((8, 4)), 8 | (4 << 8), Act::SwiGlu { limit: None }, None));
         c.check().unwrap();
+        // (the groups not kept at a rank of 0, A.X-K2's: the selection's MOE_GZERO beside the groups; refused with none)
+        let zero = Moe { router: Router { groups_zero: true, ..m.router.clone() }, ..m.clone() };
+        let (cz, _) = super::cfg_shared(&zero, 2560, 768).unwrap();
+        assert_eq!((cz.router.groups_zero, cz.router.flags() & 128, cz.router.flags() >> 8), (true, 128, 8 | (4 << 8)));
+        cz.check().unwrap();
+        assert!(super::cfg_shared(&Moe { router: Router { groups: None, ..zero.router.clone() }, ..zero }, 2560, 768).is_err());
         let limit = |x: f32| Some(kinds::Clamp::Activated(x));
         // (the experts' limit and the shared MLP's: 4 and 7 on the release's last layers; a layer whose experts alone have one; one whose shared MLP alone)
         (m.expert.clamp, m.shared.as_mut().unwrap().clamp) = (limit(4.0), limit(7.0));

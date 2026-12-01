@@ -151,6 +151,9 @@ pub fn route_scaled(
             r.groups
         ));
     }
+    if r.groups_zero && r.groups.is_none() {
+        return err("a router whose groups not kept rank 0, with no groups");
+    }
     let mut gap = f32::INFINITY;
     let mut rank = Vec::new();
     let mut s = vec![0f32; n];
@@ -188,8 +191,10 @@ pub fn route_scaled(
                 .collect();
             let mut go: Vec<usize> = (0..groups).collect();
             go.sort_by(|&a, &b| gs[b].total_cmp(&gs[a]).then(a.cmp(&b)));
+            // (the other groups' experts out of the choice; or, `Router::groups_zero`, at a rank of 0, which a kept expert at or below 0 does not beat)
+            let out = if r.groups_zero { 0.0 } else { f32::NEG_INFINITY };
             for &g in &go[keep..] {
-                rank[g * per..][..per].iter_mut().for_each(|v| *v = f32::NEG_INFINITY);
+                rank[g * per..][..per].iter_mut().for_each(|v| *v = out);
             }
         }
         let mut ord: Vec<usize> = (0..n).collect();
@@ -346,6 +351,7 @@ mod tests {
             routers: 1,
             expert_scale: false,
             bias_on_logits: false,
+            groups_zero: false,
         }
     }
 
@@ -369,6 +375,31 @@ mod tests {
         let (ids, w) = route(&rh, &[0.0, 1.0, 5.0], None, Some(&[0.0, 1.0])).unwrap();
         assert_eq!(ids, [0, 1]);
         assert!((w[0] / w[1] - (softplus(0.0) / softplus(1.0)).sqrt()).abs() < 1e-6);
+    }
+
+    /// Groups not kept at a rank of 0 (`Router::groups_zero`, A.X-K2's `masked_fill(~score_mask, 0.0)`): where every kept expert ranks above 0 the choice is
+    /// the one that leaves the other groups out; where a kept expert's score plus its bias is at or below 0, an expert of a group not kept, at 0, is chosen
+    /// before it, the smaller expert first, and weighed by its own score. By hand. Refused with no groups; said in a description's text only where set.
+    #[test]
+    fn groups_not_kept_rank_zero() {
+        let lg = |p: f32| (p / (1.0 - p)).lln();
+        let out = Router { bias: true, groups: Some((2, 1)), renorm: false, ..r(RouterScore::Sigmoid, 2) };
+        let zero = Router { groups_zero: true, ..out.clone() };
+        // (scores [0.9 0.8 | 0.95 0.1]: group 0 is kept, 1.7 against 1.05; no bias moves a rank below 0: experts 0 and 1 either way)
+        let l = [lg(0.9), lg(0.8), lg(0.95), lg(0.1)];
+        let none = [0.0f32; 4];
+        let (a, b) = (route_scaled(&out, &l, Some(&none), None, None, None).unwrap(), route_scaled(&zero, &l, Some(&none), None, None, None).unwrap());
+        assert_eq!((a.ids.clone(), a.w.clone()), (b.ids.clone(), b.w.clone()));
+        assert_eq!((a.ids, &b.rank[2..]), (vec![0, 1], &[0.0f32, 0.0][..]));
+        // (a bias of -0.85 on expert 1 and of 1 on expert 0: group 0 is kept still, 1.9 - 0.05 = 1.85 against 1.05, and expert 1 ranks -0.05. With the
+        // other group out: experts 0 and 1. With it at 0: expert 0, then expert 2 (at 0, before expert 1 at -0.05), weighed by its own score)
+        let bias = [1.0f32, -0.85, 0.0, 0.0];
+        let (a, b) = (route_scaled(&out, &l, Some(&bias), None, None, None).unwrap(), route_scaled(&zero, &l, Some(&bias), None, None, None).unwrap());
+        assert_eq!(a.ids, [0, 1]);
+        assert_eq!((b.ids, b.w), (vec![0, 2], vec![sigmoid(l[0]), sigmoid(l[2])]));
+        assert_eq!(b.rank, [sigmoid(l[0]) + 1.0, sigmoid(l[1]) - 0.85, 0.0, 0.0]);
+        assert!(route_scaled(&Router { groups: None, ..zero.clone() }, &l, Some(&bias), None, None, None).is_err());
+        assert!(!format!("{out:?}").contains("groups_zero") && format!("{zero:?}").ends_with("hash: false, groups_zero: true }"));
     }
 
     /// A choice's margin: the gap at the cut over the largest magnitude; nothing left out, infinite; a tie, 0. The router's is its rank's

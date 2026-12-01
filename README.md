@@ -117,6 +117,8 @@ Glyd supports model families, not individual models: any size or fine-tune of th
 | Cosmos | penguin, kestrel, linnet, wren |
 | Cohere | penguin, kestrel, linnet, wren |
 | Kolibri | penguin, kestrel, linnet, wren |
+| Beam | penguin, kestrel, linnet, wren |
+| A.X | penguin |
 
 The engine tells a family by a model's `config.json`, not by its name.
 

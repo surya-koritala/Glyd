@@ -500,6 +500,15 @@ pub enum Op {
         g: Slot,
         width: usize,
     },
+    /// The gate of a gated RMS norm (`kinds::NormKind::GatedRms`, A.X-K2's), after the norm's own operation, on `x`'s rows of the model's width in place:
+    /// x = bf16(x sigmoid(u)), u = bf16(`up` bf16(silu(bf16(`down` x)))), the small tensors `down` (bf16 [rank, hidden]) and `up` (bf16 [hidden, rank]),
+    /// the sigmoid fp32 (kernels/mla.cu `small_linear`, `silu_rows`, `mla_gate_in`); the low rank in Mid and the gate's values in Hq.
+    NormGate {
+        x: Slot,
+        down: usize,
+        up: usize,
+        rank: usize,
+    },
 }
 
 /// How a streams kind's block takes its input from the streams (`Op::StreamsPre`).
@@ -3589,6 +3598,7 @@ impl Dyn {
             Op::Mla(ref a) => self.mla(p, a, n, pos.0),
             Op::HeadMix { u, v, heads, rank, width, hpg } => self.head_mix(p, (u, v), (heads, rank, width, hpg), n),
             Op::SigmoidGate { x, g, width } => self.sigmoid_gate(p, x, g, width, n),
+            Op::NormGate { x, down, up, rank } => self.norm_gate(p, x, (down, up), rank, n),
             Op::DepthMix(m) => {
                 let (blk, hd) = (p.slot(Slot::Blk), hid as usize);
                 let o = if m.add { p.slot(Slot::O) } else { 0 };
