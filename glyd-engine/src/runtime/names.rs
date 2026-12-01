@@ -421,6 +421,27 @@ pub mod part {
         ("rate", "mlp_alpha"),
     ];
 
+    // ---- LongCat-Flash: Hugging Face's layout, a layer's two latent attentions, two MLPs and one block of experts each under an index of its own
+    /// A latent attention under `self_attn.{0,1}`: DeepSeek-V3's names (its norm before it is the layer's `input_layernorm.{0,1}`).
+    pub const LONGCAT_MLA: Roles = &[
+        ("q_a", "q_a_proj.weight"),
+        ("q_a_norm", "q_a_layernorm.weight"),
+        ("q_b", "q_b_proj.weight"),
+        ("kv_a", "kv_a_proj_with_mqa.weight"),
+        ("kv_a_norm", "kv_a_layernorm.weight"),
+        ("kv_b", "kv_b_proj.weight"),
+        ("o", "o_proj.weight"),
+    ];
+    /// A dense MLP under `mlps.{0,1}` (its norm before it is the layer's `post_attention_layernorm.{0,1}`).
+    pub const LONGCAT_MLP: Roles = &[("gate", "gate_proj.weight"), ("up", "up_proj.weight"), ("down", "down_proj.weight")];
+    /// The block of experts: its router (`classifier`, the routed experts' rows then the identity ones') with the choice bias, the routed experts.
+    pub const LONGCAT_MOE: Roles = &[
+        ("router", "mlp.router.classifier.weight"),
+        ("choice_bias", "mlp.router.e_score_correction_bias"),
+        ("experts_gate_up", "mlp.experts.{E}.gate_proj.weight|mlp.experts.{E}.up_proj.weight"),
+        ("experts_down", "mlp.experts.{E}.down_proj.weight"),
+    ];
+
     // ---- A.X-K2: DeepSeek-V3.2's names (`MLA`, `MLA_INDEXER`, `MOE`, `MLP_BODY`), a gated norm's RMS norm under `.norm` and its gate's two products beside
     // it (the release's `W_down` and `W_up`; transformers renames them `mlp.fc1` and `mlp.fc2`, and the queries' and gate's product `q_gate_proj`, as it
     // loads them)

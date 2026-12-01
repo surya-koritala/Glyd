@@ -359,8 +359,15 @@ pub fn step_with(m: &Mla, p: &Params, c: &mut LatentCache, shared: Option<&Laten
         Some(_) => {
             let raw = p.prod("q_a", h)?;
             let qr = norm(&m.q_norm, &raw, p.opt("q_a_norm"), None);
+            // (the normed latent scaled where the kind says, LongCat-Flash's: the queries' product of it, every query value scaled so; what else reads the
+            // latent reads it as normed)
+            let scaled: Vec<f32> = match m.lora_scales {
+                Some((fq, _)) if m.q_raw => return err(format!("MLA: a scaled query latent ({fq}) beside the raw one")),
+                Some((fq, _)) => qr.iter().map(|&v| v * fq).collect(),
+                None => qr.clone(),
+            };
             // (the normed latent and the raw one side by side where the kind says so, `Mla::q_raw`)
-            let q = if m.q_raw { p.prod("q_b", &[&qr[..], &raw[..]].concat())? } else { p.prod("q_b", &qr)? };
+            let q = if m.q_raw { p.prod("q_b", &[&qr[..], &raw[..]].concat())? } else { p.prod("q_b", &scaled)? };
             (q, Some(qr))
         }
         None => (p.prod("q", h)?, None),
@@ -404,6 +411,10 @@ pub fn step_with(m: &Mla, p: &Params, c: &mut LatentCache, shared: Option<&Laten
                 return err(format!("MLA: {} latent values for {kr} + {rd}", ckr.len()));
             }
             let mut lat = norm(&m.kv_norm, &ckr[..kr], p.opt("kv_a_norm"), None);
+            // (the normed key-value latent scaled where the kind says, as the cache holds it; the shared key part not)
+            if let Some((_, fkv)) = m.lora_scales {
+                lat.iter_mut().for_each(|v| *v *= fkv);
+            }
             let mut kr_part = ckr[kr..].to_vec();
             if let Some((r, (inv, af))) = &rot {
                 rope::apply(r, inv, *af, &mut kr_part, pos);
@@ -629,6 +640,7 @@ mod tests {
             kv_from: None,
             rope_learned: false,
             q_raw: false,
+            lora_scales: None,
         };
         let mut p = Params::new();
         for (role, shape, lo, hi) in [
@@ -655,6 +667,31 @@ mod tests {
 
     fn inputs(n: usize) -> Vec<Vec<f32>> {
         (0..n).map(|t| fill(&format!("mla.h{t}"), D, -1.0, 1.0)).collect()
+    }
+
+    /// The normed latents scaled (`Mla::lora_scales`, LongCat-Flash's): the layer is the one whose latent norms' weights are times the two factors (the
+    /// norms and the products after them are linear in the weight), each token's output to within rounding; with no scale it is another layer. A scaled
+    /// query latent beside the raw one is refused.
+    #[test]
+    fn scaled_latents_are_the_norms_weights_scaled() {
+        let (m0, mut p) = layer(8, 1);
+        let m0 = Mla { indexer: None, ..m0 };
+        let (fq, fkv) = (2.0f32, 3.0f32.sqrt());
+        let scaled = Mla { lora_scales: Some((fq, fkv)), ..m0.clone() };
+        let mut q = p.clone();
+        for (role, f) in [("q_a_norm", fq), ("kv_a_norm", fkv)] {
+            let w: Vec<f32> = p.vec(role).unwrap().iter().map(|v| v * f).collect();
+            q.put(role, &[w.len()], w);
+        }
+        let (mut a, mut b, mut c) = (LatentCache::default(), LatentCache::default(), LatentCache::default());
+        for (t, h) in inputs(6).iter().enumerate() {
+            let x = step(&scaled, &p, &mut a, h, t as u32).unwrap();
+            let y = step(&m0, &q, &mut b, h, t as u32).unwrap();
+            let z = step(&m0, &p, &mut c, h, t as u32).unwrap();
+            assert!(rel(&x, &y) < 1e-5 && rel(&x, &z) > 1e-2, "token {t}: {} {}", rel(&x, &y), rel(&x, &z));
+        }
+        p.put("q_b", &[32, 48], fill("mla.q_b2", 32 * 48, -0.3, 0.3));
+        assert!(step(&Mla { q_raw: true, ..scaled }, &p, &mut LatentCache::default(), &inputs(1)[0], 0).unwrap_err().msg.contains("beside the raw one"));
     }
 
     /// While the context holds no more complete pools than the indexer keeps, every token is attended to: the layer is the one without an
@@ -947,6 +984,7 @@ mod tests {
             kv_from: None,
             rope_learned: false,
             q_raw: false,
+            lora_scales: None,
         };
         let mut p = Params::new();
         for (role, shape) in [("q", [nh * (nope + rd), D]), ("kv_a", [kr + rd, D]), ("kv_b", [nh * (nope + vd), kr]), ("o", [D, nh * vd]), ("g", [nh, D])] {
@@ -1010,6 +1048,7 @@ mod tests {
             kv_from: None,
             rope_learned: false,
             q_raw: false,
+            lora_scales: None,
         };
         let mut p = Params::new();
         for (role, shape) in [("q_a", [ql, D]), ("q_b", [nh * nope, ql]), ("kv_a", [kr, D]), ("kv_b", [nh * (nope + vd), kr]), ("g", [nh * vd, ql])] {
@@ -1454,6 +1493,7 @@ mod tests {
             head_mix: 0,
             sinks: false,
             window: None,
+            lora_scales: None,
         };
         let mut p = Params::new();
         for (role, shape) in [("q", [nh * 12, D]), ("kv_a", [kr + rd, D]), ("kv_b", [nh * (nope + vd), kr]), ("o", [D, nh * vd])] {

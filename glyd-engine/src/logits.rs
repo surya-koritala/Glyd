@@ -7478,6 +7478,8 @@ mod tests {
             shared_average: false,
             experts_from: None,
             latent: None,
+            zero_experts: 0,
+            input_of: None,
         };
         // (a router of 2 experts on inputs of 2: the logits are the input's two values)
         let mut p = crate::runtime::reference::Params::new();

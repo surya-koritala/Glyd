@@ -1154,6 +1154,18 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     if blocks().any(|b| matches!(&b.body, Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.experts_from.is_some())) {
         return Some(crate::runtime::kinds::Moe::BANK_NOT_RUN);
     }
+    // (LongCat-Flash's: experts that are the identity, experts that read an earlier block's normed input, and latents scaled after their norms: no lowering
+    // runs them)
+    let moe = |f: &dyn Fn(&crate::runtime::kinds::Moe) -> bool| blocks().any(|b| matches!(&b.body, Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if f(m)));
+    if moe(&|m| m.zero_experts > 0) {
+        return Some(crate::runtime::kinds::Moe::ZERO_NOT_RUN);
+    }
+    if moe(&|m| m.input_of.is_some()) {
+        return Some(crate::runtime::kinds::Moe::INPUT_OF_NOT_RUN);
+    }
+    if mixer(&|m| matches!(m, Mixer::Mla(x) if x.lora_scales.is_some())) {
+        return Some(crate::runtime::kinds::Mla::LORA_SCALES_NOT_RUN);
+    }
     // (a part's output times one plus a scale a channel before its add, the same family's `layer_scale`: a block's norm after it that is no norm)
     let scale = |n: &crate::runtime::kinds::Norm| n.kind == crate::runtime::kinds::NormKind::Identity && n.weight != crate::runtime::kinds::NormWeight::None;
     if blocks().any(|b| b.norm_out.as_ref().is_some_and(scale)) {

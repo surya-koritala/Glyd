@@ -105,6 +105,7 @@ fn kimi_k3_mixers_against_kimi_ref() {
         kv_from: None,
         rope_learned: false,
         q_raw: false,
+        lora_scales: None,
     };
     for l in [0usize, 3] {
         let a = format!("language_model.model.layers.{l}.self_attn");
@@ -292,6 +293,8 @@ fn kimi_k3_ffns_against_kimi_ref() {
         shared_average: false,
         experts_from: None,
         latent: Some(Latent { dim: lat, norm_in: None, expert_norm: None, norm_out: Some(Norm { rounding: Rounding::Twice, ..Norm::rms(c.eps) }) }),
+        zero_experts: 0,
+        input_of: None,
     };
     let (mut want, mut got, mut want_m, mut got_m) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for t in 0..4 {
@@ -378,6 +381,8 @@ fn muse_moe_against_muse_ref() {
             expert_norm: Some(Norm { weight: NormWeight::InputPlusOne, ..Norm::rms(c.post_eps) }),
             norm_out: None,
         }),
+        zero_experts: 0,
+        input_of: None,
     };
     let (mut want, mut got) = (Vec::new(), Vec::new());
     for t in 0..4 {

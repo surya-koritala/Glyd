@@ -6115,6 +6115,102 @@ fn dory_reads_its_config_as_its_readers_agree() {
     refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
 }
 
+/// LongCat-Flash-Chat as released (its recorded header; its config names no model type, its architecture `LongcatFlashForCausalLM` does): 28 layers of
+/// 6,144, each five blocks: a latent attention (64 heads, query latent 1,536 and key-value latent 512 each normed at 1e-5 and scaled by sqrt(6144 /
+/// rank), heads of 128 + 64 rotated in interleaved pairs at 10,000,000, values of 128), a gated SiLU MLP of 12,288, the second attention and MLP, then
+/// the shortcut experts on the first MLP's normed input: 512 gated SiLU experts of 2,048 and 256 identity experts, the softmax of the router's logits,
+/// the best 12 of the scores plus the choice bias, unnormalized, times 6. Every tensor of the checkpoint but the draft layer's is read at its shape, each
+/// once; the description is refused by every lowering by the first kind none runs, the identity experts.
+#[test]
+fn longcat_flash_describes_its_release() {
+    use super::kinds::{Act, Body, Ffn, Mixer, Mlp, Norm, NormKind, Residual, RopeStyle, RouterScore};
+    let h = fixture("headers/LongCat-Flash-Chat.json");
+    let text = h["config"].as_str().unwrap();
+    let d = describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.looped), (140, false, 6144, 131_072, None));
+    let n = Norm::rms(1e-5);
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        assert_eq!((b.norm_out, b.residual.clone()), (None, Residual::Add), "block {i}");
+        match (i % 5, &b.body) {
+            (0 | 2, Body::Mixer(Mixer::Mla(m))) => {
+                assert_eq!(b.norm_in, n, "block {i}");
+                assert_eq!(
+                    (m.heads, m.q_lora, m.kv_lora, m.nope, m.rope_dim, m.v_dim, m.q_norm, m.kv_norm),
+                    (64, Some(1536), 512, 128, 64, 128, n, n),
+                    "block {i}"
+                );
+                let r = m.rope.as_ref().unwrap();
+                assert_eq!(
+                    (r.theta, r.dim, r.style, m.scale, m.indexer.is_none()),
+                    (10_000_000.0, 64, RopeStyle::Interleaved, 192f32.powf(-0.5), true),
+                    "block {i}"
+                );
+                assert_eq!(m.lora_scales, Some((2.0, 12f64.sqrt() as f32)), "block {i}");
+            }
+            (1 | 3, Body::Ffn(Ffn::Mlp(m))) => assert!(b.norm_in == n && *m == Mlp::gated(Act::Silu), "block {i}"),
+            (4, Body::Ffn(Ffn::Moe(m))) => {
+                assert_eq!(
+                    (b.norm_in.kind, m.input_of, m.experts, m.zero_experts, m.shared.is_none()),
+                    (NormKind::Identity, Some(i - 3), 512, 256, true),
+                    "block {i}"
+                );
+                let r = &m.router;
+                assert_eq!((r.score, r.bias, r.top_k, r.renorm, r.scale, r.groups), (RouterScore::Softmax, true, 12, false, 6.0, None), "block {i}");
+            }
+            (_, other) => panic!("block {i}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        d.blocks[4].iter().map(|(r, s)| (r.as_str(), s.names().len())).collect::<Vec<_>>(),
+        [("router", 1), ("choice_bias", 1), ("experts_gate_up", 1024), ("experts_down", 512)]
+    );
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let drafts = have.iter().filter(|n| n.starts_with("model.mtp.")).count();
+    assert_eq!((d.names().len(), have.len() - drafts), (43_739, 43_739));
+    assert_eq!(crate::dynamic::split::not_run(&d), Some(super::kinds::Moe::ZERO_NOT_RUN));
+    let e = crate::support::family(text, "LongCat-Flash-Chat").unwrap_err().what;
+    assert!(e.contains(super::kinds::Moe::ZERO_NOT_RUN) && e.contains("LongcatFlashForCausalLM"), "{e}");
+}
+
+/// The LongCat-Flash builder refuses in words what its readers read apart or what no kind holds: Flash-Lite's and Flash-Lite-Sparse's n-gram
+/// embedding (by their architectures), `num_hidden_layers`, a scale of the latents turned off, an attention other than the latent one, a draft key
+/// left alone; unsaid, the routed experts' scale is 6 and no identity expert is a model without them.
+#[test]
+fn longcat_flash_reads_its_config_as_its_readers_agree() {
+    let base = serde_json::json!({"architectures": ["LongcatFlashForCausalLM"], "vocab_size": 64, "hidden_size": 256, "ffn_hidden_size": 512,
+        "expert_ffn_hidden_size": 128, "num_layers": 2, "num_attention_heads": 2, "kv_lora_rank": 64, "q_lora_rank": 128, "qk_rope_head_dim": 32,
+        "v_head_dim": 64, "qk_nope_head_dim": 64, "n_routed_experts": 4, "zero_expert_num": 2, "moe_topk": 2, "rope_theta": 1e6});
+    let with = |keys: serde_json::Value| {
+        let mut c = base.clone();
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        c
+    };
+    let moe = |c: serde_json::Value| match describe(&c).unwrap_or_else(|e| panic!("{}", e.msg)).desc.blocks[4].body.clone() {
+        super::kinds::Body::Ffn(super::kinds::Ffn::Moe(m)) => (m.router.scale, m.zero_experts, m.input_of),
+        b => panic!("{b:?}"),
+    };
+    assert_eq!(moe(with(serde_json::json!({}))), (6.0, 2, Some(1)));
+    assert_eq!(moe(with(serde_json::json!({"zero_expert_num": 0, "routed_scaling_factor": 2.5}))), (2.5, 0, Some(1)));
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(with(serde_json::json!({"architectures": ["LongcatFlashNgramForCausalLM"]})), super::describe::LONGCAT_NGRAM_NOT_DESCRIBED);
+    refused(with(serde_json::json!({"architectures": ["LongcatCausalLM"]})), super::describe::LONGCAT_NGRAM_NOT_DESCRIBED);
+    refused(with(serde_json::json!({"num_hidden_layers": 4})), "num_hidden_layers");
+    refused(with(serde_json::json!({"mla_scale_kv_lora": false})), "mla_scale_kv_lora = false");
+    refused(with(serde_json::json!({"attention_method": "LSA"})), "attention_method");
+    refused(with(serde_json::json!({"zero_expert_type": "zero"})), "zero_expert_type");
+    refused(with(serde_json::json!({"moe_topk": 7})), "moe_topk = 7");
+    refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
+}
+
 /// Ripple as released (Ricursive's, its recorded header): 80 layers of 5,120, each an attention and a gated MLP of 40,960 between two norms; the attention
 /// 80 query heads over 8 of 128, twice the hidden width, with normed queries and keys, an output gate of its own product and a value residual; its sliding
 /// layers (four of every five) windowed to 1,024 positions with the plain rotary and every fifth over the whole context with no positions; the MLP's gate

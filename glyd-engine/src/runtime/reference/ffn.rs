@@ -265,8 +265,15 @@ pub fn moe_routed(m: &Moe, p: &Params, x: &[f32], token: u32) -> Result<(Vec<f32
 /// input row (`logits::held_on_choices`).
 pub fn route_of(m: &Moe, p: &Params, x: &[f32], token: u32, take: Option<&[usize]>) -> Result<Routed> {
     let logits = p.prod("router", x)?;
-    if logits.len() != m.router.routers.max(1) * m.experts {
-        return err(format!("a router of {} logits for {} experts by {} routers", logits.len(), m.experts, m.router.routers));
+    // (experts that are the identity are scored after the routed ones: `Moe::zero_experts`)
+    if logits.len() != m.router.routers.max(1) * (m.experts + m.zero_experts) {
+        return err(format!(
+            "a router of {} logits for {} experts and {} identity experts by {} routers",
+            logits.len(),
+            m.experts,
+            m.zero_experts,
+            m.router.routers
+        ));
     }
     let hash = if m.router.hash {
         let t = p.vec("hash")?;
@@ -303,6 +310,9 @@ pub fn moe_banked(m: &Moe, own: &Params, bank: Option<&Params>, x: &[f32], token
         return err("experts of another block's bank with a latent of their own or hash routing: the bank is a router and experts on the model's width");
     }
     let c = route_of(m, p, x, token, take)?;
+    if m.zero_experts > 0 && (m.latent.is_some() || m.router.hash) {
+        return err("experts that are the identity beside a latent of the experts' own or hash routing: the identity adds the block's input");
+    }
     // the experts' input: x, or its latent projection
     let z = match &m.latent {
         Some(l) => {
@@ -327,6 +337,14 @@ pub fn moe_banked(m: &Moe, own: &Params, bank: Option<&Params>, x: &[f32], token
     let z = if sim { p.fp8(&z) } else { z };
     let mut acc = vec![0f64; out];
     for (&e, &we) in c.ids.iter().zip(&c.w) {
+        // (an identity expert: its weight times the block's input, `Moe::zero_experts`)
+        if e >= m.experts {
+            if x.len() != out {
+                return err(format!("an identity expert on an input of {} values, where the experts' output is {out}", x.len()));
+            }
+            acc.iter_mut().zip(x).for_each(|(a, &v)| *a += we as f64 * v as f64);
+            continue;
+        }
         let first = matvec_w(gu.part(e * rows * z.len(), rows * z.len()), z.len(), &z);
         let dn = down.part(e * out * inter, out * inter);
         let mut y = if sim {
@@ -521,6 +539,8 @@ mod tests {
             shared_average: false,
             experts_from: None,
             latent: None,
+            zero_experts: 0,
+            input_of: None,
         };
         let mut p = Params::new();
         p.put("router", &[2 * ne, d], fill("two.router", 2 * ne * d, -1.0, 1.0));
@@ -591,6 +611,8 @@ mod tests {
             shared_average: false,
             experts_from: None,
             latent: None,
+            zero_experts: 0,
+            input_of: None,
         };
         let avg = Moe { shared_average: true, ..sum.clone() };
         let mut p = Params::new();

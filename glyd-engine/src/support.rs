@@ -656,12 +656,17 @@ pub fn family_in(c: &ModelConfig, name: &str) -> Result<Family, Refusal> {
         }
     }
     let arch = c.arch.as_str();
+    let lacks = || crate::runtime::describe::describe_config(c).ok().and_then(|d| crate::dynamic::split::not_run(&d));
     match c.family() {
         Some(f) => Ok(f),
         None if arch.is_empty() => Err(Refusal::unsupported(
             format!("{name}: its config.json does not say what kind of model it is"),
             "Run a model whose config.json names its architecture, as google/gemma-4-12B-it's does",
         )),
+        // (a model the description builder reads whose layers hold a part no loader runs, LongCat-Flash's: that part, by its name)
+        None if lacks().is_some() => {
+            Err(Refusal::unsupported(format!("{name} is a {arch} model whose layers hold {}", lacks().unwrap_or_default()), crate::machine::ANOTHER_MODEL))
+        }
         // (what is missing is said, not a list of what runs: the description of this architecture's layers)
         _ => Err(Refusal::unsupported(
             format!("{name} is a {arch} model, which this engine does not support yet: it has no description of it"),

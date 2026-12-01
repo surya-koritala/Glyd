@@ -601,6 +601,10 @@ pub struct Mla {
     /// normed latent's columns first (A.X-K2's `q_gate_proj(cat[q_resid, q_compressed])`). An indexer's queries, and a gate of the query latent, read the
     /// normed latent alone, as without it. Only with a query latent (`q_lora`).
     pub q_raw: bool,
+    /// The normed latents scaled (LongCat-Flash's `mla_scale_q_lora` and `mla_scale_kv_lora`): the query latent after its norm times the first factor
+    /// (sqrt(hidden / q_lora): every query value after `q_b`, which is linear, so scaled), the key-value latent after its norm times the second (sqrt(hidden
+    /// / kv_lora)); the shared key part is not scaled. In fp32. None elsewhere.
+    pub lora_scales: Option<(f32, f32)>,
 }
 
 impl Mla {
@@ -640,6 +644,9 @@ impl std::fmt::Debug for Mla {
         if self.q_raw {
             s.field("q_raw", &self.q_raw);
         }
+        if let Some(f) = &self.lora_scales {
+            s.field("lora_scales", f);
+        }
         s.finish()
     }
 }
@@ -660,6 +667,10 @@ impl Mla {
     /// executor runs them in models of plain residuals (`dynamic::lower::latent_moe`).
     pub const FUSED_PLAIN_ONLY: &'static str = "a latent attention whose queries' product reads the raw query latent beside the normed one or holds its \
                                                 output gate's rows, outside a model of plain residuals, which the executor does not run yet";
+
+    /// The refusal of a latent attention whose normed latents are scaled (`Mla::lora_scales`): the CPU reference computes it, the executor's latent
+    /// attentions take the norms' weights as saved.
+    pub const LORA_SCALES_NOT_RUN: &'static str = "a latent attention whose normed latents are scaled, which the executor does not run yet";
 
     pub const PLAIN_ONLY: &'static str = "a latent attention whose queries are scaled by their position, whose latents are another layer's, whose rotary's \
                                           frequencies are learned or whose indexer reads the block's input, outside a model of plain residuals, which the \
@@ -1080,15 +1091,30 @@ pub struct Moe {
     /// read: Intern-S2-Mobius's `meta_mlp`, each read by every `num_blocks`-th layer). This block has no `router`, no `choice_bias` and no `experts_*`
     /// roles; its shared expert and that expert's gate are its own, on its own input. None: the block's own.
     pub experts_from: Option<usize>,
+    /// Experts that are the identity (LongCat-Flash's `zero_expert_num`, "identity"): the router scores this many more experts after the routed ones (its
+    /// `router` [experts + zero, hidden], `choice_bias` likewise), and a chosen one adds its weight times the block's input, with no weights of its own.
+    /// 0 elsewhere.
+    pub zero_experts: usize,
+    /// The block's input is block j's normed input, an earlier block's in the model's order, not a norm of the residual of its own (its `norm_in` the
+    /// identity): LongCat-Flash's shortcut-connected experts, which read the normed input of the layer's first MLP and whose output the layer adds after its
+    /// second attention and MLP (the block is last in its layer, its rule the plain add). None: the block's own norm of the residual.
+    pub input_of: Option<usize>,
 }
 
 impl Moe {
     /// The refusal of a block of experts that reads another block's router and experts (`Moe::experts_from`): the CPU reference computes it, the
     /// executor's blocks of experts each hold their own, with their shared expert.
     pub const BANK_NOT_RUN: &'static str = "a router and experts that several layers read (a bank), which the executor does not run yet";
+    /// The refusal of experts that are the identity (`Moe::zero_experts`): the CPU reference computes them, the executor's routers choose among experts
+    /// with weights of their own, and its kernels have no expert that adds its weight times the input.
+    pub const ZERO_NOT_RUN: &'static str = "experts that are the identity (a chosen one adds its weight times the input), which the executor does not run yet";
+    /// The refusal of a block of experts that reads an earlier block's normed input and whose output is added later (`Moe::input_of`): the CPU reference
+    /// computes it, the executor's blocks read the norm of the residual they are handed.
+    pub const INPUT_OF_NOT_RUN: &'static str =
+        "experts that read an earlier block's normed input and are added after the blocks between (a shortcut), which the executor does not run yet";
 }
 
-/// The derived form, with `shared_average` and `experts_from` said only where they are set: the other blocks of experts' descriptions read as they did
+/// The derived form, with `shared_average`, `experts_from`, `zero_experts` and `input_of` said only where they are set: the other blocks of experts' descriptions read as they did
 /// before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Moe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1100,6 +1126,12 @@ impl std::fmt::Debug for Moe {
         }
         if let Some(j) = self.experts_from {
             s.field("experts_from", &j);
+        }
+        if self.zero_experts != 0 {
+            s.field("zero_experts", &self.zero_experts);
+        }
+        if let Some(j) = self.input_of {
+            s.field("input_of", &j);
         }
         s.finish()
     }

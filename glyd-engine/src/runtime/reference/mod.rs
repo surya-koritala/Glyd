@@ -875,6 +875,14 @@ impl RefLayer {
         RefLayer { pass, ..RefLayer::new(self.block.clone(), self.hidden, self.p.clone()) }
     }
 
+    /// The earlier block whose normed input this one reads in the place of a norm of its own (`Moe::input_of`), where it does.
+    pub fn input_of(&self) -> Option<usize> {
+        match &self.block.body {
+            Body::Ffn(Ffn::Moe(m)) => m.input_of,
+            _ => None,
+        }
+    }
+
     /// Whether the block is an attention with a value residual (`Attn::v_res`), whose body reads a token's value source (`v0`).
     pub fn v_res(&self) -> bool {
         matches!(&self.block.body, Body::Mixer(Mixer::Attention(a)) if a.v_res)
@@ -1131,6 +1139,10 @@ impl RefLayer {
 
     /// `forward`, with the block whose keys and values the attention shares (`body_with`).
     pub fn forward_with(&mut self, store: Option<&RefLayer>, positions: &[u32], seqs: &[u32], tokens: &[u32], x: &mut [f32]) -> Result<()> {
+        // (a block that reads an earlier block's normed input runs in the model, which holds that input)
+        if let Some(j) = self.input_of() {
+            return err(format!("a block that reads block {j}'s normed input runs in the model's executor (`RefModel::forward_seen`), which holds it"));
+        }
         // (a parallel block alone would leave the next block the residual after its add: the model's executor hands that block its normed input)
         if self.block.residual == Residual::Parallel {
             return err("a parallel block runs in the model's executor (`RefModel::forward_seen`), which hands the next block its normed input");

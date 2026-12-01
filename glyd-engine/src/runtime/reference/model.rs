@@ -404,6 +404,9 @@ impl RefModel {
         let mut parallel: Option<Vec<Vec<f32>>> = None;
         // (each token's entry of a looped run that starts every pass from it: the first pass's start takes it, `RefLayer::enter`)
         let mut entries: Vec<Option<Vec<f32>>> = vec![None; tokens.len()];
+        // (the normed inputs of the blocks a later block reads, `Moe::input_of`: each token's, held when the block runs)
+        let sources: std::collections::BTreeSet<usize> = self.layers.iter().filter_map(RefLayer::input_of).collect();
+        let mut held: std::collections::BTreeMap<usize, Vec<Vec<f32>>> = std::collections::BTreeMap::new();
         for b in 0..self.layers.len() {
             seen(&mut x);
             if self.layers[b].enters.is_some() {
@@ -413,6 +416,12 @@ impl RefModel {
                 for (t, xt) in x.chunks_mut(d).enumerate() {
                     self.layers[b].enter(xt, &mut entries[t])?;
                 }
+            }
+            if sources.contains(&b) {
+                if n != 1 {
+                    return err(format!("block {b}: a block whose normed input a later one reads, on {n} residual streams"));
+                }
+                held.insert(b, x.chunks(d).map(|xt| self.layers[b].norm_in(xt)).collect());
             }
             if let Some(SeqState::Mla(c)) = self.layers[b].seqs.get_mut(&0) {
                 c.made.clear();
@@ -456,6 +465,19 @@ impl RefModel {
                 if held.is_none() {
                     parallel = Some(normed);
                 } else if let Some(r) = self.record.as_mut() {
+                    r.push(x.clone());
+                }
+                continue;
+            }
+            // (a block that reads an earlier block's normed input (LongCat-Flash's shortcut experts): that block's, as it held it, its output added by its own
+            // rule)
+            if let Some(j) = l.input_of() {
+                let h = held.get(&j).filter(|_| j < b).ok_or_else(|| Error(format!("block {b} reads the normed input of block {j}, not an earlier one")))?;
+                for (t, xt) in x.chunks_mut(d).enumerate() {
+                    let o = l.output_with(store, seqs[t], pos[t], tokens[t], &h[t])?;
+                    l.post(xt, &o, None)?;
+                }
+                if let Some(r) = self.record.as_mut() {
                     r.push(x.clone());
                 }
                 continue;
@@ -869,6 +891,106 @@ mod tests {
             p: Params::new(),
             record: None,
         }
+    }
+
+    /// LongCat-Flash's shortcut experts (`Moe::input_of`) with experts that are the identity (`Moe::zero_experts`): a model of the parallel model's two
+    /// layers (plain blocks) and a block of experts after them that reads the normed input of the first layer's MLP and adds its output last. By hand,
+    /// token by token: the experts' router scores two routed experts and two identity ones by one softmax, chooses the best three of the scores plus the
+    /// choice bias (which keeps an identity expert among them on every token), weighs each by its score times 2 with no renormalisation, and an identity
+    /// expert adds its weight times that input; the logits over three tokens are the model's to the bit. The block run alone is refused (its input is
+    /// another block's), and so is one that reads a later block's.
+    #[test]
+    fn shortcut_experts_read_an_earlier_input_and_identity_experts_add_it() {
+        use crate::runtime::kinds::{Moe, Router, RouterScore};
+        let (ne, nz, inter) = (2, 2, 6);
+        let moe = Moe {
+            router: Router {
+                score: RouterScore::Softmax,
+                logit_scale: 1.0,
+                bias: true,
+                groups: None,
+                top_k: 3,
+                renorm: false,
+                scale: 2.0,
+                hash: false,
+                routers: 1,
+                expert_scale: false,
+                bias_on_logits: false,
+                groups_zero: false,
+            },
+            experts: ne,
+            expert: mlp(),
+            shared: None,
+            shared_gate: false,
+            latent: None,
+            shared_average: false,
+            experts_from: None,
+            zero_experts: nz,
+            input_of: Some(1),
+        };
+        let mut p = Params::new();
+        p.put("router", &[ne + nz, D], fill("sc.router", (ne + nz) * D, -1.0, 1.0));
+        // (expert 3, an identity one, always among the chosen)
+        p.put("choice_bias", &[ne + nz], vec![0.0, 0.0, 0.0, 1.0]);
+        p.put("experts_gate_up", &[ne, 2 * inter, D], fill("sc.gu", ne * 2 * inter * D, -0.5, 0.5));
+        p.put("experts_down", &[ne, D, inter], fill("sc.down", ne * D * inter, -0.5, 0.5));
+        let block = Block { norm_in: Norm::identity(), body: Body::Ffn(Ffn::Moe(moe.clone())), norm_out: None, residual: Residual::Add };
+        let mut m = parallel_model(false);
+        m.layers.push(RefLayer::new(block.clone(), D, p.clone()));
+        m.desc.blocks.push(block.clone());
+        let tokens = [3u32, 9, 4];
+        let got = m.forward(&tokens, 0).unwrap();
+        let hand = parallel_model(false);
+        let mut caches = [super::super::attention::KvCache::default(), super::super::attention::KvCache::default()];
+        let rms = Norm::rms(1e-6);
+        let mut zero_taken = 0;
+        for (t, &id) in tokens.iter().enumerate() {
+            let mut x = hand.embed_row(id as usize);
+            let mut shortcut = Vec::new();
+            for l in 0..2 {
+                let (ab, fb) = (&hand.layers[2 * l], &hand.layers[2 * l + 1]);
+                let Body::Mixer(Mixer::Attention(a)) = &ab.block.body else { unreachable!() };
+                let h = norm(&rms, &x, ab.p.opt("norm_in"), None);
+                let o = super::super::attention::step_valued(a, &ab.p, &mut caches[l], None, &h, None, t as u32).unwrap();
+                x.iter_mut().zip(&o).for_each(|(x, o)| *x += o);
+                let h = norm(&rms, &x, fb.p.opt("norm_in"), None);
+                if l == 0 {
+                    shortcut = h.clone();
+                }
+                let f = ffn::mlp(&mlp(), &fb.p, "", &h).unwrap();
+                x.iter_mut().zip(&f).for_each(|(x, f)| *x += f);
+            }
+            // (the experts on the first MLP's input: the softmax over all four, the choice by score plus bias, the weights unnormalized times 2)
+            let logits = p.prod("router", &shortcut).unwrap();
+            let mut sc = logits.clone();
+            super::super::softmax(&mut sc);
+            let bias = p.vec("choice_bias").unwrap();
+            let mut ids: Vec<usize> = (0..ne + nz).collect();
+            ids.sort_by(|&a, &b| (sc[b] + bias[b]).total_cmp(&(sc[a] + bias[a])).then(a.cmp(&b)));
+            ids.truncate(3);
+            let mut y = vec![0f64; D];
+            for &e in &ids {
+                let w = (sc[e] * 2.0) as f64;
+                let out: Vec<f32> = if e >= ne {
+                    zero_taken += 1;
+                    shortcut.clone()
+                } else {
+                    let first = matvec_w(p.w("experts_gate_up").unwrap().part(e * 2 * inter * D, 2 * inter * D), D, &shortcut);
+                    let hh: Vec<f32> = (0..inter).map(|j| super::super::gated(Act::Silu, first[j], first[inter + j])).collect();
+                    matvec_w(p.w("experts_down").unwrap().part(e * D * inter, D * inter), inter, &hh)
+                };
+                y.iter_mut().zip(&out).for_each(|(a, &v)| *a += w * v as f64);
+            }
+            x.iter_mut().zip(&y).for_each(|(x, &v)| *x += v as f32);
+            assert_eq!(got[t], matvec_w(hand.head_w(), D, &norm(&rms, &x, Some(&hand.final_norm), None)), "token {t}");
+        }
+        assert!(zero_taken >= tokens.len(), "an identity expert on every token");
+        // (alone, or reading a later block, refused)
+        assert!(RefLayer::new(block.clone(), D, p.clone()).forward(&[0], &[0], &[3], &mut vec![0.5; D]).unwrap_err().msg.contains("normed input"));
+        let mut later = parallel_model(false);
+        let late = Block { body: Body::Ffn(Ffn::Moe(Moe { input_of: Some(7), ..moe })), ..block };
+        later.layers.insert(0, RefLayer::new(late, D, p));
+        assert!(later.forward(&tokens, 0).unwrap_err().msg.contains("not an earlier one"));
     }
 
     /// A parallel block (`Residual::Parallel`, Cohere's): the attention and the MLP both read the attention's norm of the residual as it was before either,

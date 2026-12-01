@@ -1909,6 +1909,8 @@ mod tests {
             shared_average: false,
             experts_from: None,
             latent: None,
+            zero_experts: 0,
+            input_of: None,
         }
     }
 

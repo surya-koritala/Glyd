@@ -207,6 +207,7 @@ fn glm53_latent_attention() {
         kv_from: None,
         rope_learned: false,
         q_raw: false,
+        lora_scales: None,
     };
     let p = params(
         &f,
@@ -276,6 +277,8 @@ fn glm53_moe() {
         shared_average: false,
         experts_from: None,
         latent: None,
+        zero_experts: 0,
+        input_of: None,
     };
     let p = moe_params(&f, "shared_experts", &[("choice_bias", "gate.e_score_correction_bias")]);
     check(&f, "GLM-5.3 MoE", |h, _| ffn::moe(&m, &p, h, 0).unwrap());
@@ -312,6 +315,8 @@ fn deepseek_v4_moe() {
             shared_average: false,
             experts_from: None,
             latent: None,
+            zero_experts: 0,
+            input_of: None,
         };
         let mut p = moe_params(&f, "shared_experts", if hash { &[] } else { &[("choice_bias", "gate.e_score_correction_bias")] });
         if hash {
@@ -349,6 +354,8 @@ fn qwen38_moe() {
         shared_average: false,
         experts_from: None,
         latent: None,
+        zero_experts: 0,
+        input_of: None,
     };
     let p = moe_params(&f, "shared_expert", &[("shared_router", "shared_expert_gate.weight")]);
     check(&f, "Qwen3.8 MoE", |h, _| ffn::moe(&m, &p, h, 0).unwrap());
@@ -436,6 +443,7 @@ fn glm53_mtp_head() {
         kv_from: None,
         rope_learned: false,
         q_raw: false,
+        lora_scales: None,
     };
     let moe_kind = Moe {
         router: Router {
@@ -459,6 +467,8 @@ fn glm53_mtp_head() {
         shared_average: false,
         experts_from: None,
         latent: None,
+        zero_experts: 0,
+        input_of: None,
     };
     let block = |body: Body| Block { norm_in: Norm::rms(1e-5), body, norm_out: None, residual: Residual::Add };
     let twice = Norm { rounding: Rounding::Twice, ..Norm::rms(1e-5) };
