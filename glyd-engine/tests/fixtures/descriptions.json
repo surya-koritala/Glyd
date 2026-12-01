@@ -364,7 +364,7 @@
     "tensors": 43739,
     "kinds": "48a58b5c196a0abf",
     "weights": "5b3630cf7677cb1f",
-    "plan": "4d1cefa441989604",
+    "plan": "f72856f09c261a07",
     "family": "LongCat"
   },
   "headers/Mellum2.1-12B-A2.5B-Instruct.json": {

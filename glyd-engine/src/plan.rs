@@ -694,6 +694,24 @@ impl Shape {
         }
         sh.expert_width = expert_width as usize;
         sh.mtp = s.mtp_layers() > 0;
+        // (a config that counts its layers by a key of its own (`SHARED_ALSO`: LongCat-Flash's `num_layers`, each layer two latent attentions): its keys and
+        // values a token are its description's attention blocks', each its own rings, where it has more of them than the layers counted above)
+        let own_count = !c.text.contains_key("num_hidden_layers") && !c.top.contains_key("num_hidden_layers");
+        if own_count {
+            use crate::runtime::kinds::{Body, Mixer};
+            let counted = kinds.iter().filter(|k| k.contains("attention")).count();
+            let blocks = crate::runtime::describe::describe_config(c)
+                .map(|d| d.desc.blocks.iter().filter(|b| matches!(b.body, Body::Mixer(Mixer::Attention(_) | Mixer::Mla(_)))).count())
+                .unwrap_or(0);
+            if counted > 0 && blocks > counted {
+                let more = blocks as f64 / counted as f64 - 1.0;
+                for kv in [&mut sh.kv_full, &mut sh.kv_sliding, &mut sh.kv12_full, &mut sh.kv12_sliding] {
+                    *kv *= 1.0 + more;
+                }
+                let again: Vec<_> = sh.kv12_rings.iter().cycle().take(blocks - sh.kv12_rings.len().min(blocks)).cloned().collect();
+                sh.kv12_rings.extend(again);
+            }
+        }
         // (looped depth, where the config's description has it (`kinds::Looped`; asked of a config with a key that says a loop): the run's layers hold
         // keys and values a pass, so a token's are the layers' once and the run's again for each later pass; the weights are the layers' once. The
         // parameters a step reads are left a model with no loop's: its speed here is the estimate of one pass)
@@ -9663,9 +9681,9 @@ mod tests {
     /// LongCat-Flash as released (LongCat-Flash-Chat, its recorded header: bf16, its routers fp32; its config names no model type and counts its layers
     /// as `num_layers`, each five blocks), planned as `fit` plans it from its files' headers: the files hold 1,124.0 GB, of which the draft layer
     /// (`model.mtp.`) is 2.4 GB, and the text model 1,121.3 GB of bf16, 560.7B parameters of which a token reads 32.2B. Its keys and values a token are
-    /// its description's, two latent attentions a layer: 56 rings of 576 values. Penguin, its only level, needs about 752.7 GiB of GPU memory: no
-    /// machine of the presets holds it (eight H100s have 632.0 GiB free), and the row keeps no expert in the computer's memory (the expert cache does not
-    /// place its identity experts), so `fit` plans none and says so.
+    /// its description's, two latent attentions a layer: 56 rings of 576 values, in the planner's estimate (`Shape`) too. Penguin, its only level, needs
+    /// about 752.7 GiB of GPU memory: no machine of the presets holds it (eight H100s have 632.0 GiB free), and the row keeps no expert in the computer's
+    /// memory (the expert cache does not place its identity experts), so `fit` plans none and says so.
     #[test]
     fn longcat_as_released_is_sized_from_its_header() {
         let name = "LongCat-Flash-Chat";
@@ -9683,6 +9701,9 @@ mod tests {
         assert!(low.rings.iter().all(|r| r.token_bytes() == 576 * 2 && r.window == 0), "{:?}", low.rings);
         let sh = Shape::from_config(&text).unwrap();
         assert_eq!((sh.layers, sh.experts, sh.topk, sh.moe_layers), (28, 512, 12, 28));
+        // (the planner's estimate of a token's keys and values is the description's too: its 56 rings, not one a layer)
+        let rings: usize = low.rings.iter().map(|r| r.token_bytes()).sum();
+        assert_eq!((sh.kv_full, sh.kv_sliding, sh.kv12_rings.len()), (rings as f64, 0.0, 56));
         let dir = model_dir("longcat-release", name, &text);
         table.write(&dir.join(crate::sizes::GGUF_TENSORS));
         for (machine, gpus, free) in [("rtx4090", "1 GPU", "23.0"), ("a100-80g", "1 GPU", "79.0"), ("h100", "1 GPU", "79.0"), ("8xh100", "8 GPUs", "632.0")] {
