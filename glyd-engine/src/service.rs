@@ -1445,6 +1445,11 @@ fn model_of(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(body).ok()?.get("model")?.as_str().map(str::to_string)
 }
 
+/// A body's `name` (Ollama's earlier field for the model of `/api/show`, `/api/pull` and `/api/delete`), where it has one that is not empty.
+fn name_of(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(body).ok()?.get("name")?.as_str().filter(|n| !n.is_empty()).map(str::to_string)
+}
+
 impl Server {
     /// The service's metrics: its own state (what is loaded, draining, the requests in flight and refused); a model's tokens and latencies are on that model's own server.
     fn metrics(&self) -> String {
@@ -1939,7 +1944,9 @@ impl Server {
                     Ok(k) => k,
                     Err(why) => return error(&mut s, 400, &why),
                 };
-                let name = model_of(&req.body).unwrap_or_default();
+                // (`/api/show` names its model as `model`, or as `name`, the field Ollama's earlier clients send: `glyd serve` reads both)
+                let name =
+                    model_of(&req.body).filter(|m| !m.is_empty()).or_else(|| (p == "/api/show").then(|| name_of(&req.body)).flatten()).unwrap_or_default();
                 let local = (self.local)();
                 let spec = match self.models.spec(&name, &self.manifest, &local, &crate::config::ident) {
                     Ok(sp) => sp,
@@ -2694,7 +2701,7 @@ fn uninstall() -> i32 {
 // ---- `glyd run` attached to the service ------------------------------------------------------------------------------------------------------------------------
 
 /// The flags of `glyd run` that are one process's own (its context, its GPU, its address): a run with one of them is not the service's.
-const OWN_FLAGS: [&str; 15] = [
+const OWN_FLAGS: [&str; 17] = [
     "reasoning-budget",
     "context",
     "ctx",
@@ -2704,6 +2711,8 @@ const OWN_FLAGS: [&str; 15] = [
     "layout",
     "expert-cache",
     "host-memory",
+    "load-mode",
+    "kv-host-memory",
     "cpu-threads",
     "chat-template",
     "chat-template-file",
@@ -3959,7 +3968,7 @@ mod tests {
     }
 
     /// #574: a model's own reads (its info, its properties) go to the model `?model=NAME` names, loaded if it is not; with no name, to a loaded model, as
-    /// before; a name that is not downloaded is refused as a request for it is.
+    /// before; a name that is not downloaded is refused as a request for it is. Ollama's `/api/show` goes to the model its body names, by `model` or `name`.
     #[test]
     fn a_models_info_and_properties_are_read_by_its_name() {
         let f = Fakes::new();
@@ -3974,6 +3983,12 @@ mod tests {
         assert_eq!((sv.pool.loaded(), f.starts.load(Ordering::SeqCst)), (vec!["a/x".to_string(), "a/y".to_string()], 2));
         let (c, b) = http(addr, "GET", "/v1/glyd/info?model=b/nothere", &auth, "");
         assert!(c == 404 && b.contains("is not downloaded"), "{b}");
+        // Ollama's `/api/show` is the named model's server's answer too, the model named as `model` or as `name` (the field earlier clients send)
+        for (body, model) in [(r#"{"model":"a/y"}"#, "a/y"), (r#"{"name":"a/x"}"#, "a/x"), (r#"{"model":"","name":"a/y"}"#, "a/y")] {
+            let (c, b) = http(addr, "POST", "/api/show", &auth, body);
+            assert!(c == 200 && b.contains(&format!("\"id\":\"{model}\"")), "{body}: {c} {b}");
+        }
+        assert_eq!(f.starts.load(Ordering::SeqCst), 2, "the models were loaded already");
         assert_eq!(unescape("a%2Fx%3Alinnet%zz%2"), "a/x:linnet%zz%2");
         sv.pool.shutdown();
     }

@@ -63,6 +63,9 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   does not have, or a value of the wrong kind, stops the start (exit 1) with the file, the section and the key.
 - The sampling of a request that names none is the model's `generation_config.json`'s, else 1 and no cut; `--temperature X` (`--temp`), `--top-p X`, `--top-k N`,
   `--min-p X`, `--repetition-penalty X`, `--presence-penalty X` and `--frequency-penalty X` set the server's own (`defaults` of `/v1/glyd/info` says them).
+- `--load-mode MODE` (`GLYD_LOAD_MODE`, `load_mode` in the config file; `glyd run`, `glyd fit` and `glyd service` take it too) says how the weights are read and
+  held (Load modes, below): `auto` (the default), `mmap`, `lock` or `direct`. llama.cpp's spellings are taken too, so its users' configs work: `mlock` and
+  `mmap+mlock` as `lock`, `dio` as `direct`; its `none` (a plain read with no mapping) is refused in words, as is any other word (exit 1).
 - The environment it reads: GLYD_API_KEY (or VLLM_API_KEY; `--api-key` works but `ps` shows it), HF_HUB_CACHE or HF_HOME
   for a Hub name, HF_HUB_OFFLINE=1. A directory needs nothing else: a CUDA build loads no GPU library (its kernels are its own),
   so there is none to find (`GLYD_GPU_LIB=PATH` loads Glyd's library for the checks that compare with it; an AMD build looks for
@@ -79,6 +82,28 @@ States:
 
 Stop: SIGTERM drains (Operations, below; a second one ends the process at once, exit 143); SIGINT ends the process at once (exit 130), and a request in flight is cut. The GPU's memory is the
 driver's again when the process is gone (the record: 2,223 MiB used before the start and after the stop).
+
+### Load modes
+
+Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `--no-mmap` are the same two choices):
+
+| mode | the GPU's weights | the weights the computer's memory keeps (the host tier) |
+|---|---|---|
+| `mmap` | read through the page cache, which keeps their pages after the load until the system needs the room (a reload reads them from memory) | as the loader keeps them: pinned, or mapped |
+| `lock` | as `mmap` | the mapped ones locked in RAM, so that the system never pages them out |
+| `direct` | read past the page cache: O_DIRECT on Linux, F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING on Windows (a file system that takes no direct reads is read as any file and its pages dropped after) | as `mmap` |
+| `auto` (default) | as `direct` where the plan keeps weights in the computer's memory (a mixture's experts, dense layers, tables read by rows), whose room the page cache would crowd; else as `mmap` | as `mmap` |
+
+- The host tier's experts and dense layers are pinned by the driver (page-locked) in every mode. What `lock` locks besides is the files mapped for the host's reads:
+  the tables read by rows (the embedding's and the n-gram tables of a model that keeps them on the host) and the experts of a layer a codes pack leaves mapped.
+- `lock` reads the system's limit of locked memory first (RLIMIT_MEMLOCK, `ulimit -l`; on macOS also `sysctl vm.user_wire_limit`; on Linux none where the process has
+  CAP_IPC_LOCK; on Windows the working set is raised for each lock). A range the limit does not hold, or that the system refuses, stays mapped, and the start says
+  so with the limit and how to raise it (`ulimit -l unlimited`, `LimitMEMLOCK=infinity` in a systemd unit): a lock that does not take is a warning, never a failure.
+  `glyd doctor` says the limit (`memlock`).
+- `direct` drops the pages of the model's files after the load where the system takes the advice (Linux; the pages a mapping still holds stay), which takes those of
+  a file mapped for its upload (a GGUF's) too. On macOS and Windows a file mapped for its upload keeps its pages until the system needs the room.
+- `glyd fit` says what each mode leaves: the bytes locked in RAM (and of them the pinned), and what stays in the page cache (`fit --json`'s `load`:
+  `pinned_bytes`, `locked_bytes`, `lockable_bytes`, `page_cache_bytes`, `lock_limit_bytes`). `/v1/glyd/info` says what the load did (`load`, below).
 
 ## The key and the address checks
 
@@ -103,6 +128,8 @@ driver's again when the process is gone (the record: 2,223 MiB used before the s
 | `glyd_request_duration_seconds` | histogram | a sequence from the scheduler to its end |
 | `glyd_queue_depth`, `glyd_sequences_running` | gauge | sequences waiting for room, sequences running |
 | `glyd_kv_cache_pages`, `glyd_kv_cache_pages_used`, `glyd_kv_cache_usage_ratio` | gauge | the KV cache's pages (for a model whose sequences are slots, its slots) |
+| `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` | gauge | the host tier of KV pages: its bound, the bytes and blocks it holds (where it is on: The host tier of KV pages, below) |
+| `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` | counter | blocks kept on the host as they left the GPU, copied back for a prompt, and let go for room |
 | `glyd_gpu_memory_used_bytes{gpu}`, `glyd_gpu_memory_total_bytes{gpu}` | gauge | the computer's GPU memory by `nvidia-smi` (read at most every 5 s; left out where there is none) |
 | `glyd_ready`, `glyd_draining`, `glyd_uptime_seconds`, `glyd_build_info{version,model}` | gauge | the server's own state |
 | `glyd_grammar_compiles_total{outcome}`, `glyd_grammar_cache_hits_total` | counter | grammars of replies compiled (`compiled`, `failed`), and those found in the cache and not compiled again (from the first grammar on) |
@@ -307,12 +334,17 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 6. Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 7. Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
   version 6 whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` leaves
-  `refused`. It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+  `refused`; version 7 how the weights were read and held (`load`, below). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+- `load` (version 7): the load mode (`mode`: `auto`, `mmap`, `lock`, `direct`; Load modes, above) and what it chose (`uncached`: the GPU's weights read past the page
+  cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now) and `lock_refused_bytes` (what a lock was not taken
+  for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the driver's, page-locked whatever the mode),
+  `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
+  raise the limit).
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
@@ -384,7 +416,9 @@ How the model is served, so that a client does not have to guess it (`info_versi
 ```
 
 `n_ctx` is the context, `total_slots` the requests at once, `model_alias` and `model_path` the model's id as `/v1/models` has it, `chat_template` empty where the model has none. Through `glyd service`, `GET /v1/glyd/info?model=NAME` and `GET /props?model=NAME` are the named
-model's (it is loaded if it is not), and without a name a loaded model's.
+model's (it is loaded if it is not), and without a name a loaded model's. `POST /api/show` through the service is the answer of the model its body names, as
+`model` or as `name` (the field Ollama's earlier clients send; `glyd serve` reads both too), loaded if it is not: each model's capabilities, defaults and template
+are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 
 ### Memory
 
@@ -847,7 +881,30 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" 'http://127.0.0.1:8238/v1/glyd/
   the same hash over the text `glyd-kv-1` and the scope's key as 8 bytes, little-endian (`kv::block_root`; the key is 0 for no `cache_salt`, else the first 8 bytes of the salt's SHA-256 read little-endian, with the lowest bit set: `salt_of` in `src/server.rs`). `parent` null: the first stored block is its sequence's first.
 - Batch 1 is `{"type":"cleared"}`: the cache holds nothing when the server starts. The last 1,024 batches are kept; `gap: true`
   says some after `after` are not, and a reader takes what it knew as cleared.
+- `medium` is the tier that holds the blocks now: `gpu`, or `cpu` for the host tier of KV pages (The host tier of KV pages, below): a block kept on the host as it
+  leaves the GPU is `stored` on `cpu`, and one the host tier lets go for room is `removed` from `cpu`.
 - The schema is part of `glyd-serve/1`: a change that breaks it is a new API version.
+
+## The host tier of KV pages
+
+A conversation that goes idle leaves its KV blocks in the GPU's cache until another request needs the room. With the host tier, a block that leaves the GPU so
+is kept in the computer's memory by its name (the same name as in the events above), in the form the GPU held it (bf16 pages as their bytes, lossless 12-bit
+pages as they are), and a request that begins with it has it copied back where the copy costs less than running its tokens again (the rule a swap is priced by:
+its bytes at the link's measured rate against its tokens at the rate the prompts have run at). The blocks come back bit for bit: the conversation goes on with
+the tokens it would have had if they had never left (`a_conversation_whose_pages_left_the_gpu_comes_back_from_the_host`).
+
+- `--kv-host-memory GIB` (`GLYD_KV_HOST_MEMORY`, `kv_host_memory` in the config file; `glyd service` passes it to each model) bounds it: 8 GiB where it is not
+  set, and never more than the computer has free after the experts' memory less 6 GiB for the system; 0 turns it off. The store never holds more than that.
+- Eviction is by bytes: a block goes only where no block after it is held, so a system prompt several conversations share stays while any of them is held, and
+  a chain goes from its end back (the tails of old answers first); the least recently used goes first, and of blocks of the same age a reply's before a prompt's.
+- A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
+- `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...}`,
+  or `{"state":"off","why":"..."}`; `/metrics` has `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` (gauges),
+  `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total` and `glyd_kv_host_evictions_total` (counters) where it is on.
+- Not yet on a GPU: the description executor (every family served today) does not copy its blocks to the host yet, so the tier is off for it and `/stats`
+  says why (the start says it too where `--kv-host-memory` was set); its blocks leave the GPU as before. The store, its bounds, its eviction and the copy back
+  are the scheduler's and run on its own tests' model; the executor's copy of its pages (with a recurrent model's states at their marks), preemption by swap
+  (#328) keeping its pages in the same store, and the time to the first token of a resumed conversation on a GPU are still to come (#569).
 
 ## Limits
 

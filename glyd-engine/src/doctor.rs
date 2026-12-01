@@ -102,6 +102,8 @@ pub struct Facts {
     pub hip: bool,
     /// A GPU of the machine runs under Windows' WDDM (dev.rs `Dev::wddm`).
     pub wddm: bool,
+    /// The system's limit of memory locked in RAM (`--load-mode lock`).
+    pub memlock: crate::os::LockLimit,
 }
 
 fn dir_of(p: &Path) -> Dir {
@@ -202,6 +204,7 @@ impl Facts {
             packed_models,
             hip: cfg!(glyd_hip),
             wddm,
+            memlock: crate::os::lock_limit(),
         }
     }
 
@@ -457,6 +460,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         }
         None => v.push(check("ram", "RAM", Status::Note, "the system does not say how much is available", None)),
     }
+    v.push(memlock_check(&f.memlock));
     // what this machine can run: the sample plan
     v.push(match sample_plan(&m) {
         Ok(p) => check("plan", "sample plan", Status::Ok, format!("{SAMPLE_MODEL}: {}", p.text()), None),
@@ -489,6 +493,22 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         });
     }
     v
+}
+
+/// Below this a limit of locked memory is worth a note: `--load-mode lock` would lock little of a host tier.
+const MEMLOCK_NOTE: u64 = 1 << 30;
+
+/// The system's limit of memory locked in RAM (#577): what `--load-mode lock` may lock, and what raises it where it is low. Never a failure: a lock that does not
+/// take is a warning of the load.
+fn memlock_check(l: &crate::os::LockLimit) -> Check {
+    match l.bytes {
+        None => check("memlock", "locked memory", Status::Ok, format!("no limit ({}): --load-mode lock locks the host tier", l.what), None),
+        Some(b) => {
+            let low = b < MEMLOCK_NOTE;
+            let found = format!("{} ({}): --load-mode lock locks no more of the host tier than that", crate::load_mode::size(b), l.what);
+            check("memlock", "locked memory", if low { Status::Note } else { Status::Ok }, found, low.then(crate::os::lock_fix))
+        }
+    }
 }
 
 /// The checks as the terminal shows them: the lines `doctor` has always printed (a label and what was found), the fix under a line that is not fine, and the verdict.
@@ -755,6 +775,7 @@ pub fn bundle(
         "gpus": gpus,
         "gpu_error": f.gpus.as_ref().err(),
         "ram": f.ram.map(|(t, a)| serde_json::json!({"total_bytes": t, "available_bytes": a, "host_margin_bytes": HOST_MARGIN})),
+        "memlock": {"limit_bytes": f.memlock.bytes, "set_by": f.memlock.what},
         "sample_plan": plan,
         "listeners": f.listeners.iter().map(|l| serde_json::json!({"port": l.port, "role": l.role, "held_by": l.held_by})).collect::<Vec<_>>(),
         "models": {"hub": list(&f.hub_models), "packed": list(&f.packed_models)},
@@ -830,6 +851,7 @@ mod tests {
             packed_models: vec![],
             hip: false,
             wddm: false,
+            memlock: crate::os::LockLimit { bytes: None, what: "none: RLIMIT_MEMLOCK is unlimited".into() },
         }
     }
 
@@ -959,6 +981,19 @@ mod tests {
         f.os = "macos".into();
         f.gpus = Err("no CUDA driver".into());
         assert!(get(&checks(&f), "backend-metal")[0].found.contains("rejected: Apple GPUs are not supported yet"));
+    }
+
+    /// #577: the system's limit of locked memory is said: none is fine, a low one a note with what raises it (never a failure: a lock that does not take is a
+    /// warning of the load).
+    #[test]
+    fn the_lock_limit_is_said_with_its_fix_where_it_is_low() {
+        assert_eq!(get(&checks(&healthy()), "memlock")[0].status, Status::Ok);
+        let mut f = healthy();
+        f.memlock = crate::os::LockLimit { bytes: Some(8 << 20), what: "RLIMIT_MEMLOCK (ulimit -l)".into() };
+        let cs = checks(&f);
+        let c = get(&cs, "memlock")[0];
+        assert!(c.status == Status::Note && c.found.contains("8 MiB (RLIMIT_MEMLOCK") && c.fix.as_deref() == Some(crate::os::lock_fix()), "{c:?}");
+        assert_eq!(text(&cs).1, 0, "a note, not a failure");
     }
 
     #[test]

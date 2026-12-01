@@ -2915,7 +2915,8 @@ pub const API: &str = "glyd-serve/1";
 /// default budget of a reply's thinking (`defaults.reasoning_budget`). 4: the order the samplers run in (`defaults.samplers`). 5: whose row reads the tool calls
 /// (`tool_calls.row`: the table's or one derived from the template), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`).
 /// 6: whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` taken (#576).
-pub const INFO_VERSION: usize = 6;
+/// 7: how the weights were read and held (`load`: the load mode, its choice, the bytes locked in RAM and pinned, the system's limit of locked memory; #577).
+pub const INFO_VERSION: usize = 7;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -3283,6 +3284,8 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("not_counted", names(["the CUDA context and the kernels' code", "cuBLAS's own workspace", "the computer's memory"].into_iter())),
         ]),
     ));
+    // (how the weights were read and held: the load mode and what it did, the computer's side of the memory; src/load_mode.rs)
+    o.push(("load", json::parse(&crate::load_mode::report().to_string()).unwrap_or(Value::Null)));
     json::to_compact(&obj(o))
 }
 
@@ -3649,7 +3652,7 @@ pub(crate) mod tests {
         assert_eq!(status(&get(on, "/v1/glyd/kv/events", None)), 401);
         let v = body(&get(on, "/v1/glyd/kv/events?after=0", Some("k")));
         assert_eq!((f64_of(at(&v, &["next"])), at(&v, &["batches", "0", "events", "0", "type"]).as_str()), (1.0, Some("cleared")));
-        rt.kv_events.as_ref().unwrap().push(vec![crate::kv_events::Event::Removed { blocks: vec![5] }]);
+        rt.kv_events.as_ref().unwrap().push(vec![crate::kv_events::Event::Removed { blocks: vec![5], medium: crate::kv_events::Medium::Gpu }]);
         let v = body(&get(on, "/v1/glyd/kv/events?after=1&wait=1", Some("k")));
         assert_eq!((f64_of(at(&v, &["next"])), f64_of(at(&v, &["batches", "0", "seq"])), at(&v, &["gap"]).as_bool()), (2.0, 2.0, Some(false)));
     }
@@ -7393,6 +7396,12 @@ pub(crate) mod tests {
         assert_eq!((at(&d, &["tool_calls", "row"]).as_str(), at(&d, &["tool_calls", "refused"])), (Some("written"), &Value::Null));
         assert_eq!(at(&d, &["tool_calls", "strict"]).as_str(), Some("forced"));
         assert!(strs(at(&d, &["reply_forms"])).contains(&"json_schema") && strs(at(&d, &["reply_forms"])).contains(&"regex"));
+        // (#577, version 7: how the weights were read and held; a made-up server loaded none, and says the mode with nothing locked by it)
+        let load = at(&d, &["load"]);
+        assert!(at(load, &["mode"]).as_str().is_some_and(|m| crate::load_mode::Mode::parse(m).is_some()), "{load:?}");
+        for k in ["uncached", "lock", "locked_bytes", "lock_refused_bytes", "pinned_bytes", "lock_limit", "warnings"] {
+            assert!(!matches!(at(load, &[k]), Value::Null), "load.{k}: {load:?}");
+        }
         // a client's own render of the template the info gave is the server's rendered prompt
         let messages = [crate::chat::Message::new("system", "Be brief."), crate::chat::Message::new("user", "Name a color.")];
         let own = Chat::from_template(at(t, &["text"]).as_str().unwrap()).unwrap().render(&messages, true, None).unwrap();

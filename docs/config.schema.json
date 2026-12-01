@@ -41,6 +41,8 @@
         "ollama_port": {"type": "integer", "description": "Also listen on this port, where it is free (Ollama's own is 11434) (--ollama-port, GLYD_OLLAMA_PORT; default: none)"},
         "drain_timeout": {"type": "integer", "description": "How long a SIGTERM waits for the requests in flight (--drain-timeout, GLYD_DRAIN_TIMEOUT; default: 30)"},
         "host_memory": {"type": "number", "description": "The computer's memory a mixture of experts may use for its experts (--host-memory, GLYD_HOST_MEMORY; default: what the plan finds free)"},
+        "load_mode": {"type": "string", "description": "How the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct (--load-mode, GLYD_LOAD_MODE; default: auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory)"},
+        "kv_host_memory": {"type": "number", "description": "The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) (--kv-host-memory, GLYD_KV_HOST_MEMORY; default: 8 GiB, within what the computer has free after the experts' memory)"},
         "yes": {"type": "boolean", "description": "Take the steps a level that does not load as asked needs, without asking (--yes, GLYD_YES; default: off)"}
       }
     },
@@ -73,6 +75,8 @@
         "frequency_penalty": {"type": "number", "description": "The default frequency_penalty of a request that names none (--frequency-penalty, GLYD_FREQUENCY_PENALTY; default: 0)"},
         "samplers": {"type": ["string", "array"], "items": {"type": ["string", "integer"]}, "description": "The order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc (a sampler left out does not run) (--samplers, GLYD_SAMPLERS; default: top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc)"},
         "return_tokens_as_token_ids": {"type": "boolean", "description": "Every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id (--return-tokens-as-token-ids, GLYD_RETURN_TOKENS_AS_TOKEN_IDS; default: off)"},
+        "load_mode": {"type": "string", "description": "How the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct (--load-mode, GLYD_LOAD_MODE; default: auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory)"},
+        "kv_host_memory": {"type": "number", "description": "The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) (--kv-host-memory, GLYD_KV_HOST_MEMORY; default: 8 GiB, within what the computer has free after the experts' memory)"},
         "level": {"type": "string", "description": "The level the model is served at where its name gives none: penguin, kestrel, linnet, wren or hummingbird"},
         "pin": {"type": "boolean", "description": "The service keeps the model once it is loaded: it is not unloaded when idle, nor to make room for another (glyd stop still unloads it)"}
       }
