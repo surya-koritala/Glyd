@@ -230,9 +230,10 @@ impl Described {
 impl Described {
     /// Whether a block of experts reads its routed experts' matrices as the checkpoint stacks them, one tensor of them all a layer [experts, rows, cols]
     /// as stored (the description's shape of it three-dimensional: Granite Swash's `gate_up_proj` and `down_proj`), not a tensor an expert's. A stack whose
-    /// rows are two halves interleaved (`Source::Deinterleaved`, Inkling's) is not this.
+    /// rows are two halves interleaved (`Source::Deinterleaved`, Inkling's) is not this; a stack whose every matrix is stored turned (`Source::Transposed`,
+    /// Ergo's) is.
     pub fn experts_stacked(&self) -> bool {
-        let stack = |s: &Source| matches!(s, Source::Tensor(n) if self.shapes.get(n).is_some_and(|x| x.len() == 3));
+        let stack = |s: &Source| matches!(s, Source::Tensor(n) | Source::Transposed(n) if self.shapes.get(n).is_some_and(|x| x.len() == 3));
         self.desc
             .blocks
             .iter()
@@ -766,6 +767,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "domynedge" => domyn_edge(tc, prefix, mt, tied_top),
         "granite_swa" => granite_swa(tc, prefix, mt, tied_top),
         "granitemoe_swa" => granitemoe_swa(tc, prefix, mt, tied_top),
+        "ergo" => ergo(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         // (Granite Switch: refused by the part no layer kind holds, the control-token LoRA switch)
         "granite_switch" => err(format!("{mt}: {GRANITE_SWITCH_NOT_DESCRIBED}")),
         "ricursive" => ricursive(tc, prefix, mt, tied_top),
@@ -1399,6 +1401,7 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
             zero_experts: nz,
             input_of: Some(first + 1),
             sink: 0,
+            out_norm: None,
             conv: None,
         };
         blocks.push(Block { norm_in: Norm::identity(), body: Body::Ffn(Ffn::Moe(moe)), norm_out: None, residual: Residual::Add });
@@ -1728,6 +1731,7 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
                 zero_experts: 0,
                 input_of: None,
                 sink: ns,
+                out_norm: None,
                 conv: Some(conv),
             };
             (fr, Ffn::Moe(moe))
@@ -2062,6 +2066,7 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
             zero_experts: 0,
             input_of: None,
             sink: 0,
+            out_norm: None,
             conv: Some(conv),
         };
         blocks.push(Block { norm_in: rms, body: Body::Ffn(Ffn::Moe(moe)), norm_out: None, residual: residual(false, 1) });
@@ -2434,6 +2439,7 @@ fn granite_swash(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Opti
                 zero_experts: 0,
                 input_of: None,
                 sink: 0,
+                out_norm: None,
                 conv: None,
             };
             (Ffn::Moe(m), fr)
@@ -2463,6 +2469,299 @@ fn granite_swash(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Opti
         shapes.insert(h.clone(), vec![vocab, d]);
     }
     out.shapes = shapes;
+    Ok(out)
+}
+
+/// Ergo (`ergo`, ErgoForCausalLM; Amazon's), as transformers' reader of the family computes it (its modeling and configuration classes, written with the
+/// release's authors; vLLM's, SGLang's and llama.cpp's readers compute the same), in its release's names (`names::ERGO`):
+///  - every layer an attention, then a feed-forward, each between two RMS norms times their weight (eps `rms_norm_eps`), and each added by a gate a
+///    channel: x = a x + b norm(o), b = sigmoid(w) and a = sqrt(1 - b^2) of the block's parameter w (`res_gate`; `GateP::unfloored`), the residual fp32;
+///  - the attention: `num_attention_heads` query heads over `num_key_value_heads`, heads of hidden_size / num_attention_heads (`head_dim`, where it is
+///    said, the same: the readers take one and the other), q, k and v one stored matrix (`attention.wqkv`: the query heads' rows, then the key heads',
+///    then the value heads'), each head's queries and keys RMS-normed times their weight; every `global_attention_every_n_layers`-th layer (the 4th, the
+///    8th, ..: `layer_types` where it is said) over the whole context with no positions, its scores times `global_attention_scale` where it is set; the
+///    others over the last `local_attention_window` positions, the query's own among them, with the rotary of `rope_theta` over the whole head in
+///    interleaved pairs; the scores times 1 / sqrt(head_dim); no biases;
+///  - the first `num_dense_blocks` layers' feed-forward (`mlp_layer_types` where it is said) an MLP of `first_dense_intermediate_size` with no gate,
+///    relu(x)^2 between its two products; the others' `num_experts` experts of `moe_intermediate_size`, the same MLP, `num_experts_per_tok` a token by
+///    sigmoid scores (`moe_routing_method` "sigmoid_topk") chosen with a choice bias (`router_bias`) and weighed by the scores alone, divided by their
+///    sum and times `moe_routed_scaling_factor`; each expert's output RMS-normed times its own weight before it is weighed (`Moe::out_norm`), and a
+///    shared expert of `shared_intermediate_size` (the same MLP, its output normed so) added to the sum;
+///  - the embedding fp32 and not scaled; the final norm; the head its own (its logits fp32: transformers' reader ties none).
+/// The roundings are the reader's on a bf16 model: a block's input norm and the queries' and keys' norms rounded once to bf16, a block's output norm
+/// and the residual fp32, each expert's normed output rounded once, the logits fp32.
+/// As released every matrix is bf16 and [out, in] but the router and the shared expert's, stored [in, out], and the routed experts, stacked a layer and
+/// each stored [in, out] (`Source::Transposed`: each turned as it is read). The MXFP8 release (`quantization_config` "mxfp8", [1, 32]) holds its routed
+/// experts stacked as [experts, out, in] in FP8 E4M3 with a byte's power-of-two scale a run of 32 of a row (`X_scale`), named as their scales; every
+/// other matrix as the bf16 release's. `moe_expert_output_rms_norm`, `moe_latent_size`, `moe_load_balance_strategy` and `source_tp_size`, which no
+/// reader reads (the second builds no latent, the third is the training's), are held to the released values; `model_flavor` and `intermediate_size`
+/// name nothing the readers compute. The defaults are the configuration class's.
+fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, quant: Option<&Value>) -> Result<Described> {
+    let k = Keys::new(tc, mt);
+    let d = k.opt_usize("hidden_size")?.unwrap_or(8192);
+    let layers = k.opt_usize("num_hidden_layers")?.unwrap_or(64);
+    let vocab = k.opt_usize("vocab_size")?.unwrap_or(262_144);
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-12) as f32;
+    if k.bool("tie_word_embeddings", tied_top.unwrap_or(false))? {
+        return err(format!("{mt}: a head tied to the embedding, which no reader of the family ties"));
+    }
+    let (heads, kv) = (k.opt_usize("num_attention_heads")?.unwrap_or(64), k.opt_usize("num_key_value_heads")?.unwrap_or(8));
+    if heads == 0 || kv == 0 || heads % kv != 0 || d % heads != 0 {
+        return err(format!("{mt}: {heads} heads over {kv} key heads in a width of {d} are not whole heads of one width, a whole number a key head"));
+    }
+    let hd = d / heads;
+    if let Some(h) = k.opt_usize("head_dim")?.filter(|&h| h != hd) {
+        return err(format!(
+            "{mt}: head_dim {h}, where hidden_size / num_attention_heads is {hd}: transformers' reader makes heads of the second, vLLM's of the first"
+        ));
+    }
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    let every = k.opt_usize("global_attention_every_n_layers")?.unwrap_or(4);
+    let window = match (k.opt_usize("local_attention_window")?, k.opt_usize("sliding_window")?) {
+        (Some(a), Some(b)) if a != b => return err(format!("{mt}: local_attention_window {a} and sliding_window {b}, which are one setting")),
+        (a, b) => a.or(b).unwrap_or(512),
+    };
+    if every == 0 || window == 0 {
+        return err(format!("{mt}: global_attention_every_n_layers {every} and a window of {window}: each is 1 or more"));
+    }
+    let global_scale = match k.opt_f64("global_attention_scale")? {
+        Some(s) if s <= 0.0 || !s.is_finite() => return err(format!("{mt}: global_attention_scale {s} is not a factor above 0")),
+        s => s.map(|s| s as f32),
+    };
+    // (a layer's sort: the list where the config says one, else every `every`-th layer, from the `every`-th, over the whole context)
+    let sliding: Vec<bool> = match k.raw("layer_types") {
+        None => (0..layers).map(|l| (l + 1) % every != 0).collect(),
+        Some(_) => per_layer(&k, "layer_types", layers)?
+            .iter()
+            .enumerate()
+            .map(|(l, t)| match t.as_str() {
+                Some("sliding_attention") => Ok(true),
+                Some("full_attention") => Ok(false),
+                _ => err(format!("{mt}: layer_types[{l}] = {t} is not supported (sliding_attention or full_attention)")),
+            })
+            .collect::<Result<_>>()?,
+    };
+    let dense_blocks = k.opt_usize("num_dense_blocks")?.unwrap_or(1);
+    let sparse: Vec<bool> = match k.raw("mlp_layer_types") {
+        None => (0..layers).map(|l| l >= dense_blocks).collect(),
+        Some(_) => per_layer(&k, "mlp_layer_types", layers)?
+            .iter()
+            .enumerate()
+            .map(|(l, t)| match t.as_str() {
+                Some("sparse") => Ok(true),
+                Some("dense") => Ok(false),
+                _ => err(format!("{mt}: mlp_layer_types[{l}] = {t} is not supported (dense or sparse)")),
+            })
+            .collect::<Result<_>>()?,
+    };
+    let dense_inter = k.opt_usize("first_dense_intermediate_size")?.unwrap_or(32_768);
+    let (mi, si) = (k.opt_usize("moe_intermediate_size")?.unwrap_or(4096), k.opt_usize("shared_intermediate_size")?.unwrap_or(8192));
+    let (ne, top_k) = (k.opt_usize("num_experts")?.unwrap_or(256), k.opt_usize("num_experts_per_tok")?.unwrap_or(8));
+    let route_scale = k.opt_f64("moe_routed_scaling_factor")?.unwrap_or(8f64.sqrt()) as f32;
+    if sparse.iter().any(|&s| s) && (ne == 0 || top_k == 0 || top_k > ne || mi == 0 || si == 0) {
+        return err(format!("{mt}: {top_k} of {ne} experts of {mi} beside a shared expert of {si}: experts of a width, and a shared expert, are wanted"));
+    }
+    // (read for their types and held to what the release says: what no reader computes otherwise)
+    k.opt_usize("intermediate_size")?;
+    k.str("model_flavor")?;
+    k.expect("moe_routing_method", &Value::from("sigmoid_topk"))?;
+    k.expect("moe_latent_size", &Value::from(0))?;
+    k.expect("moe_expert_output_rms_norm", &Value::Bool(true))?;
+    k.expect("moe_load_balance_strategy", &Value::from("deepseek"))?;
+    k.expect("source_tp_size", &Value::from(1))?;
+    // (the rotary of the sliding layers: transformers' rope parameters (a flat set, or a set a layer sort, the full layers' none), the base 1e6 unsaid)
+    for key in ["rope_scaling", "rope_parameters", "rope_theta", "partial_rotary_factor"] {
+        k.raw(key);
+    }
+    let object = |key: &str| tc.get(key).and_then(Value::as_object).filter(|o| !o.is_empty());
+    let mut rp = object("rope_scaling").or_else(|| object("rope_parameters")).cloned().unwrap_or_default();
+    if rp.contains_key("sliding_attention") || rp.contains_key("full_attention") {
+        if rp.get("full_attention").is_some_and(|v| !v.is_null()) {
+            return err(format!("{mt}: rope parameters of the full layers, which have no positions in the family's readers"));
+        }
+        rp = rp.get("sliding_attention").and_then(Value::as_object).cloned().unwrap_or_default();
+    }
+    if let Some(t) = tc.get("rope_theta").filter(|v| !v.is_null()) {
+        rp.entry("rope_theta").or_insert(t.clone());
+    }
+    rp.entry("rope_theta").or_insert(Value::from(1_000_000.0));
+    if let Some(p) = tc.get("partial_rotary_factor").filter(|v| !v.is_null()) {
+        rp.entry("partial_rotary_factor").or_insert(p.clone());
+    }
+    let mut r = rope(&rp, hd, max_pos, &format!("{mt} rope_parameters"))?;
+    if r.dim != hd {
+        return err(format!("{mt}: a rotary of {} channels of a head of {hd}, where the family's turns the whole head", r.dim));
+    }
+    r.style = RopeStyle::Interleaved;
+    // (the stored formats: none, or the MXFP8 release's routed experts)
+    k.raw("quantization_config");
+    let fp8 = match quant {
+        None => false,
+        Some(q) => {
+            let what = format!("{mt}: quantization_config");
+            let Some(o) = q.as_object() else { return err(format!("{what} = {q} is not an object")) };
+            let qk = Keys::new(o, &what);
+            match qk.str("quant_method")? {
+                Some("mxfp8") => {}
+                m => {
+                    return err(format!("{what}: quant_method {m:?}, where the description reads mxfp8 (the routed experts' FP8, a byte's scale a run of 32)"))
+                }
+            }
+            if qk.raw("weight_block_size") != Some(&serde_json::json!([1, 32])) {
+                return err(format!("{what}: weight_block_size {:?}, where the release's is [1, 32]", o.get("weight_block_size")));
+            }
+            qk.expect("activation_scheme", &Value::from("dynamic"))?;
+            qk.finish()?;
+            if d % 32 != 0 || mi % 32 != 0 {
+                return err(format!("{what}: experts of {mi} on a width of {d}, where each row is runs of 32"));
+            }
+            true
+        }
+    };
+    let relu2 = Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
+    let once = Norm { rounding: Rounding::Once, ..Norm::rms(eps) };
+    let moe = Moe {
+        router: Router {
+            score: RouterScore::Sigmoid,
+            logit_scale: 1.0,
+            bias: true,
+            groups: None,
+            top_k,
+            renorm: true,
+            scale: route_scale,
+            hash: false,
+            routers: 1,
+            expert_scale: false,
+            bias_on_logits: false,
+            groups_zero: false,
+            learned_scale: false,
+        },
+        experts: ne,
+        expert: relu2,
+        shared: Some(relu2),
+        shared_gate: false,
+        latent: None,
+        shared_average: false,
+        experts_from: None,
+        zero_experts: 0,
+        input_of: None,
+        sink: 0,
+        conv: None,
+        out_norm: Some(once),
+    };
+    let residual = Residual::Gated(GateP { temperature: 1.0, unfloored: true });
+    let (q, kvw) = (heads * hd, kv * hd);
+    let (mut blocks, mut roles, mut shapes, mut scales) = (Vec::new(), Vec::new(), BTreeMap::new(), BTreeMap::new());
+    for l in 0..layers {
+        let s = sliding[l];
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: s.then_some(window),
+            sinks: false,
+            rope: s.then(|| r.clone()),
+            q_norm: Some(once),
+            k_norm: Some(once),
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5) * if s { 1.0 } else { global_scale.unwrap_or(1.0) },
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+            q_pos_scale: None,
+            v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
+        };
+        let p = names::ERGO.layer(prefix, l);
+        // (q, k and v: the rows of the one stored matrix, the query heads' first)
+        let w = format!("{p}.{}", part::ERGO_QKV);
+        let mut ar = names::roles(part::ERGO_ATTN, &p, 0, all);
+        ar.extend(
+            [("q", (0, q)), ("k", (q, q + kvw)), ("v", (q + kvw, q + 2 * kvw))].map(|(role, cut)| (role.to_string(), Source::RowsOf(w.clone(), vec![cut]))),
+        );
+        shapes.insert(w, vec![q + 2 * kvw, d]);
+        shape_roles(
+            &mut shapes,
+            &ar,
+            &[("norm_in", vec![d]), ("o", vec![d, q]), ("q_norm", vec![hd]), ("k_norm", vec![hd]), ("norm_out", vec![d]), ("res_gate", vec![d])],
+        );
+        blocks.push(Block { norm_in: once, body: Body::Mixer(Mixer::Attention(a)), norm_out: Some(Norm::rms(eps)), residual: residual.clone() });
+        roles.push(ar);
+        let (body, fr) = if !sparse[l] {
+            let fr = names::roles(part::ERGO_MLP, &p, 0, all);
+            shape_roles(
+                &mut shapes,
+                &fr,
+                &[("norm_in", vec![d]), ("up", vec![dense_inter, d]), ("down", vec![d, dense_inter]), ("norm_out", vec![d]), ("res_gate", vec![d])],
+            );
+            (Ffn::Mlp(relu2), fr)
+        } else {
+            let fr = names::roles(if fp8 { part::ERGO_MOE_FP8 } else { part::ERGO_MOE }, &p, 0, all);
+            shape_roles(
+                &mut shapes,
+                &fr,
+                &[
+                    ("norm_in", vec![d]),
+                    ("choice_bias", vec![ne]),
+                    ("experts_out_norm", vec![ne, d]),
+                    ("shared_out_norm", vec![d]),
+                    ("norm_out", vec![d]),
+                    ("res_gate", vec![d]),
+                ],
+            );
+            shape_sources(&mut shapes, &fr, &[("router", vec![ne, d]), ("shared_up", vec![si, d]), ("shared_down", vec![d, si])]);
+            // (the routed experts' stacks as stored: each expert's [in, out], or the MXFP8 release's [out, in] with its scales a run of 32 of a row)
+            let (up, down) = (format!("{p}.feed_forward.up_proj"), format!("{p}.feed_forward.down_proj"));
+            if fp8 {
+                for (w, shape) in [(up, vec![ne, mi, d]), (down, vec![ne, d, mi])] {
+                    let mut grid = shape.clone();
+                    grid[2] /= 32;
+                    shapes.insert(format!("{w}_scale"), grid);
+                    scales.insert(w.clone(), format!("{w}_scale"));
+                    shapes.insert(w, shape);
+                }
+            } else {
+                shapes.insert(up, vec![ne, d, mi]);
+                shapes.insert(down, vec![ne, mi, d]);
+            }
+            (Ffn::Moe(moe.clone()), fr)
+        };
+        blocks.push(Block { norm_in: once, body: Body::Ffn(body), norm_out: Some(Norm::rms(eps)), residual: residual.clone() });
+        roles.push(fr);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: Norm::rms(eps),
+        head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
+        mtp: Vec::new(),
+        vision: None,
+        rope: sliding.iter().any(|&s| s).then_some(r),
+    };
+    let mut out = finish(&k, desc, &names::ERGO, prefix, roles, 0)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    (out.shapes, out.scales) = (shapes, scales);
     Ok(out)
 }
 
@@ -2694,6 +2993,7 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let window = k.opt_usize("sliding_window")?.unwrap_or(f.window);
@@ -2912,6 +3212,7 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
@@ -3139,6 +3440,7 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
@@ -3467,6 +3769,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let n = Norm::rms(eps);
@@ -4044,6 +4347,7 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     k.raw("quantization_config");
@@ -4828,6 +5132,7 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     k.raw("quantization_config");
@@ -5037,6 +5342,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             zero_experts: 0,
             input_of: None,
             sink: 0,
+            out_norm: None,
             conv: None,
         })
     } else {
@@ -5315,6 +5621,7 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let group = k.usize("block_attn_res_block_size")?;
@@ -5545,6 +5852,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let (hc, rank) = (k.opt_usize("hc_count")?.unwrap_or(4), k.opt_usize("hc_lowrank")?.unwrap_or(320));
@@ -6384,6 +6692,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let shared_inter = moe_inter * k.opt_usize("n_shared_experts")?.unwrap_or(0);
@@ -6811,6 +7120,7 @@ fn dots3_note(c: &ModelConfig) -> Result<Described> {
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     // (the RMS norms in bf16: the normed value rounded, times the weight, rounded)
@@ -7131,6 +7441,7 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
                 zero_experts: 0,
                 input_of: None,
                 sink: 0,
+                out_norm: None,
                 conv: None,
             };
             (fr, Ffn::Moe(moe))
@@ -7437,6 +7748,7 @@ fn axk2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
                 zero_experts: 0,
                 input_of: None,
                 sink: 0,
+                out_norm: None,
                 conv: None,
             };
             (fr, Ffn::Moe(moe))
@@ -7690,6 +8002,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let group = k.usize("attn_res_block_size")?;
@@ -8174,6 +8487,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
                 zero_experts: 0,
                 input_of: None,
                 sink: 0,
+                out_norm: None,
                 conv: None,
             })
         } else {
@@ -8594,6 +8908,7 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
                 zero_experts: 0,
                 input_of: None,
                 sink: 0,
+                out_norm: None,
                 conv: None,
             })
         } else {
@@ -8715,6 +9030,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let bare = Norm::rms_bare(eps);
@@ -8763,14 +9079,14 @@ fn muse(c: &ModelConfig) -> Result<Described> {
             norm_in: Norm::rms_plus_one(eps),
             body: Body::Mixer(Mixer::Attention(a)),
             norm_out: Some(Norm::rms_bare(pe)),
-            residual: Residual::Gated(GateP { temperature }),
+            residual: Residual::Gated(GateP::muse(temperature)),
         });
         roles.push(names::roles(part::MUSE_ATTN, &p, 0, all));
         blocks.push(Block {
             norm_in: Norm::rms_plus_one(eps),
             body: Body::Ffn(Ffn::Moe(moe.clone())),
             norm_out: Some(Norm { weight: NormWeight::InputPlusOne, ..Norm::rms(pe) }),
-            residual: Residual::Gated(GateP { temperature }),
+            residual: Residual::Gated(GateP::muse(temperature)),
         });
         roles.push(names::roles(part::MUSE_MOE, &p, 0, all));
     }
@@ -9165,6 +9481,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
             zero_experts: 0,
             input_of: None,
             sink: 0,
+            out_norm: None,
             conv: None,
         };
         moe_template = Some(moe.clone());
@@ -9567,6 +9884,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
             zero_experts: 0,
             input_of: None,
             sink: 0,
+            out_norm: None,
             conv: None,
         };
         moe_template = Some(moe.clone());
@@ -10022,6 +10340,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     // each block's roles, and every tensor's shape as the checkpoint stores it
@@ -10714,6 +11033,7 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     // each block's roles, and every tensor's shape as the checkpoint stores it (the compressed vocabulary's length is the checkpoint's own: no shape)
@@ -11033,6 +11353,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             zero_experts: 0,
             input_of: None,
             sink: 0,
+            out_norm: None,
             conv: None,
         })
     } else {

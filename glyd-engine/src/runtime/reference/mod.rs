@@ -614,6 +614,9 @@ fn roles(b: &Block) -> Vec<String> {
         "mix_u",
         "mix_v",
         "expert_scale",
+        // (each expert's output's own norm's weights, Ergo's: the routed experts' a row an expert, the shared expert's)
+        "experts_out_norm",
+        "shared_out_norm",
         // (the xIELU's four numbers, `Act::Xielu`, of an MLP's activation)
         "act_alpha_p",
         "act_alpha_n",
@@ -653,6 +656,24 @@ fn roles(b: &Block) -> Vec<String> {
 
 /// A residual gate's two factors per channel (Muse): w = g / T, b = sigmoid(w), a = sqrt(max(sigmoid(-w) (1 + b), 1e-3)).
 pub fn residual_gate(g: &[f32], temperature: f32) -> (Vec<f32>, Vec<f32>) {
+    residual_gate_of(g, crate::runtime::kinds::GateP::muse(temperature))
+}
+
+/// A residual gate's two factors per channel by its kind (`GateP`): Muse's (`residual_gate`); or with no floor (`GateP::unfloored`, Ergo's
+/// `ErgoResidualGate`): w = g / T, b = sigmoid(w), a = sqrt(1 + b) exp(-softplus(w) / 2), as the family's reader writes it (sqrt(1 - b^2), with no
+/// cancellation where b is near 1).
+pub fn residual_gate_of(g: &[f32], p: crate::runtime::kinds::GateP) -> (Vec<f32>, Vec<f32>) {
+    if p.unfloored {
+        return g
+            .iter()
+            .map(|&g| {
+                let w = g / p.temperature;
+                let b = sigmoid(w);
+                ((1.0 + b).sqrt() * (-0.5 * softplus(w)).lexp(), b)
+            })
+            .unzip();
+    }
+    let temperature = p.temperature;
     g.iter()
         .map(|&g| {
             let w = g / temperature;
@@ -1136,7 +1157,7 @@ impl RefLayer {
                 xt.iter_mut().zip(o).for_each(|(x, &o)| *x = (*x + o) * s);
             }
             Residual::Gated(g) => {
-                let (a, b) = residual_gate(self.p.vec("res_gate")?, g.temperature);
+                let (a, b) = residual_gate_of(self.p.vec("res_gate")?, *g);
                 for (i, x) in xt.iter_mut().enumerate() {
                     *x = a[i] * *x + b[i] * o[i];
                 }
@@ -1450,6 +1471,51 @@ mod tests {
         assert_close(&y, &want, 1e-6, "the streams after the block");
         // the final mixer: the mix alone
         assert_eq!(gated_mix(n, &nm, w, p.vec("mix_down").unwrap(), p.vec("mix_up").unwrap(), None, &x).unwrap(), (gi, Vec::new()));
+    }
+
+    /// Ergo's residual gate (`GateP::unfloored`) by hand: b = sigmoid(w), a = sqrt(1 - b^2) with no floor (the family's reader writes it
+    /// sqrt(1 + b) exp(-softplus(w) / 2), the same number); a block's output o goes into the residual x as a x + b norm_out(o). Where (1 - b)(1 + b) is
+    /// under Muse's floor of 1e-3 the two forms part: at w = 10, Muse's a is sqrt(1e-3) and Ergo's about 0.0095. The description's text says the setting
+    /// only where it is set.
+    #[test]
+    fn ergo_residual_gate_by_hand() {
+        use super::testing::fill;
+        use crate::runtime::kinds::{GateP, Mlp};
+        let w = [-3.0f32, -0.5, 0.0, 0.7, 2.0, 10.0];
+        let ergo = GateP { temperature: 1.0, unfloored: true };
+        let (a, b) = residual_gate_of(&w, ergo);
+        for (i, &g) in w.iter().enumerate() {
+            let s = 1.0 / (1.0 + (-g as f64).exp());
+            let want = (1.0 - s * s).sqrt();
+            assert!((b[i] as f64 - s).abs() < 1e-6, "w {g}: b {} where {s}", b[i]);
+            assert!((a[i] as f64 - want).abs() < 2e-5 * want, "w {g}: a {} where {want}", a[i]);
+        }
+        let (muse, _) = residual_gate(&w, 1.0);
+        assert_close(&muse[..5], &a[..5], 1e-6, "above the floor, Muse's factor is the same");
+        assert!((muse[5] - 1e-3f32.sqrt()).abs() < 1e-7 && (a[5] - 0.009_528).abs() < 1e-5, "{} {}", muse[5], a[5]);
+        assert_eq!(
+            (format!("{:?}", GateP::muse(1.0)), format!("{ergo:?}")),
+            ("GateP { temperature: 1.0 }".into(), "GateP { temperature: 1.0, unfloored: true }".into())
+        );
+        // (a block: its output normed after it, then the residual a x + b of it)
+        let (d, inter) = (4usize, 6usize);
+        let mut p = Params::new();
+        p.put("norm_in", &[d], fill("eg.norm_in", d, 0.5, 1.5));
+        p.put("norm_out", &[d], fill("eg.norm_out", d, 0.5, 1.5));
+        p.put("res_gate", &[d], vec![-3.0, 0.0, 2.0, 10.0]);
+        p.put("up", &[inter, d], fill("eg.up", inter * d, -0.5, 0.5));
+        p.put("down", &[d, inter], fill("eg.down", d * inter, -0.5, 0.5));
+        let mlp = Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
+        let nm = Norm::rms(1e-6);
+        let block = Block { norm_in: nm, body: Body::Ffn(Ffn::Mlp(mlp)), norm_out: Some(nm), residual: Residual::Gated(ergo) };
+        let x = fill("eg.x", d, -2.0, 2.0);
+        let mut layer = RefLayer::new(block, d, p.clone());
+        let mut y = x.clone();
+        layer.forward(&[0], &[0], &[], &mut y).unwrap();
+        let o = norm::norm(&nm, &ffn::mlp(&mlp, &p, "", &norm::norm(&nm, &x, p.opt("norm_in"), None)).unwrap(), p.opt("norm_out"), None);
+        let (ga, gb) = residual_gate_of(p.vec("res_gate").unwrap(), ergo);
+        let want: Vec<f32> = (0..d).map(|i| ga[i] * x[i] + gb[i] * o[i]).collect();
+        assert_close(&y, &want, 1e-6, "the residual after the block");
     }
 
     /// The product's rows split over threads, evenly or not, a last row short or not: every value the bits of the plain row-by-row sums.

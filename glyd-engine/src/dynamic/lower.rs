@@ -2163,7 +2163,7 @@ pub fn muse(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> 
         mats.push(it(vec![one(fr, "latent_down")?], lat, m.hidden));
         mats.push(it(vec![one(fr, "latent_up")?], m.hidden, lat));
         let temp = |b: &crate::runtime::kinds::Block| match b.residual {
-            crate::runtime::kinds::Residual::Gated(g) => Ok(g.temperature),
+            crate::runtime::kinds::Residual::Gated(g) if !g.unfloored => Ok(g.temperature),
             ref r => err(format!("Muse Spark: layer {l}'s residual is {r:?}, where a gated one is")),
         };
         let (ta, tf) = (temp(&m.blocks[2 * l])?, temp(&m.blocks[2 * l + 1])?);

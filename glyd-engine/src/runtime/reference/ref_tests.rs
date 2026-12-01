@@ -314,6 +314,7 @@ fn kimi_k3_ffns_against_kimi_ref() {
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let (mut want, mut got, mut want_m, mut got_m) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -405,6 +406,7 @@ fn muse_moe_against_muse_ref() {
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let (mut want, mut got) = (Vec::new(), Vec::new());

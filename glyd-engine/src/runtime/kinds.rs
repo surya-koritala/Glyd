@@ -1306,9 +1306,18 @@ pub struct Moe {
     /// The block's output (the weighted sum, a shared expert added) through a short convolution with its residual (`ConvRes`; Inkling's `mlp_sconv`), role
     /// `out_conv` [hidden, taps]. None elsewhere.
     pub conv: Option<ConvRes>,
+    /// Each expert's output normed by this norm and its own weight before it is weighed (Ergo's `post_expert_norm`): routed expert e's output (after its
+    /// `down`) normed and times row e of role `experts_out_norm` [experts, out], then times its weight in the sum; and the shared expert's output normed
+    /// and times role `shared_out_norm` [out] before it is added, where the block has a shared expert. Not with a latent (whose `Latent::expert_norm` is
+    /// the norm of a latent's experts) or experts every token takes. None elsewhere.
+    pub out_norm: Option<Norm>,
 }
 
 impl Moe {
+    /// The refusal of experts whose outputs are each normed by a weight of their own (`Moe::out_norm`) by a lowering that does not run them: the CPU
+    /// reference computes them.
+    pub const OUT_NORM_NOT_RUN: &'static str =
+        "experts whose outputs are each normed by a weight of their own before they are weighed, which the executor does not run yet";
     /// The refusal of a block of experts that reads another block's router and experts (`Moe::experts_from`): the CPU reference computes it, the
     /// executor's blocks of experts each hold their own, with their shared expert.
     pub const BANK_NOT_RUN: &'static str = "a router and experts that several layers read (a bank), which the executor does not run yet";
@@ -1328,8 +1337,8 @@ impl Moe {
         "experts every token takes, weighed by the router beside the routed ones (shared experts in the router), which the executor does not run yet";
 }
 
-/// The derived form, with `shared_average`, `experts_from`, `zero_experts`, `input_of`, `sink` and `conv` said only where they are set: the other blocks of experts' descriptions read as they did
-/// before the fields (the digests of tests/fixtures/descriptions.json are of this text).
+/// The derived form, with `shared_average`, `experts_from`, `zero_experts`, `input_of`, `sink`, `conv` and `out_norm` said only where they are set: the other blocks of experts'
+/// descriptions read as they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Moe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Moe");
@@ -1352,6 +1361,9 @@ impl std::fmt::Debug for Moe {
         }
         if let Some(c) = &self.conv {
             s.field("conv", c);
+        }
+        if let Some(n) = &self.out_norm {
+            s.field("out_norm", n);
         }
         s.finish()
     }
@@ -1530,10 +1542,34 @@ impl Body {
     }
 }
 
-/// Muse's gated residual X = a X + b O, the factors from role `res_gate` [hidden] and the temperature.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Muse's gated residual X = a X + b O, the factors from role `res_gate` [hidden] and the temperature: with w = res_gate / temperature, b = sigmoid(w) and
+/// a = sqrt(max((1 - b)(1 + b), 1e-3)) (`reference::residual_gate`), a channel each, in fp32.
+#[derive(Clone, Copy, PartialEq)]
 pub struct GateP {
     pub temperature: f32,
+    /// The residual's factor with no floor under (1 - b)(1 + b): a = sqrt(1 - b^2) whatever b is (Ergo's `ErgoResidualGate`, which writes it
+    /// sqrt(1 + sigmoid(w)) exp(-softplus(w) / 2), the same function). False: Muse's floor of 1e-3.
+    pub unfloored: bool,
+}
+
+impl GateP {
+    /// Muse's gated residual at `temperature`: its residual's factor floored.
+    pub const fn muse(temperature: f32) -> GateP {
+        GateP { temperature, unfloored: false }
+    }
+}
+
+/// The derived form, with `unfloored` said only where it is set: Muse's descriptions read as they did before the field (the digests of
+/// tests/fixtures/descriptions.json are of this text).
+impl std::fmt::Debug for GateP {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("GateP");
+        s.field("temperature", &self.temperature);
+        if self.unfloored {
+            s.field("unfloored", &self.unfloored);
+        }
+        s.finish()
+    }
 }
 
 /// n residual streams mixed per block: mHC (GLM-5.3, DeepSeek-V4). The block's input is a weighted sum of the streams; its output is
@@ -2095,6 +2131,10 @@ impl ModelDesc {
                     l.norm_in.iter_mut().chain(&mut l.expert_norm).chain(&mut l.norm_out).for_each(|n| n.rounding = Rounding::F32)
                 }
                 _ => {}
+            }
+            // (each expert's output's own norm, Ergo's)
+            if let Body::Ffn(Ffn::Moe(Moe { out_norm: Some(n), .. })) = &mut b.body {
+                n.rounding = Rounding::F32;
             }
             if let Residual::Streams(s) = &mut b.residual {
                 s.rounding = Rounding::F32;

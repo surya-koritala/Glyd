@@ -810,6 +810,7 @@ mod tests {
             zero_experts: 0,
             input_of: None,
             sink: 0,
+            out_norm: None,
             conv: None,
         };
         let c = cfg_of(&m, 2560, 640).unwrap();

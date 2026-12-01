@@ -1173,6 +1173,12 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
+    // (each expert's output normed by a weight of its own, Ergo's: the dense lowering runs it (`DENSE_RUNS`), no other)
+    if moe(&|m| m.out_norm.is_some()) {
+        if let Some(p) = open(crate::runtime::kinds::Moe::OUT_NORM_NOT_RUN) {
+            return Some(p);
+        }
+    }
     if moe(&|m| m.input_of.is_some()) {
         if let Some(p) = open(crate::runtime::kinds::Moe::INPUT_OF_NOT_RUN) {
             return Some(p);

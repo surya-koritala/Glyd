@@ -271,6 +271,22 @@
     "plan": "7ef0a4a5f74d6ad1",
     "family": "Ernie"
   },
+  "headers/Ergo-bf16.json": {
+    "blocks": 128,
+    "tensors": 1149,
+    "kinds": "0bb945ca0603b3c1",
+    "weights": "8918043684d55085",
+    "plan": "9d1fc03778fac2ba",
+    "family": "refused: m is a ErgoForCausalLM model whose layers hold its checkpoint stores a matrix transposed or a vector as scalars apart, which the executor does not run yet"
+  },
+  "headers/Ergo-mxfp8.json": {
+    "blocks": 128,
+    "tensors": 1275,
+    "kinds": "0bb945ca0603b3c1",
+    "weights": "b6e38f2cfdea3b54",
+    "plan": "9d1fc03778fac2ba",
+    "family": "refused: m is a ErgoForCausalLM model whose layers hold its checkpoint stores a matrix transposed or a vector as scalars apart, which the executor does not run yet"
+  },
   "headers/GLM-5.3.json": {
     "blocks": 156,
     "tensors": 118629,

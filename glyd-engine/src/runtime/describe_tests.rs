@@ -2257,6 +2257,208 @@ fn rows_of_a_tensor_are_each_read_once() {
     }
 }
 
+/// Ergo as released (Ergo-bf16, its recorded header) describes as 64 layers, each an attention then a feed-forward between two norms and added by its gate
+/// a channel with no floor: 64 query heads over 8 of 128 cut from the one stored `wqkv` (the query heads' rows, the key heads', the value heads'), the
+/// queries and keys normed with a weight; every fourth layer (the 4th, 8th, ..) over the whole context with no positions, the others over 512 positions
+/// with the rotary of 1e6 in interleaved pairs; the first layer's MLP dense (32,768, relu(x)^2, no gate), the other 63 layers' 256 experts of 4,096 by
+/// sigmoid scores and a choice bias, 8 a token, times 2 sqrt(2), each expert's output normed by its own weight, a shared expert of 8,192 normed so. The
+/// router, the shared expert and every routed expert's matrices are stored turned; every shape is the checkpoint's and the checkpoint is read whole.
+#[test]
+fn ergo_describes_from_its_released_header() {
+    use super::describe::Source;
+    use super::kinds::*;
+    let h = fixture("headers/Ergo-bf16.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.convention), (128, false, 8192, 262_144, "Ergo"));
+    assert_eq!((d.embed.as_str(), d.final_norm.as_str(), d.head.as_deref()), ("tok_embeddings.weight", "norm.weight", Some("output.weight")));
+    assert!(d.scales.is_empty() && d.experts_stacked() && d.unread.is_empty());
+    let rope = Rope { style: RopeStyle::Interleaved, ..Rope::plain(1e6, 128) };
+    let gate = Residual::Gated(GateP { temperature: 1.0, unfloored: true });
+    let (mut global, mut experts) = (0, 0);
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        let l = i / 2;
+        assert_eq!((&b.residual, b.norm_out.map(|n| (n.weight, n.eps, n.rounding))), (&gate, Some((NormWeight::Plain, 1e-12, Rounding::F32))), "block {i}");
+        assert_eq!((b.norm_in.weight, b.norm_in.rounding), (NormWeight::Plain, Rounding::Once), "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => {
+                let full = (l + 1) % 4 == 0;
+                assert_eq!((a.heads, a.kv_heads, a.head_dim, a.bias, a.sinks, a.scale), (64, 8, 128, false, false, 128f32.powf(-0.5)), "block {i}");
+                assert_eq!((a.window, a.rope.clone()), if full { (None, None) } else { (Some(512), Some(rope.clone())) }, "block {i}");
+                assert_eq!(a.q_norm.map(|n| (n.weight, n.rounding)), Some((NormWeight::Plain, Rounding::Once)));
+                assert_eq!(a.q_norm, a.k_norm);
+                global += full as usize;
+            }
+            Body::Ffn(Ffn::Mlp(m)) => assert_eq!((i, m.act, m.gated), (1, Act::Relu2, false), "the first layer's MLP alone is dense"),
+            Body::Ffn(Ffn::Moe(m)) => {
+                let r = &m.router;
+                assert_eq!((m.experts, r.top_k, r.score, r.bias, r.renorm, r.scale), (256, 8, RouterScore::Sigmoid, true, true, 8f32.sqrt()), "block {i}");
+                assert_eq!((m.expert.act, m.expert.gated, m.shared, m.latent.is_none()), (Act::Relu2, false, Some(m.expert), true), "block {i}");
+                assert_eq!(m.out_norm.map(|n| (n.weight, n.rounding)), Some((NormWeight::Plain, Rounding::Once)), "block {i}");
+                experts += 1;
+            }
+            _ => panic!("block {i}"),
+        }
+    }
+    assert_eq!((global, experts), (16, 63));
+    // (q, k and v: rows of the one matrix; the router, the shared expert and the routed experts' stacks stored turned)
+    let role = |b: usize, r: &str| d.blocks[b].iter().find(|(x, _)| x == r).map(|(_, s)| s.clone()).unwrap_or_else(|| panic!("block {b}: no {r}"));
+    let w = "layers.5.attention.wqkv.weight".to_string();
+    assert_eq!([role(10, "q"), role(10, "k"), role(10, "v")], [(0, 8192), (8192, 9216), (9216, 10240)].map(|c| Source::RowsOf(w.clone(), vec![c])));
+    for (r, n) in [
+        ("router", "gate_kernel"),
+        ("experts_up", "up_proj"),
+        ("experts_down", "down_proj"),
+        ("shared_up", "shared_up_proj"),
+        ("shared_down", "shared_down_proj"),
+    ] {
+        assert_eq!(role(11, r), Source::Transposed(format!("layers.5.feed_forward.{n}")), "{r}");
+    }
+    assert_eq!(role(11, "experts_out_norm"), Source::Tensor("layers.5.feed_forward.expert_output_norm.scale".into()));
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let have = header_names(&h);
+    assert_eq!((d.names().len(), have.len()), (1149, 1149));
+    for r in &table.rows {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+}
+
+/// Ergo's MXFP8 release (its recorded header): the bf16 release's description, its routed experts stacked as [experts, out, in] (not turned) in FP8
+/// E4M3 with a byte's scale a run of 32 of a row beside each (`up_proj_scale` [256, 4096, 256], `down_proj_scale` [256, 8192, 128]), named as their
+/// scales; every other matrix as the bf16 release holds it. Every shape is the checkpoint's and the checkpoint is read whole, its scales among them.
+#[test]
+fn ergo_mxfp8_names_its_experts_scales() {
+    use super::describe::Source;
+    let h = fixture("headers/Ergo-mxfp8.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    let bf: serde_json::Value = serde_json::from_str(fixture("headers/Ergo-bf16.json")["config"].as_str().unwrap()).unwrap();
+    assert_eq!(format!("{:?}", d.desc), format!("{:?}", describe(&bf).unwrap().desc), "one model: the stored form alone differs");
+    assert_eq!(d.scales.len(), 2 * 63);
+    let up = "layers.9.feed_forward.up_proj".to_string();
+    assert_eq!(d.scales.get(&up), Some(&format!("{up}_scale")));
+    let role = |r: &str| d.blocks[19].iter().find(|(x, _)| x == r).map(|(_, s)| s.clone()).unwrap();
+    assert_eq!((role("experts_up"), role("router")), (Source::Tensor(up), Source::Transposed("layers.9.feed_forward.gate_kernel".into())));
+    let tensors = header_tensors(&h);
+    for (w, sc) in &d.scales {
+        assert_eq!((tensors[w].0.as_str(), tensors[sc].0.as_str()), ("F8_E4M3", "U8"), "{w}");
+        let (shape, grid) = (&tensors[w].1, &tensors[sc].1);
+        assert_eq!(grid, &vec![shape[0], shape[1], shape[2] / 32], "{w}");
+    }
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for r in &table.rows {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    d.check(&header_names(&h), true).unwrap_or_else(|e| panic!("{}", e.msg));
+}
+
+/// A small config of the Ergo layout (`keys` over it): 4 layers 64 wide, heads of 16, a window of 3, every second layer over the whole context.
+fn ergo_tiny(keys: serde_json::Value) -> serde_json::Value {
+    let mut c = serde_json::json!({
+        "architectures": ["ErgoForCausalLM"], "model_type": "ergo", "hidden_size": 64, "num_hidden_layers": 4, "vocab_size": 61,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "first_dense_intermediate_size": 96, "num_dense_blocks": 1,
+        "moe_intermediate_size": 32, "intermediate_size": 32, "shared_intermediate_size": 48, "num_experts": 8, "num_experts_per_tok": 2,
+        "moe_routed_scaling_factor": 2.0, "moe_routing_method": "sigmoid_topk", "moe_expert_output_rms_norm": true, "moe_latent_size": 0,
+        "moe_load_balance_strategy": "deepseek", "global_attention_every_n_layers": 2, "global_attention_scale": null, "local_attention_window": 3,
+        "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "max_position_embeddings": 4096, "source_tp_size": 1, "model_flavor": "tiny",
+        "tie_word_embeddings": false,
+    });
+    c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+    c
+}
+
+/// The Ergo configuration class's defaults where a config is silent (a window of 512, every fourth layer over the whole context, a routed scale of
+/// sqrt(8), the base 1e6), `global_attention_scale` the full layers' scores' factor, `layer_types` and `mlp_layer_types` read where they are said; and
+/// what the family's readers do not compute, or compute apart, refused by name.
+#[test]
+fn ergo_defaults_and_refusals() {
+    use super::kinds::{Body, Ffn, Mixer};
+    let attn = |d: &super::describe::Described, l: usize| match &d.desc.blocks[2 * l].body {
+        Body::Mixer(Mixer::Attention(a)) => a.clone(),
+        _ => panic!(),
+    };
+    let mut quiet = ergo_tiny(serde_json::json!({}));
+    for k in ["local_attention_window", "global_attention_every_n_layers", "moe_routed_scaling_factor", "rope_theta"] {
+        quiet.as_object_mut().unwrap().remove(k);
+    }
+    let q = describe(&quiet).unwrap_or_else(|e| panic!("{}", e.msg));
+    let Body::Ffn(Ffn::Moe(m)) = &q.desc.blocks[3].body else { panic!() };
+    assert_eq!((attn(&q, 0).window, attn(&q, 3).window, m.router.scale), (Some(512), None, 8f32.sqrt()));
+    assert_eq!(attn(&q, 0).rope.map(|r| r.theta), Some(1e6));
+    let d = describe(&ergo_tiny(serde_json::json!({"global_attention_scale": 2.0}))).unwrap();
+    assert_eq!((attn(&d, 0).scale, attn(&d, 1).scale), (0.25, 0.5));
+    let d = describe(&ergo_tiny(serde_json::json!({
+        "layer_types": ["full_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        "mlp_layer_types": ["dense", "dense", "sparse", "sparse"],
+    })))
+    .unwrap();
+    assert_eq!((attn(&d, 0).window, attn(&d, 1).window), (None, Some(3)));
+    assert!(matches!(d.desc.blocks[3].body, Body::Ffn(Ffn::Mlp(_))) && matches!(d.desc.blocks[5].body, Body::Ffn(Ffn::Moe(_))));
+    for (keys, word) in [
+        (serde_json::json!({"head_dim": 32}), "head_dim 32"),
+        (serde_json::json!({"moe_routing_method": "softmax_topk"}), "moe_routing_method"),
+        (serde_json::json!({"moe_latent_size": 16}), "moe_latent_size"),
+        (serde_json::json!({"moe_expert_output_rms_norm": false}), "moe_expert_output_rms_norm"),
+        (serde_json::json!({"source_tp_size": 4}), "source_tp_size"),
+        (serde_json::json!({"tie_word_embeddings": true}), "no reader of the family ties"),
+        (serde_json::json!({"local_attention_window": 3, "sliding_window": 5}), "one setting"),
+        (serde_json::json!({"layer_types": ["full_attention"]}), "layer_types has 1 entries for 4 layers"),
+        (
+            serde_json::json!({"rope_parameters": {"sliding_attention": {"rope_type": "default", "rope_theta": 1e4}, "full_attention": {"rope_type": "default", "rope_theta": 1e4}}}),
+            "full layers",
+        ),
+        (serde_json::json!({"quantization_config": {"quant_method": "mxfp4", "weight_block_size": [1, 32]}}), "quant_method"),
+        (serde_json::json!({"new_gate": true}), "config key new_gate is not understood"),
+    ] {
+        let e = describe(&ergo_tiny(keys)).unwrap_err().msg;
+        assert!(e.contains(word), "{word}: {e}");
+    }
+}
+
+/// The Ergo layout on the CPU reference, a random model of its small config (every tensor at the shape its description gives, stored as the release
+/// stores it: the router, the shared expert and the routed experts turned): it runs, and the windows are the layout's. With every layer windowed to
+/// the query's own position and 2 before it, four layers see 8 positions back: the last row of a prompt of ten does not change, to the bit, when the
+/// first token does, and it changes when the third does. With every second layer over the whole context it changes with the first token too.
+#[test]
+fn ergo_on_the_reference_keeps_its_windows() {
+    let run = |cfg: &serde_json::Value, toks: &[u32]| -> Vec<f32> {
+        let d = describe(cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        let src = |n: &str| {
+            let shape = d.shapes.get(n)?.clone();
+            let len: usize = shape.iter().product();
+            let mut s = n.bytes().fold(0x9E37_79B9_7F4A_7C15u64, |a, b| (a ^ b as u64).wrapping_mul(0x0100_0000_01B3));
+            let norm = n.contains("norm");
+            let v = (0..len)
+                .map(|_| {
+                    s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    let u = ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5;
+                    if norm {
+                        1.0 + 0.2 * u
+                    } else {
+                        0.6 * u
+                    }
+                })
+                .collect();
+            Some((shape, v))
+        };
+        let mut m = RefModel::load(&d, &src).unwrap_or_else(|e| panic!("{}", e.msg));
+        m.forward(toks, 0).unwrap_or_else(|e| panic!("{}", e.msg)).pop().unwrap()
+    };
+    let a: Vec<u32> = (0..10).map(|i| (i * 7 + 3) % 61).collect();
+    let (mut first, mut third) = (a.clone(), a.clone());
+    (first[0], third[2]) = (50, 50);
+    let windowed = ergo_tiny(serde_json::json!({"global_attention_every_n_layers": 100}));
+    let row = run(&windowed, &a);
+    assert!(row.len() == 61 && row.iter().all(|x| x.is_finite()) && row.iter().any(|&x| x != row[0]), "finite, and not one value");
+    assert_eq!(row, run(&windowed, &first), "eight positions back is as far as four windowed layers see");
+    assert_ne!(row, run(&windowed, &third), "the third token is inside their reach");
+    let mixed = ergo_tiny(serde_json::json!({}));
+    assert_ne!(run(&mixed, &a), run(&mixed, &first), "a layer over the whole context sees the first token");
+}
+
 /// #550, dots3.note's text model: the released dots3-note-prev (its recorded header) describes as 46 layers of the latent attention, 13 over the whole
 /// context through GLM-5's indexer (128 heads over latents of 1,024 and 512, heads of 128 + 64, values of 128) and 33 sliding over 513 positions (64 heads
 /// over latents of 1,024 and 1,024, heads of 192 + 64), each sort with its own base (8e7, 5e4), both latents scaled after their norms, the shared key part

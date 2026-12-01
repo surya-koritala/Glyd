@@ -7729,6 +7729,7 @@ mod tests {
             zero_experts: 0,
             input_of: None,
             sink: 0,
+            out_norm: None,
             conv: None,
         };
         // (a router of 2 experts on inputs of 2: the logits are the input's two values)
