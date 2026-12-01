@@ -266,7 +266,8 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         // (the Kimi-K3 layout: a multimodal wrapper over a `kimi_linear` text model, whatever model type the wrapper's release gives itself: kimi_k3, kimi_k31)
         _ if nested == Some("kimi_linear") => Family::Kimi,
         _ if a == "Glm5NextForConditionalGeneration" => Family::Glm,
-        _ if m == "glm_moe_dsa" => Family::GlmDsa,
+        // (A.X-K2 beside it: DeepSeek-V3.2's layers as GLM-5.3 has them, with a gated norm and the queries and their gate in one product)
+        _ if m == "glm_moe_dsa" || m == "axk2" => Family::GlmDsa,
         // (Mistral Large by its text model's type, in the vision-language wrapper `mistral_large4` or alone: before the plain dense kind, which `mistral` is)
         _ if nested.unwrap_or(m) == "mistral_large4_text" => Family::MistralLarge,
         // (Ling by its text model's type, in the vision-language wrapper `bailing_moe_v3_vl` or alone)

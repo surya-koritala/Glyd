@@ -353,6 +353,55 @@ pub mod part {
         ("shared_down", "mlp.shared_experts.down_proj.weight"),
     ];
 
+    // ---- Beam: Qwen3-MoE's attention with an output gate's product and its bias a head, four norms a layer (before and after each part), DeepSeek-V3's
+    // router with no shared expert
+    /// Attention with normed queries and keys and the gate, its norm after it `post_attention_layernorm`.
+    pub const BEAM_ATTN: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("o", "self_attn.o_proj.weight"),
+        ("q_norm", "self_attn.q_norm.weight"),
+        ("k_norm", "self_attn.k_norm.weight"),
+        ("g", "self_attn.gate_proj.weight"),
+        ("g_head_bias", "self_attn.gate_bias"),
+        ("norm_out", "post_attention_layernorm.weight"),
+    ];
+    /// A dense layer's MLP between its two norms.
+    pub const BEAM_MLP: Roles = &[
+        ("norm_in", "pre_feedforward_layernorm.weight"),
+        ("gate", "mlp.gate_proj.weight"),
+        ("up", "mlp.up_proj.weight"),
+        ("down", "mlp.down_proj.weight"),
+        ("norm_out", "post_feedforward_layernorm.weight"),
+    ];
+    /// Sigmoid-routed experts with the choice bias, between the same two norms.
+    pub const BEAM_MOE: Roles = &[
+        ("norm_in", "pre_feedforward_layernorm.weight"),
+        ("router", "mlp.gate.weight"),
+        ("choice_bias", "mlp.gate.e_score_correction_bias"),
+        ("experts_gate_up", "mlp.experts.{E}.gate_proj.weight|mlp.experts.{E}.up_proj.weight"),
+        ("experts_down", "mlp.experts.{E}.down_proj.weight"),
+        ("norm_out", "post_feedforward_layernorm.weight"),
+    ];
+
+    // ---- A.X-K2: DeepSeek-V3.2's names (`MLA`, `MLA_INDEXER`, `MOE`, `MLP_BODY`), a gated norm's RMS norm under `.norm` and its gate's two products beside
+    // it (the release's `W_down` and `W_up`; transformers renames them `mlp.fc1` and `mlp.fc2`, and the queries' and gate's product `q_gate_proj`, as it
+    // loads them)
+    /// A layer's gated norm before its attention.
+    pub const AXK2_NORM_IN: Roles = &[
+        ("norm_in", "input_layernorm.norm.weight"),
+        ("norm_in_gate_down", "input_layernorm.W_down.weight"),
+        ("norm_in_gate_up", "input_layernorm.W_up.weight"),
+    ];
+    /// A layer's gated norm before its experts (a dense layer's is the plain norm, `NORM_POST`).
+    pub const AXK2_NORM_POST: Roles = &[
+        ("norm_in", "post_attention_layernorm.norm.weight"),
+        ("norm_in_gate_down", "post_attention_layernorm.W_down.weight"),
+        ("norm_in_gate_up", "post_attention_layernorm.W_up.weight"),
+    ];
+
     // ---- MiMo V2: the query, key and value products one matrix, a sink a head where a layer sort has them, a tensor an expert's matrix
     /// Attention with its three products fused (`attention_projection_layout` "fused_qkv"): `qkv` is cut into the kind's `q`, `k` and `v` by the builder
     /// (`describe::mimo_v2`: the matrix holds them a shard at a time, not q then k then v).

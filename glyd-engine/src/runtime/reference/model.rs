@@ -696,6 +696,7 @@ mod tests {
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
+            q_pos_scale: None,
         };
         let mut layers = Vec::new();
         for k in 0..2 {

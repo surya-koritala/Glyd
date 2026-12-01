@@ -747,6 +747,29 @@ extern "C" __global__ void mla_gate_head(bf16* o, const float* g, int H, int V, 
     o[e] = f2b(b2f(o[e]) * s);
 }
 
+// o [n, H V] = o times sigmoid(g), g bf16 rows gs apart in which head h's V values start at h ghs + goff: the sigmoid in fp32 (of the bf16 value as it
+// is), the product rounded once (the reference's `x * sigmoid(g.float())` cast back). The output gate whose values are a head's rows of the queries'
+// product, after the head's query channels (A.X-K2's fused q and gate: ghs the product's rows a head, goff the head's query width); and, H 1 with ghs and
+// goff 0, a gate of V contiguous values a row (a gated RMS norm's, `NormKind::GatedRms`). A thread a value, as mla_gate.
+extern "C" __global__ void mla_gate_in(bf16* o, const bf16* g, int gs, int ghs, int goff, int H, int V, int n) {
+    const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t W = (size_t)H * V;
+    if (e >= (size_t)n * W) return;
+    const size_t r = e / W, h = (e % W) / V, c = (e % W) % V;
+    const float s = 1.f / (1.f + expf(-b2f(g[r * gs + h * ghs + goff + c])));
+    o[e] = f2b(b2f(o[e]) * s);
+}
+
+// x [n, W] (rows xs apart) = silu(x) in place, x sigmoid(x) in fp32, rounded once: the activation between a gated RMS norm's two low-rank products
+// (`NormKind::GatedRms`: SiLU of a bf16 tensor). A thread a value, as mla_gate.
+extern "C" __global__ void silu_rows(bf16* x, int xs, int W, int n) {
+    const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (size_t)n * W) return;
+    bf16* p = x + (e / W) * xs + e % W;
+    const float v = b2f(p[0]);
+    p[0] = f2b(v * (1.f / (1.f + expf(-v))));
+}
+
 // Queries scaled by their position (Mistral Large's): for row i at position pos[i] and head h, the W channels of x's row from h hs on (rows xs apart, heads hs apart) times
 // s[h] ln(pos[i] + 1) + b[h] (s, b bf16 [heads]; the logarithm, the product and the sum in fp32, each rounded to nearest and none fused, as the kind's reference takes them),
 // the product rounded once. The first token's factor is b alone (ln 1 = 0). The latent attention's query heads after their rotary, and its indexer's before theirs. Grid

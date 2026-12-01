@@ -6869,6 +6869,50 @@ mod tests {
         }
     }
 
+    /// Beam as released (#553, #554, #555), by its recorded header: a family of the described layers, bf16 but its routers, 1,002.7 GB of files. Sized from
+    /// its description as the bf16 model it is, 1,002.5 GB: penguin 677.8 GB, kestrel 411.2, linnet 348.7, wren 286.3; its 52 layers on the dense engine,
+    /// 49 of them 256 experts of which a token takes 8, a ring a layer (its 9 layers over the whole context a token's 36,864 bytes, its 43 windowed ones a
+    /// sequence's). `fit` plans it where a level's weights have room: on a machine of H100s with 1,800 GiB of memory at kestrel, on one GPU with its
+    /// experts in the computer's memory and places of them on the GPU; one A100 or H100 of 80 GB with 200 GiB of memory, an RTX 4090, an RTX 4080 SUPER,
+    /// an L4 and a laptop's RTX 4060 none.
+    #[test]
+    fn beam_is_sized_and_planned_from_its_release() {
+        use crate::weights::Layout;
+        let name = "Beam-1.0-501B-A23B";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let sizes: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .into_iter()
+            .map(|l| {
+                let lv =
+                    sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+                assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft, lv.bf16), (Kind::Qwen3, "described layers", 0, None, 1_002_535_249_792), "{l:?}");
+                assert_eq!(lv.layers.as_ref().unwrap().low.layers.len(), 52, "{l:?}");
+                let c = lv.experts.as_ref().unwrap().as_ref().unwrap_or_else(|m| panic!("its experts at {l:?}: {m}"));
+                assert_eq!((c.experts, c.top_k, c.moe.iter().filter(|x| **x).count()), (256, 8, 49), "{l:?}");
+                assert!(lv.per[0] == 9 * 2 * 8 * 128 * 2 && lv.rings[0] > 0, "{l:?}: {:?} {:?}", lv.per, lv.rings);
+                lv.weights
+            })
+            .collect();
+        assert_eq!((released, sizes), (1_002_663_700_352, vec![677_817_018_240, 411_173_393_422, 348_727_579_662, 286_281_765_902]));
+        let dir = model_dir("described", name, &text);
+        for (machine, want) in
+            [("8xh100", Some("kestrel")), ("a100-80g", None), ("h100", None), ("rtx4090", None), ("rtx4080s", None), ("l4", None), ("rtx4060-laptop", None)]
+        {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
+            assert_eq!(p.map(|p| (p.level, p.kind, p.spread.is_none(), p.experts.is_some())), want.map(|w| (w, Kind::Qwen3, true, true)), "{machine}: {p:?}");
+            if let Some(x) = p.and_then(|p| p.experts.as_ref()) {
+                assert_eq!((x.layers, x.experts), (49, 256), "{machine}: {p:?}");
+            }
+            if want.is_none() {
+                assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+            }
+        }
+    }
+
     /// Both formats of the keys and values are lossless, so a plan takes the 12-bit pages GLYD_KV=lossless asks for only where they reserve no more than bf16
     /// (`sizing::one_gpu_pages`). One user at gemma-4-12B's whole context (262,144 tokens) reserves more in them than in bf16 (their worst case beside the tokens:
     /// a raw slab for every page of the sequence and the rows a pass unpacks): on an L4 and an RTX 4080 SUPER the plan is bf16's, its level bf16's (penguin on
@@ -8389,6 +8433,25 @@ mod tests {
         assert_eq!(plans[4].1, Ok(("penguin", Some((48, 512, 171, 111_325_552_272)), vec![24], vec![0, 1])), "{plans:?}");
         for (m, p) in &plans[5..] {
             assert!(p.as_ref().is_err_and(|w| w.contains("they take 103.7 GiB")), "{m}: {p:?}");
+        }
+    }
+
+    /// A.X-K2 as released, by its recorded header: its products FP8 with fp32 scales a block of 128 (`X.weight_scale_inv`), held as released; the gated
+    /// norms' two products, the indexer's head weights, the routers, the embedding and the head bf16. 694.4 GB of files, 1,383.4 GB of bf16; no draft
+    /// layer and no tower. `fit` plans its penguin (the row's one level) on the dynamic route: on a machine of H100s with 1,800 GiB of memory its 61
+    /// layers cut over the eight GPUs, its 60 layers of 256 experts (630.2 GiB) in the computer's memory with 214 places a layer on the GPUs; one A100 or
+    /// H100 of 80 GB with 200 GiB of memory, an A6000, two RTX 3090s and the cards of 16 and 24 GB hold none: the experts take 630.2 GiB.
+    #[test]
+    fn an_axk2_release_is_planned_from_its_header() {
+        let (text, table) = recorded_release("A.X-K2");
+        assert_eq!(crate::support::family(&text, "a").unwrap(), crate::support::Family::GlmDsa);
+        let d = crate::runtime::describe::describe_config(&mc(&text)).unwrap();
+        assert_eq!((table.total_bytes(), text_bf16(&d), d.desc.mtp.len(), d.mtp_layers), (694_374_210_752, 1_383_380_462_080, 0, 0));
+        let plans = release_plans("A.X-K2", &["8xh100", "h100", "a100-80g", "a6000", "2x3090", "rtx4090", "rtx4080s", "l4"]);
+        let cuts = vec![8, 16, 24, 32, 40, 48, 56];
+        assert_eq!(plans[0].1, Ok(("penguin", Some((60, 256, 214, 676_622_499_840)), cuts, (0..8).collect())), "{plans:?}");
+        for (m, p) in &plans[1..] {
+            assert!(p.as_ref().is_err_and(|w| w.contains("they take 630.2 GiB")), "{m}: {p:?}");
         }
     }
 

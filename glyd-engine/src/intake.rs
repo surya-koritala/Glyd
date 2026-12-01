@@ -360,7 +360,7 @@ mod tests {
 
     /// A release the engine runs describes, and its checkpoint is read whole: nothing to do. Cosmos3-Edge's is the tensors of the shards its root index
     /// names in its folders, the text model's, its vision encoder's and its generator's, the two left by name. Kolibri-1's is its FP8 matrices with
-    /// their block scales.
+    /// their block scales; A.X-K2's too, with its gated norms' two products beside each norm.
     #[test]
     fn a_supported_release_is_read_whole() {
         for name in [
@@ -373,6 +373,8 @@ mod tests {
             "Kolibri-1.json",
             "AliceAI-Foundation-80B-A3B-Base.json",
             "Intern-S2-Mobius.json",
+            "A.X-K2.json",
+            "Beam-1.0-501B-A23B.json",
         ] {
             let (config, table) = record(name);
             let r = inspect(&config, &table).unwrap();
