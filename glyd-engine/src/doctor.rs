@@ -58,9 +58,35 @@ pub struct Dir {
     pub free: Option<u64>,
 }
 
+/// How this program reaches other computers (src/net.rs): what `doctor` shows of a network with a proxy, its own certificate authority or a mirror.
+#[derive(Clone, Debug)]
+pub struct Network {
+    /// The proxy the Hub's address is asked through, as (the variable that names it, its address without the user and password); Err: the variable holds no
+    /// proxy's address.
+    pub proxy: Result<Option<(String, String)>, String>,
+    /// The sources of the certificate authorities, each with the certificates it gave.
+    pub ca: Vec<(String, usize)>,
+    /// The files and folders named for certificate authorities that could not be used.
+    pub ca_problems: Vec<String>,
+}
+
+impl Network {
+    /// The network of this process, for a request to `endpoint`.
+    pub fn probe(endpoint: &str) -> Network {
+        let roots = crate::net::roots();
+        Network {
+            proxy: crate::net::route(endpoint).map(|v| v.map(|v| (v.var.to_string(), v.shown))),
+            ca: roots.sources.clone(),
+            ca_problems: roots.problems.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum HubState {
-    Offline,
+    /// Nothing is asked of the network: what said so (`--offline`, GLYD_OFFLINE, HF_HUB_OFFLINE).
+    Offline(&'static str),
+    /// The Hub answered: its address (HF_ENDPOINT's where a mirror is named), without any user and password in it.
     Reachable(String),
     Unreachable(String, String),
 }
@@ -95,6 +121,7 @@ pub struct Facts {
     pub models: Dir,
     pub hub_token: bool,
     pub hub: HubState,
+    pub network: Network,
     pub listeners: Vec<Listener>,
     pub hub_models: Vec<Cached>,
     pub packed_models: Vec<Cached>,
@@ -179,14 +206,16 @@ impl Facts {
         let (hub_dir, cache) = (hub::hub_cache(), store::cache_root());
         let (hub_models, packed_models) = cached_models(&hub_dir, &store::packed_root());
         let h = hub::Hub::from_env();
-        let hub_state = if hub::offline() {
-            HubState::Offline
+        let endpoint = crate::net::shown(h.endpoint());
+        let hub_state = if let Some(by) = crate::net::offline() {
+            HubState::Offline(by)
         } else {
             match h.list("Qwen/Qwen3.5-0.8B", "main") {
-                Ok(_) => HubState::Reachable(h.endpoint().to_string()),
-                Err(e) => HubState::Unreachable(h.endpoint().to_string(), e.to_string()),
+                Ok(_) => HubState::Reachable(endpoint),
+                Err(e) => HubState::Unreachable(endpoint, e.to_string()),
             }
         };
+        let network = Network::probe(h.endpoint());
         Facts {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
@@ -199,6 +228,7 @@ impl Facts {
             models: dir_of(&hub_dir),
             hub_token: h.has_token(),
             hub: hub_state,
+            network,
             listeners: listeners(),
             hub_models,
             packed_models,
@@ -251,6 +281,10 @@ pub struct Failure {
     pub fix: &'static str,
 }
 
+const PROXY_FIX: &str = "Set it to the proxy's address: HTTPS_PROXY=http://HOST:PORT (http://USER:PASSWORD@HOST:PORT where it asks for them), or unset it";
+const CA_FIX: &str =
+    "Name a PEM file of certificates (BEGIN CERTIFICATE blocks) in SSL_CERT_FILE, or a folder of them in SSL_CERT_DIR; unset a variable that names nothing";
+
 /// The fix of a GPU library that does not load: a CUDA build loads one only where GLYD_GPU_LIB names it (its kernels are its own); an AMD build's
 /// operations are the library's still.
 #[cfg(not(glyd_hip))]
@@ -287,7 +321,7 @@ pub const MATRIX: &[Failure] = &[
     Failure {
         class: "the Hub is not reachable",
         check: "hub",
-        fix: "Check the network, GLYD_IPV4=1, HF_ENDPOINT for a mirror; a downloaded model runs with HF_HUB_OFFLINE=1",
+        fix: "Check the network, GLYD_IPV4=1; behind a proxy HTTPS_PROXY=http://HOST:PORT, its certificate authority in SSL_CERT_FILE, HF_ENDPOINT for a mirror; a downloaded model runs with --offline",
     },
     Failure {
         class: "the model does not fit this GPU",
@@ -300,6 +334,8 @@ pub const MATRIX: &[Failure] = &[
         fix: "Stop the program named, or glyd service --port N (GLYD_SERVICE_PORT=N for the other commands)",
     },
     Failure { class: "a server's port is in use", check: "server-port", fix: "Nothing: a server takes the next free port up to 8020; --port N chooses one" },
+    Failure { class: "a proxy variable that holds no proxy's address", check: "proxy", fix: PROXY_FIX },
+    Failure { class: "a certificate authority file that cannot be read or holds no certificate", check: "certificates", fix: CA_FIX },
 ];
 
 /// Every check, in the order `doctor` says them.
@@ -482,8 +518,19 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     });
     v.push(match &f.hub {
         HubState::Reachable(e) => check("hub", "Hub", Status::Ok, format!("{e} reachable"), None),
-        HubState::Offline => check("hub", "Hub", Status::Ok, "offline (HF_HUB_OFFLINE)", None),
+        HubState::Offline(by) => check("hub", "Hub", Status::Ok, format!("offline ({by}): nothing is downloaded"), None),
         HubState::Unreachable(e, why) => check("hub", "Hub", Status::Fail, format!("{e}: {why}"), Some(MATRIX[9].fix)),
+    });
+    v.push(match &f.network.proxy {
+        Ok(None) => check("proxy", "proxy", Status::Ok, "none: the Hub is asked directly (HTTPS_PROXY names one; NO_PROXY the hosts past it)", None),
+        Ok(Some((var, shown))) => check("proxy", "proxy", Status::Ok, format!("{shown} ({var})"), None),
+        Err(why) => check("proxy", "proxy", Status::Fail, why.clone(), Some(PROXY_FIX)),
+    });
+    let sources: Vec<String> = f.network.ca.iter().map(|(what, n)| format!("{what} ({n})")).collect();
+    v.push(if f.network.ca_problems.is_empty() {
+        check("certificates", "certificates", Status::Ok, sources.join(", "), None)
+    } else {
+        check("certificates", "certificates", Status::Fail, format!("{}; {}", f.network.ca_problems.join("; "), sources.join(", ")), Some(CA_FIX))
     });
     for l in &f.listeners {
         let (id, fix) = if l.role.starts_with("the service") { ("service-port", MATRIX[11].fix) } else { ("server-port", MATRIX[12].fix) };
@@ -693,12 +740,27 @@ fn secrets() -> Vec<String> {
 fn environment() -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| {
-            ["GLYD_", "HF_", "HUGGING", "CUDA", "NVIDIA", "XDG_", "HIP", "ROCM"].iter().any(|p| k.starts_with(p)) || k == "LD_LIBRARY_PATH" || k == "PATH"
+            ["GLYD_", "HF_", "HUGGING", "CUDA", "NVIDIA", "XDG_", "HIP", "ROCM"].iter().any(|p| k.starts_with(p))
+                || k == "LD_LIBRARY_PATH"
+                || k == "PATH"
+                || k.to_ascii_uppercase().ends_with("_PROXY")
+                || crate::net::CA_VARS.contains(&k.as_str())
         })
         .map(|(k, val)| {
             let up = k.to_ascii_uppercase();
             let secret = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD"].iter().any(|w| up.contains(w)) && !up.ends_with("_PATH");
-            (k, if secret { "<set>".to_string() } else { val })
+            // (a proxy's or a mirror's address without the user and password before its host)
+            let address = (up.ends_with("_PROXY") && up != "NO_PROXY") || up == "HF_ENDPOINT";
+            (
+                k,
+                if secret {
+                    "<set>".to_string()
+                } else if address {
+                    crate::net::shown(&val)
+                } else {
+                    val
+                },
+            )
         })
         .collect();
     v.sort();
@@ -843,6 +905,7 @@ mod tests {
             models: Dir { path: "/home/u/.cache/huggingface/hub".into(), free: Some(500 << 30) },
             hub_token: true,
             hub: HubState::Reachable("https://huggingface.co".into()),
+            network: Network { proxy: Ok(None), ca: vec![("built in".into(), 140), ("the system's store".into(), 150)], ca_problems: vec![] },
             listeners: vec![
                 Listener { port: 11434, role: "the service (glyd service)", held_by: None },
                 Listener { port: 8000, role: "a server (glyd serve; the next free port up to 8020 where this is taken)", held_by: None },
@@ -871,6 +934,29 @@ mod tests {
         assert!(plan.status == Status::Ok && plan.found.contains("tokens of context") && plan.found.contains("gemma-4-12B-it"), "{plan:?}");
         assert!(get(&cs, "backend-cuda")[0].found.contains("accepted"));
         assert!(get(&cs, "budget")[0].found.contains("for the weights and the cache"));
+    }
+
+    /// The network's lines: the proxy with the variable that names it and never its user or password, the sources of the certificate authorities with their
+    /// counts, the endpoint in effect, and what switched the network off.
+    #[test]
+    fn the_proxy_the_authorities_and_the_endpoint_are_said() {
+        let mut f = healthy();
+        let env = |k: &str| (k == "HTTPS_PROXY").then(|| "http://alice:s3cr3t@proxy.corp:3128".to_string());
+        f.network.proxy = crate::net::route_with("https://huggingface.co", &env).map(|v| v.map(|v| (v.var.to_string(), v.shown)));
+        f.network.ca.push(("SSL_CERT_FILE /etc/corp/ca.pem".into(), 2));
+        f.hub = HubState::Reachable(crate::net::shown("https://bob:hunter2@mirror.corp/hf"));
+        let cs = checks(&f);
+        let (words, code) = text(&cs);
+        assert_eq!(code, 0, "{words}");
+        assert_eq!(get(&cs, "proxy")[0].found, "http://proxy.corp:3128 (HTTPS_PROXY)");
+        assert_eq!(get(&cs, "certificates")[0].found, "built in (140), the system's store (150), SSL_CERT_FILE /etc/corp/ca.pem (2)");
+        assert_eq!(get(&cs, "hub")[0].found, "https://mirror.corp/hf reachable");
+        for secret in ["alice", "s3cr3t", "bob", "hunter2"] {
+            assert!(!words.contains(secret), "{words}");
+        }
+        f.hub = HubState::Offline("--offline");
+        assert_eq!(get(&checks(&f), "hub")[0].found, "offline (--offline): nothing is downloaded");
+        assert!(get(&checks(&healthy()), "proxy")[0].found.starts_with("none: the Hub is asked directly"));
     }
 
     /// The install matrix: every failure class has a check that fails for the facts that cause it, with the matrix's one-line fix, and every check the matrix
@@ -947,6 +1033,13 @@ mod tests {
         let mut f = healthy();
         f.hub = HubState::Unreachable("https://huggingface.co".into(), "dns error: failed to lookup address".into());
         case("hub down", f, "hub", Status::Fail);
+        let mut f = healthy();
+        f.network.proxy = Err("HTTPS_PROXY does not hold a proxy's address".into());
+        case("a proxy variable that names no proxy", f, "proxy", Status::Fail);
+        let mut f = healthy();
+        f.network.ca_problems =
+            vec!["SSL_CERT_FILE names /etc/corp/ca.pem, which cannot be read (No such file or directory): it adds no certificate authority".into()];
+        case("a certificate file that cannot be read", f, "certificates", Status::Fail);
         let mut f = healthy();
         f.gpus = Ok(vec![gpu("NVIDIA GeForce RTX 4060 Laptop GPU", (8, 9), 8, 3, 13000)]);
         case("a card too small for the sample", f, "plan", Status::Note);
