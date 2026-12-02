@@ -772,6 +772,7 @@ fn sched(a: &Args) -> Result<()> {
             created: Default::default(),
             salt: 0,
             pin: 0,
+            priority: 0,
             images: imgs.to_vec(),
         });
         (rx, cached)
