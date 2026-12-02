@@ -15,14 +15,14 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Why the tier is off for a step that does not copy its blocks to the host (`sched::ModelStep::host_block_bytes`): the description executor's, whose copy is a GPU's.
-pub const NO_HOST_COPY: &str = "this model's engine does not copy its KV blocks to the host yet: the copy of the description executor's pages (bf16 and lossless 12-bit, \
-                                with the recurrent states at their marks) is still to be proven on a GPU (#569), so the blocks that leave the GPU are let go as before";
+/// Why the tier is off for a step that does not copy its blocks to the host (`sched::ModelStep::host_block_bytes`): one whose keys and values are not in the
+/// description executor's pages (a model in stages over GPUs, every layer across them, or one sequence at a time).
+pub const NO_HOST_COPY: &str = "this model's engine does not copy its KV blocks to the host: its keys and values are not in the description executor's pages \
+                                (a model in stages over GPUs, every layer across them, or one sequence at a time), so the blocks that leave the GPU are let go as before";
 
-/// Why the tier is off for a step that keeps its sequences in slots and finds blocks by name in them.
-pub const SLOTS_NOT_YET: &str =
-    "this model's engine keeps its sequences in slots, whose blocks the host tier does not take yet (#569): the blocks that leave the GPU are \
-                                 let go as before";
+/// Why the tier is off for a slot step that copies its blocks to the host but finds none by name, so that none would be found there either.
+pub const NOT_BY_NAME: &str = "this model's engine finds no KV block by name (finished sequences are not kept, or a model with recurrent states keeps them at \
+                               no block boundary), so a block kept on the host would not be found again: the blocks that leave the GPU are let go as before";
 
 /// How a block's keys and values are held, on the host as on the GPU: bf16 pages as their bytes, lossless 12-bit pages as they are (`Lib::kv_save`'s image).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +104,11 @@ impl HostPages {
 
     pub fn contains(&self, key: u128) -> bool {
         self.map.contains_key(&key)
+    }
+
+    /// Block `key` as it is held, where it is: looked at, not touched nor counted (a step reads which groups and states it has before the copy back is priced).
+    pub fn peek(&self, key: u128) -> Option<&HostBlock> {
+        self.map.get(&key).map(|e| &e.block)
     }
 
     /// The next round: what is put or taken from now on is newer than what was before (the age eviction weighs).

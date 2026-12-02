@@ -20,6 +20,7 @@ pub mod kimi;
 #[cfg(feature = "dev")]
 pub mod kindcheck;
 pub mod kv12;
+mod kvhost;
 mod kvpages;
 #[cfg(feature = "dev")]
 pub use kvpages::check as kvpages_check;
@@ -2209,6 +2210,9 @@ pub struct Dyn {
     lossless: Option<kvpages::Lossless>,
     /// The host's swap area for paged sequences sent back for room, and its copies (R4d: src/dynamic/swap.rs); None: they are run again from their tokens.
     swap: Option<swap::Swap>,
+    /// The host tier of KV pages where the scheduler keeps one (#569: src/dynamic/kvhost.rs): the shape of this engine's blocks there, and those copied out and not
+    /// taken yet. None: the named blocks the pools let go are gone.
+    host_kv: Option<kvhost::HostKv>,
     /// A served model's room for steps launched before the step before them is read (src/dynamic/rows.rs `Lanes`, `ModelStep::overlaps`); None: a step runs to its end.
     lanes: Option<rows::Lanes>,
     /// GLYD_ENGINE_STEP_PROF=1 or GLYD_PROF=1 on a served model: the GPU's time of each step and its idle time before it (src/dynamic/rows.rs `Gaps`).
@@ -3194,6 +3198,7 @@ impl Dyn {
             kv12: None,
             lossless: None,
             swap: None,
+            host_kv: None,
             lanes: None,
             gaps: None,
             draws: Vec::new(),
