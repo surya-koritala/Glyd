@@ -1587,6 +1587,49 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// `text` with each path of `places` (as `display()` says it) said as its placeholder, and the rest of that path after it with `/`: a refusal says a
+    /// path as the platform does (`C:\...\qwen35\config.json` on Windows), which a recorded text holds the same on every platform.
+    fn placeheld(text: &str, places: &[(&str, &str)]) -> String {
+        let mut out = text.to_string();
+        for (path, name) in places {
+            let (mut said, mut rest) = (String::new(), out.as_str());
+            while let Some(i) = rest.find(path) {
+                said.push_str(&rest[..i]);
+                said.push_str(name);
+                rest = &rest[i + path.len()..];
+                let end = rest.find(|c: char| c.is_whitespace() || matches!(c, ':' | '"' | ',' | ')')).unwrap_or(rest.len());
+                said.push_str(&rest[..end].replace('\\', "/"));
+                rest = &rest[end..];
+            }
+            said.push_str(rest);
+            out = said;
+        }
+        out
+    }
+
+    /// A refusal that names the model's config.json is recorded in the same words whichever separator the platform puts in its path: the row's refusal of a
+    /// save in the tiered layout, as `plain_level_plan` says it of a Qwen3.5 model here and as it says it on Windows (`MODEL\config.json`), is the text
+    /// tests/fixtures/pack_saves.json holds; a path under the root is said with `/` after ROOT too.
+    #[test]
+    fn a_recorded_refusal_reads_the_same_on_every_platform() {
+        let dir = std::env::temp_dir().join(format!("glyd-pack-placeheld-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let all = glyd_gpu::json::parse(include_str!("../tests/fixtures/qwen35_configs.json")).unwrap();
+        std::fs::write(dir.join("config.json"), glyd_gpu::json::to_compact(all.get("Qwen/Qwen3.5-0.8B").unwrap())).unwrap();
+        let said = plain_level_plan(&dir, Layout::Tiered, ModelConfig::load(&dir).ok().as_ref(), None).unwrap_err().msg;
+        let recorded: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/pack_saves.json")).unwrap();
+        let want = recorded["saves"]["qwen35 mma"]["refused"].as_str().unwrap();
+        let here = dir.display().to_string();
+        assert_eq!(placeheld(&said, &[(&here, "MODEL")]), want);
+        // (Windows: the model's directory and the joined file's name with its separator)
+        let windows = r"C:\Users\u\AppData\Local\Temp\glyd-pack-saves-12\qwen35";
+        let on_windows = said.replacen(&dir.join("config.json").display().to_string(), &format!("{windows}\\config.json"), 1);
+        assert!(on_windows.starts_with(windows) && on_windows.contains("qwen35\\config.json"), "{on_windows}");
+        assert_eq!(placeheld(&on_windows, &[(windows, "MODEL"), (r"C:\Users\u\AppData\Local\Temp\glyd-pack-saves-12", "ROOT")]), want);
+        assert_eq!(placeheld(r"C:\t\r\other\x.json: y", &[(r"C:\t\r\m", "MODEL"), (r"C:\t\r", "ROOT")]), "ROOT/other/x.json: y");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The lossless saves no level's plan covers (`plain_plan`, from the description) are the files the frozen writer made of the architectures it lists
     /// (glyd-gpu's `save::save`, the Python package's saves), byte for byte: the plain dense kind's random model in the 12-bit and the compact layouts, and
     /// Granite's (a family of the described layers' row, whose penguin is not a glyd-v7 save) in those and the tiered one.
@@ -1644,7 +1687,8 @@ mod tests {
                 c => crate::logits::random_model(c, &model).unwrap(),
             }
             let config = ModelConfig::load(&model).ok();
-            let words = |e: String| e.replace(&model.display().to_string(), "MODEL").replace(&root.display().to_string(), "ROOT");
+            let (m, r) = (model.display().to_string(), root.display().to_string());
+            let words = |e: String| placeheld(&e, &[(&m, "MODEL"), (&r, "ROOT")]);
             for layout in layouts {
                 // (by `--layout`'s word: the compact layout's name in glyd.json is the tiered one's)
                 let word = if layout == Layout::Compact { "a" } else { layout.name() };

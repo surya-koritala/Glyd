@@ -1485,6 +1485,31 @@ pub fn kv_host_tier(asked: Option<u64>, host: Option<u64>, swap: u64) -> u64 {
     let want = asked.unwrap_or(KV_HOST_DEFAULT);
     host.map_or(want, |h| want.min(h.saturating_sub(HOST_MARGIN).saturating_sub(swap)))
 }
+
+/// What `fit` counts of the host tier of KV pages in the computer's memory where `--kv-host-memory` asks for it (`asked` bytes, #569): the bytes `serve` gives it
+/// on a machine with `ram_free` free, after the plan's weights there (`LoadPlan::host_tier`: the experts and dense layers kept there, the tables read by rows;
+/// the experts are pinned first, and the tier takes what they leave less HOST_MARGIN, as `kv_host_tier` sizes it), and the computer's memory the plan then
+/// holds in all, its weights there and the tier.
+pub fn kv_host_of(asked: u64, ram_free: u64, lp: Option<&LoadPlan>) -> (u64, u64) {
+    let weights = lp.map_or(0, LoadPlan::host_tier);
+    let tier = kv_host_tier(Some(asked), Some(ram_free.saturating_sub(weights)), 0);
+    (tier, weights + tier)
+}
+
+/// `fit`'s line for the host tier of KV pages where `--kv-host-memory` asks for `asked` bytes (`kv_host_of`: the tier's `tier` bytes, the computer's memory the
+/// plan holds in all, `all`, of `ram_free`).
+pub fn kv_host_text(asked: u64, tier: u64, all: u64, ram_free: u64) -> String {
+    let held = if tier < asked {
+        format!("{} of the {} asked (what the computer has free after the plan's weights, less {} kept for the system)", gb(tier), gb(asked), gb(HOST_MARGIN))
+    } else {
+        gb(tier)
+    };
+    format!(
+        "KV host tier (--kv-host-memory): {held} of the computer's memory for the KV blocks of finished conversations; {} of it in all with the plan's weights there, of {} free.",
+        gb(all),
+        gb(ram_free)
+    )
+}
 /// GPU memory kept for a Gemma 4 draft model (an "-assistant" model at six bits, about 0.36 GiB for 31B, and its buffers).
 pub const GEMMA_DRAFT_BYTES: u64 = 640 << 20;
 /// A Gemma 4 prompt's chunk (rows a pass reads at once; a drafted round's k + 1 rows fit in it).
@@ -2964,6 +2989,8 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
     let (quality_text, quality_json) = crate::quality::fit_block(model, &shown);
     // (what the load leaves in the computer's memory by the load mode, #577: locked, pinned, in the page cache)
     let load = p.chosen.as_ref().and_then(|c| c.load.as_ref()).map(|lp| lp.host_load(crate::load_mode::choose(mode, lp.host_tier())));
+    // (and where `--kv-host-memory` asks for the host tier of KV pages, #569: what `serve` gives it after the plan's weights there, and the memory then held in all)
+    let kv_host = crate::kv_host::asked(a)?.map(|asked| (asked, kv_host_of(asked, f.machine.ram_free, p.chosen.as_ref().and_then(|c| c.load.as_ref()))));
     if a.has("json") {
         let mut v: serde_json::Value = match &p.chosen {
             Some(c) => serde_json::from_str(&c.json(model, &f.machine)).unwrap_or_default(),
@@ -2975,11 +3002,17 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
         // (this computer's limit of locked memory; none for another machine's plan)
         let limit = (!a.has("machine")).then(crate::os::lock_limit);
         v["load"] = load.map_or(serde_json::Value::Null, |l| l.json(limit.as_ref()));
+        if let Some((asked, (tier, all))) = kv_host {
+            v["kv_host"] = serde_json::json!({"asked_bytes": asked, "bytes": tier, "host_bytes": all, "ram_free_bytes": f.machine.ram_free});
+        }
         println!("{v}");
     } else {
         print!("{}", text(model, &f.shape, &f.machine, p));
         if let Some(l) = &load {
             println!("Load mode {}: {}.", mode.name(), l.text());
+        }
+        if let Some((asked, (tier, all))) = kv_host {
+            println!("{}", kv_host_text(asked, tier, all, f.machine.ram_free));
         }
         if let Some(l) = &f.ladder {
             print!("{}", l.report());
@@ -8144,6 +8177,12 @@ mod tests {
         assert_eq!(kv_host_tier(Some(40 * gib), Some(64 * gib), 8 * gib), 40 * gib);
         assert_eq!(kv_host_tier(Some(60 * gib), Some(64 * gib), 8 * gib), 50 * gib, "64 free, 6 kept, 8 for the swap area");
         assert_eq!((kv_host_tier(Some(0), Some(64 * gib), 0), kv_host_tier(None, Some(5 * gib), 0), kv_host_tier(Some(gib), None, 0)), (0, 0, gib));
+        // what `fit` counts of it where --kv-host-memory asks: with no weights in the computer's memory, the ask within what is free less the margin; the line says so
+        assert_eq!(kv_host_of(8 * gib, 64 * gib, None), (8 * gib, 8 * gib));
+        assert_eq!(kv_host_of(80 * gib, 64 * gib, None), (58 * gib, 58 * gib));
+        let t = kv_host_text(80 * gib, 58 * gib, 58 * gib, 64 * gib);
+        assert!(t.contains("58.0 GiB of the 80.0 GiB asked") && t.ends_with("58.0 GiB of it in all with the plan's weights there, of 64.0 GiB free."), "{t}");
+        assert!(!kv_host_text(8 * gib, 8 * gib, 8 * gib, 64 * gib).contains("asked"));
     }
 
     /// The plain dense kind, large: hidden 5,120, 64 layers of 64 query heads over 8 KV heads of 128, MLP 25,600, a vocabulary of 151,936 (the kind's
@@ -8514,6 +8553,10 @@ mod tests {
             tables: 6 << 30,
         });
         assert_eq!(p.host_tier(), 70 << 30);
+        // (#569: where --kv-host-memory asks for the host tier of KV pages, `fit` counts it after these 70 GiB: 8 GiB of 128 free, the 70 and the tier held in all;
+        // of 80 free, what the weights leave less the margin, 4 GiB)
+        assert_eq!(kv_host_of(8 << 30, 128 << 30, Some(&p)), (8 << 30, 78 << 30));
+        assert_eq!(kv_host_of(8 << 30, 80 << 30, Some(&p)), (4 << 30, 74 << 30));
         let at = |m| {
             let l = p.host_load(choose(m, p.host_tier()));
             (l.pinned >> 30, l.locked >> 30, l.page_cache >> 30)

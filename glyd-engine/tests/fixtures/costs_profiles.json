@@ -465,7 +465,7 @@
     "active": 71419560,
     "kv_per_token": 2048,
     "state": 3256320,
-    "figures": "10f5cdc3d00870725fd95ee7"
+    "figures": "87d68bac5696676366e02db7"
   },
   "random qwen35 saved i4": {
     "family": "Qwen3.5",
@@ -474,7 +474,7 @@
     "active": 49661352,
     "kv_per_token": 2048,
     "state": 3256320,
-    "figures": "9de65ad334fe3769599b86e8"
+    "figures": "9691bd2e1c4e93c2f315515c"
   },
   "random qwen35-wide": {
     "family": "Qwen3.5",
@@ -492,7 +492,7 @@
     "active": 121164152,
     "kv_per_token": 4096,
     "state": 4810752,
-    "figures": "43f9c91325920e06af9e21ab"
+    "figures": "5d9be92fc40718add9de7543"
   },
   "random qwen35-wide saved i4": {
     "family": "Qwen3.5",
@@ -501,7 +501,7 @@
     "active": 84201592,
     "kv_per_token": 4096,
     "state": 4810752,
-    "figures": "e19829b53cb5dabe9a106d3c"
+    "figures": "1af7a539df690531ca748019"
   },
   "random nemotron": {
     "family": "Nemotron-H",
@@ -519,7 +519,7 @@
     "active": 156714342,
     "kv_per_token": 1024,
     "state": 4268032,
-    "figures": "961bfcf21ff9657b390ceff5"
+    "figures": "994aaa2539cf2ab3d789770c"
   },
   "random nemotron saved i4": {
     "family": "Nemotron-H",
@@ -528,6 +528,6 @@
     "active": 141747558,
     "kv_per_token": 1024,
     "state": 4268032,
-    "figures": "c41c26e23ff49677570aa113"
+    "figures": "517c1caaf95b8bdda0ef35df"
   }
 }
