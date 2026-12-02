@@ -3252,6 +3252,19 @@ pub fn minicpm_random(out: &Path) -> Result<()> {
 /// The seed of `minicpm_random`'s draw.
 pub const MINICPM_SEED: u64 = 0x2026_1201_0000_0047;
 
+/// Intern-S2-Mobius's small model, its text model under its wrapper (`interns2_mobius`, the release's: its vision tower left by name and drawn none of):
+/// the Qwen3.5 layout with experts, 1,024 wide, three Gated DeltaNet layers (16 key heads and 32 value heads, as the release has them) and a gated full
+/// attention, each layer with its own gated shared expert of 128; its routers and routed experts two banks of 64 experts of 128 (`num_blocks` 2), 8 a
+/// token by the softmax over the experts, layer l reading bank l mod 2, so that each bank is read by two layers, the later one by its holder's block
+/// (`Moe::experts_from`). The family's case, no release's: the release's banks of 2,560 experts take the selection past 1,024 (kernels/moe.cu
+/// `moe_select80`), which moecheck's case of 2,560 holds to the CPU reference on the GPU; 64 keep the small model small.
+pub fn intern_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/intern_tiny_manifest.json"), out, INTERN_SEED, false, "Intern-S2 model")
+}
+
+/// The seed of `intern_random`'s draw.
+pub const INTERN_SEED: u64 = 0x2026_1201_0000_0152;
+
 /// The Qwen3.5 family's layout in the shape its larger checkpoints have and `qwen35_random` lacks (Qwen3_5ForConditionalGeneration: the text model under `text_config`, its
 /// tensors under `model.language_model.`): three Gated DeltaNet layers and a gated full-attention one, twice; three value heads to a key head in the linear attention and
 /// six query heads to a key-value head; a head of its own (no tied embedding); an MTP layer and a part of a vision tower in the checkpoint, which the engine counts or leaves.
@@ -4149,6 +4162,17 @@ pub fn cases() -> Vec<Case> {
             engine: qwen35_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "intern",
+            family: "Intern-S2 (the Qwen3.5 layout with experts, its routers and routed experts banks several layers read, each layer its own gated shared expert)",
+            weights: Weights::Random(intern_random),
+            engine: qwen35_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 8 experts of 64 by the softmax: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -7916,7 +7940,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             let c = crate::gemma4::ConfigG4::load(dir)?;
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
-        "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" => crate::dynamic::qwen35::load(dir, o)?,
+        "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" | "intern" => crate::dynamic::qwen35::load(dir, o)?,
         "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" | "alpamayo-edge" | "alpamayo-super" => {

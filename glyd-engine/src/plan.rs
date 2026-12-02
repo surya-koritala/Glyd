@@ -10193,7 +10193,7 @@ mod tests {
 
     /// The random cases of the families on the dynamic route (src/logits.rs `random_model`).
     #[cfg(feature = "dev")]
-    const DYNAMIC_CASES: [&str; 10] = ["qwen35", "qwen35moe", "glm", "glm-dsa", "kimi", "kimi-dsa", "deepseek-v4", "muse", "qwen4x", "nemotron"];
+    const DYNAMIC_CASES: [&str; 11] = ["qwen35", "qwen35moe", "intern", "glm", "glm-dsa", "kimi", "kimi-dsa", "deepseek-v4", "muse", "qwen4x", "nemotron"];
 
     /// The description each family's loader of the dynamic route runs the model in `dir` by (its stage loader's lowering, of the directory: `split::loader`), the
     /// whole model, for sequences of up to `max_pos` positions.
@@ -10203,7 +10203,7 @@ mod tests {
         let (kinds, _) = crate::runtime::describe::describe_dir(dir).unwrap();
         let d = match case {
             // (the dense layout by its reader's config, the layout with experts by its kinds alone: `qwen35::load_stage`)
-            "qwen35" | "qwen35-wide" | "qwen35moe" => match crate::qwen35::Config35::load(dir) {
+            "qwen35" | "qwen35-wide" | "qwen35moe" | "intern" => match crate::qwen35::Config35::load(dir) {
                 Ok(c) => crate::dynamic::qwen35::lowered(dir, &c, &Stage::whole(c.layers)),
                 Err(_) => crate::dynamic::lower::qwen35(&kinds, Vec::new(), max_pos, &Stage::whole(kinds.desc.blocks.len() / 2)),
             },
