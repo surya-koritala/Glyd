@@ -31,9 +31,6 @@ mod overflow;
 mod responses;
 
 const PAGE: &str = include_str!("../data/chat.html");
-const MAX_BODY: usize = 16 << 20;
-/// The requests for the engine that may be in flight at once (a thread each); the next is answered 503 with `Retry-After`.
-const MAX_IN_FLIGHT: usize = 8192;
 /// The sequences one request may make (its prompts times `n`).
 const MAX_CHOICES: usize = 64;
 
@@ -64,6 +61,8 @@ pub struct Req {
     trace: Option<crate::otel::Parent>,
     /// The client's `X-Request-Id`, where it is one to echo: its answer carries it (else the server's own number for it).
     request_id: Option<String>,
+    /// The most bytes its body may be once inflated: the operator's bound of a body (`ops::Admission::max_body`).
+    most: usize,
 }
 
 /// What the engine's thread is asked to do.
@@ -180,7 +179,7 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
                 return Err((400, "the request's Content-Length is repeated or is not a number".to_string()));
             }
             length_seen = true;
-            h.len = v.parse().map_err(|_| (413, format!("the request's body is over {} MiB", MAX_BODY >> 20)))?;
+            h.len = v.parse().map_err(|_| (413, "the request's body is larger than this server takes".to_string()))?;
         } else if low.starts_with("transfer-encoding:") {
             return Err((400, "a request body with a Transfer-Encoding is not taken: send it with a Content-Length".to_string()));
         } else if low.starts_with("content-type:") {
@@ -286,15 +285,25 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
         control: h.control,
         trace: h.trace,
         request_id: h.request_id,
+        most: crate::ops::MAX_BODY,
+    }
+}
+
+/// A body's bound in words, as a refusal says it: MiB where it is a whole number of them, else bytes.
+pub(crate) fn body_bound(most: usize) -> String {
+    if most % (1 << 20) == 0 {
+        format!("{} MiB", most >> 20)
+    } else {
+        format!("{most} bytes")
     }
 }
 
 /// A request's body as its handler reads it: inflated where it came compressed (`Content-Encoding` or SGLang's `x-body-compressed`: gzip, or deflate, zlib's),
-/// never past MAX_BODY once inflated (no more than that is ever made of it, so a small body that inflates to much is refused, not held); an error in words, with
+/// never past its bound once inflated (`Req::most`: no more than that is ever made of it, so a small body that inflates to much is refused, not held); an error in words, with
 /// its status, for a coding this server does not read (415), a body that does not inflate (400), or one past the bound (413).
 fn body_of(req: &Req) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Refused> {
     let mut out = Vec::new();
-    let most = MAX_BODY as u64 + 1;
+    let most = req.most as u64 + 1;
     let read = match req.coding.trim() {
         "" | "identity" => return Ok(std::borrow::Cow::Borrowed(&req.body)),
         "gzip" | "x-gzip" => flate2::read::GzDecoder::new(&req.body[..]).take(most).read_to_end(&mut out),
@@ -304,8 +313,8 @@ fn body_of(req: &Req) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Refused
     if read.is_err() {
         return Err((400, format!("the body does not inflate as {} says", req.coding.trim())));
     }
-    if out.len() > MAX_BODY {
-        return Err((413, format!("the request's body is over {} MiB once inflated", MAX_BODY >> 20)));
+    if out.len() > req.most {
+        return Err((413, format!("the request's body is over {} once inflated", body_bound(req.most))));
     }
     Ok(std::borrow::Cow::Owned(out))
 }
@@ -623,6 +632,16 @@ fn error_body(msg: &str, code: u16) -> String {
     format!("{{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"param\":null,\"code\":{slug}}}}}", jstr(msg))
 }
 
+/// The status a sequence's error is answered with where the reply has not begun: 400 the request's own doing (`Kind::Request`), 503 a bound the operator set
+/// ended it (`Kind::Busy`: it waited or ran too long), 500 the server's.
+pub(crate) fn failure_status(e: &Error) -> u16 {
+    match e.kind {
+        crate::ffi::Kind::Request => 400,
+        crate::ffi::Kind::Busy => 503,
+        _ => 500,
+    }
+}
+
 /// The server runs alone (qwenserve): `tool_choice: "none"` keeps the tools out of the prompt (the model would write calls that are not read), and a call
 /// required of one tool is a call of that tool.
 pub static STANDALONE: AtomicBool = AtomicBool::new(false);
@@ -764,8 +783,46 @@ pub struct Operator {
     pub effort_map: Vec<(String, Value)>,
     /// The most tokens a reply's thinking may be where the request does not say (`--reasoning-budget N`, llama.cpp's flag; 0: no thinking): None, no bound.
     pub reasoning_budget: Option<usize>,
+    /// What is put in before the closing mark where a budget ends the thinking (`--reasoning-budget-message TEXT`, llama.cpp's flag): None, the mark alone.
+    pub budget_message: Option<String>,
     /// How strictly a tool call's arguments are held to the tool's schema by a grammar (`--tool-strict`).
     pub tool_strict: Strict,
+    /// The tokens a streamed reply's delta carries where its request names no `stream_interval` (`--stream-interval N`, vLLM's): None, one.
+    pub stream_interval: Option<usize>,
+    /// Every streamed reply has the usage, in its last chunk and in every chunk, as if its request said `stream_options` with `include_usage` and
+    /// `continuous_usage_stats` (`--enable-force-include-usage`, vLLM's).
+    pub force_usage: bool,
+    /// The seconds of a chat or completions stream's silence after which an SSE comment (`: waiting`) is sent (`--sse-keep-alive-interval`, vLLM's): None, one
+    /// (as Glyd always has); 0, none.
+    pub keep_alive: Option<u64>,
+    /// What the replies' `system_fingerprint` is (`--fingerprint-mode`, `--fingerprint-value`, vLLM's).
+    pub fingerprint: Fingerprint,
+}
+
+/// What a reply's `system_fingerprint` is, as vLLM's `--fingerprint-mode` says it: `full` (the default) and `hash` the fingerprint of what serves the model
+/// (`fingerprint_of`: Glyd's has no parallelism degrees for `full` to add to `hash`), `custom` the operator's own string (`--fingerprint-value`), `none` null.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Fingerprint {
+    #[default]
+    Full,
+    Hash,
+    Custom(String),
+    None,
+}
+
+impl Fingerprint {
+    /// The mode `--fingerprint-mode` names, with `--fingerprint-value`'s string for `custom` (which needs one, and which no other mode reads).
+    pub fn of(mode: &str, value: Option<&str>) -> std::result::Result<Fingerprint, String> {
+        match (mode, value) {
+            ("full", None) => Ok(Fingerprint::Full),
+            ("hash", None) => Ok(Fingerprint::Hash),
+            ("none", None) => Ok(Fingerprint::None),
+            ("custom", Some(v)) if !v.is_empty() => Ok(Fingerprint::Custom(v.to_string())),
+            ("custom", _) => Err("--fingerprint-mode custom needs --fingerprint-value".to_string()),
+            ("full" | "hash" | "none", Some(_)) => Err(format!("--fingerprint-value is read only with --fingerprint-mode custom, not {mode}")),
+            (other, _) => Err(format!("--fingerprint-mode {other}: one of full, hash, custom, none")),
+        }
+    }
 }
 
 /// How strictly the server holds tool calls to their tools' schemas with a grammar (`--tool-strict`; vLLM's strict levels, docs/serve-api.md says how they map). A
@@ -1636,6 +1693,20 @@ fn logprobs_asked(v: &Value, chat: bool, vocab: usize, cap: i64) -> std::result:
     Ok(Some(k as usize))
 }
 
+/// The operator's defaults of a streamed reply (`Operator`) where its request does not say: the tokens a delta carries (`--stream-interval`), and the usage in
+/// every chunk and at the end (`--enable-force-include-usage`, which vLLM gives as if `stream_options` said both).
+fn paced(api: &mut Api, v: &Value, op: &Operator) {
+    if !api.stream {
+        return;
+    }
+    if let (Some(n), None | Some(Value::Null)) = (op.stream_interval, v.get("stream_interval")) {
+        api.stream_interval = n;
+    }
+    if op.force_usage {
+        (api.include_usage, api.continuous_usage) = (true, true);
+    }
+}
+
 fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, String> {
     logit_bias_of(v, vocab)?;
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -2022,7 +2093,9 @@ fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request, held_in_reason
     if r.params.constraint.is_some() && (!inside || held_in_reasoning) {
         return None;
     }
-    Some(Thinking { open: open.clone(), close: close.clone(), inside, budget: r.thinking_budget, count: Arc::default() })
+    // (the operator's message where the budget ends the thinking: its tokens before the closing mark)
+    let message = sh.operator.budget_message.as_deref().and_then(|m| sh.tok.encode_with(m, false).ok()).unwrap_or_default();
+    Some(Thinking { open: open.clone(), close: close.clone(), inside, budget: r.thinking_budget, count: Arc::default(), message })
 }
 
 /// A request's cache scope: the digest of its `cache_salt` (vLLM's field: a string a caller, or the gateway before the callers, gives; the same string, the same scope), 0
@@ -2075,8 +2148,9 @@ enum Out {
         done: Done,
         thinking: Option<String>,
     },
-    /// The request cannot go on: why, and whether it is the server's doing (the model's step failed, the engine stopped) and not the request's own (a prompt the cache does not hold).
-    Failed(String, bool),
+    /// The request cannot go on: why, and the status that says whose doing it is (`failure_status`): 400 the request's own (a prompt the cache does not hold), 500
+    /// the server's (the model's step failed, the engine stopped), 503 a bound the operator set (it waited or ran too long).
+    Failed(String, u16),
     /// How far choice i's prompt has been read (`sched::Ev::Progress`), where the request asked (`return_progress`).
     Progress(usize, crate::sched::Progress),
 }
@@ -2172,7 +2246,7 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<
             let _ = f.send(());
         }
         let ended = matches!(ev, Ok(Ev::End(_)) | Err(_));
-        let step: std::result::Result<Option<Finish>, (String, bool)> = match ev {
+        let step: std::result::Result<Option<Finish>, (String, u16)> = match ev {
             // (the prompt's own come first, where they were asked for: kept apart from the reply's)
             Ok(Ev::Lp(lp)) => {
                 match h.prompt_lps.as_ref().map(|(n, kept)| (n, kept.lock().unwrap_or_else(|e| e.into_inner()))) {
@@ -2196,11 +2270,11 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<
                         Ok(None)
                     }
                 }
-                Err(e) => Err((e.to_string(), false)),
+                Err(e) => Err((e.to_string(), 400)),
             },
             Ok(Ev::End(Ok(f))) => Ok(Some(f)),
-            Ok(Ev::End(Err(e))) => Err((e.msg, e.kind != crate::ffi::Kind::Request)),
-            Err(_) => Err(("the engine stopped".to_string(), true)),
+            Ok(Ev::End(Err(e))) => Err((e.msg.clone(), failure_status(&e))),
+            Err(_) => Err(("the engine stopped".to_string(), 500)),
         };
         match step {
             Ok(None) => continue,
@@ -2219,11 +2293,11 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<
                         }
                         out.send(Out::Done { i, last, done, thinking: pace.whole.then(|| c.reasoning.clone()) })
                     }
-                    Err(e) => out.send(Out::Failed(e.to_string(), false)),
+                    Err(e) => out.send(Out::Failed(e.to_string(), 400)),
                 };
             }
-            Err((e, server)) => {
-                let _ = out.send(Out::Failed(e, server));
+            Err((e, status)) => {
+                let _ = out.send(Out::Failed(e, status));
             }
         }
         if !ended {
@@ -2317,7 +2391,8 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
     r.params.logit_bias = logit_bias_of(o, sh.vocab).unwrap_or_default();
     with_breakers(sh, o, &mut r.params);
     r.params.bad_words = bad_words_of(sh, o).map_err(bad)?;
-    let api = api_of(o, chat, sh.vocab).map_err(bad)?;
+    let mut api = api_of(o, chat, sh.vocab).map_err(bad)?;
+    paced(&mut api, o, &sh.operator);
     r.params.logprob_ids = api.logprob_ids.clone();
     r.params.constraint = constraint_of(sh, o, &api).map_err(bad)?;
     r.params.calls = if r.params.constraint.is_none() { calls_of(sh, &api) } else { None };
@@ -2452,6 +2527,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Ok(a) => a,
         Err(m) => return bad(s, &m),
     };
+    paced(&mut api, &v, &sh.operator);
     r.params.logprob_ids = api.logprob_ids.clone();
     match constraint_of(sh, &v, &api) {
         Ok(c) => {
@@ -2543,20 +2619,19 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     // (each prompt's first token and its other tokens' log-probabilities as they come, where the request asks for them: `prompt_logprobs`, #576)
     let mut prompt_lps: Vec<(u32, Option<Arc<std::sync::Mutex<Vec<Lp>>>>)> = Vec::new();
     let mut failure: Option<String> = None;
-    // (whether the failure is the server's doing: answered 500, where a request's own is 400)
-    let mut server_fault = false;
+    // (the status that says whose doing the failure is: `failure_status`)
+    let mut fault = 400;
     let (name, tok) = (sh.name.as_str(), &sh.tok);
     // the whole of a reply, where it is not streamed: each choice's log-probabilities, and how it ended with its thinking and its text
     let mut acc: Vec<Whole> = (0..api.total).map(|_| Whole::default()).collect();
     let (kind, stream_kind) = if chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
-    let fp = fingerprint(sh);
+    let fp = fingerprint_json(sh);
     let began = std::time::Instant::now();
     // (a stream's head: the CORS headers, a proxy told not to hold the events back, and the timings known as it begins)
     let stream_cors = format!("{}{}", req.cors, stream_headers(req, prompt_tokens));
     // (a reply whose prompt was cut says what was dropped, in every chunk of a stream)
     let cut = overflow::Truncated::field(truncated);
-    let head =
-        format!("{{\"id\":\"{ident}\",\"object\":\"{stream_kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}{cut}", jstr(name), jstr(fp));
+    let head = format!("{{\"id\":\"{ident}\",\"object\":\"{stream_kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{fp}{cut}", jstr(name));
     let (mut started, mut gone) = (false, false);
     let mut offsets = vec![0usize; api.total];
     let mut completion_tokens = 0usize;
@@ -2647,19 +2722,29 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         }
         drop(out_tx);
         let mut ended = 0;
+        // (the stream's silence after which a comment goes out: a second unless the operator says another, `--sse-keep-alive-interval`; none for 0)
+        let keep_alive = match sh.operator.keep_alive {
+            None => Some(WAIT_TICK),
+            Some(0) => None,
+            Some(n) => Some(Duration::from_secs(n)),
+        };
+        let mut quiet = std::time::Instant::now();
         while ended < aborts.len() && failure.is_none() {
             let out = match out_rx.recv_timeout(WAIT_TICK) {
-                Ok(out) => out,
+                Ok(out) => {
+                    quiet = std::time::Instant::now();
+                    out
+                }
                 Err(RecvTimeoutError::Timeout) => {
-                    // (nothing to send yet: the request waits for its turn or its prompt is read. A streamed reply's headers go out, then a comment each tick, so a client's read timeout does
-                    // not fire while it waits; a client that has gone ends the request before its prompt runs)
-                    if api.stream {
-                        gone = !if started {
-                            sse_comment(s)
-                        } else {
-                            started = true;
-                            start_stream(s, &head, chat, &api, &stream_cors)
-                        };
+                    // (nothing to send yet: the request waits for its turn or its prompt is read, or for its next token. A streamed reply's headers go out, then a comment after
+                    // each `keep_alive` of silence, so a client's read timeout does not fire while it waits; a client that has gone ends the request before its prompt runs)
+                    if api.stream && !started {
+                        started = true;
+                        gone = !start_stream(s, &head, chat, &api, &stream_cors);
+                        quiet = std::time::Instant::now();
+                    } else if api.stream && keep_alive.is_some_and(|k| quiet.elapsed() >= k) {
+                        gone = !sse_comment(s);
+                        quiet = std::time::Instant::now();
                     }
                     gone = gone || client_gone(s);
                     if gone {
@@ -2670,9 +2755,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             match out {
-                Out::Failed(e, server) => {
+                Out::Failed(e, status) => {
                     failure = Some(e);
-                    server_fault = server;
+                    fault = status;
                 }
                 // (how far a prompt is read, where the request asked: a chunk of no choices, as the usage's, with `prompt_progress`)
                 Out::Progress(i, p) => {
@@ -2749,8 +2834,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             let _ = sse(s, &format!("{{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}", jstr(&msg)));
             let _ = sse(s, "[DONE]");
             let _ = s.write_all(b"0\r\n\r\n");
-        } else if server_fault {
-            respond_with(s, 500, "application/json", &req.cors, error_body(&msg, 500).as_bytes())
+        } else if fault != 400 {
+            respond_with(s, fault, "application/json", &req.cors, error_body(&msg, fault).as_bytes())
         } else {
             bad(s, &msg)
         };
@@ -2827,7 +2912,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let body = format!(
         "{{\"id\":\"{ident}\",\"object\":\"{kind}\",\"created\":{created},\"model\":{},\"system_fingerprint\":{}{cut},\"choices\":[{}],\"usage\":{}{chat_prompt}}}",
         jstr(name),
-        jstr(fp),
+        fp,
         choices.join(","),
         wire::usage_with(prompt_tokens, completion_tokens, cached_tokens(&found), follows.then(|| cached_tokens(&thought)))
     );
@@ -3585,6 +3670,49 @@ fn decodes(path: &str) -> bool {
     matches!(path, "/v1/glyd/detokenize" | "/detokenize")
 }
 
+/// Whether a request asks for a reply (a sequence of the scheduler's): what the operator's bounds of the queue and of concurrent requests hold (`over_bounds`); a
+/// count of a prompt's tokens, Ollama's list of models and the like do not.
+fn generates(method: &str, path: &str) -> bool {
+    method == "POST" && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate")
+}
+
+/// The bound a request for a reply is past (`ops::Admission`), where it is: (status, the refusal's reason, its words). `inflight`: the requests in flight, this one
+/// among them. TGI's `--max-concurrent-requests` first (429 at once, TGI's `Model is overloaded`), then SGLang's `--max-queued-requests` (the sequences waiting:
+/// 503 in its words) and vLLM's `--max-num-queued-tokens` (the prompt tokens still to run: 503 in its words).
+fn over_bounds(
+    method: &str,
+    path: &str,
+    bounds: &crate::ops::Admission,
+    inflight: usize,
+    rt: &crate::runtime::context::Context,
+) -> Option<(u16, &'static str, &'static str)> {
+    if !generates(method, path) {
+        return None;
+    }
+    if bounds.max_concurrent.is_some_and(|n| inflight > n) {
+        return Some((429, "concurrency", "Model is overloaded"));
+    }
+    let figure = |i: usize| rt.sched[i].load(Ordering::Relaxed);
+    if bounds.max_queued.is_some_and(|n| figure(6) >= n as u64) {
+        return Some((503, "queue_full", "The request queue is full."));
+    }
+    if bounds.max_queued_tokens.is_some_and(|n| figure(30) >= n) {
+        return Some((503, "queued_tokens", "The engine has reached its prefill token backlog limit. Please try again later or on a different instance."));
+    }
+    None
+}
+
+/// A refusal's body in the shape of the API `path` is: Anthropic's for the Messages API, Ollama's `{"error": ...}` for its own, OpenAI's for the rest.
+fn refusal_body(path: &str, code: u16, why: &str) -> String {
+    if path.starts_with("/v1/messages") {
+        anthropic::anthropic_body(code, why)
+    } else if path.starts_with("/api/") {
+        format!("{{\"error\":{}}}", jstr(why))
+    } else {
+        error_body(why, code)
+    }
+}
+
 /// The job sent to the engine's thread, and where it fails to go (the engine is not running) the connection given back, to say so.
 fn send_job(tx: &Sender<Job>, job: Job) -> std::result::Result<(), Box<dyn Conn>> {
     tx.send(job).map_err(|e| match e.0 {
@@ -3647,8 +3775,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         || (req.method == "GET" && path == "/health_generate");
     if to_engine {
         ctx.rt.figures.request(&path);
-        // (requests being answered are bounded as the connections are: each holds a thread of its own while the engine makes its reply)
-        if life.inflight() >= MAX_IN_FLIGHT {
+        let bounds = ctx.rt.admission();
+        // (requests being answered are bounded as the connections are: each holds a thread of its own while the engine makes its reply; `--max-in-flight`)
+        if life.inflight() >= bounds.max_in_flight {
             ctx.rt.figures.refused_for(503, "in_flight");
             let body = error_body("the server is answering as many requests as it takes: try again", 503);
             return respond_with(&mut *s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), body.as_bytes());
@@ -3660,6 +3789,11 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 let body = error_body("the server is shutting down: it takes no new requests", 503);
                 return respond_with(&mut *s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), body.as_bytes());
             }
+        }
+        // (a request for a reply past the operator's bounds: refused before any work, in the words and status the reference servers' clients read)
+        if let Some((code, reason, why)) = over_bounds(&req.method, &path, bounds, life.inflight(), &ctx.rt) {
+            ctx.rt.figures.refused_for(code, reason);
+            return respond_with(&mut *s, code, "application/json", &format!("{cors}Retry-After: 1\r\n"), refusal_body(&path, code, why).as_bytes());
         }
     }
     match (req.method.as_str(), path.as_str()) {
@@ -3895,8 +4029,9 @@ pub const API: &str = "glyd-serve/1";
 /// 6: whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` taken (#576).
 /// 7: how the weights were read and held (`load`: the load mode, its choice, the bytes locked in RAM and pinned, the system's limit of locked memory; #577).
 /// 8: the marks of the calls and the thinking that are special tokens, found by their ids (`tool_calls.by_id`), and the cap on a place's log-probabilities
-/// (`defaults.max_logprobs`). 9: the process's own id (`instance_id`), and the cap on open connections said (`limits.max_connections`).
-pub const INFO_VERSION: usize = 9;
+/// (`defaults.max_logprobs`). 9: the process's own id (`instance_id`), and the cap on open connections said (`limits.max_connections`). 10: the operator's bounds of
+/// the requests (`limits.max_in_flight`, `max_concurrent_requests`, `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds`, `running_timeout_seconds`).
+pub const INFO_VERSION: usize = 10;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -4098,8 +4233,18 @@ pub fn describe(sh: &Shared) {
 
 /// The `system_fingerprint` of the server's replies: the same for every reply of a server, the same again after a restart with the same build, model and settings, and
 /// another when one of them changes (`fingerprint_of`). Made at the first reply and kept (the model's runtime context).
-pub(crate) fn fingerprint(sh: &Shared) -> &str {
-    sh.rt.fingerprint.get_or_init(|| fingerprint_of(sh, sh.rt.info.get()))
+pub(crate) fn fingerprint(sh: &Shared) -> Option<&str> {
+    let made = sh.rt.fingerprint.get_or_init(|| match &sh.operator.fingerprint {
+        Fingerprint::Full | Fingerprint::Hash => Some(fingerprint_of(sh, sh.rt.info.get())),
+        Fingerprint::Custom(v) => Some(v.clone()),
+        Fingerprint::None => None,
+    });
+    made.as_deref()
+}
+
+/// A reply's `system_fingerprint` as JSON: the string, or null where the operator said none (`--fingerprint-mode none`).
+pub(crate) fn fingerprint_json(sh: &Shared) -> String {
+    fingerprint(sh).map_or_else(|| "null".to_string(), jstr)
 }
 
 /// `glyd-VERSION-HASH`, as vLLM writes its own (the version, then eight hexadecimal digits of a SHA-256): the hash is over the build (version, commit, whether a
@@ -4173,6 +4318,9 @@ fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
     if let Some(b) = sh.operator.reasoning_budget {
         put("reasoning budget", &b.to_string());
     }
+    if let Some(m) = &sh.operator.budget_message {
+        put("reasoning budget message", m);
+    }
     // (an order of the samplers other than the default: said only where set, as the others)
     if sh.defaults.order != crate::sampler::DEFAULT_ORDER {
         put("samplers", &crate::sampler::Stage::names(&sh.defaults.order).join(","));
@@ -4215,6 +4363,7 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
     let (running, cancelling) = track_counts(rt);
     let here: Vec<&str> = i.refused.iter().map(|(n, _)| *n).collect();
     let held = |f: fn(&crate::dev::Held) -> u64| i.held.as_ref().map_or(Value::Null, |h| Value::from(f(h)));
+    let bounds = rt.admission();
     let mut o = vec![("object", Value::from("glyd.info")), ("api", Value::from(API)), ("info_version", num(INFO_VERSION))];
     // (this process's own: a client or a router that sees another knows the server started again, not that it reconnected)
     o.push(("instance_id", Value::from(instance_id())));
@@ -4227,7 +4376,7 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
         ]),
     ));
     // (the replies' `system_fingerprint`, once a request or the engine's thread has made it)
-    o.push(("system_fingerprint", rt.fingerprint.get().map_or(Value::Null, |f| Value::from(f.as_str()))));
+    o.push(("system_fingerprint", rt.fingerprint.get().and_then(|f| f.as_deref()).map_or(Value::Null, Value::from)));
     o.extend(i.about.iter().cloned());
     o.push((
         "limits",
@@ -4237,12 +4386,19 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("max_output_tokens", num(i.window.saturating_sub(1))),
             ("concurrency", num(i.concurrency)),
             ("max_choices", num(MAX_CHOICES)),
-            ("max_body_bytes", num(MAX_BODY)),
+            ("max_body_bytes", num(bounds.max_body)),
             ("max_header_bytes", num(MAX_HEAD)),
             ("max_headers", num(MAX_HEADERS)),
             // (the front end's tasks, up to its cap)
             ("max_connections", num(frontend::MAX_OPEN)),
             ("read_timeout_seconds", num(30)),
+            // (the operator's bounds of the requests: null where there is none)
+            ("max_in_flight", num(bounds.max_in_flight)),
+            ("max_concurrent_requests", bounds.max_concurrent.map_or(Value::Null, num)),
+            ("max_queued_requests", bounds.max_queued.map_or(Value::Null, num)),
+            ("max_queued_tokens", bounds.max_queued_tokens.map_or(Value::Null, Value::from)),
+            ("waiting_timeout_seconds", bounds.waiting_timeout.map_or(Value::Null, |t| Value::from(t.as_secs()))),
+            ("running_timeout_seconds", bounds.running_timeout.map_or(Value::Null, |t| Value::from(t.as_secs()))),
         ]),
     ));
     o.push((
@@ -5227,7 +5383,7 @@ pub(crate) mod tests {
         assert_eq!(text(post("/v1/chat/completions", "Content-Type: application/x-www-form-urlencoded\r\n", chat)), plain);
         for (headers, body, code, said) in [
             ("x-body-compressed: zstd\r\n", chat.to_vec(), 415, "\\\"zstd\\\" is not read here"),
-            ("Content-Encoding: gzip\r\n", packed(&vec![b' '; MAX_BODY + 1], true), 413, "over 16 MiB once inflated"),
+            ("Content-Encoding: gzip\r\n", packed(&vec![b' '; crate::ops::MAX_BODY + 1], true), 413, "over 16 MiB once inflated"),
             ("Content-Encoding: gzip\r\n", chat.to_vec(), 400, "does not inflate"),
             ("Content-Type: text/plain\r\n", chat.to_vec(), 400, "Unsupported Media Type: Only 'application/json' is allowed"),
         ] {
@@ -5254,6 +5410,25 @@ pub(crate) mod tests {
         assert!(st == 400 && got.contains("This prompt has 131073 tokens, more than the 131072"), "{st} {}", &got[..got.len().min(300)]);
         let (st, got) = call(addr, "/detokenize", &format!(r#"{{"tokens":[{}]}}"#, list(131_073, &|_| "1".to_string())));
         assert!(st == 400 && got.contains("131073 ids, more than the 131072"), "{st} {got}");
+        // the operator's bound of a body (`--max-body-bytes`, TGI's `--payload-limit`): as it comes, before any of it is read, and once inflated
+        let rt = crate::runtime::context::Context::new();
+        rt.admission.set(crate::ops::Admission { max_body: 1000, ..Default::default() }).unwrap();
+        let small = serve_fake_in(Fake::new(64, 32), None, 2, false, None, &[], rt);
+        let mut c = TcpStream::connect(small).unwrap();
+        c.write_all(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 1001\r\n\r\n").unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 413") && out.contains("the request's body is over 1000 bytes"), "{out}");
+        let wide = format!(r#"{{"prompt":"hi","max_tokens":1,"user":"{}"}}"#, "x".repeat(1200));
+        let mut c = TcpStream::connect(small).unwrap();
+        let body = packed(wide.as_bytes(), true);
+        let mut raw = format!("POST /invocations HTTP/1.1\r\nHost: x\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        raw.extend_from_slice(&body);
+        c.write_all(&raw).unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert!(body.len() <= 1000 && out.starts_with("HTTP/1.1 413") && out.contains("over 1000 bytes once inflated"), "{out}");
+        assert!(call(small, "/v1/completions", r#"{"prompt":"hi","max_tokens":1}"#).0 == 200);
     }
 
     /// vLLM's `stream_interval`: a streamed reply's deltas every N tokens (the first token's at once, then each N, the rest with the end), the text the same as a
@@ -5280,6 +5455,44 @@ pub(crate) mod tests {
         assert_eq!(texts(&ask(r#","stream_interval":3"#).1), vec![one[0].clone(), one[1..4].concat(), one[4..7].concat(), one[7..].concat()]);
         let (st, body) = ask(r#","stream_interval":0"#);
         assert!(st == 400 && body.contains("stream_interval must be at least 1, got 0."), "{body}");
+    }
+
+    /// The operator's defaults of a stream (vLLM's flags): `--stream-interval` where a request names none (its own goes over it), `--enable-force-include-usage`
+    /// (the usage in every chunk and at the end, unasked), `--fingerprint-mode` (`custom`, `none`); and `--sse-keep-alive-interval`: a stream silent for more
+    /// than a second between its tokens has a comment unless the operator said 0.
+    #[test]
+    fn the_operators_defaults_of_a_stream() {
+        let rt = crate::runtime::context::Context::new();
+        let op = Operator { stream_interval: Some(3), force_usage: true, fingerprint: Fingerprint::Custom("fp-1".to_string()), ..Operator::default() };
+        let addr = serve_fake_as(Fake::new(64, 32), None, op, 2, false, None, &[], rt);
+        let ask = |extra: &str| events(&call(addr, "/v1/completions", &format!(r#"{{"prompt":"hi","max_tokens":10,"temperature":0,"stream":true{extra}}}"#)).1);
+        let texts = |ev: &[Value]| -> Vec<String> {
+            ev.iter().filter_map(|e| e.get("choices")?.as_array()?.first()?.get("text")?.as_str().map(str::to_string)).filter(|t| !t.is_empty()).collect()
+        };
+        let ev = ask("");
+        assert_eq!(texts(&ev).len(), 4, "{ev:?}");
+        assert_eq!(texts(&ask(r#","stream_interval":1"#)).len(), 10);
+        let chunks: Vec<&Value> = ev.iter().filter(|e| e.get("object").is_some()).collect();
+        assert!(chunks.iter().all(|e| at(e, &["system_fingerprint"]).as_str() == Some("fp-1")), "{ev:?}");
+        assert!(chunks.iter().all(|e| matches!(e.get("usage"), Some(Value::Object(_)))), "the usage in every chunk: {ev:?}");
+        let last = chunks.last().unwrap();
+        assert!(at(last, &["choices"]).as_array().unwrap().is_empty() && f64_of(at(last, &["usage", "completion_tokens"])) == 10.0, "{last:?}");
+        // (none: null, in a whole reply too)
+        let op = Operator { fingerprint: Fingerprint::None, ..Operator::default() };
+        let addr = serve_fake_as(Fake::new(64, 32), None, op, 2, false, None, &[], crate::runtime::context::Context::new());
+        let d = json::parse(&call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2}"#).1).unwrap();
+        assert_eq!(at(&d, &["system_fingerprint"]), &Value::Null);
+        // the keep-alive: a token every 1.1 s
+        let slow = |keep_alive: Option<u64>| {
+            let mut f = Fake::new(64, 32);
+            f.decode_delay = Duration::from_millis(1100);
+            let op = Operator { keep_alive, ..Operator::default() };
+            let addr = serve_fake_as(f, None, op, 2, false, None, &[], crate::runtime::context::Context::new());
+            call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2,"temperature":0,"stream":true}"#).1
+        };
+        assert!(slow(None).contains(": waiting"));
+        let off = slow(Some(0));
+        assert!(!off.contains(": waiting") && off.ends_with("data: [DONE]\n\n"), "{off}");
     }
 
     /// vLLM's `logprob_token_ids`: each place's log-probabilities list the chosen token's, then each id asked for once, in place of the likeliest, of the model's
@@ -6403,6 +6616,91 @@ pub(crate) mod tests {
         drop(rx);
         assert_eq!(life.wait_idle(Duration::from_secs(5)), 0);
         drop(c);
+    }
+
+    /// The operator's bounds of the requests (`ops::Admission`), each refused before any work in the status and words of the server whose flag it is, with
+    /// `Retry-After`, in the shape of the API asked, and counted by its reason: TGI's concurrent requests (429 `Model is overloaded`), SGLang's waiting queue and
+    /// vLLM's waiting prompt tokens (503), and the requests in flight (503). A request that asks for no reply (a count of tokens) is not held to the queue's bounds.
+    /// And a sequence past its running bound is answered 503 in SGLang's words where its reply has not begun.
+    #[test]
+    fn the_operators_bounds_refuse_a_request_as_the_reference_servers_do() {
+        let rt = crate::runtime::context::Context::new();
+        let bounds = crate::ops::Admission { max_concurrent: Some(1), max_queued: Some(3), max_queued_tokens: Some(500), ..Default::default() };
+        rt.admission.set(bounds).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let life = Arc::new(crate::ops::Life::default());
+        let addr = listen_in("127.0.0.1:0", "m", 4096, None, true, tx, Arc::new(AtomicBool::new(false)), life.clone(), rt.clone()).unwrap();
+        let send = |path: &str, body: &str| {
+            let mut c = TcpStream::connect(addr).unwrap();
+            let head = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            c.write_all(head.as_bytes()).unwrap();
+            c
+        };
+        let answer = |path: &str, body: &str| {
+            let mut c = send(path, body);
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            let (head, body) = out.split_once("\r\n\r\n").unwrap();
+            (head.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap(), head.to_ascii_lowercase(), body.to_string())
+        };
+        let chat = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        // (the scheduler's figures as a round leaves them: the sequences waiting, then the prompt tokens still to run)
+        rt.sched[6].store(3, Relaxed);
+        let (st, head, b) = answer("/v1/chat/completions", chat);
+        assert!(st == 503 && head.contains("retry-after: 1") && b.contains("The request queue is full.") && b.contains("server_error"), "{st} {b}");
+        let (st, _, b) = answer("/api/chat", r#"{"model":"m","messages":[]}"#);
+        assert_eq!((st, b.as_str()), (503, "{\"error\":\"The request queue is full.\"}"));
+        rt.sched[6].store(2, Relaxed);
+        rt.sched[30].store(500, Relaxed);
+        let (st, _, b) = answer("/v1/completions", r#"{"prompt":"hi"}"#);
+        assert!(st == 503 && b.contains("prefill token backlog limit"), "{st} {b}");
+        rt.sched[30].store(0, Relaxed);
+        // one request for a reply in flight (it waits in the engine's queue: nobody runs it here), and the next is 429 at once, in the Messages API's shape there
+        let _held = send("/v1/chat/completions", chat);
+        let t = std::time::Instant::now();
+        while life.inflight() == 0 {
+            assert!(t.elapsed() < Duration::from_secs(5), "the request was not taken");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (st, head, b) = answer("/v1/chat/completions", chat);
+        assert!(st == 429 && head.contains("retry-after: 1") && b.contains("Model is overloaded") && b.contains("rate_limit_error"), "{st} {b}");
+        let (st, _, b) = answer("/v1/messages", r#"{"max_tokens":5,"messages":[]}"#);
+        assert!(st == 429 && b.starts_with("{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\""), "{st} {b}");
+        // (a count of a prompt's tokens asks for no reply: not held to these bounds, it goes to the engine's queue)
+        rt.sched[6].store(3, Relaxed);
+        let _count = send("/v1/messages/count_tokens", r#"{"messages":[]}"#);
+        let t = std::time::Instant::now();
+        while life.inflight() < 2 {
+            assert!(t.elapsed() < Duration::from_secs(5), "the count was not taken");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let metrics = ask(addr, "GET", "/metrics", &[]).2;
+        for (code, reason, n) in [(503, "queue_full", 2), (503, "queued_tokens", 1), (429, "concurrency", 2)] {
+            assert!(metrics.contains(&format!("glyd_requests_refused_total{{code=\"{code}\",reason=\"{reason}\"}} {n}\n")), "{reason}: {metrics}");
+        }
+        // the requests in flight: the bound is the operator's
+        let rt2 = crate::runtime::context::Context::new();
+        rt2.admission.set(crate::ops::Admission { max_in_flight: 1, ..Default::default() }).unwrap();
+        let (tx2, _rx2) = std::sync::mpsc::channel();
+        let life2 = Arc::new(crate::ops::Life::default());
+        let addr2 = listen_in("127.0.0.1:0", "m", 4096, None, true, tx2, Arc::new(AtomicBool::new(false)), life2.clone(), rt2).unwrap();
+        let mut held2 = TcpStream::connect(addr2).unwrap();
+        held2.write_all(b"POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        let t = std::time::Instant::now();
+        while life2.inflight() == 0 {
+            assert!(t.elapsed() < Duration::from_secs(5), "the request was not taken");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (st, head, b) = ask(addr2, "POST", "/v1/completions", &[("Content-Length", "0")]);
+        assert!(st == 503 && head.contains("retry-after: 1") && b.contains("as many requests as it takes"), "{st} {b}");
+        // a sequence past its running bound, its reply not begun: 503 in SGLang's words (the made-up model takes 20 ms a token, the bound 50 ms)
+        let rt3 = crate::runtime::context::Context::new();
+        rt3.admission.set(crate::ops::Admission { running_timeout: Some(Duration::from_millis(50)), ..Default::default() }).unwrap();
+        let mut f = Fake::new(64, 32);
+        f.decode_delay = Duration::from_millis(20);
+        let addr3 = serve_fake_in(f, None, 2, false, None, &[], rt3);
+        let (st, b) = call(addr3, "/v1/completions", r#"{"prompt":"hi","max_tokens":64,"temperature":0}"#);
+        assert!(st == 503 && b.contains("Request running timeout reached.") && b.contains("server_error"), "{st} {b}");
     }
 
     /// The API key as vLLM's middleware checks it: `Authorization: Bearer KEY` (the scheme in any case; the token is what follows the first space), by the digests of both in constant time; for every path of /v1, and
@@ -8311,6 +8609,8 @@ pub(crate) mod tests {
         assert!(iid.len() == 36 && iid.as_bytes()[14] == b'4' && "89ab".contains(&iid[19..20]) && iid.split('-').count() == 5, "{iid}");
         assert_eq!(at(&info(), &["instance_id"]).as_str(), Some(iid.as_str()));
         assert_eq!((f64_of(at(&d, &["limits", "context_tokens"])), f64_of(at(&d, &["limits", "concurrency"]))), (4096.0, 1.0));
+        // (the operator's bounds of the requests: the defaults, none but the requests in flight)
+        assert_eq!((f64_of(at(&d, &["limits", "max_in_flight"])), at(&d, &["limits", "max_queued_requests"])), (8192.0, &Value::Null));
         let list = |k: &str| at(&d, &["fields", k]).as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>();
         for f in ["logprobs", "min_tokens", "guided_whitespace_pattern", "use_beam_search"] {
             assert!(list("refused").contains(&f.to_string()), "{f}");
@@ -9098,7 +9398,10 @@ pub(crate) mod tests {
         };
         let info = whole_get(addr, "/v1/glyd/info");
         let fp = at(&info, &["system_fingerprint"]).as_str().unwrap().to_string();
-        assert!(fp.starts_with(&format!("glyd-{}-", env!("CARGO_PKG_VERSION"))) && Some(fp.as_str()) == rt.fingerprint.get().map(String::as_str), "{fp}");
+        assert!(
+            fp.starts_with(&format!("glyd-{}-", env!("CARGO_PKG_VERSION"))) && Some(fp.as_str()) == rt.fingerprint.get().and_then(|f| f.as_deref()),
+            "{fp}"
+        );
         let chat = |extra: &str| format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"hello there\"}}],\"max_tokens\":3,\"temperature\":0{extra}}}");
         let plain = |extra: &str| format!("{{\"prompt\":\"hello there\",\"max_tokens\":3,\"temperature\":0{extra}}}");
         assert_eq!(at(&whole("/v1/chat/completions", &chat("")), &["system_fingerprint"]).as_str(), Some(fp.as_str()));

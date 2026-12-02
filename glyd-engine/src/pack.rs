@@ -1548,6 +1548,7 @@ mod tests {
             "granite",
             "granite-speech",
             "granite-docling",
+            "granite-vision",
             "mellum",
             "lfm3",
             "muse-glimmer",

@@ -62,6 +62,9 @@ pub mod devplan;
 pub(crate) mod kt {
     include!(concat!(env!("OUT_DIR"), "/kernel_types.rs"));
 }
+// (`addfamily`: its records are read by every build's tests, `fixture_descriptions_are_unchanged`; the command and its checks are a development build's)
+#[cfg(any(test, feature = "dev"))]
+pub mod addfamily;
 pub mod device;
 pub mod disk;
 pub mod doctor;
@@ -78,6 +81,7 @@ pub mod fold;
 pub mod formats;
 pub mod gemma4;
 pub mod gguf;
+pub mod gguf_arch;
 pub mod gguf_pre;
 pub mod gguf_tok;
 pub mod glm;

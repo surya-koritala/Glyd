@@ -108,6 +108,11 @@ pub const MODEL_KEYS: &[ModelKey] = &[
         kind: Kind::Switch,
         text: "the service keeps the model once it is loaded: it is not unloaded when idle, nor to make room for another (glyd stop still unloads it)",
     },
+    ModelKey {
+        name: "load_on_startup",
+        kind: Kind::Switch,
+        text: "the service loads the model when it starts, not at the first request that names it (llama.cpp's preset key); with pin it stays",
+    },
 ];
 
 /// One command.
@@ -133,6 +138,36 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("all", "", "everything, not only what is downloaded or loaded"),
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m"),
     Flag::new("max-loaded", "N", "how many models the service holds at once").global("16 where the GPU's memory can be read, else 2"),
+    Flag::new(
+        "models-memory-margin",
+        "N",
+        "the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)",
+    )
+    .global("768"),
+    Flag::new(
+        "stop-timeout",
+        "SECS",
+        "how long an unloaded model's program is given to end on its own (it drains) before it is killed (llama.cpp's router's); 0: killed at once",
+    )
+    .global("0"),
+    Flag::new(
+        "no-models-autoload",
+        "",
+        "a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads",
+    )
+    .global("off: a request loads its model"),
+    Flag::new(
+        "max-queue",
+        "N",
+        "the most requests that wait for their model, to be loaded or for room (Ollama's OLLAMA_MAX_QUEUE): the next is answered 503 at once",
+    )
+    .global("none (Ollama's is 512)"),
+    Flag::new(
+        "busy-timeout",
+        "SECS",
+        "a model busy with one request this long is ended, its requests' answers cut, and loaded again by the next request (LocalAI's watchdog); 0: never",
+    )
+    .global("0 (never)"),
     Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file"),
     Flag::new("chat-template", "FILE", "a chat template file (Jinja) in place of the model's own, or for a model that has none")
         .also(&["chat-template-file"])
@@ -152,6 +187,12 @@ pub const FLAGS: &[Flag] = &[
     .model("none"),
     Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default"),
     Flag::new("reasoning-budget", "N", "the most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound").model("-1 (no bound)"),
+    Flag::new(
+        "reasoning-budget-message",
+        "TEXT",
+        "a text put in before the mark that closes the thinking where a budget ends it (llama.cpp's flag): the model reads it as its own words, as \"Let me answer now.\"",
+    )
+    .model("none"),
     Flag::new(
         "tool-strict",
         "LEVEL",
@@ -185,6 +226,31 @@ pub const FLAGS: &[Flag] = &[
     )
     .model("off"),
     Flag::new(
+        "stream-interval",
+        "N",
+        "the tokens a streamed reply's delta carries where its request names no stream_interval (vLLM's flag): the first token's at once, then one delta for each N",
+    )
+    .model("1"),
+    Flag::new(
+        "enable-force-include-usage",
+        "",
+        "every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag)",
+    )
+    .model("off"),
+    Flag::new(
+        "sse-keep-alive-interval",
+        "SECS",
+        "the seconds of a chat or completions stream's silence after which an SSE comment (: waiting) goes out, while it waits, its prompt is read or between tokens (vLLM's flag); 0: none",
+    )
+    .model("1"),
+    Flag::new(
+        "fingerprint-mode",
+        "MODE",
+        "what a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (--fingerprint-value), none (null)",
+    )
+    .model("full"),
+    Flag::new("fingerprint-value", "TEXT", "the system_fingerprint of every reply, with --fingerprint-mode custom (vLLM's flag)").model("none"),
+    Flag::new(
         "allowed-media-domains",
         "LIST",
         "the hosts an image URL in a request may name, each hop of its redirects too (vLLM's flag); a data: URL is any request's",
@@ -199,6 +265,70 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("limit-mm-per-prompt", "JSON", "the most images a prompt may carry, as vLLM's flag gives it: {\"image\": 4}").model("{\"image\": 16}"),
     Flag::new("image-fetch-timeout", "SECS", "the most seconds an image URL's fetch may take, its redirects with it").model("30"),
     Flag::new("max-image-fetch-size", "N", "the most bytes an image may be, fetched or in a data: URL (TGI's flag)").model("67108864 (64 MiB)"),
+    Flag::new(
+        "max-in-flight",
+        "N",
+        "the most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry-After",
+    )
+    .model("8192"),
+    Flag::new(
+        "max-concurrent-requests",
+        "N",
+        "the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits",
+    )
+    .model("none (TGI's is 128)"),
+    Flag::new(
+        "max-queued-requests",
+        "N",
+        "the most sequences waiting for their turn (SGLang's flag): a request for a reply that finds that many waiting is answered 503, `The request queue is full.`",
+    )
+    .model("none"),
+    Flag::new(
+        "max-queued-tokens",
+        "N",
+        "the most prompt tokens waiting to run before their first tokens (vLLM's flag, a bound of the time to a first token): a request for a reply that finds that many is answered 503",
+    )
+    .also(&["max-num-queued-tokens"])
+    .model("none"),
+    Flag::new(
+        "waiting-timeout",
+        "SECS",
+        "a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none",
+    )
+    .model("0 (none)"),
+    Flag::new(
+        "running-timeout",
+        "SECS",
+        "a sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none",
+    )
+    .model("0 (none)"),
+    Flag::new(
+        "max-num-active-seqs",
+        "N",
+        "the most sequences let in to run at once, below --users, which sizes the step (vLLM's flag): the others wait their turn",
+    )
+    .model("--users"),
+    Flag::new(
+        "long-prefill-token-threshold",
+        "N",
+        "the most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none",
+    )
+    .model("0 (none)"),
+    Flag::new(
+        "prefill-schedule-interval",
+        "N",
+        "prompts run in one round of every N while a sequence decodes, the rounds between decode alone (vLLM's flag): a steadier time between tokens, a later first token",
+    )
+    .model("1 (every round)"),
+    Flag::new(
+        "batch-wait-timeout-ms",
+        "N",
+        "new requests are let in to run once as many wait as there are places, or once the first has waited this many milliseconds (TensorRT-LLM's flag); 0: none",
+    )
+    .model("0 (none)"),
+    Flag::new("max-body-bytes", "N", "the most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413")
+        .also(&["payload-limit"])
+        .model("16777216 (16 MiB)"),
     Flag::new("allowed-origins", "LIST", "the pages whose scripts may call the API (CORS answers for exactly these origins)").global("none"),
     Flag::new("allowed-hosts", "LIST", "names the Host header may be, beside this computer's own").global("none"),
     Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off"),
@@ -267,6 +397,7 @@ pub const CMDS: &[Cmd] = &[
             "reasoning-effort-map",
             "no-think",
             "reasoning-budget",
+            "reasoning-budget-message",
             "tool-strict",
             "temperature",
             "top-p",
@@ -278,11 +409,27 @@ pub const CMDS: &[Cmd] = &[
             "samplers",
             "max-logprobs",
             "return-tokens-as-token-ids",
+            "stream-interval",
+            "enable-force-include-usage",
+            "sse-keep-alive-interval",
+            "fingerprint-mode",
+            "fingerprint-value",
             "allowed-media-domains",
             "media-allow-private-urls",
             "limit-mm-per-prompt",
             "image-fetch-timeout",
             "max-image-fetch-size",
+            "max-in-flight",
+            "max-concurrent-requests",
+            "max-queued-requests",
+            "max-queued-tokens",
+            "waiting-timeout",
+            "running-timeout",
+            "max-body-bytes",
+            "max-num-active-seqs",
+            "long-prefill-token-threshold",
+            "prefill-schedule-interval",
+            "batch-wait-timeout-ms",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
@@ -351,6 +498,11 @@ pub const CMDS: &[Cmd] = &[
             "host",
             "keep-alive",
             "max-loaded",
+            "models-memory-margin",
+            "stop-timeout",
+            "no-models-autoload",
+            "max-queue",
+            "busy-timeout",
             "context",
             "users",
             "load-mode",
@@ -361,6 +513,7 @@ pub const CMDS: &[Cmd] = &[
             "reasoning-effort-map",
             "no-think",
             "reasoning-budget",
+            "reasoning-budget-message",
             "tool-strict",
             "temperature",
             "top-p",
@@ -372,11 +525,27 @@ pub const CMDS: &[Cmd] = &[
             "samplers",
             "max-logprobs",
             "return-tokens-as-token-ids",
+            "stream-interval",
+            "enable-force-include-usage",
+            "sse-keep-alive-interval",
+            "fingerprint-mode",
+            "fingerprint-value",
             "allowed-media-domains",
             "media-allow-private-urls",
             "limit-mm-per-prompt",
             "image-fetch-timeout",
             "max-image-fetch-size",
+            "max-in-flight",
+            "max-concurrent-requests",
+            "max-queued-requests",
+            "max-queued-tokens",
+            "waiting-timeout",
+            "running-timeout",
+            "max-body-bytes",
+            "max-num-active-seqs",
+            "long-prefill-token-threshold",
+            "prefill-schedule-interval",
+            "batch-wait-timeout-ms",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
@@ -954,9 +1123,12 @@ mod tests {
         assert!(help("nothing").is_none());
         // (a long flag still has a space before what it means, and the variable every flag of serve has is in the same table)
         let s = help("serve").unwrap();
+        let w = cmd("serve").unwrap().flags.iter().filter_map(|n| flag(n)).map(|f| flag_usage(f).len() + 2).max().unwrap();
+        let col = |usage: &str, text: &str| format!("    {usage:<w$}{text}");
         assert!(
-            s.contains("--return-tokens-as-token-ids  every log-probability")
-                && s.contains("--chat-template-kwargs JSON   default arguments")
+            s.contains(&col("--return-tokens-as-token-ids", "every log-probability"))
+                && s.contains(&col("--long-prefill-token-threshold N", "the most tokens"))
+                && s.contains(&col("--chat-template-kwargs JSON", "default arguments"))
                 && s.contains("--reasoning-budget N")
                 && s.contains("    --context N  "),
             "{s}"

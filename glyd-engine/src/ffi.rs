@@ -24,6 +24,8 @@ pub enum Kind {
     NoDriver,
     /// The request's own doing: a prompt longer than the context, or than the cache holds with nothing else running. The server answers it 400; every other kind is the server's (500).
     Request,
+    /// A bound the operator set ended the request (it waited or ran longer than the server lets one: `ops::Admission`): answered 503, as a server that is busy.
+    Busy,
     /// A call of the driver or of the GPU library failed with `status`. `sticky`: the GPU's context is not to be used after it (every later call fails the same way), so the model that ran
     /// on it stops, and the service starts it again.
     Device { status: i32, sticky: bool },

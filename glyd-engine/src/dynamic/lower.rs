@@ -5552,18 +5552,21 @@ mod tests {
         }
     }
 
-    /// The dense Granite layout's small models (the logits checks' random ones: Granite's, and Granite Speech's and Granite Docling's text models under their
-    /// releases' names, their configs the releases' with a small encoder's keys): the description reads every tensor of the checkpoint at the shape the
-    /// manifest gives it, and the dense lowering names exactly what it reads: four layers of an attention over the whole context of 2 key heads of 128 and a
-    /// gated SiLU MLP 1,024 wide, the embedding times 12, each part's output added by the gated residual (1 and the residual multiplier), the logits over
-    /// `logits_scaling`; one rotary table over the whole head, Granite Speech's the yarn rotary's (its frequencies and factor scaled); the head its own but
-    /// Docling's.
+    /// The dense Granite layout's small models (the logits checks' random ones: Granite's, and Granite Speech's, Granite Docling's and Granite Vision's text
+    /// models under their releases' names, their configs the releases' with a small encoder's keys): the description reads every tensor of the checkpoint at
+    /// the shape the manifest gives it, and the dense lowering names exactly what it reads: four layers of an attention over the whole context of 2 key heads
+    /// of 128 and a gated SiLU MLP 1,024 wide, the embedding times 12, each part's output added by the gated residual (1 and the residual multiplier), the
+    /// logits over `logits_scaling`; one rotary table over the whole head, Granite Speech's the yarn rotary's (its frequencies and factor scaled); the head its
+    /// own but Docling's and Vision's.
     #[cfg(feature = "dev")]
     #[test]
     fn the_random_granites_lower_with_their_multipliers() {
-        for (case, logits, theta, yarn, tied) in
-            [("granite", 1.0f32 / 16.0, 1e7, false, false), ("granite-speech", 1.0 / 8.0, 1e4, true, false), ("granite-docling", 1.0 / 4.0, 1e7, false, true)]
-        {
+        for (case, logits, theta, yarn, tied) in [
+            ("granite", 1.0f32 / 16.0, 1e7, false, false),
+            ("granite-speech", 1.0 / 8.0, 1e4, true, false),
+            ("granite-docling", 1.0 / 4.0, 1e7, false, true),
+            ("granite-vision", 1.0 / 10.0, 1e7, false, true),
+        ] {
             let dir = std::env::temp_dir().join(format!("glyd-lower-{case}-{}", std::process::id()));
             crate::logits::random_model(case, &dir).unwrap();
             let (kinds, _) = crate::runtime::describe::describe_dir(&dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));

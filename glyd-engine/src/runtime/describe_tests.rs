@@ -1363,73 +1363,18 @@ fn every_fixture_config_describes() {
     }
 }
 
-/// Every model config the fixtures hold, by a name: tests/fixtures' (each entry of qwen35_configs.json apart), the headers' and the tiny models' of
-/// tests/runtime.
-fn fixture_configs() -> Vec<(String, serde_json::Value)> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let files = |dir: &str| -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(root.join(dir)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        v.sort();
-        v
-    };
-    let mut out = Vec::new();
-    for f in files("fixtures").into_iter().filter(|f| f.ends_with(".json") && f.contains("config") && !f.contains("generation_config")) {
-        let v = fixture(&f);
-        if f == "qwen35_configs.json" {
-            out.extend(v.as_object().unwrap().iter().map(|(repo, c)| (format!("{f}:{repo}"), c.clone())));
-        } else {
-            out.push((f, v));
-        }
-    }
-    for f in files("fixtures/headers") {
-        let h = fixture(&format!("headers/{f}"));
-        out.push((format!("headers/{f}"), serde_json::from_str(h["config"].as_str().unwrap()).unwrap()));
-    }
-    for f in files("runtime").into_iter().filter(|f| f.ends_with("_model.json")) {
-        out.push((format!("runtime/{f}"), Fixture::load(f.trim_end_matches(".json")).j["config"].clone()));
-    }
-    out
-}
-
-/// A description as two digests: its layer kinds (with the draft layers it counts), and its weight map (the tensors, their roles, scales and shapes).
-fn digests(d: &super::describe::Described) -> (String, String) {
-    use sha2::{Digest, Sha256};
-    let h = |s: String| Sha256::digest(s.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect::<String>();
-    // (looped depth is said where a description has it: the others' digests are of the text they were)
-    let looped = d.looped.map_or(String::new(), |l| format!(" {l:?}"));
-    (h(format!("{:?} {}{looped}", d.desc, d.mtp_layers)), h(format!("{:?}", (&d.embed, &d.final_norm, &d.head, &d.blocks, &d.extra, &d.scales, &d.shapes))))
-}
-
 /// Each fixture config's description, from its config.json alone, is the one recorded in tests/fixtures/descriptions.json (its blocks, its tensors and the
 /// digests of its kinds and weight map), and a config that is refused is refused with the words recorded: a change to the builder that changes any
 /// fixture's description fails here, by name. GLYD_BLESS_DESCRIPTIONS=1 writes the record anew (for a change meant to alter one).
 #[test]
 fn fixture_descriptions_are_unchanged() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/descriptions.json");
-    let mut now = serde_json::Map::new();
-    for (name, cfg) in fixture_configs() {
-        let mut entry = match describe(&cfg) {
-            Ok(d) => {
-                let (kinds, weights) = digests(&d);
-                serde_json::json!({ "blocks": d.desc.blocks.len(), "tensors": d.names().len(), "kinds": kinds, "weights": weights })
-            }
-            Err(e) => serde_json::json!({ "refused": e.msg }),
-        };
-        // (and what the planner and the refusals read of the same file: the shape fit prices, the family run takes it as)
-        let text = cfg.to_string();
-        entry["plan"] = match crate::plan::Shape::from_config(&text) {
-            Ok(s) => {
-                use sha2::{Digest, Sha256};
-                Sha256::digest(format!("{s:?}").as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect::<String>().into()
-            }
-            Err(e) => format!("refused: {e}").into(),
-        };
-        entry["family"] = match crate::support::family(&text, "m") {
-            Ok(f) => format!("{f:?}").into(),
-            Err(r) => format!("refused: {}", r.what).into(),
-        };
-        now.insert(name, entry);
-    }
+    // (each config's record: its description's digests, and what the planner and the refusals read of the same file, `addfamily::record_of`)
+    let now: serde_json::Map<String, serde_json::Value> = crate::addfamily::fixture_configs(&crate::addfamily::tree())
+        .unwrap()
+        .into_iter()
+        .map(|(name, cfg)| (name, crate::addfamily::record_of(&cfg)))
+        .collect();
     if std::env::var_os("GLYD_BLESS_DESCRIPTIONS").is_some() {
         std::fs::write(&path, serde_json::to_string_pretty(&now).unwrap() + "\n").unwrap();
         return;
@@ -2641,6 +2586,61 @@ fn granite_docling_describes_its_text_model_and_leaves_its_tower_and_drafts() {
         let seen = |p: &str| left.iter().any(|n| n.starts_with(p));
         assert_eq!(parts.map(seen), [true, router, true, !router], "{name}");
         assert_eq!(left.iter().filter(|n| n.ends_with(".eh_proj.weight")).count(), 3, "{name}: its three draft layers");
+    }
+}
+
+/// Granite Vision's text model: granite-vision-5.0-4b (its recorded header) describes as 40 layers of the dense Granite layout under the release's names
+/// (`model.language_model.`), the head the embedding: 40 query heads over 8 of 64, the embedding x 12, each part x 0.22, the scores x 1/64, the logits /
+/// 10, the rotary over the whole head at base 1e7. Every tensor read is the checkpoint's at its shape; the rest are the SigLIP tower's, the image-newline
+/// vector and the deepstack and spatial projectors' (`layerwise_projectors`, `spatial_projectors`), left by name.
+#[test]
+fn granite_vision_describes_its_text_model_and_leaves_its_tower_and_projectors() {
+    use super::kinds::{Body, Mixer, Residual, RopeScaling};
+    let h = fixture("headers/granite-vision-5.0-4b.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.head.is_none(), d.desc.embed.scale, d.desc.head.scale), (80, true, true, 12.0, 0.1));
+    assert_eq!((d.embed.as_str(), d.convention, d.desc.final_norm.eps), ("model.language_model.embed_tokens.weight", "Granite Vision", 1e-5));
+    assert!(d.desc.blocks.iter().all(|b| b.residual == Residual::AddScaled(0.22) && b.norm_out.is_none()));
+    let Body::Mixer(Mixer::Attention(a)) = &d.desc.blocks[0].body else { panic!() };
+    let r = a.rope.as_ref().unwrap();
+    assert_eq!((a.heads, a.kv_heads, a.head_dim, a.scale, a.window, a.sinks, a.bias), (40, 8, 64, 0.015625, None, false, false));
+    assert_eq!((r.theta, r.dim, &r.scaling), (1e7, 64, &RopeScaling::None));
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let (have, read) = (header_names(&h), d.names());
+    for r in table.rows.iter().filter(|r| read.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(read.len(), 1 + 40 * 9 + 1);
+    let left: Vec<&String> = have.iter().filter(|n| !read.contains(*n)).collect();
+    let parts = ["model.vision_tower.", "model.image_newline", "model.layerwise_projectors.", "model.spatial_projectors."];
+    assert!(left.iter().all(|n| parts.iter().any(|p| n.starts_with(p))), "{left:?}");
+    assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [448, 1, 136, 136]);
+}
+
+/// Granite Vision's text model's defaults are its class's, Granite4VisionTextConfig's, which are GraniteConfig's: a config that says nothing of its text
+/// model is 32 layers 4,096 wide over a vocabulary of 32,000, its norms' eps 1e-6, its head its own (`lm_head`), every multiplier 1. A text model of
+/// another type, and a key of the wrapper's that neither the image's path nor the text model has, are refused by name.
+#[test]
+fn granite_vision_defaults_are_its_text_config_classs() {
+    use super::kinds::Residual;
+    let vision = |text: serde_json::Value, more: serde_json::Value| {
+        let mut c = serde_json::json!({"model_type": "granite4_vision", "text_config": text, "vision_config": {}, "qformer_config": {}});
+        c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        describe(&c).map_err(|e| e.msg)
+    };
+    let d = vision(serde_json::json!({"model_type": "granite4_vision_text"}), serde_json::json!({})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.final_norm.eps, d.desc.head.tied), (64, 4096, 32_000, 1e-6, false));
+    assert_eq!((d.desc.embed.scale, &d.desc.blocks[0].residual, d.desc.head.scale, d.head.as_deref()), (1.0, &Residual::Add, 1.0, Some("lm_head.weight")));
+    assert_eq!(d.shapes["model.language_model.layers.0.mlp.up_proj.weight"], vec![11_008, 4096]);
+    for (e, word) in [
+        (vision(serde_json::json!({"model_type": "granite"}), serde_json::json!({})).map(|_| ()), "a granite4_vision_text model"),
+        (vision(serde_json::json!({"model_type": "granite4_vision_text"}), serde_json::json!({"zz_image_mode": 1})).map(|_| ()), "config key zz_image_mode"),
+        (vision(serde_json::json!({"model_type": "granite4_vision_text", "mlp_bias": true}), serde_json::json!({})).map(|_| ()), "mlp_bias"),
+    ] {
+        assert!(e.as_ref().is_err_and(|e| e.contains(word)), "{word}: {e:?}");
     }
 }
 

@@ -607,6 +607,14 @@
     "plan": "3ebe14c8b1277faf",
     "family": "Layers"
   },
+  "headers/granite-vision-5.0-4b.json": {
+    "blocks": 80,
+    "tensors": 362,
+    "kinds": "89bfa6dd7c252086",
+    "weights": "09fc82eb7b9b8917",
+    "plan": "cf74b2c0c7386098",
+    "family": "Layers"
+  },
   "runtime/dsv4_model.json": {
     "blocks": 6,
     "tensors": 155,
