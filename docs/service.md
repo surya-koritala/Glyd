@@ -23,9 +23,17 @@ kept KV cache) and leaves the GPU by its program ending, which frees all of its 
 | `--port N` | The port. Fixed (11434, where Ollama's clients also look). A port in use is an error that names the program that has it, never a move to another port. `glyd ps`, `stop` and `run` read `--port N` or `GLYD_SERVICE_PORT=N`. |
 | `--keep-alive T` | How long a model stays loaded after its last request: `90s`, `5m` (the default), `2h`, `0` (unload at once), `never`. A model's section of the config file, and a request's `keep_alive`, go over it for that model (below). |
 | `--max-loaded N` | The most models held at once. Where the GPU's memory can be read (nvidia-smi) models are held by memory: a load first unloads the least recently used idle models until the model's footprint (measured when it first loaded) fits beside what is free, and this is only a ceiling (16). Where it cannot (a Mac, AMD), it is the count (2). A request for a model when every loaded one is busy waits up to 30 s, then is answered 503; a load that fails for want of memory is tried again once with the idle models unloaded. |
+| `--models-memory-margin N` | The MiB of the GPU's memory a load leaves free beside its model (768 where not set; llama.cpp's router's flag): idle models are unloaded, the least recently used first, until a model's footprint fits with it. |
+| `--stop-timeout SECS` | How long a model's program is given to end on its own when it is unloaded (it drains its requests on SIGTERM) before it is killed (llama.cpp's router's `stop-timeout`); 0, the default, kills it at once, as before. On Windows it is killed at once. |
+| `--no-models-autoload` | A request does not load its model (llama.cpp's router's flag): one for a model that is not loaded, nor being loaded, is refused 400 `model is not loaded`, unless its query says `?autoload=true` (or `1`); `?autoload=false` keeps a request from loading its model where the service loads on request. `POST /v1/glyd/load` (`glyd run`, a pin) loads as before. |
+| `--max-queue N` | The most requests that wait for their model, to be loaded or for room (Ollama's `OLLAMA_MAX_QUEUE`): the next one that would wait is answered 503 at once, `server busy, please try again.  maximum pending requests exceeded`, in Ollama's words. A request for a model that is loaded does not wait and is served. None where not set (Ollama's is 512). |
+| `--busy-timeout SECS` | A model whose oldest request in flight has run this long is ended (LocalAI's watchdog's busy timeout): its requests' answers are cut, its memory is free, and the next request loads it again (the `unloaded` event says `reason: busy`). Checked every half second; 0, the default, never. |
 | `--context N`, `--users N`, `--temperature X` and the other sampling defaults | Passed to each model's `glyd serve`. |
+| `--max-num-active-seqs N`, `--long-prefill-token-threshold N`, `--prefill-schedule-interval N`, `--batch-wait-timeout-ms N` | The scheduler's settings, passed to each model's `glyd serve` ([its page](serve-api.md), The scheduler). |
+| `--stream-interval N`, `--enable-force-include-usage`, `--sse-keep-alive-interval SECS`, `--fingerprint-mode MODE`, `--fingerprint-value TEXT` | vLLM's streaming and fingerprint flags, passed to each model's `glyd serve` ([its page](serve-api.md) says what each does). |
+| `--max-in-flight N`, `--max-concurrent-requests N`, `--max-queued-requests N`, `--max-queued-tokens N`, `--waiting-timeout SECS`, `--running-timeout SECS`, `--max-body-bytes N` | The bounds of a model's requests, passed to each model's `glyd serve` (a model's section of the config file may set its own): a request past one is answered by the model's server, 413, 429 or 503 in the words [its page](serve-api.md) gives (Limits), and the service passes that answer on. None is set by default but the 8,192 requests in flight and the body's 16 MiB. The service reads a body of up to 128 MiB itself before it passes it on. |
 | `--config FILE` | The config file, in place of the default one (below); `none` reads no file. |
-| `--chat-template FILE`, `--chat-template-kwargs JSON`, `--no-think`, `--reasoning-effort-map JSON`, `--reasoning-budget N` | The chat template's file and defaults and the default budget of a reply's thinking, passed to each model's `glyd serve` ([its page](serve-api.md) says what each does). A template file that does not parse stops the service's start, with its line. `GET /v1/glyd/info?model=NAME` says what a model is served with. |
+| `--chat-template FILE`, `--chat-template-kwargs JSON`, `--no-think`, `--reasoning-effort-map JSON`, `--reasoning-budget N`, `--reasoning-budget-message TEXT` | The chat template's file and defaults and the default budget of a reply's thinking, passed to each model's `glyd serve` ([its page](serve-api.md) says what each does). A template file that does not parse stops the service's start, with its line. `GET /v1/glyd/info?model=NAME` says what a model is served with. |
 | `--host H` | An address of your choice. One that is not this computer's own needs `GLYD_API_KEY` or `--insecure-no-auth` (else the service does not start), and gives the warning `glyd serve` gives. `--allowed-origins` and `--allowed-hosts` as for `glyd serve`. |
 | `--allow-pull` | A request that carries the account's secret may pull a model from the Hub (below). Off by default. |
 | `--allow-remote-manage` | A request that pulls, deletes, loads or unloads a model, pins one or stops the service may come from another computer (it still carries the secret). Off by default. |
@@ -46,6 +54,7 @@ level = "wren"            # a request for gemma4:12b is served at wren
 context = 16384
 keep_alive = "1h"         # this model's own, over the service's
 pin = true                # kept once loaded: not unloaded when idle, nor to make room (glyd stop still unloads it)
+load_on_startup = true    # loaded when the service starts, not at the first request (llama.cpp's preset key)
 chat_template_kwargs = { enable_thinking = false }
 ```
 
@@ -77,6 +86,10 @@ A pinned model is kept once it is loaded: it is never unloaded when idle, nor to
 instead), nor by a request's `keep_alive: 0`. `glyd stop` still unloads it. Pins come from the config file (`pin = true` in a model's section) and, while the
 service runs, from `glyd service pin MODEL` and `glyd service unpin MODEL`, which carry this account's secret as `glyd stop` does (`POST /v1/glyd/pin` with
 `{"model": NAME, "pin": true}`; a pin set so lasts until the service stops). An unpinned model goes by its keep-alive again.
+
+A model whose section says `load_on_startup = true` (llama.cpp's preset key) is loaded when the service starts, one after another in the file's order,
+before any request names it (`loading` and `ready` events as for any load; a load that fails is said on the service's standard error). It is then a model
+like the others: unloaded when idle by its keep-alive unless it is pinned too.
 
 `glyd ps` shows when each model unloads, `pinned`, or `never`; `/v1/glyd/service` has for each model `keep_alive_secs` (null: no end), `unload_in_secs`,
 `expires_at` and `pinned`.

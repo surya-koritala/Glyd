@@ -21,6 +21,8 @@ pub struct Section {
     pub level: Option<String>,
     /// The service keeps the model loaded.
     pub pin: Option<bool>,
+    /// The service loads the model when it starts (llama.cpp's preset key `load-on-startup`).
+    pub load_on_startup: Option<bool>,
 }
 
 /// The file, read: where it was, `[global]`'s flags and the models' sections in the order they are written.
@@ -128,6 +130,8 @@ impl File {
                     (true, "level", _) => return Err(wrong(&format!("one of the levels: {}", crate::levels::names_now().join(", ")))),
                     (true, "pin", toml::Value::Boolean(b)) => out.pin = Some(*b),
                     (true, "pin", _) => return Err(wrong("true or false")),
+                    (true, "load_on_startup", toml::Value::Boolean(b)) => out.load_on_startup = Some(*b),
+                    (true, "load_on_startup", _) => return Err(wrong("true or false")),
                     _ => {
                         // (said in the words that help: the same key with a hyphen, or a key that is the server's own and not a model's)
                         let hint = if cmdtable::file_flags(false).any(|x| x.name == *k && x.key() != *k) {
@@ -230,6 +234,11 @@ impl File {
     /// Whether the service keeps `model` once it is loaded (`pin` in its section).
     pub fn pinned(&self, model: &str, ident: Ident) -> bool {
         self.sections_for(model, ident).iter().rev().find_map(|s| s.pin).unwrap_or(false)
+    }
+
+    /// The models the service loads when it starts (`load_on_startup` in their sections), by their sections' names, in the file's order.
+    pub fn on_startup(&self) -> Vec<String> {
+        self.models.iter().filter(|s| s.load_on_startup == Some(true)).map(|s| s.name.clone()).collect()
     }
 }
 

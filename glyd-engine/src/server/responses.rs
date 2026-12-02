@@ -238,13 +238,13 @@ struct Ctx {
     id: String,
     created: u64,
     model: String,
-    /// The server's `system_fingerprint` (`super::fingerprint`), which every response object carries.
+    /// The server's `system_fingerprint` as JSON (`super::fingerprint_json`: null where the operator said none), which every response object carries.
     fingerprint: String,
     echo: Vec<(&'static str, Value)>,
 }
 
 impl Ctx {
-    fn new(v: &Value, model: &str, fingerprint: &str, id: u64) -> Ctx {
+    fn new(v: &Value, model: &str, fingerprint: String, id: u64) -> Ctx {
         let get = |k: &str, or: Value| v.get(k).filter(|x| **x != Value::Null).cloned().unwrap_or(or);
         let echo = vec![
             ("background", Value::Bool(false)),
@@ -288,7 +288,7 @@ impl Ctx {
             ("truncation", Value::from(if v.get("truncation").and_then(Value::as_str) == Some("auto") { "auto" } else { "disabled" })),
             ("user", get("user", Value::Null)),
         ];
-        Ctx { id: format!("resp_{:016x}{id:08x}", fresh_seed()), created: now(), model: model.to_string(), fingerprint: fingerprint.to_string(), echo }
+        Ctx { id: format!("resp_{:016x}{id:08x}", fresh_seed()), created: now(), model: model.to_string(), fingerprint, echo }
     }
 
     /// The response object: its `status` (`in_progress`, `completed`, `incomplete`), its output items (JSON each), and its usage once it is known.
@@ -301,7 +301,7 @@ impl Ctx {
             format!("\"completed_at\":{}", if status == "in_progress" { "null".to_string() } else { now().to_string() }),
             format!("\"status\":\"{status}\""),
             format!("\"model\":{}", jstr(&self.model)),
-            format!("\"system_fingerprint\":{}", jstr(&self.fingerprint)),
+            format!("\"system_fingerprint\":{}", self.fingerprint),
             format!("\"output\":[{}]", output.join(",")),
             format!("\"incomplete_details\":{}", reason.map_or("null".to_string(), |r| format!("{{\"reason\":\"{r}\"}}"))),
         ];
@@ -558,7 +558,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Err(m) => return fail(s, cors, 400, &m),
     };
     // (the response's id names the request for its status and its cancel, as a completion's does: `/v1/glyd/requests/ID`)
-    let mut ctx = Ctx::new(&v, &sh.name, super::fingerprint(sh), id);
+    let mut ctx = Ctx::new(&v, &sh.name, super::fingerprint_json(sh), id);
     let Some(tracked) = super::Tracked::begin(&sh.rt, &ctx.id) else { return fail(s, cors, 400, &format!("a request with the id {} is running", ctx.id)) };
     let Started { h, cfg, prompt_tokens, api, truncated, .. } = match start_chat(sh, tx, &o, false) {
         Ok(st) => st,
@@ -648,9 +648,9 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         ctx.response(status, reason, &output, Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought())), None);
                     return respond_with(s, 200, "application/json", cors, body.as_bytes());
                 }
-                Ok(Out::Failed(e, server)) => {
+                Ok(Out::Failed(e, status)) => {
                     tracked.failed(&e);
-                    return fail(s, cors, if server { 500 } else { 400 }, &e);
+                    return fail(s, cors, status, &e);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     tracked.failed("the engine stopped");

@@ -258,7 +258,7 @@ pub(super) fn drive_shifting(
             ran.fetch_add(n.saturating_sub(held), Ordering::Relaxed);
         }
         let ended = matches!(ev, Ok(Ev::End(_)) | Err(_));
-        let step: std::result::Result<Option<Finish>, (String, bool)> = match ev {
+        let step: std::result::Result<Option<Finish>, (String, u16)> = match ev {
             Ok(Ev::Lp(lp)) => {
                 c.lp(lp);
                 Ok(None)
@@ -281,7 +281,7 @@ pub(super) fn drive_shifting(
                             Ok(None)
                         }
                     }
-                    Err(e) => Err((e.to_string(), false)),
+                    Err(e) => Err((e.to_string(), 400)),
                 }
             }
             // (a reply that ends by its length before the length it asked for ended for the context's room)
@@ -311,13 +311,13 @@ pub(super) fn drive_shifting(
                             (h, all) = (nh, next);
                             continue;
                         }
-                        Err(e) => Err((e.to_string(), true)),
+                        Err(e) => Err((e.to_string(), 500)),
                     }
                 }
             }
             Ok(Ev::End(Ok(f))) => Ok(Some(f)),
-            Ok(Ev::End(Err(e))) => Err((e.msg, e.kind != crate::ffi::Kind::Request)),
-            Err(_) => Err(("the engine stopped".to_string(), true)),
+            Ok(Ev::End(Err(e))) => Err((e.msg.clone(), super::failure_status(&e))),
+            Err(_) => Err(("the engine stopped".to_string(), 500)),
         };
         match step {
             Ok(None) => continue,
@@ -330,11 +330,11 @@ pub(super) fn drive_shifting(
                         }
                         out.send(Out::Done { i: 0, last, done, thinking: pace.whole.then(|| c.reasoning.clone()) })
                     }
-                    Err(e) => out.send(Out::Failed(e.to_string(), false)),
+                    Err(e) => out.send(Out::Failed(e.to_string(), 400)),
                 };
             }
-            Err((e, server)) => {
-                let _ = out.send(Out::Failed(e, server));
+            Err((e, status)) => {
+                let _ = out.send(Out::Failed(e, status));
             }
         }
         if !ended {

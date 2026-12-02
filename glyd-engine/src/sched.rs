@@ -140,6 +140,8 @@ pub struct Thinking {
     pub inside: bool,
     pub budget: Option<usize>,
     pub count: Arc<AtomicU32>,
+    /// Tokens put in before the closing mark where the budget ends the thinking (llama.cpp's `--reasoning-budget-message`): none, the mark alone.
+    pub message: Vec<u32>,
 }
 
 /// Where a sequence is in its thinking (`Thinking`), token by token.
@@ -164,12 +166,17 @@ impl Think {
         t
     }
 
-    /// The budget is spent: the closing mark is put next (what the reply has already written of it, at its very end, is not written again).
+    /// The budget is spent: the closing mark is put next (what the reply has already written of it, at its very end, is not written again), the operator's
+    /// message before it where there is one (then the mark is put whole, as llama.cpp puts it).
     fn arm(&mut self) {
         if self.inside && !self.over && !self.forcing && self.spec.budget.is_some_and(|b| self.thought >= b) {
             let close = &self.spec.close;
-            let written = (1..close.len()).rev().find(|&k| self.tail.ends_with(&close[..k])).unwrap_or(0);
-            self.closing = close[written..].iter().copied().collect();
+            self.closing = if self.spec.message.is_empty() {
+                let written = (1..close.len()).rev().find(|&k| self.tail.ends_with(&close[..k])).unwrap_or(0);
+                close[written..].iter().copied().collect()
+            } else {
+                self.spec.message.iter().chain(close).copied().collect()
+            };
             self.forcing = true;
         }
     }
@@ -807,6 +814,8 @@ struct Seq {
     /// When it was sent to the scheduler and when its last token was written (the metrics' first-token and between-token times).
     began: std::time::Instant,
     last_token: Option<std::time::Instant>,
+    /// When it was first let in to run (None: it has not run yet): the operator's running bound is from here, the waiting bound from `began` until then.
+    ran: Option<std::time::Instant>,
     /// The sequence's clock for its trace (queue, prompt pass, decode).
     trace: crate::otel::Clock,
     /// The prompt's tokens still to be read a step at a time where the request asks for the prompt's log-probabilities (`Params::prompt_logprobs`, #576): its
@@ -1047,6 +1056,18 @@ pub(crate) fn overlap_forced() -> bool {
     *ON.get_or_init(|| std::env::var_os("GLYD_ENGINE_OVERLAP").is_some_and(|v| v == "1"))
 }
 
+/// The operator's settings of the scheduler (`Sched::knobs`), each off where it is not set: vLLM's `--max-num-active-seqs` (the sequences let in to run, below
+/// `users`, which sizes the step), `--long-prefill-token-threshold` (the most tokens of one prompt in a pass where another sequence is there to wait on it) and
+/// `--prefill-schedule-interval` (prompts run in one round of every so many while a sequence decodes), and TensorRT-LLM's `--batch-wait-timeout-ms` (new sequences
+/// are let in once as many wait as there are places, or once the first has waited so long).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Knobs {
+    pub max_active: Option<usize>,
+    pub long_prefill: Option<usize>,
+    pub prefill_interval: Option<u64>,
+    pub batch_wait: Option<std::time::Duration>,
+}
+
 /// The most tokens a prompt pass has for the round's decode step to wait on the prompts that are coming in, and the most rounds in a row it does.
 const SHORT_PASS: usize = 256;
 const MAX_SKIPS: u32 = 4;
@@ -1100,6 +1121,9 @@ pub struct Sched<B: ModelStep> {
     relanded: bool,
     /// The host tier of KV pages (`host_tier`; None: off).
     host: Option<HostTier>,
+    /// The operator's settings (`knobs`), and the rounds that ran a step (`Knobs::prefill_interval` counts them).
+    knobs: Knobs,
+    rounds: u64,
 }
 
 /// The scheduler's host tier of KV pages: the store, the bytes a block takes there, and the bytes copied back and their seconds (the rate a copy back is priced at).
@@ -1175,6 +1199,27 @@ impl<B: ModelStep> Sched<B> {
             overlap,
             relanded: false,
             host: None,
+            knobs: Knobs::default(),
+            rounds: 0,
+        }
+    }
+
+    /// The scheduler with the operator's settings (`Knobs`).
+    pub fn knobs(mut self, k: Knobs) -> Sched<B> {
+        self.knobs = k;
+        self
+    }
+
+    /// Whether this round's prompts wait (`Knobs::prefill_interval`, vLLM's: a round of every N runs them while a sequence decodes, the others decode alone).
+    fn prompts_wait(&self) -> bool {
+        self.knobs.prefill_interval.is_some_and(|n| n > 1 && self.rounds % n != 0) && self.active.iter().any(|s| !s.prefilling)
+    }
+
+    /// The most tokens of one prompt in a pass (`Knobs::long_prefill`, vLLM's): its bound where another sequence is there to wait on it, else none.
+    fn prompt_cap(&self) -> usize {
+        match self.knobs.long_prefill {
+            Some(t) if self.active.len() + self.waiting.len() + self.loading.len() > 1 => t,
+            _ => usize::MAX,
         }
     }
 
@@ -1520,6 +1565,7 @@ impl<B: ModelStep> Sched<B> {
             swapped: None,
             began: std::time::Instant::now(),
             last_token: None,
+            ran: None,
             trace: crate::otel::Clock::new(prompt_len).under(caller),
         });
         self.gauges();
@@ -1579,6 +1625,7 @@ impl<B: ModelStep> Sched<B> {
 
     /// One round: the sequences that are asked to end end, waiting ones are taken in while there is room, one prompt chunk, one decode step. On an error nothing is sure of the pages: the caller ends every sequence (`fail`).
     pub fn tick(&mut self) -> Result<()> {
+        self.rounds += 1;
         let t = std::time::Instant::now();
         let ta = std::time::Instant::now();
         // (the step's GPU current on this thread, whatever looked at another GPU since the last round)
@@ -1586,7 +1633,11 @@ impl<B: ModelStep> Sched<B> {
         self.reap()?;
         self.join_loaded(false)?;
         let came = self.stats.prompt;
-        self.admit()?;
+        let gathering = self.admit()?;
+        if gathering && self.active.is_empty() && self.loading.is_empty() {
+            // (nothing runs while a batch gathers: the round waits a moment, not a spin)
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         if self.active.is_empty() && !self.loading.is_empty() {
             // (nothing else to step: the first copy back is waited for)
             self.join_loaded(true)?;
@@ -1674,6 +1725,7 @@ impl<B: ModelStep> Sched<B> {
     }
 
     fn reap(&mut self) -> Result<()> {
+        self.time_out()?;
         let mut i = 0;
         while i < self.active.len() {
             if self.active[i].abort.load(Relaxed) {
@@ -1703,6 +1755,69 @@ impl<B: ModelStep> Sched<B> {
                 self.rt.figures.finished("stopped", s.began, &s.trace, s.generated);
                 self.pending.push((s.out.clone(), Ev::End(Ok(Finish::Stopped))));
             }
+        }
+        Ok(())
+    }
+
+    /// The sequences past the operator's bounds ended (`ops::Admission`, SGLang's waiting and running timeouts): one that has waited `waiting_timeout` since it
+    /// came and has not run, and one that has run `running_timeout` since it was first let in (running, being copied back, or sent back to wait), each with an
+    /// error of the kind answered 503 in SGLang's words, counted by its bound (`glyd_requests_refused_total`).
+    fn time_out(&mut self) -> Result<()> {
+        let (wait, run) = {
+            let a = self.rt.admission();
+            (a.waiting_timeout, a.running_timeout)
+        };
+        if wait.is_none() && run.is_none() {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        let over = |s: &Seq| -> Option<(&'static str, &'static str)> {
+            match s.ran {
+                Some(t) => run.filter(|&r| now.duration_since(t) >= r).map(|_| ("running_timeout", crate::ops::RUNNING_TIMEOUT)),
+                None => wait.filter(|&w| now.duration_since(s.began) >= w).map(|_| ("waiting_timeout", crate::ops::WAITING_TIMEOUT)),
+            }
+        };
+        let mut ended = Vec::new();
+        let mut i = 0;
+        while i < self.active.len() {
+            match over(&self.active[i]) {
+                Some(why) => {
+                    let mut s = self.unrun(i);
+                    self.give_back(&mut s)?;
+                    ended.push((s, why));
+                }
+                None => i += 1,
+            }
+        }
+        let mut i = 0;
+        while i < self.loading.len() {
+            match over(&self.loading[i]) {
+                Some(why) => {
+                    let mut s = self.loading.remove(i);
+                    self.give_back(&mut s)?;
+                    ended.push((s, why));
+                }
+                None => i += 1,
+            }
+        }
+        let mut i = 0;
+        while i < self.waiting.len() {
+            match over(&self.waiting[i]) {
+                Some(why) => {
+                    let s = self.waiting.remove(i).expect("a waiting sequence");
+                    // (one swapped to the host lets its copy go)
+                    if let Some(t) = s.swapped {
+                        self.be.swap_drop(t);
+                    }
+                    ended.push((s, why));
+                }
+                None => i += 1,
+            }
+        }
+        for (s, (reason, words)) in ended {
+            self.rt.figures.refused_for(503, reason);
+            self.rt.figures.finished("error", s.began, &s.trace, s.generated);
+            self.pending.push((s.out.clone(), Ev::End(Err(Error::of(Kind::Busy, words)))));
         }
         Ok(())
     }
@@ -1747,8 +1862,16 @@ impl<B: ModelStep> Sched<B> {
     }
 
     /// Waiting sequences taken in, the oldest first (those that are not held back), while there are places and pages for the whole prompt and a page for each running sequence to grow into.
-    fn admit(&mut self) -> Result<()> {
-        while self.active.len() + self.loading.len() < self.users {
+    /// The places are `users`, or the operator's fewer (`Knobs::max_active`); true where the sequences that have not run were held for the batch wait (`Knobs::batch_wait`).
+    fn admit(&mut self) -> Result<bool> {
+        let cap = self.knobs.max_active.map_or(self.users, |m| m.clamp(1, self.users));
+        // (TensorRT-LLM's batch wait: sequences that have not run are let in once as many wait as there are places, or once the first of them has waited the bound)
+        let held = self.knobs.batch_wait.is_some_and(|w| {
+            let places = cap.saturating_sub(self.active.len() + self.loading.len());
+            let fresh: Vec<&Seq> = self.waiting.iter().filter(|s| s.ran.is_none()).collect();
+            !fresh.is_empty() && fresh.len() < places && fresh.iter().all(|s| s.began.elapsed() < w)
+        });
+        while self.active.len() + self.loading.len() < cap {
             // a sequence that must run alone runs when nothing else does, and nothing else is let in while it waits or runs
             if self.active.iter().any(|s| s.solo) {
                 break;
@@ -1756,7 +1879,7 @@ impl<B: ModelStep> Sched<B> {
             let k = match self.waiting.iter().position(|s| s.solo) {
                 Some(k) if self.active.is_empty() => k,
                 Some(_) => break,
-                None => match (0..self.waiting.len()).find(|&k| !self.held(&self.waiting[k])) {
+                None => match (0..self.waiting.len()).find(|&k| !self.held(&self.waiting[k]) && !(held && self.waiting[k].ran.is_none())) {
                     Some(k) => k,
                     None => break,
                 },
@@ -1789,6 +1912,7 @@ impl<B: ModelStep> Sched<B> {
                 continue;
             }
             s.trace.admit();
+            s.ran.get_or_insert_with(std::time::Instant::now);
             // the pages of an earlier sequence with the same first tokens (at least the last token is run, for the logits)
             let root = block_root(s.salt);
             let most = s.tokens.len().saturating_sub(1) / PAGE;
@@ -1809,7 +1933,7 @@ impl<B: ModelStep> Sched<B> {
             self.active.push(s);
             self.tell(self.active.len() - 1);
         }
-        Ok(())
+        Ok(held)
     }
 
     /// The block in the cached page `page`, which the GPU still holds and is about to be written again (`sp`: its name, the name before it, its tokens), kept in the
@@ -1921,6 +2045,7 @@ impl<B: ModelStep> Sched<B> {
             return Ok(true);
         }
         s.trace.admit();
+        s.ran.get_or_insert_with(std::time::Instant::now);
         s.pages = vec![slot];
         // (what it holds in full blocks has its names already: they are the names of these tokens)
         s.published = if self.names() { held / PAGE } else { 0 };
@@ -1972,6 +2097,7 @@ impl<B: ModelStep> Sched<B> {
         // (its images told to the step again, in this slot: the rows it has not run yet read them, all turn by their positions)
         self.be.images(slot, &s.tokens[..s.prompt], &s.images)?;
         s.trace.admit();
+        s.ran.get_or_insert_with(std::time::Instant::now);
         s.pages = vec![slot];
         s.swapped = None;
         s.after.clear();
@@ -2480,16 +2606,20 @@ impl<B: ModelStep> Sched<B> {
     /// One chunk of the oldest sequence that is still on its prompt, and with it the prompts of the next ones that are still on theirs, as many as the backend runs in one pass and a chunk's tokens hold (each of those
     /// a whole rest of its prompt, so that no sequence is cut differently for it); at a prompt's end, its first token.
     fn prefill_step(&mut self) -> Result<()> {
+        if self.prompts_wait() {
+            return Ok(());
+        }
         let at = |a: &Vec<Seq>, id: u64| a.iter().position(|s| s.id == id);
         let cands: Vec<u64> = self.active.iter().filter(|s| s.prefilling).take(self.be.prefill_rows().max(1)).map(|s| s.id).collect();
         let budget = self.be.chunk();
+        let cap = self.prompt_cap();
         let together = self.be.prefill_together();
         let mut picks: Vec<(u64, usize)> = Vec::new();
         let mut used = 0;
         for id in cands {
             let Some(i) = at(&self.active, id) else { continue };
             let left = self.active[i].tokens.len() - self.active[i].done;
-            let n = self.snap_cut(self.active[i].done, if picks.is_empty() { left.min(budget) } else { left });
+            let n = self.snap_cut(self.active[i].done, if picks.is_empty() { left.min(budget) } else { left }.min(cap));
             if n == 0 || used + n > budget || (!picks.is_empty() && n > together) {
                 break;
             }
@@ -2626,14 +2756,16 @@ impl<B: ModelStep> Sched<B> {
         let together = self.be.prefill_together();
         // (as many prompts as a pass of prompts takes: with the rows that are decoding they are no more than the sequences the scheduler runs at once, which the step's head holds)
         let most = self.be.prefill_rows().max(1);
-        let cands: Vec<u64> = self.active.iter().filter(|s| prompting(&self.flight, s)).take(most).map(|s| s.id).collect();
+        let cands: Vec<u64> =
+            if self.prompts_wait() { Vec::new() } else { self.active.iter().filter(|s| prompting(&self.flight, s)).take(most).map(|s| s.id).collect() };
+        let cap = self.prompt_cap();
         let mut picks: Vec<(u64, usize)> = Vec::new();
         let mut used = 0;
         for id in cands {
             let Some(i) = at(&self.active, id) else { continue };
             let done = self.active[i].done + ahead(&self.flight, id).0;
             let left = self.active[i].tokens.len() - done;
-            let n = self.snap_cut(done, if picks.is_empty() { left.min(budget) } else { left });
+            let n = self.snap_cut(done, if picks.is_empty() { left.min(budget) } else { left }.min(cap));
             if n == 0 || used + n > budget || (!picks.is_empty() && n > together) {
                 break;
             }
@@ -3514,7 +3646,7 @@ pub(crate) mod tests {
     /// whether the prompt left it open or the model opens it.
     #[test]
     fn the_thinking_is_followed_token_by_token() {
-        let spec = |inside, budget| Thinking { open: vec![7], close: vec![8, 9], inside, budget, count: Arc::default() };
+        let spec = |inside, budget| Thinking { open: vec![7], close: vec![8, 9], inside, budget, count: Arc::default(), message: Vec::new() };
         // what the reply holds where the model would say `model`: each token, or the mark's where it is put
         let says = |spec: Thinking, model: &[u32]| {
             let mut t = Think::new(&spec);
@@ -3555,7 +3687,7 @@ pub(crate) mod tests {
             f.answer = Some((9, vec![60, 61]));
             f
         };
-        let thinking = |budget| Thinking { open: vec![7], close: vec![8, 9], inside: false, budget, count: Arc::default() };
+        let thinking = |budget| Thinking { open: vec![7], close: vec![8, 9], inside: false, budget, count: Arc::default(), message: Vec::new() };
         let with = |t: Option<Thinking>, logprobs| Reply { params: Params { thinking: t, ..Params::default() }, logprobs, ..reply(40) };
         let (own, bounded) = (vec![7, 11, 12, 13, 14, 15, 16, 8, 9, 60, 61], vec![7, 11, 12, 13, 8, 9, 60, 61]);
         // no word of the thinking, the thinking followed with no budget, and budgets it is within: the model's own reply
@@ -3576,6 +3708,13 @@ pub(crate) mod tests {
             run(&mut s);
             assert_eq!((collect(&rx), count.load(Relaxed)), ((want, Finish::Stop), counted), "a budget of {budget}");
         }
+        // the operator's message before the closing mark (llama.cpp's --reasoning-budget-message), counted as the thinking's
+        let t = Thinking { message: vec![40, 41], ..thinking(Some(3)) };
+        let count = t.count.clone();
+        let mut s = Sched::new(model(), 2);
+        let rx = add_reply(&mut s, vec![100, 101], with(Some(t), None));
+        run(&mut s);
+        assert_eq!((collect(&rx), count.load(Relaxed)), ((vec![7, 11, 12, 13, 40, 41, 8, 9, 60, 61], Finish::Stop), 8));
         // the prompt ends inside the thinking (the template opened it), and the reply's length is reached while the mark is put: it ends there
         let mut f = model();
         f.script = Some(vec![11, 12, 13, 14, 15, 16, 8, 9, 99]);
@@ -4053,6 +4192,127 @@ pub(crate) mod tests {
         // (the request's own doing: a server answers it 400, not 500)
         assert!(matches!(big.recv().unwrap(), Ev::End(Err(e)) if e.kind == Kind::Request));
         assert_eq!(collect(&ok).0, reference(&prompt(2, 10), 5));
+    }
+
+    /// The operator's bounds of a sequence's time (`ops::Admission`, SGLang's waiting and running timeouts): one that has waited past its bound and not run ends
+    /// with an error of the kind a server answers 503, in SGLang's words, while the one that runs goes on to its end; one that has run past its bound ends so too;
+    /// each is counted by its bound. (The sleeps are longer than the bounds: what they wait for is sure, not a race.)
+    #[test]
+    fn a_sequence_past_the_operators_waiting_or_running_bound_ends_as_busy() {
+        let busy = |rx: &Receiver<Ev>| loop {
+            match rx.recv().expect("the sequence ends") {
+                Ev::End(Err(e)) => return (e.kind, e.msg),
+                Ev::End(Ok(f)) => panic!("ended {f:?}"),
+                _ => {}
+            }
+        };
+        let counted = |rt: &Context, reason: &str| {
+            let life = crate::ops::Life::default();
+            let text = crate::ops::render_of(rt, &crate::ops::State { model: "m", ready: true, life: &life, engine: true });
+            text.contains(&format!("glyd_requests_refused_total{{code=\"503\",reason=\"{reason}\"}} 1\n"))
+        };
+        let bound = |wait: Option<u64>, run: Option<u64>| {
+            let rt = Context::new();
+            let bounds = crate::ops::Admission {
+                waiting_timeout: wait.map(std::time::Duration::from_millis),
+                running_timeout: run.map(std::time::Duration::from_millis),
+                ..Default::default()
+            };
+            rt.admission.set(bounds).unwrap();
+            rt
+        };
+        // waiting: one user, so the second waits while the first runs
+        let rt = bound(Some(500), None);
+        let mut s = Sched::new(Fake::new(64, 32), 1);
+        s.set_context(rt.clone());
+        let (first, _) = add(&mut s, prompt(1, 20), 30);
+        s.tick().unwrap();
+        let (second, _) = add(&mut s, prompt(2, 20), 30);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        s.tick().unwrap();
+        assert_eq!(busy(&second), (Kind::Busy, crate::ops::WAITING_TIMEOUT.to_string()));
+        run(&mut s);
+        assert_eq!(collect(&first), (reference(&prompt(1, 20), 30), Finish::Length), "the one that runs is not the waiting bound's");
+        assert!(counted(&rt, "waiting_timeout"));
+        // running: from the time it was let in
+        let rt = bound(None, Some(1));
+        let mut s = Sched::new(Fake::new(64, 32), 1);
+        s.set_context(rt.clone());
+        let (long, _) = add(&mut s, prompt(3, 20), 1000);
+        s.tick().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        s.tick().unwrap();
+        assert_eq!(busy(&long), (Kind::Busy, crate::ops::RUNNING_TIMEOUT.to_string()));
+        assert!(s.idle() && counted(&rt, "running_timeout"));
+    }
+
+    /// The operator's settings of the scheduler (`Knobs`), each with the replies the same as without it: vLLM's active sequences below the users, its bound of a
+    /// prompt's tokens in a step where another sequence is there (none alone), its rounds that run prompts while a sequence decodes, and TensorRT-LLM's batch wait
+    /// (new sequences let in once as many wait as there are places, or once the first has waited its bound).
+    #[test]
+    fn the_operators_settings_of_the_scheduler() {
+        let same = |rx: &[(Receiver<Ev>, Vec<u32>, usize)]| {
+            for (r, p, n) in rx {
+                assert_eq!(collect(r).0, reference(p, *n));
+            }
+        };
+        let add_ref = |s: &mut Sched<Fake>, seed: u32, len: usize, n: usize| (add(s, prompt(seed, len), n).0, prompt(seed, len), n);
+        // fewer run at once than the users
+        let mut s = Sched::new(Fake::new(64, 32), 4).knobs(Knobs { max_active: Some(2), ..Knobs::default() });
+        let rx: Vec<_> = (0..3).map(|i| add_ref(&mut s, i, 20, 5)).collect();
+        s.tick().unwrap();
+        assert_eq!((s.active.len(), s.waiting.len()), (2, 1));
+        run(&mut s);
+        same(&rx);
+        // a prompt's tokens in a step: the bound where another sequence is there, the step's whole chunk where it is alone
+        let bounded = || {
+            let mut f = Fake::new(64, 32);
+            f.one_step = true;
+            Sched::new(f, 4).knobs(Knobs { long_prefill: Some(8), ..Knobs::default() })
+        };
+        let mut s = bounded();
+        let rx = vec![add_ref(&mut s, 1, 40, 3)];
+        s.tick().unwrap();
+        assert_eq!(s.be.stepped.last().map(|x| x.1), Some(32), "alone");
+        run(&mut s);
+        same(&rx);
+        let mut s = bounded();
+        let rx: Vec<_> = (1..3).map(|i| add_ref(&mut s, i, 40, 3)).collect();
+        s.tick().unwrap();
+        assert!(s.be.stepped.last().is_some_and(|x| x.1 <= 16), "{:?}", s.be.stepped);
+        run(&mut s);
+        same(&rx);
+        // prompts in one round of three while a sequence decodes: a prompt of four chunks has at most two of them in six rounds
+        let mut s = Sched::new(Fake::new(64, 32), 4).knobs(Knobs { prefill_interval: Some(3), ..Knobs::default() });
+        let mut rx = vec![add_ref(&mut s, 1, 10, 30)];
+        while s.active.iter().all(|x| x.prefilling) {
+            s.tick().unwrap();
+        }
+        rx.push(add_ref(&mut s, 2, 100, 3));
+        let passes = s.stats.prefill_rounds;
+        for _ in 0..6 {
+            s.tick().unwrap();
+        }
+        assert!(s.stats.prefill_rounds - passes <= 2, "{} passes", s.stats.prefill_rounds - passes);
+        run(&mut s);
+        same(&rx);
+        // the batch wait: one alone waits (its bound far off), three together run; one alone past its bound runs
+        let mut s = Sched::new(Fake::new(64, 32), 3).knobs(Knobs { batch_wait: Some(std::time::Duration::from_secs(600)), ..Knobs::default() });
+        let mut rx = vec![add_ref(&mut s, 1, 20, 4)];
+        s.tick().unwrap();
+        assert!(s.active.is_empty());
+        rx.extend((2..4).map(|i| add_ref(&mut s, i, 20, 4)));
+        s.tick().unwrap();
+        assert_eq!(s.active.len(), 3);
+        run(&mut s);
+        same(&rx);
+        let mut s = Sched::new(Fake::new(64, 32), 3).knobs(Knobs { batch_wait: Some(std::time::Duration::from_millis(1)), ..Knobs::default() });
+        let rx = vec![add_ref(&mut s, 1, 20, 4)];
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        s.tick().unwrap();
+        assert_eq!(s.active.len(), 1);
+        run(&mut s);
+        same(&rx);
     }
     /// The figures of /stats are one JSON object: a development build's name what the cache lost, a release build's are the counts a user reads and no more.
     #[test]

@@ -81,6 +81,7 @@ pub mod fold;
 pub mod formats;
 pub mod gemma4;
 pub mod gguf;
+pub mod gguf_arch;
 pub mod gguf_pre;
 pub mod gguf_tok;
 pub mod glm;
