@@ -2758,6 +2758,36 @@ pub(crate) fn exact_options(
     sized.then_some((options, refusals))
 }
 
+/// What `fit` and `run` say of the release MODEL (its config.json parsed once) before anything is asked of a machine: the row of the support table that runs
+/// it, and the levels `fit` lists of it, in its order (each it tries, `Support::levels_now`, as `exact_options` lists them: once each level the release
+/// loads as), each Ok where it runs wherever a machine holds it (how much memory it takes, at what context and on which machine, `fit` says), else the
+/// refusal `fit` prints for that level on every machine and `run` gives, in their words (`sizing::release_at`; a shape the planner does not read is
+/// refused at every level, as `fit` refuses it whole). Err: the refusal of a model no row runs. `glyd-engine intake`'s verdict.
+#[allow(clippy::type_complexity)]
+pub fn release_levels(
+    model: &str,
+    config: &ModelConfig,
+) -> Result<(&'static crate::support::Support, Vec<(&'static str, Result<(), crate::ui::Refusal>)>), crate::ui::Refusal> {
+    use crate::ui::Refusal;
+    let name = crate::cli::short_name(model);
+    let fam = crate::support::row(crate::support::family_in(config, &name)?);
+    if fam.levels_now(model).is_empty() {
+        crate::support::check_in(config, model, &name, "penguin")?;
+    }
+    let a = crate::args::Args::from(["fit".to_string(), model.to_string()]);
+    let whole = Shape::from_model(config).map(drop);
+    let mut verdicts: Vec<(&'static str, Result<(), Refusal>)> = Vec::new();
+    for l in fam.levels_now(model) {
+        let shape = whole.clone().map_err(|e| Refusal::unsupported(format!("{name}: {e}"), ""));
+        match shape.and_then(|()| sizing::release_at(&a, model, config, l)) {
+            Ok(Some(at)) if !verdicts.iter().any(|v| v.0 == at) => verdicts.push((at, Ok(()))),
+            Ok(_) => {}
+            Err(r) => verdicts.push((l, Err(r))),
+        }
+    }
+    Ok((fam, verdicts))
+}
+
 /// A model's shape: its config's (parsed once), with its own tensors where its headers can be had (before any download, by ranges), else config.json's estimate
 /// scaled to the index's total. `fit` and `run`'s degrade gate both price the ladder's steps on it.
 pub fn shape_of(model: &str, config: &ModelConfig) -> Result<Shape, String> {
@@ -3974,6 +4004,45 @@ pub mod sizing {
                 None => Ok(None),
             },
             Sizing::Dynamic => size_local_dynamic(a, model, c, row.name, devs, reach),
+            Sizing::Estimate => Ok(None),
+        }
+    }
+
+    /// What `size` holds the release MODEL (its config.json parsed once: `c`) to at `level` before it asks anything of a machine: the refusal `fit` prints for
+    /// that level on every machine and `run` gives, in their words; else the level it loads as where a machine holds it (its GPUs' memory, the computer's:
+    /// `fit` plans it there), the one asked but on the dynamic route, where a release loads as itself (`dynamic_level`); None where `size` sizes nothing
+    /// (a codes pack it has none of). Each route's own functions, in `size`'s order: the plain dense kind's lowering and the KV cache's heads
+    /// (`supported_in`, `machine::config_refusal`); a lossy route's level, the row's reader, the description lowered and what the packer saves of it
+    /// (`level_of`); the dynamic route's lowering (`lowered`) at the context its plan tries first. `glyd-engine intake`'s verdict (src/intake.rs), held to
+    /// `fit`'s for every recorded release (`intake_says_what_fit_says`).
+    pub(crate) fn release_at(a: &Args, model: &str, c: &ModelConfig, level: &'static str) -> Done<Option<&'static str>> {
+        let name = short_name(model);
+        let row = crate::support::check_in(c, model, &name, level)?;
+        // (the dynamic route's first try: the row's context where none is asked, else LOSSY_CTX's, the model's longest where shorter: `size_dynamic_row`)
+        let dynamic = || {
+            let ctx = crate::support::default_context(row, c.num("max_position_embeddings").unwrap_or(usize::MAX));
+            lowered(&name, c, ctx + DYN_CHUNK + 16)?;
+            Ok(Some(dynamic_level(local_dir(model).as_deref()).1))
+        };
+        match row.route.sizing {
+            Sizing::Dense => {
+                supported_in(&name, c)?;
+                let cfg = Config::of(c, "config.json", None).map_err(cannot)?;
+                crate::machine::config_refusal(&name, &cfg).map_or(Ok(Some(level)), Err)
+            }
+            Sizing::OneGpu => match levels::layout_of(level) {
+                None => Ok(None),
+                Some(Layout::Tiered) if row.split_levels.contains(&"penguin") => dynamic(),
+                Some(layout) => level_of(a, model, &name, layout_for(model, layout), c, None, None, None).map(|_| Some(level)),
+            },
+            // (a codes pack's level, where `size` finds the pack and the headers, else the refusal of a model here with none)
+            Sizing::Dynamic if level == "hummingbird" && row.route.expert_cache == ExpertCache::Codes => match codes_pack(a, model) {
+                Some(_) if crate::sizes::Table::find(model).is_some() => dynamic().map(|_| Some(level)),
+                Some(_) => Ok(None),
+                None if local_dir(model).is_some() => Err(no_codes_pack(&name, row.name, model)),
+                None => Ok(None),
+            },
+            Sizing::Dynamic => dynamic(),
             Sizing::Estimate => Ok(None),
         }
     }
@@ -5682,6 +5751,14 @@ pub mod sizing {
         crate::dynamic::split::lowered_of(c, max_pos).map_err(|e| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix()))
     }
 
+    /// The level a model of the dynamic route loads as from `dir` (its files here, where they are), whatever level is asked: a hummingbird directory's
+    /// (src/hb_pack.rs: its routed experts are files of their own, which no table of tensors lists), with that directory, else penguin's (a release's
+    /// files as stored, or none here yet).
+    pub(crate) fn dynamic_level(dir: Option<&Path>) -> (Option<&Path>, &'static str) {
+        let hb = dir.filter(|d| matches!(crate::hb_pack::HbDir::open(d), Ok(Some(_))));
+        (hb, if hb.is_some() { "hummingbird" } else { "penguin" })
+    }
+
     /// `size_dynamic_at` with the sequences' rule `seq` of the lowered description `low`, its keys and values in 12-bit pages where `pages` (a server's pools with
     /// the whole model on one GPU, else refused: elsewhere each part holds one sequence in rings of its own, in bf16).
     #[allow(clippy::too_many_arguments)]
@@ -5709,10 +5786,9 @@ pub mod sizing {
         let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, crate::plan::dynamic_room_of(t.free))).collect();
         let hbm = hbm_of(devs);
         // (a hummingbird directory, src/hb_pack.rs: its routed experts are files of their own, which no table of tensors lists)
-        let hb_dir = dir.filter(|d| matches!(crate::hb_pack::HbDir::open(d), Ok(Some(_))));
+        let (hb_dir, level) = dynamic_level(dir);
         let hb = hb_dir.is_some();
         // (a family whose layers are not cut over GPUs at this level (`Support::split_levels`) loads on one GPU: the one with the most room)
-        let level = if hb { "hummingbird" } else { "penguin" };
         let one_gpu = !row.split_levels.contains(&level);
         let room: Vec<(i32, u64)> = if one_gpu { room.iter().copied().max_by_key(|r| r.1).into_iter().collect() } else { room };
         let hb_experts = match hb_dir {
@@ -11312,5 +11388,60 @@ mod tests {
         // (a model that loads as asked has nothing to say)
         let ok = planned(&args(&["fit", &format!("{}:kestrel", dir.to_str().unwrap()), "--machine", "rtx4090"])).unwrap();
         assert!(ok.ladder.as_ref().is_some_and(Ladder::is_as_asked) && ok.ladder.unwrap().report().is_empty());
+    }
+
+    /// `glyd-engine intake` says what `fit` says of a release at each level (`release_levels`, `fit`'s own functions: src/intake.rs prints it), and never
+    /// more. For every recorded header: the levels intake lists are the ones `fit` lists, in its order; a level intake says runs, `fit` plans on a machine
+    /// that holds any release (one GPU of 4 PiB, the computer's memory as much); a level it refuses, `fit` refuses in the same words there and on an H100
+    /// (where a level that runs may be refused for its memory alone). Intake read the support row's levels before, and said more than `fit` of twelve
+    /// releases: Ergo-mxfp8 ran at the four levels `fit` refuses in the lowering's words; Ergo-bf16, Granite Swash 3B-A600M, Inkling and Inkling-Small at
+    /// the three lossy levels the packer does not save; Intern-S2-Mobius and Inkling 2 Small MXFP8 at levels the executor does not run; Nemotron 3.5
+    /// Lightning at a hummingbird its experts' width does not take; DeepSeek-V4's and Kimi-K3's releases at a hummingbird `fit` takes as their penguin.
+    #[test]
+    #[cfg(feature = "dev")]
+    fn intake_says_what_fit_says() {
+        let headers = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers");
+        let mut names: Vec<String> =
+            std::fs::read_dir(&headers).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().trim_end_matches(".json").to_string()).collect();
+        names.sort();
+        let any = {
+            let mut d = gpu("NVIDIA H100 80GB HBM3", Vendor::Nvidia, (9, 0), 80.0, 79.0, 13000);
+            (d.total, d.free) = (1 << 52, 1 << 52);
+            Machine { name: "any release".into(), devices: vec![d], ram_free: 1 << 52, ram_bandwidth: 300.0, cores: 64, arch: "x86_64".into() }
+        };
+        let h100 = Machine::preset("h100").unwrap();
+        let mut refused = Vec::new();
+        let mut parent = None;
+        for name in &names {
+            let (text, header) = recorded_release(name);
+            let dir = model_dir("intake-fit", name, &text);
+            header.write(&dir.join(crate::sizes::GGUF_TENSORS));
+            parent = dir.parent().map(std::path::Path::to_path_buf);
+            let model = dir.to_str().unwrap();
+            let r = crate::intake::inspect(model, &text, &header).unwrap();
+            let Some(Ok((row, levels))) = &r.runs else { panic!("{name}: {:?} {:?}", r.refusal, r.runs) };
+            let c = mc(&text);
+            let fam = crate::support::row_named(row).unwrap();
+            let sh = shape_of(model, &c).unwrap();
+            let a = args(&["fit", model]);
+            let said: Vec<(&str, Option<&str>)> = levels.iter().map(|(l, no)| (l.as_str(), no.as_deref())).collect();
+            let on_any = exact_options(&a, model, &c, None, fam, &sh, &any, 1, false, 1024.0).unwrap().0;
+            assert_eq!(said, on_any.iter().map(|o| (o.level, o.why.as_deref())).collect::<Vec<_>>(), "{name}: intake, then fit where a machine holds it");
+            // (each level refused, on a machine of today: the plan `fit` prints of that level is its refusal, in the same words)
+            let (_, target, devs, reach) = sizing_inputs(&h100, false).unwrap();
+            for o in on_any.iter().filter(|o| o.why.is_some()) {
+                let on_h100 = sizing::size(&a, model, &c, o.level, &devs, &target, &*reach, 1).map(|_| ()).unwrap_err().what;
+                assert_eq!(Some(on_h100.as_str()), o.why.as_deref(), "{name} at {}: fit on an H100", o.level);
+                refused.push(format!("{name} {}", o.level));
+            }
+        }
+        if let Some(p) = parent {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        for want in
+            ["Ergo-mxfp8 penguin", "Ergo-mxfp8 kestrel", "Ergo-mxfp8 linnet", "Ergo-mxfp8 wren", "Ergo-bf16 kestrel", "Ergo-bf16 linnet", "Ergo-bf16 wren"]
+        {
+            assert!(refused.iter().any(|r| r == want), "{want}: {refused:?}");
+        }
     }
 }

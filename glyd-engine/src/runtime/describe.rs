@@ -722,6 +722,10 @@ pub fn describe_stacked(c: &ModelConfig) -> Result<Described> {
 /// Qwen3.8-2.4T-A95B is released in). With no `have`, the form the config alone gives.
 pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
     let (tc, prefix) = (&c.text, c.prefix());
+    // (a DSpark draft model released apart from the model it drafts for, whatever type its layers are (Ergo-dspark's `qwen3`): refused by name)
+    if c.arch == "DSparkDraftModel" {
+        return err(format!("{}: {DSPARK_DRAFTER_NOT_DESCRIBED}", c.model_type));
+    }
     // (the Kimi-K3 layout by its text model's, not the wrapper's release name: Kimi-K3's wrapper is `kimi_k3`, Kimi-K3.1's `kimi_k31`)
     if c.nested && c.text_type == "kimi_linear" {
         return kimi(c);
@@ -1453,6 +1457,24 @@ pub const GRANITE_SWITCH_NOT_DESCRIBED: &str = "Granite Switch's layers, whose p
      adapters, a token's adapter the one its latest control token switched on, as the switch's codebook of counting heads reads it, its gains \
      `control_token_gain` and `ms_memory_gain`; each of the attention's q, k, v and output products and the shared MLP's three that adapter's low-rank \
      product added to the base one; the control tokens embedded as their substitutes)";
+
+/// The refusal of a DSpark draft model released as a checkpoint of its own (`DSparkDraftModel`: Amazon-FMR/Ergo-dspark, Ergo's, its config of the `qwen3`
+/// type): its layers are kinds the engine has (Qwen3's attention with its queries and keys normed a head, over a window, and a gated MLP) and its form is
+/// DSpark's (`kinds::DSpark`: blocks of tokens drafted from the layers of the model it drafts for, a Markov head, a confidence head), which a description
+/// holds as the draft head of the model it drafts for, inside that model's checkpoint (DeepSeek-V4-Flash-0731's). A checkpoint of the drafter alone holds
+/// no embedding and no head; no description takes it apart from the model it drafts for yet.
+pub const DSPARK_DRAFTER_NOT_DESCRIBED: &str = "a DSpark draft model released apart from the model it drafts for (DSparkDraftModel): its layers draft \
+     blocks of `block_size` tokens from that model's layers' outputs (`target_layer_ids`), with a Markov head and a confidence head, and it holds no \
+     embedding and no head of its own; a description holds a DSpark drafter as the draft head of the model it drafts for, inside that model's \
+     checkpoint (DeepSeek-V4's), and none apart from it yet";
+
+/// The refusal of Ergo's MXFP4 release (Amazon-FMR/Ergo, `quant_method` "mxfp4"): its routed experts stacked a layer in FP4 (`up_proj` and `down_proj`,
+/// U8 `[experts, out, in / 2]`) beside a byte's scale a run of 32 of a row (`up_proj_scale` and `down_proj_scale`, U8 `[experts, out, in / 32]`), its
+/// other matrices bf16 as the bf16 release holds them. The description names the MXFP8 release's stored form alone, and no loader reads experts stacked
+/// quantized (`dynamic::split::STACKED_QUANTIZED_NOT_RUN`).
+pub const ERGO_MXFP4_NOT_DESCRIBED: &str = "the MXFP4 release's routed experts, stacked a layer in FP4 (E2M1, two values a byte) with a byte's \
+     power-of-two scale a run of 32 of a row (`up_proj` and `down_proj` beside `up_proj_scale` and `down_proj_scale`), a stored form the description \
+     does not name yet: it reads the MXFP8 release's (FP8 E4M3, a byte's scale a run of 32), and no loader reads experts stacked quantized";
 
 /// The refusal of Unlimited OCR (Baidu's document models: Unlimited-OCR, `unlimited_ocr`; Unlimited-OCR-2, `unlimited-ocr`; UnlimitedOCRForCausalLM). Its
 /// text model's layers are DeepSeek-V2's with plain multi-head attention (`use_mla` false, `qk_nope_head_dim` and `qk_rope_head_dim` 0: `num_attention_heads`
@@ -2836,6 +2858,8 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
             let qk = Keys::new(o, &what);
             match qk.str("quant_method")? {
                 Some("mxfp8") => {}
+                // (the MXFP4 release's experts: refused by name)
+                Some("mxfp4") => return err(format!("{what}: quant_method \"mxfp4\": {ERGO_MXFP4_NOT_DESCRIBED}")),
                 m => {
                     return err(format!("{what}: quant_method {m:?}, where the description reads mxfp8 (the routed experts' FP8, a byte's scale a run of 32)"))
                 }
