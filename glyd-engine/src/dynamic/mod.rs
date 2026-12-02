@@ -672,8 +672,9 @@ pub enum MtpFront {
 /// int64 [vocab, k]); the router's logits times `logit_scale` (`Router::logit_scale`; its weights fp32 then); each expert's output normed before it is
 /// weighed (`Latent::expert_norm`: the small input-scaling weight and its eps); each pair's weight applied to its activation before the second product,
 /// which then sums with weights of one, the activation rounded as that product's input (`weigh_act`: the release's arithmetic; `fp8`: rounded to E4M3 in
-/// blocks of that many, as the release's products quantize their inputs; 0: not).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// blocks of that many, as the release's products quantize their inputs; 0: not); each expert's output normed by its own row of weights before it is
+/// weighed (`out_norm`: `kinds::Moe::out_norm`, Ergo's: the small fp32 [experts, hidden] and its eps; `MoeLayer::forward_out_normed`).
+#[derive(Clone, Copy, PartialEq)]
 pub struct MoeOp {
     pub block: usize,
     pub x: Slot,
@@ -683,18 +684,33 @@ pub struct MoeOp {
     pub expert_norm: Option<(usize, f32)>,
     pub weigh_act: bool,
     pub fp8: usize,
+    pub out_norm: Option<(usize, f32)>,
+}
+
+/// The derived form, with `out_norm` said only where it is set: the other lowerings read as they did before the field (`deepseek_v4s_lowering_is_the_one_it_had`
+/// digests this text).
+impl std::fmt::Debug for MoeOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("MoeOp");
+        s.field("block", &self.block).field("x", &self.x).field("y", &self.y).field("hash", &self.hash).field("logit_scale", &self.logit_scale);
+        s.field("expert_norm", &self.expert_norm).field("weigh_act", &self.weigh_act).field("fp8", &self.fp8);
+        if let Some(n) = &self.out_norm {
+            s.field("out_norm", n);
+        }
+        s.finish()
+    }
 }
 
 impl MoeOp {
     /// The block's experts of H into O, routed by their scores alone.
     pub const fn of(block: usize) -> MoeOp {
-        MoeOp { block, x: Slot::H, y: Slot::O, hash: None, logit_scale: 1.0, expert_norm: None, weigh_act: false, fp8: 0 }
+        MoeOp { block, x: Slot::H, y: Slot::O, hash: None, logit_scale: 1.0, expert_norm: None, weigh_act: false, fp8: 0, out_norm: None }
     }
 
     /// The slot the router reads: H, but for plain experts (no norm of their outputs, their weights not in the activation), whose router, experts and
     /// shared expert all read `x` (H, or the normed input an earlier block left in its slot: `lower::SHORTCUT`).
     pub fn router_input(&self) -> Slot {
-        if self.expert_norm.is_none() && !self.weigh_act {
+        if self.expert_norm.is_none() && !self.weigh_act && self.out_norm.is_none() {
             self.x
         } else {
             Slot::H
@@ -1030,6 +1046,14 @@ pub enum SmallForm {
     /// Row `row` of a tensor of rows of `n` values (bf16 or fp32 as stored), as bf16: one of a block's queries of the normed depth mix (Inkling 2's
     /// `attn_res` queries, fp32 [3, hidden] on a full layer: `kinds::DepthMixP::queries`).
     Row(usize, usize),
+    /// A residual gate's factor with no floor (`kinds::GateP::unfloored`, Ergo's) of its parameter (bf16 or fp32 as stored) at its temperature, in fp32 as the
+    /// family's reader makes them (`runtime::reference::residual_gate_of`): beta = sigmoid(w), where `beta`, else alpha = sqrt(1 + beta) exp(-softplus(w) / 2).
+    ResGate {
+        beta: bool,
+        temperature: f32,
+    },
+    /// A tensor of bf16 or fp32 values as bf16 (an fp32 one rounded once): a norm's weight the release stores fp32 where its operation reads bf16 (Ergo's).
+    Rounded,
 }
 
 /// What the head does to the logits after the LM head's product.
@@ -1361,6 +1385,8 @@ fn read_f32(d: &ModelDesc) -> Vec<usize> {
             Op::NgramAdd(x) => x.normed.map_or(Vec::new(), |nm| vec![x.q, x.k, nm.bias, nm.gamma, nm.scale]),
             Op::CompAttn { sink, .. } => vec![sink],
             Op::Compress { ape, .. } => vec![ape],
+            // (each expert's output norm's weights, a row an expert, fp32 as the sum's kernel reads them: Ergo's)
+            Op::Moe(MoeOp { out_norm: Some((w, _)), .. }) => vec![w],
             _ => Vec::new(),
         })
         .chain(d.correction)
@@ -1480,6 +1506,7 @@ fn form_f32(f: SmallForm) -> bool {
         f,
         SmallForm::GateAlpha(_)
             | SmallForm::GateBeta(_)
+            | SmallForm::ResGate { .. }
             | SmallForm::Const(..)
             | SmallForm::Turned(_)
             | SmallForm::Blend(_)
@@ -1519,7 +1546,9 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
         let b = ck.read(name).map_err(|e| Error(format!("{name}: {e}")))?;
         match t.dtype.as_str() {
             "BF16" => Ok(b.as_chunks::<2>().0.iter().map(|x| f32::from_bits((u16::from_le_bytes(*x) as u32) << 16)).collect()),
-            "F32" if form_f32(f) || matches!(f, SmallForm::Row(..)) => Ok(b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect()),
+            "F32" if form_f32(f) || matches!(f, SmallForm::Row(..) | SmallForm::Rounded) => {
+                Ok(b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect())
+            }
             d => err(format!("{name}: {d}, where {} is read", if form_f32(f) { "bf16 or fp32" } else { "bf16" })),
         }
     };
@@ -1531,6 +1560,15 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
         SmallForm::PlusOne => crate::muse::plus_one(&vals()?),
         SmallForm::GateAlpha(t) => crate::runtime::reference::residual_gate(&vals()?, t).0,
         SmallForm::GateBeta(t) => crate::runtime::reference::residual_gate(&vals()?, t).1,
+        SmallForm::ResGate { beta, temperature } => {
+            let (a, b) = crate::runtime::reference::residual_gate_of(&vals()?, crate::runtime::kinds::GateP { temperature, unfloored: true });
+            if beta {
+                b
+            } else {
+                a
+            }
+        }
+        SmallForm::Rounded => vals()?,
         SmallForm::Joined => return err(format!("{name}: several tensors as one are read as saved, not made from their values")),
         SmallForm::TokenMap(_) | SmallForm::NgramHash(..) => unreachable!("made above"),
         SmallForm::Turned(rows) => turned(&vals()?, rows).ok_or_else(|| Error(format!("{name}: stored transposed, and its values are not {rows} a row")))?,
@@ -2224,7 +2262,9 @@ fn unverifiable_op(d: &ModelDesc) -> Option<&Op> {
         // (the plain experts (the router's input, its own scale, no norm of the experts' outputs, no hash) and the weighed ones (each pair's weight in its
         // activation, FP8 where the release's quantizations are simulated, hash routing by the token: the compressed attention's model's): each row as a step
         // where every expert of the block is on the GPU, which `verify_rows` asks of the blocks themselves; the normed experts run other kernels, not checked so)
-        Op::Moe(m) => m.expert_norm.is_some() || (!m.weigh_act && (m.hash.is_some() || m.fp8 > 0 || m.x != Slot::H || m.logit_scale != 1.0)),
+        Op::Moe(m) => {
+            m.expert_norm.is_some() || m.out_norm.is_some() || (!m.weigh_act && (m.hash.is_some() || m.fp8 > 0 || m.x != Slot::H || m.logit_scale != 1.0))
+        }
         Op::MoeEarly { .. } => true,
         _ => !rows::row_wise(op) || !op.rings().is_empty() || !op.states().is_empty(),
     })
@@ -3989,7 +4029,7 @@ impl Dyn {
         let s = self.dev.stream;
         let b = &p.moe[m.block];
         let (x, y) = (p.slot(m.x), p.slot(m.y));
-        let plain = m.expert_norm.is_none() && !m.weigh_act;
+        let plain = m.expert_norm.is_none() && !m.weigh_act && m.out_norm.is_none();
         // (the router's input: H, or the slot plain experts read whole, their router too (`MoeOp::router_input`: LongCat-Flash's shortcut experts, on the
         // normed input an earlier block left there))
         let h = p.slot(m.router_input());
@@ -4007,6 +4047,9 @@ impl Dyn {
         let sc = self.moe_sc.get().ok_or_else(|| Error("no mixture-of-experts scratch".into()))?;
         if let Some((post_w, pe)) = m.expert_norm {
             layer.forward_normed(&self.lib, sc, s, h, x, n, y, layer.w.router.ptr, m.logit_scale, p.small[post_w].ptr, pe, self.moe_inv.ptr)?;
+        } else if let Some((norm_w, eps)) = m.out_norm {
+            // (each expert's output normed by its own row of weights, Ergo's: the router and the experts both read x)
+            layer.forward_out_normed(&self.lib, sc, s, x, n, y, layer.w.router.ptr, p.small[norm_w].ptr, eps, self.moe_inv.ptr)?;
         } else if m.weigh_act {
             let hash = match m.hash {
                 Some(t) => Some((p.small[t].ptr, self.tok.as_ref().ok_or_else(|| Error("hash routing without the tokens' buffer".into()))?.ptr)),

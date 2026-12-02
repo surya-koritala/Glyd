@@ -271,6 +271,22 @@
     "plan": "7ef0a4a5f74d6ad1",
     "family": "Ernie"
   },
+  "headers/Ergo-bf16.json": {
+    "blocks": 128,
+    "tensors": 1149,
+    "kinds": "0bb945ca0603b3c1",
+    "weights": "e7123a9e6f196a67",
+    "plan": "9d1fc03778fac2ba",
+    "family": "Layers"
+  },
+  "headers/Ergo-mxfp8.json": {
+    "blocks": 128,
+    "tensors": 1275,
+    "kinds": "0bb945ca0603b3c1",
+    "weights": "96a36a6cd6dd70d3",
+    "plan": "9d1fc03778fac2ba",
+    "family": "Layers"
+  },
   "headers/GLM-5.3.json": {
     "blocks": 156,
     "tensors": 118629,
@@ -589,6 +605,14 @@
     "kinds": "2b7b1e62ff0ad19b",
     "weights": "38d45bd3ba569922",
     "plan": "3ebe14c8b1277faf",
+    "family": "Layers"
+  },
+  "headers/granite-vision-5.0-4b.json": {
+    "blocks": 80,
+    "tensors": 362,
+    "kinds": "89bfa6dd7c252086",
+    "weights": "09fc82eb7b9b8917",
+    "plan": "cf74b2c0c7386098",
     "family": "Layers"
   },
   "runtime/dsv4_model.json": {

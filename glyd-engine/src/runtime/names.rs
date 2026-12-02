@@ -107,6 +107,16 @@ pub const GRANITE_SPEECH: Convention =
 /// the text model does not run, and the multi-token-prediction layers (`mtp.`), which the release's class leaves unloaded for serving engines.
 pub const GRANITE_DOCLING: Convention = Convention { name: "Granite Docling", unread: &["model.vision_model.", "model.density_router.", "mtp."], ..HF };
 
+/// Granite Vision's (its wrapper `granite4_vision`): Hugging Face's, the text model under `model.language_model.`, its head `lm_head` (the embedding where
+/// tied, as granite-vision-5.0-4b's is); the SigLIP vision tower (`model.vision_tower.`), the vector a row of image tiles ends with (`model.image_newline`)
+/// and the window Q-Former projectors of the deepstack and spatial features (`model.layerwise_projectors.`, `model.spatial_projectors.`), which the text
+/// model does not run.
+pub const GRANITE_VISION: Convention = Convention {
+    name: "Granite Vision",
+    unread: &["model.vision_tower.", "model.image_newline", "model.layerwise_projectors.", "model.spatial_projectors."],
+    ..HF
+};
+
 /// MiMo V2's: Hugging Face's, with its audio encoder, the speech codes' embeddings and the vision tower, which the text model does not run. Its draft
 /// layers (`model.mtp.layers.`) are read as draft heads.
 pub const MIMO: Convention = Convention { name: "MiMo V2", unread: &["audio_encoder.", "speech_embeddings.", "visual."], ..HF };
@@ -169,6 +179,11 @@ pub const MISTRAL: Convention = Convention {
     extra: &[],
     unread: &["vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter.", "mtp_dspark."],
 };
+
+/// Ergo's, as its release holds them (the names its training framework exports for serving): no prefix, the embedding `tok_embeddings`, the final norm
+/// `norm`, the head `output`. The release holds nothing the description does not read.
+pub const ERGO: Convention =
+    Convention { name: "Ergo", layers: "layers.", embed: "tok_embeddings.weight", final_norm: "norm.weight", head: "output.weight", extra: &[], unread: &[] };
 
 /// Cosmos3-Edge's (its unified checkpoint, whose root index names shards in the folders `transformer/` and `vision_encoder/`): no prefix, the embedding,
 /// the final norm and the head under Hugging Face's own names; a layer's attention under diffusers' names and its MLP of two products
@@ -704,6 +719,58 @@ pub mod part {
         ("up", "feedforward.up_proj.weight"),
         ("down", "feedforward.down_proj.weight"),
         ("norm_out", "post_feedforward_norm.weight"),
+    ];
+
+    // ---- Ergo: its release's names (`ERGO`), each part between two norms and added by its residual gate
+    /// Attention between its two norms, and its residual gate's parameter; its q, k and v are one stored matrix (`ERGO_QKV`), cut by its rows.
+    pub const ERGO_ATTN: Roles = &[
+        ("norm_in", "attention_norm.weight"),
+        ("o", "attention.wo.weight"),
+        ("q_norm", "attention.q_norm.weight"),
+        ("k_norm", "attention.k_norm.weight"),
+        ("norm_out", "post_attention_norm.weight"),
+        ("res_gate", "post_attention_residual.scale"),
+    ];
+    /// The attention's q, k and v as one matrix [(heads + 2 kv_heads) head_dim, hidden]: the query heads' rows, then the key heads', then the value heads'.
+    pub const ERGO_QKV: &str = "attention.wqkv.weight";
+    /// The dense MLP of the first layers (up, relu(x)^2, down: no gate) between its two norms.
+    pub const ERGO_MLP: Roles = &[
+        ("norm_in", "ffn_norm.weight"),
+        ("up", "feed_forward.up.weight"),
+        ("down", "feed_forward.down.weight"),
+        ("norm_out", "post_ffn_norm.weight"),
+        ("res_gate", "post_ffn_residual.scale"),
+    ];
+    /// The mixture of experts between its two norms: the router stored [hidden, experts] (turned); the routed experts stacked a layer, each matrix stored
+    /// as [in, out] (`up_proj` [experts, hidden, inter], `down_proj` [experts, inter, hidden]: each expert's turned); each expert's output norm's weight a
+    /// row of one tensor; the shared expert's two matrices stored [in, out] (turned) and its output norm's weight.
+    pub const ERGO_MOE: Roles = &[
+        ("norm_in", "ffn_norm.weight"),
+        ("router", "^feed_forward.gate_kernel"),
+        ("choice_bias", "feed_forward.router_bias"),
+        ("experts_up", "^feed_forward.up_proj"),
+        ("experts_down", "^feed_forward.down_proj"),
+        ("expert_out_norm", "feed_forward.expert_output_norm.scale"),
+        ("shared_up", "^feed_forward.shared_up_proj"),
+        ("shared_down", "^feed_forward.shared_down_proj"),
+        ("shared_out_norm", "feed_forward.shared_expert_output_norm.scale"),
+        ("norm_out", "post_ffn_norm.weight"),
+        ("res_gate", "post_ffn_residual.scale"),
+    ];
+    /// `ERGO_MOE` of the MXFP8 release: its routed experts stacked as [experts, out, in] (not turned), FP8 with a byte's scale a run of 32 of a row beside
+    /// each (`X_scale`).
+    pub const ERGO_MOE_FP8: Roles = &[
+        ("norm_in", "ffn_norm.weight"),
+        ("router", "^feed_forward.gate_kernel"),
+        ("choice_bias", "feed_forward.router_bias"),
+        ("experts_up", "feed_forward.up_proj"),
+        ("experts_down", "feed_forward.down_proj"),
+        ("expert_out_norm", "feed_forward.expert_output_norm.scale"),
+        ("shared_up", "^feed_forward.shared_up_proj"),
+        ("shared_down", "^feed_forward.shared_down_proj"),
+        ("shared_out_norm", "feed_forward.shared_expert_output_norm.scale"),
+        ("norm_out", "post_ffn_norm.weight"),
+        ("res_gate", "post_ffn_residual.scale"),
     ];
 
     // ---- Ricursive: Llama-style parts each between two norms, the queries and keys normed a head, an output gate of its own product and a value

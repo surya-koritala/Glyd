@@ -927,6 +927,7 @@ impl HbMoe {
                 slice: 1,
                 hb: 0,
                 f8: false,
+                out_norm: false,
             };
             let _ = e.moe_scratch().set(MoeScratch::for_shapes(e.dev(), e.lib(), &[shape], e.chunk())?);
         }

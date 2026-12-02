@@ -298,6 +298,7 @@ fn glm53_moe() {
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let p = moe_params(&f, "shared_experts", &[("choice_bias", "gate.e_score_correction_bias")]);
@@ -339,6 +340,7 @@ fn deepseek_v4_moe() {
             zero_experts: 0,
             input_of: None,
             sink: 0,
+            out_norm: None,
             conv: None,
         };
         let mut p = moe_params(&f, "shared_experts", if hash { &[] } else { &[("choice_bias", "gate.e_score_correction_bias")] });
@@ -381,6 +383,7 @@ fn qwen38_moe() {
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let p = moe_params(&f, "shared_expert", &[("shared_router", "shared_expert_gate.weight")]);
@@ -498,6 +501,7 @@ fn glm53_mtp_head() {
         zero_experts: 0,
         input_of: None,
         sink: 0,
+        out_norm: None,
         conv: None,
     };
     let block = |body: Body| Block { norm_in: Norm::rms(1e-5), body, norm_out: None, residual: Residual::Add };
