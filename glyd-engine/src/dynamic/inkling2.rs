@@ -33,11 +33,6 @@ pub const RUNS: &[&str] = &[
     super::split::DEINTERLEAVED_NOT_RUN,
 ];
 
-/// The refusal of experts stored quantized in a stack whose gate and up rows are interleaved (the release's FP8 experts, `describe::Described::scales` of a
-/// `Source::Deinterleaved` stack): the loader reads such a stack's bf16 rows alone.
-pub const QUANTIZED_STACK_NOT_RUN: &str =
-    "experts stored quantized (FP8 with a byte's scale a run of 32) in stacks whose gate and up rows are interleaved, which the executor's loaders do not read yet";
-
 /// The model in `dir`, every layer on the options' GPU.
 pub fn load(dir: &Path, o: &Opts) -> Result<Dyn> {
     let m = ModelConfig::load(dir)?;
@@ -73,6 +68,8 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
         return err(format!("{label}: it has no experts to keep in the expert cache"));
     }
     let store = caching.map(crate::hbg_store::store_for);
+    // (experts the release stores quantized, by the scales its description names: decoded to bf16 as they are read, then held as bf16 ones are)
+    let stored = kinds.stored();
     let held = super::experts::Held {
         hb: None,
         cache: caching.zip(store.as_ref()),
@@ -81,7 +78,7 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
         dense: None,
         codebooks: None,
         codes: None,
-        stored: None,
+        stored: Some(&stored),
     };
     let hidden = kinds.desc.hidden;
     let experts = |ck: &glyd_gpu::safetensors::Checkpoint, level: crate::weights::Layout| -> Result<Vec<Box<dyn super::experts::MoeBlock>>> {
@@ -98,7 +95,7 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
 
 /// The description `d` lowered for stage `st` (layers `st.layers`, the last stage's head): see the module's words. Refused by name: a part no operation of
 /// this layout runs, a layer that is not an attention of no rotary (normed by L2 clips) then a block of experts on the depth mix, a depth mix whose norms are
-/// not one RMS norm at 1e-6 (the mix's norms' epsilon, `kinds::NORMED_MIX_EPS`), more than 15 groups, experts stored quantized in interleaved stacks.
+/// not one RMS norm at 1e-6 (the mix's norms' epsilon, `kinds::NORMED_MIX_EPS`), more than 15 groups.
 pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result<ModelDesc> {
     use super::attn::AttnOp;
     use super::lower::{item, role};
@@ -139,10 +136,8 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
             m.blocks[b].norm_in, m.blocks[b].norm_out
         ));
     }
-    // (the release's FP8 experts: their scales named beside stacks of interleaved rows, which no loader reads)
-    if d.blocks.iter().flatten().any(|(r, s)| r.starts_with("experts_") && matches!(s, Source::Deinterleaved(n) if d.scales.contains_key(n))) {
-        return err(QUANTIZED_STACK_NOT_RUN);
-    }
+    // (the release's FP8 experts, their scales named beside stacks of interleaved rows: each expert's rows decoded to bf16 as they are read, then put back
+    // in order, by the scales the description names (`experts::Stacked`))
     let eps = n0.eps;
     let shape = |n: &str| d.shapes.get(n).cloned();
     let one = |roles: &[(String, Source)], r: &str| match role(roles, r) {
@@ -480,10 +475,10 @@ mod tests {
         let Some(Op::DepthMix(last)) = d.layers[3].last() else { panic!("no final mix") };
         assert!(last.normed && last.add && last.nb == 2 && d.small[last.w_n].ends_with("output_query") && d.small[last.w] == "model.llm.norm.weight");
         assert_eq!((d.softcap, d.final_norm.is_none()), (30.0, true));
-        // (the release's FP8 experts in stacks of interleaved rows: refused by name)
+        // (the release's FP8 experts in stacks of interleaved rows: lowered, its experts read by their scales as the loader reads them)
         let h: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/headers/Inkling-2-Small-MXFP8.json")).unwrap();
         let r = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
-        let e = lower(&r, Vec::new(), 4096, &super::super::Stage::whole(48)).map(|_| ()).unwrap_err();
-        assert!(e.msg.contains(super::QUANTIZED_STACK_NOT_RUN), "{}", e.msg);
+        let low = lower(&r, Vec::new(), 4096, &super::super::Stage::whole(48)).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((low.layers.len(), r.scales.len()), (48, 96));
     }
 }

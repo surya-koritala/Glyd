@@ -3122,6 +3122,54 @@ mod tests {
         }
     }
 
+    /// Inkling 2's release loads as its bf16 twin, on the host, up to the upload: the logits case's small model written twice, once every matrix bf16 and
+    /// once as the release stores its experts: each layer's stacks FP8 (E4M3) with a byte's power-of-two scale a run of 32 of a row (`X_scale`), the gate
+    /// and up stack's rows interleaved as the bf16 one's are. With the stored formats its loader reads (`Held::stored`): every expert's words (each row
+    /// decoded by its own scales, then the halves put back) and the experts' one lossless pack at penguin, the level its row runs, are the twin's.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn an_inkling2_release_loads_as_its_bf16_twin() {
+        use super::Stacked;
+        use crate::runtime::describe_tests::twins;
+        use crate::weights::{Layout, Packed};
+        use glyd_gpu::safetensors::Checkpoint;
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/inkling2_tiny_manifest.json")).unwrap();
+        let mut cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+        cfg["quantization_config"] = serde_json::json!({"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [1, 32], "scale_fmt": "ue8m0",
+            "modules_to_not_convert": ["model.llm.unembed", "model.visual", "model.llm.layers.*.attn.*"]});
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        let st = kinds.stored();
+        let layers = super::of_layers(&kinds, (0, kinds.desc.blocks.len() / 2), 2).count();
+        assert_eq!(st.scales.len(), 2 * layers, "each layer's two stacks");
+        let (plain, released) = twins("inkling2-fp8", &cfg, &kinds, &fp8_stack);
+        let (cp, cr) = (Checkpoint::open(&plain).unwrap(), Checkpoint::open(&released).unwrap());
+        let same = |a: &Packed, b: &Packed| {
+            a.data == b.data && a.b1 == b.b1 && a.b2 == b.b2 && (a.rows, a.cols) == (b.rows, b.cols) && format!("{:?}", a.words) == format!("{:?}", b.words)
+        };
+        let mut experts = 0;
+        for (_, m, roles) in super::of_layers(&kinds, (0, layers), 2) {
+            let e = m.experts;
+            let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+            let (up, down) = (Stacked::stored(find("experts_gate_up"), e, "up", &st).unwrap(), Stacked::stored(find("experts_down"), e, "down", &st).unwrap());
+            let (pu, pd) = (Stacked::of(find("experts_gate_up"), e, "up").unwrap(), Stacked::of(find("experts_down"), e, "down").unwrap());
+            assert!(matches!((&up, &down), (Stacked::Parts(p, _), Stacked::One(..)) if p[0].2), "the gate and up stack's rows interleaved");
+            for (r, p) in [(&up, &pu), (&down, &pd)] {
+                let (rows, cols) = r.dims(&cr, None, e).unwrap();
+                assert_eq!((rows, cols), p.dims(&cp, None, e).unwrap());
+                for x in 0..e {
+                    assert!(r.expert(&cr, x, rows, cols).unwrap() == p.expert(&cp, x, rows, cols).unwrap(), "{}", r.name_of(x));
+                    experts += 1;
+                }
+                assert!(same(&r.lossless(&cr, e, Layout::Tiered).unwrap(), &p.lossless(&cp, e, Layout::Tiered).unwrap()), "{}: penguin", r.name());
+            }
+        }
+        assert!(experts > 0);
+        drop((cp, cr));
+        for dir in [plain, released] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// Mistral Large as released loads on the host as the latent route's loader reads it, up to the upload: the logits case's small model (256 wide, 16
     /// experts of 128 in seven of its eight layers, a shared MLP) written twice, once every matrix bf16 and once as the family releases it: every product
     /// its quantization_config does not leave out (the queries' and output products, the indexer's query product, the dense MLP's, every expert's and the

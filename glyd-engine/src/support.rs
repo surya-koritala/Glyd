@@ -65,9 +65,10 @@ pub enum Family {
     /// the description's own (src/dynamic/alice.rs `stage`), and its draft layer left by name. Inkling 2 (`inkling2`) is in this row too: an attention
     /// of relative logits, L2-clipped queries and keys, a sink a token and an output gate, its full layers' keys and values of inputs of their own through
     /// dynamic convolutions, then experts of the soft-capped SwiGLU, every block on the normed depth mix (its block attention residuals); its loader the
-    /// description's own (src/dynamic/inkling2.rs `stage`), every expert on the GPU, at penguin alone (the packer writes none of its interleaved gate and
-    /// up rows, and the expert cache places none). As released its experts are FP8 in stacks of interleaved rows, which no loader reads: it is refused by
-    /// that name. Its vision tower and its draft layers are left by name; its Mini size (`inkling2_loop`) is no family of this row.
+    /// description's own (src/dynamic/inkling2.rs `stage`), at penguin, the row's one level. As released its experts are FP8 (E4M3) in stacks of
+    /// interleaved rows with a byte's power-of-two scale a run of 32 of a row, which the loader decodes to bf16 an expert at a time as it reads them, each
+    /// weight the release's own value, then puts the halves back (`dynamic::experts::Stacked`). Its vision tower and its draft layers are left by name; its
+    /// Mini size (`inkling2_loop`) is no family of this row.
     Ling,
     DeepSeekV4,
     /// DeepSeek-V4.1 (`deepseek_v41`: CSA2's compressed attention sharing its parts across layers, lagged mHC, Engram): penguin on the dynamic route, on one
