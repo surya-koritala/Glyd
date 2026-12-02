@@ -3,6 +3,9 @@
 //!   glyd-engine intake MODEL [--revision R] [--record DIR]   the first step of adding a model family, or of meeting a new release (src/intake.rs): MODEL (a Hub repo, read by ranges with no weights;
 //!                                                             a directory; a recorded header) against the description builders: whether it describes, every config key not understood, every tensor
 //!                                                             not read or missing, a new family's keys and tensor groups, signs of the layer kinds it needs; --record writes the header fixture
+//!   glyd-engine addfamily [ORG/NAME ...] [--revision R] [--case CASE,...]   the mechanical steps of adding a family (src/addfamily.rs, docs/guide/src/adding-a-family.md): each repo
+//!                                                             taken in and its header recorded in tests/fixtures/headers, every fixture config's missing description record written, every case's
+//!                                                             missing reference fixture recorded from its CPU reference (--case: anew), then what is half added, each a sentence (exit 3 where any)
 //!   glyd-engine pack MODEL OUT [--threads N] [--layout auto|mma|mma12|i6|i5|i4]   pack a checkpoint (every matrix, the embedding too); i6, i5 and i4: a lossy level's glyd-v7 directory (Qwen3.5, Nemotron 3 Super: at i4 its experts in four-bit codes, every other matrix in six-bit ones; GLM-5.3-Flash)
 //!   glyd-engine calibrate-experts MODEL OUT [--tokens 32768] [--devices 0,1 --split CUTS] [--context 4096] [--synthetic]   hummingbird's corpus pass (src/hb_usage.rs): the model on the engine over the
 //!                                                             calibration corpus, each MoE layer's router choices counted per expert into the usage file OUT
@@ -223,6 +226,12 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "hubslice" => glyd_engine::hub::slice_cmd(&a),
         "intake" => {
             if !glyd_engine::intake::run(&a)? {
+                std::process::exit(3);
+            }
+            Ok(())
+        }
+        "addfamily" => {
+            if !glyd_engine::addfamily::run(&a)? {
                 std::process::exit(3);
             }
             Ok(())

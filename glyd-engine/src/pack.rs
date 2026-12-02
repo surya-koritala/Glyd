@@ -125,9 +125,17 @@ pub(crate) fn walk(
     }
     let per = nb / layers;
     let dims = |n: &str| shape(n).ok_or_else(|| Error(format!("the description has no shape for {n}")));
+    // (a matrix's rows and columns; one stored transposed (`weights::turned_member`, Ergo's shared expert) the stored matrix's turned)
+    let matrix = |m: &str| -> Result<(usize, usize)> {
+        let (n, turned) = crate::weights::member_turned(m).map_or((m, false), |n| (n, true));
+        match dims(n)?[..] {
+            [r, c] => Ok(if turned { (c, r) } else { (r, c) }),
+            ref s => err(format!("{m}: {s:?}, not a matrix")),
+        }
+    };
     let pack = |members: &[String]| -> Result<Pack35> {
-        let cols = *dims(&members[0])?.get(1).ok_or_else(|| Error(format!("{}: not a matrix", members[0])))?;
-        let parts = members.iter().map(|m| Ok((m.clone(), dims(m)?[0]))).collect::<Result<Vec<_>>>()?;
+        let cols = matrix(&members[0])?.1;
+        let parts = members.iter().map(|m| Ok((m.clone(), matrix(m)?.0))).collect::<Result<Vec<_>>>()?;
         Ok(Pack35 { key: Pack35::saved(&members[0]).to_string(), parts, cols })
     };
     let parts_of =
@@ -148,7 +156,13 @@ pub(crate) fn walk(
                 }
                 _ => None,
             };
-            let names = |r: &str| roles.iter().find(|(x, _)| x == r).map(|(_, s)| s.names());
+            // (a product's members: a role stored transposed, its matrix turned)
+            let names = |r: &str| {
+                roles.iter().find(|(x, _)| x == r).map(|(_, s)| match s {
+                    Of::Transposed(n) => vec![crate::weights::turned_member(n)],
+                    s => s.names(),
+                })
+            };
             let product = |r: &str| products.iter().position(|p| p.contains(&r));
             let (mut bk, mut bp, mut made, mut experts_done) = (Vec::new(), Vec::new(), vec![false; products.len()], false);
             for (r, src) in roles {
@@ -159,11 +173,12 @@ pub(crate) fn walk(
                     // (every routed expert's matrices, expert by expert, each role's in its order; where the block's experts are one stack of them all (a
                     // tensor [experts, rows, cols] as stored, Granite Swash's, or one whose gate and up rows are interleaved, Inkling's: `Source::Deinterleaved`),
                     // each expert's rows of its stack, as the sizer counts them, its save refused by `planned`)
+                    // (or one whose every matrix is stored transposed, Ergo's: `Source::Transposed` of the stack, each expert's rows its stored columns)
                     let stacked = roles.iter().any(|(r, s)| {
                         r.starts_with("experts_")
                             && match s {
                                 Of::Deinterleaved(_) => true,
-                                Of::Tensor(n) => dims(n).is_ok_and(|x| x.len() == 3),
+                                Of::Tensor(n) | Of::Transposed(n) => dims(n).is_ok_and(|x| x.len() == 3),
                                 _ => false,
                             }
                     });
@@ -179,6 +194,9 @@ pub(crate) fn walk(
                         .map(|(r, s)| match s {
                             Of::Experts(v) if v.len() == m.experts => Ok((r.as_str(), v.clone())),
                             Of::Tensor(n) | Of::Deinterleaved(n) if stacked => Ok((r.as_str(), rows_of(n)?)),
+                            Of::Transposed(n) if stacked => {
+                                Ok((r.as_str(), rows_of(n)?.into_iter().map(|v| v.iter().map(|m| crate::weights::turned_member(m)).collect()).collect()))
+                            }
                             other => err(format!(
                                 "block {b}: the experts' role {r} is {other:?}, where {} experts' tensors are, a tensor (or its rows) an expert",
                                 m.experts
@@ -191,6 +209,12 @@ pub(crate) fn walk(
                                 let (n, a, z) = crate::weights::member_rows(one).unwrap_or_default();
                                 let cols = *dims(n)?.last().unwrap_or(&0);
                                 Ok(Pack35 { key: Pack35::saved(one).to_string(), parts: vec![(one.clone(), z - a)], cols })
+                            }
+                            // (an expert's rows of a stack whose every matrix is stored transposed: the stored rows its columns, its rows the stack's last dimension)
+                            [one] if crate::weights::member_turned(one).and_then(crate::weights::member_rows).is_some() => {
+                                let (n, a, z) = crate::weights::member_turned(one).and_then(crate::weights::member_rows).unwrap_or_default();
+                                let rows = *dims(n)?.last().unwrap_or(&0);
+                                Ok(Pack35 { key: Pack35::saved(one).to_string(), parts: vec![(one.clone(), rows)], cols: z - a })
                             }
                             _ => pack(members),
                         }
@@ -1524,6 +1548,7 @@ mod tests {
             "granite",
             "granite-speech",
             "granite-docling",
+            "granite-vision",
             "mellum",
             "lfm3",
             "muse-glimmer",
@@ -1542,6 +1567,7 @@ mod tests {
             "nanbeige",
             "dory",
             "inkling",
+            "ergo",
         ];
         let (mut differ, mut types, mut refused, mut joined) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for case in cases {

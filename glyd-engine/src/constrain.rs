@@ -1602,6 +1602,13 @@ mod tests {
                 format!("</atem:invoke>\n{}", atem.close),
             ),
         ];
+        // (Ergo's: a JSON object between its control tokens, nothing between the marks and the object)
+        cases.push((
+            Row::ergo(),
+            format!("{}}}<ctrl4>", weather("Zürich")),
+            "get_weather\", \"arguments\": {\"city\": \"Paris\"}}<ctrl4>".into(),
+            "{}}<ctrl4>".into(),
+        ));
         // (a markup no family writes, as a row with no code of its own: its grammar too)
         cases.push((
             crate::tools::tests::made_up(),

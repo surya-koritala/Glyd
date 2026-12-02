@@ -6607,6 +6607,8 @@ mod tests {
     /// 5.04 GB of files, 3.67 GB of them its text model (the speech encoder, its projector and the encoder's projection onto the vocabulary held at no
     /// level), penguin over its 16,384 positions on every preset GPU. Granite Docling v2 500M and 2B: 1.15 and 5.37 GB of files, 0.77 and 3.47 GB their text
     /// models (the vision encoder, the router, the draft layers and the 2B's copy of its tied head held at no level), penguin over 32,768 tokens everywhere.
+    /// Granite Vision 5.0 4B: 7.99 GB of files, 6.81 GB of them its text model (the SigLIP tower, the image-newline vector and the deepstack and spatial
+    /// projectors held at no level; penguin 4.59 GB, wren 1.93), penguin on every preset GPU, over 17,321 tokens on the laptop's RTX 4060.
     #[test]
     fn granite_dense_releases_are_sized_as_their_text_models() {
         use crate::weights::Layout;
@@ -6625,7 +6627,7 @@ mod tests {
         let machines = ["rtx4060-laptop", "rtx4080s", "rtx4090", "l4", "h100"];
         // (each release: its files, its text model's bf16, its weights at penguin, kestrel, linnet and wren, its layers, a token's keys and values (bf16, the
         // 12-bit pages'), and its plan on each machine)
-        let releases: [(&str, u64, u64, [u64; 4], usize, [u64; 2], [Fit; 5]); 6] = [
+        let releases: [(&str, u64, u64, [u64; 4], usize, [u64; 2], [Fit; 5]); 7] = [
             (
                 "granite-4.2-3b",
                 7_319_475_200,
@@ -6697,6 +6699,21 @@ mod tests {
                 24,
                 [49_152, 37_824],
                 [0; 5].map(|_| Ok(("penguin", 32_768, 2_518_729_480))),
+            ),
+            (
+                "granite-vision-5.0-4b",
+                7_994_407_808,
+                6_805_672_960,
+                [4_593_964_032, 2_777_810_699, 2_352_482_059, 1_927_153_419],
+                40,
+                [81_920, 81_920],
+                [
+                    Ok(("penguin", 17_321, 4_593_964_032)),
+                    Ok(("penguin", 32_768, 4_593_964_032)),
+                    Ok(("penguin", 32_768, 4_593_964_032)),
+                    Ok(("penguin", 32_768, 4_593_964_032)),
+                    Ok(("penguin", 32_768, 4_593_964_032)),
+                ],
             ),
         ];
         for (name, files, bf16, levels, layers, per, fits) in releases {
@@ -7081,6 +7098,55 @@ mod tests {
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: no plan: {plan:?}"));
             assert_eq!((p.level, p.kind, p.experts.is_none()), ("penguin", Kind::Qwen3, true), "{machine}: {p:?}");
         }
+    }
+
+    /// Ergo as released, Ergo-bf16 by its recorded header: a family of the described layers, sized from its description at penguin, 1,492.9 GB of the
+    /// release's 2,211.4 GB of bf16 (its files 2,215.7 GB, the embedding fp32): its 64 layers on the dense engine, 63 of them 256 experts of which a token
+    /// takes 8, beside a shared expert; a ring a layer (its 16 full layers a token's 8 x 128 keys and values, its 48 windowed ones a sequence's). Its lossy
+    /// levels are saves the packer does not write of experts stacked in one tensor a layer: refused by name. `fit` plans it on no preset machine: its
+    /// penguin takes 1,393.1 GiB of GPU memory at 4,096 tokens of context, and its row's route is one GPU's (an H100's 79 GiB, a GB10's 112). Its MXFP8
+    /// release is refused at every level by its experts' stored form, FP8 stacked a layer, which no loader reads.
+    #[test]
+    fn ergo_is_sized_and_refused_from_its_releases() {
+        use crate::weights::Layout;
+        let name = "Ergo-bf16";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let released: u64 = header.rows.iter().map(|r| r.bytes).sum();
+        let lv = sizing::level_of(&args(&["run", "m"]), "m", name, Layout::Tiered, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!((lv.kind, lv.row.name, lv.state, lv.draft), (Kind::Qwen3, "described layers", 0, None));
+        assert_eq!((released, lv.bf16, lv.weights), (2_215_668_481_024, 2_211_368_238_080, 1_492_934_287_998));
+        assert_eq!((lv.layers.as_ref().unwrap().low.layers.len(), lv.per[0]), (64, 16 * 2 * 8 * 128 * 2));
+        let c = lv.experts.as_ref().unwrap().as_ref().unwrap_or_else(|m| panic!("its experts: {m}"));
+        assert_eq!((c.experts, c.top_k, c.moe.iter().filter(|x| **x).count()), (256, 8, 63));
+        for l in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let e = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).map(|_| ()).unwrap_err();
+            assert!(e.what.contains("experts stacked in one tensor a layer, which the packer does not write yet"), "{l:?}: {}", e.what);
+        }
+        let release = |name: &str| {
+            let (text, header) = recorded_release(name);
+            let dir = model_dir("released-ergo", name, &text);
+            header.write(&dir.join(crate::sizes::GGUF_TENSORS));
+            dir
+        };
+        let dir = release(name);
+        for machine in ["rtx4080s", "rtx4090", "l4", "a100-80g", "h100", "8xh100", "dgx-spark"] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert!(plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none(), "{machine}: {plan:?}");
+            let why = plan.options[0].why.clone().unwrap_or_default();
+            assert!(why.contains("at the penguin level takes about 1393.1 GiB of GPU memory"), "{machine}: {why}");
+        }
+        let fp8 = release("Ergo-mxfp8");
+        for machine in ["h100", "8xh100"] {
+            let plan = planned(&args(&["fit", fp8.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            assert!(
+                plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains(crate::dynamic::split::STACKED_QUANTIZED_NOT_RUN))),
+                "{machine}: {plan:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let _ = std::fs::remove_dir_all(fp8.parent().unwrap());
     }
 
     /// Command A+ (Cohere2 MoE) as released (#556), North-Mini-Code-1.0 by its recorded header: a family of the described layers, sized from its description at

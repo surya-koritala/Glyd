@@ -284,7 +284,7 @@ mod reader_tests {
         let (att, moe) = (&d.desc.blocks[0], &d.desc.blocks[1]);
         let (Body::Mixer(Mixer::Attention(a)), Body::Ffn(Ffn::Moe(m))) = (&att.body, &moe.body) else { panic!("{:?}", att.body) };
         assert_eq!((att.norm_in.eps, att.norm_out.map(|n| n.eps), a.scale), (c.eps, Some(c.post_eps), c.qk_scale / 8.0));
-        assert_eq!((m.router.logit_scale, m.router.scale, &moe.residual), (c.out_mult, c.route_scale, &Residual::Gated(GateP { temperature: c.gate_temp })));
+        assert_eq!((m.router.logit_scale, m.router.scale, &moe.residual), (c.out_mult, c.route_scale, &Residual::Gated(GateP::muse(c.gate_temp))));
         for (key, value) in [
             ("final_logit_softcapping", serde_json::Value::Null),
             ("final_logit_softcapping", serde_json::json!(0.0)),

@@ -242,6 +242,9 @@ fn label(b: &Block) -> (Class, String) {
             if let Some(c) = e.conv {
                 s += &format!(", its output convolved ({} taps)", c.taps);
             }
+            if e.out_norm.is_some() {
+                s += ", each output normed by its own weight";
+            }
             s += &format!(", {:?} experts", e.expert.act);
             (Class::Moe, s)
         }
@@ -268,6 +271,7 @@ fn residual_label(b: Option<&Block>) -> String {
         Residual::AddScaled(s) => format!("add times {s}"),
         Residual::Mixed { keep, add } => format!("{keep} times the residual plus {add} times the output"),
         Residual::AddThenScale => "add, then the layer's scalar".into(),
+        Residual::Gated(g) if g.unfloored => "gated a channel, no floor".into(),
         Residual::Gated(_) => "gated".into(),
         Residual::Streams(s) if s.apart.is_some() => format!("{} streams that do not mix", s.streams),
         Residual::Streams(s) => format!("mHC over {} streams", s.streams),
@@ -1229,70 +1233,75 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
     Ok(lines.into_iter().flatten().collect())
 }
 
+/// The cases kindcheck runs (all of them where none is named): the logits checks' cases (src/logits.rs `cases`) but those
+/// `addfamily::NOT_KINDCHECKED` names, which `addfamily::half_added` holds this list to.
+pub const CASES: [&str; 57] = [
+    "gemma4",
+    "gemma4-kv",
+    "qwen35",
+    "qwen35-wide",
+    "qwen35moe",
+    "minicpm",
+    "dense",
+    "domynedge",
+    "granite-swa",
+    "granite-moe",
+    "granite",
+    "granite-speech",
+    "granite-docling",
+    "granite-vision",
+    "mellum",
+    "lfm3",
+    "muse-glimmer",
+    "flint",
+    "cohere2-moe",
+    "north",
+    "kolibri",
+    "apertus",
+    "ricursive",
+    "beam",
+    "nanbeige",
+    "dory",
+    "inkling",
+    "mimo",
+    "mimo-released",
+    "minimax",
+    "minimax-released",
+    "cosmos",
+    "alpamayo-edge",
+    "alpamayo-super",
+    "ergo",
+    "nemotron-h",
+    "muse",
+    "kimi",
+    "kimi-dsa",
+    "glm",
+    "glm-dsa",
+    "glm-dsa-f8",
+    "ling",
+    "ling-released",
+    "mistral",
+    "mistral-released",
+    "alice",
+    "inkling2",
+    "axk2",
+    "dots3",
+    "longcat",
+    "hunyuan",
+    "deepseek-v4",
+    "deepseek-v41",
+    "qwen4x",
+    "qwen4x-s2",
+    "ernie",
+];
+
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
-    const ALL: [&str; 55] = [
-        "gemma4",
-        "gemma4-kv",
-        "qwen35",
-        "qwen35-wide",
-        "qwen35moe",
-        "minicpm",
-        "dense",
-        "domynedge",
-        "granite-swa",
-        "granite-moe",
-        "granite",
-        "granite-speech",
-        "granite-docling",
-        "mellum",
-        "lfm3",
-        "muse-glimmer",
-        "flint",
-        "cohere2-moe",
-        "north",
-        "kolibri",
-        "apertus",
-        "ricursive",
-        "beam",
-        "nanbeige",
-        "dory",
-        "inkling",
-        "mimo",
-        "mimo-released",
-        "minimax",
-        "minimax-released",
-        "cosmos",
-        "alpamayo-edge",
-        "alpamayo-super",
-        "nemotron-h",
-        "muse",
-        "kimi",
-        "kimi-dsa",
-        "glm",
-        "glm-dsa",
-        "glm-dsa-f8",
-        "ling",
-        "ling-released",
-        "mistral",
-        "mistral-released",
-        "alice",
-        "inkling2",
-        "axk2",
-        "dots3",
-        "longcat",
-        "hunyuan",
-        "deepseek-v4",
-        "deepseek-v41",
-        "qwen4x",
-        "qwen4x-s2",
-        "ernie",
-    ];
     let want: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
-    if let Some(w) = want.iter().find(|w| !ALL.contains(w)) {
-        return err(format!("no case {w}: {}", ALL.join(", ")));
+    if let Some(w) = want.iter().find(|w| !CASES.contains(w)) {
+        return err(format!("no case {w}: {}", CASES.join(", ")));
     }
-    let ids: Vec<&'static str> = ALL.iter().copied().filter(|c| want.is_empty() || want.contains(c)).collect();
+    let ids: Vec<&'static str> = CASES.iter().copied().filter(|c| want.is_empty() || want.contains(c)).collect();
     let (mut prompt, steps) = (a.num("prompt", 48usize)?, a.num("steps", 4usize)?);
     // (--sequence --tokens T,T,...: the sequence's own tokens, the prompt the ones before the last `steps` (a sequence `usercheck --ref` served: its prompt, then the
     // tokens the engine chose); --dir DIR: the model in DIR for the one case asked)
