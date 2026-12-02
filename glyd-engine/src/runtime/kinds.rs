@@ -1314,6 +1314,13 @@ pub struct Moe {
 }
 
 impl Moe {
+    /// The block whose router and routed experts block `b` (a block of this kind) runs: the bank's holder's where it reads one (`experts_from`), else `b`
+    /// itself. Where every reader of a block of experts' router takes it from: the CPU reference's bank (`reference::ffn::moe_banked`), a check's router on an
+    /// engine's own router inputs (src/logits.rs `held_on_choices`, `held_to_ref`, `Routers`).
+    pub fn experts_block(&self, b: usize) -> usize {
+        self.experts_from.unwrap_or(b)
+    }
+
     /// The refusal of experts whose outputs are each normed by a weight of their own (`Moe::out_norm`) by a lowering that does not run them: the CPU
     /// reference computes them, and the executor runs them in a model of described layers (`dynamic::lower::dense`: `MoeOp::out_norm`).
     pub const OUT_NORM_NOT_RUN: &'static str =

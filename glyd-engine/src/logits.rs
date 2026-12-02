@@ -1285,7 +1285,8 @@ pub fn held_on_choices(
             return err(format!("{who}: no router's input of token {} in mixture-of-experts layer {}", d.token, d.layer));
         };
         let Body::Ffn(Ffn::Moe(k)) = &m.layers[b].block.body else { return err(format!("block {b} is not a mixture of experts")) };
-        let r = route_of(k, &m.layers[b].p, x, t, None)?;
+        // (a bank's reader: the router is its bank's block's, `Moe::experts_block`)
+        let r = route_of(k, &m.layers[k.experts_block(b)].p, x, t, None)?;
         judged.push((r.own.clone(), margin_between(&r.rank, &r.own, engine)));
     }
     let wrong = |s: f32| s.is_nan() || s >= NEAR;
@@ -7716,6 +7717,30 @@ mod tests {
         carry_lines(&m.0, &fx, &own, &d).unwrap();
     }
 
+    /// Intern-S2's readers on an engine's own routers' choices (`held_on_choices`, the GPU job's logits check), the reference standing in as the engine: its
+    /// own choices but one, at a decode token of the first layer that reads a bank (the third block of experts, which reads the first's), each router's
+    /// input a row of its token's embedding, and the engine's rows the reference's on those choices. The choice apart is judged by the bank's router (a
+    /// reader holds none: `Moe::experts_block`), where it was refused for a reader's missing router before; the rows are the reference's on its choices.
+    #[test]
+    fn a_banks_readers_choices_are_judged_by_the_banks_router() {
+        let (m, fx) = (Made::new("intern", "bank"), short("intern", 6, 3));
+        let own = ref_drive(&m.0, &fx, None, None).unwrap();
+        assert_eq!(own.routed.len(), 4, "four layers of experts, two of them a bank's readers");
+        let mut choices: Choices = own.routed.iter().map(|l| l.iter().map(|r| r.own.clone()).collect()).collect();
+        let d = other_choice(&fx, &own, 2, 2).unwrap();
+        choices[2][d.token] = choices[2][d.token].iter().map(|&e| if e == d.reference[0] { d.engine[0] } else { e }).collect();
+        let rm = ref_model(&m.0).unwrap();
+        let tokens: Vec<u32> = fx.prompt.iter().chain(&fx.decode).chain(&fx.long).copied().collect();
+        let inputs = choices.iter().map(|l| (0..l.len()).map(|t| rm.embed_row(tokens[t] as usize)).collect()).collect();
+        let routing = Routing { choices, inputs, picks: Vec::new() };
+        let rows = ref_drive(&m.0, &fx, Some(&routing.choices), None).unwrap().rows;
+        let fx = Fixture { rows: own.rows.iter().map(|r| Row::from_logits(r)).collect::<Result<Vec<_>>>().unwrap(), ..fx };
+        let held =
+            held_on_choices("the reference standing in", &m.0, &fx, &KIND_BOUND, &rows, &routing, &own, ref_drive).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(held.apart.iter().any(|a| (a.layer, a.token) == (2, d.token)), "the reader's choice apart is judged");
+        assert!(held.logits, "the engine's rows are the reference's on its choices");
+    }
+
     /// The reference on a fixture's tokens with the delta rule in its chunked form (`reference::linear::chunked`): the prompts a pass each, cut in
     /// chunks as the upstream prompt kernels cut them, the decode tokens on the recurrence (`form` None: every pass on the recurrence).
     fn chunked_rows(dir: &Path, fx: &Fixture, form: Option<crate::runtime::reference::linear::chunked::Rounded>) -> Vec<Vec<f32>> {
@@ -8709,8 +8734,10 @@ impl Routers {
         let layers: Vec<usize> =
             e.desc().layers.iter().enumerate().filter(|(_, ops)| ops.iter().any(|op| matches!(op, crate::dynamic::Op::Moe(_)))).map(|x| x.0).collect();
         let mut blocks = Vec::new();
-        for (b, roles) in desc.desc.blocks.iter().zip(&desc.blocks) {
-            let Body::Ffn(Ffn::Moe(m)) = &b.body else { continue };
+        for (b, blk) in desc.desc.blocks.iter().enumerate() {
+            let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
+            // (a bank's reader: its router is its bank's block's roles, `Moe::experts_block`)
+            let roles = desc.blocks.get(m.experts_block(b)).ok_or_else(|| Error(format!("{label}: block {b} reads block {}", m.experts_block(b))))?;
             let mut p = Params::new();
             for (role, src_of) in
                 roles.iter().filter(|(r, _)| matches!(r.as_str(), "router" | "router_bias" | "router_a" | "router_b" | "hash" | "choice_bias"))
@@ -11714,7 +11741,7 @@ pub(crate) fn held_to_ref(
             let margin = match chosen(d.token, moe[d.layer]).map(|c| c.from.clone()) {
                 Some(ChoiceFrom::Router(x)) => {
                     let x: Vec<f32> = x.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
-                    let r = route_of(kind, &m.layers[b].p, &x, fed[d.token], None)?;
+                    let r = route_of(kind, &m.layers[kind.experts_block(b)].p, &x, fed[d.token], None)?;
                     margin_between(&r.rank, &r.own, &engine)
                 }
                 _ => f32::NAN,
