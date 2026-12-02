@@ -1314,9 +1314,9 @@ pub struct Moe {
 }
 
 impl Moe {
-    /// The block whose router and routed experts block `b` (a block of this kind) runs: the bank's holder's where it reads one (`experts_from`), else `b`
-    /// itself. Where every reader of a block of experts' router takes it from: the CPU reference's bank (`reference::ffn::moe_banked`), a check's router on an
-    /// engine's own router inputs (src/logits.rs `held_on_choices`, `held_to_ref`, `Routers`).
+    /// The description's block whose router and routed experts block `b` (a block of this kind) runs: the bank's holder's where it reads one
+    /// (`experts_from`), else `b` itself. Where the CPU reference's bank takes them from (`reference::ffn::moe_banked`); the layers as they run take it
+    /// through `experts_owner`.
     pub fn experts_block(&self, b: usize) -> usize {
         self.experts_from.unwrap_or(b)
     }
@@ -2018,6 +2018,19 @@ impl VisionDesc {
     pub fn patch_dim(&self) -> usize {
         self.channels * self.frames * self.patch * self.patch
     }
+}
+
+/// Which layer holds the router and routed experts that a layer's block of experts runs, among the layers as they run (`order`: each one's description block
+/// and pass, `describe::Described::order`; `blocks`: the description's): for the layer at `at`, the first pass's layer of the block that owns them, a
+/// bank's holder (`Moe::experts_block`) or its own block, every pass of a looped run alike (its weights are held once, by its first pass). A block of
+/// experts an engine holds is a layer that owns its own (`Some(at)`); None for a layer that is no block of experts. The one rule every check of an
+/// engine's experts, routers or traced choices against the description takes (src/logits.rs `experts_apart`, `held_on_choices`, `held_to_ref`,
+/// `Routers`; the reference's `RefModel::experts_owner`): an engine traces a choice a layer that runs, and holds a block's experts once.
+pub fn experts_owner(order: &[(usize, usize)], blocks: &[Block], at: usize) -> Option<usize> {
+    let &(b, _) = order.get(at)?;
+    let Body::Ffn(Ffn::Moe(m)) = &blocks.get(b)?.body else { return None };
+    let owner = m.experts_block(b);
+    order.iter().position(|&x| x == (owner, 0))
 }
 
 /// Looped depth (K4): a run of the description's blocks run more than once, pass after pass, over the same weights. The description names the run's

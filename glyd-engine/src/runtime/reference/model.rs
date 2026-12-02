@@ -263,6 +263,9 @@ pub struct RefModel {
     pub p: Params,
     /// Where Some: `forward` adds the residual (every token's streams) after each block that ends a layer (a feed-forward), a check's view of each layer.
     pub record: Option<Vec<Vec<f32>>>,
+    /// Each layer's description block and pass, as `layers` run them (`describe::Described::order`: a looped run's blocks again for each later pass).
+    /// Empty where a model was put together by hand, whose layers are its blocks once.
+    pub order: Vec<(usize, usize)>,
 }
 
 impl RefModel {
@@ -303,7 +306,27 @@ impl RefModel {
             Some(lp) => Self::passes(lp, layers, &desc, &final_norm)?,
             None => layers,
         };
-        Ok(RefModel { final_norm, embed, head, layers, desc, p, record: None })
+        Ok(RefModel { final_norm, embed, head, layers, desc, p, record: None, order: d.order() })
+    }
+
+    /// Each layer's description block and pass (`order`; a model put together by hand: its blocks once, each its own).
+    fn layer_order(&self) -> Vec<(usize, usize)> {
+        if self.order.len() == self.layers.len() {
+            self.order.clone()
+        } else {
+            (0..self.layers.len()).map(|b| (b, 0)).collect()
+        }
+    }
+
+    /// The description block layer `at` runs (a later pass of a looped run: the run's block it runs again).
+    pub fn block_of(&self, at: usize) -> usize {
+        self.layer_order().get(at).map_or(at, |x| x.0)
+    }
+
+    /// The layer whose router and routed experts layer `at`'s block of experts runs (`kinds::experts_owner`: a bank's holder, or the first pass's layer of
+    /// the same block of a looped run, else `at` itself); None where `at` is no block of experts.
+    pub fn experts_owner(&self, at: usize) -> Option<usize> {
+        crate::runtime::kinds::experts_owner(&self.layer_order(), &self.desc.blocks, at)
     }
 
     /// The layers of a model with looped depth (`kinds::Looped`) as they run: `layers`, a block's each, in the loop's order (`Looped::order`), a later
@@ -838,6 +861,7 @@ mod tests {
             layers,
             p: Params::new(),
             record: None,
+            order: Vec::new(),
         }
     }
 
@@ -982,6 +1006,7 @@ mod tests {
             layers,
             p: Params::new(),
             record: None,
+            order: Vec::new(),
         }
     }
 
