@@ -944,14 +944,14 @@ mod tests {
         assert!(loopback(&decode("0000000000000000FFFF00000100007F", true).unwrap()) && !loopback(&decode("00000000", false).unwrap()));
     }
 
-    /// A listener on loopback of this test's own process is found and passes; on Linux alone (the scan reads /proc).
+    /// A listener on loopback of this test's own process is found; on Linux alone (the scan reads /proc). The scan's verdict on the whole process is not held
+    /// here: the suite's other tests listen in this same process while this one runs, some on every address.
     #[cfg(target_os = "linux")]
     #[test]
     fn finds_this_process_listener() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        let (out, code) = scan(&[std::process::id()]);
-        assert_eq!(code, 0, "{out}");
+        let (out, _) = scan(&[std::process::id()]);
         assert!(out.contains(&format!("127.0.0.1:{port}")), "{out}");
     }
 }
