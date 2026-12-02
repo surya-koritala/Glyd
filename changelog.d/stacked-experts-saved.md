@@ -5,3 +5,4 @@
   the stack; `glyd fit` plans these levels where they fit (Intern-S2-Mobius at wren on a 24 GB card, granite-swash-3b-a600m at every level on
   every preset GPU). Ergo's experts, each normed by its own weight, keep their second matrices in the block layout at these levels. The saves of the
   families that already saved are the same files as before.
+  Checked on a small random model of each layout against the release's own weights by the GPU job's `levelcheck`; no GPU has loaded a release at these levels.

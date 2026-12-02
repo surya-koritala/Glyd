@@ -3,3 +3,4 @@
   release's own value (the E4M3 value times 2^(scale - 127), exact in bf16), then held as the bf16 release's experts are. It is planned and loaded
   at its row's levels as its bf16 release is, its lossy saves reading each expert's FP8 rows by their scales. Ergo's MXFP4 release is still refused
   by name: no loader reads stacks of FP4 codes.
+  Checked on the host only, against the bf16 form of the same small model: no GPU has loaded this release.
