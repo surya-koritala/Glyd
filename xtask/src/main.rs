@@ -12,6 +12,8 @@
 //!     cargo xtask gen-models [OUT.md]                      # the guide's models page from the engine's table (gen_models.rs)
 //!     cargo xtask gen-reference [OUT_DIR]                  # the guide's API, service and config pages from docs/ (gen_reference.rs)
 //!     cargo xtask route-tables SWEEP... --record DIR | --render TABLES.json   # the library's route tables from a sweep (route_tables.rs)
+//!     cargo xtask kernel-regs PTXAS_OUTPUT KERNELS_DIR     # a kernel past 64 registers a thread names its block size (kernel_regs.rs)
+//!     cargo xtask fuzz-seed [TARGET...]                    # fuzz/corpus's seeds (fuzz_seed.rs)
 //!
 //! A task prints what it did, or says what is wrong on stderr and exits 1 (2: the command line was not understood).
 
@@ -21,10 +23,12 @@ mod changelog_insert;
 mod ci_doctor_check;
 mod ci_plan_check;
 mod ci_restore_mtimes;
+mod fuzz_seed;
 mod gate_docs;
 mod gen_models;
 mod gen_reference;
 mod json;
+mod kernel_regs;
 mod py;
 #[cfg(test)]
 mod record;
@@ -70,7 +74,9 @@ const TASKS: &str = "tasks:
   gate-docs
   gen-models [OUT.md]
   gen-reference [OUT_DIR]
-  route-tables SWEEP.json|LAYOUTS_DIR [...] --record DIR [--header H] | --render TABLES.json [--header H]";
+  route-tables SWEEP.json|LAYOUTS_DIR [...] --record DIR [--header H] | --render TABLES.json [--header H]
+  kernel-regs PTXAS_OUTPUT KERNELS_DIR
+  fuzz-seed [TARGET...]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -88,6 +94,8 @@ fn main() {
         Some("gen-models") => gen_models::main(&repo(), &args[1..], &mut out),
         Some("gen-reference") => gen_reference::main(&repo(), &args[1..], &mut out),
         Some("route-tables") => route_tables::main(&repo(), &args[1..], &mut out),
+        Some("kernel-regs") => kernel_regs::main(&args[1..], &mut out),
+        Some("fuzz-seed") => fuzz_seed::main(&repo(), &args[1..], &mut out),
         Some("-h" | "--help") | None => {
             println!("usage: cargo xtask TASK ...\n{TASKS}");
             return;

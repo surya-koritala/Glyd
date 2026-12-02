@@ -1,0 +1,20 @@
+--- IN a.json
+|{"z": 1, "a": [1.5, "x"]}
+--- IN b_config.json
+\{"architectures": ["Qwen3ForCausalLM"], "rms_norm_eps": 1e-06}
+--- IN b_generation_config.json
+\{"eos_token_id": [1, 2], "temperature": 0.6}
+--- IN c_config.json
+\{"model_type": "gemma4"}
+--- IN x_generation_config.json
+\{"eos_token_id": 3}
+--- IN qwen35_configs.json
+\{"Qwen/Qwen3.5-0B-very-long-name/0": {"hidden_size": 0, "rms_norm_eps": 1e-06, "rope_theta": 10000000.0, "x": [0.1, 2.5e-17, 1e+16, -0.0], "é": "ü▁"}, "Qwen/Qwen3.5-1B-very-long-name/1": {"dup": true}, "Qwen/Qwen3.5-2B-very-long-name/2": {"hidden_size": 128, "rms_norm_eps": 1e-06, "rope_theta": 10000000.0, "x": [0.1, 2.5e-17, 1e+16, -0.0], "é": "ü▁"}, "Qwen/Qwen3.5-3B-very-long-name/3": {"hidden_size": 192, "rms_norm_eps": 1e-06, "rope_theta": 10000000.0, "x": [0.1, 2.5e-17, 1e+16, -0.0], "é": "ü▁"}, "Qwen/Qwen3.5-4B-very-long-name/4": {"hidden_size": 256, "rms_norm_eps": 1e-06, "rope_theta": 10000000.0, "x": [0.1, 2.5e-17, 1e+16, -0.0], "é": "ü▁"}, "Qwen/Qwen3.5-5B-very-long-name/5": {"hidden_size": 320, "rms_norm_eps": 1e-06, "rope_theta": 10000000.0, "x": [0.1, 2.5e-17, 1e+16, -0.0], "é": "ü▁"}, "Qwen/Qwen3.5-6B-very-long-name/6": {"hidden_size": 384, "rms_norm_eps": 1e-06, "rope_theta": 10000000.0, "x": [0.1, 2.5e-17, 1e+16, -0.0], "é": "ü▁"}, "Qwen/Qwen3.5-7B-very-long-name/7": {"hidden_size": 448, "rms_norm_eps": 1e-06, "rope_theta": 10000000.0, "x": [0.1, 2.5e-17, 1e+16, -0.0], "é": "ü▁"}, "Qwen/Qwen3.5-8B-very-long-name/8": {"hidden_size": 512, "rms_norm_eps": 1e-06, "rope_theta": 10000000.0, "x": [0.1, 2.5e-17, 1e+16, -0.0], "é": "ü▁"}, "Qwen/Qwen3.5-9B-very-long-name/9": {"hidden_size": 576, "rms_norm_eps": 1e-06, "rope_theta": 10000000.0, "x": [0.1, 2.5e-17, 1e+16, -0.0], "é": "ü▁"}, "Qwen/Qwen3.5-10B-very-long-name/10": {"hidden_size": 640, "rms_norm_eps": 1e-06, "rope_theta": 10000000.0, "x": [0.1, 2.5e-17, 1e+16, -0.0], "é": "ü▁"}, "Qwen/Qwen3.5-11B-very-long-name/11": {"hidden_size": 704, "rms_norm_eps": 1e-06, "rope_theta": 10000000.0, "x": [0.1, 2.5e-17, 1e+16, -0.0], "é": "ü▁"}, "Qwen/Qwen3.5-12B-very-long-name/12": {"hidden_size": 768, "rms_norm_eps": 1e-06, "rope_theta": 10000000.0, "x": [0.1, 2.5e-17, 1e+16, -0.0], "é": "ü▁"}}
+--- IN chat_qwen3.json
+\{"template": "{% for m in messages %}{{ m.content }}{% endfor %}", "cases": []}
+--- IN t.jinja
+|{{ bos_token }}{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}
+--- IN u.jinja
+\{# é ✓ #}{{ x }}
+--- IN not_a_fixture.txt
+\ignored
