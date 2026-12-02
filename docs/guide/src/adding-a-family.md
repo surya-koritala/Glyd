@@ -30,8 +30,10 @@ of a terabyte is read in seconds. `MODEL` can also be a directory, or a recorded
 
 - **what the model is**: its model type (and its text model's, in a wrapper), its architecture's name, how many tensors it has and their size;
 - **where it describes**: the layer kinds of its blocks; how many of the checkpoint's tensors the description reads, by which names'
-  convention, and each part it leaves by name with its count (a vision tower, a projector, draft layers); whether a row of the support table
-  (`src/support.rs`) runs it, and at which levels, or the refusal `glyd run` would give; then every tensor of the checkpoint the description
+  convention, and each part it leaves by name with its count (a vision tower, a projector, draft layers); the row of the support table
+  (`src/support.rs`) that runs it and, at each level `glyd fit` tries, what `glyd fit` and `glyd run` say there, by the functions they use: it
+  runs where a machine holds it (how much memory it takes, and on which machine, `glyd fit ORG/NAME --machine M` says), or it is refused in
+  their words (a loader that does not lower it, a save the packer does not write); then every tensor of the checkpoint the description
   does not read and every tensor it reads that the checkpoint lacks, grouped by name with the layer and expert numbers masked
   (`model.layers.{L}.mlp.experts.{E}.up.weight`);
 - **where a family's builder refuses it**: the refusal, and *every* config key the builder does not understand, not the first one;
@@ -42,7 +44,8 @@ of a terabyte is read in seconds. `MODEL` can also be a directory, or a recorded
   of that code.
 
 It ends with status 0 where the model describes and its checkpoint is read whole, and 3 where it does not. For a release of a family that is
-here, a clean report means there is nothing to do. A key that is not understood, or a tensor that is not read, is the whole of the work.
+here, a clean report, every level of it `runs`, means there is nothing to do. A key that is not understood, or a tensor that is not read, is
+the builder's work; a level refused is the work of the part its words name.
 
 A model that describes but that no row runs says so: a family a description is the whole of joins by its model type in
 `runtime::describe::LAYERS` (the "described layers" row, loaded by the dense loader).
@@ -129,6 +132,7 @@ Beside `no_family_is_half_added`, these hold every family, with no line of the f
 - every recorded header describes, every tensor of its checkpoint is read or is a part the description names as left, and every tensor it
   reads is there (`every_recorded_release_describes_or_says_what_it_lacks`, which reads the folder);
 - every fixture config's description is the one recorded (`fixture_descriptions_are_unchanged`);
+- what intake says of every recorded header at each level is what `glyd fit` says (`intake_says_what_fit_says`);
 - every case's reference is well conditioned: the CPU reference against itself with the roundings an engine makes is within a tenth of the
   bound (`every_case_held_to_a_reference_is_well_conditioned`), and the reference still makes its fixture, bit for bit
   (`every_reference_holds_its_fixture`, run by the gate);

@@ -13,7 +13,9 @@
 //!     word, not a reading of the release's code: it says where to look.
 //!
 //!   - where it describes, how much it reads (the tensors its description reads of the checkpoint's, by its names' convention, and the parts it leaves by
-//!     name) and whether a row of the support table runs it (`support::family`): the row and its levels, or the refusal `run` would give.
+//!     name) and the row of the support table that runs it, with each level `glyd fit` tries and the verdict `fit` and `run` give there, by their own
+//!     functions (`plan::release_levels`): it runs where a machine holds it (the memory, the context and the machine are `fit`'s to say), or the refusal
+//!     in their words; or the refusal of a model no row runs. It never says more than `fit` does (`plan`'s test `intake_says_what_fit_says`).
 //!
 //! `--record DIR` writes the recorded header DIR/NAME.json (a Hub repo's alone), the fixture the family's tests hold its description to, and says the
 //! next step (`glyd-engine addfamily`: its description recorded, and what the family still lacks).
@@ -113,14 +115,23 @@ pub struct Report {
     pub read: usize,
     pub convention: String,
     pub left: Vec<(String, usize)>,
-    /// Described models: the row of the support table that runs it and its levels, or the refusal `run` gives it.
-    pub runs: Option<std::result::Result<(String, Vec<String>), String>>,
+    /// Described models: the row of the support table that runs it and each level `fit` tries with the refusal `fit` and `run` give it there (None: it runs
+    /// where a machine holds it), or the refusal of a model no row runs (`plan::release_levels`).
+    pub runs: Option<std::result::Result<(String, Vec<(String, Option<String>)>), String>>,
 }
 
 impl Report {
     /// The model describes and its checkpoint is read whole but the parts its description leaves.
     pub fn ok(&self) -> bool {
         self.refusal.is_none() && self.not_read.is_empty() && self.missing.is_empty()
+    }
+
+    /// The levels it runs at wherever a machine holds it, as `fit` and `run` say (described models).
+    pub fn levels(&self) -> Vec<&str> {
+        match &self.runs {
+            Some(Ok((_, levels))) => levels.iter().filter(|(_, no)| no.is_none()).map(|(l, _)| l.as_str()).collect(),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -203,8 +214,9 @@ fn signs_of(cfg: &serde_json::Value, groups: &[Group]) -> Vec<(String, String, S
     out
 }
 
-/// What a config.json's text and its checkpoint's table of tensors say of the model against the engine's description builders.
-pub fn inspect(config: &str, table: &Table) -> Result<Report> {
+/// What a config.json's text and its checkpoint's table of tensors say of the model `name` (its Hub repo, or a directory: the name `fit` and `run` are
+/// given, which their refusals say) against the engine's description builders, and at each level against the planner.
+pub fn inspect(name: &str, config: &str, table: &Table) -> Result<Report> {
     let cfg: serde_json::Value = serde_json::from_str(config).map_err(|e| Error(format!("config.json: {e}")))?;
     let c = ModelConfig::from_value(&cfg)?;
     let have: BTreeSet<String> = table.rows.iter().map(|r| r.name.clone()).collect();
@@ -229,11 +241,9 @@ pub fn inspect(config: &str, table: &Table) -> Result<Report> {
             r.convention = d.convention.to_string();
             let under = |p: &str, n: &str| p.strip_prefix('*').map_or(n.starts_with(p), |sfx| n.ends_with(sfx));
             r.left = d.unread.iter().map(|p| (p.clone(), have.iter().filter(|n| !names.contains(*n) && under(p, n)).count())).filter(|(_, n)| *n > 0).collect();
-            r.runs = Some(match crate::support::family(config, "the model") {
-                Ok(f) => {
-                    let row = crate::support::row(f);
-                    Ok((row.name.to_string(), row.levels.iter().map(|l| l.to_string()).collect()))
-                }
+            // (each level as `fit` and `run` take the release, by their own functions: never more than they say)
+            r.runs = Some(match crate::plan::release_levels(name, &c) {
+                Ok((row, levels)) => Ok((row.name.to_string(), levels.into_iter().map(|(l, v)| (l.to_string(), v.err().map(|e| e.what))).collect())),
                 Err(e) => Err(e.what),
             });
         }
@@ -295,7 +305,26 @@ pub fn render(name: &str, r: &Report) -> String {
                 if left.is_empty() { String::new() } else { format!("; leaves by name {}", left.join(", ")) }
             ));
             match &r.runs {
-                Some(Ok((row, levels))) => s.push_str(&format!("Runs: the support table's row {row:?}, at {}\n", levels.join(", "))),
+                Some(Ok((row, levels))) => {
+                    // (a level that runs, runs where a machine holds it: the memory it takes, at what context and on which machine, is `fit`'s to say)
+                    if levels.is_empty() {
+                        s.push_str(&format!("The support table's row {row:?} sizes no level of it here: `glyd fit {name}` gives the planner's estimate\n"));
+                    } else if r.levels().is_empty() {
+                        s.push_str(&format!(
+                            "Runs at no level: the support table's row {row:?} refuses it at each, in the words of `glyd fit` and `glyd run`:\n"
+                        ));
+                    } else {
+                        s.push_str(&format!(
+                            "Runs: the support table's row {row:?}; each level as `glyd fit` and `glyd run` take it (the memory a level takes, on a machine: glyd fit {name} --machine M):\n"
+                        ));
+                    }
+                    for (l, no) in levels {
+                        match no {
+                            None => s.push_str(&format!("  {l:<12} runs\n")),
+                            Some(why) => s.push_str(&format!("  {l:<12} refused: {why}\n")),
+                        }
+                    }
+                }
                 Some(Err(why)) => s.push_str(&format!(
                     "No row of the support table runs it: {why} (a family a description is the whole of joins by its model type in runtime::describe::LAYERS)\n"
                 )),
@@ -386,7 +415,7 @@ pub fn run(a: &Args) -> Result<bool> {
 /// model describes and its checkpoint is read whole.
 pub fn take_in(model: &str, revision: &str, record: Option<&Path>) -> Result<bool> {
     let (name, config, table, header) = read(model, revision)?;
-    let r = inspect(&config, &table)?;
+    let r = inspect(&name, &config, &table)?;
     print!("{}", render(&name, &r));
     if let Some(dir) = record {
         let Some(v) = header else { return err("--record takes a Hub repo: a directory's or a record's header is already here") };
@@ -403,10 +432,12 @@ pub fn take_in(model: &str, revision: &str, record: Option<&Path>) -> Result<boo
 mod tests {
     use super::*;
 
-    fn record(name: &str) -> (String, Table) {
+    /// A recorded header's config and table of tensors, and the repo it was recorded from (the name `fit` and `run` are given).
+    fn recorded(name: &str) -> (String, Table, String) {
         let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers").join(name);
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
-        (v["config"].as_str().unwrap().to_string(), Table::expand(&sizes::groups_of(&v).unwrap()))
+        let repo = v["repo"].as_str().unwrap_or(name.trim_end_matches(".json")).to_string();
+        (v["config"].as_str().unwrap().to_string(), Table::expand(&sizes::groups_of(&v).unwrap()), repo)
     }
 
     /// A release the engine runs describes, and its checkpoint is read whole: nothing to do. Cosmos3-Edge's is the tensors of the shards its root index
@@ -429,8 +460,8 @@ mod tests {
             "A.X-K2.json",
             "Beam-1.0-501B-A23B.json",
         ] {
-            let (config, table) = record(name);
-            let r = inspect(&config, &table).unwrap();
+            let (config, table, repo) = recorded(name);
+            let r = inspect(&repo, &config, &table).unwrap();
             assert!(r.ok(), "{name}: {:?} {:?} {:?}", r.refusal, r.not_read, r.missing);
             assert!(!r.kinds.is_empty() && r.tensors == table.rows.len(), "{name}");
             assert!(render(name, &r).contains("Describes. Blocks: "), "{name}");
@@ -443,15 +474,38 @@ mod tests {
     #[test]
     fn a_described_release_says_what_it_reads_and_what_runs_it() {
         let name = "granite-vision-5.0-4b.json";
-        let (config, table) = record(name);
-        let r = inspect(&config, &table).unwrap();
+        let (config, table, repo) = recorded(name);
+        let r = inspect(&repo, &config, &table).unwrap();
         assert!(r.ok(), "{:?} {:?} {:?}", r.refusal, r.not_read, r.missing);
         assert_eq!((r.read, r.tensors, r.convention.as_str()), (362, 1083, "Granite Vision"));
         let left: Vec<(&str, usize)> = r.left.iter().map(|(p, n)| (p.as_str(), *n)).collect();
         assert_eq!(left, [("model.vision_tower.", 448), ("model.image_newline", 1), ("model.layerwise_projectors.", 136), ("model.spatial_projectors.", 136)]);
         let page = render(name, &r);
         assert!(page.contains("Reads 362 of its 1083 tensors, by the Granite Vision names; leaves by name model.vision_tower. (448), "), "{page}");
-        assert!(page.contains("Runs: the support table's row \"described layers\", at penguin, kestrel, linnet, wren\n"), "{page}");
+        assert_eq!(r.levels(), ["penguin", "kestrel", "linnet", "wren"]);
+        assert!(page.contains("Runs: the support table's row \"described layers\"; each level as `glyd fit` and `glyd run` take it"), "{page}");
+        assert!(page.contains("\n  penguin      runs\n  kestrel      runs\n  linnet       runs\n  wren         runs\n"), "{page}");
+    }
+
+    /// Each level is said as `glyd fit` and `glyd run` say it (Ergo's recorded headers): Ergo-bf16 runs at penguin, its lossy levels refused in the planner's
+    /// words (the packer does not save experts stacked in one tensor); Ergo-mxfp8, which describes and is read whole, runs at no level, each refused in the
+    /// lowering's words (no loader reads its FP8 experts stacked a layer). Intake said both ran at their row's four levels.
+    #[test]
+    fn a_release_is_said_level_by_level_as_fit_says_it() {
+        let (config, table, repo) = recorded("Ergo-bf16.json");
+        let r = inspect(&repo, &config, &table).unwrap();
+        assert_eq!(r.levels(), ["penguin"]);
+        let page = render(&repo, &r);
+        let stacked = |l: &str| format!("  {l:<12} refused: Ergo-bf16: the {l} level is {}\n", crate::pack::STACKED_NOT_SAVED);
+        assert!(page.contains(&format!("  penguin      runs\n{}{}{}", stacked("kestrel"), stacked("linnet"), stacked("wren"))), "{page}");
+        let (config, table, repo) = recorded("Ergo-mxfp8.json");
+        let r = inspect(&repo, &config, &table).unwrap();
+        assert!(r.ok() && r.levels().is_empty(), "{:?}", r.runs);
+        let page = render(&repo, &r);
+        assert!(page.contains("Runs at no level: the support table's row \"described layers\" refuses it at each"), "{page}");
+        for l in ["penguin", "kestrel", "linnet", "wren"] {
+            assert!(page.contains(&format!("  {l:<12} refused: Ergo-mxfp8: {}\n", crate::dynamic::split::STACKED_QUANTIZED_NOT_RUN)), "{page}");
+        }
     }
 
     /// A release with looped depth (Nanbeige4.2's recorded header) describes and is read whole, each tensor once; the line of its blocks says the passes
@@ -459,8 +513,8 @@ mod tests {
     #[test]
     fn a_looped_release_says_its_passes() {
         let name = "Nanbeige4.2-3B.json";
-        let (config, table) = record(name);
-        let r = inspect(&config, &table).unwrap();
+        let (config, table, repo) = recorded(name);
+        let r = inspect(&repo, &config, &table).unwrap();
         assert!(r.ok() && r.tensors == table.rows.len(), "{:?} {:?} {:?}", r.refusal, r.not_read, r.missing);
         assert_eq!(r.kinds, [("Attention".to_string(), 22), ("Mlp".to_string(), 22), ("passes over blocks 0 to 44 (Looped)".to_string(), 2)]);
         assert!(render(name, &r).contains("Describes. Blocks: "));
@@ -471,8 +525,8 @@ mod tests {
     #[test]
     fn dorys_release_says_its_looped_middle() {
         let name = "NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json";
-        let (config, table) = record(name);
-        let r = inspect(&config, &table).unwrap();
+        let (config, table, repo) = recorded(name);
+        let r = inspect(&repo, &config, &table).unwrap();
         assert!(r.ok() && r.tensors == table.rows.len(), "{:?} {:?} {:?}", r.refusal, r.not_read, r.missing);
         assert_eq!(r.kinds, [("Attention".to_string(), 36), ("Mlp".to_string(), 36), ("passes over blocks 16 to 56 (Looped)".to_string(), 2)]);
     }
@@ -481,12 +535,12 @@ mod tests {
     /// its masked name with how many layers have it.
     #[test]
     fn a_changed_release_names_every_new_key_and_tensor() {
-        let (config, table) = record("Qwen3.8-27B.json");
+        let (config, table, _) = recorded("Qwen3.8-27B.json");
         let mut cfg: serde_json::Value = serde_json::from_str(&config).unwrap();
         let text = if cfg.get("text_config").is_some() { &mut cfg["text_config"] } else { &mut cfg };
         text["zz_new_gate"] = serde_json::json!(true);
         text["zz_other_width"] = serde_json::json!(64);
-        let r = inspect(&cfg.to_string(), &table).unwrap();
+        let r = inspect("m", &cfg.to_string(), &table).unwrap();
         assert!(!r.ok() && !r.no_builder, "{:?}", r.refusal);
         assert_eq!(r.keys, ["zz_new_gate", "zz_other_width"], "{:?}", r.refusal);
         let page = render("m", &r);
@@ -500,7 +554,7 @@ mod tests {
             more.rows.push(sizes::Row { name: format!("model.language_model.layers.{l}.zz_added.weight"), ..first.clone() });
         }
         more.rows.retain(|r| r.name != first.name);
-        let r = inspect(&config, &more).unwrap();
+        let r = inspect("m", &config, &more).unwrap();
         assert!(!r.ok() && r.refusal.is_none());
         assert_eq!(r.not_read.len(), 1, "{:?}", r.not_read);
         assert_eq!((r.not_read[0].mask.as_str(), r.not_read[0].tensors), ("model.language_model.layers.{L}.zz_added.weight", layers.len()));
@@ -532,7 +586,7 @@ mod tests {
             }
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
-        let r = inspect(&config, &Table { rows }).unwrap();
+        let r = inspect("org/new", &config, &Table { rows }).unwrap();
         assert!(!r.ok() && r.no_builder, "{:?}", r.refusal);
         // (in the config's own order, the inert ones left out)
         assert_eq!(r.keys, ["hidden_size", "num_hidden_layers", "vocab_size", "num_local_experts", "conv_kernel", "num_loops", "rel_pos_extent"]);
