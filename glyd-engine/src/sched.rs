@@ -5518,8 +5518,8 @@ pub(crate) mod tests {
             let room = &self.rooms[slot as usize];
             assert!((first + keys.len()) * PAGE <= room.len(), "blocks {first} to {} named of a slot that holds {} tokens", first + keys.len(), room.len());
             for (i, &k) in keys.iter().enumerate() {
-                if !self.named.contains_key(&k) {
-                    self.named.insert(k, room[(first + i) * PAGE..(first + i + 1) * PAGE].to_vec());
+                if let std::collections::hash_map::Entry::Vacant(v) = self.named.entry(k) {
+                    v.insert(room[(first + i) * PAGE..(first + i + 1) * PAGE].to_vec());
                     self.name_order.push_back(k);
                 }
             }

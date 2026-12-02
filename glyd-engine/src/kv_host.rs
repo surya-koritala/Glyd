@@ -2,7 +2,9 @@
 //! the form the GPU held them in, so that a conversation that comes back after its pages left the GPU has them copied back instead of computed again from its tokens.
 //!
 //! One store (`HostPages`), bounded by bytes, is the one place KV pages are held off the GPU: the scheduler puts a finished conversation's blocks in it as the GPU's
-//! pages are taken for others (`sched::Sched::host_tier`) and takes a prompt's run of them back where the copy costs less than its recompute (`pays`). Preemption by
+//! pages are taken for others (`sched::Sched::host_tier`) and takes a prompt's run of them back where the copy costs less than its recompute (`pays`). On shared
+//! pages the scheduler takes the pages back itself; the description executor, whose pools take its named blocks for others inside it, copies each to the host
+//! as it goes and back into its pools for a start that finds it here (src/dynamic/kvhost.rs: `ModelStep::host_spilled`, `host_reach`, `adopt_host`). Preemption by
 //! swap (#328), sleep (#451) and the offload tiers of #202 are to keep their pages here too: a block that must not go while a sequence waits on it is pinned (`pin`).
 //!
 //! Eviction is by bytes: a block is taken out only where no block after it is held (a leaf of the chains the store holds), so a start that several conversations share
