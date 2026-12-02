@@ -32,7 +32,9 @@ addresses and your home folder are taken out of it (`~`); `--no-logs` leaves the
 | `GPU budget`, `RAM` | The terms a plan is made of: free memory, what the engine keeps and its work, the computer's memory kept for the system. | A small "for the weights and the cache" means little room: close programs that use the GPU. |
 | `sample plan  ... does not load here` | Gemma 4 12B, a small model, has no level that loads on this GPU and memory. | Not an error: a bigger model will not either. `glyd fit MODEL` shows each level. |
 | `port  ... is in use by ...` | A program holds the service's port (11434) or a server's first port (8000). | Stop it, or `glyd service --port N`; a server takes the next free port up to 8020. |
-| `Hub  ...: <error>` | The Hub is not reachable: no network, a proxy, or IPv6 that fails. | Check the network. `GLYD_IPV4=1` forces IPv4. `HF_ENDPOINT` names a mirror. A model already downloaded runs with `HF_HUB_OFFLINE=1`. |
+| `Hub  ...: <error>` | The Hub is not reachable: no network, a proxy, or IPv6 that fails. | Check the network. `GLYD_IPV4=1` forces IPv4. Behind a proxy: `HTTPS_PROXY`, and its certificate authority in `SSL_CERT_FILE` ([Proxies, company certificates and no network](corporate-networks.md)). `HF_ENDPOINT` names a mirror. A model already downloaded runs with `--offline`. |
+| `proxy  ... does not hold a proxy's address` | `HTTPS_PROXY` (or the variable named) is set to something that is no proxy's address. | `HTTPS_PROXY=http://HOST:PORT`, or unset it. |
+| `certificates  ... names ..., which cannot be read` | A variable names a certificate file that is missing or holds no certificate. | Name a PEM file in `SSL_CERT_FILE`, or unset the variable. |
 
 ## Refusals from `run` and `serve`
 
