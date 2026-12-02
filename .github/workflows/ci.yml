@@ -277,8 +277,9 @@ jobs:
         with:
           shared-key: platform-${{ matrix.os }}-engine-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # (20 minutes held until the suite passed 1,600 tests: a hosted Windows machine now takes about that long, and the step timed out on four of fourteen merges)
       - name: The engine's tests (the release build)
-        timeout-minutes: 20
+        timeout-minutes: 45
         shell: bash
         run: cargo test --profile ci -p glyd-engine --no-default-features
       - name: The engine program runs
@@ -482,8 +483,10 @@ jobs:
         with:
           shared-key: engine
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # (twelve tests at once: a runner on the project's machine is given 9 GiB, and the suite at one test a core of its 32 passed that with fifty families' small
+      # models made together; the kernel then ends the job, which reads "The runner has received a shutdown signal")
       - name: The engine's tests (the development build)
-        run: cargo test --profile ci -p glyd-engine
+        run: cargo test --profile ci -p glyd-engine -- --test-threads=12
       # (the tests #[ignore]d for their minutes that hold a rule, a random test model's noise floor at most a tenth of the kind's bound and the two references' agreement: the `run` lines of
       # glyd-engine/tests/ignored-in-gate.txt, the one list; scripts/check_tree.sh fails on an ignored test that is on neither list)
       - name: The engine's ignored tests that hold a rule (the noise floors, the references' agreement)
