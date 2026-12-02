@@ -1,0 +1,30 @@
+--- IN k/a.cu
+|#include "inc/b.h"
+|#include "missing.h"
+|#include <cstdio>
+|extern "C" __global__ void __launch_bounds__(256) attn_k(float* x) {}
+|extern "C" __global__ void plain_k(float* x) {}
+|// __global__ void __launch_bounds__(64) commented_k(int)
+--- IN k/z.cu
+|#include "inc/b.h"
+|#define MAKE(N) __global__ void __launch_bounds__(32 * (CW + PW), 2) gemm_##N(int)
+|MAKE(1)
+|__global__ void __launch_bounds__((Tma12<NT, 2>::THREADS))
+|  tma_k (int) {}
+|__global__ void __launch_bounds__(64)tight_k(int) {}
+--- IN k/.hidden.cu
+|__global__ void __launch_bounds__(512) hidden_k(int) {}
+--- IN k/inc/b.h
+|#pragma once
+|#include "c.cuh"
+|#include "../a.cu"
+|namespace glib { namespace kvc { __global__ void __launch_bounds__(128) write_kernel(WriteParams p) {} } }
+--- IN k/inc/c.cuh
+|__global__ void __launch_bounds__(((1))) nested_k(int) {}
+|__global__ void read_kernel(int) {}
+--- IN ptxas.txt
+--- STDOUT
+|0 kernels, 0 past 64 registers without __launch_bounds__
+--- STDERR
+--- EXIT
+|0

@@ -8,6 +8,7 @@ on:
     branches: [main]
     paths:
       - 'fuzz/**'
+      - 'xtask/src/fuzz_seed.rs'
       - '.github/workflows/fuzz.yml'
       - 'glyd-gpu/src/json.rs'
       - 'glyd-gpu/src/safetensors.rs'
@@ -136,8 +137,12 @@ jobs:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
+      # (cargo xtask fuzz-seed: the standard library only, built here in seconds with the toolchain rust-toolchain.toml pins)
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97.1"
       - name: Seeds
-        run: python3 fuzz/seed.py "$TARGET"
+        run: cargo xtask fuzz-seed "$TARGET"
       - name: Fuzz
         run: |
           chmod +x "bins/$TARGET"

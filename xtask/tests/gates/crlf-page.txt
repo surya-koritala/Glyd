@@ -1,0 +1,13 @@
+--- FILE
+|docs/guide/src/gate-m2.md
+--- FROM
+|| `logits:MODEL` | the logits |
+--- TO
+|| `logits:MODEL` | the logits |<CR>
+|| `old` | gone |<CR>
+--- STDOUT
+--- STDERR
+|check_gate_docs.py:
+|  docs/guide/src/gate-m2.md names `old`, which m2-gate.sh no longer has
+--- EXIT
+|1

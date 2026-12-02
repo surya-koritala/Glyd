@@ -1,0 +1,11 @@
+--- FILE
+|glyd-engine/src/support.rs
+--- FROM
+\sep: 'x',
+--- TO
+\sep: '\n',
+--- OUT models.md
+--- STDERR
+|gen_models.py: a row of the table in support.rs has no `family`
+--- EXIT
+|1

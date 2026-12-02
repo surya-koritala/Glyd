@@ -1,0 +1,11 @@
+--- FILE
+|docs/guide/src/gate.md
+--- FROM
+|| `install` | the install command |
+--- TO
+--- STDOUT
+--- STDERR
+|check_gate_docs.py:
+|  the gate step `install` is not on docs/guide/src/gate.md
+--- EXIT
+|1

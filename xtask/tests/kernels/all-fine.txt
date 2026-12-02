@@ -1,0 +1,42 @@
+--- IN k/a.cu
+|#include "inc/b.h"
+|#include "missing.h"
+|#include <cstdio>
+|extern "C" __global__ void __launch_bounds__(256) attn_k(float* x) {}
+|extern "C" __global__ void plain_k(float* x) {}
+|// __global__ void __launch_bounds__(64) commented_k(int)
+--- IN k/z.cu
+|#include "inc/b.h"
+|#define MAKE(N) __global__ void __launch_bounds__(32 * (CW + PW), 2) gemm_##N(int)
+|MAKE(1)
+|__global__ void __launch_bounds__((Tma12<NT, 2>::THREADS))
+|  tma_k (int) {}
+|__global__ void __launch_bounds__(64)tight_k(int) {}
+--- IN k/.hidden.cu
+|__global__ void __launch_bounds__(512) hidden_k(int) {}
+--- IN k/inc/b.h
+|#pragma once
+|#include "c.cuh"
+|#include "../a.cu"
+|namespace glib { namespace kvc { __global__ void __launch_bounds__(128) write_kernel(WriteParams p) {} } }
+--- IN k/inc/c.cuh
+|__global__ void __launch_bounds__(((1))) nested_k(int) {}
+|__global__ void read_kernel(int) {}
+--- IN ptxas.txt
+|ptxas info    : Compiling entry function 'attn_k' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 64 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function 'plain_k' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 12 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function 'gemm_2' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 200 registers, used 1 barriers, 384 bytes cmem[0]
+--- STDOUT
+|3 kernels, 0 past 64 registers without __launch_bounds__
+--- STDERR
+--- EXIT
+|0

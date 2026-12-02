@@ -1,0 +1,12 @@
+--- FILE
+|docs/guide/src/gate.md
+--- FROM
+\| `machine` | the GPU and the tier |
+--- TO
+\| `machine`, `jq` | the GPU and the tier |
+--- STDOUT
+--- STDERR
+|check_gate_docs.py:
+|  docs/guide/src/gate.md names `jq`, which m1-gate.sh no longer has
+--- EXIT
+|1

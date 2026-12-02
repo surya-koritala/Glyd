@@ -1,0 +1,11 @@
+--- FILE
+|glyd-engine/src/support.rs
+--- FROM
+\[Support; 4]
+--- TO
+\[Support; 5]
+--- OUT models.md
+--- STDERR
+|gen_models.py: the table says 5 rows, 4 were read
+--- EXIT
+|1

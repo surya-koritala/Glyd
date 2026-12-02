@@ -35,7 +35,7 @@ On every pull request and push to main (`.github/workflows/`):
 
 - `ci.yml` on every pull request and push to main. Its `changes` job lists the files a pull request touches; a pull request that changes
   only docs, benchmarks, research, ibis, starlings, cards, tools or other workflows skips the code jobs below, so it reports in seconds; it still runs the
-  Starlings job (tests, lint, dependency policy) where it changes `starlings/`, actionlint where it changes a workflow or an action, and Versions agree (which also runs the route tables' check) where it changes `tools/autotune/`.
+  Starlings job (tests, lint, dependency policy) where it changes `starlings/`, actionlint where it changes a workflow or an action, and Versions agree (which also runs the route tables' check) where it changes the route tables' record, `benchmarks/gpu/autotune-2026-10-06/`.
   The jobs: Build & Test (the codec and store tests, regression floors, C ABI, a CLI round trip), Lint (`cargo fmt --check`,
   `cargo clippy -D warnings` over the workspace and the engine's release feature set, cargo-deny), Versions agree, the `glyd-gpu`
   crate's tests, and the engine's host tests as a development build and as the release build, with no nvcc and no GPU. When Rust

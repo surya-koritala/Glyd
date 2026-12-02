@@ -138,6 +138,9 @@ pub mod muse_ref;
 pub mod nemotron;
 pub mod offload;
 pub mod ops;
+// (the served model's checks of the GPU job: several users at once, the operational endpoints and the drain, the listeners)
+#[cfg(feature = "dev")]
+pub mod opscheck;
 pub mod os;
 pub mod otel;
 pub mod pack;
