@@ -240,6 +240,30 @@ impl Described {
             .any(|(b, roles)| matches!(&b.body, Body::Ffn(Ffn::Moe(_))) && roles.iter().any(|(r, s)| r.starts_with("experts_") && stack(s)))
     }
 
+    /// The blocks of experts that read another block's router and routed experts (a bank several layers read, `kinds::Moe::experts_from`: Intern-S2-Mobius's),
+    /// each with the block that holds the bank, in order: empty where every block of experts holds its own.
+    pub fn bank_reads(&self) -> Vec<(usize, usize)> {
+        let blocks = self.desc.blocks.iter().enumerate();
+        blocks.filter_map(|(b, blk)| if let Body::Ffn(Ffn::Moe(m)) = &blk.body { m.experts_from.map(|j| (b, j)) } else { None }).collect()
+    }
+
+    /// The tensors a bank's holder reads that no layer's name is of (`sizes::layer_of`: a bank's router and experts, beside the layers), each with the layer
+    /// of the block that holds it, of a model of `nl` layers (block b of the description's is layer b nl / blocks): where the planner and the expert cache
+    /// count a bank, once. Empty where no layer reads another's bank.
+    pub fn bank_tensors(&self, nl: usize) -> std::collections::BTreeMap<String, usize> {
+        let nb = self.desc.blocks.len().max(1);
+        let holders: std::collections::BTreeSet<usize> = self.bank_reads().into_iter().map(|(_, j)| j).collect();
+        let mut at = std::collections::BTreeMap::new();
+        for &j in &holders {
+            for n in self.blocks.get(j).into_iter().flatten().flat_map(|(_, s)| s.names()) {
+                if crate::sizes::layer_of(&n).is_none() {
+                    at.insert(n, j * nl / nb);
+                }
+            }
+        }
+        at
+    }
+
     /// Every role's source, the blocks', the model's own and the draft heads' (not the vision tower's, which reads no rows of a matrix).
     fn sources(&self) -> impl Iterator<Item = &(String, Source)> {
         let heads = self.mtp.iter().flat_map(|(blocks, own)| blocks.iter().flatten().chain(own));

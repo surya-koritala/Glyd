@@ -1452,10 +1452,6 @@ pub fn lowered_of(c: &crate::runtime::config::ModelConfig, max_pos: usize) -> Re
 /// `sizing::level_of`).
 pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max_pos: usize) -> Result<ModelDesc> {
     use super::lower;
-    // (a bank several layers read: its tensors are in no layer, which the planner's sizes do not count yet)
-    if d.desc.blocks.iter().any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.experts_from.is_some())) {
-        return err(crate::runtime::kinds::Moe::BANK_NOT_RUN);
-    }
     if d.desc.blocks.iter().any(|b| matches!(b.residual, crate::runtime::kinds::Residual::AddThenScale)) {
         return lower::gemma4(d, &|n: &str| d.shapes.get(n).cloned(), Vec::new(), max_pos);
     }

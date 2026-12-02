@@ -23,7 +23,8 @@ pub enum Family {
     /// Intern-S2-Mobius (`interns2_mobius_text`, the text model of `interns2_mobius`) is in this row by its description: the same layers, each with
     /// its own gated shared expert, and its routers and routed experts in banks beside the layers, each read by several of them. The layout's loader runs
     /// a bank held once (its later readers' blocks their shared experts alone: `dynamic::experts::Reader`, `dynamic::MoeOp::bank`), every expert of it
-    /// on the GPU of its readers; the planner does not size a bank yet, and `fit` and `run` refuse the release by `kinds::Moe::BANK_NOT_RUN`.
+    /// on the GPU of its readers: the planner counts each bank once, in its first reader's layer, keeps a bank and its readers in one stage
+    /// (`plan::sizing::stage_starts`) and keeps none in the expert cache, so the release runs at penguin on a GPU that holds it whole.
     /// MiniCPM-V (`minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr`: MiniCPM-V 4.6 and 4.7, MiniCPM-OCR) is in this row by its wrapper's model type, its text model
     /// alone: the Qwen3.5 layout, dense or with experts, under `model.language_model.`, read as that layout is. Its vision tower and the merger into the
     /// text model's width are left by name: it reads no images.

@@ -86,6 +86,9 @@ pub fn classify(name: &str, layers: usize) -> Part {
             Part::Head
         } else if has(&["embed_tokens", "wte", "embeddings", "tok_embeddings", "embed.weight", "embedding"]) {
             Part::Embedding
+        } else if is_routed(name) {
+            // (routed experts beside the layers: a bank several layers read, Intern-S2-Mobius's `meta_mlp.{b}.experts`)
+            Part::RoutedExperts
         } else {
             Part::Other
         };
@@ -265,9 +268,20 @@ impl Table {
 
     /// The bytes of each layer of `layers` and the rest's, of the tensors of the parts `keep` takes (`Vision` and `Mtp` are not a layer's: the tensors no description loads).
     pub fn per_layer(&self, layers: usize, keep: &dyn Fn(&Row) -> bool, bytes: &dyn Fn(&Row) -> u64) -> (Vec<u64>, u64) {
+        self.per_layer_by(layers, keep, bytes, &layer_of)
+    }
+
+    /// `per_layer`, each tensor's layer `layer`'s of its name (`layer_of`, and a bank's tensors their holder's: `Described::bank_tensors`).
+    pub fn per_layer_by(
+        &self,
+        layers: usize,
+        keep: &dyn Fn(&Row) -> bool,
+        bytes: &dyn Fn(&Row) -> u64,
+        layer: &dyn Fn(&str) -> Option<usize>,
+    ) -> (Vec<u64>, u64) {
         let (mut per, mut base) = (vec![0u64; layers], 0u64);
         for r in self.rows.iter().filter(|r| !matches!(classify(&r.name, layers), Part::Vision | Part::Mtp) && keep(r)) {
-            match layer_of(&r.name) {
+            match layer(&r.name) {
                 Some(l) if l < layers => per[l] += bytes(r),
                 Some(_) => {}
                 None => base += bytes(r),
