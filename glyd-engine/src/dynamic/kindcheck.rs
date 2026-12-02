@@ -236,6 +236,10 @@ fn label(b: &Block) -> (Class, String) {
             if let Some(j) = e.input_of {
                 s += &format!(", on B{j}'s normed input");
             }
+            // (a bank's reader: B{j}'s router and experts, run on this block's own input beside its own shared expert, `MoeOp::bank`)
+            if let Some(j) = e.experts_from {
+                s += &format!(", B{j}'s bank");
+            }
             if e.sink > 0 {
                 s += &format!(", {} every token takes", e.sink);
             }

@@ -1135,13 +1135,19 @@ fn ref_pass(
 }
 
 /// The lossless level's experts on the GPU against the checkpoint's, bit for bit: each mixture-of-experts block's two stacks as an engine holds them
-/// (`Run::held_experts`) against the description's own reading of the checkpoint (the CPU reference's parameters: the stored bf16 values). The words
-/// that differ: 0 where the level is lossless for the experts. A level's name over another layout's experts is the fault this is for: a random model
-/// whose experts sit on a lossy level's grid gives the same logits either way.
+/// (`Run::held_experts`; a bank several layers read, its holder's, once) against the description's own reading of the checkpoint (the CPU reference's
+/// parameters: the stored bf16 values). The words that differ: 0 where the level is lossless for the experts. A level's name over another layout's experts
+/// is the fault this is for: a random model whose experts sit on a lossy level's grid gives the same logits either way.
 fn experts_apart(dir: &Path, held: &[(Vec<u16>, Vec<u16>)]) -> Result<usize> {
     use crate::runtime::kinds::{Body, Ffn};
     let m = ref_model(dir)?;
-    let moe: Vec<_> = m.layers.iter().filter_map(|l| if let Body::Ffn(Ffn::Moe(k)) = &l.block.body { Some((l, k)) } else { None }).collect();
+    // (a bank several layers read is its holder's experts alone, once: its readers hold none, `Moe::experts_from`)
+    let moe: Vec<_> = m
+        .layers
+        .iter()
+        .filter_map(|l| if let Body::Ffn(Ffn::Moe(k)) = &l.block.body { Some((l, k)) } else { None })
+        .filter(|(_, k)| k.experts_from.is_none())
+        .collect();
     if moe.len() != held.len() {
         return err(format!("{} mixture-of-experts blocks on the GPU, {} in the description", held.len(), moe.len()));
     }

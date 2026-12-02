@@ -1309,9 +1309,20 @@ pub struct Moe {
 }
 
 impl Moe {
-    /// The refusal of a block of experts that reads another block's router and experts (`Moe::experts_from`): the CPU reference computes it, the
-    /// executor's blocks of experts each hold their own, with their shared expert.
+    /// The refusal of a block of experts that reads another block's router and experts (`Moe::experts_from`) by a lowering that does not run one: the CPU
+    /// reference computes it, and the executor runs it in the Qwen3.5 layout's layers (`dynamic::lower::qwen35`, `split::GATED_DELTA_RUNS`: a reader's
+    /// `MoeOp::bank`), its other lowerings' blocks of experts each holding their own.
     pub const BANK_NOT_RUN: &'static str = "a router and experts that several layers read (a bank), which the executor does not run yet";
+    /// The refusal of a bank (`Moe::experts_from`) whose experts are not all on the GPU of its readers at a level of the core's layer: the executor runs a
+    /// bank's readers beside the block that holds it (`MoeOp::bank`), and holds no bank in the expert cache, as a hummingbird directory's or a codes pack's
+    /// experts, FP8 as released or across GPUs.
+    pub const BANK_HELD_NOT_RUN: &'static str = "a router and experts that several layers read (a bank) whose experts are not all on the GPU (in the expert \
+                                                  cache, a hummingbird directory's or a codes pack's, FP8 as released, across GPUs), which the executor does \
+                                                  not run yet";
+    /// The refusal of a stage that holds a reader of a bank and not the block that holds the bank (a split over GPUs between them): the executor runs a
+    /// bank's readers on the GPU that holds it.
+    pub const BANK_APART_NOT_RUN: &'static str =
+        "layers that read a bank of experts another GPU holds (a split between a bank and its readers), which the executor does not run yet";
     /// The refusal of experts that are the identity (`Moe::zero_experts`) by a lowering that does not run them: the CPU reference computes them, and the
     /// executor runs them in a model of the latent attention on plain residuals (`dynamic::lower::latent_moe`: `moe::Router::zero`, their weights times
     /// the input added in the routed sum).

@@ -86,6 +86,11 @@ pub trait MoeBlock {
     fn store(&self) -> Option<std::rc::Rc<crate::offload::ExpertStore>> {
         self.resident().and_then(|(l, _)| l.store().cloned())
     }
+    /// A block whose router and routed experts are another block's (a bank several layers read, `kinds::Moe::experts_from`): its own shared expert, which
+    /// `Op::Moe` adds to the bank's routed sum (`MoeOp::bank`, src/dynamic/mod.rs `moe_bank`). None: a block of its own experts.
+    fn reads_bank(&self) -> Option<&Shared> {
+        None
+    }
 }
 
 /// What a block of experts asks of the engine it runs in (this one, or the dynamic engine): the GPU, the library, two buffers a mixture-of-experts layer leaves free (`mix` and `xc`, a chunk's rows at the
@@ -1121,6 +1126,10 @@ fn own_latent(m: &kinds::Moe) -> Option<&kinds::Latent> {
 /// `CbMoe`: as many places as a layer keeps, every one on the GPU).
 pub fn block(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Checkpoint, level: Layout, at: (Ix, &Held)) -> Result<Box<dyn MoeBlock>> {
     let (ix, h) = at;
+    // (a bank's reader: its shared expert alone, the bank's router and experts its holder's block's)
+    if m.experts_from.is_some() {
+        return Ok(Box::new(Reader::load(m, roles, hidden, ck, level, h)?));
+    }
     let dense = h.dense.unwrap_or(level);
     if let Some(codes) = h.codes {
         if level != Layout::Hummingbird {
@@ -1193,6 +1202,99 @@ impl MoeBlock for Projected {
 
     fn resident(&self) -> Option<(&MoeLayer, Option<(&Mat, &Mat)>)> {
         Some((&self.layer, Some((&self.fc.0, &self.fc.1))))
+    }
+}
+
+/// A block of experts whose router and routed experts are another block's (a bank several layers read: `kinds::Moe::experts_from`, Intern-S2-Mobius's):
+/// its own shared expert alone, which `Op::Moe` adds to the bank's routed sum on the block's own input (`MoeOp::bank`, src/dynamic/mod.rs `moe_bank`). The
+/// bank's weights are its holder's block's, held once. The experts a token takes are the bank's router's (`top_k`): a call leaves its rows' choices in the
+/// experts' scratch for a check to read, as the holder's does.
+pub struct Reader {
+    shared: Shared,
+    top_k: usize,
+}
+
+impl Reader {
+    /// The reader of the block of experts `m` (its roles `roles`, over a model `hidden` wide): its shared expert as `held` packs one, at the stage's layout of
+    /// the block's other matrices (`Held::dense`), else at the level asked (penguin's lossless layouts or a block level; a glyd-v7 directory's packs as saved).
+    /// Refused in words where the stage holds its experts otherwise than every one on its GPU at a level of the core's layer (`Moe::BANK_HELD_NOT_RUN`: the
+    /// expert cache, a hummingbird directory's or a codes pack's, FP8 as released, across GPUs), and for a kind whose reader adds more than its shared expert.
+    pub fn load(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Checkpoint, level: Layout, h: &Held) -> Result<Reader> {
+        let lossless = matches!(level, Layout::Tiered | Layout::Twelve);
+        let cached = h.cache.is_some_and(|(cg, _)| cg.places < m.experts);
+        if h.hb.is_some() || h.codes.is_some() || cached || h.f8.is_some() || super::tp::slicer().is_some() || level == Layout::Hummingbird {
+            return err(kinds::Moe::BANK_HELD_NOT_RUN);
+        }
+        if !lossless && !matches!(level, Layout::Int6 | Layout::Int5 | Layout::Int4) {
+            return err(format!("the experts are held at the penguin, kestrel, linnet and wren levels: {} is asked", level.name()));
+        }
+        if m.shared.is_none() || m.latent.is_some() || m.router.hash || m.sink > 0 || m.zero_experts > 0 || m.input_of.is_some() || m.conv.is_some() {
+            return err(format!(
+                "experts of {m:?}: a bank's reader adds its own shared expert to the bank's routed sum, with no latent, hash routing, experts every token or no token \
+                 takes, input of another block or convolution of its own"
+            ));
+        }
+        let v7 = crate::weights::v7_manifest(&ck.dir)?;
+        if let Some((got, _)) = &v7 {
+            if *got != level || lossless {
+                return err(format!(
+                    "{}: packed in the {} layout, where the experts are asked at {} (a glyd-v7 directory's experts are read at its own block level)",
+                    ck.dir.display(),
+                    got.name(),
+                    level.name()
+                ));
+            }
+        }
+        let v7 = v7.as_ref();
+        let one = |r: &str| match roles.iter().find(|(n, _)| n == r).map(|(_, s)| s) {
+            Some(Source::Tensor(n)) => Ok(n.clone()),
+            other => err(format!("the shared expert's role {r} is {other:?}, where one tensor is")),
+        };
+        // (the bank's choices a token and the shared expert's own activation where its limit is not the experts': the kind's, as the bank's block has them)
+        let (c, act) = cfg_shared(m, hidden, 0)?;
+        let st = h.stored.unwrap_or(&PLAIN);
+        let gated = m.expert.gated;
+        let first = if gated { shared_first(roles)? } else { vec![one("shared_up")?] };
+        let (rows, _) = rows_cols(ck, v7, &first, st)?;
+        let inter = if gated { rows / 2 } else { rows };
+        let gate = match m.shared_gate {
+            true => {
+                let n = one("shared_router")?;
+                match ck.get(&n).map(|(_, t)| t.dtype.as_str()) {
+                    Some("BF16") => Some(upload_bytes(&io(ck.read(&n))?)?),
+                    other => return err(format!("{n} is {other:?}, where the shared expert's gate is read as BF16")),
+                }
+            }
+            false => None,
+        };
+        let dense = h.dense.unwrap_or(level);
+        let packed = |members: Vec<String>| -> Result<PackBuf> { upload_packed(pack_as(ck, v7, &members, dense, st)?) };
+        // (averaged with the routed sum: its output times 1/2, the bank's routed weights halved by its router's scale, as `held` holds the holder's)
+        let scale = if m.shared_average { 0.5 } else { 1.0 };
+        let shared = Shared { inter, up: packed(first)?, down: packed(vec![one("shared_down")?])?, gate, act, scale };
+        Ok(Reader { shared, top_k: c.router.top_k })
+    }
+}
+
+impl MoeBlock for Reader {
+    unsafe fn forward(&self, _: &dyn NhHost, _: u64, _: usize, _: u64) -> Result<()> {
+        err("a bank's reader runs on the dynamic engine, beside the block that holds the bank (`MoeOp::bank`)")
+    }
+
+    fn graphable(&self) -> bool {
+        true
+    }
+
+    fn bytes(&self) -> usize {
+        self.shared.up.bytes + self.shared.down.bytes + self.shared.gate.as_ref().map_or(0, |g| g.bytes)
+    }
+
+    fn top_k(&self) -> Option<usize> {
+        Some(self.top_k)
+    }
+
+    fn reads_bank(&self) -> Option<&Shared> {
+        Some(&self.shared)
     }
 }
 
