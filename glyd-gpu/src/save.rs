@@ -206,7 +206,9 @@ enum Child {
 }
 
 /// A family's decoder layer: its blocks (a module path within the layer, its children, the Linears run as one
-/// product there), in order.
+/// product there), in order. Frozen, with `FAMILIES`: the saves of the Python package of the releases before v0.36.0,
+/// which `glyd-gpu pack` without `--plan` makes byte for byte. No family is added here: glyd-engine's packer makes its
+/// saves from the model's description (glyd-engine/src/pack.rs) and calls none of this.
 struct Family {
     architectures: &'static [&'static str],
     layer: &'static [(&'static str, &'static [Child], &'static [&'static str])],
@@ -1203,7 +1205,8 @@ pub struct Saving {
 /// config, generation config and tokenizer files. merge: q, k, v and gate, up as one pack each (from_pretrained's
 /// merge). A shard is written by a thread of its own as the next is made; the host holds two and at most a shard's
 /// worth of weights in flight past the one the save waits for (the module's docs). A directory holding another
-/// checkpoint is refused.
+/// checkpoint is refused. Frozen: the architectures of `FAMILIES` alone, as the Python package of the releases before
+/// v0.36.0 saved them; glyd-engine's packer saves every family by a plan made from its description ([`save_planned`]).
 pub fn save(source: &Source, out: &Path, threads: usize, shard_bytes: u64, merge: bool, layout: Layout) -> io::Result<Saving> {
     save_as::<false>(source, out, threads, shard_bytes, layout, None, None, false, |src, config| {
         Plan::new(src, config, merge, matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4 | Layout::Int4H | Layout::Int3))
