@@ -326,6 +326,12 @@ pub const FLAGS: &[Flag] = &[
         "new requests are let in to run once as many wait as there are places, or once the first has waited this many milliseconds (TensorRT-LLM's flag); 0: none",
     )
     .model("0 (none)"),
+    Flag::new(
+        "scheduling-policy",
+        "POLICY",
+        "the order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first",
+    )
+    .model("fcfs"),
     Flag::new("max-body-bytes", "N", "the most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413")
         .also(&["payload-limit"])
         .model("16777216 (16 MiB)"),
@@ -430,6 +436,7 @@ pub const CMDS: &[Cmd] = &[
             "long-prefill-token-threshold",
             "prefill-schedule-interval",
             "batch-wait-timeout-ms",
+            "scheduling-policy",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
@@ -546,6 +553,7 @@ pub const CMDS: &[Cmd] = &[
             "long-prefill-token-threshold",
             "prefill-schedule-interval",
             "batch-wait-timeout-ms",
+            "scheduling-policy",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",

@@ -959,7 +959,8 @@ pub(crate) fn knobs_of(a: &Args) -> Done<crate::sched::Knobs> {
 /// What the operator bounds the requests by (`ops::Admission`): `--max-in-flight N` (8,192 where not given), TGI's `--max-concurrent-requests N` (429), SGLang's
 /// `--max-queued-requests N`, vLLM's `--max-queued-tokens N` (its own name, `--max-num-queued-tokens`, too), and SGLang's waiting and running bounds as
 /// `--waiting-timeout SECS` and `--running-timeout SECS` (0: none, as SGLang's -1); each of these but the first has no bound where it is not given. And
-/// `--max-body-bytes N` (TGI's `--payload-limit` too; 16 MiB where not given). A value that is not a number of its kind is a refusal, before the model loads.
+/// `--max-body-bytes N` (TGI's `--payload-limit` too; 16 MiB where not given). And vLLM's `--scheduling-policy fcfs|priority` (fcfs where not given): the order the
+/// requests are served in. A value that is not a number of its kind, or a policy that is not one of the two, is a refusal, before the model loads.
 pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     let mut b = crate::ops::Admission::default();
     let count = |names: &[&str], what: &str| -> Done<Option<u64>> {
@@ -991,6 +992,16 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     if let Some(n) = count(&["max-body-bytes", "payload-limit"], "bytes of a request's body")? {
         b.max_body = usize::try_from(n).unwrap_or(usize::MAX);
     }
+    b.priority = match a.flag("scheduling-policy").map(str::trim) {
+        None | Some("fcfs") => false,
+        Some("priority") => true,
+        Some(t) => {
+            return Err(Refusal::new(
+                format!("--scheduling-policy {t}: not a policy"),
+                "Give fcfs (arrival order, the default) or priority (each request's `priority`, the lower first, then arrival)",
+            ))
+        }
+    };
     Ok(b)
 }
 
@@ -2818,8 +2829,12 @@ mod tests {
             (b.max_in_flight, b.max_concurrent, b.max_queued, b.max_queued_tokens, b.waiting_timeout, b.running_timeout, b.max_body),
             (64, Some(8), Some(16), Some(40_000), Some(std::time::Duration::from_secs(30)), None, 2_000_000)
         );
-        for (words, said) in [(["--max-queued-requests", "0"], "not a number of requests waiting"), (["--waiting-timeout", "soon"], "not a number of seconds")]
-        {
+        assert!(!b.priority && admission_of(&args(&["--scheduling-policy", "priority"])).ok().is_some_and(|b| b.priority));
+        for (words, said) in [
+            (["--max-queued-requests", "0"], "not a number of requests waiting"),
+            (["--waiting-timeout", "soon"], "not a number of seconds"),
+            (["--scheduling-policy", "lpm"], "not a policy"),
+        ] {
             assert!(admission_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
         }
         // the scheduler's: none unless said; 0 (and an interval of 1) is none

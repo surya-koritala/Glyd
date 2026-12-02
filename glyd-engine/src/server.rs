@@ -1192,7 +1192,6 @@ const NOT_DONE: &[(&str, &str)] = &[
     ("ec_transfer_params", "null"),
     ("vllm_xargs", "null"),
     ("repetition_detection", "null"),
-    ("priority", "0"),
     ("chat_template", "null"),
     ("media_io_kwargs", "null"),
     ("mm_processor_kwargs", "null"),
@@ -2107,6 +2106,27 @@ fn salt_of(v: &Value) -> u64 {
     }
 }
 
+/// A request's `priority` (vLLM's field, an integer the size of vLLM's, int32: the lower is served first; 0 where it is not set or null), or what is wrong with it.
+/// Read where the server serves by priority (`on`: `--scheduling-policy priority`); else one other than 0 is refused, as vLLM says it is where the model is not
+/// served by priority, never ignored.
+fn priority_of(v: &Value, on: bool) -> std::result::Result<i32, String> {
+    let p = match v.get("priority") {
+        None | Some(Value::Null) => return Ok(0),
+        // (a whole number written as a float, 2.0, is the integer, as vLLM's request reads it)
+        Some(Value::Number(n)) => n
+            .parse::<i64>()
+            .ok()
+            .or_else(|| n.parse::<f64>().ok().filter(|x| x.fract() == 0.0 && x.abs() < 1e18).map(|x| x as i64))
+            .and_then(|p| i32::try_from(p).ok()),
+        Some(_) => None,
+    };
+    match p {
+        None => Err(format!("priority must be an integer from {} to {}", i32::MIN, i32::MAX)),
+        Some(p) if p != 0 && !on => Err(format!("Got priority {p} but priority scheduling is not enabled: the server's --scheduling-policy priority reads it")),
+        Some(p) => Ok(p),
+    }
+}
+
 /// The seconds a request asks what it leaves in the cache to be held (`sched::Submit::pin`): `cache_pin_seconds`, which the Anthropic endpoint sets from a request's
 /// `cache_control` (and any request may carry); an hour at most.
 fn pin_of(v: &Value) -> u32 {
@@ -2383,7 +2403,8 @@ fn window_of(sh: &Shared, o: &Value) -> usize {
 fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepared, Refused> {
     let bad = |m: String| (400u16, m);
     let not_here = || sh.refused.iter().find(|(n, d)| asked(o, n, d)).map(|(n, _)| format!("{n} is not supported by the engine this model runs on yet"));
-    if let Some(why) = unsupported(o).or_else(not_here).or_else(|| invalid(o, chat, sh.vocab)) {
+    let priority = || priority_of(o, sh.rt.admission().priority).err();
+    if let Some(why) = unsupported(o).or_else(not_here).or_else(priority).or_else(|| invalid(o, chat, sh.vocab)) {
         return Err(bad(why));
     }
     let window = window_of(sh, o);
@@ -2479,12 +2500,14 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
             .or_else(|| int_field(o, "max_tokens").ok().flatten())
             .filter(|&n| n > 0)
             .map_or(10 * window, |n| n as usize),
-        scope: (salt, pin_of(o)),
+        scope: (salt, pin_of(o), priority_of(o, true).unwrap_or(0)),
         keep: overflow::kept(sh, o, &r, &pr.ids, chat, window),
         discard: int_field(o, "n_discard").ok().flatten().filter(|&n| n > 0).map(|n| n as usize),
         tell: salt != 0 || sh.rt.tell_cached.load(Ordering::Relaxed),
     });
-    let h = (Remote { tx: tx.clone(), window }).start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(o))).map_err(|e| (500, e.to_string()))?;
+    let h = (Remote { tx: tx.clone(), window })
+        .start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(o), priority_of(o, true).unwrap_or(0)))
+        .map_err(|e| (500, e.to_string()))?;
     Ok(Started { h: told(sh, salt, h), cfg, prompt_tokens: pr.ids.len(), api, truncated, again, window })
 }
 
@@ -2509,7 +2532,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     }
     warn_unknown(&v, chat);
     let not_here = || sh.refused.iter().find(|(n, d)| asked(&v, n, d)).map(|(n, _)| format!("{n} is not supported by the engine this model runs on yet"));
-    if let Some(why) = unsupported(&v).or_else(not_here).or_else(|| invalid(&v, chat, sh.vocab)) {
+    let priority = || priority_of(&v, sh.rt.admission().priority).err();
+    if let Some(why) = unsupported(&v).or_else(not_here).or_else(priority).or_else(|| invalid(&v, chat, sh.vocab)) {
         return bad(s, &why);
     }
     let mut r = request_with(&v, sh.window, &sh.defaults, &sh.operator);
@@ -2695,7 +2719,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 reply.params.prompt_logprobs = api.prompt_logprobs.filter(|_| i == 0);
                 // (the token that ends the reply, where its ids are asked for: each choice its own)
                 reply.params.end_token = api.token_ids.then(|| Arc::new(AtomicU32::new(u32::MAX)));
-                let h = match remote.start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(&v))) {
+                let h = match remote.start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(&v), priority_of(&v, true).unwrap_or(0))) {
                     Ok(h) => told(sh, salt, h),
                     Err(e) => {
                         failure = Some(e.to_string());
@@ -3264,6 +3288,7 @@ const DONE: &[&str] = &[
     "cache_pin_seconds",
     "truncate_prompt_tokens",
     "truncation_side",
+    "priority",
 ];
 
 /// The fields that change nothing on a server of one model on this computer.
@@ -3693,8 +3718,10 @@ fn over_bounds(
         return Some((429, "concurrency", "Model is overloaded"));
     }
     let figure = |i: usize| rt.sched[i].load(Ordering::Relaxed);
-    if bounds.max_queued.is_some_and(|n| figure(6) >= n as u64) {
-        return Some((503, "queue_full", "The request queue is full."));
+    // (served by priority, the scheduler holds the queue's bound itself: a request that comes more preferred than the least preferred waiting one takes its place,
+    // as SGLang's does (`sched::Sched::submit`), which the request's priority, not yet read here, decides)
+    if bounds.max_queued.is_some_and(|n| figure(6) >= n as u64) && !bounds.priority {
+        return Some((503, "queue_full", crate::ops::QUEUE_FULL));
     }
     if bounds.max_queued_tokens.is_some_and(|n| figure(30) >= n) {
         return Some((503, "queued_tokens", "The engine has reached its prefill token backlog limit. Please try again later or on a different instance."));
@@ -4031,7 +4058,8 @@ pub const API: &str = "glyd-serve/1";
 /// 8: the marks of the calls and the thinking that are special tokens, found by their ids (`tool_calls.by_id`), and the cap on a place's log-probabilities
 /// (`defaults.max_logprobs`). 9: the process's own id (`instance_id`), and the cap on open connections said (`limits.max_connections`). 10: the operator's bounds of
 /// the requests (`limits.max_in_flight`, `max_concurrent_requests`, `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds`, `running_timeout_seconds`).
-pub const INFO_VERSION: usize = 10;
+/// 11: the order the requests are served in (`limits.scheduling_policy`: `fcfs` or `priority`).
+pub const INFO_VERSION: usize = 11;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -4399,14 +4427,27 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("max_queued_tokens", bounds.max_queued_tokens.map_or(Value::Null, Value::from)),
             ("waiting_timeout_seconds", bounds.waiting_timeout.map_or(Value::Null, |t| Value::from(t.as_secs()))),
             ("running_timeout_seconds", bounds.running_timeout.map_or(Value::Null, |t| Value::from(t.as_secs()))),
+            // (the order the requests are served in: `fcfs`, arrival, or `priority`, their `priority` then arrival)
+            ("scheduling_policy", Value::from(if bounds.priority { "priority" } else { "fcfs" })),
         ]),
     ));
     o.push((
         "fields",
         obj(vec![
-            ("read", names(DONE.iter().copied().filter(|f| !here.contains(f)))),
+            ("read", names(DONE.iter().copied().filter(|f| !here.contains(f) && !(*f == "priority" && !bounds.priority)))),
             ("no_effect", names(NO_EFFECT.iter().copied())),
-            ("refused", names(NOT_DONE.iter().map(|(n, _)| *n).chain(CONSTRAINED.iter().copied()).chain(here.iter().copied()))),
+            // (`priority` where the server serves in arrival order: one other than 0 is refused, `priority_of`)
+            (
+                "refused",
+                names(
+                    NOT_DONE
+                        .iter()
+                        .map(|(n, _)| *n)
+                        .chain(CONSTRAINED.iter().copied())
+                        .chain(here.iter().copied())
+                        .chain((!bounds.priority).then_some("priority")),
+                ),
+            ),
         ]),
     ));
     // (how the model is served: its template, what it can do, its defaults; there once the engine's thread has begun)
@@ -4485,11 +4526,12 @@ impl Remote {
 
     /// `start` with the prompt's images (their places in it their tokens).
     pub fn start_with(&self, prompt: &[u32], images: Vec<Arc<crate::vision::Image>>, o: &Reply) -> Result<Handle> {
-        self.start_in(prompt, images, o, (0, 0))
+        self.start_in(prompt, images, o, (0, 0, 0))
     }
 
-    /// `start_with` in the cache scope `salt` (`sched::Submit::salt`; 0: none), what it leaves held for `pin` seconds (`sched::Submit::pin`; 0: none).
-    pub fn start_in(&self, prompt: &[u32], images: Vec<Arc<crate::vision::Image>>, o: &Reply, (salt, pin): (u64, u32)) -> Result<Handle> {
+    /// `start_with` in the cache scope `salt` (`sched::Submit::salt`; 0: none), what it leaves held for `pin` seconds (`sched::Submit::pin`; 0: none), at `priority`
+    /// (`sched::Submit::priority`; 0: none named).
+    pub fn start_in(&self, prompt: &[u32], images: Vec<Arc<crate::vision::Image>>, o: &Reply, (salt, pin, priority): (u64, u32, i32)) -> Result<Handle> {
         if prompt.is_empty() {
             return err("an empty prompt");
         }
@@ -4512,6 +4554,7 @@ impl Remote {
                 created: created.clone(),
                 salt,
                 pin,
+                priority,
                 images,
             }))
             .map_err(|_| Error("the engine is not running".into()))?;
@@ -5059,6 +5102,40 @@ pub(crate) mod tests {
         assert_eq!(request_of(&v, 4096, &Params::default()).params.logit_bias, vec![(15, 5.0), (7, -100.0)]);
         assert_eq!(invalid(&v, true, 100), None);
         assert!(invalid(&json::parse(r#"{"logit_bias":{"500":5}}"#).unwrap(), true, 100).unwrap().contains("out-of-vocab"));
+    }
+
+    /// Served by priority (`--scheduling-policy priority`), a request's `priority` is read where vLLM reads it, on the completions, chat and Responses APIs (an
+    /// integer of vLLM's size, int32: the lower is served first), and the reply is the one the request has without it; a value that is not such an integer is
+    /// refused in words.
+    #[test]
+    fn by_priority_a_requests_priority_is_read_on_each_api() {
+        let rt = crate::runtime::context::Context::new();
+        rt.admission.set(crate::ops::Admission { priority: true, ..Default::default() }).unwrap();
+        let addr = serve_fake_in(Fake::new(64, 32), Some(&qwen3_template()), 2, false, None, &[], rt);
+        let said = |path: &str, body: String| -> String {
+            let (st, b) = call(addr, path, &body);
+            assert_eq!(st, 200, "{path}: {b}");
+            let d = json::parse(&b).unwrap();
+            let text = match path {
+                "/v1/completions" => at(&d, &["choices", "0", "text"]).as_str(),
+                "/v1/chat/completions" => at(&d, &["choices", "0", "message", "content"]).as_str(),
+                _ => d.get("output").and_then(Value::as_array).unwrap().iter().find_map(|i| i.get("content")?.as_array()?.first()?.get("text")?.as_str()),
+            };
+            text.unwrap_or_else(|| panic!("{b}")).to_string()
+        };
+        for (path, q) in [
+            ("/v1/completions", r#"{"prompt":"w1 w2 w3","max_tokens":6,"temperature":0P}"#),
+            ("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"w1 w2"}],"max_tokens":6,"temperature":0P}"#),
+            ("/v1/responses", r#"{"input":"w1 w2","max_output_tokens":6,"temperature":0P}"#),
+        ] {
+            let plain = said(path, q.replace('P', ""));
+            assert!(!plain.is_empty());
+            assert_eq!(said(path, q.replace('P', ",\"priority\":-7")), plain, "{path}");
+            for (bad, want) in [(",\"priority\":\"high\"", "priority must be an integer"), (",\"priority\":3000000000", "from -2147483648 to 2147483647")] {
+                let (st, b) = call(addr, path, &q.replace('P', bad));
+                assert!(st == 400 && b.contains(want), "{path} {bad}: {st} {b}");
+            }
+        }
     }
 
     /// P5e: the prompt tokens a completion found in the cache are in its usage as OpenAI's API has them (`prompt_tokens_details.cached_tokens`, among `prompt_tokens`), whole
@@ -8358,7 +8435,8 @@ pub(crate) mod tests {
             (",\"suffix\":\"x\"", "no fill-in-the-middle tokens"),
             (",\"best_of\":3", "best_of more than n is not supported"),
             (",\"use_beam_search\":true", "use_beam_search is not supported"),
-            (",\"priority\":2", "priority is not supported"),
+            (",\"priority\":2", "Got priority 2 but priority scheduling is not enabled"),
+            (",\"priority\":1.5", "priority must be an integer"),
             (",\"cache_salt\":7", "cache_salt must be a string that is not empty"),
             (",\"cache_salt\":\"\"", "cache_salt must be a string that is not empty"),
             (",\"logprobs\":1,\"echo\":true,\"stream\":true", "logprobs with echo with stream is not supported"),
@@ -8612,9 +8690,12 @@ pub(crate) mod tests {
         // (the operator's bounds of the requests: the defaults, none but the requests in flight)
         assert_eq!((f64_of(at(&d, &["limits", "max_in_flight"])), at(&d, &["limits", "max_queued_requests"])), (8192.0, &Value::Null));
         let list = |k: &str| at(&d, &["fields", k]).as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>();
-        for f in ["logprobs", "min_tokens", "guided_whitespace_pattern", "use_beam_search"] {
+        // (served in arrival order: a request's `priority` other than 0 is refused)
+        assert_eq!(at(&d, &["limits", "scheduling_policy"]).as_str(), Some("fcfs"));
+        for f in ["logprobs", "min_tokens", "guided_whitespace_pattern", "use_beam_search", "priority"] {
             assert!(list("refused").contains(&f.to_string()), "{f}");
         }
+        assert!(!list("read").contains(&"priority".to_string()));
         assert!(
             !list("read").contains(&"logprobs".to_string())
                 && list("read").contains(&"max_tokens".to_string())

@@ -8129,6 +8129,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             rx.push(r);
@@ -8404,6 +8405,7 @@ pub fn two_models_check(a: &crate::args::Args) -> Result<()> {
             created: Default::default(),
             salt: 0,
             pin: 0,
+            priority: 0,
             images: Vec::new(),
         });
         rx
@@ -9602,6 +9604,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             while !sched.idle() {
@@ -9854,6 +9857,7 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
                     created: Default::default(),
                     salt: 0,
                     pin: 0,
+                    priority: 0,
                     images: Vec::new(),
                 });
                 rx
@@ -10035,6 +10039,7 @@ fn sample_routes(
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             while !s.idle() {
@@ -10497,6 +10502,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             rx.push(r);
@@ -10628,6 +10634,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                     created: Default::default(),
                     salt: 0,
                     pin: 0,
+                    priority: 0,
                     images: Vec::new(),
                 });
                 let at = std::time::Instant::now();
@@ -11486,6 +11493,7 @@ pub(crate) fn served_at_once(
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             r

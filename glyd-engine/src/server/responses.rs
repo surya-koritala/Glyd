@@ -196,6 +196,8 @@ pub(super) fn chat_of(v: &Value) -> std::result::Result<Value, String> {
         ("parallel_tool_calls", "parallel_tool_calls"),
         ("stream", "stream"),
         ("cache_salt", "cache_salt"),
+        // (vLLM's: the lower is served first, read where the server serves by priority)
+        ("priority", "priority"),
     ] {
         if let Some(x) = set(from) {
             o.push((to, x.clone()));

@@ -1565,6 +1565,7 @@ fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((V
         created: Default::default(),
         salt: 0,
         pin: 0,
+        priority: 0,
         images: Vec::new(),
     });
     while !s.idle() {

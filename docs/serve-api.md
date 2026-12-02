@@ -259,7 +259,7 @@ checks an Open WebUI container. Claude Code and Open WebUI were run against Qwen
 
 The request is read as the chat request it is the same as and run as any chat request is, so its refusals, its grammar and its tools are the chat path's. Read: `input` (a string, or a list
 of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts), `instructions`, `tools` (`function` only),
-`tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `truncation` (`auto`: an input too long for the context loses its oldest turns, A prompt longer than the context, below), `stream`. The server
+`tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `truncation` (`auto`: an input too long for the context loses its oldest turns, A prompt longer than the context, below), `stream`, `priority` (The scheduler, below). The server
 keeps no conversations: `previous_response_id`, `conversation`, `background`, `item_reference` and the tools that run at OpenAI's end (search, code, computer) are 400 with the reason, and
 `store` is ignored (the response says `store: false`). The response has the thinking as a `reasoning` item (`content[].reasoning_text`), the answer as a `message`, each call as a
 `function_call`; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the length cut it. A stream is the events `response.created`, `response.in_progress`,
@@ -399,7 +399,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 10 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 11 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -419,6 +419,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 - `limits.max_body_bytes` is the body's bound, the operator's where `--max-body-bytes` sets it.
 - The operator's bounds of the requests (version 10; Limits, below): `limits.max_in_flight` (8,192 unless `--max-in-flight` says), `max_concurrent_requests`,
   `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds` and `running_timeout_seconds`, each null where there is none (the default).
+- `limits.scheduling_policy` (version 11; The scheduler, below): `fcfs` (the default) or `priority`, the order the requests are served in.
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
 - `model.repo` and `revision` are read from the Hub cache's layout (`models--ORG--NAME/snapshots/REV`); null for another directory.
   `source` and `made_by` are glyd.json's: the model the level was made from, at its revision, and the Glyd that made it.
@@ -430,7 +431,8 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `bf16`, or `12-bit` where the engine holds them in the lossless 12-bit pages (`GLYD_KV=lossless`, where the plan took them: the plan's `kv_format`). The `costs` profile below counts the keys and values in bf16, its formula, whichever pages are loaded.
 - `fields`: `read` are the request fields this server reads (some values of some are refused, below), `no_effect` change
   nothing here, `refused` are refused when set to anything but null or the value that means "not asked" (false, 0, []). The record's lists had 38, 12 and 38
-  names; this tree's have 79, 12 and 19 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
+  names; this tree's have 79, 12 and 19 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`; `priority` among the
+  refused where the server serves in arrival order), and 80, 12 and 18 where it serves by priority (`priority` among the read).
 - Times are Unix seconds, to the millisecond.
 - `memory.devices` (not in the record above, added after it): the engine's buffers by GPU, one entry a CUDA context the engine opened or held a buffer
   in (`gpu`, `engine_bytes`, `peak_bytes`, `peak_at`); `engine_bytes` and `peak_bytes` above are every GPU's together.
@@ -569,6 +571,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   a template that does not write the message's text (in transformers' words), a call `tool_choice` requires, and a grammar for the reply (it would begin
   where the message ends). A model with no template has the last line open. The Anthropic, Responses and Ollama APIs do not continue a last assistant message.
 - A field this server does not know is answered without it, and said once on stderr.
+- `priority` (vLLM's field; chat, completions and Responses): an integer, the lower served first, read where the server serves by priority
+  (`--scheduling-policy priority`; The scheduler, below); else one other than 0 is refused, 400.
 - `model` is not checked: one model is served, and the reply names it.
 - The context holds the prompt and the reply. A prompt of the context's size or more is refused, unless the request asks for its oldest turns to be dropped
   (A prompt longer than the context, below; Ollama's API asks unless told not to); with `max_tokens` (or
@@ -1077,6 +1081,24 @@ variable and its config key; `glyd service` passes them to each model). A reply 
 - `--batch-wait-timeout-ms N` (TensorRT-LLM's): requests that have not run are let in once as many wait as there are places free, or once the first of them has
   waited N milliseconds: requests that come close together start in one batch. A sequence sent back to wait is not held.
 
+The order the waiting sequences are let in, and which running one gives its room back where the cache runs out, is `--scheduling-policy` (vLLM's flag, its
+`GLYD_` variable and config key; `glyd service` passes it to each model; `/v1/glyd/info` says it as `limits.scheduling_policy`):
+
+- `fcfs` (the default): as the requests came; the newest running sequence gives its room back first and waits at the head of the queue. A request's
+  `priority` other than 0 is refused (400, `Got priority N but priority scheduling is not enabled ...`), as vLLM documents it: never ignored.
+- `priority`: by each request's `priority` (vLLM's field, read on `/v1/chat/completions`, `/v1/completions` and `/v1/responses` as vLLM reads it: an
+  integer from -2,147,483,648 to 2,147,483,647, 0 where it is not set; the lower number is served first, as vLLM's is, where SGLang and TensorRT-LLM serve the
+  higher first), then as they came. The running sequence that gives its room back is the least preferred (the highest number, the newest among equals: vLLM's
+  `max(running, key=(priority, arrival))`), and it waits in its place in that order. A waiting request never sends a running one back: a sequence that runs
+  keeps its place until it ends or the cache runs out, as in vLLM. With `--max-queued-requests N`, a request that finds the queue full takes the place of the
+  least preferred waiting sequence where it is strictly more preferred (that one ends, 503 `The request is aborted by a higher priority request.`), else it is
+  refused 503 `The request queue is full.`, as SGLang does with priority scheduling; both are counted as `queue_full`.
+  A less preferred request waits as long as more preferred ones keep coming: vLLM does nothing against that (TensorRT-LLM's `waiting_queue_max_wait_s`, a
+  prototype, moves a request that has waited that long ahead of the rest; Glyd has not taken it). `--waiting-timeout SECS` (Limits, below) ends a sequence that
+  waits too long, 503, in either order.
+- The Anthropic and Ollama APIs have no `priority` (vLLM's Anthropic API has none either): their requests are served at 0. vLLM's `X-Vllm-Priority`
+  header is not read.
+
 ## Limits
 
 A body of 16 MiB (`--max-body-bytes N`, TGI's `--payload-limit`, sets another: vLLM's is 32 MiB, TGI's 2 MB); a header block of 64 KiB and 256 headers (431 past them, read no further); 50,000 open connections and 8,192 requests in flight (503
@@ -1090,7 +1112,8 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   - `--max-concurrent-requests N` (TGI's): the requests for a reply in flight at once, this one among them; past it 429 at once, `Model is overloaded`
     (`concurrency`). None where not set (TGI's own default is 128).
   - `--max-queued-requests N` (SGLang's): the sequences waiting for their turn (`glyd_queue_depth`); a request that finds N waiting is 503, `The request queue
-    is full.` (`queue_full`). None where not set.
+    is full.` (`queue_full`). None where not set. Served by priority (`--scheduling-policy priority`, The scheduler, above) the scheduler holds the bound,
+    and a more preferred request takes the least preferred waiting one's place, as SGLang's does.
   - `--max-queued-tokens N` (vLLM's `--max-num-queued-tokens`, the same flag): the prompt tokens still to run before their first tokens
     (`glyd_queue_prompt_tokens`; vLLM counts a whole prompt until its first token, Glyd what is left of it); a request that finds N is 503, `The engine has
     reached its prefill token backlog limit. Please try again later or on a different instance.` (`queued_tokens`). Set it to the time to a first token you
