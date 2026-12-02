@@ -326,6 +326,20 @@ pub const FLAGS: &[Flag] = &[
         "new requests are let in to run once as many wait as there are places, or once the first has waited this many milliseconds (TensorRT-LLM's flag); 0: none",
     )
     .model("0 (none)"),
+    Flag::new(
+        "scheduling-policy",
+        "POLICY",
+        "the order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first",
+    )
+    .model("fcfs"),
+    Flag::new(
+        "responses-store",
+        "N",
+        "the most finished responses the Responses API keeps in memory for previous_response_id and GET /v1/responses/ID, the one used longest ago going first; 0: none",
+    )
+    .model("1024"),
+    Flag::new("responses-store-bytes", "N", "the most bytes of text the kept responses hold, the one used longest ago going first").model("268435456 (256 MiB)"),
+    Flag::new("responses-store-ttl", "TIME", "how long a kept response stays once it is not used: 90s, 30m, 2h, never").model("30m"),
     Flag::new("max-body-bytes", "N", "the most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413")
         .also(&["payload-limit"])
         .model("16777216 (16 MiB)"),
@@ -430,6 +444,10 @@ pub const CMDS: &[Cmd] = &[
             "long-prefill-token-threshold",
             "prefill-schedule-interval",
             "batch-wait-timeout-ms",
+            "scheduling-policy",
+            "responses-store",
+            "responses-store-bytes",
+            "responses-store-ttl",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",
@@ -546,6 +564,10 @@ pub const CMDS: &[Cmd] = &[
             "long-prefill-token-threshold",
             "prefill-schedule-interval",
             "batch-wait-timeout-ms",
+            "scheduling-policy",
+            "responses-store",
+            "responses-store-bytes",
+            "responses-store-ttl",
             "allowed-origins",
             "allowed-hosts",
             "insecure-no-auth",

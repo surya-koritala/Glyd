@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The official `openai` Python SDK against a running `glyd serve`: chat, stream, tools, response_format, the Responses API, fill in the middle, errors.
+"""The official `openai` Python SDK against a running `glyd serve`: chat, stream, tools, response_format, the Responses API (and its stored responses), fill in the middle, errors.
 
     pip install openai
     python3 tests/clients/openai_check.py http://127.0.0.1:8238 [--key KEY]
@@ -113,7 +113,16 @@ def main():
         r = c.responses.create(model=model, input="Reply with the single word: pong", instructions="Be brief.", max_output_tokens=64, temperature=0, reasoning={"effort": "minimal"})
         assert r.object == "response" and r.status == "completed" and r.output_text, r
         assert r.usage.total_tokens == r.usage.input_tokens + r.usage.output_tokens
-        assert r.instructions == "Be brief." and r.store is False
+        # (kept, as OpenAI's is where a request does not say `store`)
+        assert r.instructions == "Be brief." and r.store is True and r.previous_response_id is None, r
+        # `store: false` keeps nothing: the response says so, and its id finds none
+        r = c.responses.create(model=model, input="Reply with the single word: pong", max_output_tokens=16, temperature=0, reasoning={"effort": "minimal"}, store=False)
+        assert r.store is False, r
+        try:
+            c.responses.retrieve(r.id)
+            raise AssertionError("a response with store false was found")
+        except openai.NotFoundError as e:
+            assert e.status_code == 404 and e.body["message"] == f"Response with id '{r.id}' not found.", e.body
 
     @check
     def responses_input_items():
@@ -156,12 +165,34 @@ def main():
         assert set(d) == {"city", "temp_c"} and isinstance(d["temp_c"], int), d
 
     @check
-    def responses_is_stateless():
+    def responses_continue_from_a_stored_one():
+        first = "Remember this word: banana. I will ask you for it in my next message. For now reply with OK."
+        r1 = c.responses.create(model=model, input=first, max_output_tokens=64, temperature=0, reasoning={"effort": "minimal"})
+        assert r1.store is True, r1
+        # a second turn that names nothing itself: answered from the first's turn, which the server puts before it (a short question whose prompt is longer
+        # than the whole first prompt only where the first turn is in it)
+        r2 = c.responses.create(model=model, previous_response_id=r1.id, input="Which word?", max_output_tokens=64, temperature=0, reasoning={"effort": "minimal"})
+        assert r2.previous_response_id == r1.id and r2.output_text.strip(), r2
+        assert r2.usage.input_tokens > r1.usage.input_tokens, (r1.usage, r2.usage)
+        # the first read back as it was answered, and its input items: its own input (the second's are its own question, not the first's turn)
+        got = c.responses.retrieve(r1.id)
+        assert got.id == r1.id and got.output_text == r1.output_text and got.store is True, got
+        items = list(c.responses.input_items.list(r1.id))
+        assert len(items) == 1 and items[0].type == "message" and items[0].role == "user" and items[0].content[0].text == first, items
+        assert [i.content[0].text for i in c.responses.input_items.list(r2.id)] == ["Which word?"]
+        # deleted: not found, and nothing to go on from; nor from an id never given, in the server's words
+        c.responses.delete(r1.id)
         try:
-            c.responses.create(model=model, input="x", previous_response_id="resp_1")
-            raise AssertionError("previous_response_id answered")
-        except openai.BadRequestError as e:
-            assert "previous_response_id" in e.message, e.message
+            c.responses.retrieve(r1.id)
+            raise AssertionError("a deleted response was found")
+        except openai.NotFoundError as e:
+            assert e.body["message"] == f"Response with id '{r1.id}' not found.", e.body
+        for gone in (r1.id, "resp_1"):
+            try:
+                c.responses.create(model=model, previous_response_id=gone, input="Which word?", max_output_tokens=16, temperature=0)
+                raise AssertionError(f"previous_response_id {gone} answered")
+            except openai.NotFoundError as e:
+                assert e.status_code == 404 and e.body["message"] == f"Previous response with id '{gone}' not found.", e.body
 
     if a.fim:
         @check

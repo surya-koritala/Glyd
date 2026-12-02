@@ -208,13 +208,13 @@ pub(super) fn shift_fields(v: &Value) -> std::result::Result<(), String> {
 }
 
 /// What a reply that may go on past the context's end needs to go on: its prompt as it ran, the reply asked for (its length the request's own, not the room the
-/// context had), the cache scope, the tokens a shift keeps (`kept`), and those it drops (llama.cpp's `n_discard`; None: half of what is not kept). None for a reply
+/// context had), the cache scope (with its pin and its priority: `Remote::start_in`), the tokens a shift keeps (`kept`), and those it drops (llama.cpp's `n_discard`; None: half of what is not kept). None for a reply
 /// that is not shifted: one held to a grammar (its place in the grammar is not read again) or one with images.
 pub(super) struct Again {
     pub ids: Vec<u32>,
     pub reply: Reply,
     pub want: usize,
-    pub scope: (u64, u32),
+    pub scope: (u64, u32, i32),
     pub keep: usize,
     pub discard: Option<usize>,
     /// What the cache held of a prompt read again may be told (`told`): else its tokens are all counted as run.

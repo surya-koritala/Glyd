@@ -76,7 +76,7 @@ can reach it can use the model, and the traffic is plain HTTP: use a key and an 
 | :--- | :--- |
 | `POST /v1/chat/completions` | OpenAI chat, JSON or a stream. Tools, `response_format` (`json_object`, `json_schema`), `tool_choice`, and vLLM's `guided_*` fields. |
 | `POST /v1/completions` | A plain completion; `suffix` makes it fill in the middle for a model that has the tokens. |
-| `POST /v1/responses` | OpenAI's Responses API, stateless. |
+| `POST /v1/responses` | OpenAI's Responses API. Finished responses are kept in memory (bounded: `--responses-store`), so `previous_response_id` goes on from one and `GET`, `DELETE /v1/responses/ID` read and drop it. |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic's Messages API, for the Anthropic SDKs and Claude Code: thinking blocks, tools, streaming. |
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version` | Ollama's API, for programs that talk to Ollama. `--ollama-port N` listens on Ollama's port too, where it is free. |
 | `GET /v1/models`, `/v1/models/ID` | The one model. `id` is the name you started it with. |
