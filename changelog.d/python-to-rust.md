@@ -4,3 +4,6 @@
   no longer runs Python.
 - The kernels job's register check is `cargo xtask kernel-regs`, and the fuzz seeds are `cargo xtask fuzz-seed` (fuzz/seed.py before; OSS-Fuzz's
   build.sh runs it too).
+- The `gpu` job's server checks are the engine's own development commands: `glyd-engine concurrentcheck URL` (several users at once against a served
+  model), `glyd-engine opscheck MODEL` (health, readiness, metrics, traces and a graceful drain of a `serve` it starts) and `glyd-engine listeners PID`
+  (the TCP listeners a process holds, on loopback or not); they were scripts/ci_concurrent_check.py, tests/ops_check.py and scripts/listener_scan.py.

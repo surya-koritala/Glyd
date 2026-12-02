@@ -1,5 +1,5 @@
 //! A scan of a default install for listeners that are not on this computer's own address, and the refusals that keep it so: the service as the build ships it (no GPU, no model needed) with no `--host` listens on loopback
-//! only, a non-loopback `--host` does not start without a key (or `--insecure-no-auth`), and with a key every /v1 request needs it. The engine's `serve` is scanned the same way by the `gpu` job (tests/ops_check.py, scripts/listener_scan.py).
+//! only, a non-loopback `--host` does not start without a key (or `--insecure-no-auth`), and with a key every /v1 request needs it. The engine's `serve` is scanned the same way by the `gpu` job (`glyd-engine opscheck`, src/opscheck.rs).
 //! Linux (the scan reads /proc); elsewhere the refusals are tested alone.
 
 use std::io::{Read, Write};

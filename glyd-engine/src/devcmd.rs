@@ -72,6 +72,11 @@
 //!   glyd-engine twomodels [A B]                               two cases' random models in this process, each with a scheduler and a runtime context of its own: each reply beside the other model against alone
 //!   glyd-engine foldcheck [--only WORD]                   R17: what the engine folded from the GPU library (ways, the GPU's class, KV sizes; the products, the KV cache and the FP8 format by its own kernels) against the library's own (--only: the kernels' checks whose line has WORD)
 //!   glyd-engine splitcheck CASE [--split CUTS --devices GPUS] [--level L] [--tokens T]   a random model of a dynamic-route family (qwen35, qwen35-wide, glm, kimi, muse, nemotron, deepseek-v4, qwen4x, qwen4x-s2; qwen4x-cb with its pack in an expert cache a stage) as `run` opens it, on one GPU and with its layers in stages: every pass's logits the same bits
+//!   glyd-engine concurrentcheck URL [--users 4] [--same] [--least 3] [--tokens 48]   several users at once against a served model: each reply at once against the same prompt's alone,
+//!                                                             token for token (--same) or at least --least of them, the server's concurrency and its decode steps of several rows (src/opscheck.rs)
+//!   glyd-engine opscheck MODEL [--port 8351] [--engine PATH]   a `serve` of MODEL started here: /health, /ready, /metrics after real requests, its traces in a local collector, and a graceful drain
+//!                                                             (SIGTERM with a reply streaming: /ready 503, a new request 503, the reply whole, exit 0 inside the bound; src/opscheck.rs)
+//!   glyd-engine listeners PID [PID...]                         the TCP listeners the processes and their children hold: exit 0 all on loopback, 1 one that is not, 2 none (Linux: /proc)
 //!   glyd-engine bufcheck                                  a buffer belongs to its context: one of a second context on GPU 0 written, read, zeroed and freed while the first is current
 //!   glyd-engine bandwidth [--gib N]                           the GPU's streaming read bandwidth
 //!   glyd-engine rangecheck MODEL[:level] [--prompt 1024] [--new 256] [--cut L | --cuts A,B] [--ctx N] [--chunk N] [--workers [--sessions 2]]   a Qwen3.5 model whole, then as stages of layers chained in this process and (--workers) as worker processes
@@ -212,6 +217,9 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "tablerows" => glyd_engine::dynamic::tables::rows_cmd(a),
         "bufcheck" => glyd_engine::dev::buf_check(),
         "foldcheck" => glyd_engine::fold::check(a.flag("only")),
+        "concurrentcheck" => glyd_engine::opscheck::concurrent(a),
+        "opscheck" => glyd_engine::opscheck::ops(a),
+        "listeners" => glyd_engine::opscheck::listeners_cmd(a),
         "kindcheck" => glyd_engine::dynamic::kindcheck::run(&a),
         "draftcheck" => glyd_engine::dynamic::head::check(&a),
         "servecheck" => glyd_engine::dynamic::qwen4x::serve_check(&a),

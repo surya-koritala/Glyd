@@ -138,7 +138,7 @@ jobs:
           wait "$server" 2> /dev/null || true
           [ "$status" = 0 ] || tail -40 /tmp/serve.log
           exit "$status"
-      - name: Four users at once on a served ${{ inputs.client_model }} through the scheduler (each reply against the same prompt's alone; scripts/ci_concurrent_check.py)
+      - name: Four users at once on a served ${{ inputs.client_model }} through the scheduler (each reply against the same prompt's alone; glyd-engine concurrentcheck)
         run: |
           # (prompts one a pass, GLYD_ENGINE_BATCH_PREFILL=0: every reply at once is the reply alone, token for token; then prompts run together: 3 of 4 at least, none failed. --no-draft: a draft model runs one user at a time)
           for mode in same together; do
@@ -151,13 +151,14 @@ jobs:
               sleep 2
             done
             status=0
-            python3 scripts/ci_concurrent_check.py http://127.0.0.1:8351 --users 4 $args || status=1
+            "$E" concurrentcheck http://127.0.0.1:8351 --users 4 $args || status=1
             kill "$server" 2> /dev/null || true
             wait "$server" 2> /dev/null || true
             [ "$status" = 0 ] || { tail -40 /tmp/serve4.log; exit 1; }
           done
-      - name: Health, readiness, metrics and a graceful drain on a served ${{ inputs.client_model }} (/metrics scraped after real requests; SIGTERM with a reply streaming; tests/ops_check.py)
-        run: python3 tests/ops_check.py "$E" "${{ inputs.client_model }}"
+      - name: Health, readiness, metrics and a graceful drain on a served ${{ inputs.client_model }} (/metrics scraped after real requests; SIGTERM with a reply streaming; glyd-engine opscheck)
+        run: |
+          "$E" opscheck "${{ inputs.client_model }}"
       - name: glyd doctor on this GPU (the bundle, every check, the sample plan, nothing secret)
         run: |
           "$E" doctor --bundle /tmp/doctor-bundle.json
