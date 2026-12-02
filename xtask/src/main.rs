@@ -8,6 +8,9 @@
 //!     cargo xtask ci-restore-mtimes MANIFEST.json          # a kept target directory: a checkout's files get their old times (ci_restore_mtimes.rs)
 //!     cargo xtask site-release RELEASE.json v0.26.0        # the site's data/release.json names the release (site_release.rs)
 //!     cargo xtask wheel --bin target/release/glyd --version 0.36.0 --platform TAG --out DIR   # the PyPI package: the glyd program as a binary wheel (wheel.rs)
+//!     cargo xtask gate-docs                                # every step of the milestone gates is on its guide page (gate_docs.rs)
+//!     cargo xtask gen-models [OUT.md]                      # the guide's models page from the engine's table (gen_models.rs)
+//!     cargo xtask gen-reference [OUT_DIR]                  # the guide's API, service and config pages from docs/ (gen_reference.rs)
 //!
 //! A task prints what it did, or says what is wrong on stderr and exits 1 (2: the command line was not understood).
 
@@ -17,6 +20,9 @@ mod changelog_insert;
 mod ci_doctor_check;
 mod ci_plan_check;
 mod ci_restore_mtimes;
+mod gate_docs;
+mod gen_models;
+mod gen_reference;
 mod json;
 mod py;
 #[cfg(test)]
@@ -58,7 +64,10 @@ const TASKS: &str = "tasks:
   ci-doctor-check BUNDLE.json
   ci-restore-mtimes MANIFEST.json
   site-release RELEASE.json TAG
-  wheel --bin PATH --version V --platform TAG --out DIR [--license FILE]";
+  wheel --bin PATH --version V --platform TAG --out DIR [--license FILE]
+  gate-docs
+  gen-models [OUT.md]
+  gen-reference [OUT_DIR]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -72,6 +81,9 @@ fn main() {
         Some("ci-restore-mtimes") => ci_restore_mtimes::main(&args[1..], &mut out),
         Some("site-release") => site_release::main(&args[1..]),
         Some("wheel") => wheel::main(&repo(), &args[1..], &mut out),
+        Some("gate-docs") => gate_docs::main(&repo(), &args[1..], &mut out),
+        Some("gen-models") => gen_models::main(&repo(), &args[1..], &mut out),
+        Some("gen-reference") => gen_reference::main(&repo(), &args[1..], &mut out),
         Some("-h" | "--help") | None => {
             println!("usage: cargo xtask TASK ...\n{TASKS}");
             return;

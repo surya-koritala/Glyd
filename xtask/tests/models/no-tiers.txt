@@ -1,0 +1,11 @@
+--- FILE
+|glyd-engine/src/kvcal.rs
+--- FROM
+\pub const TIERS
+--- TO
+\pub const TIER_LIST
+--- OUT models.md
+--- STDERR
+|gen_models.py: TIERS not found in kvcal.rs
+--- EXIT
+|1

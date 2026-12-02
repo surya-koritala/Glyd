@@ -1,0 +1,46 @@
+--- FILE
+|glyd-engine/src/levels.rs
+--- FROM
+\name: "linnet"
+--- TO
+\name: "hummingbird"
+--- OUT models.md
+|# Models
+|
+|This page is generated from `glyd-engine/src/support.rs`, `levels.rs` and `machine.rs` by `scripts/gen_models.py` at commit `unknown`. It is the table `glyd fit`, `run` and `serve` read, so it says what they do. Version `9.8.7-rc.1`.
+|
+|## Families the engine runs
+|
+|| Family | Levels | Context where none is asked | Weights split over GPUs at | Experts in RAM at |
+|| :--- | :--- | :--- | :--- | :--- |
+|| plain dense | penguin, kestrel, linnet, wren | 8,192 tokens | no | no |
+|| Qwen3.5 | penguin, kestrel, linnet, wren | what fits, up to 32,768 | penguin, kestrel, linnet, wren | penguin |
+|| GLM-5.3-Flash | penguin, hummingbird (pre-packed) | 4,096 tokens | penguin, hummingbird | penguin, hummingbird |
+|| No levels | none | - | no | no |
+|
+|- The engine tells a family apart by its `config.json`, not by its name. The plain dense kind is every model whose model type is `llama`, `qwen3` (Qwen3 dense among them), whatever the release calls its architecture; the Qwen3.5 layout (3.5, 3.6 and 3.8, dense or with experts) is the architectures `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`. Any other kind is refused with exit 3 and the reason.
+|- Every build runs every level a family lists, wren included (since v0.34.0). On a quantization-aware checkpoint (Google's `-qat-` releases) wren is exact: the release's own four-bit weights.
+|- A level a family does not list is refused: `glyd run zai-org/GLM-5.3-Flash:kestrel` stops and says GLM-5.3-Flash runs at the penguin and hummingbird levels.
+|- The context is never more than the model's own limit; plain dense takes at most 40,960 tokens (the KV tables' largest tier), Qwen3.5 takes at most 65,536 tokens, No levels takes at most 32,768 tokens, and no other family has a limit of its own.
+|- `glyd supports MODEL` answers for one model: exit 0 where the engine runs its kind, 3 where it does not.
+|
+|## Levels
+|
+|| Level | Bits a weight | Lossless |
+|| :--- | :--- | :--- |
+|| penguin | 16 | yes |
+|| kestrel | 6 | no |
+|| hummingbird | 5 | no |
+|
+|What each level costs in quality and memory: [Choosing a level](levels.md).
+|
+|## The machine
+|
+|- NVIDIA, compute capability 8.0 or newer (Ampere and later), a driver for CUDA 13 (driver 580 or newer); a build that carries CUDA 12's kernels too runs on CUDA 12.2 (driver 535 or newer) and, on Blackwell, CUDA 12.8 (driver 570).
+|- Computer architecture: x86_64, aarch64.
+|- Every GPU that meets the first rule runs the engine, whether or not it was measured on; a slice of a GPU (MIG) is refused.
+|- AMD GPUs run in development builds only (`GLYD_HIP=1`). Apple GPUs and a machine with no GPU are refused with the reason. Windows x86_64 is a preview ([Install](install.md)).
+|
+--- STDERR
+--- EXIT
+|0

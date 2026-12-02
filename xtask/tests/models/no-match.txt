@@ -1,0 +1,11 @@
+--- FILE
+|glyd-engine/src/runtime/config.rs
+--- FROM
+\match () {
+--- TO
+\match x {
+--- OUT models.md
+--- STDERR
+|gen_models.py: `family_by` in runtime/config.rs is no longer a `match () {` of guards
+--- EXIT
+|1

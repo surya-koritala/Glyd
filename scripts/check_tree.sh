@@ -33,11 +33,11 @@ if [[ "$ign" != "$lst" ]]; then
   exit 1
 fi
 # every step of the M1 gate script is named on the guide's gate page (docs/guide/src/gate.md)
-python3 -I scripts/check_gate_docs.py > /dev/null
-# the guide's generated pages still read their sources (scripts/build_site.sh runs both): a refactor of support.rs, levels.rs or machine.rs that gen_models.py cannot
+cargo xtask gate-docs > /dev/null
+# the guide's generated pages still read their sources (scripts/build_site.sh runs both): a refactor of support.rs, levels.rs or machine.rs that gen-models cannot
 # read fails here, on every pull request, not only on the Pages build; they write to a temporary folder, offline
 guide=$(mktemp -d)
 trap 'rm -rf "$guide"' EXIT
-python3 -I scripts/gen_models.py "$guide/models.md" > /dev/null
-python3 -I scripts/gen_reference.py "$guide" > /dev/null
+cargo xtask gen-models "$guide/models.md" > /dev/null
+cargo xtask gen-reference "$guide" > /dev/null
 echo "tree ok"
