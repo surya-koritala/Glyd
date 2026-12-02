@@ -81,6 +81,88 @@ fn glm53_model_with_fewer_picks_and_a_shared_layer_runs_on_the_reference() {
     assert!(whole.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()) && whole.len() == got.len(), "the tokens in one call");
 }
 
+/// Looped depth on the CPU reference with the latent attention and experts (`kinds::Looped`, #552): the full-size GLM family's recorded tiny model
+/// (three layers: a dense MLP, then two of experts, 8 of which a token takes 2), its `index_topk` cut to 4 of its prompt's 7 tokens so that the picks
+/// matter, and its last layer's indexer made `shared`. Each loop by hand, token by token, a latent cache a pass and a layer (each pass's latents and
+/// indexer keys its own), the experts and the dense MLP the model's weights, a shared indexer lent the picks its lender made in the same pass:
+///  - layers 1 and 2 three times, the final norm between passes: a run of experts whose second layer takes its own pass's picks;
+///  - layers 0 and 1 twice, every pass from the final norm of the residual plus that of the run's entry: layer 2, after the run, takes the last pass's
+///    picks;
+///  - layers 1 and 2 twice, nothing between.
+/// The model's logits over the prompt in one call are the hand's to the bit, and token by token too; its weights are held once (`bytes`); its logits are
+/// not the model's with no loop. A run that starts at the shared layer is refused in words.
+#[test]
+fn glm53_model_with_a_looped_run_of_latent_attention_and_experts_on_the_reference() {
+    use super::describe::Described;
+    use super::kinds::{Between, Body, Ffn, Looped, Mixer, PassCache};
+    use super::reference::{ffn, mla, norm::norm};
+    let f = Fixture::load("glm53_model");
+    let mut cfg = f.j["config"].clone();
+    cfg["index_topk"] = 4.into();
+    cfg["indexer_types"] = serde_json::json!(["full", "full", "shared"]);
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(matches!(&d.desc.blocks[3].body, Body::Ffn(Ffn::Moe(_))) && matches!(&d.desc.blocks[1].body, Body::Ffn(Ffn::Mlp(_))));
+    let src = |n: &str| f.j["tensors"].get(n).map(|_| f.tensor(n));
+    let toks: Vec<u32> = f.j["token_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let plain = RefModel::load(&d, &src).unwrap().forward(&toks, 0).unwrap();
+    let hand = RefModel::load(&d, &src).unwrap();
+    let fin = |x: &[f32]| norm(&hand.desc.final_norm, x, Some(&hand.final_norm), None);
+    for lp in [
+        Looped { blocks: (2, 6), passes: 3, between: Between::FinalNorm, cache: PassCache::Own },
+        Looped { blocks: (0, 4), passes: 2, between: Between::FinalNormPlusEntry, cache: PassCache::Own },
+        Looped { blocks: (2, 6), passes: 2, between: Between::AsIs, cache: PassCache::Own },
+    ] {
+        let looped = Described { looped: Some(lp), ..d.clone() };
+        let mut m = RefModel::load(&looped, &src).unwrap_or_else(|e| panic!("{lp:?}: {}", e.msg));
+        assert_eq!((m.layers.len(), m.bytes()), (lp.run(6), hand.bytes()), "{lp:?}: the weights once");
+        let got = m.forward(&toks, 0).unwrap_or_else(|e| panic!("{lp:?}: {}", e.msg));
+        // (by hand: a latent cache a pass and a layer, the blocks in the loop's order)
+        let mut caches: Vec<Vec<mla::LatentCache>> = (0..lp.passes).map(|_| (0..3).map(|_| mla::LatentCache::default()).collect()).collect();
+        for (t, &id) in toks.iter().enumerate() {
+            let mut x = hand.embed_row(id as usize);
+            let (mut entry, mut picks): (Option<Vec<f32>>, Vec<usize>) = (None, Vec::new());
+            for (b, pass) in lp.order(6) {
+                let blk = &hand.layers[b];
+                if lp.between == Between::FinalNormPlusEntry && b == lp.blocks.0 {
+                    let n = fin(&x);
+                    let e = entry.get_or_insert_with(|| n.clone());
+                    x = n.iter().zip(e.iter()).map(|(a, b)| a + b).collect();
+                }
+                let h = blk.norm_in(&x);
+                let o = match &blk.block.body {
+                    Body::Mixer(Mixer::Mla(k)) => {
+                        let c = &mut caches[pass][b / 2];
+                        if k.indexer.as_ref().is_some_and(|ix| ix.shared) {
+                            c.lent.push_back(std::mem::take(&mut picks));
+                        }
+                        let o = mla::step_with(k, &blk.p, c, None, &h, t as u32).unwrap();
+                        picks = c.picks.clone();
+                        o
+                    }
+                    Body::Ffn(Ffn::Mlp(k)) => ffn::mlp(k, &blk.p, "", &h).unwrap(),
+                    Body::Ffn(Ffn::Moe(k)) => ffn::moe_banked(k, &blk.p, None, &h, id, None).unwrap().0,
+                    o => panic!("{o:?}"),
+                };
+                x.iter_mut().zip(&o).for_each(|(x, o)| *x += o);
+                if lp.between == Between::FinalNorm && b + 1 == lp.blocks.1 && pass + 1 < lp.passes {
+                    x = fin(&x);
+                }
+            }
+            let want = hand.logits_of(&hand.final_h(&x, None).unwrap()).unwrap();
+            assert!(got[t].iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{lp:?}: token {t}");
+        }
+        // (a token at a time: each pass's caches carried from call to call)
+        let mut stepped = RefModel::load(&looped, &src).unwrap();
+        for (t, &id) in toks.iter().enumerate() {
+            assert_eq!(stepped.forward(&[id], t as u32).unwrap()[0], got[t], "{lp:?}: token {t} alone");
+        }
+        assert!(got.iter().zip(&plain).all(|(a, b)| a != b), "{lp:?}: the model with no loop");
+    }
+    let run_from_shared = Described { looped: Some(Looped { blocks: (4, 6), passes: 2, between: Between::AsIs, cache: PassCache::Own }), ..d.clone() };
+    let e = RefModel::load(&run_from_shared, &src).map(|_| ()).unwrap_err().msg;
+    assert!(e.contains(Looped::SHARED_FIRST_NOT_RUN), "{e}");
+}
+
 #[test]
 fn qwen38_dense_model() {
     model("qwen38_model", MODEL_TOL);
