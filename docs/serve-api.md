@@ -1146,7 +1146,8 @@ past them); the request's head is read within 30 s and its body within 120 s. No
     (`concurrency`). None where not set (TGI's own default is 128).
   - `--max-queued-requests N` (SGLang's): the sequences waiting for their turn (`glyd_queue_depth`); a request that finds N waiting is 503, `The request queue
     is full.` (`queue_full`). None where not set. Served by priority (`--scheduling-policy priority`, The scheduler, above) the scheduler holds the bound,
-    and a more preferred request takes the least preferred waiting one's place, as SGLang's does.
+    and a more preferred request takes the least preferred waiting one's place, as SGLang's does: those 503s are answered once the request is read, as a
+    timeout's are, without `Retry-After`.
   - `--max-queued-tokens N` (vLLM's `--max-num-queued-tokens`, the same flag): the prompt tokens still to run before their first tokens
     (`glyd_queue_prompt_tokens`; vLLM counts a whole prompt until its first token, Glyd what is left of it); a request that finds N is 503, `The engine has
     reached its prefill token backlog limit. Please try again later or on a different instance.` (`queued_tokens`). Set it to the time to a first token you
