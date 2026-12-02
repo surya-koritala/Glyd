@@ -1598,7 +1598,7 @@ mod tests {
         assert_eq!(placeheld(&said, &[(&here, "MODEL")]), want);
         // (Windows: the model's directory and the joined file's name with its separator)
         let windows = r"C:\Users\u\AppData\Local\Temp\glyd-pack-saves-12\qwen35";
-        let on_windows = said.replacen(&format!("{here}/config.json"), &format!("{windows}\\config.json"), 1);
+        let on_windows = said.replacen(&dir.join("config.json").display().to_string(), &format!("{windows}\\config.json"), 1);
         assert!(on_windows.starts_with(windows) && on_windows.contains("qwen35\\config.json"), "{on_windows}");
         assert_eq!(placeheld(&on_windows, &[(windows, "MODEL"), (r"C:\Users\u\AppData\Local\Temp\glyd-pack-saves-12", "ROOT")]), want);
         assert_eq!(placeheld(r"C:\t\r\other\x.json: y", &[(r"C:\t\r\m", "MODEL"), (r"C:\t\r", "ROOT")]), "ROOT/other/x.json: y");
