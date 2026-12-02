@@ -1,0 +1,11 @@
+--- FILE
+|glyd-engine/src/support.rs
+--- FROM
+\pub const DEFAULT_CTX
+--- TO
+\pub const DEFAULT_CONTEXT
+--- OUT models.md
+--- STDERR
+|gen_models.py: no `pub const DEFAULT_CTX` of a number in the source
+--- EXIT
+|1

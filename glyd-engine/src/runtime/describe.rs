@@ -6853,6 +6853,44 @@ fn indexer_types(k: &Keys, layers: usize, mt: &str) -> Result<Vec<String>> {
     Ok(types)
 }
 
+/// The key of Glyd's own by which a test model of the GLM layout says a looped span (`test_looped`). No release has it.
+#[cfg(feature = "dev")]
+pub const TEST_LOOPED_KEY: &str = "glyd_test_looped";
+
+/// A looped span of a test model of the GLM layout on plain residuals (`glm_moe_dsa`), by a key of Glyd's own that no release has (`TEST_LOOPED_KEY`):
+/// `{"layers": [a, b], "passes": n, "between": "as_is" | "final_norm" | "final_norm_plus_entry"}`, decoder layers a..b run n times over the same
+/// weights (`kinds::Looped` over their blocks, keys and values a pass: `PassCache::Own`). It is how the logits checks' made-up model of the layout with a
+/// looped run (`glm-looped`) says its loop, so that every reader of its directory (the CPU reference, kindcheck, the loader, the planner) describes it
+/// alike. A development build's alone: a release build reads no such key, and refuses it as a key no builder understands. None where the key is
+/// absent. A release that loops its layers says so by keys of its own, read from its authors' code when it comes; none is guessed here.
+#[cfg(feature = "dev")]
+fn test_looped(k: &Keys, mt: &str, streams: bool, layers: usize) -> Result<Option<Looped>> {
+    let Some(v) = k.raw(TEST_LOOPED_KEY) else { return Ok(None) };
+    let what = format!("{mt}: {TEST_LOOPED_KEY}");
+    if streams {
+        return err(format!("{what}: a test model's looped span on residual streams, which no reader runs"));
+    }
+    let o = v.as_object().ok_or_else(|| Error(format!("{what} is not an object")))?;
+    if let Some(x) = o.keys().find(|x| !["layers", "passes", "between"].contains(&x.as_str())) {
+        return err(format!("{what}: {x} is not one of its keys (layers, passes, between)"));
+    }
+    let count = |x: &Value| x.as_u64().map(|n| n as usize);
+    let span = match o.get("layers").and_then(Value::as_array).map(|a| a.iter().map(count).collect::<Option<Vec<usize>>>()) {
+        Some(Some(s)) if s.len() == 2 => (s[0], s[1]),
+        _ => return err(format!("{what}: layers is not [first, end]")),
+    };
+    let passes = o.get("passes").and_then(count).ok_or_else(|| Error(format!("{what}: passes is not a count")))?;
+    let between = match o.get("between").and_then(Value::as_str) {
+        Some("as_is") => Between::AsIs,
+        Some("final_norm") => Between::FinalNorm,
+        Some("final_norm_plus_entry") => Between::FinalNormPlusEntry,
+        x => return err(format!("{what}: between is {x:?}, not as_is, final_norm or final_norm_plus_entry")),
+    };
+    let lp = Looped { blocks: (2 * span.0, 2 * span.1), passes, between, cache: PassCache::Own };
+    lp.held_by(2 * layers).map_err(|e| e.context(&what))?;
+    Ok(Some(lp))
+}
+
 fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, quant: Option<&Value>) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let flash = mt != "glm_moe_dsa";
@@ -7239,7 +7277,13 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
         vision: None,
         rope,
     };
+    // (a test model's looped span, by a key of Glyd's own that no release has: a development build's alone, `test_looped`)
+    #[cfg(feature = "dev")]
+    let looped = test_looped(&k, mt, streams.is_some(), layers)?;
+    #[cfg(not(feature = "dev"))]
+    let looped = None;
     let mut out = finish(&k, desc, &names::HF, prefix, roles, mtp_layers)?;
+    out.looped = looped;
     out.scales = fp8set.into_iter().map(|w| (w.clone(), format!("{w}_scale_inv"))).collect();
     shapes.insert(out.embed.clone(), vec![vocab, d]);
     shapes.insert(out.final_norm.clone(), vec![d]);

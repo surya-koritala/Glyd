@@ -1,0 +1,11 @@
+--- FILE
+|glyd-engine/src/support.rs
+--- FROM
+\split_levels: &["penguin", "hummingbird"]
+--- TO
+\split_levels: vec!["penguin"]
+--- OUT models.md
+--- STDERR
+|gen_models.py: cannot read the list `vec!["penguin"]` (split_levels)
+--- EXIT
+|1

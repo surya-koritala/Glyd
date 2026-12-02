@@ -188,18 +188,25 @@ impl Json {
     /// json.dumps: `indent` None is one line (", " and ": "), Some(n) a line a value; `ascii` writes every other character as \uXXXX (ensure_ascii).
     pub fn dump(&self, indent: Option<usize>, ascii: bool) -> String {
         let mut out = String::new();
-        self.write(&mut out, indent, ascii, 0);
+        self.write(&mut out, indent, ascii, 0, false);
         out
     }
 
-    fn write(&self, out: &mut String, indent: Option<usize>, ascii: bool, depth: usize) {
+    /// json.dumps(v, separators=(",", ":")): one line, nothing between, every other character as \uXXXX.
+    pub fn compact(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out, None, true, 0, true);
+        out
+    }
+
+    fn write(&self, out: &mut String, indent: Option<usize>, ascii: bool, depth: usize, tight: bool) {
         let line = |out: &mut String, depth: usize| {
             if let Some(n) = indent {
                 out.push('\n');
                 out.push_str(&" ".repeat(n * depth));
             }
         };
-        let between = if indent.is_some() { "," } else { ", " };
+        let between = if indent.is_some() || tight { "," } else { ", " };
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -212,7 +219,7 @@ impl Json {
                 for (i, v) in a.iter().enumerate() {
                     out.push_str(if i > 0 { between } else { "" });
                     line(out, depth + 1);
-                    v.write(out, indent, ascii, depth + 1);
+                    v.write(out, indent, ascii, depth + 1, tight);
                 }
                 line(out, depth);
                 out.push(']');
@@ -223,8 +230,8 @@ impl Json {
                     out.push_str(if i > 0 { between } else { "" });
                     line(out, depth + 1);
                     quote(out, k, ascii);
-                    out.push_str(": ");
-                    v.write(out, indent, ascii, depth + 1);
+                    out.push_str(if tight { ":" } else { ": " });
+                    v.write(out, indent, ascii, depth + 1, tight);
                 }
                 line(out, depth);
                 out.push('}');

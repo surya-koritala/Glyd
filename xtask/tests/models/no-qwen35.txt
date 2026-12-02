@@ -1,0 +1,11 @@
+--- FILE
+|glyd-engine/src/runtime/config.rs
+--- FROM
+\matches!(a,
+--- TO
+\matches!(arch,
+--- OUT models.md
+--- STDERR
+|gen_models.py: the architecture or model type names of Family::Qwen35 were not found in runtime/config.rs `family_by` (and the table's rows)
+--- EXIT
+|1

@@ -263,6 +263,9 @@ pub struct RefModel {
     pub p: Params,
     /// Where Some: `forward` adds the residual (every token's streams) after each block that ends a layer (a feed-forward), a check's view of each layer.
     pub record: Option<Vec<Vec<f32>>>,
+    /// Each layer's description block and pass, as `layers` run them (`describe::Described::order`: a looped run's blocks again for each later pass).
+    /// Empty where a model was put together by hand, whose layers are its blocks once.
+    pub order: Vec<(usize, usize)>,
 }
 
 impl RefModel {
@@ -303,34 +306,76 @@ impl RefModel {
             Some(lp) => Self::passes(lp, layers, &desc, &final_norm)?,
             None => layers,
         };
-        Ok(RefModel { final_norm, embed, head, layers, desc, p, record: None })
+        Ok(RefModel { final_norm, embed, head, layers, desc, p, record: None, order: d.order() })
+    }
+
+    /// Each layer's description block and pass (`order`; a model put together by hand: its blocks once, each its own).
+    fn layer_order(&self) -> Vec<(usize, usize)> {
+        if self.order.len() == self.layers.len() {
+            self.order.clone()
+        } else {
+            (0..self.layers.len()).map(|b| (b, 0)).collect()
+        }
+    }
+
+    /// The description block layer `at` runs (a later pass of a looped run: the run's block it runs again).
+    pub fn block_of(&self, at: usize) -> usize {
+        self.layer_order().get(at).map_or(at, |x| x.0)
+    }
+
+    /// The layer whose router and routed experts layer `at`'s block of experts runs (`kinds::experts_owner`: a bank's holder, or the first pass's layer of
+    /// the same block of a looped run, else `at` itself); None where `at` is no block of experts.
+    pub fn experts_owner(&self, at: usize) -> Option<usize> {
+        crate::runtime::kinds::experts_owner(&self.layer_order(), &self.desc.blocks, at)
     }
 
     /// The layers of a model with looped depth (`kinds::Looped`) as they run: `layers`, a block's each, in the loop's order (`Looped::order`), a later
     /// pass's layer its block again (`RefLayer::again`: the first pass's weights, shared, and a cache or a state of its own, so that each pass of an
     /// attention attends over what that pass wrote); where the loop norms the residual between passes (`Between::FinalNorm`), the last layer of each
     /// pass but the last takes the residual through the model's final norm after its rule (`RefLayer::after`). `forward` then runs them one after
-    /// another, as it runs a model with no loop. `RefModel::desc` stays the description as given, its blocks once. Refused in words: a loop that is
-    /// not one of this model (`Looped::held_by`), a form that is not run yet (`Looped::unbuilt`), and a run with a block that names another by its
-    /// place (keys and values shared from a block, a compressed attention's shared parts, an indexer's shared picks), with residual streams, or with a
-    /// depth mix, whose rules span blocks.
+    /// another, as it runs a model with no loop. `RefModel::desc` stays the description as given, its blocks once. A latent attention whose indexer is
+    /// `shared` takes the picks of the mixer before it as the layers run (`share_into`): in the run, that pass's own, its lender being of the run too;
+    /// after the run, the last pass's. Refused in words: a loop that is not one of this model (`Looped::held_by`), a form that is not run yet
+    /// (`Looped::unbuilt`), a run whose first mixer takes the picks of the one before it (`Looped::SHARED_FIRST_NOT_RUN`: in a later pass that is the
+    /// run's last, of the pass before), a run with a block that names another by its place (keys and values shared from a block, a compressed
+    /// attention's shared parts, a bank of experts), with residual streams, or with a depth mix, whose rules span blocks, and a block after the run
+    /// that names one of the run or after it by its place (its place among the layers that run is another).
     fn passes(lp: &crate::runtime::kinds::Looped, layers: Vec<RefLayer>, desc: &ModelDesc, final_norm: &[f32]) -> Result<Vec<RefLayer>> {
-        use crate::runtime::kinds::{Between, Comp, Indexer};
+        use crate::runtime::kinds::{Between, Comp, Indexer, Looped};
         lp.held_by(layers.len())?;
         if let Some(why) = lp.unbuilt() {
             return err(why);
         }
+        let shared = |l: &RefLayer| matches!(&l.block.body, Body::Mixer(Mixer::Mla(Mla { indexer: Some(Indexer { shared: true, .. }), .. })));
+        let by_place = |l: &RefLayer| l.kv_from().is_some() || matches!(&l.block.body, Body::Mixer(Mixer::Compressed(Comp { share: Some(_), .. })));
         for (b, l) in layers.iter().enumerate().take(lp.blocks.1).skip(lp.blocks.0) {
-            let by_place = l.kv_from().is_some()
-                || matches!(&l.block.body, Body::Mixer(Mixer::Compressed(Comp { share: Some(_), .. })))
-                || matches!(&l.block.body, Body::Mixer(Mixer::Mla(Mla { indexer: Some(Indexer { shared: true, .. }), .. })));
-            if by_place || l.width() != l.hidden || matches!(l.block.residual, Residual::DepthMix(_) | Residual::Parallel) {
+            if by_place(l) || l.width() != l.hidden || matches!(l.block.residual, Residual::DepthMix(_) | Residual::Parallel) {
                 return err(format!(
                     "looped depth over block {b} ({:?}, {:?}): a block that reads another's by its place, residual streams, a depth mix or a parallel \
                      block in a looped run is not run yet",
                     l.block.body, l.block.residual
                 ));
             }
+            // (a shared indexer's lender: the mixer before it, of the run too, so that each pass lends it its own picks)
+            let lender = (0..b).rev().find(|&s| matches!(layers[s].block.body, Body::Mixer(_)));
+            if shared(l) && lender.is_none_or(|s| s < lp.blocks.0) {
+                return err(format!("looped depth over block {b}: {}", Looped::SHARED_FIRST_NOT_RUN));
+            }
+        }
+        let after_by_place = |l: &RefLayer| {
+            let comp = match &l.block.body {
+                Body::Mixer(Mixer::Compressed(Comp { share: Some(s), .. })) => {
+                    [s.entries, s.picks, s.candidates].into_iter().flatten().any(|j| j >= lp.blocks.0)
+                }
+                _ => false,
+            };
+            comp || l.kv_from().is_some_and(|j| j >= lp.blocks.0)
+        };
+        if let Some(b) = (lp.blocks.1..layers.len()).find(|&b| after_by_place(&layers[b])) {
+            return err(format!(
+                "looped depth over blocks {}..{}: block {b}, after the run, reads a block of the run or after it by its place, which is not run yet",
+                lp.blocks.0, lp.blocks.1
+            ));
         }
         let order = lp.order(layers.len());
         let last = lp.passes - 1;
@@ -816,6 +861,7 @@ mod tests {
             layers,
             p: Params::new(),
             record: None,
+            order: Vec::new(),
         }
     }
 
@@ -960,6 +1006,7 @@ mod tests {
             layers,
             p: Params::new(),
             record: None,
+            order: Vec::new(),
         }
     }
 

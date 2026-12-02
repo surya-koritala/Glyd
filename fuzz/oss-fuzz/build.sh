@@ -20,7 +20,8 @@
 cd $SRC/glyd/fuzz
 cargo fuzz build -O
 FUZZ_OUT=target/x86_64-unknown-linux-gnu/release
-python3 seed.py
+# (the seeds: the repository's own task, cargo xtask fuzz-seed, built without the fuzzing flags)
+RUSTFLAGS= cargo run --quiet --manifest-path ../xtask/Cargo.toml -- fuzz-seed
 for t in $(cargo fuzz list); do
   cp "$FUZZ_OUT/$t" "$OUT/"
   if [ -d "corpus/$t" ] && [ -n "$(ls -A "corpus/$t")" ]; then

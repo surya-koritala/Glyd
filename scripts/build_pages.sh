@@ -1,8 +1,9 @@
 #!/bin/sh
 # The whole Pages site, built: the root pages of docs/, the guide at main in guide/, and the guide of each release in guide/vX.Y.Z/.
-#   scripts/build_pages.sh OUT_DIR        (needs git with the tags, python3 and mdbook 0.4.x)
+#   scripts/build_pages.sh OUT_DIR        (needs git with the tags, cargo, python3 and mdbook 0.4.x)
 # A release is a `v*` tag whose tree has docs/guide: it is built with that tag's own text and scripts, so a release's guide
-# stays what it said then. Tags from before the guide are skipped. guide/versions.html lists what was built.
+# stays what it said then (a tag from before the guide's generators were Rust runs its own Python scripts: python3 is for those). Tags from before the
+# guide are skipped. guide/versions.html lists what was built.
 set -eu
 [ $# -eq 1 ] || { echo "usage: scripts/build_pages.sh OUT_DIR" >&2; exit 2; }
 cd "$(dirname "$0")/.."

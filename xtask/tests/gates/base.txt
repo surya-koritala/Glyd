@@ -1,0 +1,41 @@
+--- IN benchmarks/gates/m1-gate.sh
+|#!/usr/bin/env bash
+|REQUIRED_EXT="driver-r535 p17-continue
+| p17-openai-sdk"
+|[ -n "$JQ" ] || { step FAIL jq "jq is not installed"; exit 1; }
+|step PASS machine "the machine"
+|step INFO machine "again"
+|if x; then step PASS install "ok"; else step FAIL install "failed"; fi
+|step PASS glyd-version "v"
+|  step PASS "plan:$m" "planned"
+|  step SKIP "first-token:$m" "blocked"
+|  step FAIL 'quoted' "not read: a single quote"
+|  step PASS ext "a missing result file"
+|  step  PASS spaced "not read: two spaces"
+--- IN docs/guide/src/gate.md
+|# The M1 gate
+|
+|| Step | What it checks |
+|| :--- | :--- |
+|| `machine` | the GPU and the tier |
+|| `install` | the install command |
+|| `plan:MODEL` | the planner's level |
+|| `first-token:MODEL:LEVEL@CTX` | the first token |
+|| `driver-r535`, `p17-continue` | results of other runs |
+|
+|And `p17-openai-sdk` in the text, `not-a-row` too.
+--- IN benchmarks/gates/m2-gate.sh
+|REQUIRED_EXT="m2-result"
+|step PASS curl "x"
+|step PASS row "x"
+|step PASS serve-64 "ok"
+|step INFO "logits:$m" "ok"
+--- IN docs/guide/src/gate-m2.md
+|| `serve-64` | 64 at once |
+|| `logits:MODEL` | the logits |
+|| `m2-result` | a result |
+--- STDOUT
+|gate docs ok: m1-gate.sh: 4 steps and 3 required results are on the page; m2-gate.sh: 2 steps and 1 required results are on the page
+--- STDERR
+--- EXIT
+|0

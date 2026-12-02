@@ -1,0 +1,12 @@
+--- FILE
+|benchmarks/gates/m1-gate.sh
+--- FROM
+\REQUIRED_EXT="driver-r535
+--- TO
+|REQUIRED_EXT=""
+\REQUIRED_EXT="driver-r535
+--- STDOUT
+|gate docs ok: m1-gate.sh: 4 steps and 3 required results are on the page; m2-gate.sh: 2 steps and 1 required results are on the page
+--- STDERR
+--- EXIT
+|0

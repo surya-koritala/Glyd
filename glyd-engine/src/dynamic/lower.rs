@@ -2777,6 +2777,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     // (each layer's pairs of a mixer and a feed-forward, one after another, then the experts that close it where it has them: its operations once its last
     // pair's are in)
     let mut ops = Vec::new();
+    // (each layer's first norm's weight, which a looped run's later passes start the run's first layer by)
+    let mut norm_at = vec![usize::MAX; layers];
     for (l, s) in (0..layers).flat_map(|l| (0..pairs).map(move |s| (l, s))) {
         let (ia, i_f) = (per * l + 2 * s, per * l + 2 * s + 1);
         let (ab, fb) = (&m.blocks[ia], &m.blocks[i_f]);
@@ -2937,6 +2939,9 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         small.extend([one(a, "norm_in")?, one(f, "norm_in")?]);
         let s0 = n_small;
         n_small += 2;
+        if s == 0 {
+            norm_at[l] = s0;
+        }
         // (the mixer's operations, H into O, its tensors named in the order they index them)
         let mut mixer = Vec::new();
         if let Some((x, op)) = latent {
@@ -3095,12 +3100,33 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         }
         ops_all.push(std::mem::take(&mut ops));
     }
-    if st.last {
-        // (the last layer's add, then the final norm into H, which the head reads)
+    // (the final norm's weight, the last stage's, after every layer's small tensors: the head's input, and a looped run's norm between passes)
+    let fin = st.last.then(|| {
         small.push(d.final_norm.clone());
-        let last = ops_all.last_mut().ok_or_else(|| Error(format!("{what}: no layers")))?;
-        last.extend([Op::Add { x: Slot::D }, Op::RmsNorm { x: Slot::X, w: n_small, y: Slot::H, weight: NormW::Rounded, eps }]);
         n_small += 1;
+        n_small - 1
+    });
+    // (looped depth: the run's layers again for each later pass, `looped_passes`)
+    let entry = match &d.looped {
+        Some(lp) => {
+            if (st.layers, st.first, st.last) != ((0, layers), true, true) {
+                return err(format!("{what}: {}", crate::runtime::kinds::Looped::SPLIT_NOT_RUN));
+            }
+            let fin = fin.ok_or_else(|| Error(format!("{what}: no final norm")))?;
+            let starts = RunStarts { per, norm_at: &norm_at, final_norm: fin, eps, first_in_layer: first.is_none() };
+            looped_passes(lp, &starts, &mut ops_all, &mut rings).map_err(|e| e.context(what))?;
+            if lp.blocks.0 == 0 {
+                // (the run's first layer is the model's: its first norm is the layer's own operation, `looped_passes`)
+                first = None;
+            }
+            lp.between == crate::runtime::kinds::Between::FinalNormPlusEntry
+        }
+        None => false,
+    };
+    if let Some(w) = fin {
+        // (the last layer's add, then the final norm into H, which the head reads)
+        let last = ops_all.last_mut().ok_or_else(|| Error(format!("{what}: no layers")))?;
+        last.extend([Op::Add { x: Slot::D }, Op::RmsNorm { x: Slot::X, w, y: Slot::H, weight: NormW::Rounded, eps }]);
     }
     // (a rotary's learned frequencies: the table is made from the tensor at load; no operation reads it, and it is named after every one's so that the
     // description names every tensor a load of it reads)
@@ -3129,6 +3155,10 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     if src.is_some() {
         widths[SHORTCUT as usize] = h;
     }
+    // (a looped run's entry, which every pass starts from: the model's width)
+    if entry {
+        widths[Slot::Blk as usize] = h;
+    }
     // (the delta attention's slots, where a layer of the stage or another has it: q, k and v and their convolution's output, the decay's and the output gate's
     // products, beta's a head, the rule's output and its gated norm)
     if qd > 0 {
@@ -3137,10 +3167,10 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         }
     }
     Ok(ModelDesc {
-        // (GLM-5.3's layout: every layer a latent attention whose queries have a latent of their own, its norms plain)
+        // (GLM-5.3's layout: every layer a latent attention whose queries have a latent of their own, its norms plain, no loop)
         family: if qd > 0 {
             "a delta and latent attention model"
-        } else if one_product || gate_rank > 0 || src.is_some() {
+        } else if one_product || gate_rank > 0 || src.is_some() || d.looped.is_some() {
             LATENT
         } else {
             "GLM-5.3"
@@ -3177,6 +3207,168 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         correction: None,
         logit_chan: None,
     })
+}
+
+/// What the lowering of the latent attention on plain residuals (`latent_moe`) knows of its layers' starts that a looped run's passes are made with
+/// (`looped_passes`): the blocks a layer, each layer's first norm's weight (its small tensor), the final norm's, the norms' epsilon, and whether the
+/// model's first layer holds its own first norm (a gated norm's; else that norm is the description's first operation).
+pub(crate) struct RunStarts<'a> {
+    pub per: usize,
+    pub norm_at: &'a [usize],
+    pub final_norm: usize,
+    pub eps: f32,
+    pub first_in_layer: bool,
+}
+
+/// Looped depth in the lowering of the latent attention on plain residuals (`latent_moe`; `kinds::Looped`), on `ops_all`, the model's layers as one pass
+/// runs them (the whole model's, the final norm's operations not yet added), and its `rings`: the run's layers again for each later pass, after the first
+/// pass's and before the layers after the run, over the same matrices and small tensors (the weights named once and held once). Of a pass's own:
+///
+/// - each latent attention's rings, its latents' and its indexer's keys' (`PassCache::Own`: pass p attends over what pass p wrote at the positions before);
+///   a shared indexer takes the picks its lender of the same pass made (`MlaOp::lent`, its keys that pass's ring); a layer after the run whose indexer is
+///   shared takes the last pass's picks;
+/// - nothing else: a block of experts is the same block every pass (`MoeOp::block`: its router, its routed experts and its shared expert, held once),
+///   chosen again by each pass's input.
+///
+/// Each pass's first layer makes its input from the residual it is given, and between passes the loop's rule (`Between`) runs:
+///
+/// - `AsIs`: a later pass's first layer adds the output the pass before left and norms, as any layer after another (`Op::Add` of D, its first norm);
+/// - `FinalNorm`: the last layer of each pass but the last adds its feed-forward's output (`Op::Add` of D) and norms the residual in place by the final
+///   norm (`Op::RmsNorm` X to X, rounded as the model's norms are); a later pass's first layer begins with its own norm, with nothing left to add;
+/// - `FinalNormPlusEntry`: every pass's first layer, after its add, keeps the entry where it is the first pass's (the final norm of the residual into Blk),
+///   then the residual becomes the final norm of itself plus the entry (`Op::RmsNorm` X to X, `Op::Add` of Blk), then its first norm. Where the run
+///   starts the model, its first norm is the layer's own (`latent_moe`'s first operation none).
+///
+/// Refused in words: a loop that is not the model's or a form not run yet (`Looped::held_by`, `unbuilt`); a run that is not whole layers, or of layers of
+/// more than one pair of blocks (LongCat-Flash's); a model with a layer that attends to another's latents (Mistral Large's, by its place); a run whose
+/// first latent attention takes the picks of the layer before it (`Looped::SHARED_FIRST_NOT_RUN`); a layer of the run with a sequence's state (the Kimi
+/// delta attention's), whose pass of its own is not made yet.
+pub(crate) fn looped_passes(lp: &crate::runtime::kinds::Looped, s: &RunStarts, ops_all: &mut Vec<Vec<Op>>, rings: &mut Vec<Ring>) -> Result<()> {
+    use super::mla::IdxKeys;
+    use crate::runtime::kinds::{Between, Looped};
+    let layers = ops_all.len();
+    lp.held_by(layers * s.per)?;
+    if let Some(why) = lp.unbuilt() {
+        return err(why);
+    }
+    if s.per != 2 {
+        return err(format!(
+            "looped depth over layers of {} blocks (pairs of a mixer and a feed-forward closed by experts on an earlier block's input), which is not run yet",
+            s.per
+        ));
+    }
+    if lp.blocks.0 % 2 != 0 || lp.blocks.1 % 2 != 0 {
+        return err(format!("looped depth over blocks {}..{}, where a run is whole layers", lp.blocks.0, lp.blocks.1));
+    }
+    let (la, lb) = (lp.blocks.0 / 2, lp.blocks.1 / 2);
+    // (a layer that attends to another layer's latents names it by its place, which the passes move)
+    if let Some(l) = ops_all.iter().position(|ops| ops.iter().any(|op| matches!(op, Op::Mla(a) if a.borrowed()))) {
+        return err(format!("looped depth beside layer {l}, which attends to another layer's latents by its place, which is not run yet"));
+    }
+    if ops_all[la].iter().any(|op| matches!(op, Op::Mla(a) if a.lent.is_some())) {
+        return err(format!("looped depth over layer {la}: {}", Looped::SHARED_FIRST_NOT_RUN));
+    }
+    if let Some(l) = (la..lb).find(|&l| ops_all[l].iter().any(|op| !op.states().is_empty())) {
+        return err(format!("looped depth over layer {l}: a pass of its own of a mixer's state (the Kimi delta attention's) is not run yet"));
+    }
+    // (the run's first layer: its start (the add of the output the layer before left, where it is not the model's first, and its first norm), then the rest)
+    let norm0 = Op::RmsNorm { x: Slot::X, w: s.norm_at[la], y: Slot::H, weight: NormW::Rounded, eps: s.eps };
+    let lead: Vec<Op> = match (la, s.first_in_layer) {
+        (0, false) => Vec::new(),
+        (0, true) => vec![norm0.clone()],
+        _ => vec![Op::Add { x: Slot::D }, norm0.clone()],
+    };
+    let first = &ops_all[la];
+    if first.len() < lead.len() || format!("{:?}", &first[..lead.len()]) != format!("{lead:?}") {
+        return err(format!("looped depth over layer {la}, whose operations begin {:?}, not with its start {lead:?}", &first[..lead.len().min(first.len())]));
+    }
+    let body: Vec<Op> = first[lead.len()..].to_vec();
+    let fnorm = |y: Slot| Op::RmsNorm { x: Slot::X, w: s.final_norm, y, weight: NormW::Rounded, eps: s.eps };
+    // (pass `pass`'s start of the run's first layer)
+    let start = |pass: usize| -> Vec<Op> {
+        let mut v = Vec::new();
+        // (the output the layer before left: before the first pass where the run is not the model's start; before a later one where nothing between passes added it)
+        if (pass == 0 && la > 0) || (pass > 0 && lp.between != Between::FinalNorm) {
+            v.push(Op::Add { x: Slot::D });
+        }
+        if lp.between == Between::FinalNormPlusEntry {
+            if pass == 0 {
+                v.push(fnorm(Slot::Blk));
+            }
+            v.extend([fnorm(Slot::X), Op::Add { x: Slot::Blk }]);
+        }
+        v.push(norm0.clone());
+        v
+    };
+    ops_all[la] = start(0).into_iter().chain(body.iter().cloned()).collect();
+    // (a pass's rings for the first pass's: each latent attention's latents and indexer keys anew; a pick's keys that pass's ring)
+    let keys_in = |k: IdxKeys, map: &std::collections::HashMap<usize, usize>| -> Result<IdxKeys> {
+        match k {
+            IdxKeys::Ring(r) => map
+                .get(&r)
+                .map(|&n| IdxKeys::Ring(n))
+                .ok_or_else(|| Error(format!("looped depth: picks of the keys of ring {r}, which no layer of the pass has"))),
+            k => err(format!("looped depth: an indexer's keys of {k:?}, where a latent attention's are a ring of its own")),
+        }
+    };
+    let n = lb - la;
+    let mut run: Vec<Vec<Op>> = Vec::with_capacity((lp.passes - 1) * n);
+    let mut map = std::collections::HashMap::new();
+    for pass in 1..lp.passes {
+        map.clear();
+        for l in la..lb {
+            let src: Vec<Op> = if l == la { start(pass).into_iter().chain(body.iter().cloned()).collect() } else { ops_all[l].clone() };
+            let mut layer = Vec::with_capacity(src.len() + 2);
+            for op in src {
+                layer.push(match op {
+                    Op::Mla(mut a) => {
+                        for r in a.ring_ids() {
+                            map.insert(r, rings.len());
+                            rings.push(rings[r].clone());
+                        }
+                        a.ring = map[&a.ring];
+                        if let Some(ix) = a.indexer.as_mut() {
+                            ix.pick.keys = keys_in(ix.pick.keys, &map)?;
+                        }
+                        if let Some(p) = a.lent.as_mut() {
+                            p.keys = keys_in(p.keys, &map)?;
+                        }
+                        Op::Mla(a)
+                    }
+                    op if op.rings().is_empty() && op.states().is_empty() => op,
+                    op => {
+                        return err(format!(
+                            "looped depth over layer {l}: {} keeps a sequence's past, which no pass of its own is made for",
+                            super::rows::op_name(&op)
+                        ))
+                    }
+                });
+            }
+            run.push(layer);
+        }
+    }
+    if lp.between == Between::FinalNorm {
+        // (the last layer of each pass but the last: the first pass's, then every later pass's but the last pass's)
+        let between = [Op::Add { x: Slot::D }, fnorm(Slot::X)];
+        ops_all[lb - 1].extend(between.clone());
+        for pass in 1..lp.passes - 1 {
+            run[pass * n - 1].extend(between.clone());
+        }
+    }
+    // (a layer after the run whose indexer is shared: the picks of the last pass)
+    for op in ops_all[lb..].iter_mut().flatten() {
+        if let Op::Mla(a) = op {
+            if let Some(p) = a.lent.as_mut() {
+                if let IdxKeys::Ring(r) = p.keys {
+                    p.keys = IdxKeys::Ring(map.get(&r).copied().unwrap_or(r));
+                }
+            }
+        }
+    }
+    let after = ops_all.split_off(lb);
+    ops_all.extend(run);
+    ops_all.extend(after);
+    Ok(())
 }
 
 /// The name of a latent attention model on streams that do not mix, in its refusals.
@@ -4256,6 +4448,155 @@ mod tests {
         assert!(latent_moe(&kinds, vec![1], 4096, &Stage { layers: (0, 2), first: true, last: false }).is_ok());
         let e = latent_moe(&kinds, vec![1], 4096, &Stage { layers: (2, 4), first: false, last: true }).unwrap_err().msg;
         assert_eq!(e, split_apart_picks(2));
+    }
+
+    /// Looped depth in the GLM layout's lowering (`latent_moe`, `looped_passes`): GLM-5.3's random case (a dense layer, then three of experts; indexers
+    /// full, full, shared, shared) with its layers 1 and 2 run three times. The run's layers are listed again for each later pass, after the first
+    /// pass's and before layer 3, over the same matrices and small tensors as the model with no loop (named once); each pass's latent attention has rings
+    /// of its own (its latents', its indexer's keys'), and the shared indexer of layer 2 takes the picks of that pass's layer 1, layer 3's those of the last
+    /// pass; the experts are the same block every pass. Between passes, as the loop says: the final norm in place after the pass's last layer's add, and
+    /// the next pass's first norm with nothing to add (`FinalNorm`); the add and the norm of any layer (`AsIs`); the entry kept in Blk by the first pass,
+    /// and the residual the final norm of itself plus it before every pass (`FinalNormPlusEntry`). A run from the model's first layer starts with the
+    /// layer's own norm. Every layer that runs is a piece of the executor's. The other lowerings refuse a loop by name, and this one a run that is not
+    /// whole layers, a run whose first layer takes another's picks, a split and a form not run yet.
+    #[test]
+    fn the_glm_layout_lowers_a_looped_run_again_over_the_same_weights() {
+        use super::super::mla::{IdxKeys, MlaOp};
+        use super::super::Stage;
+        use crate::runtime::kinds::{Between, Looped, PassCache};
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/glm_moe_dsa_toy_config.json")).unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+        let plain = latent_moe(&kinds, vec![1], 4096, &Stage::whole(4)).unwrap();
+        let looped = |lp: Looped| Described { looped: Some(lp), ..kinds.clone() };
+        let lower = |lp: Looped| latent_moe(&looped(lp), vec![1], 4096, &Stage::whole(4));
+        let mla = |ops: &[Op]| ops.iter().find_map(|o| if let Op::Mla(a) = o { Some(a.clone()) } else { None }).unwrap();
+        let moe = |ops: &[Op]| ops.iter().find_map(|o| if let Op::Moe(m) = o { Some(m.block) } else { None });
+        let keys = |k: IdxKeys| if let IdxKeys::Ring(r) = k { r } else { panic!("{k:?}") };
+        let names = |ops: &[Op]| ops.iter().map(super::super::rows::op_name).collect::<Vec<_>>();
+        let (eps, fin) = (kinds.desc.final_norm.eps, plain.small.iter().position(|s| *s == kinds.final_norm).unwrap());
+        let norm = |x: Slot, w: usize, y: Slot| format!("{:?}", Op::RmsNorm { x, w, y, weight: NormW::Rounded, eps });
+        for between in [Between::FinalNorm, Between::AsIs, Between::FinalNormPlusEntry] {
+            let lp = Looped { blocks: (2, 6), passes: 3, between, cache: PassCache::Own };
+            let d = lower(lp).unwrap_or_else(|e| panic!("{between:?}: {}", e.msg));
+            // (the layers that run: 0, then 1 and 2 three times, then 3; the weights the model's with no loop, named once)
+            assert_eq!(d.layers.len(), 8, "{between:?}");
+            assert_eq!(super::super::entry::pieces(&d.layers).unwrap().body.len(), lp.run(8), "{between:?}: a piece a block that runs");
+            assert_eq!(format!("{:?}", (&d.mats, &d.small, &d.forms, &d.ropes)), format!("{:?}", (&plain.mats, &plain.small, &plain.forms, &plain.ropes)));
+            assert_eq!(
+                (d.embed, d.lm, d.family, d.widths[Slot::Blk as usize]),
+                (plain.embed, plain.lm, LATENT, if between == Between::FinalNormPlusEntry { 256 } else { 0 })
+            );
+            // (the order: the run's layer l of pass p is layer 1 + 2 p + (l - 1))
+            let at = |l: usize, p: usize| {
+                if (1..3).contains(&l) {
+                    l + 2 * p
+                } else if l == 3 {
+                    7
+                } else {
+                    0
+                }
+            };
+            // (each pass's rings its own: the latents' of layers 1 and 2, layer 1's indexer's; six of the model's and three a later pass)
+            assert_eq!(d.rings.len(), plain.rings.len() + 2 * 3, "{between:?}");
+            let ops: Vec<MlaOp> = d.layers.iter().map(|ops| mla(ops)).collect();
+            let mut owned: Vec<usize> = ops.iter().flat_map(|a| std::iter::once(a.ring).chain(a.indexer.as_ref().map(|x| x.ring()))).collect();
+            (owned.sort_unstable(), owned.dedup());
+            assert_eq!(owned.len(), d.rings.len(), "{between:?}: no two latent attentions keep one ring");
+            for p in 0..3 {
+                let (one, two) = (&ops[at(1, p)], &ops[at(2, p)]);
+                assert!(one.indexer.is_some() && two.lent.is_some(), "{between:?} pass {p}");
+                assert_eq!(keys(two.lent.as_ref().unwrap().keys), one.indexer.as_ref().unwrap().ring(), "{between:?} pass {p}: layer 2 takes the pass's picks");
+                // (the experts: the model's blocks of layers 1 and 2 every pass)
+                assert_eq!((moe(&d.layers[at(1, p)]), moe(&d.layers[at(2, p)])), (moe(&plain.layers[1]), moe(&plain.layers[2])), "{between:?} pass {p}");
+                // (the run's second layer but its rings and what is between passes: the model's own)
+                let strip = |ops: &[Op]| ops.iter().filter(|o| !matches!(o, Op::Mla(_))).map(|o| format!("{o:?}")).collect::<Vec<_>>();
+                let (got, want) = (strip(&d.layers[at(2, p)]), strip(&plain.layers[2]));
+                assert_eq!(got[..want.len()], want[..], "{between:?} pass {p}: layer 2");
+                let (a, b) = (mla(&d.layers[at(2, p)]), mla(&plain.layers[2]));
+                assert_eq!(format!("{:?}", MlaOp { ring: 0, lent: None, ..a }), format!("{:?}", MlaOp { ring: 0, lent: None, ..b }), "{between:?} pass {p}");
+            }
+            assert_eq!(
+                keys(ops[7].lent.as_ref().unwrap().keys),
+                ops[at(1, 2)].indexer.as_ref().unwrap().ring(),
+                "{between:?}: layer 3 takes the last pass's picks"
+            );
+            assert_eq!(
+                ops[1].ring,
+                plain.layers[1].iter().find_map(|o| if let Op::Mla(a) = o { Some(a.ring) } else { None }).unwrap(),
+                "{between:?}: the first pass's rings"
+            );
+            // (the starts of the run's first layer and the ends of a pass's last)
+            let first = |p: usize| d.layers[at(1, p)].iter().take(5).map(|o| format!("{o:?}")).collect::<Vec<_>>();
+            let w1 = match &plain.layers[1][1] {
+                Op::RmsNorm { w, .. } => *w,
+                o => panic!("{o:?}"),
+            };
+            let (add, add_blk) = (format!("{:?}", Op::Add { x: Slot::D }), format!("{:?}", Op::Add { x: Slot::Blk }));
+            let tail = |l: usize| names(&d.layers[l])[names(&d.layers[l]).len() - 2..].to_vec();
+            match between {
+                Between::FinalNorm => {
+                    assert_eq!(first(0)[..2], [add.clone(), norm(Slot::X, w1, Slot::H)]);
+                    for p in [1, 2] {
+                        assert_eq!(first(p)[..1], [norm(Slot::X, w1, Slot::H)], "pass {p}: nothing to add");
+                    }
+                    for p in [0, 1] {
+                        let last = &d.layers[at(2, p)];
+                        assert_eq!(
+                            last[last.len() - 2..].iter().map(|o| format!("{o:?}")).collect::<Vec<_>>(),
+                            [add.clone(), norm(Slot::X, fin, Slot::X)],
+                            "pass {p}"
+                        );
+                    }
+                    assert_ne!(tail(at(2, 2)), ["Add", "RmsNorm"], "the last pass: no norm between");
+                }
+                Between::AsIs => {
+                    for p in 0..3 {
+                        assert_eq!(first(p)[..2], [add.clone(), norm(Slot::X, w1, Slot::H)], "pass {p}");
+                    }
+                }
+                Between::FinalNormPlusEntry => {
+                    assert_eq!(
+                        first(0),
+                        [add.clone(), norm(Slot::X, fin, Slot::Blk), norm(Slot::X, fin, Slot::X), add_blk.clone(), norm(Slot::X, w1, Slot::H)]
+                    );
+                    for p in [1, 2] {
+                        assert_eq!(first(p)[..4], [add.clone(), norm(Slot::X, fin, Slot::X), add_blk.clone(), norm(Slot::X, w1, Slot::H)], "pass {p}");
+                    }
+                    // (the entry kept in Blk, which a cut hands over with the residual)
+                    assert!(super::super::handed_over(&d).iter().any(|&(s, w)| s == Slot::Blk && w == 256));
+                }
+            }
+            // (the last layer's add and the final norm into H, which the head reads; the model's first layer and its first operation as with no loop)
+            assert_eq!(d.layers[7][d.layers[7].len() - 1..].iter().map(|o| format!("{o:?}")).collect::<Vec<_>>(), [norm(Slot::X, fin, Slot::H)]);
+            assert_eq!((format!("{:?}", d.first), format!("{:?}", d.layers[0])), (format!("{:?}", plain.first), format!("{:?}", plain.layers[0])));
+            // (as the planner lowers it: `split::lowered_described`)
+            let planned = crate::dynamic::split::lowered_described(&looped(lp), 4, 4096).unwrap();
+            assert_eq!(format!("{:?}", planned.rings), format!("{:?}", d.rings), "{between:?}");
+        }
+        // (a run from the model's first layer: its first norm the layer's own operation, the description's first none)
+        let d = lower(Looped { blocks: (0, 4), passes: 2, between: Between::FinalNorm, cache: PassCache::Own }).unwrap();
+        let w0 = match plain.first {
+            Op::RmsNorm { w, .. } => w,
+            ref o => panic!("{o:?}"),
+        };
+        assert!(matches!(d.first, Op::Nop) && d.layers.len() == 6);
+        for p in [0, 2] {
+            assert_eq!(format!("{:?}", d.layers[p][0]), norm(Slot::X, w0, Slot::H), "pass {}", p / 2);
+        }
+        // (the other lowerings refuse a loop; this one's refusals, in words)
+        let lp = Looped { blocks: (2, 6), passes: 2, between: Between::FinalNorm, cache: PassCache::Own };
+        assert!(super::super::split::runs(&looped(lp)).unwrap_err().msg.contains(Looped::NOT_RUN));
+        assert!(super::super::split::runs_with(&looped(lp), super::super::split::PLAIN_RUNS).is_ok());
+        assert!(super::super::split::loader(&looped(lp)).is_ok());
+        let refused = |lp: Looped, st: Stage, words: &str| {
+            let e = latent_moe(&looped(lp), vec![1], 4096, &st).map(|_| ()).unwrap_err().msg;
+            assert!(e.contains(words), "{lp:?}: {e}");
+        };
+        refused(Looped { blocks: (2, 5), ..lp }, Stage::whole(4), "whole layers");
+        refused(Looped { blocks: (4, 8), ..lp }, Stage::whole(4), Looped::SHARED_FIRST_NOT_RUN);
+        refused(Looped { cache: PassCache::Last, ..lp }, Stage::whole(4), Looped::LAST_CACHE_NOT_RUN);
+        refused(Looped { passes: 1, ..lp }, Stage::whole(4), "two or more");
+        refused(lp, Stage { layers: (0, 2), first: true, last: false }, Looped::SPLIT_NOT_RUN);
     }
 
     /// GLM-5.3's draft head (its MTP layer, DeepSeek-V3's joined form) lowers by the model's own lowering (`latent_moe`) to a draft part: `Op::MtpIn`'s joined

@@ -9,7 +9,7 @@
 # State (key, security group, instances) in $GLYD_WORKBENCH (default
 # ~/.glyd-workbench).
 # GLYD_TYPES="c7g.2xlarge" launches a subset of the instance types.
-# A machine of your own instead: GLYD_HOST=user@address (and GLYD_KEY=
+# A machine of your own instead: GLYD_WORKBENCH_HOST=user@address (and GLYD_KEY=
 # its key file) makes `sync` and `run` target it; `up` and `down` do
 # nothing. It needs build-essential, perf and zstd installed and the
 # files above in ~/data.
@@ -17,12 +17,12 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ST=${GLYD_WORKBENCH:-$HOME/.glyd-workbench}
 mkdir -p "$ST"
-if [ -n "${GLYD_HOST:-}" ]; then
+if [ -n "${GLYD_WORKBENCH_HOST:-}" ]; then
   TYPES="$(hostname -s 2>/dev/null || echo host)-box"
   sshto() { local ip=$1; shift; ssh ${GLYD_KEY:+-i "$GLYD_KEY"} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o LogLevel=ERROR "$ip" "$@"; }
-  echo "$TYPES $GLYD_HOST" > "$ST/ips"
+  echo "$TYPES $GLYD_WORKBENCH_HOST" > "$ST/ips"
   case "${1:-}" in
-    up|down) echo "GLYD_HOST=$GLYD_HOST: nothing to $1"; exit 0 ;;
+    up|down) echo "GLYD_WORKBENCH_HOST=$GLYD_WORKBENCH_HOST: nothing to $1"; exit 0 ;;
   esac
 else
   : "${AWS_PROFILE:?set AWS_PROFILE}"

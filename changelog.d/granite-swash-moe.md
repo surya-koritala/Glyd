@@ -7,4 +7,4 @@
   read twice, none left out.
 - `glyd fit` sizes granite-swash-3b-a600m from its header: penguin 4.1 GB, planned lossless on every preset GPU. Its lossy levels are refused by
   name: the packer does not write experts stacked in one tensor a layer yet.
-- A small random model of the layout is a case of the logits checks (recorded on the CPU reference) and of `kindcheck`. No GPU has run it yet.
+- A small random model of the layout is a case of the logits checks (recorded on the CPU reference) and of `kindcheck`. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.

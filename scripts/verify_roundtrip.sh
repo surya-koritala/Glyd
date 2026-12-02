@@ -16,19 +16,8 @@ trap 'rm -rf "$TMP"' EXIT
 FILES=("$@")
 [ ${#FILES[@]} -gt 0 ] || FILES=("$ROOT"/corpus/bench/*.{json,log,sql,parquet})
 fail=0; ok=0
-corrupt() { # corrupt <in> <out> <seed>: one mutation
-    python3 - "$1" "$2" "$3" <<'PY'
-import sys, random
-src, dst, seed = sys.argv[1], sys.argv[2], int(sys.argv[3])
-d = bytearray(open(src, 'rb').read()); r = random.Random(seed)
-k = r.randrange(4)
-if k == 0: i = r.randrange(len(d)); d[i] ^= 1 << r.randrange(8)
-elif k == 1: i = r.randrange(len(d)); d[i] = r.randrange(256)
-elif k == 2: d = d[:r.randrange(len(d))]
-else:
-    i = r.randrange(len(d)); n = r.randrange(1, 64); d[i:i+n] = bytes(r.randrange(256) for _ in range(n))
-open(dst, 'wb').write(d)
-PY
+corrupt() { # corrupt <in> <out> <seed>: one mutation (cargo xtask corrupt: a bit flipped, a byte overwritten, a cut, or up to 63 bytes replaced)
+    cargo run --quiet --manifest-path "$ROOT/xtask/Cargo.toml" -- corrupt "$1" "$2" "$3"
 }
 for f in "${FILES[@]}"; do
     [ -f "$f" ] || continue

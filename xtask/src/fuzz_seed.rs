@@ -1,0 +1,588 @@
+//! Fills fuzz/corpus/<target>/ with seeds: files the repository already tracks (its fixtures, small real files) and a few made here. Nothing is
+//! committed but this task, so the tree stays source (scripts/check_tree.sh).
+//!
+//!     cargo xtask fuzz-seed            # every target
+//!     cargo xtask fuzz-seed gguf json  # some
+//!
+//! A seed already in the corpus is left as it is (a run's finds stay).
+//!
+//! This is fuzz/seed.py in Rust (the script through v0.35.1): the same seeds, byte for byte, under the same names.
+
+use crate::json::Json;
+use crate::{fail, Res};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+const SEP: &[u8] = b"\n\0\n";
+/// No seed past this: a fuzzer does better with small ones.
+const SMALL: usize = 70_000;
+
+struct Seeds {
+    root: PathBuf,
+    corpus: PathBuf,
+}
+
+/// JSON text written as json.dumps writes it (", " and ": ", every other character as \uXXXX).
+fn dumps(text: &str) -> Vec<u8> {
+    Json::parse(text).unwrap_or_else(|e| panic!("a seed's JSON: {}: {text}", e.msg)).dump(None, true).into_bytes()
+}
+
+fn cat(parts: &[&[u8]]) -> Vec<u8> {
+    parts.concat()
+}
+
+/// struct.pack("<Q", len(text)) + text: GGUF's string.
+fn gstr(s: &str) -> Vec<u8> {
+    cat(&[&(s.len() as u64).to_le_bytes(), s.as_bytes()])
+}
+
+fn u32le(v: u32) -> Vec<u8> {
+    v.to_le_bytes().to_vec()
+}
+
+fn base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            out.push(if i <= c.len() { A[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
+}
+
+impl Seeds {
+    fn put(&self, target: &str, name: &str, data: &[u8]) -> Res<()> {
+        if data.len() > SMALL {
+            return Ok(());
+        }
+        let d = self.corpus.join(target);
+        std::fs::create_dir_all(&d).map_err(|e| fail(format!("{}: {e}", d.display())))?;
+        let p = d.join(name);
+        if !p.exists() {
+            std::fs::write(&p, data).map_err(|e| fail(format!("{}: {e}", p.display())))?;
+        }
+        Ok(())
+    }
+
+    fn fix(&self) -> PathBuf {
+        self.root.join("glyd-engine").join("tests").join("fixtures")
+    }
+
+    fn fixture(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self.fix().join(name)).unwrap_or_default()
+    }
+
+    /// The fixtures whose names end so, sorted.
+    fn fixtures(&self, suffix: &str) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(self.fix()).map_or(Vec::new(), |d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect());
+        out.retain(|f| f.ends_with(suffix));
+        out.sort();
+        out
+    }
+
+    fn tracked(&self, rel: &str) -> Vec<u8> {
+        std::fs::read(self.root.join(rel)).unwrap_or_default()
+    }
+
+    // ---- JSON ---------------------------------------------------------------------------------------------------------------------------------
+
+    fn json(&self) -> Res<()> {
+        for f in self.fixtures(".json") {
+            self.put("json", &f, &self.fixture(&f))?;
+        }
+        let nested = "[".repeat(100) + &"]".repeat(100);
+        let inline = [
+            concat!(r#"{"a": [1, 2.5e-3, -0, true, false, null, "x"#, "\\u00e9\\ud83d\\ude00\\n", r#""], "b": {"c": {}}}"#),
+            &nested,
+            r#"{"__metadata__": {"format": "pt"}, "w": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]}}"#,
+            "18446744073709551615",
+            "-9223372036854775808",
+            "1e999",
+            r#""\ud800""#,
+            "{}",
+            "[]",
+        ];
+        for (i, t) in inline.iter().enumerate() {
+            self.put("json", &format!("inline{i}"), t.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    // ---- GGUF ---------------------------------------------------------------------------------------------------------------------------------
+
+    fn gguf(&self) -> Res<()> {
+        let small = self.tracked("tests/data/weights/small.gguf");
+        self.put("gguf", "small.gguf", &small)?;
+        self.put("gguf", "small-header", &small[..small.len().min(2048)])?;
+        self.put("gguf", "small-cut", &small[..small.len().min(300)])?;
+        let s = gstr;
+        let meta: Vec<(&str, u32, Vec<u8>)> = vec![
+            ("general.architecture", 8, s("llama")),
+            ("llama.block_count", 4, u32le(2)),
+            ("llama.context_length", 4, u32le(2048)),
+            ("llama.embedding_length", 4, u32le(64)),
+            ("llama.attention.head_count", 4, u32le(4)),
+            ("llama.attention.head_count_kv", 4, u32le(2)),
+            ("llama.feed_forward_length", 4, u32le(128)),
+            ("llama.rope.freq_base", 6, 10000.0f32.to_le_bytes().to_vec()),
+            ("tokenizer.ggml.model", 8, s("gpt2")),
+            ("tokenizer.ggml.tokens", 9, cat(&[&u32le(8), &3u64.to_le_bytes(), &s("a"), &s("b"), &s("<|end|>")])),
+            ("tokenizer.ggml.token_type", 9, cat(&[&u32le(5), &3u64.to_le_bytes(), &1i32.to_le_bytes(), &1i32.to_le_bytes(), &3i32.to_le_bytes()])),
+            ("tokenizer.ggml.merges", 9, cat(&[&u32le(8), &1u64.to_le_bytes(), &s("a b")])),
+            ("tokenizer.ggml.eos_token_id", 4, u32le(2)),
+            ("tokenizer.chat_template", 8, s("{{ messages[0].content }}")),
+        ];
+        let tensors: [(&str, &[u64], u32, u64); 2] = [("token_embd.weight", &[64, 3], 0, 0), ("blk.0.attn_q.weight", &[64, 64], 1, 768)];
+        let mut out = cat(&[b"GGUF", &u32le(3), &(tensors.len() as u64).to_le_bytes(), &(meta.len() as u64).to_le_bytes()]);
+        for (k, ty, v) in &meta {
+            out.extend(gstr(k));
+            out.extend(u32le(*ty));
+            out.extend(v);
+        }
+        for (name, dims, ty, off) in tensors {
+            out.extend(gstr(name));
+            out.extend(u32le(dims.len() as u32));
+            for d in dims {
+                out.extend(d.to_le_bytes());
+            }
+            out.extend(u32le(ty));
+            out.extend(off.to_le_bytes());
+        }
+        out.resize(out.len().div_ceil(32) * 32, 0);
+        out.extend([0u8; 9000]);
+        self.put("gguf", "synthetic", &out)
+    }
+
+    // ---- safetensors --------------------------------------------------------------------------------------------------------------------------
+
+    fn st_file(header: &Json, data: &[u8]) -> Vec<u8> {
+        let h = header.compact().into_bytes();
+        cat(&[&(h.len() as u64).to_le_bytes(), &h, data])
+    }
+
+    fn st(text: &str, data: &[u8]) -> Vec<u8> {
+        Self::st_file(&Json::parse(text).expect("a seed's header"), data)
+    }
+
+    fn safetensors(&self) -> Res<()> {
+        self.put("safetensors_header", "small.safetensors", &self.tracked("tests/data/weights/small.safetensors"))?;
+        self.put("safetensors_header", "one", &Self::st(r#"{"a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}"#, &[0; 8]))?;
+        let two = r#"{"__metadata__": {"format": "pt"}, "w": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]}, "b": {"dtype": "F8_E4M3", "shape": [4], "data_offsets": [8, 12]}}"#;
+        self.put("safetensors_header", "two", &Self::st(two, &[0; 12]))?;
+        self.put("safetensors_header", "empty", &Self::st("{}", b""))?;
+        let one = Self::st(r#"{"model.embed.weight": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [0, 16]}}"#, &[0; 16]);
+        let idx = dumps(
+            r#"{"metadata": {"total_size": 16}, "weight_map": {"model.embed.weight": "model-00001-of-00002.safetensors", "lm_head.weight": "model-00002-of-00002.safetensors"}}"#,
+        );
+        let two = Self::st(r#"{"lm_head.weight": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [0, 16]}}"#, &[0; 16]);
+        let cfg = dumps(r#"{"quantization_config": {"weight_block_size": [128, 128]}}"#);
+        self.put("checkpoint_index", "pair", &cat(&[&idx, SEP, &cfg, SEP, &one, SEP, &two]))
+    }
+
+    // ---- configs ------------------------------------------------------------------------------------------------------------------------------
+
+    fn config(&self) -> Res<()> {
+        let qwen3 = dumps(QWEN3);
+        self.put("config", "qwen3", &qwen3)?;
+        self.put("config", "qwen3-gen", &cat(&[&qwen3, SEP, &dumps(r#"{"eos_token_id": [151645, 151643], "temperature": 0.6}"#)]))?;
+        let gens: Vec<String> = self.fixtures("_generation_config.json");
+        for f in self.fixtures("config.json") {
+            let base = f[..f.len() - "config.json".len()].trim_end_matches('_');
+            // (the last of the generation configs of that name, as a dict of them keeps)
+            let g = gens.iter().rev().find(|g| &g[..g.len() - "_generation_config.json".len()] == base);
+            let mut data = self.fixture(&f);
+            if let Some(g) = g {
+                data.extend(SEP);
+                data.extend(self.fixture(g));
+            }
+            self.put("config", &f, &data)?;
+        }
+        let qc = self.fixture("qwen35_configs.json");
+        if !qc.is_empty() {
+            // (a file that is not an object of configs gives none, as the script's `except Exception: pass`)
+            if let Ok(Json::Obj(all)) = std::str::from_utf8(&qc).map_err(|_| fail("")).and_then(Json::parse) {
+                let mut named: Vec<(String, Vec<u8>)> = Vec::new();
+                for (k, v) in all.iter().take(12) {
+                    named.push((format!("qwen35-{}", k.chars().take(20).collect::<String>().replace('/', "_")), v.dump(None, true).into_bytes()));
+                }
+                for (name, data) in named {
+                    self.put("config", &name, &data)?;
+                }
+            }
+        }
+        self.put(
+            "machine",
+            "spark",
+            &dumps(
+                r#"{"name": "box", "ram_free_gib": 100, "ram_bandwidth": 200, "cores": 16, "gpus": [{"name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia", "cc": [8, 9], "total_gib": 24, "free_gib": 22, "bandwidth": 1008, "driver": 580, "unified": false}]}"#,
+            ),
+        )?;
+        self.put("machine", "empty", br#"{"gpus": []}"#)
+    }
+
+    // ---- tokenizer ----------------------------------------------------------------------------------------------------------------------------
+
+    fn tokenizer(&self) -> Res<()> {
+        // GPT-2's bytes as characters: the printable ones as they are, the rest from U+0100 on.
+        let mut bs: Vec<u32> = (33..127).chain(161..173).chain(174..256).collect();
+        let mut cs = bs.clone();
+        let mut n = 0;
+        for b in 0..256 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + n);
+                n += 1;
+            }
+        }
+        let u = |b: u32| char::from_u32(cs[bs.iter().position(|&x| x == b).unwrap()]).unwrap().to_string();
+        let mut vocab: Vec<(String, Json)> = (0..256).map(|b| (u(b), Json::Num(b.to_string()))).collect();
+        let mut merges = Vec::new();
+        for (a, b) in [("h".to_string(), "e"), ("l".into(), "l"), ("he".into(), "ll"), ("hell".into(), "o"), (u(32), "w"), ("o".into(), "r")] {
+            let n = vocab.len();
+            let key = format!("{a}{b}");
+            match vocab.iter_mut().find(|(k, _)| *k == key) {
+                Some(v) => v.1 = Json::Num(n.to_string()),
+                None => vocab.push((key, Json::Num(n.to_string()))),
+            }
+            merges.push(Json::Str(format!("{a} {b}")));
+        }
+        let first = vocab.len();
+        let added: Vec<Json> = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                Json::parse(&format!(
+                    r#"{{"id": {}, "content": "{c}", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}}"#,
+                    first + i
+                ))
+                .unwrap()
+            })
+            .collect();
+        let mut tj = Json::parse(
+            r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [], "normalizer": null,
+                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+                "post_processor": null, "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+                "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": "", "end_of_word_suffix": "", "fuse_unk": false,
+                          "byte_fallback": false, "ignore_merges": false, "vocab": {}, "merges": []}}"#,
+        )
+        .unwrap();
+        tj.set("added_tokens", Json::Arr(added.clone()));
+        if let Json::Obj(o) = &mut tj {
+            if let Some((_, model)) = o.iter_mut().find(|(k, _)| k == "model") {
+                model.set("vocab", Json::Obj(vocab));
+                model.set("merges", Json::Arr(merges));
+            }
+        }
+        let decoder: Vec<(String, Json)> = added
+            .iter()
+            .map(|a| {
+                let id = a.get("id").unwrap().text();
+                (id, Json::Obj(vec![("content".into(), a.get("content").unwrap().clone()), ("special".into(), Json::Bool(true))]))
+            })
+            .collect();
+        let mut tc = Json::parse(r#"{"eos_token": "<|im_end|>", "bos_token": null, "chat_template": "{{ messages[0].content }}"}"#).unwrap();
+        tc.set("added_tokens_decoder", Json::Obj(decoder));
+        let tj = tj.dump(None, true).into_bytes();
+        self.put("tokenizer", "bpe", &cat(&[&tj, SEP, &tc.dump(None, true).into_bytes()]))?;
+        self.put("tokenizer", "bpe-gen", &cat(&[&tj, SEP, b"{}", SEP, &dumps(r#"{"eos_token_id": [256, 257]}"#)]))?;
+        let wl = r#"{"version": "1.0", "added_tokens": [], "normalizer": {"type": "Lowercase"}, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null, "decoder": null,
+                     "model": {"type": "WordLevel", "vocab": {"[UNK]": 0, "hello": 1, "world": 2}, "unk_token": "[UNK]"}}"#;
+        self.put("tokenizer", "wordlevel", &dumps(wl))?;
+        let sp = r#"{"version": "1.0", "added_tokens": [], "normalizer": null, "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true},
+                     "post_processor": null, "decoder": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true},
+                     "model": {"type": "Unigram", "unk_id": 0, "vocab": [["<unk>", 0.0], ["▁hello", -1.0], ["▁world", -2.0], ["<0x41>", -3.0]], "byte_fallback": true}}"#;
+        self.put("tokenizer", "unigram", &dumps(sp))?;
+        let tk: String = (0..=255u8).map(|b| format!("{} {b}\n", base64(&[b]))).collect::<String>() + &format!("{} 256\n", base64(b"he"));
+        self.put("tokenizer", "tiktoken", &cat(&[SEP, SEP, SEP, tk.as_bytes()]))?;
+        let cfg = dumps(r#"{"eos_token": "<|im_end|>", "added_tokens_decoder": {"257": {"content": "<|im_end|>", "special": true}}}"#);
+        self.put("tokenizer", "tiktoken-cfg", &cat(&[SEP, &cfg, SEP, SEP, tk.as_bytes()]))
+    }
+
+    // ---- requests -----------------------------------------------------------------------------------------------------------------------------
+
+    fn requests(&self) -> Res<()> {
+        let (tool, schema) = (TOOL, SCHEMA);
+        let params = Json::parse(TOOL).unwrap().get("function").unwrap().get("parameters").unwrap().dump(None, false);
+        let guided = Json::Str(Json::parse(SCHEMA).unwrap().dump(None, true)).dump(None, false);
+        let requests = [
+            r#"{"model": "m", "messages": [{"role": "user", "content": "Hello"}]}"#.to_string(),
+            r#"{"model": "m", "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}], "temperature": 0.7, "top_p": 0.9, "max_tokens": 64, "stream": true, "stream_options": {"include_usage": true}, "stop": ["\n\n", "END"], "seed": 7, "n": 2}"#.into(),
+            r#"{"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]}], "logprobs": true, "top_logprobs": 3}"#.into(),
+            format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "Weather in Paris?"}}], "tools": [{tool}], "tool_choice": "auto"}}"#),
+            format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "Weather in Paris?"}}], "tools": [{tool}], "tool_choice": {{"type": "function", "function": {{"name": "get_weather"}}}}}}"#),
+            format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "Go"}}, {{"role": "assistant", "content": null, "tool_calls": [{{"id": "call_1", "type": "function", "function": {{"name": "get_weather", "arguments": "{{\"city\": \"Paris\"}}"}}}}]}}, {{"role": "tool", "tool_call_id": "call_1", "content": "12C"}}], "tools": [{tool}]}}"#),
+            format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "Describe a person"}}], "response_format": {{"type": "json_schema", "json_schema": {{"name": "person", "strict": true, "schema": {schema}}}}}}}"#),
+            r#"{"model": "m", "messages": [{"role": "user", "content": "JSON please"}], "response_format": {"type": "json_object"}}"#.into(),
+            r#"{"model": "m", "messages": [{"role": "user", "content": "A date"}], "guided_regex": "[0-9]{4}-[0-9]{2}-[0-9]{2}"}"#.into(),
+            r#"{"model": "m", "messages": [{"role": "user", "content": "Pick"}], "guided_choice": ["yes", "no", "maybe"]}"#.into(),
+            r#"{"model": "m", "messages": [{"role": "user", "content": "Grammar"}], "guided_grammar": "start: \"a\"+ (\"b\" | \"c\")"}"#.into(),
+            format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "Go"}}], "structured_outputs": {{"json": {schema}}}}}"#),
+            r#"{"model": "m", "messages": [{"role": "user", "content": "Go"}], "structured_outputs": {"regex": "(ab)+c?"}}"#.into(),
+            format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "Go"}}], "guided_json": {guided}}}"#),
+            r#"{"model": "m", "prompt": "Once upon a time", "max_tokens": 16, "logit_bias": {"50256": -100, "11": 5}, "allowed_token_ids": [1, 2, 3], "suffix": " the end", "echo": true, "best_of": 1}"#.into(),
+            r#"{"model": "m", "messages": [{"role": "user", "content": "Think"}], "chat_template_kwargs": {"enable_thinking": false, "x": [1, {"y": null}]}, "reasoning_effort": "low", "documents": [{"title": "t", "text": "x"}], "min_tokens": 2, "top_k": 40, "min_p": 0.05, "repetition_penalty": 1.1}"#.into(),
+            // OpenAI Responses
+            format!(r#"{{"model": "m", "instructions": "Be brief.", "input": [{{"role": "user", "content": [{{"type": "input_text", "text": "Hi"}}]}}], "max_output_tokens": 50, "temperature": 0.3, "text": {{"format": {{"type": "json_schema", "name": "p", "schema": {schema}, "strict": true}}}}}}"#),
+            format!(r#"{{"model": "m", "input": "Weather in Paris?", "tools": [{{"type": "function", "name": "get_weather", "description": "w", "parameters": {params}}}], "tool_choice": "auto", "reasoning": {{"effort": "low"}}}}"#),
+            r#"{"model": "m", "input": [{"type": "message", "role": "user", "content": "Go"}, {"type": "function_call", "call_id": "c1", "name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}, {"type": "function_call_output", "call_id": "c1", "output": "12C"}]}"#.into(),
+            // Ollama
+            r#"{"model": "m", "messages": [{"role": "user", "content": "Hi", "images": []}], "stream": false, "options": {"temperature": 0.5, "num_predict": 50, "num_ctx": 4096, "stop": ["x"], "seed": 3}, "format": "json", "think": false}"#.into(),
+            format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "Go"}}], "tools": [{tool}], "format": {schema}, "keep_alive": "5m"}}"#),
+            r#"{"model": "m", "prompt": "Why is the sky blue?", "system": "Be brief.", "stream": true, "raw": false, "options": {"top_k": 20, "repeat_penalty": 1.1}}"#.into(),
+            // Anthropic Messages
+            r#"{"model": "m", "max_tokens": 100, "system": [{"type": "text", "text": "Be brief."}], "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}], "stop_sequences": ["x"], "temperature": 0.5}"#.into(),
+            format!(r#"{{"model": "m", "max_tokens": 100, "messages": [{{"role": "user", "content": "Weather?"}}, {{"role": "assistant", "content": [{{"type": "text", "text": "Checking."}}, {{"type": "tool_use", "id": "tu_1", "name": "get_weather", "input": {{"city": "Paris"}}}}]}}, {{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "tu_1", "content": [{{"type": "text", "text": "12C"}}]}}]}}], "tools": [{{"name": "get_weather", "description": "w", "input_schema": {params}}}], "tool_choice": {{"type": "tool", "name": "get_weather"}}, "thinking": {{"type": "enabled", "budget_tokens": 1024}}}}"#),
+        ];
+        for (i, r) in requests.iter().enumerate() {
+            self.put("chat_request", &format!("req{i:02}"), &dumps(r))?;
+        }
+        let schema = String::from_utf8(dumps(SCHEMA)).unwrap();
+        let constraints: [(u8, &str); 10] = [
+            (0, &schema),
+            (0, r#"{"type": "array", "items": {"type": "integer"}, "minItems": 1}"#),
+            (0, r##"{"$ref": "#/$defs/n", "$defs": {"n": {"type": "string", "pattern": "^a+$"}}}"##),
+            (1, "[0-9]{4}-[0-9]{2}"),
+            (1, r"(a|b)*c\d+\s?[^x]"),
+            (1, r"\p{L}+(\.\w+){0,3}"),
+            (2, r#"start: "a"+ ("b" | "c")"#),
+            (2, "start: item+\nitem: /[a-z]+/ \",\"?\n%ignore \" \""),
+            (3, "yes\nno\nmaybe"),
+            (4, ""),
+        ];
+        for (i, (k, t)) in constraints.iter().enumerate() {
+            self.put("constraint", &format!("c{i:02}"), &cat(&[&[*k], t.as_bytes()]))?;
+        }
+        Ok(())
+    }
+
+    fn http(&self) -> Res<()> {
+        self.put("http_head", "post", b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:8000\r\nContent-Type: application/json\r\nAuthorization: Bearer sk-test\r\nContent-Length: 42\r\nExpect: 100-continue\r\n\r\n")?;
+        self.put("http_head", "get", b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nAccept: */*\r\n\r\n")?;
+        self.put(
+            "http_head",
+            "options",
+            b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: http://localhost:5173\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type,authorization\r\n\r\n",
+        )?;
+        self.put("http_head", "bare", b"GET / HTTP/1.0\n\n")
+    }
+
+    // ---- chat templates and tool calls --------------------------------------------------------------------------------------------------------
+
+    fn templates(&self) -> Res<()> {
+        let tools = dumps(&format!("[{TOOL}]"));
+        let messages = dumps(MESSAGES);
+        for f in self.fixtures(".jinja") {
+            self.put("chat_template", &f, &cat(&[&self.fixture(&f), SEP, &messages, SEP, &tools]))?;
+        }
+        let q = self.fixture("chat_qwen3.json");
+        if !q.is_empty() {
+            // (as the script's `except Exception: pass`: a file without a text template gives no seed)
+            let template =
+                std::str::from_utf8(&q).ok().and_then(|t| Json::parse(t).ok()).and_then(|j| j.get("template").and_then(|t| t.str().map(String::from)));
+            if let Some(t) = template {
+                self.put("chat_template", "qwen3", &cat(&[t.as_bytes(), SEP, &messages, SEP, &tools]))?;
+            }
+        }
+        let inline = [
+            "{% for m in messages %}{{ m.role }}: {{ m.content | trim }}\n{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}",
+            "{{ strftime_now('%Y-%m-%d') }}{{ tools | tojson(indent=2) }}{{ raise_exception('no') if messages | length > 9 }}",
+            "{% set ns = namespace(n=0) %}{% for m in messages %}{% set ns.n = ns.n + loop.index %}{% endfor %}{{ ns.n }}{{ range(5) | list }}{{ 'a b'.split(' ') | join(',') }}",
+        ];
+        for (i, t) in inline.iter().enumerate() {
+            self.put("chat_template", &format!("t{i}"), &cat(&[t.as_bytes(), SEP, &messages, SEP, &tools]))?;
+        }
+        for (i, f) in ["%Y-%m-%d %H:%M:%S", "%A %B %d %j %U %p %y %b %a %I %%", "%e %-d %Z %z %c %x %X"].iter().enumerate() {
+            let i64_ = 1_700_000_000i64 + i as i64 * 86400;
+            self.put("strftime", &format!("s{i}"), &cat(&[&i64_.to_le_bytes(), &(3600 * i as i32).to_le_bytes(), f.as_bytes()]))?;
+        }
+        Ok(())
+    }
+
+    fn tool_calls(&self) -> Res<()> {
+        let tools = dumps(&format!("[{TOOL}]"));
+        let replies = [
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 2}}\n</tool_call>",
+            "Let me check.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>",
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value><arg_key>days</arg_key><arg_value>2</arg_value></tool_call>",
+            "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+            "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Par",
+        ];
+        for (i, r) in replies.iter().enumerate() {
+            self.put("tool_calls", &format!("r{i}"), &cat(&[r.as_bytes(), SEP, &tools]))?;
+        }
+        Ok(())
+    }
+
+    /// A safetensors file of U8 tensors of four bytes each, back to back.
+    fn st_tiny(names: &[String], metadata: Option<Json>) -> Vec<u8> {
+        let mut header: Vec<(String, Json)> = metadata.map(|m| vec![("__metadata__".to_string(), m)]).unwrap_or_default();
+        for (i, n) in names.iter().enumerate() {
+            let t = Json::parse(&format!(r#"{{"dtype": "U8", "shape": [4], "data_offsets": [{}, {}]}}"#, 4 * i, 4 * i + 4)).unwrap();
+            match header.iter_mut().find(|(k, _)| k == n) {
+                Some(h) => h.1 = t,
+                None => header.push((n.clone(), t)),
+            }
+        }
+        Self::st_file(&Json::Obj(header), &[1, 2, 3, 4].repeat(names.len()))
+    }
+
+    /// A packed Qwen3 of two layers as the loader plans it: config.json, glyd.json, the shard and the embedding's sidecar.
+    fn pack_dir(&self) -> Res<()> {
+        let mut cfg = Json::parse(QWEN3).unwrap();
+        for (k, v) in [
+            ("hidden_size", 64),
+            ("num_hidden_layers", 2),
+            ("num_attention_heads", 4),
+            ("num_key_value_heads", 2),
+            ("head_dim", 16),
+            ("intermediate_size", 128),
+            ("vocab_size", 32),
+        ] {
+            cfg.set(k, Json::Num(v.to_string()));
+        }
+        let tier0 = (2u32 << 24) | 0x030201;
+        let pack = |shape: &str, layout: &str| Json::parse(&format!(r#"{{"layout": "{layout}", "shape": {shape}, "tiers": [{tier0}, 0, 0]}}"#)).unwrap();
+        let shapes = [("self_attn.q_proj", "[128, 64]"), ("self_attn.o_proj", "[64, 64]"), ("mlp.gate_proj", "[256, 64]"), ("mlp.down_proj", "[64, 128]")];
+        let parts = |key: &str| ["data", "blocks", "block_base"].map(|x| format!("{key}.glyd_{x}"));
+        for (tie, tag) in [(true, "tied"), (false, "lm_head")] {
+            cfg.set("tie_word_embeddings", Json::Bool(tie));
+            let (mut packs, mut names): (Vec<(String, Json)>, Vec<String>) = (Vec::new(), Vec::new());
+            for l in 0..2 {
+                for (k, shape) in shapes {
+                    let key = format!("model.layers.{l}.{k}");
+                    packs.push((key.clone(), pack(shape, "mma")));
+                    names.extend(parts(&key));
+                }
+                names.extend(
+                    ["input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm"].map(|x| format!("model.layers.{l}.{x}.weight")),
+                );
+            }
+            if !tie {
+                packs.push(("lm_head".into(), pack("[32, 64]", "mma")));
+                names.extend(parts("lm_head"));
+            }
+            names.push("model.norm.weight".into());
+            let manifest =
+                Json::Obj(vec![("format".into(), Json::Str("glyd-v7".into())), ("layout".into(), Json::Str("mma".into())), ("packs".into(), Json::Obj(packs))]);
+            let embed = Json::Str(pack("[32, 64]", "mma").dump(None, true));
+            let side = Self::st_tiny(&parts("embed"), Some(Json::Obj(vec![("embed".into(), embed)])));
+            let data = cat(&[cfg.dump(None, true).as_bytes(), SEP, manifest.dump(None, true).as_bytes(), SEP, &Self::st_tiny(&names, None), SEP, &side]);
+            self.put("pack_dir", &format!("qwen3-{tag}"), &data)?;
+        }
+        let embed = Json::Str(dumps_str(r#"{"layout": "mma12", "shape": [32, 64], "hb": 120}"#));
+        let twelve = cat(&[
+            cfg.dump(None, true).as_bytes(),
+            SEP,
+            &dumps(r#"{"format": "glyd-v7", "layout": "mma12", "packs": {}}"#),
+            SEP,
+            &Self::st_tiny(&["a".into()], None),
+            SEP,
+            &Self::st_tiny(&["b".into()], Some(Json::Obj(vec![("embed".into(), embed)]))),
+        ]);
+        self.put("pack_dir", "twelve", &twelve)?;
+        self.put("pack_dir", "cb", &cat(&[b"{}", SEP, &dumps(r#"{"kind": "glyd-g/1", "layers": 2}"#)]))
+    }
+}
+
+fn dumps_str(text: &str) -> String {
+    String::from_utf8(dumps(text)).unwrap()
+}
+
+const QWEN3: &str = r#"{"architectures": ["Qwen3ForCausalLM"], "hidden_size": 1024, "num_hidden_layers": 28, "num_attention_heads": 16, "num_key_value_heads": 8, "head_dim": 128,
+    "intermediate_size": 3072, "vocab_size": 151936, "rms_norm_eps": 1e-6, "rope_theta": 1000000, "max_position_embeddings": 40960, "tie_word_embeddings": true, "eos_token_id": 151645}"#;
+const TOOL: &str = r#"{"type": "function", "function": {"name": "get_weather", "description": "Weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer", "minimum": 1}, "unit": {"enum": ["c", "f"]}}, "required": ["city"]}}}"#;
+const SCHEMA: &str = r#"{"type": "object", "properties": {"name": {"type": "string", "maxLength": 20}, "age": {"type": "integer"}, "tags": {"type": "array", "items": {"type": "string"}}, "kind": {"anyOf": [{"const": "a"}, {"const": "b"}]}}, "required": ["name"], "additionalProperties": false}"#;
+const MESSAGES: &str = r#"[{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Weather in Paris?"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}]}, {"role": "tool", "tool_call_id": "c1", "content": "12C"}, {"role": "user", "content": "Thanks"}]"#;
+
+/// The seeds of the targets asked for (none: all) in `root`'s fuzz/corpus; a line a target in the corpus, with its count.
+pub fn run(root: &Path, want: &[String]) -> Res<String> {
+    let s = Seeds { root: root.to_path_buf(), corpus: root.join("fuzz").join("corpus") };
+    let want: BTreeSet<&str> = want.iter().map(String::as_str).collect();
+    // (a target whose seeds another's make: constraint's with the requests, checkpoint_index's with safetensors, machine's with the configs, strftime's with the templates)
+    type Make = fn(&Seeds) -> Res<()>;
+    let makers: [(&str, Option<&str>, Make); 10] = [
+        ("json", None, Seeds::json),
+        ("gguf", None, Seeds::gguf),
+        ("safetensors_header", Some("checkpoint_index"), Seeds::safetensors),
+        ("config", Some("machine"), Seeds::config),
+        ("tokenizer", None, Seeds::tokenizer),
+        ("chat_request", Some("constraint"), Seeds::requests),
+        ("http_head", None, Seeds::http),
+        ("chat_template", Some("strftime"), Seeds::templates),
+        ("tool_calls", None, Seeds::tool_calls),
+        ("pack_dir", None, Seeds::pack_dir),
+    ];
+    for (name, also, make) in makers {
+        if want.is_empty() || want.contains(name) || also.is_some_and(|a| want.contains(a)) {
+            make(&s)?;
+        }
+    }
+    let mut out = String::new();
+    if let Ok(d) = std::fs::read_dir(&s.corpus) {
+        let mut targets: Vec<String> = d.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+        targets.sort();
+        for t in targets {
+            let n = std::fs::read_dir(s.corpus.join(&t)).map_or(0, |d| d.count());
+            out += &format!("{t}: {n} seeds\n");
+        }
+    }
+    Ok(out)
+}
+
+pub fn main(repo: &Path, args: &[String], out: &mut String) -> Res<()> {
+    *out += &run(repo, args)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_as_python() {
+        // (base64.b64encode gave these)
+        assert_eq!([&b""[..], b"\0", b"he", b"abc", b"\xff\xfe\xfd\xfc"].map(super::base64), ["", "AA==", "aGU=", "YWJj", "//79/A=="]);
+    }
+
+    /// Every seed against the digests of what fuzz/seed.py made from the same fixtures (tests/fuzz-seeds.txt: a name, its length and sha256 a line,
+    /// recorded from the script once, at the commit that removed it).
+    #[test]
+    fn does_what_the_script_did() {
+        let dir = std::env::temp_dir().join(format!("xtask-fuzz-seed-{}", std::process::id()));
+        let root = crate::repo();
+        for f in ["tests/data/weights/small.gguf", "tests/data/weights/small.safetensors"] {
+            std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            std::fs::copy(root.join(f), dir.join(f)).unwrap();
+        }
+        let fixtures = crate::record::read(&crate::record::folder("fuzz").join("fixtures.txt"));
+        let fix = dir.join("glyd-engine/tests/fixtures");
+        std::fs::create_dir_all(&fix).unwrap();
+        for (h, text) in &fixtures.0 {
+            if let Some(name) = h.strip_prefix("IN ") {
+                std::fs::write(fix.join(name), text).unwrap();
+            }
+        }
+        let said = super::run(&dir, &[]).unwrap();
+        let mut got = String::new();
+        let corpus = dir.join("fuzz/corpus");
+        let mut targets: Vec<_> = std::fs::read_dir(&corpus).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        targets.sort();
+        for t in targets {
+            let mut names: Vec<_> = std::fs::read_dir(corpus.join(&t)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            for n in names {
+                let b = std::fs::read(corpus.join(&t).join(&n)).unwrap();
+                got += &format!("{t}/{n} {} {}\n", b.len(), crate::sha256::hex(&b));
+            }
+        }
+        // (a seed past SMALL is not written)
+        let s = super::Seeds { root: dir.clone(), corpus: corpus.clone() };
+        s.put("json", "big", &vec![b' '; super::SMALL + 1]).unwrap();
+        s.put("json", "at-the-bound", &vec![b' '; super::SMALL]).unwrap();
+        assert!(!corpus.join("json/big").exists() && corpus.join("json/at-the-bound").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let want = crate::record::read(&crate::record::folder("fuzz").join("seeds.txt"));
+        assert_eq!(said, want.one("STDOUT"));
+        assert_eq!(got, want.one("SEEDS"));
+    }
+}

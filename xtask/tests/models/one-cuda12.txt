@@ -1,0 +1,11 @@
+--- FILE
+|glyd-engine/src/machine.rs
+--- FROM
+|12080
+--- TO
+|x
+--- OUT models.md
+--- STDERR
+|gen_models.py: `driver_min_for` in machine.rs does not give two CUDA 12 versions (Blackwell's, the others') any more
+--- EXIT
+|1

@@ -1,0 +1,11 @@
+--- FILE
+|glyd-engine/src/support.rs
+--- FROM
+\default_ctx: Some(4096)
+--- TO
+\default_ctx: Maybe(4096)
+--- OUT models.md
+--- STDERR
+|gen_models.py: cannot read the option `Maybe(4096)`
+--- EXIT
+|1

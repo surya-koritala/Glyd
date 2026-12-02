@@ -1,0 +1,12 @@
+--- FILE
+|docs/guide/src/gate.md
+--- FROM
+\`p17-openai-sdk`
+--- TO
+\`p17 openai sdk`
+--- STDOUT
+--- STDERR
+|check_gate_docs.py:
+|  the gate step `p17-openai-sdk` is not on docs/guide/src/gate.md
+--- EXIT
+|1

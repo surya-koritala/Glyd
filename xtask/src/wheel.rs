@@ -153,7 +153,7 @@ fn base64url(data: &[u8]) -> String {
 }
 
 /// CRC-32 (the zip format's: polynomial 0xEDB88320, reflected).
-fn crc32(data: &[u8]) -> u32 {
+pub fn crc32(data: &[u8]) -> u32 {
     let mut table = [0u32; 256];
     for (i, t) in table.iter_mut().enumerate() {
         let mut c = i as u32;

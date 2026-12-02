@@ -2,7 +2,7 @@
   experts in the computer's memory where the GPU does not hold them. Sliding layers turn with the rotary and full layers run with no positions, their
   queries scaled by position; the attention's output is gated a channel with a bias a head; each part sits between two norms and is added by a
   residual of two factors of its depth; its experts are chosen inside the best groups, with no shared expert, and its head is soft-capped. Its
-  routers, fp32 as released, are held as bf16. No GPU has run it yet: the kernel changes its forms add have not been compiled.
+  routers, fp32 as released, are held as bf16. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
 - A block's residual can keep the residual times one constant and add the block's output times another, each block its own pair (Beam's
   depth-scaled residual), on the GPU by the gated residual's operation.
 - An attention's queries can be scaled by their position, (1 + (position + 1) / base)^power, and its output gate can add a bias a head (two new
