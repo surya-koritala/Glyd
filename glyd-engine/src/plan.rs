@@ -403,7 +403,7 @@ fn num(v: &Value, k: &str) -> Option<f64> {
 // ---- the model --------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 /// A model's parameters by what a decode step reads of them, its KV cache and state per sequence, from its config.json.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Shape {
     pub arch: String,
     pub layers: usize,
@@ -444,6 +444,29 @@ pub struct Shape {
     /// The parameters of its tables read by rows besides the embedding (an n-gram block's: Qwen3.8-Flash-Next's n-gram tables, DeepSeek-V4.1's Engram ones,
     /// `tables::ngram_names`), counted in `dense`: a token reads a few rows of each, so they are not among the parameters a token reads (`active`).
     pub tables: f64,
+    /// The layers whose experts are their own where the others of the `moe_layers` read theirs (banks several layers read, `kinds::Moe::experts_from`:
+    /// Intern-S2-Mobius's): `routed` is theirs, once, and a token reads `topk` of a bank's in each of the `moe_layers` (`routed_active`). 0: every layer of
+    /// experts holds its own.
+    pub banks: usize,
+}
+
+/// The derived form, with `banks` said only where it is set: the other models' shapes read as they did before the field (the digests of
+/// tests/fixtures/descriptions.json are of this text).
+impl std::fmt::Debug for Shape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("Shape");
+        s.field("arch", &self.arch).field("layers", &self.layers).field("hidden", &self.hidden).field("max_ctx", &self.max_ctx);
+        s.field("embed", &self.embed).field("head", &self.head).field("dense", &self.dense).field("routed", &self.routed);
+        s.field("experts", &self.experts).field("topk", &self.topk).field("moe_layers", &self.moe_layers);
+        s.field("kv_full", &self.kv_full).field("kv_sliding", &self.kv_sliding).field("kv12_full", &self.kv12_full).field("kv12_sliding", &self.kv12_sliding);
+        s.field("kv12_rings", &self.kv12_rings).field("twelve", &self.twelve).field("window", &self.window).field("state", &self.state);
+        s.field("release_bits", &self.release_bits).field("expert_release_bits", &self.expert_release_bits).field("expert_width", &self.expert_width);
+        s.field("mtp", &self.mtp).field("tables", &self.tables);
+        if self.banks != 0 {
+            s.field("banks", &self.banks);
+        }
+        s.finish()
+    }
 }
 
 /// The largest prompt chunk a loader takes (the plain dense kind's with cuBLAS): the general plan's chunk for what the 12-bit pages spend once (`Shape::kv_once`).
@@ -484,10 +507,12 @@ impl Shape {
         (self.params() - self.routed + self.routed_active() - self.tables).max(0.0)
     }
 
-    /// The routed experts' parameters a token reads (top-k of them in each MoE layer).
+    /// The routed experts' parameters a token reads (top-k of them in each MoE layer: of a bank's in each layer that reads one, `banks`).
     pub fn routed_active(&self) -> f64 {
         if self.experts == 0 {
             0.0
+        } else if self.banks > 0 {
+            self.routed * self.topk as f64 / self.experts as f64 * self.moe_layers as f64 / self.banks as f64
         } else {
             self.routed * self.topk as f64 / self.experts as f64
         }
@@ -672,6 +697,18 @@ impl Shape {
                     _ => 4.0 * hf,
                 };
                 sh.dense += gated * hf * inter;
+            }
+        }
+        // (banks several layers read, where the config's description has them (`kinds::Moe::experts_from`, Intern-S2-Mobius's; asked of a config with a key
+        // that counts blocks): the routed experts and their routers are the banks' holders' alone, once, and every layer of experts reads a token's `topk` of
+        // its bank's (`routed_active`))
+        if experts > 0 && sh.moe_layers > 0 && c.text.contains_key("num_blocks") {
+            let reads = crate::runtime::describe::describe_config(c).map_or(0, |d| d.bank_reads().len());
+            if reads > 0 && reads < sh.moe_layers {
+                let held = sh.moe_layers - reads;
+                sh.routed *= held as f64 / sh.moe_layers as f64;
+                sh.dense -= reads as f64 * hf * experts as f64;
+                sh.banks = held;
             }
         }
         sh.embed = vocab * hf;
@@ -2758,6 +2795,36 @@ pub(crate) fn exact_options(
     sized.then_some((options, refusals))
 }
 
+/// What `fit` and `run` say of the release MODEL (its config.json parsed once) before anything is asked of a machine: the row of the support table that runs
+/// it, and the levels `fit` lists of it, in its order (each it tries, `Support::levels_now`, as `exact_options` lists them: once each level the release
+/// loads as), each Ok where it runs wherever a machine holds it (how much memory it takes, at what context and on which machine, `fit` says), else the
+/// refusal `fit` prints for that level on every machine and `run` gives, in their words (`sizing::release_at`; a shape the planner does not read is
+/// refused at every level, as `fit` refuses it whole). Err: the refusal of a model no row runs. `glyd-engine intake`'s verdict.
+#[allow(clippy::type_complexity)]
+pub fn release_levels(
+    model: &str,
+    config: &ModelConfig,
+) -> Result<(&'static crate::support::Support, Vec<(&'static str, Result<(), crate::ui::Refusal>)>), crate::ui::Refusal> {
+    use crate::ui::Refusal;
+    let name = crate::cli::short_name(model);
+    let fam = crate::support::row(crate::support::family_in(config, &name)?);
+    if fam.levels_now(model).is_empty() {
+        crate::support::check_in(config, model, &name, "penguin")?;
+    }
+    let a = crate::args::Args::from(["fit".to_string(), model.to_string()]);
+    let whole = Shape::from_model(config).map(drop);
+    let mut verdicts: Vec<(&'static str, Result<(), Refusal>)> = Vec::new();
+    for l in fam.levels_now(model) {
+        let shape = whole.clone().map_err(|e| Refusal::unsupported(format!("{name}: {e}"), ""));
+        match shape.and_then(|()| sizing::release_at(&a, model, config, l)) {
+            Ok(Some(at)) if !verdicts.iter().any(|v| v.0 == at) => verdicts.push((at, Ok(()))),
+            Ok(_) => {}
+            Err(r) => verdicts.push((l, Err(r))),
+        }
+    }
+    Ok((fam, verdicts))
+}
+
 /// A model's shape: its config's (parsed once), with its own tensors where its headers can be had (before any download, by ranges), else config.json's estimate
 /// scaled to the index's total. `fit` and `run`'s degrade gate both price the ladder's steps on it.
 pub fn shape_of(model: &str, config: &ModelConfig) -> Result<Shape, String> {
@@ -3220,6 +3287,18 @@ pub mod sizing {
 
     /// `layer_bytes_where` of a table of tensors (src/sizes.rs: a directory's, or the Hub's by ranges before the files are here).
     pub fn layer_bytes_table(table: &crate::sizes::Table, nl: usize, f8_pct: u64, bf16_pct: u64, keep: &dyn Fn(&str) -> bool) -> (Vec<u64>, u64) {
+        layer_bytes_table_by(table, nl, f8_pct, bf16_pct, keep, &crate::sizes::layer_of)
+    }
+
+    /// `layer_bytes_table`, each tensor's layer `layer`'s of its name (a bank's tensors their holder's: `Described::bank_tensors`).
+    pub fn layer_bytes_table_by(
+        table: &crate::sizes::Table,
+        nl: usize,
+        f8_pct: u64,
+        bf16_pct: u64,
+        keep: &dyn Fn(&str) -> bool,
+        layer: &dyn Fn(&str) -> Option<usize>,
+    ) -> (Vec<u64>, u64) {
         // (an FP8 matrix whose E8M0 scales are of blocks other than 128 x 128 (DeepSeek-V4.1's 32 x 32), which the library's FP8 products do not take: the loader
         // holds its values in bf16, packed as a bf16 matrix is; one with a scale a row's run (an n-gram table, whose rows are looked up), as the bf16 it decodes to)
         let shapes: std::collections::HashMap<&str, &[u64]> = table.rows.iter().map(|r| (r.name.as_str(), &r.shape[..])).collect();
@@ -3228,22 +3307,27 @@ pub mod sizing {
             let b = crate::formats::scale_block(r.shape[0] as usize, r.shape[1] as usize, sc)?;
             (b != [128, 128]).then_some(b[0] == 1)
         };
-        table.per_layer(nl, &|r| keep(&r.name), &|r| {
-            let matrix = r.shape.len() == 2 && r.shape.iter().all(|&d| d >= 256);
-            match r.dtype.as_str() {
-                // (a latent attention's kv_b_proj and indexer products released in FP8: the loader holds their E4M3 values in bf16, `Part::scales`)
-                "F8_E4M3" if crate::dynamic::mla::f8_small_name(&r.name) => r.bytes * 2,
-                "F8_E4M3" => match held_bf16(r) {
-                    Some(true) => r.bytes * 2,
-                    Some(false) if matrix => r.bytes * 2 * bf16_pct / 100,
-                    Some(false) => r.bytes * 2,
-                    None if matrix => r.bytes * f8_pct / 100,
-                    None => r.bytes,
-                },
-                "BF16" if matrix => r.bytes * bf16_pct / 100,
-                _ => r.bytes,
-            }
-        })
+        table.per_layer_by(
+            nl,
+            &|r| keep(&r.name),
+            &|r| {
+                let matrix = r.shape.len() == 2 && r.shape.iter().all(|&d| d >= 256);
+                match r.dtype.as_str() {
+                    // (a latent attention's kv_b_proj and indexer products released in FP8: the loader holds their E4M3 values in bf16, `Part::scales`)
+                    "F8_E4M3" if crate::dynamic::mla::f8_small_name(&r.name) => r.bytes * 2,
+                    "F8_E4M3" => match held_bf16(r) {
+                        Some(true) => r.bytes * 2,
+                        Some(false) if matrix => r.bytes * 2 * bf16_pct / 100,
+                        Some(false) => r.bytes * 2,
+                        None if matrix => r.bytes * f8_pct / 100,
+                        None => r.bytes,
+                    },
+                    "BF16" if matrix => r.bytes * bf16_pct / 100,
+                    _ => r.bytes,
+                }
+            },
+            layer,
+        )
     }
 
     /// The linears the loader of the family the table names `family` keeps in the computer's memory (`Route::ram_linears`; none for a name with no row).
@@ -3477,7 +3561,8 @@ pub mod sizing {
     /// picks of the one before it (its indexer `shared`: `lower::latent_moe` keeps the two in one stage), and but a layer at or after which a compressed attention
     /// reads a part of a layer before it (`CompShare`: its entries, picks or candidate blocks; `lower_comp::lower` keeps a source and its readers in one stage)
     /// or a latent attention attends to the latents of a layer before it (`Mla::kv_from`, Mistral Large's sharing layers: none of the layers after the one
-    /// that makes the latents up to the last that reads them); empty (every one) where the config describes no such layer.
+    /// that makes the latents up to the last that reads them), or a layer's experts read a bank of a layer before it (`Moe::experts_from`, Intern-S2-Mobius's:
+    /// none of the layers after the bank's holder up to its last reader); empty (every one) where the config describes no such layer.
     pub fn stage_starts(c: &ModelConfig, nl: usize) -> Vec<bool> {
         use crate::runtime::kinds::{Body, Mixer};
         let Ok(d) = crate::runtime::describe::describe_config(c) else { return Vec::new() };
@@ -3497,6 +3582,9 @@ pub mod sizing {
                 Body::Mixer(Mixer::Mla(m)) => m.kv_from.map(|j| (layer(j), layer(b))),
                 _ => None,
             }))
+            // (a bank several layers read, `Moe::experts_from`: the layer of the block that holds it and every layer that reads it in one stage, as
+            // `lower::qwen35` keeps them)
+            .chain(d.bank_reads().into_iter().map(|(b, j)| (j * nl / nb.max(1), b * nl / nb.max(1))))
             .collect();
         if nl == 0 || nb < nl || (!blocks.iter().any(lent) && shared.is_empty()) {
             return Vec::new();
@@ -3978,6 +4066,45 @@ pub mod sizing {
         }
     }
 
+    /// What `size` holds the release MODEL (its config.json parsed once: `c`) to at `level` before it asks anything of a machine: the refusal `fit` prints for
+    /// that level on every machine and `run` gives, in their words; else the level it loads as where a machine holds it (its GPUs' memory, the computer's:
+    /// `fit` plans it there), the one asked but on the dynamic route, where a release loads as itself (`dynamic_level`); None where `size` sizes nothing
+    /// (a codes pack it has none of). Each route's own functions, in `size`'s order: the plain dense kind's lowering and the KV cache's heads
+    /// (`supported_in`, `machine::config_refusal`); a lossy route's level, the row's reader, the description lowered and what the packer saves of it
+    /// (`level_of`); the dynamic route's lowering (`lowered`) at the context its plan tries first. `glyd-engine intake`'s verdict (src/intake.rs), held to
+    /// `fit`'s for every recorded release (`intake_says_what_fit_says`).
+    pub(crate) fn release_at(a: &Args, model: &str, c: &ModelConfig, level: &'static str) -> Done<Option<&'static str>> {
+        let name = short_name(model);
+        let row = crate::support::check_in(c, model, &name, level)?;
+        // (the dynamic route's first try: the row's context where none is asked, else LOSSY_CTX's, the model's longest where shorter: `size_dynamic_row`)
+        let dynamic = || {
+            let ctx = crate::support::default_context(row, c.num("max_position_embeddings").unwrap_or(usize::MAX));
+            lowered(&name, c, ctx + DYN_CHUNK + 16)?;
+            Ok(Some(dynamic_level(local_dir(model).as_deref()).1))
+        };
+        match row.route.sizing {
+            Sizing::Dense => {
+                supported_in(&name, c)?;
+                let cfg = Config::of(c, "config.json", None).map_err(cannot)?;
+                crate::machine::config_refusal(&name, &cfg).map_or(Ok(Some(level)), Err)
+            }
+            Sizing::OneGpu => match levels::layout_of(level) {
+                None => Ok(None),
+                Some(Layout::Tiered) if row.split_levels.contains(&"penguin") => dynamic(),
+                Some(layout) => level_of(a, model, &name, layout_for(model, layout), c, None, None, None).map(|_| Some(level)),
+            },
+            // (a codes pack's level, where `size` finds the pack and the headers, else the refusal of a model here with none)
+            Sizing::Dynamic if level == "hummingbird" && row.route.expert_cache == ExpertCache::Codes => match codes_pack(a, model) {
+                Some(_) if crate::sizes::Table::find(model).is_some() => dynamic().map(|_| Some(level)),
+                Some(_) => Ok(None),
+                None if local_dir(model).is_some() => Err(no_codes_pack(&name, row.name, model)),
+                None => Ok(None),
+            },
+            Sizing::Dynamic => dynamic(),
+            Sizing::Estimate => Ok(None),
+        }
+    }
+
     /// `size_dynamic` of a model by its files' headers: a directory's or the Hub cache's, else the Hub's by ranges before anything is downloaded (src/sizes.rs;
     /// ROADMAP P2b); Ok(None) where the headers cannot be had (offline, the Hub does not answer), and the planner's estimate stands, for a model whose
     /// description the route's loaders lower (`lowered`: one they do not is refused in their words, headers or none).
@@ -4211,12 +4338,14 @@ pub mod sizing {
         Ok(items)
     }
 
-    /// Each of `nl` layers' bytes of `items` (`packed_items`: a tensor's layer by its name), all of them and besides its routed experts (a tensor of
-    /// `.experts.`); a tensor of no layer is the rest's.
-    fn layer_items(items: &[(String, u64, u64)], nl: usize) -> (Vec<u64>, Vec<u64>) {
+    /// Each of `nl` layers' bytes of `items` (`packed_items`: a tensor's layer by its name, a bank's tensor's its holder's: `banks`), all of them and besides
+    /// its routed experts (a tensor of `.experts.`); a tensor of no layer is the rest's.
+    fn layer_items(items: &[(String, u64, u64)], nl: usize, banks: &std::collections::BTreeMap<String, usize>) -> (Vec<u64>, Vec<u64>) {
         let (mut whole, mut dense) = (vec![0u64; nl], vec![0u64; nl]);
+        // (a bank's tensors, in no layer's name: its holder's layer's (`Described::bank_tensors`), an item of a tensor's rows by that tensor's name)
+        let bank = |n: &str| banks.get(crate::weights::member_rows(n).map_or(n, |(t, _, _)| t)).copied();
         for (n, w, _) in items {
-            if let Some(l) = crate::sizes::layer_of(n).filter(|&l| l < nl) {
+            if let Some(l) = crate::sizes::layer_of(n).or_else(|| bank(n)).filter(|&l| l < nl) {
                 whole[l] += w;
                 if !n.contains(".experts.") {
                     dense[l] += w;
@@ -4301,16 +4430,19 @@ pub mod sizing {
         };
         let items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(layout, |f| f(layout, k)))?;
         let (weights, bf16) = items.iter().fold((0, 0), |(w, b), x| (w + x.1, b + x.2));
-        let (whole, dense) = layer_items(&items, low.layers.len());
+        let (whole, dense) = layer_items(&items, low.layers.len(), &d.bank_tensors(low.layers.len()));
         // (a model not on this computer yet comes as its pre-packed repo, which holds its draft model: planned with it, the larger of the two plans)
         let draft_to_come = packed.is_none() && !a.has("no-draft") && levels::draft_repo(typed).is_some(); // (the one rule that says which downloads bring a draft model: src/levels.rs)
         let draft = (lossy.draft > 0 && (draft_dir(a, packed).is_some() || draft_to_come)).then_some(lossy.draft);
         let (rings, per, groups) = ring_bytes(&low, lossy.chunk, asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX));
         // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them, `experts::held`)
         let sink = d.desc.blocks.iter().any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.sink > 0));
-        let experts = moe.map(|x| match sink {
-            true => Err("the expert cache places no expert every token takes beside the routed ones (shared experts in the router)".to_string()),
-            false => x.cache_of(c, layout, weights, &dense).map_err(|e| e.msg),
+        // (nor an expert of a bank several layers read, every one of which is on its readers' GPU)
+        let banked = !d.bank_reads().is_empty();
+        let experts = moe.map(|x| match (sink, banked) {
+            (true, _) => Err("the expert cache places no expert every token takes beside the routed ones (shared experts in the router)".to_string()),
+            (_, true) => Err(crate::runtime::kinds::Moe::BANK_HELD_NOT_RUN.to_string()),
+            _ => x.cache_of(c, layout, weights, &dense).map_err(|e| e.msg),
         });
         Ok(LevelOf {
             kind: lossy.kind,
@@ -4765,6 +4897,10 @@ pub mod sizing {
             let mut seen = false;
             for (b, (blk, roles)) in d.desc.blocks.iter().zip(&d.blocks).enumerate() {
                 let Body::Ffn(Ffn::Moe(e)) = &blk.body else { continue };
+                // (a bank several layers read is its holder's layer's experts, once: its readers hold none, `Moe::experts_from`)
+                if e.experts_from.is_some() {
+                    continue;
+                }
                 if let Some(f) = x.moe.get_mut(b * nl / nb) {
                     *f = true;
                 }
@@ -5142,14 +5278,17 @@ pub mod sizing {
     pub(crate) fn release_experts(table: &crate::sizes::Table, m: &ModelConfig, nl: usize, twelve: bool) -> Done<CacheOf> {
         let expert = routed;
         let bf16 = if twelve { crate::dynamic::split::TWELVE_PCT } else { crate::dynamic::split::TIERED_PCT };
-        let (dense, base) = crate::dynamic::split::layer_bytes_table(table, nl, crate::dynamic::split::CODED_PCT, bf16, &|n| !expert(n));
+        // (a bank several layers read, its tensors in no layer's name: its holder's layer's, once (`Described::bank_tensors`); its readers' layers hold none)
+        let banks = crate::runtime::describe::describe_config(m).map(|d| d.bank_tensors(nl)).unwrap_or_default();
+        let layer = |n: &str| crate::sizes::layer_of(n).or_else(|| banks.get(n).copied());
+        let (dense, base) = layer_bytes_table_by(table, nl, crate::dynamic::split::CODED_PCT, bf16, &|n| !expert(n), &layer);
         // (each expert as the cache holds it, in a place and in the computer's memory: a bf16 one in the lossless tiered layout, at the share of its bytes the
         // planner gives a bf16 matrix (`bf16`, an upper bound); an FP8 or FP4 one as released)
         // (an expert's matrix, or a stack of every expert's: its last two dimensions a matrix's)
         let bf16_matrix = |r: &crate::sizes::Row| r.dtype == "BF16" && r.shape.len() >= 2 && r.shape.iter().rev().take(2).all(|&d| d >= 256);
-        let (tiered, _) = table.per_layer(nl, &|r| expert(&r.name) && bf16_matrix(r), &|r| r.bytes * bf16 / 100);
+        let (tiered, _) = table.per_layer_by(nl, &|r| expert(&r.name) && bf16_matrix(r), &|r| r.bytes * bf16 / 100, &layer);
         let others = crate::sizes::Table { rows: table.rows.iter().filter(|r| expert(&r.name) && !bf16_matrix(r)).cloned().collect() };
-        let (released, _) = crate::dynamic::split::layer_bytes_table(&others, nl, 100, 100, &|_| true);
+        let (released, _) = layer_bytes_table_by(&others, nl, 100, 100, &|_| true, &layer);
         let per: Vec<u64> = tiered.iter().zip(&released).map(|(a, b)| a + b).collect();
         let sh = crate::plan::Shape::from_model(m).map_err(cannot)?;
         let moe: Vec<bool> = per.iter().map(|&b| b > 0).collect();
@@ -5682,6 +5821,14 @@ pub mod sizing {
         crate::dynamic::split::lowered_of(c, max_pos).map_err(|e| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix()))
     }
 
+    /// The level a model of the dynamic route loads as from `dir` (its files here, where they are), whatever level is asked: a hummingbird directory's
+    /// (src/hb_pack.rs: its routed experts are files of their own, which no table of tensors lists), with that directory, else penguin's (a release's
+    /// files as stored, or none here yet).
+    pub(crate) fn dynamic_level(dir: Option<&Path>) -> (Option<&Path>, &'static str) {
+        let hb = dir.filter(|d| matches!(crate::hb_pack::HbDir::open(d), Ok(Some(_))));
+        (hb, if hb.is_some() { "hummingbird" } else { "penguin" })
+    }
+
     /// `size_dynamic_at` with the sequences' rule `seq` of the lowered description `low`, its keys and values in 12-bit pages where `pages` (a server's pools with
     /// the whole model on one GPU, else refused: elsewhere each part holds one sequence in rings of its own, in bf16).
     #[allow(clippy::too_many_arguments)]
@@ -5709,10 +5856,9 @@ pub mod sizing {
         let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, crate::plan::dynamic_room_of(t.free))).collect();
         let hbm = hbm_of(devs);
         // (a hummingbird directory, src/hb_pack.rs: its routed experts are files of their own, which no table of tensors lists)
-        let hb_dir = dir.filter(|d| matches!(crate::hb_pack::HbDir::open(d), Ok(Some(_))));
+        let (hb_dir, level) = dynamic_level(dir);
         let hb = hb_dir.is_some();
         // (a family whose layers are not cut over GPUs at this level (`Support::split_levels`) loads on one GPU: the one with the most room)
-        let level = if hb { "hummingbird" } else { "penguin" };
         let one_gpu = !row.split_levels.contains(&level);
         let room: Vec<(i32, u64)> = if one_gpu { room.iter().copied().max_by_key(|r| r.1).into_iter().collect() } else { room };
         let hb_experts = match hb_dir {
@@ -5778,9 +5924,13 @@ pub mod sizing {
         // for any family, its layers cut over the GPUs, never every layer across them; a release's as released (src/tiering.rs, `ExpertCache::Release`: FP4 experts,
         // FP8 ones, lossless bf16 ones; a release of such a row with no experts, the Qwen3.5 layout's dense one, has none to keep there); a family's whose loader packs
         // its experts itself (`ExpertCache::Packed`), every layer across the GPUs where they take it so (`packed_experts` of each GPU's share, `CacheOf::across`)
-        // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them (`experts::held`), so none is kept there)
+        // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them (`experts::held`), so none is kept there; nor a
+        // bank several layers read, every expert of which is on its readers' GPU (`Moe::BANK_HELD_NOT_RUN`))
+        let described = crate::runtime::describe::describe_config(c).ok();
+        let banked = described.as_ref().is_some_and(|d| !d.bank_reads().is_empty());
         let has_experts = table.rows.iter().any(|r| r.name.contains(".experts."))
-            && !crate::runtime::describe::describe_config(c).is_ok_and(|d| {
+            && !banked
+            && !described.as_ref().is_some_and(|d| {
                 d.desc.blocks.iter().any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.sink > 0))
             });
         let release_cached = route.expert_cache == ExpertCache::Release && has_experts && !hb && cut.is_none() && !chosen;
@@ -5874,7 +6024,17 @@ pub mod sizing {
             // another stage's layer, after the plan is printed)
             if let Some(l) = cuts.iter().copied().filter(|&l| !starts.get(l).copied().unwrap_or(true)).min() {
                 let firsts = (1..nl).filter(|&l| starts.get(l).copied().unwrap_or(true)).take(6).map(|l| l.to_string()).collect::<Vec<_>>().join(", ");
-                return Err(if crate::dynamic::lower_comp::shares_parts(c) {
+                return Err(if banked {
+                    // (a bank several layers read and every layer that reads it in one stage: `stage_starts`)
+                    Refusal::unsupported(
+                        format!("{name}: a stage at layer {l}: {}", crate::runtime::kinds::Moe::BANK_APART_NOT_RUN),
+                        if firsts.is_empty() {
+                            "Leave out --split: its layers load on one GPU".to_string()
+                        } else {
+                            format!("A stage may begin at a layer no layer after it reads a bank before: {firsts}")
+                        },
+                    )
+                } else if crate::dynamic::lower_comp::shares_parts(c) {
                     Refusal::unsupported(
                         crate::dynamic::lower_comp::split_apart_parts(l),
                         format!("A stage may begin at a layer no layer after it reads a compressed part before: {firsts}"),
@@ -5898,6 +6058,17 @@ pub mod sizing {
                     "A GPU with that much memory free runs it (nvidia-smi lists what uses them)",
                 )
             })?
+        } else if banked && cut.is_none() {
+            // (a bank several layers read: its layers in one stage with every expert of it on the GPU, none in the expert cache)
+            return Err(Refusal::unsupported(
+                format!(
+                    "{name} needs about {} of GPU memory at {level} on one GPU (its layers read banks of experts, which are not cut over GPUs nor kept in the \
+                     expert cache), and the GPU here with the most has {} free",
+                    gib(need),
+                    gib(devs.iter().map(|t| t.free).max().unwrap_or(0))
+                ),
+                "A GPU with that much memory free runs it (nvidia-smi lists what uses them)",
+            ));
         } else {
             cut.ok_or_else(|| {
                 Refusal::unsupported(
@@ -9053,37 +9224,70 @@ mod tests {
 
     /// Intern-S2-Mobius as released, by its recorded header: bf16 but its head (fp32), its routers and routed experts in four banks of 2,560 beside its 40
     /// layers, its vision tower and its draft layer left by name. 73.0 GB of files (0.9 GB of them the tower, 1.7 GB the draft layer), 69.3 GB of bf16 in
-    /// the text model, each bank counted once. No loader runs a bank: `fit` plans no level of it on any machine, each refused by the bank's name (a plan
-    /// from the files' table would count the banks as no layer's).
+    /// the text model, each bank counted once: 32.2 billion routed parameters (not the 322 of 40 layers of their own), of which a token reads 1.0 billion
+    /// (8 of a bank's 2,560 in each of the 40 layers). A bank and every layer that reads it are one stage, so no layer but the first begins one; the expert
+    /// cache's sizes count each bank once, in its first reader's layer (layers 0 to 3), though no bank is kept there. `fit` plans its penguin on one GPU
+    /// that holds it whole, 64.7 GiB of weights (its stacked experts counted at their bf16 bytes): an H100 (one of a machine of eight), an A100 of 80 GB,
+    /// a DGX Spark; an A6000, two RTX 3090s, an RTX 4090, an RTX 4080 SUPER and an L4 are refused by the bank's words (not cut over GPUs nor kept in the
+    /// expert cache). Its lossy levels are refused on every machine: a save of experts stacked in one tensor, which the packer does not write.
     #[test]
-    fn an_interns2_mobius_release_is_sized_and_refused_by_its_bank() {
+    fn an_interns2_mobius_release_is_planned_from_its_header() {
         use crate::sizes::Part;
         let name = "Intern-S2-Mobius";
         let (text, table) = recorded_release(name);
         assert_eq!(crate::support::family(&text, "s").unwrap(), crate::support::Family::Qwen35);
         let parts = table.by_part(40);
-        let d = crate::runtime::describe::describe_config(&mc(&text)).unwrap();
+        let c = mc(&text);
+        let d = crate::runtime::describe::describe_config(&c).unwrap();
         assert_eq!((table.total_bytes(), parts[&Part::Vision], parts[&Part::Mtp]), (72_958_512_864, 893_142_496, 1_689_281_536));
         assert_eq!((text_bf16(&d), d.mtp_layers), (69_346_387_200, 1));
         // (a bank's experts once: four banks of 2,560 experts of 2 x 512 x 2,048 and 2,048 x 512 values, 64.4 GB of the 69.3)
+        let routed: u64 = 4 * 2560 * (1024 * 2048 + 2048 * 512);
         let banks: u64 =
             d.shapes.iter().filter(|(n, _)| n.contains(".meta_mlp.") && n.contains(".experts.")).map(|(_, s)| s.iter().product::<usize>() as u64 * 2).sum();
-        assert_eq!(banks, 4 * 2560 * (1024 * 2048 + 2048 * 512) * 2);
+        assert_eq!(banks, routed * 2);
+        assert_eq!(parts[&Part::RoutedExperts], banks, "the banks' experts are routed experts, beside the layers");
+        // (the shape: the banks' routed parameters once, from the config and from the table alike; a token reads 8 of 2,560 in each of 40 layers)
+        let sh = Shape::from_model(&c).unwrap();
+        assert_eq!((sh.banks, sh.moe_layers, sh.routed), (4, 40, routed as f64));
+        assert_eq!((sh.clone().with_table(&table).routed, sh.routed_active()), (routed as f64, 40.0 * 8.0 * 3.0 * 2048.0 * 512.0));
+        // (a bank and its readers in one stage: no layer but the first begins one)
+        assert_eq!(sizing::stage_starts(&c, 40), std::iter::once(true).chain(std::iter::repeat_n(false, 39)).collect::<Vec<_>>());
+        // (the expert cache's sizes: each bank's experts once, in its holder's layer, a place an expert's tiered bytes)
+        let src = sizing::release_experts(&table, &c, 40, false).unwrap();
+        let tiered = |values: u64| values * 2 * crate::dynamic::split::TIERED_PCT / 100;
+        assert_eq!((src.layers(), src.experts, src.all), (4, 2560, 4 * (tiered(2560 * 1024 * 2048) + tiered(2560 * 2048 * 512))));
+        assert!(src.moe[..4].iter().all(|&m| m) && !src.moe[4..].contains(&true));
+        assert_eq!(src.place, 3 * 2048 * 512 * 2 * crate::dynamic::split::TIERED_PCT / 100);
         let dir = model_dir(&format!("released-{name}"), name, &text);
         table.write(&dir.join(crate::sizes::GGUF_TENSORS));
-        for m in ["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s", "l4"] {
+        for m in ["8xh100", "h100", "a100-80g", "dgx-spark", "a6000", "2x3090", "rtx4090", "rtx4080s", "l4"] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", m])).unwrap_or_else(|e| panic!("{m}: {e:?}")).plan;
             assert_eq!(plan.options.iter().map(|o| o.level).collect::<Vec<_>>(), ["penguin", "kestrel", "linnet", "wren"], "{m}");
-            assert!(plan.chosen.as_ref().is_none_or(|c| c.load.is_none()), "{m}: {plan:?}");
-            for o in &plan.options {
-                assert!(
-                    o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains(crate::runtime::kinds::Moe::BANK_NOT_RUN)),
-                    "{m} {}: {:?}",
-                    o.level,
-                    o.why
-                );
+            for o in &plan.options[1..] {
+                let want = format!("{name}: the {} level is {}", o.level, crate::pack::STACKED_NOT_SAVED);
+                assert!(o.load.is_none() && o.why.as_deref() == Some(want.as_str()), "{m} {}: {:?}", o.level, o.why);
+            }
+            let penguin = &plan.options[0];
+            match m {
+                "8xh100" | "h100" | "a100-80g" | "dgx-spark" => {
+                    let p = penguin.load.as_ref().unwrap_or_else(|| panic!("{m}: {:?}", penguin.why));
+                    let sp = p.spread.as_ref().unwrap();
+                    assert_eq!((p.weights, sp.cuts.len(), sp.devices.len(), p.experts.is_none()), (69_522_086_440, 0, 1, true), "{m}");
+                    assert_eq!(plan.chosen.as_ref().map(|c| c.level), Some("penguin"), "{m}");
+                }
+                _ => {
+                    let why = penguin.why.as_deref().unwrap_or_default();
+                    let words = "needs about 65.2 GiB of GPU memory at penguin on one GPU (its layers read banks of experts";
+                    assert!(penguin.load.is_none() && why.contains(words), "{m}: {why}");
+                    assert!(plan.chosen.as_ref().is_none_or(|c| c.load.is_none()), "{m}");
+                }
             }
         }
+        // (a split asked for is refused by the bank's words: its readers are in every layer after the first)
+        let split = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "8xh100", "--split", "20", "--devices", "0,1"]));
+        let why = split.map(|p| format!("{:?}", p.plan.options[0].why)).unwrap_or_else(|e| e.what);
+        assert!(why.contains(crate::runtime::kinds::Moe::BANK_APART_NOT_RUN), "{why}");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
@@ -10114,7 +10318,7 @@ mod tests {
 
     /// The random cases of the families on the dynamic route (src/logits.rs `random_model`).
     #[cfg(feature = "dev")]
-    const DYNAMIC_CASES: [&str; 10] = ["qwen35", "qwen35moe", "glm", "glm-dsa", "kimi", "kimi-dsa", "deepseek-v4", "muse", "qwen4x", "nemotron"];
+    const DYNAMIC_CASES: [&str; 11] = ["qwen35", "qwen35moe", "intern", "glm", "glm-dsa", "kimi", "kimi-dsa", "deepseek-v4", "muse", "qwen4x", "nemotron"];
 
     /// The description each family's loader of the dynamic route runs the model in `dir` by (its stage loader's lowering, of the directory: `split::loader`), the
     /// whole model, for sequences of up to `max_pos` positions.
@@ -10124,7 +10328,7 @@ mod tests {
         let (kinds, _) = crate::runtime::describe::describe_dir(dir).unwrap();
         let d = match case {
             // (the dense layout by its reader's config, the layout with experts by its kinds alone: `qwen35::load_stage`)
-            "qwen35" | "qwen35-wide" | "qwen35moe" => match crate::qwen35::Config35::load(dir) {
+            "qwen35" | "qwen35-wide" | "qwen35moe" | "intern" => match crate::qwen35::Config35::load(dir) {
                 Ok(c) => crate::dynamic::qwen35::lowered(dir, &c, &Stage::whole(c.layers)),
                 Err(_) => crate::dynamic::lower::qwen35(&kinds, Vec::new(), max_pos, &Stage::whole(kinds.desc.blocks.len() / 2)),
             },
@@ -11312,5 +11516,60 @@ mod tests {
         // (a model that loads as asked has nothing to say)
         let ok = planned(&args(&["fit", &format!("{}:kestrel", dir.to_str().unwrap()), "--machine", "rtx4090"])).unwrap();
         assert!(ok.ladder.as_ref().is_some_and(Ladder::is_as_asked) && ok.ladder.unwrap().report().is_empty());
+    }
+
+    /// `glyd-engine intake` says what `fit` says of a release at each level (`release_levels`, `fit`'s own functions: src/intake.rs prints it), and never
+    /// more. For every recorded header: the levels intake lists are the ones `fit` lists, in its order; a level intake says runs, `fit` plans on a machine
+    /// that holds any release (one GPU of 4 PiB, the computer's memory as much); a level it refuses, `fit` refuses in the same words there and on an H100
+    /// (where a level that runs may be refused for its memory alone). Intake read the support row's levels before, and said more than `fit` of twelve
+    /// releases: Ergo-mxfp8 ran at the four levels `fit` refuses in the lowering's words; Ergo-bf16, Granite Swash 3B-A600M, Inkling and Inkling-Small at
+    /// the three lossy levels the packer does not save; Intern-S2-Mobius and Inkling 2 Small MXFP8 at levels the executor does not run; Nemotron 3.5
+    /// Lightning at a hummingbird its experts' width does not take; DeepSeek-V4's and Kimi-K3's releases at a hummingbird `fit` takes as their penguin.
+    #[test]
+    #[cfg(feature = "dev")]
+    fn intake_says_what_fit_says() {
+        let headers = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers");
+        let mut names: Vec<String> =
+            std::fs::read_dir(&headers).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().trim_end_matches(".json").to_string()).collect();
+        names.sort();
+        let any = {
+            let mut d = gpu("NVIDIA H100 80GB HBM3", Vendor::Nvidia, (9, 0), 80.0, 79.0, 13000);
+            (d.total, d.free) = (1 << 52, 1 << 52);
+            Machine { name: "any release".into(), devices: vec![d], ram_free: 1 << 52, ram_bandwidth: 300.0, cores: 64, arch: "x86_64".into() }
+        };
+        let h100 = Machine::preset("h100").unwrap();
+        let mut refused = Vec::new();
+        let mut parent = None;
+        for name in &names {
+            let (text, header) = recorded_release(name);
+            let dir = model_dir("intake-fit", name, &text);
+            header.write(&dir.join(crate::sizes::GGUF_TENSORS));
+            parent = dir.parent().map(std::path::Path::to_path_buf);
+            let model = dir.to_str().unwrap();
+            let r = crate::intake::inspect(model, &text, &header).unwrap();
+            let Some(Ok((row, levels))) = &r.runs else { panic!("{name}: {:?} {:?}", r.refusal, r.runs) };
+            let c = mc(&text);
+            let fam = crate::support::row_named(row).unwrap();
+            let sh = shape_of(model, &c).unwrap();
+            let a = args(&["fit", model]);
+            let said: Vec<(&str, Option<&str>)> = levels.iter().map(|(l, no)| (l.as_str(), no.as_deref())).collect();
+            let on_any = exact_options(&a, model, &c, None, fam, &sh, &any, 1, false, 1024.0).unwrap().0;
+            assert_eq!(said, on_any.iter().map(|o| (o.level, o.why.as_deref())).collect::<Vec<_>>(), "{name}: intake, then fit where a machine holds it");
+            // (each level refused, on a machine of today: the plan `fit` prints of that level is its refusal, in the same words)
+            let (_, target, devs, reach) = sizing_inputs(&h100, false).unwrap();
+            for o in on_any.iter().filter(|o| o.why.is_some()) {
+                let on_h100 = sizing::size(&a, model, &c, o.level, &devs, &target, &*reach, 1).map(|_| ()).unwrap_err().what;
+                assert_eq!(Some(on_h100.as_str()), o.why.as_deref(), "{name} at {}: fit on an H100", o.level);
+                refused.push(format!("{name} {}", o.level));
+            }
+        }
+        if let Some(p) = parent {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        for want in
+            ["Ergo-mxfp8 penguin", "Ergo-mxfp8 kestrel", "Ergo-mxfp8 linnet", "Ergo-mxfp8 wren", "Ergo-bf16 kestrel", "Ergo-bf16 linnet", "Ergo-bf16 wren"]
+        {
+            assert!(refused.iter().any(|r| r == want), "{want}: {refused:?}");
+        }
     }
 }

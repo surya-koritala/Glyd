@@ -354,8 +354,11 @@ pub fn moe_banked(m: &Moe, own: &Params, bank: Option<&Params>, x: &[f32], token
         (Some(j), None) => return err(format!("experts that read block {j}'s router and experts run with that block's weights (`moe_banked`)")),
         (None, Some(_)) => return err("a block of experts of its own given another block's weights"),
     };
-    if m.experts_from.is_some() && (m.latent.is_some() || m.router.hash) {
-        return err("experts of another block's bank with a latent of their own or hash routing: the bank is a router and experts on the model's width");
+    if m.experts_from.is_some() && (m.latent.is_some() || m.router.hash || m.out_norm.is_some()) {
+        return err(
+            "experts of another block's bank with a latent of their own, hash routing or a norm of each expert's output: the bank is a router and experts on \
+             the model's width, whose outputs are its readers' sum as they are",
+        );
     }
     let c = route_of(m, p, x, token, take)?;
     if m.zero_experts > 0 && (m.latent.is_some() || m.router.hash) {

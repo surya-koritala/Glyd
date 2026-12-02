@@ -673,7 +673,9 @@ pub enum MtpFront {
 /// weighed (`Latent::expert_norm`: the small input-scaling weight and its eps); each pair's weight applied to its activation before the second product,
 /// which then sums with weights of one, the activation rounded as that product's input (`weigh_act`: the release's arithmetic; `fp8`: rounded to E4M3 in
 /// blocks of that many, as the release's products quantize their inputs; 0: not); each expert's output normed by its own row of weights before it is
-/// weighed (`out_norm`: `kinds::Moe::out_norm`, Ergo's: the small fp32 [experts, hidden] and its eps; `MoeLayer::forward_out_normed`).
+/// weighed (`out_norm`: `kinds::Moe::out_norm`, Ergo's: the small fp32 [experts, hidden] and its eps; `MoeLayer::forward_out_normed`). `bank`: the block whose
+/// router and routed experts this one runs (a bank several layers read, `kinds::Moe::experts_from`: Intern-S2-Mobius's), on its own `x`, with its own shared
+/// expert added, which is all its block holds (`experts::Reader`); the bank's weights are held once, by that block. None: the block's own.
 #[derive(Clone, Copy, PartialEq)]
 pub struct MoeOp {
     pub block: usize,
@@ -685,10 +687,11 @@ pub struct MoeOp {
     pub weigh_act: bool,
     pub fp8: usize,
     pub out_norm: Option<(usize, f32)>,
+    pub bank: Option<usize>,
 }
 
-/// The derived form, with `out_norm` said only where it is set: the other lowerings read as they did before the field (`deepseek_v4s_lowering_is_the_one_it_had`
-/// digests this text).
+/// The derived form, with `out_norm` and `bank` said only where they are set: the other lowerings read as they did before the fields
+/// (`deepseek_v4s_lowering_is_the_one_it_had` digests this text).
 impl std::fmt::Debug for MoeOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("MoeOp");
@@ -697,6 +700,9 @@ impl std::fmt::Debug for MoeOp {
         if let Some(n) = &self.out_norm {
             s.field("out_norm", n);
         }
+        if let Some(j) = self.bank {
+            s.field("bank", &j);
+        }
         s.finish()
     }
 }
@@ -704,7 +710,7 @@ impl std::fmt::Debug for MoeOp {
 impl MoeOp {
     /// The block's experts of H into O, routed by their scores alone.
     pub const fn of(block: usize) -> MoeOp {
-        MoeOp { block, x: Slot::H, y: Slot::O, hash: None, logit_scale: 1.0, expert_norm: None, weigh_act: false, fp8: 0, out_norm: None }
+        MoeOp { block, x: Slot::H, y: Slot::O, hash: None, logit_scale: 1.0, expert_norm: None, weigh_act: false, fp8: 0, out_norm: None, bank: None }
     }
 
     /// The slot the router reads: H, but for plain experts (no norm of their outputs, their weights not in the activation), whose router, experts and
@@ -1171,12 +1177,15 @@ impl ModelDesc {
     }
 
     /// The description as stage `st` runs it, from one lowered for the whole model: its experts' blocks numbered as a stage's loader reads them (`Op::Moe`'s block k
-    /// the stage's k-th, the blocks of its layers alone), the operations of the other stages' layers kept as they are (never run here).
+    /// the stage's k-th, the blocks of its layers alone), the operations of the other stages' layers kept as they are (never run here). A bank's block
+    /// (`MoeOp::bank`) is numbered alike; one of another stage is no block here (`usize::MAX`: the executor refuses it by name).
     pub(super) fn staged(mut self, st: &Stage) -> ModelDesc {
+        let before = self.layers[..st.layers.0].iter().flatten().filter(|op| matches!(op, Op::Moe(_))).count();
         let mut k = 0;
         for op in self.layers[st.layers.0..st.layers.1].iter_mut().flatten() {
             if let Op::Moe(m) = op {
                 m.block = k;
+                m.bank = m.bank.map(|j| j.checked_sub(before).filter(|&j| j < k).unwrap_or(usize::MAX));
                 k += 1;
             }
         }
@@ -2504,11 +2513,12 @@ impl Dyn {
     }
 
     /// The routed experts of each mixture-of-experts block as the GPU holds them, decoded on the host (`MoeLayer::held_experts`), in the blocks' order:
-    /// a check's view of what a lossless level loaded. None where the model has no such block, or one with no view of its experts (a cache's, another
-    /// format's); an error where a block's experts are a lossy level's block codes.
+    /// a check's view of what a lossless level loaded; a bank's once, its holder's (its readers hold none: `MoeBlock::reads_bank`). None where the model has
+    /// no such block, or one with no view of its experts (a cache's, another format's); an error where a block's experts are a lossy level's block codes.
     pub fn held_experts(&self) -> Result<Option<Vec<(Vec<u16>, Vec<u16>)>>> {
         let mut v = Vec::with_capacity(self.big.moe.len());
-        for (i, b) in self.big.moe.iter().enumerate() {
+        // (a bank's readers hold no experts: the bank's block holds them, once)
+        for (i, b) in self.big.moe.iter().enumerate().filter(|(_, b)| b.reads_bank().is_none()) {
             let Some((l, _)) = b.resident() else { return Ok(None) };
             match l.held_experts().map_err(|e| e.context(&format!("mixture-of-experts block {i}")))? {
                 Some(x) => v.push(x),
@@ -4026,6 +4036,9 @@ impl Dyn {
 
     /// A mixture of experts (`MoeOp`) on n rows.
     unsafe fn moe(&self, p: &Part, m: &MoeOp, n: usize) -> Result<()> {
+        if let Some(j) = m.bank {
+            return self.moe_bank(p, m, j, n);
+        }
         let s = self.dev.stream;
         let b = &p.moe[m.block];
         let (x, y) = (p.slot(m.x), p.slot(m.y));
@@ -4069,6 +4082,46 @@ impl Dyn {
                 }
             }
         }
+        self.mark("mixture of experts")
+    }
+
+    /// A block that reads a bank (`MoeOp::bank`: block `j` of the part holds its router and routed experts, every expert on the GPU) on n rows: the bank's
+    /// router and experts on the block's own `x` (its own normed input), their sum into `y`, the block's own shared expert added (`experts::Reader`), as the
+    /// holder's own block computes its layer (`MoeLayer::forward`) with its shared expert in the place of the holder's. Plain experts alone (no norm of
+    /// their outputs, by the latent's or by a weight of each expert's own (`MoeOp::out_norm`), their weights not in the activation, no hash routing or logit
+    /// scale), the shared expert of the bank's shape, whose scratch the holder's made.
+    unsafe fn moe_bank(&self, p: &Part, m: &MoeOp, j: usize, n: usize) -> Result<()> {
+        let s = self.dev.stream;
+        if m.expert_norm.is_some() || m.out_norm.is_some() || m.weigh_act || m.hash.is_some() || m.fp8 > 0 || m.logit_scale != 1.0 {
+            return err(format!(
+                "{m:?}: a bank's reader runs plain experts (no norm of each expert's output, its weight not in the activation, no hash routing or logit scale)"
+            ));
+        }
+        let sx = p.moe[m.block].reads_bank().ok_or_else(|| Error(format!("{m:?}: block {} holds no shared expert of a bank's reader", m.block)))?;
+        let bank = p.moe.get(j).filter(|b| b.reads_bank().is_none());
+        let Some((layer, None)) = bank.and_then(|b| b.resident()) else {
+            return err(format!(
+                "{m:?}: block {j} is not a bank's block whose every expert is on this GPU ({})",
+                crate::runtime::kinds::Moe::BANK_HELD_NOT_RUN
+            ));
+        };
+        let c = &layer.cfg;
+        let own = (sx.inter, sx.up.pack.cols as usize, sx.down.whole_rows());
+        let same = layer.shared.as_ref().is_some_and(|h| (h.inter, h.up.pack.cols as usize, h.down.whole_rows()) == own && h.act == sx.act)
+            && layer.shared8.is_none()
+            && layer.shared.as_ref().is_some_and(|h| h.up.pack.is_twelve() == sx.up.pack.is_twelve());
+        let held_otherwise = layer.reads_host() || layer.cache.is_some() || layer.hb.is_some() || layer.hb_cache.is_some() || layer.f8.is_some();
+        if c.router_hidden != c.hidden || held_otherwise || !same || p.moe[m.block].top_k() != Some(c.router.top_k) {
+            return err(format!(
+                "{m:?}: a bank's reader whose shared expert is not of the bank's shape {:?}, or a bank of experts on another width or in the expert cache",
+                layer.shape().shared
+            ));
+        }
+        let sc = self.moe_sc.get().ok_or_else(|| Error("no mixture-of-experts scratch".into()))?;
+        let (x, y) = (p.slot(m.x), p.slot(m.y));
+        layer.route(sc, s, x, c.hidden, n)?;
+        layer.experts(&self.lib, sc, s, x, n, y)?;
+        crate::moe::add_shared_with(c, Some(sx), &self.lib, sc, s, x, n, y)?;
         self.mark("mixture of experts")
     }
 

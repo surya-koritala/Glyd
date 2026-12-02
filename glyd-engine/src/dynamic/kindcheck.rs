@@ -236,6 +236,10 @@ fn label(b: &Block) -> (Class, String) {
             if let Some(j) = e.input_of {
                 s += &format!(", on B{j}'s normed input");
             }
+            // (a bank's reader: B{j}'s router and experts, run on this block's own input beside its own shared expert, `MoeOp::bank`)
+            if let Some(j) = e.experts_from {
+                s += &format!(", B{j}'s bank");
+            }
             if e.sink > 0 {
                 s += &format!(", {} every token takes", e.sink);
             }
@@ -1235,12 +1239,13 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// The cases kindcheck runs (all of them where none is named): the logits checks' cases (src/logits.rs `cases`) but those
 /// `addfamily::NOT_KINDCHECKED` names, which `addfamily::half_added` holds this list to.
-pub const CASES: [&str; 57] = [
+pub const CASES: [&str; 58] = [
     "gemma4",
     "gemma4-kv",
     "qwen35",
     "qwen35-wide",
     "qwen35moe",
+    "intern",
     "minicpm",
     "dense",
     "domynedge",

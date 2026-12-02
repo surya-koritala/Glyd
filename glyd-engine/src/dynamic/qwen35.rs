@@ -94,8 +94,14 @@ fn load_dense(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage) -> Result<Dyn> {
 /// The layout with experts: its kinds lowered (`lower::qwen35`), each layer's experts the Moe kind's block (`experts::block`: the softmax router, the experts
 /// and the gated shared expert at the level of the other matrices), the stage's layers' in order: every expert on the GPU, or in the expert cache as `caching`
 /// says where it is given (src/tiering.rs: its places a layer on the GPU, every expert in the computer's memory, the cache's layer a block's number among the
-/// model's blocks of experts), and the stage's last layers' matrices in the computer's memory where it says so (src/dense_ram.rs).
+/// model's blocks of experts), and the stage's last layers' matrices in the computer's memory where it says so (src/dense_ram.rs). A bank several layers
+/// read (Intern-S2-Mobius's) is its first reader's block's alone, the later readers' blocks their shared experts (`experts::Reader`): every expert on the
+/// GPU, in the stage of all its readers (`lower::qwen35`), none in the expert cache.
 fn load_experts(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, kinds: &Described, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
+    // (a bank several layers read (`Moe::experts_from`, Intern-S2-Mobius's): every expert of it on the GPU of its readers, none in the expert cache)
+    if caching.is_some() && kinds.desc.blocks.iter().any(|b| matches!(&b.body, Body::Ffn(Ffn::Moe(x)) if x.experts_from.is_some())) {
+        return crate::ffi::err(crate::runtime::kinds::Moe::BANK_HELD_NOT_RUN);
+    }
     let (eos, max_pos) = experts_config(dir, m)?;
     let d = super::lower::qwen35(kinds, eos, max_pos, &st)?;
     let store = caching.map(crate::hbg_store::store_for);

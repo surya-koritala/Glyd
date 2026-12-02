@@ -21,8 +21,10 @@ pub enum Family {
     /// (src/plan.rs `sizing::lossy_stages`, each stage its layers' packs on its GPU: src/dynamic/qwen35.rs `stage`), both layouts packed and sized by their
     /// description (src/pack.rs `described`), the experts on the GPUs or, where they do not hold them, in the computer's memory with places of them a stage.
     /// Intern-S2-Mobius (`interns2_mobius_text`, the text model of `interns2_mobius`) is in this row by its description: the same layers, each with
-    /// its own gated shared expert, and its routers and routed experts in banks beside the layers, each read by several of them. No loader runs a bank
-    /// yet (`kinds::Moe::BANK_NOT_RUN`): `fit`, `run` and `pack` refuse the release by that name.
+    /// its own gated shared expert, and its routers and routed experts in banks beside the layers, each read by several of them. The layout's loader runs
+    /// a bank held once (its later readers' blocks their shared experts alone: `dynamic::experts::Reader`, `dynamic::MoeOp::bank`), every expert of it
+    /// on the GPU of its readers: the planner counts each bank once, in its first reader's layer, keeps a bank and its readers in one stage
+    /// (`plan::sizing::stage_starts`) and keeps none in the expert cache, so the release runs at penguin on a GPU that holds it whole.
     /// MiniCPM-V (`minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr`: MiniCPM-V 4.6 and 4.7, MiniCPM-OCR) is in this row by its wrapper's model type, its text model
     /// alone: the Qwen3.5 layout, dense or with experts, under `model.language_model.`, read as that layout is. Its vision tower and the merger into the
     /// text model's width are left by name: it reads no images.
@@ -941,17 +943,17 @@ mod tests {
             assert!(crate::dynamic::split::loader(&d).is_ok(), "{what}");
         }
         // (Intern-S2-Mobius by its text model's type, in the same row: the layout with its routers and routed experts in banks several layers read,
-        // which the description names once and no loader runs yet: the row's levels are its, and the loader's refusal names the bank)
+        // which the description names once and the layout's loader runs, each bank held once: the row's levels are its)
         let s2: Value = json::parse(&fixture("headers/Intern-S2-Mobius.json")).unwrap();
         let text = s2.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "s").unwrap(), Family::Qwen35);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "internlm/Intern-S2-Mobius", "Intern-S2-Mobius", l).is_ok()));
         let d = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap();
-        let refusal = crate::dynamic::split::loader(&d).err().map(|e| e.msg);
-        assert_eq!(refusal.as_deref(), Some(crate::runtime::kinds::Moe::BANK_NOT_RUN));
-        // (and a save of a level of the row is refused the same way: the row's packs are its lowered description's)
-        let saved = crate::dynamic::qwen35::saved(&ModelConfig::parse(text).unwrap()).err().map(|e| e.msg);
-        assert_eq!(saved.as_deref(), Some(crate::runtime::kinds::Moe::BANK_NOT_RUN));
+        assert!(crate::dynamic::split::loader(&d).is_ok());
+        // (and a save of a level of the row holds each bank once, in its first reader's layer: the row's packs are its lowered description's)
+        let (_, packs, _) = crate::dynamic::qwen35::saved(&ModelConfig::parse(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let banked = packs.iter().filter(|p| p.key.contains(".meta_mlp.")).count();
+        assert_eq!(banked, 4 * 2560 * 2, "each bank's experts' two matrices, once");
     }
 
     /// GLM-5.3 (`glm_moe_dsa`) is a family of its own: penguin on the dynamic route, its layers cut over the GPUs there, opened by the loader of the latent

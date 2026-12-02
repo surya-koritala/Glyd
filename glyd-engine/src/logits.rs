@@ -1135,13 +1135,19 @@ fn ref_pass(
 }
 
 /// The lossless level's experts on the GPU against the checkpoint's, bit for bit: each mixture-of-experts block's two stacks as an engine holds them
-/// (`Run::held_experts`) against the description's own reading of the checkpoint (the CPU reference's parameters: the stored bf16 values). The words
-/// that differ: 0 where the level is lossless for the experts. A level's name over another layout's experts is the fault this is for: a random model
-/// whose experts sit on a lossy level's grid gives the same logits either way.
+/// (`Run::held_experts`; a bank several layers read, its holder's, once) against the description's own reading of the checkpoint (the CPU reference's
+/// parameters: the stored bf16 values). The words that differ: 0 where the level is lossless for the experts. A level's name over another layout's experts
+/// is the fault this is for: a random model whose experts sit on a lossy level's grid gives the same logits either way.
 fn experts_apart(dir: &Path, held: &[(Vec<u16>, Vec<u16>)]) -> Result<usize> {
     use crate::runtime::kinds::{Body, Ffn};
     let m = ref_model(dir)?;
-    let moe: Vec<_> = m.layers.iter().filter_map(|l| if let Body::Ffn(Ffn::Moe(k)) = &l.block.body { Some((l, k)) } else { None }).collect();
+    // (a bank several layers read is its holder's experts alone, once: its readers hold none, `Moe::experts_from`)
+    let moe: Vec<_> = m
+        .layers
+        .iter()
+        .filter_map(|l| if let Body::Ffn(Ffn::Moe(k)) = &l.block.body { Some((l, k)) } else { None })
+        .filter(|(_, k)| k.experts_from.is_none())
+        .collect();
     if moe.len() != held.len() {
         return err(format!("{} mixture-of-experts blocks on the GPU, {} in the description", held.len(), moe.len()));
     }
@@ -1279,7 +1285,8 @@ pub fn held_on_choices(
             return err(format!("{who}: no router's input of token {} in mixture-of-experts layer {}", d.token, d.layer));
         };
         let Body::Ffn(Ffn::Moe(k)) = &m.layers[b].block.body else { return err(format!("block {b} is not a mixture of experts")) };
-        let r = route_of(k, &m.layers[b].p, x, t, None)?;
+        // (a bank's reader: the router is its bank's block's, `Moe::experts_block`)
+        let r = route_of(k, &m.layers[k.experts_block(b)].p, x, t, None)?;
         judged.push((r.own.clone(), margin_between(&r.rank, &r.own, engine)));
     }
     let wrong = |s: f32| s.is_nan() || s >= NEAR;
@@ -3264,6 +3271,19 @@ pub fn minicpm_random(out: &Path) -> Result<()> {
 /// The seed of `minicpm_random`'s draw.
 pub const MINICPM_SEED: u64 = 0x2026_1201_0000_0047;
 
+/// Intern-S2-Mobius's small model, its text model under its wrapper (`interns2_mobius`, the release's: its vision tower left by name and drawn none of):
+/// the Qwen3.5 layout with experts, 1,024 wide, three Gated DeltaNet layers (16 key heads and 32 value heads, as the release has them) and a gated full
+/// attention, each layer with its own gated shared expert of 128; its routers and routed experts two banks of 64 experts of 128 (`num_blocks` 2), 8 a
+/// token by the softmax over the experts, layer l reading bank l mod 2, so that each bank is read by two layers, the later one by its holder's block
+/// (`Moe::experts_from`). The family's case, no release's: the release's banks of 2,560 experts take the selection past 1,024 (kernels/moe.cu
+/// `moe_select80`), which moecheck's case of 2,560 holds to the CPU reference on the GPU; 64 keep the small model small.
+pub fn intern_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/intern_tiny_manifest.json"), out, INTERN_SEED, false, "Intern-S2 model")
+}
+
+/// The seed of `intern_random`'s draw.
+pub const INTERN_SEED: u64 = 0x2026_1201_0000_0152;
+
 /// The Qwen3.5 family's layout in the shape its larger checkpoints have and `qwen35_random` lacks (Qwen3_5ForConditionalGeneration: the text model under `text_config`, its
 /// tensors under `model.language_model.`): three Gated DeltaNet layers and a gated full-attention one, twice; three value heads to a key head in the linear attention and
 /// six query heads to a key-value head; a head of its own (no tied embedding); an MTP layer and a part of a vision tower in the checkpoint, which the engine counts or leaves.
@@ -4199,6 +4219,17 @@ pub fn cases() -> Vec<Case> {
             engine: qwen35_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "intern",
+            family: "Intern-S2 (the Qwen3.5 layout with experts, its routers and routed experts banks several layers read, each layer its own gated shared expert)",
+            weights: Weights::Random(intern_random),
+            engine: qwen35_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 8 experts of 64 by the softmax: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -7686,6 +7717,30 @@ mod tests {
         carry_lines(&m.0, &fx, &own, &d).unwrap();
     }
 
+    /// Intern-S2's readers on an engine's own routers' choices (`held_on_choices`, the GPU job's logits check), the reference standing in as the engine: its
+    /// own choices but one, at a decode token of the first layer that reads a bank (the third block of experts, which reads the first's), each router's
+    /// input a row of its token's embedding, and the engine's rows the reference's on those choices. The choice apart is judged by the bank's router (a
+    /// reader holds none: `Moe::experts_block`), where it was refused for a reader's missing router before; the rows are the reference's on its choices.
+    #[test]
+    fn a_banks_readers_choices_are_judged_by_the_banks_router() {
+        let (m, fx) = (Made::new("intern", "bank"), short("intern", 6, 3));
+        let own = ref_drive(&m.0, &fx, None, None).unwrap();
+        assert_eq!(own.routed.len(), 4, "four layers of experts, two of them a bank's readers");
+        let mut choices: Choices = own.routed.iter().map(|l| l.iter().map(|r| r.own.clone()).collect()).collect();
+        let d = other_choice(&fx, &own, 2, 2).unwrap();
+        choices[2][d.token] = choices[2][d.token].iter().map(|&e| if e == d.reference[0] { d.engine[0] } else { e }).collect();
+        let rm = ref_model(&m.0).unwrap();
+        let tokens: Vec<u32> = fx.prompt.iter().chain(&fx.decode).chain(&fx.long).copied().collect();
+        let inputs = choices.iter().map(|l| (0..l.len()).map(|t| rm.embed_row(tokens[t] as usize)).collect()).collect();
+        let routing = Routing { choices, inputs, picks: Vec::new() };
+        let rows = ref_drive(&m.0, &fx, Some(&routing.choices), None).unwrap().rows;
+        let fx = Fixture { rows: own.rows.iter().map(|r| Row::from_logits(r)).collect::<Result<Vec<_>>>().unwrap(), ..fx };
+        let held =
+            held_on_choices("the reference standing in", &m.0, &fx, &KIND_BOUND, &rows, &routing, &own, ref_drive).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(held.apart.iter().any(|a| (a.layer, a.token) == (2, d.token)), "the reader's choice apart is judged");
+        assert!(held.logits, "the engine's rows are the reference's on its choices");
+    }
+
     /// The reference on a fixture's tokens with the delta rule in its chunked form (`reference::linear::chunked`): the prompts a pass each, cut in
     /// chunks as the upstream prompt kernels cut them, the decode tokens on the recurrence (`form` None: every pass on the recurrence).
     fn chunked_rows(dir: &Path, fx: &Fixture, form: Option<crate::runtime::reference::linear::chunked::Rounded>) -> Vec<Vec<f32>> {
@@ -7967,7 +8022,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             let c = crate::gemma4::ConfigG4::load(dir)?;
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
-        "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" => crate::dynamic::qwen35::load(dir, o)?,
+        "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" | "intern" => crate::dynamic::qwen35::load(dir, o)?,
         "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" | "alpamayo-edge" | "alpamayo-super" => {
@@ -8681,8 +8736,10 @@ impl Routers {
         let layers: Vec<usize> =
             e.desc().layers.iter().enumerate().filter(|(_, ops)| ops.iter().any(|op| matches!(op, crate::dynamic::Op::Moe(_)))).map(|x| x.0).collect();
         let mut blocks = Vec::new();
-        for (b, roles) in desc.desc.blocks.iter().zip(&desc.blocks) {
-            let Body::Ffn(Ffn::Moe(m)) = &b.body else { continue };
+        for (b, blk) in desc.desc.blocks.iter().enumerate() {
+            let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
+            // (a bank's reader: its router is its bank's block's roles, `Moe::experts_block`)
+            let roles = desc.blocks.get(m.experts_block(b)).ok_or_else(|| Error(format!("{label}: block {b} reads block {}", m.experts_block(b))))?;
             let mut p = Params::new();
             for (role, src_of) in
                 roles.iter().filter(|(r, _)| matches!(r.as_str(), "router" | "router_bias" | "router_a" | "router_b" | "hash" | "choice_bias"))
@@ -11692,7 +11749,7 @@ pub(crate) fn held_to_ref(
             let margin = match chosen(d.token, moe[d.layer]).map(|c| c.from.clone()) {
                 Some(ChoiceFrom::Router(x)) => {
                     let x: Vec<f32> = x.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
-                    let r = route_of(kind, &m.layers[b].p, &x, fed[d.token], None)?;
+                    let r = route_of(kind, &m.layers[kind.experts_block(b)].p, &x, fed[d.token], None)?;
                     margin_between(&r.rank, &r.own, &engine)
                 }
                 _ => f32::NAN,

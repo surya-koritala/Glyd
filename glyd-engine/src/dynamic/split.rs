@@ -1040,6 +1040,10 @@ pub const PLAIN_RUNS: &[&str] = &[
     crate::runtime::kinds::Mla::K_ROPE_NORM_NOT_RUN,
 ];
 
+/// The parts the lowering of the gated delta rule with plain residuals runs and no other does (`lower::qwen35`, the Qwen3.5 layout's): a router and experts
+/// several layers read (a bank, Intern-S2-Mobius's: a reader's `MoeOp::bank`). `not_run` refuses them for the other lowerings.
+pub const GATED_DELTA_RUNS: &[&str] = &[crate::runtime::kinds::Moe::BANK_NOT_RUN];
+
 /// `not_run` for a lowering that runs the parts `own` names (`ERNIE_RUNS`): the first other part of `d` no lowering runs. A part of a kind the lowering takes
 /// in a form it does not (a latent attention's gate from its query latent, where the lowering gates the compressed attention's) is its own refusal there.
 pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> Option<&'static str> {
@@ -1162,9 +1166,12 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     if blocks().any(|b| b.norm_out.as_ref().is_some_and(gated)) {
         return Some(crate::runtime::kinds::NormKind::GATED_NOT_RUN);
     }
-    // (a router and experts several layers read, Intern-S2-Mobius's banks: every block of experts of the executor holds its own, with its shared expert)
+    // (a router and experts several layers read, Intern-S2-Mobius's banks: the Qwen3.5 layout's lowering runs them (`GATED_DELTA_RUNS`), every other's blocks
+    // of experts hold their own, with their shared expert)
     if blocks().any(|b| matches!(&b.body, Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.experts_from.is_some())) {
-        return Some(crate::runtime::kinds::Moe::BANK_NOT_RUN);
+        if let Some(p) = open(crate::runtime::kinds::Moe::BANK_NOT_RUN) {
+            return Some(p);
+        }
     }
     // (LongCat-Flash's: experts that are the identity, experts that read an earlier block's normed input, and latents scaled after their norms: the
     // lowering of the latent attention on plain residuals runs them (`PLAIN_RUNS`), no other)
@@ -1362,10 +1369,17 @@ fn lowering(d: &crate::runtime::describe::Described) -> Result<Lowering> {
         && !linear(LinearKind::GatedDeltaNet);
     // (the normed depth mix, Inkling 2's block attention residuals: its lowering's parts, which it alone runs, `inkling2::RUNS`)
     let inkling2 = residual(&|r| matches!(r, Residual::DepthMix(crate::runtime::kinds::DepthMixP { normed: true, .. })));
+    // (the gated delta rule with plain residuals and no other mixer than attention, the Qwen3.5 layout's: its lowering's parts, `GATED_DELTA_RUNS`)
+    let gated_delta = plain
+        && linear(LinearKind::GatedDeltaNet)
+        && !linear(LinearKind::KimiDelta)
+        && !mixer(&|m| matches!(m, Mixer::Compressed(_) | Mixer::Mamba2(_) | Mixer::Mla(_)));
     let own: &[&str] = if latent_plain {
         PLAIN_RUNS
     } else if inkling2 {
         super::inkling2::RUNS
+    } else if gated_delta {
+        GATED_DELTA_RUNS
     } else {
         &[]
     };

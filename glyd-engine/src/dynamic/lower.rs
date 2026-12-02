@@ -1833,11 +1833,14 @@ fn block_head<L: Lowered>(d: &Described, eos: Vec<i64>, max_pos: usize, blocks: 
 /// Qwen3.5's layout (dense: Qwen3.5, 3.6 and 3.8 of 256-wide heads): pairs of blocks, a Gated DeltaNet or a gated full attention, then the SiLU MLP, the (1 + w)
 /// norms, the final norm on the last row. The matrices and small tensors are named in the order the loader holds them (the tests hold the result to the
 /// hand-written `dynamic::qwen35::describe`); stage `st` of a model split across GPUs. A layer whose feed-forward is a mixture of experts (the layout's with experts: a softmax router, the gated shared expert)
-/// runs `Op::Moe` in the MLP's place, block k the stage's k-th such layer's (`dynamic::experts`), and names no MLP matrices.
+/// runs `Op::Moe` in the MLP's place, block k the stage's k-th such layer's (`dynamic::experts`), and names no MLP matrices. A layer whose experts are a bank
+/// an earlier layer holds (`Moe::experts_from`: Intern-S2-Mobius's) runs that layer's block's router and experts on its own normed input, with its own shared
+/// expert (`MoeOp::bank`, the holder's number among the stage's blocks); a stage that holds a reader and not its bank is refused (`Moe::BANK_APART_NOT_RUN`).
 pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> Result<ModelDesc> {
-    super::split::runs(d)?;
+    super::split::runs_with(d, super::split::GATED_DELTA_RUNS)?;
     use super::qwen35::per_layer;
     use crate::qwen35::Kind;
+    use crate::runtime::kinds::Moe;
     let m = &d.desc;
     if m.blocks.len() % 2 != 0 {
         return err(format!("Qwen3.5: {} blocks, where each layer is a mixer block and an MLP block", m.blocks.len()));
@@ -1848,11 +1851,22 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
     let mut kinds = Vec::with_capacity(layers);
     // (each layer's feed-forward: the SiLU MLP, or a mixture of experts, its block the layer kind's: `dynamic::experts`)
     let mut sparse = Vec::with_capacity(layers);
+    // (the layer that holds the bank a layer's experts read, where they read one: an earlier layer's block of experts of its own, of the same kind)
+    let mut bank_of = vec![None; layers];
     for l in 0..layers {
         match &m.blocks[2 * l + 1].body {
             Body::Ffn(Ffn::Mlp(_)) => sparse.push(false),
             Body::Ffn(Ffn::Moe(e)) => {
                 super::experts::cfg(e, m.hidden, 0).map_err(|x| x.context(format!("Qwen3.5: layer {l}")))?;
+                if let Some(j) = e.experts_from {
+                    let holds = |b: &crate::runtime::kinds::Block| matches!(&b.body, Body::Ffn(Ffn::Moe(h)) if *h == Moe { experts_from: None, ..e.clone() });
+                    if j % 2 != 1 || j / 2 >= l || !m.blocks.get(j).is_some_and(holds) {
+                        return err(format!(
+                            "Qwen3.5: layer {l}'s experts read block {j}'s, which is no earlier layer's block of experts of its own of the same kind"
+                        ));
+                    }
+                    bank_of[l] = Some(j / 2);
+                }
                 sparse.push(true)
             }
             b => return err(format!("Qwen3.5: layer {l}'s second block is {b:?}, not an MLP or a mixture of experts")),
@@ -1977,8 +1991,16 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
         };
         ops.push(Op::NormAdd { y: Slot::O, w: s0 + 1, plus1: true });
         if sparse[l] {
+            // (a bank's reader: the router and experts of the block of the layer that holds the bank, by its number among the stage's blocks)
+            let bank = match bank_of[l] {
+                Some(h) if h < st.layers.0 => {
+                    return err(format!("Qwen3.5: layer {l} reads the bank of experts layer {h} holds, in another stage: {}", Moe::BANK_APART_NOT_RUN))
+                }
+                Some(h) => Some(sparse[st.layers.0..h].iter().filter(|&&s| s).count()),
+                None => None,
+            };
             // (the router and the experts read the normed H; their sum, the gated shared expert's with it, is the layer's update)
-            ops.push(Op::Moe(MoeOp { y: Slot::D, ..MoeOp::of(n_moe) }));
+            ops.push(Op::Moe(MoeOp { y: Slot::D, bank, ..MoeOp::of(n_moe) }));
             n_moe += 1;
         } else {
             ops.extend([Op::GateUpSilu { w: mlp, inter }, Op::Linear { w: mlp + 1, x: Slot::M, y: Slot::D, name: "MLP: down product" }]);
