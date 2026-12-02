@@ -443,6 +443,19 @@ fn plain(layout: Layout) -> bool {
     matches!(layout, Layout::Tiered | Layout::Twelve | Layout::Compact)
 }
 
+/// Why the packer makes no lossless save in the tiered layout of the release in `dir` (its config.json parsed once: `c`), of a family whose penguin is
+/// such a save packed once into the cache (`Saves::plain` and not `Saves::penguin`: the described layers' row): `plain_level_plan`'s refusal, in its
+/// words (experts stacked in one tensor a layer, a matrix stored turned or interleaved, a tensor of another type than bf16 where the save holds the
+/// release's bf16). Such a release's penguin is its own files, read as stored by its loader, which packs each matrix as it loads (`cli::level_dir`).
+/// None where the packer makes the save, or the family's penguin is no such save.
+pub(crate) fn tiered_unsaved(dir: &Path, c: &ModelConfig) -> Option<String> {
+    let form = saves_of(c)?;
+    if !form.plain || form.penguin {
+        return None;
+    }
+    plain_level_plan(dir, Layout::Tiered, Some(c), None).err().map(|e| e.msg)
+}
+
 /// The save plan of the model in `dir` in a layout no level's plan covers (`plain`), where the support table's row of its family says the packer makes these
 /// saves (`support::Saves::plain`: its loader reads them as its source); refused in words where it makes none, or the layout is another. `config`: the directory's config.json parsed once (`glm`:
 /// where it does not parse, a GLM-5.3-Flash release's error, which names the key: `level_plan`).
