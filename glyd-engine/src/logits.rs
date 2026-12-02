@@ -9994,6 +9994,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             created: Default::default(),
             salt,
             pin: 0,
+            priority: 0,
             images: Vec::new(),
         });
         while !sched.idle() {
