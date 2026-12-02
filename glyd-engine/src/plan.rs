@@ -3302,6 +3302,10 @@ pub mod sizing {
         // (an FP8 matrix whose E8M0 scales are of blocks other than 128 x 128 (DeepSeek-V4.1's 32 x 32), which the library's FP8 products do not take: the loader
         // holds its values in bf16, packed as a bf16 matrix is; one with a scale a row's run (an n-gram table, whose rows are looked up), as the bf16 it decodes to)
         let shapes: std::collections::HashMap<&str, &[u64]> = table.rows.iter().map(|r| (r.name.as_str(), &r.shape[..])).collect();
+        // (a stack of experts released in FP8 with a byte's scale a run of each row beside it (`X_scale`, MXFP8: Ergo's, Inkling 2's), which the loader
+        // decodes to bf16 an expert at a time and holds as a bf16 matrix is (`dynamic::experts::Stacked`); its scales none of the GPU's memory)
+        let decoded = decoded_stacks(table);
+        let decoded_scales: std::collections::HashSet<&str> = decoded.values().map(String::as_str).collect();
         let held_bf16 = |r: &crate::sizes::Row| -> Option<bool> {
             let sc = shapes.get(r.name.replace(".weight", ".scale").as_str()).filter(|_| r.name.ends_with(".weight") && r.shape.len() == 2)?;
             let b = crate::formats::scale_block(r.shape[0] as usize, r.shape[1] as usize, sc)?;
@@ -3313,6 +3317,8 @@ pub mod sizing {
             &|r| {
                 let matrix = r.shape.len() == 2 && r.shape.iter().all(|&d| d >= 256);
                 match r.dtype.as_str() {
+                    "F8_E4M3" if decoded.contains_key(r.name.as_str()) => r.bytes * 2 * bf16_pct / 100,
+                    _ if decoded_scales.contains(r.name.as_str()) => 0,
                     // (a latent attention's kv_b_proj and indexer products released in FP8: the loader holds their E4M3 values in bf16, `Part::scales`)
                     "F8_E4M3" if crate::dynamic::mla::f8_small_name(&r.name) => r.bytes * 2,
                     "F8_E4M3" => match held_bf16(r) {
@@ -3328,6 +3334,24 @@ pub mod sizing {
             },
             layer,
         )
+    }
+
+    /// The stacks of experts a table holds in FP8 (E4M3, [experts, rows, cols]) with a byte's power-of-two scale a run of each row beside each (`X_scale`, U8
+    /// or E8M0 [experts, rows, runs]: MXFP8, Ergo's and Inkling 2's releases), each with its scales' name: what the loaders decode to bf16 an expert at a
+    /// time (`dynamic::experts::Stacked`), holding the values as a bf16 stack's and none of the scales.
+    pub(crate) fn decoded_stacks(table: &crate::sizes::Table) -> std::collections::HashMap<&str, String> {
+        let rows: std::collections::HashMap<&str, &crate::sizes::Row> = table.rows.iter().map(|r| (r.name.as_str(), r)).collect();
+        table
+            .rows
+            .iter()
+            .filter(|r| r.dtype == "F8_E4M3" && r.shape.len() == 3)
+            .filter_map(|r| {
+                let s = format!("{}_scale", r.name);
+                let sc = rows.get(s.as_str())?;
+                let ok = matches!(sc.dtype.as_str(), "U8" | "F8_E8M0") && sc.shape.len() == 3 && sc.shape[..2] == r.shape[..2] && sc.shape[2] > 0;
+                (ok && r.shape[2] % sc.shape[2] == 0).then_some((r.name.as_str(), s))
+            })
+            .collect()
     }
 
     /// The linears the loader of the family the table names `family` keeps in the computer's memory (`Route::ram_linears`; none for a name with no row).
@@ -4388,22 +4412,10 @@ pub mod sizing {
         let refuse = |e: crate::ffi::Error| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix());
         (lossy.reads)(c, gen).map_err(refuse)?;
         let d = crate::runtime::describe::describe_config(c).map_err(refuse)?;
-        // (a lossy level is a save's, which the packer does not write of gate and up rows stored interleaved (Inkling's): penguin reads the release as it is)
-        if layout != Layout::Tiered && d.blocks.iter().flatten().any(|(_, s)| matches!(s, crate::runtime::describe::Source::Deinterleaved(_))) {
-            return Err(Refusal::unsupported(
-                format!("{name}: the {tag} level is a save of gate and up matrices whose rows are stored interleaved, which the packer does not write yet"),
-                format!("Run it lossless: glyd run {model}"),
-            ));
-        }
+        // (a lossy level is a save's: one of experts stacked in one tensor a layer, as stored, turned or with their gate and up rows interleaved (Granite
+        // Swash's, Ergo's, Inkling's), holds them a pack an expert, `pack::walk`)
         let max_pos = c.shared.max_position_embeddings.ok_or_else(|| refuse(crate::ffi::Error("no max_position_embeddings".into())))?;
         let low = crate::dynamic::split::lowered_described(&d, c.layers().unwrap_or(0), max_pos).map_err(refuse)?;
-        // (nor of experts stacked in one tensor a layer as stored, Granite Swash's: penguin reads the release as it is)
-        if layout != Layout::Tiered && d.experts_stacked() {
-            return Err(Refusal::unsupported(
-                format!("{name}: the {tag} level is {}", crate::pack::STACKED_NOT_SAVED),
-                format!("Run it lossless: glyd run {model}"),
-            ));
-        }
         // (its experts at this level, refused where they are not held at it)
         let mut moe = MoeShape::of(&d, c);
         // (the dense engine holds a described family's experts lossless, every one on the GPU: penguin is a level of theirs where the GPU holds the model)
@@ -4906,18 +4918,17 @@ pub mod sizing {
                 }
                 (x.experts, x.top_k, x.gated, x.latent) =
                     (x.experts.max(e.experts), x.top_k.max(e.router.top_k), e.expert.gated, e.latent.as_ref().map_or(0, |l| l.dim));
-                // (a stack of every expert's as stored, Granite Swash's, or one whose gate and up rows are interleaved, Inkling's: its second matrices' stack
-                // [experts, width, inside])
-                let stacked = roles.iter().any(|(r, s)| {
-                    r.starts_with("experts_")
-                        && (matches!(s, Source::Deinterleaved(_)) || matches!(s, Source::Tensor(n) if d.shapes.get(n).is_some_and(|x| x.len() == 3)))
+                // (its second matrix [the width it reads, its width inside]: a tensor an expert's, or an expert's rows of a stack of every expert's, as stored
+                // (Granite Swash's), turned (Ergo's) or with its gate and up rows interleaved (Inkling's): `describe::stack_members`)
+                let shape = |n: &str| d.shapes.get(n).cloned();
+                let down = roles.iter().find(|(r, _)| r == "experts_down").and_then(|(_, s)| match s {
+                    Source::Experts(v) => v.first().and_then(|t| t.first()).and_then(|n| d.shapes.get(n)).and_then(|s| Some((*s.first()?, *s.get(1)?))),
+                    s => crate::runtime::describe::stack_members(s, &shape, e.experts)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| crate::weights::member_shape(v.first()?.first()?, &shape)),
                 });
-                let down = roles.iter().find_map(|(r, s)| match s {
-                    Source::Experts(v) if r == "experts_down" => v.first().and_then(|t| t.first()).and_then(|n| d.shapes.get(n)).map(|s| s.as_slice()),
-                    Source::Tensor(n) if r == "experts_down" && stacked => d.shapes.get(n).filter(|s| s.len() == 3).map(|s| &s[1..]),
-                    _ => None,
-                });
-                if let Some(&[w, i, ..]) = down {
+                if let Some((w, i)) = down {
                     (x.width, x.inter) = (w, i);
                 }
                 // (stored quantized: every matrix of an expert, the first's as each's, with its scales)
@@ -5284,10 +5295,21 @@ pub mod sizing {
         let (dense, base) = layer_bytes_table_by(table, nl, crate::dynamic::split::CODED_PCT, bf16, &|n| !expert(n), &layer);
         // (each expert as the cache holds it, in a place and in the computer's memory: a bf16 one in the lossless tiered layout, at the share of its bytes the
         // planner gives a bf16 matrix (`bf16`, an upper bound); an FP8 or FP4 one as released)
-        // (an expert's matrix, or a stack of every expert's: its last two dimensions a matrix's)
+        // (an expert's matrix, or a stack of every expert's: its last two dimensions a matrix's; a stack released in FP8 with a byte's scale a run, which the
+        // loader decodes to bf16 (`decoded_stacks`), as a bf16 one, its scales held nowhere)
+        let decoded = decoded_stacks(table);
         let bf16_matrix = |r: &crate::sizes::Row| r.dtype == "BF16" && r.shape.len() >= 2 && r.shape.iter().rev().take(2).all(|&d| d >= 256);
-        let (tiered, _) = table.per_layer_by(nl, &|r| expert(&r.name) && bf16_matrix(r), &|r| r.bytes * bf16 / 100, &layer);
-        let others = crate::sizes::Table { rows: table.rows.iter().filter(|r| expert(&r.name) && !bf16_matrix(r)).cloned().collect() };
+        let size = |r: &crate::sizes::Row| if decoded.contains_key(r.name.as_str()) { r.bytes * 2 * bf16 / 100 } else { r.bytes * bf16 / 100 };
+        let (tiered, _) = table.per_layer_by(nl, &|r| expert(&r.name) && (bf16_matrix(r) || decoded.contains_key(r.name.as_str())), &size, &layer);
+        let scales: std::collections::HashSet<&str> = decoded.values().map(String::as_str).collect();
+        let others = crate::sizes::Table {
+            rows: table
+                .rows
+                .iter()
+                .filter(|r| expert(&r.name) && !bf16_matrix(r) && !decoded.contains_key(r.name.as_str()) && !scales.contains(r.name.as_str()))
+                .cloned()
+                .collect(),
+        };
         let (released, _) = layer_bytes_table_by(&others, nl, 100, 100, &|_| true, &layer);
         let per: Vec<u64> = tiered.iter().zip(&released).map(|(a, b)| a + b).collect();
         let sh = crate::plan::Shape::from_model(m).map_err(cannot)?;
@@ -7261,8 +7283,8 @@ mod tests {
     /// Granite Swash with experts as released (#632), granite-swash-3b-a600m by its recorded header: a family of the described layers, sized from its
     /// description at penguin, 4.1 GB of the release's 6.0 GB of bf16: its 28 layers on the dense engine, each 48 experts of which a token
     /// takes 4 beside a shared MLP whose gate and up are one stored matrix, counted once; a ring a layer (its 8 layers over the whole context a token's 4 x 64
-    /// keys and values, its 20 windowed ones a sequence's). Its lossy levels are saves the packer does not write of experts stacked in one tensor a layer:
-    /// refused by name. `fit` plans it lossless on every preset GPU, every expert on it.
+    /// keys and values, its 20 windowed ones a sequence's). Its lossy levels are saves of its experts a pack an expert, each expert's rows cut from the
+    /// stacks: kestrel 2.5 GB, linnet 2.1, wren 1.7. `fit` plans every level on every preset GPU, lossless chosen, every expert on it.
     #[test]
     fn granite_swash_moe_is_sized_and_planned_from_its_release() {
         use crate::weights::Layout;
@@ -7275,24 +7297,31 @@ mod tests {
         assert_eq!((released, lv.layers.as_ref().unwrap().low.layers.len(), lv.per[0]), (6_040_764_000, 28, 8 * 2 * 4 * 64 * 2));
         let c = lv.experts.as_ref().unwrap().as_ref().unwrap_or_else(|m| panic!("its experts: {m}"));
         assert_eq!((c.experts, c.top_k, c.moe.iter().filter(|x| **x).count()), (48, 4, 28));
-        for l in [Layout::Int6, Layout::Int5, Layout::Int4] {
-            let e = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).map(|_| ()).unwrap_err();
-            assert!(e.what.contains("experts stacked in one tensor a layer, which the packer does not write yet"), "{l:?}: {}", e.what);
-        }
+        // (its lossy levels: saves of its experts a pack an expert, each expert's rows cut from the stacks)
+        let lossy: Vec<u64> = [Layout::Int6, Layout::Int5, Layout::Int4]
+            .iter()
+            .map(|&l| {
+                sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}")).weights
+            })
+            .collect();
+        assert_eq!(lossy, [2_467_509_173, 2_090_185_653, 1_712_862_133], "kestrel, linnet and wren");
         let dir = model_dir("described", name, &text);
         for machine in ["rtx4080s", "rtx4090", "l4", "h100"] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: no plan: {plan:?}"));
             assert_eq!((p.level, p.kind, p.experts.is_none()), ("penguin", Kind::Qwen3, true), "{machine}: {p:?}");
+            let levels: Vec<(&str, bool)> = plan.options.iter().map(|o| (o.level, o.load.is_some())).collect();
+            assert_eq!(levels, [("penguin", true), ("kestrel", true), ("linnet", true), ("wren", true)], "{machine}: {plan:?}");
         }
     }
 
     /// Ergo as released, Ergo-bf16 by its recorded header: a family of the described layers, sized from its description at penguin, 1,492.9 GB of the
     /// release's 2,211.4 GB of bf16 (its files 2,215.7 GB, the embedding fp32): its 64 layers on the dense engine, 63 of them 256 experts of which a token
     /// takes 8, beside a shared expert; a ring a layer (its 16 full layers a token's 8 x 128 keys and values, its 48 windowed ones a sequence's). Its lossy
-    /// levels are saves the packer does not write of experts stacked in one tensor a layer: refused by name. `fit` plans it on no preset machine: its
-    /// penguin takes 1,393.1 GiB of GPU memory at 4,096 tokens of context, and its row's route is one GPU's (an H100's 79 GiB, a GB10's 112). Its MXFP8
-    /// release is refused at every level by its experts' stored form, FP8 stacked a layer, which no loader reads.
+    /// levels are saves of its experts a pack an expert, each expert's matrices cut from the stacks as stored and turned: kestrel 903.0 GB, linnet 764.8,
+    /// wren 626.7. `fit` plans it on no preset machine: its penguin takes 1,393.1 GiB of GPU memory at 4,096 tokens of context, and its row's route is one
+    /// GPU's (an H100's 79 GiB, a GB10's 112). Its MXFP8 release, its experts FP8 stacked a layer with a byte's scale a run of 32, is sized as the bf16
+    /// release is at each level (the loader decodes each expert to bf16 as it reads it), and is refused on every machine by its size alone.
     #[test]
     fn ergo_is_sized_and_refused_from_its_releases() {
         use crate::weights::Layout;
@@ -7306,10 +7335,14 @@ mod tests {
         assert_eq!((lv.layers.as_ref().unwrap().low.layers.len(), lv.per[0]), (64, 16 * 2 * 8 * 128 * 2));
         let c = lv.experts.as_ref().unwrap().as_ref().unwrap_or_else(|m| panic!("its experts: {m}"));
         assert_eq!((c.experts, c.top_k, c.moe.iter().filter(|x| **x).count()), (256, 8, 63));
-        for l in [Layout::Int6, Layout::Int5, Layout::Int4] {
-            let e = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).map(|_| ()).unwrap_err();
-            assert!(e.what.contains("experts stacked in one tensor a layer, which the packer does not write yet"), "{l:?}: {}", e.what);
-        }
+        // (its lossy levels: saves of its experts a pack an expert, each expert's matrices cut from the stacks as stored, turned)
+        let lossy: Vec<u64> = [Layout::Int6, Layout::Int5, Layout::Int4]
+            .iter()
+            .map(|&l| {
+                sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}")).weights
+            })
+            .collect();
+        assert_eq!(lossy, [902_989_494_602, 764_829_120_842, 626_668_747_082], "kestrel, linnet and wren");
         let release = |name: &str| {
             let (text, header) = recorded_release(name);
             let dir = model_dir("released-ergo", name, &text);
@@ -7323,14 +7356,23 @@ mod tests {
             let why = plan.options[0].why.clone().unwrap_or_default();
             assert!(why.contains("at the penguin level takes about 1393.1 GiB of GPU memory"), "{machine}: {why}");
         }
+        // (the MXFP8 release: its experts' stacks decoded to bf16 an expert at a time, sized as the bf16 release's are at each level, and planned on no
+        // preset machine for its size alone)
+        let (fp8_text, _) = recorded_release("Ergo-mxfp8");
+        let sized: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .iter()
+            .map(|&l| {
+                sizing::level_of(&args(&["run", "m"]), "m", "Ergo-mxfp8", l, &mc(&fp8_text), None, None, Some(LOSSY_CTX))
+                    .unwrap_or_else(|e| panic!("{l:?}: {e:?}"))
+                    .weights
+            })
+            .collect();
+        assert_eq!(sized, [lv.weights, lossy[0], lossy[1], lossy[2]], "the MXFP8 release's levels the bf16 release's");
         let fp8 = release("Ergo-mxfp8");
         for machine in ["h100", "8xh100"] {
             let plan = planned(&args(&["fit", fp8.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
-            assert!(
-                plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains(crate::dynamic::split::STACKED_QUANTIZED_NOT_RUN))),
-                "{machine}: {plan:?}"
-            );
+            assert!(plan.options.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
         }
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         let _ = std::fs::remove_dir_all(fp8.parent().unwrap());
@@ -7747,8 +7789,9 @@ mod tests {
     /// 531.9 GB of files. Sized from its description, its 42 layers on the dense engine (a ring a layer: its 7 full layers' keys and values 28,672 bytes a
     /// token, its 35 sliding ones' a window's), 527.3 GB of bf16 in its text model: penguin 357.4 GB, every expert on the GPU (the expert cache places none
     /// of the shared experts its router weighs among the routed ones), and a sequence's states 5.2 MB (four convolutions a layer, each its last three inputs,
-    /// fp32). No preset machine has a GPU of that room, and the lossy levels are saves the packer does not write of its interleaved gate and up rows: `fit`
-    /// plans none and says why for each level.
+    /// fp32). Its lossy levels are saves of its experts a pack an expert, each expert's rows cut from the stacks and put back from their interleaved
+    /// halves (its dense MLPs' gate and up too): kestrel 218.0 GB, linnet 185.3, wren 152.6. No preset machine has a GPU of that room: `fit` plans none
+    /// and says why for each level.
     #[test]
     fn inkling_is_sized_and_planned_from_its_release() {
         use crate::weights::Layout;
@@ -7764,10 +7807,15 @@ mod tests {
         let low = &lv.layers.as_ref().unwrap().low;
         assert_eq!((released, low.layers.len(), low.rings.len(), lv.per[0]), (531_912_898_740, 42, 42, 7 * 2 * 8 * 128 * 2));
         assert!(lv.experts.as_ref().is_some_and(|x| x.as_ref().is_err_and(|m| m.contains("places no expert every token takes"))), "{:?}", lv.experts.is_some());
-        for l in [Layout::Int6, Layout::Int5, Layout::Int4] {
-            let e = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).map(|_| ()).unwrap_err();
-            assert!(e.what.contains("rows are stored interleaved, which the packer does not write yet"), "{l:?}: {}", e.what);
-        }
+        // (its lossy levels: saves of its experts a pack an expert, each expert's rows cut from the stacks and put back from their interleaved halves, its
+        // dense MLPs' gate and up too; the experts every token takes kept stacked as released)
+        let lossy: Vec<u64> = [Layout::Int6, Layout::Int5, Layout::Int4]
+            .iter()
+            .map(|&l| {
+                sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}")).weights
+            })
+            .collect();
+        assert_eq!(lossy, [217_962_523_704, 185_296_432_184, 152_630_340_664], "kestrel, linnet and wren");
         let dir = model_dir("described", name, &text);
         for machine in ["8xh100", "a100-80g", "h100", "rtx4090", "rtx4080s", "l4"] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
@@ -7776,6 +7824,7 @@ mod tests {
                 plan.options[0].why.as_deref().is_some_and(|w| w.contains("at the penguin level takes about 335.4 GiB of GPU memory")),
                 "{machine}: {plan:?}"
             );
+            assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
         }
     }
 
@@ -9307,7 +9356,9 @@ mod tests {
     /// cache's sizes count each bank once, in its first reader's layer (layers 0 to 3), though no bank is kept there. `fit` plans its penguin on one GPU
     /// that holds it whole, 64.7 GiB of weights (its stacked experts counted at their bf16 bytes): an H100 (one of a machine of eight), an A100 of 80 GB,
     /// a DGX Spark; an A6000, two RTX 3090s, an RTX 4090, an RTX 4080 SUPER and an L4 are refused by the bank's words (not cut over GPUs nor kept in the
-    /// expert cache). Its lossy levels are refused on every machine: a save of experts stacked in one tensor, which the packer does not write.
+    /// expert cache). Its lossy levels are saves of each bank's experts a pack an expert, every expert on one GPU: kestrel 28.3 GB of weights, linnet
+    /// 24.0, wren 19.7; all three where penguin is planned and on an A6000 (which chooses kestrel), wren alone on two RTX 3090s, an RTX 4090 and an L4
+    /// (which choose it), none on an RTX 4080 SUPER.
     #[test]
     fn an_interns2_mobius_release_is_planned_from_its_header() {
         use crate::sizes::Part;
@@ -9342,9 +9393,19 @@ mod tests {
         for m in ["8xh100", "h100", "a100-80g", "dgx-spark", "a6000", "2x3090", "rtx4090", "rtx4080s", "l4"] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", m])).unwrap_or_else(|e| panic!("{m}: {e:?}")).plan;
             assert_eq!(plan.options.iter().map(|o| o.level).collect::<Vec<_>>(), ["penguin", "kestrel", "linnet", "wren"], "{m}");
-            for o in &plan.options[1..] {
-                let want = format!("{name}: the {} level is {}", o.level, crate::pack::STACKED_NOT_SAVED);
-                assert!(o.load.is_none() && o.why.as_deref() == Some(want.as_str()), "{m} {}: {:?}", o.level, o.why);
+            // (its lossy levels: saves of each bank's experts a pack an expert, planned on one GPU that holds them, every expert on it: each where its
+            // weights and the context have room, else refused in the words of the GPU's room)
+            let room = match m {
+                "rtx4080s" => 0,
+                "2x3090" | "rtx4090" | "l4" => 1,
+                _ => 3,
+            };
+            for (i, o) in plan.options[1..].iter().enumerate() {
+                let want = [28_332_948_522u64, 24_002_067_498, 19_671_186_474][i];
+                match &o.load {
+                    Some(p) => assert!(i >= 3 - room && p.weights == want && p.spread.is_none() && p.experts.is_none(), "{m} {}: {p:?}", o.level),
+                    None => assert!(i < 3 - room && o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory")), "{m} {}: {:?}", o.level, o.why),
+                }
             }
             let penguin = &plan.options[0];
             match m {
@@ -9358,7 +9419,8 @@ mod tests {
                     let why = penguin.why.as_deref().unwrap_or_default();
                     let words = "needs about 65.2 GiB of GPU memory at penguin on one GPU (its layers read banks of experts";
                     assert!(penguin.load.is_none() && why.contains(words), "{m}: {why}");
-                    assert!(plan.chosen.as_ref().is_none_or(|c| c.load.is_none()), "{m}");
+                    let chosen = plan.chosen.as_ref().filter(|c| c.load.is_some()).map(|c| c.level);
+                    assert_eq!(chosen, [None, Some("wren"), Some("wren"), Some("kestrel")][room], "{m}");
                 }
             }
         }
@@ -9397,8 +9459,10 @@ mod tests {
 
     /// Inkling 2 as released (Inkling-2-Small-MXFP8, its recorded header): the Ling row's (penguin on the dynamic route by its description). Its small model's
     /// config lowers by its own lowering, the planner's: 4 layers, a ring each, its 14 states (a sliding layer's keys and values side by side, a full
-    /// layer's apart, each output's and each feed-forward's convolution). The release's experts are FP8 in stacks of interleaved gate and up rows, which no
-    /// loader reads: `fit` plans none, and says so by name on every machine.
+    /// layer's apart, each output's and each feed-forward's convolution). The release's experts are FP8 in stacks of interleaved gate and up rows with a
+    /// byte's scale a run of 32, which the loader decodes to bf16 an expert at a time: sized as bf16 stacks are, their scales on no GPU. `fit` plans its
+    /// penguin on a machine of H100s, its 48 layers cut over seven of them, 214 places of its 384 experts a layer on the GPUs; one H100 and an RTX 4080
+    /// SUPER hold too few of the experts in the computer's memory.
     #[test]
     fn an_inkling2_release_is_planned_from_its_header() {
         let (text, _) = recorded_release("Inkling-2-Small-MXFP8");
@@ -9407,14 +9471,27 @@ mod tests {
         let low = crate::dynamic::split::lowered_of(&mc(small["config"].as_str().unwrap()), 4096).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((low.layers.len(), low.rings.len(), low.states.len()), (4, 4, 14));
         let (_, table) = recorded_release("Inkling-2-Small-MXFP8");
-        let e = crate::dynamic::split::lowered_of(&mc(&text), 4096).map(|_| ()).unwrap_err();
-        assert_eq!(e.msg, crate::dynamic::inkling2::QUANTIZED_STACK_NOT_RUN);
+        crate::dynamic::split::lowered_of(&mc(&text), 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        // (its experts' FP8 stacks decoded to bf16 an expert at a time: sized as a bf16 stack's, their scales on no GPU)
+        let decoded = sizing::decoded_stacks(&table);
+        assert_eq!(decoded.len(), 2 * 48);
         let dir = model_dir("released-inkling2", "Inkling-2-Small-MXFP8", &text);
         table.write(&dir.join(crate::sizes::GGUF_TENSORS));
         for m in ["8xh100", "h100", "rtx4080s"] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", m])).unwrap_or_else(|e| panic!("{m}: {e:?}")).plan;
-            assert_eq!((plan.options.len(), plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none()), (1, true), "{m}: {plan:?}");
-            assert!(plan.options[0].why.as_deref().is_some_and(|w| w.contains(crate::dynamic::inkling2::QUANTIZED_STACK_NOT_RUN)), "{m}: {plan:?}");
+            assert_eq!(plan.options.len(), 1, "{m}: {plan:?}");
+            let p = &plan.options[0];
+            match m {
+                "8xh100" => {
+                    let l = p.load.as_ref().unwrap_or_else(|| panic!("{m}: {:?}", p.why));
+                    let (sp, x) = (l.spread.as_ref().unwrap(), l.experts.unwrap());
+                    assert_eq!((l.weights, &sp.cuts[..], sp.devices.len(), x.slots, x.experts), (1_456_311_891_452, &[6, 13, 20, 27, 34, 41][..], 7, 214, 384));
+                }
+                _ => {
+                    let held = if m == "h100" { "they take 852.9 GiB, and 200.0 GiB is free" } else { "they take 787.3 GiB, and 56.0 GiB is free" };
+                    assert!(p.load.is_none() && p.why.as_deref().is_some_and(|w| w.contains(held)), "{m}: {:?}", p.why);
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
@@ -11442,7 +11519,9 @@ mod tests {
     /// written, so a change in a plan is seen; it does not compare the planner with any other (the file began as the plans of the per-path planners this one
     /// replaced, and has been written anew since where a plan was meant to change). The recent set (2026-11-25): the plain dense kind at two shapes (36 and 64
     /// layers) and one dense architecture the engine does not run, Qwen3.5 at 0.8B and 9B, Qwen3.8-27B, gemma-4-12B, GLM-5.3-Flash and Qwen3.8-Flash-Next;
-    /// and (2026-11-26) the releases larger than one machine, from their recorded headers: GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro and DeepSeek-V4.1-Flash.
+    /// and (2026-11-26) the releases larger than one machine, from their recorded headers: GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro and DeepSeek-V4.1-Flash;
+    /// and (2026-12-02) two whose releases stack their experts a layer, whose lossy levels are saves of them a pack an expert: granite-swash-3b-a600m and
+    /// Intern-S2-Mobius (its banks), from their recorded headers (Intern-S2-Mobius's table of tensors too, its penguin the dynamic route's).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {
@@ -11462,6 +11541,8 @@ mod tests {
             ("Qwen3.8-2.4T-A95B", recorded_release("Qwen3.8-2.4T-A95B").0),
             ("Kimi-K3.1-Pro", recorded_release("Kimi-K3.1-Pro").0),
             ("DeepSeek-V4.1-Flash-1017", recorded_release("DeepSeek-V4.1-Flash-1017").0),
+            ("granite-swash-3b-a600m", recorded_release("granite-swash-3b-a600m").0),
+            ("Intern-S2-Mobius", recorded_release("Intern-S2-Mobius").0),
         ];
         let mut got = serde_json::Map::new();
         for (name, text) in &configs {
@@ -11481,7 +11562,9 @@ mod tests {
             // headers in a planning directory's table of its own (`sizes::GGUF_TENSORS`), no file of their bytes)
             match *name {
                 "GLM-5.3" => glm53_table().write(&dir.join(crate::sizes::GGUF_TENSORS)),
-                "Qwen3.8-2.4T-A95B" | "Kimi-K3.1-Pro" | "DeepSeek-V4.1-Flash-1017" => recorded_release(name).1.write(&dir.join(crate::sizes::GGUF_TENSORS)),
+                "Qwen3.8-2.4T-A95B" | "Kimi-K3.1-Pro" | "DeepSeek-V4.1-Flash-1017" | "Intern-S2-Mobius" => {
+                    recorded_release(name).1.write(&dir.join(crate::sizes::GGUF_TENSORS))
+                }
                 _ => {}
             }
             let model = dir.to_str().unwrap();
@@ -11600,9 +11683,10 @@ mod tests {
     /// more. For every recorded header: the levels intake lists are the ones `fit` lists, in its order; a level intake says runs, `fit` plans on a machine
     /// that holds any release (one GPU of 4 PiB, the computer's memory as much); a level it refuses, `fit` refuses in the same words there and on an H100
     /// (where a level that runs may be refused for its memory alone). Intake read the support row's levels before, and said more than `fit` of twelve
-    /// releases: Ergo-mxfp8 ran at the four levels `fit` refuses in the lowering's words; Ergo-bf16, Granite Swash 3B-A600M, Inkling and Inkling-Small at
-    /// the three lossy levels the packer does not save; Intern-S2-Mobius and Inkling 2 Small MXFP8 at levels the executor does not run; Nemotron 3.5
+    /// releases: Ergo-mxfp8 ran at the four levels `fit` refused in the lowering's words; Ergo-bf16, Granite Swash 3B-A600M, Inkling and Inkling-Small at
+    /// the three lossy levels the packer did not save; Intern-S2-Mobius and Inkling 2 Small MXFP8 at levels the executor did not run; Nemotron 3.5
     /// Lightning at a hummingbird its experts' width does not take; DeepSeek-V4's and Kimi-K3's releases at a hummingbird `fit` takes as their penguin.
+    /// Since the packer saves experts stacked a layer and the loaders decode MXFP8 stacks, both say each of those releases runs at every level of its row.
     #[test]
     #[cfg(feature = "dev")]
     fn intake_says_what_fit_says() {
@@ -11644,10 +11728,16 @@ mod tests {
         if let Some(p) = parent {
             let _ = std::fs::remove_dir_all(p);
         }
-        for want in
-            ["Ergo-mxfp8 penguin", "Ergo-mxfp8 kestrel", "Ergo-mxfp8 linnet", "Ergo-mxfp8 wren", "Ergo-bf16 kestrel", "Ergo-bf16 linnet", "Ergo-bf16 wren"]
-        {
-            assert!(refused.iter().any(|r| r == want), "{want}: {refused:?}");
+        // (the releases whose experts are stacked a layer run at every level of their rows: the lossy ones saves of their experts a pack an expert, the
+        // MXFP8 ones' stacks decoded as they are read)
+        let lossy = ["kestrel", "linnet", "wren"];
+        let stacked = ["Ergo-bf16", "Ergo-mxfp8", "granite-swash-3b-a600m", "Inkling", "Inkling-Small", "Intern-S2-Mobius"];
+        let run: Vec<String> = stacked.iter().flat_map(|n| lossy.iter().map(move |l| format!("{n} {l}"))).chain(["Ergo-mxfp8 penguin".into()]).collect();
+        let run: Vec<String> = run.into_iter().chain(["Inkling-2-Small-MXFP8 penguin".to_string()]).collect();
+        for want in &run {
+            assert!(!refused.contains(want), "{want}: {refused:?}");
         }
+        // (and what is still refused is said so: Nemotron 3.5 Lightning at a hummingbird its experts' width does not take)
+        assert!(refused.iter().any(|r| r == "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 hummingbird"), "{refused:?}");
     }
 }

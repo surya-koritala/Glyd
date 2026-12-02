@@ -5086,8 +5086,11 @@ pub const LEVEL_KL_HB: [(&str, f64, f64); 4] = [("deepseek-v4", 0.19, 0.26), ("m
 /// check with its figures, to be given a threshold in `LEVEL_KL_HB` and taken out of here.
 pub const LEVEL_HB_OPEN: [(&str, &str); 0] = [];
 
-/// The families held at the block levels of every weight (kestrel, linnet, wren: `LEVEL_KL`); `LEVEL_KL_HB`'s are held at hummingbird.
-const LEVEL_BLOCK_CASES: [&str; 3] = ["qwen35", "gemma4", "nemotron-h"];
+/// The families held at the block levels of every weight (kestrel, linnet, wren: `LEVEL_KL`); `LEVEL_KL_HB`'s are held at hummingbird. Among them the
+/// families whose experts a release stacks in one tensor a layer, at the levels a save of them a pack an expert gives (`pack::walk`): Granite Swash's
+/// stacks as stored, Ergo's turned (each expert's output normed by its own weight), Inkling's interleaved (beside the experts every token takes), and
+/// Intern-S2's banks several layers read.
+const LEVEL_BLOCK_CASES: [&str; 7] = ["qwen35", "gemma4", "nemotron-h", "granite-moe", "ergo", "inkling", "intern"];
 
 /// A mixture-of-experts case's model in `dir` with every matrix as `dir` holds it: the release's lossless, or a hummingbird directory's
 /// experts in their codes. (GLM-5.3-Flash's logits case runs its experts at a block level; here they are lossless, as kindcheck loads them.)
@@ -5112,8 +5115,9 @@ fn hummingbird_dir(dir: &Path, out: &Path) -> Result<()> {
 }
 
 /// `levelcheck [CASE...] [--level L] [--scratch DIR]`: each family on its random model at penguin and at each lossy level it runs, the
-/// same tokens as its R7 fixture, and the KL of the lossy level's rows from penguin's against the level's threshold: Qwen3.5, Gemma 4 and
-/// the state-space case at kestrel, linnet and wren (`LEVEL_KL`, `LEVEL_KL_GEMMA4` for Gemma 4); DeepSeek-V4, Muse Spark, Kimi-K3 and
+/// same tokens as its R7 fixture, and the KL of the lossy level's rows from penguin's against the level's threshold: Qwen3.5, Gemma 4, the
+/// state-space case and the families of experts stacked a layer (Granite Swash, Ergo, Inkling, Intern-S2: `LEVEL_BLOCK_CASES`) at kestrel,
+/// linnet and wren (`LEVEL_KL`, `LEVEL_KL_GEMMA4` for Gemma 4); DeepSeek-V4, Muse Spark, Kimi-K3 and
 /// GLM-5.3-Flash at hummingbird (`LEVEL_KL_HB`, the directory made here). Exit 1 where one is past its threshold, or does not load: a
 /// level that does not run is not one within its threshold. A family of `LEVEL_HB_OPEN` (none now) is printed as not held, with what
 /// stops it, and fails the day it runs without a threshold.

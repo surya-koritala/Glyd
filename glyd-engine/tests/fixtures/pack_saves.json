@@ -421,6 +421,170 @@
     },
     "qwen4x i6": {
       "refused": "qwen4x (Qwen3.8-Flash-Next) runs at the penguin and hummingbird levels in this engine, not kestrel: Run it lossless: glyd run MODEL"
+    },
+    "granite-moe mma": {
+      "refused": "MODEL/config.json: a save of experts stacked in one tensor a layer, which the packer does not write yet"
+    },
+    "granite-moe i6": {
+      "files": {
+        "config.json": "b7ddc6b36f51361aac5f09da7c66d54e8fa967bf85b608fbea8f2b6c54e35fe8",
+        "glyd.json": "d54220b757263299f80ec5895d562a70f542077aa3e8efa32b89d4274238a4d2",
+        "model.safetensors": "baf03655ede13a065cd4b0d014e537c6d8d58052db2471cada4a7f8fe7572d7e",
+        "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
+      },
+      "plan": "0d2922dc2bb820f0fc3773843ea8c2b2fab210d9723437e941286e7ff9213377"
+    },
+    "granite-moe i5": {
+      "files": {
+        "config.json": "b7ddc6b36f51361aac5f09da7c66d54e8fa967bf85b608fbea8f2b6c54e35fe8",
+        "glyd.json": "231bf0c789775a250363f13c4ba6705e3edbba2eeaf0da575605ec16aaceea84",
+        "model.safetensors": "08c4ee1d80a9196634d37919cf8e8bef374f43d2e371a522e90a39899d2482cd",
+        "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
+      },
+      "plan": "0d2922dc2bb820f0fc3773843ea8c2b2fab210d9723437e941286e7ff9213377"
+    },
+    "granite-moe i4": {
+      "files": {
+        "config.json": "b7ddc6b36f51361aac5f09da7c66d54e8fa967bf85b608fbea8f2b6c54e35fe8",
+        "glyd.json": "d3c849e83f2346b81a794fae623a1ec6879210234d15a4792b6385a6b6220702",
+        "model.safetensors": "e64b044b7f2792c8193a9db1f185129c07047c09d9764fb8f9974d0ac8125497",
+        "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
+      },
+      "plan": "0d2922dc2bb820f0fc3773843ea8c2b2fab210d9723437e941286e7ff9213377"
+    },
+    "granite-moe i4x": {
+      "refused": "model.layers.0.self_attn.q_proj + model.layers.0.self_attn.k_proj + model.layers.0.self_attn.v_proj: not a checkpoint trained to four bits (no codes times a scale give its weights bit for bit)"
+    },
+    "granite-moe i3": {
+      "files": {
+        "config.json": "b7ddc6b36f51361aac5f09da7c66d54e8fa967bf85b608fbea8f2b6c54e35fe8",
+        "glyd.json": "9e003125b9e878a969af1ce5adca98a58257cededa35c7016fd383f5d20a376a",
+        "model.safetensors": "18ef00cf5ea795aaa07b44ee686caf014858eaee4c9cce20de0329de6a1741fc",
+        "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
+      },
+      "plan": "0d2922dc2bb820f0fc3773843ea8c2b2fab210d9723437e941286e7ff9213377"
+    },
+    "ergo mma": {
+      "refused": "MODEL/config.json: a save of experts stacked in one tensor a layer, which the packer does not write yet"
+    },
+    "ergo i6": {
+      "files": {
+        "config.json": "9635cfc228ec66d1f80c02590a5063280c71c74316ce9b67b5a3d3c17b986483",
+        "glyd.json": "cce48fa4a932fd7238d124248f91a77a5041e7b132beeee59e4c10e27d856dc1",
+        "model.safetensors": "a796e956a81d64612670dbb8407563aa58450d4ee1a092e1c334626a493ef38d",
+        "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
+      },
+      "plan": "c3eaf97cbc6515501b4f2ea9ad1102b9d1977bc0c66720c49979142ef951b3a4"
+    },
+    "ergo i5": {
+      "files": {
+        "config.json": "9635cfc228ec66d1f80c02590a5063280c71c74316ce9b67b5a3d3c17b986483",
+        "glyd.json": "104d54af5dec7f6e1bc8a9ced5f9bd2713b46c82af0777b23f1aeaa044b71383",
+        "model.safetensors": "6418b62786822f9a63fbe513f1b164d3976d8f54be32d68301f70d6f7d7d9c3d",
+        "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
+      },
+      "plan": "c3eaf97cbc6515501b4f2ea9ad1102b9d1977bc0c66720c49979142ef951b3a4"
+    },
+    "ergo i4": {
+      "files": {
+        "config.json": "9635cfc228ec66d1f80c02590a5063280c71c74316ce9b67b5a3d3c17b986483",
+        "glyd.json": "065c3fc3edf1f403919f20134bc2cfe82b5295d3f6c9901aa1b4f5a0bf1cef7a",
+        "model.safetensors": "5983184b7a4e897ab3e26e0cc782d5dce149ff73a08ea60c52034729f58d7d6a",
+        "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
+      },
+      "plan": "c3eaf97cbc6515501b4f2ea9ad1102b9d1977bc0c66720c49979142ef951b3a4"
+    },
+    "ergo i4x": {
+      "refused": "layers.0.attention.wo: not a checkpoint trained to four bits (no codes times a scale give its weights bit for bit)"
+    },
+    "ergo i3": {
+      "files": {
+        "config.json": "9635cfc228ec66d1f80c02590a5063280c71c74316ce9b67b5a3d3c17b986483",
+        "glyd.json": "97d06a784569ff7fc0778e8bdd92b48339d7a6f792266990a4ff3ac02e2dbe4f",
+        "model.safetensors": "daa9cc5ae0d19248e766174a0e76d9c8b1b4f65e501514d663cea2b09ac5c63b",
+        "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
+      },
+      "plan": "c3eaf97cbc6515501b4f2ea9ad1102b9d1977bc0c66720c49979142ef951b3a4"
+    },
+    "inkling mma": {
+      "refused": "MODEL/config.json: a save of experts stacked in one tensor a layer, which the packer does not write yet"
+    },
+    "inkling i6": {
+      "files": {
+        "config.json": "d8e56200ddc0eb498d0b46a178a3872b33679e1de2391719826862c777abeb45",
+        "glyd.json": "b4bc07ade6582513b1f3c1c701c4a1ef83c3d132244b1de9a0105a941c7df690",
+        "model.safetensors": "1eeb322f1422f18c1fa477ccff24867e09628f17e0fc97a90661baeb361bc99c",
+        "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
+      },
+      "plan": "8417fc64e85472e1984e2dbc98629c076283eabdffc9642c8e2038e084c037c6"
+    },
+    "inkling i5": {
+      "files": {
+        "config.json": "d8e56200ddc0eb498d0b46a178a3872b33679e1de2391719826862c777abeb45",
+        "glyd.json": "46c87ebc54068ca15f0c340e8a4c0f46e989463f2c1355d7168dc0d3be8e9fbc",
+        "model.safetensors": "15674f2b203722de1a57847d73081198ea81cdc81f203d1a04ee7e5755781bf7",
+        "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
+      },
+      "plan": "8417fc64e85472e1984e2dbc98629c076283eabdffc9642c8e2038e084c037c6"
+    },
+    "inkling i4": {
+      "files": {
+        "config.json": "d8e56200ddc0eb498d0b46a178a3872b33679e1de2391719826862c777abeb45",
+        "glyd.json": "dfddcc00048d93de566c22f67ed42ed7bfd57a9fc3175bcd580e027336db8011",
+        "model.safetensors": "eab8eed8c5852cc4ec4b2c95f880b8c507e796ce2ca3ec128f8e593dbc3a6d7e",
+        "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
+      },
+      "plan": "8417fc64e85472e1984e2dbc98629c076283eabdffc9642c8e2038e084c037c6"
+    },
+    "inkling i4x": {
+      "refused": "model.llm.layers.0.attn.wq_du + model.llm.layers.0.attn.wk_dv + model.llm.layers.0.attn.wv_dv + model.llm.layers.0.attn.wr_du: not a checkpoint trained to four bits (no codes times a scale give its weights bit for bit)"
+    },
+    "inkling i3": {
+      "files": {
+        "config.json": "d8e56200ddc0eb498d0b46a178a3872b33679e1de2391719826862c777abeb45",
+        "glyd.json": "6678356ec0c76ecd01e316865aaaf33c88b8724d1f2c83b8d32f203b964d3d95",
+        "model.safetensors": "279d4b3bbf6c190b34087a8429ae5a49b2d45892e7e568314923d1a7c68513fb",
+        "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
+      },
+      "plan": "8417fc64e85472e1984e2dbc98629c076283eabdffc9642c8e2038e084c037c6"
+    },
+    "intern mma": {
+      "refused": "MODEL/config.json: the packer saves Qwen3.5 in the mma layout at no level (its penguin is the release's own files, read as stored)"
+    },
+    "intern i6": {
+      "files": {
+        "config.json": "e097c9621f38feaf85cb428d023bfd8f1cc9dd9e74bb44881df37df87784c5d6",
+        "glyd.json": "577d06600e245c248c2b0848857a8d22b5bbfe113fafb1b673c2f9590380fa25",
+        "model.safetensors": "a27b730644222ec11191a079de69c8467ee5422a9f6f4e107a16e8a8c94f9f30"
+      },
+      "plan": "e8cd4c6154cafce2dc57aa5fe19d79f5dd21d8f62e82d4784f651b8204a38190"
+    },
+    "intern i5": {
+      "files": {
+        "config.json": "e097c9621f38feaf85cb428d023bfd8f1cc9dd9e74bb44881df37df87784c5d6",
+        "glyd.json": "2e30ae65219482b9a0bc216547850c26744a0734de553f80e04daec855d04f91",
+        "model.safetensors": "4e00ccc842f7465a152768e2e372f461b7595a8056ff2b66eb4044112822481f"
+      },
+      "plan": "e8cd4c6154cafce2dc57aa5fe19d79f5dd21d8f62e82d4784f651b8204a38190"
+    },
+    "intern i4": {
+      "files": {
+        "config.json": "e097c9621f38feaf85cb428d023bfd8f1cc9dd9e74bb44881df37df87784c5d6",
+        "glyd.json": "701676a7ed1a3ef497ca45196a501be5cd44a5e2df0a5127ef19ef66567806a9",
+        "model.safetensors": "170a17bcd97ab19c9b58092742ea8063bc174b26f65b03d5df91a28a6ebd63ce"
+      },
+      "plan": "e8cd4c6154cafce2dc57aa5fe19d79f5dd21d8f62e82d4784f651b8204a38190"
+    },
+    "intern i4x": {
+      "refused": "model.language_model.layers.0.linear_attn.in_proj_qkv + model.language_model.layers.0.linear_attn.in_proj_z: not a checkpoint trained to four bits (no codes times a scale give its weights bit for bit)"
+    },
+    "intern i3": {
+      "files": {
+        "config.json": "e097c9621f38feaf85cb428d023bfd8f1cc9dd9e74bb44881df37df87784c5d6",
+        "glyd.json": "2782b5017d2934a4cf48e67f7e9be720b1ebe7d93f1f9e6f59e51baff0265ff5",
+        "model.safetensors": "6eebd926925d37a904ca396968e9d1d518bf0c899337e424e1bd1dd3c07fea4e"
+      },
+      "plan": "e8cd4c6154cafce2dc57aa5fe19d79f5dd21d8f62e82d4784f651b8204a38190"
     }
   },
   "plans": {

@@ -894,14 +894,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             ergo_moe = Some((sh_w, si, shared_norm, norm_w, n.eps, ones));
             xc_w = m.hidden;
         }
-        // (experts stored quantized in one stack a layer: no loader reads them, refused by name (the MXFP8 release's))
-        if experts
-            && fr.iter().any(|(r, src)| {
-                r.starts_with("experts_") && matches!(src, Source::Tensor(n) if d.scales.contains_key(n) && shape(n).is_some_and(|x| x.len() == 3))
-            })
-        {
-            return err(super::split::STACKED_QUANTIZED_NOT_RUN);
-        }
+        // (experts stored quantized in one stack a layer, the MXFP8 release's: read by the scales the description names, each expert's rows decoded to bf16
+        // as they are read, `experts::Stacked`)
         let inter = if experts {
             // (experts stored as packed 4-bit codes with a byte's scale a run, MiMo's as released: read by the scales the description names,
             // `experts::Held::stored`, each matrix the bf16 it stands for; Ergo's shared expert's width, its activation's own columns in M)
@@ -6547,7 +6541,7 @@ mod tests {
     /// (`SmallForm::ResGate`, alpha and beta of the one tensor); the first layer's MLP up, relu(x)^2, down; the others' shared expert (up, relu(x)^2, down,
     /// its norm) into D, the experts normed by their own weights (`MoeOp::out_norm`, fp32) into O, then O plus D (`Op::Blend` of ones). Every norm's
     /// weight, fp32 as released, is held as bf16 (`SmallForm::Rounded`); the final norm the last layer's last operation. The release lowers whole by
-    /// its header; its MXFP8 release is refused by its stacks' stored form, a part no loader reads. It is a family of described layers.
+    /// its header, its MXFP8 release to the same operations (its stacks read by their scales). It is a family of described layers.
     #[test]
     fn the_random_ergo_lowers_with_its_gates_and_normed_experts() {
         use super::super::SmallForm::{Const, ResGate, Rounded};
@@ -6626,18 +6620,17 @@ mod tests {
             assert!(matches!(ops[0], Op::RmsNorm { x: Slot::X, y: Slot::H, .. }) && super::super::entry::runs(ops)[0].0 == super::super::entry::Run::Residual);
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
-        // (the releases: the bf16 one lowers whole; the MXFP8 one is refused by its stacks' stored form)
+        // (the releases: the bf16 one lowers whole, and the MXFP8 one to the same operations, its experts' stacks read by their scales; the planner's
+        // lowering of it too: `split::lowered_described`)
         let release = |f: &str| {
             let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/headers").join(f)).unwrap()).unwrap();
             crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap()
         };
         let low = dense(&release("Ergo-bf16.json"), vec![1], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((low.layers.len(), low.rings.iter().filter(|r| r.window == 512).count()), (64, 48));
-        let e = dense(&release("Ergo-mxfp8.json"), vec![1], 4096).map(|_| ()).unwrap_err();
-        assert_eq!(e.msg, super::super::split::STACKED_QUANTIZED_NOT_RUN);
-        // (and the planner's lowering of it, whose words are its refusal: `split::lowered_described`)
-        let e = super::super::split::lowered_described(&release("Ergo-mxfp8.json"), 64, 4096).map(|_| ()).unwrap_err();
-        assert_eq!(e.msg, super::super::split::STACKED_QUANTIZED_NOT_RUN);
+        let fp8 = dense(&release("Ergo-mxfp8.json"), vec![1], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(format!("{:?}", fp8.layers), format!("{:?}", low.layers), "the MXFP8 release's operations the bf16 one's");
+        super::super::split::lowered_described(&release("Ergo-mxfp8.json"), 64, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
     }
 
     /// A residual of two factors a block (`Residual::Mixed`, Beam's) on the dense lowering, in a model whose parts are each between two norms (Kolibri-1's
