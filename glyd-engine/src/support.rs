@@ -151,8 +151,8 @@ pub enum Family {
     /// lossy levels a save holds its experts a pack an expert, each expert's matrix cut from the stacks and turned, their second matrices in the block
     /// layout (each expert's output normed by its own weight reads them so), its embedding rounded to bf16 once into its pack. Its MXFP8 release's experts,
     /// FP8 (E4M3) stacked a layer [experts, out, in] with a byte's power-of-two scale a run of 32 of a row, are decoded to bf16 an expert at a time as the
-    /// loader and the packer read them, each weight the release's own value (`dynamic::experts::Stacked`, glyd-gpu's save). The release is 2.2 TB of
-    /// bf16, which no one GPU holds.
+    /// loader and the packer read them, each weight the release's own value (`dynamic::experts::Stacked`, glyd-gpu's save); its MXFP4 release's, 4-bit
+    /// codes (E2M1) two a byte stacked the same way with the same scales, are decoded so too. The release is 2.2 TB of bf16, which no one GPU holds.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
@@ -874,12 +874,13 @@ mod tests {
         let text = g.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "g").unwrap(), Family::Layers);
         assert!(check(text, "ibm-granite/granite-swash-3b-a600m", "granite-swash-3b-a600m", "penguin").is_ok());
-        // (Ergo by its model type, both releases: a family of described layers too; its lossy levels and its MXFP8 release the planner's to refuse, by name)
-        for f in ["headers/Ergo-bf16.json", "headers/Ergo-mxfp8.json"] {
-            let e: Value = json::parse(&fixture(f)).unwrap();
-            let text = e.get("config").and_then(Value::as_str).unwrap();
+        // (Ergo by its model type, its three releases: a family of described layers too, at its row's levels whatever its experts are stored in)
+        let mxfp4 = crate::runtime::describe_tests::ergo_mxfp4_header()["config"].as_str().unwrap().to_string();
+        for f in ["headers/Ergo-bf16.json", "headers/Ergo-mxfp8.json", ""] {
+            let recorded = (!f.is_empty()).then(|| json::parse(&fixture(f)).unwrap());
+            let text = recorded.as_ref().map_or(mxfp4.as_str(), |e| e.get("config").and_then(Value::as_str).unwrap());
             assert_eq!(family(text, "e").unwrap(), Family::Layers, "{f}");
-            assert!(check(text, "Amazon-FMR/Ergo-bf16", "Ergo-bf16", "penguin").is_ok(), "{f}");
+            assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Amazon-FMR/Ergo-bf16", "Ergo-bf16", l).is_ok()), "{f}");
         }
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();

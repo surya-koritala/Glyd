@@ -153,8 +153,10 @@ enum Place {
 /// name where it applies): the tensor seen as a matrix of its last dimension's columns (a stack of experts' [experts, rows, cols]: [experts rows, cols]),
 /// its rows `a..b` (all of them where none are said); its values bf16 as stored, fp32 each rounded to bf16 once (to nearest, ties to even), or FP8 (E4M3)
 /// with the byte scales `scales` names (U8 or F8_E8M0, as many a row as its runs, each the power of two 2^(byte - 127) the run's values are multiplied by:
-/// MXFP8), each weight the f32 product rounded to bf16 once; then, where said, its rows put back from two halves interleaved (`halves`: the even rows,
-/// then the odd ones) and the matrix turned (`turned`: stored [in, out], read [out, in]). No bias.
+/// MXFP8), each weight the f32 product rounded to bf16 once, or FP4 (E2M1) codes two a byte (U8, the tensor's last dimension half the matrix's columns,
+/// a row's even column in its byte's low four bits) with such byte scales a run of 32 values of a row (MXFP4: [`crate::fp8::dequant_fp4`]), each weight
+/// that product, exact; then, where said, its rows put back from two halves interleaved (`halves`: the even rows, then the odd ones) and the matrix
+/// turned (`turned`: stored [in, out], read [out, in]). No bias.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Read {
     tensor: String,
@@ -165,11 +167,13 @@ struct Read {
 }
 
 impl Read {
-    /// The rows read and the tensor's columns: the rows said, else every row of the tensor seen as a matrix of its last dimension's columns.
+    /// The rows read and the matrix's columns: the rows said, else every row of the tensor seen as a matrix of its last dimension's columns (twice
+    /// them where it holds 4-bit codes two a byte: U8 with scales).
     fn span(&self, src: &Checkpoint) -> io::Result<(usize, usize, usize)> {
         let (_, t) = src.get(&self.tensor).ok_or_else(|| bad(format!("plan: {} is not in {}", self.tensor, src.dir.display())))?;
+        let each = if t.dtype == "U8" && self.scales.is_some() { 2 } else { 1 };
         let (cols, all) = match t.shape.split_last() {
-            Some((&c, rest)) if !rest.is_empty() => (c as usize, rest.iter().product::<u64>() as usize),
+            Some((&c, rest)) if !rest.is_empty() => (c as usize * each, rest.iter().product::<u64>() as usize),
             _ => return Err(bad(format!("{}: shape {:?}, where a matrix's rows are read", self.tensor, t.shape))),
         };
         let (a, b) = self.rows.unwrap_or((0, all));
@@ -190,11 +194,15 @@ impl Read {
                 let runs = st.shape.get(1).copied().unwrap_or(0) as usize;
                 matches!(st.dtype.as_str(), "U8" | "F8_E8M0") && runs > 0 && cols % runs == 0
             }
+            ("U8", Some(s)) => {
+                let (_, st) = src.rows(s, a, b)?;
+                matches!(st.dtype.as_str(), "U8" | "F8_E8M0") && st.shape.get(1).copied() == Some(cols as u64 / 32) && cols % 32 == 0
+            }
             _ => false,
         };
         if !ok || (self.halves && (b - a) % 2 != 0) {
             return Err(bad(format!(
-                "{}: rows {a}..{b} of {} {:?}{}, where bf16 or fp32 rows, or FP8 rows with their byte scales a run (an even number where interleaved), are read",
+                "{}: rows {a}..{b} of {} {:?}{}, where bf16 or fp32 rows, or FP8 rows with their byte scales a run or 4-bit codes two a byte with theirs a run of 32 (an even number where interleaved), are read",
                 self.tensor,
                 t.dtype,
                 t.shape,
@@ -225,7 +233,14 @@ impl Read {
                 crate::fp8::dequant(&bytes, &scales, rows, cols, [1, cols / runs.max(1)], &mut v).map_err(|e| bad(format!("{}: {e}", self.tensor)))?;
                 v
             }
-            (d, _) => return Err(bad(format!("{}: {d}, where bf16 or fp32 rows, or FP8 rows with their byte scales, are read", self.tensor))),
+            ("U8", Some(s)) => {
+                let (sf, st) = src.rows(s, a, b)?;
+                let scales: Vec<f32> = sf.read(&st)?.iter().map(|&e| crate::fp8::e8m0(e)).collect();
+                let mut v = vec![0u16; rows * cols];
+                crate::fp8::dequant_fp4(&bytes, &scales, rows, cols, &mut v).map_err(|e| bad(format!("{}: {e}", self.tensor)))?;
+                v
+            }
+            (d, _) => return Err(bad(format!("{}: {d}, where bf16 or fp32 rows, or FP8 rows or 4-bit codes with their byte scales, are read", self.tensor))),
         };
         if self.halves {
             w = (0..2).flat_map(|h| (h..rows).step_by(2)).flat_map(|i| w[i * cols..(i + 1) * cols].to_vec()).collect();
