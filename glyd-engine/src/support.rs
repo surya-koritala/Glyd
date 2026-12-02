@@ -201,7 +201,8 @@ pub struct Support {
 /// kind at the level, its sequences' rings and states, its experts, its longest context): every field a row's, no branch on a family there.
 #[derive(Clone, Copy, Debug)]
 pub struct Lossy {
-    /// The engine that loads its plan (src/cli.rs `open_lossy`).
+    /// The engine its plans name (`LoadPlan::kind`). What loads a plan is the loader of the model's description's layer kinds (src/dynamic/split.rs
+    /// `one_gpu`, src/cli.rs `open_lossy`), which is this engine's for every model of the row (`the_one_gpu_loader_is_chosen_by_the_descriptions_kinds`).
     pub kind: crate::plan::Kind,
     /// The prompt chunk its engine runs (`LoadPlan::chunk`; a drafted round's k + 1 rows fit in it), and the page its contexts are cut to, in tokens.
     pub chunk: usize,
@@ -252,10 +253,14 @@ pub struct Saves {
     pub parts_last: bool,
     /// The layout of every matrix but the routed experts' at wren and hummingbird (Nemotron 3: six-bit codes, its routed experts alone at the level's).
     pub rest_at_wren: Option<crate::weights::Layout>,
+    /// The lossless saves no level's plan covers too (src/pack.rs `plain_plan`: the tiered layout where penguin is not a glyd-v7 save, the 12-bit and the
+    /// compact layouts), made from the description, where its loader reads them as its source (the dense loader's: `pack::tests::
+    /// a_dense_loaders_save_loads_as_its_source`); else they are refused.
+    pub plain: bool,
 }
 
 /// The plain form (`Saves`).
-const SAVED: Saves = Saves { penguin: false, by_layer: false, f32_kept: false, parts_last: false, rest_at_wren: None };
+const SAVED: Saves = Saves { penguin: false, by_layer: false, f32_kept: false, parts_last: false, rest_at_wren: None, plain: false };
 
 /// What a family's loader takes, as the planner reads it: every branch of `plan::sizing` that differs between families reads a field here, so a
 /// family of the same layer kinds is a row, not an edit there.
@@ -347,7 +352,7 @@ pub static TABLE: [Support; 17] = [
         experts_in_ram_levels: NONE,
         drafts: false,
         route: Route { sizing: Sizing::Dense, ..ONE_GPU },
-        saves: Some(Saves { penguin: true, ..SAVED }),
+        saves: Some(Saves { penguin: true, plain: true, ..SAVED }),
         lossy: None,
     },
     Support {
@@ -553,7 +558,7 @@ pub static TABLE: [Support; 17] = [
         experts_in_ram_levels: NONE,
         drafts: false,
         route: ONE_GPU,
-        saves: Some(SAVED),
+        saves: Some(Saves { plain: true, ..SAVED }),
         // (nothing of its own: the description and the dense lowering are the whole reading, the dense loader the engine)
         lossy: Some(Lossy { kind: Kind::Qwen3, chunk: LOSSY_CHUNK, page: 1, draft: 0, pack: None, reads: described, lossless_experts: true }),
     },

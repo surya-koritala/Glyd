@@ -1455,6 +1455,134 @@ pub fn loader(d: &crate::runtime::describe::Described) -> Result<Loader> {
     })
 }
 
+/// The layer kinds whose loader is the one-GPU route's alone, as a description tells them apart (`one_gpu_own`), beside the dynamic route's (`Lowering`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OneGpuOwn {
+    /// Attention whose layers each end in a scalar after their residual's add (`Residual::AddThenScale`: `lower::gemma4`; Gemma 4's).
+    ScaledAdd,
+    /// Layers of plain attention, or of the gated short convolution in its place, with a plain or a scaled add, a mixed or a parallel one, a
+    /// learned rate or a gate with no floor (`lower::dense`; the plain dense kind's and the described layers', `support::Family::Layers`).
+    Dense,
+}
+
+/// The one-GPU route's own kinds the description `d` holds (`OneGpuOwn`), in this order: attention whose layers end in a scalar after their add; the
+/// dense lowering's layers. None: kinds the dynamic route's lowerings tell apart (`lowering`).
+fn one_gpu_own(d: &crate::runtime::describe::Described) -> Option<OneGpuOwn> {
+    use crate::runtime::kinds::{Body, Mixer, Residual};
+    if d.desc.blocks.iter().any(|b| matches!(b.residual, Residual::AddThenScale)) {
+        return Some(OneGpuOwn::ScaledAdd);
+    }
+    let plain_attention =
+        |b: &crate::runtime::kinds::Block| !matches!(b.body, Body::Mixer(_)) || matches!(b.body, Body::Mixer(Mixer::Attention(_) | Mixer::ShortConv(_)));
+    // (and Ergo's residual gate, which has no floor: `GateP::unfloored`)
+    d.desc
+        .blocks
+        .iter()
+        .all(|b| {
+            plain_attention(b)
+                && matches!(
+                    b.residual,
+                    Residual::Add
+                        | Residual::AddScaled(_)
+                        | Residual::Mixed { .. }
+                        | Residual::Parallel
+                        | Residual::Lerp { .. }
+                        | Residual::Gated(crate::runtime::kinds::GateP { unfloored: true, .. })
+                )
+        })
+        .then_some(OneGpuOwn::Dense)
+}
+
+/// How a loader of the one-GPU route keeps the experts its GPU does not hold whole (the plan's places of them: `LoadPlan::experts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptIn {
+    /// It keeps none apart: every expert is on the GPU, whatever the plan says of them.
+    Gpu,
+    /// The expert cache a caching describes (src/hbg_store.rs: places on the GPU, the computer's memory, copy or compute), as the dynamic route's.
+    Cache,
+    /// The lossy route's store of every expert (src/offload.rs `ExpertStore`: places on the GPU, the computer's memory and the disk, copy or compute).
+    Store,
+}
+
+/// The experts a one-GPU loader is given to keep apart, in its form (`KeptIn`).
+pub enum Kept<'a> {
+    Cache(crate::hbg_store::HbCaching),
+    /// The places a layer on the GPU, and the store every expert is in.
+    Store(usize, &'a std::rc::Rc<crate::offload::ExpertStore>),
+}
+
+/// What a loader of the one-GPU route takes besides the model's directory and its config.json parsed once: the plan's options (its context, prompt chunk, GPU
+/// and layout) and its level, a draft model and its tokens a round where its loader takes one and one is found, and the experts it keeps apart (`Kept`).
+pub struct OneGpuLoad<'a> {
+    pub o: Opts,
+    pub level: crate::weights::Layout,
+    pub draft: Option<(&'a Path, usize)>,
+    pub experts: Option<Kept<'a>>,
+}
+
+impl OneGpuLoad<'_> {
+    fn caching(&self) -> Option<&crate::hbg_store::HbCaching> {
+        match &self.experts {
+            Some(Kept::Cache(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn store(&self) -> Option<(usize, &std::rc::Rc<crate::offload::ExpertStore>)> {
+        match self.experts {
+            Some(Kept::Store(places, store)) => Some((places, store)),
+            _ => None,
+        }
+    }
+}
+
+/// A loader of the one-GPU route's lossy levels (src/cli.rs `open_lossy`): the whole model on the plan's GPU at its level (`load`), and what it takes of the
+/// plan besides: a draft model of its own (`drafts`), the form it keeps the experts the GPU does not hold in (`kept`), and whether a load that fails is said
+/// with what the plan needs of the GPU and what its driver runs (`need_words`: src/cli.rs `engine_refusal`), else as the GPU's memory alone.
+#[derive(Clone, Copy)]
+pub struct OneGpu {
+    pub load: fn(&Path, &ModelConfig, &OneGpuLoad) -> Result<Dyn>,
+    pub drafts: bool,
+    pub kept: KeptIn,
+    pub need_words: bool,
+}
+
+/// The loader of the one-GPU route's lossy levels of the model whose description is `d`, by the layer kinds it holds, as the dynamic route's is (`loader`) and
+/// in the order its plan's lowering takes them (`lowered_described`): attention whose layers end in a scalar after their add (`gemma4::load_of`, its draft
+/// model beside it); the dense lowering's layers (`dense::load_cached`); Mamba-2 with plain residuals (`nemotron::load_whole_of`, its experts in the lossy
+/// route's store); the gated delta rule with plain residuals (`qwen35::stage`, the whole model). A description of other kinds is refused in words: its
+/// loader is the dynamic route's alone.
+pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
+    Ok(match one_gpu_own(d) {
+        Some(OneGpuOwn::ScaledAdd) => {
+            OneGpu { load: |dir, m, l| super::gemma4::load_of(dir, m, l.draft, &l.o), drafts: true, kept: KeptIn::Gpu, need_words: false }
+        }
+        Some(OneGpuOwn::Dense) => {
+            OneGpu { load: |dir, m, l| super::dense::load_cached(dir, m, &l.o, l.caching()), drafts: false, kept: KeptIn::Cache, need_words: true }
+        }
+        None => {
+            match lowering(d)? {
+                Lowering::Mamba2 => OneGpu {
+                    load: |dir, m, l| super::nemotron::load_whole_of(dir, m, &l.o, l.level, l.store()),
+                    drafts: false,
+                    kept: KeptIn::Store,
+                    need_words: false,
+                },
+                Lowering::GatedDelta => OneGpu {
+                    load: |dir, m, l| super::qwen35::stage(dir, m, &l.o, Stage::whole(super::qwen35::ends(dir, m)?.0), l.caching()),
+                    drafts: false,
+                    kept: KeptIn::Cache,
+                    need_words: false,
+                },
+                _ => return err(
+                    "no loader of the one-GPU route's lossy levels lowers its layer kinds (attention whose layers end in a scalar after their add; the dense \
+                     lowering's layers; Mamba-2 with plain residuals; the gated delta rule with plain residuals): the dynamic route's loader alone does",
+                ),
+            }
+        }
+    })
+}
+
 /// The description of the model whose config is `c` lowered as its loader lowers it (`loader`), the whole model for sequences of up to `max_pos` positions, from the
 /// config alone: the rings and states its sequences take on the executor, which a plan counts before a file is here (src/plan.rs `sizing::size_dynamic_row`).
 /// The end tokens and the checkpoint's dtypes are not read (none of them changes a ring or a state).
@@ -1462,33 +1590,15 @@ pub fn lowered_of(c: &crate::runtime::config::ModelConfig, max_pos: usize) -> Re
     lowered_described(&crate::runtime::describe::describe_config(c)?, c.layers().unwrap_or(0), max_pos)
 }
 
-/// `lowered_of` of the description `d` of a model of `nl` layers, and of the kinds whose loader is the one-GPU route's alone: attention whose layers each end in a
-/// scalar after their residual's add (`Residual::AddThenScale`: `lower::gemma4`, src/cli.rs `open_lossy`). What a lossy level's plan counts (src/plan.rs
-/// `sizing::level_of`).
+/// `lowered_of` of the description `d` of a model of `nl` layers, and of the kinds whose loader is the one-GPU route's alone (`one_gpu_own`): attention whose
+/// layers each end in a scalar after their residual's add (`lower::gemma4`), and the dense lowering's layers (`lower::dense`). What a lossy level's plan counts
+/// (src/plan.rs `sizing::level_of`), as its loader lowers it (`one_gpu`).
 pub fn lowered_described(d: &crate::runtime::describe::Described, nl: usize, max_pos: usize) -> Result<ModelDesc> {
     use super::lower;
-    if d.desc.blocks.iter().any(|b| matches!(b.residual, crate::runtime::kinds::Residual::AddThenScale)) {
-        return lower::gemma4(d, &|n: &str| d.shapes.get(n).cloned(), Vec::new(), max_pos);
-    }
-    // (layers of plain attention, or of the gated short convolution in its place, with a plain or a scaled add, or parallel blocks: the dense lowering, the
-    // one-GPU route's too: `support::Family::Layers`)
-    use crate::runtime::kinds::{Body, Mixer, Residual};
-    let plain_attention =
-        |b: &crate::runtime::kinds::Block| !matches!(b.body, Body::Mixer(_)) || matches!(b.body, Body::Mixer(Mixer::Attention(_) | Mixer::ShortConv(_)));
-    // (and Ergo's residual gate, which has no floor: `GateP::unfloored`)
-    if d.desc.blocks.iter().all(|b| {
-        plain_attention(b)
-            && matches!(
-                b.residual,
-                Residual::Add
-                    | Residual::AddScaled(_)
-                    | Residual::Mixed { .. }
-                    | Residual::Parallel
-                    | Residual::Lerp { .. }
-                    | Residual::Gated(crate::runtime::kinds::GateP { unfloored: true, .. })
-            )
-    }) {
-        return lower::dense(d, Vec::new(), max_pos);
+    match one_gpu_own(d) {
+        Some(OneGpuOwn::ScaledAdd) => return lower::gemma4(d, &|n: &str| d.shapes.get(n).cloned(), Vec::new(), max_pos),
+        Some(OneGpuOwn::Dense) => return lower::dense(d, Vec::new(), max_pos),
+        None => {}
     }
     let st = Stage::whole(nl);
     match lowering(d)? {
@@ -1961,6 +2071,51 @@ mod tests {
         }
         assert_eq!((super::family(&q38), super::family(&fixture("nemotron_h_config.json"))), (Some("Qwen3.5"), Some("Nemotron-H")));
         assert_eq!((super::family(&gemma), super::family(&dense)), (None, None));
+    }
+
+    /// The one-GPU route's lossy levels load a model by the loader of its description's layer kinds (`one_gpu`), as the dynamic route's is chosen, not by
+    /// its family's name: every fixture config of a row whose plans that route loads (a row with lossy levels on one GPU, `Support::lossy`, and the plain
+    /// dense kind's) is loaded by the loader of the engine its row's plans name (`Lossy::kind`), as the command line chose it before: attention whose layers
+    /// end in a scalar after their add by Gemma 4's loader, with its draft model and every expert on the GPU; the dense lowering's layers by the dense loader,
+    /// its experts in the expert cache and its failures said with the plan's need; Mamba-2 by the Nemotron-H layout's loader, its experts in the lossy route's
+    /// store; the gated delta rule by the Qwen3.5 layout's, its experts in the expert cache. A description the dynamic route's loaders alone lower is refused
+    /// in words.
+    #[test]
+    fn the_one_gpu_loader_is_chosen_by_the_descriptions_kinds() {
+        use super::{KeptIn, Lowering, OneGpuOwn};
+        use crate::plan::Kind;
+        let mut seen = std::collections::BTreeMap::<String, usize>::new();
+        for (name, cfg) in crate::addfamily::fixture_configs(&crate::addfamily::tree()).unwrap() {
+            let Ok(m) = crate::runtime::config::ModelConfig::parse(&cfg.to_string()) else { continue };
+            let Some(row) = m.family().map(crate::support::row) else { continue };
+            let kind = match (row.lossy, row.route.sizing) {
+                (Some(l), _) => l.kind,
+                (None, crate::support::Sizing::Dense) => Kind::Qwen3,
+                _ => continue,
+            };
+            let Ok(d) = crate::runtime::describe::describe_config(&m) else { continue };
+            let one = super::one_gpu(&d).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+            let own = super::one_gpu_own(&d);
+            let arm = (own, own.is_none().then(|| super::lowering(&d).unwrap()));
+            let want = match kind {
+                Kind::Gemma4 => ((Some(OneGpuOwn::ScaledAdd), None), (true, KeptIn::Gpu, false)),
+                Kind::Qwen3 => ((Some(OneGpuOwn::Dense), None), (false, KeptIn::Cache, true)),
+                Kind::NemotronH => ((None, Some(Lowering::Mamba2)), (false, KeptIn::Store, false)),
+                Kind::Qwen35 => ((None, Some(Lowering::GatedDelta)), (false, KeptIn::Cache, false)),
+                Kind::Dynamic => panic!("{name}: a row of the one-GPU route whose plans the dynamic route loads"),
+            };
+            assert_eq!((arm, (one.drafts, one.kept, one.need_words)), want, "{name}: {kind:?}");
+            *seen.entry(format!("{kind:?}")).or_default() += 1;
+        }
+        assert_eq!(seen.keys().map(String::as_str).collect::<Vec<_>>(), ["Gemma4", "NemotronH", "Qwen3", "Qwen35"], "{seen:?}");
+        // (the dynamic route's kinds alone: Kimi-K3's)
+        let h: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/Kimi-K3.json")).unwrap(),
+        )
+        .unwrap();
+        let kimi = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
+        let Err(e) = super::one_gpu(&kimi) else { panic!("Kimi-K3 on the one-GPU route") };
+        assert!(e.msg.starts_with("no loader of the one-GPU route's lossy levels lowers its layer kinds"), "{}", e.msg);
     }
 
     /// The expert cache's plan: the dense bytes cut over every GPU (even where one would hold them), each stage's room after them as places for its experts.

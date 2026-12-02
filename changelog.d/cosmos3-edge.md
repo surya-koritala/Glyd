@@ -11,4 +11,4 @@
 - `glyd fit` sizes Cosmos3-Edge as the text model it runs, 3.89 GB in bf16 of the 7.72 GB its index's shards hold: 2.63 GB at penguin, 1.59 GB at
   kestrel, 1.35 GB at linnet and 1.10 GB at wren. It plans penguin over 32,768 tokens on an RTX 4080 SUPER, an RTX 4090, an L4 and an H100.
 - A small Cosmos3-Edge model in the release's layout (its shard in a folder, named by the root index) is a case of the logits checks and of
-  `kindcheck` (`cosmos`), its fixture the CPU reference's. No GPU has run it or the release yet.
+  `kindcheck` (`cosmos`), its fixture the CPU reference's. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.

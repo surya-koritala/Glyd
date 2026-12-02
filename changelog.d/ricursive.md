@@ -6,5 +6,5 @@
   is in the CPU reference and on the GPU, where it uses kernels the engine already had (no kernel changed).
 - `glyd fit` sizes Ripple-65B-Preview from its description, 129.6 GB of bf16 as released: 87.5 GB at penguin, 52.9 GB at kestrel, 44.8 GB at linnet and
   36.7 GB at wren. It plans kestrel on an A100 of 80 GB and an H100; a GPU of 24 GB or less holds no level of it.
-- A small random model of the layout is a case of the logits checks and of `kindcheck`. No GPU has run it yet.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
 - `glyd-engine intake` names a value residual as a kind the engine has.

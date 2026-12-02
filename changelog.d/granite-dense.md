@@ -11,4 +11,4 @@
   GB of its 5.0 GB of files) and Granite Docling v2 500M and 2B (0.8 and 3.5 GB of 1.2 and 5.4 GB) at penguin on every preset GPU.
 - Granite 4.2's FP8, MXFP4 and NVFP4 releases are refused by their `quantization_config`: the dense loader does not read those formats of this layout.
 - Small random models of the three are cases of the logits checks (recorded on the CPU reference) and of `kindcheck` (`granite`, `granite-speech`,
-  `granite-docling`). No GPU has run them yet.
+  `granite-docling`). On a GPU their small models pass the logits check and `kindcheck` (CI's GPU job); no release of them has been loaded on a GPU.

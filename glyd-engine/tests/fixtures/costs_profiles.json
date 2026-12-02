@@ -1,0 +1,533 @@
+{
+  "Qwen_Qwen3.5-0.8B:penguin": {
+    "family": "Qwen3.5",
+    "level": "penguin",
+    "resident": 1016443136,
+    "active": 1016444518,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "8e5c6d83013bf99239b4f712"
+  },
+  "Qwen_Qwen3.5-0.8B:kestrel": {
+    "family": "Qwen3.5",
+    "level": "kestrel",
+    "resident": 615434254,
+    "active": 615435089,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "59ba5b0d5439968921f598a5"
+  },
+  "Qwen_Qwen3.5-0.8B:linnet": {
+    "family": "Qwen3.5",
+    "level": "linnet",
+    "resident": 521521166,
+    "active": 521521873,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "bf9b4d35a62c4956ed0f1605"
+  },
+  "Qwen_Qwen3.5-0.8B:wren": {
+    "family": "Qwen3.5",
+    "level": "wren",
+    "resident": 427608078,
+    "active": 427608657,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "e3e2d6e7b04f3d88eeac8dd4"
+  },
+  "Qwen_Qwen3.5-2B:penguin": {
+    "family": "Qwen3.5",
+    "level": "penguin",
+    "resident": 2541592426,
+    "active": 2541595190,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "0a9e6974df59f8da6e6aea28"
+  },
+  "Qwen_Qwen3.5-2B:kestrel": {
+    "family": "Qwen3.5",
+    "level": "kestrel",
+    "resident": 1538090739,
+    "active": 1538092410,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "9eaa94883fd9717c332cd415"
+  },
+  "Qwen_Qwen3.5-2B:linnet": {
+    "family": "Qwen3.5",
+    "level": "linnet",
+    "resident": 1303078643,
+    "active": 1303080058,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "3bfbfdf63b5be98b44027153"
+  },
+  "Qwen_Qwen3.5-2B:wren": {
+    "family": "Qwen3.5",
+    "level": "wren",
+    "resident": 1068066547,
+    "active": 1068067706,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "320764c06cd5b40c9f971be8"
+  },
+  "Qwen_Qwen3.5-4B:penguin": {
+    "family": "Qwen3.5",
+    "level": "penguin",
+    "resident": 5680952832,
+    "active": 5680956288,
+    "kv_per_token": 32768,
+    "state": 51511296,
+    "figures": "1dc92841cac7ad1f738d538c"
+  },
+  "Qwen_Qwen3.5-4B:kestrel": {
+    "family": "Qwen3.5",
+    "level": "kestrel",
+    "resident": 3438745024,
+    "active": 3438747113,
+    "kv_per_token": 32768,
+    "state": 51511296,
+    "figures": "2c9e48a7b8d9441eb2216af5"
+  },
+  "Qwen_Qwen3.5-4B:linnet": {
+    "family": "Qwen3.5",
+    "level": "linnet",
+    "resident": 2913637824,
+    "active": 2913639593,
+    "kv_per_token": 32768,
+    "state": 51511296,
+    "figures": "5b6d0240feee569904e230e2"
+  },
+  "Qwen_Qwen3.5-4B:wren": {
+    "family": "Qwen3.5",
+    "level": "wren",
+    "resident": 2388530624,
+    "active": 2388532073,
+    "kv_per_token": 32768,
+    "state": 51511296,
+    "figures": "e10d703048b14313ca33c4ee"
+  },
+  "Qwen_Qwen3.5-9B:penguin": {
+    "family": "Qwen3.5",
+    "level": "penguin",
+    "resident": 12092421344,
+    "active": 10719316601,
+    "kv_per_token": 32768,
+    "state": 51511296,
+    "figures": "c8558814e88cfbd426e4f18b"
+  },
+  "Qwen_Qwen3.5-9B:kestrel": {
+    "family": "Qwen3.5",
+    "level": "kestrel",
+    "resident": 7317253438,
+    "active": 6487033626,
+    "kv_per_token": 32768,
+    "state": 51511296,
+    "figures": "90c4fa7114f07019eda39ddf"
+  },
+  "Qwen_Qwen3.5-9B:linnet": {
+    "family": "Qwen3.5",
+    "level": "linnet",
+    "resident": 6198947134,
+    "active": 5495866650,
+    "kv_per_token": 32768,
+    "state": 51511296,
+    "figures": "0be659f09b7c90059c4d0915"
+  },
+  "Qwen_Qwen3.5-9B:wren": {
+    "family": "Qwen3.5",
+    "level": "wren",
+    "resident": 5080640830,
+    "active": 4504699674,
+    "kv_per_token": 32768,
+    "state": 51511296,
+    "figures": "9613cff7079bf1401855729f"
+  },
+  "Qwen_Qwen3.5-27B:penguin": {
+    "family": "Qwen3.5",
+    "level": "penguin",
+    "resident": 36326669824,
+    "active": 34610288896,
+    "kv_per_token": 65536,
+    "state": 153944064,
+    "figures": "c2a4369306f063cd993b9f64"
+  },
+  "Qwen_Qwen3.5-27B:kestrel": {
+    "family": "Qwen3.5",
+    "level": "kestrel",
+    "resident": 21984935280,
+    "active": 20947160515,
+    "kv_per_token": 65536,
+    "state": 153944064,
+    "figures": "7cad2705fd6f3a6425febfb8"
+  },
+  "Qwen_Qwen3.5-27B:linnet": {
+    "family": "Qwen3.5",
+    "level": "linnet",
+    "resident": 18626215280,
+    "active": 17747364675,
+    "kv_per_token": 65536,
+    "state": 153944064,
+    "figures": "37e5cabc2a6070b2374338f9"
+  },
+  "Qwen_Qwen3.5-27B:wren": {
+    "family": "Qwen3.5",
+    "level": "wren",
+    "resident": 15267495280,
+    "active": 14547568835,
+    "kv_per_token": 65536,
+    "state": 153944064,
+    "figures": "b922aa0ef1a4710f33397e46"
+  },
+  "Qwen_Qwen3.6-27B:penguin": {
+    "family": "Qwen3.5",
+    "level": "penguin",
+    "resident": 36326669824,
+    "active": 34610288896,
+    "kv_per_token": 65536,
+    "state": 153944064,
+    "figures": "b6d2e7753f58e5d548429a5b"
+  },
+  "Qwen_Qwen3.6-27B:kestrel": {
+    "family": "Qwen3.5",
+    "level": "kestrel",
+    "resident": 21984935280,
+    "active": 20947160515,
+    "kv_per_token": 65536,
+    "state": 153944064,
+    "figures": "b5f9eb90220820b74b1ac57a"
+  },
+  "Qwen_Qwen3.6-27B:linnet": {
+    "family": "Qwen3.5",
+    "level": "linnet",
+    "resident": 18626215280,
+    "active": 17747364675,
+    "kv_per_token": 65536,
+    "state": 153944064,
+    "figures": "c3e32e9225b0485deb43566c"
+  },
+  "Qwen_Qwen3.6-27B:wren": {
+    "family": "Qwen3.5",
+    "level": "wren",
+    "resident": 15267495280,
+    "active": 14547568835,
+    "kv_per_token": 65536,
+    "state": 153944064,
+    "figures": "7491cfa6bd96c1c4d17f70ee"
+  },
+  "Qwen_Qwen3.8-27B:penguin": {
+    "family": "Qwen3.5",
+    "level": "penguin",
+    "resident": 36326669824,
+    "active": 34610288896,
+    "kv_per_token": 65536,
+    "state": 153944064,
+    "figures": "9327d6928bd326102c06ee24"
+  },
+  "Qwen_Qwen3.8-27B:kestrel": {
+    "family": "Qwen3.5",
+    "level": "kestrel",
+    "resident": 21984935280,
+    "active": 20947160515,
+    "kv_per_token": 65536,
+    "state": 153944064,
+    "figures": "21e226dcbae40df3d4707796"
+  },
+  "Qwen_Qwen3.8-27B:linnet": {
+    "family": "Qwen3.5",
+    "level": "linnet",
+    "resident": 18626215280,
+    "active": 17747364675,
+    "kv_per_token": 65536,
+    "state": 153944064,
+    "figures": "b11c0a46652613ce1b66b974"
+  },
+  "Qwen_Qwen3.8-27B:wren": {
+    "family": "Qwen3.5",
+    "level": "wren",
+    "resident": 15267495280,
+    "active": 14547568835,
+    "kv_per_token": 65536,
+    "state": 153944064,
+    "figures": "2eae8f83d426099a6874768d"
+  },
+  "MiniCPM-V-4.7-1B:penguin": {
+    "family": "Qwen3.5",
+    "level": "penguin",
+    "resident": 1689358592,
+    "active": 1181264128,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "752fed9fc864eebdd155365c"
+  },
+  "MiniCPM-V-4.7-1B:kestrel": {
+    "family": "Qwen3.5",
+    "level": "kestrel",
+    "resident": 1424071490,
+    "active": 915977026,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "1d29f3d9092686a5057640b9"
+  },
+  "MiniCPM-V-4.7-1B:linnet": {
+    "family": "Qwen3.5",
+    "level": "linnet",
+    "resident": 1361943362,
+    "active": 853848898,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "2e81e4e124292f93bd6723bf"
+  },
+  "MiniCPM-V-4.7-1B:wren": {
+    "family": "Qwen3.5",
+    "level": "wren",
+    "resident": 1299815234,
+    "active": 791720770,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "79b5024b1ec6c6253e73b9d2"
+  },
+  "MiniCPM-OCR-1.0:penguin": {
+    "family": "Qwen3.5",
+    "level": "penguin",
+    "resident": 1181274368,
+    "active": 1181276416,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "d02691c0a9255fe5fdc8836a"
+  },
+  "MiniCPM-OCR-1.0:kestrel": {
+    "family": "Qwen3.5",
+    "level": "kestrel",
+    "resident": 915987266,
+    "active": 915989314,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "0276409b0042670696563d46"
+  },
+  "MiniCPM-OCR-1.0:linnet": {
+    "family": "Qwen3.5",
+    "level": "linnet",
+    "resident": 853859138,
+    "active": 853861186,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "842e42aa6ddca3d2ae1ee17d"
+  },
+  "MiniCPM-OCR-1.0:wren": {
+    "family": "Qwen3.5",
+    "level": "wren",
+    "resident": 791731010,
+    "active": 791733058,
+    "kv_per_token": 12288,
+    "state": 19537920,
+    "figures": "53848e9f62e10bfe58873b98"
+  },
+  "nemotron_h_config:penguin": {
+    "family": "Nemotron-H",
+    "level": "penguin",
+    "resident": 162959118646,
+    "active": 16571421244,
+    "kv_per_token": 8192,
+    "state": 170229760,
+    "figures": "0d1449a4e5048966cfc20443"
+  },
+  "nemotron_h_config:kestrel": {
+    "family": "Nemotron-H",
+    "level": "kestrel",
+    "resident": 98598422242,
+    "active": 10088114304,
+    "kv_per_token": 8192,
+    "state": 170229760,
+    "figures": "797e23753baeea4892421b44"
+  },
+  "nemotron_h_config:linnet": {
+    "family": "Nemotron-H",
+    "level": "linnet",
+    "resident": 83525666530,
+    "active": 8569775744,
+    "kv_per_token": 8192,
+    "state": 170229760,
+    "figures": "af41d80465619f667c1c06cc"
+  },
+  "nemotron_h_config:wren": {
+    "family": "Nemotron-H",
+    "level": "wren",
+    "resident": 70412699362,
+    "active": 8877009024,
+    "kv_per_token": 8192,
+    "state": 170229760,
+    "figures": "4817c41eb640c1abf5a7d869"
+  },
+  "nemotron_h_config:hummingbird": {
+    "family": "Nemotron-H",
+    "level": "hummingbird",
+    "resident": 48680347362,
+    "active": 7943197024,
+    "kv_per_token": 8192,
+    "state": 170229760,
+    "figures": "0d0d33a35d871b95599aeb1d"
+  },
+  "nemotron_h_moetoy_config:penguin": {
+    "family": "Nemotron-H",
+    "level": "penguin",
+    "resident": 14259393,
+    "active": 11959454,
+    "kv_per_token": 1024,
+    "state": 4255744,
+    "figures": "b08fb02d53bc0e3a59d68a42"
+  },
+  "nemotron_h_moetoy_config:kestrel": {
+    "family": "Nemotron-H",
+    "level": "kestrel",
+    "resident": 8680104,
+    "active": 7289506,
+    "kv_per_token": 1024,
+    "state": 4255744,
+    "figures": "cd434e905ccf1a01fdbff77a"
+  },
+  "nemotron_h_moetoy_config:linnet": {
+    "family": "Nemotron-H",
+    "level": "linnet",
+    "resident": 7373480,
+    "active": 6195842,
+    "kv_per_token": 1024,
+    "state": 4255744,
+    "figures": "40ef7c50b78cdb4faebe1b77"
+  },
+  "nemotron_h_moetoy_config:wren": {
+    "family": "Nemotron-H",
+    "level": "wren",
+    "resident": 8286888,
+    "active": 7191202,
+    "kv_per_token": 1024,
+    "state": 4255744,
+    "figures": "aca13083accbde02d8a3d12e"
+  },
+  "nemotron_h_moetoy_config:hummingbird": {
+    "family": "Nemotron-H",
+    "level": "hummingbird",
+    "resident": 8115144,
+    "active": 7148266,
+    "kv_per_token": 1024,
+    "state": 4255744,
+    "figures": "1a10e31948a9238b53810573"
+  },
+  "Nemotron-3.5-Lightning:penguin": {
+    "family": "Nemotron-H",
+    "level": "penguin",
+    "resident": 42635982149,
+    "active": 4363239880,
+    "kv_per_token": 6144,
+    "state": 49082368,
+    "figures": "146a4cf13df5b8113a2c0b79"
+  },
+  "Nemotron-3.5-Lightning:kestrel": {
+    "family": "Nemotron-H",
+    "level": "kestrel",
+    "resident": 25785989581,
+    "active": 2645155578,
+    "kv_per_token": 6144,
+    "state": 49082368,
+    "figures": "0b31f4bcaa09d94350811e8f"
+  },
+  "Nemotron-3.5-Lightning:linnet": {
+    "family": "Nemotron-H",
+    "level": "linnet",
+    "resident": 21839855053,
+    "active": 2242793898,
+    "kv_per_token": 6144,
+    "state": 49082368,
+    "figures": "e540dd43c52a624d6fd0ed8e"
+  },
+  "Nemotron-3.5-Lightning:wren": {
+    "family": "Nemotron-H",
+    "level": "wren",
+    "resident": 18442287565,
+    "active": 2300919546,
+    "kv_per_token": 6144,
+    "state": 49082368,
+    "figures": "51afce67c4205cb4bee8b531"
+  },
+  "random qwen35": {
+    "family": "Qwen3.5",
+    "level": "penguin",
+    "resident": 117858278,
+    "active": 117859660,
+    "kv_per_token": 2048,
+    "state": 3256320,
+    "figures": "650c5ae180217ad03978a1a1"
+  },
+  "random qwen35 saved i6": {
+    "family": "Qwen3.5",
+    "level": "kestrel",
+    "resident": 71418724,
+    "active": 71419560,
+    "kv_per_token": 2048,
+    "state": 3256320,
+    "figures": "10f5cdc3d00870725fd95ee7"
+  },
+  "random qwen35 saved i4": {
+    "family": "Qwen3.5",
+    "level": "wren",
+    "resident": 49660772,
+    "active": 49661352,
+    "kv_per_token": 2048,
+    "state": 3256320,
+    "figures": "9de65ad334fe3769599b86e8"
+  },
+  "random qwen35-wide": {
+    "family": "Qwen3.5",
+    "level": "penguin",
+    "resident": 205716898,
+    "active": 200055970,
+    "kv_per_token": 4096,
+    "state": 4810752,
+    "figures": "bae419a775ba6d9a471562ab"
+  },
+  "random qwen35-wide saved i6": {
+    "family": "Qwen3.5",
+    "level": "kestrel",
+    "resident": 124587576,
+    "active": 121164152,
+    "kv_per_token": 4096,
+    "state": 4810752,
+    "figures": "43f9c91325920e06af9e21ab"
+  },
+  "random qwen35-wide saved i4": {
+    "family": "Qwen3.5",
+    "level": "wren",
+    "resident": 86576696,
+    "active": 84201592,
+    "kv_per_token": 4096,
+    "state": 4810752,
+    "figures": "e19829b53cb5dabe9a106d3c"
+  },
+  "random nemotron": {
+    "family": "Nemotron-H",
+    "level": "penguin",
+    "resident": 408536506,
+    "active": 258975530,
+    "kv_per_token": 1024,
+    "state": 4268032,
+    "figures": "bf31e03316a9ad0a0106f45b"
+  },
+  "random nemotron saved i6": {
+    "family": "Nemotron-H",
+    "level": "kestrel",
+    "resident": 247160744,
+    "active": 156714342,
+    "kv_per_token": 1024,
+    "state": 4268032,
+    "figures": "961bfcf21ff9657b390ceff5"
+  },
+  "random nemotron saved i4": {
+    "family": "Nemotron-H",
+    "level": "wren",
+    "resident": 207249320,
+    "active": 141747558,
+    "kv_per_token": 1024,
+    "state": 4268032,
+    "figures": "c41c26e23ff49677570aa113"
+  }
+}
