@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The HTTP tests of the Open Responses compliance suite (openresponses/openresponses, bin/compliance-test.ts: basic-response, system-prompt, tool-calling, multi-turn, streaming-response, and image-input where the
 model reads images), run in Python against a running `glyd serve`: each response, and each event of a stream, is checked against the specification's OpenAPI schema (tests/clients/openresponses/openapi.json, release 2026-04-24).
+Beside them, a stored response read back by its id (`GET /v1/responses/ID`) is checked against the same schema.
 The suite's WebSocket and compaction tests are not run.
 
     pip install requests jsonschema
@@ -91,6 +92,17 @@ def main():
         "parameters": {"type": "object", "properties": {"location": {"type": "string", "description": "The city and state, e.g. San Francisco, CA"}}, "required": ["location"]}}]}, "function_call")
     if a.images:
         whole("image_input", {"input": [msg("user", [{"type": "input_text", "text": "What do you see in this image? Answer in one sentence."}, {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}])]})
+
+    @check
+    def stored_response():
+        # (not the suite's: a response is kept where `store` is not false, and read back by its id it is the same object, which holds to the schema too)
+        d = post({**NOTHINK, "max_output_tokens": 300, "input": [msg("user", "Say hello in exactly 3 words.")]})
+        assert d["store"] is True, d["store"]
+        r = requests.get(f"{url}/{d['id']}", headers=h, timeout=60)
+        assert r.status_code == 200, r.text
+        e = errors(resource, r.json())
+        assert not e, e
+        assert r.json() == d
 
     @check
     def streaming_response():

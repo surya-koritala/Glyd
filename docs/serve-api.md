@@ -166,7 +166,10 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /v1/models`, `GET /v1/models/ID` | yes | the one model: `id` is MODEL as typed (with its tag, or the directory's path), `max_model_len` the context; another id is 404 |
 | `POST /v1/chat/completions` | yes | a chat, JSON or SSE |
 | `POST /v1/completions` | yes | a plain completion, JSON or SSE; `suffix` makes it a fill in the middle (see below) |
-| `POST /v1/responses` | yes | OpenAI's Responses API, stateless: JSON or SSE (see below) |
+| `POST /v1/responses` | yes | OpenAI's Responses API: JSON or SSE, its finished responses kept for `previous_response_id` (see below) |
+| `GET`, `DELETE /v1/responses/ID` | yes | a kept response as it was answered, or let go (`{"id", "object": "response", "deleted": true}`); 404 where it is not kept for the request's key (see /v1/responses) |
+| `GET /v1/responses/ID/input_items` | yes | its own input items, OpenAI's list (`limit`, `order`, `after`) |
+| `POST /v1/responses/ID/cancel` | yes | 400 `Cannot cancel a synchronous response.` for a kept one (vLLM's answer: none runs in the background here); a running one is cancelled at `/v1/glyd/requests/ID/cancel` |
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/embed`, `/api/push`, `/api/create` and `/api/copy` answer 501 (`glyd service` takes the last two, with the account's secret) |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | yes | Anthropic's Messages API, JSON or SSE (see below; not tracked by id) |
 | `POST /v1/glyd/tokenize`, `/tokenize` | yes | a request's prompt counted and, where asked for, its token ids listed, nothing run (see Counting a prompt) |
@@ -204,9 +207,7 @@ weight updates, sleep and memory release (vLLM's and SGLang's `load_lora_adapter
 `/v1/responses/render`); native generate routes (`/generate`, `/generate_stream`, `/inference/v1/generate`); Vertex AI (`/vertex`, `/vertex_generate`);
 Cohere (`/cohere/...`); batches (`/v1/messages/batches`, `/v1/batches`, `/v1/chat/completions/batch`); KServe's tensor routes (`/v2/models/...`,
 `/v2/repository/...`); and TensorRT-LLM's, vLLM's and SGLang's own (`/kv_cache_events`, `/kv_event_sources`, `/energy_metrics`, `/_internal/tokenize`,
-`/scale_elastic_ep`, `/collective_rpc`, `/set_internal_state`, `/set_trace_level`, `/configure_logging`); and vLLM's routes of a kept response
-(`/v1/responses/...`: `GET /v1/responses/{id}`, `POST /v1/responses/{id}/cancel`): the Responses API here keeps none, and a running one is found and
-cancelled by its `resp_...` id at `/v1/glyd/requests/ID`.
+`/scale_elastic_ep`, `/collective_rpc`, `/set_internal_state`, `/set_trace_level`, `/configure_logging`).
 
 Every error is OpenAI's: `{"error": {"message", "type", "param", "code"}}` with the status a client keys on. `type` is `invalid_request_error` (400, 404, 405, 413),
 `authentication_error` (401), `rate_limit_error` (429) or `server_error` (5xx); `code` is null except `invalid_api_key` (401) and
@@ -259,12 +260,41 @@ checks an Open WebUI container. Claude Code and Open WebUI were run against Qwen
 
 The request is read as the chat request it is the same as and run as any chat request is, so its refusals, its grammar and its tools are the chat path's. Read: `input` (a string, or a list
 of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts), `instructions`, `tools` (`function` only),
-`tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `truncation` (`auto`: an input too long for the context loses its oldest turns, A prompt longer than the context, below), `stream`. The server
-keeps no conversations: `previous_response_id`, `conversation`, `background`, `item_reference` and the tools that run at OpenAI's end (search, code, computer) are 400 with the reason, and
-`store` is ignored (the response says `store: false`). The response has the thinking as a `reasoning` item (`content[].reasoning_text`), the answer as a `message`, each call as a
+`tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `truncation` (`auto`: an input too long for the context loses its oldest turns, A prompt longer than the context, below), `stream`, `priority` (The scheduler, below), `store`, `previous_response_id`.
+`conversation`, `background`, `item_reference` and the tools that run at OpenAI's end (search, code, computer) are 400 with the reason. The response has the thinking as a `reasoning` item (`content[].reasoning_text`), the answer as a `message`, each call as a
 `function_call`; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the length cut it. A stream is the events `response.created`, `response.in_progress`,
 `response.output_item.added`, `response.content_part.added`, `response.output_text.delta`, `.done`, `response.reasoning_text.delta`, `.done`, `response.function_call_arguments.delta`, `.done`,
 `response.output_item.done`, then `response.completed` (or `response.incomplete`, `response.failed`), each numbered by `sequence_number`.
+
+The server keeps its finished responses, as OpenAI's does where `store` is true, its default (vLLM and SGLang keep them only where their operator turns
+their store on: `VLLM_ENABLE_RESPONSES_API_STORE`, `--enable-response-store`):
+
+- A response that completed (or was cut at its length) is kept under its `id` (`resp_` and 32 hex digits: 128 random bits from the system's source) unless
+  the request says `store: false`; the response says `store: true` where it is kept. A response that failed, or whose client went, is not.
+- `previous_response_id: ID` goes on from a kept response: the turns it went on from, its input and its output come before the request's own input, and the
+  whole is run as one chat request (its `instructions` are not carried: the new request's are its system message, as OpenAI has it; its `reasoning` items are
+  not read, as any input's are not). The KV prefix cache finds the earlier turns' blocks as it finds any prompt's, so they are not run again where the cache
+  still holds them. One that is not kept is 404, `Previous response with id 'ID' not found.`
+- `GET /v1/responses/ID` answers the response object as it was answered; `GET /v1/responses/ID/input_items` its own input items (a string input as a
+  user's `message` of one `input_text` part; each item with an `id`, `msg_...` where it came with none), not the turns it went on from, in OpenAI's list
+  (`data`, `first_id`, `last_id`, `has_more`; `limit` 1 to 100, 20 where not given; `order` `desc`, the default, or `asc`; `after` an item's id);
+  `DELETE /v1/responses/ID` lets it go (`{"id", "object": "response", "deleted": true}`). `POST /v1/responses/ID/cancel` of a kept one is 400
+  `Cannot cancel a synchronous response.`, vLLM's answer: no response runs in the background here (`background` is refused), so none is cancelled by this
+  route; a running one is cancelled at `/v1/glyd/requests/ID/cancel` (A request by its id, below). One that is not kept is 404, `Response with id 'ID'
+  not found.`
+- A response is found only by a request with the same bearer key as the one that made it (the digest of its `Authorization: Bearer` key; requests with none
+  are a scope of their own), as a block of the KV cache is found only in its `cache_salt`'s scope: a server with a key takes that key alone, so its callers
+  are one scope and the id is what finds a response; a server with none answers any key, and each key finds its own. `cache_salt` does not scope the store.
+  Another key's response is 404, as one that is not kept.
+- Bounded, in memory only (a restart forgets every one): `--responses-store N` responses (1,024 where not set; 0 keeps none, and every response says
+  `store: false`), `--responses-store-bytes N` of their text (the response objects, their input items and their turns; 256 MiB) and
+  `--responses-store-ttl TIME` since one was last stored or read (30m; `never`: until the other bounds push it out), each a flag, its `GLYD_` variable and
+  its config key (`glyd service` passes them to each model, and sends a request by id to the model `?model=NAME` names, else the one used last). The one used
+  longest ago goes first when a new one needs the room; one larger than the bound of bytes is not kept. vLLM's store has no bound (it keeps every
+  response until the process ends); mistral.rs keeps 128 sessions, the least recently used going first, for 30 idle minutes. `/v1/glyd/info` says the
+  bounds in `limits`.
+- A conversation's turn is kept whole each time (its turns before it with it), so a long conversation's turns count its earlier turns again in the bytes;
+  the turns it is no longer going on from are the first to go.
 
 ## /v1/messages
 
@@ -399,7 +429,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 10 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 12 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -419,6 +449,10 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 - `limits.max_body_bytes` is the body's bound, the operator's where `--max-body-bytes` sets it.
 - The operator's bounds of the requests (version 10; Limits, below): `limits.max_in_flight` (8,192 unless `--max-in-flight` says), `max_concurrent_requests`,
   `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds` and `running_timeout_seconds`, each null where there is none (the default).
+- `limits.scheduling_policy` (version 11; The scheduler, below): `fcfs` (the default) or `priority`, the order the requests are served in.
+- The Responses API's store of finished responses (version 12; /v1/responses, above): `limits.stored_responses` (1,024 unless `--responses-store` says;
+  0: none kept), `stored_response_bytes` (256 MiB unless `--responses-store-bytes` says) and `stored_response_idle_seconds` (1,800 unless
+  `--responses-store-ttl` says; null: no time).
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
 - `model.repo` and `revision` are read from the Hub cache's layout (`models--ORG--NAME/snapshots/REV`); null for another directory.
   `source` and `made_by` are glyd.json's: the model the level was made from, at its revision, and the Glyd that made it.
@@ -430,7 +464,8 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `bf16`, or `12-bit` where the engine holds them in the lossless 12-bit pages (`GLYD_KV=lossless`, where the plan took them: the plan's `kv_format`). The `costs` profile below counts the keys and values in bf16, its formula, whichever pages are loaded.
 - `fields`: `read` are the request fields this server reads (some values of some are refused, below), `no_effect` change
   nothing here, `refused` are refused when set to anything but null or the value that means "not asked" (false, 0, []). The record's lists had 38, 12 and 38
-  names; this tree's have 79, 12 and 19 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`).
+  names; this tree's have 79, 12 and 19 (`DONE`, `NO_EFFECT`, and `NOT_DONE` with `CONSTRAINED`, in `glyd-engine/src/server.rs`; `priority` among the
+  refused where the server serves in arrival order), and 80, 12 and 18 where it serves by priority (`priority` among the read).
 - Times are Unix seconds, to the millisecond.
 - `memory.devices` (not in the record above, added after it): the engine's buffers by GPU, one entry a CUDA context the engine opened or held a buffer
   in (`gpu`, `engine_bytes`, `peak_bytes`, `peak_at`); `engine_bytes` and `peak_bytes` above are every GPU's together.
@@ -569,6 +604,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   a template that does not write the message's text (in transformers' words), a call `tool_choice` requires, and a grammar for the reply (it would begin
   where the message ends). A model with no template has the last line open. The Anthropic, Responses and Ollama APIs do not continue a last assistant message.
 - A field this server does not know is answered without it, and said once on stderr.
+- `priority` (vLLM's field; chat, completions and Responses): an integer, the lower served first, read where the server serves by priority
+  (`--scheduling-policy priority`; The scheduler, below); else one other than 0 is refused, 400.
 - `model` is not checked: one model is served, and the reply names it.
 - The context holds the prompt and the reply. A prompt of the context's size or more is refused, unless the request asks for its oldest turns to be dropped
   (A prompt longer than the context, below; Ollama's API asks unless told not to); with `max_tokens` (or
@@ -1077,6 +1114,24 @@ variable and its config key; `glyd service` passes them to each model). A reply 
 - `--batch-wait-timeout-ms N` (TensorRT-LLM's): requests that have not run are let in once as many wait as there are places free, or once the first of them has
   waited N milliseconds: requests that come close together start in one batch. A sequence sent back to wait is not held.
 
+The order the waiting sequences are let in, and which running one gives its room back where the cache runs out, is `--scheduling-policy` (vLLM's flag, its
+`GLYD_` variable and config key; `glyd service` passes it to each model; `/v1/glyd/info` says it as `limits.scheduling_policy`):
+
+- `fcfs` (the default): as the requests came; the newest running sequence gives its room back first and waits at the head of the queue. A request's
+  `priority` other than 0 is refused (400, `Got priority N but priority scheduling is not enabled ...`), as vLLM documents it: never ignored.
+- `priority`: by each request's `priority` (vLLM's field, read on `/v1/chat/completions`, `/v1/completions` and `/v1/responses` as vLLM reads it: an
+  integer from -2,147,483,648 to 2,147,483,647, 0 where it is not set; the lower number is served first, as vLLM's is, where SGLang and TensorRT-LLM serve the
+  higher first), then as they came. The running sequence that gives its room back is the least preferred (the highest number, the newest among equals: vLLM's
+  `max(running, key=(priority, arrival))`), and it waits in its place in that order. A waiting request never sends a running one back: a sequence that runs
+  keeps its place until it ends or the cache runs out, as in vLLM. With `--max-queued-requests N`, a request that finds the queue full takes the place of the
+  least preferred waiting sequence where it is strictly more preferred (that one ends, 503 `The request is aborted by a higher priority request.`), else it is
+  refused 503 `The request queue is full.`, as SGLang does with priority scheduling; both are counted as `queue_full`.
+  A less preferred request waits as long as more preferred ones keep coming: vLLM does nothing against that (TensorRT-LLM's `waiting_queue_max_wait_s`, a
+  prototype, moves a request that has waited that long ahead of the rest; Glyd has not taken it). `--waiting-timeout SECS` (Limits, below) ends a sequence that
+  waits too long, 503, in either order.
+- The Anthropic and Ollama APIs have no `priority` (vLLM's Anthropic API has none either): their requests are served at 0. vLLM's `X-Vllm-Priority`
+  header is not read.
+
 ## Limits
 
 A body of 16 MiB (`--max-body-bytes N`, TGI's `--payload-limit`, sets another: vLLM's is 32 MiB, TGI's 2 MB); a header block of 64 KiB and 256 headers (431 past them, read no further); 50,000 open connections and 8,192 requests in flight (503
@@ -1090,7 +1145,9 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   - `--max-concurrent-requests N` (TGI's): the requests for a reply in flight at once, this one among them; past it 429 at once, `Model is overloaded`
     (`concurrency`). None where not set (TGI's own default is 128).
   - `--max-queued-requests N` (SGLang's): the sequences waiting for their turn (`glyd_queue_depth`); a request that finds N waiting is 503, `The request queue
-    is full.` (`queue_full`). None where not set.
+    is full.` (`queue_full`). None where not set. Served by priority (`--scheduling-policy priority`, The scheduler, above) the scheduler holds the bound,
+    and a more preferred request takes the least preferred waiting one's place, as SGLang's does: those 503s are answered once the request is read, as a
+    timeout's are, without `Retry-After`.
   - `--max-queued-tokens N` (vLLM's `--max-num-queued-tokens`, the same flag): the prompt tokens still to run before their first tokens
     (`glyd_queue_prompt_tokens`; vLLM counts a whole prompt until its first token, Glyd what is left of it); a request that finds N is 503, `The engine has
     reached its prefill token backlog limit. Please try again later or on a different instance.` (`queued_tokens`). Set it to the time to a first token you

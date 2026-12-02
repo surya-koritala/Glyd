@@ -930,6 +930,7 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
     sampling_defaults(a, &mut Params::default())?;
     max_logprobs_of(a)?;
     admission_of(a)?;
+    responses_of(a)?;
     knobs_of(a)?;
     operator_of(a).map(|_| ())
 }
@@ -959,7 +960,8 @@ pub(crate) fn knobs_of(a: &Args) -> Done<crate::sched::Knobs> {
 /// What the operator bounds the requests by (`ops::Admission`): `--max-in-flight N` (8,192 where not given), TGI's `--max-concurrent-requests N` (429), SGLang's
 /// `--max-queued-requests N`, vLLM's `--max-queued-tokens N` (its own name, `--max-num-queued-tokens`, too), and SGLang's waiting and running bounds as
 /// `--waiting-timeout SECS` and `--running-timeout SECS` (0: none, as SGLang's -1); each of these but the first has no bound where it is not given. And
-/// `--max-body-bytes N` (TGI's `--payload-limit` too; 16 MiB where not given). A value that is not a number of its kind is a refusal, before the model loads.
+/// `--max-body-bytes N` (TGI's `--payload-limit` too; 16 MiB where not given). And vLLM's `--scheduling-policy fcfs|priority` (fcfs where not given): the order the
+/// requests are served in. A value that is not a number of its kind, or a policy that is not one of the two, is a refusal, before the model loads.
 pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     let mut b = crate::ops::Admission::default();
     let count = |names: &[&str], what: &str| -> Done<Option<u64>> {
@@ -990,6 +992,43 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     b.running_timeout = secs("running-timeout")?;
     if let Some(n) = count(&["max-body-bytes", "payload-limit"], "bytes of a request's body")? {
         b.max_body = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    b.priority = match a.flag("scheduling-policy").map(str::trim) {
+        None | Some("fcfs") => false,
+        Some("priority") => true,
+        Some(t) => {
+            return Err(Refusal::new(
+                format!("--scheduling-policy {t}: not a policy"),
+                "Give fcfs (arrival order, the default) or priority (each request's `priority`, the lower first, then arrival)",
+            ))
+        }
+    };
+    Ok(b)
+}
+
+/// The bounds of the Responses API's store of finished responses (`server::stored::Bounds`): `--responses-store N` (1,024 where not given; 0 keeps none),
+/// `--responses-store-bytes N` (256 MiB) and `--responses-store-ttl TIME` (30m; `never`: none). A value that is not one of its kind is a refusal, before the
+/// model loads.
+pub(crate) fn responses_of(a: &Args) -> Done<crate::server::stored::Bounds> {
+    let mut b = crate::server::stored::Bounds::default();
+    let num = |name: &str, least: u64, what: &str| -> Done<Option<u64>> {
+        let Some(t) = a.flag(name) else { return Ok(None) };
+        t.trim().parse::<u64>().ok().filter(|&n| n >= least).map(Some).ok_or_else(|| {
+            Refusal::new(
+                format!("--{name} {t}: not a number of {what}"),
+                format!("Give {least} or more, or leave the flag out (docs/serve-api.md, /v1/responses)"),
+            )
+        })
+    };
+    if let Some(n) = num("responses-store", 0, "responses")? {
+        b.count = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = num("responses-store-bytes", 1, "bytes")? {
+        b.bytes = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(t) = a.flag("responses-store-ttl") {
+        b.idle = crate::service::parse_duration(t)
+            .map_err(|_| Refusal::new(format!("--responses-store-ttl {t}: not a time"), "Give a time as 90s, 30m or 2h, or never"))?;
     }
     Ok(b)
 }
@@ -1193,6 +1232,11 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         Ok(b) => {
             let _ = crate::runtime::context::Context::current().admission.set(b);
         }
+        Err(r) => return fail(ui, &r),
+    }
+    // (and of its Responses API's store of finished responses)
+    match responses_of(a) {
+        Ok(b) => crate::runtime::context::Context::current().responses.set_bounds(b),
         Err(r) => return fail(ui, &r),
     }
     let (mut e, tok, chat, defaults, vocab, line, mut info) = match load_lossy(a, layout, &name, ui) {
@@ -2818,9 +2862,21 @@ mod tests {
             (b.max_in_flight, b.max_concurrent, b.max_queued, b.max_queued_tokens, b.waiting_timeout, b.running_timeout, b.max_body),
             (64, Some(8), Some(16), Some(40_000), Some(std::time::Duration::from_secs(30)), None, 2_000_000)
         );
-        for (words, said) in [(["--max-queued-requests", "0"], "not a number of requests waiting"), (["--waiting-timeout", "soon"], "not a number of seconds")]
-        {
+        assert!(!b.priority && admission_of(&args(&["--scheduling-policy", "priority"])).ok().is_some_and(|b| b.priority));
+        for (words, said) in [
+            (["--max-queued-requests", "0"], "not a number of requests waiting"),
+            (["--waiting-timeout", "soon"], "not a number of seconds"),
+            (["--scheduling-policy", "lpm"], "not a policy"),
+        ] {
             assert!(admission_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
+        }
+        // the Responses API's store: its defaults unless said; 0 responses keeps none, `never` no idle time
+        assert_eq!(responses_of(&args(&[])).ok(), Some(crate::server::stored::Bounds::default()));
+        let r = responses_of(&args(&["--responses-store", "0", "--responses-store-bytes", "4096", "--responses-store-ttl", "never"])).ok().unwrap();
+        assert_eq!(r, crate::server::stored::Bounds { count: 0, bytes: 4096, idle: None });
+        assert_eq!(responses_of(&args(&["--responses-store-ttl", "2h"])).ok().unwrap().idle, Some(std::time::Duration::from_secs(7200)));
+        for (words, said) in [(["--responses-store-bytes", "0"], "not a number of bytes"), (["--responses-store-ttl", "soon"], "not a time")] {
+            assert!(responses_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
         }
         // the scheduler's: none unless said; 0 (and an interval of 1) is none
         assert_eq!(knobs_of(&args(&["--long-prefill-token-threshold", "0", "--prefill-schedule-interval", "1"])).ok(), Some(crate::sched::Knobs::default()));

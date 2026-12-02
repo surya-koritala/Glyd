@@ -2139,7 +2139,7 @@ impl Server {
             // (what Ollama's clients ask of the service itself: the models loaded, each with its own expiry)
             ("GET" | "HEAD", "/api/ps") => respond(&mut s, 200, "application/json", &self.pool.ollama_ps()),
             ("POST", p)
-                if p.starts_with("/v1/")
+                if (p.starts_with("/v1/") && !p.starts_with("/v1/responses/"))
                     || p.starts_with("/api/")
                     || tokens
                     || matches!(p, "/invocations" | "/chat_tokenize" | "/parse_function_call" | "/separate_reasoning") =>
@@ -2189,9 +2189,13 @@ impl Server {
                     Err((code, why)) => error(&mut s, code, &why),
                 }
             }
-            ("GET", p) if p.starts_with("/v1/") || p == "/props" || info || matches!(p, "/health_generate" | "/tokenizer_info") => {
-                // (the model-bound reads of the server: its info, its properties, a request's record) go to the model `?model=NAME` names, which is loaded if it is
-                // not (as a request that names it loads it), else to the model in use last, if one is loaded
+            (m, p)
+                if (m == "GET" && (p.starts_with("/v1/") || p == "/props" || info || matches!(p, "/health_generate" | "/tokenizer_info")))
+                    || (matches!(m, "DELETE" | "POST") && p.starts_with("/v1/responses/")) =>
+            {
+                // (the model-bound reads of the server: its info, its properties, a request's record; and a stored response of the Responses API by its id, read,
+                // deleted or cancelled, which names no model) go to the model `?model=NAME` names, which is loaded if it is not (as a request that names it loads
+                // it), else to the model in use last, if one is loaded
                 let named = query.split('&').find_map(|kv| kv.strip_prefix("model=")).filter(|m| !m.is_empty()).map(unescape);
                 if let Some(name) = named {
                     let local = (self.local)();

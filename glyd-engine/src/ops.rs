@@ -368,6 +368,10 @@ pub struct Admission {
     pub running_timeout: Option<Duration>,
     /// The most bytes of a request's body, as it came and once inflated (`--max-body-bytes`, TGI's `--payload-limit`): past it 413, `body_size`.
     pub max_body: usize,
+    /// The order the requests are served in (vLLM's `--scheduling-policy`): false, `fcfs`, in arrival order, the newest running sequence sent back first for room
+    /// and a request's `priority` other than 0 refused; true, `priority`, by each request's `priority` (the lower first), then arrival, the least preferred running
+    /// sequence sent back first, and under `max_queued` the least preferred waiting one ending for a more preferred one that comes (SGLang's).
+    pub priority: bool,
 }
 
 impl Default for Admission {
@@ -380,6 +384,7 @@ impl Default for Admission {
             waiting_timeout: None,
             running_timeout: None,
             max_body: MAX_BODY,
+            priority: false,
         }
     }
 }
@@ -387,6 +392,11 @@ impl Default for Admission {
 /// The words SGLang ends a sequence with at its waiting and running bounds (`Admission::waiting_timeout`, `running_timeout`), answered 503.
 pub const WAITING_TIMEOUT: &str = "Request waiting timeout reached.";
 pub const RUNNING_TIMEOUT: &str = "Request running timeout reached.";
+
+/// SGLang's words for a request refused at the bound of the queue (`Admission::max_queued`), and for a waiting one that gives way there to a more preferred one
+/// (served by priority), each answered 503.
+pub const QUEUE_FULL: &str = "The request queue is full.";
+pub const GAVE_WAY: &str = "The request is aborted by a higher priority request.";
 
 static SIGNALS: AtomicUsize = AtomicUsize::new(0);
 
