@@ -87,12 +87,12 @@ fn pyv(v: &Value) -> String {
 }
 
 /// An HTTP client that answers every status as the server sent it (urllib's HTTPError carried its code and body the same way).
-fn client(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(timeout)).build())
+fn client(timeout: Duration) -> crate::net::Client {
+    crate::net::Client::new(move |b| b.http_status_as_error(false).timeout_global(Some(timeout)))
 }
 
 fn get_status(url: &str, timeout: Duration) -> Result<(u16, String)> {
-    let mut r = client(timeout).get(url).call().map_err(|e| Error(format!("GET {url}: {e}")))?;
+    let mut r = client(timeout).get(url).and_then(|r| r.call()).map_err(|e| Error(format!("GET {url}: {e}")))?;
     let body = r.body_mut().read_to_string().map_err(|e| Error(format!("GET {url}: {e}")))?;
     Ok((r.status().as_u16(), body))
 }
@@ -150,8 +150,7 @@ fn ask(url: &str, model: &str, prompt: &str, tokens: usize) -> Result<Asked> {
     let to = format!("{url}/v1/chat/completions");
     let mut r = client(Duration::from_secs(600))
         .post(&to)
-        .header("Content-Type", "application/json")
-        .send(body.to_string().as_str())
+        .and_then(|r| r.header("Content-Type", "application/json").send(body.to_string().as_str()))
         .map_err(|e| Error(format!("POST {to}: {e}")))?;
     let st = r.status().as_u16();
     let text = r.body_mut().read_to_string().map_err(|e| Error(format!("POST {to}: {e}")))?;
@@ -647,7 +646,9 @@ pub fn ops(a: &Args) -> Result<()> {
     };
     let before = scrape(&mut s, 10);
     let post = |body: String, secs: u64| {
-        client(Duration::from_secs(secs)).post(format!("{base}/v1/chat/completions")).header("Content-Type", "application/json").send(body.as_str())
+        client(Duration::from_secs(secs))
+            .post(&format!("{base}/v1/chat/completions"))
+            .and_then(|r| r.header("Content-Type", "application/json").send(body.as_str()))
     };
     match post(chat_body(&model, 32, false, STORY), 300) {
         Ok(mut r) => {
@@ -794,7 +795,9 @@ pub fn ops(a: &Args) -> Result<()> {
         let (state, body, base) = (state.clone(), chat_body(&model, 400, true, "Count from 1 to 300, one number to a line, and nothing else."), base.clone());
         std::thread::spawn(move || {
             let set = |f: &dyn Fn(&mut Long)| f(&mut state.lock().unwrap_or_else(|p| p.into_inner()));
-            let r = client(Duration::from_secs(300)).post(format!("{base}/v1/chat/completions")).header("Content-Type", "application/json").send(body.as_str());
+            let r = client(Duration::from_secs(300))
+                .post(&format!("{base}/v1/chat/completions"))
+                .and_then(|r| r.header("Content-Type", "application/json").send(body.as_str()));
             let run = || -> std::result::Result<(), String> {
                 let r = r.map_err(|e| e.to_string())?;
                 let st = r.status().as_u16();

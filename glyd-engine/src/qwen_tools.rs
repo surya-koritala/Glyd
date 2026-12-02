@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn post(url: &str, body: &str) -> Result<impl Read> {
-    let r = ureq::post(url).header("Content-Type", "application/json").send(body).map_err(|e| Error(format!("{url}: {e}")))?;
+    let r = crate::net::post(url).and_then(|r| r.header("Content-Type", "application/json").send(body)).map_err(|e| Error(format!("{url}: {e}")))?;
     Ok(r.into_body().into_reader())
 }
 
@@ -123,8 +123,8 @@ struct Mcp {
 
 impl Mcp {
     fn healthy(&self) -> bool {
-        let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(2))).build());
-        agent.get(format!("{}/health", self.url)).call().is_ok_and(|r| r.status() == 200)
+        let agent = crate::net::Client::new(|b| b.timeout_global(Some(Duration::from_secs(2))));
+        agent.get(&format!("{}/health", self.url)).and_then(|r| r.call()).is_ok_and(|r| r.status() == 200)
     }
 
     fn call(&self, name: &str, args: &Value) -> std::result::Result<String, String> {
@@ -175,8 +175,8 @@ impl Mcp {
                 for _ in 0..600 {
                     if self.healthy() {
                         // (the server answers while the model loads: wait for it to be ready)
-                        let ready = ureq::get(format!("{url}/v1/glyd/status"))
-                            .call()
+                        let ready = crate::net::get(&format!("{url}/v1/glyd/status"))
+                            .and_then(|r| r.call())
                             .ok()
                             .and_then(|mut r| r.body_mut().read_to_string().ok())
                             .is_some_and(|t| !t.contains("\"loading\""));

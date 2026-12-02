@@ -79,9 +79,9 @@ pub struct Hub {
     endpoint: String,
     token: Option<String>,
     /// Connections as the system routes them (IPv6 first, where the name has an address of it).
-    agent: ureq::Agent,
+    agent: crate::net::Client,
     /// The same, to IPv4 addresses only.
-    agent4: ureq::Agent,
+    agent4: crate::net::Client,
     /// Whether every request goes by IPv4: GLYD_IPV4=1 says so, and so does an IPv6 request that failed where IPv4 then worked (see `send`).
     v4: AtomicBool,
     cache: PathBuf,
@@ -223,17 +223,14 @@ impl Hub {
 
     pub fn new(endpoint: &str, token: Option<String>, cache: PathBuf, range: u64, threads: usize) -> Hub {
         let agent = |family| {
-            ureq::Agent::new_with_config(
-                ureq::Agent::config_builder()
-                    .ip_family(family)
+            crate::net::Client::new(move |b| {
+                b.ip_family(family)
                     .http_status_as_error(false)
                     .max_redirects(0)
                     .timeout_connect(Some(Duration::from_secs(15)))
                     .timeout_recv_response(Some(Duration::from_secs(60)))
                     .timeout_recv_body(Some(Duration::from_secs(60)))
-                    .user_agent(concat!("glyd-engine/", env!("CARGO_PKG_VERSION")))
-                    .build(),
-            )
+            })
         };
         Hub {
             endpoint: endpoint.trim_end_matches('/').to_string(),
@@ -259,15 +256,17 @@ impl Hub {
     /// network that reaches the Hub over IPv6 but not the storage it redirects to does all three) once more over IPv4; if that works, IPv4 is the way for the rest of the run. A failure on both
     /// is the first one's (a machine with no IPv4 address to try says nothing of what went wrong).
     fn send(&self, url: &str, headers: &[(&str, String)]) -> Res<ureq::http::Response<ureq::Body>> {
-        let once = |agent: &ureq::Agent| {
-            let mut req = agent.get(url);
+        let once = |client: &crate::net::Client| {
+            let mut req = client.agent().get(url);
             for (k, v) in headers {
                 req = req.header(*k, v);
             }
             req.call()
         };
+        // (a certificate of an authority that is not trusted is said with the variable that adds one: src/net.rs)
+        let said = |e: ureq::Error| net(crate::net::why(&e, url));
         if self.v4.load(Ordering::Relaxed) {
-            return once(&self.agent4).map_err(net);
+            return once(&self.agent4).map_err(said);
         }
         match once(&self.agent) {
             Ok(resp) => Ok(resp),
@@ -278,7 +277,7 @@ impl Hub {
                     }
                     Ok(resp)
                 }
-                Err(_) => Err(net(first)),
+                Err(_) => Err(said(first)),
             },
         }
     }
@@ -1230,9 +1229,7 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_ipv6_request_is_made_again_over_ipv4_and_ipv4_stays() {
         let (m, mut hub, dir) = mock();
-        hub.agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder().ip_family(ureq::config::IpFamily::Ipv6Only).http_status_as_error(false).max_redirects(0).build(),
-        );
+        hub.agent = crate::net::Client::new(|b| b.ip_family(ureq::config::IpFamily::Ipv6Only).http_status_as_error(false).max_redirects(0));
         assert!(!hub.v4.load(Ordering::Relaxed));
         let remote = hub.list("org/model", "main").unwrap();
         assert!(hub.v4.load(Ordering::Relaxed), "a request that failed over the system's route and worked over IPv4 makes IPv4 the way");

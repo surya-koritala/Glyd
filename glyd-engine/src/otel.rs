@@ -357,7 +357,7 @@ const BATCH: usize = 100;
 const EVERY: Duration = Duration::from_secs(1);
 
 fn run(cfg: Config, rx: Receiver<Msg>, exported: Arc<AtomicU64>, dropped: Arc<AtomicU64>) {
-    let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build());
+    let agent = crate::net::Client::new(|b| b.timeout_global(Some(Duration::from_secs(5))));
     let mut batch: Vec<Span> = Vec::new();
     let (mut last_said, mut deadline) = (None::<Instant>, Instant::now() + EVERY);
     let mut send = |batch: &mut Vec<Span>| {
@@ -365,11 +365,14 @@ fn run(cfg: Config, rx: Receiver<Msg>, exported: Arc<AtomicU64>, dropped: Arc<At
             return;
         }
         let body = otlp_json(&cfg.service, batch);
-        let mut req = agent.post(&cfg.url).header("Content-Type", "application/json");
-        for (k, v) in &cfg.headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        match req.send(body.as_str()) {
+        let sent = agent.post(&cfg.url).and_then(|req| {
+            let mut req = req.header("Content-Type", "application/json");
+            for (k, v) in &cfg.headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            req.send(body.as_str())
+        });
+        match sent {
             Ok(_) => {
                 exported.fetch_add(batch.len() as u64, Relaxed);
             }

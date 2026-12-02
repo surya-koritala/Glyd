@@ -213,8 +213,7 @@ pub fn fetch_with(url: &str, m: &Media) -> Result<Vec<u8>> {
     }
     // (redirects followed here, one at a time, so that every hop's host is checked)
     // (the addresses a name resolves to are checked where the connection is made, not in an earlier lookup: a name whose DNS answers a public address to the check and a private one to the connection (DNS rebinding) is not let through)
-    let config =
-        ureq::Agent::config_builder().timeout_global(Some(m.timeout)).max_redirects(0).user_agent(concat!("glyd-engine/", env!("CARGO_PKG_VERSION"))).build();
+    let config = crate::net::base().timeout_global(Some(m.timeout)).max_redirects(0).build();
     let connector = ureq::unversioned::transport::DefaultConnector::new();
     let resolver = ureq::unversioned::resolver::DefaultResolver::default();
     let agent =
