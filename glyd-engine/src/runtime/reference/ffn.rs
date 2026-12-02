@@ -354,12 +354,19 @@ pub fn moe_banked(m: &Moe, own: &Params, bank: Option<&Params>, x: &[f32], token
         (Some(j), None) => return err(format!("experts that read block {j}'s router and experts run with that block's weights (`moe_banked`)")),
         (None, Some(_)) => return err("a block of experts of its own given another block's weights"),
     };
-    if m.experts_from.is_some() && (m.latent.is_some() || m.router.hash) {
-        return err("experts of another block's bank with a latent of their own or hash routing: the bank is a router and experts on the model's width");
+    if m.experts_from.is_some() && (m.latent.is_some() || m.router.hash || m.out_norm.is_some()) {
+        return err(
+            "experts of another block's bank with a latent of their own, hash routing or a norm of each expert's output: the bank is a router and experts on \
+             the model's width, whose outputs are its readers' sum as they are",
+        );
     }
     let c = route_of(m, p, x, token, take)?;
     if m.zero_experts > 0 && (m.latent.is_some() || m.router.hash) {
         return err("experts that are the identity beside a latent of the experts' own or hash routing: the identity adds the block's input");
+    }
+    // (each expert's output normed by its own weight, Ergo's: a block of experts on the model's width alone)
+    if m.out_norm.is_some() && (m.latent.is_some() || m.sink > 0) {
+        return err("experts whose outputs are each normed by a weight of their own, beside a latent of the experts' own or experts every token takes");
     }
     // the experts' input: x, or its latent projection
     let z = match &m.latent {
@@ -424,6 +431,14 @@ pub fn moe_banked(m: &Moe, own: &Params, bank: Option<&Params>, x: &[f32], token
         if let Some(n) = m.latent.as_ref().and_then(|l| l.expert_norm) {
             y = norm(&n, &y, p.opt("expert_norm"), None);
         }
+        // (the expert's output normed and times its own row of the weights, before its weight in the sum: `Moe::out_norm`)
+        if let Some(n) = &m.out_norm {
+            let w = p.vec("expert_out_norm")?;
+            if w.len() != m.experts * out {
+                return err(format!("the experts' output norms of {} values for {} experts of {out}", w.len(), m.experts));
+            }
+            y = norm(n, &y, Some(&w[e * out..(e + 1) * out]), None);
+        }
         let we = if sim { 1.0 } else { we };
         acc.iter_mut().zip(&y).for_each(|(a, &v)| *a += we as f64 * v as f64);
     }
@@ -438,6 +453,10 @@ pub fn moe_banked(m: &Moe, own: &Params, bank: Option<&Params>, x: &[f32], token
         // (the shared expert is the block's own, whichever block's bank its routed experts are)
         let p = own;
         let mut so = mlp(s, p, "shared_", x)?;
+        // (its output normed by the block's norm of each expert's output and its own weight, `Moe::out_norm`)
+        if let Some(n) = &m.out_norm {
+            so = norm(n, &so, Some(p.vec("shared_out_norm")?), None);
+        }
         if m.shared_gate {
             let g = sigmoid(p.prod("shared_router", x)?[0]);
             so.iter_mut().for_each(|v| *v *= g);
@@ -612,6 +631,7 @@ mod tests {
             zero_experts: 0,
             input_of: None,
             sink: 0,
+            out_norm: None,
             conv: None,
         };
         let mut p = Params::new();
@@ -686,6 +706,7 @@ mod tests {
             zero_experts: 0,
             input_of: None,
             sink: 0,
+            out_norm: None,
             conv: None,
         };
         let avg = Moe { shared_average: true, ..sum.clone() };
@@ -702,6 +723,75 @@ mod tests {
         assert_eq!(averaged, added.iter().map(|v| v / 2.0).collect::<Vec<_>>());
         assert!(!format!("{sum:?}").contains("shared_average") && format!("{avg:?}").ends_with("shared_average: true }"));
         assert!(moe_taking(&Moe { shared: None, ..avg }, &p, &x, 0, None).is_err());
+    }
+
+    /// Ergo's experts whose outputs are each normed by a weight of their own (`Moe::out_norm`) by hand: the chosen experts by their sigmoid scores plus the
+    /// choice bias, each weighed by its score over the chosen ones' sum times the router's scale; each expert's output (up, relu(x)^2, down) RMS-normed and
+    /// times its own row of `expert_out_norm` before its weight; the shared expert's output normed and times `shared_out_norm`, then added. A weight
+    /// an expert is read: two experts' rows that differ give another output than one row for both. Said in the description's text only where set, and
+    /// refused beside experts every token takes.
+    #[test]
+    fn experts_normed_by_their_own_weights_by_hand() {
+        use crate::runtime::kinds::Norm;
+        use crate::runtime::reference::testing::fill;
+        let (d, inter, si, ne, eps) = (6, 4, 5, 4, 1e-6);
+        let relu2 = Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
+        let m = Moe {
+            router: Router { bias: true, scale: 2.5, ..r(RouterScore::Sigmoid, 2) },
+            experts: ne,
+            expert: relu2,
+            shared: Some(relu2),
+            shared_gate: false,
+            shared_average: false,
+            experts_from: None,
+            latent: None,
+            zero_experts: 0,
+            input_of: None,
+            sink: 0,
+            conv: None,
+            out_norm: Some(Norm::rms(eps)),
+        };
+        let mut p = Params::new();
+        p.put("router", &[ne, d], fill("ergo.router", ne * d, -1.0, 1.0));
+        p.put("choice_bias", &[ne], vec![0.0, 3.0, 0.0, 0.0]);
+        p.put("experts_up", &[ne, inter, d], fill("ergo.up", ne * inter * d, -0.8, 0.8));
+        p.put("experts_down", &[ne, d, inter], fill("ergo.down", ne * d * inter, -0.8, 0.8));
+        p.put("expert_out_norm", &[ne, d], fill("ergo.out_norm", ne * d, 0.5, 1.5));
+        p.put("shared_up", &[si, d], fill("ergo.shared_up", si * d, -0.8, 0.8));
+        p.put("shared_down", &[d, si], fill("ergo.shared_down", d * si, -0.8, 0.8));
+        p.put("shared_out_norm", &[d], fill("ergo.shared_out_norm", d, 0.5, 1.5));
+        let x = fill("ergo.x", d, -1.0, 1.0);
+        let (y, c) = moe_taking(&m, &p, &x, 0, None).unwrap();
+        // (the choice: expert 1 by its bias, then the best other score; each weight its score over the two's sum, times 2.5)
+        let s: Vec<f32> = p.prod("router", &x).unwrap().iter().map(|&l| sigmoid(l)).collect();
+        let best = (0..ne).filter(|&e| e != 1).max_by(|&a, &b| s[a].total_cmp(&s[b]).then(b.cmp(&a))).unwrap();
+        assert_eq!(c.ids, [1, best]);
+        for (&e, &w) in c.ids.iter().zip(&c.w) {
+            assert!((w - s[e] / (s[1] + s[best] + 1e-20) * 2.5).abs() < 1e-6, "expert {e}: {w}");
+        }
+        // (by hand: an MLP of no gate, the RMS norm, the weight a channel)
+        let mlp_by_hand = |up: &[f32], down: &[f32], n: usize| -> Vec<f32> {
+            let h: Vec<f32> = (0..n).map(|j| (0..d).map(|i| up[j * d + i] * x[i]).sum::<f32>().max(0.0).powi(2)).collect();
+            (0..d).map(|i| (0..n).map(|j| down[i * n + j] * h[j]).sum::<f32>()).collect()
+        };
+        let normed = |v: &[f32], w: &[f32]| -> Vec<f32> {
+            let r = 1.0 / (v.iter().map(|a| a * a).sum::<f32>() / v.len() as f32 + eps).sqrt();
+            v.iter().zip(w).map(|(a, b)| a * r * b).collect()
+        };
+        let (up, down, on) = (p.vec("experts_up").unwrap(), p.vec("experts_down").unwrap(), p.vec("expert_out_norm").unwrap());
+        let expert = |e: usize| normed(&mlp_by_hand(&up[e * inter * d..][..inter * d], &down[e * d * inter..][..d * inter], inter), &on[e * d..][..d]);
+        let shared = normed(&mlp_by_hand(p.vec("shared_up").unwrap(), p.vec("shared_down").unwrap(), si), p.vec("shared_out_norm").unwrap());
+        let (a, b) = (expert(1), expert(best));
+        for i in 0..d {
+            let want = c.w[0] * a[i] + c.w[1] * b[i] + shared[i];
+            assert!((y[i] - want).abs() < 1e-5, "{i}: {} {want}", y[i]);
+        }
+        // (each expert's own row: the first expert's row for every expert is another output)
+        let mut one = p.clone();
+        one.put("expert_out_norm", &[ne, d], on[..d].repeat(ne));
+        assert_ne!(moe_taking(&m, &one, &x, 0, None).unwrap().0, y);
+        assert!(format!("{m:?}").contains("out_norm: Norm {") && !format!("{:?}", Moe { out_norm: None, ..m.clone() }).contains("out_norm"));
+        assert!(moe_taking(&Moe { sink: 1, ..m.clone() }, &p, &x, 0, None).is_err());
     }
 
     /// Inkling's experts every token takes (`Moe::sink`) by hand: the choice is the routed experts' alone (their sigmoid scores plus the bias), and the sink
@@ -726,6 +816,7 @@ mod tests {
             zero_experts: 0,
             input_of: None,
             sink: ns,
+            out_norm: None,
             conv: None,
         };
         let mut p = Params::new();

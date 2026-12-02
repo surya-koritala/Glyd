@@ -494,11 +494,14 @@ fn f8_tp_rows(rows: usize) -> Result<(usize, usize)> {
 
 /// A role's experts as the checkpoint holds them: a tensor (or its rows stacked) an expert, or one tensor of them all [experts, rows, cols]; or (`Parts`)
 /// tensors of them [count, rows, cols] one after another, each expert's rows as stored or two halves interleaved (`describe::Source::Deinterleaved`:
-/// Inkling's gate and up, put back as the gate's rows then the up's), a block's experts every token takes after its routed ones (`kinds::Moe::sink`).
+/// Inkling's gate and up, put back as the gate's rows then the up's), a block's experts every token takes after its routed ones (`kinds::Moe::sink`); or
+/// (`Turned`) one tensor of them all whose every matrix is stored transposed, [experts, cols, rows] (`describe::Source::Transposed` of a stack: Ergo's),
+/// each expert's turned as it is read.
 enum Stacked<'a> {
     Each(&'a [Vec<String>], &'a Stored),
     One(&'a str),
     Parts(Vec<(&'a str, usize, bool)>),
+    Turned(&'a str),
 }
 
 /// No stored formats named: every matrix by the checkpoint's own names.
@@ -516,6 +519,7 @@ impl Stacked<'_> {
             Some(Source::Experts(v)) if v.len() == experts && experts > 0 => Ok(Stacked::Each(v, st)),
             Some(Source::Tensor(n)) => Ok(Stacked::One(n)),
             Some(Source::Deinterleaved(n)) => Ok(Stacked::Parts(vec![(n, experts, true)])),
+            Some(Source::Transposed(n)) => Ok(Stacked::Turned(n)),
             other => {
                 err(format!("the experts' role {role} is {other:?}, where a tensor (or its rows) an expert is, {experts} of them, or one tensor of them all"))
             }
@@ -530,7 +534,9 @@ impl Stacked<'_> {
         let parts = |s: Stacked<'a>, n: usize| match s {
             Stacked::One(t) => Ok(vec![(t, n, false)]),
             Stacked::Parts(p) => Ok(p),
-            Stacked::Each(..) => err("experts every token takes after routed ones a tensor an expert: each kind is wanted as one tensor of them all"),
+            Stacked::Each(..) | Stacked::Turned(_) => {
+                err("experts every token takes after routed ones a tensor an expert, or stored turned: each kind is wanted as one tensor of them all as stored")
+            }
         };
         Ok(Stacked::Parts([parts(self, experts)?, parts(more, count)?].concat()))
     }
@@ -539,7 +545,7 @@ impl Stacked<'_> {
     fn name(&self) -> String {
         match self {
             Stacked::Each(v, _) => v.iter().flatten().cloned().collect::<Vec<_>>().join(" + "),
-            Stacked::One(n) => n.to_string(),
+            Stacked::One(n) | Stacked::Turned(n) => n.to_string(),
             Stacked::Parts(p) => p.iter().map(|x| x.0).collect::<Vec<_>>().join(" + "),
         }
     }
@@ -548,7 +554,7 @@ impl Stacked<'_> {
     fn name_of(&self, e: usize) -> String {
         match self {
             Stacked::Each(v, _) => v[e].join(" + "),
-            Stacked::One(n) => format!("{n}: expert {e}"),
+            Stacked::One(n) | Stacked::Turned(n) => format!("{n}: expert {e}"),
             Stacked::Parts(_) => match self.part_of(e) {
                 Some((n, i, _)) => format!("{n}: expert {i}"),
                 None => format!("{}: no expert {e}", self.name()),
@@ -581,6 +587,8 @@ impl Stacked<'_> {
         match self {
             Stacked::Each(v, st) => rows_cols(ck, v7, &v[0], st),
             Stacked::One(n) => stacked(n, experts),
+            // (each matrix stored [cols, rows]: the matrix's own shape turned)
+            Stacked::Turned(n) => stacked(n, experts).map(|(c, r)| (r, c)),
             Stacked::Parts(p) => {
                 let dims = p.iter().map(|&(n, count, _)| stacked(n, count)).collect::<Result<Vec<_>>>()?;
                 if p.iter().map(|x| x.1).sum::<usize>() != experts || dims.windows(2).any(|w| w[0] != w[1]) || p.iter().any(|x| x.2 && dims[0].0 % 2 != 0) {
@@ -611,6 +619,12 @@ impl Stacked<'_> {
                 ck.read_rows_bf16(n, i * rows, (i + 1) * rows, &mut w).map_err(|x| Error(format!("{n}: expert {i}: {x}")))?;
                 Ok(if halves { crate::weights::deinterleave_rows(&w, cols) } else { w })
             }
+            // (expert e's [cols, rows] as stored: the stack's rows e cols..(e + 1) cols seen as [experts cols, rows], turned)
+            Stacked::Turned(n) => {
+                let mut w = vec![0u16; rows * cols];
+                ck.read_rows_bf16(n, e * cols, (e + 1) * cols, &mut w).map_err(|x| Error(format!("{n}: expert {e}: {x}")))?;
+                Ok(crate::weights::turn_words(&w, cols, rows))
+            }
         }
     }
 
@@ -620,7 +634,9 @@ impl Stacked<'_> {
         let mut w = Vec::with_capacity(experts * rn * cols);
         for e in 0..experts {
             match self {
-                Stacked::Each(..) | Stacked::Parts(_) => w.extend_from_slice(&self.expert(ck, e, rows, cols)?[r0 * cols..(r0 + rn) * cols]),
+                Stacked::Each(..) | Stacked::Parts(_) | Stacked::Turned(_) => {
+                    w.extend_from_slice(&self.expert(ck, e, rows, cols)?[r0 * cols..(r0 + rn) * cols])
+                }
                 Stacked::One(n) => {
                     let at = w.len();
                     w.resize(at + rn * cols, 0);
@@ -748,7 +764,7 @@ fn pack_as(ck: &Checkpoint, v7: V7, members: &[String], layout: Layout, st: &Sto
 fn expert_pack(ck: &Checkpoint, v7: V7, s: &Stacked, e: usize, (rows, cols): (usize, usize), layout: Layout) -> Result<Tiered> {
     let p = match s {
         Stacked::Each(v, st) => pack_as(ck, v7, &v[e], layout, st),
-        Stacked::One(_) | Stacked::Parts(_) => pack_words(&s.expert(ck, e, rows, cols)?, rows, cols, layout, &s.name_of(e)),
+        Stacked::One(_) | Stacked::Parts(_) | Stacked::Turned(_) => pack_words(&s.expert(ck, e, rows, cols)?, rows, cols, layout, &s.name_of(e)),
     }?;
     let Words::Tiered { tiers, .. } = p.words else { return err(format!("{}: an expert that is not in a block or row layout", s.name_of(e))) };
     Ok(Tiered { rows: p.rows, cols: p.cols, data: p.data, blocks: p.b1, block_base: Vec::new(), tiers })
@@ -826,6 +842,15 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         return err("a codes pack's experts are the codes block's (`block` at the hummingbird level), not the core's layer");
     }
     let lossless = matches!(level, Layout::Tiered | Layout::Twelve);
+    // (experts whose outputs are each normed by a weight of their own, Ergo's: every one on the GPU at the lossless level, their shared expert the lowering's)
+    if m.out_norm.is_some() && (!lossless || m.sink > 0 || m.latent.is_some() || at.is_some_and(|(_, h)| h.hb.is_some() || h.cache.is_some() || h.f8.is_some()))
+    {
+        return err(format!(
+            "experts of {m:?} normed by their own weights at {}, in a hummingbird directory, the expert cache or FP8 as released: they run every one on the GPU \
+             at the lossless level",
+            level.name()
+        ));
+    }
     if !lossless && !matches!(level, Layout::Int6 | Layout::Int5 | Layout::Int4) {
         return err(format!("the experts are held at the penguin, kestrel, linnet and wren levels: {} is asked", level.name()));
     }
@@ -908,7 +933,14 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     // (a router of experts that are the identity: the release's fp32 product of every expert's row, the routed ones' then the identity ones', `moe::Router::zero`)
     let router = match (find("router"), norm) {
         (Some(Source::Rows(v)), None) if m.router.routers > 1 => f32s(v)?,
+        // (a router stored turned, [hidden, experts] (Ergo's): fp32, an expert's weights a row, as the router of experts normed by their own weights reads them)
+        (Some(Source::Transposed(n)), None) if m.out_norm.is_some() => {
+            let v: Vec<f32> = bias_f32(&dtype(n)?, &read(n)?)?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let w = super::turned(&v, m.experts).ok_or_else(|| Error(format!("{n}: stored transposed, and its values are not {} a row", m.experts)))?;
+            upload_bytes(crate::weights::as_bytes(&w))?
+        }
         (_, Some(_)) => f32s(&[one("router")?])?,
+        (_, None) if m.out_norm.is_some() => f32s(&[one("router")?])?,
         (_, None) if m.router.routers > 1 || m.zero_experts > 0 => f32s(&[one("router")?])?,
         (_, None) => {
             let n = one("router")?;
@@ -945,6 +977,8 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     let mut shared8 = None;
     let shared = match m.shared {
         None => None,
+        // (beside experts normed by their own weights: the lowering's own operations, normed by its weight, then added)
+        Some(_) if m.out_norm.is_some() => None,
         Some(_) => {
             let first = if gated { shared_first(roles)? } else { vec![one("shared_up")?] };
             // (its width: its first matrices' rows, a gate's and an up's where gated, as a glyd-v7 directory holds them too: one pack)
@@ -1063,7 +1097,11 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         let (ju, jd) = blocks()?;
         (ExpertStack::upload(&ju)?, jd.upload()?)
     };
-    with8(MoeLayer::new(c, MoeWeights { router, bias, escale, up, down }, shared)?, shared8)
+    let layer = with8(MoeLayer::new(c, MoeWeights { router, bias, escale, up, down }, shared)?, shared8)?;
+    if m.out_norm.is_some() {
+        return layer.with_out_norm();
+    }
+    Ok(layer)
 }
 
 /// The matrices of the block of experts `m` (its roles `roles`) at the block level `level` as `held` and `block` pack them on the host from `ck` with every
@@ -1228,10 +1266,11 @@ impl Reader {
         if !lossless && !matches!(level, Layout::Int6 | Layout::Int5 | Layout::Int4) {
             return err(format!("the experts are held at the penguin, kestrel, linnet and wren levels: {} is asked", level.name()));
         }
-        if m.shared.is_none() || m.latent.is_some() || m.router.hash || m.sink > 0 || m.zero_experts > 0 || m.input_of.is_some() || m.conv.is_some() {
+        let own_parts = m.latent.is_some() || m.router.hash || m.sink > 0 || m.zero_experts > 0 || m.input_of.is_some() || m.conv.is_some();
+        if m.shared.is_none() || own_parts || m.out_norm.is_some() {
             return err(format!(
                 "experts of {m:?}: a bank's reader adds its own shared expert to the bank's routed sum, with no latent, hash routing, experts every token or no token \
-                 takes, input of another block or convolution of its own"
+                 takes, input of another block, convolution or norm of each expert's output of its own"
             ));
         }
         let v7 = crate::weights::v7_manifest(&ck.dir)?;
@@ -2146,6 +2185,7 @@ mod tests {
             zero_experts: 0,
             input_of: None,
             sink: 0,
+            out_norm: None,
             conv: None,
         }
     }
@@ -2207,6 +2247,49 @@ mod tests {
             blocks += 1;
         }
         assert_eq!(blocks, 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ergo's random model: each layer's experts stacked with every matrix stored [in, out] (`describe::Source::Transposed` of the stack) are read turned
+    /// (`Stacked::Turned`), each expert's matrix the description's [out, in], the words the CPU reference loads (and `logits::experts_apart` compares an
+    /// engine's stacks with), by its rows alone; the lossless level's pack of the stack is the one of those words. Its router (stored [hidden, experts]) and
+    /// its shared expert, which the lowering runs, are read turned too.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn turned_stacks_are_read_as_the_reference_reads_them() {
+        use super::Stacked;
+        use crate::weights::{pack_words, Layout};
+        use glyd_gpu::safetensors::Checkpoint;
+        let dir = std::env::temp_dir().join(format!("glyd-experts-turned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::logits::ergo_random(&dir).unwrap();
+        let (d, _) = crate::runtime::describe::describe_dir(&dir).unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        let m = crate::runtime::reference::model::RefModel::load(&d, &crate::runtime::reference::model::described_source(&ck, &d)).unwrap();
+        let bf = |v: &[f32]| -> Vec<u16> { v.iter().map(|x| (x.to_bits() >> 16) as u16).collect() };
+        let mut blocks = 0;
+        for (ix, k, roles) in super::of_layers(&d, (0, 4), 2) {
+            let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+            let p = &m.layers.iter().filter(|l| matches!(l.block.body, kinds::Body::Ffn(kinds::Ffn::Moe(_)))).nth(ix.moe).unwrap().p;
+            for (role, dims) in [("experts_up", (128, 256)), ("experts_down", (256, 128))] {
+                let s = Stacked::of(find(role), k.experts, role).unwrap();
+                assert!(matches!(s, Stacked::Turned(_)), "{ix:?} {role}");
+                assert_eq!(s.dims(&ck, None, k.experts).unwrap(), dims, "{ix:?} {role}");
+                let whole: Vec<u16> = (0..k.experts).flat_map(|e| s.expert(&ck, e, dims.0, dims.1).unwrap()).collect();
+                assert_eq!(whole, bf(p.vec(role).unwrap()), "{ix:?} {role}: the reference's words");
+                assert_eq!(s.rows_of_each(&ck, k.experts, dims, 0, dims.0).unwrap(), whole, "{ix:?} {role}");
+                let (a, b) =
+                    (s.lossless(&ck, k.experts, Layout::Tiered).unwrap(), pack_words(&whole, k.experts * dims.0, dims.1, Layout::Tiered, "the stack").unwrap());
+                assert!(a.data == b.data && a.b1 == b.b1 && a.b2 == b.b2 && (a.rows, a.cols) == (b.rows, b.cols), "{ix:?} {role}");
+            }
+            // (the router, turned: an expert's weights a row, the reference's)
+            let Some(super::Source::Transposed(n)) = find("router") else { panic!("{ix:?}: a router stored turned") };
+            let v: Vec<f32> =
+                super::bias_f32(&ck.get(n).unwrap().1.dtype, &ck.read(n).unwrap()).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            assert_eq!(super::super::turned(&v, k.experts).unwrap(), p.vec("router").unwrap(), "{ix:?}");
+            blocks += 1;
+        }
+        assert_eq!(blocks, 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

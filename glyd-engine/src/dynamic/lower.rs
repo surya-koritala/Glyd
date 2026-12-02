@@ -367,8 +367,17 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     // (a block's output times a scale before it is added, Granite's: the gated residual x = 1 x + scale y, its two factors made once, fp32 a column)
     // (both terms times a constant a block, Beam's depth-scaled residual: the gated residual of each block's own two factors, `Residual::Mixed`)
     let mixed = matches!(m.blocks[0].residual, Residual::Mixed { .. });
+    // (a gate a channel with no floor, Ergo's: the residual times one factor of each block's parameter plus its normed output times the other,
+    // `Op::GatedResidual` of the two made at load (`SmallForm::ResGate`); its norms' weights, fp32 as released, held as bf16 (`SmallForm::Rounded`), and its
+    // blocks of experts' outputs each normed by its own weight (`MoeOp::out_norm`) beside a shared expert of the lowering's own operations)
+    let gated = matches!(m.blocks[0].residual, Residual::Gated(crate::runtime::kinds::GateP { unfloored: true, .. }));
+    // (the small tensors such a model reads fp32 whatever it stores: its experts' output norms' weights)
+    let mut small_f32: Vec<usize> = Vec::new();
+    // (Xc's width: a short convolution's output, or such a model's shared expert's output before its norm)
+    let mut xc_w = 0;
     let scaled = match m.blocks[0].residual {
         Residual::Add | Residual::Parallel | Residual::Mixed { .. } => None,
+        Residual::Gated(crate::runtime::kinds::GateP { unfloored: true, .. }) => None,
         Residual::AddScaled(s) => Some(s),
         ref r => return err(format!("{what}: a residual of {r:?}, where the executor's dense layer adds its output, or its output times a scale")),
     };
@@ -494,7 +503,13 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                     plain(n, &format!("layer {l}'s norm after a block"), post_eps)?;
                 }
                 // (every block the first one's rule: the same residual, or with `Residual::Mixed` its own two factors)
-                let same = if mixed { matches!(b.residual, Residual::Mixed { .. }) } else { b.residual == m.blocks[0].residual };
+                let same = if mixed {
+                    matches!(b.residual, Residual::Mixed { .. })
+                } else if gated {
+                    matches!(b.residual, Residual::Gated(crate::runtime::kinds::GateP { unfloored: true, .. }))
+                } else {
+                    b.residual == m.blocks[0].residual
+                };
                 if b.norm_out.is_some() != sandwich || !same || (sandwich && scaled.is_some()) {
                     return err(format!(
                         "{what}: layer {l}'s block has a residual of {:?} or a norm after it, where every block of a model has the first one's (a plain add, a scaled add, or a norm after each block with a plain add)",
@@ -821,10 +836,76 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         (qr_w, iq_w) = (qr_w.max((index_w.0 + 1) * index_w.1), iq_w.max(index_w.0 * index_w.1));
         // (the MLP's two matrices, after the mixer's: its two, and a sparse attention's index product)
         let mlp_w = mats.len();
+        // (a block of experts whose outputs are each normed by its own weight, Ergo's: its shared expert the lowering's own operations, on H into Xc (its two
+        // matrices stored turned, read turned: `weights::turned_member`), normed by its weight into D, then added to the experts' sum, `Op::Blend` of ones)
+        let out_normed = match &fb.body {
+            Body::Ffn(Ffn::Moe(moe)) if moe.out_norm.is_some() => Some(moe),
+            _ => None,
+        };
+        let mut ergo_moe = None;
+        if let Some(moe) = out_normed {
+            let n = moe.out_norm.unwrap_or(crate::runtime::kinds::Norm::rms(eps));
+            let relu2 = |x: &crate::runtime::kinds::Mlp| x.act == Act::Relu2 && !x.gated && !x.bias && x.clamp.is_none();
+            if !gated
+                || n.kind != NormKind::Rms
+                || n.weight != NormWeight::Plain
+                || !relu2(&moe.expert)
+                || !moe.shared.as_ref().is_some_and(relu2)
+                || moe.shared_gate
+                || moe.latent.is_some()
+                || m.hidden > crate::moe::OUT_NORM_WIDTH
+            {
+                return err(format!(
+                    "{what}: layer {l}'s experts' outputs normed by {n:?} beside experts of {:?}, a shared expert of {:?} (gated {}), on a width of {}: the \
+                     executor norms relu(x)^2 experts' outputs and their shared expert's, an RMS norm times its weight, on widths of {} at most, in a model of \
+                     Ergo's residual gates",
+                    moe.expert,
+                    moe.shared,
+                    moe.shared_gate,
+                    m.hidden,
+                    crate::moe::OUT_NORM_WIDTH
+                ));
+            }
+            let turned = |r: &str| -> Result<(String, Vec<usize>)> {
+                match role(fr, r) {
+                    Some(Source::Transposed(t)) => Ok((t.clone(), shape(t).ok_or_else(|| Error(format!("the checkpoint has no tensor {t}")))?)),
+                    other => err(format!("{what}: layer {l}'s {r} is {other:?}, where one matrix stored turned is")),
+                }
+            };
+            let ((up, us), (down, ds)) = (turned("shared_up")?, turned("shared_down")?);
+            let (si, hid) = match (&us[..], &ds[..]) {
+                ([h, a], [b, h2]) if a == b && h == h2 && *h == m.hidden => (*a, *h),
+                _ => {
+                    return err(format!(
+                        "{what}: layer {l}'s shared expert stored as {us:?} and {ds:?}, where [{}, inter] and [inter, {}] are",
+                        m.hidden, m.hidden
+                    ))
+                }
+            };
+            let sh_w = mats.len();
+            mats.push(Item { members: vec![crate::weights::turned_member(&up)], rows: si, cols: hid });
+            mats.push(Item { members: vec![crate::weights::turned_member(&down)], rows: hid, cols: si });
+            gu_w = gu_w.max(si);
+            let shared_norm = name(&mut small, one(fr, "shared_out_norm")?);
+            let norm_w = name(&mut small, one(fr, "expert_out_norm")?);
+            small_f32.push(norm_w);
+            let ones = name(&mut small, String::new());
+            forms.push((ones, SmallForm::Const(1.0, 2 * m.hidden)));
+            ergo_moe = Some((sh_w, si, shared_norm, norm_w, n.eps, ones));
+            xc_w = m.hidden;
+        }
+        // (experts stored quantized in one stack a layer: no loader reads them, refused by name (the MXFP8 release's))
+        if experts
+            && fr.iter().any(|(r, src)| {
+                r.starts_with("experts_") && matches!(src, Source::Tensor(n) if d.scales.contains_key(n) && shape(n).is_some_and(|x| x.len() == 3))
+            })
+        {
+            return err(super::split::STACKED_QUANTIZED_NOT_RUN);
+        }
         let inter = if experts {
             // (experts stored as packed 4-bit codes with a byte's scale a run, MiMo's as released: read by the scales the description names,
-            // `experts::Held::stored`, each matrix the bf16 it stands for)
-            0
+            // `experts::Held::stored`, each matrix the bf16 it stands for; Ergo's shared expert's width, its activation's own columns in M)
+            ergo_moe.map_or(0, |e| e.1)
         } else {
             // (the first product: the gate's rows then the up's, or the up's alone where there is no gate; one matrix of both, its rows as they are or
             // stored interleaved, Inkling's: `weights::halves_member`)
@@ -878,7 +959,18 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         let mut feed = |y: Slot| -> Vec<Op> {
             let mut ops = if experts {
                 n_moe += 1;
-                vec![Op::Moe(MoeOp { y, ..MoeOp::of(n_moe - 1) })]
+                match ergo_moe {
+                    None => vec![Op::Moe(MoeOp { y, ..MoeOp::of(n_moe - 1) })],
+                    Some((sh_w, si, shared_norm, norm_w, ne, ones)) => vec![
+                        Op::Linear { w: sh_w, x: Slot::H, y: Slot::Gu, name: "shared expert: up product" },
+                        Op::GatedAct { inter: si, act: crate::moe::Act::Relu2 },
+                        // (its output in Xc, normed into D: a norm in place would be the residual's operation, `entry::residual_op`)
+                        Op::Linear { w: sh_w + 1, x: Slot::M, y: Slot::Xc, name: "shared expert: down product" },
+                        Op::RmsNorm { x: Slot::Xc, w: shared_norm, y: Slot::D, weight: NormW::Plain, eps: ne },
+                        Op::Moe(MoeOp { y, out_norm: Some((norm_w, ne)), ..MoeOp::of(n_moe - 1) }),
+                        Op::Blend { x: y, y: Slot::D, factors: ones, width: m.hidden },
+                    ],
+                }
             } else if let Some(numbers) = xielu {
                 vec![
                     Op::Linear { w: mlp_w, x: Slot::H, y: Slot::Gu, name: "MLP: up product" },
@@ -938,21 +1030,37 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             continue;
         }
         let Some(post) = post else { unreachable!("a layer of one block after another names its feed-forward's norm") };
-        if mixed {
+        if mixed || gated {
             // (each block: its norm of the residual into H, its body into O, O normed in place where the block has a norm after it, then the residual
-            // times the block's one factor plus O times its other, `Op::GatedResidual` of two constants a column; the final norm after the last, into H)
-            let mut factors = |r: &Residual| -> Result<(usize, usize)> {
-                let Residual::Mixed { keep, add } = *r else { return err(format!("{what}: layer {l}'s residual is {r:?} beside blocks of two factors")) };
-                let (alpha, beta) = (name(&mut small, String::new()), name(&mut small, String::new()));
-                forms.extend([(alpha, SmallForm::Const(keep, m.hidden)), (beta, SmallForm::Const(add, m.hidden))]);
-                Ok((alpha, beta))
+            // times the block's one factor plus O times its other, `Op::GatedResidual` of two constants a column, or of a gate's two factors a channel of
+            // the block's parameter (Ergo's); the final norm after the last, into H)
+            let mut factors = |r: &Residual, roles: &[(String, Source)]| -> Result<(usize, usize)> {
+                match *r {
+                    Residual::Mixed { keep, add } => {
+                        let (alpha, beta) = (name(&mut small, String::new()), name(&mut small, String::new()));
+                        forms.extend([(alpha, SmallForm::Const(keep, m.hidden)), (beta, SmallForm::Const(add, m.hidden))]);
+                        Ok((alpha, beta))
+                    }
+                    Residual::Gated(crate::runtime::kinds::GateP { temperature, unfloored: true }) => {
+                        let g = one(roles, "res_gate")?;
+                        let (alpha, beta) = (name(&mut small, g.clone()), name(&mut small, g));
+                        forms.extend([(alpha, SmallForm::ResGate { beta: false, temperature }), (beta, SmallForm::ResGate { beta: true, temperature })]);
+                        Ok((alpha, beta))
+                    }
+                    ref r => err(format!("{what}: layer {l}'s residual is {r:?} beside blocks of two factors")),
+                }
             };
-            let ((ka, aa), (kf, af)) = (factors(&ab.residual)?, factors(&fb.residual)?);
+            let ((ka, aa), (kf, af)) = (factors(&ab.residual, ar)?, factors(&fb.residual, fr)?);
             let outs = match sandwich {
                 true => Some((name(&mut small, one(ar, "norm_out")?), name(&mut small, one(fr, "norm_out")?))),
                 false => None,
             };
             match l {
+                // (Ergo's: nothing first, and the first layer's own first run its norm of the residual, as every layer's: kindcheck runs a layer alone)
+                0 if gated && m.embed.scale == 1.0 && embed_ones.is_none() => {
+                    first = Some(Op::Nop);
+                    layer.push(Op::RmsNorm { x: Slot::X, w: norm_in, y: Slot::H, weight: nw, eps });
+                }
                 0 => first = Some(begin(norm_in, &mut layer)),
                 _ => layer.push(Op::RmsNorm { x: Slot::X, w: norm_in, y: Slot::H, weight: nw, eps }),
             }
@@ -1118,6 +1226,11 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         ops.extend(run);
         ops.extend(after);
     }
+    // (Ergo's norms' weights, fp32 as released: each small tensor of the model that has no form of its own and is not read fp32, as bf16)
+    if gated {
+        let bare: Vec<usize> = (0..small.len()).filter(|i| !small[*i].is_empty() && !forms.iter().any(|f| f.0 == *i) && !small_f32.contains(i)).collect();
+        forms.extend(bare.into_iter().map(|i| (i, SmallForm::Rounded)));
+    }
     let embed = mats.len();
     mats.push(item(vec![d.embed.clone()], &shape)?);
     let lm = match (&d.head, m.head.tied) {
@@ -1140,7 +1253,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         (Slot::M, inter_w),
         (Slot::D, m.hidden),
         // (a short convolution's output, which its second product reads)
-        (Slot::Xc, if states.is_empty() { 0 } else { m.hidden }),
+        (Slot::Xc, if states.is_empty() { xc_w } else { m.hidden }),
         // (a sparse attention's index product, and its normed and turned queries)
         (Slot::Qr, qr_w),
         (Slot::Iq, iq_w),
@@ -1169,7 +1282,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         states,
         // (the sandwich residual's last add leaves the final norm's output in H, which the head reads)
         // (and LayerNorms' last one in H too, after the last layer's adds)
-        final_norm: ((!sandwich || own_post) && scaled.is_none() && !mixed && !layer_norm).then_some((final_norm, Slot::D, plus1)),
+        final_norm: ((!sandwich || own_post) && scaled.is_none() && !mixed && !gated && !layer_norm).then_some((final_norm, Slot::D, plus1)),
         decoded: true,
         skinny: false,
         embed,
@@ -2185,7 +2298,7 @@ pub fn muse(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> 
         mats.push(it(vec![one(fr, "latent_down")?], lat, m.hidden));
         mats.push(it(vec![one(fr, "latent_up")?], m.hidden, lat));
         let temp = |b: &crate::runtime::kinds::Block| match b.residual {
-            crate::runtime::kinds::Residual::Gated(g) => Ok(g.temperature),
+            crate::runtime::kinds::Residual::Gated(g) if !g.unfloored => Ok(g.temperature),
             ref r => err(format!("Muse Spark: layer {l}'s residual is {r:?}, where a gated one is")),
         };
         let (ta, tf) = (temp(&m.blocks[2 * l])?, temp(&m.blocks[2 * l + 1])?);
@@ -6084,6 +6197,106 @@ mod tests {
             );
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// Ergo's small model (the logits checks' random one, `ergo_tiny_manifest.json`, the release's names and types): the description reads every tensor of
+    /// its manifest at the manifest's shape, and the dense lowering names every one of them, a matrix's member (the shared expert's two read turned), a small
+    /// tensor or its blocks of experts'. Each layer: its attention's norm, q, k and v as the one stored matrix, a ring windowed at 8 on the sliding layers
+    /// (0 and 2) with the rotary in interleaved pairs and none on the others; each block's output normed, then the gate a channel of its parameter
+    /// (`SmallForm::ResGate`, alpha and beta of the one tensor); the first layer's MLP up, relu(x)^2, down; the others' shared expert (up, relu(x)^2, down,
+    /// its norm) into D, the experts normed by their own weights (`MoeOp::out_norm`, fp32) into O, then O plus D (`Op::Blend` of ones). Every norm's
+    /// weight, fp32 as released, is held as bf16 (`SmallForm::Rounded`); the final norm the last layer's last operation. The release lowers whole by
+    /// its header; its MXFP8 release is refused by its stacks' stored form, a part no loader reads. It is a family of described layers.
+    #[test]
+    fn the_random_ergo_lowers_with_its_gates_and_normed_experts() {
+        use super::super::SmallForm::{Const, ResGate, Rounded};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/ergo_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let blocks: Vec<_> = super::super::experts::of_layers(&kinds, (0, 4), 2).collect();
+        assert_eq!(blocks.len(), 3);
+        let experts: std::collections::BTreeSet<String> = blocks.iter().flat_map(|(_, _, roles)| roles.iter().flat_map(|(_, s)| s.names())).collect();
+        let member = |n: &String| crate::weights::member_turned(n).unwrap_or(n).to_string();
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter().map(member)).chain(d.small.iter().cloned()).filter(|n| !n.is_empty()).chain(experts).collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.lm == d.embed + 1, d.final_norm.is_none(), d.softcap), (4, true, true, 0.0));
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), [(64, 2, 8), (64, 2, 0), (64, 2, 8), (64, 2, 0)]);
+        let form = |i: usize| d.forms.iter().find(|f| f.0 == i).map(|f| f.1);
+        let f32s = super::super::read_f32(&d);
+        for (l, ops) in d.layers.iter().enumerate() {
+            let a = ops.iter().find_map(|o| if let Op::Attn(a) = o { Some(a) } else { None }).unwrap();
+            assert_eq!((a.rope.map(|r| r.inter), a.stride), (if l % 2 == 0 { Some(true) } else { None }, (4 + 2 * 2) * 64), "layer {l}");
+            let gates: Vec<(usize, usize)> =
+                ops.iter().filter_map(|o| if let Op::GatedResidual { alpha, beta } = o { Some((*alpha, *beta)) } else { None }).collect();
+            assert_eq!(gates.len(), 2, "layer {l}");
+            for (b, &(alpha, beta)) in gates.iter().enumerate() {
+                let p = if b == 0 { "post_attention_residual" } else { "post_ffn_residual" };
+                assert_eq!(
+                    (d.small[alpha].as_str(), d.small[beta].as_str()),
+                    (format!("layers.{l}.{p}.scale").as_str(), format!("layers.{l}.{p}.scale").as_str())
+                );
+                assert!(matches!((form(alpha), form(beta)), (Some(ResGate { beta: false, temperature: 1.0 }), Some(ResGate { beta: true, temperature: 1.0 }))));
+            }
+            assert_eq!(ops.iter().filter(|o| matches!(o, Op::RmsNorm { x: Slot::O, y: Slot::O, .. })).count(), 2, "layer {l}");
+            let bodies = super::super::entry::runs(ops).iter().filter(|(k, _)| *k == super::super::entry::Run::Body).count();
+            assert_eq!(bodies, 2, "layer {l}: an attention's body and a feed-forward's");
+            let moe = ops.iter().position(|o| matches!(o, Op::Moe(_)));
+            assert_eq!(moe.is_some(), l > 0, "layer {l}");
+            if let Some(i) = moe {
+                let Op::Moe(m) = ops[i] else { unreachable!() };
+                let (w, eps) = m.out_norm.unwrap();
+                assert_eq!(
+                    (d.small[w].as_str(), eps, m.y, f32s.contains(&w)),
+                    (format!("layers.{l}.feed_forward.expert_output_norm.scale").as_str(), 1e-12, Slot::O, true)
+                );
+                assert!(
+                    matches!(ops[i - 1], Op::RmsNorm { x: Slot::Xc, y: Slot::D, .. }) && matches!(ops[i - 4], Op::Linear { x: Slot::H, y: Slot::Gu, .. }),
+                    "layer {l}"
+                );
+                // (the shared expert's operations and the sum are the body's, between the residual's: one body a block)
+                assert!(ops[i - 4..i + 2].iter().all(|o| !super::super::entry::residual_op(o)), "layer {l}");
+                assert!(matches!(ops[i - 3], Op::GatedAct { inter: 256, act: crate::moe::Act::Relu2 }), "layer {l}");
+                let Op::Blend { x: Slot::O, y: Slot::D, factors, width: 256 } = ops[i + 1] else { panic!("layer {l}: {:?}", ops[i + 1]) };
+                assert_eq!(form(factors), Some(Const(1.0, 512)));
+                let Op::Linear { w: up, .. } = ops[i - 4] else { unreachable!() };
+                assert_eq!(d.mats[up].members, [crate::weights::turned_member(&format!("layers.{l}.feed_forward.shared_up_proj"))]);
+                assert_eq!((d.mats[up].rows, d.mats[up].cols, d.mats[up + 1].rows, d.mats[up + 1].cols), (256, 256, 256, 256));
+            } else {
+                assert!(ops.iter().any(|o| matches!(o, Op::GatedAct { inter: 512, act: crate::moe::Act::Relu2 })), "layer 0's MLP");
+            }
+        }
+        // (every norm's weight held as bf16: the blocks', the queries' and keys', the shared experts', the final one; none of them fp32)
+        for (i, n) in d.small.iter().enumerate().filter(|(_, n)| n.ends_with("norm.weight") || n.ends_with("shared_expert_output_norm.scale")) {
+            assert_eq!(form(i), Some(Rounded), "{n}");
+        }
+        assert!(matches!(d.layers[3].last(), Some(Op::RmsNorm { x: Slot::X, y: Slot::H, .. })));
+        // (nothing first: every layer's first run, the first's too, its norm of the residual into H)
+        assert!(matches!(d.first, Op::Nop));
+        for ops in &d.layers {
+            assert!(matches!(ops[0], Op::RmsNorm { x: Slot::X, y: Slot::H, .. }) && super::super::entry::runs(ops)[0].0 == super::super::entry::Run::Residual);
+        }
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+        // (the releases: the bf16 one lowers whole; the MXFP8 one is refused by its stacks' stored form)
+        let release = |f: &str| {
+            let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/headers").join(f)).unwrap()).unwrap();
+            crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap()
+        };
+        let low = dense(&release("Ergo-bf16.json"), vec![1], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((low.layers.len(), low.rings.iter().filter(|r| r.window == 512).count()), (64, 48));
+        let e = dense(&release("Ergo-mxfp8.json"), vec![1], 4096).map(|_| ()).unwrap_err();
+        assert_eq!(e.msg, super::super::split::STACKED_QUANTIZED_NOT_RUN);
+        // (and the planner's lowering of it, whose words are its refusal: `split::lowered_described`)
+        let e = super::super::split::lowered_described(&release("Ergo-mxfp8.json"), 64, 4096).map(|_| ()).unwrap_err();
+        assert_eq!(e.msg, super::super::split::STACKED_QUANTIZED_NOT_RUN);
     }
 
     /// A residual of two factors a block (`Residual::Mixed`, Beam's) on the dense lowering, in a model whose parts are each between two norms (Kolibri-1's

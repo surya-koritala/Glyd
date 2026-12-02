@@ -246,6 +246,9 @@ fn label(b: &Block) -> (Class, String) {
             if let Some(c) = e.conv {
                 s += &format!(", its output convolved ({} taps)", c.taps);
             }
+            if e.out_norm.is_some() {
+                s += ", each output normed by its own weight";
+            }
             s += &format!(", {:?} experts", e.expert.act);
             (Class::Moe, s)
         }
@@ -272,6 +275,7 @@ fn residual_label(b: Option<&Block>) -> String {
         Residual::AddScaled(s) => format!("add times {s}"),
         Residual::Mixed { keep, add } => format!("{keep} times the residual plus {add} times the output"),
         Residual::AddThenScale => "add, then the layer's scalar".into(),
+        Residual::Gated(g) if g.unfloored => "gated a channel, no floor".into(),
         Residual::Gated(_) => "gated".into(),
         Residual::Streams(s) if s.apart.is_some() => format!("{} streams that do not mix", s.streams),
         Residual::Streams(s) => format!("mHC over {} streams", s.streams),
@@ -1235,7 +1239,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// The cases kindcheck runs (all of them where none is named): the logits checks' cases (src/logits.rs `cases`) but those
 /// `addfamily::NOT_KINDCHECKED` names, which `addfamily::half_added` holds this list to.
-pub const CASES: [&str; 57] = [
+pub const CASES: [&str; 58] = [
     "gemma4",
     "gemma4-kv",
     "qwen35",
@@ -1271,6 +1275,7 @@ pub const CASES: [&str; 57] = [
     "cosmos",
     "alpamayo-edge",
     "alpamayo-super",
+    "ergo",
     "nemotron-h",
     "muse",
     "kimi",

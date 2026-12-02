@@ -255,6 +255,32 @@ pub(crate) fn member_halves(m: &str) -> Option<&str> {
     m.strip_suffix("[~]")
 }
 
+/// An item's member that is the matrix `name` the checkpoint stores transposed (`describe::Source::Transposed`, Ergo's shared expert: [in, out] where the
+/// product reads [out, in]): `name[T]`, the tensor [cols, rows] turned to [rows, cols] (bf16, or fp32 rounded to bf16 once), which no tensor is named.
+pub(crate) fn turned_member(name: &str) -> String {
+    format!("{name}[T]")
+}
+
+/// `turned_member`'s tensor, of a member so named.
+pub(crate) fn member_turned(m: &str) -> Option<&str> {
+    m.strip_suffix("[T]")
+}
+
+/// A matrix [rows, cols] of `w` (`rows` x `cols` words by rows) turned: [cols, rows].
+pub(crate) fn turn_words(w: &[u16], rows: usize, cols: usize) -> Vec<u16> {
+    (0..cols).flat_map(|j| (0..rows).map(move |i| w[i * cols + j])).collect()
+}
+
+/// A bf16 or fp32 tensor's bytes as bf16 words: bf16 as stored, fp32 each value rounded to the nearest bf16 once (an fp32 matrix the executor holds as
+/// bf16: Ergo's embedding, whose rows the executor's bf16 residual would round alike).
+pub(crate) fn bf16_words_of(dtype: &str, b: &[u8]) -> Option<Vec<u16>> {
+    match dtype {
+        "BF16" => Some(b.as_chunks::<2>().0.iter().map(|x| u16::from_le_bytes(*x)).collect()),
+        "F32" => Some(b.as_chunks::<4>().0.iter().map(|x| bf16_bits(f32::from_le_bytes(*x))).collect()),
+        _ => None,
+    }
+}
+
 /// A matrix's rows put back from two halves interleaved (`halves_member`): rows 0, 2, 4, .. then 1, 3, 5, .., each `cols` wide.
 pub(crate) fn deinterleave_rows(w: &[u16], cols: usize) -> Vec<u16> {
     let rows = w.len() / cols.max(1);
@@ -338,6 +364,19 @@ pub(crate) fn item_words_as(ck: &Checkpoint, it: &Item, stored: &crate::formats:
             at += rows * it.cols;
             continue;
         }
+        // (a matrix stored transposed, bf16 or fp32: `turned_member`, turned as it is read)
+        if let Some(name) = member_turned(m) {
+            let (_, t) = ck.get(name).ok_or_else(|| Error(format!("{}: no tensor {name}", ck.dir.display())))?;
+            let rows = t.shape.get(1).copied().unwrap_or(0) as usize;
+            let stored =
+                (t.shape.len() == 2 && t.shape[0] as usize == it.cols).then(|| ck.read(name)).transpose().map_err(|e| Error(format!("{name}: {e}")))?;
+            let Some(v) = stored.and_then(|b| bf16_words_of(&t.dtype, &b)).filter(|v| v.len() == rows * it.cols && at + v.len() <= w.len()) else {
+                return err(format!("{m}: {} {:?}, where a bf16 or fp32 matrix of {} rows stored transposed is wanted", t.dtype, t.shape, it.cols));
+            };
+            w[at..at + rows * it.cols].copy_from_slice(&turn_words(&v, it.cols, rows));
+            at += rows * it.cols;
+            continue;
+        }
         // (some rows of a bf16 matrix: `rows_member`)
         if let Some((name, r0, r1)) = member_rows(m) {
             let (_, t) = ck.get(name).ok_or_else(|| Error(format!("{}: no tensor {name}", ck.dir.display())))?;
@@ -375,6 +414,15 @@ pub(crate) fn item_words_as(ck: &Checkpoint, it: &Item, stored: &crate::formats:
             continue;
         }
         let (_, t) = ck.get(m).ok_or_else(|| Error(format!("{}: no tensor {m}", ck.dir.display())))?;
+        // (an fp32 matrix: each value rounded to bf16 once, `bf16_words_of`)
+        if t.dtype == "F32" && t.shape.len() == 2 && t.shape[1] as usize == it.cols {
+            let n = t.shape[0] as usize * it.cols;
+            let v = bf16_words_of("F32", &io(ck.read(m))?).filter(|v| v.len() == n && at + n <= w.len());
+            let Some(v) = v else { return err(format!("{m}: {:?}, where {} x {} holds {at} before it", t.shape, it.rows, it.cols)) };
+            w[at..at + n].copy_from_slice(&v);
+            at += n;
+            continue;
+        }
         // (a bf16 matrix as it is; an FP8 one with its block scales as the bf16 it dequantises to)
         if !matches!(t.dtype.as_str(), "BF16" | "F8_E4M3") || t.shape.len() != 2 || t.shape[1] as usize != it.cols {
             return err(format!("{m}: {} {:?}, where a bf16 matrix of {} columns is wanted", t.dtype, t.shape, it.cols));
@@ -1154,6 +1202,45 @@ mod tests {
         // (packed as one matrix of its own rows: the lossless pack decodes to the padded words)
         let p = pack_item_map(&ck, &item(&["a.weight", "b.weight", ZERO_ROWS], 64), Layout::Tiered, &|_| {}).unwrap();
         assert_eq!((p.rows, p.cols), (64, cols));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A member stored transposed (`turned_member`, Ergo's shared expert: [in, out]) is read turned, bf16 as it is and fp32 rounded to bf16 once; an fp32
+    /// matrix of its own (Ergo's embedding) is each value's nearest bf16. A turned member whose stored rows are not the item's columns is refused.
+    #[test]
+    fn a_turned_member_and_an_fp32_matrix_read_as_bf16() {
+        let dir = std::env::temp_dir().join(format!("glyd-engine-turned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (r, c) = (24usize, 40usize);
+        // (the stored matrix [c, r]: the item's [r, c] turned)
+        let stored: Vec<u16> = (0..c * r).map(|i| 0x3c00 + ((i as u16).wrapping_mul(11)) % 0x300).collect();
+        let f: Vec<f32> = (0..r * c).map(|i| (i as f32 * 0.37).sin() * 1.000_123).collect();
+        let fs: Vec<f32> = (0..c * r).map(|i| (i as f32 * 0.21).cos() * 0.999_877).collect();
+        let (b1, b2, b3): (Vec<u8>, Vec<u8>, Vec<u8>) = (
+            stored.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            f.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            fs.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        );
+        let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = vec![
+            ("s.weight", "BF16", vec![c as u64, r as u64], &b1[..]),
+            ("f.weight", "F32", vec![r as u64, c as u64], &b2[..]),
+            ("t.weight", "F32", vec![c as u64, r as u64], &b3[..]),
+        ];
+        crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &refs).unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        let item = |m: String, rows: usize, cols: usize| Item { members: vec![m], rows, cols };
+        let w = item_words(&ck, &item(turned_member("s.weight"), r, c)).unwrap();
+        for i in 0..r {
+            for j in 0..c {
+                assert_eq!(w[i * c + j], stored[j * r + i], "row {i}, column {j}");
+            }
+        }
+        assert_eq!(item_words(&ck, &item("f.weight".into(), r, c)).unwrap(), f.iter().map(|&x| bf16_bits(x)).collect::<Vec<_>>());
+        let t = item_words(&ck, &item(turned_member("t.weight"), r, c)).unwrap();
+        assert!((0..r * c).all(|k| t[k] == bf16_bits(fs[(k % c) * r + k / c])));
+        assert!(item_words(&ck, &item(turned_member("s.weight"), c, r)).unwrap_err().msg.contains("stored transposed"));
+        assert_eq!((member_turned(&turned_member("a.b")), member_turned("a.b")), (Some("a.b"), None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

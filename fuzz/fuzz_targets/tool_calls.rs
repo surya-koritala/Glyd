@@ -14,7 +14,7 @@ fuzz_target!(|data: &[u8]| {
             vec![json::parse(r#"{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}}}"#)
                 .unwrap()]
         });
-    for row in [Row::hermes(), Row::xml(), Row::dsml(), Row::glm(), Row::atem()] {
+    for row in [Row::hermes(), Row::xml(), Row::dsml(), Row::glm(), Row::atem(), Row::ergo()] {
         let e = tools::extract(text, &row, &tools);
         if !text.contains(row.call.open()) && !matches!(&row.call, tools::Shape::Tagged(t) if text.contains(t.func.as_str())) {
             assert!(!e.called && e.content.as_deref() == Some(text), "{}: a reply with no call is its text", row.name);

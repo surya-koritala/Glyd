@@ -2372,6 +2372,24 @@ pub fn nanbeige_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/nanbeige_tiny_manifest.json"), out, 0x2026_1130_0000_0552, true, "Nanbeige model")
 }
 
+/// Ergo's small model (four layers 256 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; 4 query and 2 key-value heads of 64 cut
+/// from one stored `wqkv`, the queries and keys normed with a weight; layers 0 and 2 windowed to 8 positions with the rotary of 1e6 in interleaved pairs,
+/// layers 1 and 3 over the whole context with no positions; each part between two norms and added by its gate a channel with no floor; the first layer's
+/// MLP of 512 with no gate, relu(x)^2; the others' 8 experts of 128, the same MLP, 2 a token by sigmoid scores and a choice bias, times 2 sqrt(2), each
+/// expert's output normed by its own weight, beside a shared expert of 256 normed so): the family's case, no release's, its tensors at the release's
+/// names and types (its norms, gates, choice biases and embedding fp32; the router, the shared expert and each expert's matrices stored [in, out]).
+pub fn ergo_random(out: &Path) -> Result<()> {
+    ergo_draw(out, ERGO_SEED)
+}
+
+/// The seed of `ergo_random`'s draw.
+pub const ERGO_SEED: u64 = 0x2026_1201_0000_0e60;
+
+/// `ergo_random` drawn from `seed` (not 0).
+pub fn ergo_draw(out: &Path, seed: u64) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/ergo_tiny_manifest.json"), out, seed, true, "Ergo model")
+}
+
 /// Nemotron-Labs Dory's small model (eight blocks of 256: four layers of an attention, then a gated SiLU MLP of 512, every norm a weightless L2 norm and
 /// every residual the normalized one; the attention 2 query heads over 1 of 256, a gate of its own product, the first three layers' windowed to 8
 /// positions at the rotary's base 10,000 and the fourth's over the whole context at 10,000,000; the middle two layers run twice, each pass from the
@@ -3375,6 +3393,24 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name.contains("conv1d") || name.ends_with(".conv.conv.weight") {
             // (a convolution's taps a channel: a linear attention's, Mamba-2's, the gated short convolution's)
             (0..n).map(|_| (gauss(&mut u01) * 0.4) as f32).collect()
+        } else if name.ends_with("_residual.scale") {
+            // (a residual gate's parameter a channel, Ergo's: about 0, where its class begins it, its sigmoid from about a tenth to nine tenths)
+            (0..n).map(|_| gauss(&mut u01) as f32).collect()
+        } else if name.ends_with("output_norm.scale") {
+            // (each expert's output norm's weight, a row an expert, and the shared expert's: about 1, where its class begins them)
+            (0..n).map(|_| (u01() + 0.5) as f32).collect()
+        } else if name.ends_with(".feed_forward.router_bias") {
+            // (Ergo's choice bias beside sigmoid scores: a tenth of their range, as `e_score_correction_bias`)
+            (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()
+        } else if name.ends_with(".feed_forward.gate_kernel")
+            || name.ends_with(".feed_forward.shared_up_proj")
+            || name.ends_with(".feed_forward.shared_down_proj")
+        {
+            // (a matrix stored [in, out], Ergo's: its first dimension the inputs a sum reads)
+            (0..n).map(|_| (gauss(&mut u01) / (shape[0] as f64).sqrt()) as f32).collect()
+        } else if shape.len() == 3 && (name.ends_with(".feed_forward.up_proj") || name.ends_with(".feed_forward.down_proj")) {
+            // (and its experts' stacks, each expert's matrix stored [in, out])
+            (0..n).map(|_| (gauss(&mut u01) / (shape[1] as f64).sqrt()) as f32).collect()
         } else if on_grid && shape.len() == 3 && (name.contains("experts.gate_up_proj") || name.contains("experts.down_proj")) {
             // (experts stacked in one tensor; a shared expert's matrix under `shared_experts.`, Cohere's, is a matrix of its own)
             (0..shape[0]).flat_map(|_| grid(shape[1] as usize, shape[2] as usize, &mut u01, &mut gauss)).collect()
@@ -3488,7 +3524,16 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             name.contains(".hc_pre.") || name.starts_with("model.hc_head.") || name.ends_with(".learnable_sink_param") || name.contains(".compressed_indexer.");
         // (and LongCat-Flash's router, fp32 as its release holds it; Inkling's choice bias and router's scalar too)
         let inkling_f32 = name.ends_with(".mlp.gate.bias") || name.ends_with(".mlp.gate.global_scale") || name.contains(".attn_res.");
-        if e[1] == "F32" && (name.ends_with("e_score_correction_bias") || hunyuan_f32 || name.ends_with(".router.classifier.weight") || inkling_f32) {
+        // (and Ergo's: its embedding, its norms' weights, its gates' parameters, its choice biases and its experts' output norms' weights, by its release's names)
+        let ergo_f32 = name == "tok_embeddings.weight"
+            || name == "norm.weight"
+            || (name.starts_with("layers.")
+                && (name.ends_with("_norm.weight")
+                    || name.ends_with("_residual.scale")
+                    || name.ends_with(".router_bias")
+                    || name.ends_with("output_norm.scale")));
+        if e[1] == "F32" && (name.ends_with("e_score_correction_bias") || hunyuan_f32 || name.ends_with(".router.classifier.weight") || inkling_f32 || ergo_f32)
+        {
             tensors.push((name, "F32", shape, vals.iter().flat_map(|&x| x.to_le_bytes()).collect()));
             continue;
         }
@@ -3973,6 +4018,17 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "ergo",
+            family: "Ergo (sliding and full attention of one stored qkv, each part between two norms added by its gate a channel; relu(x)^2 experts each normed by its own weight, beside a shared expert normed so)",
+            weights: Weights::Random(ergo_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by sigmoid scores and a choice bias: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
             also: None,
         },
         Case {
@@ -7852,6 +7908,7 @@ mod tests {
             zero_experts: 0,
             input_of: None,
             sink: 0,
+            out_norm: None,
             conv: None,
         };
         // (a router of 2 experts on inputs of 2: the logits are the input's two values)

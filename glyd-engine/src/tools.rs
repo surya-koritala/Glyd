@@ -188,6 +188,14 @@ impl Row {
         r
     }
 
+    /// Ergo's `<ctrl3>{"name":NAME,"arguments":{...}}<ctrl4>`, each call a block of its own written with nothing between the marks and the JSON (its control
+    /// tokens: a mark is read by its id where the tokenizer holds it as one, `Marks`); its thinking `<ctrl1>` ... `<ctrl2>` (`reasoning_of`).
+    pub fn ergo() -> Row {
+        let mut r = Row::plain("ergo", Shape::Json { open: s("<ctrl3>"), close: s("<ctrl4>"), name: s("name"), args: s("arguments") });
+        r.sep = String::new();
+        r
+    }
+
     /// Kimi-K3's calls as the model writes them, for their grammar (its reader writes them as hermes ones): `<|open|>tools<|sep|>`, in it `<|open|>call tool="NAME" index="1"<|sep|>`,
     /// in that `<|open|>argument key="KEY" type="TYPE"<|sep|>VALUE<|close|>argument<|sep|>`, a string's value as it is and any other's JSON, its type JSON's word for it
     /// (`{json-type}`). The grammar writes each call's index as 1 (the reader does not read it).
@@ -235,6 +243,7 @@ impl Row {
             (&["<atem:function_calls>"], Row::atem()),
             (&["｜DSML｜"], Row::dsml()),
             (&["<arg_key>"], Row::glm()),
+            (&["<ctrl3>", "<ctrl4>"], Row::ergo()),
             (&["<function="], Row::xml()),
             (&["<tool_call>"], Row::hermes()),
         ]
@@ -442,6 +451,8 @@ fn reasoning_of(chat: &Chat, turn: Option<Turn>) -> Option<(String, String)> {
         Some(Turn::Kimi) => pair(crate::conv::XTML_THINK, "<|close|>think<|sep|>"),
         Some(Turn::Gemma) => pair("<|channel>", "<channel|>"),
         Some(Turn::Muse) => pair("self<|message|>", "<|eom|>"),
+        // (Ergo's control tokens around its thinking, which its template opens after the assistant's label)
+        None if chat.mentions("<ctrl1>") && chat.mentions("<ctrl2>") => pair("<ctrl1>", "<ctrl2>"),
         None if chat.mentions("enable_thinking") || chat.mentions("<think>") || chat.mentions("</think>") => pair("<think>", "</think>"),
         None => None,
     }

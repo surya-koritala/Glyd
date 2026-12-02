@@ -697,6 +697,8 @@ pub struct MoeKern {
     // the normed experts' router of fp32 weights and their normed weighted sum (kernels/muse.cu: transformers', Muse Spark's)
     router_f32: crate::kt::muse_router,
     norm_sum: crate::kt::muse_moe_sum,
+    // each expert's output normed by its own weight, then weighed and summed (Ergo's)
+    out_norm_sum: crate::kt::moe_out_norm_sum,
     // the expert cache planned on the GPU (src/devplan.rs): the plan, the copies into places, the wait for the host's pairs, their sums brought to the GPU (or each pair's row beside the GPU's)
     xp_plan: crate::kt::xp_plan,
     xp_fill: crate::kt::xp_fill,
@@ -704,6 +706,9 @@ pub struct MoeKern {
     xp_take: crate::kt::xp_take,
     xp_rows: crate::kt::xp_rows,
 }
+
+/// The widest rows `MoeKern::out_norm_sum` norms (kernels/moe.cu `moe_out_norm_sum`: 32 values a thread of 256).
+pub const OUT_NORM_WIDTH: usize = 8192;
 
 /// The select kernel for `experts` (8, 16, 32 or 80 registers a lane: 256, 512, 1,024 or 2,560 experts).
 fn select_index(experts: usize) -> Result<usize> {
@@ -745,6 +750,7 @@ impl MoeKern {
             f8_rebase: dev.typed()?,
             router_f32: dev.typed()?,
             norm_sum: dev.typed()?,
+            out_norm_sum: dev.typed()?,
             xp_plan: dev.typed()?,
             xp_fill: dev.typed()?,
             xp_wait: dev.typed()?,
@@ -1027,6 +1033,9 @@ pub struct MoeLayer {
     pub hb_cache: Option<HbCache>,
     /// Where the experts of the stacks (`ExpertStack::pooled`: the cache's places) are in the expert cache, every one in the computer's memory: the store, the layer's number there, the GPU (`with_cache`; R12, #232).
     pub cache: Option<ExpertCache>,
+    /// The experts' outputs are each normed by a weight of their own before they are weighed (`kinds::Moe::out_norm`, Ergo's: `forward_out_normed`): the scratch
+    /// holds each pair's activation and second product's row (`Shape::out_norm`).
+    pub out_norm: bool,
 }
 
 impl MoeLayer {
@@ -1092,7 +1101,23 @@ impl MoeLayer {
                 }
             }
         }
-        Ok(MoeLayer { cfg, w, shared, f8: None, shared8: None, hb: None, hb_cache: None, cache: None })
+        Ok(MoeLayer { cfg, w, shared, f8: None, shared8: None, hb: None, hb_cache: None, cache: None, out_norm: false })
+    }
+
+    /// The layer whose experts' outputs are each normed by a weight of their own (`out_norm`, `forward_out_normed`): relu(x)^2 experts with no shared expert of
+    /// the core's (the block's lowering runs it), every one on the GPU in a block layout, their rows no wider than the sum's kernel's 8,192.
+    pub fn with_out_norm(mut self) -> Result<MoeLayer> {
+        if self.cfg.act != Act::Relu2 || self.shared.is_some() || self.cfg.hidden > OUT_NORM_WIDTH || self.cfg.router.zero > 0 || self.cfg.router.routers != 1 {
+            return err(format!(
+                "experts normed by their own weights of {:?} on a width of {} beside a shared expert {}: relu(x)^2 experts on a width of {OUT_NORM_WIDTH} at most, \
+                 one router, no shared expert of the core's",
+                self.cfg.act,
+                self.cfg.hidden,
+                self.shared.is_some()
+            ));
+        }
+        self.out_norm = true;
+        Ok(self)
     }
 
     /// The shared expert's matrices in the FP8 format (`shared8`): the shapes of `shared`'s, which holds them alone.
@@ -1698,6 +1723,7 @@ impl MoeLayer {
             },
             hb: self.hb.as_ref().map_or(0, |h| h.shape.width),
             f8: self.f8.is_some(),
+            out_norm: self.out_norm,
         }
     }
 
@@ -2243,6 +2269,50 @@ impl MoeLayer {
         launch!(sc.k.norm_sum, [t as u32, 1, 1], [256, 1, 1], s; sc.a.ptr, inv, sc.ids.ptr, sc.wts.ptr, post_w, y, k as i32, c.hidden as i32, eps)
     }
 
+    /// Experts whose outputs are each normed by a weight of their own before they are weighed (the kind's `Moe::out_norm`, Ergo's `post_expert_norm`), for `t`
+    /// tokens: the router reads x [t, hidden] by its fp32 weights `router` (the layer's sigmoid scores, its bias to pick, renormalized, times its scale), the
+    /// experts x; each pair's first product, its activation (relu(x)^2, rounded), its second product unweighted, then (kernels/moe.cu `moe_out_norm_sum`) each
+    /// pair's row RMS-normed at `eps` times its expert's row of `norm_w` (fp32 [experts, hidden]) and rounded, times its weight, the pairs added in fp32 and
+    /// rounded once into y [t, hidden]. No shared expert: the block's lowering runs its own. `inv`: int32 [t k] (the pairs' rows).
+    ///
+    /// # Safety
+    /// As `route`; `router`, `norm_w` and `inv` live device buffers of those sizes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn forward_out_normed(
+        &self,
+        lib: &Lib,
+        sc: &MoeScratch,
+        s: Stream,
+        x: u64,
+        t: usize,
+        y: u64,
+        router: u64,
+        norm_w: u64,
+        eps: f32,
+        inv: u64,
+    ) -> Result<()> {
+        self.check_tokens(sc, t)?;
+        let (c, e, k) = (&self.cfg, self.cfg.experts, self.cfg.router.top_k);
+        if !self.out_norm || self.f8.is_some() || self.hb.is_some() || self.hb_cache.is_some() || self.cache.is_some() {
+            return err("experts normed by their own weights: a layer made so (`with_out_norm`), every expert on the GPU in a block layout");
+        }
+        let Down::Block(down) = &self.w.down else { return err("experts normed by their own weights: their second matrix in a row layout") };
+        self.check_room(sc, t)?;
+        if t == 0 {
+            return Ok(());
+        }
+        launch!(sc.k.router_f32, [t as u32, (e as u32).div_ceil(8), 1], [256, 1, 1], s; x, router, sc.logits.ptr, e as i32, c.router_hidden as i32, 1f32)?;
+        sc.k.select(s, sc.logits.ptr, self.w.bias.as_ref().map_or(0, |b| b.ptr), 0, sc.ids.ptr, sc.wts.ptr, t, e, k, &c.router)?;
+        let (ei, tt, ki, pairs) = (e as i64, t as i64, k as i64, t * k);
+        lib.moe_way(sc.ids.ptr, pairs as i64, ei, sc.plan.ptr, s)?;
+        moe_tp(lib, &self.w.up, ei, x, tt, ki, true, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?;
+        sc.k.act_of(s, sc.a.ptr, sc.h.ptr, sc.plan.ptr, e, pairs, c.inter, &c.act)?;
+        // (the second product unweighted, the pairs' rows in the plan's order: into `a`, free after the activation)
+        moe_tp(lib, down, ei, sc.h.ptr, tt, ki, false, sc.plan.ptr, 0, 0, 0, sc.a.ptr, pairs, sc, &sc.ws, s)?;
+        launch!(sc.k.inv, [(pairs as u32).div_ceil(256), 1, 1], [256, 1, 1], s; sc.plan.ptr, inv, pairs as i32, e as i32)?;
+        launch!(sc.k.out_norm_sum, [t as u32, 1, 1], [256, 1, 1], s; sc.a.ptr, inv, sc.ids.ptr, sc.wts.ptr, norm_w, y, k as i32, c.hidden as i32, e as i32, eps)
+    }
+
     /// Experts whose pairs' weights are applied to their activations before the second product, as a release computes them (DeepSeek-V4's), for `t` tokens: the router reads h [t, hidden] (the layer's
     /// scores and the bias; or, where `hash` is given (the kind's `Router::hash`: the table int64 [vocab, k] and the tokens int32 [t] on the device), the token's own experts); the experts and the shared expert
     /// read hq (h as the release's products quantize it). Each pair's activation is weighed and rounded to FP8 in blocks of `fp8` (kernels/dsv4.cu's v4_moe_act; 0: not), the second product then summing a token's pairs
@@ -2644,6 +2714,9 @@ pub struct Shape {
     pub hb: usize,
     /// the experts in the FP8 format (`MoeLayer::new_f8`): their second product's rows go where the first's were, so the scratch holds a pair's row of the wider of the two
     pub f8: bool,
+    /// the experts' outputs each normed by a weight of their own (`MoeLayer::forward_out_normed`): the first product's rows, the activation's in their own, the second
+    /// product's unweighted where the first's were, so the scratch holds a pair's row of the wider of the first and the layer's width
+    pub out_norm: bool,
 }
 
 /// The scratch's buffers in bytes, and the library's calls whose workspace it must hold (asked for every count of tokens): the largest of what the layers ask, not their sum.
@@ -2681,6 +2754,10 @@ pub fn first_of_each<T: PartialEq>(keys: &[T]) -> Vec<usize> {
 /// its `h` (the activation's rows where a kernel of its own writes them; 0: it has none).
 fn pair_bytes(sh: &Shape) -> (usize, usize) {
     let c = &sh.cfg;
+    // (experts normed by their own weights: the first product unfused, the activation's rows its own, the second product's rows where the first's were)
+    if sh.out_norm {
+        return (c.up_rows().max(c.hidden) * 2, c.inter * 2);
+    }
     // (hummingbird's and the FP8 experts' first product writes the rows the activation's kernel reads, whatever the activation)
     let fused = if sh.hb > 0 || sh.f8 { 0 } else { c.fused() };
     let a = if fused != 0 {
@@ -2698,8 +2775,10 @@ impl Sizes {
         let mut z = Sizes { sg: 16, sh: 16, so: 16, h: 16, units: 1 << 18, ..Sizes::default() }; // (the counters of the dense products too: 1 << 18, as the engine's)
         for sh in shapes {
             let c = &sh.cfg;
-            // (hummingbird's and the FP8 experts' first product writes the rows the activation's kernel reads, whatever the activation)
-            let (hb, fused) = (sh.hb > 0, if sh.hb > 0 || sh.f8 { 0 } else { sh.cfg.fused() });
+            // (hummingbird's and the FP8 experts' first product writes the rows the activation's kernel reads, whatever the activation; and the experts normed
+            // by their own weights', whose second product writes each pair's row unweighted)
+            let (hb, fused) = (sh.hb > 0, if sh.hb > 0 || sh.f8 || sh.out_norm { 0 } else { sh.cfg.fused() });
+            let weighted = if sh.out_norm { 0 } else { 1 };
             let pairs = max_tokens * c.router.top_k;
             // (the router's logits of every expert it scores: those that are the identity too)
             z.logits = z.logits.max(max_tokens * c.router.scored(c.experts) * c.router.routers.max(1) * 4);
@@ -2718,7 +2797,7 @@ impl Sizes {
             z.cpu = z.cpu.max(max_tokens.min(CPU_TOKENS) * c.hidden * 4);
             // (the second product is the library's unless it is sparse)
             let sl = sh.slice.max(1);
-            for (rows, cols, act, weighted) in [(c.up_rows() / sl, c.hidden, fused, 0), (c.hidden / sl, c.inter, 0, 1)].into_iter().take(if hb {
+            for (rows, cols, act, weighted) in [(c.up_rows() / sl, c.hidden, fused, 0), (c.hidden / sl, c.inter, 0, weighted)].into_iter().take(if hb {
                 0
             } else if sh.sparse {
                 1
@@ -3170,6 +3249,7 @@ mod tests {
             slice: 1,
             hb: 0,
             f8: false,
+            out_norm: false,
         };
         let limited = Shape { cfg: MoeCfg { act: Act::SwiGluAfter { limit: 1.0 }, ..plain.cfg }, ..plain };
         let other = Shape { cfg: MoeCfg { act: Act::SwiGluAfter { limit: 0.5 }, ..plain.cfg }, ..plain };
@@ -3209,6 +3289,7 @@ mod tests {
             slice: 1,
             hb: 0,
             f8: false,
+            out_norm: false,
         };
         let nemo = Shape {
             cfg: MoeCfg { experts: 512, router_hidden: 4096, hidden: 1024, inter: 2688, router: Router::sigmoid(22, 5.0), act: Act::Relu2 },
@@ -3219,6 +3300,7 @@ mod tests {
             slice: 1,
             hb: 0,
             f8: false,
+            out_norm: false,
         };
         let one = Sizes::of(&[glm], 2048);
         assert_eq!(Sizes::of(&[glm; 42], 2048), one, "42 layers of one shape");
@@ -3250,7 +3332,7 @@ mod tests {
     fn the_scratch_of_hummingbird_experts() {
         // Qwen3.5-like: 256 experts of 512 neurons over 2,048 values, SwiGLU with no clamp (fused in the library's product)
         let cfg = MoeCfg { experts: 256, router_hidden: 2048, hidden: 2048, inter: 512, router: Router::softmax(8), act: Act::SwiGlu { limit: None } };
-        let plain = Shape { cfg, twelve: false, shared: None, expert_rows: 1024, sparse: false, slice: 1, hb: 0, f8: false };
+        let plain = Shape { cfg, twelve: false, shared: None, expert_rows: 1024, sparse: false, slice: 1, hb: 0, f8: false, out_norm: false };
         let hb = Shape { hb: 2048, ..plain };
         let (a, b) = (Sizes::of(&[plain], 2048), Sizes::of(&[hb], 2048));
         let pairs = 2048 * 8;
@@ -3268,6 +3350,7 @@ mod tests {
             slice: 1,
             hb: 1024,
             f8: false,
+            out_norm: false,
         };
         let n = Sizes::of(&[nemo], 64);
         assert_eq!((n.a, n.h, n.hb_xr, n.hb_part), (64 * 22 * 2688 * 2, 16, 64 * 1024 * 4, 64 * 22 * 1024 * 4));

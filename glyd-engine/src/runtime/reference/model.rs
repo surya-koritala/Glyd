@@ -46,8 +46,17 @@ pub fn load(src: Tensors, role: &str, s: &Source) -> Result<(Vec<usize>, Vec<f32
         }
         Source::Transposed(n) => {
             let (shape, v) = get(src, n)?;
-            let [c, r] = shape[..] else { return err(format!("{n}: {shape:?}, where a matrix is stored transposed")) };
-            (vec![r, c], (0..r).flat_map(|i| (0..c).map(move |j| (i, j))).map(|(i, j)| v[j * r + i]).collect())
+            // (a matrix [c, r] turned; a stack of experts' [experts, c, r] each expert's turned, Ergo's)
+            let (lead, c, r) = match shape[..] {
+                [c, r] => (None, c, r),
+                [e, c, r] => (Some(e), c, r),
+                _ => return err(format!("{n}: {shape:?}, where a matrix (or a stack of experts' matrices) is stored transposed")),
+            };
+            if r * c == 0 {
+                return err(format!("{n}: {shape:?}, an empty matrix stored transposed"));
+            }
+            let turned: Vec<f32> = v.chunks(r * c).flat_map(|m| (0..r).flat_map(move |i| (0..c).map(move |j| m[j * r + i]))).collect();
+            (lead.into_iter().chain([r, c]).collect(), turned)
         }
         Source::Deinterleaved(n) => {
             let (shape, v) = get(src, n)?;
@@ -990,6 +999,7 @@ mod tests {
             zero_experts: nz,
             input_of: Some(1),
             sink: 0,
+            out_norm: None,
             conv: None,
         };
         let mut p = Params::new();
@@ -1398,6 +1408,23 @@ mod tests {
         assert_eq!(load(&src, "hc_scale", &Source::Rows(names)).unwrap(), (vec![3], vec![0.25, 0.5, 0.75]));
         assert!(load(&src, "hc_fn", &Source::Transposed("v".into())).unwrap_err().msg.contains("stored transposed"));
         assert_eq!(Source::Transposed("w".into()).names(), ["w"]);
+    }
+
+    /// A stack of experts' matrices each stored transposed (Ergo's `up_proj` [experts, in, out]) loads as the role's [experts, out, in], each expert's
+    /// matrix turned on its own: expert e's row i, column j is the stack's expert e at row j, column i.
+    #[test]
+    fn a_stack_of_transposed_matrices_loads_each_turned() {
+        let stored = fill("turn.stack", 2 * 5 * 3, -1.0, 1.0);
+        let src = |n: &str| (n == "s").then(|| (vec![2, 5, 3], stored.clone()));
+        let (shape, w) = load(&src, "experts_up", &Source::Transposed("s".into())).unwrap();
+        assert_eq!(shape, [2, 3, 5]);
+        for e in 0..2 {
+            for i in 0..3 {
+                for j in 0..5 {
+                    assert_eq!(w[e * 15 + i * 5 + j], stored[e * 15 + j * 3 + i], "expert {e}, row {i}, column {j}");
+                }
+            }
+        }
     }
 
     /// The logits' four-part correction (`Head::correction`). In f32 it is the formula, region by region, by hand: nothing between the ranges, a line

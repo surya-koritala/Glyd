@@ -11,6 +11,7 @@ const QWEN38: &str = include_str!("../tests/fixtures/chat_qwen38_tools.jinja");
 const GLM53: &str = include_str!("../tests/fixtures/chat_glm53_tools.jinja");
 const GEMMA4: &str = include_str!("../tests/fixtures/chat_gemma4_tools.jinja");
 const MUSE: &str = include_str!("../tests/fixtures/chat_muse_atem.jinja");
+const ERGO: &str = include_str!("../tests/fixtures/chat_ergo.jinja");
 
 /// The tool the conversation calls: a string, an integer, a number, a boolean, a list and an object of its parameters.
 const TOOL: &str = r#"{"type":"function","function":{"name":"plan_trip","description":"Plan a trip","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"budget":{"type":"number"},"refundable":{"type":"boolean"},"stops":{"type":"array","items":{"type":"string"}},"prefs":{"type":"object"}},"required":["city"]}}}"#;
@@ -166,6 +167,40 @@ fn glm_5_3_flash() {
     reasoning(cut(&t, "<think>", "</think>"), None, false);
 }
 
+/// Ergo: `<ctrl3>{"name":NAME,"arguments":{...}}<ctrl4>` a call (its release's control tokens), the thinking in `<ctrl1>` ... `<ctrl2>`, which the generation
+/// prompt opens after the assistant's label (and closes at once where `enable_thinking` is false).
+#[test]
+fn ergo() {
+    let t = rendered(ERGO, vec![]);
+    let chat = Chat::from_template(ERGO).unwrap();
+    assert_eq!((chat.row().name.as_str(), chat.row().reasoning.clone()), ("ergo", Some(("<ctrl1>".into(), "<ctrl2>".into()))));
+    assert_eq!(chat.row().call, Row::ergo().call);
+    round_trip(cut(&t, "<ctrl3>", "<ctrl4>"), chat.row());
+    // (the thinking between its marks, as the reply writes it, the marks the row's)
+    let thought = cut(&t, "<ctrl1>", "<ctrl2>");
+    for n in [1, 4, 1000] {
+        let mut split = crate::conv::Splitter::with_marks(false, "<ctrl1>", "<ctrl2>");
+        let (mut think, mut answer) = (String::new(), String::new());
+        let chars: Vec<char> = thought.chars().collect();
+        let pieces: Vec<String> = chars.chunks(n).map(|c| c.iter().collect()).collect();
+        let mut parts: Vec<(crate::conv::Part, String)> = pieces.iter().flat_map(|p| split.feed(p)).collect();
+        parts.extend(split.finish());
+        for (part, x) in parts {
+            match part {
+                crate::conv::Part::Reasoning => think.push_str(&x),
+                crate::conv::Part::Content => answer.push_str(&x),
+            }
+        }
+        assert_eq!((think.trim(), answer.trim()), (THOUGHT, ""), "pieces of {n}");
+    }
+    // (the generation prompt opens the thinking, and closes it where it is turned off)
+    let prompt = |thinking: Option<bool>| {
+        let m = Value::Array(vec![parse(r#"{"role":"user","content":"Hi"}"#)]);
+        chat.render_json(&m, &Options::new(true).thinking(thinking)).unwrap()
+    };
+    assert!(prompt(None).ends_with("\nAssistant<ctrl0><ctrl1>") && prompt(Some(false)).ends_with("<ctrl1><ctrl2>"), "{}", prompt(None));
+}
+
 /// Gemma 4: `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>`, the thinking in `<|channel>thought\n...<channel|>`; both through its reader, the call then read as a hermes one.
 #[test]
 fn gemma_4() {
@@ -309,8 +344,10 @@ fn seen(kind: Option<crate::reader::ReaderKind>, row: Row, in_thinking: bool, re
         }
     }
     let tok = crate::tok::tests::toy(&words);
+    // (a family whose thinking's marks are not `<think>`'s: its row's, as the server gives them)
+    let marks = Some(row.split_marks()).filter(|m| m.0 != "<think>");
     let tools = ToolsCfg { choice: ToolChoice::Auto, parallel: true, row, list: tools(), prefix: String::new(), stream: true };
-    let mut c = Choice::new(Cfg { chat: true, in_thinking, tools: Some(tools), reader: kind, ..Cfg::default() });
+    let mut c = Choice::new(Cfg { chat: true, in_thinking, tools: Some(tools), reader: kind, marks, ..Cfg::default() });
     let mut seen = Seen { reasoning: Vec::new(), content: String::new(), calls: Vec::new(), finish: "" };
     let take = |d: crate::choice::Delta, seen: &mut Seen| {
         if !d.reasoning.is_empty() {
@@ -355,6 +392,12 @@ fn recorded(family: &str) -> (Option<crate::reader::ReaderKind>, Row, bool, Stri
             let turn = turn_of(&rendered(src, vec![]));
             // (the prompt ends with `<think>`: the reply is the thinking, its end and the call)
             (None, row, true, upto(&turn, "<think>", "</tool_call>").trim_start_matches('\n').to_string())
+        }
+        "ergo" => {
+            let row = Chat::from_template(ERGO).unwrap().row().clone();
+            let turn = turn_of(&rendered(ERGO, vec![]));
+            // (the prompt ends with `<ctrl1>`: the reply is the thinking, its end and the call)
+            (None, row, true, upto(&turn, "<ctrl1>", "<ctrl4>"))
         }
         "gemma" => {
             let turn = turn_of(&rendered(GEMMA4, vec![("preserve_thinking", Value::Bool(true))]));
@@ -414,6 +457,7 @@ fn saved(family: &str) -> Vec<(&'static str, String)> {
     let two = match family {
         "qwen" => from(&turn_with(QWEN38, vec![], 2, "</tool_call>"), "<think>").trim_start_matches('\n').to_string(),
         "glm" => from(&turn_with(GLM53, vec![], 2, "</tool_call>"), "<think>").trim_start_matches('\n').to_string(),
+        "ergo" => from(&turn_with(ERGO, vec![], 2, "<ctrl4>"), "<ctrl1>"),
         "gemma" => {
             let t = turn_with(GEMMA4, vec![("preserve_thinking", Value::Bool(true))], 2, "<tool_call|>");
             t[t.find("<|channel>thought\n").unwrap()..].to_string()
@@ -428,6 +472,7 @@ fn saved(family: &str) -> Vec<(&'static str, String)> {
     };
     let said = match family {
         "qwen" | "glm" | "dsv4" => format!("{THOUGHT}\n</think>\n\n{answer}"),
+        "ergo" => format!("{THOUGHT}<ctrl2>{answer}"),
         "gemma" => format!("<|channel>thought\n{THOUGHT}<channel|>{answer}<turn|>"),
         "muse" => format!(" to=self<|message|>{THOUGHT}<|eom|><|start|>assistant to=user<|message|>{answer}<|eot|>"),
         "kimi" => format!("{THOUGHT}<|close|>think<|sep|><|open|>response<|sep|>{answer}<|close|>response<|sep|><|close|>message<|sep|>"),
@@ -452,8 +497,10 @@ fn transcript(family: &str, reply: &str, n: usize, stream: bool) -> String {
         }
     }
     let tok = crate::tok::tests::toy(&words);
+    // (a family whose thinking's marks are not `<think>`'s: its row's, as the server gives them)
+    let marks = Some(row.split_marks()).filter(|m| m.0 != "<think>");
     let tools = ToolsCfg { choice: ToolChoice::Auto, parallel: true, row, list: tools(), prefix: String::new(), stream };
-    let mut c = Choice::new(Cfg { chat: true, in_thinking, tools: Some(tools), reader: kind, ..Cfg::default() });
+    let mut c = Choice::new(Cfg { chat: true, in_thinking, tools: Some(tools), reader: kind, marks, ..Cfg::default() });
     let mut out = String::new();
     let take = |d: crate::choice::Delta, out: &mut String| {
         if !d.reasoning.is_empty() {
@@ -491,7 +538,7 @@ fn digest(s: &str) -> u64 {
 #[test]
 fn every_family_streams_as_recorded() {
     let mut lines = Vec::new();
-    for family in ["qwen", "glm", "gemma", "muse", "kimi", "dsv4"] {
+    for family in ["qwen", "glm", "gemma", "muse", "kimi", "dsv4", "ergo"] {
         for (what, reply) in saved(family) {
             for n in [1, 3, 7, 1000] {
                 for stream in [true, false] {
@@ -527,7 +574,7 @@ fn every_family_streams_as_recorded() {
 #[test]
 fn every_family_token_by_token() {
     // (family, its arguments arrive in pieces)
-    for (family, in_pieces) in [("qwen", true), ("glm", false), ("gemma", true), ("muse", true), ("kimi", false), ("dsv4", true)] {
+    for (family, in_pieces) in [("qwen", true), ("glm", false), ("gemma", true), ("muse", true), ("kimi", false), ("dsv4", true), ("ergo", true)] {
         let (kind, row, in_thinking, reply) = recorded(family);
         for n in [1, 3, 7, 1000] {
             let s = seen(kind, row.clone(), in_thinking, &reply, n);
@@ -656,6 +703,13 @@ fn rows_derived_from_the_templates_are_the_written_ones() {
         assert!(derived.derived && !chat.row().derived, "{family}");
         assert!(same(&derived, chat.row()), "{family}:\n{derived:?}\n{:?}", chat.row());
     }
+    // (Ergo's: its call derived as the written row has it; its thinking closes at `<ctrl2>`, which the written row says and the derivation, guessing the close
+    // from the open mark, does not)
+    let chat = Chat::from_template(ERGO).unwrap();
+    let derived = chat.derive_row().unwrap_or_else(|e| panic!("Ergo: {e}"));
+    let row = chat.row();
+    assert!((&derived.call, &derived.sep, &derived.gap, derived.turn) == (&row.call, &row.sep, &row.gap, row.turn), "Ergo:\n{derived:?}\n{row:?}");
+    assert_eq!((derived.reasoning, row.reasoning.clone()), (Some(("<ctrl1>".into(), "</ctrl1>".into())), Some(("<ctrl1>".into(), "<ctrl2>".into()))));
     // (the families with a reader: listed, not derived)
     for (family, src, why) in [("Gemma 4", GEMMA4, "not in order"), ("Muse", MUSE, "no marks between"), ("Kimi-K3", crate::chat::KIMI_CHAT, "no marks between")]
     {
