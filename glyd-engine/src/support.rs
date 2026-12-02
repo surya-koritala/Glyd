@@ -201,7 +201,8 @@ pub struct Support {
 /// kind at the level, its sequences' rings and states, its experts, its longest context): every field a row's, no branch on a family there.
 #[derive(Clone, Copy, Debug)]
 pub struct Lossy {
-    /// The engine that loads its plan (src/cli.rs `open_lossy`).
+    /// The engine its plans name (`LoadPlan::kind`). What loads a plan is the loader of the model's description's layer kinds (src/dynamic/split.rs
+    /// `one_gpu`, src/cli.rs `open_lossy`), which is this engine's for every model of the row (`the_one_gpu_loader_is_chosen_by_the_descriptions_kinds`).
     pub kind: crate::plan::Kind,
     /// The prompt chunk its engine runs (`LoadPlan::chunk`; a drafted round's k + 1 rows fit in it), and the page its contexts are cut to, in tokens.
     pub chunk: usize,
