@@ -3335,10 +3335,11 @@ pub mod sizing {
         // (an FP8 matrix whose E8M0 scales are of blocks other than 128 x 128 (DeepSeek-V4.1's 32 x 32), which the library's FP8 products do not take: the loader
         // holds its values in bf16, packed as a bf16 matrix is; one with a scale a row's run (an n-gram table, whose rows are looked up), as the bf16 it decodes to)
         let shapes: std::collections::HashMap<&str, &[u64]> = table.rows.iter().map(|r| (r.name.as_str(), &r.shape[..])).collect();
-        // (a stack of experts released in FP8 with a byte's scale a run of each row beside it (`X_scale`, MXFP8: Ergo's, Inkling 2's), which the loader
-        // decodes to bf16 an expert at a time and holds as a bf16 matrix is (`dynamic::experts::Stacked`); its scales none of the GPU's memory)
+        // (a stack of experts released in FP8, or in 4-bit codes two a byte, with a byte's scale a run of each row beside it (`X_scale`, MXFP8: Ergo's,
+        // Inkling 2's; MXFP4), which the loader decodes to bf16 an expert at a time and holds as a bf16 matrix is (`dynamic::experts::Stacked`); its
+        // scales none of the GPU's memory)
         let decoded = decoded_stacks(table);
-        let decoded_scales: std::collections::HashSet<&str> = decoded.values().map(String::as_str).collect();
+        let decoded_scales: std::collections::HashSet<&str> = decoded.values().map(|x| x.0.as_str()).collect();
         let held_bf16 = |r: &crate::sizes::Row| -> Option<bool> {
             let sc = shapes.get(r.name.replace(".weight", ".scale").as_str()).filter(|_| r.name.ends_with(".weight") && r.shape.len() == 2)?;
             let b = crate::formats::scale_block(r.shape[0] as usize, r.shape[1] as usize, sc)?;
@@ -3350,7 +3351,7 @@ pub mod sizing {
             &|r| {
                 let matrix = r.shape.len() == 2 && r.shape.iter().all(|&d| d >= 256);
                 match r.dtype.as_str() {
-                    "F8_E4M3" if decoded.contains_key(r.name.as_str()) => r.bytes * 2 * bf16_pct / 100,
+                    _ if decoded.contains_key(r.name.as_str()) => r.bytes * decoded[r.name.as_str()].1 * bf16_pct / 100,
                     _ if decoded_scales.contains(r.name.as_str()) => 0,
                     // (a latent attention's kv_b_proj and indexer products released in FP8: the loader holds their E4M3 values in bf16, `Part::scales`)
                     "F8_E4M3" if crate::dynamic::mla::f8_small_name(&r.name) => r.bytes * 2,
@@ -3370,19 +3371,22 @@ pub mod sizing {
     }
 
     /// The stacks of experts a table holds in FP8 (E4M3, [experts, rows, cols]) with a byte's power-of-two scale a run of each row beside each (`X_scale`, U8
-    /// or E8M0 [experts, rows, runs]: MXFP8, Ergo's and Inkling 2's releases), each with its scales' name: what the loaders decode to bf16 an expert at a
-    /// time (`dynamic::experts::Stacked`), holding the values as a bf16 stack's and none of the scales.
-    pub(crate) fn decoded_stacks(table: &crate::sizes::Table) -> std::collections::HashMap<&str, String> {
+    /// or E8M0 [experts, rows, runs]: MXFP8, Ergo's and Inkling 2's releases), or in 4-bit codes two a byte (U8 [experts, rows, cols / 2]) with such a
+    /// scale a run of 32 values ([experts, rows, cols / 32]: MXFP4, Ergo's), each with its scales' name and the bf16 bytes it decodes to over its own
+    /// (2: a byte a weight; 4: a byte two weights): what the loaders decode to bf16 an expert at a time (`dynamic::experts::Stacked`), holding the
+    /// values as a bf16 stack's and none of the scales.
+    pub(crate) fn decoded_stacks(table: &crate::sizes::Table) -> std::collections::HashMap<&str, (String, u64)> {
         let rows: std::collections::HashMap<&str, &crate::sizes::Row> = table.rows.iter().map(|r| (r.name.as_str(), r)).collect();
         table
             .rows
             .iter()
-            .filter(|r| r.dtype == "F8_E4M3" && r.shape.len() == 3)
+            .filter(|r| matches!(r.dtype.as_str(), "F8_E4M3" | "U8") && r.shape.len() == 3)
             .filter_map(|r| {
                 let s = format!("{}_scale", r.name);
                 let sc = rows.get(s.as_str())?;
                 let ok = matches!(sc.dtype.as_str(), "U8" | "F8_E8M0") && sc.shape.len() == 3 && sc.shape[..2] == r.shape[..2] && sc.shape[2] > 0;
-                (ok && r.shape[2] % sc.shape[2] == 0).then_some((r.name.as_str(), s))
+                let runs = if r.dtype == "U8" { r.shape[2] == sc.shape[2] * 16 } else { r.shape[2] % sc.shape[2] == 0 };
+                (ok && runs).then_some((r.name.as_str(), (s, if r.dtype == "U8" { 4 } else { 2 })))
             })
             .collect()
     }
@@ -5329,12 +5333,12 @@ pub mod sizing {
         // (each expert as the cache holds it, in a place and in the computer's memory: a bf16 one in the lossless tiered layout, at the share of its bytes the
         // planner gives a bf16 matrix (`bf16`, an upper bound); an FP8 or FP4 one as released)
         // (an expert's matrix, or a stack of every expert's: its last two dimensions a matrix's; a stack released in FP8 with a byte's scale a run, which the
-        // loader decodes to bf16 (`decoded_stacks`), as a bf16 one, its scales held nowhere)
+        // loader decodes to bf16 (`decoded_stacks`; one in 4-bit codes with such scales too), as a bf16 one, its scales held nowhere)
         let decoded = decoded_stacks(table);
         let bf16_matrix = |r: &crate::sizes::Row| r.dtype == "BF16" && r.shape.len() >= 2 && r.shape.iter().rev().take(2).all(|&d| d >= 256);
-        let size = |r: &crate::sizes::Row| if decoded.contains_key(r.name.as_str()) { r.bytes * 2 * bf16 / 100 } else { r.bytes * bf16 / 100 };
+        let size = |r: &crate::sizes::Row| r.bytes * decoded.get(r.name.as_str()).map_or(1, |x| x.1) * bf16 / 100;
         let (tiered, _) = table.per_layer_by(nl, &|r| expert(&r.name) && (bf16_matrix(r) || decoded.contains_key(r.name.as_str())), &size, &layer);
-        let scales: std::collections::HashSet<&str> = decoded.values().map(String::as_str).collect();
+        let scales: std::collections::HashSet<&str> = decoded.values().map(|x| x.0.as_str()).collect();
         let others = crate::sizes::Table {
             rows: table
                 .rows
@@ -7401,14 +7405,37 @@ mod tests {
             })
             .collect();
         assert_eq!(sized, [lv.weights, lossy[0], lossy[1], lossy[2]], "the MXFP8 release's levels the bf16 release's");
+        // (the MXFP4 release, its header as its intake read it: its experts' codes decoded to bf16 the same way, each level's weights the bf16 release's)
+        let h4 = crate::runtime::describe_tests::ergo_mxfp4_header();
+        let fp4_text = h4["config"].as_str().unwrap();
+        let sized4: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .iter()
+            .map(|&l| {
+                sizing::level_of(&args(&["run", "m"]), "m", "Ergo", l, &mc(fp4_text), None, None, Some(LOSSY_CTX))
+                    .unwrap_or_else(|e| panic!("{l:?}: {e:?}"))
+                    .weights
+            })
+            .collect();
+        assert_eq!(sized4, sized, "the MXFP4 release's levels the bf16 release's");
+        // (and where a table's bytes are counted, a stack of codes is the bf16 it decodes to: four times its bytes, its scales nothing)
+        let table4 = crate::sizes::Table::expand(&crate::sizes::groups_of(&h4).unwrap());
+        let decoded = sizing::decoded_stacks(&table4);
+        assert!(decoded.len() == 2 * 63 && decoded.values().all(|x| x.1 == 4), "{}", decoded.len());
         let fp8 = release("Ergo-mxfp8");
-        for machine in ["h100", "8xh100"] {
-            let plan = planned(&args(&["fit", fp8.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+        let fp4 = model_dir("released-ergo", "Ergo", fp4_text);
+        table4.write(&fp4.join(crate::sizes::GGUF_TENSORS));
+        for (form, machine) in [(&fp8, "h100"), (&fp8, "8xh100"), (&fp4, "h100"), (&fp4, "8xh100")] {
+            let plan = planned(&args(&["fit", form.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
             assert!(plan.options.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+            assert!(
+                plan.options[0].why.as_deref().is_some_and(|w| w.contains("at the penguin level takes about 1393.1 GiB of GPU memory")),
+                "{machine}: {plan:?}"
+            );
         }
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         let _ = std::fs::remove_dir_all(fp8.parent().unwrap());
+        let _ = std::fs::remove_dir_all(fp4.parent().unwrap());
     }
 
     /// Command A+ (Cohere2 MoE) as released (#556), North-Mini-Code-1.0 by its recorded header: a family of the described layers, sized from its description at

@@ -1,7 +1,8 @@
 //! FP8 (E4M3) matrices with block scales, as zai-org/GLM-5.3-Flash holds its experts, dense and shared MLPs and latent-attention projections: `NAME.weight`, F8_E4M3 [rows, cols], and
 //! `NAME.weight_scale_inv`, F32 [ceil(rows / bm), ceil(cols / bn)] for blocks of bm rows by bn columns (config.json's `quantization_config.weight_block_size`; the last blocks of a row or a column are
 //! short where the matrix does not divide). A weight is its byte's value times its block's scale, and a matrix is read as bf16: the f32 product rounded once to nearest, ties to even, as transformers
-//! 5.19.0's `Fp8Dequantize` makes it (`(q * s).to(bfloat16)` with both in f32).
+//! 5.19.0's `Fp8Dequantize` makes it (`(q * s).to(bfloat16)` with both in f32). And FP4 (E2M1) codes two a byte with a byte's power-of-two scale a run of
+//! 32 of a row (MXFP4: `dequant_fp4`), read the same way.
 
 /// The value of an E4M3 byte, the OCP FP8 format (NVIDIA's e4m3fn): a sign, four bits of exponent with bias 7 and three of fraction; no infinity; exponent 0 is subnormal (2^-6 times the fraction in eighths);
 /// S.1111.111 is NaN (0x7F, 0xFF).
@@ -89,9 +90,80 @@ pub fn dequant(q: &[u8], scales: &[f32], rows: usize, cols: usize, block: [usize
     Ok(())
 }
 
+/// The value of an E2M1 code, the OCP FP4 format: the fourth bit the sign, two bits of exponent and one of fraction; 0, 0.5 (the one subnormal), 1, 1.5,
+/// 2, 3, 4 and 6, and their negatives. No infinity and no NaN.
+pub const E2M1: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+
+/// A [rows, cols] matrix of E2M1 codes two a byte (`q`, `cols / 2` bytes a row: a row's value 2i in the low four bits of its byte i, value 2i + 1 in the
+/// high four) with a scale a run of 32 values of a row (`scales`, `cols / 32` a row, row-major: MXFP4's, each an E8M0 byte's power of two, [`e8m0`]) as
+/// bf16 words in `out`: each weight the f32 product of its code's value and its run's scale, rounded to bf16 (exact: a value of two significant bits
+/// times a power of two). An Err, naming the place, where a weight would not be finite: a scale that is not, or a product past bf16's range.
+pub fn dequant_fp4(q: &[u8], scales: &[f32], rows: usize, cols: usize, out: &mut [u16]) -> Result<(), String> {
+    if !cols.is_multiple_of(32) || q.len() * 2 != rows * cols || out.len() != rows * cols || scales.len() * 32 != rows * cols {
+        return Err(format!("{} bytes, {} scales and {} words for a {rows} x {cols} matrix of 4-bit codes in runs of 32", q.len(), scales.len(), out.len()));
+    }
+    if let Some(i) = scales.iter().position(|s| !s.is_finite()) {
+        return Err(format!("the scale of run {} of row {} is {}", i % (cols / 32), i / (cols / 32), scales[i]));
+    }
+    let mut bad = false;
+    for ((run, bytes), &s) in out.chunks_exact_mut(32).zip(q.chunks_exact(16)).zip(scales) {
+        for (pair, &b) in run.chunks_exact_mut(2).zip(bytes) {
+            pair[0] = bf16(E2M1[(b & 15) as usize] * s);
+            pair[1] = bf16(E2M1[(b >> 4) as usize] * s);
+            bad |= (pair[0] & 0x7F80 == 0x7F80) | (pair[1] & 0x7F80 == 0x7F80);
+        }
+    }
+    if bad {
+        let at = out.iter().position(|w| w & 0x7F80 == 0x7F80).unwrap_or(0);
+        return Err(format!(
+            "the weight at row {}, column {} is not finite (code {:#x}, scale {})",
+            at / cols,
+            at % cols,
+            (q[at / 2] >> (4 * (at % 2))) & 15,
+            scales[at / 32]
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E2M1 by its definition in f64 (a sign, two bits of exponent with bias 1, one of fraction; exponent 0 the subnormal), every code; and a matrix of
+    /// two rows of 64: each weight its code's value times its run's power of two, the even column in a byte's low four bits, a run's scale its 32
+    /// values' alone, exact in bf16. What is refused: a NaN scale (E8M0's 255), a product past bf16, a shape that is not runs of 32.
+    #[test]
+    fn fp4_codes_two_a_byte_with_a_scale_a_run() {
+        for c in 0..16u8 {
+            let (e, m) = (((c >> 1) & 3) as i32, (c & 1) as f64);
+            let v = (if c & 8 != 0 { -1.0 } else { 1.0 }) * if e == 0 { m / 2.0 } else { (1.0 + m / 2.0) * 2f64.powi(e - 1) };
+            assert_eq!(E2M1[c as usize].to_bits(), (v as f32).to_bits(), "code {c}");
+        }
+        let (rows, cols) = (2, 64);
+        let q: Vec<u8> = (0..rows * cols / 2).map(|i: usize| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+        let bytes = [127u8, 120, 1, 133];
+        let scales: Vec<f32> = bytes.iter().map(|&b| e8m0(b)).collect();
+        let mut out = vec![0u16; rows * cols];
+        dequant_fp4(&q, &scales, rows, cols, &mut out).unwrap();
+        for (i, &w) in out.iter().enumerate() {
+            let code = (q[i / 2] >> (4 * (i % 2))) & 15;
+            let want = E2M1[code as usize] as f64 * 2f64.powi(bytes[i / 32] as i32 - 127);
+            assert_eq!(f32::from_bits((w as u32) << 16) as f64, want, "weight {i}");
+            assert_eq!(w >> 15, (code >> 3) as u16, "weight {i}: the sign, a zero's too");
+        }
+        // (the low four bits are the even column)
+        let mut one = vec![0u16; 32];
+        let mut q1 = [0u8; 16];
+        q1[0] = 0x72;
+        dequant_fp4(&q1, &[1.0], 1, 32, &mut one).unwrap();
+        assert_eq!((one[0], one[1], one[2]), (bf16(1.0), bf16(6.0), 0));
+        let run = |s: &[f32], q: &[u8], cols: usize| dequant_fp4(q, s, 1, cols, &mut vec![0u16; cols]);
+        assert!(run(&[e8m0(255)], &q1, 32).unwrap_err().contains("scale of run 0 of row 0 is NaN"));
+        assert!(run(&[e8m0(254)], &q1, 32).unwrap_err().contains("row 0, column 1 is not finite (code 0x7"));
+        assert!(run(&[1.0], &q1[..8], 16).unwrap_err().contains("runs of 32"));
+        assert!(run(&[1.0, 1.0], &q1, 32).unwrap_err().contains("2 scales"));
+    }
 
     /// The format's definition in f64, a byte at a time (None for the two NaNs).
     fn reference(b: u8) -> Option<f64> {

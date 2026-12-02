@@ -278,7 +278,7 @@ pub(crate) const STACKED_NOT_SAVED: &str = "a save of experts stacked in one ten
 /// halves interleaved (`weights::halves_member`), or a tensor the checkpoint holds as fp32 (`f32`, rounded to bf16 once as it is read): glyd-gpu's
 /// `{"tensor": NAME, "rows": [a, b], "turned": true, "halves": true, "scales": SCALES}`, each but the tensor's name where it applies, the scales those
 /// the description names for a stack of experts the checkpoint holds quantized (`quantized`; the MXFP8 release's: FP8 with a byte's power of two a run of
-/// 32 of a row). Rows of a bf16 stack and no more are the form a plan has said them in since experts were stacked (`describe::stacked_rows`). None for a
+/// 32 of a row; the MXFP4 release's: 4-bit codes two a byte with such a scale a run of 32). Rows of a bf16 stack and no more are the form a plan has said them in since experts were stacked (`describe::stacked_rows`). None for a
 /// module's weight.
 fn read_from(
     m: &str,
@@ -412,12 +412,14 @@ pub(crate) fn level_plan(dir: &Path, level: Layout, config: Option<&ModelConfig>
     // (the checkpoint's own form of its experts, by its index: a tensor an expert's matrix, or each layer's experts stacked)
     let (held, _) = crate::runtime::describe::describe_dir_of(dir, c)?;
     let ck = io(Checkpoint::open(dir))?;
-    // (a release stored in a form the packer's reader does not take, which reads bf16 and FP8 with one grid of scales under `X.weight_scale_inv`: 4-bit
-    // codes, or FP8 scales that start again at each shard of a matrix. The executor's loader dequantises both as it reads them, so the release runs as
-    // it is; a save of it is refused here, by name, before anything is written)
+    // (a release stored in a form the packer's reader does not take, which reads bf16 and FP8 with one grid of scales under `X.weight_scale_inv`: a
+    // matrix of 4-bit codes, or FP8 scales that start again at each shard of a matrix. The executor's loader dequantises both as it reads them, so the
+    // release runs as it is; a save of it is refused here, by name, before anything is written. A stack of experts in 4-bit codes with a byte's scale
+    // a run of 32, Ergo's MXFP4 release's, the reader does take, an expert's rows at a time: `read_from`)
     let stored = held.stored();
-    let unsaved = stored.scales.keys().filter(|n| stored.quantized(&ck, n)).find_map(|n| match ck.get(n).map(|(_, t)| t.dtype.as_str()) {
-        Some("U8") => Some(format!("{n} is stored as packed 4-bit codes with its scales {}", stored.scales[n])),
+    let unsaved = stored.scales.keys().filter(|n| stored.quantized(&ck, n)).find_map(|n| match ck.get(n).map(|(_, t)| (t.dtype.as_str(), t.shape.len())) {
+        Some(("U8", 3)) => None,
+        Some(("U8", _)) => Some(format!("{n} is stored as packed 4-bit codes with its scales {}", stored.scales[n])),
         _ if stored.restarts(&ck, n) => Some(format!("{n} is stored in FP8 with block scales that start again at each of its {} shards", stored.shards[n])),
         _ => None,
     });
@@ -441,6 +443,19 @@ fn saves_of(c: &ModelConfig) -> Option<Saves> {
 /// directory (glyd-v4), the 12-bit one (glyd-v3) and the compact one (glyd-v6).
 fn plain(layout: Layout) -> bool {
     matches!(layout, Layout::Tiered | Layout::Twelve | Layout::Compact)
+}
+
+/// Why the packer makes no lossless save in the tiered layout of the release in `dir` (its config.json parsed once: `c`), of a family whose penguin is
+/// such a save packed once into the cache (`Saves::plain` and not `Saves::penguin`: the described layers' row): `plain_level_plan`'s refusal, in its
+/// words (experts stacked in one tensor a layer, a matrix stored turned or interleaved, a tensor of another type than bf16 where the save holds the
+/// release's bf16). Such a release's penguin is its own files, read as stored by its loader, which packs each matrix as it loads (`cli::level_dir`).
+/// None where the packer makes the save, or the family's penguin is no such save.
+pub(crate) fn tiered_unsaved(dir: &Path, c: &ModelConfig) -> Option<String> {
+    let form = saves_of(c)?;
+    if !form.plain || form.penguin {
+        return None;
+    }
+    plain_level_plan(dir, Layout::Tiered, Some(c), None).err().map(|e| e.msg)
 }
 
 /// The save plan of the model in `dir` in a layout no level's plan covers (`plain`), where the support table's row of its family says the packer makes these
