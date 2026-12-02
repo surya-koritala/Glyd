@@ -523,8 +523,11 @@ pub fn worker_flags(a: &Args) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// `glyd serve MODEL` as a child process, started with what is the model's own (`Own::flags`).
-pub struct Processes;
+/// `glyd serve MODEL` as a child process, started with what is the model's own (`Own::flags`). `stop`: how long an unloaded model's program is given to end
+/// on its own (it drains on SIGTERM) before it is killed (`--stop-timeout`, llama.cpp's router's; zero: killed at once).
+pub struct Processes {
+    pub stop: Duration,
+}
 
 impl Processes {
     /// The words after `glyd` that start a model's server: `serve MODEL --port 0`, no config file (the service has read it: what it gives this model is in the
@@ -543,6 +546,25 @@ impl Processes {
 struct Child {
     child: std::process::Child,
     port: u16,
+    /// How long it is given to end on its own when it is stopped (`Processes::stop`).
+    grace: Duration,
+}
+
+/// Asks a child to end (SIGTERM: a model's server drains and exits); false where it cannot be asked (Windows: it is killed).
+fn ask_to_end(child: &std::process::Child) -> bool {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: kill sends a signal to the child's own process id; it reads no memory of ours.
+        unsafe { kill(child.id() as i32, 15) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child;
+        false
+    }
 }
 
 impl Handle for Child {
@@ -553,6 +575,16 @@ impl Handle for Child {
         matches!(self.child.try_wait(), Ok(None))
     }
     fn stop(&mut self) {
+        // (given its grace to end on its own where there is one, as llama.cpp's router waits its stop-timeout; then killed)
+        if !self.grace.is_zero() && matches!(self.child.try_wait(), Ok(None)) && ask_to_end(&self.child) {
+            let until = Instant::now() + self.grace;
+            while Instant::now() < until {
+                if !matches!(self.child.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -599,7 +631,7 @@ impl Launcher for Processes {
             .stdin(std::process::Stdio::null())
             .stdout(out.try_clone().map_err(|e| e.to_string())?)
             .stderr(out);
-        let mut child = Child { child: cmd.spawn().map_err(|e| format!("{}: {e}", exe.display()))?, port: 0 };
+        let mut child = Child { child: cmd.spawn().map_err(|e| format!("{}: {e}", exe.display()))?, port: 0, grace: self.stop };
         let t0 = Instant::now();
         loop {
             if let Ok(Some(status)) = child.child.try_wait() {
@@ -670,6 +702,8 @@ struct Entry {
     requests: u64,
     /// The keep-alive its last request set (`keep_alive`; None: the model's own, `Pool::keep_alive_of`): how long it stays loaded when idle (None: no end).
     keep: Option<Option<Duration>>,
+    /// The requests it serves now, each by its lease's number with when it began: it has been busy since the oldest's start (`Config::busy_timeout`).
+    open: Vec<(u64, Instant)>,
 }
 
 #[derive(Default)]
@@ -683,6 +717,9 @@ struct State {
     pins: std::collections::HashMap<String, bool>,
     /// The repos whose files are being deleted: no model of them is loaded meanwhile (`Pool::hold_out`).
     held_out: HashSet<String>,
+    /// The requests waiting for their model: for its load, or for room (`Config::max_queue`); and the number the next lease takes.
+    pending: usize,
+    leases: u64,
 }
 
 /// The repo of a loaded model's key (`Qwen/Qwen3.5-9B:linnet`: `Qwen/Qwen3.5-9B`; a pre-packed repo is its own; a variant's own server, `BASE@NAME`, its base's).
@@ -733,12 +770,25 @@ pub struct Config {
     pub margin: u64,
     /// How long a request waits for a place where every loaded model is in use, before it is answered 503.
     pub wait_for_room: Duration,
+    /// Whether a request for a model that is not loaded loads it (llama.cpp's router: `--no-models-autoload` says not, and a request's `?autoload=` goes over it).
+    pub autoload: bool,
+    /// The most requests that wait for their model, to be loaded or for room (Ollama's `OLLAMA_MAX_QUEUE`, `--max-queue`): the next is answered 503 at once in
+    /// Ollama's words. None: no bound.
+    pub max_queue: Option<usize>,
+    /// A model whose oldest request in flight has run this long is ended (LocalAI's busy timeout, `--busy-timeout`), its requests' answers cut: a model that
+    /// is stuck frees its memory, and the next request loads it again. None: never.
+    pub busy_timeout: Option<Duration>,
 }
+
+/// Ollama's words for a request past the bound of those that wait (`Config::max_queue`), answered 503.
+pub const MAX_QUEUE: &str = "server busy, please try again.  maximum pending requests exceeded";
 
 /// A model held for a request: its port, until it is released.
 pub struct Lease {
     pub port: u16,
     key: String,
+    /// Its number among the model's requests (`Entry::open`).
+    id: u64,
 }
 
 pub struct Pool {
@@ -797,23 +847,52 @@ impl Pool {
 
     /// The model for a request, loaded if it is not (one load at a time per model; the least recently used idle model is unloaded where `max_loaded` is held). Err: (status, why).
     pub fn acquire(&self, spec: &Spec) -> Result<Lease, (u16, String)> {
+        self.acquire_as(spec, true)
+    }
+
+    /// `acquire` for a request that names its model: loaded where it is not only where the service loads on request (`Config::autoload`), or the request says
+    /// so (`asked`, its `?autoload=`); else a model that is not loaded (nor being loaded) is refused 400 in llama.cpp's words.
+    pub fn acquire_asked(&self, spec: &Spec, asked: Option<bool>) -> Result<Lease, (u16, String)> {
+        self.acquire_as(spec, asked.unwrap_or(self.cfg.autoload))
+    }
+
+    fn acquire_as(&self, spec: &Spec, load: bool) -> Result<Lease, (u16, String)> {
         let key = spec.arg.clone();
         let mut st = self.lock();
+        // (whether this request is counted among those that wait for their model: `Config::max_queue`)
+        let mut queued = false;
         loop {
             if st.held_out.contains(repo_of_key(&key)) {
+                st.pending -= queued as usize;
                 return Err((409, format!("{} is being deleted", spec.name)));
             }
             if let Some(i) = st.entries.iter().position(|e| e.spec.arg == key) {
                 if st.entries[i].handle.alive() {
+                    st.pending -= queued as usize;
+                    st.leases += 1;
+                    let id = st.leases;
                     let e = &mut st.entries[i];
                     e.in_flight += 1;
                     e.last_used = Instant::now();
-                    return Ok(Lease { port: e.handle.port(), key });
+                    e.open.push((id, e.last_used));
+                    return Ok(Lease { port: e.handle.port(), key, id });
                 }
                 let dead = st.entries.remove(i);
                 // (it ended by itself: the next request loads it again)
                 self.stop_all(vec![dead], "unloaded", serde_json::json!({"reason": "ended"}));
                 continue;
+            }
+            if !load && !st.loading.contains(&key) {
+                st.pending -= queued as usize;
+                return Err((400, "model is not loaded".to_string()));
+            }
+            // (it waits for its model from here: past the bound of those that wait, it is refused at once, as Ollama's pending queue refuses)
+            if !queued {
+                if self.cfg.max_queue.is_some_and(|n| st.pending >= n) {
+                    return Err((503, MAX_QUEUE.to_string()));
+                }
+                st.pending += 1;
+                queued = true;
             }
             if st.loading.contains(&key) {
                 st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -836,6 +915,7 @@ impl Pool {
                 }
                 None => {
                     st.loading.remove(&key);
+                    st.pending -= 1;
                     self.changed.notify_all();
                     return Err((503, format!("{} models are loaded and all are busy: try again when one has finished", st.entries.len())));
                 }
@@ -881,6 +961,7 @@ impl Pool {
         let free_after = self.probe.free_bytes();
         let mut st = self.lock();
         st.loading.remove(&key);
+        st.pending -= 1;
         let out = match result {
             Ok(handle) => {
                 let port = handle.port();
@@ -890,10 +971,21 @@ impl Pool {
                         st.footprints.insert(key.clone(), b - a);
                     }
                 }
-                st.entries.push(Entry { spec: spec.clone(), handle, started: now, last_used: now, in_flight: 1, requests: 0, keep: None });
+                st.leases += 1;
+                let id = st.leases;
+                st.entries.push(Entry {
+                    spec: spec.clone(),
+                    handle,
+                    started: now,
+                    last_used: now,
+                    in_flight: 1,
+                    requests: 0,
+                    keep: None,
+                    open: vec![(id, now)],
+                });
                 let gpu = st.footprints.get(&key).copied();
                 self.events.emit("ready", &spec.name, &key, serde_json::json!({"load_secs": t0.elapsed().as_secs_f64(), "gpu_bytes": gpu}));
-                Ok(Lease { port, key })
+                Ok(Lease { port, key, id })
             }
             Err(why) => {
                 self.events.emit("load_failed", &spec.name, &key, serde_json::json!({"error": why}));
@@ -953,6 +1045,7 @@ impl Pool {
             if let Some(i) = st.entries.iter().position(|e| e.spec.arg == lease.key) {
                 let e = &mut st.entries[i];
                 e.in_flight = e.in_flight.saturating_sub(1);
+                e.open.retain(|x| x.0 != lease.id);
                 e.last_used = Instant::now();
                 e.requests += 1;
                 match keep {
@@ -1002,8 +1095,30 @@ impl Pool {
         }
     }
 
-    /// The models idle for the keep-alive are unloaded; how many.
+    /// The models idle for the keep-alive are unloaded, and those busy past the busy timeout ended (`Config::busy_timeout`); how many.
     pub fn reap(&self) -> usize {
+        let stuck: Vec<Entry> = match self.cfg.busy_timeout {
+            None => Vec::new(),
+            Some(t) => {
+                let mut st = self.lock();
+                let now = Instant::now();
+                let (stuck, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut st.entries)
+                    .into_iter()
+                    .partition(|e| e.open.iter().map(|x| x.1).min().is_some_and(|since| now.duration_since(since) >= t));
+                st.entries = kept;
+                stuck
+            }
+        };
+        let busy = stuck.len();
+        for e in &stuck {
+            eprintln!("glyd service: {} has been busy past the busy timeout: it is ended (its requests' answers are cut)", e.spec.name);
+        }
+        self.stop_all(stuck, "unloaded", serde_json::json!({"reason": "busy"}));
+        busy + self.reap_idle()
+    }
+
+    /// The models idle for the keep-alive unloaded; how many.
+    fn reap_idle(&self) -> usize {
         let gone: Vec<Entry> = {
             let mut st = self.lock();
             let now = Instant::now();
@@ -1631,8 +1746,8 @@ impl Server {
 
     /// `POST /api/show` of a variant: its base's answer (loaded for it, as any `/api/show` through the service is), with the variant's Modelfile, its
     /// parameters, its system prompt and its base as `parent_model`.
-    fn show_variant(&self, s: &mut TcpStream, spec: &Spec, v: &crate::variant::Variant) {
-        let lease = match self.pool.acquire(spec) {
+    fn show_variant(&self, s: &mut TcpStream, spec: &Spec, v: &crate::variant::Variant, autoload: Option<bool>) {
+        let lease = match self.pool.acquire_asked(spec, autoload) {
             Ok(l) => l,
             Err((code, why)) => return ollama_error(s, code, &why),
         };
@@ -2061,9 +2176,9 @@ impl Server {
                 }
                 // (a variant: what Ollama's show says of it is its own; a request for it has its defaults written in where it says nothing itself)
                 if let (Some(v), "/api/show") = (&spec.variant, p) {
-                    return self.show_variant(&mut s, &spec, v);
+                    return self.show_variant(&mut s, &spec, v, autoload_of(query));
                 }
-                match self.pool.acquire(&spec) {
+                match self.pool.acquire_asked(&spec, autoload_of(query)) {
                     Ok(lease) => {
                         match &spec.variant {
                             Some(v) => forward(&mut s, &with_body(&req, v.apply(p, &req.body)), lease.port),
@@ -2080,7 +2195,11 @@ impl Server {
                 let named = query.split('&').find_map(|kv| kv.strip_prefix("model=")).filter(|m| !m.is_empty()).map(unescape);
                 if let Some(name) = named {
                     let local = (self.local)();
-                    return match self.models.spec(&name, &self.manifest, &local, &crate::config::ident).and_then(|sp| self.pool.acquire(&sp)) {
+                    return match self
+                        .models
+                        .spec(&name, &self.manifest, &local, &crate::config::ident)
+                        .and_then(|sp| self.pool.acquire_asked(&sp, autoload_of(query)))
+                    {
                         Ok(lease) => {
                             forward(&mut s, &req, lease.port);
                             self.pool.release(lease);
@@ -2105,6 +2224,11 @@ impl Server {
             _ => error(&mut s, 404, "not found"),
         }
     }
+}
+
+/// A request's `?autoload=` (llama.cpp's router's): `true` or `1` loads its model where it is not loaded, anything else does not; None where it does not say.
+fn autoload_of(query: &str) -> Option<bool> {
+    query.split('&').find_map(|kv| kv.strip_prefix("autoload=")).map(|v| v == "true" || v == "1")
 }
 
 /// The request passed to the worker on `port` and its answer streamed back to the end (the connection is closed after it on both sides, so a server-sent stream is passed as it comes).
@@ -2168,6 +2292,18 @@ fn serve(
         life: Arc::default(),
         admin,
         busy: Mutex::default(),
+    });
+    // (the models the config file says are loaded at the start, one after another on a thread of their own: llama.cpp's `load-on-startup`; each is then a model
+    // like any other, unloaded when idle unless pinned)
+    let first = sv.clone();
+    std::thread::spawn(move || {
+        for name in first.models.file.on_startup() {
+            let local = (first.local)();
+            match first.models.spec(&name, &first.manifest, &local, &crate::config::ident).and_then(|sp| first.pool.acquire(&sp)) {
+                Ok(lease) => first.pool.release(lease),
+                Err((_, why)) => eprintln!("glyd service: load_on_startup {name}: {why}"),
+            }
+        }
     });
     let accept = sv.clone();
     std::thread::spawn(move || {
@@ -2278,8 +2414,27 @@ pub fn run(a: &Args) -> i32 {
         eprintln!("glyd service: {why}");
         return 1;
     }
-    let pool =
-        Pool::new(Box::new(Processes), Box::new(NvidiaSmi), Config { keep_alive, max_loaded, margin: DEFAULT_MARGIN, wait_for_room: DEFAULT_WAIT_FOR_ROOM });
+    // (llama.cpp's router's: the memory a load leaves free, how long an unloaded model's program is given to end, whether a request loads its model)
+    let (margin, stop_grace, autoload) = match router_options(a) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("glyd service: {e}");
+            return 1;
+        }
+    };
+    // (Ollama's bound of the requests that wait for their model, and LocalAI's busy timeout)
+    let (max_queue, busy_timeout) = match queue_options(a) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("glyd service: {e}");
+            return 1;
+        }
+    };
+    let pool = Pool::new(
+        Box::new(Processes { stop: stop_grace }),
+        Box::new(NvidiaSmi),
+        Config { keep_alive, max_loaded, margin, wait_for_room: DEFAULT_WAIT_FOR_ROOM, autoload, max_queue, busy_timeout },
+    );
     let secret = match ensure_secret() {
         Ok(s) => s,
         Err(e) => {
@@ -2342,6 +2497,37 @@ pub fn run(a: &Args) -> i32 {
     std::thread::sleep(Duration::from_millis(200)); // (the answer to the stop request goes out first)
     sv.pool.shutdown();
     0
+}
+
+/// The service's options of llama.cpp's router: `--models-memory-margin MIB` (the memory a load leaves free beside a model: 768 MiB where not given),
+/// `--stop-timeout SECS` (how long an unloaded model's program is given to end on its own before it is killed: none where not given) and
+/// `--no-models-autoload` (a request does not load its model; `?autoload=true` on it does). Err: the refusal, in words.
+fn router_options(a: &Args) -> Result<(u64, Duration, bool), String> {
+    let margin = match a.flag("models-memory-margin") {
+        None => DEFAULT_MARGIN,
+        Some(t) => t.trim().parse::<u64>().map(|mib| mib << 20).map_err(|_| format!("--models-memory-margin {t}: not a number of MiB"))?,
+    };
+    let stop = match a.flag("stop-timeout") {
+        None => Duration::ZERO,
+        Some(t) => Duration::from_secs(t.trim().parse::<u64>().map_err(|_| format!("--stop-timeout {t}: not a number of seconds"))?),
+    };
+    Ok((margin, stop, !a.has("no-models-autoload")))
+}
+
+/// `--max-queue N` (Ollama's `OLLAMA_MAX_QUEUE`: the most requests that wait for their model; none where not given) and `--busy-timeout SECS` (LocalAI's: a
+/// model busy with a request that long is ended; none where not given, or 0). Err: the refusal, in words.
+fn queue_options(a: &Args) -> Result<(Option<usize>, Option<Duration>), String> {
+    let queue = match a.flag("max-queue") {
+        None => None,
+        Some(t) => Some(t.trim().parse::<usize>().ok().filter(|&n| n >= 1).ok_or(format!("--max-queue {t}: not a number of requests, 1 or more"))?),
+    };
+    let busy = match a.flag("busy-timeout") {
+        None => None,
+        Some(t) => {
+            Some(t.trim().parse::<u64>().map_err(|_| format!("--busy-timeout {t}: not a number of seconds"))?).filter(|&n| n > 0).map(Duration::from_secs)
+        }
+    };
+    Ok((queue, busy))
 }
 
 fn service_key(a: &Args) -> Option<String> {
@@ -3457,7 +3643,111 @@ pub(crate) mod tests {
     }
 
     fn pool(f: &Arc<Fakes>, keep: Option<Duration>, max: usize) -> Pool {
-        Pool::new(Box::new(f.clone()), Box::new(NoProbe), Config { keep_alive: keep, max_loaded: max, margin: 0, wait_for_room: Duration::ZERO })
+        Pool::new(
+            Box::new(f.clone()),
+            Box::new(NoProbe),
+            Config { keep_alive: keep, max_loaded: max, margin: 0, wait_for_room: Duration::ZERO, autoload: true, max_queue: None, busy_timeout: None },
+        )
+    }
+
+    /// llama.cpp's router's options: `--no-models-autoload` (a request for a model that is not loaded is refused 400 in its words, unless its `?autoload=true`
+    /// says to load it; one that is loaded is served), the memory margin in MiB, and `--stop-timeout` (an unloaded model's program asked to end, and killed only
+    /// past its grace).
+    #[test]
+    fn the_routers_options_load_on_request_margin_and_stop() {
+        let f = Fakes::new();
+        let p = Pool::new(
+            Box::new(f.clone()),
+            Box::new(NoProbe),
+            Config { keep_alive: None, max_loaded: 2, margin: 0, wait_for_room: Duration::ZERO, autoload: false, max_queue: None, busy_timeout: None },
+        );
+        assert_eq!(p.acquire_asked(&spec("a/x"), None).err(), Some((400, "model is not loaded".to_string())));
+        assert_eq!(f.starts.load(Ordering::SeqCst), 0);
+        let l = p.acquire_asked(&spec("a/x"), Some(true)).unwrap();
+        p.release(l);
+        let l = p.acquire_asked(&spec("a/x"), None).unwrap();
+        p.release(l);
+        assert_eq!((f.starts.load(Ordering::SeqCst), p.acquire_asked(&spec("a/y"), Some(false)).is_err()), (1, true));
+        p.shutdown();
+        assert_eq!((autoload_of("model=m&autoload=false"), autoload_of("autoload=1"), autoload_of("model=m")), (Some(false), Some(true), None));
+        let opts = |w: &[&str]| router_options(&Args::from(["service"].iter().chain(w).map(|x| x.to_string())));
+        assert_eq!(opts(&[]), Ok((DEFAULT_MARGIN, Duration::ZERO, true)));
+        assert_eq!(opts(&["--models-memory-margin", "1024", "--stop-timeout", "10", "--no-models-autoload"]), Ok((1 << 30, Duration::from_secs(10), false)));
+        assert!(opts(&["--stop-timeout", "soon"]).unwrap_err().contains("not a number of seconds"));
+        // (a program asked to end ends of the signal within its grace; with none it is killed)
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            for (grace, signal) in [(Duration::from_secs(60), 15), (Duration::ZERO, 9)] {
+                let mut c = Child { child: std::process::Command::new("sleep").arg("600").spawn().unwrap(), port: 0, grace };
+                c.stop();
+                assert_eq!(c.child.try_wait().unwrap().and_then(|s| s.signal()), Some(signal), "{grace:?}");
+            }
+        }
+    }
+
+    /// Ollama's bound of the requests that wait for their model (one waits for a load, and the next for another model is refused 503 at once, in Ollama's
+    /// words), and LocalAI's busy timeout (a model with a request open past it is ended; an idle one is not, and the late request's release is no fault).
+    #[test]
+    fn the_requests_that_wait_are_bounded_and_a_stuck_model_is_ended() {
+        let f = Arc::new(Fakes { delay: Duration::from_secs(1), ..Arc::try_unwrap(Fakes::new()).ok().unwrap() });
+        let cfg = |max_queue, busy_timeout| Config {
+            keep_alive: None,
+            max_loaded: 4,
+            margin: 0,
+            wait_for_room: Duration::ZERO,
+            autoload: true,
+            max_queue,
+            busy_timeout,
+        };
+        let p = Arc::new(Pool::new(Box::new(f.clone()), Box::new(NoProbe), cfg(Some(1), None)));
+        let p2 = p.clone();
+        let first = std::thread::spawn(move || p2.acquire(&spec("a/x")).map(|l| p2.release(l)));
+        let t = Instant::now();
+        while p.status("a/x") != "loading" {
+            assert!(t.elapsed() < Duration::from_secs(10), "the first load did not begin");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(p.acquire(&spec("a/y")).err(), Some((503, MAX_QUEUE.to_string())));
+        first.join().unwrap().unwrap();
+        // (a model that is loaded is served whatever waits)
+        let l = p.acquire(&spec("a/x")).unwrap();
+        p.release(l);
+        p.shutdown();
+        let f = Fakes::new();
+        let p = Pool::new(Box::new(f.clone()), Box::new(NoProbe), cfg(None, Some(Duration::from_millis(1))));
+        let idle = p.acquire(&spec("a/y")).unwrap();
+        p.release(idle);
+        let stuck = p.acquire(&spec("a/x")).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!((p.reap(), p.loaded()), (1, vec!["a/y".to_string()]));
+        p.release(stuck);
+        assert_eq!(p.loaded(), ["a/y"]);
+        let opts = |w: &[&str]| queue_options(&Args::from(["service"].iter().chain(w).map(|x| x.to_string())));
+        assert_eq!(opts(&["--max-queue", "512", "--busy-timeout", "300"]), Ok((Some(512), Some(Duration::from_secs(300)))));
+        assert_eq!(opts(&["--busy-timeout", "0"]), Ok((None, None)));
+        assert!(opts(&["--max-queue", "0"]).unwrap_err().contains("1 or more"));
+        p.shutdown();
+    }
+
+    /// llama.cpp's `load-on-startup`: a model whose section says `load_on_startup = true` is loaded when the service starts, before any request names it; the
+    /// others are not; a key of another kind is refused at the start.
+    #[test]
+    fn a_model_the_file_says_is_loaded_when_the_service_starts() {
+        let text = "[model.\"a/x\"]\nload_on_startup = true\n\n[model.\"a/y\"]\nload_on_startup = false\n";
+        let file = crate::config::File::parse(text, Path::new("/c/config.toml")).unwrap();
+        assert_eq!(file.on_startup(), ["a/x"]);
+        let bad = crate::config::File::parse("[model.\"a/x\"]\nload_on_startup = \"yes\"\n", Path::new("/c/config.toml")).unwrap_err();
+        assert!(bad.contains("load_on_startup: it holds true or false"), "{bad}");
+        let f = Fakes::new();
+        let (_addr, sv) = live_with(&f, None, None, true, Models { file, ..Models::default() });
+        let t = Instant::now();
+        while sv.pool.loaded().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(10), "nothing was loaded at the start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!((sv.pool.loaded(), f.starts.load(Ordering::SeqCst)), (vec!["a/x".to_string()], 1));
+        sv.pool.shutdown();
     }
 
     #[test]
@@ -3552,7 +3842,7 @@ pub(crate) mod tests {
         let p = Arc::new(Pool::new(
             Box::new(f.clone()),
             Box::new(NoProbe),
-            Config { keep_alive: None, max_loaded: 1, margin: 0, wait_for_room: Duration::from_secs(5) },
+            Config { keep_alive: None, max_loaded: 1, margin: 0, wait_for_room: Duration::from_secs(5), autoload: true, max_queue: None, busy_timeout: None },
         ));
         let ts: Vec<_> = ["a/a", "a/b"]
             .iter()
@@ -4202,7 +4492,7 @@ pub(crate) mod tests {
         let pool = Pool::new(
             Box::new(OnGpu { inner: Fakes::new(), gpu: gpu.clone() }),
             Box::new(gpu.clone()),
-            Config { keep_alive: None, max_loaded: max, margin: 0, wait_for_room: Duration::ZERO },
+            Config { keep_alive: None, max_loaded: max, margin: 0, wait_for_room: Duration::ZERO, autoload: true, max_queue: None, busy_timeout: None },
         );
         (pool, gpu)
     }

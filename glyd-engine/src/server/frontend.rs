@@ -194,9 +194,11 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
                 return drain(&mut rd, &mut wr).await;
             }
         };
-        if h.len > MAX_BODY {
+        // (the operator's bound of a body: `--max-body-bytes`)
+        let most = ctx.rt.admission().max_body;
+        if h.len > most {
             crate::ops::refused(413);
-            say(&mut wr, 413, &format!("the request's body is over {} MiB", MAX_BODY >> 20)).await;
+            say(&mut wr, 413, &format!("the request's body is over {}", body_bound(most))).await;
             return drain(&mut rd, &mut wr).await;
         }
         let lower = String::from_utf8_lossy(&head_bytes).to_ascii_lowercase();
@@ -250,6 +252,7 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
         let body: Vec<u8> = buf.drain(..h.len).collect();
         let head_request = h.method == "HEAD";
         let mut req = req_of(h, body);
+        req.most = most;
         req.peer = peer;
         let id = REQUESTS.fetch_add(1, Ordering::SeqCst) + 1;
         // (the id its answer carries: the client's X-Request-Id where it is one to echo, else the server's own number for it, which a reply's id has)

@@ -17,9 +17,9 @@ pub struct Context {
     pub failed: Mutex<Option<(f64, String)>>,
     /// What `/v1/glyd/info` says that does not change while the server runs (`serve` sets it once the model is loaded).
     pub info: OnceLock<crate::server::Info>,
-    /// The fingerprint of what serves the model (`server::fingerprint`: the build, the model and its level, the settings that can change a reply), made once: the
-    /// `system_fingerprint` of every reply.
-    pub fingerprint: OnceLock<String>,
+    /// The `system_fingerprint` of every reply (`server::fingerprint`), made once: by default the fingerprint of what serves the model (the build, the model and its
+    /// level, the settings that can change a reply), else what the operator's `--fingerprint-mode` says (a value of their own, or None: no fingerprint).
+    pub fingerprint: OnceLock<Option<String>>,
     /// What the server says of how it serves the model (`server::properties`: the chat template, what it can do, the modalities, the defaults), made once: the fields
     /// `/v1/glyd/info` has of them.
     pub properties: OnceLock<Vec<(&'static str, glyd_gpu::json::Value)>>,
@@ -35,6 +35,9 @@ pub struct Context {
     /// The requests that run on the model, and the last that ended, by id (`/v1/glyd/requests/ID`): each model's, so that one model's server neither finds nor
     /// cancels another's.
     pub(crate) tracks: Mutex<std::collections::VecDeque<crate::server::Track>>,
+    /// What the operator bounds the model's requests by (`--max-in-flight`, `--max-queued-requests`, the waiting and running times ...: `ops::Admission`), set once
+    /// where its server starts; the defaults where it is not (`admission`).
+    pub admission: OnceLock<crate::ops::Admission>,
 }
 
 thread_local! {
@@ -56,7 +59,14 @@ impl Context {
             tell_cached: AtomicBool::new(std::env::var_os("GLYD_ENGINE_CACHED_USAGE").is_some_and(|v| v == "1")),
             kv_events: std::env::var_os("GLYD_ENGINE_KV_EVENTS").is_some_and(|v| v == "1").then(crate::kv_events::Log::new),
             tracks: Mutex::new(std::collections::VecDeque::new()),
+            admission: OnceLock::new(),
         })
+    }
+
+    /// The bounds of the model's requests (`admission`): the operator's, else the defaults.
+    pub fn admission(&self) -> &crate::ops::Admission {
+        static DEFAULT: OnceLock<crate::ops::Admission> = OnceLock::new();
+        self.admission.get().unwrap_or_else(|| DEFAULT.get_or_init(crate::ops::Admission::default))
     }
 
     /// A context of its own whose cache's events are kept (`kv_events`), whatever the environment says: a test's, or a program that reads them itself.

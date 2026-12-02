@@ -897,6 +897,27 @@ pub fn operator_of(a: &Args) -> Done<server::Operator> {
             }
         })?;
     }
+    // (llama.cpp's: what is put in before the closing mark where a budget ends the thinking)
+    op.budget_message = a.flag("reasoning-budget-message").filter(|m| !m.is_empty()).map(str::to_string);
+    // (vLLM's streaming flags: the tokens a delta carries where a request does not say, the usage in every stream, the seconds of silence before a comment)
+    if let Some(t) = a.flag("stream-interval") {
+        op.stream_interval = Some(t.trim().parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+            Refusal::new(format!("--stream-interval {t}: not a number of tokens"), "Give the tokens a streamed delta carries, 1 or more (1 by default)")
+        })?);
+    }
+    op.force_usage = a.has("enable-force-include-usage");
+    if let Some(t) = a.flag("sse-keep-alive-interval") {
+        op.keep_alive = Some(t.trim().parse::<u64>().map_err(|_| {
+            Refusal::new(
+                format!("--sse-keep-alive-interval {t}: not a number of seconds"),
+                "Give the seconds of a stream's silence before a comment, or 0 for none (1 by default)",
+            )
+        })?);
+    }
+    if a.has("fingerprint-mode") || a.has("fingerprint-value") {
+        op.fingerprint = server::Fingerprint::of(a.flag("fingerprint-mode").unwrap_or("full"), a.flag("fingerprint-value"))
+            .map_err(|e| Refusal::new(e, "--fingerprint-mode full, hash, none, or custom with --fingerprint-value TEXT"))?;
+    }
     Ok(op)
 }
 
@@ -908,7 +929,69 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
     }
     sampling_defaults(a, &mut Params::default())?;
     max_logprobs_of(a)?;
+    admission_of(a)?;
+    knobs_of(a)?;
     operator_of(a).map(|_| ())
+}
+
+/// The operator's settings of the scheduler (`sched::Knobs`): vLLM's `--max-num-active-seqs N`, `--long-prefill-token-threshold N` (0: none) and
+/// `--prefill-schedule-interval N` (1: every round), and TensorRT-LLM's `--batch-wait-timeout-ms N` (0: none). Each off where it is not given; a value that is
+/// not a number of its kind is a refusal, before the model loads.
+pub(crate) fn knobs_of(a: &Args) -> Done<crate::sched::Knobs> {
+    let num = |name: &str, least: u64, what: &str| -> Done<Option<u64>> {
+        let Some(t) = a.flag(name) else { return Ok(None) };
+        t.trim().parse::<u64>().ok().filter(|&n| n >= least).map(Some).ok_or_else(|| {
+            Refusal::new(
+                format!("--{name} {t}: not a number of {what}"),
+                format!("Give {least} or more, or leave the flag out (docs/serve-api.md, The scheduler)"),
+            )
+        })
+    };
+    let ms = num("batch-wait-timeout-ms", 0, "milliseconds")?.filter(|&n| n > 0);
+    Ok(crate::sched::Knobs {
+        max_active: num("max-num-active-seqs", 1, "sequences")?.map(|n| n as usize),
+        long_prefill: num("long-prefill-token-threshold", 0, "tokens")?.filter(|&n| n > 0).map(|n| n as usize),
+        prefill_interval: num("prefill-schedule-interval", 1, "rounds")?.filter(|&n| n > 1),
+        batch_wait: ms.map(std::time::Duration::from_millis),
+    })
+}
+
+/// What the operator bounds the requests by (`ops::Admission`): `--max-in-flight N` (8,192 where not given), TGI's `--max-concurrent-requests N` (429), SGLang's
+/// `--max-queued-requests N`, vLLM's `--max-queued-tokens N` (its own name, `--max-num-queued-tokens`, too), and SGLang's waiting and running bounds as
+/// `--waiting-timeout SECS` and `--running-timeout SECS` (0: none, as SGLang's -1); each of these but the first has no bound where it is not given. And
+/// `--max-body-bytes N` (TGI's `--payload-limit` too; 16 MiB where not given). A value that is not a number of its kind is a refusal, before the model loads.
+pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
+    let mut b = crate::ops::Admission::default();
+    let count = |names: &[&str], what: &str| -> Done<Option<u64>> {
+        let Some((name, t)) = names.iter().find_map(|n| a.flag(n).map(|t| (*n, t))) else { return Ok(None) };
+        match t.trim().parse::<u64>() {
+            Ok(n) if n >= 1 => Ok(Some(n)),
+            _ => Err(Refusal::new(
+                format!("--{name} {t}: not a number of {what}"),
+                format!("Give the most {what}, 1 or more, or leave the flag out for no bound"),
+            )),
+        }
+    };
+    let secs = |name: &str| -> Done<Option<std::time::Duration>> {
+        let Some(t) = a.flag(name) else { return Ok(None) };
+        match t.trim().parse::<u64>() {
+            Ok(0) => Ok(None),
+            Ok(n) => Ok(Some(std::time::Duration::from_secs(n))),
+            Err(_) => Err(Refusal::new(format!("--{name} {t}: not a number of seconds"), "Give whole seconds, or 0 for no bound")),
+        }
+    };
+    if let Some(n) = count(&["max-in-flight"], "requests in flight")? {
+        b.max_in_flight = n as usize;
+    }
+    b.max_concurrent = count(&["max-concurrent-requests"], "concurrent requests")?.map(|n| n as usize);
+    b.max_queued = count(&["max-queued-requests"], "requests waiting")?.map(|n| n as usize);
+    b.max_queued_tokens = count(&["max-queued-tokens", "max-num-queued-tokens"], "prompt tokens waiting")?;
+    b.waiting_timeout = secs("waiting-timeout")?;
+    b.running_timeout = secs("running-timeout")?;
+    if let Some(n) = count(&["max-body-bytes", "payload-limit"], "bytes of a request's body")? {
+        b.max_body = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    Ok(b)
 }
 
 /// `--max-logprobs N`: the most likeliest tokens a request's log-probabilities may list at a place (20 where not given, vLLM's default). -1, vLLM's word for the whole
@@ -1105,6 +1188,13 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         Ok(o) => o,
         Err(r) => return fail(ui, &r),
     };
+    // (the operator's bounds of the requests: this model's, its server's and its scheduler's)
+    match admission_of(a) {
+        Ok(b) => {
+            let _ = crate::runtime::context::Context::current().admission.set(b);
+        }
+        Err(r) => return fail(ui, &r),
+    }
     let (mut e, tok, chat, defaults, vocab, line, mut info) = match load_lossy(a, layout, &name, ui) {
         Ok(x) => x,
         Err(r) => return fail(ui, &r),
@@ -1192,7 +1282,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             // (the host tier of KV pages, #569: within what the computer has free after the experts' memory; where the engine does not copy its blocks to the host
             // it is off, and the start says why where the operator asked for it)
             let asked = crate::kv_host::asked(a).unwrap_or(None);
-            let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0));
+            // (and the operator's settings of the scheduler, checked before the load)
+            let knobs = knobs_of(a).unwrap_or_default();
+            let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
             if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
                 ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));
             }
@@ -2641,6 +2733,9 @@ mod tests {
             assert_eq!(operator_of(&args(&words)).ok().unwrap().reasoning_budget, want, "{words:?}");
         }
         assert!(operator_of(&args(&["--reasoning-budget", "lots"])).err().unwrap().what.contains("--reasoning-budget lots"));
+        // (llama.cpp's message where the budget ends the thinking)
+        let m = operator_of(&args(&["--reasoning-budget", "64", "--reasoning-budget-message", "Time to answer."])).ok().unwrap();
+        assert_eq!((m.reasoning_budget, m.budget_message.as_deref()), (Some(64), Some("Time to answer.")));
         // the strict level of tool calls: forced unless said
         assert_eq!(operator_of(&args(&[])).ok().unwrap().tool_strict, server::Strict::Forced);
         for (l, want) in
@@ -2649,6 +2744,23 @@ mod tests {
             assert_eq!(operator_of(&args(&["--tool-strict", l])).ok().unwrap().tool_strict, want);
         }
         assert!(operator_of(&args(&["--tool-strict", "some"])).err().unwrap().what.contains("off, forced, function, all"));
+        // vLLM's streaming flags and its fingerprint's modes: none set unless said
+        let o = operator_of(&args(&["--stream-interval", "4", "--enable-force-include-usage", "--sse-keep-alive-interval", "0", "--fingerprint-mode", "hash"]))
+            .ok()
+            .unwrap();
+        assert_eq!((o.stream_interval, o.force_usage, o.keep_alive, o.fingerprint), (Some(4), true, Some(0), server::Fingerprint::Hash));
+        let d = operator_of(&args(&[])).ok().unwrap();
+        assert_eq!((d.stream_interval, d.force_usage, d.keep_alive, d.fingerprint), (None, false, None, server::Fingerprint::Full));
+        let c = operator_of(&args(&["--fingerprint-mode", "custom", "--fingerprint-value", "mine"])).ok().unwrap();
+        assert_eq!(c.fingerprint, server::Fingerprint::Custom("mine".to_string()));
+        for (words, said) in [
+            (&["--stream-interval", "0"][..], "not a number of tokens"),
+            (&["--fingerprint-mode", "custom"][..], "needs --fingerprint-value"),
+            (&["--fingerprint-value", "mine"][..], "only with --fingerprint-mode custom"),
+            (&["--fingerprint-mode", "some"][..], "one of full, hash, custom, none"),
+        ] {
+            assert!(operator_of(&args(words)).err().unwrap().what.contains(said), "{words:?}");
+        }
         // the cap on a place's log-probabilities: 20 unless said; -1 (the whole vocabulary) refused in words
         assert_eq!((max_logprobs_of(&args(&[])).ok(), max_logprobs_of(&args(&["--max-logprobs", "100"])).ok()), (Some(20), Some(100)));
         assert!(max_logprobs_of(&args(&["--max-logprobs", "-1"])).err().unwrap().what.contains("whole vocabulary"));
@@ -2680,6 +2792,56 @@ mod tests {
         ] {
             assert!(media_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
         }
+        // the operator's bounds of the requests: none but the requests in flight unless said; vLLM's name of the tokens' bound too; 0 seconds is no bound
+        assert_eq!(admission_of(&args(&[])).ok(), Some(crate::ops::Admission::default()));
+        let b = admission_of(&args(&[
+            "--max-in-flight",
+            "64",
+            "--max-concurrent-requests",
+            "8",
+            "--max-queued-requests",
+            "16",
+            "--max-num-queued-tokens",
+            "40000",
+            "--waiting-timeout",
+            "30",
+            "--running-timeout",
+            "0",
+            "--payload-limit",
+            "2000000",
+        ]))
+        .ok()
+        .unwrap();
+        assert_eq!(
+            (b.max_in_flight, b.max_concurrent, b.max_queued, b.max_queued_tokens, b.waiting_timeout, b.running_timeout, b.max_body),
+            (64, Some(8), Some(16), Some(40_000), Some(std::time::Duration::from_secs(30)), None, 2_000_000)
+        );
+        for (words, said) in [(["--max-queued-requests", "0"], "not a number of requests waiting"), (["--waiting-timeout", "soon"], "not a number of seconds")]
+        {
+            assert!(admission_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
+        }
+        // the scheduler's: none unless said; 0 (and an interval of 1) is none
+        assert_eq!(knobs_of(&args(&["--long-prefill-token-threshold", "0", "--prefill-schedule-interval", "1"])).ok(), Some(crate::sched::Knobs::default()));
+        let k = knobs_of(&args(&[
+            "--max-num-active-seqs",
+            "2",
+            "--long-prefill-token-threshold",
+            "512",
+            "--prefill-schedule-interval",
+            "4",
+            "--batch-wait-timeout-ms",
+            "20",
+        ]))
+        .ok()
+        .unwrap();
+        let want = crate::sched::Knobs {
+            max_active: Some(2),
+            long_prefill: Some(512),
+            prefill_interval: Some(4),
+            batch_wait: Some(std::time::Duration::from_millis(20)),
+        };
+        assert_eq!(k, want);
+        assert!(knobs_of(&args(&["--max-num-active-seqs", "0"])).err().unwrap().what.contains("not a number of sequences"));
         // (vLLM's other two levels are refused with why: they hold some calls otherwise than the nearest of Glyd's)
         for (l, nearest) in [("auto", "forced"), ("parameter", "all")] {
             let what = operator_of(&args(&["--tool-strict", l])).err().unwrap().what;
