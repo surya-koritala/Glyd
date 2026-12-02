@@ -2216,6 +2216,37 @@ pub fn granite_moe_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/granite_moe_tiny_manifest.json"), out, 0x2026_1201_0000_0632, true, "Granite Swash model with experts")
 }
 
+/// Granite's small model, dense (`granite`: Llama's layers with Granite's multipliers, the embedding times 12, each block's output times 0.22 before it is
+/// added, the scores times 1/128, the logits over 16; four layers 512 wide over the whole context, 4 query and 2 key-value heads of 128, the rotary at base
+/// 1e7, a gated SiLU MLP 1024 wide, the head its own, drawn 16 times wider than a matrix's draw so that the logits over 16 have clear leads, a vocabulary of
+/// 4096): the family's case, no release's.
+pub fn granite_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/granite_tiny_manifest.json"), out, GRANITE_SEED, true, "Granite model")
+}
+
+/// The seed of `granite_random`'s draw.
+pub const GRANITE_SEED: u64 = 0x2026_1201_0000_0724;
+
+/// Granite Speech's small model, its text model alone (`granite_random`'s layout with the yarn rotary, factor 4 over 2,048 positions at base 1e4, the
+/// logits over 8, the head drawn 8 times wider) under the release's names (`language_model.model.`, `language_model.lm_head`). Its config is the release's with a small speech
+/// encoder's and projector's keys, whose tensors it has none of (a save holds only what the description reads). The family's case, no release's.
+pub fn granite_speech_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/granite_speech_tiny_manifest.json"), out, GRANITE_SPEECH_SEED, true, "Granite Speech model")
+}
+
+/// The seed of `granite_speech_random`'s draw.
+pub const GRANITE_SPEECH_SEED: u64 = 0x2026_1201_0000_0725;
+
+/// Granite Docling's small model, its text model alone (`granite_random`'s layout with each block's output times 0.263 and the logits over 4, the head the
+/// embedding) under the release's names (`model.text_model.`). Its config is the release's with a small vision encoder's and router's keys and three draft
+/// layers counted, whose tensors it has none of. The family's case, no release's.
+pub fn granite_docling_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/granite_docling_tiny_manifest.json"), out, GRANITE_DOCLING_SEED, true, "Granite Docling model")
+}
+
+/// The seed of `granite_docling_random`'s draw.
+pub const GRANITE_DOCLING_SEED: u64 = 0x2026_1201_0000_0726;
+
 /// Mellum 2's small model (Qwen3-style attention, queries and keys normed with a weight; four layers, two windowed to 8 positions with the plain rotary and two
 /// over the whole context with a yarn rotary; three of them a mixture of 8 experts, the best 2 of the router's softmax divided by their sum, and one a gated
 /// MLP; 4 query and 2 key-value heads of 128, a head of its own, a vocabulary of 4096): the family's case, no release's.
@@ -3703,6 +3734,36 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             // (its routers take 2 experts of 8 by the softmax of their logits: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "granite",
+            family: "Granite, dense (Llama's layers with a scaled embedding, residual, scores and logits, on the executor)",
+            weights: Weights::Random(granite_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "granite-speech",
+            family: "Granite Speech's text model (the dense Granite layout with the yarn rotary under the release's names, on the executor)",
+            weights: Weights::Random(granite_speech_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "granite-docling",
+            family: "Granite Docling's text model (the dense Granite layout, its head the embedding, under the release's names, on the executor)",
+            weights: Weights::Random(granite_docling_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
             also: None,
         },
         Case {
@@ -7829,7 +7890,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" | "alpamayo-edge" | "alpamayo-super" => {
             crate::dynamic::dense::load(dir, o)?
@@ -7924,6 +7985,9 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "domynedge" => domynedge_random(dir),
         "granite-swa" => granite_swa_random(dir),
         "granite-moe" => granite_moe_random(dir),
+        "granite" => granite_random(dir),
+        "granite-speech" => granite_speech_random(dir),
+        "granite-docling" => granite_docling_random(dir),
         "mellum" => mellum_random(dir),
         "lfm3" => lfm3_random(dir),
         "muse-glimmer" => muse_glimmer_random(dir),
