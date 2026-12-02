@@ -1,7 +1,7 @@
 //! The Hugging Face Hub, for a model that is not on this machine yet: the repo's files listed, then downloaded into the cache `huggingface_hub` keeps (`$HF_HUB_CACHE`, `models--ORG--NAME/` with
 //! `blobs/`, `snapshots/<commit>/` and `refs/`), so that every tool on the machine shares one copy. A large file comes as ranges on several connections, is kept where it stopped (a run again
 //! goes on from there) and is checked by size and, where the Hub gives it, by SHA-256. The token (HF_TOKEN, or the file `hf login` wrote) goes to the Hub's own host only, never to the
-//! storage a file redirects to.
+//! storage a file redirects to, and never in plain http through a proxy (`token_goes`). The proxy and the certificate authorities are src/net.rs's.
 
 use crate::os::FileExt;
 use glyd_gpu::json::Value;
@@ -98,6 +98,9 @@ pub fn hub_cache() -> PathBuf {
     let home = var("HF_HOME").unwrap_or_else(|| var("XDG_CACHE_HOME").unwrap_or_else(|| Path::new(&crate::os::home()).join(".cache")).join("huggingface"));
     home.join("hub")
 }
+
+/// Whether the note of a token that was not sent (`Hub::token_goes`) has been said.
+static TOKEN_HELD_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A token given as a flag (`--hf-token TOKEN`): it comes before the environment's and the saved login's.
 static TOKEN_FLAG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -252,19 +255,42 @@ impl Hub {
         self.token.is_some()
     }
 
-    /// One GET with its headers. Over IPv4 alone once `v4` says so. Otherwise as the system routes it, and where that fails (no connection, no answer before the timeout, a connection reset: a
+    /// Whether the token goes with a request to `url`: to the Hub's own address alone (its scheme, host and port: not the storage a file redirects to, and not the
+    /// same host in plain http where the Hub is https), and never in plain http through a proxy, which would read it.
+    fn token_goes(&self, url: &str, proxied: bool) -> bool {
+        match (crate::net::parts(&self.endpoint), crate::net::parts(url)) {
+            (Some(hub), Some(to)) if hub == to => {
+                let plain_through_proxy = !to.0 && proxied;
+                if plain_through_proxy && self.token.is_some() && !TOKEN_HELD_SAID.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "glyd: the Hugging Face token is not sent: {} is plain http and is asked through a proxy, which would read it (an https address for the mirror, or its host in NO_PROXY, sends it)",
+                        crate::net::shown(&self.endpoint)
+                    );
+                }
+                !plain_through_proxy
+            }
+            _ => false,
+        }
+    }
+
+    /// One GET with its headers, and the token where it goes (`token_goes`), direct or through the environment's proxy for the address (src/net.rs). Over IPv4
+    /// alone once `v4` says so. Otherwise as the system routes it, and where that fails (no connection, no answer before the timeout, a connection reset: a
     /// network that reaches the Hub over IPv6 but not the storage it redirects to does all three) once more over IPv4; if that works, IPv4 is the way for the rest of the run. A failure on both
     /// is the first one's (a machine with no IPv4 address to try says nothing of what went wrong).
     fn send(&self, url: &str, headers: &[(&str, String)]) -> Res<ureq::http::Response<ureq::Body>> {
+        let via = crate::net::route(url).map_err(other)?;
+        let auth = self.token.as_ref().filter(|_| self.token_goes(url, via.is_some())).map(|t| format!("Bearer {t}"));
         let once = |client: &crate::net::Client| {
-            let mut req = client.agent().get(url);
+            let mut req = client.agent(via.as_ref()).get(url);
             for (k, v) in headers {
                 req = req.header(*k, v);
             }
+            if let Some(a) = &auth {
+                req = req.header("Authorization", a);
+            }
             req.call()
         };
-        // (a certificate of an authority that is not trusted is said with the variable that adds one: src/net.rs)
-        let said = |e: ureq::Error| net(crate::net::why(&e, url));
+        let said = |e: ureq::Error| net(crate::net::why(&e, url, via.as_ref()));
         if self.v4.load(Ordering::Relaxed) {
             return once(&self.agent4).map_err(said);
         }
@@ -284,13 +310,9 @@ impl Hub {
 
     /// A GET, the redirects followed by hand: the token only to the host it was meant for.
     fn get(&self, url: &str, range: Option<(u64, u64)>) -> Res<ureq::http::Response<ureq::Body>> {
-        let home = host_of(&self.endpoint).to_string();
         let mut url = url.to_string();
         for _ in 0..6 {
             let mut headers = Vec::new();
-            if let (Some(t), true) = (&self.token, host_of(&url) == home) {
-                headers.push(("Authorization", format!("Bearer {t}")));
-            }
             if let Some((a, b)) = range {
                 headers.push(("Range", format!("bytes={a}-{b}")));
             }
@@ -524,11 +546,7 @@ impl Hub {
         let home = host_of(&self.endpoint).to_string();
         let mut url = self.resolve_url(remote, e);
         for _ in 0..6 {
-            let mut headers = vec![("Range", "bytes=0-0".to_string())];
-            if let (Some(t), true) = (&self.token, host_of(&url) == home) {
-                headers.push(("Authorization", format!("Bearer {t}")));
-            }
-            let resp = self.send(&url, &headers)?;
+            let resp = self.send(&url, &[("Range", "bytes=0-0".to_string())])?;
             let s = resp.status().as_u16();
             if matches!(s, 301 | 302 | 303 | 307 | 308) {
                 let loc = resp.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| other("a redirect without a place to go"))?;

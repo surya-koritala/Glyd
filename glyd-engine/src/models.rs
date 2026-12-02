@@ -407,13 +407,14 @@ fn next_day(d: &str) -> String {
     }
 }
 
-/// One GET over HTTPS (redirects followed: a release's download is one), the body to a megabyte; with the certificate authorities of src/net.rs.
+/// One GET over HTTPS (redirects followed: a release's download is one), the body to a megabyte; through the proxy and with the certificate authorities of src/net.rs.
 fn http_get(url: &str) -> Result<Vec<u8>, String> {
     let client =
         crate::net::Client::new(|b| b.timeout_connect(Some(std::time::Duration::from_secs(10))).timeout_global(Some(std::time::Duration::from_secs(30))));
-    let resp = client.agent().get(url).call().map_err(|e| match e {
+    let via = crate::net::route(url)?;
+    let resp = client.agent(via.as_ref()).get(url).call().map_err(|e| match e {
         ureq::Error::StatusCode(404) => "not found (the latest release carries no manifest yet)".to_string(),
-        e => crate::net::why(&e, url),
+        e => crate::net::why(&e, url, via.as_ref()),
     })?;
     resp.into_body().with_config().limit(1 << 20).read_to_vec().map_err(|e| e.to_string())
 }
