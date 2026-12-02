@@ -1,7 +1,8 @@
 //! `glyd-engine pack MODEL OUT`: the checkpoint packed by `glyd-gpu`'s save: a glyd-v7 directory for a lossy level and for penguin of Gemma 4 and the plain dense kind, each
 //! matrix packed, the embedding too; otherwise glyd-v3 (the 12-bit layout) or glyd-v4 (each matrix in the smaller of the two layouts) with the embedding packed beside it in
-//! `engine.safetensors`, so that every matrix the engine holds is compressed. A glyd-v7 save's plan is made from the model's description for every family (`plan`: each
-//! block's products by its kind, the tensors it keeps by their roles), as the support table's row of its family says the family is saved (`support::Saves`).
+//! `engine.safetensors`, so that every matrix the engine holds is compressed. Every save's plan is made from the model's description, for every family whose
+//! row of the support table says the packer saves it (`support::Saves`): a glyd-v7 save's (`plan`: each block's products by its kind, the tensors it keeps by
+//! their roles), and the other lossless layouts' in the order those saves have had (`plain_plan`). No table of architectures is read.
 
 use crate::dynamic::ModelDesc;
 use crate::ffi::{err, Error, Result};
@@ -430,6 +431,217 @@ fn saves_of(c: &ModelConfig) -> Option<Saves> {
     c.family().and_then(|f| crate::support::row(f).saves)
 }
 
+/// The layouts of the lossless saves no level's plan covers (`plain_plan`): the tiered one where the family's row does not save penguin as a glyd-v7
+/// directory (glyd-v4), the 12-bit one (glyd-v3) and the compact one (glyd-v6).
+fn plain(layout: Layout) -> bool {
+    matches!(layout, Layout::Tiered | Layout::Twelve | Layout::Compact)
+}
+
+/// The save plan of the model in `dir` in a layout no level's plan covers (`plain`), where the support table's row of its family says the packer makes these
+/// saves (`support::Saves::plain`: its loader reads them as its source); refused in words where it makes none, or the layout is another. `config`: the directory's config.json parsed once (`glm`:
+/// where it does not parse, a GLM-5.3-Flash release's error, which names the key: `level_plan`).
+fn plain_level_plan(dir: &Path, layout: Layout, config: Option<&ModelConfig>, glm: Option<Error>) -> Result<String> {
+    let label = dir.join("config.json").display().to_string();
+    let Some(c) = config else {
+        return Err(glm.unwrap_or_else(|| Error(format!("{label}: a config.json the engine does not read, which no save is made from"))));
+    };
+    let row = c.family().map(crate::support::row).ok_or_else(|| Error(format!("{label}: a {} model, which no row of the support table runs", c.arch)))?;
+    let Some(form) = row.saves else {
+        return err(format!("{label}: the packer saves no level of {} (its penguin is the release's own files, read as stored)", row.name));
+    };
+    if !form.plain {
+        let penguin = if form.penguin { "a glyd-v7 save in the tiered layout" } else { "the release's own files, read as stored" };
+        return err(format!("{label}: the packer saves {} in the {} layout at no level (its penguin is {penguin})", row.name, layout.name()));
+    }
+    if !plain(layout) {
+        return err(format!("{label}: a save in the {} layout is made from a plan of its level's (glyd-engine pack MODEL OUT --layout LEVEL)", layout.name()));
+    }
+    let (d, _) = crate::runtime::describe::describe_dir_of(dir, c)?;
+    let ck = io(Checkpoint::open(dir))?;
+    let info = |n: &str| ck.get(n).map(|(_, t)| (t.dtype.clone(), t.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()));
+    // (the embedding the engine packs beside a save of a row whose penguin is not a glyd-v7 one (`run_of`): of a shape the layout takes, before anything
+    // is written)
+    if !form.penguin {
+        if let Some((_, [rows, cols])) = info(&d.embed).as_ref().map(|(t, s)| (t, &s[..])) {
+            if !rows.is_multiple_of(64) || !cols.is_multiple_of(16) {
+                return err(format!("{label}: the embedding is {rows} x {cols}: this layout does not take that shape"));
+            }
+        }
+    }
+    plain_plan(c, &d, &info).map_err(|e| e.context(&label))
+}
+
+/// The plan of a lossless save in a layout no level's plan covers (`plain`) of the model `d` of config `c`, from its description: its blocks' roles, in the
+/// order and form these saves have had, the order of the modules of transformers' model. The embedding first (saved as it is; after every pack where its
+/// width is not a multiple of 128): the engine packs it beside the save (`engine.safetensors`). Then each layer's blocks in turn: a block's products of one
+/// matrix where its roles name them, each packed, and its products of several (q, k and v; gate and up) after them, each one pack where every member is
+/// packed and all or none have a bias, else each member on its own; a block of routed experts' matrices expert by expert. The head after the layers where
+/// it is a matrix of its own the library packs. Then every tensor kept as it is: each block's own tensors and the matrices the library does not pack (each
+/// with its bias), in its roles' order, then the layer's norms; the final norm; the model's other roles; the head where the library does not pack it (the
+/// embedding's where it is tied). A product's bias is saved with its pack. Every tensor it reads is bf16 as the checkpoint holds it: these saves are the
+/// release's weights exactly. Refused in words: a block of a kind with no products of this form, a matrix stored transposed or interleaved, experts stacked
+/// in one tensor, a routed expert's matrix the library does not pack. `info`: each tensor's dtype and shape as the checkpoint holds it.
+fn plain_plan(c: &ModelConfig, d: &Described, info: &dyn Fn(&str) -> Option<(String, Vec<usize>)>) -> Result<String> {
+    if d.experts_stacked() {
+        return err(STACKED_NOT_SAVED);
+    }
+    let layers = c.num("num_hidden_layers").ok_or_else(|| Error("config.json: no num_hidden_layers".into()))?;
+    let nb = d.desc.blocks.len();
+    if layers == 0 || !nb.is_multiple_of(layers) || d.blocks.len() != nb {
+        return err(format!("{nb} blocks ({} with roles) over {layers} layers", d.blocks.len()));
+    }
+    let per = nb / layers;
+    let q = |n: &str| format!("\"{n}\"");
+    let held = |n: &str| -> Result<Vec<usize>> {
+        match info(n) {
+            Some((t, s)) if t == "BF16" => Ok(s),
+            Some((t, _)) => err(format!("{n}: {t}, where glyd packs a bf16 checkpoint")),
+            None => err(format!("no {n} in the checkpoint")),
+        }
+    };
+    // (glyd-gpu's `packable`: a bf16 matrix of rows a multiple of 64 and columns of 16)
+    let packable = |n: &str| -> Result<bool> { Ok(matches!(held(n)?[..], [r, k] if r > 0 && r.is_multiple_of(64) && k.is_multiple_of(16))) };
+    let module = |n: &str| Pack35::saved(n).to_string();
+    let linear = |members: &[String]| {
+        let names = members.iter().map(|m| q(&module(m))).collect::<Vec<_>>().join(", ");
+        format!("{{\"linear\": [{names}], \"from\": [{names}]}}")
+    };
+    let copy = |n: &str| -> Result<String> {
+        held(n)?;
+        Ok(format!("{{\"copy\": {}}}", q(n)))
+    };
+    let tensors = |r: &str, s: &Of| -> Result<Vec<String>> {
+        match s {
+            Of::Tensor(n) | Of::RowsOf(n, _) => Ok(vec![n.clone()]),
+            Of::Rows(v) => Ok(v.clone()),
+            Of::Experts(v) => Ok(v.iter().flatten().cloned().collect()),
+            Of::Transposed(n) | Of::Deinterleaved(n) => {
+                err(format!("{r}: {n} is stored transposed or interleaved, which a save of the release's weights in this layout does not hold"))
+            }
+        }
+    };
+    let (mut puts, mut rest) = (Vec::new(), Vec::new());
+    // (the embedding as it is, first where its width is a multiple of 128 (transformers' GEmbedding), else first of the tensors kept)
+    let embed = held(&d.embed)?;
+    if embed.len() == 2 && embed[1].is_multiple_of(128) {
+        puts.push(copy(&d.embed)?);
+    } else {
+        rest.push(copy(&d.embed)?);
+    }
+    for l in 0..layers {
+        let mut norms = Vec::new();
+        for b in l * per..(l + 1) * per {
+            let (blk, roles) = (&d.desc.blocks[b], &d.blocks[b]);
+            let products = blk.body.products().ok_or_else(|| Error(format!("block {b}: {:?}, a kind no save of this packer holds", blk.body)))?;
+            let role = |r: &str| roles.iter().find(|(x, _)| x == r).map(|(_, s)| s);
+            let product = |r: &str| products.iter().position(|p| p.contains(&r));
+            let bias = |r: &str| role(&format!("{r}_bias"));
+            // (each product's members the block has, a tensor once: roles cut from one stored matrix's rows are that matrix)
+            let members = |k: usize| -> Result<Vec<String>> {
+                let mut v = Vec::new();
+                for r in products[k] {
+                    if let Some(s) = role(r) {
+                        v.extend(tensors(r, s)?);
+                    }
+                }
+                v.dedup();
+                Ok(v)
+            };
+            // (a product of several members runs as one where each is packed and all or none have a bias)
+            let mut merged = vec![false; products.len()];
+            for (k, p) in products.iter().enumerate() {
+                let m = members(k)?;
+                let with = p.iter().filter(|r| role(r).is_some()).map(|r| bias(r).is_some()).collect::<Vec<_>>();
+                merged[k] =
+                    m.len() > 1 && m.iter().map(|n| packable(n)).collect::<Result<Vec<_>>>()?.iter().all(|&x| x) && with.windows(2).all(|w| w[0] == w[1]);
+            }
+            let (mut experts_done, mut done) = (false, std::collections::HashSet::new());
+            for (r, src) in roles {
+                if matches!(r.as_str(), "norm_in" | "norm_out") {
+                    for n in tensors(r, src)? {
+                        norms.push(copy(&n)?);
+                    }
+                    continue;
+                }
+                // (a product's bias: with its pack, or after its matrix where that is kept)
+                if r.strip_suffix("_bias").is_some_and(|x| product(x).is_some()) {
+                    continue;
+                }
+                if r.starts_with("experts_") && matches!(blk.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(_))) {
+                    if std::mem::replace(&mut experts_done, true) {
+                        continue;
+                    }
+                    // (every routed expert's matrices, expert by expert, each role's in its order)
+                    let each: Vec<&Vec<Vec<String>>> = roles
+                        .iter()
+                        .filter(|(x, _)| x.starts_with("experts_"))
+                        .map(|(x, s)| match s {
+                            Of::Experts(v) => Ok(v),
+                            other => err(format!("block {b}: the experts' role {x} is {other:?}, where a tensor an expert is")),
+                        })
+                        .collect::<Result<_>>()?;
+                    for e in 0..each.first().map_or(0, |v| v.len()) {
+                        for v in &each {
+                            let m = v.get(e).ok_or_else(|| Error(format!("block {b}: an expert role of fewer experts than another")))?;
+                            for n in m {
+                                if !packable(n)? {
+                                    return err(format!("{n}: a routed expert's matrix the library does not pack"));
+                                }
+                            }
+                            puts.push(linear(m));
+                        }
+                    }
+                    continue;
+                }
+                match product(r) {
+                    Some(k) if merged[k] => {}
+                    Some(_) => {
+                        // (each member on its own; a matrix several roles are cut from once)
+                        for n in tensors(r, src)?.into_iter().filter(|n| done.insert(n.clone())) {
+                            if packable(&n)? {
+                                puts.push(linear(std::slice::from_ref(&n)));
+                            } else {
+                                rest.push(copy(&n)?);
+                                if let Some(s) = bias(r) {
+                                    for x in tensors(r, s)? {
+                                        rest.push(copy(&x)?);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        for n in tensors(r, src)? {
+                            rest.push(copy(&n)?);
+                        }
+                    }
+                }
+            }
+            for k in (0..products.len()).filter(|&k| merged[k]) {
+                puts.push(linear(&members(k)?));
+            }
+        }
+        rest.append(&mut norms);
+    }
+    if !d.final_norm.is_empty() {
+        rest.push(copy(&d.final_norm)?);
+    }
+    for (r, src) in &d.extra {
+        for n in tensors(r, src)? {
+            rest.push(copy(&n)?);
+        }
+    }
+    match &d.head {
+        Some(h) if packable(h)? => puts.push(linear(std::slice::from_ref(h))),
+        Some(h) => rest.push(copy(h)?),
+        // (tied: the head is the embedding, saved under the head's name where the library does not pack it)
+        None if !packable(&d.embed)? => rest.push(format!("{{\"copy\": \"lm_head.weight\", \"from\": {}}}", q(&d.embed))),
+        None => {}
+    }
+    puts.append(&mut rest);
+    Ok(format!("{{\"puts\": [{}]}}", puts.join(", ")))
+}
+
 pub fn run(model: &str, out: &Path, threads: usize, layout: Layout) -> Result<()> {
     run_with(model, out, threads, layout, false)
 }
@@ -480,16 +692,18 @@ pub fn run_of(source: &Source, config: Option<&ModelConfig>, glm: Option<Error>,
         // (a lossy level of a Qwen3.5 layout's model (dense or with experts), a NemotronH or a GLM-5.3-Flash one: the loader's own packs and tensors, in the
         // checkpoint's names)
         // (and penguin of a Gemma 4 model or a plain dense one: the executor reads the packs as saved, a glyd-v7 directory of level penguin)
-        let planned =
+        // (`glm` is level_plan's where it makes one: where it makes none, the config parsed or there was no error to say)
+        let (planned, glm) =
             if matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4 | Layout::Int4H | Layout::Int3) || (layout == Layout::Tiered && saved_penguin) {
-                level_plan(&source.dir, layout, config, glm)?
+                (level_plan(&source.dir, layout, config, glm)?, None)
             } else {
-                None
+                (None, glm)
             };
+        // (the other lossless layouts' saves, from the description too, in their own order: `plain_plan`)
         let s = match planned {
             Some(plan) if layout == Layout::Tiered => io(save::save_penguin(source, out, threads, 5 << 30, &plan))?,
             Some(plan) => io(save::save_planned(source, out, threads, 5 << 30, layout, &plan))?,
-            None => io(save::save(source, out, threads, 5 << 30, true, layout))?,
+            None => io(save::save_planned(source, out, threads, 5 << 30, layout, &plain_level_plan(&source.dir, layout, config, glm)?))?,
         };
         if !quiet {
             eprintln!(
@@ -514,9 +728,11 @@ pub fn run_of(source: &Source, config: Option<&ModelConfig>, glm: Option<Error>,
     // the embedding
     let t1 = Instant::now();
     let ck = io(Checkpoint::open(&source.dir))?;
-    let (f, t) = ck.get("model.embed_tokens.weight").ok_or_else(|| Error("no model.embed_tokens.weight".into()))?;
+    // (the description's embedding, under the checkpoint's name for it)
+    let embed = config.and_then(|c| crate::runtime::describe::describe_config(c).ok()).map_or_else(|| "model.embed_tokens.weight".to_string(), |d| d.embed);
+    let (f, t) = ck.get(&embed).ok_or_else(|| Error(format!("no {embed}")))?;
     if t.dtype != "BF16" || t.shape.len() != 2 {
-        return err(format!("model.embed_tokens.weight: {} {:?}, where a bf16 matrix is wanted", t.dtype, t.shape));
+        return err(format!("{embed}: {} {:?}, where a bf16 matrix is wanted", t.dtype, t.shape));
     }
     let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
     if rows % 64 != 0 || cols % 16 != 0 {
@@ -1060,9 +1276,9 @@ mod tests {
             let v = save::verify(&out, 2, &save::Decoder::Cpu).unwrap();
             assert_eq!((v.packed, v.hashed), (n_parts, c.kept().len()));
         }
-        // a lossless layout is not an FP8 model's: refused in words
+        // a lossless save in the tiered layout is not one its row makes (its penguin is the release's files): refused in the row's words
         let e = run_with(dir.join("fp8").to_str().unwrap(), &dir.join("lossless"), 2, Layout::Tiered, true).unwrap_err().msg;
-        assert!(e.contains("not a family this packer knows"), "{e:?}");
+        assert!(e.ends_with("the packer saves GLM-5.3-Flash in the mma layout at no level (its penguin is the release's own files, read as stored)"), "{e:?}");
         // a config of GLM-5.3-Flash that the engine does not run says why, and is not taken for another model
         let bad = dir.join("refused");
         std::fs::create_dir_all(&bad).unwrap();
@@ -1341,6 +1557,32 @@ mod tests {
                 let level = crate::levels::name_of(layout);
                 assert_eq!(r.pack_refusal(layout, "m", "m").map(|x| x.what), r.refusal("m", "m", level).map(|x| x.what), "{} {level}", r.name);
                 assert_eq!(r.pack_refusal(layout, "m", "m").is_none(), r.allows(level), "{} {level}", r.name);
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The lossless saves no level's plan covers (`plain_plan`, from the description) are the files the frozen writer made of the architectures it lists
+    /// (glyd-gpu's `save::save`, the Python package's saves), byte for byte: the plain dense kind's random model in the 12-bit and the compact layouts, and
+    /// Granite's (a family of the described layers' row, whose penguin is not a glyd-v7 save) in those and the tiered one.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_plain_saves_are_the_frozen_writers() {
+        let root = std::env::temp_dir().join(format!("glyd-pack-plain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (case, layouts) in [("dense", &[Layout::Twelve, Layout::Compact][..]), ("granite", &[Layout::Tiered, Layout::Twelve, Layout::Compact][..])] {
+            let src = root.join(case);
+            crate::logits::random_model(case, &src).unwrap();
+            for &layout in layouts {
+                // (by `--layout`'s word: the compact layout's name is the tiered one's)
+                let word = if layout == Layout::Compact { "a" } else { layout.name() };
+                let (made, frozen) = (root.join(format!("{case}-{word}")), root.join(format!("{case}-{word}-frozen")));
+                run_with(src.to_str().unwrap(), &made, 2, layout, true).unwrap();
+                save::save(&Source::find(src.to_str().unwrap()).unwrap(), &frozen, 2, 5 << 30, true, layout).unwrap();
+                let mut got = save_digests(&made);
+                // (the engine's packed embedding beside the save of a row whose penguin is not a glyd-v7 save, which the writer does not make)
+                assert_eq!(got.remove("engine.safetensors").is_some(), case == "granite", "{case} {word}");
+                assert_eq!(got, save_digests(&frozen), "{case} {word}");
             }
         }
         std::fs::remove_dir_all(&root).unwrap();
@@ -1681,11 +1923,13 @@ mod tests {
         let unseen: Vec<&str> = crate::runtime::describe::LAYERS.iter().copied().filter(|t| !types.iter().any(|x| x == t)).collect();
         assert_eq!(unseen, ["aion_instruct"], "a family of the described layers' row with no case here");
         assert!(differ.is_empty(), "saves that do not load as their sources:\n{}", differ.join("\n"));
-        // (LFM's two attention layers at each block level: q, k and v as saved, the gate and the zero rows joined to them)
+        // (LFM's two attention layers at each block level: q, k and v as saved, the gate and the zero rows joined to them; and at penguin, whose save in the
+        // tiered layout is made from the description too (`plain_plan`), LFM's and Muse Glimmer's: Beam's is refused there, its routers fp32 as released)
         assert_eq!(
             joined,
-            (2 + 4 + 6) * 3,
-            "the matrices read as a pack and the rows after it: LFM's two attention layers, Muse Glimmer's four and Beam's six, at three levels"
+            (2 + 4 + 6) * 3 + 2 + 4,
+            "the matrices read as a pack and the rows after it: LFM's two attention layers, Muse Glimmer's four and Beam's six, at three levels, and \
+             LFM's and Muse Glimmer's at penguin"
         );
         let refused = refused.iter().map(|r| r.replace(&root.display().to_string(), "ROOT")).collect::<Vec<_>>().join("\n");
         println!("refused:\n{refused}");
