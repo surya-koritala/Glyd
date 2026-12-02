@@ -112,6 +112,10 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         crate::hub::set_token(t);
         eprintln!("{prog}: the Hugging Face token is on this program's command line, which ps shows: next time set HF_TOKEN=TOKEN in the environment, or run glyd login.");
     }
+    // `--offline` (GLYD_OFFLINE, HF_HUB_OFFLINE): nothing is asked of the network by any command (src/net.rs)
+    if a.has("offline") {
+        crate::net::set_offline();
+    }
     let cmd = a.pos.first().map(String::as_str);
     if a.has("version") || matches!(cmd, Some("version" | "-V" | "-v")) {
         println!("glyd-engine {}", env!("CARGO_PKG_VERSION"));

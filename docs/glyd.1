@@ -17,19 +17,21 @@ Chat with a model in the terminal and at one URL.
 .br
 MODEL is a short name (gemma4, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless, the default), kestrel, linnet, wren or hummingbird. \-\-prompt TEXT answers once and exits. Where the service is running the chat goes through it.
 .br
-Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-load\-mode MODE
+Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-load\-mode MODE, \-\-offline
 .TP
 .B glyd serve MODEL[:LEVEL]
 The OpenAI\-compatible API and the chat page.
 .br
 Also the Anthropic and Ollama request shapes (docs/serve\-api.md). GLYD_API_KEY, in the environment, guards /v1. Every flag below has an environment variable (GLYD_ and its name) and the config file sets most of them (docs/config.md): a flag goes over the environment, the environment over the file.
 .br
-Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-reasoning\-budget\-message TEXT, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-stream\-interval N, \-\-enable\-force\-include\-usage, \-\-sse\-keep\-alive\-interval SECS, \-\-fingerprint\-mode MODE, \-\-fingerprint\-value TEXT, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-max\-in\-flight N, \-\-max\-concurrent\-requests N, \-\-max\-queued\-requests N, \-\-max\-queued\-tokens N, \-\-waiting\-timeout SECS, \-\-running\-timeout SECS, \-\-max\-body\-bytes N, \-\-max\-num\-active\-seqs N, \-\-long\-prefill\-token\-threshold N, \-\-prefill\-schedule\-interval N, \-\-batch\-wait\-timeout\-ms N, \-\-scheduling\-policy POLICY, \-\-responses\-store N, \-\-responses\-store\-bytes N, \-\-responses\-store\-ttl TIME, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-api\-key KEY, \-\-ollama\-port N, \-\-drain\-timeout SECS, \-\-access\-log, \-\-status\-file FILE, \-\-host\-memory GIB, \-\-load\-mode MODE, \-\-kv\-host\-memory GIB, \-\-yes
+Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-reasoning\-budget\-message TEXT, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-stream\-interval N, \-\-enable\-force\-include\-usage, \-\-sse\-keep\-alive\-interval SECS, \-\-fingerprint\-mode MODE, \-\-fingerprint\-value TEXT, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-max\-in\-flight N, \-\-max\-concurrent\-requests N, \-\-max\-queued\-requests N, \-\-max\-queued\-tokens N, \-\-waiting\-timeout SECS, \-\-running\-timeout SECS, \-\-max\-body\-bytes N, \-\-max\-num\-active\-seqs N, \-\-long\-prefill\-token\-threshold N, \-\-prefill\-schedule\-interval N, \-\-batch\-wait\-timeout\-ms N, \-\-scheduling\-policy POLICY, \-\-responses\-store N, \-\-responses\-store\-bytes N, \-\-responses\-store\-ttl TIME, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-api\-key KEY, \-\-ollama\-port N, \-\-drain\-timeout SECS, \-\-access\-log, \-\-status\-file FILE, \-\-host\-memory GIB, \-\-load\-mode MODE, \-\-kv\-host\-memory GIB, \-\-yes, \-\-offline
 .TP
 .B glyd pull MODEL[:LEVEL]
 Download a model by name or Hub id.
 .br
-The level's pre\-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel; a gated model says where to accept its licence and to run glyd login.
+The level's pre\-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel; a gated model says where to accept its licence and to run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: docs/guide/src/corporate\-networks.md.
+.br
+Flags: \-\-offline
 .TP
 .B glyd ls
 The models downloaded, with their level and size on disk.
@@ -394,6 +396,9 @@ the computer's memory that keeps the KV blocks of finished conversations when th
 .TP
 .B \-\-yes
 take the steps a level that does not load as asked needs, without asking
+.TP
+.B \-\-offline
+ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where (HF_HUB_OFFLINE=1 says the same)
 .SH EXIT STATUS
 .TP
 .B 0

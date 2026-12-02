@@ -1,7 +1,8 @@
 //! The Hugging Face Hub, for a model that is not on this machine yet: the repo's files listed, then downloaded into the cache `huggingface_hub` keeps (`$HF_HUB_CACHE`, `models--ORG--NAME/` with
 //! `blobs/`, `snapshots/<commit>/` and `refs/`), so that every tool on the machine shares one copy. A large file comes as ranges on several connections, is kept where it stopped (a run again
 //! goes on from there) and is checked by size and, where the Hub gives it, by SHA-256. The token (HF_TOKEN, or the file `hf login` wrote) goes to the Hub's own host only, never to the
-//! storage a file redirects to, and never in plain http through a proxy (`token_goes`). The proxy and the certificate authorities are src/net.rs's.
+//! storage a file redirects to, and never in plain http through a proxy (`token_goes`). The Hub is HF_ENDPOINT's where a mirror is named; the proxy, the certificate
+//! authorities and the offline switch are src/net.rs's, and offline nothing here asks anything.
 
 use crate::os::FileExt;
 use glyd_gpu::json::Value;
@@ -142,9 +143,37 @@ fn env_on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "True" | "yes"))
 }
 
-/// Whether HF_HUB_OFFLINE asks for no network at all.
+/// Whether nothing is to be asked of the network: `--offline`, GLYD_OFFLINE or HF_HUB_OFFLINE (src/net.rs).
 pub fn offline() -> bool {
-    env_on("HF_HUB_OFFLINE")
+    crate::net::offline().is_some()
+}
+
+/// The Hub's address: HF_ENDPOINT (a mirror) where it is set, else huggingface.co.
+pub fn endpoint() -> String {
+    std::env::var("HF_ENDPOINT")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "https://huggingface.co".to_string())
+}
+
+/// The folder of a repo in the Hub's cache `cache`: what is copied to a computer with no network (`models--ORG--NAME`).
+pub fn repo_folder(cache: &Path, repo: &str) -> PathBuf {
+    cache.join(format!("models--{}", repo.replace('/', "--")))
+}
+
+/// A model that is not on this computer, offline: what asked for no network, and what to copy where.
+pub fn offline_refusal(model: &str) -> (String, String) {
+    let by = crate::net::offline().unwrap_or("HF_HUB_OFFLINE");
+    let folder = repo_folder(&hub_cache(), model);
+    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    (
+        format!("{model} is not on this computer, and nothing is downloaded offline ({by})"),
+        format!(
+            "On a computer with a connection run glyd pull {model}, then copy its folder {name} from that computer's Hub cache into {} here",
+            folder.parent().unwrap_or(Path::new(".")).display()
+        ),
+    )
 }
 
 fn host_of(url: &str) -> &str {
@@ -213,13 +242,7 @@ impl Hub {
     /// The Hub as the environment names it (HF_ENDPOINT, the token, the cache); `GLYD_DOWNLOAD_THREADS` connections for a large file (8); GLYD_IPV4=1 for IPv4 alone.
     pub fn from_env() -> Hub {
         let threads = crate::tune!("GLYD_DOWNLOAD_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(8usize);
-        let hub = Hub::new(
-            &std::env::var("HF_ENDPOINT").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "https://huggingface.co".to_string()),
-            token(),
-            hub_cache(),
-            RANGE,
-            threads,
-        );
+        let hub = Hub::new(&endpoint(), token(), hub_cache(), RANGE, threads);
         hub.v4.store(env_on("GLYD_IPV4"), Ordering::Relaxed);
         hub
     }
@@ -276,8 +299,11 @@ impl Hub {
     /// One GET with its headers, and the token where it goes (`token_goes`), direct or through the environment's proxy for the address (src/net.rs). Over IPv4
     /// alone once `v4` says so. Otherwise as the system routes it, and where that fails (no connection, no answer before the timeout, a connection reset: a
     /// network that reaches the Hub over IPv6 but not the storage it redirects to does all three) once more over IPv4; if that works, IPv4 is the way for the rest of the run. A failure on both
-    /// is the first one's (a machine with no IPv4 address to try says nothing of what went wrong).
+    /// is the first one's (a machine with no IPv4 address to try says nothing of what went wrong). Offline, nothing is asked.
     fn send(&self, url: &str, headers: &[(&str, String)]) -> Res<ureq::http::Response<ureq::Body>> {
+        if let Some(by) = crate::net::offline() {
+            return Err(other(format!("offline ({by}): {} is not asked", crate::net::shown(url))));
+        }
         let via = crate::net::route(url).map_err(other)?;
         let auth = self.token.as_ref().filter(|_| self.token_goes(url, via.is_some())).map(|t| format!("Bearer {t}"));
         let once = |client: &crate::net::Client| {
@@ -401,7 +427,7 @@ impl Hub {
     }
 
     fn repo_dir(&self, repo: &str) -> PathBuf {
-        self.cache.join(format!("models--{}", repo.replace('/', "--")))
+        repo_folder(&self.cache, repo)
     }
 
     /// The snapshot directory of `remote` (its files linked in as they complete).

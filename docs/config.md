@@ -140,6 +140,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `load_mode` | `--load-mode MODE` | `GLYD_LOAD_MODE` | a string | auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory | How the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct |
 | `kv_host_memory` | `--kv-host-memory GIB` | `GLYD_KV_HOST_MEMORY` | a number | 8 GiB, within what the computer has free after the experts' memory | The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) |
 | `yes` | `--yes` | `GLYD_YES` | true or false | off | Take the steps a level that does not load as asked needs, without asking |
+| `offline` | `--offline` | `GLYD_OFFLINE` | true or false | off | Ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where (HF_HUB_OFFLINE=1 says the same) |
 
 ## The keys of a model's section
 

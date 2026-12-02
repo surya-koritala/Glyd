@@ -1,16 +1,18 @@
-//! Every request this program makes of another computer goes out by the rules of this file, for a network that has a proxy, its own certificate authority, or a
-//! mirror:
+//! Every request this program makes of another computer goes out by the rules of this file, for a network that has a proxy, its own certificate authority, a
+//! mirror, or no way out at all (docs/guide/src/corporate-networks.md):
 //!
 //! - the proxy (`route`): HTTPS_PROXY for an https address and HTTP_PROXY for an http one, then ALL_PROXY, each in capitals first and then in small letters;
 //!   NO_PROXY's hosts go direct, and so does this computer itself (localhost, 127.0.0.0/8, ::1), always. A proxy's user and password are read from its address
 //!   and are in no message (`shown`);
 //! - the authorities a connection trusts (`roots`): the built-in ones, the operating system's store, and every certificate of the files and folders that
-//!   SSL_CERT_FILE, SSL_CERT_DIR, REQUESTS_CA_BUNDLE and CURL_CA_BUNDLE name, together. A file that cannot be read, or holds no certificate, is said.
+//!   SSL_CERT_FILE, SSL_CERT_DIR, REQUESTS_CA_BUNDLE and CURL_CA_BUNDLE name, together. A file that cannot be read, or holds no certificate, is said;
+//! - offline (`offline`): `--offline`, GLYD_OFFLINE=1 or HF_HUB_OFFLINE=1: nothing is asked of the Hub or of the release's list of names.
 //!
 //! A `Client` is the only maker of connections: no other file builds a `ureq` agent (a test of this file reads the sources for it).
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig};
 
@@ -19,6 +21,33 @@ pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 fn process_env(k: &str) -> Option<String> {
     std::env::var(k).ok()
+}
+
+// ---- offline ---------------------------------------------------------------------------------------------------------------------------------------------
+
+static OFFLINE_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// `--offline` was given.
+pub fn set_offline() {
+    OFFLINE_FLAG.store(true, Ordering::Relaxed);
+}
+
+/// Whether a variable is switched on: 1, true, yes or on, in any case (the Hub's own tools read theirs so).
+fn env_on(v: Option<String>) -> bool {
+    v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// What asked for no network, where anything did: the flag, then GLYD_OFFLINE, then HF_HUB_OFFLINE.
+pub fn offline_by(flag: bool, env: Env) -> Option<&'static str> {
+    if flag {
+        return Some("--offline");
+    }
+    ["GLYD_OFFLINE", "HF_HUB_OFFLINE"].into_iter().find(|k| env_on(env(k)))
+}
+
+/// `offline_by` of this process.
+pub fn offline() -> Option<&'static str> {
+    offline_by(OFFLINE_FLAG.load(Ordering::Relaxed), &process_env)
 }
 
 // ---- addresses -------------------------------------------------------------------------------------------------------------------------------------------
@@ -372,6 +401,18 @@ mod tests {
 
     fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
         move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn offline_is_the_flag_then_glyds_variable_then_the_hubs() {
+        assert_eq!(offline_by(false, &env_of(&[])), None);
+        assert_eq!(offline_by(true, &env_of(&[("GLYD_OFFLINE", "1")])), Some("--offline"));
+        assert_eq!(offline_by(false, &env_of(&[("GLYD_OFFLINE", "true"), ("HF_HUB_OFFLINE", "1")])), Some("GLYD_OFFLINE"));
+        assert_eq!(offline_by(false, &env_of(&[("HF_HUB_OFFLINE", "YES")])), Some("HF_HUB_OFFLINE"));
+        for off in ["0", "", "false", "no"] {
+            let e = move |k: &str| (k == "GLYD_OFFLINE").then(|| off.to_string());
+            assert_eq!(offline_by(false, &e), None, "{off:?}");
+        }
     }
 
     #[test]

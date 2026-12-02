@@ -421,8 +421,8 @@ fn http_get(url: &str) -> Result<Vec<u8>, String> {
 
 /// The manifest of the latest release fetched into the cache (`glyd names update`).
 pub fn refresh() -> Result<Refreshed, String> {
-    if crate::hub::offline() {
-        return Err("HF_HUB_OFFLINE is set: nothing is fetched".into());
+    if let Some(by) = crate::net::offline() {
+        return Err(format!("offline ({by}): nothing is fetched"));
     }
     refresh_with(&http_get, RELEASE_URL, &store::cache_root().join("models.json"), &Manifest::load().updated)
 }

@@ -92,6 +92,7 @@ const SWITCHES: &[&str] = &[
     "sidecar",
     "ties",
     "same",
+    "offline",
 ];
 #[cfg(not(feature = "dev"))]
 const SWITCHES: &[&str] = &[
@@ -134,6 +135,7 @@ const SWITCHES: &[&str] = &[
     "p2p",
     "no-side",
     "no-stream",
+    "offline",
 ];
 
 /// A flag that one command reads the other way than its name is read elsewhere: (the command, the flag, whether it takes a value there).
