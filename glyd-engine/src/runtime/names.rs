@@ -95,6 +95,18 @@ pub const MINICPM: Convention = Convention { name: "MiniCPM-V", unread: &["model
 pub const ALPAMAYO: Convention =
     Convention { name: "Alpamayo 2", head: "vlm.lm_head.weight", unread: &["vlm.model.visual.", "vlm.model.projector.", "expert."], ..HF };
 
+/// Granite Speech's (its wrapper `granite_speech`): Hugging Face's, the text model under `language_model.model.` and its head beside it at
+/// `language_model.lm_head`, as the release saves them; the speech encoder (`encoder.`) and its query-transformer projector (`projector.`), which the text
+/// model does not run, and the release's second file (`out_llm.safetensors`): a projection of the encoder's features onto the text vocabulary and its bias,
+/// two tensors at the top of the names (`weight`, `bias`), the encoder's drafts of the text, which neither the text model nor the release's class reads.
+pub const GRANITE_SPEECH: Convention =
+    Convention { name: "Granite Speech", head: "language_model.lm_head.weight", unread: &["encoder.", "projector.", "weight", "bias"], ..HF };
+
+/// Granite Docling's (its wrapper `granite_docling`): Hugging Face's, the text model under `model.text_model.`, its head `lm_head` (the embedding, as
+/// released); the vision encoder with its connectors (`model.vision_model.`) and the router that picks a page's connector (`model.density_router.`), which
+/// the text model does not run, and the multi-token-prediction layers (`mtp.`), which the release's class leaves unloaded for serving engines.
+pub const GRANITE_DOCLING: Convention = Convention { name: "Granite Docling", unread: &["model.vision_model.", "model.density_router.", "mtp."], ..HF };
+
 /// MiMo V2's: Hugging Face's, with its audio encoder, the speech codes' embeddings and the vision tower, which the text model does not run. Its draft
 /// layers (`model.mtp.layers.`) are read as draft heads.
 pub const MIMO: Convention = Convention { name: "MiMo V2", unread: &["audio_encoder.", "speech_embeddings.", "visual."], ..HF };

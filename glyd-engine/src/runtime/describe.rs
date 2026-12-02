@@ -621,9 +621,13 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 /// The model types of the families whose description is the whole of them (`support::Family::Layers`): each has a builder here whose blocks the dense
 /// lowering takes, and nothing else of its own in the engine. A new family of that kind adds its builder and its model type to this list (a wrapper's
 /// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, Muse Glimmer's `muse_glimmer`, Cosmos3-Edge's `cosmos3_edge`,
-/// whose checkpoint is the release's unified one, North's `cohere_compass` and Apertus 1.5's `apertus1p5`).
+/// whose checkpoint is the release's unified one, North's `cohere_compass`, Apertus 1.5's `apertus1p5`, and Granite Speech's and Granite Docling's,
+/// `granite_speech` and `granite_docling`, each text model the dense Granite layout's).
 pub const LAYERS: &[&str] = &[
     "domynedge",
+    "granite",
+    "granite_speech",
+    "granite_docling",
     "granite_swa",
     "granitemoe_swa",
     "mellum",
@@ -749,6 +753,9 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         m if MINICPM_V.contains(&m) => return minicpm_v(c, have),
         // (Alpamayo 2 by its policy's type, its text model its vision-language model's)
         m if ALPAMAYO2.contains(&m) => return alpamayo2(c),
+        // (Granite Speech and Granite Docling by their wrappers' types, each text model the dense Granite layout's)
+        "granite_speech" => return granite_speech(c),
+        "granite_docling" => return granite_docling(c),
         // (Unlimited OCR, both releases' types: refused by the parts no layer kind holds, its attention's masks)
         "unlimited_ocr" | "unlimited-ocr" => return err(format!("{}: {UNLIMITED_OCR_NOT_DESCRIBED}", c.model_type)),
         // (Step5 by its wrapper's type or its text model's: refused by the part no layer kind holds, its full layers' sparse attention)
@@ -766,6 +773,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "alice_ai" => alice_ai(tc, prefix, mt, tied_top),
         "gemma4_text" | "gemma4_unified_text" => gemma4(tc, prefix, mt, tied_top),
         "domynedge" => domyn_edge(tc, prefix, mt, tied_top),
+        "granite" => granite(tc, prefix, mt, tied_top),
         "granite_swa" => granite_swa(tc, prefix, mt, tied_top),
         "granitemoe_swa" => granitemoe_swa(tc, prefix, mt, tied_top),
         "ergo" => ergo(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
@@ -2470,6 +2478,193 @@ fn granite_swash(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Opti
         shapes.insert(h.clone(), vec![vocab, d]);
     }
     out.shapes = shapes;
+    Ok(out)
+}
+
+/// A class of the dense Granite layout's text model: its defaults where a config is silent.
+struct GraniteClass {
+    hidden: usize,
+    layers: usize,
+    vocab: usize,
+    heads: usize,
+    /// The key-value heads (None: as many as the heads).
+    kv: Option<usize>,
+    inter: usize,
+    eps: f64,
+    tied: bool,
+    /// `embedding_multiplier`, `residual_multiplier`, `attention_multiplier`, `logits_scaling`.
+    mult: [f64; 4],
+}
+
+/// transformers' `GraniteConfig` (`granite`; Granite Speech's text model is one).
+const GRANITE_CONFIG: GraniteClass =
+    GraniteClass { hidden: 4096, layers: 32, vocab: 32_000, heads: 32, kv: None, inter: 11_008, eps: 1e-6, tied: false, mult: [1.0; 4] };
+
+/// transformers' `GraniteDoclingTextConfig` (`granite_docling_text`): GraniteConfig's fields at the 500M release's shape and multipliers.
+const GRANITE_DOCLING_TEXT: GraniteClass =
+    GraniteClass { hidden: 1024, layers: 28, vocab: 133_800, heads: 16, kv: Some(4), inter: 2048, eps: 1e-5, tied: true, mult: [12.0, 0.263, 0.015625, 4.0] };
+
+/// Granite, dense (`granite`, GraniteForCausalLM; Granite 4.1 and 4.2): Llama's decoder with Granite's four multipliers, as transformers' `GraniteModel`
+/// and vLLM's `granite.py` read it:
+///  - pre-norm residuals on RMS norms with a weight (`rms_norm_eps`); each part's output times `residual_multiplier` before it is added;
+///  - `num_attention_heads` query heads over `num_key_value_heads` (unsaid: as many) of `head_dim` (unsaid: hidden / heads), no q or k norm, no biases
+///    (`attention_bias` must be false), the scores times `attention_multiplier` in the place of 1 / sqrt(head width); the rotary of `rope_parameters` (or
+///    the older `rope_theta` and `rope_scaling`: Granite Speech's yarn) over the whole head on every layer;
+///  - the gated MLP of `hidden_act`, `intermediate_size` wide, no biases (`mlp_bias` must be false);
+///  - the embedding times `embedding_multiplier`; the logits divided by `logits_scaling`; the head the embedding where `tie_word_embeddings` says.
+/// The defaults are the configuration class's (`GRANITE_CONFIG`: every multiplier 1, `rms_norm_eps` 1e-6, the head its own).
+fn granite(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+    granite_dense(tc, prefix, mt, tied_top, &names::HF, &GRANITE_CONFIG, &[])
+}
+
+/// Granite Speech (`granite_speech`, GraniteSpeechForConditionalGeneration: granite-speech-5.0-2b), its text model alone: a `granite` model
+/// (`text_config`), read as `granite` reads one, under the release's names (`names::GRANITE_SPEECH`: `language_model.model.`, its head
+/// `language_model.lm_head`). The logits are divided by the text model's `logits_scaling`, as its own class (GraniteForCausalLM) and vLLM's
+/// `granite_speech.py`, which runs it, divide them; transformers' wrapper puts a head of its own beside the text model and does not.
+/// Left unread, by name: the speech encoder and the projector (`encoder_config`, `projector_config`, `window_size`, `downsample_rate`), whose features the
+/// release puts in an audio token's place, and the encoder's projection onto the vocabulary in the release's second file. `has_lora_adapter` says whether
+/// the release's code turns a LoRA of the text model on for a prompt with audio; a prompt of text runs without one, whichever it says.
+fn granite_speech(c: &ModelConfig) -> Result<Described> {
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
+    if !c.nested || mt != "granite" {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is a granite model"));
+    }
+    let known = ["text_config", "encoder_config", "projector_config", "window_size", "downsample_rate", "has_lora_adapter", "tie_word_embeddings"];
+    top_keys(&c.top, top, &known)?;
+    let tied_top = c.top.get("tie_word_embeddings").and_then(Value::as_bool);
+    granite_dense(&c.text, "language_model.model.", mt, tied_top, &names::GRANITE_SPEECH, &GRANITE_CONFIG, &[])
+}
+
+/// Granite Docling (`granite_docling`, GraniteDoclingForConditionalGeneration: granite-docling-v2), its text model alone: a `granite_docling_text` model,
+/// Granite's layout (`granite`) with its class's defaults (`GRANITE_DOCLING_TEXT`), under the release's names (`names::GRANITE_DOCLING`:
+/// `model.text_model.`, the head `lm_head`, the embedding as released). The deepstack features the release adds to the text's hidden states at an image's
+/// tokens after its first layers have no place in a prompt of text. Left unread, by name: the vision encoder and its connectors (`vision_config`), the
+/// router that picks a page's connector (`density_router_*`), the multi-token-prediction layers the release holds for serving engines
+/// (`num_mtp_layers` of them, `mtp.`), which the release's class does not load, and the copy of the tied head the 2B release holds (`lm_head`, equal to
+/// the embedding).
+fn granite_docling(c: &ModelConfig) -> Result<Described> {
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
+    if !c.nested || mt != "granite_docling_text" {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is a granite_docling_text model"));
+    }
+    let known = ["text_config", "vision_config", "density_router_hidden_size", "density_router_threshold", "density_router_loss_weight", "tie_word_embeddings"];
+    top_keys(&c.top, top, &known)?;
+    let tied_top = c.top.get("tie_word_embeddings").and_then(Value::as_bool);
+    granite_dense(&c.text, "model.text_model.", mt, tied_top, &names::GRANITE_DOCLING, &GRANITE_DOCLING_TEXT, &["num_mtp_layers"])
+}
+
+/// The dense Granite layout (`granite`) of the class `class`, its text model's names `cv` under `prefix`; `leave` the keys of the text config that say what
+/// is left by name.
+fn granite_dense(
+    tc: &Map<String, Value>,
+    prefix: &str,
+    mt: &str,
+    tied_top: Option<bool>,
+    cv: &Convention,
+    class: &GraniteClass,
+    leave: &[&str],
+) -> Result<Described> {
+    let k = Keys::new(tc, mt);
+    for key in leave {
+        k.raw(key);
+    }
+    let d = k.opt_usize("hidden_size")?.unwrap_or(class.hidden);
+    let layers = k.opt_usize("num_hidden_layers")?.unwrap_or(class.layers);
+    let vocab = k.opt_usize("vocab_size")?.unwrap_or(class.vocab);
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(class.eps) as f32;
+    let tied = k.bool("tie_word_embeddings", tied_top.unwrap_or(class.tied))?;
+    let heads = k.opt_usize("num_attention_heads")?.unwrap_or(class.heads);
+    let kv = k.opt_usize("num_key_value_heads")?.or(class.kv).unwrap_or(heads);
+    let hd = k.opt_usize("head_dim")?.unwrap_or(d / heads.max(1));
+    if heads == 0 || kv == 0 || hd == 0 || heads % kv != 0 {
+        return err(format!("{mt}: {heads} heads of {hd} over {kv} key heads are not whole heads a key head"));
+    }
+    k.expect("attention_bias", &Value::Bool(false))?;
+    k.expect("mlp_bias", &Value::Bool(false))?;
+    let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
+    let inter = k.opt_usize("intermediate_size")?.unwrap_or(class.inter);
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    let rp = standard_rope_of(&k, hd, max_pos, None)?;
+    let [embed_x, residual_x, attn_x, logits_div] = [
+        ("embedding_multiplier", class.mult[0]),
+        ("residual_multiplier", class.mult[1]),
+        ("attention_multiplier", class.mult[2]),
+        ("logits_scaling", class.mult[3]),
+    ]
+    .map(|(key, unsaid)| k.opt_f64(key).map(|x| x.unwrap_or(unsaid) as f32));
+    let (embed_x, residual_x, attn_x, logits_div) = (embed_x?, residual_x?, attn_x?, logits_div?);
+    if logits_div == 0.0 {
+        return err(format!("{mt}: logits_scaling = 0"));
+    }
+    let residual = if residual_x == 1.0 { Residual::Add } else { Residual::AddScaled(residual_x) };
+    let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
+    for l in 0..layers {
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: None,
+            sinks: false,
+            rope: Some(rp.clone()),
+            q_norm: None,
+            k_norm: None,
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: attn_x,
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+            q_pos_scale: None,
+            v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
+        };
+        let p = cv.layer(prefix, l);
+        let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
+        let (q, kvw) = (heads * hd, kv * hd);
+        shape_roles(&mut shapes, &ar, &[("norm_in", vec![d]), ("q", vec![q, d]), ("k", vec![kvw, d]), ("v", vec![kvw, d]), ("o", vec![d, q])]);
+        blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: residual.clone() });
+        roles.push(ar);
+        let fr = names::roles(part::MLP, &p, 0, all);
+        shape_roles(&mut shapes, &fr, &[("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
+        blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Ffn(Ffn::Mlp(gated(act))), norm_out: None, residual: residual.clone() });
+        roles.push(fr);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: embed_x, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: Norm::rms(eps),
+        head: Head { tied, softcap: None, scale: 1.0 / logits_div, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
+        mtp: Vec::new(),
+        vision: None,
+        rope: Some(rp),
+    };
+    let mut out = finish(&k, desc, cv, prefix, roles, 0)?;
+    for n in [Some(&out.embed), out.head.as_ref()].into_iter().flatten() {
+        shapes.insert(n.clone(), vec![vocab, d]);
+    }
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    out.shapes = shapes;
+    // (a head tied to the embedding that the checkpoint holds a copy of as well, granite-docling-v2-2b's, equal to the embedding: transformers ties the head
+    // to the embedding over it and vLLM skips it)
+    if tied {
+        out.unread.push(cv.head(prefix));
+    }
     Ok(out)
 }
 

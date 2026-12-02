@@ -1288,19 +1288,6 @@ fn inkling_parts(d: &crate::runtime::describe::Described) -> [(bool, &'static st
     ]
 }
 
-/// Whether a lowering's refusal `msg` is of a part of a description that no loader of any route runs and whose weights the files hold otherwise than a
-/// layer's (a router and experts several layers read; a layer scale; Inkling 2's FP8 experts in stacks of interleaved rows): the planner refuses such a model by the part's name, where a shape the kernels do
-/// not take is still sized by its config's estimate (src/plan.rs `sizing::size_dynamic_at`).
-pub fn never_loaded(msg: &str) -> bool {
-    [
-        crate::runtime::kinds::Moe::BANK_NOT_RUN,
-        crate::runtime::kinds::Norm::SCALE_OUT_NOT_RUN,
-        super::inkling2::QUANTIZED_STACK_NOT_RUN,
-        STACKED_QUANTIZED_NOT_RUN,
-    ]
-    .contains(&msg)
-}
-
 /// The refusal of routed experts stored quantized in one stack a layer (`Described::scales` of a three-dimensional stack: Ergo's MXFP8 release, FP8 E4M3 with
 /// a byte's scale a run of 32 of a row) by the dense lowering, whose loader reads a stack's bf16 rows alone.
 pub const STACKED_QUANTIZED_NOT_RUN: &str =

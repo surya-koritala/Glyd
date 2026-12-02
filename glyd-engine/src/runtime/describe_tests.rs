@@ -2528,6 +2528,203 @@ fn granite_switch_is_refused_by_its_switch() {
     assert!(e.contains("control-token LoRA switch"), "{e}");
 }
 
+/// The dense Granite layout (`granite`): the released Granite 4.2 (3B, 8B, 30B) and granite-4.1-8b-llmon-preview (their recorded headers) describe as
+/// Llama's layers with Granite's multipliers as each config says them. Granite 4.2's are all 1 but the scores' (1/64 for the 3B's heads of 64, 1/128 for
+/// heads of 128), so its parts are added plainly; the LLMON preview's are the embedding x 12, each part's output x 0.22, the scores x 1/128, the logits
+/// / 16. Every layer has the rotary over the whole head at the config's base; the head is its own; every shape is the checkpoint's and the checkpoint is
+/// read whole.
+#[test]
+fn granite_releases_describe_their_multipliers() {
+    use super::kinds::{Body, Ffn, Mixer, Residual};
+    for (name, layers, heads, hd, embed, residual, scale, logits, theta) in [
+        ("granite-4.2-3b", 40, 40, 64, 1.0, Residual::Add, 0.015625, 1.0, 1e7),
+        ("granite-4.2-8b", 40, 32, 128, 1.0, Residual::Add, 0.0078125, 1.0, 1e7),
+        ("granite-4.2-30b", 64, 32, 128, 1.0, Residual::Add, 0.0078125, 1.0, 5e7),
+        ("granite-4.1-8b-llmon-preview", 40, 32, 128, 12.0, Residual::AddScaled(0.22), 0.0078125, 1.0 / 16.0, 1e7),
+    ] {
+        let h = fixture(&format!("headers/{name}.json"));
+        let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+        let d = describe(&cfg).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.embed.scale, d.desc.head.scale), (2 * layers, false, embed, logits), "{name}");
+        assert_eq!((d.desc.final_norm.eps, d.head.as_deref(), d.convention), (1e-5, Some("lm_head.weight"), "Hugging Face (Llama-style)"), "{name}");
+        for (i, b) in d.desc.blocks.iter().enumerate() {
+            assert_eq!((&b.residual, b.norm_out.is_none()), (&residual, true), "{name}: block {i}");
+            match &b.body {
+                Body::Mixer(Mixer::Attention(a)) => {
+                    let r = a.rope.as_ref().unwrap();
+                    assert_eq!((a.heads, a.kv_heads, a.head_dim, a.scale, a.window, a.sinks, a.bias), (heads, 8, hd, scale, None, false, false), "{name}");
+                    assert_eq!((r.theta, r.dim, &r.scaling), (theta, hd, &super::kinds::RopeScaling::None), "{name}");
+                    assert!(a.q_norm.is_none() && a.k_norm.is_none(), "{name}");
+                }
+                Body::Ffn(Ffn::Mlp(m)) => assert!(m.gated && !m.bias, "{name}"),
+                _ => panic!("{name}: block {i}"),
+            }
+        }
+        let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+        let have = header_names(&h);
+        assert_eq!(d.names().len(), have.len(), "{name}");
+        for r in &table.rows {
+            let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+            assert_eq!(d.shapes.get(&r.name), Some(&want), "{name}: {}", r.name);
+        }
+        d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+    }
+}
+
+/// Granite Speech's text model: granite-speech-5.0-2b (its recorded header) describes as 40 layers of the dense Granite layout under the release's names
+/// (`language_model.model.`, the head `language_model.lm_head`, its own): the embedding x 12, each part x 0.22, the scores x 1/128, the logits / 8 (the
+/// text model's own class's divisor), 16 query heads over 4 of 128 and the yarn rotary of its text config (factor 4 over 4,096 positions, base 1e4). Every
+/// tensor it reads is the checkpoint's at its shape; the rest are the speech encoder's, the projector's and the two of the encoder's projection onto the
+/// vocabulary (`weight`, `bias`), left by name.
+#[test]
+fn granite_speech_describes_its_text_model_and_leaves_its_encoder() {
+    use super::kinds::{Body, Mixer, Residual, RopeScaling};
+    let h = fixture("headers/granite-speech-5.0-2b.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.embed.scale, d.desc.head.scale), (80, false, 12.0, 0.125));
+    assert_eq!(
+        (d.embed.as_str(), d.head.as_deref(), d.convention),
+        ("language_model.model.embed_tokens.weight", Some("language_model.lm_head.weight"), "Granite Speech")
+    );
+    assert!(d.desc.blocks.iter().all(|b| b.residual == Residual::AddScaled(0.22)));
+    let Body::Mixer(Mixer::Attention(a)) = &d.desc.blocks[0].body else { panic!() };
+    assert_eq!((a.heads, a.kv_heads, a.head_dim, a.scale), (16, 4, 128, 0.0078125));
+    let r = a.rope.as_ref().unwrap();
+    assert!(r.theta == 1e4 && r.dim == 128 && matches!(r.scaling, RopeScaling::Yarn { factor: 4.0, original_max: 4096, .. }), "{r:?}");
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let (have, read) = (header_names(&h), d.names());
+    for r in table.rows.iter().filter(|r| read.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let left: Vec<&String> = have.iter().filter(|n| !read.contains(*n)).collect();
+    assert!(left.iter().any(|n| *n == "weight") && left.iter().any(|n| *n == "bias"), "{left:?}");
+    assert!(left.iter().all(|n| n.starts_with("encoder.") || n.starts_with("projector.") || ["weight", "bias"].contains(&n.as_str())), "{left:?}");
+    assert_eq!(read.len(), 2 + 40 * 9 + 1);
+}
+
+/// Granite Docling's text model: granite-docling-v2-500m and -2b (their recorded headers) describe as the dense Granite layout under the release's names
+/// (`model.text_model.`), the head the embedding: the 500M's 28 layers of 16 query heads over 4 of 64, its parts x 0.263, the scores x 1/64, the logits /
+/// 4; the 2B's 24 layers of heads of 128, x 0.22, 1/128, / 8; both the embedding x 12 and the rotary at base 1e7. Every tensor read is the checkpoint's at
+/// its shape; the rest are the vision encoder's and connectors', the router's (the 500M's), the three draft layers' (`mtp.`) and the 2B's copy of the tied
+/// head (`lm_head`), left by name.
+#[test]
+fn granite_docling_describes_its_text_model_and_leaves_its_tower_and_drafts() {
+    use super::kinds::{Body, Mixer, Residual};
+    for (name, blocks, hd, residual, scale, logits, router) in
+        [("granite-docling-v2-500m", 56, 64, 0.263, 0.015625, 0.25, true), ("granite-docling-v2-2b", 48, 128, 0.22, 0.0078125, 0.125, false)]
+    {
+        let h = fixture(&format!("headers/{name}.json"));
+        let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+        let d = describe(&cfg).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!(
+            (d.desc.blocks.len(), d.desc.head.tied, d.head.is_none(), d.desc.embed.scale, d.desc.head.scale),
+            (blocks, true, true, 12.0, logits),
+            "{name}"
+        );
+        assert_eq!((d.embed.as_str(), d.convention), ("model.text_model.embed_tokens.weight", "Granite Docling"), "{name}");
+        assert!(d.desc.blocks.iter().all(|b| b.residual == Residual::AddScaled(residual)), "{name}");
+        let Body::Mixer(Mixer::Attention(a)) = &d.desc.blocks[0].body else { panic!() };
+        assert_eq!((a.heads, a.kv_heads, a.head_dim, a.scale, a.rope.as_ref().unwrap().theta), (16, 4, hd, scale, 1e7), "{name}");
+        let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+        let (have, read) = (header_names(&h), d.names());
+        for r in table.rows.iter().filter(|r| read.contains(&r.name)) {
+            let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+            assert_eq!(d.shapes.get(&r.name), Some(&want), "{name}: {}", r.name);
+        }
+        d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        let left: Vec<&String> = have.iter().filter(|n| !read.contains(*n)).collect();
+        let parts = ["model.vision_model.", "model.density_router.", "mtp.layers.", "lm_head.weight"];
+        assert!(left.iter().all(|n| parts.iter().any(|p| n.starts_with(p))), "{name}: {left:?}");
+        let seen = |p: &str| left.iter().any(|n| n.starts_with(p));
+        assert_eq!(parts.map(seen), [true, router, true, !router], "{name}");
+        assert_eq!(left.iter().filter(|n| n.ends_with(".eh_proj.weight")).count(), 3, "{name}: its three draft layers");
+    }
+}
+
+/// A small config of the dense Granite layout (`granite`) with `keys` over the class's defaults.
+fn granite_dense_tiny(keys: serde_json::Value) -> serde_json::Value {
+    let mut c = serde_json::json!({
+        "architectures": ["GraniteForCausalLM"], "model_type": "granite", "hidden_size": 32, "num_hidden_layers": 2, "vocab_size": 61,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "intermediate_size": 48, "hidden_act": "silu", "max_position_embeddings": 4096, "rope_theta": 10000.0,
+    });
+    c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+    c
+}
+
+/// The dense Granite layout's classes' defaults are the description's where a config is silent: GraniteConfig's (`granite`, Granite Speech's text model)
+/// norms' eps 1e-6, the head its own, every multiplier 1 (plain adds); GraniteDoclingTextConfig's (`granite_docling_text`) the 500M release's shape and
+/// multipliers, eps 1e-5 and the head the embedding. What the builders do not know, or a text model of another type in a wrapper, is refused by name.
+#[test]
+fn granite_dense_defaults_are_its_config_classes() {
+    use super::kinds::{Body, Mixer, Residual};
+    let attn = |d: &super::describe::Described| match &d.desc.blocks[0].body {
+        Body::Mixer(Mixer::Attention(a)) => a.clone(),
+        _ => panic!(),
+    };
+    let d = describe(&granite_dense_tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.final_norm.eps, d.desc.head.tied, d.desc.embed.scale, d.desc.head.scale), (1e-6, false, 1.0, 1.0));
+    assert_eq!((&d.desc.blocks[0].residual, attn(&d).scale, attn(&d).head_dim, attn(&d).kv_heads), (&Residual::Add, 1.0, 8, 2));
+    let docling = serde_json::json!({"model_type": "granite_docling", "text_config": {"model_type": "granite_docling_text"}, "vision_config": {}});
+    let d = describe(&docling).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.final_norm.eps, d.desc.head.tied), (56, 1024, 133_800, 1e-5, true));
+    assert_eq!((d.desc.embed.scale, &d.desc.blocks[0].residual, attn(&d).scale, d.desc.head.scale), (12.0, &Residual::AddScaled(0.263), 0.015625, 0.25));
+    assert_eq!(
+        (attn(&d).heads, attn(&d).kv_heads, attn(&d).head_dim, d.shapes["model.text_model.layers.0.mlp.up_proj.weight"].clone()),
+        (16, 4, 64, vec![2048, 1024])
+    );
+    let speech = |text: serde_json::Value, more: serde_json::Value| {
+        let mut c = serde_json::json!({"model_type": "granite_speech", "text_config": text, "encoder_config": {}, "projector_config": {}});
+        c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        describe(&c).map_err(|e| e.msg)
+    };
+    let d = speech(granite_dense_tiny(serde_json::json!({})), serde_json::json!({"has_lora_adapter": true})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((d.head.as_deref(), d.desc.head.tied), (Some("language_model.lm_head.weight"), false));
+    for (e, word) in [
+        (describe(&granite_dense_tiny(serde_json::json!({"attention_bias": true}))).map(|_| ()).map_err(|e| e.msg), "attention_bias"),
+        (describe(&granite_dense_tiny(serde_json::json!({"mlp_bias": true}))).map(|_| ()).map_err(|e| e.msg), "mlp_bias"),
+        (describe(&granite_dense_tiny(serde_json::json!({"logits_scaling": 0}))).map(|_| ()).map_err(|e| e.msg), "logits_scaling = 0"),
+        (describe(&granite_dense_tiny(serde_json::json!({"num_key_value_heads": 3}))).map(|_| ()).map_err(|e| e.msg), "not whole heads a key head"),
+        (
+            describe(&granite_dense_tiny(serde_json::json!({"layer_types": ["full_attention", "full_attention"]}))).map(|_| ()).map_err(|e| e.msg),
+            "config key layer_types",
+        ),
+        (
+            describe(&granite_dense_tiny(serde_json::json!({"quantization_config": {"quant_method": "fp8"}}))).map(|_| ()).map_err(|e| e.msg),
+            "quantization_config",
+        ),
+        (speech(granite_dense_tiny(serde_json::json!({"model_type": "llama"})), serde_json::json!({})).map(|_| ()), "a granite model"),
+        (speech(granite_dense_tiny(serde_json::json!({})), serde_json::json!({"lora_rank": 8})).map(|_| ()), "config key lora_rank"),
+    ] {
+        assert!(e.as_ref().is_err_and(|e| e.contains(word)), "{word}: {e:?}");
+    }
+}
+
+/// The dense Granite layout is Granite Swash's with no window and no sink: one small config read by both builders (Swash's every layer over the whole
+/// context) gives the same layers once Swash's sinks are taken out, and the same tensors but the sinks.
+#[test]
+fn dense_granite_is_granite_swash_with_no_window_and_no_sink() {
+    let keys = serde_json::json!({
+        "embedding_multiplier": 4.0, "residual_multiplier": 0.5, "attention_multiplier": 0.25, "logits_scaling": 2.0, "rms_norm_eps": 1e-5,
+        "tie_word_embeddings": true,
+    });
+    let dense = describe(&granite_dense_tiny(keys.clone())).unwrap_or_else(|e| panic!("{}", e.msg));
+    let mut swash = keys;
+    swash["layer_types"] = serde_json::json!(["full_attention", "full_attention"]);
+    let mut swa = describe(&granite_tiny(swash)).unwrap_or_else(|e| panic!("{}", e.msg));
+    for b in swa.desc.blocks.iter_mut() {
+        if let super::kinds::Body::Mixer(super::kinds::Mixer::Attention(a)) = &mut b.body {
+            assert!(a.sinks && a.window.is_none());
+            a.sinks = false;
+        }
+    }
+    assert_eq!(format!("{:?}", dense.desc), format!("{:?}", swa.desc));
+    let without: std::collections::BTreeSet<String> = swa.names().into_iter().filter(|n| !n.ends_with(".sinks")).collect();
+    assert_eq!(dense.names(), without);
+}
+
 /// A small config of the dense Granite Swash layout with `keys` over the class's defaults.
 fn granite_tiny(keys: serde_json::Value) -> serde_json::Value {
     let mut c = serde_json::json!({

@@ -5552,6 +5552,49 @@ mod tests {
         }
     }
 
+    /// The dense Granite layout's small models (the logits checks' random ones: Granite's, and Granite Speech's and Granite Docling's text models under their
+    /// releases' names, their configs the releases' with a small encoder's keys): the description reads every tensor of the checkpoint at the shape the
+    /// manifest gives it, and the dense lowering names exactly what it reads: four layers of an attention over the whole context of 2 key heads of 128 and a
+    /// gated SiLU MLP 1,024 wide, the embedding times 12, each part's output added by the gated residual (1 and the residual multiplier), the logits over
+    /// `logits_scaling`; one rotary table over the whole head, Granite Speech's the yarn rotary's (its frequencies and factor scaled); the head its own but
+    /// Docling's.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_random_granites_lower_with_their_multipliers() {
+        for (case, logits, theta, yarn, tied) in
+            [("granite", 1.0f32 / 16.0, 1e7, false, false), ("granite-speech", 1.0 / 8.0, 1e4, true, false), ("granite-docling", 1.0 / 4.0, 1e7, false, true)]
+        {
+            let dir = std::env::temp_dir().join(format!("glyd-lower-{case}-{}", std::process::id()));
+            crate::logits::random_model(case, &dir).unwrap();
+            let (kinds, _) = crate::runtime::describe::describe_dir(&dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+            let have: std::collections::BTreeSet<String> = ck.names().map(str::to_string).collect();
+            for n in kinds.names() {
+                let shape: Vec<usize> = ck.get(&n).unwrap_or_else(|| panic!("{case}: {n}")).1.shape.iter().map(|&x| x as usize).collect();
+                assert_eq!(kinds.shapes.get(&n), Some(&shape), "{case}: {n}");
+            }
+            drop(ck);
+            let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            kinds.check(&have, true).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            assert_eq!(kinds.names(), have, "{case}");
+            let d = dense(&kinds, vec![2], 8192).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let named: std::collections::BTreeSet<String> =
+                d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().collect();
+            assert_eq!(named, kinds.names(), "{case}");
+            assert!(matches!(d.first, Op::EmbedNorm { scale, .. } if scale == 12.0), "{case}: {:?}", d.first);
+            assert_eq!((d.logit_mult, d.layers.len(), d.lm == d.embed), (logits, 4, tied), "{case}");
+            assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 2, 0); 4], "{case}");
+            assert_eq!(d.ropes.iter().map(|r| (r.theta, r.dim, r.pairs, r.scaled.is_some())).collect::<Vec<_>>(), [(theta, 128, 64, yarn)], "{case}");
+            // (each part's output added times the residual multiplier: the gated residual of 1 and the multiplier, after the attention and after the MLP)
+            for (l, ops) in d.layers.iter().enumerate() {
+                assert!(ops.iter().any(|o| matches!(o, Op::GateUpSilu { inter: 1024, .. })), "{case}: layer {l}");
+                assert_eq!(ops.iter().filter(|o| matches!(o, Op::GatedResidual { .. })).count(), 2, "{case}: layer {l}: {ops:?}");
+            }
+            assert_eq!(crate::runtime::config::ModelConfig::parse(&text).unwrap().family(), Some(crate::support::Family::Layers), "{case}");
+        }
+    }
+
     /// The release's config (Cosmos3-Edge's recorded header) lowers on the dense lowering: 28 layers of the attention over the whole context of 16 query heads
     /// over 8 of 128 and the MLP of relu(x)^2 with no gate, 9,216 wide; one rotary table, base 1e8 over the whole head; the head its own matrix.
     #[test]
@@ -6226,7 +6269,9 @@ mod tests {
         assert_eq!((low.layers.len(), low.rings.iter().filter(|r| r.window == 512).count()), (64, 48));
         let e = dense(&release("Ergo-mxfp8.json"), vec![1], 4096).map(|_| ()).unwrap_err();
         assert_eq!(e.msg, super::super::split::STACKED_QUANTIZED_NOT_RUN);
-        assert!(super::super::split::never_loaded(&e.msg));
+        // (and the planner's lowering of it, whose words are its refusal: `split::lowered_described`)
+        let e = super::super::split::lowered_described(&release("Ergo-mxfp8.json"), 64, 4096).map(|_| ()).unwrap_err();
+        assert_eq!(e.msg, super::super::split::STACKED_QUANTIZED_NOT_RUN);
     }
 
     /// A residual of two factors a block (`Residual::Mixed`, Beam's) on the dense lowering, in a model whose parts are each between two norms (Kolibri-1's
