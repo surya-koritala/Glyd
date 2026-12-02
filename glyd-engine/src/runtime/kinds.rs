@@ -2050,8 +2050,8 @@ pub enum Between {
     FinalNorm,
     /// Before every pass, the first too: the final norm of the residual plus the final norm of the residual the run was entered with, which each
     /// pass starts again from (Dory's: `norm(h) + norm(h at the run's start)`). The CPU reference runs it (`RefLayer::enters`), and the executor in a
-    /// model of the normalized residual (`Residual::Lerp`: `dynamic::ngpt`, the entry's norm kept in a slot of its own); the dense lowering of plain
-    /// layers refuses it (`Looped::PLUS_ENTRY_NOT_RUN`).
+    /// model of the normalized residual (`Residual::Lerp`: `dynamic::ngpt`, the entry's norm kept in a slot of its own) and in one of the latent
+    /// attention on plain residuals (`lower::latent_moe`, the same slot); the dense lowering of plain layers refuses it (`Looped::PLUS_ENTRY_NOT_RUN`).
     FinalNormPlusEntry,
 }
 
@@ -2067,16 +2067,34 @@ pub enum PassCache {
 
 impl Looped {
     /// The refusal of looped depth by a lowering that does not run it: the CPU reference computes it, and the executor runs it in a model of plain
-    /// pre-norm layers of one attention and one MLP (`dynamic::lower::dense`), or of the normalized residual (`dynamic::ngpt`).
+    /// pre-norm layers of one attention and one MLP (`dynamic::lower::dense`), of the normalized residual (`dynamic::ngpt`), or of the latent attention
+    /// on plain residuals with its indexer and experts (`dynamic::lower::latent_moe`).
     pub const NOT_RUN: &'static str = "looped depth (a run of layers run more than once over the same weights) outside a model of plain pre-norm layers of \
-                                       one attention and one MLP, which the executor does not run yet";
+                                       one attention and one MLP, of the normalized residual or of the latent attention on plain residuals, which the \
+                                       executor does not run yet";
     /// The refusal of a pass that starts from the final norm of the residual plus that of the run's entry (`Between::FinalNormPlusEntry`) by the dense
-    /// lowering of plain layers: the CPU reference computes it, the executor runs it in a model of the normalized residual (`dynamic::ngpt`).
+    /// lowering of plain layers: the CPU reference computes it, the executor runs it in a model of the normalized residual (`dynamic::ngpt`) and in one
+    /// of the latent attention on plain residuals (`dynamic::lower::latent_moe`).
     pub const PLUS_ENTRY_NOT_RUN: &'static str = "looped depth whose every pass starts from the final norm of the residual plus the final norm of the run's \
-                                                  entry, outside a model of the normalized residual, which is not run yet";
+                                                  entry, outside a model of the normalized residual or of the latent attention on plain residuals, which \
+                                                  is not run yet";
     /// The refusal of passes that share the last pass's keys and values (`PassCache::Last`).
     pub const LAST_CACHE_NOT_RUN: &'static str =
         "looped depth whose earlier passes attend over the last pass's keys and values and write none of their own, which is not run yet";
+    /// The refusal of a looped model whose layers are cut over GPUs (`split::Split`, a plan's stages): a pass would start on one GPU and end on another,
+    /// and the run's later passes are listed after its first, so a stage of the model's layers is no stage of the layers that run. The whole model on one
+    /// GPU runs it.
+    pub const SPLIT_NOT_RUN: &'static str = "looped depth with the model's layers cut over GPUs (a pass that starts on one GPU and goes on on another), \
+                                             which is not run yet: the whole model on one GPU runs it";
+    /// The refusal of a looped model whose experts are in the expert cache (src/offload.rs, src/tiering.rs): a block of experts is read again by each
+    /// pass in one step, which the cache's places and its guesses of a layer's next experts were not made for. Every expert on the GPU runs it.
+    pub const CACHED_NOT_RUN: &'static str = "looped depth with its experts in the expert cache (a block's experts read again by each pass in one step), \
+                                              which is not run yet: every expert on the GPU runs it";
+    /// The refusal of a looped run whose first latent attention takes another's picks (a `shared` indexer): in a later pass the layer before it is the
+    /// run's last, of the pass before, and which picks the release's code hands it there is not known. A shared indexer whose lender is in the run
+    /// takes that pass's picks.
+    pub const SHARED_FIRST_NOT_RUN: &'static str = "looped depth whose run starts at a latent attention that takes the picks of the layer before it (a \
+                                                    shared indexer), which is not run yet";
 
     /// The loop over every block of a model of `blocks` blocks.
     pub fn whole(blocks: usize, passes: usize, between: Between) -> Looped {

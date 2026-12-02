@@ -1029,7 +1029,9 @@ pub const ERNIE_RUNS: &[&str] = &[
 /// The parts the lowering of the latent attention on plain residuals runs beside ERNIE's (`lower::latent_moe`): a block's gated RMS norm (`Op::NormGate`,
 /// A.X-K2's), a latent attention's indexer's rotary in halves (`MlaOp::of_halves`, DeepSeek-V3.2's indexer as A.X-K2 has it), LongCat-Flash's
 /// experts that are the identity (`moe::Router::zero`), experts on an earlier block's normed input (`lower::SHORTCUT`) and latents scaled after their norms
-/// (`SmallForm::Scaled`), and dots3.note's shared key part normed before its rotary (`MlaOp::k_rope_norm`). `not_run` refuses them for the other lowerings.
+/// (`SmallForm::Scaled`), dots3.note's shared key part normed before its rotary (`MlaOp::k_rope_norm`), and looped depth (`kinds::Looped`: the run's
+/// layers again over the same weights, a ring a pass, the same experts). `not_run` refuses them for the other lowerings (looped depth but the dense
+/// lowering's and the normalized layers').
 pub const PLAIN_RUNS: &[&str] = &[
     crate::runtime::kinds::NormKind::GATED_NOT_RUN,
     crate::runtime::kinds::Indexer::ROPE_STYLE_NOT_RUN,
@@ -1037,6 +1039,7 @@ pub const PLAIN_RUNS: &[&str] = &[
     crate::runtime::kinds::Moe::INPUT_OF_NOT_RUN,
     crate::runtime::kinds::Mla::LORA_SCALES_NOT_RUN,
     crate::runtime::kinds::Mla::K_ROPE_NORM_NOT_RUN,
+    crate::runtime::kinds::Looped::NOT_RUN,
 ];
 
 /// The parts the lowering of the gated delta rule with plain residuals runs and no other does (`lower::qwen35`, the Qwen3.5 layout's): a router and experts
@@ -1147,7 +1150,8 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
-    // (looped depth is the dense lowering's alone, `lower::dense`)
+    // (looped depth is the dense lowering's (`lower::dense`), the normalized layers' (`ngpt::RUNS`) and the latent attention's on plain residuals
+    // (`PLAIN_RUNS`, `lower::latent_moe`))
     if d.looped.is_some() {
         if let Some(p) = open(crate::runtime::kinds::Looped::NOT_RUN) {
             return Some(p);
