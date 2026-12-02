@@ -134,8 +134,8 @@ jobs:
           echo "code=$code" >> "$GITHUB_OUTPUT"
           # (a workflow file or an action: actionlint reads them all)
           if grep -Eq '^\.github/(workflows|actions)/' "$RUNNER_TEMP/changed"; then echo "workflows=true" >> "$GITHUB_OUTPUT"; else echo "workflows=false" >> "$GITHUB_OUTPUT"; fi
-          # (the Versions agree job also runs tools/autotune/test_tables.py, the route tables' check)
-          if [ "$code" = true ] || grep -Eq '^tools/autotune/' "$RUNNER_TEMP/changed"; then
+          # (the Versions agree job also runs the route tables' check, xtask's tests: gpu/route_tables.h against its record in benchmarks/gpu/autotune-2026-10-06)
+          if [ "$code" = true ] || grep -Eq '^benchmarks/gpu/autotune-2026-10-06/' "$RUNNER_TEMP/changed"; then
             echo "versions=true" >> "$GITHUB_OUTPUT"
           else
             echo "versions=false" >> "$GITHUB_OUTPUT"
@@ -431,8 +431,7 @@ jobs:
       # One version in Cargo's spelling (0.27.0-rc.1) and Python's (0.27.0rc1), in every file that has it
       - run: |
           cargo xtask bump-version --check
-          cargo test --locked -p xtask
-          python3 tools/autotune/test_tables.py  # (the route tables: gpu/route_tables.h against its record, compiled by g++ where there is one)
+          cargo test --locked -p xtask  # (and the route tables: gpu/route_tables.h against its record, compiled by g++ where there is one; xtask/src/route_tables.rs)
           bash scripts/check_install_verify.sh
 
   rust:

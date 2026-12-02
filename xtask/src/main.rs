@@ -11,6 +11,7 @@
 //!     cargo xtask gate-docs                                # every step of the milestone gates is on its guide page (gate_docs.rs)
 //!     cargo xtask gen-models [OUT.md]                      # the guide's models page from the engine's table (gen_models.rs)
 //!     cargo xtask gen-reference [OUT_DIR]                  # the guide's API, service and config pages from docs/ (gen_reference.rs)
+//!     cargo xtask route-tables SWEEP... --record DIR | --render TABLES.json   # the library's route tables from a sweep (route_tables.rs)
 //!
 //! A task prints what it did, or says what is wrong on stderr and exits 1 (2: the command line was not understood).
 
@@ -27,6 +28,7 @@ mod json;
 mod py;
 #[cfg(test)]
 mod record;
+mod route_tables;
 mod sha256;
 mod site_release;
 mod wheel;
@@ -67,7 +69,8 @@ const TASKS: &str = "tasks:
   wheel --bin PATH --version V --platform TAG --out DIR [--license FILE]
   gate-docs
   gen-models [OUT.md]
-  gen-reference [OUT_DIR]";
+  gen-reference [OUT_DIR]
+  route-tables SWEEP.json|LAYOUTS_DIR [...] --record DIR [--header H] | --render TABLES.json [--header H]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -84,6 +87,7 @@ fn main() {
         Some("gate-docs") => gate_docs::main(&repo(), &args[1..], &mut out),
         Some("gen-models") => gen_models::main(&repo(), &args[1..], &mut out),
         Some("gen-reference") => gen_reference::main(&repo(), &args[1..], &mut out),
+        Some("route-tables") => route_tables::main(&repo(), &args[1..], &mut out),
         Some("-h" | "--help") | None => {
             println!("usage: cargo xtask TASK ...\n{TASKS}");
             return;

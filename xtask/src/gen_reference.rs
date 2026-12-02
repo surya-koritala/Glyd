@@ -16,7 +16,7 @@ const GH: &str = "https://github.com/surya-koritala/Glyd";
 const PAGES: [(&str, &str); 3] = [("docs/serve-api.md", "api.md"), ("docs/service.md", "service.md"), ("docs/config.md", "config.md")];
 
 /// posixpath.normpath: no empty, `.` or `..` parts where they can go; a leading `/` (or exactly two) kept.
-fn normpath(p: &str) -> String {
+pub fn normpath(p: &str) -> String {
     if p.is_empty() {
         return ".".into();
     }
