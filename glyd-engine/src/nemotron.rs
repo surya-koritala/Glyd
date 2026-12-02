@@ -132,8 +132,8 @@ struct Keys {
     chunk_size: Option<usize>,
 }
 
-/// What a sequence of the Nemotron-H layout takes besides its weights, as the costs' sums read it (src/costs.rs; the planner reads the description: src/plan.rs
-/// `sizing::level_of`).
+/// What a sequence of the Nemotron-H layout takes besides its weights, by its config (the planner and the cost profile read the description: src/plan.rs
+/// `sizing::level_of`, src/costs.rs), what the tests hold the description's lowering to.
 impl ConfigNemotronH {
     /// What one sequence holds besides its KV: every Mamba-2 layer's fp32 state and bf16 convolution state.
     pub fn state_bytes(&self) -> u64 {

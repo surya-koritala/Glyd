@@ -6,4 +6,4 @@
   17.8 GB at wren. It plans penguin on an A100 of 80 GB and linnet on an RTX 4090; an RTX 4080 SUPER holds no level.
 - The engine's dense layer takes these forms as described, on the operations it has: a norm after each block at an epsilon of its own, every block's
   norms times one plus their weight beside a final norm times its weight, an embedding normed with no weight, and an output gate a channel. A small
-  random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference. No GPU has run it yet.
+  random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.

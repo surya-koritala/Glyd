@@ -7,4 +7,4 @@
   wren. It plans penguin on an A100 of 80 GB and an H100, linnet on an RTX 4090 and wren on an L4 with every expert on the GPU, and kestrel on an RTX
   4080 SUPER with its experts in the computer's memory.
 - A small random model of the family is a case of the logits checks and of `kindcheck`, with the softmax of the chosen logits and an averaged shared
-  expert, held to the CPU reference on its routers' choices. No GPU has run it yet.
+  expert, held to the CPU reference on its routers' choices. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.

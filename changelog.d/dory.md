@@ -9,4 +9,4 @@
 - Looped depth whose passes each start again from the loop's entry runs, in the CPU reference and on the GPU in a model of these layers. Refused by
   name: Dory's `recurrent_kv_cache_mode` "last_loop" (the earlier passes reading the last pass's keys and values) and a config whose keys its two
   readers default differently, left unsaid.
-- A small random model of the layout is a case of the logits checks and of `kindcheck`. No GPU has run it yet.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.

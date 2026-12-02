@@ -8,7 +8,7 @@ bytes the loader uploads. A formula is used only where the files are not there (
 ```
 glyd-engine costs MODEL[:level] [--ctx N] [--prompt N] [--new N] [--chunk N] [--no-gpu]   # one JSON document on stdout (--no-gpu: the GPU not asked)
 glyd-engine costs MODEL[:level] --predict [--rates tiers.json] [--placement NAME] [--gpu-experts F] [--hit F] [--ram-experts F]
-glyd-engine costs DIR --load                                                       # a Qwen3.5-family model loaded: its allocation beside the profile
+glyd-engine costs DIR --load                                                       # the model loaded by its one-GPU loader: its allocation beside the profile
 glyd-engine preflight MODEL:level --costs                                          # the same document, where glyd run asks before a download
 glyd-engine rates [--dir DIR] [--mib N] [--reps N] [--no-gpu]                      # this machine's tiers, measured
 curl -s -H "Authorization: Bearer $GLYD_API_KEY" http://127.0.0.1:8000/v1/glyd/info | jq .costs    # while serving
@@ -16,7 +16,9 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" http://127.0.0.1:8000/v1/glyd/i
 
 MODEL is a directory, a Hub name with a level tag (`Qwen/Qwen3.5-9B:linnet`: the pre-packed repo `glyd/Qwen3.5-9B-linnet`, from the
 cache where it is there, else the Hub by ranges: its small files and each shard's header, nothing more), or a pre-packed repo's own
-name. Families described: Qwen3.5 (9B, 27B; Qwen3.6, Qwen3.8) and Nemotron-H (Nemotron 3 Super). Gemma 4 is refused for now.
+name. Every model the one-GPU route loads is described, by its description and its row of the support table (src/support.rs), as the
+planner reads it: the Qwen3.5 and Nemotron-H layouts, Gemma 4, the plain dense kind and the described families. A model of a row the
+dynamic route alone loads is refused.
 The record: [benchmarks/gpu/rtx4080s-cost-profile-2026-10-20](../benchmarks/gpu/rtx4080s-cost-profile-2026-10-20/README.md).
 
 ## The profile
@@ -32,19 +34,19 @@ or null).
 | `build.version`, `build.commit`, `build.development` | the engine, its source commit (GLYD_SOURCE_COMMIT; null where the build was given none), whether a development build | |
 | `model.id` | MODEL as typed | |
 | `model.repo`, `model.revision` | the Hub repo and commit, from the cache's layout (`models--ORG--NAME/snapshots/REV`) or the Hub's listing; null for a plain directory | |
-| `model.family`, `model.format`, `model.layout` | `Qwen3.5` or `Nemotron-H`; glyd.json's `format` (`glyd-v7`, `glyd-v4`) and the layout word (`i6`, `i5`, `i4`, `hb`, `mma`) | |
+| `model.family`, `model.format`, `model.layout` | its row of the support table (`Qwen3.5`, `Nemotron-H`, `Gemma 4`, `plain dense`, `described layers`); glyd.json's `format` (`glyd-v7`, `glyd-v4`) and the layout word (`i6`, `i5`, `i4`, `hb`, `mma`) | |
 | `model.source`, `model.made_by` | glyd.json's: the model the level was made from, at its revision, and the Glyd that packed it | |
 | `model.hidden`, `model.vocab`, `model.max_context`, `model.layers` | the config's | |
 | `level.requested`, `level.effective`, `level.lossless` | the tag asked for (null: none), the level the files are at (glyd.json's `level`, else by its layout), whether lossless | |
 | `basis.sizes`, `basis.packs_from_files`, `basis.packs_estimated` | where the sizes come from, and how many packs each way | |
 | `basis.kv_and_state`, `basis.working_memory`, `basis.note` | the KV and state are the config's formula, which the engine allocates to the byte (checked on the record); the working memory is measured or unavailable | |
 | `precision.weights`, `precision.bits_per_weight` | the level and layout, and the packed matrices' bytes times 8 over their weights | bits |
-| `precision.activations`, `sums`, `kv`, `state` | bf16, fp32, bf16, and the family's states (Qwen3.5: fp32 delta rule, bf16 convolution; Nemotron-H: fp32 scan, bf16 convolution) | |
+| `precision.activations`, `sums`, `kv`, `state` | bf16, fp32, bf16, and the states' types by the operations that hold them (the gated delta rule's and Mamba-2's recurrences fp32, their convolutions bf16, a short convolution's fp32; `none`) | |
 | `device` | the GPU the engine would use: `ordinal`, `name`, `compute_capability`, `cuda` (the driver's), `driver` (nvidia-smi's version), `total_bytes`, `free_bytes` (now, every process's use in it); null without a GPU | bytes |
 | `host` | `cpu` (the model name), `threads`, `ram_total_bytes`, `ram_available_bytes` (MemAvailable now) | bytes |
 | `workload` | `context_tokens` (`--ctx`, 4096), `prompt_tokens` (1024), `output_tokens` (256), `prefill_chunk_tokens` (`--chunk`, 2048), `sessions` (1: the profile is of one sequence) | tokens |
 | `observed_at`, `samples` | Unix seconds; the sample count of the timing fields (0: none measured) | s |
-| `layers[i].index`, `layers[i].kind` | the layer; `full_attention`, `linear_attention` (Gated DeltaNet), `mamba` (Mamba-2) or `moe` | |
+| `layers[i].index`, `layers[i].kind` | the layer, by its description's mixer; `full_attention`, `sliding_attention` (over a window), `linear_attention` (Gated DeltaNet), `mamba` (Mamba-2), `short_conv` (a gated short convolution), or `moe` (a layer of experts alone); null for a layer of an MLP alone | |
 | `layers[i].resident_bytes.projections` | the mixer's matrices: attention's q/k/v and o, linear attention's and Mamba-2's in and out projections, a mixture layer's latent projections (Nemotron's fc1/fc2), the small dense parts (Qwen's b and a) | bytes |
 | `layers[i].resident_bytes.norms` | the input and post-attention norms, q and k norms (Nemotron: the layer's one norm) | bytes |
 | `layers[i].resident_bytes.mlp` | a dense MLP (gate, up, down) | bytes |
@@ -54,8 +56,8 @@ or null).
 | `layers[i].resident_bytes.other`, `total` | a tensor of no class above (the Hummingbird experts' rotation signs); the sum | bytes |
 | `layers[i].top_k` | the experts a token takes of the layer (0: dense) | |
 | `layers[i].active_bytes_per_token` | what a decoded token reads of the layer: everything dense, plus `top_k` experts of the mean size (a Hummingbird layer's most-used experts are its 3-bit ones, so the true mean of what is read is a little above the plain mean) | bytes |
-| `layers[i].kv_bytes_per_token` | a token's keys and values in the layer (full attention: 2 heads x head width x 2 bytes; 0 elsewhere) | bytes |
-| `layers[i].state_bytes_per_session` | the state a sequence carries in the layer (a linear-attention or Mamba-2 layer's recurrent state and convolution window; zeroed at each request) | bytes |
+| `layers[i].kv_bytes_per_token` | a token's keys and values in the layer, as the executor's rings hold them (attention over the whole context: 2 heads x head width x 2 bytes; 0 elsewhere) | bytes |
+| `layers[i].state_bytes_per_session` | the state a sequence carries in the layer (a linear-attention or Mamba-2 layer's recurrent state and convolution window, a short convolution's last values, a sliding window's keys and values of the window; zeroed at each request) | bytes |
 | `non_layer.embeddings_bytes`, `final_norm_bytes`, `head_bytes`, `head_tied`, `other_bytes` | outside the layers; `head_tied` says the head is the embedding (then `head_bytes` is 0) | bytes |
 | `non_layer.active_bytes_per_token` | the head (the embedding where tied), one row of the embedding, the final norm | bytes |
 | `totals.resident_bytes`, `resident_layer_bytes`, `resident_expert_bytes` | the weights on the GPU when the whole model is there; the layers' share; the routed experts' share | bytes |

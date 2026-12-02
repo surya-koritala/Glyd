@@ -12,7 +12,7 @@
 - On the executor, Inkling 2 is a lowering of its own (`dynamic::inkling2`, in the Ling row: penguin on the dynamic route), every expert on the GPU:
   the depth mix kernel takes the normed form (`depth_mix`'s `normed`), the short convolution kernel a divisor (`sc_res`), new kernels run the dynamic
   convolutions (`sc_dyn`, `sc_dyn_rows`) and the L2 clips (`head_clip`), the attention's warp and parts kernels read a sink a row (`AttnArgs::sink_rs`),
-  and a full layer's three products are laid out in the projection's rows by copies (`Op::Cols`). No GPU has run it yet.
+  and a full layer's three products are laid out in the projection's rows by copies (`Op::Cols`). On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
 - The release's FP8 experts (a byte's power-of-two scale a run of 32 of a row) are described with their scales; no loader reads them in their stacks of
   interleaved gate and up rows yet, so `glyd fit` plans none and says so by name.
 - Inkling 2 Mini (`inkling2_loop`) is refused by name: its looped layers start each pass again from the residual the run was entered with and take a

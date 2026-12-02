@@ -5,6 +5,7 @@ use crate::args::Args;
 use crate::chat::{Chat, Message};
 use crate::conv::{Gen, Part, Request, Splitter, Talk};
 use crate::dev::{Dev, Gpu};
+use crate::dynamic::split::{Kept, KeptIn, OneGpuLoad};
 use crate::gpu_ops::GpuOps;
 use crate::hub::{self, Hub};
 use crate::levels::{self, is_qat, layout_for, QAT_WREN};
@@ -12,7 +13,7 @@ pub use crate::levels::{packed_repo, ship_layout, short_name};
 use crate::machine;
 use crate::offload::ExpertStore;
 use crate::plan::sizing::{bits, lossy_plan_over, qwen3_plan, rooms, size, size_dynamic, static_family, target};
-use crate::plan::{Kind, LoadPlan, Target, HOST_MARGIN, LOSSY_CTX};
+use crate::plan::{LoadPlan, Target, HOST_MARGIN, LOSSY_CTX};
 use crate::runtime::config::ModelConfig;
 use crate::sampler::{self, Params};
 use crate::server::{self, Job, Piece};
@@ -1783,8 +1784,9 @@ fn load_lossy(
     Ok((e, tok, chat, defaults, vocab, line, info))
 }
 
-/// The engine of a level's plan (Gemma 4's, Qwen3's, Nemotron-H's or Qwen3.5's description on the executor) from the directory `dir`, on `gpu`: everything it holds is the
-/// plan's (its context, its prompt chunk, its layout, its draft model, its expert cache, its sequences and their keys, values and states); nothing is sized here. The
+/// The engine of a level's plan from the directory `dir`, on `gpu`, by the loader of its description's layer kinds (src/dynamic/split.rs `one_gpu`, chosen as the
+/// dynamic route's loader is): everything it holds is the plan's (its context, its prompt chunk, its layout, its draft model where its loader takes one, its experts
+/// the GPU does not hold in the form its loader keeps them, its sequences and their keys, values and states); nothing is sized here. The
 /// engine, its weights' bytes and its vocabulary. A plan of stages (`LoadPlan::spread`) is opened as the dynamic route opens one (`split::open_plan`): each stage
 /// its layers at the level on its GPU by the description's loader, the residual handed over between them, each stage's places of the experts where the plan has
 /// them. `m`: the directory's config.json, parsed once (the plan's).
@@ -1815,84 +1817,65 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         let vocab = crate::runtime::config::ModelConfig::load(dir).map_err(cannot)?.num("vocab_size").unwrap_or(0);
         return Ok((Box::new(e), plan.weights_on_gpu() as usize, vocab));
     }
-    let (mut e, bytes, vocab): (Box<dyn Gen>, usize, usize) = if plan.kind == Kind::Gemma4 {
-        // (drafted where a draft model is found: the big model checks every draft token, so the tokens are its own; greedy replies draft, sampled ones step)
-        let draft = draft_dir(a, Some(dir)).filter(|_| plan.draft > 0).map(|d| (d, a.num("draft-tokens", 8usize).unwrap_or(8).clamp(1, plan.chunk - 1)));
-        if let Some((d, k)) = &draft {
-            ui.borrow_mut().line(&format!("Drafting with {} ({k} tokens a round; --no-draft runs without it).", d.display()));
-        }
-        // the dynamic engine (GLY-326): Gemma 4's description and, where one is found, its draft model's
-        let mut e = crate::dynamic::gemma4::load_of(dir, m, draft.as_ref().map(|(d, k)| (d.as_path(), *k)), &o).map_err(oom)?;
-        if draft.is_none() {
-            twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
-        }
-        let (bytes, vocab) = (e.weights_bytes(), e.desc().vocab);
-        (Box::new(e), bytes, vocab)
-    } else if plan.kind == Kind::Qwen3 {
-        // the executor (R3c, #139): a Llama-style dense model's description from its config, its products at the plan's level
-        // (a described family with experts the GPU does not hold whole: its experts in the expert cache of the plan's places, as the Qwen3.5 layout's)
-        let caching = match plan.experts {
+    // (the loader of the description's layer kinds, as the dynamic route's is chosen: src/dynamic/split.rs `one_gpu`)
+    let d = crate::runtime::describe::describe_config(m).map_err(cannot)?;
+    let one = crate::dynamic::split::one_gpu(&d).map_err(cannot)?;
+    // (drafted where its loader takes a draft model and one is found: the big model checks every draft token, so the tokens are its own; greedy replies draft,
+    // sampled ones step)
+    let draft =
+        draft_dir(a, Some(dir)).filter(|_| one.drafts && plan.draft > 0).map(|d| (d, a.num("draft-tokens", 8usize).unwrap_or(8).clamp(1, plan.chunk - 1)));
+    if let Some((d, k)) = &draft {
+        ui.borrow_mut().line(&format!("Drafting with {} ({k} tokens a round; --no-draft runs without it).", d.display()));
+    }
+    let store = ExpertStore::new();
+    let experts = match one.kept {
+        KeptIn::Gpu => None,
+        // (the experts the GPU does not hold whole in the expert cache of the plan's places, every one in the computer's memory at the level: src/tiering.rs)
+        KeptIn::Cache => match plan.experts {
             Some(c) => {
                 let offload = crate::offload::offload_args(a).map_err(|e| Refusal::new(e.msg, "--cpu-threads takes a number of threads: --cpu-threads 8"))?;
-                Some(crate::hbg_store::HbCaching { places: c.slots, ram: None, offload, dense: 0 })
+                Some(Kept::Cache(crate::hbg_store::HbCaching { places: c.slots, ram: None, offload, dense: 0 }))
             }
             None => None,
-        };
-        let mut e = crate::dynamic::dense::load_cached(dir, m, &o, caching.as_ref()).map_err(|e| engine_refusal(e, name, plan, gpu))?;
-        twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
-        let (bytes, vocab) = (e.weights_bytes(), e.desc().vocab);
-        (Box::new(e), bytes, vocab)
-    } else if plan.kind == Kind::NemotronH {
-        let store = ExpertStore::new();
-        // (the experts the computer's memory does not hold stay in the packed directory: src/offload.rs `Tier`)
-        if let Some(c) = plan.experts.filter(|c| c.ram < c.host_bytes()) {
-            store.set_host_memory(Some(crate::offload::HostMemory { bytes: c.ram, total: c.host_bytes() }));
-        }
-        // an expert that is not on the GPU is computed by the CPU (--cpu-threads) where the computer's memory holds a second copy of the experts' first matrices besides the experts; else it is copied
-        let mut offload = crate::offload::offload_args(a).map_err(|e| Refusal::new(e.msg, "--cpu-threads takes a number of threads: --cpu-threads 8"))?;
-        if let Some(c) = plan.experts {
-            if offload.mode != crate::offload::Mode::Copy && !c.host_half_fits(crate::offload::host_memory(), HOST_MARGIN) {
-                offload.mode = crate::offload::Mode::Copy;
-                ui.borrow_mut().line(&format!("The computer's memory holds the experts but not the {} more that the CPU needs to compute the experts that are not on the GPU: they are copied in as the router asks for them.", gib(c.host_half_bytes())));
-            } else if offload.mode != crate::offload::Mode::Copy {
-                let more = if c.host_half_bytes() == 0 {
-                    if c.ram < c.host_bytes() {
-                        "from the computer's memory (read from the disk first where they are not in it)".to_string()
+        },
+        KeptIn::Store => {
+            // (the experts the computer's memory does not hold stay in the packed directory: src/offload.rs `Tier`)
+            if let Some(c) = plan.experts.filter(|c| c.ram < c.host_bytes()) {
+                store.set_host_memory(Some(crate::offload::HostMemory { bytes: c.ram, total: c.host_bytes() }));
+            }
+            // an expert that is not on the GPU is computed by the CPU (--cpu-threads) where the computer's memory holds a second copy of the experts' first matrices besides the experts; else it is copied
+            let mut offload = crate::offload::offload_args(a).map_err(|e| Refusal::new(e.msg, "--cpu-threads takes a number of threads: --cpu-threads 8"))?;
+            if let Some(c) = plan.experts {
+                if offload.mode != crate::offload::Mode::Copy && !c.host_half_fits(crate::offload::host_memory(), HOST_MARGIN) {
+                    offload.mode = crate::offload::Mode::Copy;
+                    ui.borrow_mut().line(&format!("The computer's memory holds the experts but not the {} more that the CPU needs to compute the experts that are not on the GPU: they are copied in as the router asks for them.", gib(c.host_half_bytes())));
+                } else if offload.mode != crate::offload::Mode::Copy {
+                    let more = if c.host_half_bytes() == 0 {
+                        if c.ram < c.host_bytes() {
+                            "from the computer's memory (read from the disk first where they are not in it)".to_string()
+                        } else {
+                            "from the computer's memory they are held in".to_string()
+                        }
                     } else {
-                        "from the computer's memory they are held in".to_string()
-                    }
-                } else {
-                    format!("{} more of the computer's memory", gib(c.host_half_bytes()))
-                };
-                ui.borrow_mut().line(&format!(
-                    "The experts that are not on the GPU are computed by the CPU on {} threads (--cpu-threads N changes the count), {more}.",
-                    offload.threads
-                ));
+                        format!("{} more of the computer's memory", gib(c.host_half_bytes()))
+                    };
+                    ui.borrow_mut().line(&format!(
+                        "The experts that are not on the GPU are computed by the CPU on {} threads (--cpu-threads N changes the count), {more}.",
+                        offload.threads
+                    ));
+                }
             }
+            store.set_offload(offload);
+            plan.experts.map(|c| Kept::Store(c.slots, &store))
         }
-        store.set_offload(offload);
-        // the executor (GLY-354): Nemotron-H's description, its blocks of experts the Moe kind's, in the expert cache of the plan's places where it has one
-        let cache = plan.experts.map(|c| (c.slots, &store));
-        let mut e = crate::dynamic::nemotron::load_whole_of(dir, m, &o, plan.layout, cache).map_err(oom)?;
-        twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
-        let (bytes, vocab) = (e.weights_bytes(), e.desc().vocab);
-        (Box::new(e), bytes, vocab)
-    } else {
-        // the dynamic engine (GLY-326): Qwen3.5's description; the layout with experts' experts in the expert cache of the plan's places where it has one (every
-        // expert in the computer's memory at the level, src/tiering.rs)
-        let mut e = match plan.experts {
-            Some(c) => {
-                let offload = crate::offload::offload_args(a).map_err(|e| Refusal::new(e.msg, "--cpu-threads takes a number of threads: --cpu-threads 8"))?;
-                let caching = crate::hbg_store::HbCaching { places: c.slots, ram: None, offload, dense: 0 };
-                let layers = crate::dynamic::qwen35::ends(dir, m).map_err(cannot)?.0;
-                crate::dynamic::qwen35::stage(dir, m, &o, crate::dynamic::Stage::whole(layers), Some(&caching)).map_err(oom)?
-            }
-            None => crate::dynamic::qwen35::load_of(dir, m, &o).map_err(oom)?,
-        };
-        twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
-        let (bytes, vocab) = (e.weights_bytes(), e.desc().vocab);
-        (Box::new(e), bytes, vocab)
     };
+    let load = OneGpuLoad { o, level: plan.layout, draft: draft.as_ref().map(|(d, k)| (d.as_path(), *k)), experts };
+    let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
+    if draft.is_none() {
+        twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
+    }
+    let (bytes, vocab) = (e.weights_bytes(), e.desc().vocab);
+    let mut e: Box<dyn Gen> = Box::new(e);
     // (its sequences, their keys, values and states the plan's: the pools take its bytes, no more)
     e.take_plan(plan.users, plan.kv);
     Ok((e, bytes, vocab))
@@ -2735,7 +2718,7 @@ fn h_endpoint() -> String {
 mod tests {
     use super::*;
     use crate::plan::sizing::{expert_cache, expert_cache_for, hb_dir_experts, held_in_memory, lossy_plan, lossy_plan_with};
-    use crate::plan::{GEMMA_CHUNK, LOSSY_MIN_CTX, LOSSY_WORK};
+    use crate::plan::{Kind, GEMMA_CHUNK, LOSSY_MIN_CTX, LOSSY_WORK};
     use crate::runtime::config::mc;
 
     /// #567: what the operator sets for the chat template is read from the flags (llama.cpp's and vLLM's names for the default arguments, `--no-think` as the one

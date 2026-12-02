@@ -11,4 +11,4 @@
 - `glyd fit` sizes Ergo-bf16 from its files' headers, 2,211.4 GB of bf16: penguin needs about 1,393.1 GiB of GPU memory, which no machine of the
   presets has on one GPU, so no plan is made. Its lossy levels are refused by name: the packer does not write experts stacked in one tensor a layer
   yet. The MXFP8 release is refused at every level by name: its experts are FP8 stacked a layer, which no loader reads yet.
-- A small random model of the layout is a case of the logits checks (recorded on the CPU reference) and of `kindcheck`. No GPU has run it yet.
+- A small random model of the layout is a case of the logits checks (recorded on the CPU reference) and of `kindcheck`. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
