@@ -3115,6 +3115,20 @@ pub fn glm_dsa_ties(out: &Path) -> Result<()> {
     glm_dsa_drawn(out, GLM_DSA_SEED, false, false, true)
 }
 
+/// The GLM layout with a looped run (the glm-looped case; a made-up model, no release's): GLM-5.3's small config (`glm_dsa_random`'s) with its layers 1
+/// and 2 run twice over the same weights, keys and values a pass, the final norm between the passes (`kinds::Looped`), as its manifest says by a key of
+/// Glyd's own (tests/fixtures/glm_looped_tiny_manifest.json, `describe::TEST_LOOPED_KEY`, which a development build alone reads). Its tensors are the
+/// layout's with no loop, each once, drawn by `glm_dsa_random`'s rules on a seed of its own (`GLM_LOOPED_SEED`).
+pub fn glm_looped_random(out: &Path) -> Result<()> {
+    let m: Value = serde_json::from_str(include_str!("../tests/fixtures/glm_looped_tiny_manifest.json")).map_err(|e| Error(e.to_string()))?;
+    let cfg: Value = serde_json::from_str(m["config"].as_str().ok_or_else(|| Error("glm_looped_tiny_manifest.json: no config".into()))?)
+        .map_err(|e| Error(format!("glm_looped_tiny_manifest.json: {e}")))?;
+    glm_drawn(cfg, out, GLM_LOOPED_SEED, false, false, "the GLM layout with a looped run")
+}
+
+/// The seed of `glm_looped_random`'s draw.
+pub const GLM_LOOPED_SEED: u64 = 0x2026_1202_0000_0552;
+
 fn glm_dsa_drawn(out: &Path, seed: u64, fp8: bool, mtp: bool, ties: bool) -> Result<()> {
     let mut cfg: Value = serde_json::from_str(include_str!("../tests/fixtures/glm_moe_dsa_toy_config.json")).map_err(|e| Error(e.to_string()))?;
     if mtp {
@@ -3137,6 +3151,12 @@ fn glm_dsa_drawn(out: &Path, seed: u64, fp8: bool, mtp: bool, ties: bool) -> Res
         }
         cfg["quantization_config"] = json!({"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8", "weight_block_size": [128, 128], "modules_to_not_convert": ["lm_head", "model.embed_tokens"]});
     }
+    glm_drawn(cfg, out, seed, fp8, ties, if fp8 { "GLM-5.3's layout in FP8 as released" } else { "GLM-5.3's layout" })
+}
+
+/// A random model of the GLM layout's config `cfg` (`glm_dsa_random`'s rules; `fp8`: its matrices E4M3 with their block scales; `ties`: its indexers'
+/// head weights near ties, `ties_of_head_weights`), drawn from `seed` (not 0) into `out`; `what` names it in the line it prints.
+fn glm_drawn(cfg: Value, out: &Path, seed: u64, fp8: bool, ties: bool, what: &str) -> Result<()> {
     let text = serde_json::to_string_pretty(&cfg).map_err(|e| Error(e.to_string()))?;
     let d = crate::runtime::describe::describe(&cfg)?;
     if seed == 0 {
@@ -3209,13 +3229,7 @@ fn glm_dsa_drawn(out: &Path, seed: u64, fp8: bool, mtp: bool, ties: bool) -> Res
     io(std::fs::write(out.join("config.json"), text))?;
     let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), &b[..])).collect();
     crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "pt".to_string())], &refs)?;
-    println!(
-        "{}: a random model of GLM-5.3's layout{}, {} tensors, {:.0} MB",
-        out.display(),
-        if fp8 { " in FP8 as released" } else { "" },
-        tensors.len(),
-        tensors.iter().map(|t| t.3.len()).sum::<usize>() as f64 / 1e6
-    );
+    println!("{}: a random model of {what}, {} tensors, {:.0} MB", out.display(), tensors.len(), tensors.iter().map(|t| t.3.len()).sum::<usize>() as f64 / 1e6);
     Ok(())
 }
 
@@ -4277,6 +4291,16 @@ pub fn cases() -> Vec<Case> {
             id: "glm-dsa-f8",
             family: "GLM-5.3's layout as released in FP8 (the attention's, the indexer's, the dense MLP's and the experts' matrices E4M3 with fp32 block scales, held as released)",
             weights: Weights::Random(glm_dsa_f8_random),
+            engine: glm_dsa_engine,
+            cpu: Some(described_cpu),
+            vocab: 2048,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "glm-looped",
+            family: "the GLM layout with a looped run (GLM-5.3's small layout, its layers 1 and 2 run twice over the same weights: keys and values a pass, the same experts, the final norm between the passes; a made-up model)",
+            weights: Weights::Random(glm_looped_random),
             engine: glm_dsa_engine,
             cpu: Some(described_cpu),
             vocab: 2048,
@@ -8030,7 +8054,9 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
-        "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "dots3" => crate::dynamic::glm::load_plain(dir, o)?,
+        "glm-dsa" | "glm-dsa-f8" | "glm-looped" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "dots3" => {
+            crate::dynamic::glm::load_plain(dir, o)?
+        }
         "alice" => crate::dynamic::alice::load(dir, o)?,
         "inkling2" => crate::dynamic::inkling2::load(dir, o)?,
         "hunyuan" => crate::dynamic::hunyuan::load(dir, o)?,

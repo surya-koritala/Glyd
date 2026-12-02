@@ -81,6 +81,52 @@ fn glm53_model_with_fewer_picks_and_a_shared_layer_runs_on_the_reference() {
     assert!(whole.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()) && whole.len() == got.len(), "the tokens in one call");
 }
 
+/// The glm-looped case's config (tests/fixtures/glm_looped_tiny_manifest.json: GLM-5.3's small config and a looped span by a key of Glyd's own, which a
+/// development build alone reads): the small config's description, its blocks and tensors each once, with layers 1 and 2 run twice, the final norm
+/// between the passes. The key's other forms and the key on GLM-5.3-Flash's streams are refused in words.
+#[cfg(feature = "dev")]
+#[test]
+fn a_test_models_looped_span_describes_the_glm_layout_with_a_loop() {
+    use super::describe::TEST_LOOPED_KEY;
+    use super::kinds::{Between, Looped, PassCache};
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("glm_looped_tiny_manifest.json")).unwrap()).unwrap();
+    let cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+    let toy: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("glm_moe_dsa_toy_config.json")).unwrap()).unwrap();
+    let (d, once) = (describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg)), describe(&toy).unwrap());
+    assert_eq!(d.looped, Some(Looped { blocks: (2, 6), passes: 2, between: Between::FinalNorm, cache: PassCache::Own }));
+    assert_eq!((once.looped, d.order().len()), (None, 12));
+    assert_eq!(format!("{:?}", (&d.desc, &d.blocks, &d.shapes, d.names())), format!("{:?}", (&once.desc, &once.blocks, &once.shapes, once.names())));
+    let mut without = cfg.clone();
+    without.as_object_mut().unwrap().remove(TEST_LOOPED_KEY);
+    assert_eq!(without, toy, "the small config and the span alone");
+    let refused = |span: serde_json::Value, words: &str| {
+        let mut c = toy.clone();
+        c[TEST_LOOPED_KEY] = span;
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(serde_json::json!({"layers": [1, 3], "passes": 2, "between": "final_norm", "cache": "last"}), "cache is not one of its keys");
+    refused(serde_json::json!({"layers": [1, 3], "passes": 2, "between": "gated"}), "between is Some(\"gated\")");
+    refused(serde_json::json!({"layers": [1, 5], "passes": 2, "between": "as_is"}), "blocks 2..10 of a model of 8");
+    refused(serde_json::json!({"layers": [1, 3], "passes": 1, "between": "as_is"}), "two or more");
+    refused(serde_json::json!({"layers": [1], "passes": 2, "between": "as_is"}), "layers is not [first, end]");
+    let mut flash: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("glm5_next_toy_config.json")).unwrap()).unwrap();
+    flash["text_config"][TEST_LOOPED_KEY] = serde_json::json!({"layers": [0, 2], "passes": 2, "between": "as_is"});
+    assert!(describe(&flash).unwrap_err().msg.contains("on residual streams"));
+}
+
+/// A release build reads no test model's looped span: the key is one no builder understands there.
+#[cfg(not(feature = "dev"))]
+#[test]
+fn a_release_build_reads_no_test_models_looped_span() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("glm_looped_tiny_manifest.json")).unwrap()).unwrap();
+    let cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+    let e = describe(&cfg).map(|_| ()).unwrap_err().msg;
+    assert!(e.contains("config key glyd_test_looped is not understood by the description builder"), "{e}");
+}
+
 /// Looped depth on the CPU reference with the latent attention and experts (`kinds::Looped`, #552): the full-size GLM family's recorded tiny model
 /// (three layers: a dense MLP, then two of experts, 8 of which a token takes 2), its `index_topk` cut to 4 of its prompt's 7 tokens so that the picks
 /// matter, and its last layer's indexer made `shared`. Each loop by hand, token by token, a latent cache a pass and a layer (each pass's latents and
