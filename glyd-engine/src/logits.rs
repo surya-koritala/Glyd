@@ -10083,8 +10083,9 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             && by_hand.0.iter().zip(r).enumerate().all(|(j, (a, b))| a == b || (host && by_hand.1.get(j).is_some_and(|&l| l <= CLEAR_LEAD)))
     };
     let first = replay(s, 0, &pieces(&p, 0, chunk, every), &r1, true)?;
+    // (a turn that found nothing, or a slot that cannot be gone on in from there, runs from an empty slot)
     let cut = if found > 0 { s.resume(0, found)? } else { 0 };
-    if cut != found {
+    if cut == 0 {
         s.release(&[0])?;
     }
     let second = replay(s, cut, &pieces(&p2, cut, chunk, every), &r2, false)?;

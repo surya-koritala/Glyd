@@ -463,12 +463,14 @@ impl Dyn {
 
     /// `ModelStep::adopt_host`: the empty slot `t` given the start named `keys` that the pools hold by name with `blocks` (the host tier's, `host_reach`'s) copied
     /// back: the tokens it holds. Every block given is read whole as this engine's first (one that is not is refused in words, before anything changes). Where
-    /// the copies reach no further than the pools hold, or the pools have no room for them now (blocks, or a 12-bit page's slab and chunks), the start the pools
-    /// hold is taken as `adopt` takes it.
-    pub(super) fn adopt_host_of(&mut self, t: usize, keys: &[u128], blocks: &[(u128, HostBlock)]) -> Result<usize> {
-        let Some(hx) = &self.host_kv else { return ModelStep::adopt(self, t as i32, keys) };
+    /// the copies reach no further than the pools hold, the start the pools hold is taken as `adopt` takes it. None, the slot empty as it was: the pools have no
+    /// room for the copies now (a block for each a group lacks, free or named and held by no one; a 12-bit page's slab and chunks): what a kept sequence holds is
+    /// not to take until its slot is emptied, which is the scheduler's to do before it asks again.
+    pub(super) fn adopt_host_of(&mut self, t: usize, keys: &[u128], blocks: &[(u128, HostBlock)]) -> Result<Option<usize>> {
+        let alone = |e: &mut Dyn| ModelStep::adopt(e, t as i32, keys).map(Some);
+        let Some(hx) = &self.host_kv else { return alone(self) };
         if !ModelStep::shares_starts(self) || self.seq_n(t) != 0 {
-            return ModelStep::adopt(self, t as i32, keys);
+            return alone(self);
         }
         let shape = hx.shape.clone();
         let mut read = Vec::with_capacity(blocks.len());
@@ -478,14 +480,14 @@ impl Dyn {
         let find = |k: u128| blocks.iter().find(|x| x.0 == k).map(|x| &x.1);
         let (to, want) = self.host_reach_of(keys, &find);
         if to <= ModelStep::held_by_name(self, keys) || want.iter().any(|&i| find(keys[i]).is_none()) {
-            return ModelStep::adopt(self, t as i32, keys);
+            return alone(self);
         }
         self.settle_slot(t)?;
         let (n, chunk) = (to / BLOCK, self.chunk);
         let pg = self.paged.as_mut().expect("paged");
         let lacks = pg.pages.lacks(keys, n, chunk);
         if !pg.pages.hold_named(t, keys, n, chunk) {
-            return ModelStep::adopt(self, t as i32, keys);
+            return alone(self);
         }
         // (12-bit pages: a slab for each raw page and a chunk for each a page holds, beside what the step's growths have promised, as a swap's copy back is
         // let in: `pages::Ledger`; else not now)
@@ -500,11 +502,15 @@ impl Dyn {
             _ => true,
         };
         let pg = self.paged.as_mut().expect("paged");
-        let fresh = if room { pg.pages.take_named(t, keys, &lacks) } else { None };
-        let Some(fresh) = fresh else {
+        if !room || !pg.pages.can_take(&lacks) {
             pg.pages.release(t);
             self.upload_tables(t)?;
-            return ModelStep::adopt(self, t as i32, keys);
+            return Ok(None);
+        }
+        let Some(fresh) = pg.pages.take_named(t, keys, &lacks) else {
+            pg.pages.release(t);
+            self.upload_tables(t)?;
+            return alone(self);
         };
         // (the blocks taken from names no one held go to the host before they are written)
         self.host_out()?;
@@ -518,7 +524,7 @@ impl Dyn {
         self.set_seq_n(t, n * BLOCK);
         self.dev.sync()?;
         self.upload_tables(t)?;
-        Ok(n * BLOCK)
+        Ok(Some(n * BLOCK))
     }
 
     /// The slabs (of each raw pool) and the escape chunks the 12-bit pages of `lacks` take as they load, from their blocks' bytes: None where no ring is in 12-bit pages.

@@ -2963,7 +2963,7 @@ impl ModelStep for Dyn {
     fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
         self.host_reach_of(keys, host)
     }
-    fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<usize> {
+    fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<Option<usize>> {
         self.adopt_host_of(slot as usize, keys, blocks)
     }
 }

@@ -295,9 +295,11 @@ pub trait ModelStep {
         (0, Vec::new())
     }
     /// The empty slot `slot` given the start named `keys` that the step holds by name with `blocks` (names and bytes: the host tier's, `host_reach`'s) copied back and
-    /// named as they were: the tokens it then holds. Where they cannot be copied back now, the start it holds alone (`adopt`).
-    fn adopt_host(&mut self, slot: i32, keys: &[u128], _blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<usize> {
-        self.adopt(slot, keys)
+    /// named as they were: the tokens it then holds. Where the copies reach no further than it holds by name, the start it holds alone (`adopt`). None, the slot
+    /// still empty and nothing changed: it has no room for the copies now beside what its sequences hold (a kept one's blocks are no one's to take until its slot is
+    /// emptied): the caller gives room and asks again, or takes `adopt`.
+    fn adopt_host(&mut self, slot: i32, keys: &[u128], _blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<Option<usize>> {
+        self.adopt(slot, keys).map(Some)
     }
     /// A slot step that can keep a finished sequence in its slot for a request that begins with its tokens (`resume`): a conversation's next turn, which sends the turns before it again.
     /// False: a finished sequence's slot is emptied at once.
@@ -663,7 +665,7 @@ impl ModelStep for &mut dyn ModelStep {
     fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
         (**self).host_reach(keys, host)
     }
-    fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<usize> {
+    fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<Option<usize>> {
         (**self).adopt_host(slot, keys, blocks)
     }
     fn keeps(&self) -> bool {
@@ -2103,7 +2105,9 @@ impl<B: ModelStep> Sched<B> {
 
     /// The empty slot `slot` given the longest start of `tokens` (whose full blocks are named `keys`) the step finds by name (`adopt`), with the host tier's blocks of
     /// it copied back first where that pays (`host_reach`, `ModelStep::adopt_host`): the tokens it holds. The blocks copied back are counted as returned, and kept
-    /// named for when the step lets them go again.
+    /// named for when the step lets them go again. Where the step has no room for the copies beside what the kept sequences hold, those give theirs up, the oldest
+    /// first, as they do for a prompt's room (`admit_slot`: the prompt's tokens take those blocks whether they are copied back or run again); with none left to
+    /// give, the start the step holds by name alone.
     fn adopt_named(&mut self, slot: i32, keys: &[u128], tokens: &[u32]) -> Result<usize> {
         let Some((reach, want)) = self.host_reach(keys) else { return self.be.adopt(slot, keys) };
         let h = self.host.as_mut().expect("on");
@@ -2115,8 +2119,14 @@ impl<B: ModelStep> Sched<B> {
             return self.be.adopt(slot, keys);
         }
         let blocks: Vec<(u128, crate::kv_host::HostBlock)> = names.iter().copied().zip(got).collect();
-        let t = std::time::Instant::now();
-        let held = self.be.adopt_host(slot, keys, &blocks)?;
+        let mut t = std::time::Instant::now();
+        let held = loop {
+            match self.be.adopt_host(slot, keys, &blocks)? {
+                Some(held) => break held,
+                None if self.drop_kept()? => t = std::time::Instant::now(),
+                None => break self.be.adopt(slot, keys)?,
+            }
+        };
         let h = self.host.as_mut().expect("on");
         if held < reach {
             // (not copied back after all: the step held what it finds by name alone)
@@ -5257,6 +5267,8 @@ pub(crate) mod tests {
         pub hosting: bool,
         pub spilled: Vec<(u128, crate::kv_host::HostBlock)>,
         pub back: usize,
+        /// The copies back refused for room (`adopt_host` with a `budget` the other slots hold).
+        pub no_room: usize,
         /// Swapping (`swap_out`, `swap_in`): the host's copies by ticket (a room and its mark), the tokens the host's area holds at most (0: the step cannot swap), the bytes a token takes and the
         /// link's bytes a second (`swap_cost`), the polls a copy back takes before `swap_ready` says it is done, each slot's polls left, the tickets given and those let go (`swap_drop`), and the
         /// prompt tokens run (a sequence swapped and copied back runs none again).
@@ -5337,6 +5349,7 @@ pub(crate) mod tests {
                 name_order: VecDeque::new(),
                 hosting: false,
                 spilled: Vec::new(),
+                no_room: 0,
                 back: 0,
                 host: Default::default(),
                 host_room: 0,
@@ -5717,7 +5730,15 @@ pub(crate) mod tests {
             let n = keys.iter().take_while(|&&k| self.named.contains_key(&k) || host(k).is_some()).count();
             (n * PAGE, (0..n).filter(|&i| !self.named.contains_key(&keys[i])).collect())
         }
-        fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<usize> {
+        fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<Option<usize>> {
+            // (rooms of a budget, as the executor's pools are: a copy takes a block of its own, and what the other slots hold, a kept sequence's too, is not to take)
+            if let Some(budget) = self.budget {
+                if self.held.iter().sum::<usize>() + blocks.len() * PAGE > budget {
+                    self.no_room += 1;
+                    return Ok(None);
+                }
+                self.held[slot as usize] = blocks.len() * PAGE;
+            }
             for (k, b) in blocks {
                 if b.bytes.len() != 4 * PAGE {
                     return Err(crate::ffi::Error(format!("a host block of {} bytes", b.bytes.len())));
@@ -5728,7 +5749,7 @@ pub(crate) mod tests {
                 }
                 self.back += 1;
             }
-            self.adopt(slot, keys)
+            self.adopt(slot, keys).map(Some)
         }
         fn held_by_name(&self, keys: &[u128]) -> usize {
             if self.whole_only {
@@ -6411,6 +6432,36 @@ pub(crate) mod tests {
         f.name_cap = Some(8);
         let off = Sched::new(f, 2).in_context(rt.clone()).host_tier(1 << 20);
         assert_eq!(off.host_tier_state(), (false, Some(crate::kv_host::NOT_BY_NAME)));
+    }
+
+    /// #569 where the step's memory is held by a kept sequence when the conversation comes back (rooms of a budget, as the executor's pools are on a GPU; a step
+    /// with room to spare never showed it): the copies back take blocks of their own, which the kept sequence of another conversation holds, so the step has no room
+    /// for them until that one's slot is emptied. It is emptied, as it would be for the prompt's room, and the blocks are copied back: the turn finds its five
+    /// blocks and runs only the tokens after them, where it once found none and ran them all again.
+    #[test]
+    fn a_copy_back_from_the_host_takes_the_room_a_kept_sequence_holds() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.name_cap, f.budget) = (true, Some(8), Some(160));
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(1 << 20);
+        assert_eq!(s.host_tier_state(), (true, None));
+        let p = prompt(1, 64);
+        let (r, _) = ask_in(&mut s, &p, 20, 0);
+        assert_eq!(r, reference(&p, 20));
+        // (each of the others needs the room the one kept before it holds: that one's slot is emptied, and their names push the first's out of the step)
+        for k in 2..4 {
+            let q = prompt(k, 100);
+            assert_eq!(ask_in(&mut s, &q, 20, 0).0, reference(&q, 20));
+        }
+        let kept = crate::kv::block_names(crate::kv::block_root(0), &[&p[..], &r[..r.len() - 1]].concat());
+        assert_eq!((kept.len(), s.host.as_ref().unwrap().store.run(&kept)), (5, 5));
+        // (the last of the others is kept, with 128 of the 160 tokens of room: none for five blocks beside it)
+        assert_eq!((s.kept.len(), s.be.held.iter().sum::<usize>()), (1, 128));
+        let next: Vec<u32> = [&p[..], &r[..], &prompt(5, 10)[..]].concat();
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        let ran = s.be.ran;
+        assert_eq!(ask_in(&mut s, &next, 12, 0), (reference(&next, 12), 5 * PAGE as u32));
+        assert_eq!((s.be.ran - ran, s.be.back, s.be.no_room), (next.len() - 5 * PAGE, 5, 1));
+        assert_eq!(s.host.as_ref().unwrap().store.stats.returned, 5);
     }
 
     /// #569: the host tier holds no more than its limit: the conversation's blocks come to it from the end of its chain back, and where three fit, the three that begin it
