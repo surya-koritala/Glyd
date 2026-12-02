@@ -65,6 +65,7 @@ const SWITCHES: &[&str] = &[
     "allow-remote-manage",
     "yes",
     "kv12",
+    "kv-host",
     "card",
     "table",
     "device-plan",

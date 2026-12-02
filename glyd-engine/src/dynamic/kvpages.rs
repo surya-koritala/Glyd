@@ -709,6 +709,8 @@ impl Dyn {
         let groups: Vec<usize> = lx.rings.iter().flatten().map(|r| r.group).collect();
         for g in groups {
             let blocks = self.paged.as_mut().expect("12-bit pages are paged").pages.drop_idle(g);
+            // (the host tier's copy of them first, where it is on: their pages are cleared below, #569)
+            self.host_out()?;
             self.kv12_release_blocks(g, &blocks)?;
         }
         Ok(())

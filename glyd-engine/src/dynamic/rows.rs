@@ -1622,12 +1622,12 @@ impl Dyn {
     }
 
     /// Whether the pool of states kept at boundaries is made (boundaries asked for, and copies to keep them in).
-    fn pooled(&self) -> bool {
+    pub(super) fn pooled(&self) -> bool {
         self.named.every > 0 && !self.named.bufs.is_empty()
     }
 
     /// The copy of the pool that holds the states after the first `j` blocks named `keys`: kept for the block their name finds now.
-    fn kept_copy(&self, keys: &[u128], j: usize) -> Option<usize> {
+    pub(super) fn kept_copy(&self, keys: &[u128], j: usize) -> Option<usize> {
         let pg = self.paged.as_ref()?;
         let key = *keys.get(j.checked_sub(1)?)?;
         self.named.lru.find(key, pg.pages.named(0, key)?)
@@ -2820,6 +2820,8 @@ impl ModelStep for Dyn {
                 let blocks: Vec<(usize, u32, u32)> = (0..pg.group.len())
                     .filter_map(|r| parts[pg.group[r]].map(|b| (r, pg.pages.table(f, pg.group[r])[b], pg.pages.table(t, pg.group[r])[b])))
                     .collect();
+                // (named blocks the growth took: to the host tier, where it is on, before they are written, #569)
+                self.host_out()?;
                 for (r, src, dst) in blocks {
                     let ring = &self.big.d.rings[r];
                     let bytes = BLOCK * ring.nk * ring.d * 2;
@@ -2945,6 +2947,24 @@ impl ModelStep for Dyn {
     }
     fn swap_drop(&mut self, ticket: u64) {
         self.swap_drop_of(ticket)
+    }
+    /// The host tier of KV pages (#569, src/dynamic/kvhost.rs): where the keys and values are paged, a named block the pools let go is copied to the host first, every
+    /// group's rings of it as they hold it (bf16 pages as their bytes, 12-bit pages as their images) and a recurrent model's states where the pool keeps them at
+    /// its end; and copied back for a start that finds it there.
+    fn host_block_bytes(&self) -> Option<usize> {
+        self.host_bytes()
+    }
+    fn host_spill(&mut self, on: bool) {
+        self.host_on(on);
+    }
+    fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
+        self.host_kv.as_mut().map_or_else(Vec::new, |h| std::mem::take(&mut h.out))
+    }
+    fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
+        self.host_reach_of(keys, host)
+    }
+    fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<Option<usize>> {
+        self.adopt_host_of(slot as usize, keys, blocks)
     }
 }
 

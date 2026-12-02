@@ -507,6 +507,8 @@ impl Dyn {
         }
         // (blocks a copy out still reads: this copy runs after it on the same stream, and the engine's steps write them only after this one, `swap_ready`)
         pg.pages.take_fence();
+        // (named blocks taken for it: to the host tier, where it is on, before this copy writes them, #569)
+        self.host_out()?;
         // (and the slot's states, where it was swapped out itself and not used since: this copy writes them, after that copy)
         sw.unsettled.retain(|u| u.0 != slot);
         let img = sw.images.remove(&ticket).expect("found above");
@@ -645,7 +647,9 @@ impl Dyn {
     }
 
     /// The engine's stream made to wait for the copies out that still read the blocks taken since the last call (`Pages::take_fence`): before the step that writes them.
+    /// And the named blocks taken since, copied to the host tier where it is on (`host_out`, #569), before that step too.
     pub(super) fn fence_wait(&mut self) -> Result<()> {
+        self.host_out()?;
         let Some(pg) = self.paged.as_mut() else { return Ok(()) };
         let f = pg.pages.take_fence();
         match self.swap.as_mut() {
