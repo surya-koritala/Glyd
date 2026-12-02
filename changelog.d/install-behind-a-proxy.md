@@ -1,0 +1,1 @@
+- `install.sh` and `install.ps1` say in their headers what they read behind a proxy (`HTTPS_PROXY`, `NO_PROXY`, `CURL_CA_BUNDLE`; cosign's `SSL_CERT_FILE`) and how they install with no network (`GLYD_RELEASE_URL`, a folder of the release's files). The scripts themselves needed no change.

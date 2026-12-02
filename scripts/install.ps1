@@ -8,6 +8,8 @@
 #   $env:GLYD_RELEASE_URL  a mirror (https://...) or a folder (C:\dir) holding glyd-engine-vX.Y.Z-windows-x86_64.zip and its .sha256, in place of the GitHub release's
 #   $env:GLYD_HOME         the folder to install into (default %LOCALAPPDATA%\Glyd)
 #   $env:GLYD_NO_PATH      1: leave the PATH alone
+#   $env:HTTPS_PROXY       curl.exe's own: a proxy (a company's certificate authority is the Windows certificate store's). With no network: GLYD_RELEASE_URL, a folder
+#                          (docs/guide/src/corporate-networks.md)
 $ErrorActionPreference = 'Stop'
 $GlydVersion = if ($env:GLYD_VERSION) { $env:GLYD_VERSION } else { '0.35.1' }
 $Repo = 'https://github.com/surya-koritala/Glyd'
