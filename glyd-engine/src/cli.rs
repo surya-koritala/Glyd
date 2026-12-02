@@ -930,6 +930,7 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
     sampling_defaults(a, &mut Params::default())?;
     max_logprobs_of(a)?;
     admission_of(a)?;
+    responses_of(a)?;
     knobs_of(a)?;
     operator_of(a).map(|_| ())
 }
@@ -1002,6 +1003,33 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
             ))
         }
     };
+    Ok(b)
+}
+
+/// The bounds of the Responses API's store of finished responses (`server::stored::Bounds`): `--responses-store N` (1,024 where not given; 0 keeps none),
+/// `--responses-store-bytes N` (256 MiB) and `--responses-store-ttl TIME` (30m; `never`: none). A value that is not one of its kind is a refusal, before the
+/// model loads.
+pub(crate) fn responses_of(a: &Args) -> Done<crate::server::stored::Bounds> {
+    let mut b = crate::server::stored::Bounds::default();
+    let num = |name: &str, least: u64, what: &str| -> Done<Option<u64>> {
+        let Some(t) = a.flag(name) else { return Ok(None) };
+        t.trim().parse::<u64>().ok().filter(|&n| n >= least).map(Some).ok_or_else(|| {
+            Refusal::new(
+                format!("--{name} {t}: not a number of {what}"),
+                format!("Give {least} or more, or leave the flag out (docs/serve-api.md, /v1/responses)"),
+            )
+        })
+    };
+    if let Some(n) = num("responses-store", 0, "responses")? {
+        b.count = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = num("responses-store-bytes", 1, "bytes")? {
+        b.bytes = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(t) = a.flag("responses-store-ttl") {
+        b.idle = crate::service::parse_duration(t)
+            .map_err(|_| Refusal::new(format!("--responses-store-ttl {t}: not a time"), "Give a time as 90s, 30m or 2h, or never"))?;
+    }
     Ok(b)
 }
 
@@ -1204,6 +1232,11 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         Ok(b) => {
             let _ = crate::runtime::context::Context::current().admission.set(b);
         }
+        Err(r) => return fail(ui, &r),
+    }
+    // (and of its Responses API's store of finished responses)
+    match responses_of(a) {
+        Ok(b) => crate::runtime::context::Context::current().responses.set_bounds(b),
         Err(r) => return fail(ui, &r),
     }
     let (mut e, tok, chat, defaults, vocab, line, mut info) = match load_lossy(a, layout, &name, ui) {
@@ -2836,6 +2869,14 @@ mod tests {
             (["--scheduling-policy", "lpm"], "not a policy"),
         ] {
             assert!(admission_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
+        }
+        // the Responses API's store: its defaults unless said; 0 responses keeps none, `never` no idle time
+        assert_eq!(responses_of(&args(&[])).ok(), Some(crate::server::stored::Bounds::default()));
+        let r = responses_of(&args(&["--responses-store", "0", "--responses-store-bytes", "4096", "--responses-store-ttl", "never"])).ok().unwrap();
+        assert_eq!(r, crate::server::stored::Bounds { count: 0, bytes: 4096, idle: None });
+        assert_eq!(responses_of(&args(&["--responses-store-ttl", "2h"])).ok().unwrap().idle, Some(std::time::Duration::from_secs(7200)));
+        for (words, said) in [(["--responses-store-bytes", "0"], "not a number of bytes"), (["--responses-store-ttl", "soon"], "not a time")] {
+            assert!(responses_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
         }
         // the scheduler's: none unless said; 0 (and an interval of 1) is none
         assert_eq!(knobs_of(&args(&["--long-prefill-token-threshold", "0", "--prefill-schedule-interval", "1"])).ok(), Some(crate::sched::Knobs::default()));

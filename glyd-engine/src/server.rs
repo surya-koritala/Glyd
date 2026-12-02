@@ -29,6 +29,7 @@ mod frontend;
 mod ollama;
 mod overflow;
 mod responses;
+pub(crate) mod stored;
 
 const PAGE: &str = include_str!("../data/chat.html");
 /// The sequences one request may make (its prompts times `n`).
@@ -84,7 +85,7 @@ pub enum Job {
 /// The APIs served beside the completions' and Anthropic's, each in a module of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Endpoint {
-    /// OpenAI's Responses API (stateless).
+    /// OpenAI's Responses API (its finished responses kept: `stored`).
     Responses,
     /// Ollama's REST API (`/api/...`): which of its calls is in the request's path.
     Ollama,
@@ -584,6 +585,15 @@ fn key_matches(digest: &[u8; 32], auth: Option<&str>) -> bool {
     }
     let got = key_digest(token);
     got.iter().zip(digest).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+}
+
+/// The scope a stored response is found in (`stored`): the digest of the bearer key the request carried (as `key_matches` reads it), all zeros where it carried
+/// none. A server with a key takes that one alone, so its callers are one scope; a server with none answers any key, and each key has its own.
+pub(crate) fn key_scope(auth: Option<&str>) -> [u8; 32] {
+    match auth.and_then(|a| a.split_once(' ')).filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer")) {
+        Some((_, token)) => key_digest(token),
+        None => [0; 32],
+    }
 }
 
 fn key_digest(key: &str) -> [u8; 32] {
@@ -3656,10 +3666,6 @@ const NOT_HERE: &[(&str, &str)] = &[
     ("/set_internal_state", "Glyd's settings are its start's (flags, the environment, the config file): they are not changed while it runs."),
     ("/set_trace_level", "Glyd's traces are OpenTelemetry's, set by its OTEL_ variables at the start."),
     ("/configure_logging", "Glyd's logs are set at the start (--access-log): they are not changed while it runs."),
-    (
-        "/v1/responses/",
-        "Glyd's Responses API keeps no response to read back or cancel by its path: a running one is found and cancelled by its id (resp_...) at /v1/glyd/requests/ID.",
-    ),
 ];
 
 /// Why Glyd has not `path`, a route of another server's (`NOT_HERE`): None where it is none of them.
@@ -3986,6 +3992,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
             }
         }
+        // (a stored response by its id: read, its input items, deleted, a cancel; the store is the model's, answered here)
+        (m, p) if p.starts_with("/v1/responses/") && not_here(p).is_none() => responses::by_id(&mut *s, &req, &ctx.rt, m, &p["/v1/responses/".len()..]),
         ("POST", p @ ("/v1/messages" | "/v1/messages/count_tokens")) => {
             let count = p.ends_with("count_tokens");
             if let Err(mut s) = send_job(tx, Job::Messages { s, req, count, id }) {
@@ -4058,8 +4066,9 @@ pub const API: &str = "glyd-serve/1";
 /// 8: the marks of the calls and the thinking that are special tokens, found by their ids (`tool_calls.by_id`), and the cap on a place's log-probabilities
 /// (`defaults.max_logprobs`). 9: the process's own id (`instance_id`), and the cap on open connections said (`limits.max_connections`). 10: the operator's bounds of
 /// the requests (`limits.max_in_flight`, `max_concurrent_requests`, `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds`, `running_timeout_seconds`).
-/// 11: the order the requests are served in (`limits.scheduling_policy`: `fcfs` or `priority`).
-pub const INFO_VERSION: usize = 11;
+/// 11: the order the requests are served in (`limits.scheduling_policy`: `fcfs` or `priority`). 12: the bounds of the Responses API's store of finished
+/// responses (`limits.stored_responses`, `stored_response_bytes`, `stored_response_idle_seconds`).
+pub const INFO_VERSION: usize = 12;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -4392,6 +4401,7 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
     let here: Vec<&str> = i.refused.iter().map(|(n, _)| *n).collect();
     let held = |f: fn(&crate::dev::Held) -> u64| i.held.as_ref().map_or(Value::Null, |h| Value::from(f(h)));
     let bounds = rt.admission();
+    let kept = rt.responses.bounds();
     let mut o = vec![("object", Value::from("glyd.info")), ("api", Value::from(API)), ("info_version", num(INFO_VERSION))];
     // (this process's own: a client or a router that sees another knows the server started again, not that it reconnected)
     o.push(("instance_id", Value::from(instance_id())));
@@ -4429,6 +4439,10 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("running_timeout_seconds", bounds.running_timeout.map_or(Value::Null, |t| Value::from(t.as_secs()))),
             // (the order the requests are served in: `fcfs`, arrival, or `priority`, their `priority` then arrival)
             ("scheduling_policy", Value::from(if bounds.priority { "priority" } else { "fcfs" })),
+            // (the Responses API's store of finished responses: how many, their bytes, the seconds one is kept once it is not used; 0 and null: none kept, no time)
+            ("stored_responses", num(kept.count)),
+            ("stored_response_bytes", num(kept.bytes)),
+            ("stored_response_idle_seconds", kept.idle.map_or(Value::Null, |t| Value::from(t.as_secs()))),
         ]),
     ));
     o.push((
@@ -4651,9 +4665,9 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
         Job::Messages { s, req, count, id } => {
             spawn_handler(s, move |s| crate::otel::with_parent(req.trace, || anthropic::handle(&sh, &tx, s, &req, count, id)))
         }
-        Job::Api { s, req, kind, id } => spawn_handler(s, move |s| {
+        Job::Api { s, req, kind, id: _ } => spawn_handler(s, move |s| {
             crate::otel::with_parent(req.trace, || match kind {
-                Endpoint::Responses => responses::handle(&sh, &tx, s, &req, id),
+                Endpoint::Responses => responses::handle(&sh, &tx, s, &req),
                 Endpoint::Ollama => ollama::handle(&sh, &tx, s, &req),
             })
         }),
@@ -6962,7 +6976,7 @@ pub(crate) mod tests {
     }
 
     /// Qwen3's own chat template, from the fixture of its tests (as transformers renders it).
-    fn qwen3_template() -> String {
+    pub(crate) fn qwen3_template() -> String {
         let f = json::parse(include_str!("../tests/fixtures/chat_qwen3.json")).unwrap();
         f.get("template").unwrap().as_str().unwrap().to_string()
     }
@@ -8824,9 +8838,9 @@ pub(crate) mod tests {
         for id in [at(&m, &["id"]).as_str().unwrap(), at(&r, &["id"]).as_str().unwrap(), "ollama-o-1"] {
             assert_eq!(how(id).as_deref(), Some("finished"), "{id}");
         }
-        // (vLLM's routes of a kept response: 501 with where a running one is found)
+        // (the response is stored, and vLLM's cancel of a stored one that did not run in the background says it cannot be: a running one is cancelled here)
         let (st, _, b) = ask(addr, "POST", &format!("/v1/responses/{}/cancel", at(&r, &["id"]).as_str().unwrap()), &[("Host", "x"), ("Content-Length", "0")]);
-        assert!(st == 501 && b.contains("/v1/glyd/requests/ID"), "{st} {b}");
+        assert!(st == 400 && b.contains("Cannot cancel a synchronous response."), "{st} {b}");
         // two that run, cancelled together
         let long = [
             ("/api/chat", r#"{"model":"fake","request_id":"o-2","messages":[{"role":"user","content":"hi"}],"options":{"num_predict":400}}"#),
