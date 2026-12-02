@@ -143,7 +143,26 @@ fn plain(dir: &Path, m: &ModelConfig, o: &Opts, st: Option<Stage>, draft: Option
     let (per, _) = super::lower::latent_layer(&kinds).map_err(|e| e.context(&label))?;
     let layers = kinds.desc.blocks.len() / per;
     let st = st.unwrap_or(Stage::whole(layers));
+    // (looped depth (`kinds::Looped`): the whole model on one GPU, every expert there, no draft head; its lowering lists the run's layers again for each
+    // later pass (`lower::looped_passes`), so the engine's stage is every layer that runs, and its experts are the description's blocks, read once)
+    if kinds.looped.is_some() {
+        use crate::runtime::kinds::Looped;
+        let words = if caching.is_some() {
+            Some(Looped::CACHED_NOT_RUN)
+        } else if (st.layers, st.first, st.last) != ((0, layers), true, true) {
+            Some(Looped::SPLIT_NOT_RUN)
+        } else if draft.is_some() {
+            Some(LOOPED_DRAFT_NOT_RUN)
+        } else {
+            None
+        };
+        if let Some(w) = words {
+            return err(format!("{label}: {w}"));
+        }
+    }
     let d = super::lower::latent_moe(&kinds, eos.clone(), max_pos, &st).map_err(|e| e.context(&label))?;
+    // (the layers the engine runs: a looped run's passes each, the model's layers else)
+    let run = if kinds.looped.is_some() { Stage::whole(d.layers.len()) } else { st };
     let head = match draft {
         Some(_) => Some(super::lower::draft_head(&kinds, eos, max_pos, latent_whole).map_err(|e| e.context(&label))?),
         None => None,
@@ -189,9 +208,12 @@ fn plain(dir: &Path, m: &ModelConfig, o: &Opts, st: Option<Stage>, draft: Option
             .collect()
     };
     let spec = head.zip(draft).map(|(h, k)| super::DraftSpec { dir, desc: h, k, experts: Some(&head_experts) });
-    let placing = Placing { across: false, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
-    Dyn::new_placed(dir, m, d, spec, st, o, &experts, &placing)
+    let placing = Placing { across: false, ram: crate::dense_ram::Placer::last(run.layers.0, run.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
+    Dyn::new_placed(dir, m, d, spec, run, o, &experts, &placing)
 }
+
+/// The refusal of a draft head for a model with looped depth: its verify pass would roll back every pass's keys and values, which no check has run.
+pub const LOOPED_DRAFT_NOT_RUN: &str = "the draft head of a model with looped depth, which the executor does not run yet";
 
 /// A layer's matrices as the loader holds them: a Kimi delta layer's seven (qkv, o, f_a, f_b, g_a, g_b, b) or a latent attention layer's four (q_a, q_b, kv_a, o),
 /// then a dense MLP's gate and up and its down; a mixture of experts' are its block's.

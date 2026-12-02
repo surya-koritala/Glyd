@@ -473,6 +473,7 @@ mod tests {
             layers,
             p: Params::new(),
             record: None,
+            order: Vec::new(),
         };
         let tokens: Vec<u32> = (0..14).map(|t| (t * 7 + 3) % 32).collect();
         let logits = m.forward(&tokens, 0).unwrap();

@@ -1135,18 +1135,17 @@ fn ref_pass(
 }
 
 /// The lossless level's experts on the GPU against the checkpoint's, bit for bit: each mixture-of-experts block's two stacks as an engine holds them
-/// (`Run::held_experts`; a bank several layers read, its holder's, once) against the description's own reading of the checkpoint (the CPU reference's
-/// parameters: the stored bf16 values). The words that differ: 0 where the level is lossless for the experts. A level's name over another layout's experts
-/// is the fault this is for: a random model whose experts sit on a lossy level's grid gives the same logits either way.
+/// (`Run::held_experts`: each block's once, a bank several layers read its holder's, a looped run's its first pass's) against the description's own reading
+/// of the checkpoint (the CPU reference's parameters: the stored bf16 values). The words that differ: 0 where the level is lossless for the experts. A level's
+/// name over another layout's experts is the fault this is for: a random model whose experts sit on a lossy level's grid gives the same logits either way.
 fn experts_apart(dir: &Path, held: &[(Vec<u16>, Vec<u16>)]) -> Result<usize> {
     use crate::runtime::kinds::{Body, Ffn};
     let m = ref_model(dir)?;
-    // (a bank several layers read is its holder's experts alone, once: its readers hold none, `Moe::experts_from`)
-    let moe: Vec<_> = m
-        .layers
-        .iter()
-        .filter_map(|l| if let Body::Ffn(Ffn::Moe(k)) = &l.block.body { Some((l, k)) } else { None })
-        .filter(|(_, k)| k.experts_from.is_none())
+    // (each block of experts the layers own, once (`RefModel::experts_owner`): a bank's readers hold none, nor a looped run's later passes, whose blocks are
+    // their first pass's)
+    let moe: Vec<_> = (0..m.layers.len())
+        .filter(|&b| m.experts_owner(b) == Some(b))
+        .filter_map(|b| if let Body::Ffn(Ffn::Moe(k)) = &m.layers[b].block.body { Some((&m.layers[b], k)) } else { None })
         .collect();
     if moe.len() != held.len() {
         return err(format!("{} mixture-of-experts blocks on the GPU, {} in the description", held.len(), moe.len()));
@@ -1285,8 +1284,10 @@ pub fn held_on_choices(
             return err(format!("{who}: no router's input of token {} in mixture-of-experts layer {}", d.token, d.layer));
         };
         let Body::Ffn(Ffn::Moe(k)) = &m.layers[b].block.body else { return err(format!("block {b} is not a mixture of experts")) };
-        // (a bank's reader: the router is its bank's block's, `Moe::experts_block`)
-        let r = route_of(k, &m.layers[k.experts_block(b)].p, x, t, None)?;
+        // (the router of the layer that owns the block's experts: a bank's reader's its bank's, a looped run's later pass's its first pass's,
+        // `RefModel::experts_owner`)
+        let owner = m.experts_owner(b).ok_or_else(|| Error(format!("block {b}: no layer owns its experts")))?;
+        let r = route_of(k, &m.layers[owner].p, x, t, None)?;
         judged.push((r.own.clone(), margin_between(&r.rank, &r.own, engine)));
     }
     let wrong = |s: f32| s.is_nan() || s >= NEAR;
@@ -3115,6 +3116,20 @@ pub fn glm_dsa_ties(out: &Path) -> Result<()> {
     glm_dsa_drawn(out, GLM_DSA_SEED, false, false, true)
 }
 
+/// The GLM layout with a looped run (the glm-looped case; a made-up model, no release's): GLM-5.3's small config (`glm_dsa_random`'s) with its layers 1
+/// and 2 run twice over the same weights, keys and values a pass, the final norm between the passes (`kinds::Looped`), as its manifest says by a key of
+/// Glyd's own (tests/fixtures/glm_looped_tiny_manifest.json, `describe::TEST_LOOPED_KEY`, which a development build alone reads). Its tensors are the
+/// layout's with no loop, each once, drawn by `glm_dsa_random`'s rules on a seed of its own (`GLM_LOOPED_SEED`).
+pub fn glm_looped_random(out: &Path) -> Result<()> {
+    let m: Value = serde_json::from_str(include_str!("../tests/fixtures/glm_looped_tiny_manifest.json")).map_err(|e| Error(e.to_string()))?;
+    let cfg: Value = serde_json::from_str(m["config"].as_str().ok_or_else(|| Error("glm_looped_tiny_manifest.json: no config".into()))?)
+        .map_err(|e| Error(format!("glm_looped_tiny_manifest.json: {e}")))?;
+    glm_drawn(cfg, out, GLM_LOOPED_SEED, false, false, "the GLM layout with a looped run")
+}
+
+/// The seed of `glm_looped_random`'s draw.
+pub const GLM_LOOPED_SEED: u64 = 0x2026_1202_0000_0552;
+
 fn glm_dsa_drawn(out: &Path, seed: u64, fp8: bool, mtp: bool, ties: bool) -> Result<()> {
     let mut cfg: Value = serde_json::from_str(include_str!("../tests/fixtures/glm_moe_dsa_toy_config.json")).map_err(|e| Error(e.to_string()))?;
     if mtp {
@@ -3137,6 +3152,12 @@ fn glm_dsa_drawn(out: &Path, seed: u64, fp8: bool, mtp: bool, ties: bool) -> Res
         }
         cfg["quantization_config"] = json!({"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8", "weight_block_size": [128, 128], "modules_to_not_convert": ["lm_head", "model.embed_tokens"]});
     }
+    glm_drawn(cfg, out, seed, fp8, ties, if fp8 { "GLM-5.3's layout in FP8 as released" } else { "GLM-5.3's layout" })
+}
+
+/// A random model of the GLM layout's config `cfg` (`glm_dsa_random`'s rules; `fp8`: its matrices E4M3 with their block scales; `ties`: its indexers'
+/// head weights near ties, `ties_of_head_weights`), drawn from `seed` (not 0) into `out`; `what` names it in the line it prints.
+fn glm_drawn(cfg: Value, out: &Path, seed: u64, fp8: bool, ties: bool, what: &str) -> Result<()> {
     let text = serde_json::to_string_pretty(&cfg).map_err(|e| Error(e.to_string()))?;
     let d = crate::runtime::describe::describe(&cfg)?;
     if seed == 0 {
@@ -3209,13 +3230,7 @@ fn glm_dsa_drawn(out: &Path, seed: u64, fp8: bool, mtp: bool, ties: bool) -> Res
     io(std::fs::write(out.join("config.json"), text))?;
     let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), &b[..])).collect();
     crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "pt".to_string())], &refs)?;
-    println!(
-        "{}: a random model of GLM-5.3's layout{}, {} tensors, {:.0} MB",
-        out.display(),
-        if fp8 { " in FP8 as released" } else { "" },
-        tensors.len(),
-        tensors.iter().map(|t| t.3.len()).sum::<usize>() as f64 / 1e6
-    );
+    println!("{}: a random model of {what}, {} tensors, {:.0} MB", out.display(), tensors.len(), tensors.iter().map(|t| t.3.len()).sum::<usize>() as f64 / 1e6);
     Ok(())
 }
 
@@ -4277,6 +4292,16 @@ pub fn cases() -> Vec<Case> {
             id: "glm-dsa-f8",
             family: "GLM-5.3's layout as released in FP8 (the attention's, the indexer's, the dense MLP's and the experts' matrices E4M3 with fp32 block scales, held as released)",
             weights: Weights::Random(glm_dsa_f8_random),
+            engine: glm_dsa_engine,
+            cpu: Some(described_cpu),
+            vocab: 2048,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "glm-looped",
+            family: "the GLM layout with a looped run (GLM-5.3's small layout, its layers 1 and 2 run twice over the same weights: keys and values a pass, the same experts, the final norm between the passes; a made-up model)",
+            weights: Weights::Random(glm_looped_random),
             engine: glm_dsa_engine,
             cpu: Some(described_cpu),
             vocab: 2048,
@@ -7748,6 +7773,98 @@ mod tests {
         assert!(held.logits, "the engine's rows are the reference's on its choices");
     }
 
+    /// The glm-looped case's experts as an engine holds them, through the GPU job's check of the lossless level (`experts_line`, `experts_apart`), the
+    /// reference standing in as the engine: its layers 1 and 2 run twice over the same weights, so of the five blocks of experts the layers run (layers 1, 2,
+    /// 1, 2 and 3) three own their experts (`RefModel::experts_owner`: a later pass's are its first pass's) and an engine holds three. Three blocks of the
+    /// checkpoint's words are the checkpoint's (the line the GPU job failed on, where five were counted against the three held); a word changed is counted;
+    /// a block a pass is refused in words. The routers a check judges a choice by (`Routers::of`, of the lowered layers) come a layer that runs, a later
+    /// pass's its first pass's block's.
+    #[test]
+    fn a_looped_runs_experts_are_held_once_and_judged_by_their_first_pass() {
+        struct Holds(Vec<(Vec<u16>, Vec<u16>)>);
+        impl Run for Holds {
+            fn describe(&self) -> String {
+                "the reference standing in".into()
+            }
+            fn reset(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn prefill(&mut self, _: &[u32]) -> Result<()> {
+                Ok(())
+            }
+            fn step(&mut self, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn logits(&mut self) -> Result<Vec<f32>> {
+                Ok(Vec::new())
+            }
+            fn held_experts(&mut self) -> Result<Option<Vec<(Vec<u16>, Vec<u16>)>>> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        let m = Made::new("glm-looped", "held");
+        let rm = ref_model(&m.0).unwrap();
+        // (the blocks of experts as the layers run, and the layers that own their experts: layer 1's and 2's first passes, and layer 3)
+        let moe = ref_moe_blocks(&rm);
+        let owners: Vec<usize> = moe.iter().map(|&b| rm.experts_owner(b).unwrap()).collect();
+        assert_eq!((moe.len(), owners.clone()), (5, vec![moe[0], moe[1], moe[0], moe[1], moe[4]]), "layers 1, 2, 1, 2 and 3");
+        assert_eq!(moe.iter().map(|&b| rm.block_of(b)).collect::<Vec<_>>(), [3, 5, 3, 5, 7]);
+        let words = |b: usize, role: &str| rm.layers[b].p.vec(role).unwrap().iter().map(|x| (x.to_bits() >> 16) as u16).collect::<Vec<u16>>();
+        let own = [moe[0], moe[1], moe[4]];
+        let held: Vec<(Vec<u16>, Vec<u16>)> = own.iter().map(|&b| (words(b, "experts_gate_up"), words(b, "experts_down"))).collect();
+        let (ok, line) = experts_line(&m.0, &mut Holds(held.clone())).unwrap().unwrap();
+        assert!(ok && line.contains(": 3 blocks, 0 of"), "{line}");
+        let mut off = held.clone();
+        off[2].1[7] ^= 1;
+        let (ok, line) = experts_line(&m.0, &mut Holds(off)).unwrap().unwrap();
+        assert!(!ok && line.contains(": 3 blocks, 1 of"), "{line}");
+        let a_pass: Vec<(Vec<u16>, Vec<u16>)> = owners.iter().map(|o| held[own.iter().position(|x| x == o).unwrap()].clone()).collect();
+        let e = experts_line(&m.0, &mut Holds(a_pass)).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("5 mixture-of-experts blocks on the GPU, 3 in the description"), "{e}");
+        // (the routers, keyed by the lowered layers with experts: layer 0's is a dense MLP; then layers 1 and 2, again, and layer 3)
+        let (d, _) = crate::runtime::describe::describe_dir(&m.0).unwrap();
+        let low = crate::dynamic::lower::latent_moe(&d, vec![2], 4096, &crate::dynamic::Stage::whole(4)).unwrap();
+        let r = Routers::of(&m.0, &low.layers).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(r.0.keys().copied().collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+        for (l, &o) in r.0.keys().zip(&owners) {
+            assert_eq!(r.0[l].1.vec("router").unwrap(), rm.layers[o].p.vec("router").unwrap(), "layer {l}");
+        }
+    }
+
+    /// The glm-looped case on an engine's own routers' choices (`held_on_choices`), the reference standing in as the engine: its own choices and picks but
+    /// one choice, at a decode token of the second pass of layer 1 (the third block of experts as the layers run), each router's input a row of its
+    /// token's embedding. The choices a check takes are a layer that runs, as the engine traces them: the one apart is judged by the router of the layer that
+    /// owns its experts (the first pass's), and the rows are the reference's on those choices.
+    #[test]
+    fn a_later_passes_choice_is_judged_by_its_first_passes_router() {
+        let (m, fx) = (Made::new("glm-looped", "pass"), short("glm-looped", 6, 3));
+        let own = ref_drive(&m.0, &fx, None, None).unwrap();
+        assert_eq!((own.routed.len(), own.picked.len()), (5, 3), "five blocks of experts and three indexers of their own, as the layers run");
+        let mut choices: Choices = own.routed.iter().map(|l| l.iter().map(|r| r.own.clone()).collect()).collect();
+        let d = other_choice(&fx, &own, 2, 2).unwrap();
+        choices[2][d.token] = choices[2][d.token].iter().map(|&e| if e == d.reference[0] { d.engine[0] } else { e }).collect();
+        let rm = ref_model(&m.0).unwrap();
+        let tokens: Vec<u32> = fx.prompt.iter().chain(&fx.decode).chain(&fx.long).copied().collect();
+        let inputs = choices.iter().map(|l| (0..l.len()).map(|t| rm.embed_row(tokens[t] as usize)).collect()).collect();
+        let row = |r: &crate::runtime::reference::mla::Picked| PickRow {
+            pos: 0,
+            picks: r.picks.clone(),
+            q: Vec::new(),
+            w: Vec::new(),
+            keys: Default::default(),
+            inside: None,
+            window: 0,
+        };
+        let picks: Picks = own.picked.iter().map(|l| l.iter().map(row).collect()).collect();
+        let routing = Routing { choices, inputs, picks };
+        let rows = ref_drive(&m.0, &fx, Some(&routing.choices), Some(&routing.picks)).unwrap().rows;
+        let fx = Fixture { rows: own.rows.iter().map(|r| Row::from_logits(r)).collect::<Result<Vec<_>>>().unwrap(), ..fx };
+        let held =
+            held_on_choices("the reference standing in", &m.0, &fx, &KIND_BOUND, &rows, &routing, &own, ref_drive).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(held.apart.iter().any(|a| (a.layer, a.token) == (2, d.token)), "the later pass's choice apart is judged");
+        assert!(held.logits, "the engine's rows are the reference's on its choices");
+    }
+
     /// The reference on a fixture's tokens with the delta rule in its chunked form (`reference::linear::chunked`): the prompts a pass each, cut in
     /// chunks as the upstream prompt kernels cut them, the decode tokens on the recurrence (`form` None: every pass on the recurrence).
     fn chunked_rows(dir: &Path, fx: &Fixture, form: Option<crate::runtime::reference::linear::chunked::Rounded>) -> Vec<Vec<f32>> {
@@ -8037,7 +8154,9 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
-        "glm-dsa" | "glm-dsa-f8" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "dots3" => crate::dynamic::glm::load_plain(dir, o)?,
+        "glm-dsa" | "glm-dsa-f8" | "glm-looped" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "dots3" => {
+            crate::dynamic::glm::load_plain(dir, o)?
+        }
         "alice" => crate::dynamic::alice::load(dir, o)?,
         "inkling2" => crate::dynamic::inkling2::load(dir, o)?,
         "hunyuan" => crate::dynamic::hunyuan::load(dir, o)?,
@@ -8735,18 +8854,26 @@ impl Routers {
     /// The routers of the model in `dir`, keyed by the layers of `e`'s description whose operations hold a block of experts (in order, the description's
     /// mixture-of-experts blocks in order).
     pub(crate) fn load(dir: &Path, e: &Dyn) -> Result<Routers> {
+        Routers::of(dir, &e.desc().layers)
+    }
+
+    /// `load` of an engine whose description's layers are `lowered`: each of its layers with a block of experts, in order, the description's blocks of
+    /// experts as the layers run (`Described::order`: a looped run's again for each later pass, as its lowering lists its layers), each one's router the
+    /// roles of the block that owns its experts (`kinds::experts_owner`: a bank's holder, a looped run's first pass).
+    pub(crate) fn of(dir: &Path, lowered: &[Vec<crate::dynamic::Op>]) -> Result<Routers> {
         use crate::runtime::kinds::{Body, Ffn};
         use crate::runtime::reference::{model, Params};
         let (desc, label) = crate::runtime::describe::describe_dir(dir)?;
         let ck = io(glyd_gpu::safetensors::Checkpoint::open(dir))?;
         let src = |n: &str| model::checkpoint_tensor(&ck, n);
         let layers: Vec<usize> =
-            e.desc().layers.iter().enumerate().filter(|(_, ops)| ops.iter().any(|op| matches!(op, crate::dynamic::Op::Moe(_)))).map(|x| x.0).collect();
+            lowered.iter().enumerate().filter(|(_, ops)| ops.iter().any(|op| matches!(op, crate::dynamic::Op::Moe(_)))).map(|x| x.0).collect();
+        let order = desc.order();
         let mut blocks = Vec::new();
-        for (b, blk) in desc.desc.blocks.iter().enumerate() {
-            let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
-            // (a bank's reader: its router is its bank's block's roles, `Moe::experts_block`)
-            let roles = desc.blocks.get(m.experts_block(b)).ok_or_else(|| Error(format!("{label}: block {b} reads block {}", m.experts_block(b))))?;
+        for (at, &(b, _)) in order.iter().enumerate() {
+            let Body::Ffn(Ffn::Moe(m)) = &desc.desc.blocks[b].body else { continue };
+            let owner = crate::runtime::kinds::experts_owner(&order, &desc.desc.blocks, at).map(|o| order[o].0);
+            let roles = owner.and_then(|o| desc.blocks.get(o)).ok_or_else(|| Error(format!("{label}: block {b}: no block owns its experts")))?;
             let mut p = Params::new();
             for (role, src_of) in
                 roles.iter().filter(|(r, _)| matches!(r.as_str(), "router" | "router_bias" | "router_a" | "router_b" | "hash" | "choice_bias"))
@@ -11756,7 +11883,9 @@ pub(crate) fn held_to_ref(
             let margin = match chosen(d.token, moe[d.layer]).map(|c| c.from.clone()) {
                 Some(ChoiceFrom::Router(x)) => {
                     let x: Vec<f32> = x.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
-                    let r = route_of(kind, &m.layers[kind.experts_block(b)].p, &x, fed[d.token], None)?;
+                    // (the owner's router: `RefModel::experts_owner`)
+                    let owner = m.experts_owner(b).ok_or_else(|| Error(format!("block {b}: no layer owns its experts")))?;
+                    let r = route_of(kind, &m.layers[owner].p, &x, fed[d.token], None)?;
                     margin_between(&r.rank, &r.own, &engine)
                 }
                 _ => f32::NAN,
