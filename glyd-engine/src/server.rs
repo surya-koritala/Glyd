@@ -5573,10 +5573,10 @@ pub(crate) mod tests {
         let addr = serve_fake_as(Fake::new(64, 32), None, op, 2, false, None, &[], crate::runtime::context::Context::new());
         let d = json::parse(&call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2}"#).1).unwrap();
         assert_eq!(at(&d, &["system_fingerprint"]), &Value::Null);
-        // the keep-alive: a token every 1.1 s
+        // the keep-alive: a token every 2.5 s (well past the second, so a runner whose timers run late still writes the comment before the token)
         let slow = |keep_alive: Option<u64>| {
             let mut f = Fake::new(64, 32);
-            f.decode_delay = Duration::from_millis(1100);
+            f.decode_delay = Duration::from_millis(2500);
             let op = Operator { keep_alive, ..Operator::default() };
             let addr = serve_fake_as(f, None, op, 2, false, None, &[], crate::runtime::context::Context::new());
             call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2,"temperature":0,"stream":true}"#).1
