@@ -266,6 +266,28 @@ pub(crate) fn member_turned(m: &str) -> Option<&str> {
     m.strip_suffix("[T]")
 }
 
+/// The [rows, cols] of the matrix an item's member stands for, by the shapes of the tensors it reads (`dims`): a tensor's own where it is a matrix; rows
+/// `a..b` of a tensor seen as a matrix of its last dimension's columns (`rows_member`: of a 2-D one, or of a stack of experts' [experts, rows, cols], an
+/// expert's rows), those rows; a member stored turned (`turned_member`, of a tensor or of rows of one) its stored shape turned; one whose rows are two
+/// halves interleaved (`halves_member`) its stored shape. None where a tensor's shape is not known, or the rows are past it.
+pub(crate) fn member_shape(m: &str, dims: &dyn Fn(&str) -> Option<Vec<usize>>) -> Option<(usize, usize)> {
+    if let Some(inner) = member_halves(m) {
+        return member_shape(inner, dims);
+    }
+    if let Some(inner) = member_turned(m) {
+        return member_shape(inner, dims).map(|(r, c)| (c, r));
+    }
+    if let Some((name, a, b)) = member_rows(m) {
+        let s = dims(name)?;
+        let (&cols, lead) = s.split_last()?;
+        return (!lead.is_empty() && a < b && b <= lead.iter().product::<usize>()).then_some((b - a, cols));
+    }
+    match dims(m)?[..] {
+        [r, c] => Some((r, c)),
+        _ => None,
+    }
+}
+
 /// A matrix [rows, cols] of `w` (`rows` x `cols` words by rows) turned: [cols, rows].
 pub(crate) fn turn_words(w: &[u16], rows: usize, cols: usize) -> Vec<u16> {
     (0..cols).flat_map(|j| (0..rows).map(move |i| w[i * cols + j])).collect()

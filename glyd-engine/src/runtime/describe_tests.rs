@@ -8054,3 +8054,58 @@ fn alpamayo2_reads_its_policys_config_as_the_releases_code_does() {
     expert["expert_config"]["llm_config"]["hidden_size"] = 1024.into();
     assert_eq!(format!("{:?}", describe(&expert).unwrap().desc), format!("{:?}", describe(&cfg).unwrap().desc));
 }
+
+/// A save of a model whose release stacks a layer's experts in one tensor a matrix reads them a pack an expert (`Described::as_saved`, what a loader
+/// describes a save by): each routed expert's matrix named by its rows of the stack seen as [experts rows, cols] (`weights::rows_member`), those rows
+/// turned where the stack's every matrix is stored turned (Ergo's, `weights::turned_member`) and put back from their halves where its gate and up rows
+/// are interleaved (Inkling's, `weights::halves_member`); `weights::member_shape` of each name the expert's matrix as the stack's description gives it.
+/// Granite Swash's stacks as stored, and Intern-S2's banks, by their small models' configs; every other role (a router, the experts every token takes,
+/// kept stacked as released) as it is.
+#[test]
+fn a_save_names_each_stacked_experts_rows() {
+    use super::describe::Source;
+    use super::kinds::{Body, Ffn};
+    use crate::weights::{halves_member, member_shape, rows_member, turned_member};
+    for (manifest, forms) in
+        [("granite_moe_tiny_manifest.json", 2), ("ergo_tiny_manifest.json", 2), ("inkling_tiny_manifest.json", 2), ("intern_tiny_manifest.json", 2)]
+    {
+        let cfg: serde_json::Value = serde_json::from_str(fixture(manifest)["config"].as_str().unwrap()).unwrap();
+        let d = describe(&cfg).unwrap_or_else(|e| panic!("{manifest}: {}", e.msg));
+        let saved = d.as_saved().unwrap();
+        let shape = |n: &str| d.shapes.get(n).cloned();
+        let mut stacks = 0;
+        for (b, blk) in d.desc.blocks.iter().enumerate() {
+            let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
+            for ((r, s), (r2, s2)) in d.blocks[b].iter().zip(&saved.blocks[b]) {
+                assert_eq!(r, r2);
+                let (n, turned, halves) = match s {
+                    Source::Tensor(n) | Source::Transposed(n) | Source::Deinterleaved(n) if r.starts_with("experts_") => {
+                        (n, matches!(s, Source::Transposed(_)), matches!(s, Source::Deinterleaved(_)))
+                    }
+                    _ => {
+                        assert_eq!(s, s2, "{manifest}: block {b}'s {r}");
+                        continue;
+                    }
+                };
+                let [e, rows, cols] = shape(n).unwrap()[..] else { panic!("{manifest}: {n}: not a stack") };
+                assert_eq!(e, m.experts, "{manifest}: {n}");
+                let Source::Experts(v) = s2 else { panic!("{manifest}: block {b}'s {r}: {s2:?}") };
+                for (x, members) in v.iter().enumerate() {
+                    let at = rows_member(n, x * rows, (x + 1) * rows);
+                    let want = if turned {
+                        turned_member(&at)
+                    } else if halves {
+                        halves_member(&at)
+                    } else {
+                        at
+                    };
+                    assert_eq!(members, std::slice::from_ref(&want), "{manifest}: {n}: expert {x}");
+                    let got = member_shape(&want, &|t: &str| saved.shapes.get(t).cloned()).unwrap();
+                    assert_eq!(got, if turned { (cols, rows) } else { (rows, cols) }, "{manifest}: {want}");
+                }
+                stacks += 1;
+            }
+        }
+        assert!(stacks >= forms, "{manifest}: {stacks} stacks");
+    }
+}

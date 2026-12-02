@@ -487,17 +487,16 @@ mod tests {
         assert!(page.contains("\n  penguin      runs\n  kestrel      runs\n  linnet       runs\n  wren         runs\n"), "{page}");
     }
 
-    /// Each level is said as `glyd fit` and `glyd run` say it (Ergo's recorded headers): Ergo-bf16 runs at penguin, its lossy levels refused in the planner's
-    /// words (the packer does not save experts stacked in one tensor); Ergo-mxfp8, which describes and is read whole, runs at no level, each refused in the
-    /// lowering's words (no loader reads its FP8 experts stacked a layer). Intake said both ran at their row's four levels.
+    /// Each level is said as `glyd fit` and `glyd run` say it (Ergo's recorded headers): Ergo-bf16 runs at its row's four levels, each lossy one a save of
+    /// its experts a pack an expert; Ergo-mxfp8, which describes and is read whole, runs at no level, each refused in the lowering's words (no loader
+    /// reads its FP8 experts stacked a layer). Intake said both ran at their row's four levels.
     #[test]
     fn a_release_is_said_level_by_level_as_fit_says_it() {
         let (config, table, repo) = recorded("Ergo-bf16.json");
         let r = inspect(&repo, &config, &table).unwrap();
-        assert_eq!(r.levels(), ["penguin"]);
+        assert_eq!(r.levels(), ["penguin", "kestrel", "linnet", "wren"]);
         let page = render(&repo, &r);
-        let stacked = |l: &str| format!("  {l:<12} refused: Ergo-bf16: the {l} level is {}\n", crate::pack::STACKED_NOT_SAVED);
-        assert!(page.contains(&format!("  penguin      runs\n{}{}{}", stacked("kestrel"), stacked("linnet"), stacked("wren"))), "{page}");
+        assert!(page.contains("\n  penguin      runs\n  kestrel      runs\n  linnet       runs\n  wren         runs\n"), "{page}");
         let (config, table, repo) = recorded("Ergo-mxfp8.json");
         let r = inspect(&repo, &config, &table).unwrap();
         assert!(r.ok() && r.levels().is_empty(), "{:?}", r.runs);

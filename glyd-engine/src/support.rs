@@ -24,7 +24,9 @@ pub enum Family {
     /// its own gated shared expert, and its routers and routed experts in banks beside the layers, each read by several of them. The layout's loader runs
     /// a bank held once (its later readers' blocks their shared experts alone: `dynamic::experts::Reader`, `dynamic::MoeOp::bank`), every expert of it
     /// on the GPU of its readers: the planner counts each bank once, in its first reader's layer, keeps a bank and its readers in one stage
-    /// (`plan::sizing::stage_starts`) and keeps none in the expert cache, so the release runs at penguin on a GPU that holds it whole.
+    /// (`plan::sizing::stage_starts`) and keeps none in the expert cache, so the release runs at penguin on a GPU that holds it whole; at the lossy levels a
+    /// save holds each bank's experts a pack an expert, each expert's rows cut from the bank's stacks (`pack::walk`, read back as `Described::as_saved`
+    /// names them), every expert on the GPU.
     /// MiniCPM-V (`minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr`: MiniCPM-V 4.6 and 4.7, MiniCPM-OCR) is in this row by its wrapper's model type, its text model
     /// alone: the Qwen3.5 layout, dense or with experts, under `model.language_model.`, read as that layout is. Its vision tower and the merger into the
     /// text model's width are left by name: it reads no images.
@@ -127,10 +129,13 @@ pub enum Family {
     /// the place of a rotary, a log-scaled temperature on its full layers, short convolutions with their residual on the keys, values and outputs (four states
     /// a sequence, a layer), experts beside shared ones its router weighs among them (every token's, after the routed ones in the experts' stacks), its gate
     /// and up rows stored interleaved and put back as they are read. Every expert is on the GPU (the expert cache places no shared one), its keys and values
-    /// in bf16 rings (the 12-bit pages' attention adds no bias), and it is saved at no lossy level; its towers and draft layers are not read.
+    /// in bf16 rings (the 12-bit pages' attention adds no bias); at the lossy levels a save holds each routed expert's rows cut from the stacks and put
+    /// back from their halves, a pack an expert, its dense MLPs' gate and up so too, the experts every token takes kept stacked as released; its towers
+    /// and draft layers are not read.
     /// Granite Swash with experts is one (`granitemoe_swa`): the dense layout's attention and multipliers, softmax-routed experts stacked a layer as
     /// stored, read an expert's rows at a time, beside a shared MLP whose gate's and up's rows are one stored matrix, read whole as the shared expert's
-    /// first product. It runs lossless: its lossy levels are saves the packer does not write of experts stacked in one tensor (`pack::STACKED_NOT_SAVED`).
+    /// first product. At the lossy levels a save holds its experts a pack an expert, each expert's rows cut from the stacks (`pack::walk`, read back as
+    /// `Described::as_saved` names them).
     /// Alpamayo 2 is one, by its policy's model type (`alpamayo2_edge`, `alpamayo2_super`), the text model of its vision-language model alone: Edge's
     /// Cosmos3-Edge's (relu(x)^2 with no gate), Super's Qwen3-VL's (Qwen3's layers with their q and k norms), each M-RoPE the plain rotary at a text
     /// token's one position. Its vision tower and its action expert are left by name: it reads no images and writes no trajectory but as tokens.
@@ -141,9 +146,10 @@ pub enum Family {
     /// Ergo is one (`ergo`): sliding and full attention of one stored q, k and v matrix (heads cut from its rows), each part between two norms and added by
     /// a gate a channel with no floor; a dense MLP of relu(x)^2 then relu(x)^2 experts, each one's output normed by its own weight, beside a shared expert
     /// normed so, which the lowering runs as its own operations. Its router, its shared expert and each expert's matrices are stored [in, out] and read
-    /// turned; its embedding and norms, fp32 as released, are held as bf16 (the residual the executor holds rounds a row of the embedding alike). It runs
-    /// lossless: its lossy levels are saves the packer does not write of experts stacked in one tensor (`pack::STACKED_NOT_SAVED`). Its MXFP8 release's
-    /// experts, FP8 stacked a layer, are a form no loader reads: refused by name. The release is 2.2 TB of bf16, which no one GPU holds.
+    /// turned; its embedding and norms, fp32 as released, are held as bf16 (the residual the executor holds rounds a row of the embedding alike). At the
+    /// lossy levels a save holds its experts a pack an expert, each expert's matrix cut from the stacks and turned, their second matrices in the block
+    /// layout (each expert's output normed by its own weight reads them so), its embedding rounded to bf16 once into its pack. Its MXFP8 release's experts,
+    /// FP8 stacked a layer, are a form no loader reads: refused by name. The release is 2.2 TB of bf16, which no one GPU holds.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its

@@ -496,12 +496,14 @@ fn f8_tp_rows(rows: usize) -> Result<(usize, usize)> {
 /// tensors of them [count, rows, cols] one after another, each expert's rows as stored or two halves interleaved (`describe::Source::Deinterleaved`:
 /// Inkling's gate and up, put back as the gate's rows then the up's), a block's experts every token takes after its routed ones (`kinds::Moe::sink`); or
 /// (`Turned`) one tensor of them all whose every matrix is stored transposed, [experts, cols, rows] (`describe::Source::Transposed` of a stack: Ergo's),
-/// each expert's turned as it is read.
+/// each expert's turned as it is read; or (`Then`) the first experts one form's and the rest another's (a save's routed experts, a pack an expert, then the
+/// experts every token takes, which a save keeps stacked as the release does).
 enum Stacked<'a> {
     Each(&'a [Vec<String>], &'a Stored),
     One(&'a str),
     Parts(Vec<(&'a str, usize, bool)>),
     Turned(&'a str),
+    Then(Box<Stacked<'a>>, usize, Box<Stacked<'a>>),
 }
 
 /// No stored formats named: every matrix by the checkpoint's own names.
@@ -526,15 +528,19 @@ impl Stacked<'_> {
         }
     }
 
-    /// These experts, then `more`'s after them (a block's experts every token takes after its routed ones, `kinds::Moe::sink`): each one tensor of them all.
+    /// These experts, then `more`'s after them (a block's experts every token takes after its routed ones, `kinds::Moe::sink`): each one tensor of them
+    /// all, or (a save's) these a tensor an expert and those one tensor of them all.
     fn then<'a>(self, more: Stacked<'a>, count: usize, experts: usize) -> Result<Stacked<'a>>
     where
         Self: 'a,
     {
+        if let (Stacked::Each(..), Stacked::One(_) | Stacked::Parts(_)) = (&self, &more) {
+            return Ok(Stacked::Then(Box::new(self), experts, Box::new(more)));
+        }
         let parts = |s: Stacked<'a>, n: usize| match s {
             Stacked::One(t) => Ok(vec![(t, n, false)]),
             Stacked::Parts(p) => Ok(p),
-            Stacked::Each(..) | Stacked::Turned(_) => {
+            Stacked::Each(..) | Stacked::Turned(_) | Stacked::Then(..) => {
                 err("experts every token takes after routed ones a tensor an expert, or stored turned: each kind is wanted as one tensor of them all as stored")
             }
         };
@@ -547,6 +553,7 @@ impl Stacked<'_> {
             Stacked::Each(v, _) => v.iter().flatten().cloned().collect::<Vec<_>>().join(" + "),
             Stacked::One(n) | Stacked::Turned(n) => n.to_string(),
             Stacked::Parts(p) => p.iter().map(|x| x.0).collect::<Vec<_>>().join(" + "),
+            Stacked::Then(a, _, b) => format!("{} + {}", a.name(), b.name()),
         }
     }
 
@@ -559,6 +566,13 @@ impl Stacked<'_> {
                 Some((n, i, _)) => format!("{n}: expert {i}"),
                 None => format!("{}: no expert {e}", self.name()),
             },
+            Stacked::Then(a, n, b) => {
+                if e < *n {
+                    a.name_of(e)
+                } else {
+                    b.name_of(e - n)
+                }
+            }
         }
     }
 
@@ -599,6 +613,13 @@ impl Stacked<'_> {
                 }
                 Ok(dims[0])
             }
+            Stacked::Then(a, n, b) => {
+                let (x, y) = (a.dims(ck, v7, *n)?, b.dims(ck, v7, experts.saturating_sub(*n))?);
+                if x != y {
+                    return err(format!("{}: {x:?} and {y:?}, where the experts' matrices are of one shape", self.name()));
+                }
+                Ok(x)
+            }
         }
     }
 
@@ -625,6 +646,13 @@ impl Stacked<'_> {
                 ck.read_rows_bf16(n, e * cols, (e + 1) * cols, &mut w).map_err(|x| Error(format!("{n}: expert {e}: {x}")))?;
                 Ok(crate::weights::turn_words(&w, cols, rows))
             }
+            Stacked::Then(a, n, b) => {
+                if e < *n {
+                    a.expert(ck, e, rows, cols)
+                } else {
+                    b.expert(ck, e - n, rows, cols)
+                }
+            }
         }
     }
 
@@ -634,7 +662,7 @@ impl Stacked<'_> {
         let mut w = Vec::with_capacity(experts * rn * cols);
         for e in 0..experts {
             match self {
-                Stacked::Each(..) | Stacked::Parts(_) | Stacked::Turned(_) => {
+                Stacked::Each(..) | Stacked::Parts(_) | Stacked::Turned(_) | Stacked::Then(..) => {
                     w.extend_from_slice(&self.expert(ck, e, rows, cols)?[r0 * cols..(r0 + rn) * cols])
                 }
                 Stacked::One(n) => {
@@ -764,20 +792,25 @@ fn pack_as(ck: &Checkpoint, v7: V7, members: &[String], layout: Layout, st: &Sto
 fn expert_pack(ck: &Checkpoint, v7: V7, s: &Stacked, e: usize, (rows, cols): (usize, usize), layout: Layout) -> Result<Tiered> {
     let p = match s {
         Stacked::Each(v, st) => pack_as(ck, v7, &v[e], layout, st),
+        Stacked::Then(a, n, b) => {
+            return if e < *n { expert_pack(ck, v7, a, e, (rows, cols), layout) } else { expert_pack(ck, v7, b, e - n, (rows, cols), layout) }
+        }
         Stacked::One(_) | Stacked::Parts(_) | Stacked::Turned(_) => pack_words(&s.expert(ck, e, rows, cols)?, rows, cols, layout, &s.name_of(e)),
     }?;
     let Words::Tiered { tiers, .. } = p.words else { return err(format!("{}: an expert that is not in a block or row layout", s.name_of(e))) };
     Ok(Tiered { rows: p.rows, cols: p.cols, data: p.data, blocks: p.b1, block_base: Vec::new(), tiers })
 }
 
-/// A block level's experts (`up`, `down`: their roles' tensors, `e` of them), each expert's two packs at `level` joined (`Joined`, `DownHost`), as the checkpoint
-/// holds them (`pack_of`): where the experts' activation is relu squared (`act`), their second matrices in the level's row layout, the transpose a row a neuron
-/// (the sparse product skips the neurons relu squared leaves at zero, src/moe_rows.rs; a development build's GLYD_ENGINE_DENSE_DOWN keeps the block layout).
-/// Where the checkpoint holds a matrix of every expert as one tensor, each expert's rows of it are read alone, as its turn comes.
-fn block_packs(up: &Stacked, down: &Stacked, ck: &Checkpoint, v7: V7, e: usize, level: Layout, act: kinds::Act) -> Result<(Joined, DownHost)> {
+/// A block level's experts (`up`, `down`: their roles' tensors, `e` of them) of the kind `m`, each expert's two packs at `level` joined (`Joined`,
+/// `DownHost`), as the checkpoint holds them (`pack_of`): where the experts' activation is relu squared, their second matrices in the level's row layout, the
+/// transpose a row a neuron (the sparse product skips the neurons relu squared leaves at zero, src/moe_rows.rs; a development build's
+/// GLYD_ENGINE_DENSE_DOWN keeps the block layout), but where each expert's output is normed by a weight of its own (`kinds::Moe::out_norm`, Ergo's: that
+/// sum reads them in the block layout, `MoeLayer::forward_out_normed`). Where the checkpoint holds a matrix of every expert as one tensor, each expert's
+/// rows of it are read alone, as its turn comes.
+fn block_packs(up: &Stacked, down: &Stacked, ck: &Checkpoint, v7: V7, e: usize, level: Layout, m: &kinds::Moe) -> Result<(Joined, DownHost)> {
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get().min(16));
     let (du, dd) = (up.dims(ck, v7, e)?, down.dims(ck, v7, e)?);
-    let rows = act == kinds::Act::Relu2 && crate::tune!("GLYD_ENGINE_DENSE_DOWN").is_none();
+    let rows = m.expert.act == kinds::Act::Relu2 && m.out_norm.is_none() && crate::tune!("GLYD_ENGINE_DENSE_DOWN").is_none();
     let down_layout = if rows { level.row_of().unwrap_or(level) } else { level };
     let (mut ups, mut downs): (Vec<Tiered>, Vec<Tiered>) = (Vec::new(), Vec::new());
     ordered(
@@ -842,12 +875,12 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         return err("a codes pack's experts are the codes block's (`block` at the hummingbird level), not the core's layer");
     }
     let lossless = matches!(level, Layout::Tiered | Layout::Twelve);
-    // (experts whose outputs are each normed by a weight of their own, Ergo's: every one on the GPU at the lossless level, their shared expert the lowering's)
-    if m.out_norm.is_some() && (!lossless || m.sink > 0 || m.latent.is_some() || at.is_some_and(|(_, h)| h.hb.is_some() || h.cache.is_some() || h.f8.is_some()))
-    {
+    // (experts whose outputs are each normed by a weight of their own, Ergo's: every one on the GPU, at the lossless level or a block level (their second
+    // matrices in its block layout, `block_packs`), their shared expert the lowering's)
+    if m.out_norm.is_some() && (m.sink > 0 || m.latent.is_some() || at.is_some_and(|(_, h)| h.hb.is_some() || h.cache.is_some() || h.f8.is_some())) {
         return err(format!(
             "experts of {m:?} normed by their own weights at {}, in a hummingbird directory, the expert cache or FP8 as released: they run every one on the GPU \
-             at the lossless level",
+             at the lossless level or a block level",
             level.name()
         ));
     }
@@ -1004,7 +1037,7 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         Some((u, d)) => l.with_shared8(u, d),
         None => Ok(l),
     };
-    let blocks = || block_packs(&up, &down, ck, v7, e, level, m.expert.act);
+    let blocks = || block_packs(&up, &down, ck, v7, e, level, m);
     // (a stage that holds its experts its own way has its layers across the thread's group of GPUs, where it is one's)
     let across = at.and_then(|_| super::tp::slicer());
     if let Some((ix, h)) = at {
@@ -1104,8 +1137,8 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     Ok(layer)
 }
 
-/// The matrices of the block of experts `m` (its roles `roles`) at the block level `level` as `held` and `block` pack them on the host from `ck` with every
-/// expert on the GPU (a glyd-v7 directory's packs as saved, `st` the stored formats the loader reads a release by): the experts' first and second matrices,
+/// The matrices of the block of experts `m` (its roles `roles`; its experts every token takes after the routed ones) at the block level `level` as `held`
+/// and `block` pack them on the host from `ck` with every expert on the GPU (a glyd-v7 directory's packs as saved, `st` the stored formats the loader reads a release by): the experts' first and second matrices,
 /// each expert's packs joined (`block_packs`), the shared expert's two and the latent's own projections (`pack_as`), each its bytes by what it is. What a
 /// save's check holds against its source's (src/pack.rs).
 #[cfg(all(test, feature = "dev"))]
@@ -1118,12 +1151,18 @@ pub(crate) fn host_mats(m: &kinds::Moe, roles: &[(String, Source)], ck: &Checkpo
         other => err(format!("the experts' role {r} is {other:?}, where one tensor is")),
     };
     let up_role = if m.expert.gated { "experts_gate_up" } else { "experts_up" };
-    let (up, down) = (Stacked::stored(find(up_role), m.experts, up_role, st)?, Stacked::stored(find("experts_down"), m.experts, "experts_down", st)?);
-    let (ju, jd) = block_packs(&up, &down, ck, v7, m.experts, level, m.expert.act)?;
+    let (mut up, mut down) = (Stacked::stored(find(up_role), m.experts, up_role, st)?, Stacked::stored(find("experts_down"), m.experts, "experts_down", st)?);
+    // (the experts every token takes after the routed ones, as `held` holds them)
+    if m.sink > 0 {
+        up = up.then(Stacked::stored(find("sink_gate_up"), m.sink, "sink_gate_up", st)?, m.sink, m.experts)?;
+        down = down.then(Stacked::stored(find("sink_down"), m.sink, "sink_down", st)?, m.sink, m.experts)?;
+    }
+    let (ju, jd) = block_packs(&up, &down, ck, v7, m.experts + m.sink, level, m)?;
     let mut out =
         vec![("the experts' first matrices".to_string(), [ju.data, ju.scales].concat()), ("the experts' second matrices".into(), jd.bytes().concat())];
     let mut mats = Vec::new();
-    if m.shared.is_some() {
+    // (a shared expert beside experts normed by their own weights is the lowering's own products, not the block's: `held`)
+    if m.shared.is_some() && m.out_norm.is_none() {
         mats.push(if m.expert.gated { shared_first(roles)? } else { vec![one("shared_up")?] });
         mats.push(vec![one("shared_down")?]);
     }
@@ -2226,8 +2265,8 @@ mod tests {
             );
             assert_eq!((ra, rb), ((256, 1024), (256, 1024)), "the experts' first matrices: a gate's and an up's rows");
             let ((ja, da), (jb, db)) = (
-                block_packs(&up, &down, &a, None, m.experts, Layout::Int5, m.expert.act).unwrap(),
-                block_packs(&up, &down, &b, v7.as_ref(), m.experts, Layout::Int5, m.expert.act).unwrap(),
+                block_packs(&up, &down, &a, None, m.experts, Layout::Int5, m).unwrap(),
+                block_packs(&up, &down, &b, v7.as_ref(), m.experts, Layout::Int5, m).unwrap(),
             );
             assert!(ja.data == jb.data && ja.scales == jb.scales && (ja.rows, ja.cols, ja.experts) == (jb.rows, jb.cols, jb.experts));
             assert!(da.bytes() == db.bytes(), "the experts' second matrices");
@@ -2350,8 +2389,7 @@ mod tests {
                 }
             }
             for level in [Layout::Int6, Layout::Int4] {
-                let ((ja, da), (jb, db)) =
-                    (block_packs(&ue, &de_, &ce, None, e, level, m.expert.act).unwrap(), block_packs(&us, &ds_, &cs, None, e, level, m.expert.act).unwrap());
+                let ((ja, da), (jb, db)) = (block_packs(&ue, &de_, &ce, None, e, level, m).unwrap(), block_packs(&us, &ds_, &cs, None, e, level, m).unwrap());
                 assert!(ja.data == jb.data && ja.scales == jb.scales && (ja.rows, ja.cols, ja.experts) == (jb.rows, jb.cols, jb.experts));
                 assert!(da.bytes() == db.bytes(), "{}", level.name());
             }
@@ -2640,7 +2678,7 @@ mod tests {
             let dense = crate::nemotron::dense_layout(level);
             let read = |ck: &Checkpoint| {
                 let v7 = crate::weights::v7_manifest(&ck.dir).unwrap();
-                let (ju, jd) = super::block_packs(&up, &down, ck, v7.as_ref(), e, level, m.expert.act).unwrap();
+                let (ju, jd) = super::block_packs(&up, &down, ck, v7.as_ref(), e, level, m).unwrap();
                 let mats: Vec<Packed> = ["latent_down", "latent_up", "shared_up", "shared_down"]
                     .iter()
                     .map(|r| super::pack_of(ck, v7.as_ref(), &[one(r)], dense).unwrap())
@@ -2784,8 +2822,8 @@ mod tests {
                 assert_ne!(p.dims(&cr, None, e).unwrap(), shape);
             }
             for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
-                let (ju, jd) = super::block_packs(&up, &down, &cr, None, e, level, m.expert.act).unwrap();
-                let (wu, wd) = super::block_packs(&pu, &pd, &cp, None, e, level, m.expert.act).unwrap();
+                let (ju, jd) = super::block_packs(&up, &down, &cr, None, e, level, m).unwrap();
+                let (wu, wd) = super::block_packs(&pu, &pd, &cp, None, e, level, m).unwrap();
                 assert!(ju.data == wu.data && ju.scales == wu.scales && (ju.tag, ju.experts, ju.rows, ju.cols) == (wu.tag, e, 512, 512), "{level:?}: up");
                 let (DownHost::Block(a), DownHost::Block(b)) = (&jd, &wd) else { panic!("{level:?}: SwiGLU experts' second matrices are in the block layout") };
                 assert!(a.data == b.data && a.scales == b.scales && (a.tag, a.experts, a.rows, a.cols) == (b.tag, e, 512, 256), "{level:?}: down");
@@ -2906,8 +2944,8 @@ mod tests {
                 assert_ne!(p.dims(&cr, None, e).unwrap(), shape, "by the checkpoint's names alone, the codes' bytes");
             }
             for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
-                let (ju, jd) = super::block_packs(&up, &down, &cr, None, e, level, m.expert.act).unwrap();
-                let (wu, wd) = super::block_packs(&pu, &pd, &cp, None, e, level, m.expert.act).unwrap();
+                let (ju, jd) = super::block_packs(&up, &down, &cr, None, e, level, m).unwrap();
+                let (wu, wd) = super::block_packs(&pu, &pd, &cp, None, e, level, m).unwrap();
                 assert!(ju.data == wu.data && ju.scales == wu.scales && (ju.tag, ju.experts, ju.rows, ju.cols) == (wu.tag, e, 256, 256), "{level:?}: up");
                 let (DownHost::Block(a), DownHost::Block(b)) = (&jd, &wd) else { panic!("{level:?}: SwiGLU experts' second matrices are in the block layout") };
                 assert!(a.data == b.data && a.scales == b.scales && (a.tag, a.experts, a.rows, a.cols) == (b.tag, e, 256, 128), "{level:?}: down");
@@ -3046,8 +3084,8 @@ mod tests {
                 }
             }
             for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
-                let (ju, jd) = super::block_packs(&up, &down, &cr, None, e, level, m.expert.act).unwrap();
-                let (wu, wd) = super::block_packs(&pu, &pd, &cp, None, e, level, m.expert.act).unwrap();
+                let (ju, jd) = super::block_packs(&up, &down, &cr, None, e, level, m).unwrap();
+                let (wu, wd) = super::block_packs(&pu, &pd, &cp, None, e, level, m).unwrap();
                 assert!(ju.data == wu.data && ju.scales == wu.scales && (ju.tag, ju.experts, ju.rows, ju.cols) == (wu.tag, e, 256, 256), "{level:?}: up");
                 let (DownHost::Block(a), DownHost::Block(b)) = (&jd, &wd) else { panic!("{level:?}: SwiGLU experts' second matrices are in the block layout") };
                 assert!(a.data == b.data && a.scales == b.scales && (a.tag, a.experts, a.rows, a.cols) == (b.tag, e, 256, 128), "{level:?}: down");
@@ -3168,8 +3206,8 @@ mod tests {
                 }
             }
             for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
-                let (ju, jd) = super::block_packs(&up, &down, &cr, None, e, level, m.expert.act).unwrap();
-                let (wu, wd) = super::block_packs(&pu, &pd, &cp, None, e, level, m.expert.act).unwrap();
+                let (ju, jd) = super::block_packs(&up, &down, &cr, None, e, level, m).unwrap();
+                let (wu, wd) = super::block_packs(&pu, &pd, &cp, None, e, level, m).unwrap();
                 assert!(ju.data == wu.data && ju.scales == wu.scales && (ju.tag, ju.experts, ju.rows, ju.cols) == (wu.tag, e, 256, 256), "{level:?}: up");
                 let (DownHost::Block(a), DownHost::Block(b)) = (&jd, &wd) else { panic!("{level:?}: SwiGLU experts' second matrices are in the block layout") };
                 assert!(a.data == b.data && a.scales == b.scales && (a.tag, a.experts, a.rows, a.cols) == (b.tag, e, 256, 128), "{level:?}: down");

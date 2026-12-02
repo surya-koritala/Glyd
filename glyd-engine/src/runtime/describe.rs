@@ -241,6 +241,33 @@ impl Described {
             .any(|(b, roles)| matches!(&b.body, Body::Ffn(Ffn::Moe(_))) && roles.iter().any(|(r, s)| r.starts_with("experts_") && stack(s)))
     }
 
+    /// The description of a save of this model (a directory the packer wrote at a level, `pack::plan`): a block of experts whose routed experts the
+    /// checkpoint stacks in one tensor a layer (`stack_members`) reads them a pack an expert, each expert's matrix named by where its rows are in the
+    /// stack, as the packer saves them (`pack::walk`) and the loader reads them (`Source::Experts`, those names' shapes the description's); every other
+    /// role as it is (the experts every token takes, `sink_*`, the stacks the save keeps as they are).
+    pub fn as_saved(&self) -> Result<Described> {
+        let mut out = self.clone();
+        for (b, (blk, roles)) in self.desc.blocks.iter().zip(&self.blocks).enumerate() {
+            let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
+            for (i, (r, s)) in roles.iter().enumerate() {
+                if !r.starts_with("experts_") {
+                    continue;
+                }
+                let Some(each) = stack_members(s, &|n: &str| self.shapes.get(n).cloned(), m.experts)? else { continue };
+                for v in &each {
+                    for x in v {
+                        let inner = crate::weights::member_turned(x).or(crate::weights::member_halves(x)).unwrap_or(x);
+                        if let Some((rows, cols)) = crate::weights::member_shape(inner, &|n: &str| self.shapes.get(n).cloned()) {
+                            out.shapes.insert(inner.to_string(), vec![rows, cols]);
+                        }
+                    }
+                }
+                out.blocks[b][i].1 = Source::Experts(each);
+            }
+        }
+        Ok(out)
+    }
+
     /// The blocks of experts that read another block's router and routed experts (a bank several layers read, `kinds::Moe::experts_from`: Intern-S2-Mobius's),
     /// each with the block that holds the bank, in order: empty where every block of experts holds its own.
     pub fn bank_reads(&self) -> Vec<(usize, usize)> {
@@ -310,6 +337,26 @@ impl Described {
     }
 }
 
+/// Each of `experts` experts' matrix as an item's member names it, where `src` is a stack of them all in one tensor (the tensor's shape by `shape`:
+/// [experts, rows, cols]): expert e's rows of the stack seen as [experts rows, cols] (`weights::rows_member`); of a stack whose every matrix is stored
+/// turned (`Source::Transposed`, Ergo's: [experts, cols, rows]) those rows turned (`weights::turned_member` of them); of a stack whose rows are two halves
+/// interleaved (`Source::Deinterleaved`, Inkling's gate and up) those rows put back (`weights::halves_member` of them). None for any other source (a tensor
+/// an expert, a matrix of no stack); an error where the stack holds another count of experts than the block has.
+pub fn stack_members(src: &Source, shape: &dyn Fn(&str) -> Option<Vec<usize>>, experts: usize) -> Result<Option<Vec<Vec<String>>>> {
+    let (n, form): (&String, fn(String) -> String) = match src {
+        Source::Tensor(n) => (n, |m| m),
+        Source::Transposed(n) => (n, |m| crate::weights::turned_member(&m)),
+        Source::Deinterleaved(n) => (n, |m| crate::weights::halves_member(&m)),
+        _ => return Ok(None),
+    };
+    let Some(s) = shape(n).filter(|s| s.len() == 3) else { return Ok(None) };
+    if s[0] != experts {
+        return err(format!("{n}: {s:?}, where the matrices of {experts} experts are stacked"));
+    }
+    let rows = s[1];
+    Ok(Some((0..experts).map(|e| vec![form(crate::weights::rows_member(n, e * rows, (e + 1) * rows))]).collect()))
+}
+
 /// The one tensor that `srcs` read whole between them, each one range of its rows starting where the one before ends, the first at row 0 (a gate's rows
 /// then an up's of one stored matrix: Granite Swash's shared MLP's `input_linear`, `Source::RowsOf`): what a loader reads as one matrix. None where they
 /// are not so. That the last range ends at the tensor's last row is `Described::rows_read_once`'s to hold.
@@ -347,9 +394,14 @@ pub fn describe_dir_of(dir: &std::path::Path, c: &ModelConfig) -> Result<(Descri
     // (transformers' form, or a consolidated checkpoint's: Mistral's)
     let hub = !dir.join("glyd.json").exists() && glyd_gpu::safetensors::holds_checkpoint(dir);
     let have = if hub { Some(names::index_names(dir)?) } else { None };
-    let d = describe_config_in(c, have.as_ref())?;
+    let mut d = describe_config_in(c, have.as_ref())?;
     if let Some(have) = &have {
         d.check(have, false).map_err(|e| e.context(&label))?;
+    }
+    // (a save of a model whose experts the release stacks a layer holds them a pack an expert: `Described::as_saved`)
+    let interleaved = || d.blocks.iter().flatten().any(|(r, s)| r.starts_with("experts_") && matches!(s, Source::Deinterleaved(_)));
+    if dir.join("glyd.json").exists() && (d.experts_stacked() || interleaved()) {
+        d = d.as_saved().map_err(|e| e.context(&label))?;
     }
     Ok((d, label))
 }
