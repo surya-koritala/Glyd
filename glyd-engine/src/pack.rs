@@ -63,12 +63,18 @@ type Rows = std::collections::BTreeMap<String, (String, usize, usize)>;
 /// the lossy route's sizer's (`plan::sizing::lossy_plan_inner`, through `dynamic::qwen35::saved`), as the plan `plan` makes of the same description. A
 /// tensor kept is F32 where the loader holds it in fp32 (`lowered`'s small tensors that `dynamic::small_f32` says, and a choice bias).
 pub(crate) fn described(d: &Described, lowered: &ModelDesc) -> Result<(Vec<Pack35>, Vec<Tensor35>)> {
+    let groups = described_groups(d, lowered)?;
+    let packs = groups.iter().flat_map(|g| g.packs.iter().map(|(p, _)| p.clone())).collect();
+    Ok((packs, groups.into_iter().flat_map(|g| g.kept).collect()))
+}
+
+/// `described` layer by layer (`walk`'s groups: each of the layers whose weights the description names, then the model's own tensors), each pack with what
+/// its layout is chosen by (`Own`): what a cost profile counts a layer's bytes by (src/costs.rs).
+pub(crate) fn described_groups(d: &Described, lowered: &ModelDesc) -> Result<Vec<Group>> {
     let small: std::collections::HashMap<&str, usize> = lowered.small.iter().enumerate().flat_map(|(i, s)| s.split('|').map(move |n| (n, i))).collect();
     let f32 = |n: &str, role: &str| small.get(n).map_or(role == "choice_bias", |&i| crate::dynamic::small_f32(lowered, i));
     // (the layers whose weights the description names: a looped run's once, however many passes the executor's layers run them in)
-    let groups = walk(d, d.named_layers(lowered.layers.len()), &|n: &str| d.shapes.get(n).cloned(), false, &f32)?;
-    let packs = groups.iter().flat_map(|g| g.packs.iter().map(|(p, _)| p.clone())).collect();
-    Ok((packs, groups.into_iter().flat_map(|g| g.kept).collect()))
+    walk(d, d.named_layers(lowered.layers.len()), &|n: &str| d.shapes.get(n).cloned(), false, &f32)
 }
 
 /// What a save holds of one layer of the model (or, the last, of the model's own tensors: the embedding, the head, the final norm): its packs, each with
