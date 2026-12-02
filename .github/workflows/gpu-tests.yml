@@ -232,6 +232,11 @@ jobs:
           GLYD_ENGINE_BATCH_PREFILL=0 "$E" usercheck gemma4 --users 32 --level penguin
           # (paged keys and values run out: 8 users on 24 blocks a group, each sequence sent back gives its blocks back and runs again; every reply comes, none fails)
           GLYD_ENGINE_PAGES=24 "$E" usercheck gemma4 --users 8 --level penguin
+          # (#569, the host tier of KV pages on the executor: on 24 blocks a group, a finished conversation's named blocks are taken for two others' and copied to the host
+          # as they go (a sliding layer's and a full one's, bf16 and 12-bit pages, a recurrent model's states at its prompt's end); its next turn finds its start there and
+          # has it copied back: /stats kv_host stored and returned, the start a sequence that never lost a block finds, both replies the same passes' by hand. logits.rs keepcheck --kv-host)
+          for c in gemma4 qwen35 dense kimi; do GLYD_ENGINE_PAGES=24 "$E" keepcheck "$c" --kv-host; done
+          for c in gemma4 qwen35; do GLYD_ENGINE_PAGES=24 "$E" keepcheck "$c" --kv-host --kv12; done
           # (a model of the dynamic route with its layers cut into stages, as `run` cuts them over GPUs: both stages on this GPU, every pass's logits the one-GPU run's bits)
           "$E" splitcheck qwen35
           "$E" splitcheck qwen35-wide

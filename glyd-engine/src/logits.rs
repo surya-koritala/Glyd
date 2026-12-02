@@ -9363,6 +9363,9 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
     use crate::sched::{Ev, Finish, ModelStep, Reply, Row, Sched, Submit};
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    if a.has("kv-host") {
+        return keep_host_check(a);
+    }
     let case = a.need(1, "CASE")?;
     let level = a.flag("level").unwrap_or("penguin");
     let (mut e, routers): (Dyn, Option<Routers>) = match a.flag("dir") {
@@ -9898,6 +9901,195 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
         return err(format!("keepcheck {case}: {fails} failed"));
     }
     println!("keepcheck {case}: PASS");
+    Ok(())
+}
+
+/// `keepcheck CASE --kv-host [--level L] [--kv12]` (#569: the host tier of KV pages on the description executor), run with a small KV budget (GLYD_ENGINE_PAGES)
+/// so that other conversations need the blocks a finished one holds. Through the scheduler with the tier on (`Sched::host_tier`): a conversation's first turn; then
+/// two others, in another scope, long enough that the first's kept slot is emptied for room and its named blocks are taken for theirs, each copied to the host
+/// first; then the first's second turn (its prompt, its reply and more), whose start is found on the host and copied back. Held:
+///   - the tier is on for the case, the first's blocks went to the host and came back for the second turn (/stats `kv_host`: stored, returned), and the second turn
+///     found the start a sequence that never lost a block finds by name: its whole blocks (the largest blocks a group has: DeepSeek-V4's compressed entries'), or,
+///     where the model has recurrent states, its prompt's end (a boundary whose states were kept, which went to the host with the block that ends there);
+///   - both replies are, token for token, the same passes' by hand in a slot that never lost a block: the first turn's (its prompt's end marked, as the scheduler
+///     marks it), the slot cut back to the start found, then the second turn's pieces. The blocks came back bit for bit, or a token would part. (Where the engine
+///     computes experts on the host, a token apart only where the row's lead is a near tie: `keepcheck`'s rule.)
+pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
+    use crate::conv::Gen;
+    use crate::sched::{Ev, Finish, ModelStep, Reply, Row, Sched, Submit};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    use std::sync::Arc;
+    let case = a.need(1, "CASE")?;
+    let level = a.flag("level").unwrap_or("penguin");
+    let mut e: Dyn = match a.flag("dir") {
+        Some(dir) => {
+            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 256usize)?, graph: true, device: 0, layout: level_layout(level)? };
+            load_dyn(case, Path::new(dir), &o, level)?
+        }
+        None => random_dyn_routed(case, level, level_layout(level)?, "keepcheck", None)?.0,
+    };
+    if a.has("kv12") {
+        let v = e.desc().vocab as u32;
+        let prompts: Vec<Vec<u32>> = (0..4u32).map(|k| (0..320u32).map(|i| 3 + (i * 7919 + k * 104_729) % (v - 3)).collect()).collect();
+        let t = crate::dynamic::kv12::calibrate(&mut e, &prompts, "keepcheck")?;
+        e.set_kv12(Some(t));
+    }
+    let twelve = Gen::held(&e).is_some_and(|h| h.kv_type == crate::plan::kv_format_of(true));
+    let (vocab, cuts, marks, host, unit) = (e.desc().vocab as u32, e.cuts(), e.can_mark(), host_experts(&e), e.whole_start());
+    // (a model with recurrent states keeps them at boundaries: 32 tokens apart, or as far apart as the largest blocks, as `keepcheck` asks)
+    if !cuts && marks {
+        e.ask_state_every(if unit % 32 == 0 { unit } else { 2 * unit });
+    }
+    let Some((k, s)) = e.as_step(3)? else { return err(format!("{case}: no scheduler's step")) };
+    if k < 3 || !s.keeps() || !s.shares_starts() {
+        return err(format!(
+            "{case}: {k} sequences; the host tier needs a step that keeps finished sequences ({}) and finds blocks by name ({})",
+            s.keeps(),
+            s.shares_starts()
+        ));
+    }
+    let (chunk, every, window) = (s.chunk(), s.snap_every(), s.window());
+    let toks = |n: usize, seed: u32| -> Vec<u32> { (0..n as u32).map(|i| 3 + (i * 7919 + seed * 104_729) % (vocab - 3)).collect() };
+    // (a prompt a whole number of the largest blocks and of the boundaries; its reply's first 16 tokens fill a block of their own)
+    let step = unit.max(every).max(16);
+    let (p, reply_n) = (toks(64usize.next_multiple_of(step), 1), 20);
+    let held = p.len() + reply_n - 1;
+    let found_want = if cuts { held / unit * unit } else { p.len() };
+    // (the others: long enough that one of them needs nearly every block of a group, a short reply each)
+    let other = window.saturating_sub(48).max(2 * step);
+    println!(
+        "{case} at {level}{}: a chunk {chunk}, a sequence of {window} tokens at most (GLYD_ENGINE_PAGES={}); boundaries every {every}; a prompt of {}, others of {other}; experts computed on the host: {host}",
+        if twelve { ", keys and values in 12-bit pages" } else { "" },
+        std::env::var("GLYD_ENGINE_PAGES").unwrap_or_else(|_| "not set".into()),
+        p.len()
+    );
+    let reply = |n: usize| Reply {
+        params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+        max_new: n,
+        ignore_eos: true,
+        logprobs: None,
+        stop_ids: Vec::new(),
+        progress: false,
+    };
+    let ask = |sched: &mut Sched<&mut dyn ModelStep>, prompt: &[u32], n: usize, salt: u64| -> Result<(Vec<u32>, usize)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cached = Arc::new(AtomicU32::new(0));
+        sched.submit(Submit {
+            prompt: prompt.to_vec(),
+            reply: reply(n),
+            out: tx,
+            abort: Arc::new(AtomicBool::new(false)),
+            resumed: Default::default(),
+            cached: cached.clone(),
+            created: Default::default(),
+            salt,
+            pin: 0,
+            images: Vec::new(),
+        });
+        while !sched.idle() {
+            sched.tick()?;
+        }
+        let mut out = Vec::new();
+        loop {
+            match rx.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
+                Ev::Token(t) => out.push(t),
+                Ev::Lp(_) | Ev::Progress(_) => {}
+                Ev::End(Ok(Finish::Length)) => return Ok((out, cached.load(Relaxed) as usize)),
+                Ev::End(f) => return err(format!("a sequence ended {f:?}")),
+            }
+        }
+    };
+    let kv_host = |sched: &Sched<&mut dyn ModelStep>| -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(&crate::sched::stats_json_of(sched.context())).map_or(serde_json::Value::Null, |v| v["kv_host"].clone())
+    };
+    let mut fails = 0;
+    let (r1, r2, p2, found, stored, returned) = {
+        let lent: &mut dyn ModelStep = &mut *s;
+        let mut sched = Sched::new(lent, 2).host_tier(1 << 30);
+        if let (false, why) = sched.host_tier_state() {
+            return err(format!("keepcheck {case} --kv-host: the host tier is off: {}", why.unwrap_or("not asked for")));
+        }
+        let (r1, _) = ask(&mut sched, &p, reply_n, 7)?;
+        for j in 0..2 {
+            ask(&mut sched, &toks(other, 20 + j), 8, 8)?;
+        }
+        let stored = kv_host(&sched)["stored"].as_u64().unwrap_or(0);
+        // (prompts priced at 1,000 tokens a second, as the scheduler's own test prices them: the copy back pays, whatever this GPU's rates)
+        (sched.stats.pass_tokens, sched.stats.pass_ns) = (1000, 1_000_000_000);
+        let p2: Vec<u32> = [&p[..], &r1[..], &toks(12, 9)[..]].concat();
+        let (r2, found) = ask(&mut sched, &p2, 12, 7)?;
+        let h = kv_host(&sched);
+        println!("  /stats kv_host after the second turn: {h}");
+        (r1, r2, p2, found, stored, h["returned"].as_u64().unwrap_or(0))
+    };
+    s.release(&[0, 1, 2])?;
+    let ok = stored > 0 && returned > 0 && found == found_want;
+    fails += !ok as usize;
+    println!(
+        "{} the first conversation's blocks left the GPU for the others' ({stored} blocks stored on the host) and its second turn found {found} of its {} prompt tokens (it should {found_want}), {returned} blocks copied back",
+        if ok { "PASS" } else { "FAIL" },
+        p2.len()
+    );
+    // the same passes by hand in a slot that never lost a block: the first turn (its prompt's end marked, as the scheduler marks it), the slot cut back to the start
+    // found, the second turn's pieces from there. Each token the step's own choice; where the engine computes experts on the host, a near tie may part (`keepcheck`'s rule)
+    fn pieces(t: &[u32], start: usize, chunk: usize, every: usize) -> Vec<&[u32]> {
+        let (mut out, mut at) = (Vec::new(), start);
+        while at < t.len() {
+            let mut n = (t.len() - at).min(chunk);
+            if every > 0 {
+                n = n.min((at / every + 1) * every - at);
+            }
+            out.push(&t[at..at + n]);
+            at += n;
+        }
+        out
+    }
+    let replay = |s: &mut dyn ModelStep, start: usize, chunks: &[&[u32]], reply: &[u32], mark: bool| -> Result<(Vec<u32>, Vec<f32>)> {
+        let (mut at, mut first) = (start, None);
+        for (i, c) in chunks.iter().enumerate() {
+            room(s, 0, at + c.len() + 1)?;
+            first = s.prefill(&[0], at, c, i + 1 == chunks.len())?;
+            at += c.len();
+        }
+        if mark {
+            s.mark(0, at)?;
+        }
+        let (mut tokens, mut leads) = (vec![first.ok_or_else(|| Error("no sample after a chunk".into()))?.token], Vec::new());
+        if host {
+            leads.push(lead_of(&s.logits(0)?));
+        }
+        for (i, &t) in reply[..reply.len() - 1].iter().enumerate() {
+            room(s, 0, at + i + 2)?;
+            tokens.push(s.decode(&[Row::new(t, at + i, &[0])])?[0].token);
+            if host {
+                leads.push(lead_of(&s.logits(0)?));
+            }
+        }
+        Ok((tokens, leads))
+    };
+    let as_by_hand = |by_hand: &(Vec<u32>, Vec<f32>), r: &[u32]| -> bool {
+        by_hand.0.len() == r.len()
+            && by_hand.0.iter().zip(r).enumerate().all(|(j, (a, b))| a == b || (host && by_hand.1.get(j).is_some_and(|&l| l <= CLEAR_LEAD)))
+    };
+    let first = replay(s, 0, &pieces(&p, 0, chunk, every), &r1, true)?;
+    let cut = if found > 0 { s.resume(0, found)? } else { 0 };
+    if cut != found {
+        s.release(&[0])?;
+    }
+    let second = replay(s, cut, &pieces(&p2, cut, chunk, every), &r2, false)?;
+    s.release(&[0])?;
+    let ok = as_by_hand(&first, &r1) && as_by_hand(&second, &r2) && cut == found;
+    fails += !ok as usize;
+    println!(
+        "{} the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to {cut} of {held}): the first {}, the second {}",
+        if ok { "PASS" } else { "FAIL" },
+        if first.0 == r1 { "token for token".to_string() } else { format!("{r1:?} against {:?}", first.0) },
+        if second.0 == r2 { "token for token".to_string() } else { format!("{r2:?} against {:?}", second.0) }
+    );
+    if fails > 0 {
+        return err(format!("keepcheck {case} --kv-host: {fails} failed"));
+    }
+    println!("keepcheck {case} --kv-host: PASS");
     Ok(())
 }
 
