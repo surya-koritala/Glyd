@@ -7667,7 +7667,8 @@ mod tests {
             let w = [&["run", "m", "--context", "4096"][..], more].concat();
             sizing::size_dynamic(&args(&w), "m", &table_of(text), None, &mc(text), "GLM-5.3", devs, host, &|_| false)
         };
-        let (lp, pp) = (plan(&looped, &[gpu.clone()], &[], None).unwrap(), plan(&plain, &[gpu.clone()], &[], None).unwrap());
+        let one = std::slice::from_ref(&gpu);
+        let (lp, pp) = (plan(&looped, one, &[], None).unwrap(), plan(&plain, one, &[], None).unwrap());
         assert_eq!((lp.kind, lp.context, lp.users, lp.weights), (Kind::Dynamic, 4096, 1, pp.weights), "the weights once");
         let sp = lp.spread.as_ref().unwrap();
         assert!(sp.cuts.is_empty() && sp.devices == [0] && !sp.across && lp.experts.is_none(), "{sp:?}");
