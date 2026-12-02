@@ -1541,6 +1541,7 @@ mod tests {
     }
 
     /// A profile's JSON as the files and the model make it: what a machine adds (the GPU, the computer, the build, the clock) taken out.
+    #[cfg(feature = "dev")]
     fn figures(p: &Profile) -> Value {
         let v = p.json(&Workload { ctx: 4096, prompt: 1024, output: 256, chunk: 2048 }, None, None, 0);
         let Value::Object(o) = v else { panic!("a profile is an object") };
@@ -1630,8 +1631,8 @@ mod tests {
 
     /// Every model the one-GPU route loads has a profile, read from its description and its row of the support table, not from a list of families: every
     /// fixture config of such a row (a row with lossy levels on one GPU, and the plain dense kind's) is profiled, its layers by their kinds and its
-    /// matrices in packs, but where its row's reader refuses it, in that reader's words (`Lossy::reads`, as `fit` refuses it). A row the dynamic route alone
-    /// loads is refused in words.
+    /// matrices in packs, but where `fit` refuses it, in the same words (its row's reader, `Lossy::reads`; its description and its lowering). A row the
+    /// dynamic route alone loads is refused in words.
     #[test]
     fn every_family_of_the_one_gpu_route_has_a_profile() {
         use crate::runtime::config::ModelConfig;
@@ -1642,8 +1643,14 @@ mod tests {
             if row.lossy.is_none() && row.route.sizing != crate::support::Sizing::Dense {
                 continue;
             }
-            match (row.lossy.map(|l| (l.reads)(&m, None)), Model::of(&m, None, false)) {
-                (Some(Err(e)), r) => assert_eq!(r.err().map(|x| x.msg), Some(e.msg), "{name}"),
+            // (what fit refuses it for: its row's reader, its description, its lowering)
+            let refused = row.lossy.and_then(|l| (l.reads)(&m, None).err()).or_else(|| {
+                let d = crate::runtime::describe::describe_config(&m);
+                let max_pos = m.shared.max_position_embeddings.unwrap_or(4096);
+                d.and_then(|d| crate::dynamic::split::lowered_described(&d, m.layers().unwrap_or(0), max_pos)).err()
+            });
+            match (refused, Model::of(&m, None, false)) {
+                (Some(e), r) => assert_eq!(r.err().map(|x| x.msg), Some(e.msg), "{name}"),
                 (_, Ok(model)) => {
                     assert!(model.layers.iter().any(|l| l.kind.is_some()) && !model.packs.is_empty(), "{name}");
                     assert_eq!(model.family, row.name, "{name}");
@@ -1652,7 +1659,16 @@ mod tests {
                 (_, Err(e)) => panic!("{name}: {}", e.msg),
             }
         }
-        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["Gemma 4", "Nemotron-H", "Qwen3.5", "described layers", "plain dense"]);
+        // (and the plain dense kind, which no fixture config is: a Llama layout's)
+        let plain = serde_json::json!({"architectures": ["LlamaForCausalLM"], "model_type": "llama", "hidden_size": 256, "intermediate_size": 512,
+            "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 1024, "rms_norm_eps": 1e-5,
+            "rope_theta": 10000.0, "max_position_embeddings": 4096, "hidden_act": "silu", "tie_word_embeddings": false});
+        let model = Model::of(&ModelConfig::parse(&plain.to_string()).unwrap(), None, false).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(
+            (model.family, model.layers.len(), model.layers[0].kind, model.layers[0].kv_per_token),
+            ("plain dense", 2, Some(LayerKind::FullAttention), 512)
+        );
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["Gemma 4", "Nemotron-H", "Qwen3.5", "described layers"]);
         let h: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/Kimi-K3.json")).unwrap())
                 .unwrap();
