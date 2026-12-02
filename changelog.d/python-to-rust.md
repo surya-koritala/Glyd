@@ -10,3 +10,5 @@
 - Starlings' native candidate is checked by `cargo xtask starlings-candidate DIR` (the same refusal codes as scripts/verify-candidate.py), and the
   beta installer's test is a Rust test of starlings-cli (`cargo test -p starlings-cli --test packaging`). The GPU bench and the Homebrew check read
   their JSON with jq, and the release's engine build no longer installs Python.
+- scripts/verify_roundtrip.sh corrupts its compressed files with `cargo xtask corrupt IN OUT SEED` (the same mutations for the same seeds as
+  the Python it held), so CI's round trip of the CLI needs no Python.

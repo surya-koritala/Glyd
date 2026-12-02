@@ -15,6 +15,7 @@
 //!     cargo xtask kernel-regs PTXAS_OUTPUT KERNELS_DIR     # a kernel past 64 registers a thread names its block size (kernel_regs.rs)
 //!     cargo xtask fuzz-seed [TARGET...]                    # fuzz/corpus's seeds (fuzz_seed.rs)
 //!     cargo xtask starlings-candidate DIR                  # a private native Starlings candidate checked, not run (starlings_candidate.rs)
+//!     cargo xtask corrupt IN OUT SEED                      # one mutation of a file, the round trip's corruption checks (corrupt.rs)
 //!
 //! A task prints what it did, or says what is wrong on stderr and exits 1 (2: the command line was not understood).
 
@@ -24,6 +25,7 @@ mod changelog_insert;
 mod ci_doctor_check;
 mod ci_plan_check;
 mod ci_restore_mtimes;
+mod corrupt;
 mod fuzz_seed;
 mod gate_docs;
 mod gen_models;
@@ -80,7 +82,8 @@ const TASKS: &str = "tasks:
   route-tables SWEEP.json|LAYOUTS_DIR [...] --record DIR [--header H] | --render TABLES.json [--header H]
   kernel-regs PTXAS_OUTPUT KERNELS_DIR
   fuzz-seed [TARGET...]
-  starlings-candidate DIR";
+  starlings-candidate DIR
+  corrupt IN OUT SEED";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -101,6 +104,7 @@ fn main() {
         Some("kernel-regs") => kernel_regs::main(&args[1..], &mut out),
         Some("fuzz-seed") => fuzz_seed::main(&repo(), &args[1..], &mut out),
         Some("starlings-candidate") => starlings_candidate::main(&args[1..], &mut out),
+        Some("corrupt") => corrupt::main(&args[1..]),
         Some("-h" | "--help") | None => {
             println!("usage: cargo xtask TASK ...\n{TASKS}");
             return;
