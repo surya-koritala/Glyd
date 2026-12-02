@@ -7392,7 +7392,8 @@ fn alice_ai_reads_its_config_as_its_reader_does() {
 /// value heads of 128) then a gated full attention (16 query heads over 2 of 256), each with its own gated shared expert of 512; its routers and routed
 /// experts in 4 banks of 2,560 experts of 512, 8 a token by the softmax over the experts, layer l reading bank l mod 4. A bank is named once, in its
 /// first reader's feed-forward block (layers 0 to 3), and the others read that block's (`Moe::experts_from`); no layer scale. The vision tower and the
-/// draft layer are left by name. Every tensor of the checkpoint is read at its shape, or left.
+/// draft layer are left by name. Every tensor of the checkpoint is read at its shape, or left. The Qwen3.5 layout's lowering alone runs the banks: a later
+/// reader's operation names its bank's block (`MoeOp::bank`), and a stage that holds a reader and not its bank is refused.
 #[test]
 fn interns2_mobius_describes_its_release() {
     use super::kinds::{Body, Ffn, Mixer, RouterScore};
@@ -7430,15 +7431,32 @@ fn interns2_mobius_describes_its_release() {
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     // (each bank's three tensors once: 12 of the names, where 40 layers of their own would name 120)
     assert_eq!(d.names().iter().filter(|n| n.contains(".meta_mlp.")).count(), 12);
-    // (what the executor has no operation for is the bank, by its name)
-    assert_eq!(crate::dynamic::split::not_run(&d), Some(super::kinds::Moe::BANK_NOT_RUN));
+    // (the bank is the Qwen3.5 layout's lowering's alone: refused by its name for the others)
+    use crate::dynamic::{split, Op, Stage};
+    assert_eq!(split::not_run(&d), Some(super::kinds::Moe::BANK_NOT_RUN));
+    assert_eq!(split::not_run_except(&d, split::GATED_DELTA_RUNS), None);
+    // (which runs it: a later reader's experts are its bank's block's, by that block's number among the stage's blocks of experts, layer l mod 4's)
+    let low = crate::dynamic::lower::qwen35(&d, Vec::new(), 4096, &Stage::whole(40)).unwrap_or_else(|e| panic!("{}", e.msg));
+    let banks: Vec<(usize, Option<usize>)> =
+        low.layers.iter().flat_map(|ops| ops.iter().filter_map(|op| if let Op::Moe(m) = op { Some((m.block, m.bank)) } else { None })).collect();
+    assert_eq!(banks, (0..40).map(|l| (l, (l >= 4).then_some(l % 4))).collect::<Vec<_>>());
+    // (a stage numbers the bank among its own blocks; one that holds a reader and not its bank is refused by name)
+    let first = crate::dynamic::lower::qwen35(&d, Vec::new(), 4096, &Stage { layers: (0, 6), first: true, last: false }).unwrap();
+    let held: Vec<Option<usize>> = first.layers[..6].iter().flatten().filter_map(|op| if let Op::Moe(m) = op { Some(m.bank) } else { None }).collect();
+    assert_eq!(held, [None, None, None, None, Some(0), Some(1)]);
+    let late = crate::dynamic::lower::qwen35(&d, Vec::new(), 4096, &Stage { layers: (2, 40), first: false, last: true }).map(|_| ()).unwrap_err().msg;
+    assert!(late.contains(super::kinds::Moe::BANK_APART_NOT_RUN) && late.contains("layer 4"), "{late}");
+    // (and the operation says its bank only where it reads one: the other descriptions' operations read as they did)
+    assert!(format!("{:?}", first.layers[4]).contains("bank: 0"));
+    assert!(!format!("{:?}", first.layers[0]).contains("bank"));
 }
 
 /// Intern-S2-Mobius's banks on the CPU reference, by the Qwen3.8 experts fixture's model (four layers of 8 experts, transformers' logits recorded): its
 /// tensors under the banks' names, each bank's experts stacked. With a bank a layer (`num_blocks` 4) the model is the fixture's and its logits are
 /// transformers'. With two banks, layers 2 and 3 read the router and experts of layers 0 and 1 and keep their own shared experts: the logits are those
 /// of the Qwen3.5 layout's description of the same weights with those tensors under both layers' names, bit for bit, and not the fixture's. A layer
-/// scale of zeros changes nothing (each part's output times one plus it), another one does; and no lowering takes a bank or a layer scale.
+/// scale of zeros changes nothing (each part's output times one plus it), another one does; and the Qwen3.5 layout's lowering alone takes a bank, none a
+/// layer scale.
 #[test]
 fn interns2_mobius_banks_run_on_the_reference() {
     use super::kinds::{Body, Ffn, Moe, Norm};
@@ -7523,8 +7541,10 @@ fn interns2_mobius_banks_run_on_the_reference() {
     assert_eq!(scaled.names().len(), two.names().len() + 2 * layers);
     scales.set(0.25);
     assert!(super::reference::testing::rel(&run(&config(2, true)).1, &banked) > 1e-3, "a layer scale of a quarter");
-    // (the executor: a bank and a layer scale are refused by their names; a bank a layer with no scale is the layout's own blocks of experts)
+    // (the executor: a bank is the Qwen3.5 layout's lowering's alone and a layer scale is refused, each by its name; a bank a layer with no scale is the
+    // layout's own blocks of experts)
     assert_eq!(crate::dynamic::split::not_run(&two), Some(Moe::BANK_NOT_RUN));
+    assert_eq!(crate::dynamic::split::not_run_except(&two, crate::dynamic::split::GATED_DELTA_RUNS), None);
     assert_eq!(crate::dynamic::split::not_run(&describe(&config(layers, true)).unwrap()), Some(Norm::SCALE_OUT_NOT_RUN));
     assert_eq!(crate::dynamic::split::not_run(&own), None);
     // (what the builder does not take, in words)

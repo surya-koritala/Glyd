@@ -332,7 +332,7 @@
     "tensors": 585,
     "kinds": "9e34f22a9a0461a8",
     "weights": "16a896a11f2b97e8",
-    "plan": "630436a22d303778",
+    "plan": "8f8b5daa55e07888",
     "family": "Qwen35"
   },
   "headers/Kimi-K3.1-Pro.json": {

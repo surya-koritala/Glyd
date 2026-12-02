@@ -512,7 +512,7 @@ impl<A: KernelArgs> Launch<A> for Sig<'_, A> {
 /// The arguments' types of a typed kernel (`crate::kt::g4_rmsnorm`'s `(u64, u64, u64, i32, f32)`).
 pub type ArgsOf<T> = <T as Typed>::Args;
 
-/// A typed kernel held by its arguments' types alone (`Dev::by_args`): what an array of kernels that take the same arguments holds (`moe_select8`, `16`, `32`); an
+/// A typed kernel held by its arguments' types alone (`Dev::by_args`): what an array of kernels that take the same arguments holds (`moe_select8`, `16`, `32`, `80`); an
 /// array of kernels that take others does not compile.
 pub struct ByArgs<A>(Kernel, std::marker::PhantomData<fn(A)>);
 

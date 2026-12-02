@@ -258,6 +258,11 @@ extern "C" __global__ void __launch_bounds__(128) moe_select16(const float* logi
 extern "C" __global__ void __launch_bounds__(128) moe_select32(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
     moe_select_t<32>(logits, bias, escale, ids, wts, T, E, k, flags, scale);
 }
+// (E up to 2,560 experts, Intern-S2-Mobius's banks: 80 registers a lane for each of the scores and the ranks, the same work as moe_select32's on more of them; what
+// a lane holds past the registers a thread is given is in its local memory. 4 tokens a block of 128 threads.)
+extern "C" __global__ void __launch_bounds__(128) moe_select80(const float* logits, const float* bias, const float* escale, long long* ids, float* wts, int T, int E, int k, int flags, float scale) {
+    moe_select_t<80>(logits, bias, escale, ids, wts, T, E, k, flags, scale);
+}
 
 // ---- between the experts' two products, and after them ------------------------------------------------------------------------------------
 // One exp and one tanh that the GPU and the expert cache's host compute to the bit (src/cpu_fp4.rs `exp_one`, `tanh_one`: the same constants by their bits, the same
