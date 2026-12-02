@@ -23,8 +23,8 @@ use crate::offload::CPU_TOKENS;
 use crate::weights::PackBuf;
 use glyd_gpu::pack::{Tiered, FP4R_TAG, FP4_TAG, INT4_STEP_BYTES, INT4_TAG, INT5_STEP_BYTES, INT5_TAG, INT6_STEP_BYTES, INT6_TAG};
 
-/// Experts a router takes (moe_select8, 16 and 32: 256, 512 and 1,024), and choices a token has.
-pub const MAX_EXPERTS: usize = 1024;
+/// Experts a router takes (moe_select8, 16, 32 and 80: 256, 512, 1,024 and 2,560, Intern-S2-Mobius's banks), and choices a token has.
+pub const MAX_EXPERTS: usize = 2560;
 pub const MAX_TOPK: usize = 32;
 
 // moe_select's flags and moe_act's modes (kernels/moe.cu defines the same: a test holds them equal).
@@ -678,7 +678,7 @@ pub(crate) struct JoinDiff {
 /// The layer's kernels (kernels/moe.cu) with typed launches. Device addresses are `u64`.
 pub struct MoeKern {
     logits: crate::kt::moe_logits,
-    select: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_select8>>; 3],
+    select: [crate::dev::ByArgs<crate::dev::ArgsOf<crate::kt::moe_select8>>; 4],
     act: crate::kt::moe_act,
     // an MLP's xIELU, its four numbers a small tensor of the model's (Apertus's)
     xielu: crate::kt::moe_xielu,
@@ -705,12 +705,13 @@ pub struct MoeKern {
     xp_rows: crate::kt::xp_rows,
 }
 
-/// The select kernel for `experts` (8, 16 or 32 registers a lane: 256, 512 or 1,024 experts).
+/// The select kernel for `experts` (8, 16, 32 or 80 registers a lane: 256, 512, 1,024 or 2,560 experts).
 fn select_index(experts: usize) -> Result<usize> {
     match experts {
         1..=256 => Ok(0),
         257..=512 => Ok(1),
-        513..=MAX_EXPERTS => Ok(2),
+        513..=1024 => Ok(2),
+        1025..=MAX_EXPERTS => Ok(3),
         _ => err(format!("{experts} experts: the router takes 1 to {MAX_EXPERTS}")),
     }
 }
@@ -726,7 +727,12 @@ impl MoeKern {
     pub fn load(dev: &Dev) -> Result<MoeKern> {
         Ok(MoeKern {
             logits: dev.typed()?,
-            select: [dev.by_args::<crate::kt::moe_select8>()?, dev.by_args::<crate::kt::moe_select16>()?, dev.by_args::<crate::kt::moe_select32>()?],
+            select: [
+                dev.by_args::<crate::kt::moe_select8>()?,
+                dev.by_args::<crate::kt::moe_select16>()?,
+                dev.by_args::<crate::kt::moe_select32>()?,
+                dev.by_args::<crate::kt::moe_select80>()?,
+            ],
             act: dev.typed()?,
             xielu: dev.typed()?,
             add: dev.typed()?,
@@ -2977,7 +2983,8 @@ mod tests {
             assert!(e.contains(why), "{e} does not say {why:?}");
         };
         bad(MoeCfg { experts: 0, ..ok }, "0 experts");
-        bad(MoeCfg { experts: 2000, ..ok }, "2000 experts");
+        bad(MoeCfg { experts: 2561, ..ok }, "2561 experts");
+        MoeCfg { experts: 2560, ..ok }.check().unwrap(); // (Intern-S2-Mobius's banks: moe_select80)
         bad(MoeCfg { router: Router::softmax(0), ..ok }, "0 experts a token");
         bad(MoeCfg { router: Router::softmax(33), ..ok }, "33 experts a token");
         bad(MoeCfg { experts: 4, router: Router::softmax(5), ..ok }, "5 experts a token of 4");
@@ -2990,13 +2997,19 @@ mod tests {
         MoeCfg { inter: 96, ..ok }.check().unwrap(); // (gated: 192 rows)
     }
 
-    /// The select kernel by the number of experts (256, 512, 1,024 a lane's 8, 16, 32 registers a step).
+    /// The select kernel by the number of experts (256, 512, 1,024, 2,560 a lane's 8, 16, 32, 80 registers a step).
     #[test]
     fn the_select_kernel_by_experts() {
-        for (e, i) in [(1, 0), (128, 0), (256, 0), (257, 1), (288, 1), (512, 1), (513, 2), (1024, 2)] {
+        for (e, i) in [(1, 0), (128, 0), (256, 0), (257, 1), (288, 1), (512, 1), (513, 2), (1024, 2), (1025, 3), (2048, 3), (2560, 3)] {
             assert_eq!(select_index(e).unwrap(), i, "{e} experts");
         }
-        assert!(select_index(0).is_err() && select_index(1025).is_err());
+        assert!(select_index(0).is_err() && select_index(2561).is_err());
+        // (each kernel's lanes hold its experts: 32 lanes of N registers, N the kernel's name's number)
+        for (i, n) in [8, 16, 32, 80].into_iter().enumerate() {
+            let most = (1..=MAX_EXPERTS).rev().find(|&e| select_index(e).ok() == Some(i)).unwrap();
+            assert_eq!(most, 32 * n, "moe_select{n}");
+            assert!(SRC.contains(&format!("moe_select{n}(")) && SRC.contains(&format!("moe_select_t<{n}>(")), "moe_select{n} in kernels/moe.cu");
+        }
     }
 
     fn weights_of(n: usize, seed: u64) -> Vec<u16> {
@@ -3099,7 +3112,9 @@ mod tests {
     /// What the Rust side names in the kernels' source is there: each kernel, and the flags and modes it passes (a name a kernel lost, or a constant that moved, would show on the GPU alone).
     #[test]
     fn kernels_and_constants_are_in_the_source() {
-        for name in ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_act", "moe_xielu", "moe_add", "moe_add_f32", "moe_sum_host"] {
+        for name in
+            ["moe_logits", "moe_select8", "moe_select16", "moe_select32", "moe_select80", "moe_act", "moe_xielu", "moe_add", "moe_add_f32", "moe_sum_host"]
+        {
             assert!(
                 SRC.contains(&format!("extern \"C\" __global__ void {name}(")) || SRC.contains(&format!(") {name}(")),
                 "no kernel {name} in kernels/moe.cu"

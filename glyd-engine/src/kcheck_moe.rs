@@ -263,6 +263,18 @@ fn cases() -> Vec<Case> {
             dump_t: 40,
             rows: true,
         },
+        // Intern-S2-Mobius's bank: 8 of 2,560 experts by the softmax over bf16 logits, past the 1,024 a lane's 32 registers hold (kernels/moe.cu
+        // moe_select80), SwiGLU fused, a shared expert with a sigmoid gate; widths cut down so that the host packs 2,560 experts in a minute
+        Case {
+            name: "swiglu-8of2560",
+            cfg: MoeCfg { experts: 2560, router_hidden: 256, hidden: 256, inter: 64, router: Router::softmax(8), act: swiglu },
+            bias: false,
+            escale: false,
+            shared: Some((64, true)),
+            tokens: &[1, 3, 33, 300],
+            dump_t: 33,
+            rows: false,
+        },
     ]
 }
 
