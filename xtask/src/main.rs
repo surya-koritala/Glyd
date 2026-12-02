@@ -14,6 +14,7 @@
 //!     cargo xtask route-tables SWEEP... --record DIR | --render TABLES.json   # the library's route tables from a sweep (route_tables.rs)
 //!     cargo xtask kernel-regs PTXAS_OUTPUT KERNELS_DIR     # a kernel past 64 registers a thread names its block size (kernel_regs.rs)
 //!     cargo xtask fuzz-seed [TARGET...]                    # fuzz/corpus's seeds (fuzz_seed.rs)
+//!     cargo xtask starlings-candidate DIR                  # a private native Starlings candidate checked, not run (starlings_candidate.rs)
 //!
 //! A task prints what it did, or says what is wrong on stderr and exits 1 (2: the command line was not understood).
 
@@ -27,6 +28,7 @@ mod fuzz_seed;
 mod gate_docs;
 mod gen_models;
 mod gen_reference;
+mod gzip;
 mod json;
 mod kernel_regs;
 mod py;
@@ -35,6 +37,7 @@ mod record;
 mod route_tables;
 mod sha256;
 mod site_release;
+mod starlings_candidate;
 mod wheel;
 
 use std::path::{Path, PathBuf};
@@ -76,7 +79,8 @@ const TASKS: &str = "tasks:
   gen-reference [OUT_DIR]
   route-tables SWEEP.json|LAYOUTS_DIR [...] --record DIR [--header H] | --render TABLES.json [--header H]
   kernel-regs PTXAS_OUTPUT KERNELS_DIR
-  fuzz-seed [TARGET...]";
+  fuzz-seed [TARGET...]
+  starlings-candidate DIR";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -96,6 +100,7 @@ fn main() {
         Some("route-tables") => route_tables::main(&repo(), &args[1..], &mut out),
         Some("kernel-regs") => kernel_regs::main(&args[1..], &mut out),
         Some("fuzz-seed") => fuzz_seed::main(&repo(), &args[1..], &mut out),
+        Some("starlings-candidate") => starlings_candidate::main(&args[1..], &mut out),
         Some("-h" | "--help") | None => {
             println!("usage: cargo xtask TASK ...\n{TASKS}");
             return;

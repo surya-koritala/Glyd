@@ -7,3 +7,6 @@
 - The `gpu` job's server checks are the engine's own development commands: `glyd-engine concurrentcheck URL` (several users at once against a served
   model), `glyd-engine opscheck MODEL` (health, readiness, metrics, traces and a graceful drain of a `serve` it starts) and `glyd-engine listeners PID`
   (the TCP listeners a process holds, on loopback or not); they were scripts/ci_concurrent_check.py, tests/ops_check.py and scripts/listener_scan.py.
+- Starlings' native candidate is checked by `cargo xtask starlings-candidate DIR` (the same refusal codes as scripts/verify-candidate.py), and the
+  beta installer's test is a Rust test of starlings-cli (`cargo test -p starlings-cli --test packaging`). The GPU bench and the Homebrew check read
+  their JSON with jq, and the release's engine build no longer installs Python.

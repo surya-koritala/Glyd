@@ -13,7 +13,7 @@ linker and locked dependencies already available:
 ```sh
 mkdir -p target/candidates
 bash scripts/build-candidate.sh "$PWD/target/candidates/first-check"
-python3 -I scripts/verify-candidate.py "$PWD/target/candidates/first-check"
+cargo xtask starlings-candidate "$PWD/target/candidates/first-check"
 ```
 
 The parent directory must exist; the output directory must be new. The builder
@@ -80,11 +80,12 @@ provenance still need actual artifact review before approved distribution.
 
 `bash scripts/build-candidate.sh --self-test` checks a bounded synthetic archive,
 hashes, tamper detection, executable permissions, excluded identity data and
-existing/symlink/path refusal. `python3 -I scripts/verify-candidate.py --self-test`
-also exercises receipt/identity, hash, mode, link, duplicate-member and JSON
-refusals with synthetic bytes. It has no production fixture-acceptance option.
-Neither self-test compiles or executes a candidate. The existing Unix CLI
-integration check runs both in default CI; Python is not a product dependency.
+existing/symlink/path refusal. The verifier's own tests (`cargo test -p xtask`,
+`xtask/src/starlings_candidate.rs`) also exercise receipt/identity, hash, mode, link,
+duplicate-member and JSON refusals with synthetic bytes. It has no production
+fixture-acceptance option. Neither self-test compiles or executes a candidate. The
+existing Unix CLI integration check runs the builder's in default CI, and CI's
+Versions agree job runs the verifier's.
 These controls are not installation, real release-build, WSL2 or model evidence.
 
 ## Opt-in native Linux build qualification
