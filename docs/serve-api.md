@@ -1057,10 +1057,24 @@ the tokens it would have had if they had never left (`a_conversation_whose_pages
 - `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...}`,
   or `{"state":"off","why":"..."}`; `/metrics` has `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` (gauges),
   `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total` and `glyd_kv_host_evictions_total` (counters) where it is on.
-- Not yet on a GPU: the description executor (every family served today) does not copy its blocks to the host yet, so the tier is off for it and `/stats`
-  says why (the start says it too where `--kv-host-memory` was set); its blocks leave the GPU as before. The store, its bounds, its eviction and the copy back
-  are the scheduler's and run on its own tests' model; the executor's copy of its pages (with a recurrent model's states at their marks), preemption by swap
-  (#328) keeping its pages in the same store, and the time to the first token of a resumed conversation on a GPU are still to come (#569).
+- On the description executor (every family served today) a block leaves the GPU when its pools take a named block that no sequence holds for another
+  request's tokens, or drop it for room in the 12-bit pools: it is copied to the host first, before the step that writes over it. What goes is every layer
+  group's copy of the block that holds its name then: a ring in bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its
+  keys), a ring in lossless 12-bit pages as the page is (its escape chunks and its raw slab with it), and, for a model with recurrent states (Gated DeltaNet,
+  Mamba-2, Kimi delta attention, short convolutions, DeepSeek-V4's compressors), the states after the block's last token where the block ends a boundary whose
+  states the engine keeps; a block that ends none goes without them, and a start is found on the host only to a block that has them, as on the GPU. A block's
+  bytes on the host are read whole against the model before they are used (their layout, every length, the block's name and the engine's fingerprint: its
+  description, its rings and its 12-bit tables); one that is not this model's is refused in words. A prompt whose start the host holds past what the GPU holds
+  has those blocks copied back into blocks of its own, named as they were, and goes on from there (`a_conversations_blocks_that_left_the_pools_come_back_from_the_host`,
+  `a_slot_steps_named_blocks_that_left_come_back_from_the_host`; on a GPU, `glyd-engine keepcheck CASE --kv-host` holds the replies to a run that never
+  lost a block, token for token).
+- The tier is off, and `/stats` says why (the start says it too where `--kv-host-memory` was set), for a model whose keys and values are not in the
+  executor's pages (in stages over GPUs, every layer across them, or one sequence at a time), and where the engine finds no block by name (finished sequences
+  not kept, `GLYD_ENGINE_KEEP=0` or `GLYD_ENGINE_BATCH_PREFILL=0`; a drafted model; a recurrent model with no pool of states at boundaries). Its blocks then leave the GPU as before.
+- `glyd fit MODEL --kv-host-memory GIB` counts the tier in the computer's memory: what `serve` gives it after the plan's weights there, and the memory the
+  plan holds in all (`fit --json`'s `kv_host`: `asked_bytes`, `bytes`, `host_bytes`, `ram_free_bytes`).
+- Still to come (#569): preemption by swap (#328) keeping its pages in the same store, and the time to the first token of a resumed conversation on a GPU.
+  A block copied back and let go again is copied out again even where the store still holds it.
 
 ## The scheduler
 
