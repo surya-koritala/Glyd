@@ -646,7 +646,8 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 /// lowering takes, and nothing else of its own in the engine. A new family of that kind adds its builder and its model type to this list (a wrapper's
 /// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, Muse Glimmer's `muse_glimmer`, Cosmos3-Edge's `cosmos3_edge`,
 /// whose checkpoint is the release's unified one, North's `cohere_compass`, Apertus 1.5's `apertus1p5`, and Granite Speech's, Granite Docling's and
-/// Granite Vision's, `granite_speech`, `granite_docling` and `granite4_vision`, each text model the dense Granite layout's).
+/// Granite Vision's, `granite_speech`, `granite_docling` and `granite4_vision`, each text model the dense Granite layout's, and Unlimited OCR's
+/// `unlimited_ocr`).
 pub const LAYERS: &[&str] = &[
     "domynedge",
     "granite",
@@ -675,6 +676,7 @@ pub const LAYERS: &[&str] = &[
     "alpamayo2_edge",
     "alpamayo2_super",
     "ergo",
+    "unlimited_ocr",
 ];
 
 /// The description of the model whose `config.json` is `cfg`.
@@ -787,8 +789,10 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "granite_docling" => return granite_docling(c),
         // (Granite Vision by its wrapper's type, its text model the dense Granite layout's)
         "granite4_vision" => return granite4_vision(c),
-        // (Unlimited OCR, both releases' types: refused by the parts no layer kind holds, its attention's masks)
-        "unlimited_ocr" | "unlimited-ocr" => return err(format!("{}: {UNLIMITED_OCR_NOT_DESCRIBED}", c.model_type)),
+        // (Unlimited OCR by its wrapper's type, its text model alone)
+        "unlimited_ocr" => return unlimited_ocr(c),
+        // (Unlimited-OCR-2's type: refused by the part no layer kind holds, its sparse attention)
+        "unlimited-ocr" => return err(format!("{}: {UNLIMITED_OCR_NOT_DESCRIBED}", c.model_type)),
         // (Step5 by its wrapper's type or its text model's: refused by the part no layer kind holds, its full layers' sparse attention)
         "step5_vl" | "step5" => return err(format!("{}: {STEP5_NOT_DESCRIBED}", c.model_type)),
         _ => {}
@@ -933,6 +937,7 @@ fn llama_in(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = cv.layer(prefix, l);
         let (ar, fr) = (
@@ -1196,6 +1201,7 @@ fn dory(tc: &Map<String, Value>, mt: &str, tied_top: Option<bool>) -> Result<Des
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let (ar, fr) =
             (names::roles(part::DORY_ATTN, &names::DORY.layer("", 2 * l), 0, all), names::roles(part::DORY_MLP, &names::DORY.layer("", 2 * l + 1), 0, all));
@@ -1500,16 +1506,261 @@ pub const ERGO_MXFP4_NOT_DESCRIBED: &str = "the MXFP4 release's routed experts, 
      power-of-two scale a run of 32 of a row (`up_proj` and `down_proj` beside `up_proj_scale` and `down_proj_scale`), a stored form the description \
      does not name yet: it reads the MXFP8 release's (FP8 E4M3, a byte's scale a run of 32), and no loader reads experts stacked quantized";
 
-/// The refusal of Unlimited OCR (Baidu's document models: Unlimited-OCR, `unlimited_ocr`; Unlimited-OCR-2, `unlimited-ocr`; UnlimitedOCRForCausalLM). Its
-/// text model's layers are DeepSeek-V2's with plain multi-head attention (`use_mla` false, `qk_nope_head_dim` and `qk_rope_head_dim` 0: `num_attention_heads`
-/// heads of hidden / heads, the rotary over the whole head) and a dense first layer then experts (`n_routed_experts` by the softmax of their logits,
-/// `num_experts_per_tok` a token unrenormalized, `n_shared_experts` beside them), which the kinds hold; its attention's masks are parts no layer kind holds
-/// yet, named here. Its vision encoders (SAM and CLIP) and projector are the towers a model of the kinds would leave.
-pub const UNLIMITED_OCR_NOT_DESCRIBED: &str = "Unlimited OCR's attention, whose parts no layer kind holds yet: its reference sliding window (a token \
-     the model writes attends to the whole prompt and to the last `sliding_window_size` positions, the keys between masked: a window that keeps the \
-     prompt); and Unlimited-OCR-2's DASH sparse attention (`sparse_attention_config`: a block router of its own query and key products a layer, normed by \
-     one plus a weight, with a head class, choosing blocks of `sparse_block_size` keys by entmax beside the first and the local blocks, and an indexer \
-     beside it; its rotary laid out by the prompt's pages, which needs an image a page)";
+/// The refusal of Unlimited-OCR-2 (Baidu's second document model: `unlimited-ocr`, UnlimitedOCRForCausalLM; and a config of the first release's type,
+/// `unlimited_ocr`, that names its sparse attention). Its text model's layers are the first release's, which `unlimited_ocr` describes (DeepSeek-V2's
+/// with plain multi-head attention, a dense first layer then experts, the window that keeps the prompt: `kinds::Attn::prompt_kept`); its sparse attention
+/// is the part no layer kind holds yet, named here. Its vision encoders (SAM and CLIP) and projector are the towers a model of the kinds leaves.
+pub const UNLIMITED_OCR_NOT_DESCRIBED: &str = "Unlimited-OCR-2's DASH sparse attention, which no layer kind holds yet (`sparse_attention_config`: a block \
+     router of its own query and key products a layer, normed by one plus a weight, with a head class, choosing blocks of `sparse_block_size` keys by \
+     entmax beside the first and the local blocks, and an indexer beside it; its rotary laid out by the prompt's pages, which needs an image a page)";
+
+/// Unlimited OCR's text model (`unlimited_ocr`, UnlimitedOCRForCausalLM: baidu/Unlimited-OCR), as vLLM's and SGLang's readers compute it (their
+/// DeepSeek-V2 decoder with plain multi-head attention under the release's wrapper; the release's config class is DeepSeek-V2's, whose defaults these
+/// are). The text model's keys are read from `language_config`, as those readers read them, and where the release repeats one at the top the two must
+/// say the same; a config with no `language_config` holds them at the top.
+///  - every layer an attention, then a feed-forward, each on an RMS norm times its weight (`rms_norm_eps`, 1e-6) and added;
+///  - the attention: plain multi-head (`use_mla` false, `qk_nope_head_dim` and `qk_rope_head_dim` 0: the readers take it by the two widths),
+///    `num_attention_heads` query heads over `num_key_value_heads`, heads of hidden_size / num_attention_heads, no biases, the rotary over the whole
+///    head in pairs (i, i + head / 2) at `rope_theta` (10,000) with the config's `rope_scaling` where it has one, the scores times 1 / sqrt(head).
+///    `q_lora_rank`, `kv_lora_rank` and `v_head_dim` are the latent attention's, which a plain one does not read;
+///  - its mask the reference sliding window (`Attn::prompt_kept`): a token of the prompt attends to every token before it, a token the model writes to
+///    the whole prompt and to the last `sliding_window_size` positions, its own among them. The window is what the config says (`sliding_window_size` in
+///    `language_config` or at the top, `sliding_window` at the top, vLLM's `rswa_window`): at least one, and all the same;
+///  - the first `first_k_dense_replace` layers' feed-forward (0 where unsaid) the gated SiLU MLP of `intermediate_size`; from there every
+///    `moe_layer_freq`-th layer's `n_routed_experts` experts of `moe_intermediate_size` (none: every layer the MLP), `num_experts_per_tok` a token by the
+///    softmax of the router's logits over every expert (`scoring_func` "softmax", `topk_method` "greedy": no choice bias, `n_group` and `topk_group` 1),
+///    the chosen scores as they are or divided by their sum (`norm_topk_prob`, false), beside `n_shared_experts` shared experts held as one MLP of
+///    `moe_intermediate_size` x `n_shared_experts`, added in full. `routed_scaling_factor` must be 1 (vLLM scales the experts' sum by it and SGLang's
+///    reader does not: at 1 the two agree);
+///  - the embedding as it is, the final norm, the head a matrix of its own (`lm_head` true, `rm_head` false; `tie_word_embeddings` false).
+/// Left unread, by name: the SAM and CLIP vision encoders, the projector into the text model's width and the two vectors a page's rows and views end with
+/// (`vision_config`, `projector_config`, `tile_tag`, `global_view_pos`, `candidate_resolutions`): it reads no images. Unlimited-OCR-2's sparse attention
+/// (`sparse_attention_config`) is refused by name.
+fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
+    let mt = c.model_type.as_str();
+    if c.nested {
+        return err(format!("{mt}: a text model in text_config, where the release keeps its text model's keys in language_config and at the top"));
+    }
+    if c.top.get("sparse_attention_config").is_some_and(|v| !v.is_null()) {
+        return err(format!("{mt}: {UNLIMITED_OCR_NOT_DESCRIBED}"));
+    }
+    // (the text model's keys: `language_config`'s, then the top's that it does not say; one both say must be the same, but the keys that say nothing of
+    // the model's shape, which name the two classes)
+    let mut tc = c.top.clone();
+    match tc.remove("language_config") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(lc)) => {
+            for (key, v) in lc {
+                match c.top.get(&key).filter(|t| !t.is_null()) {
+                    Some(t) if *t != v && !inert(&key) => {
+                        return err(format!("{mt}: {key} is {t} at the top and {v} in language_config, where the release says the same in both"));
+                    }
+                    Some(_) => {}
+                    None => {
+                        tc.insert(key, v);
+                    }
+                }
+            }
+        }
+        Some(v) => return err(format!("{mt}: language_config = {v} is not a config")),
+    }
+    let k = Keys::new(&tc, mt);
+    for key in ["vision_config", "projector_config", "tile_tag", "global_view_pos", "candidate_resolutions"] {
+        k.raw(key);
+    }
+    // (the latent attention's keys, which plain attention does not read; the training's)
+    for key in ["q_lora_rank", "kv_lora_rank", "v_head_dim", "aux_loss_alpha", "seq_aux", "ep_size"] {
+        k.raw(key);
+    }
+    let d = k.opt_usize("hidden_size")?.unwrap_or(4096);
+    let layers = k.opt_usize("num_hidden_layers")?.unwrap_or(30);
+    let vocab = k.opt_usize("vocab_size")?.unwrap_or(102_400);
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-6) as f32;
+    k.expect("tie_word_embeddings", &Value::Bool(false))?;
+    k.expect("lm_head", &Value::Bool(true))?;
+    k.expect("rm_head", &Value::Bool(false))?;
+    k.expect("attention_bias", &Value::Bool(false))?;
+    // (plain attention: the readers take it where both widths are 0, the class's own defaults being the latent attention's)
+    let (nope, rope_dim) = (k.opt_usize("qk_nope_head_dim")?.unwrap_or(128), k.opt_usize("qk_rope_head_dim")?.unwrap_or(64));
+    if k.bool("use_mla", true)? || nope != 0 || rope_dim != 0 {
+        return err(format!(
+            "{mt}: latent attention (use_mla true where unsaid, qk_nope_head_dim {nope}, qk_rope_head_dim {rope_dim}) is not supported: the family's attention \
+             is plain multi-head, use_mla false and both widths 0"
+        ));
+    }
+    let heads = k.opt_usize("num_attention_heads")?.unwrap_or(32);
+    let kv = k.opt_usize("num_key_value_heads")?.unwrap_or(32);
+    if heads == 0 || kv == 0 || heads % kv != 0 || d % heads != 0 {
+        return err(format!("{mt}: {heads} heads over {kv} key heads of a hidden size of {d} are not whole heads"));
+    }
+    let hd = d / heads;
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    let rp = legacy_rope(&k, hd, max_pos)?;
+    // (the window: every key that says it, the same)
+    const WINDOW: [&str; 3] = ["sliding_window_size", "sliding_window", "rswa_window"];
+    let said: Vec<(&str, usize)> =
+        WINDOW.iter().map(|&key| Ok(k.opt_usize(key)?.map(|w| (key, w)))).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+    let window = match said.first() {
+        None => return err(format!("{mt}: no sliding_window_size: the family's attention is over a window that keeps the prompt")),
+        Some(&(_, w)) if w == 0 || said.iter().any(|&(_, x)| x != w) => {
+            return err(format!("{mt}: a window of {said:?}: one count of positions, at least 1, where more than one key says it"));
+        }
+        Some(&(_, w)) => w,
+    };
+    // the feed-forward
+    let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
+    if act != Act::Silu {
+        return err(format!("{mt}: hidden_act {act:?} is not supported (only silu, the readers' one)"));
+    }
+    let mlp = gated(act);
+    let inter = k.opt_usize("intermediate_size")?.unwrap_or(11_008);
+    let moe_inter = k.opt_usize("moe_intermediate_size")?.unwrap_or(1407);
+    let (first_dense, freq) = (k.opt_usize("first_k_dense_replace")?.unwrap_or(0), k.opt_usize("moe_layer_freq")?.unwrap_or(1));
+    if freq == 0 {
+        return err(format!("{mt}: moe_layer_freq = 0 is not an interval of layers"));
+    }
+    let ne = k.opt_usize("n_routed_experts")?;
+    let top_k = k.opt_usize("num_experts_per_tok")?;
+    let n_shared = k.opt_usize("n_shared_experts")?.unwrap_or(0);
+    k.expect("scoring_func", &Value::from("softmax"))?;
+    match k.str("topk_method")? {
+        // (the class's own default is spelled "gready")
+        None | Some("greedy" | "gready") => {}
+        Some(m) => return err(format!("{mt}: topk_method {m:?} is not supported (only greedy: the softmax's best, with no choice bias)")),
+    }
+    for key in ["n_group", "topk_group"] {
+        k.expect(key, &Value::from(1))?;
+    }
+    if k.opt_f64("routed_scaling_factor")?.is_some_and(|f| f != 1.0) {
+        return err(format!("{mt}: routed_scaling_factor is not supported other than 1: vLLM's reader scales the experts' sum by it and SGLang's does not"));
+    }
+    let renorm = k.bool("norm_topk_prob", false)?;
+    let moe = match (ne, top_k) {
+        (None, _) => None,
+        (Some(ne), Some(top_k)) if ne > 0 && top_k > 0 && top_k <= ne => Some(Moe {
+            router: Router {
+                score: RouterScore::Softmax,
+                logit_scale: 1.0,
+                bias: false,
+                groups: None,
+                top_k,
+                renorm,
+                scale: 1.0,
+                hash: false,
+                routers: 1,
+                expert_scale: false,
+                bias_on_logits: false,
+                groups_zero: false,
+                learned_scale: false,
+            },
+            experts: ne,
+            expert: mlp,
+            shared: (n_shared > 0).then_some(mlp),
+            shared_gate: false,
+            shared_average: false,
+            experts_from: None,
+            latent: None,
+            zero_experts: 0,
+            input_of: None,
+            sink: 0,
+            out_norm: None,
+            conv: None,
+        }),
+        (Some(ne), top_k) => return err(format!("{mt}: num_experts_per_tok = {top_k:?} of {ne} experts")),
+    };
+    let shared_inter = moe_inter * n_shared;
+    let n = Norm::rms(eps);
+    let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
+    let cv = &names::UNLIMITED_OCR;
+    let prefix = "model.";
+    for l in 0..layers {
+        let a = Attn {
+            heads,
+            kv_heads: kv,
+            head_dim: hd,
+            v_head_dim: hd,
+            window: Some(window),
+            sinks: false,
+            rope: Some(rp.clone()),
+            q_norm: None,
+            k_norm: None,
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+            q_pos_scale: None,
+            v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
+            prompt_kept: true,
+        };
+        let p = cv.layer(prefix, l);
+        let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
+        let (q, kvw) = (heads * hd, kv * hd);
+        shape_roles(&mut shapes, &ar, &[("norm_in", vec![d]), ("q", vec![q, d]), ("k", vec![kvw, d]), ("v", vec![kvw, d]), ("o", vec![d, q])]);
+        blocks.push(Block { norm_in: n, body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: Residual::Add });
+        roles.push(ar);
+        let (fr, body) = match &moe {
+            Some(m) if l >= first_dense && l % freq == 0 => {
+                let mut fr = names::roles(part::NORM_POST, &p, 0, all);
+                fr.extend(names::roles(part::MOE, &p, m.experts, |r| r != "choice_bias" && (n_shared > 0 || !r.starts_with("shared_"))));
+                shape_roles(
+                    &mut shapes,
+                    &fr,
+                    &[
+                        ("norm_in", vec![d]),
+                        ("router", vec![m.experts, d]),
+                        ("experts_gate_up", vec![moe_inter, d]),
+                        ("experts_down", vec![d, moe_inter]),
+                        ("shared_gate", vec![shared_inter, d]),
+                        ("shared_up", vec![shared_inter, d]),
+                        ("shared_down", vec![d, shared_inter]),
+                    ],
+                );
+                (fr, Ffn::Moe(m.clone()))
+            }
+            _ => {
+                let fr = names::roles(part::MLP, &p, 0, all);
+                shape_roles(&mut shapes, &fr, &[("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
+                (fr, Ffn::Mlp(mlp))
+            }
+        };
+        blocks.push(Block { norm_in: n, body: Body::Ffn(body), norm_out: None, residual: Residual::Add });
+        roles.push(fr);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: n,
+        head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
+        mtp: Vec::new(),
+        vision: None,
+        rope: Some(rp),
+    };
+    let mut out = finish(&k, desc, cv, prefix, roles, 0)?;
+    for name in [Some(&out.embed), out.head.as_ref()].into_iter().flatten() {
+        shapes.insert(name.clone(), vec![vocab, d]);
+    }
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    out.shapes = shapes;
+    Ok(out)
+}
 
 /// The refusal of Step5 (StepFun's Step-5-Preview: the wrapper `step5_vl` over a `step5` text model, the Step 3.5 line's next release). Its sliding layers
 /// (their own heads, a window, the rotary a layer type's own) and its experts (sigmoid-routed with a choice bias, beside a shared expert, their SwiGLU
@@ -1729,6 +1980,7 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let ar = names::roles(part::INKLING_ATTN, &p, 0, all);
         let (q, kvw) = (nq * hdl, nk * hdl);
@@ -2051,6 +2303,7 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
             kv_dyn: !sl,
             token_sinks: true,
             kv_in: !sl,
+            prompt_kept: false,
         };
         let mut ar = names::roles(if sl { part::INKLING2_ATTN } else { part::INKLING2_FULL }, &p, 0, all);
         // (the attention's mix's query or queries: the first layer reads the embedding as it is, and has none)
@@ -2251,6 +2504,7 @@ fn domyn_edge(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::HF.layer(prefix, l);
         let (ar, fr) = (names::roles(part::DOMYN_ATTN, &p, 0, all), names::roles(part::DOMYN_MLP, &p, 0, all));
@@ -2431,6 +2685,7 @@ fn granite_swash(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Opti
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -2714,6 +2969,7 @@ fn granite_dense(
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = cv.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -2967,6 +3223,7 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::ERGO.layer(prefix, l);
         // (q, k and v: the rows of the one stored matrix, the query heads' first)
@@ -3157,6 +3414,7 @@ fn ricursive(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::RICURSIVE_ATTN, &p, 0, |r| (r != "g" || gated_out) && (r != "v_res" || v_res));
@@ -3361,6 +3619,7 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -3530,6 +3789,7 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -3760,6 +4020,7 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -3922,6 +4183,7 @@ fn apertus1p5(c: &ModelConfig) -> Result<Described> {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = cv.layer(prefix, l);
         let (ar, fr) = (names::roles(part::APERTUS_ATTN, &p, 0, all), names::roles(part::APERTUS_MLP, &p, 0, all));
@@ -4089,6 +4351,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::KOLIBRI_ATTN, &p, 0, all);
@@ -4338,6 +4601,7 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
                     kv_dyn: false,
                     token_sinks: false,
                     kv_in: false,
+                    prompt_kept: false,
                 };
                 first_rope = first_rope.or(a.rope.clone());
                 let r = names::roles(part::LFM_ATTN, &p, 0, |r| (gate || r != "g") && (sandwich || r != "norm_out"));
@@ -4677,6 +4941,7 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let (q, kw, vw) = (s.heads * s.hd, s.kv * s.hd, s.kv * s.vd);
         let mut ar = Vec::new();
@@ -4927,6 +5192,7 @@ fn cosmos3_edge_text(
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = cv.layer(prefix, l);
         let (ar, fr) = (names::roles(parts.0, &p, 0, |r| matches!(r, "norm_in" | "q" | "k" | "v" | "o")), names::roles(parts.1, &p, 0, all));
@@ -5145,6 +5411,7 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -5455,6 +5722,7 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let ar = names::roles(part::MINIMAX_ATTN, &p, 0, |r| indexed[l] || !r.starts_with("index_"));
         shape_roles(
@@ -5709,6 +5977,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                     kv_dyn: false,
                     token_sinks: false,
                     kv_in: false,
+                    prompt_kept: false,
                 };
                 let sh = vec![
                     ("q", vec![heads * hd * if gate { 2 } else { 1 }, d]),
@@ -5943,6 +6212,7 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         kv_dyn: false,
         token_sinks: false,
         kv_in: false,
+        prompt_kept: false,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
     let qd = kh * kd;
@@ -6258,6 +6528,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let mut r = names::roles(part::ATTN, p, 0, |r| r != "norm_in" && !r.ends_with("_bias"));
         r.extend(names::roles(part::QX_INDEXER, p, 0, all));
@@ -6644,6 +6915,7 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::GEMMA.layer(prefix, l);
         let own_kv = kv_from.is_none();
@@ -7727,6 +7999,7 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::BEAM_ATTN, &p, 0, all);
@@ -9398,6 +9671,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::MUSE.layer(prefix, l);
         blocks.push(Block {
@@ -9534,6 +9808,7 @@ fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let p = names::MUSE_GLIMMER.layer(prefix, l);
         let (ar, fr) = (names::roles(part::GLIMMER_ATTN, &p, 0, all), names::roles(part::GEMMA_MLP, &p, 0, |r| r != "res_scale"));
@@ -11627,6 +11902,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         }
     };
     let moe_keys =

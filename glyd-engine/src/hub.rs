@@ -900,7 +900,9 @@ pub fn index_shards(index: &str) -> Res<Vec<(String, Vec<String>)>> {
 /// index (`index`, the text `Hub::folder_index` gave) names, those of them `keep` takes (by the tensors the index names in each). A shard the index names
 /// that the Hub does not list is refused.
 pub fn shards<'a>(remote: &'a Remote, index: Option<&str>, keep: &dyn Fn(&[String]) -> bool) -> Res<Vec<&'a Entry>> {
-    let mut out: Vec<&Entry> = remote.files.iter().filter(|e| e.path.ends_with(".safetensors") && !e.path.contains('/')).collect();
+    let copy = second_copy(remote);
+    let mut out: Vec<&Entry> =
+        remote.files.iter().filter(|e| e.path.ends_with(".safetensors") && !e.path.contains('/') && Some(e.path.as_str()) != copy).collect();
     for (s, tensors) in index.map(index_shards).transpose()?.unwrap_or_default() {
         if !s.contains('/') || !keep(&tensors) {
             continue;
@@ -909,6 +911,21 @@ pub fn shards<'a>(remote: &'a Remote, index: Option<&str>, keep: &dyn Fn(&[Strin
         out.push(e.ok_or_else(|| other(format!("{}: its index names the shard {s}, which the Hub does not list", remote.repo)))?);
     }
     Ok(out)
+}
+
+/// A second copy of a checkpoint at a repo's top, which is not read: `model.safetensors` beside the numbered shards their index names
+/// (`model-00001-of-00001.safetensors` and its like, with `model.safetensors.index.json`). baidu/Unlimited-OCR holds its one file under both names;
+/// read twice, every tensor is there twice. None where the repo has not all three.
+pub fn second_copy(remote: &Remote) -> Option<&'static str> {
+    const WHOLE: &str = "model.safetensors";
+    let top = |name: &str| remote.files.iter().any(|e| e.path == name);
+    let numbered = |p: &str| {
+        p.strip_prefix("model-")
+            .and_then(|r| r.strip_suffix(".safetensors"))
+            .and_then(|r| r.split_once("-of-"))
+            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()))
+    };
+    (top(WHOLE) && top(glyd_gpu::safetensors::INDEX_NAMES[0]) && remote.files.iter().any(|e| numbered(&e.path))).then_some(WHOLE)
 }
 
 /// The files of a repo this engine reads: the checkpoint's safetensors at the top (the other copies in folders, and Mistral's consolidated one where both are there), and the small files
@@ -922,12 +939,14 @@ pub fn wanted(remote: &Remote) -> Vec<Entry> {
 pub fn wanted_reading(remote: &Remote, folders: &[&Entry]) -> Vec<Entry> {
     let st: Vec<&Entry> = remote.files.iter().filter(|e| e.path.ends_with(".safetensors") && !e.path.contains('/')).collect();
     let all_consolidated = st.iter().all(|e| e.path.starts_with("consolidated"));
+    let copy = second_copy(remote);
     remote
         .files
         .iter()
         .filter(|e| {
             let top = !e.path.contains('/');
             let weight = e.path.ends_with(".safetensors")
+                && Some(e.path.as_str()) != copy
                 && ((top && (all_consolidated || !e.path.starts_with("consolidated"))) || folders.iter().any(|f| f.path == e.path));
             let small = top
                 && !e.path.ends_with(".safetensors")
@@ -1289,6 +1308,39 @@ pub(crate) mod tests {
         assert_eq!(join("https://h.co/a/b/c", "d"), "https://h.co/a/b/d");
         if cfg!(any(target_os = "linux", windows)) {
             assert!(disk_free(&std::env::temp_dir()).unwrap() > 1 << 20);
+        }
+    }
+
+    /// A checkpoint a repo holds twice at its top, one file under two names (baidu/Unlimited-OCR's `model.safetensors` beside
+    /// `model-00001-of-000001.safetensors` and their index): the numbered shards the index names are read and the other copy is left, by the files' list
+    /// (`shards`) and by a download's (`wanted`). A repo with the one file alone, with shards and no whole file, with no index, or with a file that is not
+    /// a numbered shard beside it, is read as it was.
+    #[test]
+    fn a_second_copy_of_a_checkpoint_is_not_read() {
+        let remote = |files: &[&str]| Remote {
+            repo: "org/model".into(),
+            revision: "main".into(),
+            commit: "c".into(),
+            files: files.iter().map(|p| Entry { path: p.to_string(), size: 10, blob: String::new(), sha256: None }).collect(),
+            dtypes: Vec::new(),
+        };
+        let twice = remote(&["config.json", "model-00001-of-000001.safetensors", "model.safetensors", "model.safetensors.index.json"]);
+        assert_eq!(second_copy(&twice), Some("model.safetensors"));
+        let read: Vec<String> = shards(&twice, None, &|_| true).unwrap().iter().map(|e| e.path.clone()).collect();
+        assert_eq!(read, ["model-00001-of-000001.safetensors"]);
+        let want: Vec<String> = wanted(&twice).into_iter().map(|e| e.path).collect();
+        assert_eq!(want, ["config.json", "model-00001-of-000001.safetensors", "model.safetensors.index.json"]);
+        for files in [
+            &["config.json", "model.safetensors"][..],
+            &["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json"],
+            &["model.safetensors", "model-00001-of-00001.safetensors"],
+            &["model.safetensors", "model.safetensors.index.json", "model-a-of-b.safetensors"],
+            &["model.safetensors", "model.safetensors.index.json", "draft/model-00001-of-00001.safetensors"],
+        ] {
+            let r = remote(files);
+            assert_eq!(second_copy(&r), None, "{files:?}");
+            let top: Vec<&str> = files.iter().copied().filter(|f| f.ends_with(".safetensors") && !f.contains('/')).collect();
+            assert_eq!(shards(&r, None, &|_| true).unwrap().iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), top, "{files:?}");
         }
     }
 }

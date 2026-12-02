@@ -117,6 +117,15 @@ pub const GRANITE_VISION: Convention = Convention {
     ..HF
 };
 
+/// Unlimited OCR's (its wrapper `unlimited_ocr`): Hugging Face's, the text model under `model.` and its head `lm_head`; the SAM and CLIP vision encoders
+/// (`model.sam_model.`, `model.vision_model.`), the projector into the text model's width (`model.projector.`) and the two vectors a row of an image's
+/// features and a view end with (`model.image_newline`, `model.view_seperator`, as the release spells it), which the text model does not run.
+pub const UNLIMITED_OCR: Convention = Convention {
+    name: "Unlimited OCR",
+    unread: &["model.sam_model.", "model.vision_model.", "model.projector.", "model.image_newline", "model.view_seperator"],
+    ..HF
+};
+
 /// MiMo V2's: Hugging Face's, with its audio encoder, the speech codes' embeddings and the vision tower, which the text model does not run. Its draft
 /// layers (`model.mtp.layers.`) are read as draft heads.
 pub const MIMO: Convention = Convention { name: "MiMo V2", unread: &["audio_encoder.", "speech_embeddings.", "visual."], ..HF };

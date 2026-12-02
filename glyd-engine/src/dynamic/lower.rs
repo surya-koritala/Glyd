@@ -235,7 +235,8 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 /// stored is the product's, `AttnOp::sharded`; stored in FP8 it is refused by name). Every norm of a model may be times (1 + its weight) (MiniMax's: the
 /// Qwen3.5 layout's norm operations), an MLP the gpt-oss SwiGLU (its two products with `Op::GatedAct` between them), and an attention sparse by the indexer
 /// that keeps blocks by their best key, a choice a key-value head (MiniMax's: the index queries and a key a token one product, `Op::IdxMean` over pools of
-/// one token, `Op::IdxPick` of `IdxKeys::BlockMax`, and the attention over the pick's masks, `AttnOp::kept`). A
+/// one token, `Op::IdxPick` of `IdxKeys::BlockMax`, and the attention over the pick's masks, `AttnOp::kept`). An attention's window may keep the prompt
+/// (Unlimited OCR's: its ring every key's, the attention over the masks of each row's prompt and window, `AttnOp::prompt_kept`). A
 /// sandwich's norms may be of their own (Muse Glimmer's: every block's norm times (1 + its weight), the norms after a block at an eps of theirs, the final
 /// norm times its weight): each block's output is then normed in place by its own operation (`Op::RmsNorm`) and added by the pre-norm residual's
 /// (`Op::NormAdd`); the embedding normed with no weight (its rows normed in place before the first block's norm); and an attention's output gated by a value a
@@ -581,7 +582,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             };
             // (the ring's heads are the keys' width: a narrower value head is held in a key head's room, zeros after its values, `AttnOp::dv`)
             let ring = rings.len();
-            rings.push(Ring::kv(a.head_dim, a.kv_heads, a.window.unwrap_or(0)));
+            // (a window that keeps the prompt: the ring holds every key, as one over the whole context, and the attention reads each row's mask)
+            rings.push(Ring::kv(a.head_dim, a.kv_heads, if a.prompt_kept { 0 } else { a.window.unwrap_or(0) }));
             // (a sparse attention: the indexer that keeps blocks by their best key, a choice a key-value head, MiniMax's; its queries and a key a token are one
             // product of the block's input, the queries' rows then the key's; a token's raw key and its normed and turned one are rings after the attention's)
             let sparse = match &a.indexer {
@@ -613,6 +615,9 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 }
             };
             let mut attn = match (a.sinks, sparse.is_some()) {
+                // (a window that keeps the prompt, Unlimited OCR's: the attention over the whole context reading the masks its own kernel writes of each
+                // row's prompt and window, `AttnOp::prompt_kept`)
+                _ if a.prompt_kept => AttnOp::prompt_kept(a, Slot::Proj, ring, table, qk).map_err(|e| e.context(&format!("{what}: layer {l}")))?,
                 (_, true) => AttnOp::kept(a, Slot::Proj, ring, table, qk).map_err(|e| e.context(&format!("{what}: layer {l}")))?,
                 (false, false) => AttnOp::of(a, Slot::Proj, ring, table, qk)?,
                 (true, false) => AttnOp::of_sinks(a, Slot::Proj, ring, table, qk, name(&mut small, one(ar, "sinks")?))?,
@@ -6315,6 +6320,96 @@ mod tests {
             assert!(d.forms.contains(&(numbers, super::super::SmallForm::Joined)), "{l}");
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// Unlimited OCR's small model (the logits checks' random one) and its release (the recorded header): the description reads every tensor of the
+    /// manifest at the manifest's shape, and the dense lowering names every one of them, a matrix's member, a small tensor or its blocks of experts'. Every
+    /// layer's attention is the operation of a window that keeps the prompt (`AttnOp::prompt_kept`: the window the config's, the kernels' own window 0)
+    /// over a ring that holds every key, with the rotary; the first layer's feed-forward the gated MLP's two products, the others' a block of experts the
+    /// kernels take (the softmax of the router's bf16 logits, no choice bias, the best not divided by their sum, a shared expert). Such a description
+    /// keeps the prompt (`keeps_prompt`: no graph is captured of it) and is not verified row after row. The same kind with its option off is the plain
+    /// window's ring and operation; and the lowerings that make their attention by `AttnOp::of` refuse the option by name.
+    #[test]
+    fn unlimited_ocr_lowers_with_its_windows_that_keep_the_prompt() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/unlimited_ocr_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        let d = dense(&kinds, vec![1], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let blocks: Vec<_> = super::super::experts::of_layers(&kinds, (0, 4), 2).collect();
+        let experts: std::collections::BTreeSet<String> = blocks.iter().flat_map(|(_, _, roles)| roles.iter().flat_map(|(_, s)| s.names())).collect();
+        let named: std::collections::BTreeSet<String> =
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().chain(experts).collect();
+        assert_eq!(named, have);
+        assert_eq!((d.layers.len(), d.states.is_empty(), d.hidden, d.ropes.len()), (4, true, 512, 1));
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 4, 0); 4]);
+        for (l, ops) in d.layers.iter().enumerate() {
+            let a = ops.iter().find_map(|o| if let Op::Attn(a) = o { Some(a) } else { None }).unwrap();
+            assert_eq!(
+                (a.prompt_kept, a.window, a.kept, a.nq, a.nk, a.d, a.dv, a.ring, a.rope.is_some()),
+                (Some(2), 0, None, 4, 4, 128, 128, l, true),
+                "layer {l}"
+            );
+            assert!(a.warp_only() && !a.lib_decode() && a.writes && a.gate.is_none() && a.sinks.is_none(), "layer {l}");
+            assert_eq!(ops.iter().any(|o| matches!(o, Op::Moe(_))), l >= 1, "layer {l}: {ops:?}");
+        }
+        assert!(super::super::keeps_prompt(&d) && super::super::kv12::shapes(&d).iter().all(Option::is_none));
+        // (each block of experts as the kernels take it)
+        assert_eq!(blocks.len(), 3);
+        for (ix, m, _) in &blocks {
+            let (c, own) = super::super::experts::cfg_shared(m, 512, 128).unwrap_or_else(|e| panic!("{ix:?}: {}", e.msg));
+            assert!(own.is_none() && !m.router.bias && !m.shared_gate && m.shared.is_some(), "{ix:?}");
+            assert_eq!(
+                (c.experts, c.router.top_k, c.router.renorm, c.router.scoring, c.router.scale),
+                (16, 4, false, crate::moe::Scoring::Softmax, 1.0),
+                "{ix:?}"
+            );
+        }
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+        // (the release: 12 layers of the same operation over a window of 128, heads of 128 a key head each; 11 blocks of 64 experts)
+        let (released, _) = header("Unlimited-OCR.json");
+        let rk = crate::runtime::describe::describe(&serde_json::from_str(&released).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let rd = dense(&rk, vec![1], 32768).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((rd.layers.len(), rd.rings.len(), rd.hidden, rd.width(Slot::Qo), rd.width(Slot::Att)), (12, 12, 1280, 1280, 1280));
+        for (l, ops) in rd.layers.iter().enumerate() {
+            let a = ops.iter().find_map(|o| if let Op::Attn(a) = o { Some(a) } else { None }).unwrap();
+            assert_eq!((a.prompt_kept, a.window, a.nq, a.nk, a.d, a.ring), (Some(128), 0, 10, 10, 128, l), "layer {l}");
+            assert_eq!(ops.iter().any(|o| matches!(o, Op::Moe(_))), l >= 1, "layer {l}");
+        }
+        assert!(rd.rings.iter().all(|r| r.window == 0 && r.token_bytes() == 2 * 10 * 128 * 2));
+        assert_eq!(super::super::experts::of_layers(&rk, (0, 12), 2).count(), 11);
+        // (the option off: the plain window, a ring of the window's keys and the attention every such model has, which takes graphs)
+        let mut plain = kinds.clone();
+        for b in plain.desc.blocks.iter_mut() {
+            if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
+                a.prompt_kept = false;
+            }
+        }
+        let pd = dense(&plain, vec![1], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(pd.rings.iter().all(|r| r.window == 2) && !super::super::keeps_prompt(&pd));
+        let pa = pd.layers[0].iter().find_map(|o| if let Op::Attn(a) = o { Some(a) } else { None }).unwrap();
+        assert_eq!((pa.prompt_kept, pa.window, pa.warp_only()), (None, 2, false));
+        // (every other lowering refuses the option by name: the table of what each runs, and the attention's operation as they make it)
+        use crate::runtime::kinds::Attn;
+        assert!(super::super::split::runs_with(&kinds, super::super::split::DENSE_RUNS).is_ok());
+        for own in [&[][..], super::super::split::GATED_DELTA_RUNS, super::super::split::PLAIN_RUNS] {
+            assert_eq!(super::super::split::runs_with(&kinds, own).unwrap_err().msg, Attn::PROMPT_KEPT_NOT_RUN);
+        }
+        assert_eq!(super::super::split::runs(&kinds).unwrap_err().msg, Attn::PROMPT_KEPT_NOT_RUN);
+        // (beside sinks the operation is refused, in the layer's name)
+        let mut sinks = kinds.clone();
+        if let Body::Mixer(Mixer::Attention(a)) = &mut sinks.desc.blocks[2].body {
+            a.sinks = true;
+        }
+        let e = dense(&sinks, vec![1], 4096).unwrap_err().msg;
+        assert!(e.contains("layer 1") && e.contains("a window that keeps the prompt on an attention with sinks"), "{e}");
     }
 
     /// Kolibri-1's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the dense

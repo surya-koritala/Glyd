@@ -6926,6 +6926,48 @@ mod tests {
         }
     }
 
+    /// Unlimited OCR as released, by its recorded header: a family of described layers sized as its text model from its description, 6.67 GB of files
+    /// (the release's second copy of its one shard is not in the header's table) of which 5.87 GB are its text model (the SAM and CLIP encoders, the
+    /// projector and the two vectors held at no level); its weights at penguin, kestrel, linnet and wren 3.96, 2.40, 2.03 and 1.66 GB; no state; a
+    /// token's keys and values 12 layers of 10 heads of 128 in bf16 (61,440 bytes), every layer's ring the whole context's (its window keeps the
+    /// prompt), and no 12-bit pages (its attention reads a mask a row, on the warp kernels); `fit` plans it at penguin over its 32,768 positions on
+    /// every preset GPU.
+    #[test]
+    fn unlimited_ocr_is_sized_as_its_text_model() {
+        use crate::weights::Layout;
+        let name = "Unlimited-OCR";
+        let (text, table) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        let d = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+        let names = d.names();
+        let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name)).map(|r| r.bytes).sum();
+        let mut weights = Vec::new();
+        for l in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+            let lv = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
+            assert_eq!((lv.kind, lv.row.name, lv.draft, lv.state), (Kind::Qwen3, "described layers", None, 0), "{l:?}");
+            let low = &lv.layers.as_ref().unwrap().low;
+            assert_eq!((lv.bf16, low.layers.len(), low.rings.len()), (read, 12, 12), "{l:?}");
+            assert!(low.rings.iter().all(|r| r.window == 0 && r.token_bytes() == 2 * 10 * 128 * 2), "{l:?}");
+            // (a token's keys and values: bf16 either way, no ring of 12-bit pages)
+            assert_eq!([lv.per[0], lv.per[1]], [12 * 2 * 10 * 128 * 2; 2], "{l:?}");
+            weights.push(lv.weights);
+        }
+        let machines = ["rtx4060-laptop", "rtx4080s", "rtx4090", "l4", "h100"];
+        let fits: Vec<(String, usize, u64)> = machines
+            .iter()
+            .map(|machine| {
+                let dir = model_dir("described", name, &text);
+                let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap_or_else(|e| panic!("{machine}: {e:?}"));
+                let lp = p.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{machine}: no plan"));
+                assert_eq!((lp.kind, lp.family, lp.users), (Kind::Qwen3, "described layers", 1), "{machine}");
+                (lp.level.to_string(), lp.context, lp.weights)
+            })
+            .collect();
+        let penguin = 3_962_497_536;
+        assert_eq!((table.total_bytes(), read, weights), (6_672_212_480, 5_869_468_160, vec![penguin, 2_396_580_278, 2_029_855_158, 1_663_130_038]));
+        assert_eq!(fits, vec![("penguin".to_string(), 32_768, penguin); 5]);
+    }
+
     /// Alpamayo 2 as released, by its recorded headers, is a family of described layers sized as the text model of its vision-language model, its vision tower
     /// and its action expert held at no level. Edge: 5.30 GB of files (0.40 GB of them the action expert), 3.93 GB of bf16 in its text model; its weights at
     /// penguin, kestrel, linnet and wren 2.65, 1.60, 1.36 and 1.11 GB, no state, a token's keys and values 28 layers of 8 heads of 128 (114,688 bytes in bf16,

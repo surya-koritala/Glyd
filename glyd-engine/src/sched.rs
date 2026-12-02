@@ -342,6 +342,13 @@ pub trait ModelStep {
             Err(crate::ffi::Error::of(Kind::Request, "this model reads no images".to_string()))
         }
     }
+    /// The sequence that takes `slot` runs a request whose prompt is its first `n` tokens (all of them: those whose log-probabilities are read a step
+    /// each too): told beside `images`, each time it takes a slot, a sequence run again from its tokens and one copied back from the host as well. A
+    /// step whose model masks a written token's keys by its prompt reads it (an attention whose window keeps the prompt, `kinds::Attn::prompt_kept`:
+    /// `Dyn::prompt_is`); any other needs nothing of it.
+    fn prompt_len(&mut self, _slot: i32, _n: usize) -> Result<()> {
+        Ok(())
+    }
     /// `tokens` at positions `start` on into `pages`; with `last`, the sample after the final token.
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>>;
     /// The most sequences whose prompt chunks `prefill_many` runs in one pass (1: one at a time, as `prefill`).
@@ -599,6 +606,9 @@ impl ModelStep for &mut dyn ModelStep {
     fn images(&mut self, slot: i32, prompt: &[u32], images: &[Arc<crate::vision::Image>]) -> Result<()> {
         (**self).images(slot, prompt, images)
     }
+    fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
+        (**self).prompt_len(slot, n)
+    }
     fn chunk(&self) -> usize {
         (**self).chunk()
     }
@@ -798,6 +808,9 @@ struct Seq {
     tokens: Vec<u32>,
     /// The prompt's tokens (the first of `tokens`), and its images in order (`Submit::images`), told to the step each time the sequence takes a slot.
     prompt: usize,
+    /// The request's whole prompt in tokens: `prompt`, and the tokens after its first whose log-probabilities are read a step each (`scoring`, as
+    /// submitted). Told to the step each time the sequence takes a slot (`ModelStep::prompt_len`).
+    asked: usize,
     images: Vec<Arc<crate::vision::Image>>,
     generated: usize,
     pages: Vec<i32>,
@@ -1536,7 +1549,7 @@ impl<B: ModelStep> Sched<B> {
         let mut prompt = s.prompt;
         let scoring: VecDeque<u32> =
             if s.reply.params.prompt_logprobs.is_some() && s.images.is_empty() && prompt.len() > 1 { prompt.split_off(1).into() } else { VecDeque::new() };
-        let prompt_len = prompt.len();
+        let (prompt_len, asked) = (prompt.len(), prompt.len() + scoring.len());
         // (a prompt with images finds in the cache, and leaves there, only what prompts with the same images do: its scope is its images' too)
         let salt = image_scope(s.salt, &s.images);
         // (the span of the caller's its request came under, where traces are on and it carried one: its spans go under it)
@@ -1558,6 +1571,7 @@ impl<B: ModelStep> Sched<B> {
             sampler,
             tokens: prompt,
             prompt: prompt_len,
+            asked,
             images: s.images,
             generated: 0,
             pages: Vec::new(),
@@ -1962,7 +1976,7 @@ impl<B: ModelStep> Sched<B> {
             }
             let mut s = self.waiting.remove(k).expect("a waiting sequence");
             // (a step on shared pages reads no images: a prompt with them ends in words)
-            if let Err(e) = self.be.images(-1, &s.tokens[..s.prompt], &s.images) {
+            if let Err(e) = self.be.images(-1, &s.tokens[..s.prompt], &s.images).and_then(|_| self.be.prompt_len(-1, s.asked)) {
                 self.rt.figures.finished("error", s.began, &s.trace, s.generated);
                 self.pending.push((s.out.clone(), Ev::End(Err(e))));
                 continue;
@@ -2093,7 +2107,7 @@ impl<B: ModelStep> Sched<B> {
         }
         let mut s = self.waiting.remove(k).expect("a waiting sequence");
         // (its images told to the step: a step that cannot read them ends the request in words, its slot given back)
-        if let Err(e) = self.be.images(slot, &s.tokens[..s.prompt], &s.images) {
+        if let Err(e) = self.be.images(slot, &s.tokens[..s.prompt], &s.images).and_then(|_| self.be.prompt_len(slot, s.asked)) {
             self.be.release(&[slot])?;
             self.free.as_mut().expect("a slot step").push(slot);
             self.rt.figures.finished("error", s.began, &s.trace, s.generated);
@@ -2152,6 +2166,7 @@ impl<B: ModelStep> Sched<B> {
         }
         // (its images told to the step again, in this slot: the rows it has not run yet read them, all turn by their positions)
         self.be.images(slot, &s.tokens[..s.prompt], &s.images)?;
+        self.be.prompt_len(slot, s.asked)?;
         s.trace.admit();
         s.ran.get_or_insert_with(std::time::Instant::now);
         s.pages = vec![slot];
@@ -4842,6 +4857,57 @@ pub(crate) mod tests {
         check(&mut Sched::new(f, 2), &p, "slots");
     }
 
+    /// The step is told each sequence's prompt length as it takes a slot (`ModelStep::prompt_len`), before its first chunk: the request's whole prompt,
+    /// also where its log-probabilities are asked and all but its first token run a step each, as written tokens do; and a next turn that goes on in a
+    /// kept slot is told its own, longer one. A model whose attention masks a written token's keys by its prompt reads it (`Dyn::prompt_is`).
+    #[test]
+    fn a_step_is_told_each_sequences_whole_prompt_as_it_takes_a_slot() {
+        let ask = |s: &mut Sched<SlotFake>, p: &[u32], prompt_lps: Option<usize>| -> Vec<u32> {
+            let (tx, rx) = channel();
+            let params = Params { temperature: 0.0, prompt_logprobs: prompt_lps, ..Params::default() };
+            s.submit(Submit {
+                prompt: p.to_vec(),
+                reply: Reply { params, max_new: 5, ..reply(5) },
+                out: tx,
+                abort: Arc::new(AtomicBool::new(false)),
+                resumed: Default::default(),
+                cached: Default::default(),
+                created: Default::default(),
+                salt: 0,
+                pin: 0,
+                priority: 0,
+                images: Vec::new(),
+            });
+            run(s);
+            let mut toks = Vec::new();
+            loop {
+                match rx.recv().expect("the sequence ends") {
+                    Ev::Token(t) => toks.push(t),
+                    Ev::End(f) => {
+                        f.expect("no error");
+                        return toks;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let p: Vec<u32> = (0..40u32).map(|i| 1 + (i * 37 + 11) % 2000).collect();
+        let mut f = SlotFake::new(1, 256, 16);
+        f.keeps = true;
+        let mut s = Sched::new(f, 1);
+        // (a prompt of three chunks: told once, its 40 tokens, in the one slot)
+        let first = ask(&mut s, &p, None);
+        assert_eq!(s.be.told, [(0, 40)]);
+        // (the prompt's log-probabilities asked: one token is its prompt pass and 39 run a step each, and the step is told all 40)
+        let scored = ask(&mut s, &p, Some(1));
+        assert_eq!((scored == first, &s.be.told[1..]), (true, &[(0, 40)][..]));
+        // (the next turn, the first with its reply and three tokens more: its own prompt's length, though it goes on in the kept slot)
+        let next: Vec<u32> = p.iter().chain(&first).copied().chain([7, 8, 9]).collect();
+        ask(&mut s, &next, None);
+        assert_eq!(s.be.told.last(), Some(&(0, p.len() + first.len() + 3)));
+        assert!(s.be.told.len() >= 3, "{:?}", s.be.told);
+    }
+
     /// Every token of a request that asks for log-probabilities comes with its own (an `Ev::Lp` before it, the end-of-sequence token's before the end), from the row as the model made it (the same on the
     /// GPU's candidates and on the row), whatever the sampling is, and asking for them changes no token.
     #[test]
@@ -5085,6 +5151,8 @@ pub(crate) mod tests {
         pub most: usize,
         /// The first token of each prompt as it begins (at position 0), in order.
         pub begun: Vec<u32>,
+        /// Each `prompt_len` the scheduler told: the slot and the request's prompt in tokens, in order.
+        pub told: Vec<(i32, usize)>,
         /// Rooms that take memory as they fill: the tokens all the rooms may hold together (in blocks of PAGE), and each room's now. None: rooms of the whole window.
         pub budget: Option<usize>,
         pub held: Vec<usize>,
@@ -5173,6 +5241,7 @@ pub(crate) mod tests {
                 most: 0,
                 rows: Vec::new(),
                 begun: Vec::new(),
+                told: Vec::new(),
                 budget: None,
                 held: vec![0; slots],
                 one_step: false,
@@ -5307,6 +5376,10 @@ pub(crate) mod tests {
         }
         fn eos(&self) -> Vec<i64> {
             vec![0]
+        }
+        fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
+            self.told.push((slot, n));
+            Ok(())
         }
         fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
             self.stepping(pages.iter().copied());

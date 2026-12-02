@@ -2,7 +2,8 @@
 //! learned sinks, a score soft-cap, a factor on the values, an output gate (a value a channel, or one a head), and the rounding points of `kinds::AttnRounding`. Query head h reads KV head
 //! h / (heads / kv_heads). One token at a time against the sequence's cache; a prompt is its tokens in order. With Ibis's indexer
 //! (`IndexForm::Mean`) a query attends only to the tokens it picks (`mean_picks`); with MiniMax M3's (`IndexForm::Max`) each KV head's queries attend
-//! only to the tokens of the blocks that head's index query keeps (`max_picks`).
+//! only to the tokens of the blocks that head's index query keeps (`max_picks`). A window that keeps the prompt (`Attn::prompt_kept`) reads the sequence's
+//! prompt length from its cache (`KvCache::prompt`).
 
 use super::Libm;
 use super::{act, bf16, dot, norm::norm, rope, softmax, Params};
@@ -27,6 +28,20 @@ pub struct KvCache {
     pub kconv: Vec<f32>,
     pub vconv: Vec<f32>,
     pub oconv: Vec<f32>,
+    /// How many of the sequence's first tokens are its prompt's, which an attention whose window keeps the prompt reads (`Attn::prompt_kept`; no other
+    /// does): the positions before it are attended to from any later one. None: not said, the prompt has not ended, and every token is the prompt's
+    /// (each attends to all before it). Whoever runs the sequence says it once the prompt's tokens are known (`RefLayer::prompt_is`).
+    pub prompt: Option<u32>,
+}
+
+/// Whether the query at position `pos` attends to the key at position `key` (at or before it) under the attention's window: every key with none; the last
+/// `window` positions, the query's own among them; and where the window keeps the prompt (`Attn::prompt_kept`), the keys of the sequence's prompt too
+/// (`prompt` its length; None: every token so far is the prompt's).
+pub fn in_window(a: &Attn, prompt: Option<u32>, pos: u32, key: u32) -> bool {
+    match a.window {
+        None => true,
+        Some(w) => pos - key < w as u32 || (a.prompt_kept && prompt.is_none_or(|p| key < p)),
+    }
 }
 
 /// A rope and its angles at a step (`rope::inv_freq_at`).
@@ -472,7 +487,16 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         Some(st) => st,
         None => &*c,
     };
-    let seen: Vec<usize> = (0..src.pos.len()).filter(|&j| src.pos[j] <= pos && a.window.is_none_or(|w| pos - src.pos[j] < w as u32)).collect();
+    if a.prompt_kept && (a.window.is_none() || store.is_some() || a.indexer.is_some()) {
+        return err(format!(
+            "attention: a window that keeps the prompt with a window of {:?}, another block's keys and values {}, an indexer {}: it is a window's option, over \
+             keys of its own that no indexer picks among",
+            a.window,
+            store.is_some(),
+            a.indexer.is_some()
+        ));
+    }
+    let seen: Vec<usize> = (0..src.pos.len()).filter(|&j| src.pos[j] <= pos && in_window(a, src.prompt, pos, src.pos[j])).collect();
     // (the tokens attended to: one list for every head, or with the block-max indexer a list a KV head)
     let mut records = None;
     let (picked, margin) = match (iq, imax) {
@@ -621,6 +645,7 @@ mod tests {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let mut p = Params::new();
         let bfv = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<_>>();
@@ -636,6 +661,78 @@ mod tests {
         let mut c = KvCache::default();
         let x = fill("attn.input", tokens * hidden, -1.0, 1.0);
         (0..tokens).flat_map(|t| step(a, p, &mut c, &x[t * hidden..][..hidden], t as u32).unwrap()).collect()
+    }
+
+    /// A window that keeps the prompt, by hand: eight tokens, the first three the prompt's, a window of two. The keys each row attends to are the list
+    /// written out here (a prompt's row: every token up to its own; a written row: the prompt, then its last two positions, its own among them; rows 5,
+    /// 6 and 7 have masked keys between), and each row's output is, bit for bit, the attention over the whole context on a cache that holds those keys
+    /// alone. So the prompt's rows are the plain attention's; so are the rows written while fewer than the window's tokens are (rows 3 and 4); and
+    /// until the prompt's length is said every row is. The plain window, which forgets the prompt, is another function from row 2 on. At each rounding.
+    /// With no window, beside another block's keys and values or beside an indexer the option is refused.
+    #[test]
+    fn a_window_that_keeps_the_prompt_by_hand() {
+        let (nh, nk, hd, hidden, tokens, prompt, window) = (4, 2, 8, 16, 8usize, 3u32, 2usize);
+        let kept: [&[usize]; 8] = [&[0], &[0, 1], &[0, 1, 2], &[0, 1, 2, 3], &[0, 1, 2, 3, 4], &[0, 1, 2, 4, 5], &[0, 1, 2, 5, 6], &[0, 1, 2, 6, 7]];
+        for rounding in [AttnRounding::F32, AttnRounding::Flash] {
+            let (whole, p) = layer(nh, nk, hd, hidden);
+            let whole = Attn { rounding, ..whole };
+            let a = Attn { window: Some(window), prompt_kept: true, ..whole.clone() };
+            let x = fill("attn.input", tokens * hidden, -1.0, 1.0);
+            let row = |t: usize| &x[t * hidden..][..hidden];
+            // (the rule itself, key by key)
+            for (t, keys) in kept.iter().enumerate() {
+                let got: Vec<usize> = (0..=t).filter(|&j| in_window(&a, Some(prompt), t as u32, j as u32)).collect();
+                assert_eq!(got, *keys, "row {t}");
+                assert!((0..=t).all(|j| in_window(&a, None, t as u32, j as u32)), "row {t}, the prompt not ended");
+            }
+            // (the whole context's rows, and every token's key and value as a cache holds them)
+            let mut all = KvCache::default();
+            let plain: Vec<Vec<f32>> = (0..tokens).map(|t| step(&whole, &p, &mut all, row(t), t as u32).unwrap()).collect();
+            // (each row on a cache of the keys the list gives it, its own pushed by the step)
+            let by_hand = |t: usize| {
+                let mut c = KvCache::default();
+                for &j in kept[t].iter().filter(|&&j| j != t) {
+                    (c.pos.push(all.pos[j]), c.k.push(all.k[j].clone()), c.v.push(all.v[j].clone()));
+                }
+                step(&whole, &p, &mut c, row(t), t as u32).unwrap()
+            };
+            let mut c = KvCache { prompt: Some(prompt), ..KvCache::default() };
+            let got: Vec<Vec<f32>> = (0..tokens).map(|t| step(&a, &p, &mut c, row(t), t as u32).unwrap()).collect();
+            for t in 0..tokens {
+                assert_eq!(got[t], by_hand(t), "{rounding:?}, row {t}");
+                assert_eq!(got[t] == plain[t], t < prompt as usize + window, "{rounding:?}, row {t} against the whole context");
+            }
+            // (every key is cached, the masked ones too: a later row of a longer window would read them)
+            assert_eq!((c.pos.len(), &c.k, &c.v), (tokens, &all.k, &all.v));
+            // (the prompt not ended: the whole context, at every row)
+            let mut open = KvCache::default();
+            assert!((0..tokens).all(|t| step(&a, &p, &mut open, row(t), t as u32).unwrap() == plain[t]), "{rounding:?}");
+            // (said after its tokens ran, as a prompt run a token at a time says it: the rows after read it)
+            let mut late = KvCache::default();
+            for t in 0..tokens {
+                if t == prompt as usize {
+                    late.prompt = Some(prompt);
+                }
+                assert_eq!(step(&a, &p, &mut late, row(t), t as u32).unwrap(), got[t], "{rounding:?}, row {t}");
+            }
+            // (the plain window forgets the prompt: its rows 0 and 1 see what the option's do, and from row 2 on it is another function)
+            let forgets = Attn { prompt_kept: false, ..a.clone() };
+            let mut cw = KvCache { prompt: Some(prompt), ..KvCache::default() };
+            let slid: Vec<Vec<f32>> = (0..tokens).map(|t| step(&forgets, &p, &mut cw, row(t), t as u32).unwrap()).collect();
+            assert!((0..tokens).all(|t| (slid[t] == got[t]) == (t < window)), "{rounding:?}");
+        }
+        // (what it is not)
+        let (whole, p) = layer(nh, nk, hd, hidden);
+        let x = fill("attn.input", hidden, -1.0, 1.0);
+        let no_window = Attn { prompt_kept: true, ..whole.clone() };
+        let e = step(&no_window, &p, &mut KvCache::default(), &x, 0).unwrap_err();
+        assert!(e.msg.contains("a window that keeps the prompt") && e.msg.contains("a window of None"), "{}", e.msg);
+        let shares = Attn { window: Some(window), prompt_kept: true, kv_from: Some(0), ..whole.clone() };
+        let e = step_with(&shares, &p, &mut KvCache::default(), Some(&KvCache::default()), &x, 0).unwrap_err();
+        assert!(e.msg.contains("another block's keys and values true"), "{}", e.msg);
+        // (its description says the option only where it is set)
+        assert!(format!("{:?}", Attn { window: Some(window), prompt_kept: true, ..whole.clone() }).ends_with("prompt_kept: true }"));
+        assert!(!format!("{whole:?}").contains("prompt_kept"));
     }
 
     /// A value residual by hand. The first token attends to itself alone, so each head's output is its key-value head's values: the output is `o` of

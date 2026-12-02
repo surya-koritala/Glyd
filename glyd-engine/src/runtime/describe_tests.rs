@@ -8060,28 +8060,225 @@ fn minicpm_v_reads_its_wrapper_as_the_releases_code_does() {
     refused(other, "where its text_config is one of the Qwen3.5 layout");
 }
 
-/// Unlimited OCR (its two releases' configs, their shape's keys) is refused by the parts no layer kind holds: its attention's masks, the reference sliding
-/// window that keeps the prompt and Unlimited-OCR-2's DASH sparse attention.
+/// Unlimited OCR's text model: baidu/Unlimited-OCR (its recorded header) describes as 12 layers of plain attention and a feed-forward under the
+/// release's names (`model.`, the head `lm_head`): 10 heads of 128 over 10 key heads, no norms on the queries and keys, the rotary over the whole head
+/// in halves at base 10,000 with no scaling (the config says neither: the class's), the scores x 1 / sqrt(128), and on every layer a window of 128
+/// positions that keeps the prompt; the first layer's feed-forward the gated SiLU MLP of 6,848, the other eleven 64 experts of 896, 6 a token by the
+/// softmax of their logits with no choice bias, not divided by their sum and not scaled, beside the two shared experts as one MLP of 1,792. Every
+/// tensor read is the checkpoint's at its shape; the rest are the SAM and CLIP encoders', the projector's and the two vectors', left by name. The
+/// release's `model.safetensors` is a second copy of its one shard and is not in the record's table (`hub::second_copy`).
 #[test]
-fn unlimited_ocr_is_refused_by_its_attentions_masks() {
-    for (mt, more) in [
-        ("unlimited_ocr", serde_json::json!({"sliding_window": 128})),
-        (
-            "unlimited-ocr",
-            serde_json::json!({"sliding_window": null, "_ring_window": 128, "sparse_attention_config": {"use_sparse_attention": true, "sparse_block_size": 32}}),
-        ),
+fn unlimited_ocr_describes_its_text_model_and_leaves_its_towers() {
+    use super::kinds::{Act, Body, Ffn, Mixer, Residual, RopeScaling, RopeStyle, RouterScore};
+    let h = fixture("headers/Unlimited-OCR.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.head.tied, d.head.as_deref()), (24, 1280, 129_280, false, Some("lm_head.weight")));
+    assert_eq!(
+        (d.embed.as_str(), d.final_norm.as_str(), d.convention, d.desc.final_norm.eps),
+        ("model.embed_tokens.weight", "model.norm.weight", "Unlimited OCR", 1e-6)
+    );
+    assert_eq!((d.desc.embed.scale, d.desc.head.scale, d.desc.vision.is_none(), d.mtp_layers), (1.0, 1.0, true, 0));
+    assert!(d.desc.blocks.iter().all(|b| b.residual == Residual::Add && b.norm_out.is_none() && b.norm_in == super::kinds::Norm::rms(1e-6)));
+    // (every layer's attention the same, its window the one that keeps the prompt)
+    for (l, b) in d.desc.blocks.iter().step_by(2).enumerate() {
+        let Body::Mixer(Mixer::Attention(a)) = &b.body else { panic!("layer {l}: {:?}", b.body) };
+        let r = a.rope.as_ref().unwrap();
+        assert_eq!((a.heads, a.kv_heads, a.head_dim, a.v_head_dim, a.window, a.prompt_kept), (10, 10, 128, 128, Some(128), true), "layer {l}");
+        assert_eq!(
+            (a.scale, a.sinks, a.bias, a.q_norm.is_none(), a.k_norm.is_none(), a.gate.is_none(), a.indexer.is_none()),
+            (128f32.powf(-0.5), false, false, true, true, true, true)
+        );
+        assert_eq!((r.theta, r.dim, r.freqs, &r.scaling, r.style), (1e4, 128, 64, &RopeScaling::None, RopeStyle::Half), "layer {l}");
+        assert!(format!("{a:?}").ends_with("prompt_kept: true }"), "layer {l}");
+    }
+    // (the feed-forwards: the first layer dense, the others the experts)
+    for (l, b) in d.desc.blocks.iter().skip(1).step_by(2).enumerate() {
+        match (&b.body, l) {
+            (Body::Ffn(Ffn::Mlp(m)), 0) => assert_eq!((m.act, m.gated, m.bias), (Act::Silu, true, false)),
+            (Body::Ffn(Ffn::Moe(m)), 1..) => {
+                let r = &m.router;
+                assert_eq!(
+                    (m.experts, r.top_k, r.score, r.bias, r.renorm, r.scale, r.groups, r.routers),
+                    (64, 6, RouterScore::Softmax, false, false, 1.0, None, 1)
+                );
+                assert_eq!(
+                    (m.expert.act, m.expert.gated, m.shared.map(|s| (s.act, s.gated)), m.shared_average, m.sink),
+                    (Act::Silu, true, Some((Act::Silu, true)), false, 0)
+                );
+            }
+            (other, _) => panic!("layer {l}: {other:?}"),
+        }
+    }
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let (have, read) = (header_names(&h), d.names());
+    for r in table.rows.iter().filter(|r| read.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (the embedding, the final norm and the head; six tensors a layer's attention and norms; the first layer's MLP; a router, a shared MLP and 64
+    // experts of three matrices in each of the others)
+    assert_eq!((read.len(), have.len()), (3 + 12 * 6 + 3 + 11 * (1 + 3 + 64 * 3), 2710));
+    assert_eq!(d.shapes["model.layers.0.mlp.gate_proj.weight"], vec![6848, 1280]);
+    assert_eq!(d.shapes["model.layers.11.mlp.shared_experts.down_proj.weight"], vec![1280, 1792]);
+    assert_eq!(d.shapes["model.layers.1.mlp.gate.weight"], vec![64, 1280]);
+    let left: Vec<&String> = have.iter().filter(|n| !read.contains(*n)).collect();
+    let parts = ["model.sam_model.", "model.vision_model.", "model.projector.", "model.image_newline", "model.view_seperator"];
+    assert!(left.iter().all(|n| parts.iter().any(|p| n.starts_with(p))), "{left:?}");
+    assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [179, 293, 2, 1, 1]);
+    // (the record: the two files the Hub lists, one tensor table)
+    let listed: Vec<&str> = h["listed_safetensors"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(listed, ["model-00001-of-000001.safetensors", "model.safetensors"]);
+    // (the family is one of described layers)
+    assert_eq!(crate::runtime::config::ModelConfig::from_value(&cfg).unwrap().family(), Some(crate::support::Family::Layers));
+}
+
+/// A small config of Unlimited OCR's wrapper (`unlimited_ocr`), its text model's keys in `language_config` with `keys` over them, and `top` at the top.
+fn unlimited_ocr_tiny(keys: serde_json::Value, top: serde_json::Value) -> serde_json::Value {
+    let mut lc = serde_json::json!({
+        "architectures": ["DeepseekOCRForCausalLM"], "hidden_size": 256, "num_hidden_layers": 3, "vocab_size": 61, "num_attention_heads": 4,
+        "num_key_value_heads": 4, "use_mla": false, "qk_nope_head_dim": 0, "qk_rope_head_dim": 0, "v_head_dim": 64, "kv_lora_rank": null,
+        "q_lora_rank": null, "intermediate_size": 96, "moe_intermediate_size": 32, "n_routed_experts": 8, "num_experts_per_tok": 2,
+        "n_shared_experts": 2, "first_k_dense_replace": 1, "sliding_window_size": 8, "max_position_embeddings": 4096, "lm_head": true, "rm_head": false,
+    });
+    lc.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+    let mut c = serde_json::json!({
+        "architectures": ["UnlimitedOCRForCausalLM"], "model_type": "unlimited_ocr", "language_config": lc, "vision_config": {"model_type": "vision"},
+        "projector_config": {"model_type": "mlp_projector"}, "tile_tag": "2D", "global_view_pos": "head", "candidate_resolutions": [[1024, 1024]],
+    });
+    c.as_object_mut().unwrap().extend(top.as_object().unwrap().clone());
+    c
+}
+
+/// Unlimited OCR's defaults are its text config class's (DeepSeek-V2's, as the release's readers hold them): a config that says nothing of them has
+/// norms at 1e-6, a rotary at base 10,000 with no scaling, SiLU, experts from the first layer on (`first_k_dense_replace` 0, `moe_layer_freq` 1) weighed
+/// by their softmax scores as they are, no shared expert, and with no experts every layer the gated MLP; the keys the release repeats at the top are
+/// read where `language_config` leaves them out, and a config with no `language_config` holds every key at the top. A rotary's scaling is the
+/// config's (`rope_scaling`, with its `rope_theta`). The window is whichever key says it.
+#[test]
+fn unlimited_ocr_defaults_are_its_text_config_classs() {
+    use super::kinds::{Body, Ffn, Mixer, RopeScaling};
+    let j = |v: serde_json::Value| v;
+    let none = || j(serde_json::json!({}));
+    let attn = |d: &super::describe::Described, l: usize| match &d.desc.blocks[2 * l].body {
+        Body::Mixer(Mixer::Attention(a)) => a.clone(),
+        b => panic!("{b:?}"),
+    };
+    let moes = |d: &super::describe::Described| d.desc.blocks.iter().map(|b| matches!(b.body, Body::Ffn(Ffn::Moe(_)))).collect::<Vec<bool>>();
+    let d = describe(&unlimited_ocr_tiny(none(), none())).unwrap_or_else(|e| panic!("{}", e.msg));
+    let a = attn(&d, 0);
+    assert_eq!((d.desc.blocks.len(), d.desc.final_norm.eps, a.heads, a.kv_heads, a.head_dim, a.window, a.prompt_kept), (6, 1e-6, 4, 4, 64, Some(8), true));
+    assert_eq!((a.rope.as_ref().unwrap().theta, &a.rope.as_ref().unwrap().scaling), (1e4, &RopeScaling::None));
+    assert_eq!(moes(&d), [false, false, false, true, false, true]);
+    let Body::Ffn(Ffn::Moe(m)) = &d.desc.blocks[3].body else { panic!() };
+    assert_eq!((m.experts, m.router.top_k, m.router.renorm, m.router.scale, m.shared.is_some()), (8, 2, false, 1.0, true));
+    assert_eq!(d.shapes["model.layers.1.mlp.shared_experts.gate_proj.weight"], vec![64, 256]);
+    assert_eq!(
+        (d.shapes["model.layers.0.mlp.up_proj.weight"].clone(), d.shapes["model.layers.2.mlp.experts.7.down_proj.weight"].clone()),
+        (vec![96, 256], vec![256, 32])
+    );
+    assert!(!d.names().iter().any(|n| n.contains("e_score_correction_bias")), "a softmax's best has no choice bias");
+    // (the class's defaults: experts in every layer, no shared one; no experts at all; grouped key heads; the scores divided by their sum)
+    let d =
+        describe(&unlimited_ocr_tiny(j(serde_json::json!({"first_k_dense_replace": null, "n_shared_experts": null, "norm_topk_prob": true})), none())).unwrap();
+    let Body::Ffn(Ffn::Moe(m)) = &d.desc.blocks[1].body else { panic!() };
+    assert_eq!((moes(&d), m.shared.is_none(), m.router.renorm), (vec![false, true, false, true, false, true], true, true));
+    assert!(!d.names().iter().any(|n| n.contains("shared_experts")));
+    let d =
+        describe(&unlimited_ocr_tiny(j(serde_json::json!({"n_routed_experts": null, "num_experts_per_tok": null, "num_key_value_heads": 2})), none())).unwrap();
+    assert_eq!((moes(&d), attn(&d, 2).kv_heads, d.shapes["model.layers.2.self_attn.k_proj.weight"].clone()), (vec![false; 6], 2, vec![128, 256]));
+    let d = describe(&unlimited_ocr_tiny(j(serde_json::json!({"moe_layer_freq": 2, "first_k_dense_replace": 0})), none())).unwrap();
+    assert_eq!(moes(&d), [false, true, false, false, false, true]);
+    // (a key at the top where `language_config` is silent, as the release's `rms_norm_eps` would be; every key at the top with no `language_config`)
+    let d = describe(&unlimited_ocr_tiny(none(), j(serde_json::json!({"rms_norm_eps": 1e-5, "hidden_size": 256, "sliding_window": 8})))).unwrap();
+    assert_eq!((d.desc.final_norm.eps, attn(&d, 1).window), (1e-5, Some(8)));
+    let mut flat = unlimited_ocr_tiny(none(), none());
+    let lc = flat.as_object_mut().unwrap().remove("language_config").unwrap();
+    flat.as_object_mut().unwrap().extend(lc.as_object().unwrap().iter().filter(|(k, _)| *k != "architectures").map(|(k, v)| (k.clone(), v.clone())));
+    let d = describe(&flat).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), attn(&d, 0).window, attn(&d, 0).prompt_kept, moes(&d)[3]), (6, Some(8), true, true));
+    // (the window by any of its keys: the top's `sliding_window` alone, vLLM's `rswa_window` alone)
+    for top in [serde_json::json!({"sliding_window": 16}), serde_json::json!({"rswa_window": 16})] {
+        let d = describe(&unlimited_ocr_tiny(j(serde_json::json!({"sliding_window_size": null})), top)).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(attn(&d, 0).window, Some(16));
+    }
+    // (a scaled rotary is the config's: the second release's YaRN, with its base)
+    let yarn = serde_json::json!({"rope_theta": 500000.0, "rope_scaling": {"rope_type": "yarn", "type": "yarn", "factor": 4.0, "attention_factor": 1.0,
+        "beta_fast": 32, "beta_slow": 1, "original_max_position_embeddings": 1024}});
+    let d = describe(&unlimited_ocr_tiny(yarn, none())).unwrap_or_else(|e| panic!("{}", e.msg));
+    let r = attn(&d, 0).rope.unwrap();
+    assert!(r.theta == 5e5 && matches!(r.scaling, RopeScaling::Yarn { factor, original_max: 1024, .. } if factor == 4.0), "{r:?}");
+}
+
+/// What Unlimited OCR's builder does not take is refused in words that name the key: latent attention (the class's own default), heads that do not
+/// divide the width, a tied head or none, biases, another activation, scoring, choice or grouping of the experts, a scale of their sum, experts with no
+/// count a token, no window or windows that differ, a key the top and `language_config` say differently, a text model in `text_config`, and a key
+/// nobody knows, at the top or in `language_config`.
+#[test]
+fn unlimited_ocr_refuses_what_it_does_not_take_by_name() {
+    let refused = |keys: serde_json::Value, top: serde_json::Value, word: &str| {
+        let e = describe(&unlimited_ocr_tiny(keys, top)).map(|_| ()).unwrap_err().msg;
+        assert!(e.starts_with("unlimited_ocr: ") && e.contains(word), "{word}: {e}");
+    };
+    let none = || serde_json::json!({});
+    for (keys, word) in [
+        (serde_json::json!({"use_mla": true}), "latent attention"),
+        (serde_json::json!({"use_mla": null}), "use_mla true where unsaid"),
+        (serde_json::json!({"qk_rope_head_dim": 64}), "qk_rope_head_dim 64"),
+        (serde_json::json!({"qk_nope_head_dim": null}), "qk_nope_head_dim 128"),
+        (serde_json::json!({"num_attention_heads": 3}), "3 heads over 4 key heads"),
+        (serde_json::json!({"num_key_value_heads": 3}), "4 heads over 3 key heads"),
+        (serde_json::json!({"tie_word_embeddings": true}), "tie_word_embeddings"),
+        (serde_json::json!({"lm_head": false}), "lm_head"),
+        (serde_json::json!({"rm_head": true}), "rm_head"),
+        (serde_json::json!({"attention_bias": true}), "attention_bias"),
+        (serde_json::json!({"hidden_act": "gelu"}), "hidden_act"),
+        (serde_json::json!({"scoring_func": "sigmoid"}), "scoring_func"),
+        (serde_json::json!({"topk_method": "noaux_tc"}), "topk_method \"noaux_tc\""),
+        (serde_json::json!({"n_group": 2}), "n_group"),
+        (serde_json::json!({"topk_group": 2}), "topk_group"),
+        (serde_json::json!({"routed_scaling_factor": 2.5}), "routed_scaling_factor"),
+        (serde_json::json!({"num_experts_per_tok": null}), "num_experts_per_tok = None of 8 experts"),
+        (serde_json::json!({"num_experts_per_tok": 9}), "num_experts_per_tok = Some(9) of 8 experts"),
+        (serde_json::json!({"moe_layer_freq": 0}), "moe_layer_freq = 0"),
+        (serde_json::json!({"sliding_window_size": null}), "no sliding_window_size"),
+        (serde_json::json!({"sliding_window_size": 0}), "a window of [(\"sliding_window_size\", 0)]"),
+        (serde_json::json!({"zz_new_setting": 1}), "config key zz_new_setting"),
     ] {
-        let mut cfg = serde_json::json!({
+        refused(keys, none(), word);
+    }
+    refused(none(), serde_json::json!({"sliding_window": 128}), "a window of [(\"sliding_window_size\", 8), (\"sliding_window\", 128)]");
+    refused(none(), serde_json::json!({"hidden_size": 512}), "hidden_size is 512 at the top and 256 in language_config");
+    refused(none(), serde_json::json!({"zz_image_mode": 1}), "config key zz_image_mode");
+    refused(none(), serde_json::json!({"language_config": 3}), "language_config = 3 is not a config");
+    // (a greedy choice under the class's own spelling; the keys that name the two classes may differ)
+    assert!(describe(&unlimited_ocr_tiny(serde_json::json!({"topk_method": "gready", "routed_scaling_factor": 1.0}), none())).is_ok());
+    assert!(describe(&unlimited_ocr_tiny(none(), serde_json::json!({"torch_dtype": "bfloat16", "max_position_embeddings": 8192}))).is_ok());
+    // (a text model in `text_config` is another wrapper's)
+    let nested = serde_json::json!({"model_type": "unlimited_ocr", "text_config": {"model_type": "deepseek_v2", "hidden_size": 256}});
+    assert!(describe(&nested).unwrap_err().msg.contains("language_config and at the top"));
+}
+
+/// Unlimited-OCR-2 (`unlimited-ocr`, its config's shape's keys) is refused by the part no layer kind holds, its DASH sparse attention; so is a config of
+/// the first release's type that names one. The first release's own parts, which the kinds hold, are not in the words.
+#[test]
+fn unlimited_ocr_2_is_refused_by_its_sparse_attention() {
+    for mt in ["unlimited-ocr", "unlimited_ocr"] {
+        let cfg = serde_json::json!({
             "architectures": ["UnlimitedOCRForCausalLM"], "model_type": mt, "hidden_size": 1280, "num_hidden_layers": 12, "num_attention_heads": 10,
             "num_key_value_heads": 10, "use_mla": false, "qk_nope_head_dim": 0, "qk_rope_head_dim": 0, "v_head_dim": 128, "n_routed_experts": 64,
             "n_shared_experts": 2, "num_experts_per_tok": 6, "first_k_dense_replace": 1, "sliding_window_size": 128, "vocab_size": 129280,
             "vision_config": {"model_type": "vision", "image_size": 1024}, "projector_config": {"model_type": "mlp_projector", "n_embed": 1280},
+            "sliding_window": null, "_ring_window": 128, "sparse_attention_config": {"use_sparse_attention": true, "sparse_block_size": 32},
         });
-        cfg.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         let e = describe(&cfg).unwrap_err().msg;
         assert_eq!(e, format!("{mt}: {}", super::describe::UNLIMITED_OCR_NOT_DESCRIBED));
-        assert!(e.contains("keeps the prompt") && e.contains("DASH sparse attention"), "{e}");
+        assert!(e.contains("DASH sparse attention") && !e.contains("keeps the prompt"), "{e}");
     }
+    // (the second release's type with no sparse attention named is refused all the same: its type is the release's)
+    let bare = serde_json::json!({"model_type": "unlimited-ocr", "hidden_size": 1280, "sliding_window_size": 128});
+    assert_eq!(describe(&bare).unwrap_err().msg, format!("unlimited-ocr: {}", super::describe::UNLIMITED_OCR_NOT_DESCRIBED));
 }
 
 /// Step5 (Step-5-Preview's wrapper and its text model alone, their shape's keys) is refused by the part no layer kind holds: its full layers' sparse

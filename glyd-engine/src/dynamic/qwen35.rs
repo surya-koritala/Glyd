@@ -179,6 +179,7 @@ pub(crate) fn attention(d: usize, nq: usize, nk: usize, rotary: usize, qk: (usiz
         sbf16: false,
         picked: false,
         kept: None,
+        prompt_kept: None,
         sinks: None,
         v_scale: 1.0,
         q_pos_scale: None,

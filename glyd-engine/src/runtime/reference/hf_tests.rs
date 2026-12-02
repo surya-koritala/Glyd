@@ -58,6 +58,7 @@ fn attn(heads: usize, kv_heads: usize, head_dim: usize, rope: Option<Rope>) -> A
         kv_dyn: false,
         token_sinks: false,
         kv_in: false,
+        prompt_kept: false,
     }
 }
 

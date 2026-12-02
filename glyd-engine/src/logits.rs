@@ -918,18 +918,61 @@ fn described_cpu(dir: &Path) -> Result<Box<dyn Run>> {
 
 /// `described_cpu` of the description `edit` changes (a test's: another rounding point, say).
 fn described_cpu_with(dir: &Path, edit: fn(&mut crate::runtime::describe::Described)) -> Result<Box<dyn Run>> {
-    let d = dir.to_path_buf();
-    let load = move || {
-        let mut m = ref_model_with(&d, edit)?;
-        let mut pos = 0u32;
-        Ok(move |t: u32| {
-            let l = m.forward(&[t], pos).unwrap_or_else(|e| panic!("the reference at position {pos}: {}", e.msg)).pop().expect("a token's logits");
-            pos += 1;
-            l
-        })
-    };
-    let source = "the model's description (src/runtime/describe.rs) on the CPU reference of the layer kinds (src/runtime/reference)";
-    Ok(Box::new(CpuRef { load: Box::new(load), m: None, last: Vec::new(), source }))
+    Ok(Box::new(KindsRef { dir: dir.to_path_buf(), edit, m: None, pos: 0, told: false, last: Vec::new() }))
+}
+
+/// The CPU reference of the layer kinds on a model's description, a token at a time (`described_cpu`): a prompt is its tokens one after another, and
+/// the first token stepped after them is the first the model wrote, which says where the sequence's prompt ended (`RefModel::prompt_is`: the tokens
+/// run before it), as the executor's first step outside the scheduler does (`Dyn::step_with`). An attention whose window keeps the prompt reads it;
+/// no other kind does.
+struct KindsRef {
+    dir: std::path::PathBuf,
+    edit: fn(&mut crate::runtime::describe::Described),
+    m: Option<crate::runtime::reference::model::RefModel>,
+    pos: u32,
+    told: bool,
+    last: Vec<f32>,
+}
+
+impl KindsRef {
+    fn token(&mut self, t: u32) -> Result<()> {
+        if self.m.is_none() {
+            Run::reset(self)?;
+        }
+        let pos = self.pos;
+        let m = self.m.as_mut().expect("a model, loaded above");
+        self.last = m.forward(&[t], pos).unwrap_or_else(|e| panic!("the reference at position {pos}: {}", e.msg)).pop().expect("a token's logits");
+        self.pos += 1;
+        Ok(())
+    }
+}
+
+impl Run for KindsRef {
+    fn describe(&self) -> String {
+        "the model's description (src/runtime/describe.rs) on the CPU reference of the layer kinds (src/runtime/reference)".into()
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.m = Some(ref_model_with(&self.dir, self.edit)?);
+        (self.pos, self.told) = (0, false);
+        Ok(())
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
+        tokens.iter().try_for_each(|&t| self.token(t))
+    }
+    fn step(&mut self, t: u32) -> Result<()> {
+        if !self.told {
+            if self.m.is_none() {
+                Run::reset(self)?;
+            }
+            let pos = self.pos;
+            self.m.as_mut().expect("a model, loaded above").prompt_is(Some(pos));
+            self.told = true;
+        }
+        self.token(t)
+    }
+    fn logits(&mut self) -> Result<Vec<f32>> {
+        Ok(self.last.clone())
+    }
 }
 
 /// The CPU reference of the layer kinds on a fixture's tokens, as `drive` runs an engine (the prompt and each decode token; then, from a reset, the long
@@ -1114,6 +1157,8 @@ fn ref_pass(
         m.layers[b].seqs.insert(0, st);
     }
     let mut out = RefRun { rows: Vec::new(), routed: Vec::new(), picked: Vec::new(), indexers: mla.iter().map(|(_, ix)| ix.clone()).collect() };
+    // (the sequence's prompt: its tokens up to the first row asked, the prompt's last; the ones after are those the model wrote, a step each)
+    m.prompt_is(Some(rows_from as u32 + 1));
     for (i, &t) in tokens.iter().enumerate() {
         let l = m.forward(&[t], i as u32)?.pop().ok_or_else(|| Error("a token without logits".into()))?;
         if i >= rows_from {
@@ -2451,6 +2496,19 @@ pub const LONGCAT_SEED: u64 = 0x2026_1201_0000_0c47;
 pub fn longcat_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/longcat_tiny_manifest.json"), out, seed, true, "LongCat-Flash model")
 }
+
+/// Unlimited OCR's small text model (four layers 512 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; 4 heads of 128 over 4
+/// key heads with the plain rotary over the head, every layer's attention over a window of 2 positions that keeps the prompt; the first layer's
+/// feed-forward the gated MLP of 1024, the others' 16 experts of 128, 4 a token by the softmax of the router's logits, not divided by their sum, beside
+/// two shared experts held as one MLP of 256 added in full; the release's wrapper's keys, its text model's in `language_config` and at the top): the
+/// family's case, no release's. The fixed tokens' 12 steps after a prompt of 24 cross the window: from the third written token on, keys between the
+/// prompt and the window are masked. Its seed is `UNLIMITED_OCR_SEED`.
+pub fn unlimited_ocr_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/unlimited_ocr_tiny_manifest.json"), out, UNLIMITED_OCR_SEED, true, "Unlimited OCR text model")
+}
+
+/// The seed of `unlimited_ocr_random`'s draw.
+pub const UNLIMITED_OCR_SEED: u64 = 0x2026_1202_0000_0001;
 
 /// Kolibri-1's small model (four layers 512 wide, a vocabulary of 4096, a head of its own; 4 query and 2 key-value heads of 128, the queries and keys normed
 /// with a weight, each part between two norms: the first and third layers windowed to 8 positions with the plain rotary, the second and fourth over the
@@ -3928,6 +3986,17 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             // (no router and no indexer: no choice to keep from a tie)
             on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "unlimited-ocr",
+            family: "Unlimited OCR (plain attention over a window that keeps the prompt, a dense MLP then softmax-routed experts beside shared ones)",
+            weights: Weights::Random(unlimited_ocr_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 4 experts of 16 by the softmax of their logits: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
             also: None,
         },
         Case {
@@ -7283,6 +7352,10 @@ mod tests {
         }
         fn eos(&self) -> Vec<i64> {
             Vec::new()
+        }
+        fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
+            self.m[slot as usize].prompt_is(Some(n as u32));
+            Ok(())
         }
         fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<crate::sched::Sample>> {
             let mut sample = None;

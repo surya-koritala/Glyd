@@ -267,7 +267,8 @@ impl Model {
             .map(|l| {
                 let blocks = &d.desc.blocks[l * per..((l + 1) * per).min(d.desc.blocks.len())];
                 let mixer = blocks.iter().find_map(|b| match &b.body {
-                    Body::Mixer(Mixer::Attention(a)) if a.window.is_some() => Some(LayerKind::SlidingAttention),
+                    // (a window that keeps the prompt holds every key, as an attention over the whole context)
+                    Body::Mixer(Mixer::Attention(a)) if a.window.is_some() && !a.prompt_kept => Some(LayerKind::SlidingAttention),
                     Body::Mixer(Mixer::Attention(_)) => Some(LayerKind::FullAttention),
                     Body::Mixer(Mixer::Linear(_)) => Some(LayerKind::LinearAttention),
                     Body::Mixer(Mixer::Mamba2(_)) => Some(LayerKind::Mamba),

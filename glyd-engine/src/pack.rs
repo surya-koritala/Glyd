@@ -1816,6 +1816,7 @@ mod tests {
             "dory",
             "inkling",
             "ergo",
+            "unlimited-ocr",
         ];
         let (mut differ, mut types, mut refused, mut joined) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for case in cases {

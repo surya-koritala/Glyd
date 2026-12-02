@@ -464,6 +464,12 @@ impl RefModel {
         Ok(())
     }
 
+    /// The sequence's (slot 0's) prompt is its first `n` tokens: told to every attention whose window keeps the prompt (`Attn::prompt_kept`,
+    /// `RefLayer::prompt_is`), which a token after them reads; None: the prompt has not ended. A model with no such attention computes what it did.
+    pub fn prompt_is(&mut self, n: Option<u32>) {
+        self.layers.iter_mut().for_each(|l| l.prompt_is(0, n));
+    }
+
     /// The tokens of one sequence (slot 0) from position `start`: each token's logits.
     pub fn forward(&mut self, tokens: &[u32], start: u32) -> Result<Vec<Vec<f32>>> {
         self.forward_seen(tokens, start, &mut |_| {})
@@ -963,6 +969,7 @@ mod tests {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let mut layers = Vec::new();
         for k in 0..2 {

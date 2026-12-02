@@ -1102,6 +1102,11 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
     if layers == 0 || starts[layers] != m.layers.len() {
         return err(format!("{id}: {} blocks, where the executor's {layers} layers run {}", m.layers.len(), starts[layers]));
     }
+    // (the sequence's prompt is the rows of the first pass, and each step's row a token the model wrote: told to both sides, which an attention whose
+    // window keeps the prompt reads, `kinds::Attn::prompt_kept`; no other kind does)
+    let seq = dy.seqs().1;
+    dy.prompt_is(seq, Some(prompt));
+    m.prompt_is(Some(prompt as u32));
     // (every piece through the CUDA backend: each block's body built for its kind, the residual's operations around them, the embedding, the head)
     let cu = Cuda::over(&dy)?;
     let mut seam = Seam::new(&cu, &dy, &m)?;
@@ -1125,6 +1130,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
         Passes::Sequence => {
             let mut alone = RefModel::load(&d, &described_source(&ck, &d))?;
             crate::logits::put_token_map(&mut alone, dir)?;
+            alone.prompt_is(Some(prompt as u32));
             Some((alone, given.map_or_else(|| crate::logits::token_list(prompt + steps, m.desc.vocab, 0), <[u32]>::to_vec)))
         }
     };
@@ -1239,7 +1245,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// The cases kindcheck runs (all of them where none is named): the logits checks' cases (src/logits.rs `cases`) but those
 /// `addfamily::NOT_KINDCHECKED` names, which `addfamily::half_added` holds this list to.
-pub const CASES: [&str; 59] = [
+pub const CASES: [&str; 60] = [
     "gemma4",
     "gemma4-kv",
     "qwen35",
@@ -1255,6 +1261,7 @@ pub const CASES: [&str; 59] = [
     "granite-speech",
     "granite-docling",
     "granite-vision",
+    "unlimited-ocr",
     "mellum",
     "lfm3",
     "muse-glimmer",

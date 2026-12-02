@@ -731,6 +731,13 @@ impl crate::sched::ModelStep for Run {
         }
     }
     /// The sequence's images: every stage of a split told (`Split::set_images`); every layer across GPUs refuses them.
+    fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
+        match self {
+            Run::One(e) => crate::sched::ModelStep::prompt_len(e, slot, n),
+            // (stages and a group of GPUs load no model that reads it: `Dyn::build` refuses one)
+            Run::Split(_) | Run::Tp(_) => Ok(()),
+        }
+    }
     fn images(&mut self, slot: i32, prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<()> {
         match self {
             Run::One(e) => crate::sched::ModelStep::images(e, slot, prompt, images),
@@ -1164,6 +1171,13 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
+    // (a window that keeps the prompt is the dense lowering's alone, `lower::dense`: the attention's own operation over the masks of each row's prompt
+    // and window, `AttnOp::prompt_kept`)
+    if mixer(&|m| matches!(m, Mixer::Attention(a) if a.prompt_kept)) {
+        if let Some(p) = open(crate::runtime::kinds::Attn::PROMPT_KEPT_NOT_RUN) {
+            return Some(p);
+        }
+    }
     // (a block's norm times a low-rank gate of its normed value, A.X-K2's: the lowering of the latent attention on plain residuals runs it before a
     // block (`PLAIN_RUNS`, `Op::NormGate`); after a block, no lowering does)
     let gated = |n: &crate::runtime::kinds::Norm| n.kind == crate::runtime::kinds::NormKind::GatedRms;
@@ -1257,8 +1271,8 @@ pub fn inkling2_parts(d: &crate::runtime::describe::Described) -> [(bool, &'stat
 
 /// The parts the dense lowering runs and no other does (`lower::dense`): a parallel block, a value residual, looped depth, Inkling's (relative logits,
 /// the log-scaled temperature, short convolutions with their residual, an MLP's and a router's learned scalars, experts every token takes, a gate and up
-/// of rows interleaved), and Ergo's (matrices stored turned, which its loader turns as it reads them; each expert's output normed by its own weight).
-/// `not_run` refuses them for the other lowerings.
+/// of rows interleaved), Ergo's (matrices stored turned, which its loader turns as it reads them; each expert's output normed by its own weight), and
+/// Unlimited OCR's (an attention's window that keeps the prompt). `not_run` refuses them for the other lowerings.
 pub const DENSE_RUNS: &[&str] = &[
     STORED_FORM_NOT_RUN,
     crate::runtime::kinds::Moe::OUT_NORM_NOT_RUN,
@@ -1272,6 +1286,7 @@ pub const DENSE_RUNS: &[&str] = &[
     crate::runtime::kinds::Moe::SINK_NOT_RUN,
     crate::runtime::kinds::Router::LEARNED_SCALE_NOT_RUN,
     DEINTERLEAVED_NOT_RUN,
+    crate::runtime::kinds::Attn::PROMPT_KEPT_NOT_RUN,
 ];
 
 /// The refusal of a matrix whose rows the checkpoint stores as two halves interleaved (`describe::Source::Deinterleaved`, Inkling's gate and up) by a

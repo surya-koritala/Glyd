@@ -218,6 +218,13 @@ pub struct AttnOp {
     /// stacked after the others'), beside the scaled scores in the head's softmax, attending to nothing (kernels/attn.cu `at_sink`, `sink_rs`). The warp kernels
     /// and the parts kernel's merge alone add a sink (`warp_only`). None: none.
     pub sink_col: Option<usize>,
+    /// The attention whose window keeps the prompt (`kinds::Attn::prompt_kept`, Unlimited OCR's reference sliding window), its window this many positions:
+    /// over a ring that holds every key (`window` 0), each row scores the keys its mask holds, the positions of its sequence's prompt and its own last
+    /// ones, the query's among them. The masks are a bit a position, the same for every key-value head, written before the attention's kernels by one of
+    /// their own from each row's position and its sequence's prompt length (kernels/attn.cu `attn_prompt_mask`, `Dyn::prompt_masks`), in the room the
+    /// block-max indexer's masks have (`picked::KeptRun`), and read as those are (`at_kept`). The warp kernels alone read a mask (`warp_only`), and the
+    /// host says each row's prompt length when it launches them, so a model with one captures no graph (`keeps_prompt`). None: none.
+    pub prompt_kept: Option<usize>,
 }
 
 /// Relative-position logits as an attention operation reads them (`AttnOp::rel`): the query's mix at column `off` of the projection's row, `dim` values a head,
@@ -278,6 +285,9 @@ impl std::fmt::Debug for AttnOp {
         if let Some(c) = &self.sink_col {
             s.field("sink_col", c);
         }
+        if let Some(w) = &self.prompt_kept {
+            s.field("prompt_kept", w);
+        }
         s.finish()
     }
 }
@@ -308,6 +318,10 @@ impl AttnOp {
         }
         if a.sinks || a.bias || a.indexer.is_some() {
             return err("attention with sinks, a bias or an indexer: not an operation of this executor (a sparse attention's is `picked` or `kept`)");
+        }
+        // (a window that keeps the prompt is `prompt_kept`'s operation, which the dense lowering of plain layers makes: any other lowering refuses it here)
+        if a.prompt_kept {
+            return err(format!("attention: {}", kinds::Attn::PROMPT_KEPT_NOT_RUN));
         }
         if a.gate.is_some_and(|g| g.from == kinds::GateFrom::Latent) {
             return err(format!("attention: {}", kinds::GateFrom::LATENT_NOT_RUN));
@@ -425,7 +439,32 @@ impl AttnOp {
             rel,
             log_scale: a.log_scale,
             sink_col,
+            prompt_kept: None,
         })
+    }
+
+    /// The operation of an attention whose window keeps the prompt (`a` with `kinds::Attn::prompt_kept`): the attention over the whole context (`of`, its
+    /// ring every key's) reading the masks made of each row's prompt and window (`prompt_kept`: the window). A window of a position or more, keys and
+    /// values of its own, a bit a position for every position the kernels' masks hold; sinks, relative logits, an indexer and another block's keys and
+    /// values are not this operation's.
+    pub fn prompt_kept(a: &kinds::Attn, src: Slot, ring: usize, table: Option<usize>, qk: Option<(usize, usize)>) -> Result<AttnOp> {
+        let Some(w) = a.window.filter(|&w| a.prompt_kept && w > 0 && w <= i32::MAX as usize) else {
+            return err(format!("an attention with no window that keeps the prompt (a window of {:?}, the prompt kept {})", a.window, a.prompt_kept));
+        };
+        if a.sinks || a.token_sinks || a.indexer.is_some() || a.kv_from.is_some() || a.rel.is_some() {
+            return err(format!(
+                "a window that keeps the prompt on an attention with sinks ({}, a row's own {}), an indexer ({}), another block's keys and values ({:?}) or \
+                 relative logits ({}): not an operation of this executor",
+                a.sinks,
+                a.token_sinks,
+                a.indexer.is_some(),
+                a.kv_from,
+                a.rel.is_some()
+            ));
+        }
+        let mut x = AttnOp::of(&kinds::Attn { window: None, prompt_kept: false, ..a.clone() }, src, ring, table, qk)?;
+        x.prompt_kept = Some(w);
+        Ok(x)
     }
 
     /// `self`, its relative logits' bank the small tensor `table` (bf16 [dim, extent]); refused on an attention with no relative logits.
@@ -586,7 +625,8 @@ impl AttnOp {
             g_head: g.head as i32,
             dv: self.dv as i32,
             shards: self.shards as i32,
-            pblock: self.kept.unwrap_or(0) as i32,
+            // (a window that keeps the prompt: a bit a position)
+            pblock: self.kept.unwrap_or(self.prompt_kept.map_or(0, |_| 1)) as i32,
             round: self.round as i32,
             sbf16: self.sbf16 as i32,
             S: SPLITS as i32,
@@ -616,10 +656,16 @@ impl AttnOp {
 
     /// Whether this attention runs on the kind's warp kernel (a prompt chunk) and its parts kernel with their merge (a decode row) alone: one with sinks, which
     /// those add to a row's sum; heads of 192, which only those have an instance for; values narrower than the head, whose output those write `dv` apart;
-    /// relative logits, whose bias those add to a score (`rel`). Not the prompt kernel on the tensor cores, not the GPU library's decode, and its ring is not
-    /// held in 12-bit pages (`kv12::shapes`).
+    /// relative logits, whose bias those add to a score (`rel`); masks of the keys a row attends to, which those read (`kept`, `prompt_kept`). Not the prompt
+    /// kernel on the tensor cores, not the GPU library's decode, and its ring is not held in 12-bit pages (`kv12::shapes`).
     pub(crate) fn warp_only(&self) -> bool {
-        self.sinks.is_some() || self.sink_col.is_some() || self.d == 192 || self.dv != self.d || self.kept.is_some() || self.rel.is_some()
+        self.sinks.is_some()
+            || self.sink_col.is_some()
+            || self.d == 192
+            || self.dv != self.d
+            || self.kept.is_some()
+            || self.rel.is_some()
+            || self.prompt_kept.is_some()
     }
 
     /// The decode's calls a row's query heads take (8 at most each).
@@ -727,6 +773,24 @@ pub(crate) struct AttnArgs {
     pub sink_rs: i64,
 }
 
+/// kernels/attn.cu's attn_prompt_mask, line for line, for one word of one row's mask: the bits of positions 32 `word` on that the row at position `row`
+/// of a sequence whose prompt is `prompt` tokens attends to under a window of `window` that keeps the prompt. What the tests hold to the CPU
+/// reference's rule (`reference::attention::in_window`).
+#[cfg(test)]
+fn prompt_mask_word(row: i32, word: i32, prompt: i32, window: i32) -> u32 {
+    let mut bits = 0u32;
+    for b in 0..32 {
+        let kp = word * 32 + b;
+        if kp <= row && (kp < prompt || row - kp < window) {
+            bits |= 1u32 << b;
+        }
+    }
+    bits
+}
+
+/// Threads of a block of the kernel that writes the masks of a window that keeps the prompt (kernels/attn.cu `attn_prompt_mask`: a thread a row's word).
+const PROMPT_MASK_THREADS: usize = 256;
+
 /// kernels/attn.cu's kernels, each by its type (`crate::kt`).
 pub(crate) struct KernAttn {
     prep64: crate::kt::attn_prep64,
@@ -748,6 +812,7 @@ pub(crate) struct KernAttn {
     gate: crate::kt::attn_gate,
     pf64: crate::kt::attn_pf64,
     pf128: crate::kt::attn_pf128,
+    prompt_mask: crate::kt::attn_prompt_mask,
     /// Whether prompt chunks take the tensor-core kernels (the kind's own for heads of 64 and 128, the library's for 256 and 512; a development build's GLYD_ATTN_FA=0:
     /// the warp kernels).
     pub fa: bool,
@@ -775,6 +840,7 @@ impl KernAttn {
             gate: dev.typed()?,
             pf64: dev.typed()?,
             pf128: dev.typed()?,
+            prompt_mask: dev.typed()?,
             // (on. The figures that chose it are the kernels' before these, research/gemma4-kld/results-fa-2026-10-15: against transformers bf16 on gemma-4-31B QAT,
             // wikitext 32 x 512, KLD 0.0192 for g4_fa256 + g4_fa512b where g4_attn_t's was 0.0225. The kernel that runs now is not measured this way)
             fa: {
@@ -876,6 +942,18 @@ impl KernAttn {
             )?;
         }
         self.gate(s, a)
+    }
+
+    /// The masks of `n` rows of one sequence whose attention's window keeps the prompt (`AttnOp::prompt_kept`): row t, at position `kpos[t]`, a bit a
+    /// position for each of its `nk` key-value heads, `words` words a head at `mask`, set for the positions up to its own that are before `prompt` (the
+    /// sequence's prompt length) or among its last `window`.
+    ///
+    /// # Safety
+    /// `kpos` holds n positions and `mask` n nk words words.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn prompt_mask(&self, s: Stream, kpos: u64, mask: u64, n: usize, nk: usize, words: usize, prompt: i32, window: i32) -> Result<()> {
+        let grid = [(n * words).div_ceil(PROMPT_MASK_THREADS) as u32, 1, 1];
+        launch!(self.prompt_mask, grid, [PROMPT_MASK_THREADS as u32, 1, 1], s; kpos, mask, n as i32, nk as i32, words as i32, prompt, window)
     }
 
     /// The warp kernels' attention of `a.n` rows (R rows a block), then the gate.
@@ -1001,6 +1079,12 @@ impl Dyn {
             let (pick, words) = self.kept_at(a, block, 0, k)?;
             (x.pick, x.pwords) = (pick, words as i32);
         }
+        if let Some(w) = a.prompt_kept {
+            // (the pass's first rows, a row a sequence: each row's mask of its own sequence's prompt)
+            let slots: Vec<(usize, usize)> = self.row_tags(k).into_iter().map(|(slot, _)| (slot, 1)).collect();
+            let (pick, words) = self.prompt_masks(a, w, 0, pos.1, &slots)?;
+            (x.pick, x.pwords) = (pick, words as i32);
+        }
         if let Some(rp) = self.pages12(p, a.ring) {
             self.kept_alone(a)?;
             self.kv12_decode_at(a.ring, k, a.nq, x.qo, x.out, (tab, dup / rp.parts * t), 0)?;
@@ -1103,12 +1187,43 @@ impl Dyn {
     }
 
     /// An attention over a block-max indexer's masks is the warp kernels' alone: over 12-bit pages, whose attention is the GPU library's and reads no mask,
-    /// it is refused by name (`kv12::shapes` gives such a layer no pages, so this is not met).
+    /// it is refused by name (`kv12::shapes` gives such a layer no pages, so this is not met). So is one whose window keeps the prompt.
     fn kept_alone(&self, a: &AttnOp) -> Result<()> {
-        match a.kept {
-            Some(_) => err("an attention over a block-max indexer's picks over 12-bit pages: the pages' attention reads no mask (serve it with bf16 pages)"),
-            None => Ok(()),
+        match (a.kept, a.prompt_kept) {
+            (Some(_), _) => {
+                err("an attention over a block-max indexer's picks over 12-bit pages: the pages' attention reads no mask (serve it with bf16 pages)")
+            }
+            (None, Some(_)) => {
+                err("an attention whose window keeps the prompt over 12-bit pages: the pages' attention reads no mask (serve it with bf16 pages)")
+            }
+            (None, None) => Ok(()),
         }
+    }
+
+    /// The sequence (slot) an operation on one sequence's rows runs on now: the pass's part's in a pass over several, else the selected one.
+    fn row_slot(&self) -> usize {
+        self.at.get().map_or(self.seq, |k| self.parts[k].slot)
+    }
+
+    /// The masks of an attention whose window keeps the prompt (`a`, its window `window`) for the pass's rows from row `row0`, whose positions are at
+    /// `kpos`: `runs` gives the rows in order as (sequence, rows of it), and each run's masks are written from its rows' positions and its sequence's
+    /// prompt length as the host holds it now (`Dyn::prompt_of`: what `prompt_is` was last told; every position where it was told none). Their address
+    /// and a head's words, for the kernels' arguments (`AttnArgs::pick`, `pwords`). Queued on the pass's stream before the attention that reads them;
+    /// the room is the block-max indexers' (`picked::KeptRun`), which no other operation of such a model writes.
+    unsafe fn prompt_masks(&self, a: &AttnOp, window: usize, row0: usize, kpos: u64, runs: &[(usize, usize)]) -> Result<(u64, usize)> {
+        if self.capturing.get() || self.graph.is_some() {
+            return err("an attention whose window keeps the prompt in a captured graph: its masks are made of what the host knows when a pass is launched");
+        }
+        let n: usize = runs.iter().map(|r| r.1).sum();
+        let (mask, words) = self.kept_at(a, 1, row0, n)?;
+        let mut at = 0usize;
+        for &(slot, rows) in runs {
+            let prompt = self.prompt_of(slot).min(i32::MAX as usize) as i32;
+            self.ka.prompt_mask(self.dev.stream, kpos + (4 * at) as u64, mask + (at * a.nk * words * 4) as u64, rows, a.nk, words, prompt, window as i32)?;
+            at += rows;
+        }
+        self.mark("attention: the masks of the prompt and the window")?;
+        Ok((mask, words))
     }
 
     /// The attention of the prepared queries over the ring into Att: a decode row's (n up to the step's rows, or a verify pass's) in parts, a prompt chunk's whole.
@@ -1128,6 +1243,11 @@ impl Dyn {
         if let Some(block) = a.kept {
             // (the sequence's rows in the pass, where the pick before it left their masks)
             let (pick, words) = self.kept_at(a, block, self.rows_before(1) as usize / 2, n)?;
+            (x.pick, x.pwords) = (pick, words as i32);
+        }
+        if let Some(w) = a.prompt_kept {
+            // (the sequence's rows in the pass: its prompt's length for all of them)
+            let (pick, words) = self.prompt_masks(a, w, self.rows_before(1) as usize / 2, pos.1, &[(self.row_slot(), n)])?;
             (x.pick, x.pwords) = (pick, words as i32);
         }
         let decode = n <= self.split_rows || self.verifying.get();
@@ -1617,6 +1737,7 @@ mod tests {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         }
     }
 
@@ -1720,6 +1841,65 @@ mod tests {
         refused(Attn { indexer: Some(kinds::Indexer { form: local3, top_k: 256, ..ix.clone() }), ..kind(128, None) }, "the query's own among those kept");
         refused(Attn { window: Some(64), ..sparse.clone() }, "window");
         refused(kind(128, None), "no block-max indexer");
+    }
+
+    /// A window that keeps the prompt (Unlimited OCR's) is an operation of its own making: the attention over the whole context (`of`, a window of 0 for
+    /// the kernels, whose ring holds every key) that reads a mask of a bit a position on the warp kernels alone, so no library decode and no 12-bit pages;
+    /// `of`, which every other lowering makes its attention by, refuses the kind by name. Its masks are the kernel's (its lines on the host,
+    /// `prompt_mask_word`) and those are the CPU reference's rule, key by key: a prompt's row every position up to its own, a written row the prompt and
+    /// its last `window` positions, a prompt not said (the host's `usize::MAX`, the kernel's largest int) every position, a row at a negative position none.
+    #[test]
+    fn a_window_that_keeps_the_prompt_is_its_own_operation_and_its_masks_the_references() {
+        use crate::runtime::reference::attention::in_window;
+        let a = Attn { window: Some(128), prompt_kept: true, q_norm: None, k_norm: None, ..kind(128, None) };
+        let Err(e) = AttnOp::of(&a, Slot::Proj, 0, Some(0), None) else { panic!("a window that keeps the prompt, taken as a plain window") };
+        assert_eq!(e.msg, format!("attention: {}", Attn::PROMPT_KEPT_NOT_RUN));
+        let x = AttnOp::prompt_kept(&a, Slot::Proj, 3, Some(0), None).unwrap();
+        assert_eq!((x.prompt_kept, x.window, x.kept, x.ring, x.warp_only(), x.lib_decode()), (Some(128), 0, None, 3, true, false));
+        let args = x.args(5, 1e-6);
+        assert_eq!((args.window, args.pblock, args.pwords, args.pick), (0, 1, 0, 0));
+        // (but for the masks it is the attention over the whole context)
+        let whole = AttnOp::of(&Attn { window: None, prompt_kept: false, ..a.clone() }, Slot::Proj, 3, Some(0), None).unwrap();
+        assert_eq!(AttnOp { prompt_kept: None, ..x.clone() }, whole);
+        assert!(whole.lib_decode() && !whole.warp_only());
+        assert!(format!("{x:?}").ends_with("prompt_kept: 128 }") && !format!("{whole:?}").contains("prompt_kept"));
+        // (what it is not)
+        let refused = |a: Attn, word: &str| {
+            let Err(e) = AttnOp::prompt_kept(&a, Slot::Proj, 0, Some(0), None) else { panic!("{word}: taken") };
+            assert!(e.msg.contains(word), "{}", e.msg);
+        };
+        refused(Attn { window: None, ..a.clone() }, "no window that keeps the prompt");
+        refused(Attn { window: Some(0), ..a.clone() }, "no window that keeps the prompt");
+        refused(Attn { prompt_kept: false, ..a.clone() }, "the prompt kept false");
+        refused(Attn { sinks: true, ..a.clone() }, "sinks (true");
+        refused(Attn { kv_from: Some(0), ..a.clone() }, "another block's keys and values (Some(0))");
+        // (the masks, key by key, against the reference's rule: prompts of 0 to 70 tokens and none said, windows of 1 to 40, rows over three words)
+        let words = 3;
+        for window in [1usize, 2, 31, 32, 33, 40] {
+            let kind = Attn { window: Some(window), ..a.clone() };
+            for prompt in [Some(0u32), Some(1), Some(31), Some(32), Some(33), Some(64), Some(70), None] {
+                let told = prompt.map_or(usize::MAX, |p| p as usize).min(i32::MAX as usize) as i32;
+                for row in 0..words * 32 {
+                    for word in 0..words {
+                        let bits = prompt_mask_word(row, word, told, window as i32);
+                        for b in 0..32 {
+                            let kp = word * 32 + b;
+                            let want = kp <= row && in_window(&kind, prompt, row as u32, kp as u32);
+                            assert_eq!(bits >> b & 1 == 1, want, "window {window}, prompt {prompt:?}, row {row}, key {kp}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!((0..words).map(|w| prompt_mask_word(-1, w, 5, 4)).collect::<Vec<_>>(), [0, 0, 0]);
+        // (a written row by hand: the prompt's 3 keys, then its last 2 positions; and a prompt's row, every key up to its own)
+        assert_eq!(prompt_mask_word(7, 0, 3, 2), 0b1100_0111);
+        assert_eq!(prompt_mask_word(2, 0, 3, 2), 0b0111);
+        // (the kernel's lines are the ones mirrored here)
+        let src = include_str!("../../kernels/attn.cu");
+        assert!(src.contains("attn_prompt_mask(const int* kpos, unsigned* mask, int n, int nk, int pwords, int prompt, int window)"));
+        assert!(src.contains("if (kp <= row && (kp < prompt || row - kp < window)) bits |= 1u << b;"));
+        assert!(src.contains("mask[((size_t)t * nk + j) * pwords + word] = bits;"));
     }
 
     /// kernels/attn.cu's AttnArgs: 16 pointers, a long long, an unsigned long long and a pointer more, 26 ints, 6 floats, no padding.

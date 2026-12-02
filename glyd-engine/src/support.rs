@@ -144,6 +144,12 @@ pub enum Family {
     /// turned; its embedding and norms, fp32 as released, are held as bf16 (the residual the executor holds rounds a row of the embedding alike). It runs
     /// lossless: its lossy levels are saves the packer does not write of experts stacked in one tensor (`pack::STACKED_NOT_SAVED`). Its MXFP8 release's
     /// experts, FP8 stacked a layer, are a form no loader reads: refused by name. The release is 2.2 TB of bf16, which no one GPU holds.
+    /// Unlimited OCR is one, by its wrapper's model type (`unlimited_ocr`), its text model alone: plain attention over a window that keeps the prompt (a
+    /// token the model writes attends to the whole prompt and to its last positions: the attention over the whole context reading a mask a row, written
+    /// from the row's position and its sequence's prompt length, which the scheduler tells the step), a dense MLP in the first layer and softmax-routed
+    /// experts beside shared ones in the others. Such a model's passes run eager (no graph holds a prompt's length), its keys and values in bf16 rings,
+    /// on one GPU with no draft model. Its SAM and CLIP vision encoders and its projector are left by name: it reads no images. Its second release's
+    /// sparse attention is refused by name.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its

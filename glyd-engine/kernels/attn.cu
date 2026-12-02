@@ -415,6 +415,25 @@ extern "C" __global__ void attn_gate(AttnArgs a) {
     *o = f2b(at_gated(a, b2f(*o), t, h, d));
 }
 
+// ---- the masks of a window that keeps the prompt ---------------------------------------------------------------------------------------------------------------------
+// The keys each of n rows of one sequence attends to under a window that keeps the prompt (`kinds::Attn::prompt_kept`, Unlimited OCR's reference sliding window), as
+// the masks at_kept reads with a bit a position (`pblock` 1): row t, at position kpos[t], attends to the key at position kp <= kpos[t] where kp is before `prompt`
+// (the sequence's prompt length: a row of the prompt, at a position before it, attends to every key up to its own) or among the row's last `window` positions, its own
+// one of them (kpos[t] - kp < window). The same mask for each of the row's nk key-value heads, `pwords` words a head: row t's head j at mask + (t nk + j) pwords
+// words, position kp its word kp >> 5's bit kp & 31. A thread a (row, word); grid ceil(n pwords / threads). A row at a negative position (none of a sequence) is no key.
+extern "C" __global__ void __launch_bounds__(256) attn_prompt_mask(const int* kpos, unsigned* mask, int n, int nk, int pwords, int prompt, int window) {
+    const size_t at = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (at >= (size_t)n * pwords) return;
+    const int t = (int)(at / pwords), word = (int)(at % pwords);
+    const int row = kpos[t];
+    unsigned bits = 0u;
+    for (int b = 0; b < 32; b++) {
+        const int kp = word * 32 + b;
+        if (kp <= row && (kp < prompt || row - kp < window)) bits |= 1u << b;
+    }
+    for (int j = 0; j < nk; j++) mask[((size_t)t * nk + j) * pwords + word] = bits;
+}
+
 // ---- a prompt chunk's attention on the tensor cores -------------------------------------------------------------------------------------------------------------------
 // FlashAttention-2's loop with attn_rows_t's arithmetic (at_score, exp2 of the score less the
 // running maximum, the probabilities rounded to bf16 for the values, their fp32 sum dividing at the end), Q K^T and P V as mma.sync m16n8k16 bf16 products. A block takes

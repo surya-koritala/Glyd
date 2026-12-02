@@ -532,6 +532,13 @@ pub struct Attn {
     /// the keys' input, the values' the values', and every other product (the queries, the relative states, the sink, the output gate) the queries'.
     /// False elsewhere.
     pub kv_in: bool,
+    /// The window keeps the prompt (Unlimited OCR's reference sliding window, R-SWA): with `window`, a query at position p of a sequence whose prompt is
+    /// its first P tokens attends to the key at position j <= p where j < P or p - j < window. So a token of the prompt attends to every token before it
+    /// and to itself, as with no window; a token the model writes attends to the whole prompt and to the last `window` positions, its own among them, and
+    /// the keys between, from P to p - window, are masked. P is the sequence's own state, the length of the prompt of the request it runs
+    /// (`reference::attention::KvCache::prompt`; on the executor `Dyn::prompt_is`): until it is said, every token is the prompt's. The ring holds every
+    /// key, as an attention's over the whole context does. Only with `window`. False elsewhere.
+    pub prompt_kept: bool,
 }
 
 /// Inkling 2's L2 clips (`Inkling2L2Clip`, `Inkling2ScaledL2Clip`): a vector v becomes v min(1, t / (|v| + 1e-6)), |v| its L2 length, in f32, the
@@ -649,9 +656,15 @@ impl Attn {
     /// The refusal of keys and values that read inputs of their own (`Attn::kv_in`) by a lowering that does not run them: the CPU reference computes them.
     pub const KV_IN_NOT_RUN: &'static str = "an attention whose queries, keys and values read three inputs, each its own mix of the residual and its own \
                                              norm, which the executor does not run yet";
+
+    /// The refusal of a window that keeps the prompt (`Attn::prompt_kept`) by a lowering that does not run one: the CPU reference computes it, the
+    /// executor runs it in the dense lowering of plain layers (`dynamic::lower::dense`, `split::DENSE_RUNS`: the attention kind's own operation over a
+    /// mask it writes of each row's prompt and window, `AttnOp::prompt_kept`), on one GPU with no draft model (`Dyn::build`).
+    pub const PROMPT_KEPT_NOT_RUN: &'static str = "an attention whose window keeps the prompt (a token the model writes attends to the whole prompt and to \
+                                                   its last positions, the keys between masked), which the executor does not run yet";
 }
 
-/// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale`, `o_norm`, `rel`, `log_scale`, `conv`, `clip`, `kv_dyn`, `token_sinks` and `kv_in` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
+/// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale`, `o_norm`, `rel`, `log_scale`, `conv`, `clip`, `kv_dyn`, `token_sinks`, `kv_in` and `prompt_kept` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
 /// they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Attn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -701,6 +714,9 @@ impl std::fmt::Debug for Attn {
         }
         if self.kv_in {
             s.field("kv_in", &self.kv_in);
+        }
+        if self.prompt_kept {
+            s.field("prompt_kept", &self.prompt_kept);
         }
         s.finish()
     }
