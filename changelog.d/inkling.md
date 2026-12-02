@@ -11,4 +11,4 @@
   state; the shared experts follow the routed ones in the experts' stacks, every token choosing them by a choice bias past any score.
 - `glyd fit` sizes Inkling-Small from its header: penguin about 335.4 GiB on one GPU, which no preset machine has, so no plan is made. Its lossy
   levels are refused: the packer does not write its interleaved gate and up rows yet, and the expert cache places none of its shared experts.
-- A small random model of the layout is a case of the logits checks (recorded on the CPU reference) and of `kindcheck`. No GPU has run it yet.
+- A small random model of the layout is a case of the logits checks (recorded on the CPU reference) and of `kindcheck`. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
