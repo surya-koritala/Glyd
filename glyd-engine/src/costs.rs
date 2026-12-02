@@ -6,8 +6,7 @@
 
 use crate::ffi::{err, Error, Result};
 use crate::gpu_ops::GpuOps;
-use crate::nemotron::{ConfigNemotronH, NhKind};
-use crate::qwen35::{Config35, Kind, Pack35, Tensor35};
+use crate::qwen35::{Pack35, Tensor35};
 use crate::tools::obj;
 use crate::weights::Layout;
 use glyd_gpu::json::{self, Value};
@@ -105,13 +104,17 @@ impl Found {
     }
 }
 
-// ---- the families -----------------------------------------------------------------------------------------------------------------------------------------------------------------
+// ---- the model, by its description ------------------------------------------------------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LayerKind {
     FullAttention,
+    /// Attention over a window of the last tokens: its keys and values a ring of the window, a sequence's state.
+    SlidingAttention,
     LinearAttention,
     Mamba,
+    /// A gated short convolution in the attention's place (LFM's): its last values a sequence's state.
+    ShortConv,
     Moe,
 }
 
@@ -119,113 +122,211 @@ impl LayerKind {
     pub fn name(self) -> &'static str {
         match self {
             LayerKind::FullAttention => "full_attention",
+            LayerKind::SlidingAttention => "sliding_attention",
             LayerKind::LinearAttention => "linear_attention",
             LayerKind::Mamba => "mamba",
+            LayerKind::ShortConv => "short_conv",
             LayerKind::Moe => "moe",
         }
     }
 }
 
-/// The families this reads: what each says of its layers, its packs and the tensors it keeps as they are (the engine's own lists: src/qwen35.rs, src/nemotron.rs).
-enum Family {
-    Qwen(Config35),
-    Nemotron(ConfigNemotronH),
+/// A model as a profile reads it, for every row whose levels the one-GPU route loads (a row with lossy levels on one GPU, `Support::lossy`, and the plain
+/// dense kind's): its description (`describe_config`) lowered whole as that route's loader lowers it (`split::lowered_described`), and its support row.
+/// Each layer's kind, its keys and values a token and its state a sequence as the lowering holds them, the experts of its block of experts and the experts
+/// a token takes; each matrix of a level's save (`pack::described_groups`) and each tensor kept as it is, with its layer and what it is by its role in the
+/// description; the layout the row's loader packs a matrix in at a level (`Lossy::pack`).
+struct Model {
+    family: &'static str,
+    hidden: usize,
+    vocab: usize,
+    max_pos: usize,
+    tied: bool,
+    layers: Vec<LayerCost>,
+    /// Each pack, its layer (None: the model's own), what it is, and for a routed expert's matrix its block's experts and whether it is the second matrix.
+    packs: Vec<(Pack35, Option<usize>, Comp, Option<(usize, bool)>)>,
+    kept: Vec<(Tensor35, Option<usize>, Comp)>,
+    pack: Option<fn(Layout, &str) -> Layout>,
+    /// Parts of the checkpoint the description does not read (`Described::unread`).
+    unread: Vec<String>,
+    state_type: String,
 }
 
-impl Family {
-    /// The family of the config.json `m` (parsed once).
-    fn of(m: &crate::runtime::config::ModelConfig, generation: Option<&str>, saved_causal: bool) -> Result<Family> {
-        match m.family() {
-            Some(crate::support::Family::NemotronH) => return Ok(Family::Nemotron(ConfigNemotronH::of(m, "config.json", generation)?)),
-            Some(crate::support::Family::Gemma4) => return err("a Gemma 4 model: `costs` describes Qwen3.5-family and Nemotron-H models alone"),
-            _ => {}
-        }
-        let mut c =
-            Config35::of(m, "config.json", generation).map_err(|e| Error(format!("costs: {} (Qwen3.5-family and Nemotron-H models are described)", e.msg)))?;
-        if saved_causal {
-            // (a glyd-v7 save holds the text model under the causal LM's names, whatever its config.json says of the checkpoint it came from, and no vision tower)
-            (c.prefix, c.vision) = ("model.", false);
-        }
-        Ok(Family::Qwen(c))
-    }
-
-    fn name(&self) -> &'static str {
-        match self {
-            Family::Qwen(_) => "Qwen3.5",
-            Family::Nemotron(_) => "Nemotron-H",
-        }
-    }
-
-    fn layers(&self) -> Vec<LayerKind> {
-        match self {
-            Family::Qwen(c) => c.kinds.iter().map(|k| if *k == Kind::Full { LayerKind::FullAttention } else { LayerKind::LinearAttention }).collect(),
-            Family::Nemotron(c) => c
-                .kinds
-                .iter()
-                .map(|k| match k {
-                    NhKind::Mamba => LayerKind::Mamba,
-                    NhKind::Attention => LayerKind::FullAttention,
-                    NhKind::Moe => LayerKind::Moe,
-                })
-                .collect(),
-        }
-    }
-
-    fn packs(&self) -> Vec<Pack35> {
-        match self {
-            Family::Qwen(c) => c.packs(),
-            Family::Nemotron(c) => c.packs(),
-        }
-    }
-
-    fn kept(&self) -> Vec<Tensor35> {
-        match self {
-            Family::Qwen(c) => c.kept(),
-            Family::Nemotron(c) => c.kept(),
-        }
-    }
-
-    /// (hidden, vocab, max_pos, tied head)
-    fn dims(&self) -> (usize, usize, usize, bool) {
-        match self {
-            Family::Qwen(c) => (c.hidden, c.vocab, c.max_pos, c.tie),
-            Family::Nemotron(c) => (c.hidden, c.vocab, c.max_pos, c.tie),
-        }
-    }
-
-    /// A token's keys and values in one full-attention layer (bf16), and one recurrent layer's state a sequence holds.
-    fn per_layer(&self) -> (u64, u64) {
-        match self {
-            Family::Qwen(c) => ((2 * c.kv_heads * c.head_dim * 2) as u64, c.state_bytes() / c.linear_layers().max(1) as u64),
-            Family::Nemotron(c) => ((2 * c.kv_heads * c.head_dim * 2) as u64, c.state_bytes() / c.layers_of(NhKind::Mamba).max(1) as u64),
-        }
-    }
-
-    /// (experts a layer, the experts a token takes) where the model has routed experts.
-    fn moe(&self) -> Option<(usize, usize)> {
-        match self {
-            Family::Nemotron(c) if c.layers_of(NhKind::Moe) > 0 => Some((c.moe.experts, c.moe.top_k)),
-            _ => None,
-        }
-    }
-
-    /// The bytes a pack takes at `level` where the files do not say (packed as the loader would pack it: plan.rs `sizing::bits` a weight in its layout).
-    fn estimate(&self, level: Layout, p: &Pack35) -> Result<u64> {
-        let weights = (p.rows() * p.cols) as u64;
-        match self {
-            Family::Nemotron(c) if level == Layout::Hummingbird && p.key.contains(".mixer.experts.") => {
-                Ok(crate::moe_hb::expert_bytes_mean(c.moe.experts, c.moe.inter, c.moe.latent)? / 2)
+impl Model {
+    /// The model of the config.json `m` (parsed once). `saved_causal`: a glyd-v7 save that holds the text model under the names transformers' causal LM gives it
+    /// (`model.layers.*`, `model.embed_tokens`), whatever its config.json says of the checkpoint it came from.
+    fn of(m: &crate::runtime::config::ModelConfig, generation: Option<&str>, saved_causal: bool) -> Result<Model> {
+        use crate::runtime::kinds::{Body, Ffn, Mixer};
+        let family = m.family().ok_or_else(|| Error(format!("costs: a {} model, which no row of the support table runs", m.arch)))?;
+        let row = crate::support::row(family);
+        let lossy = match (row.lossy, row.route.sizing) {
+            (Some(l), _) => Some(l),
+            (None, crate::support::Sizing::Dense) => None,
+            _ => {
+                let rows: Vec<&str> =
+                    crate::support::TABLE.iter().filter(|r| r.lossy.is_some() || r.route.sizing == crate::support::Sizing::Dense).map(|r| r.name).collect();
+                return err(format!("costs describes the models of the one-GPU route's levels (the {} rows), not the {} one", rows.join(", "), row.name));
             }
-            Family::Nemotron(_) => Ok((weights as f64 * crate::plan::sizing::bits(crate::nemotron::pack_layout(level, &p.key)) / 8.0) as u64),
-            Family::Qwen(_) => Ok((weights as f64 * crate::plan::sizing::bits(level) / 8.0) as u64),
+        };
+        if let Some(l) = lossy {
+            (l.reads)(m, generation)?;
+        }
+        let d = crate::runtime::describe::describe_config(m)?;
+        let max_pos = m.shared.max_position_embeddings.ok_or_else(|| Error("config.json: no max_position_embeddings".into()))?;
+        let low = crate::dynamic::split::lowered_described(&d, m.layers().unwrap_or(0), max_pos)?;
+        let groups = crate::pack::described_groups(&d, &low)?;
+        let nl = groups.len().saturating_sub(1);
+        let per = d.desc.blocks.len() / nl.max(1);
+        // (a save of transformers' causal LM: the text model's tensors under `model.`, where the description names them under the release's own path)
+        let text = d.embed.strip_suffix("embed_tokens.weight").filter(|p| saved_causal && *p != "model.").map(str::to_string);
+        let named = |n: &str| match &text {
+            Some(p) => n.strip_prefix(p.as_str()).map_or_else(|| n.to_string(), |r| format!("model.{r}")),
+            None => n.to_string(),
+        };
+        // (each tensor's block and role, by the description's weight map)
+        let mut role: std::collections::HashMap<String, (usize, &str)> = std::collections::HashMap::new();
+        for (b, roles) in d.blocks.iter().enumerate() {
+            for (r, src) in roles {
+                for n in src.names() {
+                    role.entry(n).or_insert((b, r.as_str()));
+                }
+            }
+        }
+        let comp = |n: &str| -> Option<Comp> {
+            let &(b, r) = role.get(n)?;
+            let body = &d.desc.blocks.get(b)?.body;
+            let product = body.products().is_some_and(|ps| ps.iter().any(|p| p.contains(&r)));
+            Some(match (body, r) {
+                (_, "norm_in" | "norm_out") => Comp::Norm,
+                (Body::Ffn(Ffn::Moe(_)), r) if r.starts_with("shared_") => Comp::Shared,
+                (Body::Ffn(Ffn::Moe(_)), "router" | "choice_bias") => Comp::Router,
+                (Body::Ffn(Ffn::Mlp(_)), _) if product => Comp::Mlp,
+                (Body::Mixer(Mixer::Attention(_) | Mixer::Mla(_)), r) if !product && r.contains("norm") => Comp::Norm,
+                (Body::Mixer(Mixer::Attention(_) | Mixer::Mla(_)), _) if !product => Comp::Other,
+                (Body::Mixer(_), _) if !product => Comp::Recurrent,
+                (_, _) if product => Comp::Proj,
+                _ => Comp::Other,
+            })
+        };
+        let own = |n: &str| -> Comp {
+            if n == d.embed {
+                Comp::Embed
+            } else if d.head.as_deref() == Some(n) {
+                Comp::Head
+            } else if n == d.final_norm {
+                Comp::FinalNorm
+            } else {
+                Comp::Other
+            }
+        };
+        let rename = |p: &Pack35| Pack35 { key: named(&p.key), parts: p.parts.iter().map(|(n, r)| (named(n), *r)).collect(), cols: p.cols };
+        let (mut packs, mut kept) = (Vec::new(), Vec::new());
+        for (l, g) in groups.iter().enumerate() {
+            let layer = (l < nl).then_some(l);
+            for (pk, o) in &g.packs {
+                let first = pk.parts.first().map_or("", |x| x.0.as_str());
+                let (c, hb) = match (*o, layer) {
+                    (crate::pack::Own::Expert { expert, down, .. }, _) => {
+                        let experts = role.get(first).and_then(|&(b, _)| match &d.desc.blocks[b].body {
+                            Body::Ffn(Ffn::Moe(m)) => Some(m.experts),
+                            _ => None,
+                        });
+                        (Comp::Expert(expert), experts.map(|e| (e, down)))
+                    }
+                    (_, None) => (
+                        if pk.key == "embed" {
+                            Comp::Embed
+                        } else if pk.key == "lm_head" {
+                            Comp::Head
+                        } else {
+                            own(first)
+                        },
+                        None,
+                    ),
+                    (_, Some(_)) => (comp(first).unwrap_or_else(|| classify(first).1), None),
+                };
+                packs.push((rename(pk), layer, c, hb));
+            }
+            for t in &g.kept {
+                let c = match layer {
+                    None => own(&t.name),
+                    Some(_) => comp(&t.name).unwrap_or_else(|| classify(&t.name).1),
+                };
+                kept.push((Tensor35 { name: named(&t.name), ..t.clone() }, layer, c));
+            }
+        }
+        // (each executor layer's keys and values and states, in the layer whose weights it runs: a looped run's passes in the run's layers)
+        let order: Vec<usize> = match d.looped.filter(|_| low.layers.len() > nl) {
+            Some(lp) => {
+                let (a, b) = (lp.blocks.0 / per.max(1), lp.blocks.1.div_ceil(per.max(1)).min(nl));
+                (0..a).chain((0..lp.passes).flat_map(|_| a..b)).chain(b..nl).collect()
+            }
+            None => (0..low.layers.len()).collect(),
+        };
+        let mut layers: Vec<LayerCost> = (0..nl)
+            .map(|l| {
+                let blocks = &d.desc.blocks[l * per..((l + 1) * per).min(d.desc.blocks.len())];
+                let mixer = blocks.iter().find_map(|b| match &b.body {
+                    Body::Mixer(Mixer::Attention(a)) if a.window.is_some() => Some(LayerKind::SlidingAttention),
+                    Body::Mixer(Mixer::Attention(_)) => Some(LayerKind::FullAttention),
+                    Body::Mixer(Mixer::Linear(_)) => Some(LayerKind::LinearAttention),
+                    Body::Mixer(Mixer::Mamba2(_)) => Some(LayerKind::Mamba),
+                    Body::Mixer(Mixer::ShortConv(_)) => Some(LayerKind::ShortConv),
+                    _ => None,
+                });
+                let moe = blocks.iter().find_map(|b| match &b.body {
+                    Body::Ffn(Ffn::Moe(m)) => Some((m.experts, m.router.top_k)),
+                    _ => None,
+                });
+                LayerCost {
+                    kind: mixer.or(moe.map(|_| LayerKind::Moe)),
+                    experts: moe.map_or_else(Vec::new, |m| vec![0; m.0]),
+                    top_k: moe.map_or(0, |m| m.1),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        for (j, (rings, states)) in crate::dynamic::layer_holds(&low).into_iter().enumerate() {
+            let Some(ly) = order.get(j).and_then(|&l| layers.get_mut(l)) else { continue };
+            for r in rings.iter().map(|&r| &low.rings[r]) {
+                if r.window > 0 {
+                    ly.state += (r.window * r.token_bytes()) as u64;
+                } else {
+                    ly.kv_per_token += r.token_bytes() as u64;
+                }
+            }
+            ly.state += states.iter().map(|&s| low.states[s] as u64).sum::<u64>();
+        }
+        Ok(Model {
+            family: row.name,
+            hidden: d.desc.hidden,
+            vocab: d.desc.vocab,
+            max_pos,
+            tied: d.head.is_none(),
+            layers,
+            packs,
+            kept,
+            pack: lossy.and_then(|l| l.pack),
+            unread: d.unread.clone(),
+            state_type: crate::dynamic::state_words(&low),
+        })
+    }
+
+    /// The bytes pack `p` takes at `level` where the files do not say (packed as the loader would pack it: plan.rs `sizing::bits` a weight in the layout its row's
+    /// loader packs it in); a routed expert's matrix at the hummingbird level its codebook rows' mean (`moe_hb::expert_bytes_mean`, half of an expert's two).
+    fn estimate(&self, level: Layout, p: &Pack35, expert: Option<(usize, bool)>) -> Result<u64> {
+        match expert {
+            Some((experts, down)) if level == Layout::Hummingbird => {
+                let (inter, latent) = if down { (p.cols, p.rows()) } else { (p.rows(), p.cols) };
+                Ok(crate::moe_hb::expert_bytes_mean(experts, inter, latent)? / 2)
+            }
+            _ => Ok(((p.rows() * p.cols) as f64 * crate::plan::sizing::bits(self.pack.map_or(level, |f| f(level, &p.key))) / 8.0) as u64),
         }
     }
 
-    fn state_type(&self) -> &'static str {
-        match self {
-            Family::Qwen(_) => "fp32 (the delta rule's), bf16 (the convolution's)",
-            Family::Nemotron(_) => "fp32 (the scan's), bf16 (the convolution's)",
-        }
+    /// Whether the checkpoint's tensor `n` is a part the description does not read.
+    fn unread(&self, n: &str) -> bool {
+        self.unread.iter().any(|p| p.strip_prefix('*').map_or(n.starts_with(p.as_str()), |sfx| n.ends_with(sfx)))
     }
 }
 
@@ -410,7 +511,7 @@ pub struct Profile {
     /// How many packs were sized from the files, and how many estimated from their shapes.
     pub from_files: usize,
     pub estimated: usize,
-    pub state_type: &'static str,
+    pub state_type: String,
 }
 
 impl Profile {
@@ -435,7 +536,7 @@ impl Profile {
             manifest.as_ref().and_then(|m| m.get(k)).and_then(Value::as_object).is_some_and(|o| o.iter().any(|(n, _)| n.starts_with("model.layers.")))
         };
         let saved = m_str("format").as_deref().is_some_and(|x| x.starts_with("glyd-v")) && (causal("packs") || causal("tensors"));
-        let fam = Family::of(&config, generation.as_deref(), saved)?;
+        let model = Model::of(&config, generation.as_deref(), saved)?;
         // the level: the save's, else the tag's, else lossless
         let layout = match (m_str("layout").as_deref().and_then(layout_of), f.tag.as_deref().and_then(layout_of)) {
             (Some(l), _) => l,
@@ -456,10 +557,6 @@ impl Profile {
                 }
             }
         }
-        let kinds = fam.layers();
-        let (hidden, vocab, max_pos, tied) = fam.dims();
-        let (kv_layer, state_layer) = fam.per_layer();
-        let moe = fam.moe();
         let mut p = Profile {
             id: f.id.clone(),
             repo: f.repo.clone(),
@@ -467,38 +564,28 @@ impl Profile {
             format: m_str("format"),
             source: manifest.as_ref().and_then(|m| m.get("source")).cloned().unwrap_or(Value::Null),
             made_by: m_str("glyd").map(|v| format!("glyd {v}")),
-            family: fam.name(),
+            family: model.family,
             requested: f.tag.clone(),
             level,
             layout,
-            hidden,
-            vocab,
-            max_pos,
-            layers: kinds
-                .iter()
-                .map(|&k| LayerCost {
-                    kind: Some(k),
-                    experts: if k == LayerKind::Moe { vec![0; moe.map_or(0, |m| m.0)] } else { Vec::new() },
-                    top_k: if k == LayerKind::Moe { moe.map_or(0, |m| m.1) } else { 0 },
-                    kv_per_token: if k == LayerKind::FullAttention { kv_layer } else { 0 },
-                    state: if matches!(k, LayerKind::LinearAttention | LayerKind::Mamba) { state_layer } else { 0 },
-                    ..Default::default()
-                })
-                .collect(),
+            hidden: model.hidden,
+            vocab: model.vocab,
+            max_pos: model.max_pos,
+            layers: model.layers.clone(),
             embed: 0,
             final_norm: 0,
             head: 0,
-            tied,
+            tied: model.tied,
             other: 0,
             excluded: Vec::new(),
             bf16_bytes: 0,
             weights_count: 0,
             from_files: 0,
             estimated: 0,
-            state_type: fam.state_type(),
+            state_type: model.state_type.clone(),
         };
         let mut seen: HashSet<String> = HashSet::new();
-        for pk in fam.packs() {
+        for (pk, layer, comp, expert) in &model.packs {
             let saved: u64 = pk.parts.iter().map(|(n, _)| by_pack.get(Pack35::saved(n)).copied().unwrap_or(0)).sum();
             // (a packed directory that holds a matrix as it is, bf16: glyd-v4's embedding; the engine uploads it as it is)
             let dense: u64 = pk.parts.iter().map(|(n, _)| table.as_ref().and_then(|t| t.get(n)).copied().unwrap_or(0)).sum();
@@ -514,14 +601,14 @@ impl Profile {
             } else {
                 // (a model not packed yet: as the loader would pack it at load)
                 p.estimated += 1;
-                fam.estimate(layout, &pk)?
+                model.estimate(layout, pk, *expert)?
             };
             p.weights_count += (pk.rows() * pk.cols) as u64;
             p.bf16_bytes += (pk.rows() * pk.cols * 2) as u64;
-            p.add(&pk.key, bytes);
+            p.add_at(*layer, *comp, &pk.key, bytes);
         }
-        let known: HashSet<String> = fam.kept().iter().map(|t| t.name.clone()).collect();
-        for t in fam.kept() {
+        let known: HashSet<String> = model.kept.iter().map(|t| t.0.name.clone()).collect();
+        for (t, layer, comp) in &model.kept {
             // (as the engine holds it: an fp32 parameter four bytes wide whatever the file holds)
             let n: u64 = t.shape.iter().product();
             let runtime = n * if t.dtype == "F32" { 4 } else { 2 };
@@ -530,7 +617,7 @@ impl Profile {
                 continue;
             }
             p.bf16_bytes += n * 2;
-            p.add(&t.name, runtime);
+            p.add_at(*layer, *comp, &t.name, runtime);
         }
         // the files' tensors neither list names: a save's own (a rotation's signs), and what the engine does not load (counted under `excluded`)
         if let Some(t) = &table {
@@ -543,15 +630,26 @@ impl Profile {
                 t.keys().filter(|n| !n.contains(".glyd_") && !known.contains(n.as_str()) && !seen.contains(Pack35::saved(n))).collect();
             names.sort();
             for n in names {
-                p.add(n, t[n]);
+                // (a part of the checkpoint the description does not read: a tower, a draft model)
+                if model.unread(n) {
+                    p.excluded.push((n.clone(), t[n]));
+                } else {
+                    p.add(n, t[n]);
+                }
             }
         }
         Ok(p)
     }
 
-    /// `bytes` of the tensor or pack `name` counted where it belongs.
+    /// `bytes` of the tensor or pack `name` counted where its name says it belongs (`classify`).
     fn add(&mut self, name: &str, bytes: u64) {
-        match classify(name) {
+        let (layer, c) = classify(name);
+        self.add_at(layer, c, name, bytes)
+    }
+
+    /// `bytes` of the tensor or pack `name` counted in `layer` (None: the model's own) as `c`.
+    fn add_at(&mut self, layer: Option<usize>, c: Comp, name: &str, bytes: u64) {
+        match (layer, c) {
             (Some(l), c) if l < self.layers.len() => {
                 let ly = &mut self.layers[l];
                 match c {
@@ -685,7 +783,7 @@ impl Profile {
                     ("activations", s("bf16")),
                     ("sums", s("fp32")),
                     ("kv", s("bf16")),
-                    ("state", s(self.state_type)),
+                    ("state", s(&self.state_type)),
                 ]),
             ),
             ("device", device_json(gpu)),
@@ -1231,7 +1329,7 @@ pub fn prediction_json(p: &Profile, w: &Workload, pl: Placement, rates: Rates, f
 
 /// `costs MODEL[:level] [--ctx N] [--prompt N] [--new N] [--chunk N] [--predict [--tiers FILE] [--placement NAME] [--gpu-experts F] [--hit F] [--ram-experts F]] [--load] [--no-gpu]`: the profile of the model
 /// at the level, one JSON document on stdout. `--predict`: the predictor's rows from the tiers of `--tiers FILE` (a `tiers` document), else the GPU's memory, its link and the computer's memory measured now (256 MiB,
-/// 5 passes). `--load`: the model loaded on the GPU (a Qwen3.5-family one), its allocation measured and set beside the profile.
+/// 5 passes). `--load`: the model loaded on the GPU by the one-GPU route's loader of its layer kinds, its allocation measured and set beside the profile.
 pub fn costs_cmd(a: &crate::args::Args) -> Result<()> {
     let model = a.need(1, "MODEL[:level]")?;
     let v = costs_json(model, a)?;
@@ -1255,11 +1353,11 @@ pub fn costs_json(model: &str, a: &crate::args::Args) -> Result<Value> {
     let alloc = if a.has("load") {
         let f = find(model)?;
         let dir = f.dir.ok_or_else(|| Error(format!("{model}: --load needs the model's directory")))?;
-        if p.family != "Qwen3.5" {
-            return err(format!("--load: {} is loaded by `glyd-engine serve`, whose /v1/glyd/info has the allocation (the costs object)", p.family));
-        }
+        // (by the one-GPU route's loader of its description's layer kinds, the whole model on the GPU at the profile's level: src/dynamic/split.rs `one_gpu`)
+        let m = crate::runtime::config::ModelConfig::load(&dir)?;
+        let one = crate::dynamic::split::one_gpu(&crate::runtime::describe::describe_config(&m)?)?;
         let o = crate::dynamic::Opts { ctx: w.ctx, chunk: w.chunk, graph: true, device: 0, layout: None };
-        let e = crate::dynamic::qwen35::load(&dir, &o)?;
+        let e = (one.load)(&dir, &m, &crate::dynamic::split::OneGpuLoad { o, level: p.layout, draft: None, experts: None })?;
         let held = crate::conv::Gen::held(&e).ok_or_else(|| Error("the engine did not say what it holds".into()))?;
         Some(Allocated::now(held, crate::conv::Gen::capacity(&e)))
     } else {
@@ -1402,7 +1500,7 @@ mod tests {
             weights_count: 0,
             from_files: 0,
             estimated: 0,
-            state_type: "none",
+            state_type: "none".into(),
         };
         for (name, bytes) in [
             ("model.layers.0.self_attn.q_proj", 300u64),
@@ -1440,6 +1538,143 @@ mod tests {
             p.add(name, bytes);
         }
         p
+    }
+
+    /// A profile's JSON as the files and the model make it: what a machine adds (the GPU, the computer, the build, the clock) taken out.
+    #[cfg(feature = "dev")]
+    fn figures(p: &Profile) -> Value {
+        let v = p.json(&Workload { ctx: 4096, prompt: 1024, output: 256, chunk: 2048 }, None, None, 0);
+        let Value::Object(o) = v else { panic!("a profile is an object") };
+        Value::Object(o.into_iter().filter(|(k, _)| !["device", "host", "build", "observed_at"].contains(&k.as_str())).collect())
+    }
+
+    /// The profiles of the Qwen3.5 layout and of the Nemotron-H layout, the two the costs described by their families' own readers before they were read from
+    /// the description, are the ones recorded (tests/fixtures/costs_profiles.json, recorded by those readers): each config of the fixtures alone (every pack
+    /// estimated) at every level its row runs, and a random model of each, its files read, and its saves at kestrel and wren (their packs' bytes from the
+    /// files), each profile's figures by their sha256 and its totals. MiniCPM-V's two are the description's: the readers' list left out an embedding and a
+    /// head whose rows the library does not pack (248,100), which the loader holds as they are. `GLYD_BLESS_COSTS=1` records them anew (only where a figure
+    /// is meant to change); GLYD_COSTS_DUMP=DIR writes each profile's figures there, to compare two trees'.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_profiles_of_the_two_families_are_the_recorded_ones() {
+        use sha2::Digest;
+        NO_GPU.store(true, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("glyd-costs-recorded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let read = |f: &str| std::fs::read_to_string(fixtures.join(f)).unwrap();
+        let header = |f: &str| serde_json::from_str::<serde_json::Value>(&read(&format!("headers/{f}"))).unwrap()["config"].as_str().unwrap().to_string();
+        let q35: serde_json::Value = serde_json::from_str(&read("qwen35_configs.json")).unwrap();
+        let mut configs: Vec<(String, String, &[&str])> = Vec::new();
+        let lossy: &[&str] = &["penguin", "kestrel", "linnet", "wren"];
+        let nh: &[&str] = &["penguin", "kestrel", "linnet", "wren", "hummingbird"];
+        for r in ["Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-2B", "Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-27B", "Qwen/Qwen3.6-27B", "Qwen/Qwen3.8-27B"] {
+            configs.push((r.replace('/', "_"), q35[r].to_string(), lossy));
+        }
+        for h in ["MiniCPM-V-4.7-1B.json", "MiniCPM-OCR-1.0.json"] {
+            configs.push((h.trim_end_matches(".json").to_string(), header(h), lossy));
+        }
+        configs.push(("nemotron_h_config".into(), read("nemotron_h_config.json"), nh));
+        configs.push(("nemotron_h_moetoy_config".into(), read("nemotron_h_moetoy_config.json"), nh));
+        // (its experts have no latent, which the hummingbird level's codes take: no estimate of them there)
+        configs.push(("Nemotron-3.5-Lightning".into(), header("NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json"), lossy));
+        let mut cases: Vec<(String, PathBuf, Option<&str>)> = Vec::new();
+        for (name, text, levels) in &configs {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("config.json"), text).unwrap();
+            for l in levels.iter() {
+                cases.push((format!("{name}:{l}"), dir.clone(), Some(*l).filter(|l| *l != "penguin")));
+            }
+        }
+        for case in ["qwen35", "qwen35-wide", "nemotron"] {
+            let src = root.join(format!("random-{case}"));
+            crate::logits::random_model(case, &src).unwrap();
+            cases.push((format!("random {case}"), src.clone(), None));
+            for layout in [Layout::Int6, Layout::Int4] {
+                let out = root.join(format!("random-{case}-{}", layout.name()));
+                crate::pack::run_with(src.to_str().unwrap(), &out, 4, layout, true).unwrap();
+                cases.push((format!("random {case} saved {}", layout.name()), out, None));
+            }
+        }
+        let dump = std::env::var_os("GLYD_COSTS_DUMP").map(PathBuf::from);
+        if let Some(d) = &dump {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut now = serde_json::Map::new();
+        for (name, dir, tag) in &cases {
+            let f = Found { id: name.clone(), tag: tag.map(str::to_string), dir: Some(dir.clone()), repo: None, revision: None, remote: None };
+            let p = Profile::from_found(&f, None).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+            // (a save's source is the random model's directory, which is this run's own)
+            let text = json::to_python(&figures(&p), 1).replace(&root.display().to_string(), "ROOT");
+            if let Some(d) = &dump {
+                std::fs::write(d.join(format!("{}.json", name.replace([':', ' ', '/'], "_"))), &text).unwrap();
+            }
+            let sha: String = sha2::Sha256::digest(text.as_bytes()).iter().take(12).map(|b| format!("{b:02x}")).collect();
+            now.insert(
+                name.clone(),
+                serde_json::json!({"family": p.family, "level": p.level, "resident": p.resident(), "active": p.active(), "kv_per_token": p.kv_per_token(),
+                    "state": p.state(), "figures": sha}),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let path = fixtures.join("costs_profiles.json");
+        if std::env::var_os("GLYD_BLESS_COSTS").is_some() {
+            std::fs::write(&path, serde_json::to_string_pretty(&now).unwrap() + "\n").unwrap();
+            return;
+        }
+        let was: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let differ: Vec<String> =
+            now.iter().filter(|(k, v)| was.get(*k) != Some(v)).map(|(k, v)| format!("{k}: {v} where {:?} is recorded", was.get(k))).collect();
+        assert!(differ.is_empty() && was.len() == now.len(), "profiles not the recorded ones:\n{}", differ.join("\n"));
+    }
+
+    /// Every model the one-GPU route loads has a profile, read from its description and its row of the support table, not from a list of families: every
+    /// fixture config of such a row (a row with lossy levels on one GPU, and the plain dense kind's) is profiled, its layers by their kinds and its
+    /// matrices in packs, but where `fit` refuses it, in the same words (its row's reader, `Lossy::reads`; its description and its lowering). A row the
+    /// dynamic route alone loads is refused in words.
+    #[test]
+    fn every_family_of_the_one_gpu_route_has_a_profile() {
+        use crate::runtime::config::ModelConfig;
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, cfg) in crate::addfamily::fixture_configs(&crate::addfamily::tree()).unwrap() {
+            let Ok(m) = ModelConfig::parse(&cfg.to_string()) else { continue };
+            let Some(row) = m.family().map(crate::support::row) else { continue };
+            if row.lossy.is_none() && row.route.sizing != crate::support::Sizing::Dense {
+                continue;
+            }
+            // (what fit refuses it for: its row's reader, its description, its lowering)
+            let refused = row.lossy.and_then(|l| (l.reads)(&m, None).err()).or_else(|| {
+                let d = crate::runtime::describe::describe_config(&m);
+                let max_pos = m.shared.max_position_embeddings.unwrap_or(4096);
+                d.and_then(|d| crate::dynamic::split::lowered_described(&d, m.layers().unwrap_or(0), max_pos)).err()
+            });
+            match (refused, Model::of(&m, None, false)) {
+                (Some(e), r) => assert_eq!(r.err().map(|x| x.msg), Some(e.msg), "{name}"),
+                (_, Ok(model)) => {
+                    assert!(model.layers.iter().any(|l| l.kind.is_some()) && !model.packs.is_empty(), "{name}");
+                    assert_eq!(model.family, row.name, "{name}");
+                    seen.insert(row.name);
+                }
+                (_, Err(e)) => panic!("{name}: {}", e.msg),
+            }
+        }
+        // (and the plain dense kind, which no fixture config is: a Llama layout's)
+        let plain = serde_json::json!({"architectures": ["LlamaForCausalLM"], "model_type": "llama", "hidden_size": 256, "intermediate_size": 512,
+            "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 1024, "rms_norm_eps": 1e-5,
+            "rope_theta": 10000.0, "max_position_embeddings": 4096, "hidden_act": "silu", "tie_word_embeddings": false});
+        let model = Model::of(&ModelConfig::parse(&plain.to_string()).unwrap(), None, false).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(
+            (model.family, model.layers.len(), model.layers[0].kind, model.layers[0].kv_per_token),
+            ("plain dense", 2, Some(LayerKind::FullAttention), 512)
+        );
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["Gemma 4", "Nemotron-H", "Qwen3.5", "described layers"]);
+        let h: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/Kimi-K3.json")).unwrap())
+                .unwrap();
+        let kimi = ModelConfig::parse(h["config"].as_str().unwrap()).unwrap();
+        let Err(e) = Model::of(&kimi, None, false) else { panic!("Kimi-K3 profiled") };
+        assert!(e.msg.starts_with("costs describes the models of the one-GPU route's levels"), "{}", e.msg);
     }
 
     #[test]

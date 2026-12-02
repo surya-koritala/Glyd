@@ -5,4 +5,4 @@
   from a laptop's RTX 4060 to an H100; the 35B-A3B's 69.3 GB (of 70.4 GB) at penguin on one H100 or A100 of 80 GB, and on an RTX 4080 SUPER with its
   experts in the computer's memory.
 - A small random model of the layout under MiniCPM-OCR's wrapper is a case of the logits checks (recorded on the CPU reference) and of `kindcheck`
-  (`minicpm`). No GPU has run it yet.
+  (`minicpm`). On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.

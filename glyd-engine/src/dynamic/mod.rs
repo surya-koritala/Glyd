@@ -2294,6 +2294,55 @@ fn state_type(d: &ModelDesc) -> &'static str {
     }
 }
 
+/// Each layer's rings and per-sequence states of `d` (indices into `rings` and `states`), as its operations read them, each in the first layer that reads
+/// it (a ring or a state another layer reads too is that layer's): what a cost profile counts a layer's keys and values and its state by (src/costs.rs).
+pub(crate) fn layer_holds(d: &ModelDesc) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let (mut rings, mut states) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    d.layers
+        .iter()
+        .map(|ops| {
+            let r = ops.iter().flat_map(Op::rings).filter(|&i| rings.insert(i)).collect();
+            let s = ops.iter().flat_map(Op::states).filter(|&i| states.insert(i)).collect();
+            (r, s)
+        })
+        .collect()
+}
+
+/// The number types of `d`'s per-sequence states in words, by the operations that hold them (the gated delta rule's and Mamba-2's recurrences fp32, their
+/// convolutions' bf16, the short convolutions' fp32); "none" where it holds none.
+pub(crate) fn state_words(d: &ModelDesc) -> String {
+    let ops: Vec<&Op> = d.layers.iter().flatten().filter(|op| !op.states().is_empty()).collect();
+    let words: Vec<&str> = [
+        ("fp32 (the delta rule's)", ops.iter().any(|op| matches!(op, Op::GdnDelta { .. }))),
+        ("fp32 (the scan's)", ops.iter().any(|op| matches!(op, Op::MambaScan { .. }))),
+        ("fp32 (the short convolution's)", ops.iter().any(|op| matches!(op, Op::ShortConv { .. } | Op::ConvRes { .. } | Op::ConvDyn { .. }))),
+        ("bf16 (the convolution's)", ops.iter().any(|op| matches!(op, Op::GdnConv { .. } | Op::MambaConv { .. }))),
+        (
+            "as the executor holds them",
+            ops.iter().any(|op| {
+                !matches!(
+                    op,
+                    Op::GdnDelta { .. }
+                        | Op::MambaScan { .. }
+                        | Op::ShortConv { .. }
+                        | Op::ConvRes { .. }
+                        | Op::ConvDyn { .. }
+                        | Op::GdnConv { .. }
+                        | Op::MambaConv { .. }
+                )
+            }),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(w, held)| held.then_some(w))
+    .collect();
+    if words.is_empty() {
+        "none".to_string()
+    } else {
+        words.join(", ")
+    }
+}
+
 /// The slots a cut between two layers hands the next layer: the ones its first operation reads before any operation writes them, with their widths. A layer
 /// that begins with the depth mix (`Op::DepthMix`) reads the residual X and the completed blocks Blk; one whose residual add waits for the next layer (the
 /// description's `final_norm` adds that slot on the last rows; each layer's first operation is `Op::NormAdd` of it) reads X and that slot; another hands X, H,
