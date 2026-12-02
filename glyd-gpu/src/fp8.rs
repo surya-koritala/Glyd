@@ -31,6 +31,16 @@ pub static E4M3: [f32; 256] = {
     t
 };
 
+/// An E8M0 scale's value (a byte that is a biased exponent alone, the OCP MX formats' scale): 2^(b - 127), 2^-127 for 0 (an f32 subnormal), and NaN for
+/// 255.
+pub fn e8m0(b: u8) -> f32 {
+    match b {
+        255 => f32::NAN,
+        0 => f32::from_bits(0x0040_0000),
+        _ => f32::from_bits((b as u32) << 23),
+    }
+}
+
 /// A finite f32 rounded to bf16, to nearest and ties to even (torch's `.to(torch.bfloat16)`).
 fn bf16(x: f32) -> u16 {
     let b = x.to_bits();

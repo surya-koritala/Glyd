@@ -1546,11 +1546,11 @@ pub const DSPARK_DRAFTER_NOT_DESCRIBED: &str = "a DSpark draft model released ap
 
 /// The refusal of Ergo's MXFP4 release (Amazon-FMR/Ergo, `quant_method` "mxfp4"): its routed experts stacked a layer in FP4 (`up_proj` and `down_proj`,
 /// U8 `[experts, out, in / 2]`) beside a byte's scale a run of 32 of a row (`up_proj_scale` and `down_proj_scale`, U8 `[experts, out, in / 32]`), its
-/// other matrices bf16 as the bf16 release holds them. The description names the MXFP8 release's stored form alone, and no loader reads experts stacked
-/// quantized (`dynamic::split::STACKED_QUANTIZED_NOT_RUN`).
+/// other matrices bf16 as the bf16 release holds them. The description names the MXFP8 release's stored form alone, whose stacks the loaders and the
+/// packer decode an expert's rows at a time (`dynamic::experts::Stacked`); none decodes a stack of FP4 codes.
 pub const ERGO_MXFP4_NOT_DESCRIBED: &str = "the MXFP4 release's routed experts, stacked a layer in FP4 (E2M1, two values a byte) with a byte's \
      power-of-two scale a run of 32 of a row (`up_proj` and `down_proj` beside `up_proj_scale` and `down_proj_scale`), a stored form the description \
-     does not name yet: it reads the MXFP8 release's (FP8 E4M3, a byte's scale a run of 32), and no loader reads experts stacked quantized";
+     does not name yet: it reads the MXFP8 release's (FP8 E4M3, a byte's scale a run of 32), and no loader reads experts stacked in FP4";
 
 /// The refusal of Unlimited OCR (Baidu's document models: Unlimited-OCR, `unlimited_ocr`; Unlimited-OCR-2, `unlimited-ocr`; UnlimitedOCRForCausalLM). Its
 /// text model's layers are DeepSeek-V2's with plain multi-head attention (`use_mla` false, `qk_nope_head_dim` and `qk_rope_head_dim` 0: `num_attention_heads`

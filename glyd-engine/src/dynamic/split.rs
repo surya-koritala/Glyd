@@ -1296,11 +1296,6 @@ fn inkling_parts(d: &crate::runtime::describe::Described) -> [(bool, &'static st
     ]
 }
 
-/// The refusal of routed experts stored quantized in one stack a layer (`Described::scales` of a three-dimensional stack: Ergo's MXFP8 release, FP8 E4M3 with
-/// a byte's scale a run of 32 of a row) by the dense lowering, whose loader reads a stack's bf16 rows alone.
-pub const STACKED_QUANTIZED_NOT_RUN: &str =
-    "routed experts stored quantized (FP8 with a byte's scale a run of 32) in one stack a layer, which the executor's loaders do not read yet";
-
 /// `not_run` as a lowering asks it: the refusal of the first part of `d` the executor has no operation for, by its name.
 pub fn runs(d: &crate::runtime::describe::Described) -> Result<()> {
     not_run(d).map_or(Ok(()), err)

@@ -7266,8 +7266,8 @@ mod tests {
     /// takes 8, beside a shared expert; a ring a layer (its 16 full layers a token's 8 x 128 keys and values, its 48 windowed ones a sequence's). Its lossy
     /// levels are saves of its experts a pack an expert, each expert's matrices cut from the stacks as stored and turned: kestrel 903.0 GB, linnet 764.8,
     /// wren 626.7. `fit` plans it on no preset machine: its penguin takes 1,393.1 GiB of GPU memory at 4,096 tokens of context, and its row's route is one
-    /// GPU's (an H100's 79 GiB, a GB10's 112). Its MXFP8 release is refused at every level by its experts' stored form, FP8 stacked a layer, which no
-    /// loader reads.
+    /// GPU's (an H100's 79 GiB, a GB10's 112). Its MXFP8 release, its experts FP8 stacked a layer with a byte's scale a run of 32, is sized as the bf16
+    /// release is at each level (the loader decodes each expert to bf16 as it reads it), and is refused on every machine by its size alone.
     #[test]
     fn ergo_is_sized_and_refused_from_its_releases() {
         use crate::weights::Layout;
@@ -7302,14 +7302,23 @@ mod tests {
             let why = plan.options[0].why.clone().unwrap_or_default();
             assert!(why.contains("at the penguin level takes about 1393.1 GiB of GPU memory"), "{machine}: {why}");
         }
+        // (the MXFP8 release: its experts' stacks decoded to bf16 an expert at a time, sized as the bf16 release's are at each level, and planned on no
+        // preset machine for its size alone)
+        let (fp8_text, _) = recorded_release("Ergo-mxfp8");
+        let sized: Vec<u64> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
+            .iter()
+            .map(|&l| {
+                sizing::level_of(&args(&["run", "m"]), "m", "Ergo-mxfp8", l, &mc(&fp8_text), None, None, Some(LOSSY_CTX))
+                    .unwrap_or_else(|e| panic!("{l:?}: {e:?}"))
+                    .weights
+            })
+            .collect();
+        assert_eq!(sized, [lv.weights, lossy[0], lossy[1], lossy[2]], "the MXFP8 release's levels the bf16 release's");
         let fp8 = release("Ergo-mxfp8");
         for machine in ["h100", "8xh100"] {
             let plan = planned(&args(&["fit", fp8.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
-            assert!(
-                plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains(crate::dynamic::split::STACKED_QUANTIZED_NOT_RUN))),
-                "{machine}: {plan:?}"
-            );
+            assert!(plan.options.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
         }
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         let _ = std::fs::remove_dir_all(fp8.parent().unwrap());
@@ -11543,10 +11552,11 @@ mod tests {
     /// more. For every recorded header: the levels intake lists are the ones `fit` lists, in its order; a level intake says runs, `fit` plans on a machine
     /// that holds any release (one GPU of 4 PiB, the computer's memory as much); a level it refuses, `fit` refuses in the same words there and on an H100
     /// (where a level that runs may be refused for its memory alone). Intake read the support row's levels before, and said more than `fit` of twelve
-    /// releases: Ergo-mxfp8 ran at the four levels `fit` refuses in the lowering's words; Ergo-bf16, Granite Swash 3B-A600M, Inkling and Inkling-Small at
+    /// releases: Ergo-mxfp8 ran at the four levels `fit` refused in the lowering's words; Ergo-bf16, Granite Swash 3B-A600M, Inkling and Inkling-Small at
     /// the three lossy levels the packer did not save; Intern-S2-Mobius at levels the executor did not run, Inkling 2 Small MXFP8 at one it does not run;
     /// Nemotron 3.5 Lightning at a hummingbird its experts' width does not take; DeepSeek-V4's and Kimi-K3's releases at a hummingbird `fit` takes as
-    /// their penguin. Since the packer saves experts stacked a layer, both say the bf16 ones of those releases run at every level of their rows.
+    /// their penguin. Since the packer saves experts stacked a layer and the loaders decode Ergo's MXFP8 stacks, both say each of Ergo's, Granite
+    /// Swash's, Inkling's and Intern-S2's releases runs at every level of its row.
     #[test]
     #[cfg(feature = "dev")]
     fn intake_says_what_fit_says() {
@@ -11588,15 +11598,13 @@ mod tests {
         if let Some(p) = parent {
             let _ = std::fs::remove_dir_all(p);
         }
-        // (the releases whose experts are stacked a layer as bf16 run at every level of their rows, the lossy ones saves of their experts a pack an expert;
-        // the MXFP8 ones are refused in the lowering's words)
+        // (the releases whose experts are stacked a layer run at every level of their rows, the lossy ones saves of their experts a pack an expert, the
+        // MXFP8 one's stacks decoded as they are read; Inkling 2's interleaved FP8 stacks are refused in its lowering's words)
         let lossy = ["kestrel", "linnet", "wren"];
-        let stacked = ["Ergo-bf16", "granite-swash-3b-a600m", "Inkling", "Inkling-Small", "Intern-S2-Mobius"];
-        for want in stacked.iter().flat_map(|n| lossy.iter().map(move |l| format!("{n} {l}"))) {
+        let stacked = ["Ergo-bf16", "Ergo-mxfp8", "granite-swash-3b-a600m", "Inkling", "Inkling-Small", "Intern-S2-Mobius"];
+        for want in stacked.iter().flat_map(|n| lossy.iter().map(move |l| format!("{n} {l}"))).chain(["Ergo-mxfp8 penguin".to_string()]) {
             assert!(!refused.contains(&want), "{want}: {refused:?}");
         }
-        for want in ["Ergo-mxfp8 penguin", "Ergo-mxfp8 kestrel", "Ergo-mxfp8 linnet", "Ergo-mxfp8 wren", "Inkling-2-Small-MXFP8 penguin"] {
-            assert!(refused.iter().any(|r| r == want), "{want}: {refused:?}");
-        }
+        assert!(refused.iter().any(|r| r == "Inkling-2-Small-MXFP8 penguin"), "{refused:?}");
     }
 }

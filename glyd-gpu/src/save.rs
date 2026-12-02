@@ -149,17 +149,19 @@ enum Place {
     Read(Read),
 }
 
-/// A member read from a tensor as a plan says (`{"tensor": NAME, "rows": [a, b], "turned": true, "halves": true}`, each but the tensor's name where it
-/// applies): the tensor seen as a matrix of its last dimension's columns (a stack of experts' [experts, rows, cols]: [experts rows, cols]), its rows
-/// `a..b` (all of them where none are said); its values bf16 as stored, or fp32 each rounded to bf16 once (to nearest, ties to even); then, where said,
-/// its rows put back from two halves interleaved (`halves`: the even rows, then the odd ones) and the matrix turned (`turned`: stored [in, out], read
-/// [out, in]). No bias.
+/// A member read from a tensor as a plan says (`{"tensor": NAME, "rows": [a, b], "turned": true, "halves": true, "scales": SCALES}`, each but the tensor's
+/// name where it applies): the tensor seen as a matrix of its last dimension's columns (a stack of experts' [experts, rows, cols]: [experts rows, cols]),
+/// its rows `a..b` (all of them where none are said); its values bf16 as stored, fp32 each rounded to bf16 once (to nearest, ties to even), or FP8 (E4M3)
+/// with the byte scales `scales` names (U8 or F8_E8M0, as many a row as its runs, each the power of two 2^(byte - 127) the run's values are multiplied by:
+/// MXFP8), each weight the f32 product rounded to bf16 once; then, where said, its rows put back from two halves interleaved (`halves`: the even rows,
+/// then the odd ones) and the matrix turned (`turned`: stored [in, out], read [out, in]). No bias.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Read {
     tensor: String,
     rows: Option<(usize, usize)>,
     turned: bool,
     halves: bool,
+    scales: Option<String>,
 }
 
 impl Read {
@@ -181,10 +183,22 @@ impl Read {
     fn info(&self, src: &Checkpoint) -> io::Result<TensorInfo> {
         let (a, b, cols) = self.span(src)?;
         let (_, t) = src.rows(&self.tensor, a, b)?;
-        if !matches!(t.dtype.as_str(), "BF16" | "F32") || (self.halves && (b - a) % 2 != 0) {
+        let ok = match (t.dtype.as_str(), &self.scales) {
+            ("BF16" | "F32", None) => true,
+            ("F8_E4M3", Some(s)) => {
+                let (_, st) = src.rows(s, a, b)?;
+                let runs = st.shape.get(1).copied().unwrap_or(0) as usize;
+                matches!(st.dtype.as_str(), "U8" | "F8_E8M0") && runs > 0 && cols % runs == 0
+            }
+            _ => false,
+        };
+        if !ok || (self.halves && (b - a) % 2 != 0) {
             return Err(bad(format!(
-                "{}: rows {a}..{b} of {} {:?}, where bf16 or fp32 rows (an even number where interleaved) are read",
-                self.tensor, t.dtype, t.shape
+                "{}: rows {a}..{b} of {} {:?}{}, where bf16 or fp32 rows, or FP8 rows with their byte scales a run (an even number where interleaved), are read",
+                self.tensor,
+                t.dtype,
+                t.shape,
+                self.scales.as_ref().map_or(String::new(), |s| format!(" with scales {s}"))
             )));
         }
         let shape = if self.turned { vec![cols as u64, (b - a) as u64] } else { vec![(b - a) as u64, cols as u64] };
@@ -200,10 +214,18 @@ impl Read {
         }
         let (f, t) = src.rows(&self.tensor, a, b)?;
         let bytes = f.read(&t)?;
-        let mut w: Vec<u16> = match t.dtype.as_str() {
-            "BF16" => bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(),
-            "F32" => bf16_from_f32(&bytes).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(),
-            d => return Err(bad(format!("{}: {d}, where bf16 or fp32 rows are read", self.tensor))),
+        let mut w: Vec<u16> = match (t.dtype.as_str(), &self.scales) {
+            ("BF16", None) => bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(),
+            ("F32", None) => bf16_from_f32(&bytes).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(),
+            ("F8_E4M3", Some(s)) => {
+                let (sf, st) = src.rows(s, a, b)?;
+                let runs = st.shape.get(1).copied().unwrap_or(0) as usize;
+                let scales: Vec<f32> = sf.read(&st)?.iter().map(|&e| crate::fp8::e8m0(e)).collect();
+                let mut v = vec![0u16; rows * cols];
+                crate::fp8::dequant(&bytes, &scales, rows, cols, [1, cols / runs.max(1)], &mut v).map_err(|e| bad(format!("{}: {e}", self.tensor)))?;
+                v
+            }
+            (d, _) => return Err(bad(format!("{}: {d}, where bf16 or fp32 rows, or FP8 rows with their byte scales, are read", self.tensor))),
         };
         if self.halves {
             w = (0..2).flat_map(|h| (h..rows).step_by(2)).flat_map(|i| w[i * cols..(i + 1) * cols].to_vec()).collect();
@@ -619,8 +641,9 @@ impl Plan {
     /// layout, which packs the one weight's transpose); each tensor in the checkpoint, a linear's weights bf16 or FP8 with their block scales
     /// ([`Checkpoint::matrix`]), packable and of one width, a copy's BF16 or F32 (saved as it is, F32 too, unless it is cast). A linear's member may be
     /// read from rows of a bf16 tensor, `{"tensor": NAME, "rows": [a, b]}` in its "from" (an expert's matrix of experts stacked in one tensor,
-    /// [`Place::Rows`]): its pack and glyd.json's entry are the member's as if the source held those rows as its weight. With `"turned": true` or
-    /// `"halves": true`, or with no rows (the tensor whole, of either type [`Read`] reads: an fp32 one), it is read as [`Read`] says.
+    /// [`Place::Rows`]): its pack and glyd.json's entry are the member's as if the source held those rows as its weight. With `"turned": true`,
+    /// `"halves": true` or `"scales": NAME`, or with no rows (the tensor whole, of any of the types [`Read`] reads: an fp32 one), it is read as [`Read`]
+    /// says.
     fn from_json(text: &str, src: &Checkpoint) -> io::Result<Plan> {
         let v = json::parse(text).map_err(|e| bad(format!("plan: {e}")))?;
         let items = v.get("puts").and_then(Value::as_array).ok_or_else(|| bad("plan: no \"puts\""))?;
@@ -654,10 +677,14 @@ impl Plan {
                         };
                         let flag = |k: &str| v.get(k).map_or(Some(false), Value::as_bool);
                         let (turned, halves) = (flag("turned")?, flag("halves")?);
+                        let scales = match v.get("scales") {
+                            None => None,
+                            Some(s) => Some(s.as_str()?.to_string()),
+                        };
                         // (rows of a bf16 tensor, and no more: `Place::Rows`, as plans have said them)
-                        match (rows, turned, halves) {
-                            (Some((a, b)), false, false) => Some(Place::Rows(t.to_string(), a, b)),
-                            _ => Some(Place::Read(Read { tensor: t.to_string(), rows, turned, halves })),
+                        match (rows, turned, halves, &scales) {
+                            (Some((a, b)), false, false, None) => Some(Place::Rows(t.to_string(), a, b)),
+                            _ => Some(Place::Read(Read { tensor: t.to_string(), rows, turned, halves, scales })),
                         }
                     }
                 };
@@ -675,7 +702,7 @@ impl Plan {
                     .map(|m| match m {
                         Place::Module(m) => weight(&format!("{m}.weight")),
                         Place::Rows(t, ..) => found(t).and_then(|_| m.info(src)),
-                        Place::Read(r) => found(&r.tensor).and_then(|_| r.info(src)),
+                        Place::Read(r) => found(&r.tensor).and_then(|_| r.scales.as_deref().map_or(Ok(()), |s| found(s).map(drop))).and_then(|_| r.info(src)),
                     })
                     .collect::<io::Result<Vec<_>>>()?;
                 let layout = match it.get("layout") {

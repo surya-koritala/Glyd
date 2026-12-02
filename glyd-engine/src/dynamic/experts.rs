@@ -497,17 +497,60 @@ fn f8_tp_rows(rows: usize) -> Result<(usize, usize)> {
 /// Inkling's gate and up, put back as the gate's rows then the up's), a block's experts every token takes after its routed ones (`kinds::Moe::sink`); or
 /// (`Turned`) one tensor of them all whose every matrix is stored transposed, [experts, cols, rows] (`describe::Source::Transposed` of a stack: Ergo's),
 /// each expert's turned as it is read; or (`Then`) the first experts one form's and the rest another's (a save's routed experts, a pack an expert, then the
-/// experts every token takes, which a save keeps stacked as the release does).
+/// experts every token takes, which a save keeps stacked as the release does). A stack the description names scales for (`One`, `Parts`: the stored
+/// formats `Stored`) holds FP8 (E4M3) with a byte's power-of-two scale a run of a row (MXFP8: Ergo's and Inkling 2's releases), each expert's rows decoded
+/// to bf16 as they are read (`stack_rows`).
 enum Stacked<'a> {
     Each(&'a [Vec<String>], &'a Stored),
-    One(&'a str),
-    Parts(Vec<(&'a str, usize, bool)>),
+    One(&'a str, &'a Stored),
+    Parts(Vec<(&'a str, usize, bool)>, &'a Stored),
     Turned(&'a str),
     Then(Box<Stacked<'a>>, usize, Box<Stacked<'a>>),
 }
 
 /// No stored formats named: every matrix by the checkpoint's own names.
 static PLAIN: Stored = Stored { scales: std::collections::BTreeMap::new(), block: None, shards: std::collections::BTreeMap::new() };
+
+/// The scales a stack of experts stored quantized is read by, where the description names them for it (`st`): FP8 (E4M3) [experts, rows, cols] with a
+/// byte's power-of-two scale (U8 or F8_E8M0, 2^(b - 127): `formats::e8m0`) a run of `cols / runs` values of a row, [experts, rows, runs]: the scales'
+/// name and `runs`. None for a stack of bf16 (a random model's of a release stored FP8 too: its description names the scales, its checkpoint holds bf16).
+/// An error where the scales named are not of that form.
+fn stack_scales<'a>(ck: &Checkpoint, st: &'a Stored, n: &str) -> Result<Option<(&'a str, usize)>> {
+    let (Some(s), Some((_, t))) = (st.scales.get(n), ck.get(n)) else { return Ok(None) };
+    if t.dtype != "F8_E4M3" {
+        return Ok(None);
+    }
+    let (_, sc) = ck.get(s).ok_or_else(|| Error(format!("{n}: no tensor {s}, its scales")))?;
+    match (&t.shape[..], &sc.shape[..]) {
+        ([e, r, c], [se, sr, runs]) if matches!(sc.dtype.as_str(), "U8" | "F8_E8M0") && (e, r) == (se, sr) && *runs > 0 && c % runs == 0 => {
+            Ok(Some((s.as_str(), *runs as usize)))
+        }
+        _ => err(format!(
+            "{n}: {} {:?} with its scales {s} {} {:?}, where FP8 experts stacked take a byte's power-of-two scale a run of each row",
+            t.dtype, t.shape, sc.dtype, sc.shape
+        )),
+    }
+}
+
+/// Rows `a..b` of the stack of experts `n` seen as [experts rows, cols], as bf16 words into `out`: bf16 as stored; FP8 with its byte scales (`stack_scales`)
+/// each weight its byte's E4M3 value times its run's power of two, that f32 product rounded to bf16 once (to nearest, ties to even: exact, a value of four
+/// significant bits times a power of two; `formats::fp8_blocks`), as the readers of the release dequantise it to bf16 (the E4M3 value in f32 times
+/// `exp2(scale - 127)` in f32, then rounded to bf16). Each read by its range of the file alone.
+fn stack_rows(ck: &Checkpoint, st: &Stored, n: &str, (a, b): (usize, usize), cols: usize, out: &mut [u16]) -> Result<()> {
+    let Some((s, runs)) = stack_scales(ck, st, n)? else {
+        return ck.read_rows_bf16(n, a, b, out).map_err(|x| Error(format!("{n}: rows {a}..{b}: {x}")));
+    };
+    let read = |t: &str| -> Result<Vec<u8>> {
+        let (f, i) = ck.rows(t, a, b).map_err(|x| Error(format!("{t}: rows {a}..{b}: {x}")))?;
+        f.read(&i).map_err(|x| Error(format!("{t}: rows {a}..{b}: {x}")))
+    };
+    let w = crate::formats::fp8_blocks(&read(n)?, &read(s)?, b - a, cols, [1, cols / runs]).map_err(|e| e.context(&format!("{n}: rows {a}..{b}")))?;
+    if w.len() != out.len() {
+        return err(format!("{n}: rows {a}..{b} are {} weights, where {} are read", w.len(), out.len()));
+    }
+    out.copy_from_slice(&w);
+    Ok(())
+}
 
 impl Stacked<'_> {
     #[cfg(test)]
@@ -519,8 +562,8 @@ impl Stacked<'_> {
     fn stored<'a>(src: Option<&'a Source>, experts: usize, role: &str, st: &'a Stored) -> Result<Stacked<'a>> {
         match src {
             Some(Source::Experts(v)) if v.len() == experts && experts > 0 => Ok(Stacked::Each(v, st)),
-            Some(Source::Tensor(n)) => Ok(Stacked::One(n)),
-            Some(Source::Deinterleaved(n)) => Ok(Stacked::Parts(vec![(n, experts, true)])),
+            Some(Source::Tensor(n)) => Ok(Stacked::One(n, st)),
+            Some(Source::Deinterleaved(n)) => Ok(Stacked::Parts(vec![(n, experts, true)], st)),
             Some(Source::Transposed(n)) => Ok(Stacked::Turned(n)),
             other => {
                 err(format!("the experts' role {role} is {other:?}, where a tensor (or its rows) an expert is, {experts} of them, or one tensor of them all"))
@@ -534,25 +577,26 @@ impl Stacked<'_> {
     where
         Self: 'a,
     {
-        if let (Stacked::Each(..), Stacked::One(_) | Stacked::Parts(_)) = (&self, &more) {
+        if let (Stacked::Each(..), Stacked::One(..) | Stacked::Parts(..)) = (&self, &more) {
             return Ok(Stacked::Then(Box::new(self), experts, Box::new(more)));
         }
         let parts = |s: Stacked<'a>, n: usize| match s {
-            Stacked::One(t) => Ok(vec![(t, n, false)]),
-            Stacked::Parts(p) => Ok(p),
+            Stacked::One(t, st) => Ok((vec![(t, n, false)], st)),
+            Stacked::Parts(p, st) => Ok((p, st)),
             Stacked::Each(..) | Stacked::Turned(_) | Stacked::Then(..) => {
                 err("experts every token takes after routed ones a tensor an expert, or stored turned: each kind is wanted as one tensor of them all as stored")
             }
         };
-        Ok(Stacked::Parts([parts(self, experts)?, parts(more, count)?].concat()))
+        let ((a, st), (b, _)) = (parts(self, experts)?, parts(more, count)?);
+        Ok(Stacked::Parts([a, b].concat(), st))
     }
 
     /// The name in an error.
     fn name(&self) -> String {
         match self {
             Stacked::Each(v, _) => v.iter().flatten().cloned().collect::<Vec<_>>().join(" + "),
-            Stacked::One(n) | Stacked::Turned(n) => n.to_string(),
-            Stacked::Parts(p) => p.iter().map(|x| x.0).collect::<Vec<_>>().join(" + "),
+            Stacked::One(n, _) | Stacked::Turned(n) => n.to_string(),
+            Stacked::Parts(p, _) => p.iter().map(|x| x.0).collect::<Vec<_>>().join(" + "),
             Stacked::Then(a, _, b) => format!("{} + {}", a.name(), b.name()),
         }
     }
@@ -561,8 +605,8 @@ impl Stacked<'_> {
     fn name_of(&self, e: usize) -> String {
         match self {
             Stacked::Each(v, _) => v[e].join(" + "),
-            Stacked::One(n) | Stacked::Turned(n) => format!("{n}: expert {e}"),
-            Stacked::Parts(_) => match self.part_of(e) {
+            Stacked::One(n, _) | Stacked::Turned(n) => format!("{n}: expert {e}"),
+            Stacked::Parts(..) => match self.part_of(e) {
                 Some((n, i, _)) => format!("{n}: expert {i}"),
                 None => format!("{}: no expert {e}", self.name()),
             },
@@ -578,7 +622,7 @@ impl Stacked<'_> {
 
     /// Expert `e` of the parts (`Parts`): its tensor, its place in it and whether its rows are two halves interleaved.
     fn part_of(&self, e: usize) -> Option<(&str, usize, bool)> {
-        let Stacked::Parts(p) = self else { return None };
+        let Stacked::Parts(p, _) = self else { return None };
         let mut at = e;
         for &(n, count, halves) in p {
             if at < count {
@@ -591,20 +635,24 @@ impl Stacked<'_> {
 
     /// An expert's rows and its columns (where a glyd-v7 directory holds it packed, `v7`, its pack's shape).
     fn dims(&self, ck: &Checkpoint, v7: V7, experts: usize) -> Result<(usize, usize)> {
-        let stacked = |n: &str, count: usize| -> Result<(usize, usize)> {
+        let stacked = |n: &str, count: usize, st: &Stored| -> Result<(usize, usize)> {
             let (_, t) = ck.get(n).ok_or_else(|| Error(format!("no tensor {n}")))?;
-            if t.dtype != "BF16" || t.shape.len() != 3 || t.shape[0] as usize != count {
-                return err(format!("{n}: {} {:?}, where the bf16 matrices of {count} experts are stacked", t.dtype, t.shape));
+            let fp8 = stack_scales(ck, st, n)?.is_some();
+            if (t.dtype != "BF16" && !fp8) || t.shape.len() != 3 || t.shape[0] as usize != count {
+                return err(format!(
+                    "{n}: {} {:?}, where the bf16 matrices of {count} experts are stacked (or FP8 ones with their byte scales)",
+                    t.dtype, t.shape
+                ));
             }
             Ok((t.shape[1] as usize, t.shape[2] as usize))
         };
         match self {
             Stacked::Each(v, st) => rows_cols(ck, v7, &v[0], st),
-            Stacked::One(n) => stacked(n, experts),
+            Stacked::One(n, st) => stacked(n, experts, st),
             // (each matrix stored [cols, rows]: the matrix's own shape turned)
-            Stacked::Turned(n) => stacked(n, experts).map(|(c, r)| (r, c)),
-            Stacked::Parts(p) => {
-                let dims = p.iter().map(|&(n, count, _)| stacked(n, count)).collect::<Result<Vec<_>>>()?;
+            Stacked::Turned(n) => stacked(n, experts, &PLAIN).map(|(c, r)| (r, c)),
+            Stacked::Parts(p, st) => {
+                let dims = p.iter().map(|&(n, count, _)| stacked(n, count, st)).collect::<Result<Vec<_>>>()?;
                 if p.iter().map(|x| x.1).sum::<usize>() != experts || dims.windows(2).any(|w| w[0] != w[1]) || p.iter().any(|x| x.2 && dims[0].0 % 2 != 0) {
                     return err(format!(
                         "{}: {dims:?} for {experts} experts, where their matrices are of one shape (two halves of rows where interleaved)",
@@ -624,20 +672,20 @@ impl Stacked<'_> {
     }
 
     /// Expert `e`'s matrix [rows, cols] (`dims`'), bf16 words: its own tensors, or its rows of the one tensor of them all, read by their range of the file
-    /// alone (a layer's stacked tensor of a large release is tens of GB, never read whole); of the parts (`Parts`), its tensor's rows, put back in order
-    /// where they are two halves interleaved.
+    /// alone (a layer's stacked tensor of a large release is tens of GB, never read whole; FP8 with its byte scales decoded, `stack_rows`); of the parts
+    /// (`Parts`), its tensor's rows, put back in order where they are two halves interleaved.
     fn expert(&self, ck: &Checkpoint, e: usize, rows: usize, cols: usize) -> Result<Vec<u16>> {
         match self {
             Stacked::Each(v, st) => item_words_as(ck, &Item { members: v[e].clone(), rows, cols }, st),
-            Stacked::One(n) => {
+            Stacked::One(n, st) => {
                 let mut w = vec![0u16; rows * cols];
-                ck.read_rows_bf16(n, e * rows, (e + 1) * rows, &mut w).map_err(|x| Error(format!("{n}: expert {e}: {x}")))?;
+                stack_rows(ck, st, n, (e * rows, (e + 1) * rows), cols, &mut w).map_err(|x| x.context(&format!("expert {e}")))?;
                 Ok(w)
             }
-            Stacked::Parts(_) => {
+            Stacked::Parts(_, st) => {
                 let (n, i, halves) = self.part_of(e).ok_or_else(|| Error(format!("{}: no expert {e}", self.name())))?;
                 let mut w = vec![0u16; rows * cols];
-                ck.read_rows_bf16(n, i * rows, (i + 1) * rows, &mut w).map_err(|x| Error(format!("{n}: expert {i}: {x}")))?;
+                stack_rows(ck, st, n, (i * rows, (i + 1) * rows), cols, &mut w).map_err(|x| x.context(&format!("expert {i}")))?;
                 Ok(if halves { crate::weights::deinterleave_rows(&w, cols) } else { w })
             }
             // (expert e's [cols, rows] as stored: the stack's rows e cols..(e + 1) cols seen as [experts cols, rows], turned)
@@ -662,14 +710,14 @@ impl Stacked<'_> {
         let mut w = Vec::with_capacity(experts * rn * cols);
         for e in 0..experts {
             match self {
-                Stacked::Each(..) | Stacked::Parts(_) | Stacked::Turned(_) | Stacked::Then(..) => {
+                Stacked::Each(..) | Stacked::Parts(..) | Stacked::Turned(_) | Stacked::Then(..) => {
                     w.extend_from_slice(&self.expert(ck, e, rows, cols)?[r0 * cols..(r0 + rn) * cols])
                 }
-                Stacked::One(n) => {
+                Stacked::One(n, st) => {
                     let at = w.len();
                     w.resize(at + rn * cols, 0);
                     let (a, b) = (e * rows + r0, e * rows + r0 + rn);
-                    ck.read_rows_bf16(n, a, b, &mut w[at..]).map_err(|x| Error(format!("{n}: expert {e}: {x}")))?;
+                    stack_rows(ck, st, n, (a, b), cols, &mut w[at..]).map_err(|x| x.context(&format!("expert {e}")))?;
                 }
             }
         }
@@ -795,7 +843,7 @@ fn expert_pack(ck: &Checkpoint, v7: V7, s: &Stacked, e: usize, (rows, cols): (us
         Stacked::Then(a, n, b) => {
             return if e < *n { expert_pack(ck, v7, a, e, (rows, cols), layout) } else { expert_pack(ck, v7, b, e - n, (rows, cols), layout) }
         }
-        Stacked::One(_) | Stacked::Parts(_) | Stacked::Turned(_) => pack_words(&s.expert(ck, e, rows, cols)?, rows, cols, layout, &s.name_of(e)),
+        Stacked::One(..) | Stacked::Parts(..) | Stacked::Turned(_) => pack_words(&s.expert(ck, e, rows, cols)?, rows, cols, layout, &s.name_of(e)),
     }?;
     let Words::Tiered { tiers, .. } = p.words else { return err(format!("{}: an expert that is not in a block or row layout", s.name_of(e))) };
     Ok(Tiered { rows: p.rows, cols: p.cols, data: p.data, blocks: p.b1, block_base: Vec::new(), tiers })
@@ -2361,7 +2409,7 @@ mod tests {
                 (["experts_gate_up", "experts_down"].map(|r| find(re, r).unwrap()), ["experts_gate_up", "experts_down"].map(|r| find(rs, r).unwrap()));
             let (ue, de_) = (Stacked::of(Some(&fe[0]), e, "up").unwrap(), Stacked::of(Some(&fe[1]), e, "down").unwrap());
             let (us, ds_) = (Stacked::of(Some(&fs[0]), e, "up").unwrap(), Stacked::of(Some(&fs[1]), e, "down").unwrap());
-            assert!(matches!((&ue, &us), (Stacked::Each(..), Stacked::One(_))), "a tensor an expert's, and one of them all");
+            assert!(matches!((&ue, &us), (Stacked::Each(..), Stacked::One(..))), "a tensor an expert's, and one of them all");
             for (a, b) in [(&ue, &us), (&de_, &ds_)] {
                 let (r, c) = a.dims(&ce, None, e).unwrap();
                 assert_eq!(b.dims(&cs, None, e).unwrap(), (r, c));
@@ -2977,6 +3025,97 @@ mod tests {
         let config = crate::runtime::config::ModelConfig::load(&released).unwrap();
         let said = crate::pack::level_plan(&released, Layout::Int5, Some(&config), None).unwrap_err().msg;
         assert!(said.contains("a stored form the packer does not save from yet") && said.contains("is stored"), "{said}");
+        drop((cp, cr));
+        for dir in [plain, released] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A stack of experts as `twins` stores one released in MXFP8: FP8 (E4M3) [experts, rows, cols] with a byte's power-of-two scale a run of 32 of each
+    /// row (U8 [experts, rows, cols / 32]: `fp8_runs` of the stack seen as [experts rows, cols]), and the values it decodes to.
+    #[cfg(feature = "dev")]
+    fn fp8_stack(n: &str, s: &str, shape: &[usize], next: &mut dyn FnMut() -> u64) -> Option<(Vec<crate::runtime::describe_tests::Written>, Vec<f32>)> {
+        let [e, rows, cols] = shape[..] else { panic!("{n}: {shape:?}, not a stack") };
+        let (mut t, v) = crate::runtime::describe_tests::fp8_runs(n, s, &[e * rows, cols], next);
+        t[0].2 = vec![e as u64, rows as u64, cols as u64];
+        t[1].2 = vec![e as u64, rows as u64, cols.div_ceil(32) as u64];
+        Some((t, v))
+    }
+
+    /// Ergo's MXFP8 release loads as its bf16 twin, on the host, up to the upload: the logits case's small model (256 wide, 8 experts of 128 in three of
+    /// its four layers) written twice, once every matrix bf16 and once as the MXFP8 release stores it: each layer's routed experts stacked [experts, out,
+    /// in] in FP8 (E4M3) with a byte's power-of-two scale a run of 32 of a row (`X_scale`), every other matrix bf16. With the stored formats its lowering
+    /// carries (`Held::stored`): every expert's words, the experts' one lossless pack at penguin and their joined packs at kestrel, linnet and wren (the
+    /// second matrices in the block layout, each expert's output normed by its own weight) are the bf16 twin's, to the byte; by the checkpoint's names
+    /// alone the FP8 stacks are no bf16 matrices. And its saves at the lossy levels, the packer reading each expert's rows by their scales, load as the
+    /// twin does at those levels.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn an_ergo_mxfp8_release_loads_as_its_bf16_twin() {
+        use super::Stacked;
+        use crate::moe_rows::DownHost;
+        use crate::runtime::describe_tests::twins;
+        use crate::weights::{Layout, Packed};
+        use glyd_gpu::safetensors::Checkpoint;
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/ergo_tiny_manifest.json")).unwrap();
+        let mut cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+        cfg["quantization_config"] = serde_json::json!({"quant_method": "mxfp8", "activation_scheme": "dynamic", "weight_block_size": [1, 32]});
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        let st = kinds.stored();
+        assert_eq!(st.scales.len(), 2 * 3, "each sparse layer's two stacks");
+        let (plain, released) = twins("ergo-mxfp8", &cfg, &kinds, &fp8_stack);
+        let (cp, cr) = (Checkpoint::open(&plain).unwrap(), Checkpoint::open(&released).unwrap());
+        let same = |a: &Packed, b: &Packed| {
+            a.data == b.data && a.b1 == b.b1 && a.b2 == b.b2 && (a.rows, a.cols) == (b.rows, b.cols) && format!("{:?}", a.words) == format!("{:?}", b.words)
+        };
+        let mut experts = 0;
+        for (_, m, roles) in super::of_layers(&kinds, (0, 4), 2) {
+            let e = m.experts;
+            let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+            let (up, down) = (Stacked::stored(find("experts_up"), e, "up", &st).unwrap(), Stacked::stored(find("experts_down"), e, "down", &st).unwrap());
+            let (pu, pd) = (Stacked::of(find("experts_up"), e, "up").unwrap(), Stacked::of(find("experts_down"), e, "down").unwrap());
+            for (r, p, shape) in [(&up, &pu, (128, 256)), (&down, &pd, (256, 128))] {
+                assert!(super::stack_scales(&cr, &st, &r.name()).unwrap().is_some_and(|(_, runs)| runs == shape.1 / 32), "{}", r.name());
+                let (rows, cols) = r.dims(&cr, None, e).unwrap();
+                assert_eq!(((rows, cols), p.dims(&cp, None, e).unwrap()), (shape, shape));
+                for x in 0..e {
+                    assert!(r.expert(&cr, x, rows, cols).unwrap() == p.expert(&cp, x, rows, cols).unwrap(), "{}", r.name_of(x));
+                    experts += 1;
+                }
+                assert!(same(&r.lossless(&cr, e, Layout::Tiered).unwrap(), &p.lossless(&cp, e, Layout::Tiered).unwrap()), "{}: penguin", r.name());
+                assert!(p.dims(&cr, None, e).is_err(), "{}: by the checkpoint's names alone, FP8 bytes", r.name());
+            }
+            for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+                let ((ju, jd), (wu, wd)) =
+                    (super::block_packs(&up, &down, &cr, None, e, level, m).unwrap(), super::block_packs(&pu, &pd, &cp, None, e, level, m).unwrap());
+                assert!(ju.data == wu.data && ju.scales == wu.scales && (ju.tag, ju.experts, ju.rows, ju.cols) == (wu.tag, e, 128, 256), "{level:?}: up");
+                let (DownHost::Block(a), DownHost::Block(b)) = (&jd, &wd) else { panic!("{level:?}: normed experts' second matrices are in the block layout") };
+                assert!(a.data == b.data && a.scales == b.scales && (a.tag, a.experts, a.rows, a.cols) == (b.tag, e, 256, 128), "{level:?}: down");
+            }
+        }
+        assert_eq!(experts, 3 * 2 * 8);
+        // (its saves at the lossy levels: the packer reads each expert's FP8 rows by their scales, `pack::read_from`; each save's experts as the loader
+        // reads them the twin's at the level)
+        let (dp, _) = crate::runtime::describe::describe_dir(&plain).unwrap();
+        for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let out = released.with_extension(level.name());
+            let config = crate::runtime::config::ModelConfig::load(&released).unwrap();
+            let text = crate::pack::level_plan(&released, level, Some(&config), None).unwrap().unwrap();
+            assert!(text.contains("\"scales\": \"layers.1.feed_forward.up_proj_scale\""), "{text}");
+            crate::pack::run_with(released.to_str().unwrap(), &out, 2, level, true).unwrap_or_else(|e| panic!("{level:?}: {}", e.msg));
+            let (ds, _) = crate::runtime::describe::describe_dir(&out).unwrap();
+            let cs = Checkpoint::open(&out).unwrap();
+            for (b, blk) in dp.desc.blocks.iter().enumerate() {
+                let crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) = &blk.body else { continue };
+                let (x, y) = (
+                    super::host_mats(m, &dp.blocks[b], &cp, level, &dp.stored()).unwrap(),
+                    super::host_mats(m, &ds.blocks[b], &cs, level, &ds.stored()).unwrap(),
+                );
+                assert!(x == y, "{level:?}: block {b}");
+            }
+            drop(cs);
+            std::fs::remove_dir_all(&out).unwrap();
+        }
         drop((cp, cr));
         for dir in [plain, released] {
             std::fs::remove_dir_all(dir).unwrap();

@@ -276,12 +276,21 @@ pub(crate) const STACKED_NOT_SAVED: &str = "a save of experts stacked in one ten
 /// Where the member `m` of a pack is read from in the checkpoint, where it is not a module's weight under its own name (`Pack35::saved`): a member named by
 /// where its rows are (`weights::rows_member`: an expert's rows of a stack of them all), stored turned (`weights::turned_member`) or with its rows two
 /// halves interleaved (`weights::halves_member`), or a tensor the checkpoint holds as fp32 (`f32`, rounded to bf16 once as it is read): glyd-gpu's
-/// `{"tensor": NAME, "rows": [a, b], "turned": true, "halves": true}`, each but the tensor's name where it applies. Rows of a bf16 stack and no more are
-/// the form a plan has said them in since experts were stacked (`describe::stacked_rows`). None for a module's weight.
-fn read_from(m: &str, f32: &dyn Fn(&str) -> bool) -> Option<String> {
+/// `{"tensor": NAME, "rows": [a, b], "turned": true, "halves": true, "scales": SCALES}`, each but the tensor's name where it applies, the scales those
+/// the description names for a stack of experts the checkpoint holds quantized (`quantized`; the MXFP8 release's: FP8 with a byte's power of two a run of
+/// 32 of a row). Rows of a bf16 stack and no more are the form a plan has said them in since experts were stacked (`describe::stacked_rows`). None for a
+/// module's weight.
+fn read_from(
+    m: &str,
+    d: &Described,
+    dims: &dyn Fn(&str) -> Option<Vec<usize>>,
+    f32: &dyn Fn(&str) -> bool,
+    quantized: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     let (m, halves) = crate::weights::member_halves(m).map_or((m, false), |x| (x, true));
     let (m, turned) = crate::weights::member_turned(m).map_or((m, false), |x| (x, true));
     let (t, rows) = crate::weights::member_rows(m).map_or((m, None), |(t, a, b)| (t, Some((a, b))));
+    let scales = d.scales.get(t).filter(|_| dims(t).is_some_and(|s| s.len() == 3) && quantized(t));
     if !halves && !turned && rows.is_none() && !f32(t) {
         return None;
     }
@@ -295,6 +304,9 @@ fn read_from(m: &str, f32: &dyn Fn(&str) -> bool) -> Option<String> {
     if halves {
         o.push_str(", \"halves\": true");
     }
+    if let Some(s) = scales {
+        o.push_str(&format!(", \"scales\": \"{s}\""));
+    }
     o.push('}');
     Some(o)
 }
@@ -304,7 +316,9 @@ fn read_from(m: &str, f32: &dyn Fn(&str) -> bool) -> Option<String> {
 /// in one tensor, from their rows there: `describe::stacked_rows`; the save is then the one of the same weights held a tensor an expert's matrix), each in
 /// its layout where that is not the level's (`Own::layout`); one copy for each tensor kept, cast to bf16 where the checkpoint holds it as F32 (`f32`) but
 /// where `form` keeps F32; every pack before every tensor, or each layer's then the next's (`form.by_layer`). `shape`: each tensor's as the checkpoint
-/// holds it, where the description gives none.
+/// holds it, where the description gives none. (The packer's own saves take `level_plan`'s, which reads a stack the checkpoint holds quantized by its
+/// scales; this one, the tests', reads every matrix the description names scales for so.)
+#[cfg(test)]
 pub(crate) fn plan(
     c: &ModelConfig,
     level: Layout,
@@ -313,7 +327,7 @@ pub(crate) fn plan(
     f32: &dyn Fn(&str) -> bool,
     shape: &dyn Fn(&str) -> Option<Vec<usize>>,
 ) -> Result<String> {
-    planned(c, level, form, held, f32, shape, false)
+    planned(c, level, form, held, f32, shape, &|_| true, false)
 }
 
 /// The save plan at the hummingbird level from a calibration export of the routed experts (glyd-gpu's `save_hummingbird`, src/hbpack.rs): `plan`'s at
@@ -323,10 +337,12 @@ pub(crate) fn plan(
 /// experts' module path).
 #[cfg(feature = "dev")]
 pub(crate) fn hb_plan(c: &ModelConfig, form: &Saves, f32: &dyn Fn(&str) -> bool, shape: &dyn Fn(&str) -> Option<Vec<usize>>) -> Result<String> {
-    planned(c, Layout::Hummingbird, form, None, f32, shape, true)
+    planned(c, Layout::Hummingbird, form, None, f32, shape, &|_| true, true)
 }
 
-/// `plan`, or (`export`) `hb_plan`.
+/// `plan`, or (`export`) `hb_plan`. `quantized`: whether the checkpoint holds a matrix the description names scales for in its stored form (`formats::Stored::
+/// quantized`; a random model of a release's config may hold it in bf16): a stack of experts so held is read by its scales (`read_from`).
+#[allow(clippy::too_many_arguments)]
 fn planned(
     c: &ModelConfig,
     level: Layout,
@@ -334,6 +350,7 @@ fn planned(
     held: Option<&Described>,
     f32: &dyn Fn(&str) -> bool,
     shape: &dyn Fn(&str) -> Option<Vec<usize>>,
+    quantized: &dyn Fn(&str) -> bool,
     export: bool,
 ) -> Result<String> {
     let d = crate::runtime::describe::describe_config(c)?;
@@ -347,7 +364,7 @@ fn planned(
     let q = |n: &str| format!("\"{n}\"");
     let from = |n: &str| match rows.get(n) {
         Some((t, a, b)) => format!("{{\"tensor\": {}, \"rows\": [{a}, {b}]}}", q(t)),
-        None => read_from(n, f32).unwrap_or_else(|| q(Pack35::saved(n))),
+        None => read_from(n, &d, &dims, f32, quantized).unwrap_or_else(|| q(Pack35::saved(n))),
     };
     let linear = |(p, own): &(Pack35, Own)| {
         let names = p.parts.iter().map(|x| q(Pack35::saved(&x.0))).collect::<Vec<_>>().join(", ");
@@ -411,7 +428,8 @@ pub(crate) fn level_plan(dir: &Path, level: Layout, config: Option<&ModelConfig>
     }
     let f32 = |n: &str| ck.get(n).is_some_and(|(_, t)| t.dtype == "F32");
     let shape = |n: &str| ck.get(n).map(|(_, t)| t.shape.iter().map(|&x| x as usize).collect());
-    plan(c, level, &form, Some(&held), &f32, &shape).map(Some).map_err(|e| e.context(&label))
+    let quantized = |n: &str| stored.quantized(&ck, n);
+    planned(c, level, &form, Some(&held), &f32, &shape, &quantized, false).map(Some).map_err(|e| e.context(&label))
 }
 
 /// How the packer saves the model of config `c`: its family's row's `saves` (src/support.rs), where it has one.

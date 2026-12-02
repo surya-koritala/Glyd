@@ -149,7 +149,9 @@ pub enum Family {
     /// turned; its embedding and norms, fp32 as released, are held as bf16 (the residual the executor holds rounds a row of the embedding alike). At the
     /// lossy levels a save holds its experts a pack an expert, each expert's matrix cut from the stacks and turned, their second matrices in the block
     /// layout (each expert's output normed by its own weight reads them so), its embedding rounded to bf16 once into its pack. Its MXFP8 release's experts,
-    /// FP8 stacked a layer, are a form no loader reads: refused by name. The release is 2.2 TB of bf16, which no one GPU holds.
+    /// FP8 (E4M3) stacked a layer [experts, out, in] with a byte's power-of-two scale a run of 32 of a row, are decoded to bf16 an expert at a time as the
+    /// loader and the packer read them, each weight the release's own value (`dynamic::experts::Stacked`, glyd-gpu's save). The release is 2.2 TB of
+    /// bf16, which no one GPU holds.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its
