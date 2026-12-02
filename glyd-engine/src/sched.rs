@@ -1,5 +1,7 @@
 //! Several sequences at once on the paged cache: sequences wait, take pages (a prompt that begins as a finished one did finds its pages in the cache), run their prompt a chunk at a time, and decode together, one
 //! step for all of them. Where the pages run out, the newest sequence gives its pages back and goes to the head of the queue with what it has made; it is run again from its tokens (recomputed) and its stream goes on.
+//! Served by priority (vLLM's `--scheduling-policy priority`, `ops::Admission::priority`), the queue is in the order of the requests' `priority` (the lower first), then
+//! of their arrival, and the one that gives its pages back is the least preferred running sequence (the newest among equals), which goes back to its place in that order.
 //! A slot step that can swap (`ModelStep::swap_out`, the description executor's) copies such a sequence's blocks and recurrent states to the host instead, where that costs less than its recompute
 //! (`Sched::swap_pays`), and copies them back when there is room again: it goes on from where it was, with the same cache bit for bit (R4d, docs/design/runtime.md section 5, "Preemption").
 //!
@@ -68,6 +70,9 @@ pub struct Submit {
     /// Seconds what this request leaves in a slot is held before other kept sequences when a slot or room is wanted (Anthropic's `cache_control`: 300, or 3,600 with
     /// `ttl: "1h"`; 0: no longer than any other). A preference among kept sequences, never a refusal: a request that needs the slot has it.
     pub pin: u32,
+    /// The request's priority (vLLM's `priority`: the lower number is served first; 0 where it names none). Read where the operator serves by priority
+    /// (`ops::Admission::priority`): the waiting sequences in its order, then their arrival's, and the least preferred running sequence the one sent back for room.
+    pub priority: i32,
     /// The prompt's images in order (their places in it their tokens), for an engine that reads images (src/vision.rs); none for the rest.
     pub images: Vec<Arc<crate::vision::Image>>,
 }
@@ -813,6 +818,8 @@ struct Seq {
     created: Arc<AtomicU32>,
     salt: u64,
     pin: u32,
+    /// `Submit::priority`.
+    priority: i32,
     reply: Reply,
     greedy: bool,
     sampler: Sampler,
@@ -1584,7 +1591,7 @@ impl<B: ModelStep> Sched<B> {
         let salt = image_scope(s.salt, &s.images);
         // (the span of the caller's its request came under, where traces are on and it carried one: its spans go under it)
         let caller = crate::otel::adopted(&s.abort);
-        self.waiting.push_back(Seq {
+        let seq = Seq {
             scoring,
             id: self.next_id,
             out: s.out,
@@ -1594,6 +1601,7 @@ impl<B: ModelStep> Sched<B> {
             created: s.created,
             salt,
             pin: s.pin,
+            priority: s.priority,
             think: s.reply.params.thinking.as_ref().filter(|t| !t.open.is_empty() && !t.close.is_empty()).map(Think::new),
             reply: s.reply,
             greedy,
@@ -1617,8 +1625,56 @@ impl<B: ModelStep> Sched<B> {
             last_token: None,
             ran: None,
             trace: crate::otel::Clock::new(prompt_len).under(caller),
-        });
+        };
+        // (served by priority, under the operator's bound of the queue (SGLang's `--max-queued-requests` with priority scheduling): a queue that is full has its least
+        // preferred waiting sequence (the last in its order: the highest number, the newest among equals) end for one that comes more preferred, else the one that comes
+        // is refused, 503 in SGLang's words. Served in arrival order, the server refuses it before it comes here: `server::over_bounds`.)
+        let (priority, full) = {
+            let a = self.rt.admission();
+            (a.priority, a.max_queued.is_some_and(|n| self.waiting.len() >= n))
+        };
+        if priority && full {
+            if !self.waiting.back().is_some_and(|w| w.priority > seq.priority) {
+                self.rt.figures.refused_for(503, "queue_full");
+                self.pending.push((seq.out.clone(), Ev::End(Err(Error::of(Kind::Busy, crate::ops::QUEUE_FULL)))));
+                self.gauges();
+                return;
+            }
+            let w = self.waiting.pop_back().expect("a full queue");
+            if let Some(t) = w.swapped {
+                self.be.swap_drop(t);
+            }
+            self.rt.figures.refused_for(503, "queue_full");
+            self.rt.figures.finished("error", w.began, &w.trace, w.generated);
+            self.pending.push((w.out.clone(), Ev::End(Err(Error::of(Kind::Busy, crate::ops::GAVE_WAY)))));
+        }
+        let at = self.place(&seq, false);
+        self.waiting.insert(at, seq);
         self.gauges();
+    }
+
+    /// Whether the waiting sequences are served by their requests' priority (vLLM's `--scheduling-policy priority`, `ops::Admission::priority`), else in arrival order.
+    fn by_priority(&self) -> bool {
+        self.rt.admission().priority
+    }
+
+    /// A sequence's place in the order it is served in, the least first: by priority its request's priority, then its arrival (vLLM's `(priority, arrival_time)`);
+    /// else its arrival alone. The running sequence of the greatest is the one sent back for room.
+    fn rank(&self, s: &Seq) -> (i32, u64) {
+        (if self.by_priority() { s.priority } else { 0 }, s.id)
+    }
+
+    /// Where sequence `s` goes in the waiting queue: by priority after every one that ranks before it (`rank`); in arrival order last where it comes, first where it is
+    /// sent back (`back`) to run again.
+    fn place(&self, s: &Seq, back: bool) -> usize {
+        if self.by_priority() {
+            let r = self.rank(s);
+            self.waiting.partition_point(|w| self.rank(w) <= r)
+        } else if back {
+            0
+        } else {
+            self.waiting.len()
+        }
     }
 
     fn gauges(&self) {
@@ -2226,8 +2282,14 @@ impl<B: ModelStep> Sched<B> {
         Ok(true)
     }
 
-    /// Pages for the sequence `id`'s first `upto` tokens, the newest sequences giving theirs back where there are none to take. False where `id` itself was sent back to wait. (A slot step's room grows
-    /// the same way, `ModelStep::grow`.)
+    /// The running sequence that gives its room back first: the one of the greatest `rank`, the newest (by priority: the least preferred, the newest among equals,
+    /// vLLM's `max(running, key=(priority, arrival_time))`).
+    fn victim(&self) -> usize {
+        self.active.iter().enumerate().max_by_key(|(_, s)| self.rank(s)).map(|(v, _)| v).expect("an active sequence")
+    }
+
+    /// Pages for the sequence `id`'s first `upto` tokens, the newest sequences (by priority, the least preferred: `victim`) giving theirs back where there are none
+    /// to take. False where `id` itself was sent back to wait. (A slot step's room grows the same way, `ModelStep::grow`.)
     fn ensure_pages(&mut self, id: u64, upto: usize) -> Result<bool> {
         if self.free.is_some() {
             loop {
@@ -2248,7 +2310,7 @@ impl<B: ModelStep> Sched<B> {
                     self.pending.push((s.out.clone(), Ev::End(Err(Error::of(Kind::Request, msg)))));
                     return Ok(false);
                 }
-                let victim = self.active.iter().enumerate().max_by_key(|(_, s)| s.id).map(|(v, _)| v).expect("an active sequence");
+                let victim = self.victim();
                 // (one with tokens in the step in flight that would be swapped: that step lands first, so that its cache is what its tokens say when it is copied; then the room is
                 // asked for again, the step's own having ended or grown)
                 if self.flying(self.active[victim].id) && self.swap_pays(&self.active[victim]) {
@@ -2274,7 +2336,7 @@ impl<B: ModelStep> Sched<B> {
                     self.active[i].pages.push(p)
                 }
                 None => {
-                    let victim = self.active.iter().enumerate().max_by_key(|(_, s)| s.id).map(|(v, _)| v).expect("an active sequence");
+                    let victim = self.victim();
                     self.preempt(victim, true)?;
                 }
             }
@@ -2373,8 +2435,8 @@ impl<B: ModelStep> Sched<B> {
                 continue;
             }
             let solo = !alone && self.active[i].tries >= 2;
-            self.preempt(i, false)?;
-            let s = self.waiting.front_mut().expect("it was just sent back to wait");
+            let at = self.preempt(i, false)?;
+            let s = &mut self.waiting[at];
             s.solo |= solo;
             s.after = if s.solo { Vec::new() } else { others.iter().chain(before.iter()).copied().collect() };
             before.push(id);
@@ -2382,10 +2444,10 @@ impl<B: ModelStep> Sched<B> {
         Ok(())
     }
 
-    /// A sequence sent back to wait, first in the queue. With `swap` (sent back for room, its cache whole), where `swap_pays`: its cache copied to the host (`ModelStep::swap_out`; its full blocks
+    /// A sequence sent back to wait, first in the queue (by priority: in its place by `rank`), and its place there. With `swap` (sent back for room, its cache whole), where `swap_pays`: its cache copied to the host (`ModelStep::swap_out`; its full blocks
     /// named first, as `give_back` names them), to be copied back and go on from where it is. Otherwise, or where the host's area has no room: its full pages go to the cache, the rest are cleared,
     /// and it is run again from its tokens.
-    fn preempt(&mut self, i: usize, swap: bool) -> Result<()> {
+    fn preempt(&mut self, i: usize, swap: bool) -> Result<usize> {
         // (not one with tokens in the step in flight, whose cache is not what its tokens say until that step lands: `ensure_pages` lands it first where a swap would pay)
         if swap && !self.flying(self.active[i].id) && self.swap_pays(&self.active[i]) {
             let slot = self.active[i].pages[0];
@@ -2405,8 +2467,9 @@ impl<B: ModelStep> Sched<B> {
                 s.resumed.fetch_add(1, Relaxed);
                 self.stats.preempted += 1;
                 self.stats.swapped += 1;
-                self.waiting.push_front(s);
-                return Ok(());
+                let at = self.place(&s, true);
+                self.waiting.insert(at, s);
+                return Ok(at);
             }
         }
         let mut s = self.unrun(i);
@@ -2419,8 +2482,9 @@ impl<B: ModelStep> Sched<B> {
         s.prefilling = true;
         s.resumed.fetch_add(1, Relaxed);
         self.stats.preempted += 1;
-        self.waiting.push_front(s);
-        Ok(())
+        let at = self.place(&s, true);
+        self.waiting.insert(at, s);
+        Ok(at)
     }
 
     /// Whether sequence `s`, sent back for room, is swapped to the host rather than run again from its tokens (`SwapMode`): a slot step's sequence that holds tokens and that the step can swap
@@ -3538,6 +3602,7 @@ pub(crate) mod tests {
             created: Default::default(),
             salt: 0,
             pin: 0,
+            priority: 0,
             images: Vec::new(),
         });
         (rx, abort)
@@ -3605,6 +3670,7 @@ pub(crate) mod tests {
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             run(&mut s);
@@ -3873,6 +3939,7 @@ pub(crate) mod tests {
             created: Default::default(),
             salt: 0,
             pin: 0,
+            priority: 0,
             images: Vec::new(),
         });
         run(&mut s);
@@ -3906,6 +3973,7 @@ pub(crate) mod tests {
             created: Default::default(),
             salt: 0,
             pin: 0,
+            priority: 0,
             images: Vec::new(),
         });
         rx
@@ -4314,6 +4382,7 @@ pub(crate) mod tests {
             created: Default::default(),
             salt: 0,
             pin: 0,
+            priority: 0,
             images: Vec::new(),
         });
         run(&mut s);
@@ -4451,6 +4520,94 @@ pub(crate) mod tests {
         run(&mut s);
         same(&rx);
     }
+    /// A sequence submitted with `priority`, its resumed count kept.
+    fn add_at(s: &mut Sched<Fake>, prompt: Vec<u32>, max_new: usize, priority: i32) -> (Receiver<Ev>, Arc<AtomicU32>) {
+        let (tx, rx) = channel();
+        let resumed = Arc::new(AtomicU32::new(0));
+        s.submit(Submit {
+            prompt,
+            reply: reply(max_new),
+            out: tx,
+            abort: Default::default(),
+            resumed: resumed.clone(),
+            cached: Default::default(),
+            created: Default::default(),
+            salt: 0,
+            pin: 0,
+            priority,
+            images: Vec::new(),
+        });
+        (rx, resumed)
+    }
+
+    /// A scheduler in a context of its own whose operator serves by priority (vLLM's `--scheduling-policy priority`), with SGLang's bound of the queue where given.
+    fn by_priority(pages: usize, users: usize, max_queued: Option<usize>) -> Sched<Fake> {
+        let rt = Context::new();
+        rt.admission.set(crate::ops::Admission { priority: true, max_queued, ..Default::default() }).unwrap();
+        let mut s = Sched::new(Fake::new(pages, 16), users);
+        s.set_context(rt);
+        s
+    }
+
+    /// Served by priority (vLLM's `--scheduling-policy priority`): the waiting sequences in the order of their requests' priority, the lower first, then of their
+    /// arrival; the one that gives its pages back for room the least preferred running (the mirror of arrival order's newest: the most preferred is never sent
+    /// back); every reply the one it has alone. Served in arrival order, the same requests wait as they came.
+    #[test]
+    fn by_priority_the_lower_number_runs_first_and_the_least_preferred_gives_its_pages_back() {
+        let mut s = by_priority(64, 1, None);
+        let rx: Vec<_> = [(1, 0), (2, 5), (3, -1), (4, 5)].iter().map(|&(k, p)| (add_at(&mut s, prompt(k, 20), 6, p).0, prompt(k, 20))).collect();
+        assert_eq!(s.waiting.iter().map(|w| (w.priority, w.id)).collect::<Vec<_>>(), [(-1, 3), (0, 1), (5, 2), (5, 4)]);
+        s.tick().unwrap();
+        assert_eq!(s.active.iter().map(|a| a.id).collect::<Vec<_>>(), [3]);
+        run(&mut s);
+        for (r, p) in &rx {
+            assert_eq!(collect(r), (reference(p, 6), Finish::Length));
+        }
+        let mut fcfs = Sched::new(Fake::new(64, 16), 1);
+        for (k, p) in [(1, 0), (2, 5), (3, -1)] {
+            add_at(&mut fcfs, prompt(k, 20), 6, p);
+        }
+        assert_eq!(fcfs.waiting.iter().map(|w| w.id).collect::<Vec<_>>(), [1, 2, 3], "arrival order reads no priority");
+        // pages that run out: the newest is the most preferred, and never goes back (arrival order's oldest: `the_newest_sequence_gives_its_pages_back`)
+        let mut s = by_priority(12, 4, None);
+        let subs: Vec<_> = (0..4u32).map(|k| add_at(&mut s, prompt(k + 1, 20), 30, 3 - k as i32)).collect();
+        run(&mut s);
+        for (k, (rx, _)) in subs.iter().enumerate() {
+            assert_eq!(collect(rx), (reference(&prompt(k as u32 + 1, 20), 30), Finish::Length));
+        }
+        let resumed: Vec<u32> = subs.iter().map(|(_, r)| r.load(Relaxed)).collect();
+        assert!(s.stats.preempted > 0 && resumed[3] == 0, "{resumed:?}");
+    }
+
+    /// SGLang's bound of the queue served by priority: a full queue has its least preferred waiting sequence (the highest number, the newest among equals) end,
+    /// 503 in SGLang's words, for one that comes strictly more preferred; one that comes no more preferred is refused, 503 `The request queue is full.`; both are
+    /// counted by the bound's reason, and the rest run to their replies.
+    #[test]
+    fn by_priority_a_full_queue_lets_a_more_preferred_request_take_the_least_preferreds_place() {
+        let busy = |rx: &Receiver<Ev>| loop {
+            if let Ev::End(e) = rx.recv().expect("the sequence ends") {
+                return e.map_err(|e| (e.kind, e.msg)).err();
+            }
+        };
+        let mut s = by_priority(64, 1, Some(2));
+        let (a, _) = add_at(&mut s, prompt(1, 20), 4, 0);
+        s.tick().unwrap();
+        let (b, _) = add_at(&mut s, prompt(2, 20), 4, 5);
+        let (c, _) = add_at(&mut s, prompt(3, 20), 4, 5);
+        let (d, _) = add_at(&mut s, prompt(4, 20), 4, 1);
+        let (e, _) = add_at(&mut s, prompt(5, 20), 4, 5);
+        assert_eq!(s.waiting.iter().map(|w| w.id).collect::<Vec<_>>(), [4, 2]);
+        run(&mut s);
+        assert_eq!(busy(&c), Some((Kind::Busy, crate::ops::GAVE_WAY.to_string())), "the newest of the least preferred gives way");
+        assert_eq!(busy(&e), Some((Kind::Busy, crate::ops::QUEUE_FULL.to_string())), "no more preferred than the least: refused");
+        for (r, k) in [(&a, 1), (&d, 4), (&b, 2)] {
+            assert_eq!(collect(r), (reference(&prompt(k, 20), 4), Finish::Length));
+        }
+        let life = crate::ops::Life::default();
+        let text = crate::ops::render_of(&s.rt, &crate::ops::State { model: "m", ready: true, life: &life, engine: true });
+        assert!(text.contains("glyd_requests_refused_total{code=\"503\",reason=\"queue_full\"} 2\n"), "{text}");
+    }
+
     /// The figures of /stats are one JSON object: a development build's name what the cache lost, a release build's are the counts a user reads and no more.
     #[test]
     fn stats_are_json_with_the_losses() {
@@ -4736,6 +4893,7 @@ pub(crate) mod tests {
                     created: Default::default(),
                     salt: 0,
                     pin: 0,
+                    priority: 0,
                     images: Vec::new(),
                 });
                 run(s);
@@ -4780,6 +4938,7 @@ pub(crate) mod tests {
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             run(s);
@@ -4854,6 +5013,7 @@ pub(crate) mod tests {
                     created: Default::default(),
                     salt: 0,
                     pin: 0,
+                    priority: 0,
                     images: Vec::new(),
                 });
                 run(&mut s);
@@ -4907,6 +5067,7 @@ pub(crate) mod tests {
             created: Default::default(),
             salt: 0,
             pin: 0,
+            priority: 0,
             images: Vec::new(),
         });
         run(&mut s);
@@ -4936,6 +5097,7 @@ pub(crate) mod tests {
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             run(&mut s);
@@ -5022,6 +5184,7 @@ pub(crate) mod tests {
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             run(&mut s);
@@ -5811,6 +5974,7 @@ pub(crate) mod tests {
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             (rx, cached)
@@ -5872,6 +6036,7 @@ pub(crate) mod tests {
             created: Default::default(),
             salt: 5,
             pin: 0,
+            priority: 0,
             images: Vec::new(),
         });
         run(&mut s);
@@ -5896,6 +6061,7 @@ pub(crate) mod tests {
                 created: created.clone(),
                 salt: 0,
                 pin,
+                priority: 0,
                 images: Vec::new(),
             });
             run(s);
@@ -6123,6 +6289,7 @@ pub(crate) mod tests {
             created: Default::default(),
             salt,
             pin: 0,
+            priority: 0,
             images: Vec::new(),
         });
         run(s);
@@ -6288,6 +6455,7 @@ pub(crate) mod tests {
                 created: Default::default(),
                 salt,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             run(s);
@@ -6394,6 +6562,7 @@ pub(crate) mod tests {
                 created: Default::default(),
                 salt: 0,
                 pin,
+                priority: 0,
                 images: Vec::new(),
             });
             run(s);
@@ -6533,6 +6702,7 @@ pub(crate) mod tests {
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             subs.push((rx, resumed));

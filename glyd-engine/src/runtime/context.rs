@@ -38,6 +38,9 @@ pub struct Context {
     /// What the operator bounds the model's requests by (`--max-in-flight`, `--max-queued-requests`, the waiting and running times ...: `ops::Admission`), set once
     /// where its server starts; the defaults where it is not (`admission`).
     pub admission: OnceLock<crate::ops::Admission>,
+    /// The Responses API's finished responses, kept for `previous_response_id` and `GET /v1/responses/ID` (`server::stored`): each model's own, bounded
+    /// by what the operator set where its server starts (`--responses-store` ...), the defaults where it is not.
+    pub responses: crate::server::stored::Responses,
 }
 
 thread_local! {
@@ -60,6 +63,7 @@ impl Context {
             kv_events: std::env::var_os("GLYD_ENGINE_KV_EVENTS").is_some_and(|v| v == "1").then(crate::kv_events::Log::new),
             tracks: Mutex::new(std::collections::VecDeque::new()),
             admission: OnceLock::new(),
+            responses: Default::default(),
         })
     }
 

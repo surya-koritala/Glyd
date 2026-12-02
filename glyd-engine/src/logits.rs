@@ -6282,30 +6282,37 @@ mod tests {
     fn every_case_held_to_a_reference_is_well_conditioned() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
         let all: Vec<Case> = cases().into_iter().filter(|c| c.cpu.is_some() && c.id != "nemotron-h").collect();
-        let floors: Vec<(&str, Result<(Verdict, Bound)>)> = std::thread::scope(|s| {
-            let fixtures = &fixtures;
-            let runs: Vec<_> = all
-                .iter()
-                .map(|c| {
-                    s.spawn(move || {
-                        let dir = std::env::temp_dir().join(format!("glyd-floor-{}-{}", c.id, std::process::id()));
-                        let r = (|| {
-                            let Weights::Random(make) = &c.weights else { return err("a Hub model") };
-                            make(&dir)?;
-                            let fx = Fixture::read(&fixtures.join(format!("{}.json.gz", c.id)))?;
-                            let tenth = match fx.bounds[0].bound {
-                                Bound::Kl { mean, max, top1 } => Bound::Kl { mean: mean / 10.0, max: max / 10.0, top1 },
-                                Bound::Bits => return err("a reference fixture of bits"),
-                            };
-                            Ok((noise_floor(&dir, &fx, c.on_choices.is_some(), &tenth)?, tenth))
-                        })();
-                        std::fs::remove_dir_all(&dir).ok();
-                        (c.id, r)
-                    })
+        // (eight cases at once: every case at once held each one's model and its two runs in memory together, near 5 GiB by the fifty-eighth case, half of a
+        // CI runner's room on the project's machine beside the suite's other tests)
+        let floors: Vec<(&str, Result<(Verdict, Bound)>)> = all
+            .chunks(8)
+            .flat_map(|part| {
+                std::thread::scope(|s| {
+                    let fixtures = &fixtures;
+                    let runs: Vec<_> = part
+                        .iter()
+                        .map(|c| {
+                            s.spawn(move || {
+                                let dir = std::env::temp_dir().join(format!("glyd-floor-{}-{}", c.id, std::process::id()));
+                                let r = (|| {
+                                    let Weights::Random(make) = &c.weights else { return err("a Hub model") };
+                                    make(&dir)?;
+                                    let fx = Fixture::read(&fixtures.join(format!("{}.json.gz", c.id)))?;
+                                    let tenth = match fx.bounds[0].bound {
+                                        Bound::Kl { mean, max, top1 } => Bound::Kl { mean: mean / 10.0, max: max / 10.0, top1 },
+                                        Bound::Bits => return err("a reference fixture of bits"),
+                                    };
+                                    Ok((noise_floor(&dir, &fx, c.on_choices.is_some(), &tenth)?, tenth))
+                                })();
+                                std::fs::remove_dir_all(&dir).ok();
+                                (c.id, r)
+                            })
+                        })
+                        .collect();
+                    runs.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
                 })
-                .collect();
-            runs.into_iter().map(|h| h.join().unwrap()).collect()
-        });
+            })
+            .collect();
         let mut wrong = Vec::new();
         for (id, r) in &floors {
             let (v, tenth) = r.as_ref().unwrap_or_else(|e| panic!("{id}: {}", e.msg));
@@ -8270,6 +8277,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             rx.push(r);
@@ -8545,6 +8553,7 @@ pub fn two_models_check(a: &crate::args::Args) -> Result<()> {
             created: Default::default(),
             salt: 0,
             pin: 0,
+            priority: 0,
             images: Vec::new(),
         });
         rx
@@ -9748,6 +9757,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             while !sched.idle() {
@@ -10189,6 +10199,7 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
                     created: Default::default(),
                     salt: 0,
                     pin: 0,
+                    priority: 0,
                     images: Vec::new(),
                 });
                 rx
@@ -10370,6 +10381,7 @@ fn sample_routes(
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             while !s.idle() {
@@ -10832,6 +10844,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             rx.push(r);
@@ -10963,6 +10976,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                     created: Default::default(),
                     salt: 0,
                     pin: 0,
+                    priority: 0,
                     images: Vec::new(),
                 });
                 let at = std::time::Instant::now();
@@ -11821,6 +11835,7 @@ pub(crate) fn served_at_once(
                 created: Default::default(),
                 salt: 0,
                 pin: 0,
+                priority: 0,
                 images: Vec::new(),
             });
             r

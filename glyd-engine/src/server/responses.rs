@@ -1,7 +1,10 @@
-//! OpenAI's Responses API, stateless: `POST /v1/responses`. A request is turned into the chat request it is the same as (`chat_of`: the instructions a system message, the input items messages, a function call and its output
+//! OpenAI's Responses API: `POST /v1/responses`. A request is turned into the chat request it is the same as (`chat_of`: the instructions a system message, the input items messages, a function call and its output
 //! an assistant's tool call and a tool message, `text.format` the `response_format`), made ready and run as any chat request is (`start_chat`: its refusals, its grammar, its tools, its window), and the reply is
 //! written as a response object, or as the events of a stream: `response.created` ... `response.completed`, one output item at a time (the thinking as a `reasoning` item, the answer as a `message`, each tool call as a
-//! `function_call`). The server keeps no conversations: `previous_response_id`, `conversation` and `background` are refused in words, a response is not stored (`store` is false in what it says).
+//! `function_call`). A finished response is kept (`super::stored`) unless the request says `store: false`, and `previous_response_id` goes on from one: the turns it
+//! went on from, its input and its output come before the new input, one chat request (its instructions are not carried, as OpenAI's are not), and the KV prefix cache
+//! finds the earlier turns' blocks as it finds any prompt's. `by_id` answers `GET` and `DELETE /v1/responses/{id}`, its `input_items` and its cancel. `conversation`,
+//! `background` and `item_reference` are refused in words.
 
 use super::*;
 use tools::obj;
@@ -56,14 +59,12 @@ fn output_text(o: Option<&Value>) -> String {
     }
 }
 
-/// The Responses request `v` as the chat request it asks for, or what is wrong with it.
+/// The Responses request `v` as the chat request it asks for, or what is wrong with it. Its `previous_response_id` is not read here: `handle` puts the stored
+/// turns in its input first.
 pub(super) fn chat_of(v: &Value) -> std::result::Result<Value, String> {
     let set = |k: &str| v.get(k).filter(|x| **x != Value::Null);
-    if set("previous_response_id").is_some() {
-        return Err("previous_response_id is not supported: this server keeps no conversations; send the whole input each time".to_string());
-    }
     if set("conversation").is_some() {
-        return Err("conversation is not supported: this server keeps no conversations; send the whole input each time".to_string());
+        return Err("conversation is not supported: previous_response_id goes on from a stored response, or send the whole input each time".to_string());
     }
     if set("background").and_then(Value::as_bool) == Some(true) {
         return Err("background is not supported: this server answers a request when it has run".to_string());
@@ -114,7 +115,9 @@ pub(super) fn chat_of(v: &Value) -> std::result::Result<Value, String> {
                     // (what an earlier reply of the model's carried: the model reads its answers, not the thinking it made for them)
                     "reasoning" => {}
                     "item_reference" => {
-                        return Err("item_reference is not supported: this server keeps no conversations; send the items themselves".to_string())
+                        return Err(
+                            "item_reference is not supported: send the items themselves, or previous_response_id to go on from a stored response".to_string()
+                        )
                     }
                     "" => return Err("an input item with no type".to_string()),
                     t => return Err(format!("an input item of type `{t}` is not supported: message, function_call and function_call_output are")),
@@ -196,6 +199,8 @@ pub(super) fn chat_of(v: &Value) -> std::result::Result<Value, String> {
         ("parallel_tool_calls", "parallel_tool_calls"),
         ("stream", "stream"),
         ("cache_salt", "cache_salt"),
+        // (vLLM's: the lower is served first, read where the server serves by priority)
+        ("priority", "priority"),
     ] {
         if let Some(x) = set(from) {
             o.push((to, x.clone()));
@@ -244,7 +249,8 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn new(v: &Value, model: &str, fingerprint: String, id: u64) -> Ctx {
+    /// The context of a response to `v`, which is kept where `store` (`super::stored`).
+    fn new(v: &Value, model: &str, fingerprint: String, store: bool) -> Ctx {
         let get = |k: &str, or: Value| v.get(k).filter(|x| **x != Value::Null).cloned().unwrap_or(or);
         let echo = vec![
             ("background", Value::Bool(false)),
@@ -253,7 +259,7 @@ impl Ctx {
             ("max_output_tokens", get("max_output_tokens", Value::Null)),
             ("metadata", get("metadata", Value::Object(vec![]))),
             ("parallel_tool_calls", get("parallel_tool_calls", Value::Bool(true))),
-            ("previous_response_id", Value::Null),
+            ("previous_response_id", get("previous_response_id", Value::Null)),
             // (`minimal` is run as none, and said so)
             (
                 "reasoning",
@@ -271,7 +277,7 @@ impl Ctx {
                     ("summary", Value::Null),
                 ]),
             ),
-            ("store", Value::Bool(false)),
+            ("store", Value::Bool(store)),
             ("temperature", get("temperature", Value::from(1u64))),
             ("text", obj(vec![("format", v.get("text").and_then(|t| t.get("format")).cloned().unwrap_or_else(|| obj(vec![("type", Value::from("text"))])))])),
             ("tool_choice", get("tool_choice", Value::from("auto"))),
@@ -288,7 +294,8 @@ impl Ctx {
             ("truncation", Value::from(if v.get("truncation").and_then(Value::as_str) == Some("auto") { "auto" } else { "disabled" })),
             ("user", get("user", Value::Null)),
         ];
-        Ctx { id: format!("resp_{:016x}{id:08x}", fresh_seed()), created: now(), model: model.to_string(), fingerprint, echo }
+        // (its id, 128 random bits from the system's source: what finds a stored response, so not one a caller could guess from another's)
+        Ctx { id: format!("resp_{}", crate::service::random_hex(16)), created: now(), model: model.to_string(), fingerprint, echo }
     }
 
     /// The response object: its `status` (`in_progress`, `completed`, `incomplete`), its output items (JSON each), and its usage once it is known.
@@ -543,8 +550,123 @@ impl Events<'_> {
     }
 }
 
+/// A stored response by its id (`rest`: `ID`, `ID/input_items` or `ID/cancel`), in the scope of the request's key (`super::key_scope`): `GET` the response
+/// object as it was answered; `DELETE` it let go (OpenAI's `{"id", "object": "response", "deleted": true}`); `GET .../input_items` its own input items in
+/// OpenAI's list (`limit` 1 to 100, 20 where not given; `order` `desc`, the default, or `asc`; `after`, an item's id: the items after it); `POST .../cancel`
+/// vLLM's answer for a response that did not run in the background, which none does here (400). One that is not kept, or is another key's, is 404 in vLLM's
+/// words.
+pub(super) fn by_id(s: &mut dyn Conn, req: &Req, rt: &crate::runtime::context::Context, method: &str, rest: &str) {
+    let cors = req.cors.as_str();
+    let (id, sub) = rest.split_once('/').unwrap_or((rest, ""));
+    let (store, scope) = (&rt.responses, super::key_scope(req.auth.as_deref()));
+    let missing = |s: &mut dyn Conn| fail(s, cors, 404, &format!("Response with id '{id}' not found."));
+    match (method, sub) {
+        ("GET", "") => match store.get(id, &scope) {
+            Some(k) => respond_with(s, 200, "application/json", cors, k.body.as_bytes()),
+            None => missing(s),
+        },
+        ("DELETE", "") => {
+            if !store.remove(id, &scope) {
+                return missing(s);
+            }
+            respond_with(s, 200, "application/json", cors, format!("{{\"id\":{},\"object\":\"response\",\"deleted\":true}}", jstr(id)).as_bytes())
+        }
+        ("POST", "cancel") => match store.get(id, &scope) {
+            Some(_) => fail(s, cors, 400, "Cannot cancel a synchronous response."),
+            None => missing(s),
+        },
+        ("GET", "input_items") => {
+            let Some(k) = store.get(id, &scope) else { return missing(s) };
+            let q = req.path.split_once('?').map_or("", |x| x.1);
+            let arg = |name: &str| q.split('&').find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='));
+            let Some(limit) = arg("limit").map_or(Some(20), |l| l.parse::<usize>().ok().filter(|n| (1..=100).contains(n))) else {
+                return fail(s, cors, 400, "limit must be an integer from 1 to 100");
+            };
+            let asc = match arg("order") {
+                None | Some("desc") => false,
+                Some("asc") => true,
+                Some(_) => return fail(s, cors, 400, "order must be asc or desc"),
+            };
+            let mut items = match json::parse(&k.input) {
+                Ok(Value::Array(l)) => l,
+                _ => Vec::new(),
+            };
+            if !asc {
+                items.reverse();
+            }
+            let item_of = |i: &Value| i.get("id").and_then(Value::as_str).map(str::to_string);
+            let from = arg("after").map_or(0, |a| items.iter().position(|i| item_of(i).as_deref() == Some(a)).map_or(items.len(), |p| p + 1));
+            let page: Vec<Value> = items.iter().skip(from).take(limit).cloned().collect();
+            let more = from + page.len() < items.len();
+            let edge = |i: Option<&Value>| i.and_then(item_of).map_or(Value::Null, Value::String);
+            let body = obj(vec![
+                ("object", Value::from("list")),
+                ("first_id", edge(page.first())),
+                ("last_id", edge(page.last())),
+                ("has_more", Value::Bool(more)),
+                ("data", Value::Array(page)),
+            ]);
+            respond_with(s, 200, "application/json", cors, json::to_compact(&body).as_bytes())
+        }
+        (_, "" | "cancel" | "input_items") => fail(s, cors, 405, "method not allowed"),
+        _ => fail(s, cors, 404, &format!("Invalid URL ({method} {})", req.path.split('?').next().unwrap_or(""))),
+    }
+}
+
+/// A new id for an input item that came without one (the store lists them by id, as OpenAI's `input_items` does): its kind's prefix (`item_id`).
+fn input_id(item: &Value) -> String {
+    let prefix = match item.get("type").and_then(Value::as_str) {
+        Some("function_call") => "fc",
+        Some("function_call_output") => "fco",
+        Some("reasoning") => "rs",
+        Some("message") | None => "msg",
+        Some(_) => "item",
+    };
+    item_id(prefix)
+}
+
+/// The request's own input as the items the store keeps (`input_items`): a string a user's message of one `input_text` part, a message given by its role alone
+/// a `message`, and each item that has no `id` one of its own.
+fn input_items(v: &Value) -> Vec<Value> {
+    let items = match v.get("input") {
+        Some(Value::String(t)) => vec![obj(vec![
+            ("type", Value::from("message")),
+            ("role", Value::from("user")),
+            ("content", Value::Array(vec![obj(vec![("type", Value::from("input_text")), ("text", Value::String(t.clone()))])])),
+        ])],
+        Some(Value::Array(l)) => l.clone(),
+        _ => Vec::new(),
+    };
+    items
+        .into_iter()
+        .map(|mut item| {
+            if let Value::Object(fields) = &mut item {
+                if !fields.iter().any(|(k, _)| k == "type") && fields.iter().any(|(k, _)| k == "role") {
+                    fields.insert(0, ("type".to_string(), Value::from("message")));
+                }
+                if !fields.iter().any(|(k, x)| k == "id" && x.as_str().is_some_and(|i| !i.is_empty())) {
+                    let id = input_id(&Value::Object(fields.clone()));
+                    fields.retain(|(k, _)| k != "id");
+                    fields.insert(0, ("id".to_string(), Value::String(id)));
+                }
+            }
+            item
+        })
+        .collect()
+}
+
+/// `v` with `key` set to `x` (in its place where it is there, else last).
+fn with(v: &Value, key: &str, x: Value) -> Value {
+    let mut fields = v.as_object().map(<[(String, Value)]>::to_vec).unwrap_or_default();
+    match fields.iter_mut().find(|(k, _)| k == key) {
+        Some(f) => f.1 = x,
+        None => fields.push((key.to_string(), x)),
+    }
+    Value::Object(fields)
+}
+
 /// One Responses request on `s`.
-pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, id: u64) {
+pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     let cors = req.cors.as_str();
     let body = match super::json_body(req) {
         Ok(b) => b,
@@ -553,12 +675,38 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let Some(v) = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_))) else {
         return fail(s, cors, 400, "the body is not a JSON object");
     };
-    let o = match chat_of(&v) {
+    // (the store: a request goes on from a response its key stored, and what it answers is kept unless it says `store: false`, OpenAI's default being true)
+    let (store, scope) = (&sh.rt.responses, super::key_scope(req.auth.as_deref()));
+    let keep = store.on() && v.get("store").and_then(Value::as_bool) != Some(false);
+    let before: Vec<Value> = match v.get("previous_response_id") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(p)) => match store.get(p, &scope).and_then(|k| json::parse(&k.turns).ok()) {
+            Some(Value::Array(turns)) => turns,
+            _ => {
+                let off = if store.on() { "" } else { " (this server keeps no responses: --responses-store 0)" };
+                return fail(s, cors, 404, &format!("Previous response with id '{p}' not found.{off}"));
+            }
+        },
+        Some(_) => return fail(s, cors, 400, "previous_response_id must be a string"),
+    };
+    let input = input_items(&v);
+    // (the stored turns, then this input: the chat request of the whole conversation)
+    let whole = if before.is_empty() { v.clone() } else { with(&v, "input", Value::Array(before.iter().chain(&input).cloned().collect())) };
+    let o = match chat_of(&whole) {
         Ok(o) => o,
         Err(m) => return fail(s, cors, 400, &m),
     };
+    // what is kept of a finished response: the response object, its input, and the turns a request that goes on from it begins with
+    let put = |id: &str, body: &str, output: &[String]| {
+        if keep {
+            let out = output.iter().filter_map(|i| json::parse(i).ok());
+            let turns = Value::Array(before.iter().chain(&input).cloned().chain(out).collect());
+            let kept = super::stored::Kept { body: body.to_string(), input: json::to_compact(&Value::Array(input.clone())), turns: json::to_compact(&turns) };
+            store.put(id, scope, kept);
+        }
+    };
     // (the response's id names the request for its status and its cancel, as a completion's does: `/v1/glyd/requests/ID`)
-    let mut ctx = Ctx::new(&v, &sh.name, super::fingerprint_json(sh), id);
+    let mut ctx = Ctx::new(&v, &sh.name, super::fingerprint_json(sh), keep);
     let Some(tracked) = super::Tracked::begin(&sh.rt, &ctx.id) else { return fail(s, cors, 400, &format!("a request with the id {} is running", ctx.id)) };
     let Started { h, cfg, prompt_tokens, api, truncated, .. } = match start_chat(sh, tx, &o, false) {
         Ok(st) => st,
@@ -605,6 +753,8 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         let kind = if status == "completed" { "response.completed" } else { "response.incomplete" };
                         let body =
                             ctx.response(status, reason, &ev.done, Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought())), None);
+                        // (kept before the last event goes: a client's next turn, sent as it reads it, finds it)
+                        put(&ctx.id, &body, &ev.done);
                         let _ = fine && ev.raw(kind, "response", &body) && ev.s.write_all(b"0\r\n\r\n").is_ok();
                         return;
                     }
@@ -646,6 +796,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     let (status, reason) = status_of(if done.calls.is_empty() { done.finish_reason } else { "tool_calls" });
                     let body =
                         ctx.response(status, reason, &output, Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought())), None);
+                    put(&ctx.id, &body, &output);
                     return respond_with(s, 200, "application/json", cors, body.as_bytes());
                 }
                 Ok(Out::Failed(e, status)) => {
@@ -740,7 +891,6 @@ mod tests {
         assert!(constraint_spec(&o).unwrap().is_some());
 
         for (bad, want) in [
-            (r#"{"input":"x","previous_response_id":"resp_1"}"#, "previous_response_id is not supported"),
             (r#"{"input":"x","conversation":"conv_1"}"#, "conversation is not supported"),
             (r#"{"input":"x","background":true}"#, "background is not supported"),
             (r#"{"input":"x","tools":[{"type":"web_search_preview"}]}"#, "tool of type `web_search_preview` is not supported"),
@@ -757,6 +907,87 @@ mod tests {
 
     fn ask(addr: std::net::SocketAddr, body: &str) -> (u16, String) {
         call(addr, "/v1/responses", body)
+    }
+
+    /// A request with `method` and the bearer `key` (none: no Authorization), and its answer (one with a Content-Length).
+    fn send(addr: std::net::SocketAddr, method: &str, path: &str, key: Option<&str>, body: &str) -> (u16, String) {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        c.write_all(format!("{head}{body}").as_bytes()).unwrap();
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        let (head, rest) = raw.split_once("\r\n\r\n").unwrap();
+        (head.split_whitespace().nth(1).unwrap().parse().unwrap(), rest.to_string())
+    }
+
+    /// The text of a response's message.
+    fn said(d: &Value) -> String {
+        let out = d.get("output").and_then(Value::as_array).unwrap();
+        out.iter().find(|i| at(i, &["type"]).as_str() == Some("message")).map(|m| at(m, &["content", "0", "text"]).as_str().unwrap().to_string()).unwrap()
+    }
+
+    /// The store (OpenAI's `store`, true where a request does not say): `previous_response_id` goes on from a kept response exactly as sending its turns does (the
+    /// same input tokens and, at temperature 0, the same reply), a streamed response is kept too, `GET`, `input_items` (its own input) and `DELETE` answer in
+    /// OpenAI's shapes and the cancel of one that did not run in the background is refused as vLLM refuses it; `store: false` keeps nothing, and a request with
+    /// another key finds nothing.
+    #[test]
+    fn a_stored_response_goes_on_and_is_read_and_deleted_by_its_id() {
+        let rt = crate::runtime::context::Context::new();
+        let template = crate::server::tests::qwen3_template();
+        let addr = crate::server::tests::serve_fake_in(crate::sched::tests::Fake::new(64, 32), Some(&template), 2, false, None, &[], rt);
+        let post = |key: &str, body: &str| {
+            let (st, b) = send(addr, "POST", "/v1/responses", Some(key), body);
+            assert_eq!(st, 200, "{b}");
+            parse(&b)
+        };
+        let first = post("a", r#"{"input":"w1 w2","max_output_tokens":5,"temperature":0}"#);
+        let id = at(&first, &["id"]).as_str().unwrap().to_string();
+        assert!(id.len() == 37 && id[5..].bytes().all(|c| c.is_ascii_hexdigit()) && at(&first, &["store"]).as_bool() == Some(true), "{id}");
+        // going on from it is sending its turns
+        let next = post("a", &format!(r#"{{"input":"w3","previous_response_id":"{id}","max_output_tokens":5,"temperature":0}}"#));
+        let turns = format!(
+            r#"[{{"role":"user","content":[{{"type":"input_text","text":"w1 w2"}}]}},{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":{}}}]}},{{"role":"user","content":[{{"type":"input_text","text":"w3"}}]}}]"#,
+            jstr(&said(&first))
+        );
+        let whole = post("a", &format!(r#"{{"input":{turns},"store":false,"max_output_tokens":5,"temperature":0}}"#));
+        assert_eq!(at(&next, &["usage", "input_tokens"]), at(&whole, &["usage", "input_tokens"]));
+        assert!(at(&next, &["usage", "input_tokens"]).as_u64() > at(&first, &["usage", "input_tokens"]).as_u64());
+        assert_eq!((said(&next), at(&next, &["previous_response_id"]).as_str()), (said(&whole), Some(id.as_str())));
+        let (next_id, whole_id) = (at(&next, &["id"]).as_str().unwrap(), at(&whole, &["id"]).as_str().unwrap());
+        // another key finds nothing, and goes on from nothing
+        assert_eq!(send(addr, "GET", &format!("/v1/responses/{id}"), Some("b"), "").0, 404);
+        let (st, b) = send(addr, "POST", "/v1/responses", Some("b"), &format!(r#"{{"input":"w3","previous_response_id":"{id}"}}"#));
+        assert!(st == 404 && b.contains(&format!("Previous response with id '{id}' not found.")), "{st} {b}");
+        // read back as it was answered; its input items, its own (the next's are its own input, not the turns it went on from)
+        let (st, b) = send(addr, "GET", &format!("/v1/responses/{id}"), Some("a"), "");
+        assert_eq!((st, parse(&b)), (200, first.clone()));
+        let (st, b) = send(addr, "GET", &format!("/v1/responses/{next_id}/input_items"), Some("a"), "");
+        let items = parse(&b);
+        assert_eq!((st, at(&items, &["object"]).as_str(), at(&items, &["has_more"]).as_bool()), (200, Some("list"), Some(false)), "{b}");
+        assert_eq!(at(&items, &["data"]).as_array().map(<[Value]>::len), Some(1));
+        assert_eq!((at(&items, &["data", "0", "role"]).as_str(), at(&items, &["data", "0", "content", "0", "text"]).as_str()), (Some("user"), Some("w3")));
+        assert!(at(&items, &["first_id"]).as_str().is_some_and(|i| i.starts_with("msg_")) && at(&items, &["first_id"]) == at(&items, &["last_id"]));
+        let (st, b) = send(addr, "GET", &format!("/v1/responses/{whole_id}/input_items?order=asc&limit=2"), Some("a"), "");
+        assert!(st == 404 && b.contains("not found"), "store false keeps nothing: {st} {b}");
+        // (vLLM's cancel of a response that did not run in the background)
+        let (st, b) = send(addr, "POST", &format!("/v1/responses/{id}/cancel"), Some("a"), "");
+        assert!(st == 400 && b.contains("Cannot cancel a synchronous response."), "{st} {b}");
+        let (st, b) = send(addr, "DELETE", &format!("/v1/responses/{id}"), Some("a"), "");
+        assert_eq!((st, parse(&b)), (200, parse(&format!(r#"{{"id":"{id}","object":"response","deleted":true}}"#))));
+        assert_eq!(send(addr, "GET", &format!("/v1/responses/{id}"), Some("a"), "").0, 404);
+        assert_eq!(send(addr, "DELETE", &format!("/v1/responses/{id}"), Some("a"), "").0, 404);
+        // a streamed response is kept as its last event says it, here with no key
+        let (st, body) = call(addr, "/v1/responses", r#"{"input":"w4","stream":true,"max_output_tokens":3,"temperature":0}"#);
+        let last = events(&body).pop().unwrap();
+        assert_eq!((st, at(&last, &["response", "store"]).as_bool()), (200, Some(true)), "{body}");
+        let streamed = at(&last, &["response", "id"]).as_str().unwrap();
+        let (st, b) = send(addr, "GET", &format!("/v1/responses/{streamed}"), None, "");
+        assert_eq!((st, &parse(&b)), (200, at(&last, &["response"])));
     }
 
     /// A response as the SDK reads it: the object with its status, its output (the thinking, then the answer), its usage, and the request's settings repeated.
@@ -800,7 +1031,7 @@ mod tests {
         );
         assert_eq!(
             (at(&d, &["store"]).as_bool(), at(&d, &["parallel_tool_calls"]).as_bool(), at(&d, &["error"]), at(&d, &["incomplete_details"])),
-            (Some(false), Some(true), &Value::Null, &Value::Null)
+            (Some(true), Some(true), &Value::Null, &Value::Null)
         );
         assert_eq!(at(&d, &["text", "format", "type"]).as_str(), Some("text"));
         // cut at the length asked for: incomplete, and why
@@ -956,7 +1187,7 @@ mod tests {
         );
         assert!(st == 400 && body.contains("constrained decoding is not available for this model"), "{st} {body}");
         for (body, status, kind) in [
-            (r#"{"input":"x","previous_response_id":"resp_1"}"#, 400, "invalid_request_error"),
+            (r#"{"input":"x","previous_response_id":"resp_1"}"#, 404, "invalid_request_error"),
             (r#"{"input":"x","temperature":"hot"}"#, 400, "invalid_request_error"),
             (r#"not json"#, 400, "invalid_request_error"),
             (r#"[1]"#, 400, "invalid_request_error"),
