@@ -1,0 +1,11 @@
+--- FILE
+|glyd-engine/src/levels.rs
+--- FROM
+\[Level; 3]
+--- TO
+\[Level; 2]
+--- OUT models.md
+--- STDERR
+|gen_models.py: LEVELS in levels.rs was not read in full
+--- EXIT
+|1

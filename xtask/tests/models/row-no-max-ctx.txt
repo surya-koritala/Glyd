@@ -1,0 +1,10 @@
+--- FILE
+|glyd-engine/src/support.rs
+--- FROM
+\max_ctx: None, 
+--- TO
+--- OUT models.md
+--- STDERR
+|gen_models.py: a row of the table in support.rs has no `max_ctx`
+--- EXIT
+|1

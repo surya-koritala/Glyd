@@ -1,0 +1,11 @@
+--- FILE
+|benchmarks/gates/m2-gate.sh
+--- FROM
+\step 
+--- TO
+\stop 
+--- STDOUT
+|gate docs ok: m1-gate.sh: 4 steps and 3 required results are on the page; m2-gate.sh: 2 steps and 1 required results are on the page
+--- STDERR
+--- EXIT
+|0

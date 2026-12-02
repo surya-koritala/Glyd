@@ -1,0 +1,82 @@
+--- IN k/a.cu
+|#include "inc/b.h"
+|#include "missing.h"
+|#include <cstdio>
+|extern "C" __global__ void __launch_bounds__(256) attn_k(float* x) {}
+|extern "C" __global__ void plain_k(float* x) {}
+|// __global__ void __launch_bounds__(64) commented_k(int)
+--- IN k/z.cu
+|#include "inc/b.h"
+|#define MAKE(N) __global__ void __launch_bounds__(32 * (CW + PW), 2) gemm_##N(int)
+|MAKE(1)
+|__global__ void __launch_bounds__((Tma12<NT, 2>::THREADS))
+|  tma_k (int) {}
+|__global__ void __launch_bounds__(64)tight_k(int) {}
+--- IN k/.hidden.cu
+|__global__ void __launch_bounds__(512) hidden_k(int) {}
+--- IN k/inc/b.h
+|#pragma once
+|#include "c.cuh"
+|#include "../a.cu"
+|namespace glib { namespace kvc { __global__ void __launch_bounds__(128) write_kernel(WriteParams p) {} } }
+--- IN k/inc/c.cuh
+|__global__ void __launch_bounds__(((1))) nested_k(int) {}
+|__global__ void read_kernel(int) {}
+--- IN ptxas.txt
+|ptxas info    : Compiling entry function 'attn_k' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 90 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function 'plain_k' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 80 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function 'plain_k2' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 40 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function 'gemm_1' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 128 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function '_ZN4glib3kvc12write_kernelENS0_11WriteParamsE' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 70 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function '_ZN4glib3kvc11read_kernelEi' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 72 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function 'tma_k' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 65 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function 'tight_k' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 99 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function 'hidden_k' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 100 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function 'nested_k' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 66 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function 'commented_k' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 70 registers, used 1 barriers, 384 bytes cmem[0]
+|ptxas info    : Compiling entry function '_Z9gemm_17xi' for 'sm_120'
+|ptxas info    : Function properties for x
+|    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+|ptxas info    : Used 77 registers, used 1 barriers, 384 bytes cmem[0]
+--- STDOUT
+|_ZN4glib3kvc11read_kernelEi: 72 registers a thread with no __launch_bounds__ (at most 64: a block of 1,024 threads needs 65,536)
+|nested_k: 66 registers a thread with no __launch_bounds__ (at most 64: a block of 1,024 threads needs 65,536)
+|plain_k: 80 registers a thread with no __launch_bounds__ (at most 64: a block of 1,024 threads needs 65,536)
+|tight_k: 99 registers a thread with no __launch_bounds__ (at most 64: a block of 1,024 threads needs 65,536)
+|12 kernels, 4 past 64 registers without __launch_bounds__
+--- STDERR
+--- EXIT
+|1

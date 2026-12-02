@@ -1,0 +1,14 @@
+--- FILE
+|docs/guide/src/gate-m2.md
+--- FROM
+|| `m2-result` | a result |
+--- TO
+|| `m2-result` | a result |
+|| `gone`, `gone-too:X` | retired |
+--- STDOUT
+--- STDERR
+|check_gate_docs.py:
+|  docs/guide/src/gate-m2.md names `gone`, which m2-gate.sh no longer has
+|  docs/guide/src/gate-m2.md names `gone-too`, which m2-gate.sh no longer has
+--- EXIT
+|1

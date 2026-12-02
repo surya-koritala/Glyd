@@ -1,0 +1,11 @@
+--- FILE
+|benchmarks/gates/m2-gate.sh
+--- FROM
+\REQUIRED_EXT="m2-result"
+--- TO
+\REQUIRED="m2-result"
+--- STDOUT
+--- STDERR
+|check_gate_docs.py: m2-gate.sh no longer has the shape this reads (step lines, REQUIRED_EXT): fix the script
+--- EXIT
+|1

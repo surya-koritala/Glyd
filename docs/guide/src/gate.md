@@ -2,7 +2,7 @@
 
 `benchmarks/gates/m1-gate.sh` checks one clean machine end to end: install, first token, the plan, the refusals, the tools.
 `m1-gate.ps1` is its PowerShell twin for Windows. This page says what each step checks. A test
-(`scripts/check_gate_docs.py`) fails CI if the script has a step this page does not name.
+(`cargo xtask gate-docs`) fails CI if the script has a step this page does not name.
 
 ```bash
 benchmarks/gates/m1-gate.sh --tier 16gb                       # on the machine: GPU tier 8gb, 16gb or 24gb

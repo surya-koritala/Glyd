@@ -232,7 +232,7 @@ jobs:
           got=""
           ok=0
           for i in $(seq 1 80); do
-            got=$(brew info --json=v2 surya-koritala/glyd/glyd | python3 -c "import json,sys; print(json.load(sys.stdin)['formulae'][0]['versions']['stable'])")
+            got=$(brew info --json=v2 surya-koritala/glyd/glyd | jq -r '.formulae[0].versions.stable')
             [ "$got" = "$V" ] && { ok=1; break; }
             echo "tap has $got, waiting for $V (attempt $i/80); retrying in 30s"
             sleep 30

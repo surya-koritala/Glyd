@@ -2,7 +2,7 @@
 
 `benchmarks/gates/m2-gate.sh` checks the M2 gate on one GPU machine, an RTX 4080 SUPER or an L4: a pinned list of models serves 64 concurrent requests through one
 scheduler, with its logits held to the CPU `Ref` backend, and the large families that no one GPU holds are refused well. This page says what each step checks. A test
-(`scripts/check_gate_docs.py`) fails CI if the script has a step this page does not name.
+(`cargo xtask gate-docs`) fails CI if the script has a step this page does not name.
 
 ```bash
 benchmarks/gates/m2-gate.sh --gpu l4 --ext DIR                 # on the machine: the rows of the L4, the results other runs measured in DIR

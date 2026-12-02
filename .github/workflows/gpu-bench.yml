@@ -57,7 +57,7 @@ jobs:
         run: |
           # (the package servers are sometimes out of reach from this machine for a minute: five tries, half a minute apart)
           n=0
-          until apt-get update -qq -o Acquire::Retries=3 && apt-get install -y -qq --no-install-recommends build-essential pkg-config curl git ca-certificates python3 > /dev/null; do
+          until apt-get update -qq -o Acquire::Retries=3 && apt-get install -y -qq --no-install-recommends build-essential pkg-config curl git ca-certificates jq > /dev/null; do
             n=$((n + 1))
             if [ "$n" -ge 5 ]; then echo "the package servers were out of reach five times" >&2; exit 1; fi
             sleep 30
@@ -81,14 +81,14 @@ jobs:
             # them and measured 2-3% slow with bands of 1.2-3.9%; on the machine with nothing else running the same two builds were within 0.1%,
             # bands 0.3%). The container's /proc/loadavg is the machine's; the bench alone keeps it near one. Up to 20 minutes, then on, said.
             for wait in $(seq 1 80); do
-              python3 -c 'import sys; sys.exit(0 if float(open("/proc/loadavg").read().split()[0]) < 4 else 1)' && break
+              awk '{ exit !($1 < 4) }' /proc/loadavg && break
               [ "$wait" = 1 ] && echo "the machine is busy (load $(cut -d' ' -f1-3 /proc/loadavg)): waiting for its other jobs to end"
               sleep 15
             done
             echo "load before attempt $attempt: $(cut -d' ' -f1-3 /proc/loadavg)"
             "$E" bench "$BENCH_MODEL" --suite gate --runs 5 --no-draft --weights-gib "$BENCH_WEIGHTS_GIB" --label "${GITHUB_REPOSITORY}@${GITHUB_SHA::10} ${GITHUB_EVENT_NAME}" --out result.json
-            busy=$(python3 -c 'import json;print(json.load(open("result.json"))["contention"]["busy_before"])')
-            [ "$busy" = "False" ] && break
+            busy=$(jq -r '.contention.busy_before' result.json)
+            [ "$busy" = false ] && break
             echo "the GPU was busy before attempt $attempt: another job on it. Waiting 45 s."
             sleep 45
           done
@@ -101,7 +101,8 @@ jobs:
             echo "no result of main on $GPU yet (the next merge to main makes one): nothing to hold this to"
             exit 0
           fi
-          if ! python3 -c 'import json,sys;sys.exit(0 if json.load(open(sys.argv[1]))["model"]["id"]==json.load(open("result.json"))["model"]["id"] else 1)' "$base"; then
+          # (the same model: its id in both results; a result without one is another model's)
+          if ! { a=$(jq -er '.model.id' "$base") && b=$(jq -er '.model.id' result.json) && [ "$a" = "$b" ]; }; then
             echo "main's last result on $GPU is of another model: this change changes the bench's model, and the next merge to main makes its result the baseline"
             exit 0
           fi
@@ -111,7 +112,7 @@ jobs:
         run: |
           base="/cache/bench/main-$GPU.json"
           [ -f "$base" ] || exit 0
-          python3 -c 'import json,sys;sys.exit(0 if json.load(open(sys.argv[1]))["model"]["id"]==json.load(open("result.json"))["model"]["id"] else 1)' "$base" || exit 0
+          { a=$(jq -er '.model.id' "$base") && b=$(jq -er '.model.id' result.json) && [ "$a" = "$b" ]; } || exit 0
           set +e
           "$E" bench --compare "$base" result.json --synthetic 0.8 > synthetic.txt
           code=$?
@@ -121,7 +122,7 @@ jobs:
         if: github.event_name == 'push'
         run: |
           mkdir -p "/cache/bench/history-$GPU"
-          if [ "$(python3 -c 'import json;print(json.load(open("result.json"))["contention"]["busy_before"])')" = "False" ]; then
+          if [ "$(jq -r '.contention.busy_before' result.json)" = false ]; then
             cp result.json "/cache/bench/main-$GPU.json"
             cp result.json "/cache/bench/history-$GPU/$(date +%Y%m%d-%H%M%S)-${GITHUB_SHA::10}.json"
             ls -t "/cache/bench/history-$GPU"/*.json | tail -n +21 | xargs -r rm -f

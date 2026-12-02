@@ -57,7 +57,7 @@ jobs:
             echo '::error::CANDIDATE_BUILD_WARNING: qualification refused.'
             exit 1
           fi
-          python3 -I scripts/verify-candidate.py "$RUNNER_TEMP/glyd-native-candidate"
+          rustup run 1.97.1 cargo xtask starlings-candidate "$RUNNER_TEMP/glyd-native-candidate"
       - name: Failure summary
         if: failure()
         run: echo '::error::Native candidate qualification failed. No candidate was executed or uploaded; inspect the first failed phase.'

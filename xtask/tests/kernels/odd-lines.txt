@@ -1,0 +1,42 @@
+--- IN k/a.cu
+|#include "inc/b.h"
+|#include "missing.h"
+|#include <cstdio>
+|extern "C" __global__ void __launch_bounds__(256) attn_k(float* x) {}
+|extern "C" __global__ void plain_k(float* x) {}
+|// __global__ void __launch_bounds__(64) commented_k(int)
+--- IN k/z.cu
+|#include "inc/b.h"
+|#define MAKE(N) __global__ void __launch_bounds__(32 * (CW + PW), 2) gemm_##N(int)
+|MAKE(1)
+|__global__ void __launch_bounds__((Tma12<NT, 2>::THREADS))
+|  tma_k (int) {}
+|__global__ void __launch_bounds__(64)tight_k(int) {}
+--- IN k/.hidden.cu
+|__global__ void __launch_bounds__(512) hidden_k(int) {}
+--- IN k/inc/b.h
+|#pragma once
+|#include "c.cuh"
+|#include "../a.cu"
+|namespace glib { namespace kvc { __global__ void __launch_bounds__(128) write_kernel(WriteParams p) {} } }
+--- IN k/inc/c.cuh
+|__global__ void __launch_bounds__(((1))) nested_k(int) {}
+|__global__ void read_kernel(int) {}
+--- IN ptxas.txt
+|ptxas info    : Compiling entry function 'a_k' for 'sm_89'
+|ptxas info    : Used 70 registers
+|ptxas info    : Used 80 registers
+|ptxas info    : Compiling entry function '' for 'sm_89'
+|ptxas info    : Used 90 registers
+|Compiling entry function 'b_k'
+|Used x registers Used 66 registers
+|ptxas info    : Compiling entry function 'a_k'
+|ptxas info    : Used 75 registers<CR>
+|nothing
+--- STDOUT
+|a_k: 75 registers a thread with no __launch_bounds__ (at most 64: a block of 1,024 threads needs 65,536)
+|b_k: 66 registers a thread with no __launch_bounds__ (at most 64: a block of 1,024 threads needs 65,536)
+|2 kernels, 2 past 64 registers without __launch_bounds__
+--- STDERR
+--- EXIT
+|1

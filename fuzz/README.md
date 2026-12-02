@@ -26,7 +26,7 @@ A target that reads several files takes them in one input, apart by a line holdi
 ## Run one
 
 ```sh
-python3 fuzz/seed.py gguf                       # the seeds: the repository's fixtures and a few made by the script (nothing of them is committed)
+cargo xtask fuzz-seed gguf                      # the seeds: the repository's fixtures and a few made by the task (nothing of them is committed)
 cd fuzz && cargo +nightly fuzz run gguf -- -max_total_time=600 -timeout=10 -rss_limit_mb=3072 -max_len=65536
 ```
 
@@ -39,4 +39,4 @@ A crash is replayed with `cargo +nightly fuzz run <target> fuzz/artifacts/<targe
 `.github/workflows/fuzz.yml`: a minute for each target on a pull request that touches a parser or this crate, ten minutes each every night (the corpus cached between runs and cut down after each), and by hand (`gh workflow run fuzz.yml -f seconds=3600 -f targets="gguf json"`).
 A nightly crash becomes an issue labelled `fuzz-crash`.
 
-A new parser gets a target: a file in `fuzz_targets/`, a `[[bin]]` in Cargo.toml, seeds in `seed.py` and a row above.
+A new parser gets a target: a file in `fuzz_targets/`, a `[[bin]]` in Cargo.toml, seeds in `xtask/src/fuzz_seed.rs` and a row above.
