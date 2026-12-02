@@ -2363,6 +2363,33 @@ fn ergo_defaults_and_refusals() {
     }
 }
 
+/// Ergo's two other releases are refused by name, each from its config (the keys that say what it is, small): its MXFP4 release (Amazon-FMR/Ergo, its
+/// `quantization_config` as released) by its routed experts' stored form, FP4 stacked a layer, which the description does not name and no loader reads;
+/// its DSpark draft model (Amazon-FMR/Ergo-dspark, a `DSparkDraftModel` of `qwen3` layers) as a drafter released apart from the model it drafts for,
+/// whatever its layers' type, in the words `glyd run` and `glyd fit` give it too.
+#[test]
+fn ergos_mxfp4_and_dspark_releases_are_refused_by_name() {
+    let e = describe(&ergo_tiny(serde_json::json!({"quantization_config": {"quant_method": "mxfp4"}}))).unwrap_err().msg;
+    assert_eq!(e, format!("ergo: quantization_config: quant_method \"mxfp4\": {}", super::describe::ERGO_MXFP4_NOT_DESCRIBED));
+    let drafter = serde_json::json!({
+        "architectures": ["DSparkDraftModel"], "model_type": "qwen3", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "head_dim": 16, "intermediate_size": 96, "vocab_size": 61, "max_position_embeddings": 4096, "block_size": 8,
+        "markov_rank": 16, "enable_confidence_head": true, "num_target_layers": 4, "sliding_window": 32,
+        "layer_types": ["sliding_attention", "sliding_attention"],
+        "dflash_config": {"projector_type": "dspark", "target_layer_ids": [1, 2], "markov_rank": 16, "mask_token_id": 4},
+    });
+    assert_eq!(describe(&drafter).unwrap_err().msg, format!("qwen3: {}", super::describe::DSPARK_DRAFTER_NOT_DESCRIBED));
+    let run = crate::cli::supported("Ergo-dspark", &drafter.to_string()).map(|_| ()).unwrap_err().what;
+    assert_eq!(run, format!("Ergo-dspark: qwen3: {}", super::describe::DSPARK_DRAFTER_NOT_DESCRIBED));
+    // (a model of the same layers that drafts for none describes)
+    let mut plain = drafter.clone();
+    for k in ["block_size", "markov_rank", "enable_confidence_head", "num_target_layers", "dflash_config"] {
+        plain.as_object_mut().unwrap().remove(k);
+    }
+    plain["architectures"] = serde_json::json!(["Qwen3ForCausalLM"]);
+    describe(&plain).unwrap_or_else(|e| panic!("{}", e.msg));
+}
+
 /// The Ergo layout on the CPU reference, a random model of its small config (every tensor at the shape its description gives, stored as the release
 /// stores it: the router, the shared expert and the routed experts turned): it runs, and the windows are the layout's. With every layer windowed to
 /// the query's own position and 2 before it, four layers see 8 positions back: the last row of a prompt of ten does not change, to the bit, when the
