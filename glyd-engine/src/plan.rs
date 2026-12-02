@@ -5939,6 +5939,25 @@ pub mod sizing {
             _ => None,
         };
         let across = across && !hb && !release_cached;
+        // (looped depth (`kinds::Looped`): its loader runs the whole model on one GPU, every expert there; a plan that cuts its layers over GPUs or puts every
+        // layer across them, or keeps its experts in the expert cache where it is not held whole, is refused by name, as the loader refuses it)
+        if described.as_ref().is_some_and(|d| d.looped.is_some()) {
+            use crate::runtime::kinds::Looped;
+            let whole = matches!(&cut, Some((c, d)) if c.is_empty() && d.len() == 1);
+            let why = if chosen || across || (cut.is_some() && !whole) {
+                Some(Looped::SPLIT_NOT_RUN)
+            } else if cut.is_none() && (hb || release_cached || packed.is_some()) {
+                Some(Looped::CACHED_NOT_RUN)
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                return Err(Refusal::unsupported(
+                    format!("{name}: {why}; it takes about {} of GPU memory at {level}", gib(per.iter().sum::<u64>() + base)),
+                    "A GPU with that much memory free runs it whole (nvidia-smi lists what uses them)",
+                ));
+            }
+        }
         let source = if let Some(dir) = hb_dir.filter(|_| cut.is_none() && !chosen) {
             Some(hb_dir_experts(dir, c, nl, hbm)?)
         } else if release_cached {
@@ -7619,6 +7638,67 @@ mod tests {
             // (a token's keys and values over the whole context, the passes counted, and the windowed rings' fixed bytes: the plan's over its context)
             assert_eq!(2_410_283_008u64, 32_768 * 57_344 + 531_234_816, "{machine}");
         }
+    }
+
+    /// Looped depth on the GLM layout's route (the dynamic route's plan, `lower::latent_moe`): the glm-looped case's config (GLM-5.3's small one, its layers
+    /// 1 and 2 run twice by its manifest's key of Glyd's own) against that config with no loop, each sized from its description's tensors in bf16 on an
+    /// RTX 4090 at 4,096 tokens. The weights are the same bytes, counted once however many passes read them. A sequence's keys and values are the model's
+    /// with no loop and one more pass of layers 1 and 2's (their latents' rings and layer 1's indexer keys'), by the executor's rule (`layer_rooms`) of the
+    /// layers that run. Its layers cut over two GPUs, and a GPU that holds it only with its experts in the expert cache, are refused by name, as its loader
+    /// refuses them.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_looped_glm_layout_is_planned_with_its_weights_once_and_keys_and_values_a_pass() {
+        use crate::runtime::kinds::Looped;
+        let manifest: serde_json::Value = serde_json::from_str(&fixture("glm_looped_tiny_manifest.json")).unwrap();
+        let (looped, plain) = (manifest["config"].as_str().unwrap().to_string(), fixture("glm_moe_dsa_toy_config.json"));
+        // (each config's table: its description's tensors, bf16 at the shapes it gives; the same tensors with a loop and without)
+        let table_of = |text: &str| {
+            let d = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+            let row = |name: String| {
+                let shape: Vec<u64> = d.shapes[&name].iter().map(|&x| x as u64).collect();
+                crate::sizes::Row { bytes: shape.iter().product::<u64>() * 2, dtype: "BF16".into(), name, shape }
+            };
+            crate::sizes::Table { rows: d.names().into_iter().map(row).collect() }
+        };
+        assert_eq!(format!("{:?}", table_of(&looped).rows), format!("{:?}", table_of(&plain).rows));
+        let gpu = Target { ordinal: 0, name: "NVIDIA GeForce RTX 4090".into(), cc: (8, 9), total: 24 << 30, free: 23 << 30, host: None, cublas: Some(true) };
+        let plan = |text: &str, devs: &[Target], more: &[&str], host: Option<u64>| {
+            let w = [&["run", "m", "--context", "4096"][..], more].concat();
+            sizing::size_dynamic(&args(&w), "m", &table_of(text), None, &mc(text), "GLM-5.3", devs, host, &|_| false)
+        };
+        let (lp, pp) = (plan(&looped, &[gpu.clone()], &[], None).unwrap(), plan(&plain, &[gpu.clone()], &[], None).unwrap());
+        assert_eq!((lp.kind, lp.context, lp.users, lp.weights), (Kind::Dynamic, 4096, 1, pp.weights), "the weights once");
+        let sp = lp.spread.as_ref().unwrap();
+        assert!(sp.cuts.is_empty() && sp.devices == [0] && !sp.across && lp.experts.is_none(), "{sp:?}");
+        // (a sequence's keys and values: the model's with no loop, and layers 1 and 2's again)
+        let low = |text: &str| crate::dynamic::split::lowered_of(&mc(text), 4096 + sizing::DYN_CHUNK + 16).unwrap();
+        let (rooms, again) =
+            (crate::dynamic::layer_rooms(&low(&plain), 4096, sizing::DYN_CHUNK), crate::dynamic::layer_rooms(&low(&looped), 4096, sizing::DYN_CHUNK));
+        assert_eq!(again, [rooms[0], rooms[1], rooms[2], rooms[1], rooms[2], rooms[3]], "the rooms of the layers that run");
+        assert!(rooms[1] > rooms[2] && rooms[2] > 0, "layer 1's indexer keys beside its latents: {rooms:?}");
+        assert_eq!((pp.kv, lp.kv), (rooms.iter().sum::<u64>(), rooms.iter().sum::<u64>() + rooms[1] + rooms[2]), "keys and values a pass");
+        // (its layers cut over two GPUs: refused by name)
+        let two = [gpu.clone(), Target { ordinal: 1, ..gpu.clone() }];
+        assert!(plan(&plain, &two, &["--split", "1", "--devices", "0,1"], None).is_ok());
+        let e = plan(&looped, &two, &["--split", "1", "--devices", "0,1"], None).unwrap_err();
+        assert!(e.what.contains(Looped::SPLIT_NOT_RUN), "{}", e.what);
+        // (a GPU whose room holds the looped model's weights besides its experts, its sequence and half its experts: its experts would be in the expert cache
+        // there, which is refused by name; the model with no loop is planned there)
+        let src = sizing::release_experts(&crate::dynamic::tables::off_gpu(&table_of(&looped), &mc(&looped)).0, &mc(&looped), 4, false).unwrap();
+        let want = src.dense.iter().sum::<u64>() + src.base + lp.kv + src.all / 2;
+        let free = (0..48).fold((0u64, 1u64 << 40), |(lo, hi), _| {
+            let mid = lo + (hi - lo) / 2;
+            if crate::plan::dynamic_room_of(mid) >= want {
+                (lo, mid)
+            } else {
+                (mid + 1, hi)
+            }
+        });
+        let small = Target { total: free.1, free: free.1, ..gpu.clone() };
+        plan(&plain, std::slice::from_ref(&small), &[], Some(64 << 30)).unwrap_or_else(|e| panic!("{}", e.what));
+        let e = plan(&looped, std::slice::from_ref(&small), &[], Some(64 << 30)).unwrap_err();
+        assert!(e.what.contains(Looped::CACHED_NOT_RUN), "{}", e.what);
     }
 
     /// Beam as released (#553, #554, #555), by its recorded header: a family of the described layers, bf16 but its routers, 1,002.7 GB of files. Sized from
