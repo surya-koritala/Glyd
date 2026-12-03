@@ -374,12 +374,77 @@ pub struct Held<'a> {
 
 /// The experts and the shared expert held in the library's FP8 format as released (src/f8.rs: E4M3 bytes bit for bit, their 128 x 128 block scales), where the
 /// description names each matrix's scales (`Described::scales`) and the level is the lossless one; packed on `dev` by `lib`. Elsewhere (no such scales, a
-/// block level, none given) an FP8 matrix is held as the bf16 it dequantises to.
+/// block level, none given) an FP8 matrix is held as the bf16 it dequantises to. The experts are a tensor (or its rows) an expert, or stacks of them
+/// all a layer with an fp32 scale a block of each expert's matrix (`F8Src`: Step5's release, whose weights no bf16 holds).
 #[derive(Clone, Copy)]
 pub struct F8<'a> {
     pub scales: &'a std::collections::BTreeMap<String, String>,
     pub dev: &'a Dev,
     pub lib: &'a crate::ffi::Lib,
+}
+
+/// A role's experts as the FP8 holding reads them: a tensor (or its rows stacked) an expert, each with its own tensor of block scales (`Each`: GLM's
+/// releases); or stacks of them all, the parts of each expert's matrix in order, each [experts, its rows, cols] in E4M3 with one tensor of fp32 scales
+/// [experts, rows / 128, cols / 128] beside it (`Stacks`: Step5's `moe.gate_proj.weight` and `moe.up_proj.weight` one role, its `moe.down_proj.weight`
+/// another, their scales `X_scale_inv`), an expert's rows and its rows of the scales read by their range of the file alone.
+#[derive(Clone)]
+enum F8Src<'a> {
+    Each(&'a [Vec<String>]),
+    Stacks(Vec<&'a str>),
+}
+
+/// The fp32 block scales of the stack of experts `n` where the checkpoint holds it in FP8 with a scale a block of 128 x 128 of each expert's matrix:
+/// E4M3 [experts, rows, cols], the rows and columns whole 128s, and the scales `scales` names for it F32 [experts, rows / 128, cols / 128] (a block
+/// tiles an expert's own rows and columns, never two experts'). The scales' name, an expert's rows and its columns; None for any other tensor (a stack
+/// of bf16; one with a byte's scale a run, `stack_scales`). The header alone is read.
+pub(crate) fn stack_blocks<'a>(scales: &'a std::collections::BTreeMap<String, String>, ck: &Checkpoint, n: &str) -> Option<(&'a str, usize, usize)> {
+    let s = scales.get(n)?;
+    let ((_, t), (_, sc)) = (ck.get(n)?, ck.get(s)?);
+    let [e, r, c] = t.shape[..] else { return None };
+    let whole = r > 0 && c > 0 && r.is_multiple_of(128) && c.is_multiple_of(128);
+    (t.dtype == "F8_E4M3" && sc.dtype == "F32" && whole && sc.shape == [e, r / 128, c / 128]).then_some((s.as_str(), r as usize, c as usize))
+}
+
+/// `members`' E4M3 bytes stacked by rows and their fp32 block scales (`F8::read`), the scales those `scales` names for each.
+fn f8_read(scales: &std::collections::BTreeMap<String, String>, ck: &Checkpoint, members: &[String]) -> Result<(Vec<u8>, Vec<f32>)> {
+    let (mut q, mut sc) = (Vec::new(), Vec::new());
+    for n in members {
+        let s = scales.get(n).ok_or_else(|| Error(format!("{n}: no block scales named")))?;
+        q.extend(io(ck.read(n))?);
+        sc.extend(crate::kern_glm::f32_bytes(ck, s)?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
+    }
+    Ok((q, sc))
+}
+
+/// The matrix of each of `experts` experts whose parts are the stacks `names` in order (`F8Src::Stacks`), as the FP8 format takes it: its rows (the
+/// parts' sum) and columns, where every stack is of that many experts in E4M3 with fp32 block scales (`stack_blocks`) and of one width; None otherwise.
+fn f8_stack_shape(scales: &std::collections::BTreeMap<String, String>, ck: &Checkpoint, names: &[&str], experts: usize) -> Option<(usize, usize)> {
+    let (mut rows, mut cols) = (0, 0);
+    for n in names {
+        let (_, r, c) = stack_blocks(scales, ck, n)?;
+        if ck.get(n)?.1.shape[0] as usize != experts || (cols != 0 && c != cols) {
+            return None;
+        }
+        (rows, cols) = (rows + r, c);
+    }
+    (rows > 0).then_some((rows, cols))
+}
+
+/// Expert `e`'s E4M3 bytes of the stacks `names`, one part's rows under the other's, and its fp32 block scales stacked alike ([rows / 128, cols / 128]
+/// in all): the bytes `F8::read` gives of the same matrix stored a tensor an expert. Each by its range of its file alone (a layer's stack of a large
+/// release is gigabytes, never read whole).
+fn f8_stack_expert(scales: &std::collections::BTreeMap<String, String>, ck: &Checkpoint, names: &[&str], e: usize) -> Result<(Vec<u8>, Vec<f32>)> {
+    let (mut q, mut sc) = (Vec::new(), Vec::new());
+    let rows = |t: &str, a: usize, b: usize| -> Result<Vec<u8>> {
+        let (f, i) = ck.rows(t, a, b).map_err(|x| Error(format!("{t}: rows {a}..{b}: {x}")))?;
+        f.read(&i).map_err(|x| Error(format!("{t}: rows {a}..{b}: {x}")))
+    };
+    for n in names {
+        let (s, r, _) = stack_blocks(scales, ck, n).ok_or_else(|| Error(format!("{n}: no stack of experts in FP8 with an fp32 scale a block of 128 x 128")))?;
+        q.extend(rows(n, e * r, (e + 1) * r)?);
+        sc.extend(rows(s, e * r / 128, (e + 1) * r / 128)?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
+    }
+    Ok((q, sc))
 }
 
 impl F8<'_> {
@@ -409,13 +474,7 @@ impl F8<'_> {
 
     /// `members`' E4M3 bytes stacked by rows and their fp32 block scales ([rows / 128, cols / 128] each, stacked alike), as `shape` takes them.
     fn read(&self, ck: &Checkpoint, members: &[String]) -> Result<(Vec<u8>, Vec<f32>)> {
-        let (mut q, mut sc) = (Vec::new(), Vec::new());
-        for n in members {
-            let s = self.scales.get(n).ok_or_else(|| Error(format!("{n}: no block scales named")))?;
-            q.extend(io(ck.read(n))?);
-            sc.extend(crate::kern_glm::f32_bytes(ck, s)?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
-        }
-        Ok((q, sc))
+        f8_read(self.scales, ck, members)
     }
 
     /// The matrix of `members` stacked by rows ([rows, cols], `shape`'s) packed: this GPU's slice of its rows, whole blocks of 128 for the scales, where every layer
@@ -439,18 +498,38 @@ impl F8<'_> {
         Ok(m)
     }
 
-    /// Every expert's matrix (`each`: an expert's members, [rows, cols] stacked) stacked and packed as one (`F8Mat::moe`): this GPU's slice of each expert's
+    /// An expert's matrix of the role `src` as the FP8 format takes it ([rows, cols], of `experts` experts): `shape` of its first expert's members, or
+    /// the stacks' (`f8_stack_shape`); None where the role is not so stored.
+    fn shape_of(&self, ck: &Checkpoint, src: &F8Src, experts: usize) -> Result<Option<(usize, usize)>> {
+        match src {
+            F8Src::Each(v) => self.shape(ck, &v[0]),
+            F8Src::Stacks(names) => Ok(f8_stack_shape(self.scales, ck, names, experts)),
+        }
+    }
+
+    /// Expert `e`'s E4M3 bytes and fp32 block scales of the role `src`: `read` of its members, or its rows of the stacks (`f8_stack_expert`).
+    fn read_of(&self, ck: &Checkpoint, src: &F8Src, e: usize) -> Result<(Vec<u8>, Vec<f32>)> {
+        match src {
+            F8Src::Each(v) => self.read(ck, &v[e]),
+            F8Src::Stacks(names) => f8_stack_expert(self.scales, ck, names, e),
+        }
+    }
+
+    /// Every expert's matrix (`src`: `experts` of them, [rows, cols] each) stacked and packed as one (`F8Mat::moe`): this GPU's slice of each expert's
     /// rows where every layer is across a group of GPUs.
-    fn stack(&self, ck: &Checkpoint, each: &[Vec<String>], rows: usize, cols: usize) -> Result<crate::f8::F8Mat> {
+    fn stack(&self, ck: &Checkpoint, src: &F8Src, experts: usize, rows: usize, cols: usize) -> Result<crate::f8::F8Mat> {
         let (r0, rn) = f8_tp_rows(rows)?;
         let gc = cols.div_ceil(128);
-        let (mut q, mut sc) = (Vec::with_capacity(each.len() * rn * cols), Vec::with_capacity(each.len() * rn / 128 * gc));
-        for m in each {
-            let (eq, es) = self.read(ck, m)?;
+        let (mut q, mut sc) = (Vec::with_capacity(experts * rn * cols), Vec::with_capacity(experts * rn / 128 * gc));
+        for e in 0..experts {
+            let (eq, es) = self.read_of(ck, src, e)?;
+            if eq.len() != rows * cols || es.len() != rows / 128 * gc {
+                return err(format!("expert {e}: {} FP8 bytes and {} scales, where a matrix of {rows} x {cols} is read", eq.len(), es.len()));
+            }
             q.extend_from_slice(&eq[r0 * cols..(r0 + rn) * cols]);
             sc.extend_from_slice(&es[r0 / 128 * gc..(r0 + rn) / 128 * gc]);
         }
-        let mut m = crate::f8::F8Mat::pack(self.dev, self.lib, &q, &sc, each.len() * rn, cols, cfg!(feature = "dev"))?;
+        let mut m = crate::f8::F8Mat::pack(self.dev, self.lib, &q, &sc, experts * rn, cols, cfg!(feature = "dev"))?;
         if rn < rows {
             m.tp_rows = rows;
         }
@@ -458,20 +537,20 @@ impl F8<'_> {
     }
 
     /// Every expert's matrix packed on its own for the expert cache's places (`F8Places`, src/tiering.rs), on one GPU.
-    fn places(&self, ck: &Checkpoint, each: &[Vec<String>], rows: usize, cols: usize) -> Result<crate::f8::F8Places> {
+    fn places(&self, ck: &Checkpoint, src: &F8Src, experts: usize, rows: usize, cols: usize) -> Result<crate::f8::F8Places> {
         if f8_tp_rows(rows)?.1 < rows {
             return err("FP8 experts in the expert cache: on one GPU a layer, not sliced across GPUs");
         }
         crate::f8::F8Places::pack(
             self.dev,
             self.lib,
-            each.len(),
+            experts,
             rows,
             cols,
             &mut |a, b| {
                 let (mut q, mut sc) = (Vec::new(), Vec::new());
-                for m in &each[a..b] {
-                    let (eq, es) = self.read(ck, m)?;
+                for e in a..b {
+                    let (eq, es) = self.read_of(ck, src, e)?;
                     q.extend(eq);
                     sc.extend(es);
                 }
@@ -521,6 +600,10 @@ static PLAIN: Stored = Stored { scales: std::collections::BTreeMap::new(), block
 /// stack of bf16 (a random model's of a release stored quantized too: its description names the scales, its checkpoint holds bf16). An error where
 /// the scales named are not of that form.
 fn stack_scales<'a>(ck: &Checkpoint, st: &'a Stored, n: &str) -> Result<Option<(&'a str, usize, usize, bool)>> {
+    // (FP8 with an fp32 scale a block: held as released by the FP8 holding (`F8Src::Stacks`), never decoded to bf16)
+    if stack_blocks(&st.scales, ck, n).is_some() {
+        return err(format!("{n}: {}", super::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY));
+    }
     let (Some(s), Some((_, t))) = (st.scales.get(n), ck.get(n)) else { return Ok(None) };
     let fp4 = t.dtype == "U8";
     if t.dtype != "F8_E4M3" && !fp4 {
@@ -609,6 +692,17 @@ impl Stacked<'_> {
         Ok(Stacked::Parts([a, b].concat(), st))
     }
 
+    /// The role's experts as the FP8 holding reads them (`F8Src`): a tensor (or its rows) an expert, one stack of them all, or the stacks that are
+    /// the parts of each expert's matrix; None for a form the holding does not read (stored turned, in parts one after another).
+    fn f8_src(&self) -> Option<F8Src<'_>> {
+        match self {
+            Stacked::Each(v, _) => Some(F8Src::Each(v)),
+            Stacked::One(n, _) => Some(F8Src::Stacks(vec![n])),
+            Stacked::Beside(v, _) => Some(F8Src::Stacks(v.iter().map(String::as_str).collect())),
+            Stacked::Parts(..) | Stacked::Turned(_) | Stacked::Then(..) => None,
+        }
+    }
+
     /// The name in an error.
     fn name(&self) -> String {
         match self {
@@ -657,6 +751,10 @@ impl Stacked<'_> {
     fn dims(&self, ck: &Checkpoint, v7: V7, experts: usize) -> Result<(usize, usize)> {
         let stacked = |n: &str, count: usize, st: &Stored| -> Result<(usize, usize)> {
             let (_, t) = ck.get(n).ok_or_else(|| Error(format!("no tensor {n}")))?;
+            // (FP8 with an fp32 scale a block of each expert's matrix: its own shape, held as released, `F8Src::Stacks`)
+            if let Some((_, r, c)) = stack_blocks(&st.scales, ck, n).filter(|_| t.shape[0] as usize == count) {
+                return Ok((r, c));
+            }
             let coded = stack_scales(ck, st, n)?;
             if (t.dtype != "BF16" && coded.is_none()) || t.shape.len() != 3 || t.shape[0] as usize != count {
                 return err(format!(
@@ -753,6 +851,9 @@ impl Stacked<'_> {
     /// A part's rows an expert and its columns (`Beside`'s stack `n`, [experts, rows, cols] as stored, or as it decodes).
     fn part_dims(&self, ck: &Checkpoint, n: &str, st: &Stored) -> Result<(usize, usize)> {
         let (_, t) = ck.get(n).ok_or_else(|| Error(format!("no tensor {n}")))?;
+        if let Some((_, r, c)) = stack_blocks(&st.scales, ck, n) {
+            return Ok((r, c));
+        }
         let coded = stack_scales(ck, st, n)?;
         match t.shape[..] {
             [_, r, c] => Ok((r as usize, coded.map_or(c as usize, |x| x.2))),
@@ -1112,13 +1213,23 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     // (the experts as released in FP8, where the stage asks and the description names their scales: at the lossless level, each expert's [rows, cols] a
     // multiple of 128s; `F8`)
     let f8 = at.and_then(|(_, h)| h.f8);
-    let f8x = match (f8, &up, &down) {
-        (Some(f), Stacked::Each(u, _), Stacked::Each(d, _)) if lossless => match (f.shape(ck, &u[0])?, f.shape(ck, &d[0])?) {
-            (Some(a), Some(b)) => Some((f, *u, *d, a, b)),
+    let f8x = match (f8, up.f8_src(), down.f8_src()) {
+        (Some(f), Some(u), Some(d)) if lossless => match (f.shape_of(ck, &u, e)?, f.shape_of(ck, &d, e)?) {
+            (Some(a), Some(b)) => Some((f, u, d, a, b)),
             _ => None,
         },
         _ => None,
     };
+    // (stacks in FP8 with an fp32 scale a block of each expert's matrix, Step5's release: held as released or not at all, never as the bf16 nearest
+    // each weight; a block level of them, and a loader that gives no FP8 holding, are refused in words)
+    let in_blocks = |s: &Stacked| {
+        let named = |n: &&str| stack_blocks(&st.scales, ck, n).is_some() || f8.is_some_and(|f| stack_blocks(f.scales, ck, n).is_some());
+        matches!(s.f8_src(), Some(F8Src::Stacks(names)) if names.iter().any(named))
+    };
+    if f8x.is_none() && (in_blocks(&up) || in_blocks(&down)) {
+        let why = if lossless { super::lower::STACKED_F8_BLOCKS_NOT_HELD } else { super::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY };
+        return err(format!("{}: {why}", up.name()));
+    }
     // (the shared expert: FP8 as released where the experts are, or are a hummingbird directory's codes, and its own matrices are; else packed at the level)
     let mut shared8 = None;
     let shared = match m.shared {
@@ -1187,8 +1298,8 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
                 return err("the release's experts in the expert cache: a layer on one GPU, every expert in the computer's memory (the disk holds hummingbird directories' experts alone)");
             }
             // (FP8 as released: each expert packed on its own, places for some on the GPU, the heads made the place's after the store's copies)
-            if let Some((f, u, d, (ur, uc), (dr, dc))) = f8x {
-                let (pu, pd) = (f.places(ck, u, ur, uc)?, f.places(ck, d, dr, dc)?);
+            if let Some((f, u, d, (ur, uc), (dr, dc))) = &f8x {
+                let (pu, pd) = (f.places(ck, u, e, *ur, *uc)?, f.places(ck, d, e, *dr, *dc)?);
                 let (x, cache) = crate::tiering::cached_f8(&pu, &pd, cg.places, store, ix.moe, h.ordinal)?;
                 return with8(MoeLayer::new_f8(c, router, bias, x, shared)?, shared8)?.with_cache(cache);
             }
@@ -1215,11 +1326,11 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         }
     }
     // (FP8 as released, every expert on the GPU: each of the two matrices of all of them stacked and packed as one, this GPU's rows of each expert's)
-    if let Some((f, u, d, (ur, uc), (dr, dc))) = f8x {
+    if let Some((f, u, d, (ur, uc), (dr, dc))) = &f8x {
         if escale.is_some() {
             return scaled_elsewhere("experts held FP8 as released");
         }
-        let x = crate::f8::F8Experts { up: f.stack(ck, u, ur, uc)?, down: f.stack(ck, d, dr, dc)?, experts: e };
+        let x = crate::f8::F8Experts { up: f.stack(ck, u, e, *ur, *uc)?, down: f.stack(ck, d, e, *dr, *dc)?, experts: e };
         return with8(MoeLayer::new_f8(c, router, bias, x, shared)?, shared8);
     }
     let (up, down) = if lossless {
@@ -2443,6 +2554,140 @@ mod tests {
         }
         assert_eq!(blocks, 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Experts stacked a layer in FP8 with an fp32 scale a block of each expert's matrix (Step5's release) are read for the FP8 holding an expert at a
+    /// time: an expert's bytes of the gate's stack then the up's, and its scales of each stack's scale tensor stacked alike, are the bytes and scales
+    /// the per-tensor reading (`f8_read`, GLM's form) gives of the same matrices stored a tensor an expert; the down's one stack likewise. The shape is
+    /// the parts' rows' sum and the one width, and a stack of another count of experts, of rows that are not whole blocks, of bf16, or with scales of
+    /// another type or shape is not this form.
+    #[test]
+    fn an_fp8_stacks_experts_are_read_as_the_per_tensor_bytes() {
+        use glyd_gpu::safetensors::Checkpoint;
+        let dir = std::env::temp_dir().join(format!("glyd-experts-f8-stacks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (e, inter, hidden) = (3usize, 128usize, 256usize);
+        let mut state = 0x2026_1203u64;
+        let mut byte = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        let mut bytes = |n: usize| -> Vec<u8> { (0..n).map(|_| byte()).collect() };
+        // (the stacks: codes [experts, rows, cols], scales [experts, rows / 128, cols / 128] in fp32)
+        let stacks = [("gate", inter, hidden), ("up", inter, hidden), ("down", hidden, inter), ("ragged", 192, hidden)];
+        let mut tensors: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
+        let mut scales = std::collections::BTreeMap::new();
+        for (n, r, c) in stacks {
+            let grid = if n == "ragged" { [e, 2, c / 128] } else { [e, r / 128, c / 128] };
+            let (q, s) = (bytes(e * r * c), bytes(grid.iter().product::<usize>() * 4));
+            // (the same matrices a tensor an expert, each with its own scales)
+            for x in 0..e.min(if n == "ragged" { 0 } else { e }) {
+                let per = grid[1] * grid[2] * 4;
+                tensors.push((format!("{n}.{x}"), "F8_E4M3", vec![r as u64, c as u64], q[x * r * c..(x + 1) * r * c].to_vec()));
+                tensors.push((format!("{n}.{x}_scale_inv"), "F32", vec![grid[1] as u64, grid[2] as u64], s[x * per..(x + 1) * per].to_vec()));
+                scales.insert(format!("{n}.{x}"), format!("{n}.{x}_scale_inv"));
+            }
+            tensors.push((n.to_string(), "F8_E4M3", vec![e as u64, r as u64, c as u64], q));
+            tensors.push((format!("{n}_scale_inv"), "F32", grid.iter().map(|&d| d as u64).collect(), s));
+            scales.insert(n.to_string(), format!("{n}_scale_inv"));
+        }
+        tensors.push(("plain".into(), "BF16", vec![e as u64, 128, 128], bytes(e * 128 * 128 * 2)));
+        tensors.push(("plain_scale_inv".into(), "F32", vec![e as u64, 1, 1], bytes(e * 4)));
+        scales.insert("plain".to_string(), "plain_scale_inv".to_string());
+        tensors.push(("bytes".into(), "F8_E4M3", vec![e as u64, 128, 128], bytes(e * 128 * 128)));
+        tensors.push(("bytes_scale_inv".into(), "U8", vec![e as u64, 1, 1], bytes(e)));
+        scales.insert("bytes".to_string(), "bytes_scale_inv".to_string());
+        let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), &b[..])).collect();
+        crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &refs).unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        assert_eq!(super::stack_blocks(&scales, &ck, "gate"), Some(("gate_scale_inv", inter, hidden)));
+        assert_eq!(super::f8_stack_shape(&scales, &ck, &["gate", "up"], e), Some((2 * inter, hidden)));
+        assert_eq!(super::f8_stack_shape(&scales, &ck, &["down"], e), Some((hidden, inter)));
+        for x in 0..e {
+            let (q, s) = super::f8_stack_expert(&scales, &ck, &["gate", "up"], x).unwrap();
+            let (pq, ps) = super::f8_read(&scales, &ck, &[format!("gate.{x}"), format!("up.{x}")]).unwrap();
+            assert_eq!((q.len(), s.len()), (2 * inter * hidden, 2 * (inter / 128) * (hidden / 128)));
+            assert!(q == pq && s.iter().map(|v| v.to_bits()).eq(ps.iter().map(|v| v.to_bits())), "expert {x}'s gate and up");
+            let (q, s) = super::f8_stack_expert(&scales, &ck, &["down"], x).unwrap();
+            let (pq, ps) = super::f8_read(&scales, &ck, &[format!("down.{x}")]).unwrap();
+            assert!(q == pq && s.iter().map(|v| v.to_bits()).eq(ps.iter().map(|v| v.to_bits())), "expert {x}'s down");
+        }
+        // (what is not the form: another count of experts, two widths, rows that are not whole blocks, bf16, a byte's scales)
+        assert_eq!(super::f8_stack_shape(&scales, &ck, &["gate", "up"], e + 1), None);
+        assert_eq!(super::f8_stack_shape(&scales, &ck, &["gate", "down"], e), None);
+        for n in ["ragged", "plain", "bytes", "none"] {
+            assert_eq!(super::stack_blocks(&scales, &ck, n), None, "{n}");
+            assert!(super::f8_stack_expert(&scales, &ck, &[n], 0).unwrap_err().msg.contains("no stack of experts in FP8"), "{n}");
+        }
+        drop(ck);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Step5 as released, its small twin (`logits::step5_released_random`), on the host up to the upload: its first sparse layer's three stacks are
+    /// FP8 with an fp32 scale a block of each expert's matrix, which the FP8 holding reads an expert at a time, the gate's rows then the up's: those
+    /// bytes with those scales are the weights the CPU reference reads of the stacks by the description (`formats::Stored::tensor`), bit for bit,
+    /// weights no bf16 holds; decoding them to bf16 and a block level of them are refused in words. Its second sparse layer's stacks are bf16, the
+    /// draw's own words, not this form (the release's last sparse layers).
+    #[cfg(feature = "dev")]
+    #[test]
+    fn step5_as_released_holds_its_fp8_stacks_as_stored_and_its_bf16_layer_as_drawn() {
+        use super::{F8Src, Stacked};
+        use crate::dynamic::lower::{stacked_f8_blocks, STACKED_F8_BLOCKS_PENGUIN_ONLY};
+        use glyd_gpu::safetensors::Checkpoint;
+        let tmp = |n: &str| std::env::temp_dir().join(format!("glyd-experts-step5-{n}-{}", std::process::id()));
+        let (plain, released) = (tmp("plain"), tmp("released"));
+        for d in [&plain, &released] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        crate::logits::step5_random(&plain).unwrap();
+        crate::logits::step5_released_random(&released).unwrap();
+        let ((d, _), (pd, _)) = (crate::runtime::describe::describe_dir(&released).unwrap(), crate::runtime::describe::describe_dir(&plain).unwrap());
+        assert!(stacked_f8_blocks(&d) && !stacked_f8_blocks(&pd));
+        let (ck, pk, st) = (Checkpoint::open(&released).unwrap(), Checkpoint::open(&plain).unwrap(), d.stored());
+        let plain_roles: Vec<_> = super::of_layers(&pd, (0, 4), 2).map(|(_, _, r)| r).collect();
+        let mut blocks = 0;
+        for (i, (ix, m, roles)) in super::of_layers(&d, (0, 4), 2).enumerate() {
+            let e = m.experts;
+            let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+            let (up, down) = (Stacked::stored(find("experts_gate_up"), e, "up", &st).unwrap(), Stacked::stored(find("experts_down"), e, "down", &st).unwrap());
+            assert_eq!((up.dims(&ck, None, e).unwrap(), down.dims(&ck, None, e).unwrap()), ((256, 512), (512, 128)), "{ix:?}");
+            let (Some(F8Src::Stacks(un)), Some(F8Src::Stacks(dn))) = (up.f8_src(), down.f8_src()) else { panic!("{ix:?}") };
+            if ix.layer == 2 {
+                // (bf16, as drawn: the plain model's words)
+                assert_eq!((super::f8_stack_shape(&d.scales, &ck, &un, e), super::f8_stack_shape(&d.scales, &ck, &dn, e)), (None, None));
+                let pf = |r: &str| plain_roles[i].iter().find(|(n, _)| n == r).map(|(_, s)| s);
+                let pu = Stacked::of(pf("experts_gate_up"), e, "up").unwrap();
+                assert!((0..e).all(|x| up.expert(&ck, x, 256, 512).unwrap() == pu.expert(&pk, x, 256, 512).unwrap()));
+                blocks += 1;
+                continue;
+            }
+            assert_eq!(ix.layer, 1);
+            for (names, (rows, cols)) in [(&un, (256, 512)), (&dn, (512, 128))] {
+                assert_eq!(super::f8_stack_shape(&d.scales, &ck, names, e), Some((rows, cols)));
+                // (the reference's weights of each stack, [experts, its rows, cols])
+                let refs: Vec<(Vec<usize>, Vec<f32>)> = names.iter().map(|n| st.tensor(&ck, n).unwrap()).collect();
+                let mut off_bf16 = 0;
+                for x in 0..e {
+                    let (q, sc) = super::f8_stack_expert(&d.scales, &ck, names, x).unwrap();
+                    let held = crate::formats::fp8_scaled(&q, &sc, rows, cols).unwrap();
+                    let want: Vec<f32> = refs.iter().flat_map(|(shape, v)| v[x * shape[1] * cols..(x + 1) * shape[1] * cols].iter().copied()).collect();
+                    assert!(held.iter().map(|v| v.to_bits()).eq(want.iter().map(|v| v.to_bits())), "{ix:?}: expert {x} of {names:?}");
+                    off_bf16 += held.iter().filter(|v| v.to_bits() & 0xFFFF != 0).count();
+                }
+                assert!(off_bf16 > e * rows * cols / 2, "{ix:?}: {off_bf16} weights of {names:?} that bf16 does not hold");
+            }
+            // (never the bf16 nearest each weight: the decoding and a block level's packs are refused)
+            assert!(up.expert(&ck, 0, 256, 512).unwrap_err().msg.contains(STACKED_F8_BLOCKS_PENGUIN_ONLY));
+            let lossy = super::host_mats(m, roles, &ck, crate::weights::Layout::Int6, &st).map(|_| ()).unwrap_err();
+            assert!(lossy.msg.contains(STACKED_F8_BLOCKS_PENGUIN_ONLY), "{}", lossy.msg);
+            blocks += 1;
+        }
+        assert_eq!(blocks, 2);
+        drop((ck, pk));
+        for d in [plain, released] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     /// Step5's small model holds each layer's routed experts as three stacks, the gate's and the up's apart (`Source::Rows` of the two). The kind's

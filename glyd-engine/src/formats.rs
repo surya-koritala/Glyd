@@ -368,7 +368,29 @@ impl Stored {
     /// Tensor `name` as f32: a matrix the description names scales for, decoded with those scales (`described`); any other tensor, a matrix stored in
     /// another type than the description says (a random model's bf16), and a format `described` does not take, by what the checkpoint holds (`tensor`).
     pub fn tensor(&self, ck: &Checkpoint, name: &str) -> Option<(Vec<usize>, Vec<f32>)> {
-        self.described(ck, name).or_else(|| tensor(ck, name))
+        self.described(ck, name).or_else(|| self.stacked(ck, name)).or_else(|| tensor(ck, name))
+    }
+
+    /// The stack of experts `name` decoded with the fp32 block scales the description names for it: E4M3 [experts, rows, cols] with scales F32
+    /// [experts, ceil(rows / b), ceil(cols / b)], a block of each expert's own matrix (the description's block, the config's, else 128 x 128; Step5's
+    /// `moe.gate_proj.weight` with `moe.gate_proj.weight_scale_inv`), a grid an expert, one after another: each expert's matrix decoded with its grid
+    /// (`fp8_scaled_shards` of the stack seen as [experts rows, cols], a shard an expert, so a block never spans two experts and an expert's last
+    /// block is short where its rows do not divide). A weight is its code's E4M3 value times its block's scale. That product is not exact in fp32
+    /// where the scale is no power of two (a value of four significant bits times one of twenty-four: up to twenty-eight), so it is the fp32
+    /// nearest it, rounded once (to nearest, ties to even; within 2^-24 of the product), the value `fp8_scaled` gives a matrix of the form and the
+    /// released cases hold the GPU's FP8 products to. This is the reference's weight: no bf16 of it is taken. None for any other tensor.
+    fn stacked(&self, ck: &Checkpoint, name: &str) -> Option<(Vec<usize>, Vec<f32>)> {
+        let sn = self.scales.get(name)?;
+        let ((_, t), (_, st)) = (ck.get(name)?, ck.get(sn)?);
+        let [e, rows, cols] = t.shape[..] else { return None };
+        let (e, rows, cols) = (e as usize, rows as usize, cols as usize);
+        if t.dtype != "F8_E4M3" || st.dtype != "F32" || e == 0 {
+            return None;
+        }
+        let grid = |b: &[usize; 2]| b[0] > 0 && b[1] > 0 && st.shape == [e as u64, rows.div_ceil(b[0]) as u64, cols.div_ceil(b[1]) as u64];
+        let block = self.given(ck).into_iter().chain([[128, 128]]).find(grid)?;
+        let s: Vec<f32> = ck.read(sn).ok()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        Some((vec![e, rows, cols], fp8_scaled_shards(&ck.read(name).ok()?, &s, e * rows, cols, block, e).ok()?))
     }
 
     /// The matrix `name` decoded with the scales the description names for it, by the types the two are stored in:
@@ -914,6 +936,70 @@ mod tests {
     /// byte but the NaNs is the code of its own value, and a value between two codes takes the nearer; an FP8 matrix written a block's scale and read
     /// back (`fp8_scaled_blocks`) is within half a step of each value; an MXFP4 matrix read back (`mxfp4`) is too, and written again is the same
     /// values.
+    /// A stack of experts in FP8 with an fp32 scale a block of each expert's matrix (Step5's release) is read by the description's scales as each
+    /// expert's matrix decoded with its own grid: the values `fp8_scaled_blocks` gives of that expert's bytes and scales, one fp32 product a weight,
+    /// in the stack's own shape. An expert's last block of rows is short where its rows do not divide, and the next expert's first block is whole
+    /// (a block never spans two experts). A product is the fp32 nearest the exact one (not always exact: a code of four significant bits times a
+    /// scale of twenty-four), which the f64 product rounded to fp32 is, bit for bit. Scales of another type, or of another grid, are not this form.
+    #[test]
+    fn a_stack_of_experts_in_fp8_is_read_an_expert_at_a_time_with_its_block_scales() {
+        let dir = std::env::temp_dir().join(format!("glyd-formats-f8-stack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = 0x2026_1203_0000_0004u64;
+        let mut draw = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.37
+        };
+        let (e, cols) = (3usize, 256usize);
+        let mut tensors: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
+        let mut want = std::collections::BTreeMap::new();
+        for (name, rows) in [("whole", 256usize), ("ragged", 192)] {
+            let (mut q, mut sc, mut v) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..e {
+                let w: Vec<f32> = (0..rows * cols).map(|_| draw()).collect();
+                let (codes, s) = fp8_encode(&w, rows, cols, [128, 128]);
+                v.extend(fp8_scaled_blocks(&codes, &s, rows, cols, [128, 128]).unwrap());
+                // (the exact product, rounded to fp32 once)
+                let gc = cols.div_ceil(128);
+                let exact = codes.iter().enumerate().map(|(i, &b)| (glyd_gpu::fp8::e4m3(b) as f64 * s[(i / cols) / 128 * gc + (i % cols) / 128] as f64) as f32);
+                assert!(exact.map(f32::to_bits).eq(v[v.len() - rows * cols..].iter().map(|x| x.to_bits())), "{name}");
+                q.extend(codes);
+                sc.extend(s.iter().flat_map(|x| x.to_le_bytes()));
+            }
+            tensors.push((name.to_string(), "F8_E4M3", vec![e as u64, rows as u64, cols as u64], q.clone()));
+            tensors.push((format!("{name}_scale_inv"), "F32", vec![e as u64, rows.div_ceil(128) as u64, 2], sc.clone()));
+            if name == "whole" {
+                // (the same bytes with scales of another type, and with a grid that is no block's)
+                tensors.push(("bytes".into(), "F8_E4M3", vec![e as u64, rows as u64, cols as u64], q.clone()));
+                tensors.push(("bytes_scale_inv".into(), "U8", vec![e as u64, 2, 2], vec![127; e * 4]));
+                tensors.push(("odd".into(), "F8_E4M3", vec![e as u64, rows as u64, cols as u64], q));
+                tensors.push(("odd_scale_inv".into(), "F32", vec![e as u64 * 4, 1, 1], sc));
+            }
+            want.insert(name, (rows, v));
+        }
+        let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), &b[..])).collect();
+        crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &refs).unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        let scales = ["whole", "ragged", "bytes", "odd"].iter().map(|n| (n.to_string(), format!("{n}_scale_inv"))).collect();
+        let st = Stored { scales, block: Some(128), shards: BTreeMap::new() };
+        for (name, (rows, v)) in &want {
+            let (shape, got) = st.tensor(&ck, name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(shape, vec![e, *rows, cols], "{name}");
+            assert!(got.iter().map(|x| x.to_bits()).eq(v.iter().map(|x| x.to_bits())), "{name}");
+            // (no bf16 of it: a weight that bf16 does not hold is kept)
+            assert!(got.iter().any(|x| x.to_bits() & 0xFFFF != 0), "{name}");
+            // (with no block said, 128 x 128)
+            let plain = Stored { block: None, ..st.clone() };
+            assert!(plain.tensor(&ck, name).is_some_and(|x| x.1.len() == got.len()), "{name}");
+        }
+        assert!(st.tensor(&ck, "bytes").is_none() && st.tensor(&ck, "odd").is_none());
+        // (a stack is no matrix a loader packs by `words`: the experts' loader holds it as released)
+        assert!(st.words(&ck, "whole").unwrap_err().msg.contains("a stored form this engine does not read"));
+        drop(ck);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_random_models_writers_take_the_nearest_code() {
         for b in 0..=255u8 {

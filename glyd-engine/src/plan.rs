@@ -4408,6 +4408,25 @@ pub mod sizing {
         Ok(items)
     }
 
+    /// The packs of `packs` that are an expert's matrix of stacks the description `d` names fp32 block scales for (`lower::stacked_f8_blocks`: Step5's
+    /// release, every part of the pack rows of such a stack), each by its first part's name with the bytes the GPU holds it in as released: the FP8
+    /// format's share (`CODED_PCT`, a bound) of its E4M3 bytes, one a weight, and its scales, four bytes a block of 128 x 128. Empty for a model with
+    /// no such stack; a stack the description names no scales for (a layer the release keeps in bf16) is not among them.
+    pub(crate) fn stored_f8_stacks(d: &crate::runtime::describe::Described, packs: &[Pack35]) -> std::collections::HashMap<String, u64> {
+        if !crate::dynamic::lower::stacked_f8_blocks(d) {
+            return std::collections::HashMap::new();
+        }
+        let stack = |n: &str| crate::weights::member_rows(n).is_some_and(|(t, _, _)| d.scales.contains_key(t) && d.shapes.get(t).is_some_and(|s| s.len() == 3));
+        packs
+            .iter()
+            .filter(|p| !p.parts.is_empty() && p.parts.iter().all(|x| stack(&x.0)))
+            .map(|p| {
+                let (codes, scales) = ((p.rows() * p.cols) as u64, (p.rows().div_ceil(128) * p.cols.div_ceil(128) * 4) as u64);
+                (p.parts[0].0.clone(), codes * crate::dynamic::split::CODED_PCT / 100 + scales)
+            })
+            .collect()
+    }
+
     /// Each of `nl` layers' bytes of `items` (`packed_items`: a tensor's layer by its name, a bank's tensor's its holder's: `banks`), all of them and besides
     /// its routed experts (a tensor of `.experts.`); a tensor of no layer is the rest's.
     fn layer_items(items: &[(String, u64, u64)], nl: usize, banks: &std::collections::BTreeMap<String, usize>) -> (Vec<u64>, Vec<u64>) {
@@ -4458,6 +4477,10 @@ pub mod sizing {
         let refuse = |e: crate::ffi::Error| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix());
         (lossy.reads)(c, gen).map_err(refuse)?;
         let d = crate::runtime::describe::describe_config(c).map_err(refuse)?;
+        // (experts stacked a layer in FP8 with an fp32 scale a block, Step5's release: as released at penguin, no block level of them)
+        if !matches!(layout, Layout::Tiered | Layout::Twelve) && crate::dynamic::lower::stacked_f8_blocks(&d) {
+            return Err(refuse(crate::ffi::Error(crate::dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY.into())));
+        }
         // (a lossy level is a save's: one of experts stacked in one tensor a layer, as stored, turned or with their gate and up rows interleaved (Granite
         // Swash's, Ergo's, Inkling's), holds them a pack an expert, `pack::walk`)
         let max_pos = c.shared.max_position_embeddings.ok_or_else(|| refuse(crate::ffi::Error("no max_position_embeddings".into())))?;
@@ -4486,7 +4509,15 @@ pub mod sizing {
             }
             None => None,
         };
-        let items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(layout, |f| f(layout, k)))?;
+        // (experts stacked a layer in FP8 with an fp32 scale a block of each expert's matrix, which penguin holds as released (`dynamic::experts::F8`):
+        // each expert's matrix the FP8 format's share of its bytes as stored, a byte a weight, and its scales, an fp32 a block; not a bf16 matrix's)
+        let as_stored = stored_f8_stacks(&d, &packs);
+        let mut items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(layout, |f| f(layout, k)))?;
+        for x in items.iter_mut() {
+            if let Some(&w) = as_stored.get(&x.0) {
+                x.1 = w;
+            }
+        }
         let (weights, bf16) = items.iter().fold((0, 0), |(w, b), x| (w + x.1, b + x.2));
         let (whole, dense) = layer_items(&items, low.layers.len(), &d.bank_tensors(low.layers.len()));
         // (a model not on this computer yet comes as its pre-packed repo, which holds its draft model: planned with it, the larger of the two plans)
@@ -7060,28 +7091,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
-    /// Step5 as released, by its recorded header: its model type is the described layers' row's, and no level of it is sized or planned yet: `run`
-    /// refuses each level, and `fit` each of its four options on every preset GPU, by the form its routed experts are stored in (stacks in FP8 with an
-    /// fp32 scale a block). The same config with no quantization (the model in bf16, which is what the small case is) is sized: its longest context
+    /// Step5 as released, by its recorded header: its model type is the described layers' row's, and its routed experts (stacks in FP8 with an fp32
+    /// scale a block of each expert's matrix) are held as released at penguin alone: `run` refuses each block level in those words, and `fit` the
+    /// three on every preset GPU; penguin is sized with those stacks as stored (their FP8 bytes at the FP8 format's share and their scales, not
+    /// bf16 matrices), 554.3 GB of weights, its context the bound, and no preset GPU holds it (`fit` says it takes about 519.0 GiB). The same
+    /// config with no quantization (the model in bf16, which is what the small case is) is sized: its longest context
     /// the 4,104 positions within which its sparse layers attend to every key (regions of 8, the 512 best and the query's own), a context past them
     /// refused in the words of any context past a model's, and `fit` says the bound and why.
     #[test]
     fn step5_is_held_to_the_positions_its_sparse_layers_keep_every_key_within() {
         use crate::weights::Layout;
-        let words = crate::dynamic::lower::STACKED_F8_BLOCKS_NOT_RUN;
+        let words = crate::dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY;
         let name = "Step-5-Preview";
         let (text, header) = recorded_release(name);
         assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
-        for l in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+        for l in [Layout::Int6, Layout::Int5, Layout::Int4] {
             let e = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, None).map(|_| ()).unwrap_err();
             assert!(e.what.contains(words), "{l:?}: {}", e.what);
         }
+        let lv = sizing::level_of(&args(&["run", "m"]), "m", name, Layout::Tiered, &mc(&text), None, None, None).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(lv.max_pos, 4104);
+        // (its 85 layers of FP8 stacks as stored: 352 experts of 3 x 1536 x 4096 bytes at the FP8 format's share and their scales, 508.4 GB of the
+        // 554.3; sized as bf16 matrices at penguin they were 762.4 GB of 808.3)
+        let packs = crate::pack::described(&crate::runtime::describe::describe_config(&mc(&text)).unwrap(), &sizing::lowered(name, &mc(&text), 4104).unwrap())
+            .unwrap()
+            .0;
+        let stacks = sizing::stored_f8_stacks(&crate::runtime::describe::describe_config(&mc(&text)).unwrap(), &packs);
+        let share = |bytes: u64| bytes * crate::dynamic::split::CODED_PCT / 100;
+        let each = share(2 * 1536 * 4096) + 2 * 12 * 32 * 4 + share(4096 * 1536) + 32 * 12 * 4;
+        assert_eq!((stacks.len(), stacks.values().sum::<u64>()), (85 * 352 * 2, 85 * 352 * each));
+        assert_eq!(lv.weights, 554_337_921_874);
         let dir = model_dir("released-step5", name, &text);
         header.write(&dir.join(crate::sizes::GGUF_TENSORS));
-        for machine in ["rtx4060-laptop", "h100"] {
+        for machine in ["rtx4060-laptop", "rtx4080s", "rtx4090", "l4", "h100"] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert!(plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none(), "{machine}: {plan:?}");
-            assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains(words))), "{machine}: {plan:?}");
+            let why = |level: &str| plan.options.iter().find(|o| o.level == level).and_then(|o| o.why.clone()).unwrap_or_default();
+            assert!(why("penguin").contains("at the penguin level takes about 519.0 GiB of GPU memory at 4096 tokens"), "{machine}: {plan:?}");
+            assert!(["kestrel", "linnet", "wren"].iter().all(|l| why(l).contains(words)), "{machine}: {plan:?}");
             assert!(plan.notes.iter().any(|n| n.contains("runs up to 4104 tokens of context in this release")), "{machine}: {:?}", plan.notes);
         }
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());

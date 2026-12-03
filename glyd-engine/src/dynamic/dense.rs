@@ -66,13 +66,20 @@ pub fn load_cached(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate
     }
     let st = super::Stage::whole(d.layers.len());
     let store = caching.map(crate::hbg_store::store_for);
-    // (experts a release stores quantized, by the scales its description names: dequantised as they are read, then held at the level as bf16 ones are)
+    // (experts a release stores quantized, by the scales its description names: dequantised as they are read, then held at the level as bf16 ones are;
+    // but stacks in FP8 with an fp32 scale a block of each expert's matrix (Step5's release), whose weights no bf16 holds: held as released at
+    // penguin, the bytes bit for bit and the scales in the product (`experts::F8`), and refused at a block level in words)
     let stored = kinds.stored();
+    let f8_on = match super::lower::stacked_f8_blocks(&kinds) {
+        true => Some((crate::dev::Dev::new(o.device)?, crate::ffi::Lib::find()?)),
+        false => None,
+    };
+    let f8 = f8_on.as_ref().map(|(dev, lib)| super::experts::F8 { scales: &kinds.scales, dev, lib });
     let held = super::experts::Held {
         hb: None,
         cache: caching.zip(store.as_ref()),
         ordinal: o.device,
-        f8: None,
+        f8,
         dense: None,
         codebooks: None,
         codes: None,
