@@ -9401,3 +9401,177 @@ fn a_save_names_each_stacked_experts_rows() {
         assert!(stacks >= forms, "{manifest}: {stacks} stacks");
     }
 }
+
+/// A key a config leaves out is read as the family's own config class reads it where the reference engines run that default, and is refused in words
+/// where they differ or have none: never a default of the engine's own. Each is held on a released config, or a small one, with the key removed.
+mod absent_keys {
+    use super::super::describe::describe;
+    use super::super::kinds::*;
+    use super::fixture;
+    use serde_json::{json, Value};
+
+    /// `c`'s text config (the whole of a config with none).
+    fn text(c: &mut Value) -> &mut serde_json::Map<String, Value> {
+        if c.get("text_config").is_some() {
+            c["text_config"].as_object_mut().unwrap()
+        } else {
+            c.as_object_mut().unwrap()
+        }
+    }
+
+    fn without(mut c: Value, keys: &[&str]) -> Value {
+        for k in keys {
+            text(&mut c).remove(*k);
+        }
+        c
+    }
+
+    fn with(mut c: Value, key: &str, v: Value) -> Value {
+        text(&mut c).insert(key.to_string(), v);
+        c
+    }
+
+    fn refused(c: &Value, what: &str) {
+        let e = describe(c).err().unwrap_or_else(|| panic!("not refused: {what}")).msg;
+        assert!(e.contains(what), "{e}");
+    }
+
+    /// The routers' scales and the experts' clamps of a description, a block of experts each.
+    fn experts(c: &Value) -> Vec<(f32, Option<Clamp>)> {
+        let d = describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+        d.desc.blocks.iter().filter_map(|b| if let Body::Ffn(Ffn::Moe(m)) = &b.body { Some((m.router.scale, m.expert.clamp)) } else { None }).collect()
+    }
+
+    /// The layers' attentions of a description.
+    fn attentions(c: &Value) -> Vec<Attn> {
+        let d = describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+        d.desc.blocks.iter().filter_map(|b| if let Body::Mixer(Mixer::Attention(a)) = &b.body { Some(a.clone()) } else { None }).collect()
+    }
+
+    /// GLM-5.3-Flash: `routed_scaling_factor` 2.5 and `swiglu_limit` 10 (`Glm5NextTextConfig`'s), and with no `layer_types` and no
+    /// `linear_attn_config` the delta attention on every layer but each fourth.
+    #[test]
+    fn glm53_flash() {
+        let c = fixture("glm5_next_config.json");
+        let was = experts(&c);
+        assert!(!was.is_empty() && was.iter().all(|(s, l)| *s == 2.5 && matches!(l, Some(Clamp::Gate(x)) if *x == 10.0)));
+        let now = experts(&without(c.clone(), &["routed_scaling_factor", "swiglu_limit"]));
+        assert!(now.len() == was.len() && now.iter().all(|(s, l)| *s == 2.5 && matches!(l, Some(Clamp::Gate(x)) if *x == 10.0)));
+        let kinds = |c: &Value| -> Vec<bool> {
+            let d = describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+            d.desc.blocks.iter().filter_map(|b| if let Body::Mixer(m) = &b.body { Some(matches!(m, Mixer::Linear(_))) } else { None }).collect()
+        };
+        // (the release's own schedule is the class's: its `layer_types` and its `linear_attn_config` say what the absent keys read as)
+        let released = kinds(&c);
+        assert_eq!(released, (0..released.len()).map(|l| l % 4 != 3).collect::<Vec<_>>());
+        // (neither schedule: transformers' flat keys for the delta attention's sizes, no `layer_types`, no `linear_attn_config`)
+        let block = c["text_config"]["linear_attn_config"].clone();
+        let mut bare = without(c.clone(), &["layer_types", "linear_attn_config"]);
+        for (flat, key) in [("linear_num_heads", "num_heads"), ("linear_head_dim", "head_dim"), ("linear_conv_kernel_dim", "short_conv_kernel_size")] {
+            bare = with(bare, flat, block[key].clone());
+        }
+        assert_eq!(kinds(&bare), released);
+        // (the release's block with its lists of layers gone: the same)
+        let mut listless = without(c, &["layer_types"]);
+        let lac = text(&mut listless).get_mut("linear_attn_config").and_then(Value::as_object_mut).unwrap();
+        lac.remove("kda_layers");
+        lac.remove("full_attn_layers");
+        assert_eq!(kinds(&listless), released);
+    }
+
+    /// GLM-5 and GLM-5.3 (`glm_moe_dsa`): `routed_scaling_factor` 2.5 (`GlmMoeDsaConfig`'s); the class has no clamp.
+    #[test]
+    fn glm5() {
+        let c = fixture("glm_moe_dsa_config.json");
+        let now = experts(&without(c.clone(), &["routed_scaling_factor"]));
+        assert!(!now.is_empty() && now.iter().all(|(s, l)| *s == 2.5 && l.is_none()));
+        assert!(experts(&with(c, "routed_scaling_factor", json!(1.0))).iter().all(|(s, _)| *s == 1.0));
+    }
+
+    /// DeepSeek-V4.1 has no config class in transformers and its readers no shared default: a config without the router's scale or the clamp is refused.
+    #[test]
+    fn deepseek_v41() {
+        let c = fixture("deepseek_v41_config.json");
+        assert!(!experts(&c).is_empty());
+        refused(&without(c.clone(), &["routed_scaling_factor"]), "no routed_scaling_factor");
+        refused(&without(c, &["swiglu_limit"]), "no swiglu_limit");
+    }
+
+    fn dense(mt: &str) -> Value {
+        json!({"model_type": mt, "hidden_size": 128, "num_hidden_layers": 2, "num_attention_heads": 64, "num_key_value_heads": 16, "head_dim": 4,
+            "intermediate_size": 96, "vocab_size": 61, "max_position_embeddings": 4096, "sliding_window": null})
+    }
+
+    /// The dense reading's heads: an absent `num_key_value_heads` is 32 in Qwen2's and Qwen3's classes and 8 in Mistral's, a null one and Llama's the
+    /// heads' count; an absent `head_dim` is 128 in Qwen3's class and hidden / heads in the others.
+    #[test]
+    fn dense_heads() {
+        let heads = |c: &Value| attentions(c).iter().map(|a| (a.kv_heads, a.head_dim)).collect::<Vec<_>>();
+        for (mt, kv) in [("qwen3", 32), ("qwen2", 32), ("mistral", 8), ("llama", 64)] {
+            assert_eq!(heads(&dense(mt)), [(16, 4); 2], "{mt}");
+            assert_eq!(heads(&without(dense(mt), &["num_key_value_heads"])), [(kv, 4); 2], "{mt}");
+            assert_eq!(heads(&with(dense(mt), "num_key_value_heads", Value::Null)), [(64, 4); 2], "{mt}");
+            let hd = if mt == "qwen3" { 128 } else { 2 };
+            assert_eq!(heads(&without(dense(mt), &["head_dim"])), [(16, hd); 2], "{mt}");
+        }
+    }
+
+    /// The dense reading's windows. Qwen: none where `use_sliding_window` is false, whatever `layer_types` says; with it, the layers from
+    /// `max_window_layers` (or the sliding ones of `layer_types`), and a config that leaves `sliding_window` or the layers out is refused. Mistral: a
+    /// number is every layer's window, null none, and an absent key is refused (its class reads 4096, other readers none).
+    #[test]
+    fn dense_windows() {
+        let windows = |c: &Value| attentions(c).iter().map(|a| a.window).collect::<Vec<_>>();
+        let sliding = json!(["sliding_attention", "sliding_attention"]);
+        for mt in ["qwen2", "qwen3"] {
+            let c = with(dense(mt), "sliding_window", json!(32));
+            assert_eq!(windows(&with(c.clone(), "layer_types", sliding.clone())), [None, None], "{mt}");
+            assert_eq!(windows(&with(with(c.clone(), "layer_types", sliding.clone()), "use_sliding_window", json!(false))), [None, None], "{mt}");
+            let on = with(c, "use_sliding_window", json!(true));
+            assert_eq!(windows(&with(on.clone(), "max_window_layers", json!(1))), [None, Some(32)], "{mt}");
+            assert_eq!(windows(&with(on.clone(), "layer_types", sliding.clone())), [Some(32), Some(32)], "{mt}");
+            refused(&on, "no max_window_layers");
+            refused(&without(with(on.clone(), "max_window_layers", json!(1)), &["sliding_window"]), "no sliding_window");
+            assert_eq!(windows(&with(with(on, "max_window_layers", json!(1)), "sliding_window", Value::Null)), [None, None], "{mt}");
+        }
+        assert_eq!(windows(&dense("mistral")), [None, None]);
+        assert_eq!(windows(&with(dense("mistral"), "sliding_window", json!(32))), [Some(32), Some(32)]);
+        refused(&without(dense("mistral"), &["sliding_window"]), "no sliding_window");
+        // (Llama's class has no window key: none is no window)
+        assert_eq!(windows(&without(dense("llama"), &["sliding_window"])), [None, None]);
+    }
+
+    /// Granite Swash: an absent `num_key_value_heads` is 4 in the dense class (`GraniteSWAConfig`) and the heads' count in the experts' class; a null
+    /// one the heads' count in both.
+    #[test]
+    fn granite_swash() {
+        let kv = |c: &Value| attentions(c).iter().map(|a| a.kv_heads).collect::<Vec<_>>();
+        let c = super::granite_tiny(json!({"num_attention_heads": 8}));
+        assert_eq!(kv(&c), [2, 2]);
+        assert_eq!(kv(&without(c.clone(), &["num_key_value_heads"])), [4, 4]);
+        assert_eq!(kv(&with(c, "num_key_value_heads", Value::Null)), [8, 8]);
+    }
+
+    /// Mellum's and Aion's reading: an absent `num_key_value_heads` is the class's count; a null one is refused.
+    #[test]
+    fn layer_typed() {
+        let c = super::mellum_tiny(json!({}));
+        assert!(describe(&c).is_ok());
+        refused(&with(c, "num_key_value_heads", Value::Null), "num_key_value_heads is null");
+    }
+
+    /// Nemotron-H: an absent `head_dim` is the class's 128, not hidden / heads; the norms' eps is `layer_norm_epsilon`'s, 1e-5 where it is absent,
+    /// and another number under `norm_eps` alone is refused.
+    #[test]
+    fn nemotron_h() {
+        let c = fixture("nemotron_h_config.json");
+        let heads = |c: &Value| attentions(c).iter().map(|a| a.head_dim).collect::<Vec<_>>();
+        let was = heads(&c);
+        assert!(!was.is_empty());
+        let halved = with(without(c.clone(), &["head_dim"]), "num_attention_heads", json!(text(&mut c.clone())["num_attention_heads"].as_u64().unwrap() * 2));
+        assert!(heads(&halved).iter().all(|&h| h == 128));
+        let only = with(without(c.clone(), &["layer_norm_epsilon"]), "norm_eps", json!(1e-6));
+        refused(&only, "with no layer_norm_epsilon");
+        assert!(describe(&with(without(c, &["layer_norm_epsilon"]), "norm_eps", json!(1e-5))).is_ok());
+    }
+}
