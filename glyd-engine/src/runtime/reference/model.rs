@@ -14,6 +14,30 @@ fn get(src: Tensors, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
     src(name).ok_or_else(|| Error(format!("the checkpoint has no tensor {name}")))
 }
 
+/// Stacks of experts' matrices that are the parts of each expert's matrix in order ([experts, rows, cols] each, of one count of experts and one width:
+/// Step5's gate and up): each expert's rows of the first, then its rows of the next, [experts, the rows' sum, cols]. None where `names` are not two
+/// or more tensors all three-dimensional.
+fn stacks(src: Tensors, names: &[String]) -> Result<Option<(Vec<usize>, Vec<f32>)>> {
+    if names.len() < 2 {
+        return Ok(None);
+    }
+    let all = names.iter().map(|n| get(src, n)).collect::<Result<Vec<_>>>()?;
+    if all.iter().any(|(s, _)| s.len() != 3) {
+        return Ok(None);
+    }
+    let (e, c) = (all[0].0[0], all[0].0[2]);
+    if let Some((n, (s, _))) = names.iter().zip(&all).find(|(_, (s, _))| s[0] != e || s[2] != c) {
+        return err(format!("{n}: {s:?} is no stack of {e} experts' matrices of {c} columns, as {} is", names[0]));
+    }
+    let mut data = Vec::with_capacity(all.iter().map(|(_, v)| v.len()).sum());
+    for x in 0..e {
+        for (s, v) in &all {
+            data.extend_from_slice(&v[x * s[1] * c..(x + 1) * s[1] * c]);
+        }
+    }
+    Ok(Some((vec![e, all.iter().map(|(s, _)| s[1]).sum(), c], data)))
+}
+
 /// Matrices stacked along their rows.
 fn rows(src: Tensors, names: &[String]) -> Result<(Vec<usize>, Vec<f32>)> {
     let (mut shape, mut data) = (Vec::new(), Vec::new());
@@ -34,7 +58,12 @@ fn rows(src: Tensors, names: &[String]) -> Result<(Vec<usize>, Vec<f32>)> {
 pub fn load(src: Tensors, role: &str, s: &Source) -> Result<(Vec<usize>, Vec<f32>)> {
     let (mut shape, data) = match s {
         Source::Tensor(n) => get(src, n)?,
-        Source::Rows(v) => rows(src, v)?,
+        // (the routed experts' role of stacks that are the parts of each expert's matrix: each expert's rows of each in turn; any other role's
+        // tensors one under the other, whatever their dimensions: a mixer's convolutions [channels, 1, taps] are so)
+        Source::Rows(v) => match if role.starts_with("experts_") { stacks(src, v)? } else { None } {
+            Some(stacked) => stacked,
+            None => rows(src, v)?,
+        },
         Source::RowsOf(n, ranges) => {
             let (shape, v) = get(src, n)?;
             let [r, c] = shape[..] else { return err(format!("{n}: {shape:?}, where rows are cut from a matrix")) };
@@ -1479,6 +1508,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two stacks of experts' matrices that are the two parts of each expert's matrix (Step5's `moe.gate_proj.weight` and `moe.up_proj.weight` as
+    /// `experts_gate_up`) load as the role's [experts, the rows' sum, cols]: expert e's rows of the first, then its rows of the second, not the one
+    /// stack after the other. Matrices of no stack are joined by rows as they were, and so are three-dimensional tensors of any role that is not the
+    /// routed experts' (a mixer's convolutions, [channels, 1, taps] each, one under the other). Stacks of another count of experts or another width
+    /// are refused.
+    #[test]
+    fn two_stacks_of_experts_load_as_each_experts_rows_of_one_then_the_other() {
+        let (gate, up) = (fill("stacks.gate", 3 * 2 * 4, -1.0, 1.0), fill("stacks.up", 3 * 5 * 4, -1.0, 1.0));
+        let src = |n: &str| match n {
+            "gate" => Some((vec![3, 2, 4], gate.clone())),
+            "up" => Some((vec![3, 5, 4], up.clone())),
+            "fewer" => Some((vec![2, 5, 4], up[..40].to_vec())),
+            "wider" => Some((vec![3, 4, 5], up.clone())),
+            "m" => Some((vec![2, 4], gate[..8].to_vec())),
+            _ => None,
+        };
+        let rows = |names: &[&str]| load(&src, "experts_gate_up", &Source::Rows(names.iter().map(|n| n.to_string()).collect()));
+        let (shape, w) = rows(&["gate", "up"]).unwrap();
+        assert_eq!(shape, [3, 7, 4]);
+        for e in 0..3 {
+            assert_eq!(w[e * 28..][..8], gate[e * 8..][..8], "expert {e}'s gate");
+            assert_eq!(w[e * 28 + 8..][..20], up[e * 20..][..20], "expert {e}'s up");
+        }
+        // (matrices: one under the other, as they were; a stack alone: itself)
+        assert_eq!(rows(&["m", "m"]).unwrap(), (vec![4, 4], [&gate[..8], &gate[..8]].concat()));
+        assert_eq!(rows(&["up"]).unwrap(), (vec![3, 5, 4], up.clone()));
+        // (another role's three-dimensional tensors, a mixer's convolutions: one under the other, their unit dimension dropped as it was)
+        let convs = |n: &str| (n == "a" || n == "b").then(|| (vec![3, 1, 4], gate[..12].to_vec()));
+        let names = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(load(&convs, "conv", &Source::Rows(names)).unwrap(), (vec![6, 4], [&gate[..12], &gate[..12]].concat()));
+        assert!(rows(&["gate", "fewer"]).unwrap_err().msg.contains("fewer: [2, 5, 4] is no stack of 3 experts' matrices of 4 columns"));
+        assert!(rows(&["gate", "wider"]).unwrap_err().msg.contains("wider: [3, 4, 5] is no stack of 3 experts' matrices of 4 columns"));
     }
 
     /// The logits' four-part correction (`Head::correction`). In f32 it is the formula, region by region, by hand: nothing between the ranges, a line

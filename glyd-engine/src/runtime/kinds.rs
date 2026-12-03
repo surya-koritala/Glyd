@@ -343,6 +343,18 @@ impl Indexer {
     pub const GROUPED_NOT_RUN: &'static str =
         "an indexer whose closed groups of tokens are each one key pooled from the tokens' normed keys, beside an attention that is not a latent attention \
          or shared, which the executor does not run yet";
+    /// The refusal of an indexer of the regions form (`IndexForm::Regions`, Step5's sparse attention) by every lowering: the CPU reference computes it
+    /// (`reference::attention::region_choices`). What the executor has of it: the index queries' norm and rotary (its mean-pooled and block-max
+    /// indexers', kernels/qwen4x.cu `qx_ix_prep`, which turns by the table it is given), the masks of blocks of positions a key-value head and the
+    /// attention that reads them (`AttnOp::kept`, kernels/attn.cu), and every other part of the family's layers. What it lacks: the indexer's four
+    /// products laid beside the attention's; a rotary table of the indexer's own span; a LayerNorm of the key with its bias (`qx_ix_cmp` norms by an RMS
+    /// norm); rings of each token's turned key and gate and of a closed region's summary, with the kernel that makes a summary by the softmax of the
+    /// gates a channel (a latent attention's pooled keys are its own lowering's); and a pick that sums a group's weighted heads over the summaries and
+    /// writes the masks (the mask-writing pick, `qx_ix_max`, scores a block by its best key; the weighted pick, kernels/mla.cu, writes a latent
+    /// attention's list of tokens).
+    pub const REGIONS_NOT_RUN: &'static str = "an indexer over closed regions of positions (a region's summary its keys weighed a channel by the softmax \
+                                               of their gates, each key-value head's index heads keeping the best regions by their weighted scores and \
+                                               the query's own), which the executor does not run yet";
 }
 
 /// The derived form, with `form` said only where it is not the gated form with LayerNorm-ed keys (`IndexForm::LAYER_KEYS`), `rope` only where it
@@ -417,6 +429,31 @@ pub enum IndexForm {
     Max { norm: Norm, local: usize },
     /// Unlimited OCR's DASH sparse attention (its second release's `sparse_attention_config`): a router of one head beside the attention (`Dash`).
     Dash(Dash),
+    /// Step5's sparse attention (its full layers' `sparse_config`, `csa_block_compress`), as vLLM's two readers of the family compute it (its
+    /// `models/step5`, one for each of two GPU makers, the same arithmetic). On a GQA attention, a choice a key-value head.
+    ///
+    /// Four products of the block's normed input, the one the attention's queries read: the `heads` index queries (role `index_q` [heads head_dim,
+    /// hidden]), ONE key a token (`index_k` [head_dim, hidden]), a gate a channel of that key (`index_z` [head_dim, hidden]) and a weight an index head
+    /// (`index_w` [heads, hidden]). Each query head is normed by `query` (role `index_q_norm` [head_dim]) and the key by `key` (roles `index_k_norm`
+    /// and, a LayerNorm's bias, `index_k_norm_bias`); then the first `Indexer::rope` channels of each are turned at the token's own position, in pairs
+    /// (i, i + rope / 2), by a rotary of the attention's theta and scaling whose span is those channels alone (angle i's frequency theta^(-2i / rope)):
+    /// the indexer's own table, not the attention's. The gate is the product as it is. The cache holds each token's turned key and its gate.
+    ///
+    /// Regions are of `Indexer::block` POSITIONS (position p is in region p / block). A region is closed once the token at its last position is there, and
+    /// its summary is then, a channel at a time, the sum of its tokens' keys weighed by the softmax over those tokens of their gates' values in that
+    /// channel. The index heads are in as many groups as the attention has key-value heads, `heads / kv_heads` each, in order: group g's heads choose
+    /// for key-value head g. For the query at position p, of region o = p / block, group g scores each closed region before its own (r < o) by
+    /// sum_h w_h relu(q_h . summary_r) over its heads, w_h the head's value of `index_w` times (heads / kv_heads)^-0.5; it keeps the `top_k / block`
+    /// best of them (every one while they number no more; equal scores keep the earlier region) and, whatever it would score, its own region. The query
+    /// heads of key-value head g attend to the tokens at or before p of the regions group g kept, and to no other. The indexer has no values and adds
+    /// nothing to the output.
+    ///
+    /// This is the f32 form. The readers round the normed and the turned queries and keys and the stored gates to bf16, hold a region's summary and the
+    /// queries they score with in FP8 (E4M3, no scale), and sum a group's four heads in a fixed order: a choice between regions whose scores are near
+    /// may be another there.
+    ///
+    /// No lowering runs it (`Indexer::REGIONS_NOT_RUN`): the CPU reference computes it (`reference::attention::region_choices`).
+    Regions { query: Norm, key: Norm },
 }
 
 /// DASH sparse attention's router (Unlimited OCR's second release), as the family's two readers compute it (vLLM's `dash_attention`, SGLang's

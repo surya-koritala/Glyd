@@ -30,7 +30,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum Source {
     Tensor(String),
     /// Matrices stacked along their rows (a gate and an up projection as one `gate_up`); vectors joined end to end (three stored scalars as the one vector
-    /// of a role: ERNIE's `alpha_pre`, `alpha_post`, `alpha_res` as `hc_scale`).
+    /// of a role: ERNIE's `alpha_pre`, `alpha_post`, `alpha_res` as `hc_scale`); stacks of experts' matrices, each [experts, rows, cols] as stored, each
+    /// expert's rows of the first then its rows of the next (Step5's `moe.gate_proj.weight` and `moe.up_proj.weight` as `experts_gate_up`).
     Rows(Vec<String>),
     /// One entry per expert (each its rows stacked), as [experts, rows, cols].
     Experts(Vec<Vec<String>>),
@@ -231,9 +232,15 @@ impl Described {
     /// Whether a block of experts reads its routed experts' matrices as the checkpoint stacks them, one tensor of them all a layer [experts, rows, cols]
     /// as stored (the description's shape of it three-dimensional: Granite Swash's `gate_up_proj` and `down_proj`), not a tensor an expert's. A stack whose
     /// rows are two halves interleaved (`Source::Deinterleaved`, Inkling's) is not this; a stack whose every matrix is stored turned (`Source::Transposed`,
-    /// Ergo's) is.
+    /// Ergo's) is, and so are stacks that are the parts of each expert's matrix in order (`Source::Rows` of stacks, Step5's gate and up).
     pub fn experts_stacked(&self) -> bool {
-        let stack = |s: &Source| matches!(s, Source::Tensor(n) | Source::Transposed(n) if self.shapes.get(n).is_some_and(|x| x.len() == 3));
+        let three = |n: &String| self.shapes.get(n).is_some_and(|x| x.len() == 3);
+        // (one stack of them all, as stored or turned; or a stack a part of an expert's matrix, Step5's gate and up)
+        let stack = |s: &Source| match s {
+            Source::Tensor(n) | Source::Transposed(n) => three(n),
+            Source::Rows(v) => !v.is_empty() && v.iter().all(three),
+            _ => false,
+        };
         self.desc
             .blocks
             .iter()
@@ -340,9 +347,22 @@ impl Described {
 /// Each of `experts` experts' matrix as an item's member names it, where `src` is a stack of them all in one tensor (the tensor's shape by `shape`:
 /// [experts, rows, cols]): expert e's rows of the stack seen as [experts rows, cols] (`weights::rows_member`); of a stack whose every matrix is stored
 /// turned (`Source::Transposed`, Ergo's: [experts, cols, rows]) those rows turned (`weights::turned_member` of them); of a stack whose rows are two halves
-/// interleaved (`Source::Deinterleaved`, Inkling's gate and up) those rows put back (`weights::halves_member` of them). None for any other source (a tensor
-/// an expert, a matrix of no stack); an error where the stack holds another count of experts than the block has.
+/// interleaved (`Source::Deinterleaved`, Inkling's gate and up) those rows put back (`weights::halves_member` of them); of several stacks that are the
+/// parts of each expert's matrix in order (`Source::Rows` of tensors all three-dimensional, of one width: Step5's gate and up), expert e's rows of each,
+/// a member a stack. None for any other source (a tensor an expert, a matrix of no stack); an error where a stack holds another count of experts than
+/// the block has.
 pub fn stack_members(src: &Source, shape: &dyn Fn(&str) -> Option<Vec<usize>>, experts: usize) -> Result<Option<Vec<Vec<String>>>> {
+    if let Source::Rows(v) = src {
+        let shapes: Vec<Vec<usize>> = v.iter().filter_map(|n| shape(n).filter(|s| s.len() == 3)).collect();
+        if v.is_empty() || shapes.len() != v.len() {
+            return Ok(None);
+        }
+        if let Some((n, s)) = v.iter().zip(&shapes).find(|(_, s)| s[0] != experts || s[2] != shapes[0][2]) {
+            return err(format!("{n}: {s:?}, where the matrices of {experts} experts are stacked, {} columns each", shapes[0][2]));
+        }
+        let member = |e: usize| v.iter().zip(&shapes).map(|(n, s)| crate::weights::rows_member(n, e * s[1], (e + 1) * s[1])).collect();
+        return Ok(Some((0..experts).map(member).collect()));
+    }
     let (n, form): (&String, fn(String) -> String) = match src {
         Source::Tensor(n) => (n, |m| m),
         Source::Transposed(n) => (n, |m| crate::weights::turned_member(&m)),
@@ -700,7 +720,8 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 /// whose checkpoint is the release's unified one, North's `cohere_compass`, Apertus 1.5's `apertus1p5`, and Granite Speech's, Granite Docling's and
 /// Granite Vision's, `granite_speech`, `granite_docling` and `granite4_vision`, each text model the dense Granite layout's, and Unlimited OCR's
 /// `unlimited_ocr`). Unlimited OCR's second release's type, `unlimited-ocr`, is in the list for its row's words alone: its description is the whole of
-/// it, and the dense lowering refuses it at every level by the part it does not run, DASH sparse attention (`kinds::Dash::NOT_RUN`).
+/// it, and the dense lowering refuses it at every level by the part it does not run, DASH sparse attention (`kinds::Dash::NOT_RUN`). So are Step5's two
+/// types, `step5_vl` and `step5`: refused at every level by its full layers' indexer over closed regions (`kinds::Indexer::REGIONS_NOT_RUN`).
 pub const LAYERS: &[&str] = &[
     "domynedge",
     "granite",
@@ -731,6 +752,8 @@ pub const LAYERS: &[&str] = &[
     "ergo",
     "unlimited_ocr",
     "unlimited-ocr",
+    "step5_vl",
+    "step5",
 ];
 
 /// The description of the model whose `config.json` is `cfg`.
@@ -847,8 +870,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "unlimited_ocr" => return unlimited_ocr(c),
         // (its second release's type: the same text layers, their attention DASH sparse attention)
         "unlimited-ocr" => return unlimited_ocr(c),
-        // (Step5 by its wrapper's type or its text model's: refused by the part no layer kind holds, its full layers' sparse attention)
-        "step5_vl" | "step5" => return err(format!("{}: {STEP5_NOT_DESCRIBED}", c.model_type)),
+        // (Step5 by its wrapper's type or its text model's alone)
+        "step5_vl" | "step5" => return step5(c),
         _ => {}
     }
     let mt = c.text_type.as_str();
@@ -2014,13 +2037,579 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
     Ok(out)
 }
 
-/// The refusal of Step5 (StepFun's Step-5-Preview: the wrapper `step5_vl` over a `step5` text model, the Step 3.5 line's next release). Its sliding layers
-/// (their own heads, a window, the rotary a layer type's own) and its experts (sigmoid-routed with a choice bias, beside a shared expert, their SwiGLU
-/// limits) are parts the kinds hold; its full layers' sparse attention is not, named here. Its vision encoder and draft layers are left by any description.
-pub const STEP5_NOT_DESCRIBED: &str = "Step5's full layers, whose part no layer kind holds yet: a sparse attention over grouped-query heads \
-     (`sparse_config`): an indexer of `sparse_indexer_num_heads` query heads over `sparse_indexer_num_k_heads` key head of `proxy_dim` values \
-     (`sparse_indexer_rope_dim` of them turned by the rotary, its queries RMS-normed and its keys LayerNormed) scoring the keys compressed a block of \
-     `region_block_size` (`csa_block_compress`), each query attending to its `topk` best";
+/// Step5's sparse indexer (`sparse_config`), as vLLM's reader of the section takes it (its `models/step5/common/config.py`): the indexer of a full
+/// layer, for an attention of `kv` key-value heads under the norm form `qn` at `eps`.
+///  - `enabled` (true where unsaid) must be true; `apply_to_layer_types` ["full_attention"] (the full layers alone);
+///  - what must be so, which the reader holds too: `sparse_indexer_use_rope` true, the queries RMS-normed and the keys LayerNormed
+///    (`sparse_indexer_q_norm_type`, `sparse_indexer_k_norm_type`), no norm of the gate (`sparse_indexer_csa_z_norm_type` "none"),
+///    `compression_method` "csa_block_compress", `attention_impl` "sparse_gqa", one key head (`sparse_indexer_num_k_heads`);
+///  - `sparse_indexer_num_heads` (16) index heads of `proxy_dim` (256), the first `sparse_indexer_rope_dim` (32) channels turned; regions of
+///    `region_block_size` (8) positions, the `topk` (512) best kept; the index heads in `index_tp_size` groups (the checkpoint's name for it,
+///    `num_provider_groups`; 4), which are the attention's key-value heads: a group chooses for one;
+///  - `sparse_indexer_softmax_variant` ("softmax", "standard" or "ssmax") and `sparse_indexer_ssmax_s_granularity` ("q_head") select nothing: the
+///    reader scores by the weighted ReLU whatever they say, and loads the checkpoint's `ssmax_s` to read it nowhere.
+/// The reader also holds the widths its kernels are written for (a proxy of 256, regions of 8, at most 1,024 kept, 2 or 4 index heads a group); the
+/// kind computes any, and they are not held here. A section under another name (`step5_sparse_config`, `step3p5_sparse_config`) and a `softmax_variant`
+/// key are refused, as the reader refuses them.
+fn step5_sparse(o: &Map<String, Value>, mt: &str, kv: usize, qn: Norm, eps: f32) -> Result<Indexer> {
+    let s = Keys::new(o, &format!("{mt}: sparse_config"));
+    if s.raw("softmax_variant").is_some() {
+        return err(format!("{}: softmax_variant is not supported (the family's reader takes sparse_indexer_softmax_variant, and refuses this key)", s.what));
+    }
+    s.expect("enabled", &Value::Bool(true))?;
+    s.expect("apply_to_layer_types", &serde_json::json!(["full_attention"]))?;
+    s.expect("sparse_indexer_use_rope", &Value::Bool(true))?;
+    for (key, want) in [
+        ("sparse_indexer_q_norm_type", "rmsnorm"),
+        ("sparse_indexer_k_norm_type", "layernorm"),
+        ("sparse_indexer_csa_z_norm_type", "none"),
+        ("compression_method", "csa_block_compress"),
+        ("attention_impl", "sparse_gqa"),
+        ("sparse_indexer_ssmax_s_granularity", "q_head"),
+    ] {
+        s.expect(key, &Value::from(want))?;
+    }
+    match s.str("sparse_indexer_softmax_variant")? {
+        None | Some("softmax" | "standard" | "ssmax") => {}
+        Some(v) => return err(format!("{}: sparse_indexer_softmax_variant {v:?} is not supported (softmax, standard or ssmax)", s.what)),
+    }
+    s.expect("sparse_indexer_num_k_heads", &Value::from(1))?;
+    let (dim, rope_dim) = (s.opt_usize("proxy_dim")?.unwrap_or(256), s.opt_usize("sparse_indexer_rope_dim")?.unwrap_or(32));
+    let heads = s.opt_usize("sparse_indexer_num_heads")?.unwrap_or(16);
+    let (topk, block) = (s.opt_usize("topk")?.unwrap_or(512), s.opt_usize("region_block_size")?.unwrap_or(8));
+    // (the reader takes `index_tp_size`, and the checkpoint's name for it where that is unsaid)
+    let groups = match (s.opt_usize("index_tp_size")?, s.opt_usize("num_provider_groups")?) {
+        (Some(g), _) | (None, Some(g)) => g,
+        (None, None) => 4,
+    };
+    s.finish()?;
+    if dim == 0 || rope_dim == 0 || rope_dim % 2 != 0 || rope_dim > dim || topk == 0 || block == 0 || heads == 0 {
+        return err(format!(
+            "{}: {heads} index heads of {dim} with {rope_dim} channels turned, the {topk} best regions of {block} positions kept: each at least 1, and \
+             pairs of channels within a head turned",
+            s.what
+        ));
+    }
+    if groups != kv || heads % groups != 0 {
+        return err(format!(
+            "{}: {heads} index heads in {groups} groups beside {kv} key-value heads: a group of index heads chooses for one key-value head, whole groups",
+            s.what
+        ));
+    }
+    Ok(Indexer {
+        heads,
+        head_dim: dim,
+        top_k: topk * block,
+        block,
+        shared: false,
+        form: IndexForm::Regions { query: qn, key: Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps, rounding: Rounding::F32 } },
+        rope: rope_dim,
+        rope_style: None,
+        q_in: None,
+        pos_scale: false,
+    })
+}
+
+/// Step5 (`step5`, Step5ForCausalLM: the text model of Step5ForConditionalGeneration, `step5_vl`; stepfun-ai/Step-5-Preview), as vLLM's two readers of
+/// the family compute it (its `models/step5`: one written for NVIDIA's GPUs and one for AMD's, the same arithmetic) with the defaults of vLLM's
+/// configuration class for it. A pre-norm decoder on a plain residual, in f32 here; every norm an RMS norm times one plus its weight
+/// (`zero_centered`, which must be true: one reader refuses another and the other norms its layers so whatever the key says) at `rms_norm_eps` (1e-5).
+///  - `layer_types` says a layer "sliding_attention" or "full_attention" (required: where it is unsaid one reader alternates the two and the other
+///    reads none). The list runs on over the draft layers, and so do the other lists a layer; `layer_types_with_mtp`, the name vLLM saves the whole
+///    list under, must say the same where both are there.
+///  - the attention: grouped-query, `num_attention_heads` query heads over `num_attention_groups` key-value heads of `head_dim` (hidden_size / heads
+///    where unsaid), no biases; the queries and the keys normed a head with a weight, then turned; the scores times 1 / sqrt(head_dim). A sliding
+///    layer's query sees `sliding_window` positions, its own among them (required where a layer is sliding), and has the heads the config gives the
+///    sliding layers: `num_sliding_attention_heads`, `swa_num_attention_heads` or `attention_other_setting` (its `attention_type`
+///    "sliding_attention"); each reader takes some of the three, so they must agree where more than one is said, and the setting's groups and head
+///    width must be the model's. `head_dim_full_attention`, `head_dim_sliding_attention`, `num_attention_groups_full_attention` and
+///    `num_attention_groups_sliding_attention`, which the release writes and neither reader takes, are held to the model's too.
+///  - the rotary a layer: `rope_theta` (a number, or one a layer) over the first `partial_rotary_factors`[l] of the head (1 where unsaid; a whole
+///    even number of channels), in pairs (i, i + half); with the config's scaling (`rope_parameters`, or the older `rope_scaling`) on the layer
+///    types `yarn_only_types` names (on every layer where it names none). A llama3 scaling of factor 1, the release's, moves no frequency and is
+///    described as none. `use_rope_layers` false: a layer with no positions. A scaling the list keeps from the full layers is refused beside their
+///    indexer, which one reader turns by it all the same.
+///  - `use_head_wise_attn_gate`: each head's output times the sigmoid of its one value of a product of the layer's normed input (`GateFrom::Head`,
+///    `g_proj`), before the output product.
+///  - the full layers' sparse attention (`sparse_config`, `step5_sparse`): an indexer over closed regions of positions (`IndexForm::Regions`), its
+///    rotary of the layer's theta and scaling over its own channels. With no `sparse_config` the full layers attend to every key (one reader
+///    refuses such a config; the other runs it so).
+///  - the feed-forward: the gated SiLU MLP of `intermediate_size`, or on the layers `moe_layers_enum` names (a list in a string; every layer but
+///    the first where unsaid; `moe_layer_list`, which one reader takes too, must name the same) `moe_num_experts` experts of
+///    `moe_intermediate_size`: the sigmoid of the router's logits (`moe_router_activation`), the `moe_top_k` best of the scores plus the choice
+///    bias (`use_moe_router_bias`, which must be true, as `need_fp32_gate`), their own scores divided by their sum (`norm_expert_weight`) and times
+///    `moe_router_scaling_factor`; beside one shared expert of `share_expert_dim` (moe_intermediate_size x moe_top_k where unsaid), added in full.
+///    `use_moe` is read by neither reader.
+///  - `swiglu_limits` and `swiglu_limits_shared`, a limit a layer (0 or null: none) on the ACTIVATED gate, min(silu(gate), l) clamp(up, -l, l)
+///    (`Clamp::Activated`): the first the routed experts', the second the shared expert's and the dense MLP's. A list that is said covers every
+///    layer.
+///  - the head is a matrix of its own (`tie_word_embeddings` false); the embedding as it is.
+/// Stored formats: each layer's routed experts are three stacks, [experts, rows, cols] (`names::part::STEP5_MOE`). `quantization_config` (fp8, e4m3,
+/// blocks of `weight_block_size`): a layer's stacks are FP8 with an fp32 scale a block of each expert's matrix (`weight_scale_inv`), but the layers
+/// whose stacks `modules_to_not_convert` names, by vLLM's names of them (`moe.experts.w13_weight` the gate and the up, `moe.experts.w2_weight`
+/// the down); every other product is bf16 as released, whatever the list leaves unsaid.
+/// Left unread, by name: the vision encoder and its projector (`vision_config` and the wrapper's keys: it reads no images), the vector
+/// `self_attn.ssmax_s` of a full layer, and the `num_nextn_predict_layers` draft layers after the model's (`model.layers.{layers + j}.`).
+fn step5(c: &ModelConfig) -> Result<Described> {
+    let (mt, tc, prefix) = ("step5", &c.text, "model.");
+    if c.nested {
+        top_keys(
+            &c.top,
+            &c.model_type,
+            &[
+                "text_config",
+                "vision_config",
+                "quantization_config",
+                "im_end_token",
+                "im_patch_token",
+                "im_start_token",
+                "image_token_len",
+                "patch_token_len",
+                "understand_projector_stride",
+                "use_im_start_end",
+                "vision_select_layer",
+                "projector_bias",
+            ],
+        )?;
+    }
+    let k = Keys::new(tc, mt);
+    for section in ["step5_sparse_config", "step3p5_sparse_config"] {
+        if k.raw(section).is_some() {
+            return err(format!("{mt}: {section} is not supported: the family's reader takes the sparse layout from sparse_config, and refuses this section"));
+        }
+    }
+    // (the residual's and the norms' storage, and a key neither reader takes)
+    for key in ["norm_dtype", "fp32_residual_connection", "use_moe"] {
+        k.raw(key);
+    }
+    k.expect("att_impl_type", &Value::from("GQA"))?;
+    k.expect("zero_centered", &Value::Bool(true))?;
+    k.expect("tie_word_embeddings", &Value::Bool(false))?;
+    k.expect("attention_bias", &Value::Bool(false))?;
+    let d = k.opt_usize("hidden_size")?.unwrap_or(5120);
+    let layers = k.opt_usize("num_hidden_layers")?.unwrap_or(48);
+    let vocab = k.opt_usize("vocab_size")?.unwrap_or(65_536);
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-5) as f32;
+    let mtp_layers = k.opt_usize("num_nextn_predict_layers")?.unwrap_or(0);
+    // (vLLM's class: the positions are `max_position_embeddings`, else `max_seq_len`)
+    let max_pos = Some(match (k.opt_usize("max_position_embeddings")?, k.opt_usize("max_seq_len")?) {
+        (Some(p), _) => p,
+        (None, s) => s.unwrap_or(4096),
+    });
+    // (a list a layer: the model's layers', the draft layers' after them; none where unsaid or empty)
+    let list = |key: &str| -> Result<Option<&Vec<Value>>> {
+        match k.raw(key) {
+            None => Ok(None),
+            Some(Value::Array(a)) if a.is_empty() => Ok(None),
+            Some(Value::Array(a)) if a.len() >= layers => Ok(Some(a)),
+            Some(Value::Array(a)) => err(format!("{mt}: {key} has {} entries for {layers} layers", a.len())),
+            Some(v) => err(format!("{mt}: {key} = {v} is not a list a layer")),
+        }
+    };
+    // the two sorts of layer
+    let types = match (list("layer_types")?, list("layer_types_with_mtp")?) {
+        (Some(a), Some(b)) if a[..layers] != b[..layers] => {
+            return err(format!("{mt}: layer_types and layer_types_with_mtp name the model's {layers} layers differently"))
+        }
+        (Some(a), _) | (None, Some(a)) => a,
+        (None, None) => {
+            return err(format!(
+                "{mt}: no layer_types: one of the family's readers alternates sliding and full layers where it is unsaid, and the other reads none"
+            ))
+        }
+    };
+    let sliding: Vec<bool> = types[..layers]
+        .iter()
+        .enumerate()
+        .map(|(l, t)| match t.as_str() {
+            Some("sliding_attention") => Ok(true),
+            Some("full_attention") => Ok(false),
+            _ => err(format!("{mt}: layer_types[{l}] = {t} is not supported (sliding_attention or full_attention)")),
+        })
+        .collect::<Result<_>>()?;
+    let window = k.opt_usize("sliding_window")?;
+    if sliding.iter().any(|&s| s) && window.is_none_or(|w| w == 0) {
+        return err(format!("{mt}: sliding_window = {window:?}, where layer_types names sliding layers: a count of positions, at least 1"));
+    }
+    // the heads
+    let heads = k.opt_usize("num_attention_heads")?.unwrap_or(40);
+    let kv = k.opt_usize("num_attention_groups")?.unwrap_or(8);
+    let head_dim = k.opt_usize("head_dim")?;
+    // (the sliding layers' heads: every key that says them, the same; the setting's groups and width the model's)
+    let mut swa: Vec<(&str, usize)> = Vec::new();
+    for key in ["num_sliding_attention_heads", "swa_num_attention_heads"] {
+        swa.extend(k.opt_usize(key)?.map(|h| (key, h)));
+    }
+    match k.raw("attention_other_setting") {
+        None => {}
+        Some(Value::Object(o)) => {
+            let s = Keys::new(o, &format!("{mt}: attention_other_setting"));
+            s.expect("attention_type", &Value::from("sliding_attention"))?;
+            if s.raw("attention_type").is_none() {
+                return err(format!("{}: no attention_type (the layers the setting is of)", s.what));
+            }
+            swa.extend(s.opt_usize("num_attention_heads")?.map(|h| ("attention_other_setting.num_attention_heads", h)));
+            s.expect("num_attention_groups", &Value::from(kv))?;
+            for key in ["head_dim", "true_head_dim"] {
+                match (s.opt_usize(key)?, head_dim) {
+                    (None, _) => {}
+                    (Some(a), Some(b)) if a == b => {}
+                    (Some(a), b) => {
+                        return err(format!(
+                            "{}: {key} = {a} beside the model's head_dim of {b:?} is not supported: one reader takes the setting's and the other the model's",
+                            s.what
+                        ))
+                    }
+                }
+            }
+            s.finish()?;
+        }
+        Some(v) => return err(format!("{mt}: attention_other_setting = {v} is not a setting")),
+    }
+    if let Some(&(key, h)) = swa.iter().find(|x| x.1 != swa[0].1) {
+        return err(format!(
+            "{mt}: {key} = {h} beside {} = {}: the sliding layers' heads, which the family's readers take from different keys",
+            swa[0].0, swa[0].1
+        ));
+    }
+    let swa_heads = swa.first().map_or(heads, |x| x.1);
+    let hd = |h: usize| head_dim.unwrap_or(d / h.max(1));
+    for (key, want) in [
+        ("head_dim_full_attention", hd(heads)),
+        ("head_dim_sliding_attention", hd(swa_heads)),
+        ("num_attention_groups_full_attention", kv),
+        ("num_attention_groups_sliding_attention", kv),
+    ] {
+        k.expect(key, &Value::from(want))?;
+    }
+    for h in [heads, swa_heads] {
+        if h == 0 || kv == 0 || h % kv != 0 || hd(h) == 0 || (head_dim.is_none() && d % h != 0) {
+            return err(format!("{mt}: {h} heads over {kv} key-value heads of a hidden size of {d} (head_dim {head_dim:?}) are not whole heads"));
+        }
+    }
+    // the rotary
+    let thetas: Vec<f64> = match k.raw("rope_theta") {
+        None => vec![500_000.0; layers],
+        Some(Value::Array(_)) => list("rope_theta")?
+            .ok_or_else(|| Error(format!("{mt}: rope_theta is an empty list")))?
+            .iter()
+            .take(layers)
+            .enumerate()
+            .map(|(l, v)| v.as_f64().ok_or_else(|| Error(format!("{mt}: rope_theta[{l}] = {v} is not a number"))))
+            .collect::<Result<_>>()?,
+        Some(_) => vec![k.f64("rope_theta")?; layers],
+    };
+    let partials: Vec<f64> = match list("partial_rotary_factors")? {
+        None => vec![1.0; layers],
+        Some(a) => a[..layers]
+            .iter()
+            .enumerate()
+            .map(|(l, v)| v.as_f64().ok_or_else(|| Error(format!("{mt}: partial_rotary_factors[{l}] = {v} is not a number"))))
+            .collect::<Result<_>>()?,
+    };
+    let turns: Vec<bool> = match list("use_rope_layers")? {
+        None => vec![true; layers],
+        Some(a) => a[..layers]
+            .iter()
+            .enumerate()
+            .map(|(l, v)| v.as_bool().ok_or_else(|| Error(format!("{mt}: use_rope_layers[{l}] = {v} is not true or false"))))
+            .collect::<Result<_>>()?,
+    };
+    let scaling = match (k.raw("rope_parameters"), k.raw("rope_scaling")) {
+        (Some(Value::Object(o)), _) | (None, Some(Value::Object(o))) => o.clone(),
+        (None, None) => Map::new(),
+        (Some(v), _) | (None, Some(v)) => return err(format!("{mt}: rope parameters of {v} are not a rotary's")),
+    };
+    let scaled_types: Vec<&str> = match k.raw("yarn_only_types") {
+        None => Vec::new(),
+        Some(Value::Array(a)) => {
+            a.iter().map(|v| v.as_str().ok_or_else(|| Error(format!("{mt}: yarn_only_types names {v}, not a layer type")))).collect::<Result<_>>()?
+        }
+        Some(v) => return err(format!("{mt}: yarn_only_types = {v} is not a list of layer types")),
+    };
+    // (layer l's rotary over the first `partial` of heads of `width`: the config's scaling on the layer types it is for (`whatever`: on any), the
+    // layer's theta)
+    let rope_for = |l: usize, width: usize, partial: f64, whatever: bool| -> Result<Rope> {
+        let ty = if sliding[l] { "sliding_attention" } else { "full_attention" };
+        let mut m = if whatever || scaled_types.is_empty() || scaled_types.contains(&ty) { scaling.clone() } else { Map::new() };
+        m.insert("rope_theta".into(), Value::from(thetas[l]));
+        m.insert("partial_rotary_factor".into(), Value::from(partial));
+        let mut r = rope(&m, width, max_pos, &format!("{mt} layer {l}'s rotary"))?;
+        if r.dim == 0 || r.dim % 2 != 0 || r.dim > width || r.freq_dim != r.dim {
+            return err(format!(
+                "{mt}: layer {l}'s rotary over {partial} of a head of {width} ({} channels, exponents over {}): a whole even number of the head's channels, \
+                 the exponents over them",
+                r.dim, r.freq_dim
+            ));
+        }
+        // (a llama3 scaling of factor 1 moves no frequency)
+        if matches!(r.scaling, RopeScaling::Llama3 { factor, .. } if factor == 1.0) {
+            r.scaling = RopeScaling::None;
+        }
+        Ok(r)
+    };
+    let rope_of = |l: usize, width: usize, partial: f64| rope_for(l, width, partial, false);
+    let gate = k.bool("use_head_wise_attn_gate", false)?.then_some(OutGate { act: Act::Sigmoid, from: GateFrom::Head, norm: None });
+    let n = Norm::rms_plus_one(eps);
+    // the full layers' sparse attention
+    let indexer = match k.raw("sparse_config") {
+        None => None,
+        Some(Value::Object(o)) => Some(step5_sparse(o, mt, kv, n, eps)?),
+        Some(v) => return err(format!("{mt}: sparse_config = {v} is not a section")),
+    };
+    // the feed-forward
+    let inter = k.opt_usize("intermediate_size")?.unwrap_or(13_312);
+    let (ne, top_k, moe_inter) =
+        (k.opt_usize("moe_num_experts")?.unwrap_or(16), k.opt_usize("moe_top_k")?.unwrap_or(4), k.opt_usize("moe_intermediate_size")?.unwrap_or(10_240));
+    // (vLLM's class sets the one from the other)
+    k.expect("num_experts_per_tok", &Value::from(top_k))?;
+    let share = k.opt_usize("share_expert_dim")?.unwrap_or(moe_inter * top_k);
+    let indices = |key: &str| -> Result<Option<BTreeSet<usize>>> {
+        let bad = |v: &dyn std::fmt::Display| Error(format!("{mt}: {key} names {v}, not a layer"));
+        let set: Vec<usize> = match k.raw(key) {
+            None => return Ok(None),
+            Some(Value::String(s)) => s.split(',').filter(|x| !x.trim().is_empty()).map(|x| x.trim().parse().map_err(|_| bad(&x))).collect::<Result<_>>()?,
+            Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().map(|x| x as usize).ok_or_else(|| bad(v))).collect::<Result<_>>()?,
+            Some(v) => return err(format!("{mt}: {key} = {v} is not a list of layers")),
+        };
+        if let Some(l) = set.iter().find(|&&l| l >= layers + mtp_layers) {
+            return err(format!("{mt}: {key} names layer {l} of {}", layers + mtp_layers));
+        }
+        Ok(Some(set.into_iter().collect()))
+    };
+    let moe_layers = match (indices("moe_layers_enum")?, indices("moe_layer_list")?) {
+        (Some(a), Some(b)) if a != b => return err(format!("{mt}: moe_layers_enum and moe_layer_list name different layers")),
+        (Some(a), _) => a,
+        (None, Some(_)) => {
+            return err(format!("{mt}: moe_layer_list with no moe_layers_enum: one of the family's readers takes the list and the other the default layers"))
+        }
+        (None, None) => (1..layers).collect(),
+    };
+    let any_moe = moe_layers.iter().any(|&l| l < layers);
+    k.expect("moe_router_activation", &Value::from("sigmoid"))?;
+    let renorm = k.bool("norm_expert_weight", true)?;
+    let scale = k.opt_f64("moe_router_scaling_factor")?.unwrap_or(1.0);
+    for key in ["use_moe_router_bias", "need_fp32_gate"] {
+        if any_moe && !k.bool(key, false)? {
+            return err(format!("{mt}: {key} is not true (false where unsaid), which the family's readers require of a model with experts"));
+        }
+        k.raw(key);
+    }
+    if any_moe && (ne == 0 || top_k == 0 || top_k > ne || moe_inter == 0 || share == 0) {
+        return err(format!("{mt}: moe_top_k = {top_k} of {ne} experts of {moe_inter}, a shared expert of {share}"));
+    }
+    let router = Router {
+        score: RouterScore::Sigmoid,
+        logit_scale: 1.0,
+        bias: true,
+        groups: None,
+        top_k,
+        renorm,
+        scale: scale as f32,
+        hash: false,
+        routers: 1,
+        expert_scale: false,
+        bias_on_logits: false,
+        groups_zero: false,
+        learned_scale: false,
+    };
+    // (a limit a layer: 0 and null are none)
+    let limits = |key: &str| -> Result<Vec<Option<Clamp>>> {
+        let Some(a) = list(key)? else { return Ok(vec![None; layers]) };
+        a[..layers]
+            .iter()
+            .enumerate()
+            .map(|(l, v)| match (v, v.as_f64()) {
+                (Value::Null, _) => Ok(None),
+                (_, Some(x)) if x > 0.0 && x.is_finite() => Ok(Some(Clamp::Activated(x as f32))),
+                (_, Some(x)) if x.abs() < f64::MIN_POSITIVE => Ok(None),
+                _ => err(format!("{mt}: {key}[{l}] = {v} is not a limit")),
+            })
+            .collect()
+    };
+    let (expert_limits, shared_limits) = (limits("swiglu_limits")?, limits("swiglu_limits_shared")?);
+    let silu = |clamp: Option<Clamp>| Mlp { clamp, ..Mlp::gated(Act::Silu) };
+    k.raw("quantization_config");
+    let fp8 = Fp8::parse(c.top.get("quantization_config").or(tc.get("quantization_config")), mt)?;
+    let cv = &names::STEP5;
+    let (mut blocks, mut roles, mut shapes, mut scales) = (Vec::new(), Vec::new(), BTreeMap::new(), BTreeMap::new());
+    let mut first_rope = None;
+    for l in 0..layers {
+        let h = if sliding[l] { swa_heads } else { heads };
+        let w = hd(h);
+        let rp = if turns[l] { Some(rope_of(l, w, partials[l])?) } else { None };
+        let ix = indexer.clone().filter(|_| !sliding[l]);
+        if let Some(ix) = &ix {
+            if rp.is_none() {
+                return err(format!(
+                    "{mt}: layer {l} is a full layer with the sparse indexer and no rotary (use_rope_layers), which the family's reader refuses"
+                ));
+            }
+            // (the indexer's own rotary: its channels of its heads, by the layer's theta and scaling, the span the reader's arithmetic gives it)
+            let part = ix.rope as f64 / ix.head_dim as f64;
+            let turned = rope_of(l, ix.head_dim, part)?;
+            if turned.dim != ix.rope {
+                return err(format!(
+                    "{mt}: layer {l}'s indexer turns {} of its heads' {} channels, which the reader's arithmetic makes {}: not supported",
+                    ix.rope, ix.head_dim, turned.dim
+                ));
+            }
+            // (one reader gives the indexer's rotary the config's scaling whatever layer types it is for, the other on those types alone)
+            if rope_for(l, ix.head_dim, part, true)?.scaling != turned.scaling {
+                return err(format!(
+                    "{mt}: a rotary scaling that yarn_only_types keeps from the full layers is not supported beside their sparse indexer: one of the \
+                     family's readers turns the indexer by it all the same, and the other does not"
+                ));
+            }
+        }
+        first_rope = first_rope.or(rp.clone());
+        let a = Attn {
+            heads: h,
+            kv_heads: kv,
+            head_dim: w,
+            v_head_dim: w,
+            window: if sliding[l] { window } else { None },
+            sinks: false,
+            rope: rp,
+            q_norm: Some(n),
+            k_norm: Some(n),
+            v_norm: None,
+            gate,
+            softcap: None,
+            bias: false,
+            scale: (w as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: ix.clone(),
+            rounding: AttnRounding::F32,
+            kv_from: None,
+            v_scale: 1.0,
+            q_pos_scale: None,
+            v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
+            prompt_kept: false,
+        };
+        let p = cv.layer(prefix, l);
+        let mut ar = names::roles(part::STEP5_ATTN, &p, 0, |r| r != "g" || gate.is_some());
+        let (q, kvw) = (h * w, kv * w);
+        shape_roles(
+            &mut shapes,
+            &ar,
+            &[
+                ("norm_in", vec![d]),
+                ("q", vec![q, d]),
+                ("k", vec![kvw, d]),
+                ("v", vec![kvw, d]),
+                ("o", vec![d, q]),
+                ("q_norm", vec![w]),
+                ("k_norm", vec![w]),
+                ("g", vec![h, d]),
+            ],
+        );
+        if let Some(ix) = &ix {
+            let ir = names::roles(part::STEP5_INDEXER, &p, 0, all);
+            let id = ix.head_dim;
+            shape_roles(
+                &mut shapes,
+                &ir,
+                &[
+                    ("index_q", vec![ix.heads * id, d]),
+                    ("index_k", vec![id, d]),
+                    ("index_z", vec![id, d]),
+                    ("index_w", vec![ix.heads, d]),
+                    ("index_q_norm", vec![id]),
+                    ("index_k_norm", vec![id]),
+                    ("index_k_norm_bias", vec![id]),
+                ],
+            );
+            ar.extend(ir);
+        }
+        blocks.push(Block { norm_in: n, body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: Residual::Add });
+        roles.push(ar);
+        let (fr, body) = if moe_layers.contains(&l) {
+            let fr = names::roles(part::STEP5_MOE, &p, 0, all);
+            shape_roles(
+                &mut shapes,
+                &fr,
+                &[
+                    ("norm_in", vec![d]),
+                    ("router", vec![ne, d]),
+                    ("choice_bias", vec![ne]),
+                    ("shared_gate", vec![share, d]),
+                    ("shared_up", vec![share, d]),
+                    ("shared_down", vec![d, share]),
+                ],
+            );
+            // (the routed experts' three stacks as stored, and where the config says they are FP8 each one's scales, a block of each expert's matrix;
+            // the list of what is not FP8 names a layer's gate and up together and its down, by vLLM's names of them)
+            for (role, shape, module) in [("experts_gate_up", [ne, moe_inter, d], "w13_weight"), ("experts_down", [ne, d, moe_inter], "w2_weight")] {
+                let held = fp8.as_ref().filter(|f| f.holds(&format!("{p}.moe.experts.{module}")));
+                for w in fr.iter().filter(|(r, _)| r == role).flat_map(|(_, s)| s.names()) {
+                    if let Some(f) = held {
+                        if f.block == 0 || shape[1] % f.block != 0 || shape[2] % f.block != 0 {
+                            return err(format!("{mt}: {w} of {shape:?} in FP8 blocks of {}: whole blocks of each expert's matrix", f.block));
+                        }
+                        let s = format!("{w}_scale_inv");
+                        shapes.insert(s.clone(), vec![ne, shape[1] / f.block, shape[2] / f.block]);
+                        scales.insert(w.clone(), s);
+                    }
+                    shapes.insert(w, shape.to_vec());
+                }
+            }
+            let m = Moe {
+                router: router.clone(),
+                experts: ne,
+                expert: silu(expert_limits[l]),
+                shared: Some(silu(shared_limits[l])),
+                shared_gate: false,
+                shared_average: false,
+                experts_from: None,
+                latent: None,
+                zero_experts: 0,
+                input_of: None,
+                sink: 0,
+                out_norm: None,
+                conv: None,
+            };
+            (fr, Ffn::Moe(m))
+        } else {
+            let fr = names::roles(part::MLP, &p, 0, all);
+            shape_roles(&mut shapes, &fr, &[("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])]);
+            (fr, Ffn::Mlp(silu(shared_limits[l])))
+        };
+        blocks.push(Block { norm_in: n, body: Body::Ffn(body), norm_out: None, residual: Residual::Add });
+        roles.push(fr);
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        blocks,
+        final_norm: n,
+        head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
+        mtp: Vec::new(),
+        vision: None,
+        rope: first_rope,
+    };
+    let mut out = finish(&k, desc, cv, prefix, roles, mtp_layers)?;
+    for name in [Some(&out.embed), out.head.as_ref()].into_iter().flatten() {
+        shapes.insert(name.clone(), vec![vocab, d]);
+    }
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    // (the draft layers after the model's, by their numbers)
+    out.unread.extend((0..mtp_layers).map(|j| format!("{}.", cv.layer(prefix, layers + j))));
+    (out.shapes, out.scales) = (shapes, scales);
+    out.fp8_block = fp8.map(|f| f.block);
+    Ok(out)
+}
 
 /// Inkling 2's model types (Inkling-2-Small: `inkling2`; Inkling-2-Mini, its looped layers: `inkling2_loop`), and their text models' types.
 pub const INKLING2: &[&str] = &["inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text"];

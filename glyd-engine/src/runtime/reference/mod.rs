@@ -970,7 +970,7 @@ impl RefLayer {
         match self.seqs.get_mut(&seq) {
             Some(SeqState::Attention(c)) => {
                 let keep = c.pos.iter().take_while(|&&q| q < pos).count();
-                (c.pos.truncate(keep), c.k.truncate(keep), c.v.truncate(keep), c.ikey.truncate(keep));
+                (c.pos.truncate(keep), c.k.truncate(keep), c.v.truncate(keep), c.ikey.truncate(keep), c.igate.truncate(keep));
             }
             Some(SeqState::Mla(c)) => {
                 let keep = c.pos.iter().take_while(|&&q| q < pos).count();

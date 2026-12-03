@@ -577,6 +577,9 @@ pub fn picks_apart(picked: &[Vec<crate::runtime::reference::mla::Picked>], picks
                         max_choices(&one, local, &c, &(0..=e.pos).collect::<Vec<usize>>(), &e.q, e.pos as u32).ok().and_then(|mut v| v.pop())
                     })
                     .flatten(),
+                // (the indexer over closed regions scores a region's summary, which a trace of each token's key does not hold: judged by the
+                // reference's own scores of the regions)
+                crate::runtime::kinds::IndexForm::Regions { .. } => None,
                 _ => Some(pick_on(ix, e, &e.w)),
             };
             let pools = |a: &[usize], z: &[usize]| {
@@ -1085,9 +1088,11 @@ fn ref_indexed_blocks(m: &crate::runtime::reference::model::RefModel) -> Vec<(us
             Body::Mixer(Mixer::Compressed(c)) if c.ratio > 0 && c.share.is_none_or(|s| s.picks.is_none()) => {
                 c.indexer.clone().map(|ix| (b, Indexer { block: 1, ..ix })).into_iter().collect()
             }
-            // (an attention whose indexer picks a list a key-value head, the block-max one: an entry a head, the block's heads in order)
+            // (an attention whose indexer picks a list a key-value head, the block-max one: an entry a head, the block's heads in order; the one over
+            // closed regions, Step5's, whose groups of index heads each pick for a key-value head: an entry a key-value head)
             Body::Mixer(Mixer::Attention(a)) => match &a.indexer {
                 Some(ix @ Indexer { form: IndexForm::Max { .. }, .. }) => vec![(b, ix.clone()); ix.heads],
+                Some(ix @ Indexer { form: IndexForm::Regions { .. }, .. }) => vec![(b, ix.clone()); a.kv_heads],
                 _ => Vec::new(),
             },
             _ => Vec::new(),
@@ -2522,6 +2527,21 @@ pub fn unlimited_ocr_2_random(out: &Path) -> Result<()> {
 /// The seed of `unlimited_ocr_2_random`'s draw.
 pub const UNLIMITED_OCR_2_SEED: u64 = 0x2026_1202_0000_0002;
 
+/// Step5's small text model (four layers 512 wide, a vocabulary of 4096, a head of its own drawn at half a head's width, under the release's wrapper's
+/// keys; layers sliding, full, sliding, full: a sliding layer 4 heads of 64 over 4 key-value heads, a window of 8 positions, the rotary over the whole
+/// head at theta 10,000; a full layer 8 heads of 64 over the 4, the rotary over half the head at 10,000,000 under the release's llama3 scaling of
+/// factor 1, and the sparse indexer: 8 index heads of 64 in 4 groups, 16 channels turned, regions of 4 positions, the 2 best kept beside the query's
+/// own; every attention's queries and keys normed a head and its output gated a head; the first and the last layers' feed-forward the gated MLP of
+/// 1024, the two between 16 experts of 128, 4 a token by sigmoid scores and a choice bias, divided by their sum and times 3, beside a shared expert of
+/// 128, their matrices three stacks a layer as the release holds them; every SwiGLU held to 7): the family's case, no release's. On the fixed tokens a
+/// full layer's query leaves closed regions out from its thirteenth token on. Its seed is `STEP5_SEED`.
+pub fn step5_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/step5_tiny_manifest.json"), out, STEP5_SEED, false, "Step5 text model")
+}
+
+/// The seed of `step5_random`'s draw.
+pub const STEP5_SEED: u64 = 0x2026_1202_0000_0003;
+
 /// Kolibri-1's small model (four layers 512 wide, a vocabulary of 4096, a head of its own; 4 query and 2 key-value heads of 128, the queries and keys normed
 /// with a weight, each part between two norms: the first and third layers windowed to 8 positions with the plain rotary, the second and fourth over the
 /// whole context with no positions; every layer's feed-forward 8 experts of 128 chosen by the router's logits plus a choice bias, the best 2 weighed by
@@ -3465,6 +3485,10 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         let vals: Vec<f32> = if name.contains(".dash_router.") && name.ends_with("_norm.weight") {
             // (DASH's router's norms are times one plus their weight, trained about 0: a tenth either way)
             (0..n).map(|_| ((u01() - 0.5) * 0.2) as f32).collect()
+        } else if name.ends_with(".sparse_indexer_k_norm.weight") {
+            // (Step5's indexer's key's LayerNorm: its weight the scale itself, about 1, where the class begins it; the other norms of the family are times
+            // one plus theirs)
+            (0..n).map(|_| (u01() + 0.5) as f32).collect()
         } else if name.ends_with(".dash_router.head_cls") {
             // (and the vector that weighs a block's keys: about 1 a channel, so that a key's logit, its normed values' sum over the width's root, is about 1
             // and a block's summary is no mean)
@@ -3536,7 +3560,7 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             // (a choice bias beside the softmax of a router's logits, LongCat-Flash's: a tenth of the scores' size, about 1 / the experts scored, so that
             // the scores still choose and the bias changes some choices)
             (0..n).map(|_| (gauss(&mut u01) * 0.01) as f32).collect()
-        } else if name.ends_with(".expert_bias") || name.ends_with("e_score_correction_bias") {
+        } else if name.ends_with(".expert_bias") || name.ends_with("e_score_correction_bias") || name.ends_with(".moe.router_bias") {
             // (a router's choice bias an expert: beside sigmoid scores, a tenth of their range: small enough that the scores still choose and large enough
             // to change some choices)
             (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()
@@ -3604,6 +3628,9 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             // (an embedding that is the head too, as Qwen3.5's tied one is, is as wide as a head's rows: else its logits are tens apart and the softmax a point)
             let std = if tied && name.contains("embed_tokens") { head / (cols as f64).sqrt() } else { 1.0 };
             (0..n).map(|_| (gauss(&mut u01) * std) as f32).collect()
+        } else if shape.len() == 3 && name.contains(".moe.") && name.ends_with("_proj.weight") {
+            // (Step5's routed experts, three stacks a layer [experts, rows, cols]: each expert's matrix as a matrix of its own is drawn)
+            (0..n).map(|_| (gauss(&mut u01) / (cols as f64).sqrt()) as f32).collect()
         } else if shape.len() == 2 || name.contains("experts.") {
             let s = if is_head(&name) || name == "output.weight" { head } else { 1.0 } / (cols as f64).sqrt();
             (0..n).map(|_| (gauss(&mut u01) * s) as f32).collect()
@@ -3871,6 +3898,17 @@ fn dash_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
     }
 }
 
+/// The engine of a model whose full layers' indexer is over closed regions (Step5's): none yet. The dense lowering refuses the model by the part's name
+/// (`kinds::Indexer::REGIONS_NOT_RUN`), and logitscheck then skips the case's levels (`NOT_ON_EXECUTOR`); any other refusal, and a model the lowering
+/// takes, is an error here, as `dash_engine`'s is.
+fn regions_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
+    match crate::dynamic::dense::lowered(dir) {
+        Err(e) if e.msg.contains(crate::runtime::kinds::Indexer::REGIONS_NOT_RUN) => err(format!("{NOT_ON_EXECUTOR}: {}", e.msg)),
+        Err(e) => Err(e),
+        Ok(_) => err("the indexer over closed regions lowers now: give the case the dense loader's engine (`dense_engine`)"),
+    }
+}
+
 /// Every case: a model of the family's layout with its layer kinds, at random (a fixed seed) and small: only models released in the last six months are tested, and those that are recent are larger than a 16 GB card holds.
 pub fn cases() -> Vec<Case> {
     vec![
@@ -4038,6 +4076,18 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             // (its routers take 4 experts of 16 by the softmax of their logits, and its attentions' routers their blocks: near ties that a bf16 engine
             // takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "step5",
+            family: "Step5 (sliding layers with their own heads beside full layers whose indexer keeps closed regions of keys by their summaries' scores, a gate a head, sigmoid-routed experts stacked a layer beside a shared one)",
+            weights: Weights::Random(step5_random),
+            engine: regions_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 4 experts of 16 by sigmoid scores and its index heads 2 regions of those closed: near ties that a bf16 engine takes
+            // either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -6436,6 +6486,58 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         println!("rows that leave a block out {left_out:?}, with biases {biased:?}, with a block at the floor {floored:?}");
         assert!(left_out.iter().all(|&n| n >= 16) && biased.iter().all(|&n| n >= 16) && floored.iter().all(|&n| n >= 1), "{left_out:?} {biased:?} {floored:?}");
+    }
+
+    /// Step5's case reads what its full layers' indexer is: on its fixed tokens (a prompt of 24, then 12 steps), in each of its two full layers each
+    /// key-value head's group of index heads keeps the query's own region of 4 positions and, of the regions closed before it, the 2 it scores best:
+    /// every key while 2 at most are closed (the first 12 tokens), and from the thirteenth on a choice that leaves regions out, a whole region at a
+    /// time. The groups of a layer do not all choose alike, and neither do the two layers. The sliding layers have no indexer.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_step5_case_keeps_closed_regions_by_their_scores() {
+        use crate::runtime::kinds::{Body, Mixer};
+        let dir = std::env::temp_dir().join(format!("glyd-step5-case-{}", std::process::id()));
+        step5_random(&dir).unwrap();
+        let mut m = ref_model(&dir).unwrap();
+        let (prompt, decode, _) = standard_tokens(4096);
+        let attns: Vec<usize> = (0..m.layers.len()).filter(|&b| matches!(m.layers[b].block.body, Body::Mixer(Mixer::Attention(_)))).collect();
+        let full: Vec<usize> =
+            attns.iter().copied().filter(|&b| matches!(&m.layers[b].block.body, Body::Mixer(Mixer::Attention(a)) if a.indexer.is_some())).collect();
+        assert_eq!((attns.len(), &full[..]), (4, &[attns[1], attns[3]][..]));
+        for &b in &full {
+            m.layers[b].seqs.insert(
+                0,
+                crate::runtime::reference::SeqState::Attention(crate::runtime::reference::attention::KvCache {
+                    picked: Some(vec![Vec::new(); 4]),
+                    ..Default::default()
+                }),
+            );
+        }
+        let (mut apart, mut regions) = (vec![0; 2], vec![std::collections::BTreeSet::new(), std::collections::BTreeSet::new()]);
+        for (pos, &t) in prompt.iter().chain(&decode).enumerate() {
+            m.forward(&[t], pos as u32).unwrap();
+            let mut rows = Vec::new();
+            for (i, &b) in full.iter().enumerate() {
+                let c = m.layers[b].kv_cache(0).unwrap();
+                let each: Vec<Vec<usize>> = c.picked.as_ref().unwrap().iter().map(|h| h[pos].own.clone()).collect();
+                assert_eq!((c.ikey.len(), c.igate.len(), each.len()), (pos + 1, pos + 1, 4), "layer {i} at {pos}");
+                for (g, own) in each.iter().enumerate() {
+                    // (the query's own region, and 2 closed ones at most, each whole)
+                    let closed: std::collections::BTreeSet<usize> = own.iter().map(|j| j / 4).filter(|&r| r < pos / 4).collect();
+                    let want: Vec<usize> = (0..=pos).filter(|&j| j / 4 == pos / 4 || closed.contains(&(j / 4))).collect();
+                    assert_eq!((own, closed.len()), (&want, (pos / 4).min(2)), "layer {i}, key-value head {g} at {pos}");
+                    regions[i].extend(closed);
+                }
+                apart[i] += usize::from(each.iter().any(|x| *x != each[0]));
+                rows.push(each);
+            }
+            assert_eq!(rows[0].iter().all(|x| x.len() == pos + 1), pos < 12, "at {pos}");
+            apart.push(usize::from(rows[0] != rows[1]));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        let layers_apart: usize = apart.split_off(2).iter().sum();
+        println!("rows whose groups choose apart {apart:?}, rows where the two layers choose apart {layers_apart}, regions kept {regions:?}");
+        assert!(apart.iter().all(|&n| n >= 8) && layers_apart >= 8 && regions.iter().all(|r| r.len() >= 5), "{apart:?} {layers_apart} {regions:?}");
     }
 
     /// Every case a CPU reference holds is well conditioned for its bound: its noise floor (`noise_floor`) is at most a tenth of its reference

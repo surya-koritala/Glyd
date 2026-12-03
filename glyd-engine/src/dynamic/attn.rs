@@ -320,6 +320,10 @@ impl AttnOp {
         if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, kinds::IndexForm::Dash(_))) {
             return err(format!("attention: {}", kinds::Dash::NOT_RUN));
         }
+        // (nor has the indexer over closed regions, Step5's)
+        if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, kinds::IndexForm::Regions { .. })) {
+            return err(format!("attention: {}", kinds::Indexer::REGIONS_NOT_RUN));
+        }
         if a.sinks || a.bias || a.indexer.is_some() {
             return err("attention with sinks, a bias or an indexer: not an operation of this executor (a sparse attention's is `picked` or `kept`)");
         }
