@@ -1648,8 +1648,8 @@ fn nemotron_super_vl_describes_its_text_model_under_the_wrapper() {
 /// Nemotron 3.5 Bolt's released config (tests/fixtures/nemotron_bolt_config.json: the omni wrapper over a puzzle text model) describes with each
 /// mixture-of-experts layer its own: of its 88 layers the 40 of experts hold 240, 304, 368, 432 or 496 of them, 1536 to 2560 wide, 9 a token, as its
 /// `block_configs` say a layer, and the description names exactly the experts each layer has (the counts by width are the release's checkpoint's, as
-/// intake read its headers: 240 of 1536, 3024 of 2048, 5072 of 2304, 5488 of 2560, each an up and a down). It is no family: `fit` and `run` refuse it
-/// by the part the loader of Mamba-2 layers does not run. A layer's dict that is of another type than the pattern's, or sets a key that is not read a
+/// intake read its headers: 240 of 1536, 3024 of 2048, 5072 of 2304, 5488 of 2560, each an up and a down). It is the Nemotron-H family's, and
+/// nothing of it is refused by a part: every level but hummingbird takes each layer by its own numbers. A layer's dict that is of another type than the pattern's, or sets a key that is not read a
 /// layer, is refused by name; a plain `nemotron_h` config does not read `block_configs`.
 #[test]
 fn nemotron_bolt_describes_each_layers_own_experts() {
@@ -1681,19 +1681,15 @@ fn nemotron_bolt_describes_each_layers_own_experts() {
     assert_eq!(by_width.into_iter().collect::<Vec<_>>(), [(1536, 240), (2048, 3024), (2304, 5072), (2560, 5488)]);
     assert_eq!(d.unread.len(), 4);
     assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), d.names(), "a shape for every tensor described");
-    // (no family takes it, and the refusal names the part)
-    assert!(crate::runtime::config::ModelConfig::from_value(&cfg).unwrap().family().is_none());
-    assert_eq!(crate::dynamic::split::not_run(&d), Some(super::kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN));
-    let refusal = crate::support::family(&text, "Bolt").unwrap_err();
-    assert!(format!("{refusal:?}").contains("mixture-of-experts layers that are not all alike"), "{refusal:?}");
+    // (the family's, under the wrapper and alone, and no part of it is refused)
+    assert_eq!(crate::runtime::config::ModelConfig::from_value(&cfg).unwrap().family(), Some(crate::support::Family::NemotronH));
+    assert_eq!(crate::dynamic::split::not_run(&d), None);
+    assert!(crate::support::family(&text, "Bolt").is_ok());
+    assert_eq!(crate::runtime::config::ModelConfig::from_value(&cfg["llm_config"]).unwrap().family(), Some(crate::support::Family::NemotronH));
     // (the text model's config alone, under its own names)
     let mut alone = cfg["llm_config"].clone();
     let a = describe(&alone).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!((format!("{:?}", a.desc) == format!("{:?}", d.desc), a.embed.as_str()), (true, "backbone.embeddings.weight"));
-    // (Nemotron 3.5 Super-VL's layers are all alike: the same rule does not refuse them)
-    let h = fixture("headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json");
-    let alike = describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
-    assert_eq!(crate::dynamic::split::not_run(&alike), None);
     let refused = |edit: &dyn Fn(&mut serde_json::Value)| {
         let mut c = alone.clone();
         edit(&mut c);

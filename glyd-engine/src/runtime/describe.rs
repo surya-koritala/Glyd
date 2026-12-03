@@ -12939,8 +12939,8 @@ const NEMOTRON_OMNI_KEYS: &[&str] = &[
 /// A puzzle config (`mt` `nemotron_h_puzzle`, NemotronHPuzzleForCausalLM: Nemotron 3.5 Bolt's text model) is the same model with layers that differ:
 /// `block_configs` holds a dict a layer, and a mixture-of-experts layer's dict gives its own count of experts, their width inside and how many a token
 /// takes, in the place of the config's keys (SGLang's configs/nemotron_h.py `get_nemotron_h_config_for_layer`; vLLM's nemotron_h.py calls the same
-/// hook a layer). Each such layer is its own `Moe`. The description holds it and the CPU reference computes it; it is no family, and `glyd fit` and
-/// `glyd run` refuse it by the part the family's loader does not run (`kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN`).
+/// hook a layer). Each such layer is its own `Moe`, and every level but hummingbird takes each by its own numbers
+/// (`kinds::Mamba2::MOE_LAYERS_DIFFER_HB_NOT_RUN`).
 fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Described> {
     let k = Keys::new(tc, "nemotron_h");
     let puzzle = mt == "nemotron_h_puzzle";
