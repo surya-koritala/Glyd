@@ -848,7 +848,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "muse_glimmer" => return muse_glimmer(c),
         "deepseek_v4" => return deepseek_v4(tc),
         "deepseek_v41" => return deepseek_v41(c),
-        "nemotron_h" => return nemotron_h(tc, &names::NEMOTRON),
+        "nemotron_h" | "nemotron_h_puzzle" => return nemotron_h(tc, &names::NEMOTRON, &c.model_type),
         // (Nemotron 3.5 Super-VL by its wrapper's type, its text model alone)
         "nemotron_h_omni" => return nemotron_omni(c),
         "ernie5_5_moe" => return ernie5_5(tc),
@@ -12688,17 +12688,17 @@ pub const NEMOTRON_OMNI_AUDIO_NOT_READ: &str = "an audio encoder beside the text
 /// text model has no position embedding for an image to take part in. Left unread, by name: the RADIO vision tower (`vision_model.`, `vision_config`)
 /// the norm of its features (`vision_projector.`) and its projector (`mlp1.`), with the wrapper's keys of an image's, a video's and a sound's path, and the text model's draft head
 /// (`language_model.mtp.`). It reads no image. A release with an audio encoder is refused (`NEMOTRON_OMNI_AUDIO_NOT_READ`), and a text model of another
-/// type is refused by its type.
+/// type is refused by its type. Nemotron 3.5 Bolt's is the wrapper over a puzzle text model (`nemotron_h_puzzle`), described the same way.
 fn nemotron_omni(c: &ModelConfig) -> Result<Described> {
     let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
-    if !c.nested || mt != "nemotron_h" {
-        return err(format!("{top}: a text model of type {mt:?}, where its llm_config (or text_config) is a nemotron_h model"));
+    if !c.nested || !["nemotron_h", "nemotron_h_puzzle"].contains(&mt) {
+        return err(format!("{top}: a text model of type {mt:?}, where its llm_config (or text_config) is a nemotron_h or nemotron_h_puzzle model"));
     }
     if ["sound_config", "audio_config"].iter().any(|key| c.top.get(*key).is_some_and(|v| !v.is_null())) {
         return err(format!("{top}: {NEMOTRON_OMNI_AUDIO_NOT_READ}"));
     }
     top_keys(&c.top, top, NEMOTRON_OMNI_KEYS)?;
-    nemotron_h(&c.text, &names::NEMOTRON_OMNI)
+    nemotron_h(&c.text, &names::NEMOTRON_OMNI, mt)
 }
 
 /// The Nemotron omni wrapper's own keys (`nemotron_omni`), which the text model does not read: the text model's and the towers' configs, under the
@@ -12743,13 +12743,25 @@ const NEMOTRON_OMNI_KEYS: &[&str] = &[
 /// (two projections around them; none where `moe_latent_size` is null) with a shared expert on the full vector. The router is
 /// DeepSeek-V3's: sigmoid scores, a bias for the choice, the chosen scores normed and times `routed_scaling_factor`. The pattern is
 /// `hybrid_override_pattern`, or a list of types (`layers_block_type`). The draft head (`mtp.*`, `mtp_layers_block_type`) is counted and left unread: see below.
-fn nemotron_h(tc: &Map<String, Value>, cv: &Convention) -> Result<Described> {
+///
+/// A puzzle config (`mt` `nemotron_h_puzzle`, NemotronHPuzzleForCausalLM: Nemotron 3.5 Bolt's text model) is the same model with layers that differ:
+/// `block_configs` holds a dict a layer, and a mixture-of-experts layer's dict gives its own count of experts, their width inside and how many a token
+/// takes, in the place of the config's keys (SGLang's configs/nemotron_h.py `get_nemotron_h_config_for_layer`; vLLM's nemotron_h.py calls the same
+/// hook a layer). Each such layer is its own `Moe`. The description holds it and the CPU reference computes it; it is no family, and `glyd fit` and
+/// `glyd run` refuse it by the part the family's loader does not run (`kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN`).
+fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Described> {
     let k = Keys::new(tc, "nemotron_h");
+    let puzzle = mt == "nemotron_h_puzzle";
     let (d, vocab) = (k.usize("hidden_size")?, k.usize("vocab_size")?);
     let tied = k.bool("tie_word_embeddings", false)?;
     // (one eps for the layers' norms, the final norm and the Mamba-2 gated norm; a config with two that differ does not say which is whose)
     let eps = match (k.opt_f64("layer_norm_epsilon")?, k.opt_f64("norm_eps")?) {
         (Some(a), Some(b)) if a != b => return err(format!("nemotron_h: layer_norm_epsilon {a} and norm_eps {b} differ")),
+        (a, b) => a.or(b),
+    };
+    // (a puzzle config writes the same eps under a third name)
+    let eps = match (eps, if puzzle { k.opt_f64("rms_norm_eps")? } else { None }) {
+        (Some(a), Some(b)) if a != b => return err(format!("nemotron_h: rms_norm_eps {b} and the layers' norm eps {a} differ")),
         (a, b) => a.or(b).unwrap_or(1e-5) as f32,
     };
     let kinds: Vec<char> = if let Some(p) = k.str("hybrid_override_pattern")? {
@@ -12887,17 +12899,74 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention) -> Result<Described> {
     };
     let moe_keys =
         ["n_routed_experts", "num_experts_per_tok", "moe_intermediate_size", "moe_shared_expert_intermediate_size", "moe_latent_size", "mlp_hidden_act"];
-    // (an expert's width inside and the shared expert's)
-    let mut moe_widths = (0, 0);
-    let moe = if has('E') {
-        let (experts, top_k) = (k.usize("n_routed_experts")?, k.usize("num_experts_per_tok")?);
-        if top_k == 0 || top_k > experts {
-            return err(format!("nemotron_h: {top_k} experts a token of {experts}"));
+    // (a puzzle config's layers: `block_configs` holds a dict a layer whose keys take the place of the config's own for that layer, as the family's
+    // readers apply them (SGLang's `get_nemotron_h_config_for_layer`, the hook vLLM's layers call): the layer's type, which must be the pattern's, and
+    // a mixture-of-experts layer's count of experts, their width inside and how many a token takes. A key of another name is refused by name)
+    let per_layer: Vec<Map<String, Value>> = if puzzle {
+        let Some(list) = k.raw("block_configs").and_then(Value::as_array) else {
+            return err("nemotron_h_puzzle: no block_configs (a dict a layer)");
+        };
+        if list.len() != kinds.len() {
+            return err(format!("nemotron_h_puzzle: {} block_configs for {} layers", list.len(), kinds.len()));
         }
+        let mut out = Vec::new();
+        for (l, (b, kind)) in list.iter().zip(&kinds).enumerate() {
+            let Some(o) = b.as_object() else { return err(format!("nemotron_h_puzzle: block_configs[{l}] = {b} is not a dict")) };
+            let is = match o.get("block_type").and_then(Value::as_str) {
+                Some("mamba" | "linear_attention") => 'M',
+                Some("attention" | "full_attention") => '*',
+                Some("moe") => 'E',
+                other => return err(format!("nemotron_h_puzzle: block_configs[{l}] is of type {other:?} (mamba, attention, moe)")),
+            };
+            if is != *kind {
+                return err(format!("nemotron_h_puzzle: block_configs[{l}] is a layer {is:?}, where the pattern has {kind:?}"));
+            }
+            let own = ["block_type", "n_routed_experts", "moe_intermediate_size", "num_experts_per_tok"];
+            if let Some(key) = o.keys().find(|key| !own.contains(&key.as_str()) || (is != 'E' && *key != "block_type")) {
+                return err(format!(
+                    "nemotron_h_puzzle: block_configs[{l}] sets {key} for a layer {is:?} (only a mixture-of-experts layer's n_routed_experts, \
+                     moe_intermediate_size and num_experts_per_tok are read a layer)"
+                ));
+            }
+            out.push(o.clone());
+        }
+        // (the keys that vary by layer, as the config lists them; the draft head's own dicts and its count, the head left as `mtp.` is; the largest count
+        // of experts under two names; training's weights; the name of the checkpoint's prefix in the framework it was trained in)
+        for x in [
+            "blockwise_members",
+            "mtp_block_configs",
+            "mtp_num_hidden_layers",
+            "num_experts",
+            "num_local_experts",
+            "aux_loss_alpha",
+            "router_aux_loss_coef",
+            "_megatron_bridge_hf_prefix",
+        ] {
+            k.raw(x);
+        }
+        k.expect("scoring_func", &Value::from("sigmoid"))?;
+        k.expect("use_qk_norm", &Value::Bool(false))?;
+        k.expect("hidden_act", &Value::from("relu2"))?;
+        out
+    } else {
+        vec![Map::new(); kinds.len()]
+    };
+    // (a layer's value of a key: its dict's, else the config's own; a mixture-of-experts layer with neither is refused by the key's name)
+    let layer_usize = |l: usize, key: &str, base: Option<usize>| -> Result<usize> {
+        match per_layer[l].get(key) {
+            Some(v) => v.as_u64().map(|x| x as usize).ok_or_else(|| Error(format!("nemotron_h_puzzle: block_configs[{l}]: {key} = {v} is not a count"))),
+            None => base.ok_or_else(|| Error(format!("nemotron_h: no {key}"))),
+        }
+    };
+    // (each mixture-of-experts layer's kind and its experts' width inside; the shared expert's width is the model's)
+    let mut moes: Vec<Option<(Moe, usize)>> = vec![None; kinds.len()];
+    let mut shared_inter = 0;
+    if has('E') {
+        let base = (k.opt_usize("n_routed_experts")?, k.opt_usize("num_experts_per_tok")?, k.opt_usize("moe_intermediate_size")?);
         for g in ["n_group", "topk_group", "n_shared_experts"] {
             k.expect(g, &Value::from(1))?;
         }
-        moe_widths = (k.usize("moe_intermediate_size")?, k.usize("moe_shared_expert_intermediate_size")?);
+        shared_inter = k.usize("moe_shared_expert_intermediate_size")?;
         let mlp = Mlp {
             act: act(k.str("mlp_hidden_act")?.unwrap_or("relu2"))?,
             gated: false,
@@ -12908,48 +12977,57 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention) -> Result<Described> {
             out_scale: false,
             conv: None,
         };
-        Some(Moe {
-            router: Router {
-                score: RouterScore::Sigmoid,
-                logit_scale: 1.0,
-                bias: true,
-                groups: None,
-                top_k,
-                renorm: k.bool("norm_topk_prob", true)?,
-                scale: k.opt_f64("routed_scaling_factor")?.unwrap_or(1.0) as f32,
-                hash: false,
-                routers: 1,
-                expert_scale: false,
-                bias_on_logits: false,
-                groups_zero: false,
-                learned_scale: false,
-            },
-            experts,
-            expert: mlp,
-            shared: Some(mlp),
-            shared_gate: false,
-            shared_average: false,
-            experts_from: None,
-            latent: k.opt_usize("moe_latent_size")?.filter(|&l| l > 0).map(|dim| Latent { dim, norm_in: None, expert_norm: None, norm_out: None }),
-            zero_experts: 0,
-            input_of: None,
-            sink: 0,
-            out_norm: None,
-            conv: None,
-        })
+        let (renorm, scale) = (k.bool("norm_topk_prob", true)?, k.opt_f64("routed_scaling_factor")?.unwrap_or(1.0) as f32);
+        let latent = k.opt_usize("moe_latent_size")?.filter(|&l| l > 0);
+        for l in (0..kinds.len()).filter(|&l| kinds[l] == 'E') {
+            let (experts, top_k) = (layer_usize(l, "n_routed_experts", base.0)?, layer_usize(l, "num_experts_per_tok", base.1)?);
+            let inter = layer_usize(l, "moe_intermediate_size", base.2)?;
+            if top_k == 0 || top_k > experts || inter == 0 {
+                return err(format!("nemotron_h: layer {l}: {top_k} experts a token of {experts}, each {inter} wide"));
+            }
+            let moe = Moe {
+                router: Router {
+                    score: RouterScore::Sigmoid,
+                    logit_scale: 1.0,
+                    bias: true,
+                    groups: None,
+                    top_k,
+                    renorm,
+                    scale,
+                    hash: false,
+                    routers: 1,
+                    expert_scale: false,
+                    bias_on_logits: false,
+                    groups_zero: false,
+                    learned_scale: false,
+                },
+                experts,
+                expert: mlp,
+                shared: Some(mlp),
+                shared_gate: false,
+                shared_average: false,
+                experts_from: None,
+                latent: latent.map(|dim| Latent { dim, norm_in: None, expert_norm: None, norm_out: None }),
+                zero_experts: 0,
+                input_of: None,
+                sink: 0,
+                out_norm: None,
+                conv: None,
+            };
+            moes[l] = Some((moe, inter));
+        }
     } else {
         for x in moe_keys.iter().chain(&["n_group", "topk_group", "n_shared_experts", "norm_topk_prob", "routed_scaling_factor"]) {
             k.raw(x);
         }
-        None
-    };
+    }
     let mtp_layers = k.opt_usize("num_nextn_predict_layers")?.unwrap_or(0);
     let n = Norm::rms(eps);
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
     for (l, c) in kinds.iter().enumerate() {
         let p = cv.layer("", l);
         // (the shapes: each matrix [rows, columns] as the heads and widths make it, each norm, bias and per-head value its width)
-        let (body, r, want) = match (c, &mamba, &moe) {
+        let (body, r, want) = match (c, &mamba, &moes[l]) {
             ('M', Some(mb), _) => {
                 let (nh, inner) = (mb.heads, mb.heads * mb.head_dim);
                 let cd = inner + 2 * mb.groups * mb.state;
@@ -12966,8 +13044,8 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention) -> Result<Described> {
                 (Body::Mixer(Mixer::Mamba2(mb.clone())), names::roles(part::NH_MAMBA, &p, 0, all), want)
             }
             // (no latent: the experts read the model's width, and there are no projections around them)
-            ('E', _, Some(me)) => {
-                let ((inter, shared), lat) = (moe_widths, me.latent.as_ref().map_or(0, |x| x.dim));
+            ('E', _, Some((me, inter))) => {
+                let ((inter, shared), lat) = ((*inter, shared_inter), me.latent.as_ref().map_or(0, |x| x.dim));
                 let w = if lat > 0 { lat } else { d };
                 let want = vec![
                     ("router", vec![me.experts, d]),

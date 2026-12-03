@@ -1154,6 +1154,17 @@ pub struct Mamba2 {
     pub norm_eps: f32,
 }
 
+impl Mamba2 {
+    /// The refusal of a model of Mamba-2 layers whose mixture-of-experts layers are not all alike (a puzzle Nemotron-H's: Nemotron 3.5 Bolt's
+    /// `block_configs`, each layer its own count of experts, their width inside and how many a token takes). The CPU reference computes each block by
+    /// its own kind. The one loader that runs Mamba-2 layers (src/nemotron.rs, and `dynamic::nemotron` over it) holds one count, one width and one
+    /// count a token for every mixture-of-experts layer: its packs, its expert cache's budget, its Hummingbird places and its checks are sized from
+    /// that one set.
+    pub const MOE_LAYERS_DIFFER_NOT_RUN: &'static str = "Mamba-2 layers beside mixture-of-experts layers that are not all alike (a puzzle Nemotron-H's \
+         block_configs: each layer its own count of experts, their width and how many a token takes), where the loader of Mamba-2 layers holds one \
+         count and one width for every layer and does not run them yet";
+}
+
 /// The gated short convolution (LFM's `conv` layers): one product of the block's input gives three vectors of the hidden width, B, C and x, in that
 /// order; u = B x, channel by channel; each channel of u through its own causal convolution of `taps` taps over the sequence (a token reads its own u
 /// and the `taps` - 1 before it, zeros before the sequence's first; no activation); y = C conv(u); then the output product. No state but the

@@ -175,6 +175,9 @@ impl ConfigNemotronH {
             true => (c.text.get("architectures").and_then(|a| a.get(0)).and_then(|a| a.as_str()).unwrap_or(""), c.text_type.as_str()),
             false => (c.arch.as_str(), c.model_type.as_str()),
         };
+        if arch == "NemotronHPuzzleForCausalLM" || mt == "nemotron_h_puzzle" {
+            return err(format!("{label}: {}", crate::runtime::kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN));
+        }
         if arch != "NemotronHForCausalLM" {
             return err(format!("{label}: {arch}: not a NemotronH model"));
         }
@@ -611,6 +614,8 @@ pub(crate) mod tests {
         assert!(ConfigNemotronH::parse(&audio.to_string(), "x", None).unwrap_err().msg.contains("an audio encoder beside the text model"));
         let mut other = v.clone();
         other["text_config"]["model_type"] = "nemotron_h_puzzle".into();
+        assert!(ConfigNemotronH::parse(&other.to_string(), "x", None).unwrap_err().msg.contains("a puzzle Nemotron-H's block_configs"));
+        other["text_config"]["model_type"] = "mamba2".into();
         assert!(ConfigNemotronH::parse(&other.to_string(), "x", None).unwrap_err().msg.contains("where a NemotronH has nemotron_h"));
     }
 

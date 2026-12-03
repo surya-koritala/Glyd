@@ -1643,6 +1643,73 @@ fn nemotron_super_vl_describes_its_text_model_under_the_wrapper() {
     assert!(refused(&|c| c["image_grid"] = 3.into()).contains("image_grid"));
 }
 
+/// Nemotron 3.5 Bolt's released config (tests/fixtures/nemotron_bolt_config.json: the omni wrapper over a puzzle text model) describes with each
+/// mixture-of-experts layer its own: of its 88 layers the 40 of experts hold 240, 304, 368, 432 or 496 of them, 1536 to 2560 wide, 9 a token, as its
+/// `block_configs` say a layer, and the description names exactly the experts each layer has (the counts by width are the release's checkpoint's, as
+/// intake read its headers: 240 of 1536, 3024 of 2048, 5072 of 2304, 5488 of 2560, each an up and a down). It is no family: `fit` and `run` refuse it
+/// by the part the loader of Mamba-2 layers does not run. A layer's dict that is of another type than the pattern's, or sets a key that is not read a
+/// layer, is refused by name; a plain `nemotron_h` config does not read `block_configs`.
+#[test]
+fn nemotron_bolt_describes_each_layers_own_experts() {
+    use super::kinds::{Body, Ffn, Mixer};
+    let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nemotron_bolt_config.json")).unwrap();
+    let cfg: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.mtp_layers), (88, 4096, 131072, 0));
+    let count = |f: &dyn Fn(&Body) -> bool| d.desc.blocks.iter().filter(|b| f(&b.body)).count();
+    assert_eq!((count(&|b| matches!(b, Body::Mixer(Mixer::Mamba2(_)))), count(&|b| matches!(b, Body::Mixer(Mixer::Attention(_))))), (40, 8));
+    // (each layer of experts: its count and its experts' width as its dict says, 9 a token, in a latent of 1024, the shared expert 5376 wide)
+    let dicts = cfg["llm_config"]["block_configs"].as_array().unwrap();
+    let (mut by_count, mut by_width) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+    for (l, (b, roles)) in d.desc.blocks.iter().zip(&d.blocks).enumerate() {
+        let Body::Ffn(Ffn::Moe(m)) = &b.body else { continue };
+        let (want, inter) = (dicts[l]["n_routed_experts"].as_u64().unwrap() as usize, dicts[l]["moe_intermediate_size"].as_u64().unwrap() as usize);
+        assert_eq!((m.experts, m.router.top_k, m.latent.as_ref().map(|x| x.dim), m.router.scale), (want, 9, Some(1024), 5.0), "layer {l}");
+        let names = |role: &str| roles.iter().find(|(r, _)| r == role).map(|(_, s)| s.names()).unwrap();
+        let (up, down) = (names("experts_up"), names("experts_down"));
+        assert_eq!((up.len(), down.len()), (want, want), "layer {l}");
+        assert!(up.iter().all(|n| d.shapes[n] == [inter, 1024]) && down.iter().all(|n| d.shapes[n] == [1024, inter]), "layer {l}");
+        assert_eq!(up[want - 1], format!("language_model.backbone.layers.{l}.mixer.experts.{}.up_proj.weight", want - 1));
+        assert_eq!(d.shapes[&names("shared_up")[0]], [5376, 4096], "layer {l}");
+        assert_eq!((d.shapes[&names("router")[0]].clone(), d.shapes[&names("choice_bias")[0]].clone()), (vec![want, 4096], vec![want]), "layer {l}");
+        *by_count.entry(want).or_insert(0) += 1;
+        *by_width.entry(inter).or_insert(0) += want;
+    }
+    assert_eq!(by_count.into_iter().collect::<Vec<_>>(), [(240, 12), (304, 6), (368, 9), (432, 10), (496, 3)]);
+    assert_eq!(by_width.into_iter().collect::<Vec<_>>(), [(1536, 240), (2048, 3024), (2304, 5072), (2560, 5488)]);
+    assert_eq!(d.unread.len(), 4);
+    assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), d.names(), "a shape for every tensor described");
+    // (no family takes it, and the refusal names the part)
+    assert!(crate::runtime::config::ModelConfig::from_value(&cfg).unwrap().family().is_none());
+    assert_eq!(crate::dynamic::split::not_run(&d), Some(super::kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN));
+    let refusal = crate::support::family(&text, "Bolt").unwrap_err();
+    assert!(format!("{refusal:?}").contains("mixture-of-experts layers that are not all alike"), "{refusal:?}");
+    // (the text model's config alone, under its own names)
+    let mut alone = cfg["llm_config"].clone();
+    let a = describe(&alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((format!("{:?}", a.desc) == format!("{:?}", d.desc), a.embed.as_str()), (true, "backbone.embeddings.weight"));
+    // (Nemotron 3.5 Super-VL's layers are all alike: the same rule does not refuse them)
+    let h = fixture("headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json");
+    let alike = describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(crate::dynamic::split::not_run(&alike), None);
+    let refused = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = alone.clone();
+        edit(&mut c);
+        describe(&c).unwrap_err().msg
+    };
+    assert!(refused(&|c| c["block_configs"][0]["block_type"] = "moe".into()).contains("block_configs[0] is a layer 'E', where the pattern has 'M'"));
+    assert!(refused(&|c| c["block_configs"][1]["moe_latent_size"] = 512.into()).contains("block_configs[1] sets moe_latent_size"));
+    assert!(refused(&|c| c["block_configs"][0]["n_routed_experts"] = 8.into()).contains("block_configs[0] sets n_routed_experts for a layer 'M'"));
+    assert!(refused(&|c| drop(c["block_configs"].as_array_mut().unwrap().pop())).contains("87 block_configs for 88 layers"));
+    assert!(refused(&|c| c["block_configs"][1]["num_experts_per_tok"] = 999.into()).contains("layer 1: 999 experts a token of 240"));
+    assert!(refused(&|c| c["scoring_func"] = "softmax".into()).contains("scoring_func"));
+    // (a plain config's layers are all the config's own: it needs the three keys, and a list of dicts is a key it does not understand)
+    alone["model_type"] = "nemotron_h".into();
+    assert!(describe(&alone).unwrap_err().msg.contains("no n_routed_experts"));
+    (alone["n_routed_experts"], alone["num_experts_per_tok"], alone["moe_intermediate_size"]) = (240.into(), 9.into(), 2048.into());
+    assert!(describe(&alone).unwrap_err().msg.contains("block_configs"));
+}
+
 /// The tiny Qwen3.8-Flash-Next of tests/fixtures/qwen4x_tiny_manifest.json (the tensors transformers saved for that config: Ibis's random model of the `qwen4x`
 /// logits case is made from it): its config describes exactly those tensors, each at its saved shape.
 #[test]

@@ -328,6 +328,8 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         _ if a == "NemotronHForCausalLM" => Family::NemotronH,
         // (Nemotron 3.5 Super-VL by its wrapper's type over a `nemotron_h` text model: the same layers, its tensors under `language_model.`)
         _ if m == LLM_CONFIG_WRAPPER && nested == Some("nemotron_h") => Family::NemotronH,
+        // (a puzzle Nemotron-H, alone or under the wrapper (Nemotron 3.5 Bolt's), is no family yet: it is described, and refused by the part the
+        // family's loader does not run, `kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN`)
         _ if m == "deepseek_v4" => Family::DeepSeekV4,
         _ if m == "deepseek_v41" => Family::DeepSeekV41,
         _ if m == "ernie5_5_moe" => Family::Ernie,

@@ -71,6 +71,14 @@
     "plan": "8f4db3b137255b38",
     "family": "GlmDsa"
   },
+  "nemotron_bolt_config.json": {
+    "blocks": 88,
+    "tensors": 28331,
+    "kinds": "c7777cdedb111351",
+    "weights": "ca5c2b4fec31bc66",
+    "plan": "077e6d46289ecbb3",
+    "family": "refused: m is a NemotronH_Omni_Reasoning_V3 model whose layers hold Mamba-2 layers beside mixture-of-experts layers that are not all alike (a puzzle Nemotron-H's block_configs: each layer its own count of experts, their width and how many a token takes), where the loader of Mamba-2 layers holds one count and one width for every layer and does not run them yet"
+  },
   "nemotron_h_config.json": {
     "blocks": 88,
     "tensors": 41643,
