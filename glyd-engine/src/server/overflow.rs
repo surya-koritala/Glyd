@@ -170,7 +170,7 @@ pub(super) fn kept_head(sh: &Shared, v: &Value, r: &Request, ids: &[u32]) -> usi
         m.retain(|(k, _)| k != "messages");
         m.push(("messages".to_string(), Value::Array(msgs[..head].to_vec())));
     }
-    let messages = if head == 0 { Ok(Vec::new()) } else { tools::template_messages_with(&w, None) };
+    let messages = if head == 0 { Ok(Vec::new()) } else { super::messages_for(Some(c), &w, None, super::json_rule(v).is_some(), false) };
     let mut o = r.template_options();
     o.add_generation_prompt = false;
     match messages.ok().and_then(|m| c.render_json(&Value::Array(m), &o).ok()).and_then(|t| sh.tok.encode_with(&t, false).ok()) {

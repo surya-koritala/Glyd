@@ -1976,11 +1976,52 @@ fn fim_tokens(tok: &Tok) -> Option<[&'static str; 3]> {
     SETS.into_iter().find(|set| set.iter().all(|t| tok.encode_with(t, false).is_ok_and(|ids| ids.len() == 1 && added.contains(&ids[0]))))
 }
 
+/// The request's messages as the chat template `c` reads them: `tools::template_messages_with`'s (a content of parts flattened to a string, as vLLM
+/// makes it for a template that reads strings), but a message the client gave as parts of text alone handed on as those parts where the template
+/// reads that role's content as a list of typed parts (`Chat::typed_roles`). A string stays a string. This is what transformers'
+/// `apply_chat_template` gives a template, the form the client sent: Gemma 4's template writes `text | trim + ' '` for each part of a system message
+/// and `content | trim` for a string, so the two are different prompts by a token, and Glyd flattened the first into the second. (vLLM hands this
+/// template every content as parts, a plain string too, by its own reading of the template; a string here stays what the template's own branch for
+/// strings writes.) `keep_first` and `keep_last`: the first message where it is a system one, and the last, are left as text (the JSON rule is
+/// appended to the one, and a reply goes on from the other's text).
+pub(crate) fn messages_for(
+    c: Option<&Chat>,
+    v: &Value,
+    images: Option<&mut Vec<String>>,
+    keep_first: bool,
+    keep_last: bool,
+) -> std::result::Result<Vec<Value>, String> {
+    let mut messages = tools::template_messages_with(v, images)?;
+    let typed = c.map_or([false; 3], Chat::typed_roles);
+    if typed == [false; 3] {
+        return Ok(messages);
+    }
+    let n = messages.len();
+    for (i, (m, parts)) in messages.iter_mut().zip(tools::text_parts(v)).enumerate() {
+        let role = match m.get("role").and_then(Value::as_str) {
+            Some("system" | "developer") => 0,
+            Some("user") => 1,
+            Some("assistant") => 2,
+            _ => continue,
+        };
+        if !typed[role] || (keep_first && i == 0 && role == 0) || (keep_last && i + 1 == n) {
+            continue;
+        }
+        if let (Value::Object(pairs), Some(parts)) = (m, parts) {
+            if let Some((_, content)) = pairs.iter_mut().find(|(k, _)| k == "content") {
+                *content = Value::Array(parts);
+            }
+        }
+    }
+    Ok(messages)
+}
+
 /// The text of a chat prompt (the template's, with the tools, and a forced call's opening at its end), whether it ends inside the thinking, and that opening; and its images' URLs in order
 /// where the model reads images (`vision::PREP`).
 fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(String, bool, String, Vec<String>)> {
     let mut urls = Vec::new();
-    let mut messages = tools::template_messages_with(v, crate::vision::PREP.get().map(|_| &mut urls)).map_err(Error)?;
+    let mut messages =
+        messages_for(sh.chat.as_ref(), v, crate::vision::PREP.get().map(|_| &mut urls), json_rule(v).is_some(), api.continuing).map_err(Error)?;
     let standalone = STANDALONE.load(Ordering::Relaxed);
     let Some(c) = sh.chat.as_ref() else {
         // (a model with no template: lines of `role: text`)
@@ -7045,6 +7086,49 @@ pub(crate) mod tests {
     }
 
     const WEATHER: &str = r#"{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}"#;
+
+    /// A message's content reaches the chat template in the form the client gave it, where the template reads both: Gemma 4's own template (the
+    /// fixture) writes a space after each part of a system message given as parts and none after one given as a string, so the two are one token
+    /// apart (236743, a space, before `<turn|>`: the recorded vLLM run's 36 ids against Glyd's 35, vLLM handing this template every content as parts).
+    /// A string is the template's string branch, as transformers renders it; parts are its parts branch, as transformers and vLLM render them: Glyd
+    /// flattened parts to a string. A user's parts are written one after another as the template writes them, not joined by new lines. A template
+    /// that reads strings alone (Qwen3's) still gets the parts' texts joined by new lines, and the JSON rule still goes into a system message's text.
+    #[test]
+    fn content_reaches_the_template_in_the_form_it_was_given() {
+        let shared = |template: &str| Shared {
+            tok: crate::tok::tests::toy(&["x"]),
+            chat: Some(Chat::from_template(template).unwrap()),
+            name: "m".into(),
+            defaults: Params::default(),
+            window: 4096,
+            vocab: 2048,
+            operator: Operator::default(),
+            refused: &[],
+            rt: crate::runtime::context::Context::process().clone(),
+        };
+        let text = |sh: &Shared, system: &str, user: &str, extra: &str| -> String {
+            let v = json::parse(&format!(r#"{{"messages":[{{"role":"system","content":{system}}},{{"role":"user","content":{user}}}]{extra}}}"#)).unwrap();
+            let api = api_of(&v, true, 2048).unwrap();
+            chat_text_of(sh, &v, &api, &request_of(&v, 4096, &Params::default())).unwrap().0
+        };
+        let (string, part) = (r#""Answer in one sentence.""#, r#"[{"type":"text","text":"Answer in one sentence."}]"#);
+        let gemma = shared(gemma_template());
+        assert_eq!(gemma.chat.as_ref().unwrap().typed_roles(), [true, true, true]);
+        let as_string = text(&gemma, string, r#""Why is the sky blue?""#, "");
+        assert!(as_string.starts_with("<|turn>system\nAnswer in one sentence.<turn|>\n<|turn>user\nWhy is the sky blue?<turn|>\n"), "{as_string:?}");
+        let as_parts = text(&gemma, part, r#"[{"type":"text","text":"Why is the sky blue?"}]"#, "");
+        assert!(as_parts.starts_with("<|turn>system\nAnswer in one sentence. <turn|>\n<|turn>user\nWhy is the sky blue?<turn|>\n"), "{as_parts:?}");
+        // (a user's parts as the template writes them, each trimmed and nothing between; a part given as a bare string is a text part)
+        let two = text(&gemma, string, r#"[{"type":"text","text":"Why is "},"the sky blue?"]"#, "");
+        assert!(two.contains("<|turn>user\nWhy isthe sky blue?<turn|>"), "{two:?}");
+        // (the JSON rule is appended to the system message's text, whatever form it came in)
+        let ruled = text(&gemma, part, r#""hi""#, r#","response_format":{"type":"json_object"}"#);
+        assert!(ruled.contains("Answer in one sentence.\n\n") && !ruled.contains("sentence. <turn|>"), "{ruled:?}");
+        // (a template that reads strings alone: the parts' texts joined by new lines, as before)
+        let qwen = shared(&qwen3_template());
+        assert_eq!(qwen.chat.as_ref().unwrap().typed_roles(), [false, false, false]);
+        assert!(text(&qwen, part, r#"[{"type":"text","text":"a"},{"type":"text","text":"b"}]"#, "").contains("<|im_start|>user\na\nb<|im_end|>"));
+    }
 
     /// vLLM's `continue_final_message`: the last message left open as transformers renders it (the turn's end cut where its text ends; a template that strips the
     /// text, cut at the text's own end), no generation prompt (Qwen3's writes a last answer after its empty thinking); with no template, the last line open.

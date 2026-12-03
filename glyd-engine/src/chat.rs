@@ -20,6 +20,8 @@ pub struct Chat {
     origin: &'static str,
     /// The row of the table of tool-call and reasoning parsers its markup is read by, and why its tool calls are refused where they are (`row`), made once.
     row: std::sync::OnceLock<(crate::tools::Row, Option<String>)>,
+    /// The roles whose content the template reads as a list of typed parts (`typed_roles`), found once.
+    typed: std::sync::OnceLock<[bool; 3]>,
 }
 
 /// One turn of a conversation: its role (system, user, assistant) and its text.
@@ -487,7 +489,7 @@ impl Chat {
             Ok(Value::from(s))
         });
         env.add_template_owned("chat", generation_plain(src)).map_err(|e| Error(format!("the chat template: {e}")))?;
-        Ok(Chat { env, src: src.to_string(), tokens: Vec::new(), origin: "model", row: std::sync::OnceLock::new() })
+        Ok(Chat { env, src: src.to_string(), tokens: Vec::new(), origin: "model", row: std::sync::OnceLock::new(), typed: std::sync::OnceLock::new() })
     }
 
     /// The operator's template, read from `file` at the start (`--chat-template FILE`): it stands in the place of the model's own, or gives a model that has none
@@ -825,6 +827,28 @@ impl Chat {
         .map_err(|e| e.to_string())?;
         let o = Options { tools: Some(vec![tool]), ..Options::new(false) };
         self.render_json(&messages, &o).map_err(|e| e.to_string())
+    }
+
+    /// Whether the template reads the content of a system, a user's and an assistant's message as a list of typed parts (`[{"type": "text", "text":
+    /// ...}]`), each role by a render of a probe conversation with that role's content given so: the probe's text is written and the list itself is
+    /// not (a template that reads a string alone writes the list as Jinja prints one). A message the client gave as parts of text reaches such a
+    /// template as parts (`server::messages_for`), as transformers' `apply_chat_template` hands a template the content in the form it was given: Gemma
+    /// 4's writes a space after each part of a system message and none after a string, and a user's parts with nothing between them.
+    pub fn typed_roles(&self) -> [bool; 3] {
+        *self.typed.get_or_init(|| {
+            const PART: &str = r#"[{"type":"text","text":"glyd_probe_parts"}]"#;
+            let reads = |messages: String| {
+                let Ok(m) = json::parse(&messages) else { return false };
+                self.render_json(&m, &Options::new(false)).is_ok_and(|t| t.contains("glyd_probe_parts") && !t.contains("\"type\"") && !t.contains("'type'"))
+            };
+            [
+                reads(format!(r#"[{{"role":"system","content":{PART}}},{{"role":"user","content":"glyd_probe_question"}}]"#)),
+                reads(format!(r#"[{{"role":"user","content":{PART}}}]"#)),
+                reads(format!(
+                    r#"[{{"role":"user","content":"glyd_probe_question"}},{{"role":"assistant","content":{PART}}},{{"role":"user","content":"glyd_probe_next"}}]"#
+                )),
+            ]
+        })
     }
 
     /// What the template writes after an assistant's reply to end its turn (`<|im_end|>` and a new line; `<turn|>` and a new line): the probe
