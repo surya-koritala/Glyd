@@ -158,12 +158,13 @@ pub enum Family {
     /// from the row's position and its sequence's prompt length, which the scheduler tells the step), a dense MLP in the first layer and softmax-routed
     /// experts beside shared ones in the others. Such a model's passes run eager (no graph holds a prompt's length), its keys and values in bf16 rings,
     /// on one GPU with no draft model. Its SAM and CLIP vision encoders and its projector are left by name: it reads no images. Its second release
-    /// (`unlimited-ocr`) is described and runs at no level: its DASH sparse attention is the CPU reference's alone, and the lowering refuses it at each
-    /// level in its name (`kinds::Dash::NOT_RUN`). Step5 (`step5_vl`, or its text model `step5` alone) runs within the positions where its full
-    /// layers' indexer over closed regions keeps every key (`kinds::Indexer::regions_whole`: 4,104 as released), its full layers then the attention
-    /// over every key; the lowering holds it to them, the planner's context is theirs at most, and a longer one is refused in words
-    /// (`dynamic::lower::whole_within`). The release itself is refused at every level by the form its routed experts are stored in, stacks in FP8
-    /// with an fp32 scale a block (`dynamic::lower::STACKED_F8_BLOCKS_NOT_RUN`). Its vision encoder, its projector and its draft layers are left by
+    /// (`unlimited-ocr`) runs the same way with DASH sparse attention in every layer: a router that reads, beside the last positions, the best blocks
+    /// of the prompt's keys by the 1.5-entmax of their summaries' scores, each with a bias of its log prior (`dynamic::picked::IdxDash`, and the
+    /// attention over the pick's masks and biases); a prompt of text alone. Step5 (`step5_vl`, or its text model `step5` alone) runs with its full layers' sparse
+    /// attention: their indexer over closed regions keeps, a key-value head, the best regions by their summaries' scores and the query's own
+    /// (`dynamic::picked::IdxRegions`), and the attention reads the masks of them. The release's routed experts, stacks in FP8 with an fp32 scale a block of each expert's matrix, are held as
+    /// released at penguin (`dynamic::experts::F8`), and a block level of them is refused in words
+    /// (`dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY`). Its vision encoder, its projector and its draft layers are left by
     /// name: it reads no images.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
@@ -184,7 +185,9 @@ pub enum Family {
     /// the first MLP's normed input added last, among them experts that are the identity; bf16 as released, its routers fp32): penguin on the dynamic
     /// route by its description (the latent attention with plain residuals: src/dynamic/glm.rs `stage_plain`, a layer its five blocks), on one GPU or its
     /// layers cut over several, every expert of a stage on its GPU: the expert cache does not place an identity expert (`moe::MoeLayer::with_cache`). Its
-    /// draft layer (`model.mtp.`) is left by name. Flash-Lite and Flash-Lite-Sparse are not this family: their hashed n-gram embedding has no kind.
+    /// draft layer (`model.mtp.`) is left by name. Flash-Lite (`LongcatFlashNgramForCausalLM`) is this family too: the same layers after its hashed n-gram embedding averaged
+    /// with the word embedding, the tables on the host and their rows gathered there a pass (`dynamic::tables`), on the first stage. Flash-Lite-Sparse is not:
+    /// no reader computes its indexer.
     LongCat,
 }
 
@@ -1166,8 +1169,9 @@ mod tests {
         let d = crate::runtime::describe::describe(&serde_json::from_str(v).unwrap()).unwrap();
         assert!(crate::dynamic::split::loader(&d).is_ok());
         assert_eq!((crate::dynamic::lower::latent_layer(&d).unwrap(), d.unread.clone()), ((5, Some(1)), vec!["model.mtp.".to_string()]));
-        let lite = v.replace("LongcatFlashForCausalLM", "LongcatFlashNgramForCausalLM");
-        assert!(family(&lite, "l").unwrap_err().what.contains("it has no description of it"));
+        // (Flash-Lite-Sparse's architecture is no family: its description refuses its indexer)
+        let sparse = v.replace("LongcatFlashForCausalLM", "LongcatCausalLM");
+        assert!(family(&sparse, "l").unwrap_err().what.contains("it has no description of it"));
     }
 
     /// What the one-GPU route's lossy levels read of a row besides the description is the row's (`Lossy`): the rows sized on one GPU have it and no other row;

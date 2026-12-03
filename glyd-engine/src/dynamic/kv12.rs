@@ -314,16 +314,20 @@ pub fn shapes(d: &super::ModelDesc) -> Vec<Option<KvShape>> {
                 // a weight and with no rotary, which the cache holds apart from the keys)
                 // (values narrower than the head, and an attention over a block-max indexer's masks or over the masks of a window that keeps the prompt,
                 // are the warp kernels' alone, `AttnOp::warp_only`: such a ring stays bf16)
-                Op::Attn(a) if a.writes && a.d % 128 == 0 && a.dv == a.d && a.softcap == 0.0 && a.kept.is_none() && a.prompt_kept.is_none() => Some(KvShape {
-                    ring: a.ring,
-                    heads: a.nk,
-                    channels: a.d,
-                    one: false,
-                    window: a.window,
-                    scale: a.scale as f64,
-                    round: a.sbf16,
-                    width: a.nk * a.d,
-                }),
+                Op::Attn(a)
+                    if a.writes && a.d % 128 == 0 && a.dv == a.d && a.softcap == 0.0 && a.kept.is_none() && a.prompt_kept.is_none() && a.dash.is_none() =>
+                {
+                    Some(KvShape {
+                        ring: a.ring,
+                        heads: a.nk,
+                        channels: a.d,
+                        one: false,
+                        window: a.window,
+                        scale: a.scale as f64,
+                        round: a.sbf16,
+                        width: a.nk * a.d,
+                    })
+                }
                 // (a latent attention with another layer's latents writes none: the ring is its writer's)
                 Op::Mla(a) if !a.borrowed() => {
                     let w = a.kv_rank + a.rope;

@@ -261,7 +261,7 @@ mod tests {
     /// operation of every layer is in one piece: the description's blocks, in order, are the executor's runs.
     #[test]
     fn every_block_is_a_piece_of_its_kind() {
-        const CASES: [&str; 20] = [
+        const CASES: [&str; 22] = [
             "gemma4",
             "gemma4-kv",
             "dense",
@@ -273,7 +273,9 @@ mod tests {
             "ling",
             "mistral",
             "longcat",
+            "longcat-lite",
             "hunyuan",
+            "hy4",
             "kimi",
             "kimi-dsa",
             "deepseek-v4",
@@ -303,7 +305,8 @@ mod tests {
             for (l, ops) in low.layers.iter().enumerate() {
                 let mut seen = vec![0; ops.len()];
                 let all = p.body.iter().map(|x| (x.0, x.1.clone())).chain(p.before.iter().cloned()).chain(p.after.iter().cloned());
-                for (_, r) in all.filter(|x| x.0 == l) {
+                // (and the embedding's own run of the first layer, LongCat-Flash-Lite's averaged n-gram embedding: the embedding's piece's)
+                for (_, r) in all.chain(p.embed.iter().map(|r| (0, r.clone()))).filter(|x| x.0 == l) {
                     r.for_each(|i| seen[i] += 1);
                 }
                 assert!(seen.iter().all(|&c| c == 1), "{case} layer {l}: {seen:?}");

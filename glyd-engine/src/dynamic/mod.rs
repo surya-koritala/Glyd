@@ -418,6 +418,12 @@ pub enum Op {
     },
     /// The indexer's pick (src/dynamic/mla.rs, every indexer's): Iq and Iw (its weights' product) scored against its entries, each row's best.
     IdxPick(IdxPick),
+    /// The indexer over closed regions' queries, keys, gates and summaries (`IndexForm::Regions`, Step5's; src/dynamic/picked.rs `IdxRegions`), of the index
+    /// product in Qr; its pick is `Op::IdxPick` with `IdxKeys::Regions`.
+    IdxRegions(picked::IdxRegions),
+    /// DASH's router's queries, keys and blocks' summaries (`IndexForm::Dash`, Unlimited OCR's second release's; src/dynamic/picked.rs `IdxDash`), of the
+    /// router's product in Qr; its pick is `Op::IdxPick` with `IdxKeys::Dash`.
+    IdxDash(picked::IdxDash),
     /// The mean-pooled indexer's queries and keys (`IndexForm::Mean`; src/dynamic/picked.rs, kernels/qwen4x.cu): of the index product in Qr (`heads` + 1 heads of `dim` a
     /// row), each query head normed (`q_norm`, (1 + w)) and rotated by table `rope` into Iq; the raw key into ring `keys` at the row's position; then each pool
     /// of `block` the call completes: the mean of its raw keys, normed (`k_norm`) and rotated at its first position, into ring `pools` (`Ring::entries`, a pool a
@@ -1128,12 +1134,18 @@ impl Op {
         match *self {
             Op::Attn(ref a) => vec![a.ring],
             Op::IdxMean { keys, pools, .. } => vec![keys, pools],
+            Op::IdxRegions(ref x) => vec![x.keys, x.sums],
+            Op::IdxDash(ref x) => vec![x.keys, x.sums],
+            Op::IdxPick(IdxPick { keys: IdxKeys::Dash { ring, keys, .. }, .. }) => vec![ring, keys],
             Op::Mla(ref a) => a.ring_ids(),
             Op::CompKv { ring, .. } => vec![ring],
             Op::CompAttn { ring, cache, .. } => std::iter::once(ring).chain(cache).collect(),
             Op::Compress { cache, raw, .. } => std::iter::once(cache).chain(raw).collect(),
             Op::IdxKeys { raw, keys, .. } => vec![raw, keys],
-            Op::IdxPick(IdxPick { keys: IdxKeys::Entries(r) | IdxKeys::Pools(r) | IdxKeys::BlockMax { ring: r, .. }, .. }) => vec![r],
+            Op::IdxPick(IdxPick {
+                keys: IdxKeys::Entries(r) | IdxKeys::Pools(r) | IdxKeys::BlockMax { ring: r, .. } | IdxKeys::Regions { ring: r, .. },
+                ..
+            }) => vec![r],
             _ => Vec::new(),
         }
     }
@@ -2254,7 +2266,12 @@ struct Seq {
 /// Whether a description has an attention whose window keeps the prompt (`attn::AttnOp::prompt_kept`): a model whose passes read each row's sequence's
 /// prompt length from the host (`Dyn::prompt_is`).
 pub(crate) fn keeps_prompt(d: &ModelDesc) -> bool {
-    d.layers.iter().flatten().any(|op| matches!(op, Op::Attn(a) if a.prompt_kept.is_some()))
+    d.layers.iter().flatten().any(|op| match op {
+        Op::Attn(a) => a.prompt_kept.is_some(),
+        // (DASH under the window that keeps the prompt: its pick is told each row's sequence's prompt length, `picked::DashRoute::windowed`)
+        Op::IdxPick(IdxPick { keys: IdxKeys::Dash { route, .. }, .. }) => route.windowed,
+        _ => false,
+    })
 }
 
 /// The first operation a verify pass (`Dyn::verify_rows`) cannot run as a decode step runs each row, or `Dyn::rewind` cannot go back in: a mixture of experts (its
@@ -2269,7 +2286,7 @@ fn unverifiable_op(d: &ModelDesc) -> Option<&Op> {
         Op::GdnConv { .. } | Op::GdnDelta { .. } | Op::NgramRows(_) | Op::NgramAdd(_) | Op::Compress { .. } => false,
         // (an attention, the sparse one's indexer and its pick: each row's keys and values written first, then its own queries over the positions it sees; what the
         // rows past the kept ones wrote is written again before a row reads it)
-        Op::Attn(_) | Op::IdxMean { .. } => false,
+        Op::Attn(_) | Op::IdxMean { .. } | Op::IdxRegions(_) | Op::IdxDash(_) => false,
         // (the compressed attention: each row's window key, and each entry a row's window completes (the attention's, the indexer's, its keys of a shared
         // one's), written before any row reads it, a row's picks and attention over the positions and entries it sees alone; an entry the rows past the kept
         // ones completed is written again, by the row that completes it, before a row reads it)
@@ -2277,7 +2294,7 @@ fn unverifiable_op(d: &ModelDesc) -> Option<&Op> {
         Op::IdxPick(x) => match x.keys {
             IdxKeys::Pools(_) => x.weighted,
             // (the block-max indexer's masks are a pass's rows' in the pass's order: not rewound to)
-            IdxKeys::BlockMax { .. } => true,
+            IdxKeys::BlockMax { .. } | IdxKeys::Regions { .. } | IdxKeys::Dash { .. } => true,
             IdxKeys::Entries(_) => x.score != IdxScore::Release,
             IdxKeys::Ring(_) => true,
         },
@@ -3084,6 +3101,8 @@ impl Dyn {
                 Op::StreamsPre { mix: StreamsMix::Gated { .. }, .. }
                     | Op::GatedNorm { sigmoid: true, .. }
                     | Op::IdxMean { .. }
+                    | Op::IdxRegions(_)
+                    | Op::IdxDash(_)
                     | Op::NgramRows(_)
                     | Op::NgramAdd(_)
             ) || matches!(op, Op::Attn(a) if a.picked)
@@ -3918,6 +3937,10 @@ impl Dyn {
             }
             Op::IdxPick(ref x) if matches!(x.keys, IdxKeys::Pools(_)) => self.idx_pick_pools(p, l, x, n, pos.0),
             Op::IdxPick(ref x) if matches!(x.keys, IdxKeys::BlockMax { .. }) => self.idx_pick_max(p, l, x, n, pos.0),
+            Op::IdxRegions(ref x) => self.idx_regions(p, x, n, pos.0),
+            Op::IdxPick(ref x) if matches!(x.keys, IdxKeys::Regions { .. }) => self.idx_pick_regions(p, l, x, n, pos.0),
+            Op::IdxDash(ref x) => self.idx_dash(p, x, n, pos.0),
+            Op::IdxPick(ref x) if matches!(x.keys, IdxKeys::Dash { .. }) => self.idx_pick_dash(p, l, x, n, pos.0),
             Op::NgramRows(ref x) => self.ngram_rows(p, x, n),
             Op::NgramAdd(ref x) => {
                 self.ngram_add(p, x, n)?;
@@ -4110,6 +4133,10 @@ impl Dyn {
             }
             Op::IdxPick(x) if matches!(x.keys, IdxKeys::Pools(_)) => self.pick_pools_lead(p, l, x, rows.0, pos),
             Op::IdxPick(x) if matches!(x.keys, IdxKeys::BlockMax { .. }) => self.pick_max_lead(p, l, x, rows.0, pos),
+            Op::IdxRegions(x) => self.idx_regions_lead(p, x, rows.0, pos),
+            Op::IdxPick(x) if matches!(x.keys, IdxKeys::Regions { .. }) => self.pick_regions_lead(p, l, x, rows.0, pos),
+            Op::IdxDash(x) => self.idx_dash_lead(p, x, rows.0, pos),
+            Op::IdxPick(x) if matches!(x.keys, IdxKeys::Dash { .. }) => self.pick_dash_lead(p, l, x, rows.0, pos),
             Op::NgramRows(x) => self.ngram_rows_lead(p, x, rows.0),
             Op::NgramAdd(x) => self.ngram_add_lead(p, x, rows.0),
             op => self.comp_lead(p, l, op, rows, pos),

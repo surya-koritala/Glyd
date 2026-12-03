@@ -14,7 +14,9 @@ use crate::ffi::{Error, Result};
 /// multipliers, each table's size, each table's offset), the sequence's last `order` - 1 tokens (state `hist`, int32), `per` tables an order (`row` values a
 /// table's row), the end token `eos` (a position before the sequence reads as it); `map`: each token first mapped to its compressed vocabulary's id (small int32
 /// [vocabulary], Engram's); `segments`: a segment ends at `eos`, the tokens before it read as `eos` (Ibis's); `norm`: each table's row then normed with its
-/// weights (small fp32 [tables row], a table's in turn) at f32's epsilon (Hunyuan's, `kinds::NgramForm::EngramNormed`).
+/// weights (small fp32 [tables row], a table's in turn) at f32's epsilon (Hunyuan's, `kinds::NgramForm::EngramNormed`). `mean`: the rows of the embedding's
+/// own tables instead (`kinds::NgramMean`, LongCat-Flash-Lite's: `per` its splits, the tables' sizes and offsets the kind's and the hash its sum of the
+/// tokens times powers of its radix, `reference::ngram::mean_ids`, which no kernel computes: the tables are the host's, and `hash` names nothing).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NgramRows {
     pub table: usize,
@@ -27,6 +29,7 @@ pub struct NgramRows {
     pub map: Option<usize>,
     pub segments: bool,
     pub norm: Option<usize>,
+    pub mean: Option<crate::runtime::kinds::NgramMean>,
 }
 
 /// The dilated convolution of an n-gram block's gated value: its input's norm (small [4 hidden]), its taps (small, [4 hidden, `taps_n`], `dilation` positions
@@ -65,6 +68,11 @@ pub struct NgramNormed {
     pub pad: u32,
 }
 
+/// The refusal of the averaged n-gram embedding's tables on the GPU (`NgramRows::mean`): the kernels' hash is the n-gram blocks' XOR of products, not its
+/// sum mod a table's rows, so its rows are gathered by the host alone.
+pub const MEAN_ON_GPU: &str = "a hashed n-gram embedding averaged with the word embedding whose tables are held on the GPU, where the executor gathers \
+                               its rows on the host alone (the GPU's hash is the n-gram blocks')";
+
 impl Dyn {
     /// `Op::NgramRows` on n rows of one sequence.
     pub(super) unsafe fn ngram_rows(&self, p: &Part, x: &NgramRows, n: usize) -> Result<()> {
@@ -77,6 +85,9 @@ impl Dyn {
         if std::ptr::eq(p, &self.big) && self.ngram_rows_host(x, e, n)? {
             k.ngram_hist(self.dev.stream, tok.ptr + self.rows_before(2), self.state(x.hist), n, x.order, map)?;
         } else {
+            if x.mean.is_some() {
+                return Err(Error(MEAN_ON_GPU.into()));
+            }
             let crate::kern35::Mat::Dense(table, ..) = &p.mats[x.table] else { return Err(Error("the n-gram table is not held as saved".into())) };
             let hash = x.hash.map(|i| p.small[i].ptr);
             k.ngram_rows(
@@ -136,10 +147,14 @@ impl Dyn {
         let table = if std::ptr::eq(p, &self.big) && self.ngram_rows_host(x, e, rows)? {
             0
         } else {
+            if x.mean.is_some() {
+                return Err(Error(MEAN_ON_GPU.into()));
+            }
             let crate::kern35::Mat::Dense(table, ..) = &p.mats[x.table] else { return Err(Error("the n-gram table is not held as saved".into())) };
             table.ptr
         };
-        let hash = x.hash.map(|i| p.small[i].ptr);
+        // (the averaged embedding's rows are the host's: the launch moves the states on alone and reads no hash)
+        let hash = if x.mean.is_some() { [0; 3] } else { x.hash.map(|i| p.small[i].ptr) };
         let map = x.map.map_or(0, |m| p.small[m].ptr);
         let h = (x.order - 1) * x.per;
         k.ngram_lead(self.dev.stream, tok.ptr, self.lead_states(x.hist), hash, table, e, rows, h, x.per, x.row, x.eos, (x.order, map, x.segments))?;

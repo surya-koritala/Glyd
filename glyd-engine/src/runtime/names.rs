@@ -172,6 +172,10 @@ pub const MINIMAX: Convention = Convention {
 /// LFM's: Hugging Face's, the norm after the last layer under the name `embedding_norm` (it norms no embedding: the head reads it), and no towers.
 pub const LFM: Convention = Convention { name: "LFM", final_norm: "{p}embedding_norm.weight", unread: &[], ..HF };
 
+/// LFM3-VL's (its wrapper `lfm3_vl`): LFM's, the text model under `model.language_model.`; the vision tower (`model.vision_tower.`) and its projector
+/// (`model.multi_modal_projector.`), which the text model does not run.
+pub const LFM_VL: Convention = Convention { name: "LFM (vision-language wrapper)", unread: &["model.vision_tower.", "model.multi_modal_projector."], ..LFM };
+
 /// Ling's (the `bailing_hybrid` text model under `model.`, in its vision-language wrapper too): Hugging Face's, the embedding under the name
 /// `word_embeddings`; the vision tower and its projector into the text model's width, which the text model does not run. Its draft layers follow the
 /// model's under the same names (`model.layers.{L}.`) and are read as draft heads.
@@ -255,6 +259,42 @@ pub const COSMOS: Convention = Convention {
     ],
 };
 
+/// Cosmos3-Nano's (its unified checkpoint, the layout of Cosmos3-Edge's): no prefix, a layer's attention under diffusers' names with its q and k norms
+/// (`part::COSMOS_QK_ATTN`) and Hugging Face's gated MLP. Left unread: the vision encoder, whose tensors are at the top of the names (`blocks.`,
+/// `patch_embed.`, `pos_embed.`, `merger.`, `deepstack_merger_list.`), and the diffusion generator the text model's shards hold beside it: a layer's own
+/// norms and MLP (`*_moe_gen`), its attention's products and norms, the final norm of its own, its projections in and out, its time embedder and its
+/// sound and action projections.
+pub const COSMOS_NANO: Convention = Convention {
+    name: "Cosmos3-Nano",
+    unread: &[
+        "blocks.",
+        "patch_embed.",
+        "pos_embed.",
+        "merger.",
+        "deepstack_merger_list.",
+        "proj_in.",
+        "proj_out.",
+        "time_embedder.",
+        "audio_proj_in.",
+        "audio_proj_out.",
+        "audio_modality_embed",
+        "action_proj_in.",
+        "action_proj_out.",
+        "action_modality_embed",
+        "*_moe_gen.weight",
+        "*.mlp_moe_gen.gate_proj.weight",
+        "*.mlp_moe_gen.up_proj.weight",
+        "*.mlp_moe_gen.down_proj.weight",
+        "*.self_attn.add_q_proj.weight",
+        "*.self_attn.add_k_proj.weight",
+        "*.self_attn.add_v_proj.weight",
+        "*.self_attn.to_add_out.weight",
+        "*.self_attn.norm_added_q.weight",
+        "*.self_attn.norm_added_k.weight",
+    ],
+    ..COSMOS
+};
+
 /// Kimi-K3's (the `kimi_linear` text model under `language_model.`), with the depth mix's output roles.
 pub const KIMI: Convention = Convention {
     name: "Kimi linear",
@@ -325,6 +365,19 @@ pub const NEMOTRON: Convention = Convention {
     unread: &["mtp."],
 };
 
+/// The Nemotron omni wrapper's (`nemotron_h_omni`: Nemotron 3.5 Super-VL): Nemotron-H's, the text model under `language_model.`; the RADIO vision tower
+/// (`vision_model.`), the norm of its features (`vision_projector.`) and its projector (`mlp1.`), which the text model does not run, and the text
+/// model's draft head (`language_model.mtp.`).
+pub const NEMOTRON_OMNI: Convention = Convention {
+    name: "Nemotron-H (omni wrapper)",
+    layers: "language_model.backbone.layers.",
+    embed: "language_model.backbone.embeddings.weight",
+    final_norm: "language_model.backbone.norm_f.weight",
+    head: "language_model.lm_head.weight",
+    extra: &[],
+    unread: &["language_model.mtp.", "vision_model.", "vision_projector.", "mlp1."],
+};
+
 /// Dory's (`backbone.`): Nemotron-H's layout, each of its layers one block (an attention's or an MLP's, `mixer.` the block's body), no final norm's
 /// tensor (the final norm has no weight), the logits' scale a vocabulary entry beside the head (`lm_head.logit_scale`).
 pub const DORY: Convention = Convention {
@@ -392,6 +445,20 @@ pub mod part {
         ("k", "self_attn.to_k.weight"),
         ("v", "self_attn.to_v.weight"),
         ("o", "self_attn.to_out.weight"),
+    ];
+    /// Cosmos3-Nano's attention under the same names, with a bias each product where a config has them and its queries' and keys' norms a head
+    /// (`norm_q`, `norm_k`: the text model's own, Qwen3's).
+    pub const COSMOS_QK_ATTN: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("q", "self_attn.to_q.weight"),
+        ("q_bias", "self_attn.to_q.bias"),
+        ("k", "self_attn.to_k.weight"),
+        ("k_bias", "self_attn.to_k.bias"),
+        ("v", "self_attn.to_v.weight"),
+        ("v_bias", "self_attn.to_v.bias"),
+        ("o", "self_attn.to_out.weight"),
+        ("q_norm", "self_attn.norm_q.weight"),
+        ("k_norm", "self_attn.norm_k.weight"),
     ];
     /// The MLP of two products after the attention's norm: `up` (transformers' `fc1`), the activation, `down` (`fc2`).
     pub const COSMOS_MLP: Roles = &[("norm_in", "post_attention_layernorm.weight"), ("up", "mlp.up_proj.weight"), ("down", "mlp.down_proj.weight")];
@@ -638,6 +705,8 @@ pub mod part {
         ("o", "o_proj.weight"),
     ];
     /// A dense MLP under `mlps.{0,1}` (its norm before it is the layer's `post_attention_layernorm.{0,1}`).
+    /// Flash-Lite's n-gram embedding under `ngram_embeddings`: a table and a projection a table number (`{S}`), each role those stacked (`shards`).
+    pub const LONGCAT_NGRAM: Roles = &[("ngram", "embedders.{S}.weight"), ("ngram_proj", "post_projs.{S}.weight")];
     pub const LONGCAT_MLP: Roles = &[("gate", "gate_proj.weight"), ("up", "up_proj.weight"), ("down", "down_proj.weight")];
     /// The block of experts: its router (`classifier`, the routed experts' rows then the identity ones') with the choice bias, the routed experts.
     pub const LONGCAT_MOE: Roles = &[
@@ -1461,6 +1530,15 @@ pub mod part {
         ("indexer_pool_norm", "self_attn.compressed_indexer.key_norm.weight"),
         ("indexer_wq_b", "self_attn.compressed_indexer.query_projection.weight"),
         ("indexer_weights", "self_attn.compressed_indexer.head_weight_projection.weight"),
+    ];
+    /// Hy4's first release's indexer (`IndexForm::Gated`, a key a token): the key's product and its LayerNorm, the queries' product of the query
+    /// latent, the heads' weights.
+    pub const HY_INDEXER_TOKEN: Roles = &[
+        ("indexer_wk", "self_attn.indexer.wk.weight"),
+        ("indexer_k_norm", "self_attn.indexer.k_norm.weight"),
+        ("indexer_k_norm_bias", "self_attn.indexer.k_norm.bias"),
+        ("indexer_wq_b", "self_attn.indexer.wq_b.weight"),
+        ("indexer_weights", "self_attn.indexer.weights_proj.weight"),
     ];
     /// The streams that do not mix, around a block (`StreamsP::apart`).
     pub const HY_HC_ATTN: Roles =

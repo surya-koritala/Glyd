@@ -332,6 +332,14 @@ pub struct Indexer {
     /// The gated form's queries scaled by their position before their rotary: head h's values times `indexer_scale_s`[h] ln(pos + 1) + `indexer_scale_b`[h]
     /// (roles [heads]; pos the query's position, the first token's 0), as `Mla::pos_scale` scales the attention's (Mistral Large's).
     pub pos_scale: bool,
+    /// The gated form's rotary on the TRAILING `rope` channels of each query head and of each token's key, where it is otherwise on the first (Hy4's
+    /// first release: transformers' `HYV4Indexer`, "the later portion instead of the first").
+    pub rope_tail: bool,
+    /// Another reader's epsilon of the key's norm where the family's readers differ on it (`IndexForm::Gated`'s `key` holds transformers'; Hy4's first
+    /// release: transformers norms a key at `rms_norm_eps`, vLLM at 1e-6). The two read the same wherever the indexer keeps every key, which is the
+    /// first `top_k` positions of a sequence; past them the keys' norms, so the scores and the picks, are a reader's own, and the CPU reference refuses
+    /// the position in these words (`Indexer::KEY_EPS_APART`). None: the readers agree (the config's epsilon is the other's too).
+    pub key_eps_other: Option<f32>,
 }
 
 impl Indexer {
@@ -348,6 +356,22 @@ impl Indexer {
         }
     }
 
+    /// The positions of a sequence within which an indexer whose key norm's epsilon the family's readers differ on (`key_eps_other`) keeps every key,
+    /// so that the readers are one model: a query with `n` keys at or before it keeps them all while their complete pools, n / block, number no more
+    /// than the `top_k / block` it keeps (`reference::mla::picks`), which is n < (top_k / block + 1) block. None where the readers agree.
+    pub fn eps_whole(&self) -> Option<usize> {
+        let b = self.block.max(1);
+        self.key_eps_other.map(|_| (self.top_k / b + 1) * b - 1)
+    }
+
+    /// The refusal of a gated indexer whose rotary turns the trailing channels of its queries and keys (`Indexer::rope_tail`, Hy4's first release) by a
+    /// lowering that does not run one: the CPU reference computes it, and the executor runs it in a model of the latent attention on streams that do
+    /// not mix (`dynamic::lower::latent_streams`: the rotary at the channels' offset, `MlaRot::tail`).
+    pub const ROPE_TAIL_NOT_RUN: &'static str = "an indexer of a key a token whose rotary turns the trailing channels of its queries and keys, outside a \
+                                                 model of the latent attention on streams that do not mix, which the executor does not run yet";
+    /// The refusal of a position past those where an indexer whose key norm's epsilon its readers differ on keeps every key (`Indexer::key_eps_other`).
+    pub const KEY_EPS_APART: &'static str = "past the positions where the indexer keeps every key, the family's readers norm its keys at two epsilons \
+                                             (transformers at rms_norm_eps, vLLM at 1e-6) and their picks are not one model's";
     /// The refusal of an indexer whose rotary pairs its channels otherwise than its attention's: the CPU reference computes it, the executor turns the
     /// indexer's channels by the attention's table.
     pub const ROPE_STYLE_NOT_RUN: &'static str = "an indexer's rotary of another pairing than its attention's, which the executor does not run yet";
@@ -356,21 +380,18 @@ impl Indexer {
     pub const GROUPED_NOT_RUN: &'static str =
         "an indexer whose closed groups of tokens are each one key pooled from the tokens' normed keys, beside an attention that is not a latent attention \
          or shared, which the executor does not run yet";
-    /// The refusal of an indexer of the regions form (`IndexForm::Regions`, Step5's sparse attention) where a query may leave a region out: by every
-    /// lowering but the dense one, and by the dense loader for a context past the positions within which the indexer keeps every key
-    /// (`regions_whole`). Within them the dense lowering runs the layer as the attention over every key, which it then is, and holds the model to
-    /// those positions (`dynamic::lower::dense`, `dynamic::dense::load_cached`); the CPU reference computes the kind at any length
-    /// (`reference::attention::region_choices`). What the executor has of the kind past them: the index queries' norm and rotary (its mean-pooled
-    /// and block-max indexers', kernels/qwen4x.cu `qx_ix_prep`, which turns by the table it is given), the masks of blocks of positions a key-value
-    /// head and the attention that reads them (`AttnOp::kept`, kernels/attn.cu). What it lacks: the indexer's four products laid beside the
-    /// attention's; a rotary table of the indexer's own span; a LayerNorm of the key with its bias (`qx_ix_cmp` norms by an RMS norm); rings of each
-    /// token's turned key and gate and of a closed region's summary, with the kernel that makes a summary by the softmax of the gates a channel (a
-    /// latent attention's pooled keys are its own lowering's); and a pick that sums a group's weighted heads over the summaries and writes the masks
-    /// (the mask-writing pick, `qx_ix_max`, scores a block by its best key; the weighted pick, kernels/mla.cu, writes a latent attention's list of
-    /// tokens).
+    /// The refusal of an indexer of the regions form (`IndexForm::Regions`, Step5's sparse attention) by every lowering but the dense one, and by the
+    /// dense one for a layer its kernels do not take (a window or sinks beside the indexer, another layer's keys, a rotary whose frequencies a scaling
+    /// changes, heads that are no multiple of 32). The dense lowering runs the kind at any length (`dynamic::lower::dense`: `Op::IdxRegions`, the
+    /// index queries normed and turned, each token's key by its LayerNorm and its gate into a ring, a closed region's summary into another,
+    /// kernels/qwen4x.cu `qx_rg_prep` and `qx_rg_sum`; `Op::IdxPick` of `IdxKeys::Regions`, `qx_rg_pick`, a mask of the regions a key-value head
+    /// keeps; and the attention that reads the masks, `AttnOp::kept`, kernels/attn.cu), in fp32 from the index product's bf16 values, held to the
+    /// CPU reference (`reference::attention::region_choices`) on its own choices. The masks are the warp kernels' alone, as the block-max
+    /// indexer's: a ring of 12-bit pages is not one of such a layer's, and a pass that verifies a draft's rows refuses a model with one.
     pub const REGIONS_NOT_RUN: &'static str = "an indexer over closed regions of positions (a region's summary its keys weighed a channel by the softmax \
                                                of their gates, each key-value head's index heads keeping the best regions by their weighted scores and \
-                                               the query's own), which the executor does not run yet";
+                                               the query's own), outside the dense lowering of an attention over every key of its own, which the \
+                                               executor does not run yet";
 }
 
 /// The derived form, with `form` said only where it is not the gated form with LayerNorm-ed keys (`IndexForm::LAYER_KEYS`), `rope` only where it
@@ -394,6 +415,12 @@ impl std::fmt::Debug for Indexer {
         }
         if self.pos_scale {
             s.field("pos_scale", &self.pos_scale);
+        }
+        if self.rope_tail {
+            s.field("rope_tail", &self.rope_tail);
+        }
+        if let Some(e) = &self.key_eps_other {
+            s.field("key_eps_other", e);
         }
         s.finish()
     }
@@ -468,8 +495,8 @@ pub enum IndexForm {
     /// queries they score with in FP8 (E4M3, no scale), and sum a group's four heads in a fixed order: a choice between regions whose scores are near
     /// may be another there.
     ///
-    /// The CPU reference computes it (`reference::attention::region_choices`). On the executor the dense lowering runs it within the positions where
-    /// it keeps every key (`Indexer::regions_whole`), as the attention over every key; past them nothing does (`Indexer::REGIONS_NOT_RUN`).
+    /// The CPU reference computes it (`reference::attention::region_choices`). On the executor the dense lowering runs it (`dynamic::picked`:
+    /// `Op::IdxRegions`, `IdxKeys::Regions`, the attention over the pick's masks); no other lowering does (`Indexer::REGIONS_NOT_RUN`).
     Regions { query: Norm, key: Norm },
 }
 
@@ -510,6 +537,9 @@ pub enum IndexForm {
 /// says so and warns that such coordinates are not the training's; vLLM's refuses such a prompt), so the page pairs do not turn (the attention's
 /// `Rope` gives them no frequency) and every remote block is a candidate. That is the whole of what the CPU reference computes: the page coordinates
 /// of a prompt with images are the vision towers' work, and an image is refused until they are read.
+///
+/// On the executor the dense lowering runs it (`dynamic::picked`: `Op::IdxDash`, `IdxKeys::Dash`, the attention over the pick's masks and biases,
+/// `AttnOp::dash`); no other lowering does (`Dash::NOT_RUN`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dash {
     /// The router's norm of its queries and keys (roles `index_q_norm`, `index_k_norm`).
@@ -539,11 +569,19 @@ pub struct PageAxis {
 }
 
 impl Dash {
-    /// The refusal of DASH sparse attention by every lowering: the CPU reference computes it (`reference::attention::dash_picks`), the executor has no
-    /// operation for its router (a block's summary, the entmax of the best blocks), no attention whose kept keys take a bias a block, and no table of
-    /// its rotary (exponents over the pairs that turn by position, the page's pairs with no frequency).
+    /// The refusal of DASH sparse attention by every lowering but the dense one, and by the dense one for a layer its kernels do not take (a router
+    /// that is not one head a head wide, blocks of positions that neither divide a page's 16 nor are a multiple of them, a window that is not the
+    /// local one keeping the prompt, sinks, relative logits or a soft-cap beside it, a rotary with a scaling, a vision tower). The dense lowering runs
+    /// the kind for a prompt of text (`dynamic::lower::dense`: `Op::IdxDash`, the router's query and each token's key normed, held to the clamp and
+    /// turned, a block's summary into a ring, kernels/qwen4x.cu `qx_ds_prep` and `qx_ds_sum`; `Op::IdxPick` of `IdxKeys::Dash`, `qx_ds_pick`, the
+    /// blocks read by the entmax of the best scores, a mask of the keys a row reads and a bias a block; and the attention that reads them,
+    /// `AttnOp::dash`, kernels/attn.cu `AttnArgs::pbias`), in fp32 from the router's product's bf16 values, held to the CPU reference
+    /// (`reference::attention::dash_picks`) on its own choices. The masks and the biases are the warp kernels' alone: no ring of 12-bit pages, and
+    /// under the window that keeps the prompt the pick is told each sequence's prompt length, so no graph is captured, no draft model runs beside it
+    /// and it runs on one GPU. The page coordinates of a prompt with images are the vision towers' work: an image is refused.
     pub const NOT_RUN: &'static str = "DASH sparse attention (a router that reads the best remote blocks of keys by the 1.5-entmax of their summaries' \
-                                       scores, each with a bias of its log prior, beside a local window), which the executor does not run yet";
+                                       scores, each with a bias of its log prior, beside a local window), outside the dense lowering of a prompt of \
+                                       text, which the executor does not run yet";
 }
 
 impl IndexForm {
@@ -791,6 +829,14 @@ impl Attn {
     /// mask it writes of each row's prompt and window, `AttnOp::prompt_kept`), on one GPU with no draft model (`Dyn::build`).
     pub const PROMPT_KEPT_NOT_RUN: &'static str = "an attention whose window keeps the prompt (a token the model writes attends to the whole prompt and to \
                                                    its last positions, the keys between masked), which the executor does not run yet";
+
+    /// Why a model with a window that keeps the prompt keeps no finished sequence in its slot and finds no start in the cache (the scheduler's step,
+    /// `dynamic::rows`: `keeps`, `shares_starts`; what `keepcheck` says of such a case): what a token computed turns on where its sequence's prompt
+    /// ended. A token the model wrote read the prompt and its last positions alone (and, with DASH, the prompt's blocks alone remotely); as a token of
+    /// a later request's prompt it reads every key before it. A cache of the first is not the second's, so each request runs its prompt whole.
+    pub const PROMPT_KEPT_NOT_KEPT: &'static str = "a model whose attention's window keeps the prompt keeps no finished sequence and finds no start in \
+                                                    its cache: a token it wrote read the prompt and its last positions alone, which is not what a later \
+                                                    request's prompt's token reads, so each request runs its prompt whole";
 }
 
 /// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale`, `o_norm`, `rel`, `log_scale`, `conv`, `clip`, `kv_dyn`, `token_sinks`, `kv_in` and `prompt_kept` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
@@ -1152,6 +1198,17 @@ pub struct Mamba2 {
     pub chunk: usize,
     /// The gated norm's eps.
     pub norm_eps: f32,
+}
+
+impl Mamba2 {
+    /// The refusal of a model of Mamba-2 layers whose mixture-of-experts layers are not all alike (a puzzle Nemotron-H's: Nemotron 3.5 Bolt's
+    /// `block_configs`, each layer its own count of experts, their width inside and how many a token takes). The CPU reference computes each block by
+    /// its own kind. The one loader that runs Mamba-2 layers (src/nemotron.rs, and `dynamic::nemotron` over it) holds one count, one width and one
+    /// count a token for every mixture-of-experts layer: its packs, its expert cache's budget, its Hummingbird places and its checks are sized from
+    /// that one set.
+    pub const MOE_LAYERS_DIFFER_NOT_RUN: &'static str = "Mamba-2 layers beside mixture-of-experts layers that are not all alike (a puzzle Nemotron-H's \
+         block_configs: each layer its own count of experts, their width and how many a token takes), where the loader of Mamba-2 layers holds one \
+         count and one width for every layer and does not run them yet";
 }
 
 /// The gated short convolution (LFM's `conv` layers): one product of the block's input gives three vectors of the hidden width, B, C and x, in that
@@ -1952,9 +2009,43 @@ pub struct Embed {
     pub per_layer: Option<PerLayerIn>,
     /// Where its table is held (`TableAt`).
     pub table: TableAt,
+    /// Hashed n-gram tables averaged with the token's row (LongCat-Flash-Lite's): `NgramMean`.
+    pub ngram: Option<NgramMean>,
 }
 
-/// The derived form, with `per_layer` said only where it is set and `table` only where it is not `Gpu`: the other descriptions read as they did before the
+/// A hashed n-gram embedding averaged with the word embedding (LongCat-Flash-Lite's): `splits` tables for each order o of 2..=`order`, table i = (o - 2)
+/// `splits` + j of `base` + 2 i + 1 rows, each row hidden / ((order - 1) splits) values with a projection of its own to the hidden width. A token t with the
+/// tokens t_1, t_2, ... before it in its sequence reads row (t + sum over d of 1..o of t_d (`radix`^d mod rows)) mod rows of each table of order o, the sum
+/// in int64; the walk back stops at the sequence's start and before an earlier token `eos` (that token and those before it add nothing; a token that is
+/// `eos` itself reads its own n-grams, as SGLang's kernel and unsloth's reader take it; vLLM's kernel gives that token row 0 of every table). The
+/// embedding is (word + sum over the tables of projection_i row_i) / (1 + (order - 1) splits), before the embedding's scale and norm. Roles of the model
+/// (`Described::extra`): `ngram` [the tables' rows summed, hidden / tables] (the tables stacked in order), `ngram_proj` [tables hidden, hidden / tables]
+/// (the projections stacked in order). A sequence's state: its last `order` - 1 tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NgramMean {
+    pub order: usize,
+    pub splits: usize,
+    pub base: u64,
+    pub radix: u64,
+    pub eos: u32,
+    /// Where the tables are held (`TableAt`).
+    pub table: TableAt,
+}
+
+impl NgramMean {
+    /// The refusal of the averaged n-gram embedding by a lowering that does not run it: the CPU reference computes it (`reference::ngram::mean`), and the
+    /// executor runs it in a model of the latent attention on plain residuals (`dynamic::lower::latent_moe`: the tables' rows gathered by the host,
+    /// `NgramRows::mean`, a product a table, their adds and the mean's scale before the first norm).
+    pub const NOT_RUN: &'static str = "a hashed n-gram embedding averaged with the word embedding (a table an order and a split, each row projected), \
+                                       outside a model of the latent attention on plain residuals, which the executor does not run yet";
+
+    /// The tables: (order - 1) splits.
+    pub fn tables(&self) -> usize {
+        (self.order - 1) * self.splits
+    }
+}
+
+/// The derived form, with `per_layer` and `ngram` said only where they are set and `table` only where it is not `Gpu`: the other descriptions read as they did before the
 /// fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Embed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1965,6 +2056,9 @@ impl std::fmt::Debug for Embed {
         }
         if self.table != TableAt::Gpu {
             s.field("table", &self.table);
+        }
+        if let Some(g) = &self.ngram {
+            s.field("ngram", g);
         }
         s.finish()
     }

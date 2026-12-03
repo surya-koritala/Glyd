@@ -71,6 +71,14 @@
     "plan": "8f4db3b137255b38",
     "family": "GlmDsa"
   },
+  "nemotron_bolt_config.json": {
+    "blocks": 88,
+    "tensors": 28331,
+    "kinds": "c7777cdedb111351",
+    "weights": "ca5c2b4fec31bc66",
+    "plan": "077e6d46289ecbb3",
+    "family": "refused: m is a NemotronH_Omni_Reasoning_V3 model whose layers hold Mamba-2 layers beside mixture-of-experts layers that are not all alike (a puzzle Nemotron-H's block_configs: each layer its own count of experts, their width and how many a token takes), where the loader of Mamba-2 layers holds one count and one width for every layer and does not run them yet"
+  },
   "nemotron_h_config.json": {
     "blocks": 88,
     "tensors": 41643,
@@ -231,6 +239,14 @@
     "plan": "0dca3f86e8f1245a",
     "family": "Layers"
   },
+  "headers/Cosmos3-Nano.json": {
+    "blocks": 72,
+    "tensors": 399,
+    "kinds": "faa74877b82bc522",
+    "weights": "ede8ff14ed51c897",
+    "plan": "40a9d6f4142480b2",
+    "family": "Layers"
+  },
   "headers/DeepSeek-V4-Flash-0731.json": {
     "blocks": 86,
     "tensors": 72317,
@@ -303,6 +319,14 @@
     "plan": "af6bdab47f07e3a8",
     "family": "Hunyuan"
   },
+  "headers/Hy4-preview.json": {
+    "blocks": 156,
+    "tensors": 1979,
+    "kinds": "15d7f9384c5f37dc",
+    "weights": "260adccd189c3103",
+    "plan": "911494b05753b217",
+    "family": "Hunyuan"
+  },
   "headers/Inkling-2-Small-MXFP8.json": {
     "blocks": 96,
     "tensors": 1188,
@@ -367,6 +391,14 @@
     "plan": "0fa9ead20583f698",
     "family": "Layers"
   },
+  "headers/LFM3-VL-2B.json": {
+    "blocks": 48,
+    "tensors": 286,
+    "kinds": "3dfecceb7c19b868",
+    "weights": "8a26d80bb6bd9ad5",
+    "plan": "c5774f57179d71a1",
+    "family": "Layers"
+  },
   "headers/Ling-3.2-air.json": {
     "blocks": 84,
     "tensors": 127131,
@@ -381,6 +413,14 @@
     "kinds": "48a58b5c196a0abf",
     "weights": "5b3630cf7677cb1f",
     "plan": "f72856f09c261a07",
+    "family": "LongCat"
+  },
+  "headers/LongCat-Flash-Lite.json": {
+    "blocks": 70,
+    "tensors": 11143,
+    "kinds": "ceec9777a3e881a6",
+    "weights": "10e87d8ee38e7964",
+    "plan": "52b4f90b5e8f1e62",
     "family": "LongCat"
   },
   "headers/Mellum2.1-12B-A2.5B-Instruct.json": {
@@ -455,6 +495,14 @@
     "plan": "177571f6bb9e5f4d",
     "family": "NemotronH"
   },
+  "headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json": {
+    "blocks": 88,
+    "tensors": 41643,
+    "kinds": "b4abbc3efab21433",
+    "weights": "6a70bb6ab024b79a",
+    "plan": "dd7e1bb9dd78f44e",
+    "family": "NemotronH"
+  },
   "headers/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json": {
     "blocks": 72,
     "tensors": 507,
@@ -516,7 +564,7 @@
     "tensors": 1963,
     "kinds": "4055ffcfdd147a2d",
     "weights": "3fef332ac90167f2",
-    "plan": "264a8056d9054f1f",
+    "plan": "b75df4af742583e9",
     "family": "Layers"
   },
   "headers/Unlimited-OCR-2.json": {

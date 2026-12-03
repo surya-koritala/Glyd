@@ -48,6 +48,11 @@ pub fn lowered(dir: &Path, m: &ModelConfig, st: &Stage) -> Result<ModelDesc> {
 /// stage's last layers' matrices in the computer's memory where it says so. No GPU has run a caching of this layout.
 pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
     let (kinds, label, eos, max_pos) = config(dir, m)?;
+    // (a model the lowering holds to the positions within which its indexers keep every key, Hy4's first release where its readers' epsilons differ: a
+    // longer context is refused here, in words, before anything is loaded)
+    if let Some(most) = super::lower::whole_within(&kinds).filter(|&most| o.ctx > most) {
+        return err(format!("{label}: {}", super::lower::past_whole(o.ctx, most, super::lower::whole_why(&kinds))));
+    }
     let d = super::lower::latent_streams(&kinds, eos, max_pos, &st).map_err(|e| e.context(&label))?;
     if caching.is_some() && super::experts::of_ffn_layers(&kinds, st.layers).next().is_none() {
         return err(format!("{label}: it has no experts to keep in the expert cache"));

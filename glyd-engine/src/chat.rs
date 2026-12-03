@@ -186,6 +186,9 @@ pub fn strftime(fmt: &str, t: &Civil) -> Result<String> {
 }
 
 /// `v` as Python's `json.dumps(v, ensure_ascii=False, indent=indent)` writes it: ", " and ": " between items without an indent; "," and a new line with one.
+/// The most spaces a level `tojson`'s `indent` may ask for: past any template's use (they ask for 2 or 4), and small enough that a nested value costs nothing.
+const TOJSON_MAX_INDENT: usize = 64;
+
 fn py_json(v: &Value, indent: Option<usize>, level: usize, out: &mut String) -> std::result::Result<(), minijinja::Error> {
     py_json_with(v, &JsonForm { indent, seps: None, sort: false }, level, out)
 }
@@ -458,6 +461,10 @@ impl Chat {
             // (separators=(item, key): Kimi-K3's tools declaration is compact, (",", ":"))
             let seps: Option<Value> = kwargs.get("separators")?;
             kwargs.assert_all_used()?;
+            // (a template is a model's file, not the operator's: an indent of millions is gigabytes of spaces at the first nested value)
+            if indent.is_some_and(|n| n > TOJSON_MAX_INDENT) {
+                return Err(minijinja::Error::new(ErrorKind::InvalidOperation, format!("tojson: indent is at most {TOJSON_MAX_INDENT}")));
+            }
             let seps = match seps {
                 Some(p) => {
                     let parts: Vec<String> = p.try_iter()?.map(|x| x.as_str().unwrap_or("").to_string()).collect();
@@ -1255,6 +1262,20 @@ mod tests {
         // a file that is not there
         assert!(Chat::from_file(&dir.join("none.jinja"), None).err().unwrap().to_string().contains("none.jinja"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An indent past the bound is refused in words, not written: a template of a model's files that asks for millions of spaces a level would take the server's
+    /// memory at its first nested value (found by the `chat_template` fuzz target as an out-of-memory input).
+    #[test]
+    fn tojson_refuses_an_indent_past_its_bound() {
+        let msgs = Json::Array(vec![]);
+        let x = json::parse(r#"{"a": [1]}"#).unwrap();
+        let o = Options { kwargs: vec![("x".to_string(), x)], ..Options::new(false) };
+        let c = Chat::from_template("{{ x | tojson(indent=55555558) }}").unwrap();
+        let e = c.render_json(&msgs, &o).unwrap_err().to_string();
+        assert!(e.contains("tojson: indent is at most 64"), "{e}");
+        let c = Chat::from_template("{{ x | tojson(indent=64) }}").unwrap();
+        assert!(c.render_json(&msgs, &o).unwrap().contains(&" ".repeat(128)));
     }
 
     /// `tojson` as Python's json.dumps(ensure_ascii=False): ", " and ": " between items, the order of the keys kept, non-ASCII as it is, < > & ' not escaped; `indent=4` as json.dumps(indent=4).

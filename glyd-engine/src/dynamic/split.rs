@@ -1034,13 +1034,19 @@ pub const ERNIE_RUNS: &[&str] = &[
     crate::runtime::kinds::Indexer::ROPE_STYLE_NOT_RUN,
 ];
 
+/// The parts the lowering of the latent attention on streams that do not mix runs alone (`lower::latent_streams`): a gated indexer of a key a token
+/// whose rotary turns the trailing channels of its queries and keys (`MlaRot::tail`, Hy4's first release's).
+pub const STREAMS_RUNS: &[&str] = &[crate::runtime::kinds::Indexer::ROPE_TAIL_NOT_RUN];
+
 /// The parts the lowering of the latent attention on plain residuals runs beside ERNIE's (`lower::latent_moe`): a block's gated RMS norm (`Op::NormGate`,
 /// A.X-K2's), a latent attention's indexer's rotary in halves (`MlaOp::of_halves`, DeepSeek-V3.2's indexer as A.X-K2 has it), LongCat-Flash's
 /// experts that are the identity (`moe::Router::zero`), experts on an earlier block's normed input (`lower::SHORTCUT`) and latents scaled after their norms
-/// (`SmallForm::Scaled`), dots3.note's shared key part normed before its rotary (`MlaOp::k_rope_norm`), and looped depth (`kinds::Looped`: the run's
+/// (`SmallForm::Scaled`), LongCat-Flash-Lite's hashed n-gram embedding averaged with the word embedding (`NgramRows::mean`, the first layer's first
+/// operations), dots3.note's shared key part normed before its rotary (`MlaOp::k_rope_norm`), and looped depth (`kinds::Looped`: the run's
 /// layers again over the same weights, a ring a pass, the same experts). `not_run` refuses them for the other lowerings (looped depth but the dense
 /// lowering's and the normalized layers').
 pub const PLAIN_RUNS: &[&str] = &[
+    crate::runtime::kinds::NgramMean::NOT_RUN,
     crate::runtime::kinds::NormKind::GATED_NOT_RUN,
     crate::runtime::kinds::Indexer::ROPE_STYLE_NOT_RUN,
     crate::runtime::kinds::Moe::ZERO_NOT_RUN,
@@ -1059,6 +1065,24 @@ pub const GATED_DELTA_RUNS: &[&str] = &[crate::runtime::kinds::Moe::BANK_NOT_RUN
 pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> Option<&'static str> {
     use crate::runtime::describe::Source;
     let open = |part: &'static str| (!own.contains(&part)).then_some(part);
+    // (a gated indexer whose rotary turns the trailing channels, Hy4's first release's: the lowering's of the latent attention on streams that do not
+    // mix, `STREAMS_RUNS`)
+    let tail = |b: &crate::runtime::kinds::Block| {
+        use crate::runtime::kinds::{Body, Mixer};
+        matches!(&b.body, Body::Mixer(Mixer::Mla(x)) if x.indexer.as_ref().is_some_and(|ix| ix.rope_tail))
+    };
+    if d.desc.blocks.iter().any(tail) {
+        if let Some(p) = open(crate::runtime::kinds::Indexer::ROPE_TAIL_NOT_RUN) {
+            return Some(p);
+        }
+    }
+    // (hashed n-gram tables averaged with the word embedding, LongCat-Flash-Lite's: the plain residuals' latent lowering's (`PLAIN_RUNS`); asked before
+    // the other parts, so that the refusal names it)
+    if d.desc.embed.ngram.is_some() {
+        if let Some(p) = open(crate::runtime::kinds::NgramMean::NOT_RUN) {
+            return Some(p);
+        }
+    }
     let heads = d.mtp.iter().flat_map(|(blocks, own)| blocks.iter().chain(std::iter::once(own)));
     let mut roles = d.blocks.iter().chain(std::iter::once(&d.extra)).chain(heads).flatten();
     if roles.any(|(r, s)| matches!(s, Source::Transposed(_)) || (r == "hc_scale" && matches!(s, Source::Rows(_)))) {
@@ -1073,6 +1097,21 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     let apart = blocks().any(|b| matches!(b.residual, Residual::Streams(StreamsP { apart: Some(_), .. })));
     if apart && blocks().any(|b| matches!(&b.body, Body::Mixer(m) if !matches!(m, Mixer::Mla(_)))) {
         return Some(StreamsP::APART_NOT_RUN);
+    }
+    // (Mamba-2 layers run on the Nemotron-H loader alone, which holds one set of experts' sizes for every layer: a puzzle's layers differ)
+    if blocks().any(|b| matches!(&b.body, Body::Mixer(Mixer::Mamba2(_)))) {
+        let mut sorts = d.desc.blocks.iter().zip(&d.blocks).filter_map(|(b, roles)| match &b.body {
+            Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) => {
+                let up = roles.iter().find(|(r, _)| r == "experts_up").and_then(|(_, s)| s.names().first().and_then(|n| d.shapes.get(n)));
+                Some((m, up))
+            }
+            _ => None,
+        });
+        if let Some(first) = sorts.next() {
+            if sorts.any(|x| x != first) {
+                return Some(crate::runtime::kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN);
+            }
+        }
     }
     if d.desc.head.correction {
         if let Some(p) = open(crate::runtime::kinds::Head::CORRECTION_NOT_RUN) {
@@ -1131,9 +1170,11 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }) {
         return Some(Indexer::GROUPED_NOT_RUN);
     }
-    // (DASH's router and its attention over biased blocks have no operation: no lowering runs them)
+    // (DASH's router and its attention over biased blocks: their operations are the dense lowering's, `lower::dense`)
     if mixer(&|m| matches!(m, Mixer::Attention(a) if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, crate::runtime::kinds::IndexForm::Dash(_))))) {
-        return Some(crate::runtime::kinds::Dash::NOT_RUN);
+        if let Some(p) = open(crate::runtime::kinds::Dash::NOT_RUN) {
+            return Some(p);
+        }
     }
     // (the indexer over closed regions, Step5's: its products, its rings and its pick have no operation; the dense lowering runs its layer as the
     // attention over every key within the positions where it keeps every one, and holds the model to them, `lower::dense`)
@@ -1287,6 +1328,7 @@ pub fn inkling2_parts(d: &crate::runtime::describe::Described) -> [(bool, &'stat
 /// Unlimited OCR's (an attention's window that keeps the prompt). `not_run` refuses them for the other lowerings.
 pub const DENSE_RUNS: &[&str] = &[
     crate::runtime::kinds::Indexer::REGIONS_NOT_RUN,
+    crate::runtime::kinds::Dash::NOT_RUN,
     STORED_FORM_NOT_RUN,
     crate::runtime::kinds::Moe::OUT_NORM_NOT_RUN,
     crate::runtime::kinds::Residual::PARALLEL_NOT_RUN,
@@ -1401,8 +1443,16 @@ fn lowering(d: &crate::runtime::describe::Described) -> Result<Lowering> {
         && linear(LinearKind::GatedDeltaNet)
         && !linear(LinearKind::KimiDelta)
         && !mixer(&|m| matches!(m, Mixer::Compressed(_) | Mixer::Mamba2(_) | Mixer::Mla(_)));
+    // (the latent attention on streams that do not mix, an n-gram memory beside them or none: its lowering's parts, `STREAMS_RUNS`)
+    let latent_streams = mixer(&|m| matches!(m, Mixer::Mla(_)))
+        && !mixer(&|m| matches!(m, Mixer::Compressed(_) | Mixer::Mamba2(_)))
+        && !linear(LinearKind::KimiDelta)
+        && !linear(LinearKind::GatedDeltaNet)
+        && blocks.iter().filter(|b| !matches!(b.body, Body::Ngram(_))).all(|b| matches!(&b.residual, Residual::Streams(s) if s.apart.is_some()));
     let own: &[&str] = if latent_plain {
         PLAIN_RUNS
+    } else if latent_streams {
+        STREAMS_RUNS
     } else if inkling2 {
         super::inkling2::RUNS
     } else if gated_delta {

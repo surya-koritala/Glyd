@@ -25,21 +25,28 @@ pub(crate) fn residual_op(op: &Op) -> bool {
     }
 }
 
-/// What a run of a layer's operations is: the residual's, a body's (its output in a slot), or an n-gram embedding's (`Op::NgramRows` to
-/// `Op::NgramAdd`: its output added into the streams in place).
+/// What a run of a layer's operations is: the residual's, a body's (its output in a slot), an n-gram embedding's (`Op::NgramRows` to
+/// `Op::NgramAdd`: its output added into the streams in place), or the embedding's own (the averaged n-gram embedding's, `NgramRows::mean`: its rows,
+/// their products and adds to the tokens' rows in X, to the mean's scale, the blend of X with itself; no block's, the model's first layer's first
+/// operations, which the embedding's entry runs after the description's first: `Dyn::entry_embed`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Run {
     Residual,
     Body,
     Ngram,
+    Embed,
 }
 
-/// A layer's operations as runs: (what each is, its range). An n-gram embedding's operations are a run of their own, ending at its add.
+/// A layer's operations as runs: (what each is, its range). An n-gram embedding's operations are a run of their own, ending at its add; the averaged
+/// embedding's, ending at its scale.
 pub(crate) fn runs(ops: &[Op]) -> Vec<(Run, Range<usize>)> {
     let mut v: Vec<(Run, Range<usize>)> = Vec::new();
-    let mut open = false;
+    let (mut open, mut embed) = (false, false);
     for (i, op) in ops.iter().enumerate() {
-        let run = if open || matches!(op, Op::NgramRows(_)) {
+        let mean = matches!(op, Op::NgramRows(x) if x.mean.is_some());
+        let run = if embed || mean {
+            Run::Embed
+        } else if open || matches!(op, Op::NgramRows(_)) {
             Run::Ngram
         } else if residual_op(op) {
             Run::Residual
@@ -48,6 +55,7 @@ pub(crate) fn runs(ops: &[Op]) -> Vec<(Run, Range<usize>)> {
         };
         let starts = matches!(op, Op::NgramRows(_));
         open = run == Run::Ngram && !matches!(op, Op::NgramAdd(_));
+        embed = run == Run::Embed && !matches!(op, Op::Blend { x: Slot::X, y: Slot::X, .. });
         match v.last_mut() {
             Some((k, r)) if *k == run && !starts => r.end = i + 1,
             _ => v.push((run, i..i + 1)),
@@ -62,7 +70,7 @@ pub(crate) fn runs(ops: &[Op]) -> Vec<(Run, Range<usize>)> {
 pub(crate) fn block_starts(layers: &[Vec<Op>]) -> Vec<usize> {
     let mut v = vec![0];
     for ops in layers {
-        let n = runs(ops).iter().filter(|(k, _)| *k != Run::Residual).count();
+        let n = runs(ops).iter().filter(|(k, _)| !matches!(k, Run::Residual | Run::Embed)).count();
         v.push(v[v.len() - 1] + n);
     }
     v
@@ -70,12 +78,14 @@ pub(crate) fn block_starts(layers: &[Vec<Op>]) -> Vec<usize> {
 
 /// Where each block's pieces are in the executor's layers, by the block's index in the description: its body (its layer, its operations, what its run
 /// is), the residual's operations before it in its layer (an empty range where none), and those after it where it is its layer's last body (the
-/// layer's trailing run; empty otherwise: the run between two bodies is the next one's `before`). Every operation of every layer is in exactly one piece.
+/// layer's trailing run; empty otherwise: the run between two bodies is the next one's `before`). Every operation of every layer is in exactly one piece:
+/// a block's, or the embedding's (`embed`: the averaged n-gram embedding's operations, the first layer's first, `Run::Embed`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Pieces {
     pub body: Vec<(usize, Range<usize>, Run)>,
     pub before: Vec<(usize, Range<usize>)>,
     pub after: Vec<(usize, Range<usize>)>,
+    pub embed: Option<Range<usize>>,
 }
 
 /// The pieces of a description's layers (`Pieces`); a layer with no body (its residual's operations belong to no block) is refused.
@@ -87,6 +97,13 @@ pub(crate) fn pieces(layers: &[Vec<Op>]) -> Result<Pieces> {
         for (run, r) in runs(ops) {
             if run == Run::Residual {
                 open = Some(r);
+                continue;
+            }
+            if run == Run::Embed {
+                if l != 0 || r.start != 0 || p.embed.is_some() {
+                    return err(format!("layer {l}: the embedding's operations {r:?}, which are the first layer's first"));
+                }
+                p.embed = Some(r);
                 continue;
             }
             let at = r.start;
@@ -150,7 +167,7 @@ impl Dyn {
     }
 
     /// The embedding of the pass's tokens: their rows into X (`embed`, from the GPU's table or the host's), then the description's first operation (its scale, norm
-    /// or streams), as a pass's first work.
+    /// or streams) and the embedding's own run of the first layer (`Run::Embed`, the averaged n-gram embedding's), as a pass's first work.
     pub(crate) fn entry_embed(&self, tok: &[u32]) -> Result<()> {
         let n = tok.len();
         if n == 0 || n > self.chunk {
@@ -160,7 +177,14 @@ impl Dyn {
         // SAFETY: as `entry_ops`: X and the slots the first operation writes hold a chunk's rows.
         unsafe {
             self.embed(tok)?;
-            self.op(&self.big, 0, 0, &self.big.d.first, n, (pp, pp), 0)
+            self.op(&self.big, 0, 0, &self.big.d.first, n, (pp, pp), 0)?;
+            let layer = self.big.d.layers.first().map_or(&[][..], |l| &l[..]);
+            if let Some((Run::Embed, r)) = runs(layer).into_iter().next() {
+                for i in r {
+                    self.op(&self.big, 0, i, &layer[i], n, (pp, pp), 0)?;
+                }
+            }
+            Ok(())
         }
     }
 

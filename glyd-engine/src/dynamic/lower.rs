@@ -235,7 +235,8 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 /// stored is the product's, `AttnOp::sharded`; stored in FP8 it is refused by name). Every norm of a model may be times (1 + its weight) (MiniMax's: the
 /// Qwen3.5 layout's norm operations), an MLP the gpt-oss SwiGLU (its two products with `Op::GatedAct` between them), and an attention sparse by the indexer
 /// that keeps blocks by their best key, a choice a key-value head (MiniMax's: the index queries and a key a token one product, `Op::IdxMean` over pools of
-/// one token, `Op::IdxPick` of `IdxKeys::BlockMax`, and the attention over the pick's masks, `AttnOp::kept`). An attention's window may keep the prompt
+/// one token, `Op::IdxPick` of `IdxKeys::BlockMax`, and the attention over the pick's masks, `AttnOp::kept`), or by the indexer that keeps closed regions
+/// of positions by their summaries (Step5's: `Op::IdxRegions`, `Op::IdxPick` of `IdxKeys::Regions`, the same attention). An attention's window may keep the prompt
 /// (Unlimited OCR's: its ring every key's, the attention over the masks of each row's prompt and window, `AttnOp::prompt_kept`). A
 /// sandwich's norms may be of their own (Muse Glimmer's: every block's norm times (1 + its weight), the norms after a block at an eps of theirs, the final
 /// norm times its weight): each block's output is then normed in place by its own operation (`Op::RmsNorm`) and added by the pre-norm residual's
@@ -250,37 +251,52 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 /// in turn (`Op::Add`) and the next layer's norm, or the final one, of the residual into H (`Op::LayerNorm`, its bias a small tensor of zeros), which the head
 /// reads. A
 /// kind this lowering does not take (a bias, a rope with scaling, a norm or activation of another kind) is refused, named.
-/// The positions a model with indexers over closed regions (`IndexForm::Regions`, Step5's) is held to by the dense lowering: the fewest of its
-/// indexers' (`Indexer::regions_whole`: within them each keeps every key, and its layer is the attention over every key, which is how the lowering
-/// runs it). None for a model with no such indexer. What the planner caps such a model's context at, and what the dense loader refuses a context past.
+/// The positions a model is held to by a lowering that runs it only where its indexers keep every key: a latent attention's gated indexer whose key
+/// norm's epsilon the family's readers differ on (`Indexer::key_eps_other`, Hy4's first release's; `Indexer::eps_whole`: within those positions it
+/// keeps every key and the readers are one model). The lowering of the latent attention on streams caps the context there, and its loader refuses one
+/// past it. None for a model with no such indexer. What the planner caps such a model's context at. (An indexer over closed regions,
+/// `IndexForm::Regions`, Step5's, holds its model to no positions: the dense lowering runs the kind at any length.)
 pub fn whole_within(d: &Described) -> Option<usize> {
-    let of = |b: &crate::runtime::kinds::Block| match &b.body {
-        Body::Mixer(Mixer::Attention(a)) => a.indexer.as_ref().and_then(crate::runtime::kinds::Indexer::regions_whole),
+    wholes(d).min()
+}
+
+/// Each indexer's positions of `whole_within`.
+fn wholes(d: &Described) -> impl Iterator<Item = usize> + '_ {
+    d.desc.blocks.iter().filter_map(|b| match &b.body {
+        Body::Mixer(Mixer::Mla(a)) => a.indexer.as_ref().and_then(crate::runtime::kinds::Indexer::eps_whole),
         _ => None,
-    };
-    d.desc.blocks.iter().filter_map(of).min()
+    })
+}
+
+/// Why a model `whole_within` holds to its positions is not run past them: its readers norm its indexer's keys at two epsilons
+/// (`Indexer::KEY_EPS_APART`).
+pub fn whole_why(_d: &Described) -> &'static str {
+    crate::runtime::kinds::Indexer::KEY_EPS_APART
 }
 
 /// The refusal of a context past the positions `whole_within` holds a model to, in the words `fit`, `run` and the loader give: `asked` tokens where it
-/// runs up to `most`.
-pub fn past_whole(asked: usize, most: usize) -> String {
-    format!(
-        "{asked} tokens of context, where the model runs up to {most} in this release (its sparse layers attend to every key that far; past it they \
-         are {})",
-        crate::runtime::kinds::Indexer::REGIONS_NOT_RUN
-    )
+/// runs up to `most`, and why not further (`whole_why`).
+pub fn past_whole(asked: usize, most: usize, why: &str) -> String {
+    format!("{asked} tokens of context, where the model runs up to {most} in this release (its indexers keep every key that far; {why})")
 }
 
-/// The refusal of routed experts stacked a layer in FP8 with an fp32 scale a block of each expert's matrix (Step-5-Preview's layers 3 to 87:
+/// Routed experts stacked a layer in FP8 with an fp32 scale a block of each expert's matrix (Step-5-Preview's layers 3 to 87:
 /// `moe.gate_proj.weight` with `weight_scale_inv` [experts, rows / 128, cols / 128]). A weight is its code's E4M3 value times its block's scale, a
 /// product that bf16 does not hold exactly where the scale is no power of two (the stacks with a byte's power-of-two scale, which the loader decodes
-/// to bf16, are exact there); the release's own reader multiplies in FP8 with the scales in the product. The executor's FP8 product reads a matrix
-/// with such scales (`glyd_gpu::f8`), not yet an expert's rows of a stack of them, and the experts' loader has no FP8 holding of a stack.
-pub const STACKED_F8_BLOCKS_NOT_RUN: &str = "routed experts stacked a layer in FP8 with an fp32 scale a block (a weight its code times a scale that \
-                                             bf16 does not hold exactly), which the executor's experts do not read yet";
+/// to bf16, are exact there); the release's own reader multiplies in FP8 with the scales in the product. The executor holds them as released at
+/// penguin: the experts' FP8 holding reads an expert's rows of each stack and its scales (`dynamic::experts::F8Src::Stacks`), the bytes bit for bit
+/// and the scales in the product (`glyd_gpu::f8`). The refusal of a block level of them: the bf16 nearest each weight is not the release's weight,
+/// and no save of these stacks is made yet.
+pub const STACKED_F8_BLOCKS_PENGUIN_ONLY: &str = "routed experts stacked a layer in FP8 with an fp32 scale a block (a weight its code times a scale \
+                                                  that bf16 does not hold exactly) are held as released, at penguin alone";
 
-/// Whether the description names fp32 block scales for a stack of routed experts (`STACKED_F8_BLOCKS_NOT_RUN`): a config that says its matrices are
-/// FP8 in blocks (`Described::fp8_block`) and scales for a tensor of experts stacked.
+/// The refusal of such stacks at penguin by a loader that gives the experts no FP8 holding (`dynamic::experts::Held::f8`: the dense loader gives
+/// one): they are never decoded to bf16 there.
+pub const STACKED_F8_BLOCKS_NOT_HELD: &str = "routed experts stacked a layer in FP8 with an fp32 scale a block (a weight its code times a scale that \
+                                              bf16 does not hold exactly), which this loader does not hold as released";
+
+/// Whether the description names fp32 block scales for a stack of routed experts (`STACKED_F8_BLOCKS_PENGUIN_ONLY`): a config that says its matrices
+/// are FP8 in blocks (`Described::fp8_block`) and scales for a tensor of experts stacked.
 pub fn stacked_f8_blocks(d: &Described) -> bool {
     let stack = |n: &String| d.scales.contains_key(n) && d.shapes.get(n).is_some_and(|s| s.len() == 3);
     d.fp8_block.is_some() && d.blocks.iter().flatten().any(|(r, s)| r.starts_with("experts_") && s.names().iter().any(stack))
@@ -294,11 +310,6 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         return super::ngpt::lower(d, eos, max_pos);
     }
     super::split::runs_with(d, super::split::DENSE_RUNS)?;
-    if stacked_f8_blocks(d) {
-        return err(STACKED_F8_BLOCKS_NOT_RUN);
-    }
-    // (a model held to the positions within which its indexers over closed regions keep every key: its longest context here)
-    let max_pos = whole_within(d).map_or(max_pos, |n| n.min(max_pos));
     let m = &d.desc;
     let what = super::dense::FAMILY;
     if m.blocks.len() % 2 != 0 || m.blocks.is_empty() {
@@ -475,16 +486,6 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             Body::Mixer(Mixer::ShortConv(_)) => None,
             b => return err(format!("{what}: layer {l}'s first block is {b:?}, not attention nor a short convolution")),
         };
-        // (an indexer over closed regions, Step5's: within the positions where it keeps every key (`Indexer::regions_whole`) its layer is the attention
-        // over every key, lowered so, its indexer's tensors read by nothing; the model is held to those positions below, `whole_within`)
-        let every_key = match a.and_then(|a| a.indexer.as_ref().map(|ix| (a, ix))) {
-            Some((a, ix)) if matches!(ix.form, IndexForm::Regions { .. }) => match ix.regions_whole() {
-                Some(_) if a.window.is_none() && !a.prompt_kept && a.kv_from.is_none() => Some(crate::runtime::kinds::Attn { indexer: None, ..a.clone() }),
-                _ => return err(format!("{what}: layer {l}: {}", crate::runtime::kinds::Indexer::REGIONS_NOT_RUN)),
-            },
-            _ => None,
-        };
-        let a = every_key.as_ref().or(a);
         // (the feed-forward: the gated SiLU MLP, or a mixture of experts, the layer's block of them in `Op::Moe`'s order: `experts::of_layers`)
         // (`own_act`: a dense MLP whose activation is an operation of its own between its two products, `Op::GatedAct`: the gpt-oss SwiGLU, MiniMax's; or
         // relu(x)^2 with no gate, Cosmos3-Edge's (up, relu^2, down: `moe::Act::Relu2`, the experts' kernel's mode that reads its first product's `inter`
@@ -578,7 +579,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         norm_ins.push(norm_in);
         let post = if parallel { None } else { Some(name(&mut small, one(fr, "norm_in")?)) };
         let w = mats.len();
-        // (a sparse attention's index queries' heads and width: `Slot::Qr` and `Slot::Iq`)
+        // (a sparse attention's index product's rows and its index queries' room: `Slot::Qr` and `Slot::Iq`)
         let mut index_w = (0, 0);
         // (the mixer's operations, from the block's normed input in H to its output in O; the width of its first product's rows, of its queries, and of its
         // attention's output)
@@ -592,7 +593,11 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 Some(r) if r.mrope.is_some() && m.vision.is_some() => {
                     return err(format!("{what}: layer {l}'s rotary is M-RoPE of sections {:?} beside a vision tower: {MROPE_IMAGES_NOT_RUN}", r.mrope));
                 }
-                Some(r) if r.freq_dim != r.dim || matches!(r.scaling, RopeScaling::DynamicNtk { .. } | RopeScaling::LongRope { .. }) => {
+                // (DASH's rotary, below: a table of its own frequencies, the pairs that turn by position at exponents over them alone or over the head)
+                Some(r)
+                    if (r.freq_dim != r.dim && !a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, IndexForm::Dash(_))))
+                        || matches!(r.scaling, RopeScaling::DynamicNtk { .. } | RopeScaling::LongRope { .. }) =>
+                {
                     return err(format!(
                     "{what}: layer {l}'s rope is {r:?}, where the executor's tables are the plain rotary's or one scaled the same at every length (linear, yarn, llama3)"
                 ));
@@ -602,7 +607,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 // tower, `Dyn::set_images`)
                 Some(r) => {
                     // (a scaled rotary: the frequencies and the factor the reference makes of the kind, a table of them)
-                    let scaled = (r.scaling != RopeScaling::None).then(|| crate::runtime::reference::rope::inv_freq(r));
+                    // (and DASH's rotary where its exponents are over the pairs that turn alone: the frequencies the reference makes of the kind)
+                    let scaled = (r.scaling != RopeScaling::None || r.freq_dim != r.dim).then(|| crate::runtime::reference::rope::inv_freq(r));
                     let t = Rope { theta: r.theta, dim: r.dim, pairs: r.freqs, trig64: false, scaled, learned: None };
                     Some(match ropes.iter().position(|x| (x.theta, x.dim, x.pairs) == (t.theta, t.dim, t.pairs) && x.scaled == t.scaled) {
                         Some(i) => i,
@@ -639,9 +645,10 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             // product of the block's input, the queries' rows then the key's; a token's raw key and its normed and turned one are rings after the attention's)
             let sparse = match &a.indexer {
                 None => None,
-                Some(crate::runtime::kinds::Indexer { form: IndexForm::Dash(_), .. }) => {
-                    return err(format!("{what}: layer {l}: {}", crate::runtime::kinds::Dash::NOT_RUN))
-                }
+                // (DASH's router, Unlimited OCR's second release's: its own operations, `dash` below)
+                Some(crate::runtime::kinds::Indexer { form: IndexForm::Dash(_), .. }) => None,
+                // (the indexer over closed regions, Step5's: its own operations, `regions` below)
+                Some(crate::runtime::kinds::Indexer { form: IndexForm::Regions { .. }, .. }) => None,
                 Some(ix) => {
                     let IndexForm::Max { norm: inorm, local } = ix.form else {
                         return err(format!(
@@ -668,7 +675,104 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                     Some((ix, local, table))
                 }
             };
-            let mut attn = match (a.sinks, sparse.is_some()) {
+            // (a sparse attention whose indexer keeps closed regions of positions by their summaries, a choice a key-value head, Step5's: its queries, its key,
+            // the key's gate and a weight an index head are four products of the block's input, stacked as one (rows the library packs: zero rows after
+            // them); a token's key and gate and a closed region's summary are rings after the attention's. In fp32, as the reference of the kind; the
+            // rotary of the attention's theta over the indexer's turned channels alone, which the kernel makes of theta)
+            let regions = match &a.indexer {
+                Some(ix @ crate::runtime::kinds::Indexer { form: IndexForm::Regions { query, key }, .. }) => {
+                    let Some(r) = a.rope.as_ref() else {
+                        return err(format!("{what}: layer {l}'s indexer with no rotary: its queries and keys turn by a rotary of the attention's theta"));
+                    };
+                    let ir = crate::runtime::kinds::Rope {
+                        dim: ix.rope,
+                        freqs: ix.rope / 2,
+                        freq_dim: ix.rope,
+                        style: crate::runtime::kinds::RopeStyle::Half,
+                        mrope: None,
+                        ..r.clone()
+                    };
+                    let plain = crate::runtime::kinds::Rope { scaling: RopeScaling::None, ..ir.clone() };
+                    let unscaled = ix.rope >= 2
+                        && ix.rope.is_multiple_of(2)
+                        && !matches!(r.scaling, RopeScaling::DynamicNtk { .. } | RopeScaling::LongRope { .. })
+                        && crate::runtime::reference::rope::inv_freq(&ir) == crate::runtime::reference::rope::inv_freq(&plain);
+                    if !unscaled
+                        || query.kind != NormKind::Rms
+                        || !matches!(query.weight, NormWeight::PlusOne | NormWeight::Plain)
+                        || key.kind != NormKind::Layer
+                        || key.weight != NormWeight::Plain
+                        || crate::kern::qwen4x::index_fits(ix.head_dim, ix.block).is_err()
+                        || ix.rope > ix.head_dim
+                        || ix.top_k < ix.block
+                        || ix.top_k % ix.block.max(1) != 0
+                        || !super::pages::BLOCK.is_multiple_of(ix.block.max(1))
+                        || ix.heads % a.kv_heads.max(1) != 0
+                        || ix.shared
+                        || ix.rope_style.is_some()
+                        || ix.q_in.is_some()
+                        || ix.pos_scale
+                        || ix.rope_tail
+                        || a.window.is_some()
+                        || a.prompt_kept
+                        || a.sinks
+                        || a.kv_from.is_some()
+                    {
+                        return err(format!(
+                            "{what}: layer {l}'s indexer of {ix:?} for {} key-value heads under a rotary of {r:?} and a window of {:?}: the kernels take queries                              of an RMS norm with a weight and a key of a LayerNorm, heads of a multiple of 32 up to 1,024, pairs of their channels turned by                              frequencies no scaling changes, whole regions (of positions that divide a block of the pages) kept by whole groups of index \
+                             heads, over every key of the layer's own ({})",
+                            a.kv_heads,
+                            a.window,
+                            crate::runtime::kinds::Indexer::REGIONS_NOT_RUN
+                        ));
+                    }
+                    Some((ix, *query, *key, r.theta))
+                }
+                _ => None,
+            };
+            // (DASH sparse attention: the router's query and a key a token are two products of the block's input, stacked as one (rows the library packs: zero
+            // rows after them); a token's router key and a block's summary are rings after the attention's. In fp32, as the reference of the kind; the
+            // rotary the attention's, which the kernel makes of its theta: the pairs that turn by position, the page's pairs not turned (a prompt of text
+            // is all of page 0; an image is refused with the towers the model does not read). A query's remote blocks are every one behind its local
+            // window: `image_only` asks for the blocks of its page's image tokens where it has any, and a prompt of text has none)
+            let dash = match &a.indexer {
+                Some(ix @ crate::runtime::kinds::Indexer { form: IndexForm::Dash(d), .. }) => {
+                    let Some(r) = a.rope.as_ref() else {
+                        return err(format!("{what}: layer {l}'s DASH router with no rotary: its queries and keys turn by the attention's"));
+                    };
+                    let span = crate::kern::qwen4x::dash_span(ix.block);
+                    if d.norm.kind != NormKind::Rms
+                        || d.norm.weight != NormWeight::PlusOne
+                        || span.is_none_or(|s| crate::kern::qwen4x::dash_fits(ix.head_dim, ix.block, s).is_err())
+                        || ix.top_k / ix.block.max(1) == 0
+                        || d.top_m > crate::kern::qwen4x::DASH_TOP_M
+                        || !(d.floor > 0.0 && d.sigma > 0.0 && d.scale.is_finite())
+                        || r.dim != ix.head_dim
+                        || r.freqs > r.dim / 2
+                        || r.freqs + d.pages.pairs != r.dim / 2
+                        || r.style != crate::runtime::kinds::RopeStyle::Half
+                        || r.scaling != RopeScaling::None
+                        || r.mrope.is_some()
+                        || m.vision.is_some()
+                    {
+                        return err(format!(
+                            "{what}: layer {l}'s DASH router of {ix:?} under a rotary of {r:?} (a vision tower {}): the kernels take a (1 + w) RMS norm, a head of a \
+                             multiple of 32 up to 1,024, blocks of up to {} positions that divide a page's 16 or are a multiple of them, up to {} blocks under \
+                             the entmax, a rotary in halves with no scaling whose pairs are the positions' and the page's, and a prompt of text ({})",
+                            m.vision.is_some(),
+                            crate::kern::qwen4x::DASH_BLOCK,
+                            crate::kern::qwen4x::DASH_TOP_M,
+                            crate::runtime::kinds::Dash::NOT_RUN
+                        ));
+                    }
+                    Some((ix, *d, r.clone(), span.unwrap_or(1)))
+                }
+                _ => None,
+            };
+            let mut attn = match (a.sinks, sparse.is_some() || regions.is_some()) {
+                // (DASH: the attention over the masks and the biases its router's pick writes, `AttnOp::dash`; its window, where it has one, is the local
+                // one that keeps the prompt, which the pick is told)
+                _ if dash.is_some() => AttnOp::dash(a, Slot::Proj, ring, table, qk).map_err(|e| e.context(&format!("{what}: layer {l}")))?,
                 // (a window that keeps the prompt, Unlimited OCR's: the attention over the whole context reading the masks its own kernel writes of each
                 // row's prompt and window, `AttnOp::prompt_kept`)
                 _ if a.prompt_kept => AttnOp::prompt_kept(a, Slot::Proj, ring, table, qk).map_err(|e| e.context(&format!("{what}: layer {l}")))?,
@@ -825,7 +929,135 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                         own: false,
                     }),
                 ]);
-                index_w = (ih, idim);
+                index_w = ((ih + 1) * idim, ih * idim);
+            }
+            if let Some((ix, d, r, span)) = dash {
+                let idim = ix.head_dim;
+                let index = padded(vec![one(ar, "index_q")?, one(ar, "index_k")?], &shape, 64)?;
+                if index.rows != (2 * idim).div_ceil(64) * 64 {
+                    return err(format!("{what}: layer {l}'s router's query and key are {} rows, where two of {idim} are {}", index.rows, 2 * idim));
+                }
+                let row = index.rows;
+                mats.push(index);
+                // (the norms' weights and the vector that weighs a block's keys as the kernels read them, bf16, whatever the release stores them in)
+                let mut rounded = |small: &mut Vec<String>, r: &str| -> Result<usize> {
+                    let i = name(small, one(ar, r)?);
+                    forms.push((i, SmallForm::Rounded));
+                    Ok(i)
+                };
+                let (q_norm, k_norm, cls) = (rounded(&mut small, "index_q_norm")?, rounded(&mut small, "index_k_norm")?, rounded(&mut small, "index_cls")?);
+                // (a token's router key in fp32: 2 idim bf16 values' room; a block's summary idim fp32, held in the rows of its last `span` positions,
+                // which one block of the pages holds: every ring's block is then the same positions', shared and found by name as the keys' and the
+                // values' are, and a summary is in the block of the token that closes it)
+                rings.extend([Ring::keys(2 * idim, 1, 0), Ring::keys(2 * idim / span, 1, 0)]);
+                let (keys, sums) = (ring + 1, ring + 2);
+                ops.extend([
+                    Op::Linear { w: mats.len() - 1, x: Slot::H, y: Slot::Qr, name: "indexer: product" },
+                    Op::IdxDash(super::picked::IdxDash {
+                        dim: idim,
+                        block: ix.block,
+                        span,
+                        row,
+                        q_norm,
+                        k_norm,
+                        cls,
+                        theta: r.theta,
+                        freq_dim: r.freq_dim,
+                        turned: r.freqs,
+                        eps: d.norm.eps,
+                        keys,
+                        sums,
+                    }),
+                    Op::IdxPick(super::IdxPick {
+                        heads: 1,
+                        ratio: ix.block,
+                        top_k: ix.top_k / ix.block,
+                        expand: true,
+                        tail: false,
+                        wscale: 1.0,
+                        score: super::IdxScore::F32 { dim: idim, scale: 1.0 },
+                        keys: super::IdxKeys::Dash {
+                            ring: sums,
+                            keys,
+                            cls,
+                            route: super::picked::DashRoute {
+                                nk: a.kv_heads,
+                                local: d.local,
+                                top_m: d.top_m,
+                                by: d.scale / (idim as f32).sqrt(),
+                                floor: d.floor,
+                                sigma: d.sigma,
+                                span,
+                                windowed: a.prompt_kept,
+                            },
+                        },
+                        weighted: false,
+                        cand: None,
+                        own: true,
+                    }),
+                ]);
+                // (the query in fp32: two bf16 values' room each)
+                index_w = (row, 2 * idim);
+            }
+            if let Some((ix, query, key, theta)) = regions {
+                let (ih, idim) = (ix.heads, ix.head_dim);
+                let index = padded(vec![one(ar, "index_q")?, one(ar, "index_k")?, one(ar, "index_z")?, one(ar, "index_w")?], &shape, 64)?;
+                let want = (ih + 2) * idim + ih;
+                if index.rows != want.div_ceil(64) * 64 {
+                    return err(format!(
+                        "{what}: layer {l}'s index queries, key, gate and weights are {} rows, where {ih} query heads, a key and a gate of {idim} and a weight a                          head are {want}",
+                        index.rows
+                    ));
+                }
+                let row = index.rows;
+                mats.push(index);
+                // (the norms' weights and the key's bias as the kernel reads them, bf16, whatever the release stores them in)
+                let mut rounded = |small: &mut Vec<String>, r: &str| -> Result<usize> {
+                    let i = name(small, one(ar, r)?);
+                    forms.push((i, SmallForm::Rounded));
+                    Ok(i)
+                };
+                let (q_norm, k_norm, k_bias) =
+                    (rounded(&mut small, "index_q_norm")?, rounded(&mut small, "index_k_norm")?, rounded(&mut small, "index_k_norm_bias")?);
+                // (a token's key in fp32 and its gate in bf16: 3 idim bf16 values' room; a region's summary idim fp32, held as a ring of a row a
+                // position, a region's summary the rows of its positions: its blocks are then every ring's, a block's positions, shared and found by
+                // name as the keys' and the values' are)
+                rings.extend([Ring::keys(3 * idim, 1, 0), Ring::keys(2 * idim / ix.block, 1, 0)]);
+                let (keys, sums) = (ring + 1, ring + 2);
+                let per = ih / a.kv_heads;
+                ops.extend([
+                    Op::Linear { w: mats.len() - 1, x: Slot::H, y: Slot::Qr, name: "indexer: product" },
+                    Op::IdxRegions(super::picked::IdxRegions {
+                        heads: ih,
+                        dim: idim,
+                        block: ix.block,
+                        row,
+                        q_norm,
+                        q_plus: query.weight == NormWeight::PlusOne,
+                        k_norm,
+                        k_bias,
+                        theta,
+                        turned: ix.rope,
+                        eps: (query.eps, key.eps),
+                        keys,
+                        sums,
+                    }),
+                    Op::IdxPick(super::IdxPick {
+                        heads: a.kv_heads,
+                        ratio: ix.block,
+                        top_k: ix.top_k / ix.block,
+                        expand: true,
+                        tail: false,
+                        wscale: 1.0,
+                        score: super::IdxScore::F32 { dim: idim, scale: 1.0 },
+                        keys: super::IdxKeys::Regions { ring: sums, per, row },
+                        weighted: true,
+                        cand: None,
+                        own: true,
+                    }),
+                ]);
+                // (the queries in fp32: two bf16 values' room each)
+                index_w = (row, 2 * ih * idim);
             }
             // (the short convolutions with their residual, Inkling's: the keys' and the values' in place in the product's rows before the attention prepares
             // them, one operation over their columns side by side, its taps the two tensors joined; the output's in O after its product. A state each, fp32)
@@ -892,7 +1124,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             ];
             (ops, 3 * m.hidden, 0, 0)
         };
-        (qr_w, iq_w) = (qr_w.max((index_w.0 + 1) * index_w.1), iq_w.max(index_w.0 * index_w.1));
+        (qr_w, iq_w) = (qr_w.max(index_w.0), iq_w.max(index_w.1));
         // (the MLP's two matrices, after the mixer's: its two, and a sparse attention's index product)
         let mlp_w = mats.len();
         // (a block of experts whose outputs are each normed by its own weight, Ergo's: its shared expert the lowering's own operations, on H into Xc (its two
@@ -1474,6 +1706,7 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
                         map: None,
                         segments: true,
                         norm: None,
+                        mean: None,
                     }),
                     Op::Linear { w: kv, x: Slot::In, y: Slot::Gu, name: "n-gram embedding: key and value product" },
                     Op::NgramAdd(super::ngram::NgramAdd { q: norms[0], k: norms[1], conv: Some(conv), plus_one: true, eps: n.norm.eps, normed: None }),
@@ -2813,6 +3046,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     // (the delta attention's layers: the convolutions joined, each sequence's states, the heads' channels the slots are as wide as)
     let (mut forms, mut states, mut qd, mut nh) = (Vec::new(), Vec::new(), 0, 0);
     let mut first = None;
+    // (the averaged n-gram embedding's tables, the first stage's: their matrix and a table's row's width)
+    let mut ngram_table: Option<(usize, usize)> = None;
     // (the pick the latent attention before a layer leaves, for a `shared` one: its shape, and whether it ran in this stage)
     let mut lender: Option<(super::IdxPick, bool)> = None;
     // (each layer of the stage whose latent attention makes its own latents: their ring, the latent's width and the shared key part's, for a layer that
@@ -3121,9 +3356,63 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             // (the model's first norm: the description's first operation; where it is gated, the layer's own first operation with its gate after it, so
             // that the layer's residual run makes the block's input from the residual whichever residual it is given: a run of the gate alone would
             // gate whatever H held, which a check that hands the layer a residual of its own reads as another input)
-            match gate_a {
-                Some(_) => ops.push(rounded(s0)),
-                None => first = Some(rounded(s0)),
+            // (LongCat-Flash-Lite's averaged n-gram embedding: its operations on the tokens' rows the layer's first, the embedding's own run
+            // (`entry::Run::Embed`), then the first norm the layer's own as a gated one is)
+            if let Some(g) = &m.embed.ngram {
+                if d.looped.is_some() {
+                    return err(format!("{what}: an averaged n-gram embedding before looped layers, whose first layer's operations run each pass"));
+                }
+                if mats.len() != n_mats {
+                    return err(format!("{what}: {} matrices named where the n-gram embedding's are number {n_mats}", mats.len()));
+                }
+                let rows_of = |r: &str| match role(&d.extra, r) {
+                    Some(Source::Rows(v)) if v.len() == g.tables() => Ok(v.clone()),
+                    x => err(format!("{what}: the role {r} is {x:?}, where the n-gram embedding's {} tensors are", g.tables())),
+                };
+                let (tables, projs) = (rows_of("ngram")?, rows_of("ngram_proj")?);
+                let (nt, row) = (g.tables(), h / g.tables().max(1));
+                if g.order < 2 || g.splits == 0 || row * nt != h {
+                    return err(format!("{what}: an n-gram embedding of {nt} tables for a width of {h}, where each table's row is the width over the tables"));
+                }
+                // (its tables the host's: the kernels' hash is the n-gram blocks', `ngram::MEAN_ON_GPU`)
+                if super::tables::forced().unwrap_or(g.table) != crate::runtime::kinds::TableAt::Host {
+                    return err(format!("{what}: {}", super::ngram::MEAN_ON_GPU));
+                }
+                let total: u64 = crate::runtime::reference::ngram::mean_tables(g).0.iter().sum();
+                mats.push(it(tables, total as usize, row));
+                mats.extend(projs.into_iter().map(|p| it(vec![p], h, row)));
+                // (the mean's factor, halved: the scale is the blend of the sum with itself)
+                small.push(String::new());
+                forms.push((n_small, super::SmallForm::Const(0.5 / (1 + nt) as f32, 2 * h)));
+                states.push(4 * (g.order - 1));
+                ops.push(Op::NgramRows(super::ngram::NgramRows {
+                    table: n_mats,
+                    hash: [0; 3],
+                    hist: states.len() - 1,
+                    per: g.splits,
+                    row,
+                    eos: g.eos,
+                    order: g.order,
+                    map: None,
+                    segments: false,
+                    norm: None,
+                    mean: Some(*g),
+                }));
+                for i in 0..nt {
+                    ops.extend([
+                        Op::Cols { from: Slot::In, from_row: h, from_at: i * row, to: Slot::Kv, to_row: row, to_at: 0, width: row },
+                        Op::Linear { w: n_mats + 1 + i, x: Slot::Kv, y: Slot::O, name: "n-gram embedding: projection" },
+                        Op::Add { x: Slot::O },
+                    ]);
+                }
+                ops.push(Op::Blend { x: Slot::X, y: Slot::X, factors: n_small, width: h });
+                ngram_table = Some((n_mats, row));
+                n_mats += 1 + nt;
+                n_small += 1;
+            }
+            match (&gate_a, ngram_table) {
+                (None, None) => first = Some(rounded(s0)),
+                _ => ops.push(rounded(s0)),
             }
         } else {
             ops.extend([Op::Add { x: Slot::D }, rounded(s0)]);
@@ -3214,6 +3503,10 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     if src.is_some() {
         widths[SHORTCUT as usize] = h;
     }
+    // (the averaged n-gram embedding's rows, the tables' side by side, and the one a projection reads)
+    if let Some((_, row)) = ngram_table {
+        (widths[Slot::In as usize], widths[Slot::Kv as usize]) = (h, row);
+    }
     // (a looped run's entry, which every pass starts from: the model's width)
     if entry {
         widths[Slot::Blk as usize] = h;
@@ -3258,7 +3551,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         v4: None,
         hc: (0.0, 0),
         logit_mult: 0.0,
-        host: Vec::new(),
+        // (the averaged n-gram embedding's tables, the host's: checked where its operations were made)
+        host: ngram_table.map(|t| t.0).into_iter().collect(),
         context: Vec::new(),
         // (the stored formats the description names: its loader reads an FP8 matrix by the scales' name the description gives, as released at
         // penguin and dequantised to bf16 at a block level)
@@ -3459,7 +3753,9 @@ pub(crate) const LATENT_STREAMS: &str = "a latent attention model on streams tha
 /// `enable_lm_head_fp32`) they are that product rounded once. What the executor does not run is refused by name: an indexer of groups a later layer
 /// shares (`split::not_run`, before anything else is read), and a window beside an indexer's picks (`MlaOp::of`).
 pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> Result<ModelDesc> {
-    super::split::runs(d)?;
+    super::split::runs_with(d, super::split::STREAMS_RUNS)?;
+    // (an indexer whose key norm's epsilon its readers differ on, Hy4's first release's: the model is held to the positions where it keeps every key)
+    let max_pos = whole_within(d).map_or(max_pos, |n| n.min(max_pos));
     use super::mla::{MlaIn, MlaOp};
     use super::ngram::{NgramAdd, NgramNormed, NgramRows};
     use super::residual::HC_N;
@@ -3565,6 +3861,8 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
     let (mut mats, mut small, mut rings, mut ops_all) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut forms, mut states, mut tables) = (Vec::new(), Vec::new(), Vec::new());
     let (mut n_mats, mut n_small, mut n_moe, mut inter, mut latent, mut memory_w) = (0, 0, 0, 0, 0, 0);
+    // (the pick the latent attention before a layer leaves, for a `shared` one: its shape, and whether it ran in this stage)
+    let mut lender: Option<(super::IdxPick, bool)> = None;
     for (l, &(memory, ai)) in at.iter().enumerate() {
         let (ab, fb) = (&m.blocks[ai], &m.blocks[ai + 1]);
         let (a, f) = (&d.blocks[ai], &d.blocks[ai + 1]);
@@ -3612,6 +3910,7 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
                 map: Some(s),
                 segments: false,
                 norm: Some(s + 4),
+                mean: None,
             };
             let normed = NgramNormed { bias: s + 7, gamma: s + 8, scale: s + 9, pad: n.eos };
             ops.extend([
@@ -3640,8 +3939,23 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
         let m0 = n_mats;
         // (pools of tokens give the query's own pool's tokens after the best pools')
         let tail = x.indexer.as_ref().is_some_and(|i| i.block > 1);
-        let op = MlaOp::of(&kind, MlaIn::Fused { w: m0 }, m0 + 1, m0 + 2, n_small + 5, rings.len(), tail, table)
+        let mut op = MlaOp::of(&kind, MlaIn::Fused { w: m0 }, m0 + 1, m0 + 2, n_small + 5, rings.len(), tail, table)
             .map_err(|e| e.context(format!("{what}: layer {l}")))?;
+        // (a shared indexer's picks are the ones the latent attention before it made, of the same pick (its keys the lender's ring), in this stage: Hy4's
+        // first release's layers whose `indexer_types` entry is "shared")
+        if let (Some(p), Some((q, _))) = (op.lent.as_mut(), &lender) {
+            p.keys = q.keys;
+        }
+        match (&op.lent, &lender) {
+            (Some(p), Some((q, here))) if p == q && (*here || !mine) => {}
+            (Some(p), Some((q, _))) if p != q => return err(format!("{what}: layer {l} takes picks of {p:?} from a layer whose are {q:?}")),
+            (Some(_), Some(_)) => return err(split_apart_picks(l)),
+            (Some(_), None) => return err(format!("{what}: layer {l}'s indexer is shared, with no latent attention with an indexer before it")),
+            (None, _) => {}
+        }
+        if let Some(p) = op.indexer.as_ref().map(|x| x.pick.clone()).or(op.lent.clone()) {
+            lender = Some((p, mine || lender.as_ref().is_some_and(|x| x.1 && op.lent.is_some())));
+        }
         // (the feed-forward: a dense MLP's activation with its SwiGLU limit; None: a block of experts, in a latent of its own projections where it has one)
         let mlp_act = match &fb.body {
             Body::Ffn(Ffn::Mlp(mlp)) => {
@@ -6371,14 +6685,16 @@ mod tests {
     }
 
     /// Step5, its small model (the logits checks' random one) and the release (the recorded header). The description reads every tensor of the
-    /// manifest at the manifest's shape, the indexer's seven a full layer among them. The dense lowering takes the small model as the same model with
-    /// no indexers, its full layers the attention over every key, held to the positions within which the indexers keep every key (regions of 4,
-    /// the 255 best and the query's own: 1,024; a model whose own longest context is shorter keeps its own); the indexers' tensors are read by no
-    /// operation. Every other lowering refuses it by the regions indexer's name, and so does the attention's own operation given the kind as it is.
-    /// The release is refused by the form its routed experts are stored in; the same description with no stored formats lowers, held to 4,104
-    /// positions. A full layer under a window is no such layer and is refused by the indexer's name.
+    /// manifest at the manifest's shape, the indexer's seven a full layer among them. The dense lowering takes the small model with its sparse
+    /// attention, at the model's own longest context: a full layer is its q, k, v and gate product, the index product (the queries' rows, the key's,
+    /// its gate's, a weight a head, then zero rows to rows that pack), the indexer's queries, keys and regions (`Op::IdxRegions`), the pick that
+    /// keeps regions by their summaries' weighted scores, a mask a key-value head (`IdxKeys::Regions`), and the attention over the masks
+    /// (`AttnOp::kept`), with a ring of the tokens' keys and gates and one of the regions' summaries after its keys and values; a sliding layer is the
+    /// plain attention under its window. Every other lowering refuses the model by the regions indexer's name, and so does the attention's own
+    /// operation given the kind as it is. The release lowers the same way, whatever form its experts are stored in. A full layer under a window is no
+    /// such layer and is refused by the indexer's name.
     #[test]
-    fn step5_lowers_as_attention_over_every_key_within_the_positions_its_indexers_keep_every_key() {
+    fn step5_lowers_with_its_indexer_over_closed_regions() {
         use crate::runtime::kinds::Indexer;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let manifest: serde_json::Value =
@@ -6403,11 +6719,39 @@ mod tests {
             }
             whole
         };
-        assert_eq!((whole_within(&kinds), whole_within(&without(&kinds))), (Some(1024), None));
+        assert_eq!((whole_within(&kinds), whole_within(&without(&kinds))), (None, None));
         let m = dense(&kinds, vec![1], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
-        assert_eq!((m.max_pos, m.layers.len()), (1024, 4));
-        assert_eq!(format!("{m:?}"), format!("{:?}", dense(&without(&kinds), vec![1], 1024).unwrap()));
-        assert!(!format!("{m:?}").contains("sparse_indexer"));
+        assert_eq!((m.max_pos, m.layers.len()), (4096, 4));
+        let names = |ops: &[Op]| ops.iter().map(super::super::rows::op_name).collect::<Vec<_>>();
+        let full = ["Linear", "Linear", "IdxRegions", "IdxPick", "Attn", "Linear"];
+        assert_eq!(names(&m.layers[1])[1..7], full);
+        assert_eq!(names(&m.layers[3])[1..7], full);
+        assert!(!names(&m.layers[0]).iter().chain(&names(&m.layers[2])).any(|n| n.starts_with("Idx")));
+        // (8 index heads of 64, a key and a gate of 64 and 8 weights: 648 rows, 704 as packed; the queries in fp32)
+        assert_eq!((m.width(Slot::Qr), m.width(Slot::Iq)), (704, 2 * 8 * 64));
+        // (a full layer's three rings after a sliding layer's one: keys and values, a token's key (fp32) and gate (bf16), a region's summary (fp32))
+        assert_eq!(m.rings.len(), 2 + 2 * 3);
+        for l in [1, 3] {
+            let ops = &m.layers[l];
+            let Some(Op::Attn(a)) = ops.iter().find(|o| matches!(o, Op::Attn(_))) else { panic!("layer {l}") };
+            assert_eq!((a.kept, a.window, a.nk, a.warp_only(), a.lib_decode()), (Some(4), 0, 4, true, false), "layer {l}");
+            let Some(Op::IdxRegions(x)) = ops.iter().find(|o| matches!(o, Op::IdxRegions(_))) else { panic!("layer {l}") };
+            assert_eq!((x.heads, x.dim, x.block, x.row, x.turned, x.theta, x.eps, x.q_plus), (8, 64, 4, 704, 16, 1e7, (1e-5, 1e-5), true), "layer {l}");
+            assert_eq!((x.keys, x.sums), (a.ring + 1, a.ring + 2), "layer {l}");
+            let shape = |r: &Ring| (r.d, r.nk, r.window, r.values, r.ratio);
+            assert_eq!((shape(&m.rings[x.keys]), shape(&m.rings[x.sums])), ((3 * 64, 1, 0, false, 1), (2 * 64 / 4, 1, 0, false, 1)), "layer {l}");
+            let Some(Op::IdxPick(p)) = ops.iter().find(|o| matches!(o, Op::IdxPick(_))) else { panic!("layer {l}") };
+            assert_eq!((p.heads, p.ratio, p.top_k, p.dim()), (4, 4, 255, 64), "layer {l}");
+            assert_eq!(p.keys, super::super::IdxKeys::Regions { ring: x.sums, per: 2, row: 704 }, "layer {l}");
+            // (the norms' weights and the key's bias as the kernel reads them, bf16)
+            for i in [x.q_norm, x.k_norm, x.k_bias] {
+                assert!(
+                    m.small[i].contains(".self_attn.sparse_indexer_") && m.forms.contains(&(i, super::super::SmallForm::Rounded)),
+                    "layer {l}: {}",
+                    m.small[i]
+                );
+            }
+        }
         assert_eq!(dense(&kinds, vec![1], 512).unwrap().max_pos, 512);
         use super::super::split::{runs_with, DENSE_RUNS, ERNIE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS};
         assert!(runs_with(&kinds, DENSE_RUNS).is_ok());
@@ -6416,46 +6760,43 @@ mod tests {
         }
         let Body::Mixer(Mixer::Attention(a)) = &kinds.desc.blocks[2].body else { panic!() };
         assert_eq!(AttnOp::of(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg, format!("attention: {}", Indexer::REGIONS_NOT_RUN));
-        assert!(AttnOp::kept(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg.contains("no block-max indexer"));
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
         // (a full layer under a window: its keys are not every key)
         let mut windowed = kinds.clone();
         if let Body::Mixer(Mixer::Attention(a)) = &mut windowed.desc.blocks[2].body {
             a.window = Some(8);
         }
-        assert!(dense(&windowed, vec![1], 4096).unwrap_err().msg.ends_with(Indexer::REGIONS_NOT_RUN));
-        // (the release: refused by its experts' stored form; in bf16, the same layers held to 4,104 positions)
+        let e = dense(&windowed, vec![1], 4096).unwrap_err().msg;
+        assert!(e.contains("layer 1's indexer") && e.contains("a window of Some(8)") && e.contains(Indexer::REGIONS_NOT_RUN), "{e}");
+        // (the release: its experts' stored form is the loader's to hold, the lowering the bf16 model's, at its own longest context; 23 full layers,
+        // each 16 index heads of 256 in 4 groups keeping the 512 best closed regions of 8 positions)
         let (released, _) = header("Step-5-Preview.json");
         let rk = crate::runtime::describe::describe(&serde_json::from_str(&released).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
         assert!(stacked_f8_blocks(&rk) && !stacked_f8_blocks(&kinds));
-        assert_eq!(dense(&rk, vec![1], 1 << 20).map(|_| ()).unwrap_err().msg, STACKED_F8_BLOCKS_NOT_RUN);
+        let as_released = dense(&rk, vec![1], 1 << 20).unwrap_or_else(|e| panic!("{}", e.msg));
         let mut bf16 = rk.clone();
         (bf16.scales.clear(), bf16.fp8_block = None);
         let m = dense(&bf16, vec![1], 1 << 20).unwrap_or_else(|e| panic!("{}", e.msg));
-        assert_eq!((whole_within(&bf16), m.max_pos, m.layers.len()), (Some(4104), 4104, 92));
-        assert!(past_whole(4105, 4104).starts_with("4105 tokens of context, where the model runs up to 4104 in this release"));
-    }
-
-    /// A context past the positions Step5's small model is held to is refused by the dense loader in words, before anything is loaded: 1,025 where it
-    /// runs up to 1,024.
-    #[cfg(feature = "dev")]
-    #[test]
-    fn a_context_past_the_positions_step5_is_held_to_is_refused_by_its_loader() {
-        let dir = std::env::temp_dir().join(format!("glyd-step5-past-{}", std::process::id()));
-        crate::logits::step5_random(&dir).unwrap();
-        let o = super::super::Opts { ctx: 1025, chunk: 64, graph: false, device: 0, layout: None };
-        let e = super::super::dense::load(&dir, &o).map(|_| ()).unwrap_err().msg;
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(e.contains(&past_whole(1025, 1024)) && e.contains(crate::runtime::kinds::Indexer::REGIONS_NOT_RUN), "{e}");
+        assert_eq!(format!("{as_released:?}"), format!("{m:?}"));
+        assert_eq!((whole_within(&bf16), m.max_pos, m.layers.len()), (None, 1 << 20, 92));
+        let picks: Vec<&super::super::IdxPick> = m.layers.iter().flatten().filter_map(|o| if let Op::IdxPick(p) = o { Some(p) } else { None }).collect();
+        assert_eq!(picks.len(), 23);
+        assert!(picks
+            .iter()
+            .all(|p| (p.heads, p.ratio, p.top_k, p.dim()) == (4, 8, 512, 256) && matches!(p.keys, super::super::IdxKeys::Regions { per: 4, .. })));
     }
 
     /// Unlimited OCR's second release, its small model (the logits checks' random one) and the release (the recorded header): the description reads
-    /// every tensor of the manifest at the manifest's shape, the router's five a layer among them, and no lowering takes it: the dense lowering and
-    /// the table of what each lowering runs refuse it by DASH's name, whatever parts a lowering names as its own, and so does the attention's
-    /// operation as a lowering makes it. With the routers taken out the lowering names DASH's rotary, whose table it has not either; with the plain
-    /// rotary too the description is the first release's, which lowers.
+    /// every tensor of the manifest at the manifest's shape, the router's five a layer among them. The dense lowering takes it with DASH sparse
+    /// attention: a layer is its q, k and v product, the router's product (the query's rows, the key's, then zero rows to rows that pack), the
+    /// router's queries, keys and blocks (`Op::IdxDash`), the pick that reads the best remote blocks with their biases (`IdxKeys::Dash`), and the
+    /// attention over the pick's masks and biases (`AttnOp::dash`), with a ring of the tokens' router keys and one of the blocks' summaries after its
+    /// keys and values, and one table of DASH's rotary (the pairs that turn by position, at the frequencies the kind's reference makes). The pick is
+    /// told a sequence's prompt (`keeps_prompt`: no graph is captured, no 12-bit pages). Every other lowering refuses the model by DASH's name, and
+    /// so does the attention's own operation given the kind as it is. With the routers taken out the lowering names DASH's rotary, which is the
+    /// router's layers' alone; with the plain rotary too the description is the first release's, which lowers.
     #[test]
-    fn unlimited_ocr_2_is_refused_by_every_lowering_in_dashs_name() {
+    fn unlimited_ocr_2_lowers_with_its_dash_router() {
         use crate::runtime::kinds::Dash;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let manifest: serde_json::Value =
@@ -6472,23 +6813,73 @@ mod tests {
         assert_eq!(have.iter().filter(|n| n.contains(".self_attn.dash_router.")).count(), 4 * 5);
         let (released, _) = header("Unlimited-OCR-2.json");
         let rk = crate::runtime::describe::describe(&serde_json::from_str(&released).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
-        for (d, max_pos) in [(&kinds, 4096), (&rk, 131_072)] {
-            let e = dense(d, vec![1], max_pos).map(|_| ()).unwrap_err().msg;
-            assert_eq!(e, Dash::NOT_RUN);
+        let names = |ops: &[Op]| ops.iter().map(super::super::rows::op_name).collect::<Vec<_>>();
+        // (head, key-value heads, block, the rows of a summary, remote blocks read, the local window in blocks, the pairs that turn, their exponents' span)
+        for (d, max_pos, layers, (hd, nk, block, span, keep, local, turned, freq_dim)) in
+            [(&kinds, 4096, 4, (128, 4, 4, 4, 3, 2, 63, 126)), (&rk, 131_072, 12, (128, 10, 32, 16, 12, 4, 63, 126))]
+        {
             use super::super::split::{runs, runs_with, DENSE_RUNS, ERNIE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS};
-            for own in [&[][..], DENSE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS, ERNIE_RUNS] {
+            assert!(runs_with(d, DENSE_RUNS).is_ok());
+            for own in [&[][..], GATED_DELTA_RUNS, PLAIN_RUNS, ERNIE_RUNS] {
                 assert_eq!(runs_with(d, own).unwrap_err().msg, Dash::NOT_RUN);
             }
             assert_eq!(runs(d).unwrap_err().msg, Dash::NOT_RUN);
+            let m = dense(d, vec![1], max_pos).unwrap_or_else(|e| panic!("{}", e.msg));
+            assert_eq!((m.max_pos, m.layers.len(), m.rings.len()), (max_pos, layers, 3 * layers));
+            assert_eq!(m.ropes.iter().map(|r| (r.theta, r.dim, r.pairs)).collect::<Vec<_>>(), [(1e4, hd, turned)]);
+            assert_eq!(m.ropes[0].scaled.is_some(), freq_dim != hd);
+            assert!(super::super::keeps_prompt(&m) && super::super::kv12::shapes(&m).iter().all(Option::is_none));
+            assert_eq!((m.width(Slot::Qr), m.width(Slot::Iq)), ((2 * hd).div_ceil(64) * 64, 2 * hd));
+            for (l, ops) in m.layers.iter().enumerate() {
+                let at = names(ops).iter().position(|n| *n == "IdxDash").unwrap_or_else(|| panic!("layer {l}: {:?}", names(ops)));
+                assert_eq!(names(ops)[at - 2..at + 4], ["Linear", "Linear", "IdxDash", "IdxPick", "Attn", "Linear"], "layer {l}");
+                let (Op::IdxDash(x), Op::IdxPick(p), Op::Attn(a)) = (&ops[at], &ops[at + 1], &ops[at + 2]) else { panic!("layer {l}") };
+                assert_eq!((a.dash, a.window, a.kept, a.prompt_kept, a.nk, a.d), (Some((block, local * block)), 0, None, None, nk, hd), "layer {l}");
+                assert_eq!((a.warp_only(), a.lib_decode(), a.rope.map(|r| (r.span, r.pairs))), (true, false, Some((hd, turned))), "layer {l}");
+                assert_eq!(
+                    (x.dim, x.block, x.span, x.row, x.theta, x.freq_dim, x.turned, x.eps),
+                    (hd, block, span, (2 * hd).div_ceil(64) * 64, 1e4, freq_dim, turned, 1e-6),
+                    "layer {l}"
+                );
+                assert_eq!((x.keys, x.sums), (a.ring + 1, a.ring + 2), "layer {l}");
+                let shape = |r: &Ring| (r.d, r.nk, r.window, r.values, r.ratio);
+                assert_eq!(
+                    (shape(&m.rings[a.ring]), shape(&m.rings[x.keys]), shape(&m.rings[x.sums])),
+                    ((hd, nk, 0, true, 1), (2 * hd, 1, 0, false, 1), (2 * hd / span, 1, 0, false, 1)),
+                    "layer {l}"
+                );
+                assert_eq!((p.heads, p.ratio, p.top_k, p.dim(), p.weighted), (1, block, keep, hd, false), "layer {l}");
+                let super::super::IdxKeys::Dash { ring, keys, cls, route } = p.keys else { panic!("layer {l}: {:?}", p.keys) };
+                assert_eq!((ring, keys, cls), (x.sums, x.keys, x.cls), "layer {l}");
+                assert_eq!((route.nk, route.local, route.top_m, route.sigma, route.span, route.windowed), (nk, local, 16, 1.0, span, true), "layer {l}");
+                let Body::Mixer(Mixer::Attention(kind)) = &d.desc.blocks[2 * l].body else { panic!("layer {l}") };
+                let Some(crate::runtime::kinds::IndexForm::Dash(dk)) = kind.indexer.as_ref().map(|ix| ix.form) else { panic!("layer {l}") };
+                assert_eq!((route.by, route.floor), (dk.scale / (hd as f32).sqrt(), dk.floor), "layer {l}");
+                // (the norms' weights and the vector that weighs a block's keys as the kernels read them, bf16)
+                for i in [x.q_norm, x.k_norm, x.cls] {
+                    assert!(
+                        m.small[i].contains(".self_attn.dash_router.") && m.forms.contains(&(i, super::super::SmallForm::Rounded)),
+                        "layer {l}: {}",
+                        m.small[i]
+                    );
+                }
+            }
         }
         let Body::Mixer(Mixer::Attention(a)) = &kinds.desc.blocks[0].body else { panic!() };
         assert_eq!(AttnOp::of(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg, format!("attention: {}", Dash::NOT_RUN));
         // (the operations of a window that keeps the prompt and of the block-max indexer's masks are not its either)
         assert!(AttnOp::prompt_kept(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg.contains("an indexer (true)"));
         assert!(AttnOp::kept(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg.contains("no block-max indexer"));
+        // (nor is DASH's a window of another length, or one that does not keep the prompt)
+        for edit in [|a: &mut crate::runtime::kinds::Attn| a.window = Some(12), |a: &mut crate::runtime::kinds::Attn| a.prompt_kept = false] {
+            let mut other = a.clone();
+            edit(&mut other);
+            let e = AttnOp::dash(&other, Slot::Proj, 0, Some(0), None).unwrap_err().msg;
+            assert!(e.contains("no window or the local one as the window that keeps the prompt"), "{e}");
+        }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
-        // (the routers taken out, the next part the executor lacks is DASH's rotary, its exponents over the pairs that turn by position; with the
-        // plain rotary too, the layers are the first release's, which the dense lowering takes)
+        // (the routers taken out, the lowering names DASH's rotary, its exponents over the pairs that turn by position: a table the router's layers
+        // alone are given; with the plain rotary too, the layers are the first release's, which the dense lowering takes)
         let mut first = kinds.clone();
         for (b, roles) in first.desc.blocks.iter_mut().zip(first.blocks.iter_mut()) {
             if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
@@ -7027,6 +7418,108 @@ mod tests {
             assert_eq!(c.router.flags(), 128 | 1 | 2 | (2 << 8) | (1 << 16), "{ix:?}");
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::GlmDsa));
+    }
+
+    /// Hy4's first release's small model: the lowering of the latent attention on streams that do not mix takes its indexer of a key a token, whose
+    /// rotary turns the trailing channels of its queries and keys (`MlaRot::tail`: the attention's 64 channels of the indexer's 128), on the layers whose
+    /// indexer is their own; the layers whose indexer is shared hold none and take the picks of the last such layer before them (`MlaOp::lent`, its keys'
+    /// ring), and a stage that begins at one of them is refused in words. Its epsilon is 1e-6, the readers' one: no bound of its positions. The release
+    /// (its recorded header, 1e-5) is held to the positions where its indexer keeps every key, 2,048, by the lowering, in the words of the readers' two
+    /// epsilons.
+    #[test]
+    fn the_random_hy4_lowers_its_trailing_rotary_and_lent_picks() {
+        use super::super::Stage;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |f: &str| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures").join(f)).unwrap()).unwrap() };
+        let config = |f: &str| -> serde_json::Value { serde_json::from_str(read(f)["config"].as_str().unwrap()).unwrap() };
+        let kinds = crate::runtime::describe::describe(&config("hy4_tiny_manifest.json")).unwrap_or_else(|e| panic!("{}", e.msg));
+        let d = latent_streams(&kinds, vec![2], 4096, &Stage::whole(4)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let mla: Vec<&super::super::mla::MlaOp> = d.layers.iter().flatten().filter_map(|op| if let Op::Mla(a) = op { Some(a) } else { None }).collect();
+        assert_eq!(mla.len(), 4);
+        for (l, a) in mla.iter().enumerate() {
+            let own = l < 2;
+            assert_eq!((a.indexer.is_some(), a.lent.is_some()), (own, !own), "layer {l}");
+            assert_eq!(a.rot.map(|r| (r.index, r.tail)), Some(if own { (64, true) } else { (0, false) }), "layer {l}");
+        }
+        let pick = &mla[1].indexer.as_ref().unwrap().pick;
+        assert_eq!((pick.top_k, pick.ratio, mla[1].indexer.as_ref().unwrap().dim), (12, 1, 128));
+        assert_eq!((mla[2].lent.as_ref(), mla[3].lent.as_ref()), (Some(pick), Some(pick)));
+        assert_eq!((whole_within(&kinds), d.max_pos), (None, 4096));
+        let apart = latent_streams(&kinds, vec![2], 4096, &Stage { layers: (2, 4), first: false, last: true }).unwrap_err().msg;
+        assert_eq!(apart, split_apart_picks(2));
+        latent_streams(&kinds, vec![2], 4096, &Stage { layers: (1, 4), first: false, last: true }).unwrap_or_else(|e| panic!("{}", e.msg));
+        // (the release: its epsilon is not the other reader's)
+        let release = crate::runtime::describe::describe(&config("headers/Hy4-preview.json")).unwrap_or_else(|e| panic!("{}", e.msg));
+        let why = crate::runtime::kinds::Indexer::KEY_EPS_APART;
+        assert_eq!((whole_within(&release), whole_why(&release)), (Some(2048), why));
+        let low = latent_streams(&release, vec![2], 131072, &Stage::whole(release.desc.blocks.len() / 2)).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(low.max_pos, 2048);
+        assert!(
+            past_whole(4096, 2048, why).starts_with("4096 tokens of context, where the model runs up to 2048 in this release")
+                && past_whole(1, 1, why).contains(why)
+        );
+    }
+
+    /// LongCat-Flash-Lite's small model: the first layer begins with the averaged n-gram embedding's operations, the embedding's own run
+    /// (`entry::Run::Embed`, no block's): the tables' rows by the host (`NgramRows::mean`, the tables one matrix held there, a state of the sequence's
+    /// last 4 tokens), each table's row through its projection added to the tokens' rows, and the mean's scale, the blend of X with itself by half of
+    /// 1/9 each; then the layer's own first norm, and LongCat-Flash's layers as they are. The description's first operation is none. A stage of the second
+    /// layer holds none of it; tables on the GPU are refused in words.
+    #[test]
+    fn the_random_longcat_lite_lowers_its_averaged_embedding_first() {
+        use super::super::entry::{pieces, runs, Run};
+        use super::super::{SmallForm, Stage};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/longcat_lite_tiny_manifest.json")).unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap()).unwrap();
+        let g = kinds.desc.embed.ngram.unwrap();
+        let (h, nt) = (kinds.desc.hidden, g.tables());
+        assert_eq!((h, nt, g.order), (256, 8, 5));
+        let d = latent_moe(&kinds, vec![2], 4096, &Stage::whole(2)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let plain: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/longcat_tiny_manifest.json")).unwrap()).unwrap();
+        let base = latent_moe(
+            &crate::runtime::describe::describe(&serde_json::from_str(plain["config"].as_str().unwrap()).unwrap()).unwrap(),
+            vec![2],
+            4096,
+            &Stage::whole(2),
+        )
+        .unwrap();
+        let ops = &d.layers[0];
+        let Op::NgramRows(x) = &ops[0] else { panic!("{:?}", ops[0]) };
+        assert_eq!((x.mean, x.per, x.row, x.order, x.eos, x.map, x.segments, x.norm), (Some(g), 2, 32, 5, 2, None, false, None));
+        assert_eq!(
+            (d.host.clone(), d.states[x.hist], d.mats[x.table].rows, d.mats[x.table].cols),
+            (vec![x.table], 16, (0..8).map(|i| 8192 + 2 * i + 1).sum(), 32)
+        );
+        assert_eq!(d.mats[x.table].members, (0..8).map(|i| format!("model.ngram_embeddings.embedders.{i}.weight")).collect::<Vec<_>>());
+        for i in 0..nt {
+            let (Op::Cols { from: Slot::In, from_row, from_at, to: Slot::Kv, to_row: 32, to_at: 0, width: 32 }, Op::Linear { w, x: Slot::Kv, y: Slot::O, .. }) =
+                (&ops[1 + 3 * i], &ops[2 + 3 * i])
+            else {
+                panic!("table {i}: {:?}", &ops[1 + 3 * i..3 + 3 * i])
+            };
+            assert_eq!((*from_row, *from_at, *w), (h, 32 * i, x.table + 1 + i), "table {i}");
+            assert_eq!((d.mats[*w].members.clone(), d.mats[*w].rows, d.mats[*w].cols), (vec![format!("model.ngram_embeddings.post_projs.{i}.weight")], h, 32));
+            assert!(matches!(ops[3 + 3 * i], Op::Add { x: Slot::O }), "table {i}");
+        }
+        let Op::Blend { x: Slot::X, y: Slot::X, factors, width } = ops[1 + 3 * nt] else { panic!("{:?}", ops[1 + 3 * nt]) };
+        assert_eq!(width, h);
+        assert!(d.forms.iter().any(|(k, f)| *k == factors && *f == SmallForm::Const(0.5 / 9.0, 2 * h)) && d.small[factors].is_empty());
+        assert!(matches!(ops[2 + 3 * nt], Op::RmsNorm { x: Slot::X, y: Slot::H, .. }) && matches!(d.first, Op::Nop));
+        // (the rest of the layer is LongCat-Flash's, whose first norm is the description's first operation)
+        assert_eq!(ops.len() - (3 + 3 * nt), base.layers[0].len());
+        assert_eq!((d.layers[1].len(), d.widths[Slot::In as usize], d.widths[Slot::Kv as usize]), (base.layers[1].len(), h, 32));
+        let r = runs(ops);
+        assert_eq!((r[0].clone(), r[1].0), ((Run::Embed, 0..2 + 3 * nt), Run::Residual));
+        let p = pieces(&d.layers).unwrap();
+        assert_eq!((p.embed.clone(), p.body.len(), p.before[0].clone()), (Some(0..2 + 3 * nt), 10, (0, 2 + 3 * nt..3 + 3 * nt)));
+        assert_eq!(pieces(&base.layers).unwrap().embed, None);
+        let later = latent_moe(&kinds, vec![2], 4096, &Stage { layers: (1, 2), first: false, last: true }).unwrap();
+        assert!(later.host.is_empty() && !later.layers.iter().flatten().any(|op| matches!(op, Op::NgramRows(_))));
+        let mut gpu = kinds.clone();
+        gpu.desc.embed.ngram = Some(crate::runtime::kinds::NgramMean { table: crate::runtime::kinds::TableAt::Gpu, ..g });
+        assert!(latent_moe(&gpu, vec![2], 4096, &Stage::whole(2)).unwrap_err().msg.contains(super::super::ngram::MEAN_ON_GPU));
     }
 
     /// LongCat-Flash's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the

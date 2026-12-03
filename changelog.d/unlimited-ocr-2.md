@@ -1,7 +1,7 @@
 - Unlimited OCR's second release (`unlimited-ocr`) is described, its text model alone: the first release's layers, each attention DASH sparse
-  attention. `glyd run` and `glyd fit` still refuse it, now by the one part the executor lacks, in DASH's name: the CPU reference computes the
-  model, and no GPU path runs it yet. Its vision encoders, its projector and the two vectors are left by name, as the first release's are, and with
-  them the tensors of an earlier indexer that the family's readers drop beside the router.
+  attention. `glyd run` and `glyd fit` take it by the dense loader, at penguin, for a prompt of text. Its vision encoders, its projector and the two
+  vectors are left by name, as the first release's are, and with them the tensors of an earlier indexer that the family's readers drop beside the
+  router.
 - A new form of the indexer kind, DASH's router (`IndexForm::Dash`), written from the family's two readers: a query and a key a token from products of
   their own, normed by one plus a weight and turned by the attention's rotary; a block's summary the mean of its keys weighed by a learned vector; of
   the remote blocks' scores the 16 best take a 1.5-entmax prior, the best of those are read, each key with a bias of its block's log prior, in one
@@ -13,5 +13,30 @@
   what one of the family's readers computes for such a prompt, with a warning that it is not the training's layout; the other refuses it. The page
   coordinates of a prompt with images come with the vision towers; an image is refused until then.
 - The CPU reference computes all of it and is held by tests written by hand (the entmax, a block's summary, a row's keys and biases, the rotary, the
-  attention against its parts). A small random model of the layout is a case of the logits checks, its fixture the CPU reference's: `logitscheck`
-  skips its levels (no engine yet) and `kindcheck` does not run it, each said by name. No GPU has run the family.
+  attention against its parts). A small random model of the layout is a case of the logits checks and of `kindcheck`, its fixture the CPU
+  reference's: on its fixed tokens every layer's router leaves remote blocks out and reads others with biases that are not 0, which a host test
+  holds.
+- On the executor the dense lowering runs the kind (kernels/qwen4x.cu and kernels/attn.cu), in fp32 from the router's product's bf16 values as the
+  reference does: the router's query and each token's key, normed, held to the clamp and turned by the attention's rotary, the key into a ring; a
+  block's summary, made once by the row that closes the block, into another; the pick, which scores the remote blocks, takes the 16 best, gives them
+  their entmax priors and reads the best of those, writing a mask of the keys the row reads (its local window's and the read blocks' keys of the
+  prompt) and a bias a block; and the attention over the masks, a key behind the window taking its block's bias before the softmax. The rotary is a
+  table of its own frequencies: the pairs that turn by position, the page's pair left as it is. The block a prompt ends in is summarised by the
+  pick, of its prompt's keys alone, so a summary in the cache does not depend on where a prompt ends and the rings are paged, kept, shared and found
+  by name as the keys and values are.
+- What does not run it says so in words: every lowering but the dense one; a router that is not one head a head wide, blocks that neither divide a
+  page's 16 positions nor are a multiple of them (64 at most), more than 32 blocks under the entmax, a window that is not the local one keeping
+  the prompt, sinks, relative logits, a soft-cap or a rotary with a scaling beside it, a model with a vision tower. As with the first release's
+  window, the pick is told each sequence's prompt length when a pass is launched: such a model captures no graph, runs on one GPU with no draft
+  model, and its keys and values are not held in 12-bit pages. An image is refused: the model reads none.
+- A model whose attention's window keeps the prompt, either release, keeps no finished sequence in its slot and finds no start in its cache: each
+  request runs its prompt whole. A token the model wrote read the prompt and its last positions alone, which is not what the same token reads as
+  part of a later request's prompt, so a conversation's next turn that went on from the first turn's keys and values did not give the reply the
+  same prompt gives alone (`keepcheck` showed it on both releases' small models: 4 of its 16 comparisons). `keepcheck` now says so for such a case.
+- An RTX 4080 SUPER ran the second release's small model: `logitscheck` holds the engine to the reference on the engine's own choices (each of the
+  router's choices apart judged by the reference's router on the engine's own router queries and keys: every one the reference's choice there),
+  `kindcheck` holds each layer, and `usercheck` four sequences at once, prompts in one pass or one a pass. The same model with blocks of 32
+  positions (a summary in its block's last 16 rows, as the release's; one remote block read of two, so no bias there) passes `kindcheck` too, and
+  so does a prompt that ends inside a block. A deliberate fault in the pick (the worst blocks
+  taken) and one in the bias (none written) each fail both checks. The release itself has not been run: `glyd fit` plans it at penguin on every
+  preset GPU, over 32,768 positions (30,052 on an 8 GB card).

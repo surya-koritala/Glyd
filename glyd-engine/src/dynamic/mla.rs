@@ -78,6 +78,18 @@ pub enum IdxKeys {
     /// query's own block and the `local` - 1 before it among them; a list a head, as a mask of the blocks (src/dynamic/picked.rs `KeptRun`), which the attention
     /// after it reads (`AttnOp::kept`).
     BlockMax { ring: usize, local: usize },
+    /// A ring of the closed regions' summaries (a region's the rows of its positions: `Op::IdxRegions`'s), scored a key-value head by its `per` index
+    /// heads' weighted scores (`runtime::kinds::IndexForm::Regions`, Step5's): the pick's `heads` the key-value heads, its `ratio` the positions a region,
+    /// its `top_k` the closed regions a head keeps, the query's own kept beside them; the heads' weights at the end of the index product's row in Qr (`row`
+    /// wide, after the queries, the key and the gate); a list a head, as the block-max indexer's mask (`picked::KeptRun`), which the attention after it
+    /// reads (`AttnOp::kept`).
+    Regions { ring: usize, per: usize, row: usize },
+    /// A ring of the blocks' summaries of DASH's router (`runtime::kinds::IndexForm::Dash`, Unlimited OCR's second release's; a block's the rows of its
+    /// last positions: `Op::IdxDash`'s), scored by the router's one query: the pick's `ratio` the positions a block, its `top_k` the remote blocks read,
+    /// of the best the 1.5-entmax is over (`route`, `picked::DashRoute`); `keys` the ring of the tokens' router keys (the block the prompt ends in is
+    /// summarised of its prompt's keys alone) and `cls` the small tensor that weighs a block's keys. A mask a row, a bit a position, the same for
+    /// each key-value head, and a bias a block read (`picked::KeptRun`), which the attention after it reads (`AttnOp::dash`).
+    Dash { ring: usize, keys: usize, cls: usize, route: super::picked::DashRoute },
 }
 
 /// The sparse-attention indexer's pick (`runtime::kinds::Indexer`), every family's: for each query, the score of each complete entry of `ratio` tokens that it can
@@ -218,7 +230,12 @@ impl MlaIndexer {
     /// The ring of its keys.
     pub fn ring(&self) -> usize {
         match self.pick.keys {
-            IdxKeys::Ring(r) | IdxKeys::Entries(r) | IdxKeys::Pools(r) | IdxKeys::BlockMax { ring: r, .. } => r,
+            IdxKeys::Ring(r)
+            | IdxKeys::Entries(r)
+            | IdxKeys::Pools(r)
+            | IdxKeys::BlockMax { ring: r, .. }
+            | IdxKeys::Regions { ring: r, .. }
+            | IdxKeys::Dash { ring: r, .. } => r,
         }
     }
 }
@@ -334,11 +351,14 @@ impl MlaParts {
 }
 
 /// A latent attention's rotary: table `table` of the description's (`ModelDesc::ropes`, `rope / 2` pairs) turns interleaved pairs of each query head's rope
-/// channels and of the shared key part at their tokens' positions, and of the first `index` channels of the indexer's keys and query heads (0: none of them).
+/// channels and of the shared key part at their tokens' positions, and of the first `index` channels of the indexer's keys and query heads (0: none of them);
+/// where `tail`, of their trailing `index` channels (`kinds::Indexer::rope_tail`, Hy4's first release's gated indexer: the same launches at the channels'
+/// offset; Hunyuan's groups turn their trailing channels whatever this says, `IdxGroups`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MlaRot {
     pub table: usize,
     pub index: usize,
+    pub tail: bool,
 }
 
 impl MlaRot {
@@ -434,7 +454,12 @@ impl MlaOp {
                     && r.freq_dim == r.dim
                     && r.freqs * 2 == r.dim =>
             {
-                Some(MlaRot { table: t, index: k.indexer.as_ref().filter(|x| !x.shared).map_or(0, |x| x.rope) })
+                // (the indexer's trailing channels: a gated indexer's of the layer's own, by the attention's pairing)
+                let tail = k.indexer.as_ref().is_some_and(|x| !x.shared && x.rope_tail && matches!(x.form, kinds::IndexForm::Gated { .. }));
+                if tail && k.indexer.as_ref().is_some_and(|x| x.rope_style.is_some()) {
+                    return err("a latent attention's indexer that turns its trailing channels by another pairing than its attention's");
+                }
+                Some(MlaRot { table: t, index: k.indexer.as_ref().filter(|x| !x.shared).map_or(0, |x| x.rope), tail })
             }
             (Some(r), _) => {
                 return err(format!(
@@ -1414,7 +1439,9 @@ impl Dyn {
                 self.mla_rope(r.iq.ptr, ih * id, (ih, id), id - rt.index, pos, rt.table, rt.index / 2, n, false)?;
             }
             if let Some(rt) = turn {
-                self.mla_rope(r.iq.ptr, ih * id, (ih, id), 0, pos, rt.table, rt.index / 2, n, a.parts.index_half)?;
+                // (the channels turned: a head's first, or its trailing ones, `MlaRot::tail`)
+                let off = if rt.tail { id - rt.index } else { 0 };
+                self.mla_rope(r.iq.ptr, ih * id, (ih, id), off, pos, rt.table, rt.index / 2, n, a.parts.index_half)?;
                 match ix.key {
                     KeyNorm::Layer(eps) => {
                         launch!(k.layernorm, [nr, 1, 1], [128, 1, 1], s; r.ix.ptr, id as i32, sm(ix.k_norm), sm(ix.k_bias), r.ix.ptr, id as i32, 0u64, 0u64, 0i64, id as i32, eps)?
@@ -1423,7 +1450,7 @@ impl Dyn {
                         launch!(k.rms2, [nr, 1, 1], [256, 1, 1], s; r.ix.ptr, id as i32, sm(ix.k_norm), r.ix.ptr, id as i32, 0u64, 0u64, 0i64, id as i32, eps)?
                     }
                 }
-                self.mla_rope(r.ix.ptr, id, (1, 0), 0, pos, rt.table, rt.index / 2, n, a.parts.index_half)?;
+                self.mla_rope(r.ix.ptr, id, (1, 0), off, pos, rt.table, rt.index / 2, n, a.parts.index_half)?;
             }
             // (each token's key normed into its cache's row, as the kind's form says: a LayerNorm with its bias, or the weighted RMS norm; the rows that decode at once,
             // each through its own table, then each other sequence's rows)
@@ -1756,6 +1783,8 @@ mod tests {
                 rope_style: None,
                 q_in: None,
                 pos_scale: false,
+                rope_tail: false,
+                key_eps_other: None,
             }),
             head_mix: 0,
             sinks: false,
@@ -2044,7 +2073,7 @@ mod tests {
             ..one(64)
         };
         let t = MlaOp::of(&turning(64), MlaIn::Direct { kv_a: 1 }, 0, 2, 0, 0, false, Some(0)).unwrap();
-        assert_eq!((t.rot, t.rope), (Some(MlaRot { table: 0, index: 64 }), 64));
+        assert_eq!((t.rot, t.rope), (Some(MlaRot { table: 0, index: 64, tail: false }), 64));
         assert!(MlaOp::of(&turning(64), MlaIn::Direct { kv_a: 1 }, 0, 2, 0, 0, false, None).is_err(), "a rotary and no table");
         // (an indexer that turns fewer channels than the attention's rotary would step through the table's rows by its own pairs: refused by name)
         let e = MlaOp::of(&turning(32), MlaIn::Direct { kv_a: 1 }, 0, 2, 0, 0, false, Some(0)).unwrap_err().msg;

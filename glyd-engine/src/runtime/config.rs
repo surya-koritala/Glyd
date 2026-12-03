@@ -147,6 +147,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Given<T> {
     }
 }
 
+/// The wrapper whose releases hold the text model's config under `llm_config` (Nemotron 3.5 Super-VL's and Bolt's `nemotron_h_omni`; transformers' class
+/// reads the key as `text_config`'s older name).
+pub const LLM_CONFIG_WRAPPER: &str = "nemotron_h_omni";
+
 /// A config.json, parsed once.
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
@@ -201,7 +205,9 @@ impl ModelConfig {
         let top = v.as_object().ok_or_else(|| Error("config.json is not an object".into()))?.clone();
         // (a driving policy's vision-language model, Alpamayo 2's: its text model the `text_config` of its `vlm_config`, beside an action expert of its own)
         let vlm_text = top.get("vlm_config").and_then(|v| v.get("text_config"));
-        let (text, nested) = match (top.get("text_config"), vlm_text) {
+        // (the Nemotron omni wrapper's releases name the text model `llm_config`, the key transformers reads as `text_config`)
+        let llm = top.get("llm_config").filter(|_| top.get("model_type").and_then(Value::as_str) == Some(LLM_CONFIG_WRAPPER));
+        let (text, nested) = match (top.get("text_config").or(llm), vlm_text) {
             (Some(Value::Object(t)), _) => (t.clone(), true),
             (Some(_), _) => return err("config.json: text_config is not an object"),
             (None, Some(Value::Object(t))) => (t.clone(), true),
@@ -223,6 +229,13 @@ impl ModelConfig {
                 if let Some(v) = merged.get(own).cloned() {
                     merged.insert(key.into(), v);
                 }
+            }
+        }
+        // (a Nemotron-H config that lists its layers' types and does not count them, Nemotron 3.5 Super-VL's `llm_config`: the count is the list's, as
+        // the family's class takes it)
+        if !merged.contains_key("num_hidden_layers") {
+            if let Some(n) = text.get("layers_block_type").and_then(Value::as_array).map(Vec::len) {
+                merged.insert("num_hidden_layers".into(), n.into());
             }
         }
         let shared = typed(&merged, "config.json")?;
@@ -310,13 +323,19 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         // (Inkling 2 beside them: an attention and experts on the normed depth mix, its block attention residuals, penguin on the dynamic route by its
         // description; its Mini size, `inkling2_loop`, is no family: its description refuses its looped layers)
         _ if m == "inkling2" || m == "inkling2_text" => Family::Ling,
-        // (LongCat-Flash by its architecture: its configs name no model type; its Lite releases' architectures describe no layers and are no family)
-        _ if a == "LongcatFlashForCausalLM" => Family::LongCat,
+        // (LongCat-Flash by its architecture: its configs name no model type; Flash-Lite beside it, the same layers after a hashed n-gram
+        // embedding averaged with the word one, the embedding's own operations; Flash-Lite-Sparse's architecture describes no layers and is no family)
+        _ if a == "LongcatFlashForCausalLM" || a == "LongcatFlashNgramForCausalLM" => Family::LongCat,
         _ if a == "NemotronHForCausalLM" => Family::NemotronH,
+        // (Nemotron 3.5 Super-VL by its wrapper's type over a `nemotron_h` text model: the same layers, its tensors under `language_model.`)
+        _ if m == LLM_CONFIG_WRAPPER && nested == Some("nemotron_h") => Family::NemotronH,
+        // (a puzzle Nemotron-H, alone or under the wrapper (Nemotron 3.5 Bolt's), is no family yet: it is described, and refused by the part the
+        // family's loader does not run, `kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN`)
         _ if m == "deepseek_v4" => Family::DeepSeekV4,
         _ if m == "deepseek_v41" => Family::DeepSeekV41,
         _ if m == "ernie5_5_moe" => Family::Ernie,
-        _ if m == "hy_v4_flash" => Family::Hunyuan,
+        // (Hy4's first release beside it, alone or under its wrapper: the same layers with an indexer of a key a token whose trailing channels turn)
+        _ if m == "hy_v4_flash" || m == "hy_v4" || m == "hy_v4_vl" => Family::Hunyuan,
         _ if m == "qwen4_exp" => Family::FlashNext,
         _ if m.starts_with("gemma4") || nested.is_some_and(|t| t.starts_with("gemma4")) => Family::Gemma4,
         // (the plain dense kind: every model type the description builder's `llama` reading takes, whatever the release calls its architecture)
@@ -341,7 +360,8 @@ pub fn family_of(text: &str) -> Option<Family> {
     let v: Value = serde_json::from_str(text).ok()?;
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let arch = v.get("architectures").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str).unwrap_or("");
-    let nested = v.get("text_config").filter(|t| t.is_object()).map(|t| s(t, "model_type"));
+    let llm = v.get("llm_config").filter(|_| s(&v, "model_type") == LLM_CONFIG_WRAPPER);
+    let nested = v.get("text_config").or(llm).filter(|t| t.is_object()).map(|t| s(t, "model_type"));
     family_by(arch, &s(&v, "model_type"), nested.as_deref())
 }
 

@@ -577,8 +577,23 @@ pub fn picks_apart(picked: &[Vec<crate::runtime::reference::mla::Picked>], picks
                         max_choices(&one, local, &c, &(0..=e.pos).collect::<Vec<usize>>(), &e.q, e.pos as u32).ok().and_then(|mut v| v.pop())
                     })
                     .flatten(),
+                // (the regions indexer's picks a key-value head: the reference's scoring of the closed regions on the engine's own index queries of
+                // the head's group, their weights and its summaries, as traced)
+                crate::runtime::kinds::IndexForm::Regions { .. } => {
+                    (!e.q.is_empty() && e.keys.len() >= e.pos / b).then(|| crate::runtime::reference::attention::regions_on(ix, &e.q, &e.w, &e.keys, e.pos))
+                }
+                // (DASH's router's blocks: the reference's router on the engine's own router query, its vector that weighs a block's keys and its
+                // tokens' router keys, as traced, under the prompt length its pick was told)
+                crate::runtime::kinds::IndexForm::Dash(d) => (!e.q.is_empty() && e.keys.len() > e.pos)
+                    .then(|| {
+                        let prompt = e.inside.as_ref().and_then(|v| v.first().copied());
+                        crate::runtime::reference::attention::dash_on(ix, &d, &e.q, &e.w, &e.keys, e.pos, prompt)
+                    })
+                    .flatten(),
                 _ => Some(pick_on(ix, e, &e.w)),
             };
+            // (a DASH router's picks are its blocks: a pool each)
+            let b = if matches!(ix.form, crate::runtime::kinds::IndexForm::Dash(_)) { 1 } else { b };
             let pools = |a: &[usize], z: &[usize]| {
                 let n = r.score.len().max(on.as_ref().map_or(0, |on| on.score.len()));
                 let mut p: Vec<usize> = a.iter().filter(|x| !z.contains(x) && **x < n * b).map(|x| x / b).collect();
@@ -1075,8 +1090,8 @@ fn ref_moe_blocks(m: &crate::runtime::reference::model::RefModel) -> Vec<usize> 
 
 /// The blocks of a reference model with an indexer of their own, in the model's order, each with its indexer as the picks' judge takes it: each latent
 /// attention's with one of its own, and each compressed attention's that picks for itself (an index source: DeepSeek-V4.1's, V4's own indexers), each
-/// entry a pool of its own; and an attention's whose indexer picks a list a key-value head (the block-max indexer: MiniMax's), once for each of its
-/// index heads, in the heads' order (`ref_pass` gives head h's picks to the h-th of a block's entries).
+/// entry a pool of its own; and an attention's whose indexer picks a list a key-value head (the block-max indexer, MiniMax's; the one over closed
+/// regions, Step5's), once for each of its key-value heads, in the heads' order (`ref_pass` gives head h's picks to the h-th of a block's entries).
 fn ref_indexed_blocks(m: &crate::runtime::reference::model::RefModel) -> Vec<(usize, crate::runtime::kinds::Indexer)> {
     use crate::runtime::kinds::{Body, IndexForm, Indexer, Mixer};
     (0..m.layers.len())
@@ -1085,12 +1100,13 @@ fn ref_indexed_blocks(m: &crate::runtime::reference::model::RefModel) -> Vec<(us
             Body::Mixer(Mixer::Compressed(c)) if c.ratio > 0 && c.share.is_none_or(|s| s.picks.is_none()) => {
                 c.indexer.clone().map(|ix| (b, Indexer { block: 1, ..ix })).into_iter().collect()
             }
-            // (an attention whose indexer picks a list a key-value head, the block-max one: an entry a head, the block's heads in order. The indexer
-            // over closed regions, Step5's, is none of these: the executor runs its layer as the attention over every key within the positions where
-            // the indexer keeps every one, and traces no picks, so the reference's choices are its own, free, at every token; that the two give the
-            // same logits is the check)
+            // (an attention whose indexer picks a list a key-value head: the block-max one, an entry an index head, and the one over closed regions,
+            // Step5's, an entry a key-value head (its group of index heads); the block's heads in order)
             Body::Mixer(Mixer::Attention(a)) => match &a.indexer {
                 Some(ix @ Indexer { form: IndexForm::Max { .. }, .. }) => vec![(b, ix.clone()); ix.heads],
+                Some(ix @ Indexer { form: IndexForm::Regions { .. }, .. }) => vec![(b, ix.clone()); a.kv_heads],
+                // (DASH's router: one choice for every head, of the remote blocks it reads, a pool a block)
+                Some(ix @ Indexer { form: IndexForm::Dash(_), .. }) => vec![(b, ix.clone())],
                 _ => Vec::new(),
             },
             _ => Vec::new(),
@@ -2331,6 +2347,17 @@ pub fn lfm3_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/lfm3_tiny_manifest.json"), out, 0x2026_1127_0000_0051, true, "LFM model")
 }
 
+/// LFM3-VL's small model, its text model alone: `lfm3_random`'s layers (six layers 512 wide, gated short convolutions beside a full and a sliding
+/// attention, each part between two norms, the head the embedding) under the wrapper's names (`names::LFM_VL`: `model.language_model.`). Its config is
+/// the release's wrapper with a vision tower's keys (a small one's), whose tensors it has none of: the description leaves the tower, and the model
+/// reads no images. The family's case, no release's.
+pub fn lfm3_vl_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/lfm3_vl_tiny_manifest.json"), out, LFM3_VL_SEED, true, "LFM3-VL model")
+}
+
+/// The seed of `lfm3_vl_random`'s draw.
+pub const LFM3_VL_SEED: u64 = 0x2026_1203_0000_0041;
+
 /// Cosmos3-Edge's small model, its text model alone (four layers 512 wide, each an attention over the whole context then the MLP of two products and no gate,
 /// relu(x)^2 between them, 1536 wide; 4 query and 2 key-value heads of 128 with no q or k norm, the rotary M-RoPE of sections 24, 20 and 20 at base 1e8,
 /// which a text's tokens turn by as the plain rotary; the head its own matrix, a vocabulary of 4096), in the release's layout: its one shard in the folder
@@ -2342,6 +2369,19 @@ pub fn cosmos_random(out: &Path) -> Result<()> {
 
 /// The seed of `cosmos_random`'s draw.
 pub const COSMOS_SEED: u64 = 0x2026_1129_0000_0071;
+
+/// Cosmos3-Nano's small model, its text model alone (four layers 512 wide, Qwen3-VL's: 4 query and 2 key-value heads of 128 with their queries and keys
+/// normed a head, the rotary M-RoPE of sections 24, 20 and 20 at base 5e6, which a text's tokens turn by as the plain rotary; the gated SiLU MLP of
+/// 1536; the head its own matrix, a vocabulary of 4096), in the release's layout: its one shard in the folder `transformer/` and the root index naming
+/// it, under the release's names (`names::COSMOS_NANO`: the attention's products and norms as diffusers names them). Its config is the release's
+/// wrapper with a vision tower's keys (a small one's), whose tensors it has none of: the description leaves the tower, and the model reads no images.
+/// The family's case, no release's.
+pub fn cosmos_nano_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/cosmos3_nano_tiny_manifest.json"), out, COSMOS_NANO_SEED, true, "Cosmos3-Nano model")
+}
+
+/// The seed of `cosmos_nano_random`'s draw.
+pub const COSMOS_NANO_SEED: u64 = 0x2026_1203_0000_0073;
 
 /// Muse Glimmer's small model (four layers 512 wide, each part between two norms times (1 + their weight), the norms after a part at an eps of 1e-8 and the
 /// others at 1e-5; the embedding normed with no weight; 4 query and 2 key-value heads of 128, the queries and keys normed with no weight, the queries times
@@ -2500,6 +2540,17 @@ pub fn longcat_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/longcat_tiny_manifest.json"), out, seed, true, "LongCat-Flash model")
 }
 
+/// LongCat-Flash-Lite's small model (`longcat_random`'s layers under the release's architecture, `LongcatFlashNgramForCausalLM`, after its hashed n-gram
+/// embedding: 2 tables for each order of 2 to 5, table i of 2 x 4096 + 2 i + 1 rows of 32, each with a projection to the width of 256, averaged with the
+/// word embedding): the family's case, no release's. The fixed tokens begin with the end token (2), so the walk back of the tokens after it stops there.
+/// Its seed is `LONGCAT_LITE_SEED`.
+pub fn longcat_lite_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/longcat_lite_tiny_manifest.json"), out, LONGCAT_LITE_SEED, true, "LongCat-Flash-Lite model")
+}
+
+/// The seed of `longcat_lite_random`'s draw.
+pub const LONGCAT_LITE_SEED: u64 = 0x2026_1203_0000_0c48;
+
 /// Unlimited OCR's small text model (four layers 512 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; 4 heads of 128 over 4
 /// key heads with the plain rotary over the head, every layer's attention over a window of 2 positions that keeps the prompt; the first layer's
 /// feed-forward the gated MLP of 1024, the others' 16 experts of 128, 4 a token by the softmax of the router's logits, not divided by their sum, beside
@@ -2529,18 +2580,57 @@ pub const UNLIMITED_OCR_2_SEED: u64 = 0x2026_1202_0000_0002;
 /// keys; layers sliding, full, sliding, full: a sliding layer 4 heads of 64 over 4 key-value heads, a window of 8 positions, the rotary over the whole
 /// head at theta 10,000; a full layer 8 heads of 64 over the 4, the rotary over half the head at 10,000,000 under the release's llama3 scaling of
 /// factor 1, and the sparse indexer: 8 index heads of 64 in 4 groups, 16 channels turned, regions of 4 positions, the 255 best kept beside the query's
-/// own, so every key within 1,024 positions, the context the checks run the executor at (`dyn_opts`), which runs these layers as the attention over
-/// every key that far; every attention's queries and keys normed a head and its output gated a head; the first and the last layers' feed-forward the gated MLP of
+/// own, so every key within 1,024 positions, the context the checks run the executor at (`dyn_opts`): its picks' masks hold every key that far;
+/// every attention's queries and keys normed a head and its output gated a head; the first and the last layers' feed-forward the gated MLP of
 /// 1024, the two between 16 experts of 128, 4 a token by sigmoid scores and a choice bias, divided by their sum and times 3, beside a shared expert of
 /// 128, their matrices three stacks a layer as the release holds them; every SwiGLU held to 7): the family's case, no release's. Its reference is the
-/// kind's own, the indexer's choices computed at every token: that the engine's logits are its logits is the proof, on a GPU, that the layer is the
-/// attention over every key at these lengths. Its seed is `STEP5_SEED`.
+/// kind's own, the indexer's choices computed at every token (every region, at these lengths; `step5-sparse` is the case whose choices leave
+/// regions out). Its seed is `STEP5_SEED`.
 pub fn step5_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/step5_tiny_manifest.json"), out, STEP5_SEED, false, "Step5 text model")
 }
 
 /// The seed of `step5_random`'s draw.
 pub const STEP5_SEED: u64 = 0x2026_1202_0000_0003;
+
+/// Step5's small model past the positions where its indexer keeps every key (the `step5-sparse` case): `step5_random`'s shape with its index
+/// heads keeping the 2 best closed regions of 4 positions beside the query's own (`topk` 2, where the family's case keeps 255), so that every key is
+/// attended to within 12 positions and no further: on the checks' tokens (a prompt of 24, 12 steps, a long prompt of 150) each key-value head's
+/// group of index heads leaves whole regions out from the thirteenth token on, by its summaries' weighted scores, and the engine's full layers are
+/// the sparse attention itself (`dynamic::picked::IdxRegions`, the pick's masks, the attention over them), held to this reference on its own
+/// choices (`Case::on_choices`). Its seed is `STEP5_SPARSE_SEED`.
+pub fn step5_sparse_random(out: &Path) -> Result<()> {
+    let parse = |t: &str| -> Result<Value> { serde_json::from_str(t).map_err(|e| Error(e.to_string())) };
+    let mut m = parse(include_str!("../tests/fixtures/step5_tiny_manifest.json"))?;
+    let mut cfg = parse(m["config"].as_str().ok_or_else(|| Error("the manifest's config is a text".into()))?)?;
+    cfg["text_config"]["sparse_config"]["topk"] = Value::from(STEP5_SPARSE_KEPT);
+    m["config"] = Value::String(cfg.to_string());
+    manifest_random(&m.to_string(), out, STEP5_SPARSE_SEED, false, "Step5 text model (sparse)")
+}
+
+/// The closed regions an index group of `step5_sparse_random`'s model keeps, and the seed of its draw.
+pub const STEP5_SPARSE_KEPT: usize = 2;
+pub const STEP5_SPARSE_SEED: u64 = 0x2026_1203_0000_0001;
+
+/// Step5's `quantization_config` as its release gives it, for the small model: FP8 (E4M3) with fp32 scales a block of 128 x 128, every layer's
+/// routed experts but the last sparse layer's, which the list names by vLLM's names of them, as the release's names its last three (they stay bf16).
+pub fn step5_quant() -> Value {
+    json!({"quant_method": "fp8", "activation_scheme": "dynamic", "fmt": "e4m3", "weight_block_size": [128, 128],
+        "modules_to_not_convert": ["model.layers.2.moe.experts.w13_weight", "model.layers.2.moe.experts.w2_weight"]})
+}
+
+/// Step5's small model as the family releases it (the `step5-released` case): `step5_random`'s draw, its config given the release's
+/// `quantization_config` (`step5_quant`), the routed experts' three stacks of its first sparse layer then written as released: E4M3 codes
+/// [experts, rows, cols] with fp32 scales a block of 128 x 128 of each expert's matrix under `X.weight_scale_inv` [experts, rows / 128, cols / 128]
+/// (`formats::fp8_encode`, an expert at a time); its second sparse layer's stacks bf16, as the release's last sparse layers are; every other tensor as
+/// drawn. The weights of the first are so the nearest codes to the draw's times their scales, which no bf16 holds: the case's reference reads the
+/// stored form by the description (`formats::Stored::tensor`), and its loader holds the stacks as released at penguin (`dynamic::experts::F8`),
+/// beside the bf16 shared expert, the sigmoid router with its choice bias and the limit on the activated gate. Held on its routers' choices, as
+/// `step5` is (`Case::on_choices`).
+pub fn step5_released_random(out: &Path) -> Result<()> {
+    step5_random(out)?;
+    fp8_released(out, step5_quant(), &[], "Step5's small model")
+}
 
 /// Kolibri-1's small model (four layers 512 wide, a vocabulary of 4096, a head of its own; 4 query and 2 key-value heads of 128, the queries and keys normed
 /// with a weight, each part between two norms: the first and third layers windowed to 8 positions with the plain rotary, the second and fourth over the
@@ -2888,7 +2978,8 @@ pub fn mistral_released_draw(out: &Path, seed: u64) -> Result<()> {
 /// The random model in `out` (a manifest's draw, every tensor bf16 or fp32) written as a release in FP8 with fp32 scales a block of 128 x 128 stores
 /// it: its config given `quant`, its `quantization_config`; each matrix its description then names scales for its E4M3 codes (`formats::fp8_encode`)
 /// and its scales under the name the description gives them; each tensor whose name ends with one of `fp32` as fp32 (the draw's bf16 widened); every
-/// other tensor as it is.
+/// other tensor as it is. A stack of experts its description names scales for ([experts, rows, cols]) is written an expert at a time, the scales
+/// [experts, ceil(rows / 128), ceil(cols / 128)].
 fn fp8_released(out: &Path, quant: Value, fp32: &[&str], what: &str) -> Result<()> {
     let path = out.join("config.json");
     let mut cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(&path))?).map_err(|e| Error(e.to_string()))?;
@@ -2909,6 +3000,18 @@ fn fp8_released(out: &Path, quant: Value, fp32: &[&str], what: &str) -> Result<(
                 let (codes, s) = crate::formats::fp8_encode(&v(), rows as usize, cols as usize, [128, 128]);
                 tensors.push((name.to_string(), "F8_E4M3", t.shape.clone(), codes));
                 tensors.push((scales.clone(), "F32", vec![rows.div_ceil(128), cols.div_ceil(128)], s.iter().flat_map(|x| x.to_le_bytes()).collect()));
+            }
+            // (a stack of experts: each expert's matrix its own codes and its own grid of scales, one after another)
+            (Some(scales), "BF16", &[experts, rows, cols]) => {
+                let (v, each) = (v(), (rows * cols) as usize);
+                let (mut codes, mut grid) = (Vec::with_capacity(v.len()), Vec::new());
+                for w in v.chunks_exact(each) {
+                    let (q, s) = crate::formats::fp8_encode(w, rows as usize, cols as usize, [128, 128]);
+                    codes.extend(q);
+                    grid.extend(s.iter().flat_map(|x| x.to_le_bytes()));
+                }
+                tensors.push((name.to_string(), "F8_E4M3", t.shape.clone(), codes));
+                tensors.push((scales.clone(), "F32", vec![experts, rows.div_ceil(128), cols.div_ceil(128)], grid));
             }
             (None, "BF16", _) if fp32.iter().any(|f| name.ends_with(f)) => {
                 tensors.push((name.to_string(), "F32", t.shape.clone(), v().iter().flat_map(|x| x.to_le_bytes()).collect()))
@@ -2996,6 +3099,19 @@ pub const HUNYUAN_SEED: u64 = 0x2026_1128_0000_021a;
 pub fn hunyuan_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/hunyuan_tiny_manifest.json"), out, seed, true, "Hunyuan model")
 }
+
+/// Hy4's first release's small model (`hy_v4`: `hunyuan_random`'s layers without the sliding layers, the n-gram memory, the experts' latent and the
+/// norms after a block; every layer the latent attention of 2 heads with a sink a head on four streams that do not mix, layers 0 and 1 with an
+/// indexer of a key a token, 2 heads of 128 whose trailing 64 channels turn, the best 12 tokens kept, layers 2 and 3 taking layer 1's picks; a dense
+/// MLP in layer 0, 8 sigmoid-routed experts of 128 beside a shared one in the others): the family's case, no release's. Its norms' epsilon is 1e-6,
+/// where the family's readers norm the indexer's keys alike, so the fixed tokens' 36 and 150 positions go past the 12 the indexer keeps. Its seed
+/// is `HY4_SEED`.
+pub fn hy4_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/hy4_tiny_manifest.json"), out, HY4_SEED, true, "Hy4 model")
+}
+
+/// The seed of `hy4_random`'s draw.
+pub const HY4_SEED: u64 = 0x2026_1203_0000_0401;
 
 /// AliceAI's small model (four layers 256 wide, a vocabulary of 4096, a head of its own; the first, second and fourth layers the Kimi delta attention,
 /// two heads of 128 with each of q, k and v through its own convolution of 4 taps, the forget gate with no lower bound and both gates two products of
@@ -3496,6 +3612,8 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name.ends_with("norm.weight")
             || name.ends_with("layernorm.weight")
             || indexed_norm
+            // (an attention's q and k norms as diffusers names them, Cosmos3-Nano's)
+            || [".self_attn.norm_q.weight", ".self_attn.norm_k.weight"].iter().any(|k| name.ends_with(k))
             || ["hc_norm", "norm_key", "norm_query", "norm_conv", "pre_fc_norm", "lookup_per_head_norms"].iter().any(|k| name.contains(k))
         {
             let plus = norm_plus.unwrap_or(if name.contains(".linear_attn.norm.") || name.contains(".linear_attn.o_norm.") || dense_norms { 1.0 } else { 0.0 });
@@ -3887,17 +4005,6 @@ fn dense_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     boxed(crate::dynamic::dense::load(dir, &dyn_opts(level_layout(level)?)))
 }
 
-/// The engine of a model whose attention is DASH sparse attention: none yet. The dense lowering refuses the model by the part's name
-/// (`kinds::Dash::NOT_RUN`), and logitscheck then skips the case's levels (`NOT_ON_EXECUTOR`); any other refusal, and a model the lowering takes, is
-/// an error here, so that the case is not skipped for another reason and is given its engine when the lowering runs it.
-fn dash_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
-    match crate::dynamic::dense::lowered(dir) {
-        Err(e) if e.msg.contains(crate::runtime::kinds::Dash::NOT_RUN) => err(format!("{NOT_ON_EXECUTOR}: {}", e.msg)),
-        Err(e) => Err(e),
-        Ok(_) => err("DASH sparse attention lowers now: give the case the dense loader's engine (`dense_engine`)"),
-    }
-}
-
 /// Every case: a model of the family's layout with its layer kinds, at random (a fixed seed) and small: only models released in the last six months are tested, and those that are recent are larger than a 16 GB card holds.
 pub fn cases() -> Vec<Case> {
     vec![
@@ -4003,6 +4110,16 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "lfm3-vl",
+            family: "LFM3-VL (its text model alone under the wrapper's names, the vision tower left, on the executor)",
+            weights: Weights::Random(lfm3_vl_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
             id: "muse-glimmer",
             family: "Muse Glimmer (Gemma's four norms times (1 + w) at two eps, a normed embedding, an output gate a channel, a capped head, on the executor)",
             weights: Weights::Random(muse_glimmer_random),
@@ -4060,7 +4177,7 @@ pub fn cases() -> Vec<Case> {
             id: "unlimited-ocr-2",
             family: "Unlimited OCR, its second release (DASH sparse attention: a router that reads the best remote blocks by their entmax prior, each with a bias, beside a local window)",
             weights: Weights::Random(unlimited_ocr_2_random),
-            engine: dash_engine,
+            engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 4 experts of 16 by the softmax of their logits, and its attentions' routers their blocks: near ties that a bf16 engine
@@ -4076,7 +4193,30 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 4 experts of 16 by sigmoid scores: near ties that a bf16 engine takes either way. Its index heads keep every region
-            // at the case's lengths, which is what the engine's attention over every key is held to)
+            // at the case's lengths: the engine's masks hold every key there)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "step5-sparse",
+            family: "Step5 past the positions where its indexer keeps every key (each key-value head's index heads keep the 2 best closed regions of 4 positions by their summaries' weighted scores, and the query's own)",
+            weights: Weights::Random(step5_sparse_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers' near ties as `step5`'s, and its index groups' choices among closed regions: a pick list a key-value head, each judged on
+            // the engine's own index queries, weights and summaries)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "step5-released",
+            family: "Step5 as released (a sparse layer's routed experts three stacks in FP8 with an fp32 scale a block of each expert's matrix, held as released beside a bf16 shared expert; another's bf16)",
+            weights: Weights::Random(step5_released_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 4 experts of 16 by sigmoid scores: near ties that an engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -4160,6 +4300,16 @@ pub fn cases() -> Vec<Case> {
             id: "cosmos",
             family: "Cosmos3-Edge's text model (an MLP of relu(x)^2 with no gate, M-RoPE turned as a text's one position, shards in a folder, on the executor)",
             weights: Weights::Random(cosmos_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "cosmos-nano",
+            family: "Cosmos3-Nano's text model (Qwen3-VL's layers under the unified checkpoint's names, shards in a folder, on the executor)",
+            weights: Weights::Random(cosmos_nano_random),
             engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -4329,6 +4479,28 @@ pub fn cases() -> Vec<Case> {
             id: "longcat",
             family: "LongCat-Flash (two latent attentions and two MLPs a layer, their latents scaled after their norms; experts on the first MLP's normed input added last, among them experts that are the identity)",
             weights: Weights::Random(longcat_random),
+            engine: glm_dsa_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 3 experts of 12 by a softmax: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "hy4",
+            family: "Hy4's first release (Hunyuan's latent attention on streams that do not mix, its indexer a key a token whose trailing channels turn; layers that take the picks of the last layer with an indexer)",
+            weights: Weights::Random(hy4_random),
+            engine: hunyuan_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by sigmoid scores, and its indexers the best 12 tokens: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "longcat-lite",
+            family: "LongCat-Flash-Lite (LongCat-Flash's layers after a hashed n-gram embedding averaged with the word embedding: a table an order and a split, each row projected)",
+            weights: Weights::Random(longcat_lite_random),
             engine: glm_dsa_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -5777,6 +5949,8 @@ mod tests {
             rope_style: None,
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
         };
         let keys: Vec<Vec<f32>> = (0..13).map(|t| (0..4).map(|c| (((t * 7 + c * 3) % 11) as f32 - 5.0) * 0.25).collect()).collect();
         let keys = std::rc::Rc::new(keys);
@@ -6537,6 +6711,57 @@ mod tests {
         assert!(apart.iter().all(|&n| n >= 8) && layers_apart >= 8 && regions.iter().all(|r| r.len() >= 5), "{apart:?} {layers_apart} {regions:?}");
     }
 
+    /// The `step5-sparse` case is Step5 past the positions where its indexer keeps every key (12: the 2 best closed regions of 4 positions and the
+    /// query's own). On its fixture's first sequence (a prompt of 24, then 12 steps) each key-value head's group of index heads, in each of the two
+    /// full layers, attends to every key through the twelfth token and from the thirteenth leaves whole closed regions out, keeping 2 of them and
+    /// its own; the groups do not all choose alike. And its fixture tells that attention from the attention over every key: the reference of the
+    /// same draw with its index heads keeping every region (255, `step5`'s) is ten times past the fixture's bound on the fixture's tokens.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_step5_sparse_case_leaves_regions_out_and_its_fixture_shows_it() {
+        use crate::runtime::kinds::{Body, Mixer};
+        let dir = std::env::temp_dir().join(format!("glyd-step5-sparse-{}", std::process::id()));
+        step5_sparse_random(&dir).unwrap();
+        let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/step5-sparse.json.gz")).unwrap();
+        let own = ref_drive(&dir, &fx, None, None).unwrap();
+        // (two full layers of 4 key-value heads: a record a head, of every token of the two sequences, the first's first)
+        assert_eq!((own.picked.len(), own.indexers.len()), (8, 8));
+        assert!(own.indexers.iter().all(|ix| ix.regions_whole() == Some(12) && (ix.block, ix.top_k) == (4, 4 * STEP5_SPARSE_KEPT)));
+        let first = fx.prompt.len() + fx.decode.len();
+        let (mut apart, mut left_out) = (0, 0);
+        for pos in 0..first {
+            let each: Vec<&Vec<usize>> = own.picked.iter().map(|h| &h[pos].own).collect();
+            for (h, picks) in each.iter().enumerate() {
+                let closed: std::collections::BTreeSet<usize> = picks.iter().map(|j| j / 4).filter(|&r| r < pos / 4).collect();
+                let want: Vec<usize> = (0..=pos).filter(|&j| j / 4 == pos / 4 || closed.contains(&(j / 4))).collect();
+                assert_eq!((*picks, closed.len()), (&want, (pos / 4).min(STEP5_SPARSE_KEPT)), "head {h} at {pos}");
+                assert_eq!(picks.len() == pos + 1, pos < 12, "head {h} at {pos}");
+                left_out += pos + 1 - picks.len();
+            }
+            apart += usize::from(each[..4].iter().any(|x| *x != each[0])) + usize::from(each[4..].iter().any(|x| *x != each[4]));
+        }
+        // (the long prompt's last token: 37 closed regions, 2 kept)
+        assert!(own.picked.iter().all(|h| h.len() == first + fx.long.len() && h[first + 149].own.len() == 2 * 4 + 2));
+        assert!(apart >= 8 && left_out > 0, "rows whose groups choose apart {apart}, keys left out {left_out}");
+        // (the same draw attending to every key: not the fixture's logits)
+        let bound = &fx.bounds.iter().find(|b| b.level == "penguin").unwrap().bound;
+        let sparse = compare(&fx, bound, &own.rows);
+        assert_eq!(sparse.identical, sparse.rows);
+        let every = ref_drive_with(&dir, &fx, None, None, |d| {
+            for b in d.desc.blocks.iter_mut() {
+                if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
+                    a.indexer.iter_mut().for_each(|ix| ix.top_k = 255 * ix.block);
+                }
+            }
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let v = compare(&fx, bound, &every.rows);
+        println!("the attention over every key against the fixture: KL mean {:.2e} max {:.2e}", v.mean_kl, v.max_kl);
+        // (ten times the bound and more: KL mean 1.9e-3 and max 3.9e-3 on this draw, against 1e-4 and 2.5e-4)
+        assert!(!v.ok && v.mean_kl > 10.0 * 1e-4 && v.max_kl > 10.0 * 2.5e-4, "KL mean {:.2e} max {:.2e}", v.mean_kl, v.max_kl);
+    }
+
     /// Every case a CPU reference holds is well conditioned for its bound: its noise floor (`noise_floor`) is at most a tenth of its reference
     /// fixture's bound, in KL mean and max, the best token kept where the bound asks it. A random case whose draw cannot tell a fault from rounding
     /// (Gemma 4's were 3e-4 to 1.1e-3 against a bound of 1e-4, Muse's 1.2e-4 from its scores' scale) fails here, and its draw is fixed, not its
@@ -7244,6 +7469,8 @@ mod tests {
             rope: 0,
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
             rope_style: None,
         };
         // (a key a token, scores rising with its first channel: tokens 3 and 4 the best two of 0..=4, token 2 near token 3 where `near`)
@@ -8404,19 +8631,19 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" | "intern" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "lfm3-vl" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
-        | "minimax-released" | "cosmos" | "alpamayo-edge" | "alpamayo-super" => {
+        | "minimax-released" | "cosmos" | "cosmos-nano" | "alpamayo-edge" | "alpamayo-super" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
-        "glm-dsa" | "glm-dsa-f8" | "glm-looped" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "dots3" => {
+        "glm-dsa" | "glm-dsa-f8" | "glm-looped" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "longcat-lite" | "dots3" => {
             crate::dynamic::glm::load_plain(dir, o)?
         }
         "alice" => crate::dynamic::alice::load(dir, o)?,
         "inkling2" => crate::dynamic::inkling2::load(dir, o)?,
-        "hunyuan" => crate::dynamic::hunyuan::load(dir, o)?,
+        "hunyuan" | "hy4" => crate::dynamic::hunyuan::load(dir, o)?,
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
         "glm" => crate::dynamic::glm::load(dir, &DynOpts { layout: Some(Layout::Tiered), ..o.clone() }, level_layout(level)?.unwrap_or(Layout::Int6))?,
         // (its experts at the level asked: the lossless one where none is)
@@ -8532,12 +8759,14 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "axk2" => axk2_random(dir),
         "dots3" => dots3_random(dir),
         "longcat" => longcat_random(dir),
+        "longcat-lite" => longcat_lite_random(dir),
         "beam" => beam_random(dir),
         "nanbeige" => nanbeige_random(dir),
         "dory" => dory_random(dir),
         "inkling" => inkling_random(dir),
         "inkling2" => inkling2_random(dir),
         "hunyuan" => hunyuan_random(dir),
+        "hy4" => hy4_random(dir),
         "muse" => crate::muse_ref::random(dir),
         "kimi" => crate::kimi_ref::random(dir, 1, true, 8),
         "kimi-dsa" => crate::kimi_ref::random_dsa(dir),
@@ -9784,6 +10013,10 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
     if !cuts && marks {
         let unit = e.whole_start();
         e.ask_state_every(if unit % 32 == 0 { unit } else { 2 * unit });
+    }
+    // (a model whose attention's window keeps the prompt: nothing of it is kept or found, said in words; there is nothing to check)
+    if crate::dynamic::keeps_prompt(e.desc()) {
+        return err(format!("keepcheck {case}: {}", crate::runtime::kinds::Attn::PROMPT_KEPT_NOT_KEPT));
     }
     let Some((k, s)) = e.as_step(3)? else { return err(format!("{case}: no scheduler's step")) };
     if k < 3 || !s.keeps() {
