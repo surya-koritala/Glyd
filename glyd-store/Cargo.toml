@@ -23,6 +23,12 @@ glyd = { version = "0.35.1", path = ".." }
 hmac = "0.13"
 sha2 = "0.11"
 ureq = "3"
+# the S3 client's proxy and certificate authorities (the one client of the repository's programs)
+glyd-net = { version = "0.1.0", path = "../glyd-net" }
+
+[dev-dependencies]
+# a proxy that inspects TLS, made in the test (src/s3.rs)
+glyd-net = { version = "0.1.0", path = "../glyd-net", features = ["testing"] }
 
 [lints]
 workspace = true

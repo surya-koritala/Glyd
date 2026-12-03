@@ -11,6 +11,19 @@
 //! Cloudflare R2, Backblaze B2, Ceph), which is addressed path-style.
 //! Not covered: SSO and assume-role profiles; run those through
 //! `aws configure export-credentials --format env` or the environment.
+//!
+//! Requests go by the rules of the `glyd-net` crate, as every program's
+//! here do: through the proxy the environment names for the store's
+//! address (`HTTPS_PROXY`, `NO_PROXY`; by CONNECT, so the signature, which
+//! covers the store's host and path, is the same with a proxy and without),
+//! trusting the certificate authorities the system and `SSL_CERT_FILE`
+//! and its kin name beside the built-in ones. The metadata services that
+//! give an instance's role are asked directly, never through a proxy. The
+//! offline switch (`GLYD_OFFLINE`, `HF_HUB_OFFLINE`) does not stop these
+//! requests: an `s3://` store is where the caller said its data is, and
+//! on a network with no way out it is a server of that network. The
+//! secret key signs and is in no message, and neither is a proxy's
+//! password.
 
 use std::io::{Error, ErrorKind, Result};
 use std::sync::Mutex;
@@ -47,7 +60,7 @@ pub struct S3Backend {
     region: Mutex<String>,
     /// `https://bucket.s3.region.amazonaws.com` or the custom endpoint.
     endpoint: Option<String>,
-    agent: ureq::Agent,
+    client: glyd_net::Client,
     creds: Mutex<Option<Credentials>>,
 }
 
@@ -81,21 +94,13 @@ impl S3Backend {
             .ok()
             .or_else(profile_region)
             .unwrap_or_else(|| "us-east-1".to_string());
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .timeout_connect(Some(Duration::from_secs(10)))
-                .timeout_await_100(Some(Duration::from_secs(3)))
-                .user_agent(concat!("glyd-store/", env!("CARGO_PKG_VERSION")))
-                .build(),
-        );
+        let client = glyd_net::Client::new(settings);
         Ok(S3Backend {
             bucket: bucket.to_string(),
             prefix: prefix.trim_end_matches('/').to_string(),
             region: Mutex::new(region),
             endpoint,
-            agent,
+            client,
             creds: Mutex::new(None),
         })
     }
@@ -293,6 +298,9 @@ impl S3Backend {
         let signature = hex(&sign(&signing_key(&creds.secret, &date, &region), to_sign.as_bytes()));
         let authorization = format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}", creds.key);
         let url = if canonical_query.is_empty() { format!("{scheme}://{host}{path}") } else { format!("{scheme}://{host}{path}?{canonical_query}") };
+        // (direct, or through the proxy of the store's address: what is signed is the same either way)
+        let via = self.client.route(&url).map_err(other)?;
+        let agent = self.client.agent(via.as_ref());
         let apply = |mut req: ureq::RequestBuilder<ureq::typestate::WithoutBody>| {
             for (k, v) in &headers {
                 if k != "host" {
@@ -308,7 +316,7 @@ impl S3Backend {
             "PUT" | "POST" => {
                 // S3 answers before the body when asked to; without this
                 // the store's 200 MB puts ended in a broken pipe.
-                let mut req = if method == "PUT" { self.agent.put(&url) } else { self.agent.post(&url) }.header("expect", "100-continue");
+                let mut req = if method == "PUT" { agent.put(&url) } else { agent.post(&url) }.header("expect", "100-continue");
                 for (k, v) in &headers {
                     if k != "host" {
                         req = req.header(k.as_str(), v.as_str());
@@ -316,12 +324,13 @@ impl S3Backend {
                 }
                 req.header("authorization", authorization.as_str()).send(body)
             }
-            "GET" => apply(self.agent.get(&url)).call(),
-            "HEAD" => apply(self.agent.head(&url)).call(),
-            "DELETE" => apply(self.agent.delete(&url)).call(),
+            "GET" => apply(agent.get(&url)).call(),
+            "HEAD" => apply(agent.head(&url)).call(),
+            "DELETE" => apply(agent.delete(&url)).call(),
             _ => unreachable!(),
         };
-        let mut resp = result.map_err(|e| other(format!("S3 {method} {host}{path}: {e}")))?;
+        // (a certificate of an authority that is not trusted, or a proxy that refuses, in words that say what to set: the proxy without its user and password)
+        let mut resp = result.map_err(|e| other(format!("S3 {method} {host}{path}: {}", glyd_net::why(&e, &url, via.as_ref()))))?;
         let status = resp.status().as_u16();
         let headers = resp.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
         let body = if method == "HEAD" {
@@ -435,6 +444,15 @@ impl Backend for S3Backend {
     }
 }
 
+/// The settings of every request to the store: a status is the caller's to read, no redirect is followed.
+fn settings(b: glyd_net::Builder) -> glyd_net::Builder {
+    b.http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_await_100(Some(Duration::from_secs(3)))
+        .user_agent(concat!("glyd-store/", env!("CARGO_PKG_VERSION")))
+}
+
 // Credentials.
 
 fn env_credentials() -> Option<Credentials> {
@@ -486,7 +504,8 @@ fn profile_region() -> Option<String> {
 
 /// The container's or instance's role, through the metadata services.
 fn role_credentials() -> Result<Credentials> {
-    let quick = ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(2))).build());
+    // (link-local addresses of the instance itself: asked directly, whatever proxy the environment names)
+    let quick = glyd_net::agent(glyd_net::direct().http_status_as_error(false).timeout_global(Some(Duration::from_secs(2))));
     let text = if let Ok(uri) = std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
         quick
             .get(format!("{ECS_CREDENTIALS}{uri}"))
@@ -686,5 +705,175 @@ mod tests {
         let e = s3.write_parts(&key, &big[..3 << 20], 1 << 20).unwrap_err().to_string();
         assert!(e.contains("EntityTooSmall"), "{e}");
         assert!(!s3.exists(&key));
+    }
+
+    const KEY: &str = "AKIATESTKEY000000001";
+    const SECRET: &str = "tEsTsEcReT/K7MDENG/bPxRfiCYzzzzEXAMPLEKEY";
+    const PROXY_USER: &str = "alice";
+    const PROXY_PASSWORD: &str = "s3cr3t-Pw0rd";
+
+    /// Whether a request is signed as S3 checks it: the canonical request rebuilt from what arrived (the method, the path, the query, the headers its
+    /// Authorization says were signed, the body's hash), signed with the secret, against the signature it carries.
+    fn signed(r: &glyd_net::testing::Asked) -> bool {
+        let Some(auth) = r.header("authorization") else { return false };
+        let part = |name: &str| auth.split(name).nth(1).map(|x| x.split([',', ' ']).next().unwrap_or("").to_string());
+        let (Some(credential), Some(names), Some(signature)) = (part("Credential="), part("SignedHeaders="), part("Signature=")) else { return false };
+        let scope: Vec<&str> = credential.split('/').collect();
+        if scope.len() != 5 || scope[0] != KEY {
+            return false;
+        }
+        let (path, query) = r.target.split_once('?').unwrap_or((&r.target, ""));
+        let payload = r.header("x-amz-content-sha256").unwrap_or("");
+        if payload != hex(&Sha256::digest(&r.body)) {
+            return false;
+        }
+        let headers: String = names.split(';').map(|n| format!("{n}:{}\n", r.header(n).unwrap_or(""))).collect();
+        let canonical = format!("{}\n{path}\n{query}\n{headers}\n{names}\n{payload}", r.method);
+        let to_sign = format!(
+            "AWS4-HMAC-SHA256\n{}\n{}/{}/s3/aws4_request\n{}",
+            r.header("x-amz-date").unwrap_or(""),
+            scope[1],
+            scope[2],
+            hex(&Sha256::digest(canonical.as_bytes()))
+        );
+        names.split(';').any(|n| n == "host") && hex(&sign(&signing_key(SECRET, scope[1], scope[2]), to_sign.as_bytes())) == signature
+    }
+
+    /// An S3-compatible service in miniature (path-style, one bucket): it takes only requests signed with the test's key (for the host `host`, where one
+    /// is given), and keeps objects in memory.
+    fn fake_s3(host: Option<&'static str>) -> glyd_net::testing::Server {
+        let objects: Mutex<std::collections::BTreeMap<String, Vec<u8>>> = Mutex::new(Default::default());
+        glyd_net::testing::server(move |r| {
+            let refuse = |code: &str| ("403 Forbidden".to_string(), Vec::new(), format!("<Error><Code>{code}</Code></Error>").into_bytes());
+            if host.is_some_and(|h| r.header("host") != Some(h)) || !signed(r) {
+                return refuse("SignatureDoesNotMatch");
+            }
+            let (path, query) = r.target.split_once('?').unwrap_or((&r.target, ""));
+            let Some(key) = path.strip_prefix("/bucket/") else { return refuse("AccessDenied") };
+            // (a key is kept as its bytes, not as the request's path writes them)
+            let key = key.replace("%20", " ");
+            let key = key.as_str();
+            let mut objects = objects.lock().unwrap();
+            match (r.method.as_str(), key) {
+                ("GET", "") if query.contains("list-type=2") => {
+                    let items: String = objects.iter().map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size></Contents>", v.len())).collect();
+                    ("200 OK".into(), Vec::new(), format!("<ListBucketResult>{items}<IsTruncated>false</IsTruncated></ListBucketResult>").into_bytes())
+                }
+                ("PUT", key) => {
+                    objects.insert(key.to_string(), r.body.clone());
+                    ("200 OK".into(), Vec::new(), Vec::new())
+                }
+                ("GET" | "HEAD", key) => match objects.get(key) {
+                    Some(v) if v.is_empty() || r.method == "HEAD" => ("200 OK".into(), Vec::new(), v.clone()),
+                    Some(v) => {
+                        let (a, b) = r.header("range").and_then(|x| x.strip_prefix("bytes=")).and_then(|x| x.split_once('-')).unwrap_or(("0", ""));
+                        let a: usize = a.parse().unwrap_or(0);
+                        let b = b.parse::<usize>().unwrap_or(usize::MAX).min(v.len() - 1);
+                        ("206 Partial Content".into(), vec![("Content-Range".to_string(), format!("bytes {a}-{b}/{}", v.len()))], v[a..=b].to_vec())
+                    }
+                    None => ("404 Not Found".into(), Vec::new(), b"<Error><Code>NoSuchKey</Code></Error>".to_vec()),
+                },
+                ("DELETE", key) => {
+                    objects.remove(key);
+                    ("204 No Content".into(), Vec::new(), Vec::new())
+                }
+                _ => refuse("MethodNotAllowed"),
+            }
+        })
+    }
+
+    /// A store at the custom endpoint `endpoint` with the test's key, asking through `client`; nothing is read from the environment.
+    fn store_at(endpoint: &str, secret: &str, client: glyd_net::Client) -> S3Backend {
+        S3Backend {
+            bucket: "bucket".into(),
+            prefix: "run".into(),
+            region: Mutex::new("eu-central-1".into()),
+            endpoint: Some(endpoint.into()),
+            client,
+            creds: Mutex::new(Some(Credentials { key: KEY.into(), secret: secret.into(), token: None, expires: None })),
+        }
+    }
+
+    fn no_secrets(message: &str) {
+        for secret in [SECRET, KEY, PROXY_USER, PROXY_PASSWORD] {
+            assert!(!message.contains(secret), "{secret} is in: {message}");
+        }
+    }
+
+    /// A store behind a proxy that inspects TLS (glyd-net's test proxy, its authority made on the spot, in front of the S3 service in miniature; nothing of
+    /// the process's environment is set and no real network is asked). Its signed requests come through the proxy and are accepted: the signature covers the
+    /// store's host and path, which the proxy does not change. With the built-in authorities alone the proxy's certificate is refused, in words that say what
+    /// to set; a proxy that is given no password says so; a key the service does not take is its refusal. No message holds the secret key, the access key or
+    /// the proxy's user and password.
+    #[test]
+    fn signed_requests_go_through_an_inspecting_proxy_and_no_message_holds_a_secret() {
+        const HOST: &str = "s3.store.test";
+        let s3 = fake_s3(Some(HOST));
+        let proxy = glyd_net::testing::proxy(s3.port, &[HOST], Some((PROXY_USER, PROXY_PASSWORD)));
+        let endpoint = format!("https://{HOST}");
+        let through = |roots: &glyd_net::Roots, address: String| glyd_net::Client::with(roots, proxy.router(address, ""), settings);
+
+        // the built-in authorities alone
+        let untrusted = store_at(&endpoint, SECRET, through(&glyd_net::Roots::built_in_and(&[]), proxy.address()));
+        let e = untrusted.write("a.bin", b"hello").unwrap_err().to_string();
+        assert!(e.contains("signed by an authority this computer does not trust") && e.contains("SSL_CERT_FILE") && e.contains("s3.store.test"), "{e}");
+        assert!(e.contains(&format!("through the proxy http://127.0.0.1:{} (HTTPS_PROXY)", proxy.port)), "{e}");
+        no_secrets(&e);
+        assert!(s3.asked.lock().unwrap().is_empty(), "nothing is asked of the store over a connection that is not trusted");
+
+        // the proxy's authority trusted: every operation, each request signed for the store's host
+        let store = store_at(&endpoint, SECRET, through(&proxy.roots(), proxy.address()));
+        let big: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+        store.write("a.bin", b"hello").unwrap();
+        store.write("dir/b with space.bin", &big).unwrap();
+        assert_eq!(store.read("a.bin").unwrap(), b"hello");
+        assert_eq!(store.read("dir/b with space.bin").unwrap(), big);
+        assert_eq!((store.len("a.bin"), store.exists("nothing")), (Some(5), false));
+        assert_eq!(S3Backend::list(&store).unwrap(), [("a.bin".to_string(), 5), ("dir/b with space.bin".to_string(), big.len() as u64)]);
+        store.remove("a.bin").unwrap();
+        assert_eq!(store.read("a.bin").unwrap_err().kind(), ErrorKind::NotFound);
+        let asked = s3.asked.lock().unwrap().clone();
+        assert!(asked.len() >= 8 && asked.iter().all(|r| r.header("host") == Some(HOST) && signed(r)), "{asked:#?}");
+        assert!(asked.iter().any(|r| r.method == "PUT" && r.target == "/bucket/run/dir/b%20with%20space.bin"));
+        let login = format!("Basic {}", glyd_net::testing::base64(format!("{PROXY_USER}:{PROXY_PASSWORD}").as_bytes()));
+        let connects = proxy.connects.lock().unwrap().clone();
+        assert!(
+            connects.len() > 1 && connects[1..].iter().all(|(target, auth)| target == "s3.store.test:443" && auth.as_deref() == Some(login.as_str())),
+            "{connects:?}"
+        );
+
+        // a key the service does not take: its refusal, with no key in it
+        let wrong = store_at(&endpoint, "not-the-secret-0123456789abcdefghij", through(&proxy.roots(), proxy.address()));
+        let e = wrong.write("c.bin", b"x").unwrap_err().to_string();
+        assert!(e.contains("403 SignatureDoesNotMatch"), "{e}");
+        assert!(!e.contains("not-the-secret"), "{e}");
+        no_secrets(&e);
+
+        // a proxy that is given no user and password
+        let bare = store_at(&endpoint, SECRET, through(&proxy.roots(), format!("http://127.0.0.1:{}", proxy.port)));
+        let e = bare.write("d.bin", b"x").unwrap_err().to_string();
+        assert!(e.contains("asks for a user and a password (407)"), "{e}");
+        no_secrets(&e);
+
+        // NO_PROXY names the store: asked past the proxy (here no DNS answers the name, and the proxy hears nothing more)
+        let before = proxy.connections.load(std::sync::atomic::Ordering::SeqCst);
+        let past = store_at(&endpoint, SECRET, glyd_net::Client::with(&proxy.roots(), proxy.router(proxy.address(), ".store.test"), settings));
+        let e = past.write("e.bin", b"x").unwrap_err().to_string();
+        assert!(!e.contains("through the proxy"), "{e}");
+        no_secrets(&e);
+        assert_eq!(proxy.connections.load(std::sync::atomic::Ordering::SeqCst), before);
+    }
+
+    /// A store on this computer (MinIO on localhost, in plain http) is asked directly, with every proxy variable set.
+    #[test]
+    fn a_store_on_this_computer_is_asked_directly() {
+        let s3 = fake_s3(None);
+        let proxy = glyd_net::testing::proxy(s3.port, &["unused.test"], None);
+        let client = glyd_net::Client::with(&glyd_net::Roots::built_in_and(&[]), proxy.router(proxy.address(), ""), settings);
+        let store = store_at(&format!("http://127.0.0.1:{}", s3.port), SECRET, client);
+        store.write("a.bin", b"hello").unwrap();
+        assert_eq!(store.read("a.bin").unwrap(), b"hello");
+        assert_eq!(proxy.connections.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(s3.asked.lock().unwrap().iter().all(signed));
     }
 }

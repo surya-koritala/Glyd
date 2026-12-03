@@ -1086,6 +1086,7 @@ name = "glyd-store"
 version = "0.35.1"
 dependencies = [
  "glyd",
+ "glyd-net",
  "hmac",
  "sha2",
  "ureq",
