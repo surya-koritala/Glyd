@@ -206,7 +206,7 @@ jobs:
           # (a random model of each family's layout with its layer kinds, made here: only models released in the last six months are used, and those are larger than a 16 GB card holds; a fixture's bound is the
           # reference's KL, or the same bits as the engine's own recorded output on this GPU's kernel set: compute capability, name words, SMs)
           "$E" logitscheck --fixtures glyd-engine/tests/logits
-      - name: Each lossy level's KL from penguin against its threshold (random Qwen3.5, Gemma 4 and state-space models at kestrel, linnet and wren; random DeepSeek-V4, Muse Spark, Kimi-K3 and GLM-5.3-Flash at hummingbird; logits.rs levelcheck)
+      - name: Each lossy level's KL from penguin against its threshold (random Qwen3.5, Gemma 4 and state-space models, and Granite Swash's, Ergo's, Inkling's and Intern-S2's of experts stacked a layer, at kestrel, linnet and wren; random DeepSeek-V4, Muse Spark, Kimi-K3 and GLM-5.3-Flash at hummingbird; logits.rs levelcheck)
         run: |
           "$E" levelcheck --fixtures glyd-engine/tests/logits
       - name: Several sequences at once on the description executor (random Gemma 4, Qwen3.5-layout in both its shapes, plain dense, Muse Spark, Kimi-K3, GLM-5.3-Flash and GLM-5.3 models, GLM-5.3's also in FP8 as released, each reply against the one-at-a-time reply; logits.rs usercheck)
@@ -233,6 +233,11 @@ jobs:
           GLYD_ENGINE_BATCH_PREFILL=0 "$E" usercheck gemma4 --users 32 --level penguin
           # (paged keys and values run out: 8 users on 24 blocks a group, each sequence sent back gives its blocks back and runs again; every reply comes, none fails)
           GLYD_ENGINE_PAGES=24 "$E" usercheck gemma4 --users 8 --level penguin
+          # (#569, the host tier of KV pages on the executor: on 24 blocks a group, a finished conversation's named blocks are taken for two others' and copied to the host
+          # as they go (a sliding layer's and a full one's, bf16 and 12-bit pages, a recurrent model's states at its prompt's end); its next turn finds its start there and
+          # has it copied back: /stats kv_host stored and returned, the start a sequence that never lost a block finds, both replies the same passes' by hand. logits.rs keepcheck --kv-host)
+          for c in gemma4 qwen35 dense kimi; do GLYD_ENGINE_PAGES=24 "$E" keepcheck "$c" --kv-host; done
+          for c in gemma4 qwen35; do GLYD_ENGINE_PAGES=24 "$E" keepcheck "$c" --kv-host --kv12; done
           # (a model of the dynamic route with its layers cut into stages, as `run` cuts them over GPUs: both stages on this GPU, every pass's logits the one-GPU run's bits)
           "$E" splitcheck qwen35
           "$E" splitcheck qwen35-wide

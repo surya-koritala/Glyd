@@ -1541,12 +1541,39 @@ mod tests {
         p
     }
 
-    /// A profile's JSON as the files and the model make it: what a machine adds (the GPU, the computer, the build, the clock) taken out.
-    #[cfg(feature = "dev")]
+    /// A profile's JSON as the files and the model make it: what a machine adds (the GPU, the computer, the build, the clock) taken out, and where a save
+    /// came from (its source's path, the Glyd that made it, a Hub repo and revision) said as null: its figures alone.
     fn figures(p: &Profile) -> Value {
         let v = p.json(&Workload { ctx: 4096, prompt: 1024, output: 256, chunk: 2048 }, None, None, 0);
         let Value::Object(o) = v else { panic!("a profile is an object") };
-        Value::Object(o.into_iter().filter(|(k, _)| !["device", "host", "build", "observed_at"].contains(&k.as_str())).collect())
+        let provenance = |k: &str| ["source", "made_by", "repo", "revision"].contains(&k);
+        Value::Object(
+            o.into_iter()
+                .filter(|(k, _)| !["device", "host", "build", "observed_at"].contains(&k.as_str()))
+                .map(|(k, v)| match (k.as_str(), v) {
+                    ("model", Value::Object(m)) => {
+                        (k, Value::Object(m.into_iter().map(|(x, y)| if provenance(&x) { (x, Value::Null) } else { (x, y) }).collect()))
+                    }
+                    (_, v) => (k, v),
+                })
+                .collect(),
+        )
+    }
+
+    /// A saved model's figures are the same wherever and by whichever Glyd it was saved: its source's path (a Windows one, `C:\...\random-qwen35`,
+    /// which its glyd.json holds as it is) and the version that made it are not figures.
+    #[test]
+    fn a_saves_figures_hold_no_path_and_no_version() {
+        let mut here = tiny();
+        (here.source, here.made_by) =
+            (json::parse(r#"{"repo": "/tmp/glyd-costs-recorded-1/random-qwen35", "revision": null}"#).unwrap(), Some("glyd 0.35.1".into()));
+        let mut there = tiny();
+        (there.source, there.made_by) = (
+            json::parse(r#"{"repo": "C:\\Users\\u\\AppData\\Local\\Temp\\glyd-costs-recorded-2\\random-qwen35", "revision": null}"#).unwrap(),
+            Some("glyd 0.36.0".into()),
+        );
+        assert_eq!(json::to_python(&figures(&here), 1), json::to_python(&figures(&there), 1));
+        assert_eq!(json::to_python(&figures(&here), 1), json::to_python(&figures(&tiny()), 1));
     }
 
     /// The profiles of the Qwen3.5 layout and of the Nemotron-H layout, the two the costs described by their families' own readers before they were read from

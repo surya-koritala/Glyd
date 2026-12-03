@@ -795,8 +795,8 @@ pub mod part {
         ("norm_out", "post_ffn_norm.weight"),
         ("res_gate", "post_ffn_residual.scale"),
     ];
-    /// `ERGO_MOE` of the MXFP8 release: its routed experts stacked as [experts, out, in] (not turned), FP8 with a byte's scale a run of 32 of a row beside
-    /// each (`X_scale`).
+    /// `ERGO_MOE` of the MXFP8 and MXFP4 releases: their routed experts stacked as [experts, out, in] (not turned), FP8 or 4-bit codes two a byte, with
+    /// a byte's scale a run of 32 of a row beside each (`X_scale`).
     pub const ERGO_MOE_FP8: Roles = &[
         ("norm_in", "ffn_norm.weight"),
         ("router", "^feed_forward.gate_kernel"),

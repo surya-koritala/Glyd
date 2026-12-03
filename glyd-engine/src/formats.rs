@@ -14,12 +14,8 @@ use std::collections::BTreeMap;
 
 /// An E8M0 scale's value: 2^(b - 127); 255 is NaN.
 pub fn e8m0(b: u8) -> f32 {
-    match b {
-        255 => f32::NAN,
-        // (2^-127 is an f32 subnormal)
-        0 => f32::from_bits(0x0040_0000),
-        _ => f32::from_bits((b as u32) << 23),
-    }
+    // (2^-127 is an f32 subnormal: the library's, which the packer reads a release's MXFP8 by)
+    glyd_gpu::fp8::e8m0(b)
 }
 
 /// E2M1's values, the low three bits the magnitude and the fourth the sign.

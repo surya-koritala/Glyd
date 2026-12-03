@@ -241,6 +241,33 @@ impl Described {
             .any(|(b, roles)| matches!(&b.body, Body::Ffn(Ffn::Moe(_))) && roles.iter().any(|(r, s)| r.starts_with("experts_") && stack(s)))
     }
 
+    /// The description of a save of this model (a directory the packer wrote at a level, `pack::plan`): a block of experts whose routed experts the
+    /// checkpoint stacks in one tensor a layer (`stack_members`) reads them a pack an expert, each expert's matrix named by where its rows are in the
+    /// stack, as the packer saves them (`pack::walk`) and the loader reads them (`Source::Experts`, those names' shapes the description's); every other
+    /// role as it is (the experts every token takes, `sink_*`, the stacks the save keeps as they are).
+    pub fn as_saved(&self) -> Result<Described> {
+        let mut out = self.clone();
+        for (b, (blk, roles)) in self.desc.blocks.iter().zip(&self.blocks).enumerate() {
+            let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
+            for (i, (r, s)) in roles.iter().enumerate() {
+                if !r.starts_with("experts_") {
+                    continue;
+                }
+                let Some(each) = stack_members(s, &|n: &str| self.shapes.get(n).cloned(), m.experts)? else { continue };
+                for v in &each {
+                    for x in v {
+                        let inner = crate::weights::member_turned(x).or(crate::weights::member_halves(x)).unwrap_or(x);
+                        if let Some((rows, cols)) = crate::weights::member_shape(inner, &|n: &str| self.shapes.get(n).cloned()) {
+                            out.shapes.insert(inner.to_string(), vec![rows, cols]);
+                        }
+                    }
+                }
+                out.blocks[b][i].1 = Source::Experts(each);
+            }
+        }
+        Ok(out)
+    }
+
     /// The blocks of experts that read another block's router and routed experts (a bank several layers read, `kinds::Moe::experts_from`: Intern-S2-Mobius's),
     /// each with the block that holds the bank, in order: empty where every block of experts holds its own.
     pub fn bank_reads(&self) -> Vec<(usize, usize)> {
@@ -310,6 +337,26 @@ impl Described {
     }
 }
 
+/// Each of `experts` experts' matrix as an item's member names it, where `src` is a stack of them all in one tensor (the tensor's shape by `shape`:
+/// [experts, rows, cols]): expert e's rows of the stack seen as [experts rows, cols] (`weights::rows_member`); of a stack whose every matrix is stored
+/// turned (`Source::Transposed`, Ergo's: [experts, cols, rows]) those rows turned (`weights::turned_member` of them); of a stack whose rows are two halves
+/// interleaved (`Source::Deinterleaved`, Inkling's gate and up) those rows put back (`weights::halves_member` of them). None for any other source (a tensor
+/// an expert, a matrix of no stack); an error where the stack holds another count of experts than the block has.
+pub fn stack_members(src: &Source, shape: &dyn Fn(&str) -> Option<Vec<usize>>, experts: usize) -> Result<Option<Vec<Vec<String>>>> {
+    let (n, form): (&String, fn(String) -> String) = match src {
+        Source::Tensor(n) => (n, |m| m),
+        Source::Transposed(n) => (n, |m| crate::weights::turned_member(&m)),
+        Source::Deinterleaved(n) => (n, |m| crate::weights::halves_member(&m)),
+        _ => return Ok(None),
+    };
+    let Some(s) = shape(n).filter(|s| s.len() == 3) else { return Ok(None) };
+    if s[0] != experts {
+        return err(format!("{n}: {s:?}, where the matrices of {experts} experts are stacked"));
+    }
+    let rows = s[1];
+    Ok(Some((0..experts).map(|e| vec![form(crate::weights::rows_member(n, e * rows, (e + 1) * rows))]).collect()))
+}
+
 /// The one tensor that `srcs` read whole between them, each one range of its rows starting where the one before ends, the first at row 0 (a gate's rows
 /// then an up's of one stored matrix: Granite Swash's shared MLP's `input_linear`, `Source::RowsOf`): what a loader reads as one matrix. None where they
 /// are not so. That the last range ends at the tensor's last row is `Described::rows_read_once`'s to hold.
@@ -347,9 +394,14 @@ pub fn describe_dir_of(dir: &std::path::Path, c: &ModelConfig) -> Result<(Descri
     // (transformers' form, or a consolidated checkpoint's: Mistral's)
     let hub = !dir.join("glyd.json").exists() && glyd_gpu::safetensors::holds_checkpoint(dir);
     let have = if hub { Some(names::index_names(dir)?) } else { None };
-    let d = describe_config_in(c, have.as_ref())?;
+    let mut d = describe_config_in(c, have.as_ref())?;
     if let Some(have) = &have {
         d.check(have, false).map_err(|e| e.context(&label))?;
+    }
+    // (a save of a model whose experts the release stacks a layer holds them a pack an expert: `Described::as_saved`)
+    let interleaved = || d.blocks.iter().flatten().any(|(r, s)| r.starts_with("experts_") && matches!(s, Source::Deinterleaved(_)));
+    if dir.join("glyd.json").exists() && (d.experts_stacked() || interleaved()) {
+        d = d.as_saved().map_err(|e| e.context(&label))?;
     }
     Ok((d, label))
 }
@@ -1499,14 +1551,6 @@ pub const DSPARK_DRAFTER_NOT_DESCRIBED: &str = "a DSpark draft model released ap
      blocks of `block_size` tokens from that model's layers' outputs (`target_layer_ids`), with a Markov head and a confidence head, and it holds no \
      embedding and no head of its own; a description holds a DSpark drafter as the draft head of the model it drafts for, inside that model's \
      checkpoint (DeepSeek-V4's), and none apart from it yet";
-
-/// The refusal of Ergo's MXFP4 release (Amazon-FMR/Ergo, `quant_method` "mxfp4"): its routed experts stacked a layer in FP4 (`up_proj` and `down_proj`,
-/// U8 `[experts, out, in / 2]`) beside a byte's scale a run of 32 of a row (`up_proj_scale` and `down_proj_scale`, U8 `[experts, out, in / 32]`), its
-/// other matrices bf16 as the bf16 release holds them. The description names the MXFP8 release's stored form alone, and no loader reads experts stacked
-/// quantized (`dynamic::split::STACKED_QUANTIZED_NOT_RUN`).
-pub const ERGO_MXFP4_NOT_DESCRIBED: &str = "the MXFP4 release's routed experts, stacked a layer in FP4 (E2M1, two values a byte) with a byte's \
-     power-of-two scale a run of 32 of a row (`up_proj` and `down_proj` beside `up_proj_scale` and `down_proj_scale`), a stored form the description \
-     does not name yet: it reads the MXFP8 release's (FP8 E4M3, a byte's scale a run of 32), and no loader reads experts stacked quantized";
 
 /// DASH sparse attention's settings (`sparse_attention_config` of Unlimited OCR's second release) for a model of `layers` layers of heads of `hd`: the
 /// attention's rotary, each layer's router (`kinds::Dash`) and the local window in positions. Read as the family's two readers read them (vLLM's
@@ -3236,7 +3280,9 @@ fn granite_dense(
 /// As released every matrix is bf16 and [out, in] but the router and the shared expert's, stored [in, out], and the routed experts, stacked a layer and
 /// each stored [in, out] (`Source::Transposed`: each turned as it is read). The MXFP8 release (`quantization_config` "mxfp8", [1, 32]) holds its routed
 /// experts stacked as [experts, out, in] in FP8 E4M3 with a byte's power-of-two scale a run of 32 of a row (`X_scale`), named as their scales; every
-/// other matrix as the bf16 release's. `moe_expert_output_rms_norm`, `moe_latent_size`, `moe_load_balance_strategy` and `source_tp_size`, which no
+/// other matrix as the bf16 release's. The MXFP4 release (`quantization_config` "mxfp4" and no other key) holds them stacked the same way in FP4:
+/// E2M1 codes two a byte (U8 `[experts, out, in / 2]`, a row's even column in its byte's low four bits) with the same scales, a byte's power of two a
+/// run of 32 values of a row (`X_scale`, U8 `[experts, out, in / 32]`); the description gives each stack its matrices' shape, `[experts, out, in]`. `moe_expert_output_rms_norm`, `moe_latent_size`, `moe_load_balance_strategy` and `source_tp_size`, which no
 /// reader reads (the second builds no latent, the third is the training's), are held to the released values; `model_flavor` and `intermediate_size`
 /// name nothing the readers compute. The defaults are the configuration class's.
 fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, quant: Option<&Value>) -> Result<Described> {
@@ -3336,26 +3382,36 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
         return err(format!("{mt}: a rotary of {} channels of a head of {hd}, where the family's turns the whole head", r.dim));
     }
     r.style = RopeStyle::Interleaved;
-    // (the stored formats: none, or the MXFP8 release's routed experts)
+    // (the stored formats: none, or the MXFP8 or the MXFP4 release's routed experts; the scales' runs are of 32 values of a row in both)
     k.raw("quantization_config");
-    let fp8 = match quant {
+    let coded = match quant {
         None => false,
         Some(q) => {
             let what = format!("{mt}: quantization_config");
             let Some(o) = q.as_object() else { return err(format!("{what} = {q} is not an object")) };
             let qk = Keys::new(o, &what);
             match qk.str("quant_method")? {
-                Some("mxfp8") => {}
-                // (the MXFP4 release's experts: refused by name)
-                Some("mxfp4") => return err(format!("{what}: quant_method \"mxfp4\": {ERGO_MXFP4_NOT_DESCRIBED}")),
+                Some("mxfp8") => {
+                    if qk.raw("weight_block_size") != Some(&serde_json::json!([1, 32])) {
+                        return err(format!("{what}: weight_block_size {:?}, where the release's is [1, 32]", o.get("weight_block_size")));
+                    }
+                    qk.expect("activation_scheme", &Value::from("dynamic"))?;
+                }
+                // (the MXFP4 release names its method alone: the format's runs are of 32, and it says no other block)
+                Some("mxfp4") => {
+                    if let Some(b) = qk.raw("weight_block_size") {
+                        return err(format!(
+                            "{what}: quant_method \"mxfp4\" with weight_block_size {b}, where the release names none (MXFP4's runs are of 32)"
+                        ));
+                    }
+                }
                 m => {
-                    return err(format!("{what}: quant_method {m:?}, where the description reads mxfp8 (the routed experts' FP8, a byte's scale a run of 32)"))
+                    return err(format!(
+                        "{what}: quant_method {m:?}, where the description reads mxfp8 (the routed experts' FP8, a byte's scale a run of 32) and mxfp4 \
+                         (their FP4 codes two a byte, such a scale a run of 32)"
+                    ))
                 }
             }
-            if qk.raw("weight_block_size") != Some(&serde_json::json!([1, 32])) {
-                return err(format!("{what}: weight_block_size {:?}, where the release's is [1, 32]", o.get("weight_block_size")));
-            }
-            qk.expect("activation_scheme", &Value::from("dynamic"))?;
             qk.finish()?;
             if d % 32 != 0 || mi % 32 != 0 {
                 return err(format!("{what}: experts of {mi} on a width of {d}, where each row is runs of 32"));
@@ -3457,7 +3513,7 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
             );
             (Ffn::Mlp(relu2), fr)
         } else {
-            let fr = names::roles(if fp8 { part::ERGO_MOE_FP8 } else { part::ERGO_MOE }, &p, 0, all);
+            let fr = names::roles(if coded { part::ERGO_MOE_FP8 } else { part::ERGO_MOE }, &p, 0, all);
             shape_roles(
                 &mut shapes,
                 &fr,
@@ -3471,9 +3527,10 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
                 ],
             );
             shape_sources(&mut shapes, &fr, &[("router", vec![ne, d]), ("shared_up", vec![si, d]), ("shared_down", vec![d, si])]);
-            // (the routed experts' stacks as stored: each expert's [in, out], or the MXFP8 release's [out, in] with its scales a run of 32 of a row)
+            // (the routed experts' stacks as stored: each expert's [in, out], or the MXFP8 and MXFP4 releases' [out, in] with its scales a run of 32 of
+            // a row; an expert's matrices at their rows and columns: the MXFP4 release's codes as released are two to a byte)
             let (up, down) = (format!("{p}.feed_forward.up_proj"), format!("{p}.feed_forward.down_proj"));
-            if fp8 {
+            if coded {
                 for (w, shape) in [(up, vec![ne, mi, d]), (down, vec![ne, d, mi])] {
                     let mut grid = shape.clone();
                     grid[2] /= 32;

@@ -24,7 +24,9 @@ pub enum Family {
     /// its own gated shared expert, and its routers and routed experts in banks beside the layers, each read by several of them. The layout's loader runs
     /// a bank held once (its later readers' blocks their shared experts alone: `dynamic::experts::Reader`, `dynamic::MoeOp::bank`), every expert of it
     /// on the GPU of its readers: the planner counts each bank once, in its first reader's layer, keeps a bank and its readers in one stage
-    /// (`plan::sizing::stage_starts`) and keeps none in the expert cache, so the release runs at penguin on a GPU that holds it whole.
+    /// (`plan::sizing::stage_starts`) and keeps none in the expert cache, so the release runs at penguin on a GPU that holds it whole; at the lossy levels a
+    /// save holds each bank's experts a pack an expert, each expert's rows cut from the bank's stacks (`pack::walk`, read back as `Described::as_saved`
+    /// names them), every expert on the GPU.
     /// MiniCPM-V (`minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr`: MiniCPM-V 4.6 and 4.7, MiniCPM-OCR) is in this row by its wrapper's model type, its text model
     /// alone: the Qwen3.5 layout, dense or with experts, under `model.language_model.`, read as that layout is. Its vision tower and the merger into the
     /// text model's width are left by name: it reads no images.
@@ -63,9 +65,10 @@ pub enum Family {
     /// the description's own (src/dynamic/alice.rs `stage`), and its draft layer left by name. Inkling 2 (`inkling2`) is in this row too: an attention
     /// of relative logits, L2-clipped queries and keys, a sink a token and an output gate, its full layers' keys and values of inputs of their own through
     /// dynamic convolutions, then experts of the soft-capped SwiGLU, every block on the normed depth mix (its block attention residuals); its loader the
-    /// description's own (src/dynamic/inkling2.rs `stage`), every expert on the GPU, at penguin alone (the packer writes none of its interleaved gate and
-    /// up rows, and the expert cache places none). As released its experts are FP8 in stacks of interleaved rows, which no loader reads: it is refused by
-    /// that name. Its vision tower and its draft layers are left by name; its Mini size (`inkling2_loop`) is no family of this row.
+    /// description's own (src/dynamic/inkling2.rs `stage`), at penguin, the row's one level. As released its experts are FP8 (E4M3) in stacks of
+    /// interleaved rows with a byte's power-of-two scale a run of 32 of a row, which the loader decodes to bf16 an expert at a time as it reads them, each
+    /// weight the release's own value, then puts the halves back (`dynamic::experts::Stacked`). Its vision tower and its draft layers are left by name; its
+    /// Mini size (`inkling2_loop`) is no family of this row.
     Ling,
     DeepSeekV4,
     /// DeepSeek-V4.1 (`deepseek_v41`: CSA2's compressed attention sharing its parts across layers, lagged mHC, Engram): penguin on the dynamic route, on one
@@ -127,10 +130,13 @@ pub enum Family {
     /// the place of a rotary, a log-scaled temperature on its full layers, short convolutions with their residual on the keys, values and outputs (four states
     /// a sequence, a layer), experts beside shared ones its router weighs among them (every token's, after the routed ones in the experts' stacks), its gate
     /// and up rows stored interleaved and put back as they are read. Every expert is on the GPU (the expert cache places no shared one), its keys and values
-    /// in bf16 rings (the 12-bit pages' attention adds no bias), and it is saved at no lossy level; its towers and draft layers are not read.
+    /// in bf16 rings (the 12-bit pages' attention adds no bias); at the lossy levels a save holds each routed expert's rows cut from the stacks and put
+    /// back from their halves, a pack an expert, its dense MLPs' gate and up so too, the experts every token takes kept stacked as released; its towers
+    /// and draft layers are not read.
     /// Granite Swash with experts is one (`granitemoe_swa`): the dense layout's attention and multipliers, softmax-routed experts stacked a layer as
     /// stored, read an expert's rows at a time, beside a shared MLP whose gate's and up's rows are one stored matrix, read whole as the shared expert's
-    /// first product. It runs lossless: its lossy levels are saves the packer does not write of experts stacked in one tensor (`pack::STACKED_NOT_SAVED`).
+    /// first product. At the lossy levels a save holds its experts a pack an expert, each expert's rows cut from the stacks (`pack::walk`, read back as
+    /// `Described::as_saved` names them).
     /// Alpamayo 2 is one, by its policy's model type (`alpamayo2_edge`, `alpamayo2_super`), the text model of its vision-language model alone: Edge's
     /// Cosmos3-Edge's (relu(x)^2 with no gate), Super's Qwen3-VL's (Qwen3's layers with their q and k norms), each M-RoPE the plain rotary at a text
     /// token's one position. Its vision tower and its action expert are left by name: it reads no images and writes no trajectory but as tokens.
@@ -141,9 +147,12 @@ pub enum Family {
     /// Ergo is one (`ergo`): sliding and full attention of one stored q, k and v matrix (heads cut from its rows), each part between two norms and added by
     /// a gate a channel with no floor; a dense MLP of relu(x)^2 then relu(x)^2 experts, each one's output normed by its own weight, beside a shared expert
     /// normed so, which the lowering runs as its own operations. Its router, its shared expert and each expert's matrices are stored [in, out] and read
-    /// turned; its embedding and norms, fp32 as released, are held as bf16 (the residual the executor holds rounds a row of the embedding alike). It runs
-    /// lossless: its lossy levels are saves the packer does not write of experts stacked in one tensor (`pack::STACKED_NOT_SAVED`). Its MXFP8 release's
-    /// experts, FP8 stacked a layer, are a form no loader reads: refused by name. The release is 2.2 TB of bf16, which no one GPU holds.
+    /// turned; its embedding and norms, fp32 as released, are held as bf16 (the residual the executor holds rounds a row of the embedding alike). At the
+    /// lossy levels a save holds its experts a pack an expert, each expert's matrix cut from the stacks and turned, their second matrices in the block
+    /// layout (each expert's output normed by its own weight reads them so), its embedding rounded to bf16 once into its pack. Its MXFP8 release's experts,
+    /// FP8 (E4M3) stacked a layer [experts, out, in] with a byte's power-of-two scale a run of 32 of a row, are decoded to bf16 an expert at a time as the
+    /// loader and the packer read them, each weight the release's own value (`dynamic::experts::Stacked`, glyd-gpu's save); its MXFP4 release's, 4-bit
+    /// codes (E2M1) two a byte stacked the same way with the same scales, are decoded so too. The release is 2.2 TB of bf16, which no one GPU holds.
     /// Unlimited OCR is one, by its wrapper's model type (`unlimited_ocr`), its text model alone: plain attention over a window that keeps the prompt (a
     /// token the model writes attends to the whole prompt and to its last positions: the attention over the whole context reading a mask a row, written
     /// from the row's position and its sequence's prompt length, which the scheduler tells the step), a dense MLP in the first layer and softmax-routed
@@ -872,12 +881,13 @@ mod tests {
         let text = g.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "g").unwrap(), Family::Layers);
         assert!(check(text, "ibm-granite/granite-swash-3b-a600m", "granite-swash-3b-a600m", "penguin").is_ok());
-        // (Ergo by its model type, both releases: a family of described layers too; its lossy levels and its MXFP8 release the planner's to refuse, by name)
-        for f in ["headers/Ergo-bf16.json", "headers/Ergo-mxfp8.json"] {
-            let e: Value = json::parse(&fixture(f)).unwrap();
-            let text = e.get("config").and_then(Value::as_str).unwrap();
+        // (Ergo by its model type, its three releases: a family of described layers too, at its row's levels whatever its experts are stored in)
+        let mxfp4 = crate::runtime::describe_tests::ergo_mxfp4_header()["config"].as_str().unwrap().to_string();
+        for f in ["headers/Ergo-bf16.json", "headers/Ergo-mxfp8.json", ""] {
+            let recorded = (!f.is_empty()).then(|| json::parse(&fixture(f)).unwrap());
+            let text = recorded.as_ref().map_or(mxfp4.as_str(), |e| e.get("config").and_then(Value::as_str).unwrap());
             assert_eq!(family(text, "e").unwrap(), Family::Layers, "{f}");
-            assert!(check(text, "Amazon-FMR/Ergo-bf16", "Ergo-bf16", "penguin").is_ok(), "{f}");
+            assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Amazon-FMR/Ergo-bf16", "Ergo-bf16", l).is_ok()), "{f}");
         }
         // (a kind with no description: what is missing is said, and no family is listed)
         let r = family(r#"{"architectures": ["OtherForCausalLM"], "model_type": "other"}"#, "other").unwrap_err();

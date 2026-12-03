@@ -487,24 +487,24 @@ mod tests {
         assert!(page.contains("\n  penguin      runs\n  kestrel      runs\n  linnet       runs\n  wren         runs\n"), "{page}");
     }
 
-    /// Each level is said as `glyd fit` and `glyd run` say it (Ergo's recorded headers): Ergo-bf16 runs at penguin, its lossy levels refused in the planner's
-    /// words (the packer does not save experts stacked in one tensor); Ergo-mxfp8, which describes and is read whole, runs at no level, each refused in the
-    /// lowering's words (no loader reads its FP8 experts stacked a layer). Intake said both ran at their row's four levels.
+    /// Each level is said as `glyd fit` and `glyd run` say it (Ergo's recorded headers): Ergo-bf16 and Ergo-mxfp8 (its experts FP8 stacked a layer, which
+    /// the loader decodes an expert at a time) run at their row's four levels, each lossy one a save of their experts a pack an expert; and so does
+    /// Ergo, the MXFP4 release (its experts 4-bit codes two a byte, decoded the same way; its header as its intake read it,
+    /// `describe_tests::ergo_mxfp4_header`), read whole, its scales among what it reads.
     #[test]
     fn a_release_is_said_level_by_level_as_fit_says_it() {
-        let (config, table, repo) = recorded("Ergo-bf16.json");
-        let r = inspect(&repo, &config, &table).unwrap();
-        assert_eq!(r.levels(), ["penguin"]);
-        let page = render(&repo, &r);
-        let stacked = |l: &str| format!("  {l:<12} refused: Ergo-bf16: the {l} level is {}\n", crate::pack::STACKED_NOT_SAVED);
-        assert!(page.contains(&format!("  penguin      runs\n{}{}{}", stacked("kestrel"), stacked("linnet"), stacked("wren"))), "{page}");
-        let (config, table, repo) = recorded("Ergo-mxfp8.json");
-        let r = inspect(&repo, &config, &table).unwrap();
-        assert!(r.ok() && r.levels().is_empty(), "{:?}", r.runs);
-        let page = render(&repo, &r);
-        assert!(page.contains("Runs at no level: the support table's row \"described layers\" refuses it at each"), "{page}");
-        for l in ["penguin", "kestrel", "linnet", "wren"] {
-            assert!(page.contains(&format!("  {l:<12} refused: Ergo-mxfp8: {}\n", crate::dynamic::split::STACKED_QUANTIZED_NOT_RUN)), "{page}");
+        for name in ["Ergo-bf16", "Ergo-mxfp8", "Ergo"] {
+            let (config, table, repo) = if name == "Ergo" {
+                let h = crate::runtime::describe_tests::ergo_mxfp4_header();
+                (h["config"].as_str().unwrap().to_string(), Table::expand(&sizes::groups_of(&h).unwrap()), h["repo"].as_str().unwrap().to_string())
+            } else {
+                recorded(&format!("{name}.json"))
+            };
+            let r = inspect(&repo, &config, &table).unwrap();
+            assert!(r.ok() && r.levels() == ["penguin", "kestrel", "linnet", "wren"], "{name}: {:?} {:?} {:?} {:?}", r.runs, r.refusal, r.not_read, r.missing);
+            assert_eq!((r.read, r.tensors), (table.rows.len(), table.rows.len()), "{name}");
+            let page = render(&repo, &r);
+            assert!(page.contains("\n  penguin      runs\n  kestrel      runs\n  linnet       runs\n  wren         runs\n"), "{name}: {page}");
         }
     }
 

@@ -86,21 +86,22 @@ pub(crate) struct Group {
 }
 
 /// What a pack's layout at a level is chosen by (`Own::layout`): a routed expert's matrix (`moe`: its block's number among the model's blocks of experts;
-/// `expert`: its number there; `down`: its second matrix; `relu2`: the experts' activation is relu squared), or any other matrix.
+/// `expert`: its number there; `down`: its second matrix; `rows`: the experts' activation is relu squared and their outputs are summed as they are, so
+/// that their second matrices are read by rows), or any other matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Own {
-    Expert { moe: usize, expert: usize, down: bool, relu2: bool },
+    Expert { moe: usize, expert: usize, down: bool, rows: bool },
     Rest,
 }
 
 impl Own {
     /// The pack's layout at `level` where it is not the level's own: a routed expert's second matrix whose activation is relu squared in the level's row
     /// layout (92% of its inputs are zero after relu squared: src/moe_rows.rs reads its rows for the ones that are not; as `dynamic::experts` packs it; a
-    /// development build's GLYD_ENGINE_DENSE_DOWN keeps the block layout); every other matrix but the routed experts' in `form.rest_at_wren` at wren and
-    /// hummingbird where the family's row says one.
+    /// development build's GLYD_ENGINE_DENSE_DOWN keeps the block layout), but where each expert's output is normed by a weight of its own (`rows` false);
+    /// every other matrix but the routed experts' in `form.rest_at_wren` at wren and hummingbird where the family's row says one.
     fn layout(self, level: Layout, form: &Saves) -> Option<Layout> {
         let own = match self {
-            Own::Expert { down: true, relu2: true, .. } if crate::tune!("GLYD_ENGINE_DENSE_DOWN").is_none() => level.row_of().unwrap_or(level),
+            Own::Expert { down: true, rows: true, .. } if crate::tune!("GLYD_ENGINE_DENSE_DOWN").is_none() => level.row_of().unwrap_or(level),
             Own::Expert { .. } => level,
             Own::Rest => form.rest_at_wren.filter(|_| matches!(level, Layout::Int4 | Layout::Hummingbird)).unwrap_or(level),
         };
@@ -132,13 +133,14 @@ pub(crate) fn walk(
     }
     let per = nb / layers;
     let dims = |n: &str| shape(n).ok_or_else(|| Error(format!("the description has no shape for {n}")));
-    // (a matrix's rows and columns; one stored transposed (`weights::turned_member`, Ergo's shared expert) the stored matrix's turned)
+    // (a matrix's rows and columns; one stored transposed (`weights::turned_member`, Ergo's shared expert) the stored matrix's turned; an expert's rows of
+    // a stack of them all, as stored, turned or interleaved, those rows: `weights::member_shape`)
     let matrix = |m: &str| -> Result<(usize, usize)> {
-        let (n, turned) = crate::weights::member_turned(m).map_or((m, false), |n| (n, true));
-        match dims(n)?[..] {
-            [r, c] => Ok(if turned { (c, r) } else { (r, c) }),
-            ref s => err(format!("{m}: {s:?}, not a matrix")),
-        }
+        crate::weights::member_shape(m, shape).ok_or_else(|| {
+            let n = crate::weights::member_turned(m).or(crate::weights::member_halves(m)).unwrap_or(m);
+            let n = crate::weights::member_rows(n).map_or(n, |x| x.0);
+            Error(format!("{m}: {:?}, not a matrix the description has a shape for", shape(n)))
+        })
     };
     let pack = |members: &[String]| -> Result<Pack35> {
         let cols = matrix(&members[0])?.1;
@@ -163,10 +165,12 @@ pub(crate) fn walk(
                 }
                 _ => None,
             };
-            // (a product's members: a role stored transposed, its matrix turned)
+            // (a product's members: a role stored transposed, its matrix turned; one whose rows are two halves interleaved, its rows put back (Inkling's
+            // gate and up), as the lowering reads them)
             let names = |r: &str| {
                 roles.iter().find(|(x, _)| x == r).map(|(_, s)| match s {
                     Of::Transposed(n) => vec![crate::weights::turned_member(n)],
+                    Of::Deinterleaved(n) => vec![crate::weights::halves_member(n)],
                     s => s.names(),
                 })
             };
@@ -178,62 +182,31 @@ pub(crate) fn walk(
                         continue;
                     }
                     // (every routed expert's matrices, expert by expert, each role's in its order; where the block's experts are one stack of them all (a
-                    // tensor [experts, rows, cols] as stored, Granite Swash's, or one whose gate and up rows are interleaved, Inkling's: `Source::Deinterleaved`),
-                    // each expert's rows of its stack, as the sizer counts them, its save refused by `planned`)
-                    // (or one whose every matrix is stored transposed, Ergo's: `Source::Transposed` of the stack, each expert's rows its stored columns)
-                    let stacked = roles.iter().any(|(r, s)| {
-                        r.starts_with("experts_")
-                            && match s {
-                                Of::Deinterleaved(_) => true,
-                                Of::Tensor(n) | Of::Transposed(n) => dims(n).is_ok_and(|x| x.len() == 3),
-                                _ => false,
-                            }
-                    });
-                    let rows_of = |n: &str| -> Result<Vec<Vec<String>>> {
-                        match dims(n)?[..] {
-                            [e, rows, _] if e == m.experts => Ok((0..e).map(|x| vec![crate::weights::rows_member(n, x * rows, (x + 1) * rows)]).collect()),
-                            ref s => err(format!("block {b}: {n}: {s:?}, where the matrices of {} experts are stacked", m.experts)),
-                        }
-                    };
+                    // tensor [experts, rows, cols] as stored, Granite Swash's; one whose every matrix is stored transposed, Ergo's; one whose gate and up rows
+                    // are interleaved, Inkling's), each expert's rows of its stack, named by where they are there (`describe::stack_members`), a pack an
+                    // expert as the experts of a tensor an expert's are, and as the loader reads a save of them (`Described::as_saved`))
                     let each = roles
                         .iter()
                         .filter(|(r, _)| r.starts_with("experts_"))
-                        .map(|(r, s)| match s {
-                            Of::Experts(v) if v.len() == m.experts => Ok((r.as_str(), v.clone())),
-                            Of::Tensor(n) | Of::Deinterleaved(n) if stacked => Ok((r.as_str(), rows_of(n)?)),
-                            Of::Transposed(n) if stacked => {
-                                Ok((r.as_str(), rows_of(n)?.into_iter().map(|v| v.iter().map(|m| crate::weights::turned_member(m)).collect()).collect()))
-                            }
-                            other => err(format!(
+                        .map(|(r, s)| match (s, crate::runtime::describe::stack_members(s, shape, m.experts).map_err(|e| e.context(&format!("block {b}")))?) {
+                            (_, Some(v)) => Ok((r.as_str(), v)),
+                            (Of::Experts(v), None) if v.len() == m.experts => Ok((r.as_str(), v.clone())),
+                            (other, None) => err(format!(
                                 "block {b}: the experts' role {r} is {other:?}, where {} experts' tensors are, a tensor (or its rows) an expert",
                                 m.experts
                             )),
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    let pack = |members: &[String]| -> Result<Pack35> {
-                        match members {
-                            [one] if crate::weights::member_rows(one).is_some() => {
-                                let (n, a, z) = crate::weights::member_rows(one).unwrap_or_default();
-                                let cols = *dims(n)?.last().unwrap_or(&0);
-                                Ok(Pack35 { key: Pack35::saved(one).to_string(), parts: vec![(one.clone(), z - a)], cols })
-                            }
-                            // (an expert's rows of a stack whose every matrix is stored transposed: the stored rows its columns, its rows the stack's last dimension)
-                            [one] if crate::weights::member_turned(one).and_then(crate::weights::member_rows).is_some() => {
-                                let (n, a, z) = crate::weights::member_turned(one).and_then(crate::weights::member_rows).unwrap_or_default();
-                                let rows = *dims(n)?.last().unwrap_or(&0);
-                                Ok(Pack35 { key: Pack35::saved(one).to_string(), parts: vec![(one.clone(), rows)], cols: z - a })
-                            }
-                            _ => pack(members),
-                        }
-                    };
-                    let relu2 = m.expert.act == Act::Relu2;
+                    // (relu squared experts' second matrices in the level's row layout, but where each expert's output is normed by a weight of its own
+                    // (Ergo's): that sum reads them in a block layout, `moe::MoeLayer::forward_out_normed`)
+                    let rows = m.expert.act == Act::Relu2 && m.out_norm.is_none();
                     for e in 0..m.experts {
                         for (r, v) in &each {
                             let p = pack(&v[e])?;
                             if !p.packable() {
                                 return err(format!("{}: {} rows of {} columns, which the library does not pack", p.key, p.rows(), p.cols));
                             }
-                            packs.push((p, Own::Expert { moe: moes, expert: e, down: *r == "experts_down", relu2 }));
+                            packs.push((p, Own::Expert { moe: moes, expert: e, down: *r == "experts_down", rows }));
                         }
                     }
                     moes += 1;
@@ -296,17 +269,56 @@ pub(crate) fn walk(
     Ok(groups)
 }
 
-/// The refusal of a save of a model whose experts the checkpoint stacks in one tensor a layer as stored (`Described::experts_stacked`, Granite Swash's): the
-/// dense loader reads such a stack by the checkpoint's own tensor, an expert's rows at a time, which a save of packs an expert does not keep. Penguin
-/// reads the release as it is.
+/// The refusal of a lossless save in a layout no level's plan covers (`plain_plan`) of a model whose experts the checkpoint stacks in one tensor a layer
+/// (`Described::experts_stacked`, Granite Swash's): a level's save holds them a pack an expert (`walk`, `Described::as_saved`), these saves do not yet.
 pub(crate) const STACKED_NOT_SAVED: &str = "a save of experts stacked in one tensor a layer, which the packer does not write yet";
+
+/// Where the member `m` of a pack is read from in the checkpoint, where it is not a module's weight under its own name (`Pack35::saved`): a member named by
+/// where its rows are (`weights::rows_member`: an expert's rows of a stack of them all), stored turned (`weights::turned_member`) or with its rows two
+/// halves interleaved (`weights::halves_member`), or a tensor the checkpoint holds as fp32 (`f32`, rounded to bf16 once as it is read): glyd-gpu's
+/// `{"tensor": NAME, "rows": [a, b], "turned": true, "halves": true, "scales": SCALES}`, each but the tensor's name where it applies, the scales those
+/// the description names for a stack of experts the checkpoint holds quantized (`quantized`; the MXFP8 release's: FP8 with a byte's power of two a run of
+/// 32 of a row; the MXFP4 release's: 4-bit codes two a byte with such a scale a run of 32). Rows of a bf16 stack and no more are the form a plan has said them in since experts were stacked (`describe::stacked_rows`). None for a
+/// module's weight.
+fn read_from(
+    m: &str,
+    d: &Described,
+    dims: &dyn Fn(&str) -> Option<Vec<usize>>,
+    f32: &dyn Fn(&str) -> bool,
+    quantized: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let (m, halves) = crate::weights::member_halves(m).map_or((m, false), |x| (x, true));
+    let (m, turned) = crate::weights::member_turned(m).map_or((m, false), |x| (x, true));
+    let (t, rows) = crate::weights::member_rows(m).map_or((m, None), |(t, a, b)| (t, Some((a, b))));
+    let scales = d.scales.get(t).filter(|_| dims(t).is_some_and(|s| s.len() == 3) && quantized(t));
+    if !halves && !turned && rows.is_none() && !f32(t) {
+        return None;
+    }
+    let mut o = format!("{{\"tensor\": \"{t}\"");
+    if let Some((a, b)) = rows {
+        o.push_str(&format!(", \"rows\": [{a}, {b}]"));
+    }
+    if turned {
+        o.push_str(", \"turned\": true");
+    }
+    if halves {
+        o.push_str(", \"halves\": true");
+    }
+    if let Some(s) = scales {
+        o.push_str(&format!(", \"scales\": \"{s}\""));
+    }
+    o.push('}');
+    Some(o)
+}
 
 /// The save plan (glyd-gpu's `--plan` JSON) of the model of config `c` at `level`, saved as the family's row says (`form`), from its description alone
 /// (`walk`): one linear for each pack, its members under their own names and read from the checkpoint's (or, where `held` holds a layer's experts stacked
 /// in one tensor, from their rows there: `describe::stacked_rows`; the save is then the one of the same weights held a tensor an expert's matrix), each in
 /// its layout where that is not the level's (`Own::layout`); one copy for each tensor kept, cast to bf16 where the checkpoint holds it as F32 (`f32`) but
 /// where `form` keeps F32; every pack before every tensor, or each layer's then the next's (`form.by_layer`). `shape`: each tensor's as the checkpoint
-/// holds it, where the description gives none.
+/// holds it, where the description gives none. (The packer's own saves take `level_plan`'s, which reads a stack the checkpoint holds quantized by its
+/// scales; this one, the tests', reads every matrix the description names scales for so.)
+#[cfg(test)]
 pub(crate) fn plan(
     c: &ModelConfig,
     level: Layout,
@@ -315,7 +327,7 @@ pub(crate) fn plan(
     f32: &dyn Fn(&str) -> bool,
     shape: &dyn Fn(&str) -> Option<Vec<usize>>,
 ) -> Result<String> {
-    planned(c, level, form, held, f32, shape, false)
+    planned(c, level, form, held, f32, shape, &|_| true, false)
 }
 
 /// The save plan at the hummingbird level from a calibration export of the routed experts (glyd-gpu's `save_hummingbird`, src/hbpack.rs): `plan`'s at
@@ -325,10 +337,12 @@ pub(crate) fn plan(
 /// experts' module path).
 #[cfg(feature = "dev")]
 pub(crate) fn hb_plan(c: &ModelConfig, form: &Saves, f32: &dyn Fn(&str) -> bool, shape: &dyn Fn(&str) -> Option<Vec<usize>>) -> Result<String> {
-    planned(c, Layout::Hummingbird, form, None, f32, shape, true)
+    planned(c, Layout::Hummingbird, form, None, f32, shape, &|_| true, true)
 }
 
-/// `plan`, or (`export`) `hb_plan`.
+/// `plan`, or (`export`) `hb_plan`. `quantized`: whether the checkpoint holds a matrix the description names scales for in its stored form (`formats::Stored::
+/// quantized`; a random model of a release's config may hold it in bf16): a stack of experts so held is read by its scales (`read_from`).
+#[allow(clippy::too_many_arguments)]
 fn planned(
     c: &ModelConfig,
     level: Layout,
@@ -336,30 +350,21 @@ fn planned(
     held: Option<&Described>,
     f32: &dyn Fn(&str) -> bool,
     shape: &dyn Fn(&str) -> Option<Vec<usize>>,
+    quantized: &dyn Fn(&str) -> bool,
     export: bool,
 ) -> Result<String> {
     let d = crate::runtime::describe::describe_config(c)?;
-    // (a matrix whose gate and up rows the checkpoint interleaves, Inkling's: the packer reads a tensor's rows as they are stored)
-    if d.blocks.iter().flatten().any(|(_, s)| matches!(s, Of::Deinterleaved(_))) {
-        return err(format!(
-            "{}: a save of gate and up matrices whose rows are stored interleaved, which the packer does not write yet",
-            crate::dynamic::split::DEINTERLEAVED_NOT_RUN
-        ));
-    }
-    // (and experts stacked in one tensor a layer as stored, Granite Swash's: the loader reads a stack by the checkpoint's tensor, which a save does not keep)
-    if d.experts_stacked() {
-        return err(STACKED_NOT_SAVED);
-    }
     let rows = match held {
         Some(h) => crate::runtime::describe::stacked_rows(&d, h)?,
         None => Rows::new(),
     };
     let layers = c.num("num_hidden_layers").ok_or_else(|| Error("config.json: no num_hidden_layers".into()))?;
-    let groups = walk(&d, layers, &|n: &str| d.shapes.get(n).cloned().or_else(|| shape(n)), form.parts_last, &|_, _| false)?;
+    let dims = |n: &str| d.shapes.get(n).cloned().or_else(|| shape(n));
+    let groups = walk(&d, layers, &dims, form.parts_last, &|_, _| false)?;
     let q = |n: &str| format!("\"{n}\"");
     let from = |n: &str| match rows.get(n) {
         Some((t, a, b)) => format!("{{\"tensor\": {}, \"rows\": [{a}, {b}]}}", q(t)),
-        None => q(Pack35::saved(n)),
+        None => read_from(n, &d, &dims, f32, quantized).unwrap_or_else(|| q(Pack35::saved(n))),
     };
     let linear = |(p, own): &(Pack35, Own)| {
         let names = p.parts.iter().map(|x| q(Pack35::saved(&x.0))).collect::<Vec<_>>().join(", ");
@@ -407,12 +412,14 @@ pub(crate) fn level_plan(dir: &Path, level: Layout, config: Option<&ModelConfig>
     // (the checkpoint's own form of its experts, by its index: a tensor an expert's matrix, or each layer's experts stacked)
     let (held, _) = crate::runtime::describe::describe_dir_of(dir, c)?;
     let ck = io(Checkpoint::open(dir))?;
-    // (a release stored in a form the packer's reader does not take, which reads bf16 and FP8 with one grid of scales under `X.weight_scale_inv`: 4-bit
-    // codes, or FP8 scales that start again at each shard of a matrix. The executor's loader dequantises both as it reads them, so the release runs as
-    // it is; a save of it is refused here, by name, before anything is written)
+    // (a release stored in a form the packer's reader does not take, which reads bf16 and FP8 with one grid of scales under `X.weight_scale_inv`: a
+    // matrix of 4-bit codes, or FP8 scales that start again at each shard of a matrix. The executor's loader dequantises both as it reads them, so the
+    // release runs as it is; a save of it is refused here, by name, before anything is written. A stack of experts in 4-bit codes with a byte's scale
+    // a run of 32, Ergo's MXFP4 release's, the reader does take, an expert's rows at a time: `read_from`)
     let stored = held.stored();
-    let unsaved = stored.scales.keys().filter(|n| stored.quantized(&ck, n)).find_map(|n| match ck.get(n).map(|(_, t)| t.dtype.as_str()) {
-        Some("U8") => Some(format!("{n} is stored as packed 4-bit codes with its scales {}", stored.scales[n])),
+    let unsaved = stored.scales.keys().filter(|n| stored.quantized(&ck, n)).find_map(|n| match ck.get(n).map(|(_, t)| (t.dtype.as_str(), t.shape.len())) {
+        Some(("U8", 3)) => None,
+        Some(("U8", _)) => Some(format!("{n} is stored as packed 4-bit codes with its scales {}", stored.scales[n])),
         _ if stored.restarts(&ck, n) => Some(format!("{n} is stored in FP8 with block scales that start again at each of its {} shards", stored.shards[n])),
         _ => None,
     });
@@ -423,7 +430,8 @@ pub(crate) fn level_plan(dir: &Path, level: Layout, config: Option<&ModelConfig>
     }
     let f32 = |n: &str| ck.get(n).is_some_and(|(_, t)| t.dtype == "F32");
     let shape = |n: &str| ck.get(n).map(|(_, t)| t.shape.iter().map(|&x| x as usize).collect());
-    plan(c, level, &form, Some(&held), &f32, &shape).map(Some).map_err(|e| e.context(&label))
+    let quantized = |n: &str| stored.quantized(&ck, n);
+    planned(c, level, &form, Some(&held), &f32, &shape, &quantized, false).map(Some).map_err(|e| e.context(&label))
 }
 
 /// How the packer saves the model of config `c`: its family's row's `saves` (src/support.rs), where it has one.
@@ -435,6 +443,19 @@ fn saves_of(c: &ModelConfig) -> Option<Saves> {
 /// directory (glyd-v4), the 12-bit one (glyd-v3) and the compact one (glyd-v6).
 fn plain(layout: Layout) -> bool {
     matches!(layout, Layout::Tiered | Layout::Twelve | Layout::Compact)
+}
+
+/// Why the packer makes no lossless save in the tiered layout of the release in `dir` (its config.json parsed once: `c`), of a family whose penguin is
+/// such a save packed once into the cache (`Saves::plain` and not `Saves::penguin`: the described layers' row): `plain_level_plan`'s refusal, in its
+/// words (experts stacked in one tensor a layer, a matrix stored turned or interleaved, a tensor of another type than bf16 where the save holds the
+/// release's bf16). Such a release's penguin is its own files, read as stored by its loader, which packs each matrix as it loads (`cli::level_dir`).
+/// None where the packer makes the save, or the family's penguin is no such save.
+pub(crate) fn tiered_unsaved(dir: &Path, c: &ModelConfig) -> Option<String> {
+    let form = saves_of(c)?;
+    if !form.plain || form.penguin {
+        return None;
+    }
+    plain_level_plan(dir, Layout::Tiered, Some(c), None).err().map(|e| e.msg)
 }
 
 /// The save plan of the model in `dir` in a layout no level's plan covers (`plain`), where the support table's row of its family says the packer makes these
@@ -1521,6 +1542,10 @@ mod tests {
         for c in ["glm-dsa", "kimi", "muse", "deepseek-v4", "qwen4x"] {
             v.push((c, vec![Tiered, Int6]));
         }
+        // (the families whose releases stack their experts a layer: as stored, turned, interleaved, in banks)
+        for c in ["granite-moe", "ergo", "inkling", "intern"] {
+            v.push((c, lossy()));
+        }
         v
     }
 
@@ -1560,6 +1585,49 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `text` with each path of `places` (as `display()` says it) said as its placeholder, and the rest of that path after it with `/`: a refusal says a
+    /// path as the platform does (`C:\...\qwen35\config.json` on Windows), which a recorded text holds the same on every platform.
+    fn placeheld(text: &str, places: &[(&str, &str)]) -> String {
+        let mut out = text.to_string();
+        for (path, name) in places {
+            let (mut said, mut rest) = (String::new(), out.as_str());
+            while let Some(i) = rest.find(path) {
+                said.push_str(&rest[..i]);
+                said.push_str(name);
+                rest = &rest[i + path.len()..];
+                let end = rest.find(|c: char| c.is_whitespace() || matches!(c, ':' | '"' | ',' | ')')).unwrap_or(rest.len());
+                said.push_str(&rest[..end].replace('\\', "/"));
+                rest = &rest[end..];
+            }
+            said.push_str(rest);
+            out = said;
+        }
+        out
+    }
+
+    /// A refusal that names the model's config.json is recorded in the same words whichever separator the platform puts in its path: the row's refusal of a
+    /// save in the tiered layout, as `plain_level_plan` says it of a Qwen3.5 model here and as it says it on Windows (`MODEL\config.json`), is the text
+    /// tests/fixtures/pack_saves.json holds; a path under the root is said with `/` after ROOT too.
+    #[test]
+    fn a_recorded_refusal_reads_the_same_on_every_platform() {
+        let dir = std::env::temp_dir().join(format!("glyd-pack-placeheld-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let all = glyd_gpu::json::parse(include_str!("../tests/fixtures/qwen35_configs.json")).unwrap();
+        std::fs::write(dir.join("config.json"), glyd_gpu::json::to_compact(all.get("Qwen/Qwen3.5-0.8B").unwrap())).unwrap();
+        let said = plain_level_plan(&dir, Layout::Tiered, ModelConfig::load(&dir).ok().as_ref(), None).unwrap_err().msg;
+        let recorded: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/pack_saves.json")).unwrap();
+        let want = recorded["saves"]["qwen35 mma"]["refused"].as_str().unwrap();
+        let here = dir.display().to_string();
+        assert_eq!(placeheld(&said, &[(&here, "MODEL")]), want);
+        // (Windows: the model's directory and the joined file's name with its separator)
+        let windows = r"C:\Users\u\AppData\Local\Temp\glyd-pack-saves-12\qwen35";
+        let on_windows = said.replacen(&dir.join("config.json").display().to_string(), &format!("{windows}\\config.json"), 1);
+        assert!(on_windows.starts_with(windows) && on_windows.contains("qwen35\\config.json"), "{on_windows}");
+        assert_eq!(placeheld(&on_windows, &[(windows, "MODEL"), (r"C:\Users\u\AppData\Local\Temp\glyd-pack-saves-12", "ROOT")]), want);
+        assert_eq!(placeheld(r"C:\t\r\other\x.json: y", &[(r"C:\t\r\m", "MODEL"), (r"C:\t\r", "ROOT")]), "ROOT/other/x.json: y");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The lossless saves no level's plan covers (`plain_plan`, from the description) are the files the frozen writer made of the architectures it lists
@@ -1619,7 +1687,8 @@ mod tests {
                 c => crate::logits::random_model(c, &model).unwrap(),
             }
             let config = ModelConfig::load(&model).ok();
-            let words = |e: String| e.replace(&model.display().to_string(), "MODEL").replace(&root.display().to_string(), "ROOT");
+            let (m, r) = (model.display().to_string(), root.display().to_string());
+            let words = |e: String| placeheld(&e, &[(&m, "MODEL"), (&r, "ROOT")]);
             for layout in layouts {
                 // (by `--layout`'s word: the compact layout's name in glyd.json is the tiered one's)
                 let word = if layout == Layout::Compact { "a" } else { layout.name() };
@@ -1772,6 +1841,132 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The random model of the logits checks' `case` (in `root`), saved by `pack` at each of `layouts`, loads as its source does at that level by the
+    /// lowering of its loader (`lowered`: the dense loader's, the Qwen3.5 layout's), or is refused before anything is written (said in `refused`): the
+    /// save's lowered description the source's, every matrix of it as the loader reads it on the host (`dynamic::host_pack`: the save's packs as saved, a
+    /// matrix the save keeps in bf16 packed there; one held in bf16 as it is) the bytes the source's gives, each block of experts' too at a block level
+    /// (`experts::host_mats`: a save of experts the release stacks a layer read a pack an expert, `Described::as_saved`), every tensor of the source in
+    /// the save (as it is, an F32 one rounded to bf16 where the plan casts it) or in one of its packs; what differs said in `differ`, the matrices read as
+    /// a pack and the rows after it counted in `joined`. The model's type.
+    #[cfg(feature = "dev")]
+    fn save_loads_as_source(
+        root: &Path,
+        case: &str,
+        layouts: &[Layout],
+        lowered: &dyn Fn(&Path) -> crate::ffi::Result<crate::dynamic::ModelDesc>,
+        said: (&mut Vec<String>, &mut Vec<String>, &mut usize),
+    ) -> String {
+        use crate::runtime::kinds::{Body, Ffn};
+        let (differ, refused, joined) = said;
+        let src = root.join(case);
+        crate::logits::random_model(case, &src).unwrap();
+        let config = ModelConfig::load(&src).unwrap();
+        let (row, a) = (crate::support::row(config.family().unwrap()), lowered(&src).unwrap());
+        let cka = Checkpoint::open(&src).unwrap();
+        let (da, _) = crate::runtime::describe::describe_dir(&src).unwrap();
+        for &layout in layouts {
+            let at = format!("{case} {}", crate::levels::name_of(layout));
+            assert!(row.allows(crate::levels::name_of(layout)), "{at}: a level its row runs");
+            let out = root.join(format!("{case}-{}", layout.name()));
+            if let Err(e) = run_with(src.to_str().unwrap(), &out, 4, layout, true) {
+                assert!(!out.join("glyd.json").exists(), "{at}: refused ({}), and a save written", e.msg);
+                refused.push(format!("{at}: {}", e.msg));
+                continue;
+            }
+            let b = lowered(&out).unwrap_or_else(|e| panic!("{at}: {}", e.msg));
+            let ckb = Checkpoint::open(&out).unwrap();
+            let shape = |d: &crate::dynamic::ModelDesc| d.mats.iter().map(|it| (it.members.clone(), it.rows, it.cols)).collect::<Vec<_>>();
+            assert!(shape(&a) == shape(&b) && a.small == b.small, "{at}: the save's lowered description is not the source's");
+            let v7 = crate::dynamic::stored(&out).unwrap();
+            let (ra, rb) = (|n: &str| cka.get(n).map(|(_, t)| t.shape[0] as usize), |n: &str| ckb.get(n).map(|(_, t)| t.shape[0] as usize));
+            for (k, it) in a.mats.iter().enumerate() {
+                let what = format!("{at}: {}", it.members.join(" + "));
+                let saved = crate::dynamic::held_as_saved(&a, k, &ra);
+                assert_eq!(saved, crate::dynamic::held_as_saved(&b, k, &rb), "{what}: held as saved in one and packed in the other");
+                if saved {
+                    let words = |ck: &Checkpoint, d: &crate::dynamic::ModelDesc| crate::weights::item_words_as(ck, &d.mats[k], &d.stored).map_err(|e| e.msg);
+                    if words(&cka, &a) != words(&ckb, &b) {
+                        differ.push(format!("{what}: its bf16 words"));
+                    }
+                    continue;
+                }
+                let x = crate::dynamic::host_pack(&cka, None, &a, k, layout).unwrap_or_else(|e| panic!("{what}: the source's: {}", e.msg));
+                match crate::dynamic::host_pack(&ckb, v7.as_ref(), &b, k, layout) {
+                    Ok(y) => {
+                        let bytes = |p: &crate::weights::Packed| (p.rows, p.cols, format!("{:?}", p.words), [&p.data[..], &p.b1, &p.b2].concat());
+                        let (bx, by) = (bytes(&x), bytes(&y));
+                        if bx != by {
+                            let n = bx.3.iter().zip(&by.3).filter(|(p, q)| p != q).count() + bx.3.len().abs_diff(by.3.len());
+                            differ.push(format!("{what}: {} x {} where the source's is {} x {}, {n} of its bytes differ", by.0, by.1, bx.0, bx.1));
+                        }
+                        let first = it.members[0].trim_end_matches(".weight");
+                        let head = v7.as_ref().and_then(|(_, m)| m.get("packs")?.get(first)?.get("shape")?.as_u64s()?.first().copied());
+                        *joined += head.is_some_and(|r| (r as usize) < it.rows) as usize;
+                    }
+                    Err(e) => differ.push(format!("{what}: not loaded: {}", e.msg)),
+                }
+            }
+            // (the blocks of experts, each matrix as the loader packs it at a block level)
+            if layout != Layout::Tiered {
+                let (db, _) = crate::runtime::describe::describe_dir(&out).unwrap();
+                for (b, blk) in da.desc.blocks.iter().enumerate() {
+                    // (a bank's reader holds none of its experts: its holder's block does)
+                    let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
+                    if m.experts_from.is_some() {
+                        continue;
+                    }
+                    let (x, y) = (
+                        crate::dynamic::experts::host_mats(m, &da.blocks[b], &cka, layout, &da.stored())
+                            .unwrap_or_else(|e| panic!("{at}: block {b}: {}", e.msg)),
+                        crate::dynamic::experts::host_mats(m, &db.blocks[b], &ckb, layout, &db.stored()),
+                    );
+                    match y {
+                        Ok(y) if x == y => {}
+                        Ok(y) => differ.extend(x.iter().zip(&y).filter(|(p, q)| p != q).map(|(p, _)| format!("{at}: block {b}: {}", p.0))),
+                        Err(e) => differ.push(format!("{at}: block {b}'s experts not loaded: {}", e.msg)),
+                    }
+                }
+            }
+            // (every tensor of the source: in the save as it is, an F32 one cast to bf16 where the plan says, or in one of its packs: a pack's matrix
+            // named as an item's member (an expert's rows of a stack, a matrix stored turned or interleaved) is of the tensor it reads)
+            let m = crate::weights::v7_manifest(&out).unwrap().map(|x| x.1).or_else(|| crate::weights::lossless_manifest(&out).unwrap());
+            let read = |n: &str| -> String {
+                let m = n.strip_suffix(".weight").unwrap_or(n);
+                let m = crate::weights::member_halves(m).or(crate::weights::member_turned(m)).unwrap_or(m);
+                crate::weights::member_rows(m).map_or(m, |x| x.0).to_string()
+            };
+            let packed: std::collections::HashSet<String> = m
+                .iter()
+                .flat_map(|m| m.get("packs").and_then(|p| p.as_object()).into_iter().flatten())
+                .flat_map(|(_, e)| e.get("tensors").and_then(|t| t.as_array()).into_iter().flatten())
+                .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+                .flat_map(|n| [n.to_string(), read(n)])
+                .collect();
+            for n in cka.names() {
+                let (ta, tb) = (&cka.get(n).unwrap().1, ckb.get(n).map(|x| x.1.clone()));
+                match tb {
+                    None if packed.contains(n) => {}
+                    None => differ.push(format!("{at}: {n}: in no tensor and no pack of the save")),
+                    Some(tb) => {
+                        let (xa, xb) = (cka.read(n).unwrap(), ckb.read(n).unwrap());
+                        let want = match (ta.dtype.as_str(), tb.dtype.as_str()) {
+                            ("F32", "BF16") => {
+                                xa.as_chunks::<4>().0.iter().flat_map(|x| crate::weights::bf16_bits(f32::from_le_bytes(*x)).to_le_bytes()).collect()
+                            }
+                            _ => xa,
+                        };
+                        if ta.shape != tb.shape || xb != want {
+                            differ.push(format!("{at}: {n}: {} {:?} where the source's is {} {:?}, or other values", tb.dtype, tb.shape, ta.dtype, ta.shape));
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&out);
+        }
+        let _ = std::fs::remove_dir_all(&src);
+        config.model_type
+    }
+
     /// Every family the dense loader runs (the plain dense kind and the described layers' row, `runtime::describe::LAYERS`: each by its random model of the
     /// logits checks; Aion has none, and its builder is Mellum's without experts), saved by `pack` at each level its row runs, loads as its source does at
     /// that level, or is refused before anything is written: the save's lowered description the source's, every matrix of it as the loader reads it on the
@@ -1785,7 +1980,6 @@ mod tests {
     #[cfg(feature = "dev")]
     #[test]
     fn a_dense_loaders_save_loads_as_its_source() {
-        use crate::runtime::kinds::{Body, Ffn};
         let root = std::env::temp_dir().join(format!("glyd-pack-loads-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cases = [
@@ -1820,104 +2014,14 @@ mod tests {
         ];
         let (mut differ, mut types, mut refused, mut joined) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for case in cases {
-            let src = root.join(case);
-            crate::logits::random_model(case, &src).unwrap();
-            let config = ModelConfig::load(&src).unwrap();
-            types.push(config.model_type.clone());
-            let (row, a) = (crate::support::row(config.family().unwrap()), crate::dynamic::dense::lowered(&src).unwrap());
-            let cka = Checkpoint::open(&src).unwrap();
-            let (da, _) = crate::runtime::describe::describe_dir(&src).unwrap();
-            for layout in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
-                let at = format!("{case} {}", crate::levels::name_of(layout));
-                assert!(row.allows(crate::levels::name_of(layout)), "{at}: a level its row runs");
-                let out = root.join(format!("{case}-{}", layout.name()));
-                if let Err(e) = run_with(src.to_str().unwrap(), &out, 4, layout, true) {
-                    assert!(!out.join("glyd.json").exists(), "{at}: refused ({}), and a save written", e.msg);
-                    refused.push(format!("{at}: {}", e.msg));
-                    continue;
-                }
-                let b = crate::dynamic::dense::lowered(&out).unwrap_or_else(|e| panic!("{at}: {}", e.msg));
-                let ckb = Checkpoint::open(&out).unwrap();
-                let shape = |d: &crate::dynamic::ModelDesc| d.mats.iter().map(|it| (it.members.clone(), it.rows, it.cols)).collect::<Vec<_>>();
-                assert!(shape(&a) == shape(&b) && a.small == b.small, "{at}: the save's lowered description is not the source's");
-                let v7 = crate::dynamic::stored(&out).unwrap();
-                let (ra, rb) = (|n: &str| cka.get(n).map(|(_, t)| t.shape[0] as usize), |n: &str| ckb.get(n).map(|(_, t)| t.shape[0] as usize));
-                for (k, it) in a.mats.iter().enumerate() {
-                    let what = format!("{at}: {}", it.members.join(" + "));
-                    let saved = crate::dynamic::held_as_saved(&a, k, &ra);
-                    assert_eq!(saved, crate::dynamic::held_as_saved(&b, k, &rb), "{what}: held as saved in one and packed in the other");
-                    if saved {
-                        let words =
-                            |ck: &Checkpoint, d: &crate::dynamic::ModelDesc| crate::weights::item_words_as(ck, &d.mats[k], &d.stored).map_err(|e| e.msg);
-                        if words(&cka, &a) != words(&ckb, &b) {
-                            differ.push(format!("{what}: its bf16 words"));
-                        }
-                        continue;
-                    }
-                    let x = crate::dynamic::host_pack(&cka, None, &a, k, layout).unwrap_or_else(|e| panic!("{what}: the source's: {}", e.msg));
-                    match crate::dynamic::host_pack(&ckb, v7.as_ref(), &b, k, layout) {
-                        Ok(y) => {
-                            let bytes = |p: &crate::weights::Packed| (p.rows, p.cols, format!("{:?}", p.words), [&p.data[..], &p.b1, &p.b2].concat());
-                            let (bx, by) = (bytes(&x), bytes(&y));
-                            if bx != by {
-                                let n = bx.3.iter().zip(&by.3).filter(|(p, q)| p != q).count() + bx.3.len().abs_diff(by.3.len());
-                                differ.push(format!("{what}: {} x {} where the source's is {} x {}, {n} of its bytes differ", by.0, by.1, bx.0, bx.1));
-                            }
-                            let first = it.members[0].trim_end_matches(".weight");
-                            let head = v7.as_ref().and_then(|(_, m)| m.get("packs")?.get(first)?.get("shape")?.as_u64s()?.first().copied());
-                            joined += head.is_some_and(|r| (r as usize) < it.rows) as usize;
-                        }
-                        Err(e) => differ.push(format!("{what}: not loaded: {}", e.msg)),
-                    }
-                }
-                // (the blocks of experts, each matrix as the loader packs it at a block level)
-                if layout != Layout::Tiered {
-                    let (db, _) = crate::runtime::describe::describe_dir(&out).unwrap();
-                    for (b, blk) in da.desc.blocks.iter().enumerate() {
-                        let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
-                        let (x, y) = (
-                            crate::dynamic::experts::host_mats(m, &da.blocks[b], &cka, layout, &da.stored())
-                                .unwrap_or_else(|e| panic!("{at}: block {b}: {}", e.msg)),
-                            crate::dynamic::experts::host_mats(m, &db.blocks[b], &ckb, layout, &db.stored()),
-                        );
-                        match y {
-                            Ok(y) if x == y => {}
-                            Ok(y) => differ.extend(x.iter().zip(&y).filter(|(p, q)| p != q).map(|(p, _)| format!("{at}: block {b}: {}", p.0))),
-                            Err(e) => differ.push(format!("{at}: block {b}'s experts not loaded: {}", e.msg)),
-                        }
-                    }
-                }
-                // (every tensor of the source: in the save as it is, an F32 one cast to bf16 where the plan says, or in one of its packs)
-                let m = crate::weights::v7_manifest(&out).unwrap().map(|x| x.1).or_else(|| crate::weights::lossless_manifest(&out).unwrap());
-                let packed: std::collections::HashSet<String> = m
-                    .iter()
-                    .flat_map(|m| m.get("packs").and_then(|p| p.as_object()).into_iter().flatten())
-                    .flat_map(|(_, e)| e.get("tensors").and_then(|t| t.as_array()).into_iter().flatten())
-                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_string))
-                    .collect();
-                for n in cka.names() {
-                    let (ta, tb) = (&cka.get(n).unwrap().1, ckb.get(n).map(|x| x.1.clone()));
-                    match tb {
-                        None if packed.contains(n) => {}
-                        None => differ.push(format!("{at}: {n}: in no tensor and no pack of the save")),
-                        Some(tb) => {
-                            let (xa, xb) = (cka.read(n).unwrap(), ckb.read(n).unwrap());
-                            let want = match (ta.dtype.as_str(), tb.dtype.as_str()) {
-                                ("F32", "BF16") => {
-                                    xa.as_chunks::<4>().0.iter().flat_map(|x| crate::weights::bf16_bits(f32::from_le_bytes(*x)).to_le_bytes()).collect()
-                                }
-                                _ => xa,
-                            };
-                            if ta.shape != tb.shape || xb != want {
-                                differ
-                                    .push(format!("{at}: {n}: {} {:?} where the source's is {} {:?}, or other values", tb.dtype, tb.shape, ta.dtype, ta.shape));
-                            }
-                        }
-                    }
-                }
-                let _ = std::fs::remove_dir_all(&out);
-            }
-            let _ = std::fs::remove_dir_all(&src);
+            let model_type = save_loads_as_source(
+                &root,
+                case,
+                &[Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4],
+                &crate::dynamic::dense::lowered,
+                (&mut differ, &mut refused, &mut joined),
+            );
+            types.push(model_type);
         }
         let _ = std::fs::remove_dir_all(&root);
         // (every family of the row has its case here but Aion's, and Unlimited OCR's second release's type, whose model no lowering takes yet: there is
@@ -1933,7 +2037,33 @@ mod tests {
             "the matrices read as a pack and the rows after it: LFM's two attention layers, Muse Glimmer's four and Beam's six, at three levels, and \
              LFM's and Muse Glimmer's at penguin"
         );
-        let refused = refused.iter().map(|r| r.replace(&root.display().to_string(), "ROOT")).collect::<Vec<_>>().join("\n");
-        println!("refused:\n{refused}");
+        let refused = refused.iter().map(|r| r.replace(&root.display().to_string(), "ROOT")).collect::<Vec<_>>();
+        println!("refused:\n{}", refused.join("\n"));
+        // (every lossy level of the row saves, the experts a release stacks a layer too (Granite Swash's as stored, Ergo's turned, Inkling's interleaved):
+        // what is refused is penguin's save in the tiered layout, of a release with fp32 tensors or experts stacked)
+        let lossy: Vec<&String> = refused.iter().filter(|r| !r.split(':').next().is_some_and(|at| at.ends_with(" penguin"))).collect();
+        assert!(lossy.is_empty(), "lossy levels refused:\n{lossy:?}");
+    }
+
+    /// Intern-S2's small model (the logits checks' random one: the Qwen3.5 layout with experts, its routers and routed experts in banks beside the layers,
+    /// each bank's experts stacked in one tensor a matrix, read by several layers), saved by `pack` at each lossy level of its row, loads as its source does
+    /// at that level by the Qwen3.5 layout's loader (`save_loads_as_source` by its lowering, `lower::qwen35`): each bank's experts a pack an expert, read
+    /// as the source's are packed; nothing refused.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_save_of_experts_in_banks_loads_as_its_source() {
+        let root = std::env::temp_dir().join(format!("glyd-pack-banks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lowered = |dir: &Path| -> crate::ffi::Result<crate::dynamic::ModelDesc> {
+            let (kinds, _) = crate::runtime::describe::describe_dir(dir)?;
+            let max_pos = ModelConfig::load(dir)?.shared.max_position_embeddings.unwrap_or(crate::support::DEFAULT_CTX);
+            crate::dynamic::lower::qwen35(&kinds, Vec::new(), max_pos, &crate::dynamic::Stage::whole(kinds.desc.blocks.len() / 2))
+        };
+        let (mut differ, mut refused, mut joined) = (Vec::new(), Vec::new(), 0);
+        let t = save_loads_as_source(&root, "intern", &[Layout::Int6, Layout::Int5, Layout::Int4], &lowered, (&mut differ, &mut refused, &mut joined));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(t, "interns2_mobius");
+        assert!(refused.is_empty(), "refused:\n{}", refused.join("\n"));
+        assert!(differ.is_empty(), "saves that do not load as their sources:\n{}", differ.join("\n"));
     }
 }

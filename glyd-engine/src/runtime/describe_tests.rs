@@ -2483,7 +2483,9 @@ fn ergo_defaults_and_refusals() {
             serde_json::json!({"rope_parameters": {"sliding_attention": {"rope_type": "default", "rope_theta": 1e4}, "full_attention": {"rope_type": "default", "rope_theta": 1e4}}}),
             "full layers",
         ),
-        (serde_json::json!({"quantization_config": {"quant_method": "mxfp4", "weight_block_size": [1, 32]}}), "quant_method"),
+        (serde_json::json!({"quantization_config": {"quant_method": "mxfp4", "weight_block_size": [1, 32]}}), "where the release names none"),
+        (serde_json::json!({"quantization_config": {"quant_method": "mxfp4", "activation_scheme": "dynamic"}}), "activation_scheme"),
+        (serde_json::json!({"quantization_config": {"quant_method": "nvfp4"}}), "where the description reads mxfp8"),
         (serde_json::json!({"new_gate": true}), "config key new_gate is not understood"),
     ] {
         let e = describe(&ergo_tiny(keys)).unwrap_err().msg;
@@ -2491,14 +2493,74 @@ fn ergo_defaults_and_refusals() {
     }
 }
 
-/// Ergo's two other releases are refused by name, each from its config (the keys that say what it is, small): its MXFP4 release (Amazon-FMR/Ergo, its
-/// `quantization_config` as released) by its routed experts' stored form, FP4 stacked a layer, which the description does not name and no loader reads;
-/// its DSpark draft model (Amazon-FMR/Ergo-dspark, a `DSparkDraftModel` of `qwen3` layers) as a drafter released apart from the model it drafts for,
-/// whatever its layers' type, in the words `glyd run` and `glyd fit` give it too.
+/// Ergo's MXFP4 release's header as `glyd-engine intake` read it (Amazon-FMR/Ergo: its tensors' names, types and shapes and its config's
+/// `quantization_config`; no file of that reading is among the recorded headers): the MXFP8 release's recorded header with each routed experts' stack
+/// U8 at half its last dimension (`up_proj` [256, 4096, 4096], `down_proj` [256, 8192, 2048]: 4-bit codes two a byte), the scales as they are
+/// (`up_proj_scale` [256, 4096, 256], `down_proj_scale` [256, 8192, 128]) and `quantization_config` the method alone. Its repo, config and groups.
+pub(crate) fn ergo_mxfp4_header() -> serde_json::Value {
+    let h = fixture("headers/Ergo-mxfp8.json");
+    let mut cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    cfg["quantization_config"] = serde_json::json!({"quant_method": "mxfp4"});
+    let mut groups = h["groups"].clone();
+    let mut stacks = 0;
+    for g in groups.as_array_mut().unwrap() {
+        let mask = g["mask"].as_str().unwrap();
+        if mask.ends_with(".up_proj") || mask.ends_with(".down_proj") {
+            assert_eq!(g["dtype"], "F8_E4M3", "{mask}");
+            let (cols, bytes) = (g["shape"][2].as_u64().unwrap(), g["bytes"].as_u64().unwrap());
+            (g["dtype"], g["shape"][2], g["bytes"]) = ("U8".into(), (cols / 2).into(), (bytes / 2).into());
+            stacks += 1;
+        }
+    }
+    assert_eq!(stacks, 2);
+    serde_json::json!({"repo": "Amazon-FMR/Ergo", "config": cfg.to_string(), "groups": groups})
+}
+
+/// Ergo's MXFP4 release (`ergo_mxfp4_header`): the bf16 release's description, its routed experts stacked as [experts, out, in] (not turned) in
+/// 4-bit codes two a byte (U8 [experts, out, in / 2]) with a byte's scale a run of 32 of a row beside each (`X_scale`, [experts, out, in / 32]), named
+/// as their scales. The description gives each stack its matrices' shape, twice the bytes of a row; every other shape is the checkpoint's, the
+/// checkpoint is read whole, and its tensors come to the 583.0 GiB its intake read.
 #[test]
-fn ergos_mxfp4_and_dspark_releases_are_refused_by_name() {
-    let e = describe(&ergo_tiny(serde_json::json!({"quantization_config": {"quant_method": "mxfp4"}}))).unwrap_err().msg;
-    assert_eq!(e, format!("ergo: quantization_config: quant_method \"mxfp4\": {}", super::describe::ERGO_MXFP4_NOT_DESCRIBED));
+fn ergo_mxfp4_names_its_experts_codes_and_scales() {
+    use super::describe::Source;
+    let h = ergo_mxfp4_header();
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    let bf: serde_json::Value = serde_json::from_str(fixture("headers/Ergo-bf16.json")["config"].as_str().unwrap()).unwrap();
+    assert_eq!(format!("{:?}", d.desc), format!("{:?}", describe(&bf).unwrap().desc), "one model: the stored form alone differs");
+    assert_eq!(d.scales.len(), 2 * 63);
+    let up = "layers.9.feed_forward.up_proj".to_string();
+    assert_eq!(d.scales.get(&up), Some(&format!("{up}_scale")));
+    let role = |r: &str| d.blocks[19].iter().find(|(x, _)| x == r).map(|(_, s)| s.clone()).unwrap();
+    assert_eq!((role("experts_up"), role("router")), (Source::Tensor(up.clone()), Source::Transposed("layers.9.feed_forward.gate_kernel".into())));
+    let tensors = header_tensors(&h);
+    assert_eq!((tensors[&up].1.clone(), tensors[&format!("{up}_scale")].1.clone()), (vec![256, 4096, 4096], vec![256, 4096, 256]));
+    assert_eq!(tensors["layers.9.feed_forward.down_proj"].1, [256, 8192, 2048]);
+    for (w, sc) in &d.scales {
+        assert_eq!((tensors[w].0.as_str(), tensors[sc].0.as_str()), ("U8", "U8"), "{w}");
+        let (shape, grid) = (&tensors[w].1, &tensors[sc].1);
+        assert_eq!(grid, &vec![shape[0], shape[1], shape[2] / 16], "{w}");
+        assert_eq!(d.shapes[w], [shape[0], shape[1], shape[2] * 2], "{w}: the matrices' shape, two values a byte");
+    }
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for r in table.rows.iter().filter(|r| !d.scales.contains_key(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    assert_eq!(table.rows.len(), 1275);
+    let gib = table.rows.iter().map(|r| r.bytes).sum::<u64>() as f64 / (1u64 << 30) as f64;
+    assert_eq!(format!("{gib:.1}"), "583.0");
+    d.check(&header_names(&h), true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (the method alone, on the small config too)
+    let small = describe(&ergo_tiny(serde_json::json!({"quantization_config": {"quant_method": "mxfp4"}}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((small.scales.len(), small.shapes["layers.1.feed_forward.up_proj"].clone()), (2 * 3, vec![8, 32, 64]));
+}
+
+/// Ergo's DSpark draft model (Amazon-FMR/Ergo-dspark, a `DSparkDraftModel` of `qwen3` layers) is refused by name, from its config (the keys that say
+/// what it is, small), as a drafter released apart from the model it drafts for, whatever its layers' type, in the words `glyd run` and `glyd fit`
+/// give it too.
+#[test]
+fn ergos_dspark_release_is_refused_by_name() {
     let drafter = serde_json::json!({
         "architectures": ["DSparkDraftModel"], "model_type": "qwen3", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
         "num_key_value_heads": 2, "head_dim": 16, "intermediate_size": 96, "vocab_size": 61, "max_position_embeddings": 4096, "block_size": 8,
@@ -8589,4 +8651,59 @@ fn alpamayo2_reads_its_policys_config_as_the_releases_code_does() {
     let mut expert = cfg.clone();
     expert["expert_config"]["llm_config"]["hidden_size"] = 1024.into();
     assert_eq!(format!("{:?}", describe(&expert).unwrap().desc), format!("{:?}", describe(&cfg).unwrap().desc));
+}
+
+/// A save of a model whose release stacks a layer's experts in one tensor a matrix reads them a pack an expert (`Described::as_saved`, what a loader
+/// describes a save by): each routed expert's matrix named by its rows of the stack seen as [experts rows, cols] (`weights::rows_member`), those rows
+/// turned where the stack's every matrix is stored turned (Ergo's, `weights::turned_member`) and put back from their halves where its gate and up rows
+/// are interleaved (Inkling's, `weights::halves_member`); `weights::member_shape` of each name the expert's matrix as the stack's description gives it.
+/// Granite Swash's stacks as stored, and Intern-S2's banks, by their small models' configs; every other role (a router, the experts every token takes,
+/// kept stacked as released) as it is.
+#[test]
+fn a_save_names_each_stacked_experts_rows() {
+    use super::describe::Source;
+    use super::kinds::{Body, Ffn};
+    use crate::weights::{halves_member, member_shape, rows_member, turned_member};
+    for (manifest, forms) in
+        [("granite_moe_tiny_manifest.json", 2), ("ergo_tiny_manifest.json", 2), ("inkling_tiny_manifest.json", 2), ("intern_tiny_manifest.json", 2)]
+    {
+        let cfg: serde_json::Value = serde_json::from_str(fixture(manifest)["config"].as_str().unwrap()).unwrap();
+        let d = describe(&cfg).unwrap_or_else(|e| panic!("{manifest}: {}", e.msg));
+        let saved = d.as_saved().unwrap();
+        let shape = |n: &str| d.shapes.get(n).cloned();
+        let mut stacks = 0;
+        for (b, blk) in d.desc.blocks.iter().enumerate() {
+            let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
+            for ((r, s), (r2, s2)) in d.blocks[b].iter().zip(&saved.blocks[b]) {
+                assert_eq!(r, r2);
+                let (n, turned, halves) = match s {
+                    Source::Tensor(n) | Source::Transposed(n) | Source::Deinterleaved(n) if r.starts_with("experts_") => {
+                        (n, matches!(s, Source::Transposed(_)), matches!(s, Source::Deinterleaved(_)))
+                    }
+                    _ => {
+                        assert_eq!(s, s2, "{manifest}: block {b}'s {r}");
+                        continue;
+                    }
+                };
+                let [e, rows, cols] = shape(n).unwrap()[..] else { panic!("{manifest}: {n}: not a stack") };
+                assert_eq!(e, m.experts, "{manifest}: {n}");
+                let Source::Experts(v) = s2 else { panic!("{manifest}: block {b}'s {r}: {s2:?}") };
+                for (x, members) in v.iter().enumerate() {
+                    let at = rows_member(n, x * rows, (x + 1) * rows);
+                    let want = if turned {
+                        turned_member(&at)
+                    } else if halves {
+                        halves_member(&at)
+                    } else {
+                        at
+                    };
+                    assert_eq!(members, std::slice::from_ref(&want), "{manifest}: {n}: expert {x}");
+                    let got = member_shape(&want, &|t: &str| saved.shapes.get(t).cloned()).unwrap();
+                    assert_eq!(got, if turned { (cols, rows) } else { (rows, cols) }, "{manifest}: {want}");
+                }
+                stacks += 1;
+            }
+        }
+        assert!(stacks >= forms, "{manifest}: {stacks} stacks");
+    }
 }
