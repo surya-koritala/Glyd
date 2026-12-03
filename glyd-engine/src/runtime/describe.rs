@@ -12589,7 +12589,8 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     let scale = k.f64("routed_scaling_factor")?;
     let renorm = k.bool("norm_topk_prob", true)?;
     // (0 or less: no limit)
-    let limit = k.opt_f64("swiglu_limit")?.filter(|&l| l > 0.0);
+    // (absent: 10, the default of every reader's config class (transformers', vLLM's and SGLang's); 0 or less is no clamp)
+    let limit = Some(k.opt_f64("swiglu_limit")?.unwrap_or(10.0)).filter(|&l| l > 0.0);
     if top_k == 0 || top_k > ne || inter == 0 || moe_inter == 0 || latent == Some(0) || scale <= 0.0 {
         return err(format!(
             "{mt}: {top_k} of {ne} experts a token, of {moe_inter} in a latent of {}, {shared} shared, routed_scaling_factor {scale}; a dense MLP of {inter}",

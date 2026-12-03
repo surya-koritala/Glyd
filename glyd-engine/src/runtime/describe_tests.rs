@@ -9674,3 +9674,31 @@ fn what_would_be_dropped_unread_is_named_or_refused() {
         assert!(e.contains(what), "{e}");
     }
 }
+
+/// Hunyuan's two releases with `swiglu_limit` removed from their configs: the routed experts are clamped at 10, the default of every reader's config
+/// class, as the released configs say; they ran with no clamp. A limit of 0 is still none.
+#[test]
+fn hunyuans_absent_swiglu_limit_is_the_readers_ten() {
+    use super::kinds::*;
+    for f in ["headers/Hy4-flash.json", "headers/Hy4-preview.json"] {
+        let h = fixture(f);
+        let c: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+        let clamps = |c: &serde_json::Value| -> Vec<Option<Clamp>> {
+            let d = describe(c).unwrap_or_else(|e| panic!("{f}: {}", e.msg));
+            d.desc.blocks.iter().filter_map(|b| if let Body::Ffn(Ffn::Moe(m)) = &b.body { Some(m.expert.clamp) } else { None }).collect()
+        };
+        let edited = |v: Option<serde_json::Value>| {
+            let mut c = c.clone();
+            let t = if c.get("text_config").is_some() { c["text_config"].as_object_mut().unwrap() } else { c.as_object_mut().unwrap() };
+            assert!(t.remove("swiglu_limit").is_some(), "{f}: the release says the key");
+            if let Some(v) = v {
+                t.insert("swiglu_limit".into(), v);
+            }
+            c
+        };
+        let was = clamps(&c);
+        assert!(!was.is_empty() && was.iter().all(|l| l.is_some()), "{f}");
+        assert!(clamps(&edited(None)) == was, "{f}");
+        assert!(clamps(&edited(Some(0.0.into()))).iter().all(|l| l.is_none()), "{f}");
+    }
+}
