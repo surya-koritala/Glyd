@@ -1245,7 +1245,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// The cases kindcheck runs (all of them where none is named): the logits checks' cases (src/logits.rs `cases`) but those
 /// `addfamily::NOT_KINDCHECKED` names, which `addfamily::half_added` holds this list to.
-pub const CASES: [&str; 62] = [
+pub const CASES: [&str; 63] = [
     "gemma4",
     "gemma4-kv",
     "qwen35",
@@ -1266,6 +1266,7 @@ pub const CASES: [&str; 62] = [
     "step5-released",
     "mellum",
     "lfm3",
+    "lfm3-vl",
     "muse-glimmer",
     "flint",
     "cohere2-moe",

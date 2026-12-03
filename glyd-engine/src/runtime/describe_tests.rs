@@ -3607,6 +3607,48 @@ fn lfm3_describes_its_three_sorts_of_layers() {
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
 }
 
+/// LFM3-VL's release (the recorded header, tests/fixtures/headers/LFM3-VL-2B.json) describes as its text model alone under the wrapper: the blocks an
+/// `lfm3` config of its own gives (24 layers of 2048: 13 gated short convolutions, 6 attentions over the whole context and 5 windowed to 256, the head
+/// the embedding), each tensor under `model.language_model.` at the header's shape. Left by name: the vision tower and its projector. A text model of
+/// another type is refused, and a wrapper's key nobody knows is named.
+#[test]
+fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
+    use super::kinds::{Body, Mixer};
+    let h = fixture("headers/LFM3-VL-2B.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.head.is_none(), d.desc.hidden, d.desc.vocab), (48, true, true, 2048, 128_000));
+    let count = |f: &dyn Fn(&Body) -> bool| d.desc.blocks.iter().filter(|b| f(&b.body)).count();
+    assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::ShortConv(c)) if c.taps == 7 && !c.bias)), 13);
+    assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.window.is_none())), 6);
+    assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.window == Some(256))), 5);
+    assert!(d.desc.vision.is_none(), "it reads no image");
+    let left = ["model.vision_tower.", "model.multi_modal_projector."].map(String::from);
+    assert_eq!(d.unread.as_slice(), &left[..]);
+    assert_eq!((d.embed.as_str(), d.final_norm.as_str()), ("model.language_model.embed_tokens.weight", "model.language_model.embedding_norm.weight"));
+    // (the text model's own config describes the same blocks: the wrapper changes the names and nothing else)
+    let mut alone = cfg["text_config"].clone();
+    alone["architectures"] = serde_json::json!(["Lfm3ForCausalLM"]);
+    let a = describe(&alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(format!("{:?}", a.desc), format!("{:?}", d.desc));
+    assert_eq!(a.embed, "model.embed_tokens.weight");
+    let (have, held, named) = (header_names(&h), header_tensors(&h), d.names());
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let parts = |p: &str| have.iter().filter(|n| n.starts_with(p)).count();
+    assert_eq!((named.len(), parts("model.vision_tower."), parts("model.multi_modal_projector."), have.len()), (286, 132, 6, 424));
+    assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), named, "a shape for every tensor described");
+    for (n, want) in &d.shapes {
+        assert_eq!(&held[n].1, want, "{n}");
+    }
+    let refused = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = cfg.clone();
+        edit(&mut c);
+        describe(&c).unwrap_err().msg
+    };
+    assert!(refused(&|c| c["text_config"]["model_type"] = "lfm2".into()).contains("where its text_config is an lfm3 model"));
+    assert!(refused(&|c| c["image_grid"] = 3.into()).contains("image_grid"));
+}
+
 /// A small config of the LFM layout: heads of 8 (4 over 2), a convolution of 3 taps, the layers' sorts as given, and `keys` over them.
 fn lfm_tiny(sorts: &[&str], keys: serde_json::Value) -> serde_json::Value {
     let mut c = serde_json::json!({

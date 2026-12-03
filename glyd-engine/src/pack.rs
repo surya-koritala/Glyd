@@ -1993,6 +1993,7 @@ mod tests {
             "granite-vision",
             "mellum",
             "lfm3",
+            "lfm3-vl",
             "muse-glimmer",
             "flint",
             "mimo",
@@ -2030,14 +2031,15 @@ mod tests {
         let unseen: Vec<&str> = crate::runtime::describe::LAYERS.iter().copied().filter(|t| !types.iter().any(|x| x == t)).collect();
         assert_eq!(unseen, ["aion_instruct", "unlimited-ocr", "step5"], "a family of the described layers' row with no case here");
         assert!(differ.is_empty(), "saves that do not load as their sources:\n{}", differ.join("\n"));
-        // (LFM's two attention layers at each block level: q, k and v as saved, the gate and the zero rows joined to them; and at penguin, whose save in the
-        // tiered layout is made from the description too (`plain_plan`), LFM's and Muse Glimmer's: Beam's is refused there, its routers fp32 as released,
+        // (LFM's two attention layers at each block level, and LFM3-VL's, the same layers under the wrapper's names: q, k and v as saved, the gate and the
+        // zero rows joined to them; and at penguin, whose save in the tiered layout is made from the description too (`plain_plan`), LFM's, LFM3-VL's and
+        // Muse Glimmer's: Beam's is refused there, its routers fp32 as released,
         // and Step5's, its experts stacked; Step5's four attention layers have LFM's gate of a value a head)
         assert_eq!(
             joined,
-            (2 + 4 + 6 + 4) * 3 + 2 + 4,
-            "the matrices read as a pack and the rows after it: LFM's two attention layers, Muse Glimmer's four, Beam's six and Step5's four, at three \
-             levels, and LFM's and Muse Glimmer's at penguin"
+            (2 + 2 + 4 + 6 + 4) * 3 + 2 + 2 + 4,
+            "the matrices read as a pack and the rows after it: LFM's two attention layers, LFM3-VL's two, Muse Glimmer's four, Beam's six and Step5's \
+             four, at three levels, and LFM's, LFM3-VL's and Muse Glimmer's at penguin"
         );
         let refused = refused.iter().map(|r| r.replace(&root.display().to_string(), "ROOT")).collect::<Vec<_>>();
         println!("refused:\n{}", refused.join("\n"));

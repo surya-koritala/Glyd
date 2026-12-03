@@ -734,6 +734,7 @@ pub const LAYERS: &[&str] = &[
     "mellum",
     "aion_instruct",
     "lfm3",
+    "lfm3_vl",
     "mimo_v2",
     "minimax_m3_vl",
     "muse_glimmer",
@@ -875,6 +876,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "unlimited_ocr" => return unlimited_ocr(c),
         // (its second release's type: the same text layers, their attention DASH sparse attention)
         "unlimited-ocr" => return unlimited_ocr(c),
+        // (LFM3-VL by its wrapper's type, its text model the LFM layout's)
+        "lfm3_vl" => return lfm3_vl(c),
         // (Step5 by its wrapper's type or its text model's alone)
         "step5_vl" | "step5" => return step5(c),
         _ => {}
@@ -901,7 +904,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "ricursive" => ricursive(tc, prefix, mt, tied_top),
         "mellum" => layer_typed(tc, prefix, mt, tied_top, &MELLUM),
         "aion_instruct" => layer_typed(tc, prefix, mt, tied_top, &AION),
-        "lfm3" => lfm3(tc, prefix, mt, tied_top),
+        "lfm3" => lfm3(tc, prefix, mt, tied_top, &names::LFM),
         "flint" => flint(tc, prefix, mt, tied_top),
         "cohere2_moe" => cohere2_moe(tc, prefix, mt, tied_top),
         "kolibri1" => kolibri1(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
@@ -5318,7 +5321,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
 /// The norms are RMS with a weight at `norm_eps` (1e-5 unsaid; `rms_norm_eps` is the same key by the class's attribute map). The norm after the last layer
 /// is named `embedding_norm`. The head is the embedding unless `tie_word_embeddings` (or the older `tie_embedding`) says not. The defaults are the config
 /// class's.
-fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, cv: &Convention) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let (d, layers, vocab) =
         (k.opt_usize("hidden_size")?.unwrap_or(2048), k.opt_usize("num_hidden_layers")?.unwrap_or(24), k.opt_usize("vocab_size")?.unwrap_or(128_000));
@@ -5422,7 +5425,7 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
     let mut first_rope = None;
     for (l, sort) in sorts.iter().enumerate() {
-        let p = names::LFM.layer(prefix, l);
+        let p = cv.layer(prefix, l);
         let (body, mr) = match sort {
             Sort::Conv => {
                 let r = names::roles(part::LFM_CONV, &p, 0, |r| (conv.bias || !r.ends_with("_bias")) && (sandwich || r != "norm_out"));
@@ -5511,7 +5514,7 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
         vision: None,
         rope: first_rope,
     };
-    let mut out = finish(&k, desc, &names::LFM, prefix, roles, 0)?;
+    let mut out = finish(&k, desc, cv, prefix, roles, 0)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
     shapes.insert(out.final_norm.clone(), vec![d]);
     if let Some(h) = &out.head {
@@ -5519,6 +5522,37 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
     }
     out.shapes = shapes;
     Ok(out)
+}
+
+/// LFM3-VL (`lfm3_vl`, Lfm3VlForConditionalGeneration: LiquidAI/LFM3-VL-2B), its text model alone: an `lfm3` model (`lfm3`, the builder LFM3's releases
+/// take) under the wrapper's names (`names::LFM_VL`: `model.language_model.`, the head the embedding where tied, as the release's is). A prompt of text
+/// is the text model's own computation: the wrapper puts an image's or a video's projected features in the place of its placeholder tokens' embeddings
+/// and changes nothing else, and a text token's position is its place in the sequence (transformers' modular_lfm3_vl.py; vLLM's lfm3_vl.py loads the
+/// text model as its own class). Left unread, by name: the vision tower (`model.vision_tower.`, `vision_config`) and its projector
+/// (`model.multi_modal_projector.`), with the wrapper's keys of the placeholder tokens and the projector. It reads no image.
+fn lfm3_vl(c: &ModelConfig) -> Result<Described> {
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
+    if !c.nested || mt != "lfm3" {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is an lfm3 model"));
+    }
+    let known = [
+        "text_config",
+        "vision_config",
+        "image_token_id",
+        "video_token_id",
+        "vision_start_token_id",
+        "vision_end_token_id",
+        "projector_hidden_act",
+        "projector_hidden_size",
+        "projector_bias",
+        "projector_layer_norm_eps",
+        "downsample_factor",
+        "tie_word_embeddings",
+    ];
+    top_keys(&c.top, top, &known)?;
+    // (the wrapper's class ties the head where the key is absent, as the text model's does)
+    let tied_top = c.top.get("tie_word_embeddings").and_then(Value::as_bool);
+    lfm3(&c.text, "model.language_model.", mt, tied_top, &names::LFM_VL)
 }
 
 /// MiMo V2's `quantization_config` as released: FP8 E4M3 matrices in square blocks, each with its scales (`weight_scale_inv`), but the modules of

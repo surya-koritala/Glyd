@@ -367,6 +367,14 @@
     "plan": "0fa9ead20583f698",
     "family": "Layers"
   },
+  "headers/LFM3-VL-2B.json": {
+    "blocks": 48,
+    "tensors": 286,
+    "kinds": "3dfecceb7c19b868",
+    "weights": "8a26d80bb6bd9ad5",
+    "plan": "c5774f57179d71a1",
+    "family": "Layers"
+  },
   "headers/Ling-3.2-air.json": {
     "blocks": 84,
     "tensors": 127131,

@@ -2331,6 +2331,17 @@ pub fn lfm3_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/lfm3_tiny_manifest.json"), out, 0x2026_1127_0000_0051, true, "LFM model")
 }
 
+/// LFM3-VL's small model, its text model alone: `lfm3_random`'s layers (six layers 512 wide, gated short convolutions beside a full and a sliding
+/// attention, each part between two norms, the head the embedding) under the wrapper's names (`names::LFM_VL`: `model.language_model.`). Its config is
+/// the release's wrapper with a vision tower's keys (a small one's), whose tensors it has none of: the description leaves the tower, and the model
+/// reads no images. The family's case, no release's.
+pub fn lfm3_vl_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/lfm3_vl_tiny_manifest.json"), out, LFM3_VL_SEED, true, "LFM3-VL model")
+}
+
+/// The seed of `lfm3_vl_random`'s draw.
+pub const LFM3_VL_SEED: u64 = 0x2026_1203_0000_0041;
+
 /// Cosmos3-Edge's small model, its text model alone (four layers 512 wide, each an attention over the whole context then the MLP of two products and no gate,
 /// relu(x)^2 between them, 1536 wide; 4 query and 2 key-value heads of 128 with no q or k norm, the rotary M-RoPE of sections 24, 20 and 20 at base 1e8,
 /// which a text's tokens turn by as the plain rotary; the head its own matrix, a vocabulary of 4096), in the release's layout: its one shard in the folder
@@ -4029,6 +4040,16 @@ pub fn cases() -> Vec<Case> {
             id: "lfm3",
             family: "LFM (the gated short convolution and attention gated a head, each between two norms, on the executor)",
             weights: Weights::Random(lfm3_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "lfm3-vl",
+            family: "LFM3-VL (its text model alone under the wrapper's names, the vision tower left, on the executor)",
+            weights: Weights::Random(lfm3_vl_random),
             engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -8448,7 +8469,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" | "intern" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "lfm3-vl" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" | "alpamayo-edge" | "alpamayo-super" => {
             crate::dynamic::dense::load(dir, o)?

@@ -172,6 +172,10 @@ pub const MINIMAX: Convention = Convention {
 /// LFM's: Hugging Face's, the norm after the last layer under the name `embedding_norm` (it norms no embedding: the head reads it), and no towers.
 pub const LFM: Convention = Convention { name: "LFM", final_norm: "{p}embedding_norm.weight", unread: &[], ..HF };
 
+/// LFM3-VL's (its wrapper `lfm3_vl`): LFM's, the text model under `model.language_model.`; the vision tower (`model.vision_tower.`) and its projector
+/// (`model.multi_modal_projector.`), which the text model does not run.
+pub const LFM_VL: Convention = Convention { name: "LFM (vision-language wrapper)", unread: &["model.vision_tower.", "model.multi_modal_projector."], ..LFM };
+
 /// Ling's (the `bailing_hybrid` text model under `model.`, in its vision-language wrapper too): Hugging Face's, the embedding under the name
 /// `word_embeddings`; the vision tower and its projector into the text model's width, which the text model does not run. Its draft layers follow the
 /// model's under the same names (`model.layers.{L}.`) and are read as draft heads.
