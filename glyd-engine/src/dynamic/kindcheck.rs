@@ -137,6 +137,9 @@ fn label(b: &Block) -> (Class, String) {
             if let Some(w) = a.window {
                 s += &format!(", window {w}");
             }
+            if let Some(ix) = a.indexer.as_ref().filter(|ix| matches!(ix.form, crate::runtime::kinds::IndexForm::Dash(_))) {
+                s += &format!(", a DASH router reading {} remote blocks of {}", ix.top_k / ix.block.max(1), ix.block);
+            }
             if a.rope.is_none() {
                 s += ", no rope";
             } else if a.rope.as_ref().is_some_and(|r| r.freqs * 2 < r.dim || r.dim < a.head_dim) {
@@ -1259,7 +1262,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// The cases kindcheck runs (all of them where none is named): the logits checks' cases (src/logits.rs `cases`) but those
 /// `addfamily::NOT_KINDCHECKED` names, which `addfamily::half_added` holds this list to.
-pub const CASES: [&str; 67] = [
+pub const CASES: [&str; 68] = [
     "gemma4",
     "gemma4-kv",
     "qwen35",
@@ -1276,6 +1279,7 @@ pub const CASES: [&str; 67] = [
     "granite-docling",
     "granite-vision",
     "unlimited-ocr",
+    "unlimited-ocr-2",
     "step5",
     "step5-released",
     "step5-sparse",

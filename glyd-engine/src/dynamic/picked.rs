@@ -16,6 +16,14 @@
 //! weighted scores and the query's own, in the block-max indexer's masks, `KeptRun`), then the same attention over the masks (`AttnOp::kept`). In fp32 from the
 //! index product's bf16 values, as the CPU reference of the kind; a token's key and gate and a region's summary are rings, paged as every attention's (the
 //! summaries' a row a position, so that every ring's block is the same positions').
+//!
+//! And DASH sparse attention (`IndexForm::Dash`, Unlimited OCR's second release's): `Op::IdxDash` (kernels/qwen4x.cu `qx_ds_prep`: the router's query and each
+//! token's key, normed, held to the clamp and turned by the attention's rotary; `qx_ds_sum`: the summary of each block of positions the call's rows close,
+//! its keys weighed by the softmax of their products with the learned vector), `Op::IdxPick` with `IdxKeys::Dash` (`qx_ds_pick`: the remote blocks of the
+//! best scores, their 1.5-entmax priors, the blocks read and their biases; a mask a row of the positions it reads, the local window's and the read blocks',
+//! and a bias a block, `KeptRun`), then the attention over the masks whose scores take the biases (`AttnOp::dash`, kernels/attn.cu `AttnArgs::pbias`). In
+//! fp32 from the router's product's bf16 values, as the CPU reference of the kind. A block's summary is the rows of its last positions in a ring of the
+//! pages, so it is made once, by the row that closes it, whatever a sequence's prompt; the block a prompt ends in is summarised by the pick itself.
 
 use super::attn::AttnOp;
 use super::{Dyn, IdxKeys, IdxPick, ModelDesc, Op, Part, Slot};
@@ -44,6 +52,46 @@ pub struct IdxRegions {
     pub eps: (f32, f32),
     pub keys: usize,
     pub sums: usize,
+}
+
+/// DASH's router (`runtime::kinds::IndexForm::Dash`) as `Op::IdxDash` runs it on the router's product's rows in Qr (`row` wide: the query, then the token's
+/// key, `dim` each, then the zero rows the product is padded with): each by the RMS norm at `eps` times one plus the small tensor `q_norm` or `k_norm`
+/// (bf16 [dim]), held to +-1e4 and turned at the token's position by the attention's rotary (`theta`, its first `turned` pairs at exponents over
+/// `freq_dim`; the pairs after them, the page's, not turned: every token of a prompt of text is in page 0); the query into Iq (fp32, `dim` a row), the key
+/// into ring `keys` (fp32: 2 `dim` bf16 values' room a token), and the summary of each block of `block` positions the call's rows close (its keys' mean
+/// weighed by the softmax of their products with the small tensor `cls`) into ring `sums`: `dim` fp32 a block, held in the rows of the block's last `span`
+/// positions (`kern::qwen4x::dash_span`), `dim` / `span` fp32 each, which one block of the sequence's pages holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IdxDash {
+    pub dim: usize,
+    pub block: usize,
+    pub span: usize,
+    pub row: usize,
+    pub q_norm: usize,
+    pub k_norm: usize,
+    pub cls: usize,
+    pub theta: f64,
+    pub freq_dim: usize,
+    pub turned: usize,
+    pub eps: f32,
+    pub keys: usize,
+    pub sums: usize,
+}
+
+/// What DASH's pick reads its blocks by (`IdxKeys::Dash`): the attention's key-value heads (a mask each, the same), the local window in blocks, the
+/// blocks the 1.5-entmax is over, the layer's scale over sqrt(dim) (`by`), the least prior a block read is biased by and the divisor of the centred
+/// log priors, the rows that hold a block's summary (`IdxDash::span`), and whether the attention's window keeps the prompt (`windowed`: the keys from
+/// the sequence's prompt's end on are then remote to no row, and the pick is told each row's sequence's prompt length when it is launched).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DashRoute {
+    pub nk: usize,
+    pub local: usize,
+    pub top_m: usize,
+    pub by: f32,
+    pub floor: f32,
+    pub sigma: f32,
+    pub span: usize,
+    pub windowed: bool,
 }
 
 /// The picks' room for a chunk's rows: the pools' scores [rows, emax] fp32, each row's picked tokens [rows, sk] and their count, and a head weight of one for each
@@ -81,7 +129,8 @@ impl PickRun {
 /// The block-max indexers' room for a chunk's rows (`IdxKeys::BlockMax`): each row's masks, a bit a block of positions for each of the pick's index heads (a
 /// key-value head each), which the pick writes and the attention after it reads, and the blocks' scores the pick chooses by. One room for every layer, made for
 /// the largest of them (their heads and blocks may differ by layer): a layer's rows lie in it at the layer's own widths, and `at` refuses by name rows or widths
-/// past it.
+/// past it. A DASH pick's rows lie in it too (`at_dash`): a mask a key-value head of a bit a position, as a window's that keeps the prompt, and in the scores'
+/// room a bias a block of positions.
 pub(super) struct KeptRun {
     pub mask: Buf,
     pub scores: Buf,
@@ -103,7 +152,7 @@ pub(super) struct KeptAt {
 impl KeptRun {
     /// Whether `x` is a pick that writes masks: the block-max indexer's, or the regions indexer's (a mask a key-value head, a bit a region).
     pub(super) fn takes(x: &IdxPick) -> bool {
-        matches!(x.keys, IdxKeys::BlockMax { .. } | IdxKeys::Regions { .. })
+        matches!(x.keys, IdxKeys::BlockMax { .. } | IdxKeys::Regions { .. } | IdxKeys::Dash { .. })
     }
 
     /// The blocks of `block` positions a context of `positions` has, and the words of a mask of them.
@@ -125,6 +174,11 @@ impl KeptRun {
         }
         let (mut words, mut most) = (0, 0);
         for x in &picks {
+            // (DASH's: a mask a key-value head of a bit a position, and a bias a block)
+            if let IdxKeys::Dash { route, .. } = x.keys {
+                (words, most) = (words.max(route.nk * KeptRun::shape(positions, 1).1), most.max(KeptRun::shape(positions, x.ratio).0));
+                continue;
+            }
             let (nb, w) = KeptRun::shape(positions, x.ratio);
             (words, most) = (words.max(x.heads * w), most.max(x.heads * nb));
         }
@@ -152,6 +206,23 @@ impl KeptRun {
             ));
         }
         Ok(KeptAt { nb, words, mask: self.mask.ptr + (row0 * heads * words * 4) as u64, scores: self.scores.ptr + (row0 * heads * nb * 4) as u64 })
+    }
+
+    /// The masks and biases of `n` rows from row `row0` of a DASH pick for `nk` key-value heads over blocks of `block` positions: a row's masks a bit a
+    /// position for each head (`KeptAt::words` a head), its biases one a block (`KeptAt::nb`). The addresses are the room's first row's: the pick's and
+    /// the attention's kernels are told the row. Refused where the room does not hold them.
+    pub(super) fn at_dash(&self, nk: usize, block: usize, row0: usize, n: usize) -> Result<KeptAt> {
+        let ((nb, _), (_, words)) = (KeptRun::shape(self.positions, block), KeptRun::shape(self.positions, 1));
+        if row0 + n > self.rows || nk * words > self.words || nb > self.most {
+            return err(format!(
+                "a DASH router's masks of rows {row0} to {} of {nk} heads over {nb} blocks: the room holds {} rows of {} mask words and {} biases",
+                row0 + n,
+                self.rows,
+                self.words,
+                self.most
+            ));
+        }
+        Ok(KeptAt { nb, words, mask: self.mask.ptr + (row0 * nk * words * 4) as u64, scores: self.scores.ptr + (row0 * nb * 4) as u64 })
     }
 }
 
@@ -376,6 +447,194 @@ impl Dyn {
         k.rg_pick_at(self.dev.stream, iq, w, self.lead_ring(ring), pos, at.scores, at.mask, rows, (x.heads, per, dim), (x.ratio, x.top_k), (at.nb, at.words))?;
         self.trace_regions(p, l, x, &at, rows, pos, iq, (qr, row))?;
         self.mark("indexer: picks")
+    }
+
+    /// `Dyn::trace_picks`' record of a DASH pick `x` of layer `l` on the `n` rows whose masks are `at`'s, at positions `pos`: one record
+    /// (`PickTrace::head` 0), each row's picks the remote BLOCKS it reads, in order (the blocks of the positions its mask holds behind its local
+    /// window; the mask is held here to be those blocks' keys of the prompt and the window's positions, and nothing else), with the row's router
+    /// query (`iq`: n rows, fp32), the vector that weighs a block's keys (in `w`) and the tokens' router keys, one a position up to the last row's, as
+    /// the pick read them; `inside` each row's sequence's prompt length where the attention's window keeps it (one value: the keys before it may be
+    /// remote), `window` the local window in positions. What a check judges the pick on (`reference::attention::dash_on`). A pass of one sequence
+    /// in order, its ring unpaged, as every traced pick's.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn trace_dash(&self, p: &Part, l: usize, x: &IdxPick, at: &KeptAt, n: usize, pos: u64, iq: u64, prompt: Option<usize>) -> Result<()> {
+        if !std::ptr::eq(p, &self.big) || self.pick_trace.borrow().is_none() {
+            return Ok(());
+        }
+        let IdxKeys::Dash { keys, cls, route, .. } = x.keys else { return err("not a DASH router") };
+        if !self.parts.is_empty() {
+            return err(format!("layer {l}: picks traced on a pass of one sequence (this one: {})", self.parts.len()));
+        }
+        let dim = x.dim();
+        let (mut places, mut mask, mut q32, mut c16) = (vec![0i32; n], vec![0u32; n * route.nk * at.words], vec![0f32; n * dim], vec![0u16; dim]);
+        self.dev.sync()?;
+        // SAFETY: the n positions the pick read, its n rows' masks (`KeptRun::at_dash` checked the room holds them), the n rows of the router's
+        // queries and the small tensor of `dim` bf16 values, into host memory of those sizes; the stream is synchronized after.
+        crate::dev::copy_d2h_async(places.as_mut_ptr() as *mut _, pos, n * 4, self.dev.stream)?;
+        crate::dev::copy_d2h_async(mask.as_mut_ptr() as *mut _, at.mask, mask.len() * 4, self.dev.stream)?;
+        crate::dev::copy_d2h_async(q32.as_mut_ptr() as *mut _, iq, q32.len() * 4, self.dev.stream)?;
+        crate::dev::copy_d2h_async(c16.as_mut_ptr() as *mut _, p.small[cls].ptr, c16.len() * 2, self.dev.stream)?;
+        self.dev.sync()?;
+        let weigh: Vec<f32> = c16.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+        if places.iter().any(|&q| q < 0) || places.windows(2).any(|w| w[1] != w[0] + 1) {
+            return err(format!("layer {l}: picks traced on rows at positions {places:?}, where a pass's rows are one sequence's in order"));
+        }
+        if self.table_of(self.seq, keys) != 0 {
+            return err(format!("layer {l}: picks traced on a paged ring of router keys"));
+        }
+        // (a key is `dim` fp32 values, read as the bf16 pairs the ring is made of)
+        let last = places.last().map_or(0, |&q| q as usize);
+        let mut k16 = vec![0u16; (last + 1) * 2 * dim];
+        self.kc.read(self.ring_off[keys].0 as usize, &mut k16)?;
+        let all: Vec<Vec<f32>> = k16.chunks(2 * dim).map(|r| r.chunks(2).map(|h| f32::from_bits(h[0] as u32 | (h[1] as u32) << 16)).collect()).collect();
+        let (block, local, told) = (x.ratio.max(1), route.local * x.ratio, prompt.unwrap_or(usize::MAX));
+        let mut picks = Vec::with_capacity(n);
+        for (t, &q) in places.iter().enumerate() {
+            let q = q as usize;
+            let held = |h: usize, j: usize| mask[(t * route.nk + h) * at.words..][..at.words].get(j >> 5).is_some_and(|w| (w >> (j & 31)) & 1 == 1);
+            // (the blocks read: those of the positions the mask holds behind the window)
+            let mut blocks: Vec<usize> = (0..=q).filter(|&j| q - j >= local && held(0, j)).map(|j| j / block).collect();
+            blocks.dedup();
+            // (and the mask is those blocks' keys of the prompt and the window's positions, the same for every key-value head, nothing past the row)
+            let want = |j: usize| j <= q && (q - j < local || (j < told && blocks.contains(&(j / block))));
+            if let Some((h, j)) = (0..route.nk).flat_map(|h| (0..32 * at.words).map(move |j| (h, j))).find(|&(h, j)| held(h, j) != want(j)) {
+                return err(format!(
+                    "layer {l}: the row at position {q} reads blocks {blocks:?} beside a window of {local} under a prompt of {prompt:?}, and its mask for \
+                     key-value head {h} holds position {j}: {}",
+                    held(h, j)
+                ));
+            }
+            picks.push(blocks);
+        }
+        let rec = super::mla::PickTrace {
+            layer: l,
+            head: 0,
+            pos: places.iter().map(|&q| q as usize).collect(),
+            picks,
+            q: q32.chunks(dim).map(<[f32]>::to_vec).collect(),
+            w: vec![weigh; n],
+            keys: all,
+            inside: vec![prompt.map(|n| vec![n]); n],
+            window: route.local * x.ratio,
+        };
+        if let Some(t) = self.pick_trace.borrow_mut().as_mut() {
+            t.push(rec);
+        }
+        Ok(())
+    }
+
+    /// `Op::IdxDash` on n rows of one sequence at positions `pos`: the router's queries into Iq, each row's key into the tokens' ring, then the
+    /// summaries of the blocks those rows close.
+    pub(super) unsafe fn idx_dash(&self, p: &Part, x: &IdxDash, n: usize, pos: u64) -> Result<()> {
+        let k = self.kqx.as_ref().ok_or_else(|| Error("an indexer in a model loaded without its kernels".into()))?;
+        let s = self.dev.stream;
+        let qr = p.slot(Slot::Qr) + self.rows_before(x.row);
+        let iq = p.slot(Slot::Iq) + self.rows_before(2 * x.dim);
+        let (tk, sm) = ((self.cache(x.keys).0, self.table(x.keys), 0), (self.cache(x.sums).0, self.table(x.sums), 0));
+        k.ds_prep_at(s, (qr, x.row), (p.small[x.q_norm].ptr, p.small[x.k_norm].ptr), (x.theta, x.freq_dim, x.turned), pos, iq, tk, n, x.dim, x.eps)?;
+        k.ds_sum_at(s, tk, p.small[x.cls].ptr, sm, pos, (n, 1), x.dim, (x.block, x.span))?;
+        self.mark("indexer: the router's queries, keys and blocks")
+    }
+
+    /// `Op::IdxDash` on the pass's first `rows` rows, each a decode row of its own sequence (`Dyn::lead`), at positions `pos`: one launch of each kernel
+    /// for all of them, each row's key and the block its token closes through its own block tables (`rows::RowTabs`).
+    pub(super) unsafe fn idx_dash_lead(&self, p: &Part, x: &IdxDash, rows: usize, pos: u64) -> Result<()> {
+        let k = self.kqx.as_ref().ok_or_else(|| Error("an indexer in a model loaded without its kernels".into()))?;
+        let s = self.dev.stream;
+        let (tk, sm) = (self.lead_ring(x.keys), self.lead_ring(x.sums));
+        let small = (p.small[x.q_norm].ptr, p.small[x.k_norm].ptr);
+        k.ds_prep_at(s, (p.slot(Slot::Qr), x.row), small, (x.theta, x.freq_dim, x.turned), pos, p.slot(Slot::Iq), tk, rows, x.dim, x.eps)?;
+        k.ds_sum_at(s, tk, p.small[x.cls].ptr, sm, pos, (1, rows), x.dim, (x.block, x.span))?;
+        self.mark("indexer: the router's queries, keys and blocks")
+    }
+
+    /// The prompt length DASH's pick is told for the sequence in `slot` (`DashRoute::windowed`: what `prompt_is` last said, every position where it
+    /// said none), or that every key may be remote (an attention with no window); and what a trace records of it. A pick that is told a prompt is
+    /// launched with what the host knows then: not in a captured graph.
+    fn dash_prompt(&self, route: &DashRoute, slot: usize) -> Result<(i32, Option<usize>)> {
+        if !route.windowed {
+            return Ok((i32::MAX, None));
+        }
+        if self.capturing.get() || self.graph.is_some() {
+            return err(
+                "DASH sparse attention under a window that keeps the prompt in a captured graph: its pick is told the prompt's length when a pass is launched",
+            );
+        }
+        let n = self.prompt_of(slot);
+        Ok((n.min(i32::MAX as usize) as i32, Some(n)))
+    }
+
+    /// `Op::IdxPick` with `IdxKeys::Dash` of layer `l` on n rows of one sequence at positions `pos`: each row's masks and biases into the room at the
+    /// sequence's rows (and each row's picks kept where a check traces them, `trace_dash`).
+    pub(super) unsafe fn idx_pick_dash(&self, p: &Part, l: usize, x: &IdxPick, n: usize, pos: u64) -> Result<()> {
+        let k = self.kqx.as_ref().ok_or_else(|| Error("an indexer in a model loaded without its kernels".into()))?;
+        let r = self.kept.as_ref().ok_or_else(|| Error("a DASH router's pick in a model loaded without its room".into()))?;
+        let IdxKeys::Dash { ring, keys, cls, route } = x.keys else { return err("not a DASH router") };
+        let row0 = self.rows_before(1) as usize / 2;
+        let at = r.at_dash(route.nk, x.ratio, row0, n)?;
+        let dim = x.dim();
+        let iq = p.slot(Slot::Iq) + self.rows_before(2 * dim);
+        let (tk, sm) = ((self.cache(keys).0, self.table(keys), 0), (self.cache(ring).0, self.table(ring), 0));
+        let (prompt, told) = self.dash_prompt(&route, self.at.get().map_or(self.seq, |i| self.parts[i].slot))?;
+        k.ds_pick_at(
+            self.dev.stream,
+            iq,
+            tk,
+            sm,
+            p.small[cls].ptr,
+            pos,
+            (at.scores, at.mask),
+            (0, n, route.nk),
+            (dim, x.ratio, route.span),
+            (x.top_k, route.top_m, route.local),
+            prompt,
+            (route.by, route.floor, route.sigma),
+            (at.nb, at.words),
+        )?;
+        self.trace_dash(p, l, x, &at, n, pos, iq, told)?;
+        self.mark("indexer: picks")
+    }
+
+    /// `Op::IdxPick` with `IdxKeys::Dash` of layer `l` on the pass's first `rows` rows, each a decode row of its own sequence (`Dyn::lead`), at positions
+    /// `pos`: a launch a row, each told its own sequence's prompt length, its keys and summaries through its own block tables (`rows::RowTabs`), its
+    /// masks and biases at its place in the pass.
+    pub(super) unsafe fn pick_dash_lead(&self, p: &Part, l: usize, x: &IdxPick, rows: usize, pos: u64) -> Result<()> {
+        let k = self.kqx.as_ref().ok_or_else(|| Error("an indexer in a model loaded without its kernels".into()))?;
+        let r = self.kept.as_ref().ok_or_else(|| Error("a DASH router's pick in a model loaded without its room".into()))?;
+        let IdxKeys::Dash { ring, keys, cls, route } = x.keys else { return err("not a DASH router") };
+        let at = r.at_dash(route.nk, x.ratio, 0, rows)?;
+        let (dim, iq) = (x.dim(), p.slot(Slot::Iq));
+        let (tk, sm) = (self.lead_ring(keys), self.lead_ring(ring));
+        let mut told = None;
+        for (row, (slot, _)) in self.row_tags(rows).into_iter().enumerate() {
+            let (prompt, said) = self.dash_prompt(&route, slot)?;
+            told = said;
+            k.ds_pick_at(
+                self.dev.stream,
+                iq,
+                tk,
+                sm,
+                p.small[cls].ptr,
+                pos,
+                (at.scores, at.mask),
+                (row, 1, route.nk),
+                (dim, x.ratio, route.span),
+                (x.top_k, route.top_m, route.local),
+                prompt,
+                (route.by, route.floor, route.sigma),
+                (at.nb, at.words),
+            )?;
+        }
+        self.trace_dash(p, l, x, &at, rows, pos, iq, told)?;
+        self.mark("indexer: picks")
+    }
+
+    /// The masks and the biases an attention over DASH's pick reads (`AttnOp::dash`: blocks of `block` positions) for `n` rows from row `row0` of the
+    /// pass: the masks' address and a head's words, the biases' address and a row's blocks, for the kernels' arguments.
+    pub(super) fn dash_at(&self, a: &AttnOp, block: usize, row0: usize, n: usize) -> Result<((u64, usize), (u64, usize))> {
+        let r = self.kept.as_ref().ok_or_else(|| Error("an attention over a DASH router's pick in a model loaded without its room".into()))?;
+        let at = r.at_dash(a.nk, block, row0, n)?;
+        Ok(((at.mask, at.words), (at.scores, at.nb)))
     }
 
     /// The masks an attention over a block-max indexer's picks reads (`AttnOp::kept`: blocks of `block` positions, a mask a key-value head) for `n` rows from row

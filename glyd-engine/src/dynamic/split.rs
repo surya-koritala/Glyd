@@ -1170,9 +1170,11 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }) {
         return Some(Indexer::GROUPED_NOT_RUN);
     }
-    // (DASH's router and its attention over biased blocks have no operation: no lowering runs them)
+    // (DASH's router and its attention over biased blocks: their operations are the dense lowering's, `lower::dense`)
     if mixer(&|m| matches!(m, Mixer::Attention(a) if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, crate::runtime::kinds::IndexForm::Dash(_))))) {
-        return Some(crate::runtime::kinds::Dash::NOT_RUN);
+        if let Some(p) = open(crate::runtime::kinds::Dash::NOT_RUN) {
+            return Some(p);
+        }
     }
     // (the indexer over closed regions, Step5's: its products, its rings and its pick have no operation; the dense lowering runs its layer as the
     // attention over every key within the positions where it keeps every one, and holds the model to them, `lower::dense`)
@@ -1326,6 +1328,7 @@ pub fn inkling2_parts(d: &crate::runtime::describe::Described) -> [(bool, &'stat
 /// Unlimited OCR's (an attention's window that keeps the prompt). `not_run` refuses them for the other lowerings.
 pub const DENSE_RUNS: &[&str] = &[
     crate::runtime::kinds::Indexer::REGIONS_NOT_RUN,
+    crate::runtime::kinds::Dash::NOT_RUN,
     STORED_FORM_NOT_RUN,
     crate::runtime::kinds::Moe::OUT_NORM_NOT_RUN,
     crate::runtime::kinds::Residual::PARALLEL_NOT_RUN,
