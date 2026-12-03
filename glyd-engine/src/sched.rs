@@ -147,6 +147,10 @@ pub struct Thinking {
     pub count: Arc<AtomicU32>,
     /// Tokens put in before the closing mark where the budget ends the thinking (llama.cpp's `--reasoning-budget-message`): none, the mark alone.
     pub message: Vec<u32>,
+    /// Tokens put in after the closing mark, however the thinking closed, one a step in the place of the steps' samples: what the family writes between its thinking
+    /// and its answer, where the answer is held to a grammar that waits for them (Kimi-K3's response opening, Muse's message to the user: `sampler::Gate`). None
+    /// for a reply that is not held: the model writes what follows its thinking itself.
+    pub after: Vec<u32>,
 }
 
 /// Where a sequence is in its thinking (`Thinking`), token by token.
@@ -205,7 +209,8 @@ impl Think {
             self.spec.count.fetch_add(1, Relaxed);
             if self.tail.ends_with(&self.spec.close) {
                 (self.inside, self.over) = (false, true);
-                self.closing.clear();
+                // (what follows the mark where the answer is held: `Thinking::after`)
+                self.closing = self.spec.after.iter().copied().collect();
             } else if !self.forcing {
                 self.thought += 1;
                 self.arm();
@@ -3874,7 +3879,8 @@ pub(crate) mod tests {
     /// whether the prompt left it open or the model opens it.
     #[test]
     fn the_thinking_is_followed_token_by_token() {
-        let spec = |inside, budget| Thinking { open: vec![7], close: vec![8, 9], inside, budget, count: Arc::default(), message: Vec::new() };
+        let spec =
+            |inside, budget| Thinking { open: vec![7], close: vec![8, 9], inside, budget, count: Arc::default(), message: Vec::new(), after: Vec::new() };
         // what the reply holds where the model would say `model`: each token, or the mark's where it is put
         let says = |spec: Thinking, model: &[u32]| {
             let mut t = Think::new(&spec);
@@ -3900,6 +3906,11 @@ pub(crate) mod tests {
         assert_eq!(says(spec(true, Some(0)), &[1, 2, 3]), (vec![8, 9, 3], 2), "no thinking: closed at once");
         assert_eq!(says(spec(false, Some(0)), &[7, 1, 2, 3]), (vec![7, 8, 9, 3], 3), "no thinking: closed as soon as it is opened");
         assert_eq!(says(spec(false, Some(3)), &[1, 2, 3, 4, 5]), (vec![1, 2, 3, 4, 5], 0), "a reply with no thinking");
+        // (#568: what a family writes between its thinking and an answer held to a grammar is put after the mark, however the thinking closed, and is not counted)
+        let then = |inside, budget| Thinking { after: vec![20, 21], ..spec(inside, budget) };
+        assert_eq!(says(then(true, None), &[1, 2, 8, 9, 3, 4, 5, 6]), (vec![1, 2, 8, 9, 20, 21, 5, 6], 4), "closed by itself: the family's words follow");
+        assert_eq!(says(then(true, Some(1)), &[1, 2, 3, 4, 5, 6, 7]), (vec![1, 8, 9, 20, 21, 6, 7], 3), "closed by the budget: the same");
+        assert_eq!(says(then(false, None), &[1, 2, 3]), (vec![1, 2, 3], 0), "no thinking, nothing put");
     }
 
     /// #570: through the scheduler, on a model that thinks for six tokens and answers once its thinking is closed. With a budget of three the reply is three
@@ -3915,7 +3926,8 @@ pub(crate) mod tests {
             f.answer = Some((9, vec![60, 61]));
             f
         };
-        let thinking = |budget| Thinking { open: vec![7], close: vec![8, 9], inside: false, budget, count: Arc::default(), message: Vec::new() };
+        let thinking =
+            |budget| Thinking { open: vec![7], close: vec![8, 9], inside: false, budget, count: Arc::default(), message: Vec::new(), after: Vec::new() };
         let with = |t: Option<Thinking>, logprobs| Reply { params: Params { thinking: t, ..Params::default() }, logprobs, ..reply(40) };
         let (own, bounded) = (vec![7, 11, 12, 13, 14, 15, 16, 8, 9, 60, 61], vec![7, 11, 12, 13, 8, 9, 60, 61]);
         // no word of the thinking, the thinking followed with no budget, and budgets it is within: the model's own reply

@@ -29,12 +29,13 @@ impl Reader for crate::xtml::Xtml {
     }
 }
 
-/// Which reader a reply goes through, and where the prompt left it (`in_think`: the prompt ended inside the think channel).
+/// Which reader a reply goes through, and where the prompt left it (`in_think`: the prompt ended inside the think channel; Muse's, inside a message to itself, or,
+/// `in_answer`, inside one to the user).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReaderKind {
     Kimi { in_think: bool },
     Gemma { in_think: bool },
-    Muse,
+    Muse { in_think: bool, in_answer: bool },
 }
 
 impl ReaderKind {
@@ -44,7 +45,7 @@ impl ReaderKind {
         Some(match row.turn? {
             Turn::Kimi => ReaderKind::Kimi { in_think: prompt.ends_with(crate::conv::XTML_THINK) },
             Turn::Gemma => ReaderKind::Gemma { in_think: prompt.ends_with(GEMMA_THINK) },
-            Turn::Muse => ReaderKind::Muse,
+            Turn::Muse => ReaderKind::Muse { in_think: prompt.ends_with(MUSE_THINK.trim_start()), in_answer: prompt.ends_with(MUSE_ANSWER.trim_start()) },
         })
     }
 
@@ -52,13 +53,19 @@ impl ReaderKind {
         match self {
             ReaderKind::Kimi { in_think } => Box::new(crate::xtml::Xtml::new(in_think)),
             ReaderKind::Gemma { in_think } => Box::new(Gemma::new(in_think)),
-            ReaderKind::Muse => Box::new(Muse::new()),
+            ReaderKind::Muse { in_think, in_answer } => Box::new(Muse::inside(in_think, in_answer)),
         }
     }
 }
 
 /// Where Gemma 4's generation prompt ends inside the thought channel (after a tool's answer, with thinking on).
 pub const GEMMA_THINK: &str = "<|channel>thought\n";
+/// What a Muse reply begins its thinking with, after the generation prompt (`<|start|>assistant`): the head of a message to itself. A prompt that ends with it leaves
+/// the reply inside its thinking.
+pub const MUSE_THINK: &str = " to=self<|message|>";
+/// What a Muse reply begins its answer with, after the generation prompt: the head of a message to the user. A prompt that ends with it leaves the reply inside
+/// its answer (one held to a grammar from its first token: the grammar would not let the model write the head).
+pub const MUSE_ANSWER: &str = " to=user<|message|>";
 const CH_OPEN: &str = "<|channel>";
 const CH_CLOSE: &str = "<channel|>";
 const CALL_OPEN: &str = "<|tool_call>";
@@ -349,6 +356,8 @@ pub struct Muse {
     /// Reading a message's header (up to `<|message|>`), else its body for this recipient.
     body: Option<Recipient>,
     think_open: bool,
+    /// The `<think>` of a reply that starts inside a message to itself, sent with its first text.
+    lead: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -363,7 +372,13 @@ const M_ENDS: [&str; 3] = ["<|eom|>", "<|eot|>", "<|start|>"];
 
 impl Muse {
     pub fn new() -> Muse {
-        Muse { buf: String::new(), body: None, think_open: false }
+        Muse::inside(false, false)
+    }
+
+    /// `in_think`: the prompt ended inside a message to itself (`MUSE_THINK`), which the reply goes on with; `in_answer`: inside one to the user (`MUSE_ANSWER`).
+    pub fn inside(in_think: bool, in_answer: bool) -> Muse {
+        let body = if in_think { Some(Recipient::Myself) } else { in_answer.then_some(Recipient::User) };
+        Muse { buf: String::new(), body, think_open: in_think, lead: in_think }
     }
 
     fn step(&mut self, out: &mut String) -> bool {
@@ -419,6 +434,9 @@ impl Reader for Muse {
     fn feed(&mut self, text: &str) -> String {
         self.buf.push_str(text);
         let mut out = String::new();
+        if std::mem::take(&mut self.lead) {
+            out.push_str("<think>");
+        }
         // (`<|start|>assistant` at the head of a header is dropped as it comes)
         while self.step(&mut out) {
             if self.body.is_none() {
@@ -435,6 +453,9 @@ impl Reader for Muse {
 
     fn finish(&mut self) -> String {
         let mut out = String::new();
+        if std::mem::take(&mut self.lead) {
+            out.push_str("<think>");
+        }
         if self.body.is_some() {
             out.push_str(&std::mem::take(&mut self.buf));
         }

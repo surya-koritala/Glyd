@@ -3,6 +3,9 @@
 //! One hook serves every family: `Params::constraint` names the grammar, `Sampler::new` takes a matcher of it, and the sampler takes the tokens the matcher does not allow out of each row of logits
 //! before anything else looks at it (sampler.rs). The tokens are the tokenizer's, as bytes (`Tok::grammars`); the rows may be wider than the vocabulary (the padding is never allowed).
 
+mod func;
+pub use func::{write_call, write_value, FUNC_MAX_RULES};
+
 use llguidance::api::TopLevelGrammar;
 use llguidance::{Matcher, ParserFactory};
 use std::sync::{Arc, Mutex};
@@ -165,6 +168,7 @@ impl Grammars {
             env: self.factory.tok_env().clone(),
             think: None,
             started: false,
+            first: None,
             ids: ids.to_vec(),
         };
         (c.open, c.close) = (c.mark(open), c.mark(close));
@@ -267,6 +271,9 @@ pub struct Calls {
     pub think: Option<(Vec<u8>, Vec<u8>, bool)>,
     /// The reply begins inside a call (a forced call whose opening the prompt holds): its grammar is held from the first token, and let go after its close.
     pub started: bool,
+    /// The grammar of that first call, where it is not `grammar` (it goes on from the opening the prompt holds; a call the model opens after it is held by `grammar`,
+    /// from its opening mark as any).
+    pub first: Option<Arc<Constraint>>,
     /// The special tokens the marks name, each name with its id (`tools::Marks`).
     ids: Vec<(String, u32)>,
 }
@@ -711,9 +718,11 @@ fn lark_of(pieces: &[Piece], ids: &[(String, u32)]) -> String {
 /// schema; functions of parameters and keys and values, each parameter written with the row's marks, its value text where the reader takes it as text (`tools::is_text`: up to its
 /// closing mark, a lazy rule, since a lexeme of any characters would take the rest of the call too; one of its values where an `enum` or a `const` limits it) and JSON of the
 /// property's schema else, the tool's parameters in any order and any number; a block of the reply's calls together has one or more. `named`: the function, where the call is of one
-/// (else the reply names it, among `tools`). None where the tool is not among them, or `written` is not how the row's call begins.
+/// (else the reply names it, among `tools`). None where the tool is not among them, or `written` is not how the row's call begins. A function with its arguments in a syntax
+/// of the family's own (`Shape::Func`, Gemma 4's) has its grammar written from the tool's schema in that syntax (constrain/func.rs): None too where the schema cannot be
+/// written there (`try_auto_grammar` and `try_forced_grammar` say why).
 pub fn call_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate::tools::Row, written: &str) -> Option<String> {
-    grammar_of(tools, named, row, written, false, Hold::default())
+    grammar_of(tools, named, row, written, false, Hold::default()).ok().flatten()
 }
 
 /// The grammar of a call the model opens itself, from its block's opening mark on (auto mode, `Calls`): `call_grammar` with any white space first, in the place of what the
@@ -724,10 +733,53 @@ pub fn auto_grammar(tools: &[glyd_gpu::json::Value], row: &crate::tools::Row) ->
 
 /// `auto_grammar`, the marks that are special tokens written as `hold` says.
 pub fn auto_grammar_with(tools: &[glyd_gpu::json::Value], row: &crate::tools::Row, hold: Hold) -> Option<String> {
+    try_auto_grammar(tools, row, hold).ok().flatten()
+}
+
+/// `auto_grammar_with`, and why there is none where a tool's schema cannot be written in the row's markup (a family whose calls are not JSON, `Shape::Func`): an error in
+/// words, for the request to be refused with, since its calls would else be held to less than their schema.
+pub fn try_auto_grammar(tools: &[glyd_gpu::json::Value], row: &crate::tools::Row, hold: Hold) -> Result<Option<String>, String> {
     grammar_of(tools, None, row, "", true, hold)
 }
 
-fn grammar_of(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate::tools::Row, written: &str, auto: bool, hold: Hold) -> Option<String> {
+/// `forced_grammar_with`, and why there is none where a tool's schema cannot be written in the row's markup (`try_auto_grammar`).
+pub fn try_forced_grammar(
+    tools: &[glyd_gpu::json::Value],
+    named: Option<&str>,
+    row: &crate::tools::Row,
+    opening: &str,
+    hold: Hold,
+) -> Result<Option<String>, String> {
+    match opening.strip_prefix(&format!("{}{}", row.gap, row.call.open())) {
+        Some(written) => grammar_of(tools, named, row, written, false, hold),
+        None => Ok(None),
+    }
+}
+
+fn grammar_of(
+    tools: &[glyd_gpu::json::Value],
+    named: Option<&str>,
+    row: &crate::tools::Row,
+    written: &str,
+    auto: bool,
+    hold: Hold,
+) -> Result<Option<String>, String> {
+    use glyd_gpu::json::Value;
+    let crate::tools::Shape::Func { close, lead, quote, .. } = &row.call else { return Ok(table_grammar(tools, named, row, written, auto, hold)) };
+    let pick: Vec<&Value> = match named {
+        Some(n) => tools.iter().filter(|t| name_of(t) == Some(n)).take(1).collect(),
+        None => tools.iter().collect(),
+    };
+    if pick.is_empty() {
+        return Ok(None);
+    }
+    // (a tool whose arguments follow its schema: all of them, else those that say `"strict": true`)
+    let pinned = |t: &Value| !hold.free || t.get("function").and_then(|f| f.get("strict")).and_then(Value::as_bool) == Some(true);
+    func::grammar(&pick, (close, lead, quote), written, auto, hold, &pinned)
+}
+
+/// `grammar_of` for the rows of the table whose calls are JSON, functions of parameters, or keys and values.
+fn table_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate::tools::Row, written: &str, auto: bool, hold: Hold) -> Option<String> {
     use crate::chat::py_dumps;
     use crate::tools::{Shape, Typing};
     use glyd_gpu::json::Value;
@@ -871,6 +923,8 @@ fn grammar_of(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate:
                 }
             }
         }
+        // (a function with arguments in a syntax of its own: `grammar_of` writes it)
+        Shape::Func { .. } => return None,
         Shape::Pairs { close, key, key_end, value, value_end, .. } => {
             for (i, t) in pick.iter().enumerate() {
                 let mut params = Vec::new();
@@ -919,7 +973,7 @@ pub fn forced_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row:
 
 /// `forced_grammar`, the marks that are special tokens written as `hold` says.
 pub fn forced_grammar_with(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &crate::tools::Row, opening: &str, hold: Hold) -> Option<String> {
-    grammar_of(tools, named, row, opening.strip_prefix(&format!("{}{}", row.gap, row.call.open()))?, false, hold)
+    try_forced_grammar(tools, named, row, opening, hold).ok().flatten()
 }
 
 /// What a GBNF sequence holds: a string, a character class (negated or not, of ranges), any character, a rule by name (and where it is named), or a group of
@@ -1701,6 +1755,45 @@ mod tests {
         let mut s = Sampler::new(Params { calls: Some(think), ..Params::default() }, &[]);
         assert_eq!(write(&mut s, "I could write <tool_call> here.</think><tool_call>"), "I could write <tool_call> here.</think><tool_call>");
         assert!(!lets(&mut s, b'x'), "the call after the thinking is held");
+    }
+
+    /// #568: a grammar held back while the reply thinks. No mask while the model thinks; the grammar holds from the token after the thinking's closing mark, or,
+    /// for a family whose answer does not follow that mark at once (Kimi-K3's response channel, Muse's message to the user), from the token after what the family
+    /// writes between the two (`sched::Thinking::after`), which the scheduler puts there: until those tokens are in the reply the grammar waits still.
+    #[test]
+    fn a_grammar_held_back_starts_after_the_mark_and_what_follows_it() {
+        use crate::sampler::{Params, Sampler};
+        let g =
+            Grammars::new((0..=255u8).map(|b| vec![b]).chain([[&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat()]).collect(), &[256], 300).unwrap();
+        let c = g.compile(&Spec::Regex("[0-9]+".to_string())).unwrap();
+        let toks = |t: &str| -> Vec<u32> { t.bytes().map(u32::from).collect() };
+        let thinking = |after: &str| crate::sched::Thinking { close: toks("/>"), inside: true, after: toks(after), ..Default::default() };
+        let lets = |s: &mut Sampler, b: u8| {
+            let mut l = vec![0.0f32; 300];
+            l[b as usize] = 10.0;
+            s.processed(&l)[b as usize] > f32::NEG_INFINITY
+        };
+        let write = |s: &mut Sampler, text: &str| {
+            for b in text.bytes() {
+                let mut l = vec![0.0f32; 300];
+                l[b as usize] = 10.0;
+                assert_eq!(s.sample(&l), u32::from(b), "{text:?}");
+            }
+        };
+        let mut s = Sampler::new(Params { constraint: Some(c.clone()), thinking: Some(thinking("")), ..Params::default() }, &[]);
+        write(&mut s, "any words, a / and a > too");
+        assert!(s.proc().is_none() && lets(&mut s, b'x'), "no mask while the model thinks");
+        write(&mut s, "/>");
+        assert!(!lets(&mut s, b'x') && lets(&mut s, b'7'), "the grammar holds from the token after the mark");
+        // (a family whose answer has an opening of its own after the mark: the grammar waits for it too)
+        let mut s = Sampler::new(Params { constraint: Some(c), thinking: Some(thinking("<answer>")), ..Params::default() }, &[]);
+        write(&mut s, "words/>");
+        assert!(s.proc().is_none() && lets(&mut s, b'x'), "the mark alone does not start it");
+        for t in toks("<answer>") {
+            assert!(lets(&mut s, b'x'));
+            s.forced(t);
+        }
+        assert!(!lets(&mut s, b'x') && lets(&mut s, b'7'), "it holds from the token after the family's opening");
     }
 
     /// Marks that are special tokens of the model's (GLM's, where its tokenizer has them so) are held by their ids: the grammar writes each as its token (`<[id]>`), which

@@ -344,7 +344,7 @@ a sentence that says why, and `/v1/glyd/info` says it in `tool_calls.refused`.
 | GLM-5.3 | `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>` | `<think>` | grammar, or the prompt opens the call |
 | DeepSeek-V4 | DSML `<｜DSML｜tool_calls>` blocks | `<think>` | grammar, or the prompt opens the call |
 | Kimi-K3 | its tags (`xtml::Xtml`) | the think channel | grammar of its tags; the prompt opens the call |
-| Gemma 4 | `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>` (`reader::Gemma`) | `<|channel>thought\n...<channel|>` | the prompt opens the call |
+| Gemma 4 | `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>` (`reader::Gemma`) | `<|channel>thought\n...<channel|>` | grammar of its call syntax; the prompt opens the call |
 | Muse | ATEM `<atem:function_calls>` blocks in a message to the tool (`reader::Muse`), typed by the schema | a message to `self` | grammar of the block; the prompt opens the message and the block |
 
 A mark that is a special token of the model's tokenizer (a family whose tokenizer has `<tool_call>`, `<arg_key>` or `</think>` as one) is read by its id, as vLLM's
@@ -355,8 +355,8 @@ skipped; a stop string that names one stops at its token. The grammar of a call 
 mark's token (Calls held to their schemas, below). `/v1/glyd/info` lists them in `tool_calls.by_id`. Gemma 4's, Muse's and Kimi-K3's readers read their markup as
 text, as before.
 
-Qwen3.8-27B and Qwen3.8-Flash-Next ship the same chat template. A family's test (`glyd-engine/src/families.rs`) renders a conversation with a call and a reasoning through its real chat template and reads both back, whole and in pieces of every size, and again token by token through the server's reader, reasoning split and tool parser with the deltas a client sees; the GPU job serves Gemma 4 at kestrel and runs the client checks against it. Where a call is forced by the prompt alone (Gemma 4), the
-model's own arguments are not held to the tool's schema by a grammar.
+Qwen3.8-27B and Qwen3.8-Flash-Next ship the same chat template. A family's test (`glyd-engine/src/families.rs`) renders a conversation with a call and a reasoning through its real chat template and reads both back, whole and in pieces of every size, and again token by token through the server's reader, reasoning split and tool parser with the deltas a client sees; the GPU job serves Gemma 4 at kestrel and runs the client checks against it. Where a call is forced by the prompt alone (the strict level `off`, or a
+tokenizer that makes no grammar), the model's own arguments are not held to the tool's schema by a grammar.
 
 ### Calls held to their schemas: the strict level
 
@@ -367,7 +367,31 @@ call's opening mark (whatever token writes it; a mark that is a special token, i
 write more text or call again (each call held anew); a mark inside the thinking starts nothing. A mark that is a special token of the model's is written by the grammar as
 that token (llguidance's `<[ID]>`), and a text value that a special token ends is any text up to it. Muse's and Kimi-K3's calls are held this way, forced or not: the grammar lets go after the ATEM block or the tools'
 tags, where the family ends its message with tokens of its own (Kimi-K3's grammar is of its tags as the model writes them, each call's `index` written as 1). Gemma 4's
-calls, inside its markup of its own, have no grammar yet.
+calls are held this way too, in its own call syntax (below).
+
+Gemma 4 writes a call as a function with its arguments in a syntax that is not JSON: `<|tool_call>call:NAME{key:<|"|>text<|"|>,count:3,more:{...},list:[...]}<tool_call|>`,
+a text between its quote marks with nothing escaped, a key bare. The JSON grammar cannot hold that, so the server writes the tool's JSON schema in the syntax
+(`glyd-engine/src/constrain/func.rs`), at every level the other families have: a forced call from the opening the prompt ends with (`call:`, or the function's name and
+brace), a call the model makes itself from its `<|tool_call>` mark, the envelope alone at `function`. What is written:
+
+- `type` (one or a list, and `nullable`), `enum` and `const` (any JSON value, written in the syntax);
+- an object's `properties` and `required`: the keys in the order Gemma 4's template writes them (sorted without regard to case), each required one there, and no key
+  the schema does not list; an object that lists none takes any keys, or with `additionalProperties` a schema for every value; `additionalProperties: false` none;
+- an array's `items`, `prefixItems`, `minItems` and `maxItems`;
+- a number's `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` and `multipleOf` (a number is written as JSON writes it);
+- `anyOf`; `oneOf` whose alternatives are each a `type` of its own; `allOf` of one schema; `$ref` into the tool's own parameters (`#/$defs/...`), a schema that
+  names itself too.
+
+A keyword the syntax cannot hold is refused, never left out: a request whose call would be held to such a schema is answered 400 with the tool, the keyword and
+where it is, since a call held to less than its schema would pass for one held to it. These are `pattern`, `minLength` above 0 and `maxLength` (a text is written as
+it is between the quote marks), `uniqueItems`, `contains`, `patternProperties`, `propertyNames`, `minProperties`, `maxProperties`, the `dependent*` keywords, `not`,
+`if`/`then`/`else`, `allOf` of several schemas, `oneOf` of alternatives that could meet, `additionalProperties` beside listed `properties` (a key outside the
+listed ones could not be told from a listed one), a `$ref` out of the tool's parameters, a text or a key that holds the quote mark itself, a function's name with
+white space or a brace, parameters that are not one object's schema, a schema nested more than 64 deep, and tools that make more than 4,096 rules. `format` is the
+annotation JSON Schema says it is and holds nothing. A schema is read only where it is held: at `off`, or for a call held to its envelope alone, nothing is refused.
+The other families hold a text parameter as text up to its closing mark, as before, whatever its `pattern`. Gemma 4's reader reads every call this grammar takes:
+tests hold the two together by calls written at random and by random walks through the grammar (`constrain/func.rs`), on the test engine with Gemma 4's own chat
+template and a test tokenizer that has its marks as special tokens. No Gemma 4 model has been run with it.
 
 `--tool-strict LEVEL` (`tool_strict` in the config file, `GLYD_TOOL_STRICT`) says how strictly the server holds calls:
 
@@ -509,7 +533,7 @@ How the model is served, so that a client does not have to guess it (`info_versi
   tools is refused with, where the template takes tools and writes no call the server can read (`capabilities` then has no `tools`); else null. `strict` is the
   server's strict level (`off`, `forced`, `function`, `all`: Calls held to their schemas, above). `forced` says how a call that `tool_choice` asks for is
   held: `grammar` (the function is one of the request's and the arguments follow its schema) or `prompt` (the prompt opens the call and the model's own arguments
-  are not held to the schema: Gemma 4, and every family at the strict level `off`). `by_id` (`info_version` 8) lists the marks of the calls and the thinking that
+  are not held to the schema: every family at the strict level `off`, and Kimi-K3 and Gemma 4 where the tokenizer makes no grammar). `by_id` (`info_version` 8) lists the marks of the calls and the thinking that
   are special tokens of the model's tokenizer, which the reader, the sampler and the grammar find by their ids (Tool calls and thinking by family, above); `[]` where
   none is.
 - `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, vLLM's `regex`, `choice` and `grammar`, and llama.cpp's
@@ -557,7 +581,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   as GBNF, its first rule `name ::=`, as vLLM's xgrammar takes it), llama.cpp's `grammar` (GBNF: A GBNF grammar, below), and a
   forced tool call (`tool_choice` naming a function, or `required`) in the call formats of Qwen, Nemotron, GLM and DeepSeek-V4 (hermes
   JSON, XML, GLM's `<arg_key>` and DSML): the function is one of the request's and the arguments follow its schema. Kimi's, Gemma's
-  and Muse's calls are in their own markup and are opened by the prompt only. The tokens the grammar does not allow are taken out of
+  and Muse's calls are in their own markup: the prompt opens them and the calls' grammar holds them (Calls held to their schemas, above). The tokens the grammar does not allow are taken out of
   each step's row of logits (llguidance), so the reply is valid or ends with `finish_reason` `length`. A schema or grammar that cannot
   be compiled, and two forms at once, are 400 in words; the last 32 grammars asked for are kept compiled, a failed one with its reason, so the same one asked
   for again is not compiled again (`glyd_grammar_compiles_total`, `glyd_grammar_cache_hits_total` in `/metrics`). Where the model thinks first, the grammar
@@ -735,17 +759,23 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
 ### A grammar after the thinking
 
 A reply held to a grammar of its own (`response_format`, `structured_outputs`, the `guided_*` fields) on a model that thinks first is let think: no mask is put on
-its rows while it thinks, and the grammar holds from the token after the family's closing mark (`</think>`; Gemma 4's `<channel|>` where the prompt leaves its
-thought channel open). The reply has the thinking in `reasoning_content` and an answer that the grammar holds.
+its rows while it thinks, and the grammar holds from the token after the family's closing mark (`</think>`, Gemma 4's `<channel|>`), or, for a family whose answer
+does not follow that mark at once, after what the family writes between the two: Kimi-K3's `<|close|>think<|sep|>` and then `<|open|>response<|sep|>`, Muse's
+`<|eom|>` and then `<|start|>assistant to=user<|message|>`. The server puts those words after the mark itself, a token a step, whether the model would have written
+them or not, since a reply held to a grammar is an answer to the user. The reply has the thinking in `reasoning_content` and an answer that the grammar holds.
 
 - This is where the thinking is not turned off (`enable_thinking`, `reasoning_effort: "none"`, a budget of 0, `--no-think`) and the prompt opens it: the
-  template's default, or a request that turns thinking on where the template leaves it to the model (Qwen3's: the prompt then opens it as the model would).
-  Elsewhere the grammar starts at once, as before: thinking off, a family with no reasoning marks, a prompt that does not open the thinking (Gemma 4's and Muse's,
-  whose models open it), and Kimi-K3, whose answer opens a channel of its own after the thinking.
+  template's default (Kimi-K3's opens its think channel), or a request that turns thinking on where the template leaves it to the model: the prompt then opens it
+  as the model would, with `<think>` (Qwen3's) or Gemma 4's `<|channel>thought`, as Gemma 4's own template does after a tool's answer. Muse has no switch in its
+  template and thinks unless told not to: its prompt opens the message to itself (` to=self<|message|>`) unless thinking is turned off.
+  Elsewhere the grammar starts at once, as before: thinking off, a family with no reasoning marks, a request that does not turn thinking on where the template
+  leaves it off (Gemma 4's), and a model whose closing mark is not a token of its own. Muse's prompt then begins the message to the user (` to=user<|message|>`),
+  which the grammar would not let the model begin; without it a Muse reply held to a grammar had no text.
 - A forced tool call keeps its thinking closed in the prompt, as before.
 - A thinking budget (The thinking's budget, above) bounds the wait: the closing mark the budget puts in the reply starts the grammar as the model's own does.
-- The tests: `a_grammar_waits_for_the_thinking_to_close` (each family with reasoning, on a made-up model with a character-level tokenizer and the family's own chat
-  template) and `a_grammar_that_fails_to_compile_is_refused_again_without_a_compile`. No family has been checked on a GPU with its real tokenizer yet.
+- The tests: `a_grammar_waits_for_the_thinking_to_close` and `a_grammar_waits_for_the_thinking_of_a_family_with_turns_of_its_own` (each family with reasoning, on a
+  made-up model with a character-level tokenizer and the family's own chat template), `a_grammar_held_back_starts_after_the_mark_and_what_follows_it` (the sampler)
+  and `a_grammar_that_fails_to_compile_is_refused_again_without_a_compile`. No family has been checked on a GPU with its real tokenizer yet.
 
 ### A GBNF grammar
 

@@ -12,7 +12,7 @@
 |safetensors_header: 4 seeds
 |strftime: 3 seeds
 |tokenizer: 6 seeds
-|tool_calls: 5 seeds
+|tool_calls: 7 seeds
 --- SEEDS
 |chat_request/req00 66 ba5a050ebc5d7a677b46c52bd4c548807ee1da9c7955f747c82cb05ac23cfe4a
 |chat_request/req01 262 248f3fa06b3b22fda33468f1617496005331495b2e37c1532baf07f4ef8c11ae
@@ -121,3 +121,5 @@
 |tool_calls/r2 403 f2bee7bc8819b3e0e33428eb3bdaed935180e342db836b839938e4fd9844dc84
 |tool_calls/r3 450 9cf9c95df28af287bca87b9c2c79f584247bb49a266ef9668ba2a55f161eb255
 |tool_calls/r4 332 fbf589ba63a4e5b98a088ce70491f4610f7724ddc81c32fcd9428e6d6793e24a
+|tool_calls/r5 407 97c9d3c123063e8d463996d6faec878569b32314fbe861d58b86958d4bbe063a
+|tool_calls/r6 503 5a1523cc11b057238807b0c5eae88b4b2659335582bf11b39c7cc54128781be0

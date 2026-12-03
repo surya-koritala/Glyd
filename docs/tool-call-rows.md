@@ -15,7 +15,7 @@ The server reads every family's tool calls and thinking with one parser. A famil
 | `gap` | text between the reply's text and a block, part of neither (DeepSeek-V4's two new lines) |
 | `turn` | a reader for a family whose turns have a markup of their own (Kimi-K3, Gemma 4, Muse); none for the rest |
 
-A call has one of three shapes:
+A call has one of these shapes:
 
 - `Shape::Json`: each block holds one JSON object of the name and the arguments. Its fields are `open`, `close`, and the keys of the name and the
   arguments. This is Qwen3's `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`, vLLM's `hermes`. Ergo's row is this shape between its control
@@ -28,6 +28,11 @@ A call has one of three shapes:
   ATEM's do.
 - `Shape::Pairs`: each block holds one call, its name the text before its first key, then keys and values between their marks (GLM's). A call of keys
   and values is sent whole when its block closes.
+- `Shape::Func`: each block holds one call written as a function with its arguments in a syntax of the family's own, not JSON: Gemma 4's
+  `<|tool_call>call:NAME{key:<|"|>text<|"|>,count:3}<tool_call|>`. Its fields are `open`, `close`, `lead` (`call:`) and `quote` (the mark around a
+  text). The family's reader reads such a call and passes it on as a JSON one, so a row of this shape is only the family's `raw` row: the markup as
+  the model writes it, which a forced call's opening and the call's grammar are made from (`glyd-engine/src/constrain/func.rs` writes a tool's JSON
+  schema in the syntax).
 
 ## Steps
 

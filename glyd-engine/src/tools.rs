@@ -30,7 +30,8 @@ pub struct Row {
     /// A family whose replies are turns of a markup of its own (channels, messages, tags), read first by its reader (`reader::Reader`), which writes the thinking as
     /// `<think>` ... `</think>` and passes its calls on in `call`'s shape.
     pub turn: Option<Turn>,
-    /// The markup of the calls as the model writes it, where the family's reader passes them on in another shape (`call`): the row its grammar is made from (Kimi-K3's tags).
+    /// The markup of the calls as the model writes it, where the family's reader passes them on in another shape (`call`): the row its grammar is made from (Kimi-K3's
+    /// tags, Gemma 4's function-call syntax).
     pub raw: Option<Box<Row>>,
 }
 
@@ -55,6 +56,11 @@ pub enum Shape {
     /// Each block one call, its name the text before its first key, then its keys and values: `OPEN NAME KEY k KEY_END VALUE v VALUE_END ... CLOSE` (GLM's); a value typed
     /// by the tool's schema, a call read whole when its block closes.
     Pairs { open: String, close: String, key: String, key_end: String, value: String, value_end: String },
+    /// Each block one call, a function with its arguments in a syntax of the family's own: `OPEN LEAD NAME{key:value,...} CLOSE`, a string between `QUOTE` marks with nothing
+    /// escaped, a key bare, a number, `true`, `false` and `null` bare, an object in braces and a list in brackets (Gemma 4's). The family's reader reads it and passes it on as
+    /// a JSON call (`reader::Gemma`), so a row of this shape is only the markup as the model writes it (`Row::raw`): what the call's grammar is made from
+    /// (constrain/func.rs, which writes a tool's schema in the syntax) and what a forced call's opening is written in.
+    Func { open: String, close: String, lead: String, quote: String },
 }
 
 /// Blocks of functions of parameters: `OPEN FUNC name NAME_END PARAM key ... VALUE PARAM_END ... FUNC_END CLOSE` (the XML of Qwen3.5 and Nemotron 3, vLLM's
@@ -92,7 +98,7 @@ impl Shape {
     /// The text that opens a block of calls.
     pub fn open(&self) -> &str {
         match self {
-            Shape::Json { open, .. } | Shape::Pairs { open, .. } => open,
+            Shape::Json { open, .. } | Shape::Pairs { open, .. } | Shape::Func { open, .. } => open,
             Shape::Tagged(t) => &t.open,
         }
     }
@@ -100,7 +106,7 @@ impl Shape {
     /// The text that closes a block of calls.
     pub fn close(&self) -> &str {
         match self {
-            Shape::Json { close, .. } | Shape::Pairs { close, .. } => close,
+            Shape::Json { close, .. } | Shape::Pairs { close, .. } | Shape::Func { close, .. } => close,
             Shape::Tagged(t) => &t.close,
         }
     }
@@ -218,9 +224,18 @@ impl Row {
         r
     }
 
+    /// Gemma 4's calls as the model writes them, for their grammar and a forced call's opening (its reader writes them as hermes ones):
+    /// `<|tool_call>call:NAME{key:<|"|>text<|"|>,count:3,more:{...},list:[...]}<tool_call|>`, nothing between the marks and the call.
+    pub fn gemma_calls() -> Row {
+        let mut r = Row::plain("gemma", Shape::Func { open: s("<|tool_call>"), close: s("<tool_call|>"), lead: s("call:"), quote: s("<|\"|>") });
+        r.sep = String::new();
+        r
+    }
+
     /// The marks of a call, its block's and its parts', as one text (what a grammar writes as literals).
     pub fn marks(&self) -> String {
         match &self.call {
+            Shape::Func { open, close, quote, .. } => format!("{open} {close} {quote}"),
             Shape::Json { open, close, .. } => format!("{open} {close}"),
             Shape::Pairs { open, close, key, key_end, value, value_end } => format!("{open} {close} {key} {key_end} {value} {value_end}"),
             Shape::Tagged(t) => format!("{} {} {} {} {} {} {}", t.open, t.close, t.func, t.name_end, t.func_end, t.param, t.param_end),
@@ -279,7 +294,10 @@ impl Row {
                 row.name = s("xtml");
                 row.raw = Some(Box::new(Row::kimi_tags()));
             }
-            Some(Turn::Gemma) => row.name = s("gemma"),
+            Some(Turn::Gemma) => {
+                row.name = s("gemma");
+                row.raw = Some(Box::new(Row::gemma_calls()));
+            }
             _ => {}
         }
         row.turn = turn;
@@ -309,7 +327,38 @@ impl Row {
             (Shape::Tagged(t), Some(n)) => format!("{base}{}{n}{}{}", t.func, t.name_end, self.sep),
             (Shape::Pairs { .. }, None) => base,
             (Shape::Pairs { .. }, Some(n)) => format!("{base}{n}"),
+            (Shape::Func { lead, .. }, None) => format!("{base}{lead}"),
+            (Shape::Func { lead, .. }, Some(n)) => format!("{base}{lead}{n}{{"),
         })
+    }
+
+    /// What opens the thinking at the start of a reply, as the model writes it where its template leaves the opening to the model: what a prompt is given so that a
+    /// reply held to a grammar thinks first (#568). `<think>` and a new line for the think-tag families; Gemma 4's thought channel, as its template opens it after a
+    /// tool's answer; the head of Muse's message to itself. None for a family with no thinking, and for Kimi-K3, whose template opens its think channel itself.
+    pub fn thinking_opening(&self) -> Option<&'static str> {
+        match (self.turn, &self.reasoning) {
+            (Some(Turn::Gemma), _) => Some(crate::reader::GEMMA_THINK),
+            (Some(Turn::Muse), _) => Some(crate::reader::MUSE_THINK),
+            (None, Some((open, _))) if open == "<think>" => Some("<think>\n"),
+            _ => None,
+        }
+    }
+
+    /// Whether the family thinks unless it is told not to, with no switch in its template to open the thinking by (Muse: its reply begins with a message to itself
+    /// or with one to the user, as the model chooses). The others think where their template says so.
+    pub fn thinks_unasked(&self) -> bool {
+        self.turn == Some(Turn::Muse)
+    }
+
+    /// What the family writes between the mark that closes its thinking and its answer, where the answer does not follow the mark at once: Kimi-K3's response
+    /// channel opened, Muse's message to the user begun. A reply held to a grammar that waits for the thinking is given these after the mark, and the grammar holds
+    /// from the token after them (`sched::Thinking::after`).
+    pub fn answer_opening(&self) -> &'static str {
+        match self.turn {
+            Some(Turn::Kimi) => "<|open|>response<|sep|>",
+            Some(Turn::Muse) => "<|start|>assistant to=user<|message|>",
+            _ => "",
+        }
     }
 
     /// The canonical marks the reasoning split reads (`conv::Splitter`): a reader writes the thinking as `<think>` ... `</think>`; the others' own (`<think>` where none).
@@ -431,6 +480,7 @@ impl Marks {
             Shape::Pairs { open, close, key, key_end, value, value_end } => {
                 Shape::Pairs { open: h(open), close: h(close), key: h(key), key_end: h(key_end), value: h(value), value_end: h(value_end) }
             }
+            Shape::Func { open, close, lead, quote } => Shape::Func { open: h(open), close: h(close), lead: lead.clone(), quote: h(quote) },
         };
         Row {
             reasoning: row.reasoning.as_ref().map(|(o, c)| (h(o), h(c))),
@@ -691,6 +741,8 @@ pub fn extract(text: &str, row: &Row, tools: &[Value]) -> Extracted {
         Shape::Json { open, close, name, args } => extract_json(text, open, close, name, args),
         Shape::Tagged(t) => extract_tagged(text, tools, t, &row.gap),
         Shape::Pairs { .. } => extract_pairs(text, tools, &row.call),
+        // (the markup as the model writes it: its reader reads it, and what the reader writes is read by the row the reader names)
+        Shape::Func { .. } => Extracted { called: false, calls: vec![], content: Some(text.to_string()) },
     };
     for c in &mut e.calls {
         c.name = known_name(&c.name, tools);
@@ -1070,6 +1122,7 @@ impl ToolStream {
                     }
                 }
             }
+            Shape::Func { .. } => {}
         }
         out
     }
@@ -1143,6 +1196,7 @@ impl ToolStream {
             Shape::Json { .. } => self.json_calls(&mut out),
             Shape::Tagged(_) => self.tagged_calls(&mut out),
             Shape::Pairs { .. } => self.pairs_calls(&mut out),
+            Shape::Func { .. } => {}
         }
         out
     }

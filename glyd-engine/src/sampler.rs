@@ -788,8 +788,8 @@ impl Rng {
     }
 }
 
-/// A grammar held back while the reply thinks (vLLM's reasoning gate): the grammar, the tokens of the thinking's closing mark (`sched::Thinking::close`), and the
-/// reply's last tokens, as many as the mark has.
+/// A grammar held back while the reply thinks (vLLM's reasoning gate): the grammar, the tokens of the thinking's closing mark and of what the family writes
+/// between it and its answer (`sched::Thinking::close` and `after`), and the reply's last tokens, as many as those are.
 struct Gate {
     constraint: std::sync::Arc<crate::constrain::Constraint>,
     close: Vec<u32>,
@@ -974,13 +974,15 @@ impl Sampler {
         // (a reply whose thinking is followed and begins inside it has its grammar wait for the thinking to close: `server::thinking_of` gives a grammar's reply the
         // thinking to follow only so)
         let gate = match (&p.constraint, &p.thinking) {
-            (Some(c), Some(t)) if t.inside && !t.close.is_empty() => Some(Gate { constraint: c.clone(), close: t.close.clone(), tail: Vec::new() }),
+            (Some(c), Some(t)) if t.inside && !t.close.is_empty() => {
+                Some(Gate { constraint: c.clone(), close: t.close.iter().chain(&t.after).copied().collect(), tail: Vec::new() })
+            }
             _ => None,
         };
         let calls =
             p.calls.as_ref().map(|c| CallState { calls: c.clone(), tail: Vec::new(), thinking: c.think.as_ref().is_some_and(|t| t.2), inside: c.started });
         let gram = match &calls {
-            Some(c) if c.inside => Some(c.calls.grammar.start()),
+            Some(c) if c.inside => Some(c.calls.first.as_ref().unwrap_or(&c.calls.grammar).start()),
             _ if gate.is_some() => None,
             _ => p.constraint.as_ref().map(|c| c.start()),
         };
@@ -1121,7 +1123,7 @@ impl Sampler {
         } else if let Some(g) = &mut self.gram {
             g.consume(tok);
         } else if let Some(gate) = &mut self.gate {
-            // (the thinking's closing mark, the last of the reply's tokens: the grammar holds from the next token on)
+            // (the thinking's closing mark, and what the family writes after it, the last of the reply's tokens: the grammar holds from the next token on)
             gate.tail.push(tok);
             if gate.tail.len() > gate.close.len() {
                 gate.tail.remove(0);

@@ -1,11 +1,14 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 
+use glyd_engine::reader::ReaderKind;
 use glyd_engine::tools::{self, Row, ToolStream};
 use glyd_gpu::json;
 
 // A reply's tool calls read back out of the model's text, whole and as the stream's pieces come, by each row of the table of parsers, against the tools of a request (after a line
-// holding a NUL): nothing a model writes makes the parser panic, and text with no call in it stays text.
+// holding a NUL): nothing a model writes makes the parser panic, and text with no call in it stays text. And by the readers of the families whose replies are turns of a
+// markup of their own (Gemma 4's calls in its own syntax, a function with arguments that are not JSON; Muse's messages), whose calls the table's rows then read: whole
+// and in pieces, from a prompt that left the thinking open and from one that did not.
 fuzz_target!(|data: &[u8]| {
     let p = glyd_fuzz::parts(data, 2);
     let Ok(text) = std::str::from_utf8(p[0]) else { return };
@@ -31,5 +34,32 @@ fuzz_target!(|data: &[u8]| {
         }
         let _ = s.feed(&piece);
         let _ = s.finish();
+    }
+    let kinds = [
+        (ReaderKind::Gemma { in_think: false }, Row::hermes()),
+        (ReaderKind::Gemma { in_think: true }, Row::hermes()),
+        (ReaderKind::Muse { in_think: false, in_answer: false }, Row::atem()),
+        (ReaderKind::Muse { in_think: true, in_answer: false }, Row::atem()),
+        (ReaderKind::Muse { in_think: false, in_answer: true }, Row::atem()),
+    ];
+    for (i, (kind, row)) in kinds.into_iter().enumerate() {
+        let mut whole = kind.build();
+        let read = whole.feed(text) + &whole.finish();
+        // (Gemma 4's marks all begin with `<`: a reply with none is its own text)
+        if i == 0 && !text.contains('<') {
+            assert_eq!(read, text, "a reply with no mark is its text");
+        }
+        let _ = tools::extract(&read, &row, &tools);
+        let mut pieces = kind.build();
+        let mut piece = String::new();
+        for (i, c) in text.chars().enumerate() {
+            piece.push(c);
+            if i % 5 == 4 {
+                let _ = pieces.feed(&piece);
+                piece.clear();
+            }
+        }
+        let _ = pieces.feed(&piece);
+        let _ = pieces.finish();
     }
 });
