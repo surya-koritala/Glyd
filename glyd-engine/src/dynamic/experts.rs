@@ -2624,6 +2624,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Step5 as released, its small twin (`logits::step5_released_random`), on the host up to the upload: its first sparse layer's three stacks are
+    /// FP8 with an fp32 scale a block of each expert's matrix, which the FP8 holding reads an expert at a time, the gate's rows then the up's: those
+    /// bytes with those scales are the weights the CPU reference reads of the stacks by the description (`formats::Stored::tensor`), bit for bit,
+    /// weights no bf16 holds; decoding them to bf16 and a block level of them are refused in words. Its second sparse layer's stacks are bf16, the
+    /// draw's own words, not this form (the release's last sparse layers).
+    #[cfg(feature = "dev")]
+    #[test]
+    fn step5_as_released_holds_its_fp8_stacks_as_stored_and_its_bf16_layer_as_drawn() {
+        use super::{F8Src, Stacked};
+        use crate::dynamic::lower::{stacked_f8_blocks, STACKED_F8_BLOCKS_PENGUIN_ONLY};
+        use glyd_gpu::safetensors::Checkpoint;
+        let tmp = |n: &str| std::env::temp_dir().join(format!("glyd-experts-step5-{n}-{}", std::process::id()));
+        let (plain, released) = (tmp("plain"), tmp("released"));
+        for d in [&plain, &released] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        crate::logits::step5_random(&plain).unwrap();
+        crate::logits::step5_released_random(&released).unwrap();
+        let ((d, _), (pd, _)) = (crate::runtime::describe::describe_dir(&released).unwrap(), crate::runtime::describe::describe_dir(&plain).unwrap());
+        assert!(stacked_f8_blocks(&d) && !stacked_f8_blocks(&pd));
+        let (ck, pk, st) = (Checkpoint::open(&released).unwrap(), Checkpoint::open(&plain).unwrap(), d.stored());
+        let plain_roles: Vec<_> = super::of_layers(&pd, (0, 4), 2).map(|(_, _, r)| r).collect();
+        let mut blocks = 0;
+        for (i, (ix, m, roles)) in super::of_layers(&d, (0, 4), 2).enumerate() {
+            let e = m.experts;
+            let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+            let (up, down) = (Stacked::stored(find("experts_gate_up"), e, "up", &st).unwrap(), Stacked::stored(find("experts_down"), e, "down", &st).unwrap());
+            assert_eq!((up.dims(&ck, None, e).unwrap(), down.dims(&ck, None, e).unwrap()), ((256, 512), (512, 128)), "{ix:?}");
+            let (Some(F8Src::Stacks(un)), Some(F8Src::Stacks(dn))) = (up.f8_src(), down.f8_src()) else { panic!("{ix:?}") };
+            if ix.layer == 2 {
+                // (bf16, as drawn: the plain model's words)
+                assert_eq!((super::f8_stack_shape(&d.scales, &ck, &un, e), super::f8_stack_shape(&d.scales, &ck, &dn, e)), (None, None));
+                let pf = |r: &str| plain_roles[i].iter().find(|(n, _)| n == r).map(|(_, s)| s);
+                let pu = Stacked::of(pf("experts_gate_up"), e, "up").unwrap();
+                assert!((0..e).all(|x| up.expert(&ck, x, 256, 512).unwrap() == pu.expert(&pk, x, 256, 512).unwrap()));
+                blocks += 1;
+                continue;
+            }
+            assert_eq!(ix.layer, 1);
+            for (names, (rows, cols)) in [(&un, (256, 512)), (&dn, (512, 128))] {
+                assert_eq!(super::f8_stack_shape(&d.scales, &ck, names, e), Some((rows, cols)));
+                // (the reference's weights of each stack, [experts, its rows, cols])
+                let refs: Vec<(Vec<usize>, Vec<f32>)> = names.iter().map(|n| st.tensor(&ck, n).unwrap()).collect();
+                let mut off_bf16 = 0;
+                for x in 0..e {
+                    let (q, sc) = super::f8_stack_expert(&d.scales, &ck, names, x).unwrap();
+                    let held = crate::formats::fp8_scaled(&q, &sc, rows, cols).unwrap();
+                    let want: Vec<f32> = refs.iter().flat_map(|(shape, v)| v[x * shape[1] * cols..(x + 1) * shape[1] * cols].iter().copied()).collect();
+                    assert!(held.iter().map(|v| v.to_bits()).eq(want.iter().map(|v| v.to_bits())), "{ix:?}: expert {x} of {names:?}");
+                    off_bf16 += held.iter().filter(|v| v.to_bits() & 0xFFFF != 0).count();
+                }
+                assert!(off_bf16 > e * rows * cols / 2, "{ix:?}: {off_bf16} weights of {names:?} that bf16 does not hold");
+            }
+            // (never the bf16 nearest each weight: the decoding and a block level's packs are refused)
+            assert!(up.expert(&ck, 0, 256, 512).unwrap_err().msg.contains(STACKED_F8_BLOCKS_PENGUIN_ONLY));
+            let lossy = super::host_mats(m, roles, &ck, crate::weights::Layout::Int6, &st).map(|_| ()).unwrap_err();
+            assert!(lossy.msg.contains(STACKED_F8_BLOCKS_PENGUIN_ONLY), "{}", lossy.msg);
+            blocks += 1;
+        }
+        assert_eq!(blocks, 2);
+        drop((ck, pk));
+        for d in [plain, released] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
     /// Step5's small model holds each layer's routed experts as three stacks, the gate's and the up's apart (`Source::Rows` of the two). The kind's
     /// block reads the two as one role (`Stacked::Beside`): an expert's matrix is its rows of the gate's stack, then its rows of the up's, each the
     /// bytes the one-stack reading of that tensor gives (`Stacked::One`), of the rows' sum and the one width; a GPU's rows of each and the lossless

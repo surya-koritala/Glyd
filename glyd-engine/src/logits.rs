@@ -2542,6 +2542,26 @@ pub fn step5_random(out: &Path) -> Result<()> {
 /// The seed of `step5_random`'s draw.
 pub const STEP5_SEED: u64 = 0x2026_1202_0000_0003;
 
+/// Step5's `quantization_config` as its release gives it, for the small model: FP8 (E4M3) with fp32 scales a block of 128 x 128, every layer's
+/// routed experts but the last sparse layer's, which the list names by vLLM's names of them, as the release's names its last three (they stay bf16).
+pub fn step5_quant() -> Value {
+    json!({"quant_method": "fp8", "activation_scheme": "dynamic", "fmt": "e4m3", "weight_block_size": [128, 128],
+        "modules_to_not_convert": ["model.layers.2.moe.experts.w13_weight", "model.layers.2.moe.experts.w2_weight"]})
+}
+
+/// Step5's small model as the family releases it (the `step5-released` case): `step5_random`'s draw, its config given the release's
+/// `quantization_config` (`step5_quant`), the routed experts' three stacks of its first sparse layer then written as released: E4M3 codes
+/// [experts, rows, cols] with fp32 scales a block of 128 x 128 of each expert's matrix under `X.weight_scale_inv` [experts, rows / 128, cols / 128]
+/// (`formats::fp8_encode`, an expert at a time); its second sparse layer's stacks bf16, as the release's last sparse layers are; every other tensor as
+/// drawn. The weights of the first are so the nearest codes to the draw's times their scales, which no bf16 holds: the case's reference reads the
+/// stored form by the description (`formats::Stored::tensor`), and its loader holds the stacks as released at penguin (`dynamic::experts::F8`),
+/// beside the bf16 shared expert, the sigmoid router with its choice bias and the limit on the activated gate. Held on its routers' choices, as
+/// `step5` is (`Case::on_choices`).
+pub fn step5_released_random(out: &Path) -> Result<()> {
+    step5_random(out)?;
+    fp8_released(out, step5_quant(), &[], "Step5's small model")
+}
+
 /// Kolibri-1's small model (four layers 512 wide, a vocabulary of 4096, a head of its own; 4 query and 2 key-value heads of 128, the queries and keys normed
 /// with a weight, each part between two norms: the first and third layers windowed to 8 positions with the plain rotary, the second and fourth over the
 /// whole context with no positions; every layer's feed-forward 8 experts of 128 chosen by the router's logits plus a choice bias, the best 2 weighed by
@@ -2888,7 +2908,8 @@ pub fn mistral_released_draw(out: &Path, seed: u64) -> Result<()> {
 /// The random model in `out` (a manifest's draw, every tensor bf16 or fp32) written as a release in FP8 with fp32 scales a block of 128 x 128 stores
 /// it: its config given `quant`, its `quantization_config`; each matrix its description then names scales for its E4M3 codes (`formats::fp8_encode`)
 /// and its scales under the name the description gives them; each tensor whose name ends with one of `fp32` as fp32 (the draw's bf16 widened); every
-/// other tensor as it is.
+/// other tensor as it is. A stack of experts its description names scales for ([experts, rows, cols]) is written an expert at a time, the scales
+/// [experts, ceil(rows / 128), ceil(cols / 128)].
 fn fp8_released(out: &Path, quant: Value, fp32: &[&str], what: &str) -> Result<()> {
     let path = out.join("config.json");
     let mut cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(&path))?).map_err(|e| Error(e.to_string()))?;
@@ -2909,6 +2930,18 @@ fn fp8_released(out: &Path, quant: Value, fp32: &[&str], what: &str) -> Result<(
                 let (codes, s) = crate::formats::fp8_encode(&v(), rows as usize, cols as usize, [128, 128]);
                 tensors.push((name.to_string(), "F8_E4M3", t.shape.clone(), codes));
                 tensors.push((scales.clone(), "F32", vec![rows.div_ceil(128), cols.div_ceil(128)], s.iter().flat_map(|x| x.to_le_bytes()).collect()));
+            }
+            // (a stack of experts: each expert's matrix its own codes and its own grid of scales, one after another)
+            (Some(scales), "BF16", &[experts, rows, cols]) => {
+                let (v, each) = (v(), (rows * cols) as usize);
+                let (mut codes, mut grid) = (Vec::with_capacity(v.len()), Vec::new());
+                for w in v.chunks_exact(each) {
+                    let (q, s) = crate::formats::fp8_encode(w, rows as usize, cols as usize, [128, 128]);
+                    codes.extend(q);
+                    grid.extend(s.iter().flat_map(|x| x.to_le_bytes()));
+                }
+                tensors.push((name.to_string(), "F8_E4M3", t.shape.clone(), codes));
+                tensors.push((scales.clone(), "F32", vec![experts, rows.div_ceil(128), cols.div_ceil(128)], grid));
             }
             (None, "BF16", _) if fp32.iter().any(|f| name.ends_with(f)) => {
                 tensors.push((name.to_string(), "F32", t.shape.clone(), v().iter().flat_map(|x| x.to_le_bytes()).collect()))
@@ -4077,6 +4110,17 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             // (its routers take 4 experts of 16 by sigmoid scores: near ties that a bf16 engine takes either way. Its index heads keep every region
             // at the case's lengths, which is what the engine's attention over every key is held to)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "step5-released",
+            family: "Step5 as released (a sparse layer's routed experts three stacks in FP8 with an fp32 scale a block of each expert's matrix, held as released beside a bf16 shared expert; another's bf16)",
+            weights: Weights::Random(step5_released_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 4 experts of 16 by sigmoid scores: near ties that an engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
