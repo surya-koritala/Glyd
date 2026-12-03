@@ -1221,15 +1221,15 @@ mod tests {
         assert_eq!((p3.data, p3.meta, p2.data, p2.meta), (2 * 2688 * 384, 2 * 2688 * 80, 2 * 2688 * 256, 2 * 2688 * 72));
         assert_eq!((p3.down_codes, p3.up_book, p3.down_scales, p3.down_book), (2688 * 384, 2688 * 64, 2688 * 64 + 2688 * 16, 2 * 2688 * 64 + 2688 * 16));
         let c = crate::nemotron::tests::parse();
-        assert_eq!((c.moe.inter, c.moe.latent), (2688, 1024));
+        assert_eq!((c.moe_alike().unwrap().inter, c.moe.latent), (2688, 1024));
         // 205 of 512 at three bits: a layer 1,052,706,816 bytes, 42.1 GB over 40 layers
         let layer = 205 * 2_494_464 + 307 * 1_763_328;
         assert_eq!(layer, 1_052_706_816);
-        assert_eq!(expert_bytes_mean(c.moe.experts, c.moe.inter, c.moe.latent).unwrap(), layer / 512);
+        assert_eq!(expert_bytes_mean(c.moe_alike().unwrap().experts, c.moe_alike().unwrap().inter, c.moe.latent).unwrap(), layer / 512);
         // the expert cache's plan at the real shape counts the mean expert: a 24 GB card's 13 GiB buys 169 places a layer of 40 layers of 512, the host tier holds the 42.1 GB
         let plan =
             crate::plan::sizing::budget_cache(&crate::runtime::config::mc(crate::nemotron::tests::text()), Layout::Hummingbird, 13 << 30, 22).unwrap().unwrap();
-        let mean = expert_bytes_mean(c.moe.experts, c.moe.inter, c.moe.latent).unwrap();
+        let mean = expert_bytes_mean(c.moe_alike().unwrap().experts, c.moe_alike().unwrap().inter, c.moe.latent).unwrap();
         assert_eq!((plan.layers, plan.experts, plan.expert_bytes, plan.slots), (40, 512, mean, ((13u64 << 30) / (40 * mean)) as usize));
         assert_eq!((plan.slots, plan.host_bytes()), (169, 40 * 512 * mean));
         assert!((42.0e9..42.2e9).contains(&(plan.host_bytes() as f64)));
@@ -1424,7 +1424,7 @@ mod tests {
                         assert_eq!(segs.iter().map(|s| s.len as u64).sum::<u64>(), disk.places[ex.group as usize].bytes());
                     }
                 }
-                for e in 0..c.moe.experts {
+                for e in 0..c.moe_alike().unwrap().experts {
                     let (g, k) = (ix.group_of[e] as usize, ix.local_of[e] as usize);
                     let h = host.groups[g].as_ref().unwrap();
                     // (a place that was not zeroed: whatever the read does not write is the read's to write)
@@ -1451,7 +1451,7 @@ mod tests {
                 // refused: a place of another size, an expert past the layer's
                 let h = host.groups[1].as_ref().unwrap();
                 assert!(disk.read(0, &mut vec![0u8; h.place.data + 16], &mut vec![0u8; h.place.meta]).is_err());
-                assert!(disk.read(c.moe.experts, &mut vec![0u8; h.place.data], &mut vec![0u8; h.place.meta]).is_err());
+                assert!(disk.read(c.moe_alike().unwrap().experts, &mut vec![0u8; h.place.data], &mut vec![0u8; h.place.meta]).is_err());
             }
             // (the shards of 24 KB put some experts' tensors in two files; the one shard none)
             assert_eq!(two_reads > 0, shard_bytes < 1 << 20, "{shards}: {two_reads} experts in two files");

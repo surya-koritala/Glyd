@@ -293,7 +293,8 @@ impl Table {
 }
 
 /// A table in a form small enough to commit as a fixture: the names with their layer and expert numbers masked (`model.layers.{L}.mlp.experts.{E}.w1.weight`), a
-/// group for each distinct (mask, type, shape, bytes) with the layers it is in and how many experts it has. `expand` gives the table back.
+/// group for each distinct (mask, type, shape, bytes) with the layers it is in and how many experts it has; where its layers do not all have the same count
+/// of experts (a puzzle Nemotron-H's: Nemotron 3.5 Bolt's), a group for each count, with the layers of that count. `expand` gives the table back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     pub mask: String,
@@ -379,13 +380,25 @@ impl Table {
             }
         }
         m.into_iter()
-            .map(|((mask, dtype, shape, bytes), (layers, experts))| Group {
-                experts: experts.values().copied().max().unwrap_or(0),
-                layers: layers.into_iter().filter(|&l| l != usize::MAX).collect(),
-                mask,
-                dtype,
-                shape,
-                bytes,
+            .flat_map(|((mask, dtype, shape, bytes), (layers, experts))| {
+                // (the layers by their count of experts: one group where every layer has the same, a group a count where they differ, a puzzle
+                // Nemotron-H's, in the order of each count's first layer)
+                let mut by_count: Vec<(usize, Vec<usize>)> = Vec::new();
+                for l in layers {
+                    let n = experts.get(&l).copied().unwrap_or(0);
+                    match by_count.iter_mut().find(|(c, _)| *c == n) {
+                        Some((_, ls)) => ls.push(l),
+                        None => by_count.push((n, vec![l])),
+                    }
+                }
+                by_count.into_iter().map(move |(experts, layers)| Group {
+                    experts,
+                    layers: layers.into_iter().filter(|&l| l != usize::MAX).collect(),
+                    mask: mask.clone(),
+                    dtype: dtype.clone(),
+                    shape: shape.clone(),
+                    bytes,
+                })
             })
             .collect()
     }
@@ -749,6 +762,61 @@ pub(crate) mod tests {
             "BF16" | "F16" | "F32" | "F8_E4M3" => r.shape.iter().product::<u64>() as f64,
             "U8" | "I8" if !scale => 2.0 * r.bytes as f64,
             _ => 0.0,
+        }
+    }
+
+    /// A table whose layers do not all have the same count of experts (a puzzle Nemotron-H's) is recorded a group a count: tensors of one masked name,
+    /// type and shape in layers of 3 experts and a layer of 5 are two groups, each with its layers, and `expand` gives every tensor back, none more (one
+    /// group of the most experts would give the layers of 3 two experts they do not have). A table whose layers all have the same count is one group,
+    /// as before. On Nemotron 3.5 Bolt's recorded header: its 28,725 tensors, to the byte of its index's total, each layer of experts the count its
+    /// config's `block_configs` gives it, an up and a down matrix an expert, each of its own width inside.
+    #[test]
+    fn layers_of_different_counts_of_experts_are_groups_of_their_own() {
+        let row = |name: String, shape: &[u64]| Row { name, dtype: "BF16".into(), shape: shape.to_vec(), bytes: shape.iter().product::<u64>() * 2 };
+        let mut rows = Vec::new();
+        for (l, experts, inter) in [(1, 3, 4), (3, 5, 4), (5, 3, 4), (7, 2, 6)] {
+            rows.push(row(format!("backbone.layers.{l}.norm.weight"), &[8]));
+            for e in 0..experts {
+                rows.push(row(format!("backbone.layers.{l}.mixer.experts.{e}.up_proj.weight"), &[inter, 2]));
+            }
+        }
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        let table = Table { rows };
+        let groups = table.compact();
+        let of: Vec<(&str, &[u64], &[usize], usize)> = groups.iter().map(|g| (g.mask.as_str(), &g.shape[..], &g.layers[..], g.experts)).collect();
+        let up = "backbone.layers.{L}.mixer.experts.{E}.up_proj.weight";
+        assert_eq!(
+            of,
+            [
+                (up, &[4, 2][..], &[1, 5][..], 3),
+                (up, &[4, 2][..], &[3][..], 5),
+                (up, &[6, 2][..], &[7][..], 2),
+                ("backbone.layers.{L}.norm.weight", &[8][..], &[1, 3, 5, 7][..], 0)
+            ]
+        );
+        assert_eq!(Table::expand(&groups), table);
+        // (every layer the same count: one group, the form every header recorded before holds)
+        let alike = Table { rows: table.rows.iter().filter(|r| !r.name.contains("layers.3.") && !r.name.contains("layers.7.")).cloned().collect() };
+        assert_eq!(alike.compact().iter().map(|g| (g.layers.clone(), g.experts)).collect::<Vec<_>>(), [(vec![1, 5], 3), (vec![1, 5], 0)]);
+        // (the release)
+        let text =
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16.json"))
+                .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let bolt = Table::expand(&groups_of(&v));
+        assert_eq!(bolt.compact(), groups_of(&v), "the table is its compact form");
+        assert_eq!((bolt.rows.len(), Some(bolt.total_bytes())), (28725, v["index_total_size"].as_u64()));
+        let listed: u64 = v["listed_safetensors"].as_array().unwrap().iter().map(|f| f["bytes"].as_u64().unwrap()).sum();
+        assert!(bolt.total_bytes() <= listed && (listed - bolt.total_bytes()) as f64 / (listed as f64) < 0.01);
+        let config: serde_json::Value = serde_json::from_str(v["config"].as_str().unwrap()).unwrap();
+        let dicts = config["llm_config"]["block_configs"].as_array().unwrap();
+        for (l, b) in dicts.iter().enumerate() {
+            let of = format!("language_model.backbone.layers.{l}.mixer.experts.");
+            let named = |m: &str| bolt.rows.iter().filter(|r| r.name.starts_with(&of) && r.name.ends_with(m)).collect::<Vec<_>>();
+            let (experts, inter) = (b["n_routed_experts"].as_u64().unwrap_or(0) as usize, b["moe_intermediate_size"].as_u64().unwrap_or(0));
+            let (up, down) = (named(".up_proj.weight"), named(".down_proj.weight"));
+            assert_eq!((up.len(), down.len()), (experts, experts), "layer {l}");
+            assert!(up.iter().all(|r| r.shape == [inter, 1024]) && down.iter().all(|r| r.shape == [1024, inter]), "layer {l}");
         }
     }
 
