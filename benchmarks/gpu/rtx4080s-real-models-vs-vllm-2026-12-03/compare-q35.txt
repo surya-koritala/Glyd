@@ -1,0 +1,122 @@
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+q35-vllm-bfloat16 | q35-glyd-penguin | 8/8 | 4/8 | 318/319 | 1574 | 0.04128604811682517 | 0.005652287153324664 | 0.24959301906587328 | 0.37490806232597507
+q35-vllm-bfloat16 | q35-glyd-kestrel | 8/8 | 2/8 | 204/209 | 985 | 0.163369343338348 | 0.12344525293931952 | 0.8405584688314356 | 1.1383969108420118
+q35-vllm-bfloat16 | q35-glyd-linnet | 8/8 | 1/8 | 134/140 | 631 | 0.27172635071564105 | 0.18719360556488596 | 1.2307856233470424 | 1.9998646275812106
+q35-vllm-bfloat16 | q35-glyd-wren | 8/8 | 1/8 | 108/115 | 443 | 0.798380993892286 | 0.5979590266833625 | 4.367198055605719 | 5.242198055605719
+q35-glyd-penguin | q35-glyd-kestrel | 8/8 | 3/8 | 192/197 | 933 | 0.17262614927312317 | 0.1240263255113696 | 0.9037564688096822 | 1.2497102466177985
+q35-glyd-penguin | q35-glyd-linnet | 8/8 | 2/8 | 126/132 | 597 | 0.2909946142511642 | 0.1874952116253823 | 1.8745871761741384 | 2.5624725714225924
+q35-glyd-penguin | q35-glyd-wren | 8/8 | 1/8 | 112/119 | 460 | 0.7774655127556483 | 0.5367400697370002 | 4.436147456929923 | 5.242198568401843
+q35-glyd-kestrel | q35-glyd-linnet | 8/8 | 3/8 | 138/143 | 628 | 0.35243261328336956 | 0.19331761328409058 | 2.249971371425257 | 4.0000040358581685
+q35-glyd-kestrel | q35-glyd-wren | 8/8 | 1/8 | 96/103 | 389 | 0.814998700053873 | 0.5625937534453378 | 4.617197960895929 | 5.242197960895929
+q35-glyd-linnet | q35-glyd-wren | 8/8 | 1/8 | 99/106 | 395 | 0.9056651974861039 | 0.5302684937844298 | 4.74955574718815 | 5.742180646425425
+
+## q35-vllm-bfloat16 (A) against q35-glyd-penguin (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.24995243516571009  62        -                 -                 -                    -
+c-code       15             yes              64        64        none        64               64/64      0.24999410436863556  43        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.37490806232597507  21        -                 -                 -                    -
+c-long       1728           yes              64        64        3           4                3/4        0.21762622643358043  1         0                 0.125             -1.5518085956573486  -1.6489112315080945
+chat-short   28             yes              4         6         4           4                4/4        0.2496765046169962   3         -                 -                 -                    -
+chat-system  34             yes              41        43        41          41               41/41      0.37426015322204975  11        -                 -                 -                    -
+chat-turns   44             yes              14        16        14          14               14/14      0.23727796032742532  3         -                 -                 -                    -
+chat-long    1731           yes              64        64        none        64               64/64      0.24999113883023227  63        -                 -                 -                    -
+
+## q35-vllm-bfloat16 (A) against q35-glyd-kestrel (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.6248612658491943   56        -                 -                 -                    -
+c-code       15             yes              64        64        3           4                3/4        0.37140107221674157  2         0                 0.125             -1.1231091022491455  -1.1636237432446919
+c-list       15             yes              64        64        none        64               64/64      1.1249179108445198   26        -                 -                 -                    -
+c-long       1728           yes              64        64        17          18               17/18      0.5696466426299018   7         0                 0.125             -1.4116166830062866  -1.5130094782623367
+chat-short   28             yes              4         6         1           2                1/2        0.5583115643045389   0         0.125             0.125             -2.167142391204834   -2.1937763814604523
+chat-system  34             yes              41        44        2           3                2/3        1.0441882253102648   1         0                 0.125             -0.8016700148582458  -0.8663745262415006
+chat-turns   44             yes              14        16        14          14               14/14      0.9997443531080954   11        -                 -                 -                    -
+chat-long    1731           yes              64        64        39          40               39/40      1.1383969108420118   6         0.25              0                 -1.9998564720153809  -1.9916206734006465
+
+## q35-vllm-bfloat16 (A) against q35-glyd-linnet (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.9994667789636438   37        -                 -                 -                    -
+c-code       15             yes              64        64        3           4                3/4        0.49597863782714313  2         0                 0.25              -1.2481091022491455  -1.3562344508563626
+c-list       15             yes              64        64        28          29               28/29      1.9998646275812106   20        0.125             0.125             -2.2390942573547363  -2.2696386020337727
+c-long       1728           yes              64        64        13          14               13/14      0.7891030975354347   6         0                 0.125             -1.133642315864563   -1.1108585699772249
+chat-short   28             yes              4         6         1           2                1/2        0.6447854312174677   0         0.125             0.125             -2.167142391204834   -2.162921071900495
+chat-system  34             yes              41        41        5           6                5/6        0.962998421919707    1         0.125             0.375             -1.8252480030059814  -1.951381215270068
+chat-turns   44             yes              14        16        14          14               14/14      1.7496184916021384   11        -                 -                 -                    -
+chat-long    1731           yes              64        64        6           7                6/7        0.87499182732261     3         0.375             0.25              -1.3611531257629395  -1.1406600889236387
+
+## q35-vllm-bfloat16 (A) against q35-glyd-wren (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff    b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      2.7488046944632636  53        -                   -                 -                    -
+c-code       15             yes              64        64        12          13               12/13      1.987614203268297   6         0.7499999403953552  0.5               -1.529956579208374   -1.8094204032398231
+c-list       15             yes              64        64        23          24               23/24      5.242198055605719   16        0.75                0                 -1.1383912563323975  -0.6952933776049655
+c-long       1728           yes              64        64        3           4                3/4        1.328021630224388   2         0                   0.5               -1.5518085956573486  -1.7760674553112246
+chat-short   28             yes              4         6         0           1                0/1        1.1691700399544978  0         0.5                 0.75              -1.2939344644546509  -1.4997643052908636
+chat-system  34             yes              41        54        5           6                5/6        1.4415816438635964  1         0.125               1.125             -1.4502480030059814  -2.3240106902155873
+chat-turns   44             yes              14        5         0           1                0/1        2.0706842939032946  0         0.6249999403953552  0                 -1.311901569366455   -1.3662172754631605
+chat-long    1731           yes              64        51        1           2                1/2        2.3099866634976465  1         0.625               1.375             -1.3333156108856201  -2.2058022743832666
+
+## q35-glyd-penguin (A) against q35-glyd-kestrel (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.6248546693041845  56        -                 -                 -                    -
+c-code       15             yes              64        64        3           4                3/4        0.3718322947778887  0         0                 0.125             -1.125457182542366   -1.1636237432446919
+c-list       15             yes              64        64        none        64               64/64      1.2497102466177985  21        -                 -                 -                    -
+c-long       1728           yes              64        64        3           4                3/4        0.5157384058643224  0         0.125             0                 -1.6489112315080945  -1.596493247607043
+chat-short   28             yes              6         6         1           2                1/2        0.427925941183414   0         0.125             0.125             -2.132799833981373   -2.1937763814604523
+chat-system  34             yes              43        44        2           3                2/3        1.0458358249581146  1         0                 0.125             -0.7901907919232691  -0.8663745262415006
+chat-turns   44             yes              16        16        none        16               16/16      1.1247130376800953  11        -                 -                 -                    -
+chat-long    1731           yes              64        64        39          40               39/40      1.1323706721663527  6         0.25              0                 -1.909903006274373   -1.9916206734006465
+
+## q35-glyd-penguin (A) against q35-glyd-linnet (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.9996302206466332  45        -                 -                 -                    -
+c-code       15             yes              64        64        3           4                3/4        0.6184222165729132  2         0                 0.25              -1.250457182542366   -1.3562344508563626
+c-list       15             yes              64        64        28          29               28/29      2.2498534980350016  20        0.125             0.125             -2.2606714586894334  -2.2696386020337727
+c-long       1728           yes              64        64        3           4                3/4        0.6301873517538858  2         0.125             0.125             -1.6489112315080945  -1.5483677339908049
+chat-short   28             yes              6         6         1           2                1/2        0.2643998080963428  0         0.125             0.125             -2.132799833981373   -2.162921071900495
+chat-system  34             yes              43        41        5           6                5/6        0.9613508222718572  1         0.125             0.375             -1.831670412680058   -1.951381215270068
+chat-turns   44             yes              16        16        none        16               16/16      2.5624725714225924  15        -                 -                 -                    -
+chat-long    1731           yes              64        64        6           7                6/7        0.7499941328974273  3         0.375             0.25              -1.3671793644385986  -1.1406600889236387
+
+## q35-glyd-penguin (A) against q35-glyd-wren (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      2.8113023510467237  53        -                 -                 -                    -
+c-code       15             yes              64        64        12          13               12/13      1.9900029006922644  6         0.75              0.5               -1.5445122665310826  -1.8094204032398231
+c-list       15             yes              64        64        23          24               23/24      5.242198568401843   16        0.875             0                 -1.2249310228219272  -0.6952933776049655
+c-long       1728           yes              64        64        7           8                7/8        1.3282542472080578  2         0.25              0.25              -2.1370629403324344  not listed
+chat-short   28             yes              6         6         0           1                0/1        1.0495556630756226  0         0.5               0.75              -1.2993199683664862  -1.4997643052908636
+chat-system  34             yes              43        54        5           6                5/6        1.4432292435114462  1         0.125             1.125             -1.456670412680058   -2.3240106902155873
+chat-turns   44             yes              16        5         0           1                0/1        2.066387168118279   0         0.625             0                 -1.3076044435814396  -1.3662172754631605
+chat-long    1731           yes              64        51        1           2                1/2        2.2033689194913784  1         0.625             1.375             -1.3149333548918882  -2.2058022743832666
+
+## q35-glyd-kestrel (A) against q35-glyd-linnet (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      1.1855544958308144  29        -                 -                 -                    -
+c-code       15             yes              64        64        3           4                3/4        0.4923797100438847  2         0.125             0.25              -1.2886237432446919  -1.2312344508563626
+c-list       15             yes              64        64        28          29               28/29      1.6248749947234664  20        0.125             0.125             -2.2817981944369663  -2.2696386020337727
+c-long       1728           yes              64        64        13          14               13/14      0.7971745854227237  1         0                 0.125             -1.098535064856609   -1.1108585699772249
+chat-short   28             yes              6         6         none        6                6/6        4.0000040358581685  4         -                 -                 -                    -
+chat-system  34             yes              44        41        2           3                2/3        1.3821866472299718  1         0.125             0.5               -0.8663745262415006  -1.0494985660782277
+chat-turns   44             yes              16        16        none        16               16/16      2.499971371425257   15        -                 -                 -                    -
+chat-long    1731           yes              64        64        6           7                6/7        1.6088899476813125  6         0.625             0.25              -2.4995500366049512  -1.1406600889236387
+
+## q35-glyd-kestrel (A) against q35-glyd-wren (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      2.748654726755788   63        -                 -                 -                    -
+c-code       15             yes              64        64        3           4                3/4        1.123169959675188   2         0.125             0.125             -1.1636237432446919  -1.5368363956404387
+c-list       15             yes              64        64        23          24               23/24      5.242197960895929   16        1.125             0                 -1.4072442581053046  -0.6952933776049655
+c-long       1728           yes              64        64        3           4                3/4        1.4236460213391133  2         0                 0.5               -1.596493247607043   -1.7760674553112246
+chat-short   28             yes              6         6         0           1                0/1        1.4774816042590366  0         0.25              0.75              -1.2272459095499002  -1.4997643052908636
+chat-system  34             yes              44        54        2           3                2/3        0.9343221453591433  0         0.125             0.75              -0.8663745262415006  -1.267366461578117
+chat-turns   44             yes              16        5         0           1                0/1        2.005619398815149   0         0.5               0                 -1.2468366742783097  -1.3662172754631605
+chat-long    1731           yes              64        51        1           2                1/2        2.1002459627270724  1         0.375             1.375             -1.1680563116561942  -2.2058022743832666
+
+## q35-glyd-linnet (A) against q35-glyd-wren (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      3.6235456471851357  53        -                 -                 -                    -
+c-code       15             yes              64        64        3           4                3/4        1.6155496697190728  2         0.25              0.125             -1.3562344508563626  -1.1618363956404387
+c-list       15             yes              64        64        23          24               23/24      5.742180646425425   16        0.5               0                 -0.9755618713893952  -0.6952933776049655
+c-long       1728           yes              64        64        3           4                3/4        1.2084415989619437  2         0.125             0.5               -1.5483677339908049  -1.7760674553112246
+chat-short   28             yes              6         6         0           1                0/1        1.4389554711719654  0         0.25              0.75              -1.188719776462829   -1.4997643052908636
+chat-system  34             yes              41        54        5           6                5/6        1.8101294749455192  5         0.375             1.125             -1.576381215270068   -3.0115106902155873
+chat-turns   44             yes              16        5         0           1                0/1        1.8212724821916595  0         0.75              0                 -1.43748975765482    -1.3662172754631605
+chat-long    1731           yes              64        51        1           2                1/2        1.7155647110190841  1         0.75              1.375             -1.3027375633641824  -2.2058022743832666
