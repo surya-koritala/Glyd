@@ -719,8 +719,8 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 /// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, Muse Glimmer's `muse_glimmer`, Cosmos3-Edge's `cosmos3_edge`,
 /// whose checkpoint is the release's unified one, North's `cohere_compass`, Apertus 1.5's `apertus1p5`, and Granite Speech's, Granite Docling's and
 /// Granite Vision's, `granite_speech`, `granite_docling` and `granite4_vision`, each text model the dense Granite layout's, and Unlimited OCR's
-/// `unlimited_ocr`). Unlimited OCR's second release's type, `unlimited-ocr`, is in the list for its row's words alone: its description is the whole of
-/// it, and the dense lowering refuses it at every level by the part it does not run, DASH sparse attention (`kinds::Dash::NOT_RUN`). Step5's two
+/// `unlimited_ocr`). Unlimited OCR's second release's type, `unlimited-ocr`, is the dense lowering's too, its DASH sparse attention with it
+/// (`dynamic::picked::IdxDash`; every other lowering refuses it in DASH's name, `kinds::Dash::NOT_RUN`). Step5's two
 /// types, `step5_vl` and `step5`, are the dense lowering's, its full layers' indexer over closed regions with them (`dynamic::picked::IdxRegions`).
 pub const LAYERS: &[&str] = &[
     "domynedge",

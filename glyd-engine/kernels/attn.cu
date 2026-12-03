@@ -59,6 +59,10 @@ struct AttnArgs {
                               // the relative bias; ls_alpha 0: none
     long long sink_rs; // the sinks a row's own (`kinds::Attn::token_sinks`, Inkling 2's): row t's query head h's logit at sink[t sink_rs + h] (its column of the
                        // projection's row, rows sink_rs apart); 0: a logit a query head, sink[h]
+    const float* pbias; // a bias a block of positions for each row (DASH's router's, qwen4x.cu qx_ds_pick): row t's block b's at pbias[t bnb + b], fp32, added to
+                        // the score of a key of the block (position / bblock) that is behind the row's last `blocal` positions; null: none. The warp kernels alone
+                        // read it, beside `pick`'s masks of the keys the row reads.
+    int bblock, bnb, blocal;
 };
 
 // A key's place: through the block table where the sequence has one (src/dynamic/pages.rs), else the ring's slot p % cap.
@@ -323,6 +327,8 @@ __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
         }
         const int kp = k0 + lane;
         float s = kp >= my_lo && kp < my_hi && at_kept(a, t, kvh, kp) ? at_score(a, s0 + s1) : -INFINITY;
+        // (DASH: a key behind the row's local window takes its block's bias, in log2 units as the score is)
+        if (a.pbias && s != -INFINITY && my_hi - 1 - kp >= a.blocal) s += a.pbias[(size_t)t * a.bnb + kp / a.bblock] * 1.4426950408889634f;
         // (relative logits: the key's bias by its distance from the row's position)
         if (a.rel && s != -INFINITY) s += at_rel(a, t, h, my_hi - 1 - kp, tau);
         const float m_new = fmaxf(m_run, warp_max(s));

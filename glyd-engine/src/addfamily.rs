@@ -108,10 +108,6 @@ pub const NOT_KINDCHECKED: &[(&str, &str)] = &[
         "qwen4x-cb",
         "its experts are read from a codes pack at two bits, not from the checkpoint the CPU reference of the layer kinds reads: its logits case holds the expert cache",
     ),
-    (
-        "unlimited-ocr-2",
-        "its attention is DASH sparse attention, which the executor does not run yet (`kinds::Dash::NOT_RUN`): there is no executor's block to hold to the CPU reference, and its logits case is the reference's alone",
-    ),
 ];
 
 /// The cases whose small model holds tensors its description does not read, each with why. Any other may not: a save holds only what a description reads,

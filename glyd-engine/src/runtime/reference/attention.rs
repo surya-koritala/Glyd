@@ -310,6 +310,22 @@ pub fn dash_summary(keys: &[&[f32]], cls: &[f32]) -> Vec<f32> {
 /// their 1.5-entmax prior; the `keep` best of those are read, each with the bias (ln max(prior, floor) - the mean of those logs) / sigma. With them, how
 /// near the choice was to another (`ffn::margin` of the scaled scores at `top_m` and, among those, at `keep`: the lesser).
 pub fn dash_route(d: &Dash, dim: usize, keep: usize, scored: &[(usize, f32)]) -> (Vec<(usize, f32, f32)>, f32) {
+    let (read, gap, _) = dash_route_taking(d, dim, keep, scored, None).expect("the router's own choice");
+    (read, gap)
+}
+
+/// `dash_route`, reading the blocks `given` (a check's: another engine's choice, in the blocks' order) in the place of the router's own where they are
+/// given: each with the prior the router's own scores give it (0 for one that is not among the `top_m` best, read at the floor all the same), and the
+/// bias of those. As many as the router would read, each one scored: else refused. With the blocks read and the choice's margin, the blocks the router
+/// reads by itself, in their order.
+#[allow(clippy::type_complexity)]
+pub fn dash_route_taking(
+    d: &Dash,
+    dim: usize,
+    keep: usize,
+    scored: &[(usize, f32)],
+    given: Option<&[usize]>,
+) -> Result<(Vec<(usize, f32, f32)>, f32, Vec<usize>)> {
     let by = d.scale / (dim as f32).sqrt();
     let mut x: Vec<(usize, f32)> = scored.iter().map(|&(b, s)| (b, s * by)).collect();
     let all: Vec<f32> = x.iter().map(|v| v.1).collect();
@@ -318,11 +334,25 @@ pub fn dash_route(d: &Dash, dim: usize, keep: usize, scored: &[(usize, f32)]) ->
     let top: Vec<f32> = x.iter().map(|v| v.1).collect();
     let prior = entmax15(&top);
     let n = keep.min(x.len());
-    let logp: Vec<f32> = prior[..n].iter().map(|&p| p.max(d.floor).lln()).collect();
+    let mut own: Vec<usize> = x[..n].iter().map(|v| v.0).collect();
+    own.sort_unstable();
+    let chosen: Vec<(usize, f32)> = match given {
+        None => (0..n).map(|i| (x[i].0, prior[i])).collect(),
+        Some(g) => {
+            if g.len() != n || g.windows(2).any(|w| w[0] >= w[1]) || g.iter().any(|b| !scored.iter().any(|s| s.0 == *b)) {
+                return err(format!(
+                    "attention: blocks {g:?} given a DASH router that reads {n} of {} remote blocks: that many of them, in order",
+                    scored.len()
+                ));
+            }
+            g.iter().map(|&b| (b, x.iter().position(|v| v.0 == b).map_or(0.0, |i| prior[i]))).collect()
+        }
+    };
+    let logp: Vec<f32> = chosen.iter().map(|&(_, p)| p.max(d.floor).lln()).collect();
     let mean = logp.iter().sum::<f32>() / n.max(1) as f32;
-    let mut read: Vec<(usize, f32, f32)> = (0..n).map(|i| (x[i].0, prior[i], (logp[i] - mean) / d.sigma)).collect();
+    let mut read: Vec<(usize, f32, f32)> = chosen.iter().zip(&logp).map(|(&(b, p), &lp)| (b, p, (lp - mean) / d.sigma)).collect();
     read.sort_by_key(|r| r.0);
-    (read, super::ffn::margin(&all, d.top_m).min(super::ffn::margin(&top, keep)))
+    Ok((read, super::ffn::margin(&all, d.top_m).min(super::ffn::margin(&top, keep)), own))
 }
 
 /// What the query at `pos` attends to with DASH (`kinds::Dash`, `ix` its indexer; `q` the query's normed and turned router query, the cache's `ikey`
@@ -335,9 +365,52 @@ pub struct DashRead {
     pub bias: Vec<f32>,
     pub blocks: Vec<(usize, f32, f32)>,
     pub gap: f32,
+    /// The blocks the router reads by itself, in order (`blocks`' but where a check gave others), and each remote block's score as the entmax takes
+    /// it (times the layer's scale over sqrt(dim)), by block.
+    pub own: Vec<usize>,
+    pub scores: Vec<(usize, f32)>,
+}
+
+impl DashRead {
+    /// The choice as a check's record of it (`mla::Picked`), a pool a remote block (`block` 1): the blocks read, the router's own, the margin, and
+    /// each remote block's score where they are the blocks from 0 on (a sequence from its first position; none else, and a choice apart is then no tie).
+    pub fn record(&self) -> super::mla::Picked {
+        let whole = self.scores.iter().enumerate().all(|(i, s)| s.0 == i);
+        super::mla::Picked {
+            picks: self.blocks.iter().map(|r| r.0).collect(),
+            own: self.own.clone(),
+            gap: self.gap,
+            score: if whole { self.scores.iter().map(|s| s.1).collect() } else { Vec::new() },
+            block: 1,
+        }
+    }
 }
 
 pub fn dash_picks(ix: &Indexer, d: &Dash, cls: &[f32], c: &KvCache, q: &[f32], pos: u32, prompt: Option<u32>) -> Result<DashRead> {
+    dash_picks_taking(ix, d, cls, c, q, pos, prompt, None)
+}
+
+/// `dash_picks` on another engine's inputs (`dynamic::PickTrace` of a DASH pick): the row's router query `q`, the learned vector `cls` and the tokens'
+/// router keys `keys` as that engine held them, key j the position j of a sequence from 0, for the query at `pos` under the prompt length `prompt`
+/// (None: every key may be remote). The record of the router's choice there (`DashRead::record`): what a check judges that engine's blocks by. None
+/// where the inputs are not a router's (`dash_picks` refuses them).
+pub fn dash_on(ix: &Indexer, d: &Dash, q: &[f32], cls: &[f32], keys: &[Vec<f32>], pos: usize, prompt: Option<usize>) -> Option<super::mla::Picked> {
+    let c = KvCache { pos: (0..=pos as u32).collect(), ikey: keys.get(..=pos)?.to_vec(), ..Default::default() };
+    dash_picks(ix, d, cls, &c, q, pos as u32, prompt.map(|n| n.min(u32::MAX as usize) as u32)).ok().map(|r| r.record())
+}
+
+/// `dash_picks`, reading the remote blocks `given` in the place of the router's own where they are given (`dash_route_taking`).
+#[allow(clippy::too_many_arguments)]
+pub fn dash_picks_taking(
+    ix: &Indexer,
+    d: &Dash,
+    cls: &[f32],
+    c: &KvCache,
+    q: &[f32],
+    pos: u32,
+    prompt: Option<u32>,
+    given: Option<&[usize]>,
+) -> Result<DashRead> {
     let (b, dim) = (ix.block, ix.head_dim);
     let keep = ix.top_k / b.max(1);
     if b == 0 || keep == 0 || d.local == 0 || d.top_m < keep || !(d.sigma > 0.0) || !(d.floor > 0.0) || ix.top_k % b != 0 {
@@ -371,7 +444,9 @@ pub fn dash_picks(ix: &Indexer, d: &Dash, cls: &[f32], c: &KvCache, q: &[f32], p
             (j, (dot(q, &dash_summary(&keys, cls)) * inv).clamp(-DASH_CLAMP, DASH_CLAMP))
         })
         .collect();
-    let (blocks, gap) = dash_route(d, dim, keep, &scored);
+    let (blocks, gap, own) = dash_route_taking(d, dim, keep, &scored, given)?;
+    let by = d.scale / (dim as f32).sqrt();
+    let scores = scored.iter().map(|&(j, s)| (j, s * by)).collect();
     let (mut picks, mut bias) = (Vec::new(), Vec::new());
     for t in (0..c.pos.len()).filter(|&t| at(t) <= p) {
         if p - at(t) < local {
@@ -382,7 +457,7 @@ pub fn dash_picks(ix: &Indexer, d: &Dash, cls: &[f32], c: &KvCache, q: &[f32], p
             bias.push(r.2);
         }
     }
-    Ok(DashRead { picks, bias, blocks, gap })
+    Ok(DashRead { picks, bias, blocks, gap, own, scores })
 }
 
 /// The rope on `x` at `pos`: in bf16 arithmetic where `rope16`, else in f32 then rounded by `r16`.
@@ -799,6 +874,11 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         true => (0..nk).map(|h| c.take.get_mut(h).and_then(|t| t.pop_front()).filter(|t| !t.is_empty())).collect(),
         false => Vec::new(),
     };
+    // (and a check's blocks for this query in the place of DASH's router's own)
+    let dash_given: Option<Vec<usize>> = match idash.is_some() {
+        true => c.take.get_mut(0).and_then(|t| t.pop_front()).filter(|t| !t.is_empty()),
+        false => None,
+    };
     let src: &KvCache = match store {
         Some(st) => st,
         None => &*c,
@@ -820,11 +900,12 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     let (mut biases, mut dash_read): (Option<Vec<f32>>, Option<DashRead>) = (None, None);
     let dash = match &idash {
         Some((ix, d, q, windowed)) => {
-            let read = dash_picks(ix, d, p.vec("index_cls")?, src, q, pos, src.prompt.filter(|_| *windowed))?;
+            let read = dash_picks_taking(ix, d, p.vec("index_cls")?, src, q, pos, src.prompt.filter(|_| *windowed), dash_given.as_deref())?;
             if read.picks.iter().any(|j| !seen.contains(j)) {
                 return err(format!("attention: a DASH router's keys at position {pos} that its window does not hold"));
             }
             biases = Some(read.bias.clone());
+            records = Some(vec![read.record()]);
             let out = (vec![read.picks.clone()], read.gap);
             dash_read = Some(read);
             Some(out)
@@ -1760,6 +1841,46 @@ mod tests {
         let (_, two) = dash_ix(4, 2, 1, 2, 2, 4.0, 1e-4, 2.0);
         let even = dash_route(&two, 4, 2, &[(0, 1.0), (1, 1.0), (2, 1.0)]).0;
         assert_eq!(even.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    /// The router reading blocks a check gives it (another engine's choice), on `the_dash_router_reads_the_best_blocks_by_hand`'s scores: blocks 0
+    /// and 3 for its own 0 and 1 take the priors its own scores give them (0.830719, and 0 for block 3: the floor's log, -9.210340), the logs about
+    /// their mean over the sigma of 2: +-2.256219; a block the entmax is not over (block 2, the fourth best of three) is read at the floor all the
+    /// same. The record is the blocks read, the router's own and every block's scaled score, a pool a block, by which a choice apart is judged: block
+    /// 1 for block 3 is (2 - -1) / 10 apart. Another count of blocks, blocks out of order and a block that is not remote are refused. And on an
+    /// engine's traced inputs (`dash_on`) the record is `dash_picks`' own.
+    #[test]
+    fn the_dash_router_reads_the_blocks_it_is_given() {
+        let scored = [(0, 1.5f32), (1, 1.0), (2, -5.0), (3, -0.5)];
+        let (_, d) = dash_ix(4, 2, 1, 2, 3, 4.0, 1e-4, 2.0);
+        let (read, gap, own) = dash_route_taking(&d, 4, 2, &scored, Some(&[0, 3])).unwrap();
+        assert_eq!((read.iter().map(|r| r.0).collect::<Vec<_>>(), own, gap), (vec![0, 3], vec![0, 1], 0.9));
+        assert!((read[0].1 - 0.830_719).abs() < 1e-5 && read[1].1 == 0.0, "{read:?}");
+        assert!((read[0].2 - 2.256_219).abs() < 1e-5 && (read[1].2 + 2.256_219).abs() < 1e-5, "{read:?}");
+        let (far, _, _) = dash_route_taking(&d, 4, 2, &scored, Some(&[0, 2])).unwrap();
+        assert_eq!((far[1].0, far[1].1, far[1].2), (2, 0.0, read[1].2));
+        for given in [&[0usize][..], &[3, 0], &[0, 4], &[0, 0]] {
+            let e = dash_route_taking(&d, 4, 2, &scored, Some(given)).unwrap_err().msg;
+            assert!(e.contains("given a DASH router that reads 2 of 4 remote blocks"), "{given:?}: {e}");
+        }
+        // (a row's record, and the same row on its inputs as an engine traced them)
+        let firsts = [1.0f32, 3.0, 5.0, 5.0, -2.0, 0.0, 9.0, 9.0];
+        let keys: Vec<Vec<f32>> = firsts.iter().map(|&a| vec![a, 0.0]).collect();
+        let c = KvCache { pos: (0..8).collect(), ikey: keys.clone(), ..KvCache::default() };
+        let (ix, d) = dash_ix(2, 2, 1, 1, 2, 2.0, 0.01, 1.0);
+        let own = dash_picks(&ix, &d, &[0.0, 0.0], &c, &[1.0, 0.0], 7, None).unwrap().record();
+        let near = |got: &[f32], want: &[f32]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5);
+        assert_eq!((&own.picks, &own.own, own.block), (&vec![1], &vec![1], 1));
+        assert!(near(&own.score, &[2.0, 5.0, -1.0]), "{:?}", own.score);
+        assert!(near(&[own.margin_between(&[1]), own.margin_between(&[0]), own.margin_between(&[2])], &[0.0, 0.6, 1.2]));
+        let given = dash_picks_taking(&ix, &d, &[0.0, 0.0], &c, &[1.0, 0.0], 7, None, Some(&[0])).unwrap();
+        assert_eq!((given.picks.clone(), given.record().picks, given.record().own), (vec![0, 1, 6, 7], vec![0], vec![1]));
+        let on = dash_on(&ix, &d, &[1.0, 0.0], &[0.0, 0.0], &keys, 7, None).unwrap();
+        assert_eq!((on.picks, on.own, on.score), (own.picks.clone(), own.own.clone(), own.score.clone()));
+        // (a prompt of 3 tokens under the window that keeps it: blocks 0 and 1 alone hold keys of the prompt, block 1 its one key, 5)
+        let told = dash_on(&ix, &d, &[1.0, 0.0], &[0.0, 0.0], &keys, 7, Some(3)).unwrap();
+        assert!(told.own == [1] && near(&told.score, &[2.0, 5.0]), "{told:?}");
+        assert!(dash_on(&ix, &d, &[1.0, 0.0], &[0.0, 0.0], &keys[..4], 7, None).is_none());
     }
 
     /// A row's keys and biases by hand: keys of two channels, the first 1, 3, 5, 5, -2, 0, 9, 9 at positions 0 to 7 and the second 0, blocks of 2

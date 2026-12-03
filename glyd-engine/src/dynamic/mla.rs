@@ -84,6 +84,12 @@ pub enum IdxKeys {
     /// wide, after the queries, the key and the gate); a list a head, as the block-max indexer's mask (`picked::KeptRun`), which the attention after it
     /// reads (`AttnOp::kept`).
     Regions { ring: usize, per: usize, row: usize },
+    /// A ring of the blocks' summaries of DASH's router (`runtime::kinds::IndexForm::Dash`, Unlimited OCR's second release's; a block's the rows of its
+    /// last positions: `Op::IdxDash`'s), scored by the router's one query: the pick's `ratio` the positions a block, its `top_k` the remote blocks read,
+    /// of the best the 1.5-entmax is over (`route`, `picked::DashRoute`); `keys` the ring of the tokens' router keys (the block the prompt ends in is
+    /// summarised of its prompt's keys alone) and `cls` the small tensor that weighs a block's keys. A mask a row, a bit a position, the same for
+    /// each key-value head, and a bias a block read (`picked::KeptRun`), which the attention after it reads (`AttnOp::dash`).
+    Dash { ring: usize, keys: usize, cls: usize, route: super::picked::DashRoute },
 }
 
 /// The sparse-attention indexer's pick (`runtime::kinds::Indexer`), every family's: for each query, the score of each complete entry of `ratio` tokens that it can
@@ -224,7 +230,12 @@ impl MlaIndexer {
     /// The ring of its keys.
     pub fn ring(&self) -> usize {
         match self.pick.keys {
-            IdxKeys::Ring(r) | IdxKeys::Entries(r) | IdxKeys::Pools(r) | IdxKeys::BlockMax { ring: r, .. } | IdxKeys::Regions { ring: r, .. } => r,
+            IdxKeys::Ring(r)
+            | IdxKeys::Entries(r)
+            | IdxKeys::Pools(r)
+            | IdxKeys::BlockMax { ring: r, .. }
+            | IdxKeys::Regions { ring: r, .. }
+            | IdxKeys::Dash { ring: r, .. } => r,
         }
     }
 }

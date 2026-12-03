@@ -225,6 +225,12 @@ pub struct AttnOp {
     /// block-max indexer's masks have (`picked::KeptRun`), and read as those are (`at_kept`). The warp kernels alone read a mask (`warp_only`), and the
     /// host says each row's prompt length when it launches them, so a model with one captures no graph (`keeps_prompt`). None: none.
     pub prompt_kept: Option<usize>,
+    /// The attention over DASH's pick before it (`Op::IdxPick` with `IdxKeys::Dash`: `kinds::IndexForm::Dash`, Unlimited OCR's second release's), blocks
+    /// of `.0` positions beside a local window of `.1` positions: over a ring that holds every key, each row scores the keys its mask holds (a bit a
+    /// position, the same for every key-value head: the window's and the read blocks', `at_kept`), the score of a key behind the window plus its
+    /// block's bias (`AttnArgs::pbias`, the pick's room, `picked::KeptRun`). The warp kernels alone read the masks and the biases (`warp_only`). None:
+    /// none.
+    pub dash: Option<(usize, usize)>,
 }
 
 /// Relative-position logits as an attention operation reads them (`AttnOp::rel`): the query's mix at column `off` of the projection's row, `dim` values a head,
@@ -288,6 +294,9 @@ impl std::fmt::Debug for AttnOp {
         if let Some(w) = &self.prompt_kept {
             s.field("prompt_kept", w);
         }
+        if let Some(d) = &self.dash {
+            s.field("dash", d);
+        }
         s.finish()
     }
 }
@@ -316,7 +325,7 @@ impl AttnOp {
         if nk == 0 || nq % nk != 0 || nq / nk > MAX_G {
             return err(format!("{nq} query heads over {nk} key-value heads: the kernels take up to {MAX_G} a key-value head"));
         }
-        // (DASH's router and its biased blocks: no operation of any lowering)
+        // (DASH sparse attention is `dash`'s operation, which the dense lowering makes: any other lowering refuses it here)
         if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, kinds::IndexForm::Dash(_))) {
             return err(format!("attention: {}", kinds::Dash::NOT_RUN));
         }
@@ -448,6 +457,7 @@ impl AttnOp {
             log_scale: a.log_scale,
             sink_col,
             prompt_kept: None,
+            dash: None,
         })
     }
 
@@ -472,6 +482,58 @@ impl AttnOp {
         }
         let mut x = AttnOp::of(&kinds::Attn { window: None, prompt_kept: false, ..a.clone() }, src, ring, table, qk)?;
         x.prompt_kept = Some(w);
+        Ok(x)
+    }
+
+    /// The operation of DASH sparse attention (`a` with an `IndexForm::Dash` indexer), over the masks and the biases the router's pick before it makes
+    /// (`dash`); the rest as `of`, its ring every key's. The router's one head a head wide, whole blocks read of no more than its entmax is over, a
+    /// local block or more; no window, or the local window as the window that keeps the prompt (the pick is then told each row's prompt). Sinks,
+    /// relative logits, a soft-cap and another block's keys and values are not this operation's: its scores take the blocks' biases alone.
+    pub fn dash(a: &kinds::Attn, src: Slot, ring: usize, table: Option<usize>, qk: Option<(usize, usize)>) -> Result<AttnOp> {
+        let Some((ix, d)) = a.indexer.as_ref().and_then(|ix| if let kinds::IndexForm::Dash(d) = &ix.form { Some((ix, d)) } else { None }) else {
+            return err("an attention with no DASH router");
+        };
+        let local = d.local * ix.block;
+        let windows = match (a.window, a.prompt_kept) {
+            (None, false) => true,
+            (Some(w), true) => w == local,
+            _ => false,
+        };
+        if ix.heads != 1
+            || ix.head_dim != a.head_dim
+            || ix.block == 0
+            || ix.top_k < ix.block
+            || ix.top_k % ix.block != 0
+            || d.local == 0
+            || d.top_m < ix.top_k / ix.block
+            || local > i32::MAX as usize
+            || !windows
+            || ix.shared
+            || ix.rope != 0
+            || ix.rope_style.is_some()
+            || ix.q_in.is_some()
+            || ix.pos_scale
+            || ix.rope_tail
+        {
+            return err(format!(
+                "a DASH router of {ix:?} beside heads of {} under a window of {:?} (the prompt kept {}): one head a head wide, whole blocks read of no more \
+                 than its entmax is over, a local block or more, no window or the local one as the window that keeps the prompt",
+                a.head_dim, a.window, a.prompt_kept
+            ));
+        }
+        if a.sinks || a.token_sinks || a.kv_from.is_some() || a.rel.is_some() || a.softcap.is_some() {
+            return err(format!(
+                "DASH sparse attention on an attention with sinks ({}, a row's own {}), another block's keys and values ({:?}), relative logits ({}) or a \
+                 soft-cap ({:?}): not an operation of this executor",
+                a.sinks,
+                a.token_sinks,
+                a.kv_from,
+                a.rel.is_some(),
+                a.softcap
+            ));
+        }
+        let mut x = AttnOp::of(&kinds::Attn { indexer: None, window: None, prompt_kept: false, ..a.clone() }, src, ring, table, qk)?;
+        x.dash = Some((ix.block, local));
         Ok(x)
     }
 
@@ -647,7 +709,10 @@ impl AttnOp {
             dv: self.dv as i32,
             shards: self.shards as i32,
             // (a window that keeps the prompt: a bit a position)
-            pblock: self.kept.unwrap_or(self.prompt_kept.map_or(0, |_| 1)) as i32,
+            pblock: self.kept.unwrap_or(usize::from(self.prompt_kept.is_some() || self.dash.is_some())) as i32,
+            // (DASH: the positions of a block a bias is of, and the local window whose keys take none)
+            bblock: self.dash.map_or(0, |d| d.0 as i32),
+            blocal: self.dash.map_or(0, |d| d.1 as i32),
             round: self.round as i32,
             sbf16: self.sbf16 as i32,
             S: SPLITS as i32,
@@ -687,6 +752,7 @@ impl AttnOp {
             || self.kept.is_some()
             || self.rel.is_some()
             || self.prompt_kept.is_some()
+            || self.dash.is_some()
     }
 
     /// The decode's calls a row's query heads take (8 at most each).
@@ -792,6 +858,12 @@ pub(crate) struct AttnArgs {
     pub ls_floor: f32,
     /// The sinks a row's own (`AttnOp::sink_col`): row t's logits at `sink` + t `sink_rs` values (its column of the projection's row); 0: a logit a query head.
     pub sink_rs: i64,
+    /// A bias a block of positions for each row (`AttnOp::dash`): row t's block b's at `pbias` + (t `bnb` + b) fp32, added to the score of a key of the
+    /// block that is behind the row's last `blocal` positions; 0: none. `bblock`: the positions a block.
+    pub pbias: u64,
+    pub bblock: i32,
+    pub bnb: i32,
+    pub blocal: i32,
 }
 
 /// kernels/attn.cu's attn_prompt_mask, line for line, for one word of one row's mask: the bits of positions 32 `word` on that the row at position `row`
@@ -1106,6 +1178,11 @@ impl Dyn {
             let (pick, words) = self.prompt_masks(a, w, 0, pos.1, &slots)?;
             (x.pick, x.pwords) = (pick, words as i32);
         }
+        if let Some((block, _)) = a.dash {
+            // (the pass's first rows, whose masks and biases the pick before it left at their places)
+            let ((pick, words), (bias, nb)) = self.dash_at(a, block, 0, k)?;
+            (x.pick, x.pwords, x.pbias, x.bnb) = (pick, words as i32, bias, nb as i32);
+        }
         if let Some(rp) = self.pages12(p, a.ring) {
             self.kept_alone(a)?;
             self.kv12_decode_at(a.ring, k, a.nq, x.qo, x.out, (tab, dup / rp.parts * t), 0)?;
@@ -1210,6 +1287,9 @@ impl Dyn {
     /// An attention over a block-max indexer's masks is the warp kernels' alone: over 12-bit pages, whose attention is the GPU library's and reads no mask,
     /// it is refused by name (`kv12::shapes` gives such a layer no pages, so this is not met). So is one whose window keeps the prompt.
     fn kept_alone(&self, a: &AttnOp) -> Result<()> {
+        if a.dash.is_some() {
+            return err("DASH sparse attention over 12-bit pages: the pages' attention reads no mask and adds no bias (serve it with bf16 pages)");
+        }
         match (a.kept, a.prompt_kept) {
             (Some(_), _) => {
                 err("an attention over a block-max indexer's picks over 12-bit pages: the pages' attention reads no mask (serve it with bf16 pages)")
@@ -1270,6 +1350,11 @@ impl Dyn {
             // (the sequence's rows in the pass: its prompt's length for all of them)
             let (pick, words) = self.prompt_masks(a, w, self.rows_before(1) as usize / 2, pos.1, &[(self.row_slot(), n)])?;
             (x.pick, x.pwords) = (pick, words as i32);
+        }
+        if let Some((block, _)) = a.dash {
+            // (the sequence's rows in the pass, where the pick before it left their masks and biases)
+            let ((pick, words), (bias, nb)) = self.dash_at(a, block, self.rows_before(1) as usize / 2, n)?;
+            (x.pick, x.pwords, x.pbias, x.bnb) = (pick, words as i32, bias, nb as i32);
         }
         let decode = n <= self.split_rows || self.verifying.get();
         // (a ring of 12-bit pages: decode rows read the pages, then the gate; a prompt chunk's are unpacked to a bf16 ring the kernels below read, with no table)
@@ -1964,9 +2049,19 @@ mod tests {
     fn the_arguments_are_the_kernels_struct() {
         // (the rotary's pairing after the values' factor; the relative logits' two pointers after the gate's bias, their two widths and the temperature's
         // two numbers last, the struct a whole number of its pointers' 8 bytes)
-        assert_eq!((std::mem::offset_of!(AttnArgs, inter), std::mem::size_of::<AttnArgs>()), (19 * 8 + 32 * 4, 19 * 8 + 48 * 4));
+        assert_eq!((std::mem::offset_of!(AttnArgs, inter), std::mem::size_of::<AttnArgs>()), (19 * 8 + 32 * 4, 21 * 8 + 50 * 4));
         // (a row's own sinks' rows apart last, at the next 8 bytes after the temperature's two numbers)
         assert_eq!(std::mem::offset_of!(AttnArgs, sink_rs), 19 * 8 + 46 * 4);
+        // (DASH's biases after it: a pointer, then the positions a block, a row's blocks and the local window)
+        assert_eq!(
+            (
+                std::mem::offset_of!(AttnArgs, pbias),
+                std::mem::offset_of!(AttnArgs, bblock),
+                std::mem::offset_of!(AttnArgs, bnb),
+                std::mem::offset_of!(AttnArgs, blocal)
+            ),
+            (20 * 8 + 46 * 4, 21 * 8 + 46 * 4, 21 * 8 + 47 * 4, 21 * 8 + 48 * 4)
+        );
         assert_eq!(
             (
                 std::mem::offset_of!(AttnArgs, rel),
@@ -2036,6 +2131,8 @@ mod tests {
                 && at("const bf16* rtab;") < at("int drel, rext;")
                 && at("int drel, rext;") < at("float ls_alpha, ls_floor;")
                 && at("float ls_alpha, ls_floor;") < at("long long sink_rs;")
+                && at("long long sink_rs;") < at("const float* pbias;")
+                && at("const float* pbias;") < at("int bblock, bnb, blocal;")
         );
     }
 }

@@ -158,8 +158,9 @@ pub enum Family {
     /// from the row's position and its sequence's prompt length, which the scheduler tells the step), a dense MLP in the first layer and softmax-routed
     /// experts beside shared ones in the others. Such a model's passes run eager (no graph holds a prompt's length), its keys and values in bf16 rings,
     /// on one GPU with no draft model. Its SAM and CLIP vision encoders and its projector are left by name: it reads no images. Its second release
-    /// (`unlimited-ocr`) is described and runs at no level: its DASH sparse attention is the CPU reference's alone, and the lowering refuses it at each
-    /// level in its name (`kinds::Dash::NOT_RUN`). Step5 (`step5_vl`, or its text model `step5` alone) runs with its full layers' sparse
+    /// (`unlimited-ocr`) runs the same way with DASH sparse attention in every layer: a router that reads, beside the last positions, the best blocks
+    /// of the prompt's keys by the 1.5-entmax of their summaries' scores, each with a bias of its log prior (`dynamic::picked::IdxDash`, and the
+    /// attention over the pick's masks and biases); a prompt of text alone. Step5 (`step5_vl`, or its text model `step5` alone) runs with its full layers' sparse
     /// attention: their indexer over closed regions keeps, a key-value head, the best regions by their summaries' scores and the query's own
     /// (`dynamic::picked::IdxRegions`), and the attention reads the masks of them. The release's routed experts, stacks in FP8 with an fp32 scale a block of each expert's matrix, are held as
     /// released at penguin (`dynamic::experts::F8`), and a block level of them is refused in words
