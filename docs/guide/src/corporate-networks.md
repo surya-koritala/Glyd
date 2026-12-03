@@ -183,8 +183,37 @@ network, and where it cannot look the name up at all (behind a proxy that is the
 DNS that gives it another answer than it gave the server is not seen; without a proxy the address that was checked is the address connected to.
 `--offline` does not stop these fetches, nor the traces a server sends to a collector (`OTEL_EXPORTER_OTLP_ENDPOINT`): both are the operator's own settings.
 
+## A store on S3
+
+`glyd-store` with an `s3://` store asks S3, or the S3-compatible service `AWS_ENDPOINT_URL_S3` names (MinIO, Ceph, R2), by the same rules as the engine: the
+proxy of the store's address, `NO_PROXY`, and the same certificate authorities. A request is signed for the store's host and path, and an https request
+goes through a proxy by `CONNECT`, so the signature is the same with a proxy and without. A proxy that inspects TLS reads the request, the access key's id
+and the signature with it, and never the secret key, which signs and is not sent. No message holds the secret key, the access key or a proxy's password.
+
+- A store inside the network usually belongs in `NO_PROXY`: `NO_PROXY=minio.corp.example`. A store on this computer (`http://127.0.0.1:9000`) is asked
+  directly without it.
+- An instance's role is read from the metadata services (169.254.169.254, 169.254.170.2) directly, whatever proxy is named.
+- The offline switch does not stop a store's requests: an `s3://` store is where you said the data is, and on a network with no way out it is a server
+  of that network.
+
+## A cluster (Starlings)
+
+A cluster has three kinds of traffic, and only one of them is a proxy's:
+
+| Traffic | How it goes | What to set |
+| :--- | :--- | :--- |
+| Machine to machine (the coordinator and its workers, the stages of one model) | Starlings' own mutual TLS between the addresses the machines joined by, under the cluster's own authority. It is not HTTP, reads no proxy variable and none of the certificate variables, and no company authority is trusted for it. | Nothing. The machines must reach each other's addresses directly: a proxy cannot carry this traffic. |
+| A client to the cluster's endpoint, and a machine to the engine it started | Plain http to an address of the cluster or of this computer, never through a proxy, whatever the variables say. | Nothing in `NO_PROXY`. Your own client programs (curl, an SDK) read the proxy variables their own way: for those, put the cluster's addresses or its block in `NO_PROXY` (`NO_PROXY=10.20.0.0/16`). |
+| `starlings model resolve` and `fetch` (the model provider, huggingface.co) | Through the proxy of the address, with the certificate authorities of this page, https only, to the hosts Starlings allows and no others. | `HTTPS_PROXY`, and the proxy's authority in `SSL_CERT_FILE` where it inspects TLS. |
+
+The offline switch (`GLYD_OFFLINE=1`, `HF_HUB_OFFLINE=1`) stops the third kind and nothing else: `starlings model resolve` and `fetch` are refused with the
+variable's name, `starlings model import` takes files that are on the computer, and the machines of a cluster go on talking to each other and serving. On a
+cluster with no way out, set it on every machine and bring the models in with `import`.
+
+The engine a machine runs reads the same variables as `glyd` everywhere else on this page. `HF_ENDPOINT` (a mirror) is the engine's: Starlings asks
+huggingface.co and the hosts its downloads redirect to, by its own list.
+
 ## What is not here
 
 - A proxy from the system's settings (the Windows proxy settings, a PAC file, WPAD): set the variables.
 - Proxy sign-in other than a user and password in the address (NTLM, Kerberos): run a local proxy that signs in (cntlm, px) and name it.
-- `glyd-store`'s S3 client and Starlings read the proxy variables as their HTTP library does and trust the built-in authorities alone.
