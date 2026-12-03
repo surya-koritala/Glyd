@@ -1,0 +1,65 @@
+$ glyd-engine fit Qwen/Qwen3-0.6B
+Qwen/Qwen3-0.6B: Qwen3ForCausalLM (dense, 0.8B parameters; up to 40960 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+Plan: penguin (8.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~405 tokens/s (365-446) · prompts ~28211 tokens/s
+  penguin        0.8 GiB     8192 ctx  ~ 405 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        0.5 GiB     8192 ctx  ~ 565 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         0.4 GiB     8192 ctx  ~ 603 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           0.3 GiB     8192 ctx  ~ 644 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+exit 0
+$ glyd-engine fit Qwen/Qwen3.5-0.8B
+Qwen/Qwen3.5-0.8B: Qwen3_5ForConditionalGeneration (dense, 0.8B parameters; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+Plan: penguin (11.2 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~427 tokens/s (385-470) · prompts ~30241 tokens/s
+  penguin        1.0 GiB    32768 ctx  ~ 427 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        0.6 GiB    32768 ctx  ~ 575 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         0.5 GiB    32768 ctx  ~ 622 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           0.4 GiB    32768 ctx  ~ 673 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+exit 0
+$ glyd-engine fit Qwen/Qwen3-8B
+Qwen/Qwen3-8B: Qwen3ForCausalLM (dense, 8.2B parameters; up to 40960 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~60 tokens/s (54-65) · prompts ~5988 tokens/s
+  penguin       10.3 GiB     8192 ctx  ~  60 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        6.2 GiB     8192 ctx  ~  95 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         5.3 GiB     8192 ctx  ~ 109 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           4.3 GiB     8192 ctx  ~ 129 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+exit 0
+$ glyd-engine fit google/gemma-4-12B-it
+google/gemma-4-12B-it: Gemma4UnifiedForConditionalGeneration (dense, 11.9B parameters; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+Plan: kestrel (6.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~63 tokens/s (57-69) · prompts ~3939 tokens/s
+  penguin        0.0 GiB  does not fit: gemma-4-12B-it at the penguin level takes about 18.1 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.0 GiB free
+  kestrel        9.1 GiB    32768 ctx  ~  63 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  linnet         7.7 GiB    32768 ctx  ~  73 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           6.3 GiB    32768 ctx  ~  86 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+exit 0
+$ glyd-engine fit baidu/Unlimited-OCR-2
+baidu/Unlimited-OCR-2: UnlimitedOCRForCausalLM (MoE, 3.0B parameters, 0.8B active; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+Plan: penguin (10.4 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~437 tokens/s (228-504) · prompts ~46762 tokens/s
+  penguin        3.7 GiB    32768 ctx  ~ 437 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        2.2 GiB    32768 ctx  ~ 405 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         1.9 GiB    32768 ctx  ~ 419 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           1.6 GiB    32768 ctx  ~ 434 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+exit 0
+$ glyd-engine fit glyd/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren
+glyd/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren: NemotronHForCausalLM (MoE, 9.2B parameters, 1.3B active; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+Plan: none fits
+  penguin        0.0 GiB  does not fit: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren needs about 17.4 GiB of GPU memory at penguin, and the 1 GPU here have 15.0 GiB free
+  kestrel        0.0 GiB  does not fit: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren at the kestrel level takes about 26.1 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.0 GiB free; with its experts in the computer's memory it needs 28.2 GiB of the computer's memory besides at least 6.1 GiB of GPU memory, and this computer has 8.0 GiB free
+  linnet         0.0 GiB  does not fit: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren at the linnet level takes about 22.4 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.0 GiB free; with its experts in the computer's memory it needs 24.8 GiB of the computer's memory besides at least 5.5 GiB of GPU memory, and this computer has 8.0 GiB free
+  wren           0.0 GiB  does not fit: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren at the wren level takes about 19.2 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.0 GiB free; with its experts in the computer's memory it needs 21.4 GiB of the computer's memory besides at least 5.5 GiB of GPU memory, and this computer has 8.0 GiB free
+  hummingbird    0.0 GiB  does not fit: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren: the hummingbird level takes experts on a latent of 128 to 1,024; this model's experts read its width of 2688
+glyd: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren needs about 17.4 GiB of GPU memory at penguin, and the 1 GPU here have 15.0 GiB free.
+exit 3
+$ glyd-engine fit glyd/gemma-4-12B-wren
+glyd/gemma-4-12B-wren: Gemma4UnifiedForConditionalGeneration (dense, 3.4B parameters; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+Plan: kestrel (23.1 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~161 tokens/s (84-186) · prompts ~9509 tokens/s
+  penguin        0.0 GiB  does not fit: gemma-4-12B-wren at the penguin level takes about 18.1 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.0 GiB free
+  kestrel        9.1 GiB    32768 ctx  ~ 161 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  linnet         7.7 GiB    32768 ctx  ~ 177 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           6.3 GiB    32768 ctx  ~ 197 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+exit 0
