@@ -1502,6 +1502,7 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
         bias_on_logits: false,
         groups_zero: false,
         learned_scale: false,
+        rounded: false,
     };
     let qw = heads * (nope + rd);
     // (Flash-Lite's hashed n-gram embedding, vLLM's `NgramEmbedding` and SGLang's: `emb_split_num` tables for each order up to `emb_neighbor_num`, table
@@ -1986,6 +1987,7 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
                 bias_on_logits: false,
                 groups_zero: false,
                 learned_scale: false,
+                rounded: false,
             },
             experts: ne,
             expert: mlp,
@@ -2500,6 +2502,7 @@ fn step5(c: &ModelConfig) -> Result<Described> {
         bias_on_logits: false,
         groups_zero: false,
         learned_scale: false,
+        rounded: false,
     };
     // (a limit a layer: 0 and null are none)
     let limits = |key: &str| -> Result<Vec<Option<Clamp>>> {
@@ -2863,10 +2866,10 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
     if unpadded > vocab || unpadded == 0 {
         return err(format!("{mt}: unpadded_vocab_size = {unpadded} of vocab_size = {vocab}"));
     }
+    let masked = (unpadded < vocab).then_some((unpadded as u32, vocab as u32));
     let rms = Norm::rms(eps);
     let silu = Mlp::gated(Act::Silu);
     let router = Router {
-    let masked = (unpadded < vocab).then_some((unpadded as u32, vocab as u32));
         score: RouterScore::Sigmoid,
         logit_scale: 1.0,
         bias: true,
@@ -2880,6 +2883,7 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
         bias_on_logits: false,
         groups_zero: false,
         learned_scale: true,
+        rounded: false,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::with_capacity(2 * n), Vec::with_capacity(2 * n), BTreeMap::new());
     for l in 0..n {
@@ -3003,11 +3007,11 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
             rounding: Rounding::Once,
             correction: false,
             vocab_scale: None,
+            masked,
         },
         mtp: Vec::new(),
         vision: None,
         rope: None,
-            masked,
     };
     let mut out = finish(&k, desc, &names::INKLING, "", roles, mtp_layers)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
@@ -3162,11 +3166,11 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
     if unpadded > vocab || unpadded == 0 {
         return err(format!("{mt}: unpadded_vocab_size = {unpadded} of vocab_size = {vocab}"));
     }
+    let masked = (unpadded < vocab).then_some((unpadded as u32, vocab as u32));
     // (the draft layers: counted, their tensors left)
     let mtp_layers = c.top.get("mtp_config").and_then(|m| m.get("num_hidden_layers")).and_then(Value::as_u64).unwrap_or(0) as usize;
     // (the stored formats: the release's FP8 experts, a byte's power-of-two scale a run of 32 of a row)
     let fp8_experts = match c.top.get("quantization_config").or(k.raw("quantization_config")) {
-    let masked = (unpadded < vocab).then_some((unpadded as u32, vocab as u32));
         None => false,
         Some(q) => {
             let what = format!("{mt}: quantization_config");
@@ -3205,6 +3209,7 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
         bias_on_logits: false,
         groups_zero: false,
         learned_scale: false,
+        rounded: false,
     };
     let (mut blocks, mut roles, mut shapes, mut scales) = (Vec::with_capacity(2 * n), Vec::with_capacity(2 * n), BTreeMap::new(), BTreeMap::new());
     for l in 0..n {
@@ -3339,12 +3344,12 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
             rounding: Rounding::Once,
             correction: false,
             vocab_scale: None,
+            masked,
         },
         mtp: Vec::new(),
         vision: None,
         rope: None,
     };
-            masked,
     let mut out = finish(&k, desc, &names::INKLING2, "", roles, mtp_layers)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
     shapes.insert(out.final_norm.clone(), vec![d]);
@@ -3681,6 +3686,7 @@ fn granite_swash(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Opti
                 bias_on_logits: false,
                 groups_zero: false,
                 learned_scale: false,
+                rounded: false,
             };
             let m = Moe {
                 router,
@@ -4144,6 +4150,8 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            // (the family's readers hold the router in bf16: its fp32 matrix rounded before the fp32 product, the chosen weights rounded)
+            rounded: true,
         },
         experts: ne,
         expert: relu2,
@@ -4503,6 +4511,7 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts,
         expert: gated(act),
@@ -4723,6 +4732,7 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts,
         expert: gated(act),
@@ -4952,6 +4962,7 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts,
         expert: gated(act),
@@ -5048,6 +5059,7 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             rounding: Rounding::F32,
             correction: false,
             vocab_scale: None,
+            masked: None,
         },
         mtp: Vec::new(),
         vision: None,
@@ -5059,7 +5071,6 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
     if let Some(h) = &out.head {
         shapes.insert(h.clone(), vec![vocab, d]);
     }
-            masked: None,
     out.shapes = shapes;
     Ok(out)
 }
@@ -5284,6 +5295,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
             bias_on_logits: true,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts,
         expert: gated(act),
@@ -5895,6 +5907,7 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts: ne,
         expert: gated(Act::Silu),
@@ -6331,6 +6344,17 @@ fn alpamayo2(c: &ModelConfig) -> Result<Described> {
     if top == "alpamayo2_edge" {
         return cosmos3_edge_text(&c.text, mt, tied_top, &names::ALPAMAYO, c.prefix(), (part::ATTN, part::FC_MLP));
     }
+    let mut out = llama_in(&c.text, c.prefix(), mt, tied_top, &names::ALPAMAYO)?;
+    let id = |key: &str| c.top.get("traj_ids").and_then(|t| t.get(key)).and_then(Value::as_u64);
+    if let (Some(h), Some(f)) = (id("history_id0"), id("future_id0")) {
+        let size = c.top.get("traj_vocab_size").and_then(Value::as_u64).ok_or_else(|| Error(format!("{top}: traj_ids with no traj_vocab_size")))?;
+        let (from, to) = (h.min(f), h.min(f) + size);
+        if size == 0 || to > out.desc.vocab as u64 {
+            return err(format!("{top}: {size} trajectory tokens from id {from}, in a vocabulary of {}", out.desc.vocab));
+        }
+        out.desc.head.masked = Some((from as u32, to as u32));
+    }
+    Ok(out)
 }
 
 /// North (the wrapper `cohere_compass`, CohereCompassForConditionalGeneration: Cohere's vision-language model), its text model alone (`cohere_compass_text`),
@@ -6344,17 +6368,6 @@ fn alpamayo2(c: &ModelConfig) -> Result<Described> {
 ///    whole head, its pairs (i, i + head / 2) (Qwen3-VL's `rotate_half`; `is_neox_style` true), M-RoPE of sections `mrope_section` (unsaid: [24, 20, 20],
 ///    the class's) interleaved; null: no positions (NoPE). A text token's three positions are one, at which M-RoPE is the plain rotary. A `rope_theta` or a
 ///    `rope_type` beside the types' entries is the release's dangling key, which transformers drops and vLLM never reads;
-    let mut out = llama_in(&c.text, c.prefix(), mt, tied_top, &names::ALPAMAYO)?;
-    let id = |key: &str| c.top.get("traj_ids").and_then(|t| t.get(key)).and_then(Value::as_u64);
-    if let (Some(h), Some(f)) = (id("history_id0"), id("future_id0")) {
-        let size = c.top.get("traj_vocab_size").and_then(Value::as_u64).ok_or_else(|| Error(format!("{top}: traj_ids with no traj_vocab_size")))?;
-        let (from, to) = (h.min(f), h.min(f) + size);
-        if size == 0 || to > out.desc.vocab as u64 {
-            return err(format!("{top}: {size} trajectory tokens from id {from}, in a vocabulary of {}", out.desc.vocab));
-        }
-        out.desc.head.masked = Some((from as u32, to as u32));
-    }
-    Ok(out)
 ///  - the logits times `logit_scale` (unsaid: 1); the head the embedding unless `tie_word_embeddings` says not (true as released).
 /// `score_shift_a` and `score_shift_b` must be null: no reader reads them. `pooling` is the sequence classifier's choice of rows (bos, eos, mean), nothing of
 /// the language model: not read. Left unread, by name: the vision tower (`vision_config`: Qwen3-VL's, its patch embedding, blocks and merger, and the
@@ -6495,6 +6508,7 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
             rounding: Rounding::F32,
             correction: false,
             vocab_scale: None,
+            masked: None,
         },
         mtp: Vec::new(),
         vision: None,
@@ -6508,7 +6522,6 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
     }
     out.shapes = shapes;
     Ok(out)
-            masked: None,
 }
 
 /// MiniMax M3 (the wrapper `minimax_m3_vl`, MiniMaxM3SparseForConditionalGeneration, whose `text_config` names no model type of its own): a pre-norm decoder
@@ -6729,6 +6742,7 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts: ne,
         expert: mlp,
@@ -6940,6 +6954,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                 bias_on_logits: false,
                 groups_zero: false,
                 learned_scale: false,
+                rounded: false,
             },
             experts: ne,
             expert: gated(act),
@@ -7220,6 +7235,7 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts: ne,
         expert: gated(act),
@@ -7463,6 +7479,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts: ne,
         expert: gated(act),
@@ -8352,6 +8369,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts: ne,
         expert: mlp,
@@ -8574,6 +8592,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
             rounding: Rounding::Once,
             correction: false,
             vocab_scale: None,
+            masked: None,
         },
         mtp,
         vision: None,
@@ -8592,7 +8611,6 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
     if let Some(h) = &out.head {
         shapes.insert(h.clone(), vec![vocab, d]);
     }
-            masked: None,
     out.shapes = shapes;
     // (the draft layers follow the model's, under the same names: the ones described as heads are read)
     out.unread.extend((drafts..mtp_layers).map(|i| format!("{}.", names::HF.layer(prefix, layers + i))));
@@ -8789,6 +8807,7 @@ fn dots3_note(c: &ModelConfig) -> Result<Described> {
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts: ne,
         expert: mlp,
@@ -9036,6 +9055,7 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
         bias_on_logits: false,
         groups_zero: false,
         learned_scale: false,
+        rounded: false,
     };
     let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
     let softcap = match k.m.get("final_logit_softcapping") {
@@ -9154,6 +9174,7 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
             rounding: Rounding::Once,
             correction: false,
             vocab_scale: None,
+            masked: None,
         },
         mtp: Vec::new(),
         vision: None,
@@ -9174,7 +9195,6 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
 /// out by name, and the head); not the routers (bf16 parameters), the norms or the embedding.
 const AXK2_FP8: &[&str] = &[
     "q_a",
-            masked: None,
     "q_b",
     "kv_a",
     "kv_b",
@@ -9371,6 +9391,7 @@ fn axk2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
         // (the groups not kept: their scores filled with 0.0, not left out)
         groups_zero: groups.is_some(),
         learned_scale: false,
+        rounded: false,
     };
     let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
     k.raw("quantization_config");
@@ -9679,6 +9700,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts: ne,
         expert: mlp,
@@ -10080,6 +10102,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
         bias_on_logits: false,
         groups_zero: false,
         learned_scale: false,
+        rounded: false,
     };
     // (a limit a layer: 0 and null are none, and so is a layer past the list's end, a draft layer among them)
     let limits = |key: &str| -> Result<Vec<Option<Clamp>>> {
@@ -10492,6 +10515,7 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
         bias_on_logits: false,
         groups_zero: false,
         learned_scale: false,
+        rounded: false,
     };
     let silu = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
     let cap = k.opt_f64("final_logit_softcapping")?.unwrap_or(30.0);
@@ -10722,6 +10746,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts: ne,
         expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None },
@@ -10971,6 +10996,7 @@ fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
             rounding: Rounding::Twice,
             correction: false,
             vocab_scale: None,
+            masked: None,
         },
         mtp: Vec::new(),
         vision: None,
@@ -10996,7 +11022,6 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let (d, layers, vocab, eps, tied) = common(&k, None)?;
     let max_pos = k.opt_usize("max_position_embeddings")?;
-            masked: None,
     k.expect("hidden_act", &Value::from("silu"))?;
     k.expect("attention_bias", &Value::Bool(false))?;
     k.expect("mlp_bias", &Value::Bool(false))?;
@@ -11192,6 +11217,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
                 bias_on_logits: false,
                 groups_zero: false,
                 learned_scale: false,
+                rounded: false,
             },
             experts: ne,
             expert: mlp,
@@ -11248,6 +11274,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
             rounding: Rounding::F32,
             correction: false,
             vocab_scale: None,
+            masked: None,
         },
         mtp: draft.into_iter().collect(),
         vision: None,
@@ -11274,7 +11301,6 @@ const DSPARK_LAYERS: usize = 3;
 
 /// A DeepSeek release's DSpark drafter (`dspark_*` keys; `kinds::DSpark`), where the config has one: `layers` draft layers, each the model's
 /// decoder layer with the window alone (the attention `window` with the model's own form, the feed-forward `moe`) on the model's residual rule,
-            masked: None,
 /// drafting `dspark_block_size` tokens from main_x of `dspark_target_layer_ids`; a Markov head of `dspark_markov_rank` and a confidence head.
 fn dspark_head(k: &Keys, layers: usize, window: Comp, moe: Moe, residual: Residual, norm: Norm) -> Result<Option<MtpHead>> {
     let Some(block) = k.opt_usize("dspark_block_size")? else { return Ok(None) };
@@ -11598,6 +11624,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
                 bias_on_logits: false,
                 groups_zero: false,
                 learned_scale: false,
+                rounded: false,
             },
             experts: ne,
             expert: mlp,
@@ -12065,6 +12092,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts: ne,
         expert: situ,
@@ -12198,6 +12226,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
             rounding: Rounding::Twice,
             correction: true,
             vocab_scale: None,
+            masked: None,
         },
         mtp: draft.into_iter().collect(),
         vision: None,
@@ -12226,7 +12255,6 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
             ("confidence", vec![1, d + ds.markov_rank]),
             ("final_norm", vec![d]),
         ];
-            masked: None,
         shape_sources(&mut shapes, &own, &[own_shapes.to_vec(), head_shapes.to_vec()].concat());
         out.mtp = vec![(stages, own)];
     }
@@ -12840,6 +12868,7 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         },
         experts: ne,
         expert: Mlp { clamp: limit.map(|l| Clamp::Gate(l as f32)), ..dense_mlp },
@@ -12969,6 +12998,7 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
             rounding: if fp32_head { Rounding::F32 } else { Rounding::Once },
             correction: false,
             vocab_scale: None,
+            masked: None,
         },
         mtp: Vec::new(),
         vision: None,
@@ -12998,7 +13028,6 @@ pub const NEMOTRON_OMNI_AUDIO_NOT_READ: &str = "an audio encoder beside the text
 /// model (`nemotron_h`, the builder Nemotron 3's releases take) under the release's names (`names::NEMOTRON_OMNI`: `language_model.`). The release holds
 /// the text model's config under `llm_config`, which transformers' class reads as `text_config`'s older name (configuration_nemotron_h_omni.py); either
 /// key is read (`ModelConfig`). A prompt of text is the text model's own computation: the wrapper puts an image's features in the place of its
-            masked: None,
 /// placeholder tokens' embeddings and changes nothing else (transformers' modular_nemotron_h_omni.py; vLLM's and SGLang's nano_nemotron_vl.py), and the
 /// text model has no position embedding for an image to take part in. Left unread, by name: the RADIO vision tower (`vision_model.`, `vision_config`)
 /// the norm of its features (`vision_projector.`) and its projector (`mlp1.`), with the wrapper's keys of an image's, a video's and a sound's path, and the text model's draft head
@@ -13315,6 +13344,7 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Desc
                     bias_on_logits: false,
                     groups_zero: false,
                     learned_scale: false,
+                    rounded: false,
                 },
                 experts,
                 expert: mlp,

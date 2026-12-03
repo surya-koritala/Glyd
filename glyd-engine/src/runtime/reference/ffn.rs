@@ -254,7 +254,9 @@ pub fn route_scaled(
         _ => s,
     };
     let sum: f32 = ids.iter().map(|&e| s[e]).sum();
-    let w = ids.iter().map(|&e| if r.renorm { s[e] / (sum + 1e-20) } else { s[e] } * r.scale * expert_scale.map_or(1.0, |x| x[e])).collect();
+    // (a router held in bf16: each chosen weight rounded after the scale, `Router::rounded`)
+    let held = |w: f32| if r.rounded { super::bf16(w) } else { w };
+    let w = ids.iter().map(|&e| held(if r.renorm { s[e] / (sum + 1e-20) } else { s[e] } * r.scale * expert_scale.map_or(1.0, |x| x[e]))).collect();
     Ok(Routed { ids, w, own, gap, rank })
 }
 
@@ -289,7 +291,7 @@ pub fn route_of(m: &Moe, p: &Params, x: &[f32], token: u32, take: Option<&[usize
 /// divided by the sum over them all where the router renormalizes, times the router's scale. A choice to take (another engine's) may name those experts
 /// too: they are every token's, and are not part of the choice.
 fn route_own(m: &Moe, p: &Params, x: &[f32], token: u32, take: Option<&[usize]>) -> Result<Routed> {
-    let logits = p.prod("router", x)?;
+    let logits = if m.router.rounded { p.prod_rounded("router", x)? } else { p.prod("router", x)? };
     if m.sink > 0 {
         let r = &m.router;
         if logits.len() != m.experts + m.sink || r.score != RouterScore::Sigmoid || r.routers != 1 || r.hash || r.expert_scale || m.zero_experts > 0 {
@@ -493,6 +495,7 @@ mod tests {
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         }
     }
 
@@ -725,6 +728,52 @@ mod tests {
         assert!(moe_taking(&Moe { shared: None, ..avg }, &p, &x, 0, None).is_err());
     }
 
+    /// A router its readers hold in bf16 (`Router::rounded`, Ergo's) by hand: the product is of the matrix's values rounded to bf16, so its scores and
+    /// its choice are those of a router whose stored matrix is the rounded one; each chosen weight is then the bf16 nearest the weight that router
+    /// makes. A router read as stored keeps its fp32 matrix and its fp32 weights, and the two differ.
+    #[test]
+    fn a_router_held_in_bf16_by_hand() {
+        use crate::runtime::kinds::Norm;
+        use crate::runtime::reference::bf16;
+        use crate::runtime::reference::testing::fill;
+        let (d, ne) = (6, 8);
+        let relu2 = Mlp { act: Act::Relu2, gated: false, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
+        let moe = |rounded: bool| Moe {
+            router: Router { bias: true, scale: 2.828_427, rounded, ..r(RouterScore::Sigmoid, 3) },
+            experts: ne,
+            expert: relu2,
+            shared: None,
+            shared_gate: false,
+            shared_average: false,
+            experts_from: None,
+            latent: None,
+            zero_experts: 0,
+            input_of: None,
+            sink: 0,
+            conv: None,
+            out_norm: Some(Norm::rms(1e-6)),
+        };
+        let w = fill("rounded.router", ne * d, -1.0, 1.0);
+        let near: Vec<f32> = w.iter().map(|&v| bf16(v)).collect();
+        assert!(w.iter().zip(&near).any(|(a, b)| a != b));
+        let x = fill("rounded.x", d, -1.0, 1.0);
+        let params = |router: &[f32]| {
+            let mut p = Params::new();
+            p.put("router", &[ne, d], router.to_vec());
+            p.put("choice_bias", &[ne], vec![0.0; ne]);
+            p
+        };
+        let held = route_of(&moe(true), &params(&w), &x, 0, None).unwrap();
+        let stored_rounded = route_of(&moe(false), &params(&near), &x, 0, None).unwrap();
+        let as_stored = route_of(&moe(false), &params(&w), &x, 0, None).unwrap();
+        assert_eq!((&held.ids, &held.rank), (&stored_rounded.ids, &stored_rounded.rank));
+        assert_eq!(held.w, stored_rounded.w.iter().map(|&v| bf16(v)).collect::<Vec<_>>());
+        assert!(held.w.iter().all(|v| v.to_bits() & 0xffff == 0) && stored_rounded.w.iter().any(|v| v.to_bits() & 0xffff != 0));
+        assert_ne!(held.rank, as_stored.rank);
+        // (the description says it only where set)
+        assert!(format!("{:?}", moe(true).router).contains("rounded: true") && !format!("{:?}", moe(false).router).contains("rounded"));
+    }
+
     /// Ergo's experts whose outputs are each normed by a weight of their own (`Moe::out_norm`) by hand: the chosen experts by their sigmoid scores plus the
     /// choice bias, each weighed by its score over the chosen ones' sum times the router's scale; each expert's output (up, relu(x)^2, down) RMS-normed and
     /// times its own row of `expert_out_norm` before its weight; the shared expert's output normed and times `shared_out_norm`, then added. A weight
@@ -803,7 +852,7 @@ mod tests {
         use crate::runtime::reference::testing::fill;
         let (d, inter, ne, ns) = (6, 4, 4, 2);
         let silu = Mlp::gated(Act::Silu);
-        let router = Router { bias: true, learned_scale: true, scale: 8.0, ..r(RouterScore::Sigmoid, 2) };
+        let router = Router { bias: true, learned_scale: true, rounded: false, scale: 8.0, ..r(RouterScore::Sigmoid, 2) };
         let m = Moe {
             router,
             experts: ne,

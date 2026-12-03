@@ -1407,6 +1407,10 @@ pub struct Router {
     pub groups_zero: bool,
     /// Every weight times a learned scalar after `scale`, role `router_scale` [1], read in fp32 (Inkling's `gate.global_scale`). False elsewhere.
     pub learned_scale: bool,
+    /// The router as a reader that holds the model in bf16 computes it (Ergo's: transformers' `ErgoLinearWithFP32Output` and `ErgoTopkRouter`; vLLM's and
+    /// SGLang's routers of the family round the matrix at load as well): its matrix's values, stored fp32, rounded to bf16 before the product, which is
+    /// accumulated in fp32, and each chosen weight rounded to bf16 after the scale. False elsewhere: a router is read as stored, its weights fp32.
+    pub rounded: bool,
 }
 
 impl Router {
@@ -1455,6 +1459,9 @@ impl std::fmt::Debug for Router {
         }
         if self.learned_scale {
             s.field("learned_scale", &self.learned_scale);
+        }
+        if self.rounded {
+            s.field("rounded", &self.rounded);
         }
         s.finish()
     }
@@ -2086,25 +2093,25 @@ pub struct Head {
     /// before the head's `scale` and soft-cap, with the model's role `logit_scale` [vocab] and f this factor (the release's `1 / initializer_range`), in
     /// fp32. None elsewhere.
     pub vocab_scale: Option<f32>,
-}
-
-impl Head {
-    /// The refusal of a head whose logits take the four-part correction: the CPU reference computes it, the executor's head is the product, its scale and its cap.
-    pub const CORRECTION_NOT_RUN: &'static str = "the logits' four-part correction, which the executor does not run yet";
-    /// The refusal of logits scaled a vocabulary entry (`vocab_scale`) by a lowering whose head does not scale them: the CPU reference computes it, the
-    /// executor's head scales them in a model of the normalized residual (`dynamic::ngpt`).
     /// Vocabulary entries [from, to) the model never writes: their logits are `Head::MASKED` after everything else of the head, so no sampler picks one
     /// and none has a probability. Inkling's and Inkling 2's rows past `unpadded_vocab_size` (the head's padding, which transformers' and llama.cpp's
     /// readers drop), Alpamayo 2 Super's trajectory tokens (prompts hold them; vLLM's reader masks their logits). None elsewhere.
     pub masked: Option<(u32, u32)>,
-    pub const VOCAB_SCALE_NOT_RUN: &'static str =
-        "the logits scaled a vocabulary entry, outside a model of the normalized residual, which the executor does not run yet";
 }
+
+impl Head {
     /// A masked entry's logit (`masked`): the bf16 value of the bytes fe fe, -1.984375 x 2^126, which the executor writes with a byte fill over the
     /// entries' logits. Its probability is 0 in f32 beside any logit a head makes, and it is a number, where a log-probability must be one.
     pub const MASKED: f32 = f32::from_bits(0xfefe_0000);
     /// The refusal of a head with masked entries (`masked`) by a lowering that does not mask them: the dense lowering and Inkling 2's do.
     pub const MASK_NOT_RUN: &'static str = "vocabulary entries the head never writes, which this layout of the executor does not mask yet";
+    /// The refusal of a head whose logits take the four-part correction: the CPU reference computes it, the executor's head is the product, its scale and its cap.
+    pub const CORRECTION_NOT_RUN: &'static str = "the logits' four-part correction, which the executor does not run yet";
+    /// The refusal of logits scaled a vocabulary entry (`vocab_scale`) by a lowering whose head does not scale them: the CPU reference computes it, the
+    /// executor's head scales them in a model of the normalized residual (`dynamic::ngpt`).
+    pub const VOCAB_SCALE_NOT_RUN: &'static str =
+        "the logits scaled a vocabulary entry, outside a model of the normalized residual, which the executor does not run yet";
+}
 
 /// The derived form, with `rounding` said only where the logits round, `correction` only where they are corrected and `masked` only where entries are: the other heads' descriptions
 /// read as they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
@@ -2121,6 +2128,9 @@ impl std::fmt::Debug for Head {
         if let Some(f) = &self.vocab_scale {
             s.field("vocab_scale", f);
         }
+        if let Some(m) = &self.masked {
+            s.field("masked", m);
+        }
         s.finish()
     }
 }
@@ -2128,9 +2138,6 @@ impl std::fmt::Debug for Head {
 /// The residual stream(s) into the final norm.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Collapse {
-        if let Some(m) = &self.masked {
-            s.field("masked", m);
-        }
     /// The one stream.
     None,
     /// The streams' mean (GLM-5.3-Flash).

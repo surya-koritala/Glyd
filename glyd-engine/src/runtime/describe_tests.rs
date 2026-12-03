@@ -2551,6 +2551,26 @@ fn ergo_mxfp8_names_its_experts_scales() {
     d.check(&header_names(&h), true).unwrap_or_else(|e| panic!("{}", e.msg));
 }
 
+/// Ergo's router is held in bf16, as the model's own code and the engines that serve it compute it (`Router::rounded`: its fp32 matrix rounded
+/// before the product, the chosen weights rounded): said by the release's description, the MXFP8 release's and the small model's, and in the
+/// description's text; no other family's router is (Inkling's here).
+#[test]
+fn ergos_router_is_held_in_bf16() {
+    use super::kinds::{Body, Ffn};
+    let routers = |c: &serde_json::Value| -> Vec<bool> {
+        let d = describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+        d.desc.blocks.iter().filter_map(|b| if let Body::Ffn(Ffn::Moe(m)) = &b.body { Some(m.router.rounded) } else { None }).collect()
+    };
+    let config = |name: &str| -> serde_json::Value { serde_json::from_str(fixture(name)["config"].as_str().unwrap()).unwrap() };
+    for name in ["headers/Ergo-bf16.json", "headers/Ergo-mxfp8.json", "ergo_tiny_manifest.json"] {
+        let r = routers(&config(name));
+        assert!(!r.is_empty() && r.iter().all(|&x| x), "{name}");
+        assert!(format!("{:?}", describe(&config(name)).unwrap().desc).contains("rounded: true"), "{name}");
+    }
+    let other = routers(&config("headers/Inkling-Small.json"));
+    assert!(!other.is_empty() && other.iter().all(|&x| !x));
+}
+
 /// A small config of the Ergo layout (`keys` over it): 4 layers 64 wide, heads of 16, a window of 3, every second layer over the whole context.
 fn ergo_tiny(keys: serde_json::Value) -> serde_json::Value {
     let mut c = serde_json::json!({
@@ -9312,6 +9332,25 @@ fn alpamayo2_reads_its_policys_config_as_the_releases_code_does() {
     assert_eq!(format!("{:?}", describe(&expert).unwrap().desc), format!("{:?}", describe(&cfg).unwrap().desc));
 }
 
+/// Alpamayo 2 Super's trajectory tokens are a prompt's alone: `traj_vocab_size` entries from the lower of `traj_ids`'s `history_id0` and `future_id0`
+/// are never written (`Head::masked`, the range vLLM's reader masks), in the release and the small model; a config with no such ids masks nothing, as
+/// that reader; a range that leaves the vocabulary is refused. Alpamayo 2 Edge, which no reader masks, is left as it was.
+#[test]
+fn alpamayo_2_supers_trajectory_tokens_are_never_written() {
+    let config = |name: &str| -> serde_json::Value { serde_json::from_str(fixture(name)["config"].as_str().unwrap()).unwrap() };
+    let release = config("headers/Alpamayo2-Super.json");
+    assert_eq!(describe(&release).unwrap().desc.head.masked, Some((151_669, 155_669)));
+    assert_eq!(describe(&config("alpamayo2_super_tiny_manifest.json")).unwrap().desc.head.masked, Some((2048, 4048)));
+    assert_eq!(describe(&config("headers/Alpamayo2-Edge.json")).unwrap().desc.head.masked, None);
+    let mut none = release.clone();
+    none["traj_ids"].as_object_mut().unwrap().remove("future_id0");
+    assert_eq!(describe(&none).unwrap().desc.head.masked, None);
+    let mut past = release.clone();
+    past["traj_vocab_size"] = 5000.into();
+    let e = describe(&past).map(|_| ()).unwrap_err().msg;
+    assert!(e.contains("alpamayo2_super: 5000 trajectory tokens from id 151669, in a vocabulary of 155776"), "{e}");
+}
+
 /// A save of a model whose release stacks a layer's experts in one tensor a matrix reads them a pack an expert (`Described::as_saved`, what a loader
 /// describes a save by): each routed expert's matrix named by its rows of the stack seen as [experts rows, cols] (`weights::rows_member`), those rows
 /// turned where the stack's every matrix is stored turned (Ergo's, `weights::turned_member`) and put back from their halves where its gate and up rows
@@ -9332,25 +9371,6 @@ fn a_save_names_each_stacked_experts_rows() {
         let shape = |n: &str| d.shapes.get(n).cloned();
         let mut stacks = 0;
         for (b, blk) in d.desc.blocks.iter().enumerate() {
-/// Alpamayo 2 Super's trajectory tokens are a prompt's alone: `traj_vocab_size` entries from the lower of `traj_ids`'s `history_id0` and `future_id0`
-/// are never written (`Head::masked`, the range vLLM's reader masks), in the release and the small model; a config with no such ids masks nothing, as
-/// that reader; a range that leaves the vocabulary is refused. Alpamayo 2 Edge, which no reader masks, is left as it was.
-#[test]
-fn alpamayo_2_supers_trajectory_tokens_are_never_written() {
-    let config = |name: &str| -> serde_json::Value { serde_json::from_str(fixture(name)["config"].as_str().unwrap()).unwrap() };
-    let release = config("headers/Alpamayo2-Super.json");
-    assert_eq!(describe(&release).unwrap().desc.head.masked, Some((151_669, 155_669)));
-    assert_eq!(describe(&config("alpamayo2_super_tiny_manifest.json")).unwrap().desc.head.masked, Some((2048, 4048)));
-    assert_eq!(describe(&config("headers/Alpamayo2-Edge.json")).unwrap().desc.head.masked, None);
-    let mut none = release.clone();
-    none["traj_ids"].as_object_mut().unwrap().remove("future_id0");
-    assert_eq!(describe(&none).unwrap().desc.head.masked, None);
-    let mut past = release.clone();
-    past["traj_vocab_size"] = 5000.into();
-    let e = describe(&past).map(|_| ()).unwrap_err().msg;
-    assert!(e.contains("alpamayo2_super: 5000 trajectory tokens from id 151669, in a vocabulary of 155776"), "{e}");
-}
-
             let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
             for ((r, s), (r2, s2)) in d.blocks[b].iter().zip(&saved.blocks[b]) {
                 assert_eq!(r, r2);

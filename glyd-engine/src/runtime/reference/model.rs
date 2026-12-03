@@ -1095,6 +1095,7 @@ mod tests {
                 bias_on_logits: false,
                 groups_zero: false,
                 learned_scale: false,
+                rounded: false,
             },
             experts: ne,
             expert: mlp(),
@@ -1657,7 +1658,6 @@ mod tests {
         let bare = Head { softcap: None, ..h(Rounding::Twice, 1.0) };
         assert_eq!((logit(&bare, z), logit(&Head { rounding: Rounding::F32, ..bare }, z)), (bf16(z), z));
     }
-}
     /// The entries a head never writes (`Head::masked`) are `Head::MASKED` whatever the product, the scale and the cap make of them, and the others are
     /// as they were; the value is the one a byte fill of fe writes over a bf16 logit, and beside any logit its exp is 0.
     #[test]
@@ -1682,3 +1682,4 @@ mod tests {
         assert_eq!(Head::MASKED.to_bits() >> 16, 0xfefe);
         assert_eq!((Head::MASKED, super::super::bf16(Head::MASKED), (Head::MASKED - 30.0).lexp()), (-1.984375 * 2f32.powi(126), Head::MASKED, 0.0));
     }
+}
