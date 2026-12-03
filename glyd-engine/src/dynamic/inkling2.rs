@@ -716,6 +716,8 @@ mod tests {
         let k = crate::runtime::describe::describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
         let d = lower(&k, Vec::new(), 4096, &Stage::whole(8)).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!(format!("{d:?}"), format!("{:?}", super::super::split::lowered_described(&k, 8, 4096).unwrap()), "the planner's lowering is this one");
+        // (the Mini's head is padded as Inkling 2's is: its rows past the unpadded vocabulary are filled, `ModelDesc::masked`)
+        assert_eq!(d.masked, Some((4000, 4096)));
         // (the layers as they run: 0, 1, the run three times, 6, 7; a ring a layer and a pass)
         let order = [0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7];
         assert_eq!((d.layers.len(), d.rings.len()), (16, 16));

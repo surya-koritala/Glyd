@@ -9577,7 +9577,7 @@ fn the_inklings_padded_head_rows_are_never_written() {
         assert_eq!((d.desc.vocab, d.desc.head.masked), (201_024, Some((200_058, 201_024))), "{name}");
         assert!(format!("{:?}", d.desc.head).contains("masked: (200058, 201024)"), "{name}");
     }
-    for name in ["inkling_tiny_manifest.json", "inkling2_tiny_manifest.json"] {
+    for name in ["inkling_tiny_manifest.json", "inkling2_tiny_manifest.json", "inkling2_mini_tiny_manifest.json"] {
         let cfg: serde_json::Value = serde_json::from_str(fixture(name)["config"].as_str().unwrap()).unwrap();
         assert_eq!(describe(&cfg).unwrap_or_else(|e| panic!("{name}: {}", e.msg)).desc.head.masked, Some((4000, 4096)), "{name}");
         let with = |v: serde_json::Value| {

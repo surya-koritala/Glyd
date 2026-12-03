@@ -1196,12 +1196,6 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
-    // (entries the head never writes: the dense lowering and Inkling 2's mask them, `ModelDesc::masked`)
-    if d.desc.head.masked.is_some() {
-        if let Some(p) = open(Head::MASK_NOT_RUN) {
-            return Some(p);
-        }
-    }
     // (looped depth is the dense lowering's (`lower::dense`), the normalized layers' (`ngpt::RUNS`) and the latent attention's on plain residuals
     // (`PLAIN_RUNS`, `lower::latent_moe`))
     // (passes that start again from the run's entry and read messages of the pass before are Inkling 2's lowering's alone, `inkling2::RUNS`)
@@ -1209,6 +1203,13 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
         use crate::runtime::kinds::{Between, Looped};
         let part = if matches!(lp.between, Between::Messages { .. }) { Looped::MESSAGES_NOT_RUN } else { Looped::NOT_RUN };
         if let Some(p) = open(part) {
+            return Some(p);
+        }
+    }
+    // (entries the head never writes: the dense lowering and Inkling 2's mask them, `ModelDesc::masked`; asked after looped depth, so that a looped
+    // model another lowering is given is refused by its loop, the part that is its own)
+    if d.desc.head.masked.is_some() {
+        if let Some(p) = open(Head::MASK_NOT_RUN) {
             return Some(p);
         }
     }
