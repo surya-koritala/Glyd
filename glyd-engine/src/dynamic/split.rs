@@ -1037,10 +1037,12 @@ pub const ERNIE_RUNS: &[&str] = &[
 /// The parts the lowering of the latent attention on plain residuals runs beside ERNIE's (`lower::latent_moe`): a block's gated RMS norm (`Op::NormGate`,
 /// A.X-K2's), a latent attention's indexer's rotary in halves (`MlaOp::of_halves`, DeepSeek-V3.2's indexer as A.X-K2 has it), LongCat-Flash's
 /// experts that are the identity (`moe::Router::zero`), experts on an earlier block's normed input (`lower::SHORTCUT`) and latents scaled after their norms
-/// (`SmallForm::Scaled`), dots3.note's shared key part normed before its rotary (`MlaOp::k_rope_norm`), and looped depth (`kinds::Looped`: the run's
+/// (`SmallForm::Scaled`), LongCat-Flash-Lite's hashed n-gram embedding averaged with the word embedding (`NgramRows::mean`, the first layer's first
+/// operations), dots3.note's shared key part normed before its rotary (`MlaOp::k_rope_norm`), and looped depth (`kinds::Looped`: the run's
 /// layers again over the same weights, a ring a pass, the same experts). `not_run` refuses them for the other lowerings (looped depth but the dense
 /// lowering's and the normalized layers').
 pub const PLAIN_RUNS: &[&str] = &[
+    crate::runtime::kinds::NgramMean::NOT_RUN,
     crate::runtime::kinds::NormKind::GATED_NOT_RUN,
     crate::runtime::kinds::Indexer::ROPE_STYLE_NOT_RUN,
     crate::runtime::kinds::Moe::ZERO_NOT_RUN,
@@ -1067,9 +1069,12 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     if d.desc.blocks.iter().any(tail) {
         return Some(crate::runtime::kinds::Indexer::ROPE_TAIL_NOT_RUN);
     }
-    // (hashed n-gram tables averaged with the word embedding, LongCat-Flash-Lite's: no lowering's; asked first, so that the refusal names it)
+    // (hashed n-gram tables averaged with the word embedding, LongCat-Flash-Lite's: the plain residuals' latent lowering's (`PLAIN_RUNS`); asked before
+    // the other parts, so that the refusal names it)
     if d.desc.embed.ngram.is_some() {
-        return Some(crate::runtime::kinds::NgramMean::NOT_RUN);
+        if let Some(p) = open(crate::runtime::kinds::NgramMean::NOT_RUN) {
+            return Some(p);
+        }
     }
     let heads = d.mtp.iter().flat_map(|(blocks, own)| blocks.iter().chain(std::iter::once(own)));
     let mut roles = d.blocks.iter().chain(std::iter::once(&d.extra)).chain(heads).flatten();

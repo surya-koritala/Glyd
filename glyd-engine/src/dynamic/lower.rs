@@ -1478,6 +1478,7 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
                         map: None,
                         segments: true,
                         norm: None,
+                        mean: None,
                     }),
                     Op::Linear { w: kv, x: Slot::In, y: Slot::Gu, name: "n-gram embedding: key and value product" },
                     Op::NgramAdd(super::ngram::NgramAdd { q: norms[0], k: norms[1], conv: Some(conv), plus_one: true, eps: n.norm.eps, normed: None }),
@@ -2817,6 +2818,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     // (the delta attention's layers: the convolutions joined, each sequence's states, the heads' channels the slots are as wide as)
     let (mut forms, mut states, mut qd, mut nh) = (Vec::new(), Vec::new(), 0, 0);
     let mut first = None;
+    // (the averaged n-gram embedding's tables, the first stage's: their matrix and a table's row's width)
+    let mut ngram_table: Option<(usize, usize)> = None;
     // (the pick the latent attention before a layer leaves, for a `shared` one: its shape, and whether it ran in this stage)
     let mut lender: Option<(super::IdxPick, bool)> = None;
     // (each layer of the stage whose latent attention makes its own latents: their ring, the latent's width and the shared key part's, for a layer that
@@ -3125,9 +3128,63 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             // (the model's first norm: the description's first operation; where it is gated, the layer's own first operation with its gate after it, so
             // that the layer's residual run makes the block's input from the residual whichever residual it is given: a run of the gate alone would
             // gate whatever H held, which a check that hands the layer a residual of its own reads as another input)
-            match gate_a {
-                Some(_) => ops.push(rounded(s0)),
-                None => first = Some(rounded(s0)),
+            // (LongCat-Flash-Lite's averaged n-gram embedding: its operations on the tokens' rows the layer's first, the embedding's own run
+            // (`entry::Run::Embed`), then the first norm the layer's own as a gated one is)
+            if let Some(g) = &m.embed.ngram {
+                if d.looped.is_some() {
+                    return err(format!("{what}: an averaged n-gram embedding before looped layers, whose first layer's operations run each pass"));
+                }
+                if mats.len() != n_mats {
+                    return err(format!("{what}: {} matrices named where the n-gram embedding's are number {n_mats}", mats.len()));
+                }
+                let rows_of = |r: &str| match role(&d.extra, r) {
+                    Some(Source::Rows(v)) if v.len() == g.tables() => Ok(v.clone()),
+                    x => err(format!("{what}: the role {r} is {x:?}, where the n-gram embedding's {} tensors are", g.tables())),
+                };
+                let (tables, projs) = (rows_of("ngram")?, rows_of("ngram_proj")?);
+                let (nt, row) = (g.tables(), h / g.tables().max(1));
+                if g.order < 2 || g.splits == 0 || row * nt != h {
+                    return err(format!("{what}: an n-gram embedding of {nt} tables for a width of {h}, where each table's row is the width over the tables"));
+                }
+                // (its tables the host's: the kernels' hash is the n-gram blocks', `ngram::MEAN_ON_GPU`)
+                if super::tables::forced().unwrap_or(g.table) != crate::runtime::kinds::TableAt::Host {
+                    return err(format!("{what}: {}", super::ngram::MEAN_ON_GPU));
+                }
+                let total: u64 = crate::runtime::reference::ngram::mean_tables(g).0.iter().sum();
+                mats.push(it(tables, total as usize, row));
+                mats.extend(projs.into_iter().map(|p| it(vec![p], h, row)));
+                // (the mean's factor, halved: the scale is the blend of the sum with itself)
+                small.push(String::new());
+                forms.push((n_small, super::SmallForm::Const(0.5 / (1 + nt) as f32, 2 * h)));
+                states.push(4 * (g.order - 1));
+                ops.push(Op::NgramRows(super::ngram::NgramRows {
+                    table: n_mats,
+                    hash: [0; 3],
+                    hist: states.len() - 1,
+                    per: g.splits,
+                    row,
+                    eos: g.eos,
+                    order: g.order,
+                    map: None,
+                    segments: false,
+                    norm: None,
+                    mean: Some(*g),
+                }));
+                for i in 0..nt {
+                    ops.extend([
+                        Op::Cols { from: Slot::In, from_row: h, from_at: i * row, to: Slot::Kv, to_row: row, to_at: 0, width: row },
+                        Op::Linear { w: n_mats + 1 + i, x: Slot::Kv, y: Slot::O, name: "n-gram embedding: projection" },
+                        Op::Add { x: Slot::O },
+                    ]);
+                }
+                ops.push(Op::Blend { x: Slot::X, y: Slot::X, factors: n_small, width: h });
+                ngram_table = Some((n_mats, row));
+                n_mats += 1 + nt;
+                n_small += 1;
+            }
+            match (&gate_a, ngram_table) {
+                (None, None) => first = Some(rounded(s0)),
+                _ => ops.push(rounded(s0)),
             }
         } else {
             ops.extend([Op::Add { x: Slot::D }, rounded(s0)]);
@@ -3218,6 +3275,10 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
     if src.is_some() {
         widths[SHORTCUT as usize] = h;
     }
+    // (the averaged n-gram embedding's rows, the tables' side by side, and the one a projection reads)
+    if let Some((_, row)) = ngram_table {
+        (widths[Slot::In as usize], widths[Slot::Kv as usize]) = (h, row);
+    }
     // (a looped run's entry, which every pass starts from: the model's width)
     if entry {
         widths[Slot::Blk as usize] = h;
@@ -3262,7 +3323,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         v4: None,
         hc: (0.0, 0),
         logit_mult: 0.0,
-        host: Vec::new(),
+        // (the averaged n-gram embedding's tables, the host's: checked where its operations were made)
+        host: ngram_table.map(|t| t.0).into_iter().collect(),
         context: Vec::new(),
         // (the stored formats the description names: its loader reads an FP8 matrix by the scales' name the description gives, as released at
         // penguin and dequantised to bf16 at a block level)
@@ -3616,6 +3678,7 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
                 map: Some(s),
                 segments: false,
                 norm: Some(s + 4),
+                mean: None,
             };
             let normed = NgramNormed { bias: s + 7, gamma: s + 8, scale: s + 9, pad: n.eos };
             ops.extend([
@@ -7032,6 +7095,68 @@ mod tests {
             assert_eq!(c.router.flags(), 128 | 1 | 2 | (2 << 8) | (1 << 16), "{ix:?}");
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::GlmDsa));
+    }
+
+    /// LongCat-Flash-Lite's small model: the first layer begins with the averaged n-gram embedding's operations, the embedding's own run
+    /// (`entry::Run::Embed`, no block's): the tables' rows by the host (`NgramRows::mean`, the tables one matrix held there, a state of the sequence's
+    /// last 4 tokens), each table's row through its projection added to the tokens' rows, and the mean's scale, the blend of X with itself by half of
+    /// 1/9 each; then the layer's own first norm, and LongCat-Flash's layers as they are. The description's first operation is none. A stage of the second
+    /// layer holds none of it; tables on the GPU are refused in words.
+    #[test]
+    fn the_random_longcat_lite_lowers_its_averaged_embedding_first() {
+        use super::super::entry::{pieces, runs, Run};
+        use super::super::{SmallForm, Stage};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/longcat_lite_tiny_manifest.json")).unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap()).unwrap();
+        let g = kinds.desc.embed.ngram.unwrap();
+        let (h, nt) = (kinds.desc.hidden, g.tables());
+        assert_eq!((h, nt, g.order), (256, 8, 5));
+        let d = latent_moe(&kinds, vec![2], 4096, &Stage::whole(2)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let plain: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/longcat_tiny_manifest.json")).unwrap()).unwrap();
+        let base = latent_moe(
+            &crate::runtime::describe::describe(&serde_json::from_str(plain["config"].as_str().unwrap()).unwrap()).unwrap(),
+            vec![2],
+            4096,
+            &Stage::whole(2),
+        )
+        .unwrap();
+        let ops = &d.layers[0];
+        let Op::NgramRows(x) = &ops[0] else { panic!("{:?}", ops[0]) };
+        assert_eq!((x.mean, x.per, x.row, x.order, x.eos, x.map, x.segments, x.norm), (Some(g), 2, 32, 5, 2, None, false, None));
+        assert_eq!(
+            (d.host.clone(), d.states[x.hist], d.mats[x.table].rows, d.mats[x.table].cols),
+            (vec![x.table], 16, (0..8).map(|i| 8192 + 2 * i + 1).sum(), 32)
+        );
+        assert_eq!(d.mats[x.table].members, (0..8).map(|i| format!("model.ngram_embeddings.embedders.{i}.weight")).collect::<Vec<_>>());
+        for i in 0..nt {
+            let (Op::Cols { from: Slot::In, from_row, from_at, to: Slot::Kv, to_row: 32, to_at: 0, width: 32 }, Op::Linear { w, x: Slot::Kv, y: Slot::O, .. }) =
+                (&ops[1 + 3 * i], &ops[2 + 3 * i])
+            else {
+                panic!("table {i}: {:?}", &ops[1 + 3 * i..3 + 3 * i])
+            };
+            assert_eq!((*from_row, *from_at, *w), (h, 32 * i, x.table + 1 + i), "table {i}");
+            assert_eq!((d.mats[*w].members.clone(), d.mats[*w].rows, d.mats[*w].cols), (vec![format!("model.ngram_embeddings.post_projs.{i}.weight")], h, 32));
+            assert!(matches!(ops[3 + 3 * i], Op::Add { x: Slot::O }), "table {i}");
+        }
+        let Op::Blend { x: Slot::X, y: Slot::X, factors, width } = ops[1 + 3 * nt] else { panic!("{:?}", ops[1 + 3 * nt]) };
+        assert_eq!(width, h);
+        assert!(d.forms.iter().any(|(k, f)| *k == factors && *f == SmallForm::Const(0.5 / 9.0, 2 * h)) && d.small[factors].is_empty());
+        assert!(matches!(ops[2 + 3 * nt], Op::RmsNorm { x: Slot::X, y: Slot::H, .. }) && matches!(d.first, Op::Nop));
+        // (the rest of the layer is LongCat-Flash's, whose first norm is the description's first operation)
+        assert_eq!(ops.len() - (3 + 3 * nt), base.layers[0].len());
+        assert_eq!((d.layers[1].len(), d.widths[Slot::In as usize], d.widths[Slot::Kv as usize]), (base.layers[1].len(), h, 32));
+        let r = runs(ops);
+        assert_eq!((r[0].clone(), r[1].0), ((Run::Embed, 0..2 + 3 * nt), Run::Residual));
+        let p = pieces(&d.layers).unwrap();
+        assert_eq!((p.embed.clone(), p.body.len(), p.before[0].clone()), (Some(0..2 + 3 * nt), 10, (0, 2 + 3 * nt..3 + 3 * nt)));
+        assert_eq!(pieces(&base.layers).unwrap().embed, None);
+        let later = latent_moe(&kinds, vec![2], 4096, &Stage { layers: (1, 2), first: false, last: true }).unwrap();
+        assert!(later.host.is_empty() && !later.layers.iter().flatten().any(|op| matches!(op, Op::NgramRows(_))));
+        let mut gpu = kinds.clone();
+        gpu.desc.embed.ngram = Some(crate::runtime::kinds::NgramMean { table: crate::runtime::kinds::TableAt::Gpu, ..g });
+        assert!(latent_moe(&gpu, vec![2], 4096, &Stage::whole(2)).unwrap_err().msg.contains(super::super::ngram::MEAN_ON_GPU));
     }
 
     /// LongCat-Flash's small model (the logits checks' random one): the description reads every tensor of its manifest at the manifest's shape, and the

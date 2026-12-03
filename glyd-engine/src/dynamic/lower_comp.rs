@@ -690,6 +690,7 @@ fn ngram(
         map,
         segments: g.form == NgramForm::Segmented,
         norm: None,
+        mean: None,
     })];
     if fp8 > 0 {
         if g.dim % fp8 != 0 {

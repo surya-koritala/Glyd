@@ -289,7 +289,8 @@ impl KernQx {
         eos: u32,
         (order, map, segments): (usize, u64, bool),
     ) -> Result<()> {
-        if !(2..=4).contains(&order) {
+        // (rows the host gathered, `table` 0: the launch moves the states on alone, any order they hold, kernels/qwen4x.cu `QX_HIST`)
+        if !(2..=4).contains(&order) && (table != 0 || !(2..=9).contains(&order)) {
             return err(format!("n-grams of order {order}: the kernel takes 2 to 4"));
         }
         let [mult, sizes, offsets] = hash;

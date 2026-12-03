@@ -1396,7 +1396,7 @@ pub const LONGCAT_SPARSE_NOT_DESCRIBED: &str =
 /// product's. The head is its own matrix unless the config ties it; `model.mtp.` (a draft layer) is not read. Flash-Lite
 /// (`LongcatFlashNgramForCausalLM`) is the same layers after a hashed n-gram embedding averaged with the word embedding (`Embed::ngram`,
 /// `kinds::NgramMean`: `ngram_vocab_size_ratio`, `emb_neighbor_num`, `emb_split_num`; its tables `ngram_embeddings.embedders.{i}` and their projections
-/// `ngram_embeddings.post_projs.{i}`), which the CPU reference computes and every lowering refuses (`NgramMean::NOT_RUN`). Flash-Lite-Sparse is refused by
+/// `ngram_embeddings.post_projs.{i}`), which the CPU reference computes and the latent lowering on plain residuals runs, its tables on the host (`lower::latent_moe`). Flash-Lite-Sparse is refused by
 /// its indexer (`LONGCAT_SPARSE_NOT_DESCRIBED`), as is `num_hidden_layers` (which transformers takes for twice the layers and SGLang for the layers)
 /// and `attention_method` other than MLA.
 fn longcat_flash(c: &ModelConfig) -> Result<Described> {

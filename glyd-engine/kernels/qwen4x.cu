@@ -416,9 +416,13 @@ extern "C" __global__ void qx_ngram_rows(const int* tok, const int* hist, const 
     }
 }
 
+// The most ids a sequence's state holds: an order of up to 9 (the n-gram blocks' orders are 2 to 4; an averaged n-gram embedding's, whose rows the host gathers, up to 9:
+// src/dynamic/tables.rs `MEAN_ORDERS`).
+#define QX_HIST 8
+
 // The sequence's state after a call's n rows: its last `order` - 1 ids (each mapped where `map`, + 1), oldest first. One thread.
 extern "C" __global__ void qx_ngram_hist(const int* tok, int* hist, int n, int order, const int* map) {
-    int nh[3];
+    int nh[QX_HIST];
     const int k = order - 1;
     for (int i = 0; i < k; i++) {
         const int r = n - (k - i);

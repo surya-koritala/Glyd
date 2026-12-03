@@ -2008,10 +2008,11 @@ pub struct NgramMean {
 }
 
 impl NgramMean {
-    /// The refusal of the averaged n-gram embedding by every lowering: the CPU reference computes it (`reference::ngram::mean`); the executor's n-gram rows
-    /// hash by another rule on the GPU and end in a gated add to the streams, and its embedding is the tokens' rows alone.
+    /// The refusal of the averaged n-gram embedding by a lowering that does not run it: the CPU reference computes it (`reference::ngram::mean`), and the
+    /// executor runs it in a model of the latent attention on plain residuals (`dynamic::lower::latent_moe`: the tables' rows gathered by the host,
+    /// `NgramRows::mean`, a product a table, their adds and the mean's scale before the first norm).
     pub const NOT_RUN: &'static str = "a hashed n-gram embedding averaged with the word embedding (a table an order and a split, each row projected), \
-                                       which the executor does not run yet";
+                                       outside a model of the latent attention on plain residuals, which the executor does not run yet";
 
     /// The tables: (order - 1) splits.
     pub fn tables(&self) -> usize {

@@ -3981,18 +3981,6 @@ fn dash_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
     }
 }
 
-/// The engine of a model whose embedding is averaged with hashed n-gram tables (LongCat-Flash-Lite's): none yet. Every lowering refuses the model by the
-/// part's name (`kinds::NgramMean::NOT_RUN`, `split::not_run`), and logitscheck then skips the case's levels (`NOT_ON_EXECUTOR`); a description that is
-/// refused by another part, or by none, is an error here, so that the case is given its engine when a lowering runs it.
-fn ngram_mean_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
-    let (d, _) = crate::runtime::describe::describe_dir(dir)?;
-    match crate::dynamic::split::not_run(&d) {
-        Some(p) if p == crate::runtime::kinds::NgramMean::NOT_RUN => err(format!("{NOT_ON_EXECUTOR}: {p}")),
-        Some(p) => err(format!("refused by another part than its n-gram embedding: {p}")),
-        None => err("the averaged n-gram embedding lowers now: give the case the latent attention's engine (`glm_dsa_engine`)"),
-    }
-}
-
 /// The engine of a model whose indexer turns the trailing channels of its queries and keys (Hy4's first release's): none yet. Every lowering refuses
 /// the model by the part's name (`kinds::Indexer::ROPE_TAIL_NOT_RUN`, `split::not_run`), and logitscheck then skips the case's levels
 /// (`NOT_ON_EXECUTOR`); a description refused by another part, or by none, is an error here, so that the case is given its engine when a lowering
@@ -4490,7 +4478,7 @@ pub fn cases() -> Vec<Case> {
             id: "longcat-lite",
             family: "LongCat-Flash-Lite (LongCat-Flash's layers after a hashed n-gram embedding averaged with the word embedding: a table an order and a split, each row projected)",
             weights: Weights::Random(longcat_lite_random),
-            engine: ngram_mean_engine,
+            engine: glm_dsa_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 3 experts of 12 by a softmax: near ties that a bf16 engine takes either way)
@@ -8576,7 +8564,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
-        "glm-dsa" | "glm-dsa-f8" | "glm-looped" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "dots3" => {
+        "glm-dsa" | "glm-dsa-f8" | "glm-looped" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "longcat-lite" | "dots3" => {
             crate::dynamic::glm::load_plain(dir, o)?
         }
         "alice" => crate::dynamic::alice::load(dir, o)?,
@@ -8697,6 +8685,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "axk2" => axk2_random(dir),
         "dots3" => dots3_random(dir),
         "longcat" => longcat_random(dir),
+        "longcat-lite" => longcat_lite_random(dir),
         "beam" => beam_random(dir),
         "nanbeige" => nanbeige_random(dir),
         "dory" => dory_random(dir),

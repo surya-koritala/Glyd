@@ -5,10 +5,17 @@
   back ending before an earlier end token, and the embedding is the mean of the word row and the projected rows. The release's 12 tables (about
   63 GB) are held on the host by the description. Every tensor of the release is read but its draft layer's, and every shape is the checkpoint's.
   The CPU reference computes it, and a small model of it has a reference fixture (`longcat-lite`).
-- The executor does not run it yet: `glyd run` and `glyd fit` refuse the model in the embedding's name at every level. What is missing is the
-  embedding's own operations on the GPU (its hash is another than the n-gram tables' the executor has, and its rows are projected a table and
-  averaged with the word row before the first norm) in each pass the executor makes, and kindcheck's embedding row. No GPU has run any part of it;
-  its logits case is the CPU reference's alone, and the GPU job skips it by name.
+- The executor runs it at penguin (`glyd run`, `glyd serve`, on one GPU or its layers cut over several): the lowering of the latent attention on plain
+  residuals begins the first layer with the embedding's own operations, before the first norm. The host gathers each pass's rows of the tables (the
+  reference's hash, the sum mod a table's rows, from the pass's tokens and the sequence's last tokens, a state on the GPU), the GPU multiplies each
+  table's row by its projection and adds it to the token's row, each add rounded to bf16, and scales the sum by 1 over the terms: operations the
+  executor had, in a prompt's pass, a step of several sequences' rows and a step's graph alike. The tables are never on the GPU (a placement that
+  asks for them there is refused in words: the kernels' hash is the n-gram blocks'), and the planner counts them in the computer's memory. Orders up
+  to 9 (the release's is 4, the small model's 5).
+- A GPU ran it (an RTX 4080 SUPER, the small model): `kindcheck` holds the embedding to the CPU reference (the embedding into the first block, 1.2e-2 of
+  the reference's largest value under a bound of 2e-2) with every block of its layers; `logitscheck` holds its logits to the reference's fixture (KL
+  mean 2.1e-6, max 3.8e-6); `usercheck` at four sequences gives each reply as alone, logit for logit, graphs on or off. The release itself has not
+  been run: its tables take about 63 GB of the computer's memory, and no machine here held it.
 - Where its readers differ: a token that is the end token reads its own n-grams in SGLang's kernel and unsloth's reader, which the description
   follows, and row 0 of every table in vLLM's kernel; mlx-lm's reader does not end the walk at an end token at all.
 - LongCat-Flash-Lite-Sparse (`LongcatCausalLM`) stays refused, now by what it adds to Flash-Lite: an indexer on each layer's first attention that

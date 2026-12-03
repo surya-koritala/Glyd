@@ -620,6 +620,8 @@ impl<'e> Seam<'e> {
 struct Rows<'a> {
     at: usize,
     tok: &'a [u32],
+    /// The sequence's tokens before the pass's (an averaged n-gram embedding reads them).
+    before: &'a [u32],
     x0: Vec<f32>,
     lag: Option<Vec<f32>>,
 }
@@ -639,10 +641,11 @@ fn pass(
     rng: &mut Rng,
     lend: &mut Option<Vec<Vec<usize>>>,
 ) -> Result<(Got, Vec<f32>)> {
-    let Rows { at, tok, x0, lag } = rows;
+    let Rows { at, tok, before, x0, lag } = rows;
     let (d, layers, n) = (m.desc.hidden, dy.big.d.layers.len(), tok.len());
     let (first, per) = (starts[l], starts[l + 1] - starts[l]);
-    let runs_l = runs(&dy.big.d.layers[l]);
+    // (the embedding's own run of the first layer, the averaged n-gram embedding's, is the embedding's piece's: `Piece::Embed` runs it)
+    let runs_l: Vec<(Run, Range<usize>)> = runs(&dy.big.d.layers[l]).into_iter().filter(|(k, _)| *k != Run::Embed).collect();
     // (the residual: mHC's streams where the model has them, else X; the depth mix's completed groups in Blk, or a value residual's source)
     let state = dy.kc_state();
     let sw = dy.kc_width(state);
@@ -800,8 +803,15 @@ fn pass(
         // the reference's embedding of them (`RefModel::forward_seen`'s) and its input to that block; then the layer's own residual as below
         let e = &m.desc.embed;
         let mut er: Vec<Row> = Vec::with_capacity(n);
+        // (the sequence's tokens before each row: an averaged n-gram embedding's rows are read by them)
+        let mut seq = before.to_vec();
         for (t, &k) in tok.iter().enumerate() {
-            let mut row: Vec<f32> = m.embed_row(k as usize).into_iter().map(|v| v * e.scale).collect();
+            let mut row = m.embed_row(k as usize);
+            if let Some(g) = &e.ngram {
+                row = crate::runtime::reference::ngram::mean(g, &m.p, &seq, k, &row)?;
+            }
+            seq.push(k);
+            let mut row: Vec<f32> = row.into_iter().map(|v| v * e.scale).collect();
             if let Some(nm) = e.norm {
                 row = crate::runtime::reference::norm::norm(&nm, &row, m.p.opt("embed_norm"), None);
             }
@@ -821,7 +831,8 @@ fn pass(
             state_rel(&er)?.max(rel(&dy.kc_input(in_slot[first], three_inputs(m, first), n)?, &h))
         };
         let kind = format!(
-            "embedding: scale {}{}, {} streams, and the {}",
+            "embedding: {}scale {}{}, {} streams, and the {}",
+            e.ngram.map_or(String::new(), |g| format!("the mean with {} hashed n-gram tables' projected rows, ", g.tables())),
             e.scale,
             if e.norm.is_some() { ", normed" } else { "" },
             e.streams.max(1),
@@ -1143,6 +1154,8 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
     // (each layer's residual from the reference's own after it: the prompt's, the steps' worst)
     let mut apart = vec![(0f32, 0f32); layers];
     let scale = m.desc.embed.scale;
+    // (the sequence's tokens, pass after pass)
+    let mut seen: Vec<u32> = Vec::new();
     for (at, n) in std::iter::once((0, prompt)).chain((0..steps).map(|s| (prompt + s, 1))) {
         let tok: Vec<u32> = match &alone {
             Some((_, t)) => t[at..at + n].to_vec(),
@@ -1170,7 +1183,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
                 0 => (0..n * 4).map(|i| (i % 4 == 0) as u32 as f32).collect(),
                 _ => rngs[l].v(n * 4).into_iter().map(|v| 0.55 + 0.45 * v).collect(),
             });
-            let (got, after) = pass(&dy, &mut seam, &mut m, l, &starts, Rows { at, tok: &tok, x0, lag }, &mut rngs[l], &mut lend)?;
+            let (got, after) = pass(&dy, &mut seam, &mut m, l, &starts, Rows { at, tok: &tok, before: &seen, x0, lag }, &mut rngs[l], &mut lend)?;
             if alone.is_some() {
                 let want = &own[starts[l + 1]];
                 let v = rel(&after, want);
@@ -1204,6 +1217,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
                 line.apart.extend(apart);
             }
         }
+        seen.extend(&tok);
     }
     for (l, of) in lines.iter().enumerate() {
         for x in of {
@@ -1245,7 +1259,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// The cases kindcheck runs (all of them where none is named): the logits checks' cases (src/logits.rs `cases`) but those
 /// `addfamily::NOT_KINDCHECKED` names, which `addfamily::half_added` holds this list to.
-pub const CASES: [&str; 64] = [
+pub const CASES: [&str; 65] = [
     "gemma4",
     "gemma4-kv",
     "qwen35",
@@ -1304,6 +1318,7 @@ pub const CASES: [&str; 64] = [
     "axk2",
     "dots3",
     "longcat",
+    "longcat-lite",
     "hunyuan",
     "deepseek-v4",
     "deepseek-v41",
@@ -1717,7 +1732,8 @@ mod tests {
     #[test]
     fn runs_end_where_their_kind_changes_or_an_n_gram_embedding_adds() {
         use super::super::ngram::{NgramAdd, NgramRows};
-        let rows = Op::NgramRows(NgramRows { table: 0, hash: [0; 3], hist: 0, per: 1, row: 1, eos: 0, order: 3, map: None, segments: true, norm: None });
+        let rows =
+            Op::NgramRows(NgramRows { table: 0, hash: [0; 3], hist: 0, per: 1, row: 1, eos: 0, order: 3, map: None, segments: true, norm: None, mean: None });
         let add = Op::NgramAdd(NgramAdd { q: 0, k: 0, conv: None, plus_one: true, eps: 1e-6, normed: None });
         let lin = Op::Linear { w: 0, x: Slot::In, y: Slot::Gu, name: "" };
         let ops = [rows.clone(), lin.clone(), add.clone(), rows, lin.clone(), add, Op::Nop, Op::Nop, lin];

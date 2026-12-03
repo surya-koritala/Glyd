@@ -7657,8 +7657,10 @@ fn longcat_flash_lite_describes_its_n_gram_embedding() {
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     assert!(have.iter().filter(|n| !d.names().contains(*n)).all(|n| n.starts_with("model.mtp.")));
     assert_eq!(crate::dynamic::split::not_run(&d), Some(NgramMean::NOT_RUN));
-    assert_eq!(crate::dynamic::split::not_run_except(&d, crate::dynamic::split::PLAIN_RUNS), Some(NgramMean::NOT_RUN));
-    assert!(crate::dynamic::split::loader(&d).map(|_| ()).unwrap_err().msg.contains(NgramMean::NOT_RUN));
+    // (the lowering of the latent attention on plain residuals runs it, no other)
+    assert_eq!(crate::dynamic::split::not_run_except(&d, crate::dynamic::split::PLAIN_RUNS), None);
+    assert_eq!(crate::dynamic::split::not_run_except(&d, crate::dynamic::split::ERNIE_RUNS), Some(NgramMean::NOT_RUN));
+    crate::dynamic::split::loader(&d).map(|_| ()).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(crate::support::family(text, "LongCat-Flash-Lite").unwrap(), crate::support::Family::LongCat);
     // (the small model: 2 tables for each order of 2 to 5 over twice its vocabulary)
     let tiny: serde_json::Value = serde_json::from_str(fixture("longcat_lite_tiny_manifest.json")["config"].as_str().unwrap()).unwrap();
