@@ -577,9 +577,6 @@ pub fn picks_apart(picked: &[Vec<crate::runtime::reference::mla::Picked>], picks
                         max_choices(&one, local, &c, &(0..=e.pos).collect::<Vec<usize>>(), &e.q, e.pos as u32).ok().and_then(|mut v| v.pop())
                     })
                     .flatten(),
-                // (the indexer over closed regions scores a region's summary, which a trace of each token's key does not hold: judged by the
-                // reference's own scores of the regions)
-                crate::runtime::kinds::IndexForm::Regions { .. } => None,
                 _ => Some(pick_on(ix, e, &e.w)),
             };
             let pools = |a: &[usize], z: &[usize]| {
@@ -1088,11 +1085,12 @@ fn ref_indexed_blocks(m: &crate::runtime::reference::model::RefModel) -> Vec<(us
             Body::Mixer(Mixer::Compressed(c)) if c.ratio > 0 && c.share.is_none_or(|s| s.picks.is_none()) => {
                 c.indexer.clone().map(|ix| (b, Indexer { block: 1, ..ix })).into_iter().collect()
             }
-            // (an attention whose indexer picks a list a key-value head, the block-max one: an entry a head, the block's heads in order; the one over
-            // closed regions, Step5's, whose groups of index heads each pick for a key-value head: an entry a key-value head)
+            // (an attention whose indexer picks a list a key-value head, the block-max one: an entry a head, the block's heads in order. The indexer
+            // over closed regions, Step5's, is none of these: the executor runs its layer as the attention over every key within the positions where
+            // the indexer keeps every one, and traces no picks, so the reference's choices are its own, free, at every token; that the two give the
+            // same logits is the check)
             Body::Mixer(Mixer::Attention(a)) => match &a.indexer {
                 Some(ix @ Indexer { form: IndexForm::Max { .. }, .. }) => vec![(b, ix.clone()); ix.heads],
-                Some(ix @ Indexer { form: IndexForm::Regions { .. }, .. }) => vec![(b, ix.clone()); a.kv_heads],
                 _ => Vec::new(),
             },
             _ => Vec::new(),
@@ -2530,11 +2528,13 @@ pub const UNLIMITED_OCR_2_SEED: u64 = 0x2026_1202_0000_0002;
 /// Step5's small text model (four layers 512 wide, a vocabulary of 4096, a head of its own drawn at half a head's width, under the release's wrapper's
 /// keys; layers sliding, full, sliding, full: a sliding layer 4 heads of 64 over 4 key-value heads, a window of 8 positions, the rotary over the whole
 /// head at theta 10,000; a full layer 8 heads of 64 over the 4, the rotary over half the head at 10,000,000 under the release's llama3 scaling of
-/// factor 1, and the sparse indexer: 8 index heads of 64 in 4 groups, 16 channels turned, regions of 4 positions, the 2 best kept beside the query's
-/// own; every attention's queries and keys normed a head and its output gated a head; the first and the last layers' feed-forward the gated MLP of
+/// factor 1, and the sparse indexer: 8 index heads of 64 in 4 groups, 16 channels turned, regions of 4 positions, the 255 best kept beside the query's
+/// own, so every key within 1,024 positions, the context the checks run the executor at (`dyn_opts`), which runs these layers as the attention over
+/// every key that far; every attention's queries and keys normed a head and its output gated a head; the first and the last layers' feed-forward the gated MLP of
 /// 1024, the two between 16 experts of 128, 4 a token by sigmoid scores and a choice bias, divided by their sum and times 3, beside a shared expert of
-/// 128, their matrices three stacks a layer as the release holds them; every SwiGLU held to 7): the family's case, no release's. On the fixed tokens a
-/// full layer's query leaves closed regions out from its thirteenth token on. Its seed is `STEP5_SEED`.
+/// 128, their matrices three stacks a layer as the release holds them; every SwiGLU held to 7): the family's case, no release's. Its reference is the
+/// kind's own, the indexer's choices computed at every token: that the engine's logits are its logits is the proof, on a GPU, that the layer is the
+/// attention over every key at these lengths. Its seed is `STEP5_SEED`.
 pub fn step5_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/step5_tiny_manifest.json"), out, STEP5_SEED, false, "Step5 text model")
 }
@@ -3898,17 +3898,6 @@ fn dash_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
     }
 }
 
-/// The engine of a model whose full layers' indexer is over closed regions (Step5's): none yet. The dense lowering refuses the model by the part's name
-/// (`kinds::Indexer::REGIONS_NOT_RUN`), and logitscheck then skips the case's levels (`NOT_ON_EXECUTOR`); any other refusal, and a model the lowering
-/// takes, is an error here, as `dash_engine`'s is.
-fn regions_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
-    match crate::dynamic::dense::lowered(dir) {
-        Err(e) if e.msg.contains(crate::runtime::kinds::Indexer::REGIONS_NOT_RUN) => err(format!("{NOT_ON_EXECUTOR}: {}", e.msg)),
-        Err(e) => Err(e),
-        Ok(_) => err("the indexer over closed regions lowers now: give the case the dense loader's engine (`dense_engine`)"),
-    }
-}
-
 /// Every case: a model of the family's layout with its layer kinds, at random (a fixed seed) and small: only models released in the last six months are tested, and those that are recent are larger than a 16 GB card holds.
 pub fn cases() -> Vec<Case> {
     vec![
@@ -4083,11 +4072,11 @@ pub fn cases() -> Vec<Case> {
             id: "step5",
             family: "Step5 (sliding layers with their own heads beside full layers whose indexer keeps closed regions of keys by their summaries' scores, a gate a head, sigmoid-routed experts stacked a layer beside a shared one)",
             weights: Weights::Random(step5_random),
-            engine: regions_engine,
+            engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
-            // (its routers take 4 experts of 16 by sigmoid scores and its index heads 2 regions of those closed: near ties that a bf16 engine takes
-            // either way)
+            // (its routers take 4 experts of 16 by sigmoid scores: near ties that a bf16 engine takes either way. Its index heads keep every region
+            // at the case's lengths, which is what the engine's attention over every key is held to)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -6488,7 +6477,8 @@ mod tests {
         assert!(left_out.iter().all(|&n| n >= 16) && biased.iter().all(|&n| n >= 16) && floored.iter().all(|&n| n >= 1), "{left_out:?} {biased:?} {floored:?}");
     }
 
-    /// Step5's case reads what its full layers' indexer is: on its fixed tokens (a prompt of 24, then 12 steps), in each of its two full layers each
+    /// Step5's small model with its index heads keeping 2 regions and not the case's 255 (an edit of its description: the case's own keep every key
+    /// at its lengths, which is what its engine is held to) reads what the indexer is: on the fixed tokens (a prompt of 24, then 12 steps), in each of its two full layers each
     /// key-value head's group of index heads keeps the query's own region of 4 positions and, of the regions closed before it, the 2 it scores best:
     /// every key while 2 at most are closed (the first 12 tokens), and from the thirteenth on a choice that leaves regions out, a whole region at a
     /// time. The groups of a layer do not all choose alike, and neither do the two layers. The sliding layers have no indexer.
@@ -6498,7 +6488,14 @@ mod tests {
         use crate::runtime::kinds::{Body, Mixer};
         let dir = std::env::temp_dir().join(format!("glyd-step5-case-{}", std::process::id()));
         step5_random(&dir).unwrap();
-        let mut m = ref_model(&dir).unwrap();
+        let mut m = ref_model_with(&dir, |d| {
+            for b in d.desc.blocks.iter_mut() {
+                if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
+                    a.indexer.iter_mut().for_each(|ix| ix.top_k = 2 * ix.block);
+                }
+            }
+        })
+        .unwrap();
         let (prompt, decode, _) = standard_tokens(4096);
         let attns: Vec<usize> = (0..m.layers.len()).filter(|&b| matches!(m.layers[b].block.body, Body::Mixer(Mixer::Attention(_)))).collect();
         let full: Vec<usize> =

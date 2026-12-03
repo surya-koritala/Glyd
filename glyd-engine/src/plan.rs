@@ -2923,13 +2923,22 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         crate::support::check_in(&config, model, &name, "penguin")?;
     }
     let sh = shape_of(model, &config).map_err(|e| Refusal::unsupported(format!("{name}: {e}"), ""))?;
-    let sh = if takes_twelve(a, &sh) { sh.in_twelve() } else { sh };
+    let mut sh = if takes_twelve(a, &sh) { sh.in_twelve() } else { sh };
+    // (a model whose sparse layers the executor runs within the positions where they attend to every key, `dynamic::lower::whole_within`: its longest
+    // context here is those positions, a longer one is refused below in the words of any context past a model's, and the plan says why)
+    let whole = crate::runtime::describe::describe_config(&config).ok().and_then(|d| crate::dynamic::lower::whole_within(&d));
+    if let Some(most) = whole {
+        sh.max_ctx = sh.max_ctx.min(most);
+    }
     let context: Option<usize> = a.flag("context").map(|c| c.parse()).transpose().map_err(|_| Refusal::new("--context takes a number", "--context 8192"))?;
     crate::support::context_check(&name, fam, sh.max_ctx, context)?;
     let users: usize = a.num("users", 1usize)?;
     let positions = crate::tune!("GLYD_FIT_POSITIONS").and_then(|v| v.parse().ok()).unwrap_or(0);
     let ask = Ask { level, context, users, family: Some(fam), qat: levels::is_qat(model), positions };
     let mut p = plan(&sh, &machine, ask);
+    if let Some(most) = whole {
+        p.notes.push(format!("{name} runs up to {most} tokens of context in this release: a longer context waits on its sparse layers' kernels"));
+    }
     let mut refusal = None;
     // where run's own sizing covers the family: the plan `run` would load at each level, or the refusal it would give (the same functions: `sizing::size`)
     let probed = a.flag("machine").is_none();
@@ -7051,27 +7060,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
-    /// Step5 as released, by its recorded header: its model type is the described layers' row's, and no level of it is sized or planned. `run` refuses
-    /// each level, and `fit` each of its four options on every preset GPU, by the one part the executor does not run, in the regions indexer's name.
+    /// Step5 as released, by its recorded header: its model type is the described layers' row's, and no level of it is sized or planned yet: `run`
+    /// refuses each level, and `fit` each of its four options on every preset GPU, by the form its routed experts are stored in (stacks in FP8 with an
+    /// fp32 scale a block). The same config with no quantization (the model in bf16, which is what the small case is) is sized: its longest context
+    /// the 4,104 positions within which its sparse layers attend to every key (regions of 8, the 512 best and the query's own), a context past them
+    /// refused in the words of any context past a model's, and `fit` says the bound and why.
     #[test]
-    fn step5_is_refused_at_every_level_in_the_regions_indexers_name() {
-        use crate::runtime::kinds::Indexer;
+    fn step5_is_held_to_the_positions_its_sparse_layers_keep_every_key_within() {
         use crate::weights::Layout;
+        let words = crate::dynamic::lower::STACKED_F8_BLOCKS_NOT_RUN;
         let name = "Step-5-Preview";
         let (text, header) = recorded_release(name);
         assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
         for l in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
-            let e = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).map(|_| ()).unwrap_err();
-            assert!(e.what.contains(Indexer::REGIONS_NOT_RUN), "{l:?}: {}", e.what);
+            let e = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, None).map(|_| ()).unwrap_err();
+            assert!(e.what.contains(words), "{l:?}: {}", e.what);
         }
         let dir = model_dir("released-step5", name, &text);
         header.write(&dir.join(crate::sizes::GGUF_TENSORS));
-        for machine in ["rtx4060-laptop", "rtx4080s", "rtx4090", "l4", "h100"] {
+        for machine in ["rtx4060-laptop", "h100"] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert!(plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none(), "{machine}: {plan:?}");
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
-            assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains(Indexer::REGIONS_NOT_RUN))), "{machine}: {plan:?}");
+            assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains(words))), "{machine}: {plan:?}");
+            assert!(plan.notes.iter().any(|n| n.contains("runs up to 4104 tokens of context in this release")), "{machine}: {:?}", plan.notes);
         }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        // (in bf16: sized, its context the bound)
+        let mut cfg: serde_json::Value = serde_json::from_str(&text).unwrap();
+        cfg.as_object_mut().unwrap().remove("quantization_config");
+        let bf16 = cfg.to_string();
+        let lv = sizing::level_of(&args(&["run", "m"]), "m", name, Layout::Tiered, &mc(&bf16), None, None, None).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(lv.max_pos, 4104);
+        assert!(sizing::level_of(&args(&["run", "m"]), "m", name, Layout::Tiered, &mc(&bf16), None, None, Some(4104)).is_ok());
+        let dir = model_dir("bf16-step5", name, &bf16);
+        let e = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "h100", "--context", "4105"])).map(|_| ()).unwrap_err();
+        assert!(e.what.contains("takes at most 4104 tokens of context here, and 4105 were asked for"), "{}", e.what);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

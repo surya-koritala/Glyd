@@ -320,7 +320,8 @@ impl AttnOp {
         if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, kinds::IndexForm::Dash(_))) {
             return err(format!("attention: {}", kinds::Dash::NOT_RUN));
         }
-        // (nor has the indexer over closed regions, Step5's)
+        // (nor has the indexer over closed regions, Step5's: the dense lowering hands this operation its layer with no indexer, within the positions
+        // where it keeps every key)
         if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, kinds::IndexForm::Regions { .. })) {
             return err(format!("attention: {}", kinds::Indexer::REGIONS_NOT_RUN));
         }

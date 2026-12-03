@@ -506,6 +506,9 @@ enum Stacked<'a> {
     Parts(Vec<(&'a str, usize, bool)>, &'a Stored),
     Turned(&'a str),
     Then(Box<Stacked<'a>>, usize, Box<Stacked<'a>>),
+    /// Stacks that are the parts of each expert's matrix in order, each [experts, its rows, cols] (`describe::Source::Rows` of stacks: Step5's gate
+    /// and up): expert e's rows of the first, then its rows of the next, each read as `One`'s are.
+    Beside(&'a [String], &'a Stored),
 }
 
 /// No stored formats named: every matrix by the checkpoint's own names.
@@ -579,6 +582,7 @@ impl Stacked<'_> {
             Some(Source::Tensor(n)) => Ok(Stacked::One(n, st)),
             Some(Source::Deinterleaved(n)) => Ok(Stacked::Parts(vec![(n, experts, true)], st)),
             Some(Source::Transposed(n)) => Ok(Stacked::Turned(n)),
+            Some(Source::Rows(v)) if v.len() > 1 => Ok(Stacked::Beside(v, st)),
             other => {
                 err(format!("the experts' role {role} is {other:?}, where a tensor (or its rows) an expert is, {experts} of them, or one tensor of them all"))
             }
@@ -597,7 +601,7 @@ impl Stacked<'_> {
         let parts = |s: Stacked<'a>, n: usize| match s {
             Stacked::One(t, st) => Ok((vec![(t, n, false)], st)),
             Stacked::Parts(p, st) => Ok((p, st)),
-            Stacked::Each(..) | Stacked::Turned(_) | Stacked::Then(..) => {
+            Stacked::Each(..) | Stacked::Turned(_) | Stacked::Then(..) | Stacked::Beside(..) => {
                 err("experts every token takes after routed ones a tensor an expert, or stored turned: each kind is wanted as one tensor of them all as stored")
             }
         };
@@ -611,6 +615,7 @@ impl Stacked<'_> {
             Stacked::Each(v, _) => v.iter().flatten().cloned().collect::<Vec<_>>().join(" + "),
             Stacked::One(n, _) | Stacked::Turned(n) => n.to_string(),
             Stacked::Parts(p, _) => p.iter().map(|x| x.0).collect::<Vec<_>>().join(" + "),
+            Stacked::Beside(v, _) => v.join(" + "),
             Stacked::Then(a, _, b) => format!("{} + {}", a.name(), b.name()),
         }
     }
@@ -620,6 +625,7 @@ impl Stacked<'_> {
         match self {
             Stacked::Each(v, _) => v[e].join(" + "),
             Stacked::One(n, _) | Stacked::Turned(n) => format!("{n}: expert {e}"),
+            Stacked::Beside(v, _) => format!("{}: expert {e}", v.join(" + ")),
             Stacked::Parts(..) => match self.part_of(e) {
                 Some((n, i, _)) => format!("{n}: expert {i}"),
                 None => format!("{}: no expert {e}", self.name()),
@@ -676,6 +682,14 @@ impl Stacked<'_> {
                 }
                 Ok(dims[0])
             }
+            // (each stack's rows of an expert one under the other: the rows' sum, of one width)
+            Stacked::Beside(v, st) => {
+                let dims = v.iter().map(|n| stacked(n, experts, st)).collect::<Result<Vec<_>>>()?;
+                if dims.windows(2).any(|w| w[0].1 != w[1].1) {
+                    return err(format!("{}: {dims:?} for {experts} experts, where the parts of an expert's matrix are of one width", self.name()));
+                }
+                Ok((dims.iter().map(|d| d.0).sum(), dims[0].1))
+            }
             Stacked::Then(a, n, b) => {
                 let (x, y) = (a.dims(ck, v7, *n)?, b.dims(ck, v7, experts.saturating_sub(*n))?);
                 if x != y {
@@ -716,6 +730,33 @@ impl Stacked<'_> {
                     b.expert(ck, e - n, rows, cols)
                 }
             }
+            // (expert e's rows of each stack in turn, each by its range of its file)
+            Stacked::Beside(v, st) => {
+                let mut w = vec![0u16; rows * cols];
+                let mut at = 0;
+                for n in v.iter() {
+                    let (r, _) = self.part_dims(ck, n, st)?;
+                    if at + r > rows {
+                        return err(format!("{}: expert {e}'s parts are more than its {rows} rows", self.name()));
+                    }
+                    stack_rows(ck, st, n, (e * r, (e + 1) * r), cols, &mut w[at * cols..(at + r) * cols]).map_err(|x| x.context(&format!("expert {e}")))?;
+                    at += r;
+                }
+                if at != rows {
+                    return err(format!("{}: expert {e}'s parts are {at} of its {rows} rows", self.name()));
+                }
+                Ok(w)
+            }
+        }
+    }
+
+    /// A part's rows an expert and its columns (`Beside`'s stack `n`, [experts, rows, cols] as stored, or as it decodes).
+    fn part_dims(&self, ck: &Checkpoint, n: &str, st: &Stored) -> Result<(usize, usize)> {
+        let (_, t) = ck.get(n).ok_or_else(|| Error(format!("no tensor {n}")))?;
+        let coded = stack_scales(ck, st, n)?;
+        match t.shape[..] {
+            [_, r, c] => Ok((r as usize, coded.map_or(c as usize, |x| x.2))),
+            _ => err(format!("{n}: {:?}, where experts' matrices are stacked", t.shape)),
         }
     }
 
@@ -725,7 +766,7 @@ impl Stacked<'_> {
         let mut w = Vec::with_capacity(experts * rn * cols);
         for e in 0..experts {
             match self {
-                Stacked::Each(..) | Stacked::Parts(..) | Stacked::Turned(_) | Stacked::Then(..) => {
+                Stacked::Each(..) | Stacked::Parts(..) | Stacked::Turned(_) | Stacked::Then(..) | Stacked::Beside(..) => {
                     w.extend_from_slice(&self.expert(ck, e, rows, cols)?[r0 * cols..(r0 + rn) * cols])
                 }
                 Stacked::One(n, st) => {
@@ -816,10 +857,17 @@ fn dims_all(ck: &Checkpoint, v7: V7, members: &[String], st: &Stored) -> Result<
     let Some(e) = fused else { return members.iter().map(|n| dims_of(ck, v7, n, st)).collect() };
     let tensors = e.get("tensors").and_then(Value::as_array).unwrap_or(&[]);
     let shape = |n: &str| tensors.iter().find(|t| t.get("name").and_then(Value::as_str) == Some(n)).and_then(|t| t.get("shape")).and_then(Value::as_u64s);
+    // (a member that is rows of a stack of experts, an expert's part of a role held as two stacks (Step5's gate and up, `describe::stack_members`):
+    // the entry names the stack, not its rows; the member is those rows of the pack's own width)
+    let width = e.get("shape").and_then(Value::as_u64s).filter(|s| s.len() == 2).map(|s| {
+        let transposed = e.get("layout").and_then(Value::as_str).and_then(crate::weights::entry_layout).is_some_and(|l| l.row_bits().is_some());
+        s[if transposed { 0 } else { 1 }] as usize
+    });
     members
         .iter()
-        .map(|n| match shape(n).as_deref() {
-            Some(&[r, c]) => Ok((r as usize, c as usize)),
+        .map(|n| match (shape(n).as_deref(), crate::weights::member_rows(n), width) {
+            (Some(&[r, c]), _, _) => Ok((r as usize, c as usize)),
+            (None, Some((_, a, b)), Some(cols)) if a < b => Ok((b - a, cols)),
             _ => err(format!("glyd.json: the pack {} names no matrix {n}", Pack35::saved(&members[0]))),
         })
         .collect()
@@ -858,7 +906,9 @@ fn expert_pack(ck: &Checkpoint, v7: V7, s: &Stacked, e: usize, (rows, cols): (us
         Stacked::Then(a, n, b) => {
             return if e < *n { expert_pack(ck, v7, a, e, (rows, cols), layout) } else { expert_pack(ck, v7, b, e - n, (rows, cols), layout) }
         }
-        Stacked::One(..) | Stacked::Parts(..) | Stacked::Turned(_) => pack_words(&s.expert(ck, e, rows, cols)?, rows, cols, layout, &s.name_of(e)),
+        Stacked::One(..) | Stacked::Parts(..) | Stacked::Turned(_) | Stacked::Beside(..) => {
+            pack_words(&s.expert(ck, e, rows, cols)?, rows, cols, layout, &s.name_of(e))
+        }
     }?;
     let Words::Tiered { tiers, .. } = p.words else { return err(format!("{}: an expert that is not in a block or row layout", s.name_of(e))) };
     Ok(Tiered { rows: p.rows, cols: p.cols, data: p.data, blocks: p.b1, block_base: Vec::new(), tiers })
@@ -2392,6 +2442,54 @@ mod tests {
             blocks += 1;
         }
         assert_eq!(blocks, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Step5's small model holds each layer's routed experts as three stacks, the gate's and the up's apart (`Source::Rows` of the two). The kind's
+    /// block reads the two as one role (`Stacked::Beside`): an expert's matrix is its rows of the gate's stack, then its rows of the up's, each the
+    /// bytes the one-stack reading of that tensor gives (`Stacked::One`), of the rows' sum and the one width; a GPU's rows of each and the lossless
+    /// level's pack are those of that stack read whole. The down's is one stack, as it was. Stacks of two widths are refused.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn two_stacks_that_are_an_experts_gate_and_up_are_read_as_one_role() {
+        use super::Stacked;
+        use crate::weights::{pack_words, Layout};
+        use glyd_gpu::safetensors::Checkpoint;
+        let dir = std::env::temp_dir().join(format!("glyd-experts-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::logits::step5_random(&dir).unwrap();
+        let (d, _) = crate::runtime::describe::describe_dir(&dir).unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        let mut blocks = 0;
+        for (_, m, roles) in super::of_layers(&d, (0, 4), 2) {
+            let e = m.experts;
+            let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+            let (up, down) = (Stacked::of(find("experts_gate_up"), e, "up").unwrap(), Stacked::of(find("experts_down"), e, "down").unwrap());
+            let Some(super::Source::Rows(parts)) = find("experts_gate_up") else { panic!("{:?}", find("experts_gate_up")) };
+            assert!(matches!((&up, &down), (Stacked::Beside(..), Stacked::One(..))) && parts.len() == 2);
+            let (r, c) = up.dims(&ck, None, e).unwrap();
+            assert_eq!((r, c), (2 * 128, 512));
+            let (gate, upper) = (super::Source::Tensor(parts[0].clone()), super::Source::Tensor(parts[1].clone()));
+            let (g, u) = (Stacked::of(Some(&gate), e, "gate").unwrap(), Stacked::of(Some(&upper), e, "up").unwrap());
+            let mut whole = Vec::new();
+            for x in 0..e {
+                let w = up.expert(&ck, x, r, c).unwrap();
+                assert_eq!(w[..128 * c], g.expert(&ck, x, 128, c).unwrap()[..], "expert {x}'s gate");
+                assert_eq!(w[128 * c..], u.expert(&ck, x, 128, c).unwrap()[..], "expert {x}'s up");
+                whole.extend(w);
+            }
+            let mine: Vec<u16> = (0..e).flat_map(|x| whole[(x * r + 64) * c..(x * r + 192) * c].iter().copied()).collect();
+            assert!(up.rows_of_each(&ck, e, (r, c), 64, 128).unwrap() == mine);
+            let (a, b) = (up.lossless(&ck, e, Layout::Tiered).unwrap(), pack_words(&whole, e * r, c, Layout::Tiered, "the stack").unwrap());
+            assert!(a.data == b.data && a.b1 == b.b1 && a.b2 == b.b2 && (a.rows, a.cols) == (b.rows, b.cols));
+            assert!(up.name_of(3).ends_with("moe.up_proj.weight: expert 3") && up.name().contains("moe.gate_proj.weight + "));
+            // (the down's stack beside the gate's: two widths)
+            let Some(super::Source::Tensor(dn)) = find("experts_down") else { panic!() };
+            let odd = super::Source::Rows(vec![parts[0].clone(), dn.clone()]);
+            assert!(Stacked::of(Some(&odd), e, "odd").unwrap().dims(&ck, None, e).unwrap_err().msg.contains("of one width"));
+            blocks += 1;
+        }
+        assert_eq!(blocks, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

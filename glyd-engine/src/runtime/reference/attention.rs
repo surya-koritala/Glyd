@@ -2012,6 +2012,38 @@ mod tests {
         assert!(region_choices(&ix, 2, &KvCache { igate: Vec::new(), ..cache(7) }, &q, &w, 6).unwrap_err().msg.contains("0 gates for 7 tokens"));
     }
 
+    /// The positions within which the regions indexer keeps every key (`Indexer::regions_whole`, `top_k + block`) are the reference's own: on random
+    /// keys, gates, queries and weights, every group of index heads keeps every entry at every position below the bound, the last one among them,
+    /// and at the bound itself each leaves one closed region's entries out. For regions of 2 with 1 kept, of 4 with 3, of 3 with 5, the small case's
+    /// (4 with 255: 1,024) and the release's (8 with 512: 4,104). Another form has no such positions, nor has one that keeps no whole region.
+    #[test]
+    fn the_regions_indexer_keeps_every_key_within_its_bound_and_leaves_a_region_out_at_it() {
+        for (block, keep, want) in [(2usize, 1usize, 4usize), (4, 3, 16), (3, 5, 18), (4, 255, 1024), (8, 512, 4104)] {
+            let ix = regions(4, 2, 2, block, keep);
+            let bound = ix.regions_whole().unwrap();
+            assert_eq!(bound, want, "regions of {block}, {keep} kept");
+            let n = bound + 1;
+            let (keys, gates) = (fill("bound.keys", n * 2, -1.0, 1.0), fill("bound.gates", n * 2, -2.0, 2.0));
+            let (q, w) = (fill("bound.q", 4 * 2, -1.0, 1.0), fill("bound.w", 4, -1.0, 1.0));
+            let cache = |n: usize| KvCache {
+                pos: (0..n as u32).collect(),
+                ikey: keys.chunks(2).take(n).map(<[f32]>::to_vec).collect(),
+                igate: gates.chunks(2).take(n).map(<[f32]>::to_vec).collect(),
+                ..Default::default()
+            };
+            // (below the bound: every entry, for both groups; the positions near a region's edge and the last one)
+            for p in (0..bound).filter(|p| p % block == 0 || p % block == block - 1 || *p + 2 * block >= bound) {
+                let got = region_choices(&ix, 2, &cache(p + 1), &q, &w, p as u32).unwrap();
+                assert!(got.iter().all(|r| r.own.len() == p + 1 && r.gap == f32::INFINITY), "regions of {block}, {keep} kept: position {p}");
+            }
+            // (at the bound: one closed region more than a group keeps is before the query, and each group leaves a whole one out)
+            let got = region_choices(&ix, 2, &cache(bound + 1), &q, &w, bound as u32).unwrap();
+            assert!(got.iter().all(|r| r.own.len() == bound + 1 - block && r.gap.is_finite()), "regions of {block}, {keep} kept: the bound");
+        }
+        assert_eq!(Indexer { form: IndexForm::LAYER_KEYS, ..regions(4, 2, 2, 4, 3) }.regions_whole(), None);
+        assert_eq!(Indexer { top_k: 2, ..regions(4, 2, 2, 4, 3) }.regions_whole(), None);
+    }
+
     /// A layer with the regions indexer against its parts. Four heads of 8 over two key-value heads, a gate a head, the output product the identity
     /// (so a row's output is its heads' outputs side by side); four index heads of 8, two a key-value head, their first 4 channels turned, regions of 2
     /// positions, the best one kept beside the query's own. Each row's index queries, key, gate and weights are made here from the products, the

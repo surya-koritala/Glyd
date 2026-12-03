@@ -335,6 +335,19 @@ pub struct Indexer {
 }
 
 impl Indexer {
+    /// The positions of a sequence within which an indexer of the regions form (`IndexForm::Regions`) keeps every key, so that its attention is the
+    /// attention over every key: `top_k + block`, from the kind's own rule. The query at position p is in region p / block, the regions closed before
+    /// it number p / block, and it keeps every one of them while they number no more than the `top_k / block` it keeps, with its own region whatever
+    /// that scores: every key at or before p where p / block <= top_k / block, which is p < (top_k / block + 1) block. At the next position one
+    /// closed region more than it keeps is before the query, and a region is left out. None for any other form, and for one that keeps no whole
+    /// region. `reference::attention`'s test holds the reference's own choices to it on both sides.
+    pub fn regions_whole(&self) -> Option<usize> {
+        match self.form {
+            IndexForm::Regions { .. } if self.block > 0 && self.top_k >= self.block && self.top_k % self.block == 0 => Some(self.top_k + self.block),
+            _ => None,
+        }
+    }
+
     /// The refusal of an indexer whose rotary pairs its channels otherwise than its attention's: the CPU reference computes it, the executor turns the
     /// indexer's channels by the attention's table.
     pub const ROPE_STYLE_NOT_RUN: &'static str = "an indexer's rotary of another pairing than its attention's, which the executor does not run yet";
@@ -343,15 +356,18 @@ impl Indexer {
     pub const GROUPED_NOT_RUN: &'static str =
         "an indexer whose closed groups of tokens are each one key pooled from the tokens' normed keys, beside an attention that is not a latent attention \
          or shared, which the executor does not run yet";
-    /// The refusal of an indexer of the regions form (`IndexForm::Regions`, Step5's sparse attention) by every lowering: the CPU reference computes it
-    /// (`reference::attention::region_choices`). What the executor has of it: the index queries' norm and rotary (its mean-pooled and block-max
-    /// indexers', kernels/qwen4x.cu `qx_ix_prep`, which turns by the table it is given), the masks of blocks of positions a key-value head and the
-    /// attention that reads them (`AttnOp::kept`, kernels/attn.cu), and every other part of the family's layers. What it lacks: the indexer's four
-    /// products laid beside the attention's; a rotary table of the indexer's own span; a LayerNorm of the key with its bias (`qx_ix_cmp` norms by an RMS
-    /// norm); rings of each token's turned key and gate and of a closed region's summary, with the kernel that makes a summary by the softmax of the
-    /// gates a channel (a latent attention's pooled keys are its own lowering's); and a pick that sums a group's weighted heads over the summaries and
-    /// writes the masks (the mask-writing pick, `qx_ix_max`, scores a block by its best key; the weighted pick, kernels/mla.cu, writes a latent
-    /// attention's list of tokens).
+    /// The refusal of an indexer of the regions form (`IndexForm::Regions`, Step5's sparse attention) where a query may leave a region out: by every
+    /// lowering but the dense one, and by the dense loader for a context past the positions within which the indexer keeps every key
+    /// (`regions_whole`). Within them the dense lowering runs the layer as the attention over every key, which it then is, and holds the model to
+    /// those positions (`dynamic::lower::dense`, `dynamic::dense::load_cached`); the CPU reference computes the kind at any length
+    /// (`reference::attention::region_choices`). What the executor has of the kind past them: the index queries' norm and rotary (its mean-pooled
+    /// and block-max indexers', kernels/qwen4x.cu `qx_ix_prep`, which turns by the table it is given), the masks of blocks of positions a key-value
+    /// head and the attention that reads them (`AttnOp::kept`, kernels/attn.cu). What it lacks: the indexer's four products laid beside the
+    /// attention's; a rotary table of the indexer's own span; a LayerNorm of the key with its bias (`qx_ix_cmp` norms by an RMS norm); rings of each
+    /// token's turned key and gate and of a closed region's summary, with the kernel that makes a summary by the softmax of the gates a channel (a
+    /// latent attention's pooled keys are its own lowering's); and a pick that sums a group's weighted heads over the summaries and writes the masks
+    /// (the mask-writing pick, `qx_ix_max`, scores a block by its best key; the weighted pick, kernels/mla.cu, writes a latent attention's list of
+    /// tokens).
     pub const REGIONS_NOT_RUN: &'static str = "an indexer over closed regions of positions (a region's summary its keys weighed a channel by the softmax \
                                                of their gates, each key-value head's index heads keeping the best regions by their weighted scores and \
                                                the query's own), which the executor does not run yet";
@@ -452,7 +468,8 @@ pub enum IndexForm {
     /// queries they score with in FP8 (E4M3, no scale), and sum a group's four heads in a fixed order: a choice between regions whose scores are near
     /// may be another there.
     ///
-    /// No lowering runs it (`Indexer::REGIONS_NOT_RUN`): the CPU reference computes it (`reference::attention::region_choices`).
+    /// The CPU reference computes it (`reference::attention::region_choices`). On the executor the dense lowering runs it within the positions where
+    /// it keeps every key (`Indexer::regions_whole`), as the attention over every key; past them nothing does (`Indexer::REGIONS_NOT_RUN`).
     Regions { query: Norm, key: Norm },
 }
 
