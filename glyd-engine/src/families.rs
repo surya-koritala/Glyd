@@ -12,6 +12,8 @@ const GLM53: &str = include_str!("../tests/fixtures/chat_glm53_tools.jinja");
 const GEMMA4: &str = include_str!("../tests/fixtures/chat_gemma4_tools.jinja");
 const MUSE: &str = include_str!("../tests/fixtures/chat_muse_atem.jinja");
 const ERGO: &str = include_str!("../tests/fixtures/chat_ergo.jinja");
+const INKLING: &str = include_str!("../tests/fixtures/chat_inkling.jinja");
+const INKLING2: &str = include_str!("../tests/fixtures/chat_inkling2.jinja");
 
 /// The tool the conversation calls: a string, an integer, a number, a boolean, a list and an object of its parameters.
 const TOOL: &str = r#"{"type":"function","function":{"name":"plan_trip","description":"Plan a trip","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"budget":{"type":"number"},"refundable":{"type":"boolean"},"stops":{"type":"array","items":{"type":"string"}},"prefs":{"type":"object"}},"required":["city"]}}}"#;
@@ -249,6 +251,98 @@ fn muse() {
     let read = m.feed(both.trim_start_matches("<|start|>assistant")) + &m.finish();
     assert!(read.starts_with("<think>") && read.contains(&format!("{THOUGHT}</think><atem:function_calls>")), "{read}");
     reasoning(cut(&t, "<|start|>assistant to=self<|message|>", "<|eom|>"), Some(|| Box::<Muse>::default()), false);
+}
+
+/// Inkling and Inkling 2 (the releases' templates): a turn is blocks under `<|message_model|>`, each closed by `<|end_message|>`: the thinking after
+/// `<|content_thinking|>`, the answer after `<|content_text|>`, a call `NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}`; read through the
+/// family's reader, the call then a hermes one. The reply as the template writes the turn, with its first header (Inkling 2 writes no generation
+/// prompt) and without it (Inkling's generation prompt is the header), is read whole and streamed in pieces of several sizes: the thinking, no text,
+/// one call and its arguments. So are a turn of thinking and an answer, two calls in a turn, and text under no mark, which is the answer.
+#[test]
+fn inkling() {
+    use crate::reader::{Inkling, ReaderKind, INK_END, INK_HEADER, INK_TEXT, INK_THINK};
+    for (family, src) in [("Inkling", INKLING), ("Inkling 2", INKLING2)] {
+        let t = rendered(src, vec![]);
+        let chat = Chat::from_template(src).unwrap();
+        let row = chat.row().clone();
+        assert!(chat.is_inkling() && chat.tools_refused().is_none(), "{family}");
+        assert_eq!((row.name.as_str(), &row.call, row.turn, row.raw.is_none()), ("inkling", &Row::hermes().call, Some(tools::Turn::Inkling), true), "{family}");
+        assert_eq!(row.reasoning, Some((INK_THINK.to_string(), INK_END.to_string())), "{family}");
+        assert_eq!((row.split_marks().0.as_str(), row.answer_opening()), ("<think>", "<|message_model|><|content_text|>"), "{family}");
+        assert!(row.forces().is_some_and(|why| why.contains("a required or a named call is not")), "{family}");
+        // (the turn as the template writes it: the thinking's block, then the call's, its name before the mark and in the JSON, its keys sorted)
+        let turn = cut(&t, INK_HEADER, "<|content_model_end_sampling|>");
+        // (Inkling's template writes a turn's text block whatever it holds, Inkling 2's only where there is text)
+        let empty = if family == "Inkling" { format!("{INK_HEADER}{INK_TEXT}{INK_END}") } else { String::new() };
+        let head =
+            format!("{INK_HEADER}{INK_THINK}{THOUGHT}{INK_END}{empty}{INK_HEADER}plan_trip<|content_invoke_tool_json|>{{\"name\":\"plan_trip\",\"args\":{{");
+        assert!(turn.starts_with(&head) && turn.ends_with(&format!("}}}}{INK_END}<|content_model_end_sampling|>")), "{family}: {turn}");
+        same_json(&turn[head.len() - 1..turn.len() - format!("}}{INK_END}<|content_model_end_sampling|>").len()], ARGS);
+        let kind = Some(ReaderKind::Inkling { in_answer: false });
+        for reply in [turn, &turn[INK_HEADER.len()..], turn.trim_end_matches("<|content_model_end_sampling|>")] {
+            for n in [1, 3, 8, 1000] {
+                let s = seen(kind, row.clone(), false, reply, n);
+                assert_eq!((s.reasoning.concat().trim(), s.content.trim(), s.finish, s.calls.len()), (THOUGHT, "", "tool_calls", 1), "{family}, pieces of {n}");
+                assert_eq!(s.calls[0].0, "plan_trip", "{family}, pieces of {n}");
+                same_json(&s.calls[0].1.concat(), ARGS);
+            }
+            // (whole: the reader's text through the reasoning split and the tool parser)
+            let mut r = Inkling::new();
+            let read = r.feed(reply) + &r.finish();
+            let (think, rest) = crate::conv::Splitter::split(&read, false);
+            assert_eq!(think.trim(), THOUGHT, "{family}: {read}");
+            round_trip(&rest, &row);
+        }
+        reasoning(&format!("{INK_HEADER}{INK_THINK}{THOUGHT}{INK_END}"), Some(|| Box::<Inkling>::default()), false);
+        // (thinking, then an answer; the answer alone; an answer the prompt opened, `inkling_answer`; text under no mark)
+        let answer = "Three days in Zürich.";
+        let thought = format!("{INK_THINK}{THOUGHT}{INK_END}{INK_HEADER}{INK_TEXT}{answer}{INK_END}<|content_model_end_sampling|>");
+        for (reply, in_answer, think) in [
+            (thought.clone(), false, THOUGHT),
+            (format!("{INK_HEADER}{thought}"), false, THOUGHT),
+            (format!("{INK_HEADER}{INK_TEXT}{answer}{INK_END}"), false, ""),
+            (format!("{answer}{INK_END}"), true, ""),
+            (answer.to_string(), false, ""),
+        ] {
+            for n in [1, 4, 1000] {
+                let s = seen(Some(ReaderKind::Inkling { in_answer }), row.clone(), false, &reply, n);
+                assert_eq!(
+                    (s.reasoning.concat().trim(), s.content.trim(), s.finish, s.calls.len()),
+                    (think, answer, "stop", 0),
+                    "{family}: {reply}, pieces of {n}"
+                );
+            }
+        }
+        // (two calls in a turn, each a block of its own)
+        let call = |args: &str| format!("{INK_HEADER}plan_trip<|content_invoke_tool_json|>{{\"name\":\"plan_trip\",\"args\":{args}}}{INK_END}");
+        let two = format!("{}{}", call(ARGS), call(ARGS2));
+        for n in [1, 5, 1000] {
+            let s = seen(kind, row.clone(), false, &two, n);
+            assert_eq!((s.calls.len(), s.content.trim(), s.finish), (2, "", "tool_calls"), "{family}, pieces of {n}");
+            same_json(&s.calls[0].1.concat(), ARGS);
+            same_json(&s.calls[1].1.concat(), ARGS2);
+        }
+        // (where the prompt leaves the reply: at the header or before it, a block not yet begun; inside a text block the prompt opened)
+        let m = Value::Array(vec![parse(r#"{"role":"user","content":"Hi"}"#)]);
+        let prompt = chat.render_json(&m, &Options::new(true)).unwrap();
+        assert_eq!(prompt.ends_with(INK_HEADER), family == "Inkling", "{family}: {prompt}");
+        assert_eq!(ReaderKind::of(&row, &prompt), Some(ReaderKind::Inkling { in_answer: false }), "{family}");
+        let opened = format!("{prompt}{}", crate::reader::inkling_answer(&prompt));
+        assert!(opened.ends_with(&format!("<|end_message|>{INK_HEADER}{INK_TEXT}")), "{family}: {opened}");
+        assert_eq!(ReaderKind::of(&row, &format!("{opened}{{")), Some(ReaderKind::Inkling { in_answer: true }), "{family}");
+        // (the row is the reader's, not one derived from the template alone: from Inkling's the derivation finds no thinking and takes the header with
+        // the name of the function it rendered for a call's opening mark, which no call of another function begins with; Inkling 2's it refuses)
+        match chat.derive_row() {
+            Ok(d) => {
+                let open = d.call.open();
+                assert!(
+                    family == "Inkling" && d.reasoning.is_none() && d.turn.is_none() && open.starts_with(INK_HEADER) && open != INK_HEADER,
+                    "{family}: {d:?}"
+                );
+            }
+            Err(why) => assert!(family == "Inkling 2" && why.contains("not between marks of its own"), "{family}: {why}"),
+        }
+    }
 }
 
 /// An answer to the user after thinking: Muse's `to=user` message is the text, Gemma's text follows its channel.
