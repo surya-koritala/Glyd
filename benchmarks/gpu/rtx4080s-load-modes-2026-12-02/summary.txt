@@ -1,0 +1,56 @@
+auto, page cache cold before the load (5 loads; load average 6.5 to 29.4):
+  ready in, s: median 4.92, 4.90 to 5.84, n=5  [4.90 4.91 4.92 5.00 5.84]
+  ms a token (two replies of 128 tokens a load): median 15.186, 15.180 to 15.273, n=10
+  the files' bytes in the page cache, GiB: before 0.00 to 0.00, after the load 9.05 to 9.05, after the stop 9.05 to 9.05 (of 9.05)
+  the server's memory, MiB: VmRSS median 1524, 1487 to 1545, n=5; RssFile median 96, 96 to 96, n=5; VmLck median 0, 0 to 0, n=5
+  the container's file pages (memory.stat file), GiB: 9.07 to 9.07
+  /v1/glyd/info load: {"uncached": ["false"], "lock": ["false"], "locked_bytes": ["0"], "lock_refused_bytes": ["0"], "pinned_bytes": ["4096"], "warnings": ["[]"]}
+auto, page cache warm before the load (5 loads; load average 6.0 to 29.7):
+  ready in, s: median 4.20, 4.08 to 4.84, n=5  [4.08 4.15 4.20 4.24 4.84]
+  ms a token (two replies of 128 tokens a load): median 15.185, 15.180 to 15.265, n=10
+  the files' bytes in the page cache, GiB: before 9.05 to 9.05, after the load 9.05 to 9.05, after the stop 9.05 to 9.05 (of 9.05)
+  the server's memory, MiB: VmRSS median 1509, 1507 to 1563, n=5; RssFile median 96, 96 to 96, n=5; VmLck median 0, 0 to 0, n=5
+  the container's file pages (memory.stat file), GiB: 9.07 to 9.07
+  /v1/glyd/info load: {"uncached": ["false"], "lock": ["false"], "locked_bytes": ["0"], "lock_refused_bytes": ["0"], "pinned_bytes": ["4096"], "warnings": ["[]"]}
+mmap, page cache cold before the load (5 loads; load average 5.5 to 29.3):
+  ready in, s: median 4.98, 4.86 to 5.88, n=5  [4.86 4.97 4.98 5.03 5.88]
+  ms a token (two replies of 128 tokens a load): median 15.184, 15.180 to 15.192, n=10
+  the files' bytes in the page cache, GiB: before 0.00 to 0.00, after the load 9.05 to 9.05, after the stop 9.05 to 9.05 (of 9.05)
+  the server's memory, MiB: VmRSS median 1493, 1482 to 1540, n=5; RssFile median 96, 96 to 96, n=5; VmLck median 0, 0 to 0, n=5
+  the container's file pages (memory.stat file), GiB: 9.07 to 9.07
+  /v1/glyd/info load: {"uncached": ["false"], "lock": ["false"], "locked_bytes": ["0"], "lock_refused_bytes": ["0"], "pinned_bytes": ["4096"], "warnings": ["[]"]}
+mmap, page cache warm before the load (5 loads; load average 5.3 to 26.6):
+  ready in, s: median 4.20, 4.08 to 4.33, n=5  [4.08 4.09 4.20 4.26 4.33]
+  ms a token (two replies of 128 tokens a load): median 15.183, 15.178 to 15.189, n=10
+  the files' bytes in the page cache, GiB: before 9.05 to 9.05, after the load 9.05 to 9.05, after the stop 9.05 to 9.05 (of 9.05)
+  the server's memory, MiB: VmRSS median 1506, 1448 to 1539, n=5; RssFile median 96, 96 to 96, n=5; VmLck median 0, 0 to 0, n=5
+  the container's file pages (memory.stat file), GiB: 9.07 to 9.07
+  /v1/glyd/info load: {"uncached": ["false"], "lock": ["false"], "locked_bytes": ["0"], "lock_refused_bytes": ["0"], "pinned_bytes": ["4096"], "warnings": ["[]"]}
+lock, page cache cold before the load (5 loads; load average 6.3 to 21.7):
+  ready in, s: median 4.97, 4.92 to 5.64, n=5  [4.92 4.92 4.97 5.10 5.64]
+  ms a token (two replies of 128 tokens a load): median 15.183, 15.178 to 15.232, n=10
+  the files' bytes in the page cache, GiB: before 0.00 to 0.00, after the load 9.05 to 9.05, after the stop 9.05 to 9.05 (of 9.05)
+  the server's memory, MiB: VmRSS median 1516, 1507 to 1533, n=5; RssFile median 96, 96 to 96, n=5; VmLck median 0, 0 to 0, n=5
+  the container's file pages (memory.stat file), GiB: 9.07 to 9.07
+  /v1/glyd/info load: {"uncached": ["false"], "lock": ["true"], "locked_bytes": ["0"], "lock_refused_bytes": ["0"], "pinned_bytes": ["4096"], "warnings": ["[]"]}
+lock, page cache warm before the load (5 loads; load average 6.1 to 21.4):
+  ready in, s: median 4.19, 4.11 to 4.86, n=5  [4.11 4.16 4.19 4.21 4.86]
+  ms a token (two replies of 128 tokens a load): median 15.184, 15.179 to 15.235, n=10
+  the files' bytes in the page cache, GiB: before 9.05 to 9.05, after the load 9.05 to 9.05, after the stop 9.05 to 9.05 (of 9.05)
+  the server's memory, MiB: VmRSS median 1522, 1504 to 1536, n=5; RssFile median 96, 96 to 96, n=5; VmLck median 0, 0 to 0, n=5
+  the container's file pages (memory.stat file), GiB: 9.07 to 9.07
+  /v1/glyd/info load: {"uncached": ["false"], "lock": ["true"], "locked_bytes": ["0"], "lock_refused_bytes": ["0"], "pinned_bytes": ["4096"], "warnings": ["[]"]}
+direct, page cache cold before the load (5 loads; load average 5.9 to 24.6):
+  ready in, s: median 4.52, 4.39 to 5.23, n=5  [4.39 4.51 4.52 4.55 5.23]
+  ms a token (two replies of 128 tokens a load): median 15.185, 15.179 to 15.245, n=10
+  the files' bytes in the page cache, GiB: before 0.00 to 0.00, after the load 0.00 to 0.00, after the stop 0.00 to 0.00 (of 9.05)
+  the server's memory, MiB: VmRSS median 1519, 1491 to 1550, n=5; RssFile median 96, 96 to 96, n=5; VmLck median 0, 0 to 0, n=5
+  the container's file pages (memory.stat file), GiB: 0.01 to 0.01
+  /v1/glyd/info load: {"uncached": ["true"], "lock": ["false"], "locked_bytes": ["0"], "lock_refused_bytes": ["0"], "pinned_bytes": ["4096"], "warnings": ["[]"]}
+direct, page cache warm before the load (5 loads; load average 6.1 to 27.6):
+  ready in, s: median 4.60, 4.49 to 5.24, n=5  [4.49 4.51 4.60 4.69 5.24]
+  ms a token (two replies of 128 tokens a load): median 15.184, 15.178 to 15.219, n=10
+  the files' bytes in the page cache, GiB: before 9.05 to 9.05, after the load 0.00 to 0.00, after the stop 0.00 to 0.00 (of 9.05)
+  the server's memory, MiB: VmRSS median 1525, 1482 to 1559, n=5; RssFile median 96, 96 to 96, n=5; VmLck median 0, 0 to 0, n=5
+  the container's file pages (memory.stat file), GiB: 0.01 to 0.01
+  /v1/glyd/info load: {"uncached": ["true"], "lock": ["false"], "locked_bytes": ["0"], "lock_refused_bytes": ["0"], "pinned_bytes": ["4096"], "warnings": ["[]"]}

@@ -1,0 +1,55 @@
+== 2026-12-03T04:28:50Z; containers at the start: 
+
+--- lock, the default limit
+locked memory limit (ulimit -l, KiB): 8192; container memory limit: 4294967296
+Load mode lock: the GPU's weights read through the page cache; 2 MiB locked in the computer's memory, 51 MiB left in the page cache.
+/w/tinyq is served at http://127.0.0.1:8379: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+VmLck:	    1560 kB VmRSS:	  294248 kB 
+the file's mappings, locked: 1560 kB
+the server's exit: done
+
+--- lock, a limit of 64 KiB (--ulimit memlock=65536:65536)
+locked memory limit (ulimit -l, KiB): 64; container memory limit: 4294967296
+Load mode lock: the GPU's weights read through the page cache; 2 MiB locked in the computer's memory, 51 MiB left in the page cache.
+Warning: --load-mode lock: the weights the computer's memory holds (2 MiB) stays unlocked: the system's limit of locked memory is 64 KiB (RLIMIT_MEMLOCK (ulimit -l)), 0 KiB of it locked already; raise it with `ulimit -l unlimited` in the shell that starts glyd (as root, or with a memlock line in /etc/security/limits.conf), or LimitMEMLOCK=infinity in the service's systemd unit.
+glyd: --load-mode lock: the table model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_8.weight (4 KiB) stays unlocked: the system refused the lock (Cannot allocate memory (os error 12)); raise it with `ulimit -l unlimited` in the shell that starts glyd (as root, or with a memlock line in /etc/security/limits.conf), or LimitMEMLOCK=infinity in the service's systemd unit
+glyd: --load-mode lock: the table model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_9.weight (4 KiB) stays unlocked: the system refused the lock (Cannot allocate memory (os error 12)); raise it with `ulimit -l unlimited` in the shell that starts glyd (as root, or with a memlock line in /etc/security/limits.conf), or LimitMEMLOCK=infinity in the service's systemd unit
+glyd: --load-mode lock: the table model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_11.weight (4 KiB) stays unlocked: the system refused the lock (Cannot allocate memory (os error 12)); raise it with `ulimit -l unlimited` in the shell that starts glyd (as root, or with a memlock line in /etc/security/limits.conf), or LimitMEMLOCK=infinity in the service's systemd unit
+glyd: --load-mode lock: the table model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_12.weight (4 KiB) stays unlocked: the system refused the lock (Cannot allocate memory (os error 12)); raise it with `ulimit -l unlimited` in the shell that starts glyd (as root, or with a memlock line in /etc/security/limits.conf), or LimitMEMLOCK=infinity in the service's systemd unit
+glyd: --load-mode lock: the table model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_13.weight (4 KiB) stays unlocked: the system refused the lock (Cannot allocate memory (os error 12)); raise it with `ulimit -l unlimited` in the shell that starts glyd (as root, or with a memlock line in /etc/security/limits.conf), or LimitMEMLOCK=infinity in the service's systemd unit
+glyd: --load-mode lock: the table model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_14.weight (4 KiB) stays unlocked: the system refused the lock (Cannot allocate memory (os error 12)); raise it with `ulimit -l unlimited` in the shell that starts glyd (as root, or with a memlock line in /etc/security/limits.conf), or LimitMEMLOCK=infinity in the service's systemd unit
+glyd: --load-mode lock: the table model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_15.weight (4 KiB) stays unlocked: the system refused the lock (Cannot allocate memory (os error 12)); raise it with `ulimit -l unlimited` in the shell that starts glyd (as root, or with a memlock line in /etc/security/limits.conf), or LimitMEMLOCK=infinity in the service's systemd unit
+/w/tinyq is served at http://127.0.0.1:8379: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+VmLck:	      64 kB VmRSS:	  291960 kB 
+the file's mappings, locked: 64 kB
+the server's exit: done
+
+--- lock, memory pressure in a container of 1 GiB
+locked memory limit (ulimit -l, KiB): 8192; container memory limit: 1073741824
+Load mode lock: the GPU's weights read through the page cache; 2 MiB locked in the computer's memory, 51 MiB left in the page cache.
+/w/tinyq is served at http://127.0.0.1:8379: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+VmLck:	    1560 kB VmRSS:	  294028 kB 
+the file's mappings, locked: 1560 kB
+before the pressure: total: 64117456 bytes, 64117456 in the page cache
+filled: 880 MiB in /dev/shm; memory.current 1073111040 of 1073741824; anon 124862464 file 937660416 shmem 935329792 unevictable 1400832 
+after the pressure:  total: 64117456 bytes, 2326528 in the page cache
+VmLck:	    1560 kB VmRSS:	  294028 kB 
+the file's mappings, locked: 1560 kB, resident: 1560 kB
+oom_kill 0
+the server's exit: done
+
+--- mmap, memory pressure in a container of 1 GiB
+locked memory limit (ulimit -l, KiB): 8192; container memory limit: 1073741824
+Load mode mmap: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 53 MiB left in the page cache.
+/w/tinyq is served at http://127.0.0.1:8379: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+VmLck:	       0 kB VmRSS:	  292356 kB 
+the file's mappings, locked: 0 kB
+before the pressure: total: 64117456 bytes, 64117456 in the page cache
+filled: 880 MiB in /dev/shm; memory.current 1073037312 of 1073741824; anon 124387328 file 938688512 shmem 935329792 unevictable 0 
+after the pressure:  total: 64117456 bytes, 3166208 in the page cache
+VmLck:	       0 kB VmRSS:	  292060 kB 
+the file's mappings, locked: 0 kB, resident: 0 kB
+oom_kill 0
+the server's exit: done
+
+== end 2026-12-03T04:28:58Z
