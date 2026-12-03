@@ -610,7 +610,7 @@ pub enum AttnRounding {
 /// MHA, GQA, MQA attention.
 ///
 /// Roles: `q` [heads * head_dim (x2 with an `InQuery` gate), hidden], `k` [kv_heads * head_dim, hidden], `v` [kv_heads * v_head_dim,
-/// hidden] (absent with `k_eq_v`), `o` [hidden, heads * v_head_dim]; `q_bias`, `k_bias`, `v_bias` with `bias`; `q_norm`, `k_norm`
+/// hidden] (absent with `k_eq_v`), `o` [hidden, heads * v_head_dim]; `q_bias`, `k_bias`, `v_bias` with `bias` (and `o_bias` [hidden] where the family's class puts one on the output product too); `q_norm`, `k_norm`
 /// [head_dim] where those norms have a weight; `g` with an `Own` gate ([heads, hidden] with a `Head` one); `sinks` [heads] with `sinks`. With
 /// `kv_from` no `k`, `v`, `k_norm`. With an `OwnBias` gate, `g` and `g_head_bias` [heads] (not `g_bias`, which is a bias a row of the product `g`). With `v_res`,
 /// `v_res` [1].

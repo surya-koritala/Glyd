@@ -997,6 +997,9 @@ fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
         _ => legacy_rope(&k, hd, max_pos)?,
     };
     let bias = k.bool("attention_bias", mt == "qwen2")?;
+    // (Qwen2's attention has a bias on q, k and v and none on o. In Llama's, Mistral's and Qwen3's classes `attention_bias` puts one on the output
+    // product too, `o_proj.bias`: the role `o_bias`, named below beside the output product, so that a checkpoint's is read and not left)
+    let o_bias = bias && mt != "qwen2";
     k.expect("mlp_bias", &Value::Bool(false))?;
     let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
     let inter = k.usize("intermediate_size")?;
@@ -1066,10 +1069,17 @@ fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             prompt_kept: false,
         };
         let p = cv.layer(prefix, l);
-        let (ar, fr) = (
+        let (mut ar, fr) = (
             names::roles(attn, &p, 0, |r| (bias || !r.ends_with("_bias")) && (qk_norm || !matches!(r, "q_norm" | "k_norm"))),
             names::roles(part::MLP, &p, 0, all),
         );
+        if o_bias {
+            // (the output product's bias under its product's own name: `X.weight`'s is `X.bias`)
+            let at = ar.iter().position(|(r, _)| r == "o").ok_or_else(|| Error(format!("{mt}: an attention with no output product")))?;
+            let Source::Tensor(w) = &ar[at].1 else { return err(format!("{mt}: an output product that is not one tensor, with a bias")) };
+            let b = w.strip_suffix(".weight").map(|x| format!("{x}.bias")).ok_or_else(|| Error(format!("{mt}: {w} with a bias")))?;
+            ar.insert(at + 1, ("o_bias".to_string(), Source::Tensor(b)));
+        }
         // (the shapes: each matrix [rows, columns] as the heads and widths make it, each norm and bias its width)
         let (q, kvw) = (heads * hd, kv * hd);
         shape_roles(
@@ -1084,6 +1094,7 @@ fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
                 ("v", vec![kvw, d]),
                 ("v_bias", vec![kvw]),
                 ("o", vec![d, q]),
+                ("o_bias", vec![d]),
                 ("q_norm", vec![hd]),
                 ("k_norm", vec![hd]),
             ],
@@ -11301,6 +11312,27 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
     k.expect("engram_block_size", &Value::from(32))?;
     k.expect("num_hash_layers", &Value::from(0))?;
     let q = c.top.get("quantization_config").or(k.raw("quantization_config"));
+    // (the Engram tables' format, said in the quantization_config: FP8 with a power-of-two scale a block of 32 is what is read. Tables of MXFP4,
+    // rows of half the width, are another reader's format and are refused by name, as is any `engram_` key of the block that is not one of these)
+    if let Some(o) = q.and_then(Value::as_object) {
+        for (key, v) in o.iter().filter(|(key, v)| key.starts_with("engram_") && !v.is_null()) {
+            let ok = match key.as_str() {
+                "engram_embed_quant" => *v == "fp8",
+                "engram_embed_block_size" => *v == 32,
+                "engram_embed_scale_dtype" => *v == "ue8m0",
+                "engram_embed_layers" => {
+                    let set = |x: Option<&Value>| x.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect::<BTreeSet<u64>>());
+                    set(Some(v)).is_some() && set(Some(v)) == set(tc.get("engram_layer_ids"))
+                }
+                _ => return err(format!("{mt}: quantization_config.{key} is not a key of the Engram tables' format that is read")),
+            };
+            if !ok {
+                return err(format!(
+                    "{mt}: quantization_config.{key} {v}: the Engram tables are read as FP8 with a power-of-two scale a block of 32, on engram_layer_ids"
+                ));
+            }
+        }
+    }
     let fp8_block = Fp8::parse(
         q.map(|v| {
             let mut o = v.as_object().cloned().unwrap_or_default();

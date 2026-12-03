@@ -9622,3 +9622,55 @@ mod absent_keys {
         assert!(describe(&with(without(c, &["layer_norm_epsilon"]), "norm_eps", json!(1e-5))).is_ok());
     }
 }
+
+/// What a description would drop without a word is named or refused. `attention_bias` true in Llama's, Mistral's and Qwen3's classes puts a bias on
+/// the attention's output product as well as on q, k and v: the description names it (the role `o_bias`, which the CPU reference adds to the product
+/// as it does any product's bias), at the width of the model, so a checkpoint's is read; Qwen2's own form has none on o. And DeepSeek-V4.1's Engram
+/// tables in a format other than the release's FP8 (MXFP4 rows, which another reader takes), or under a key of the quantization block that is not
+/// read, are refused by name.
+#[test]
+fn what_would_be_dropped_unread_is_named_or_refused() {
+    use super::kinds::*;
+    let dense = |mt: &str, keys: serde_json::Value| {
+        let mut c = serde_json::json!({"model_type": mt, "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "head_dim": 16, "intermediate_size": 96, "vocab_size": 61, "max_position_embeddings": 4096, "sliding_window": null});
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        describe(&c).unwrap_or_else(|e| panic!("{mt}: {}", e.msg))
+    };
+    let biases = |d: &super::describe::Described| -> Vec<String> {
+        d.names().into_iter().filter(|n| n.contains("layers.1.self_attn.") && n.ends_with(".bias")).map(|n| n.rsplit('.').nth(1).unwrap().to_string()).collect()
+    };
+    for mt in ["llama", "mistral", "qwen3"] {
+        assert!(biases(&dense(mt, serde_json::json!({}))).is_empty(), "{mt}");
+        assert!(biases(&dense(mt, serde_json::json!({"attention_bias": false}))).is_empty(), "{mt}");
+        let d = dense(mt, serde_json::json!({"attention_bias": true}));
+        assert_eq!(biases(&d), ["k_proj", "o_proj", "q_proj", "v_proj"], "{mt}");
+        let o = d.names().into_iter().find(|n| n.ends_with("layers.0.self_attn.o_proj.bias")).unwrap();
+        assert_eq!(d.shapes.get(&o), Some(&vec![64]), "{mt}");
+        assert!(d.desc.blocks.iter().all(|b| !matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if !a.bias)), "{mt}");
+    }
+    assert_eq!(biases(&dense("qwen2", serde_json::json!({}))), ["k_proj", "q_proj", "v_proj"]);
+
+    let v41 = |keys: serde_json::Value| {
+        let mut c = fixture("deepseek_v41_config.json");
+        let q = if c.get("quantization_config").is_some() { &mut c["quantization_config"] } else { &mut c["text_config"]["quantization_config"] };
+        q.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        describe(&c)
+    };
+    let layers = fixture("deepseek_v41_config.json")["text_config"]["engram_layer_ids"].clone();
+    assert!(layers.is_array());
+    assert!(v41(serde_json::json!({})).is_ok());
+    let said =
+        serde_json::json!({"engram_embed_quant": "fp8", "engram_embed_block_size": 32, "engram_embed_scale_dtype": "ue8m0", "engram_embed_layers": layers});
+    v41(said).unwrap_or_else(|e| panic!("{}", e.msg));
+    for (keys, what) in [
+        (serde_json::json!({"engram_embed_quant": "mxfp4"}), "engram_embed_quant \"mxfp4\""),
+        (serde_json::json!({"engram_embed_block_size": 16}), "engram_embed_block_size 16"),
+        (serde_json::json!({"engram_embed_scale_dtype": "float32"}), "engram_embed_scale_dtype"),
+        (serde_json::json!({"engram_embed_layers": [0]}), "engram_embed_layers"),
+        (serde_json::json!({"engram_embed_rows": 4}), "engram_embed_rows is not a key"),
+    ] {
+        let e = v41(keys).err().unwrap_or_else(|| panic!("not refused: {what}")).msg;
+        assert!(e.contains(what), "{e}");
+    }
+}
