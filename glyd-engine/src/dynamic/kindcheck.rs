@@ -1097,7 +1097,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
     let mut dy = match id {
         // (its logits case runs the experts lossy; here the lossless level's)
         "glm" => super::glm::load(dir, &o, Layout::Tiered)?,
-        "nemotron-h" => crate::logits::load_dyn("nemotron", dir, &o, "penguin")?,
+        "nemotron-h" | "nemotron-puzzle" => crate::logits::load_dyn("nemotron", dir, &o, "penguin")?,
         _ => crate::logits::load_dyn(id, dir, &o, "penguin")?,
     };
     dy.reset()?;
@@ -1259,7 +1259,7 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
 
 /// The cases kindcheck runs (all of them where none is named): the logits checks' cases (src/logits.rs `cases`) but those
 /// `addfamily::NOT_KINDCHECKED` names, which `addfamily::half_added` holds this list to.
-pub const CASES: [&str; 66] = [
+pub const CASES: [&str; 67] = [
     "gemma4",
     "gemma4-kv",
     "qwen35",
@@ -1302,6 +1302,7 @@ pub const CASES: [&str; 66] = [
     "alpamayo-super",
     "ergo",
     "nemotron-h",
+    "nemotron-puzzle",
     "muse",
     "kimi",
     "kimi-dsa",

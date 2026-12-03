@@ -142,6 +142,7 @@ const SWITCHES: &[&str] = &[
 /// `packcheck --engine` is a switch where `bench --engine NAME` names an engine; `ceiling --fp8 PCT` takes a percent where `glmrandom --fp8` is a switch.
 const BY_COMMAND: &[(&str, &str, bool)] = &[
     ("packcheck", "engine", false),
+    ("nhrandom", "puzzle", false),
     ("tiercheck", "report", false),
     ("storebench", "plan", false),
     ("calibrate-experts", "synthetic", false),

@@ -287,6 +287,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "tpbench" => glyd_engine::dynamic::tp::bench(&a),
         "tpgather" => glyd_engine::dynamic::tp::gather_bench(&a),
         "kimilayers" => glyd_engine::kimi_ref::layers(&a),
+        "nhrandom" if a.has("puzzle") => glyd_engine::kcheck_nh::random_puzzle(Path::new(a.need(1, "OUT")?)),
         "nhrandom" => glyd_engine::kcheck_nh::random(Path::new(a.need(1, "OUT")?), a.num("latent", 0usize)?, a.num("experts", 16usize)?),
         "nhtoy" => {
             // --expert-cache (auto, auto:GIB or GIB) runs the model through the expert cache, how it serves a miss as --offload-mode (one mode), --cpu-threads and --cpu-pin say

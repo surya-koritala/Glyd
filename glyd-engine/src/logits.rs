@@ -4669,6 +4669,16 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "nemotron-puzzle",
+            family: "Nemotron-H puzzle under the omni wrapper (each mixture-of-experts layer its own count of experts, width and count a token, in a latent)",
+            weights: Weights::Random(crate::kcheck_nh::random_puzzle),
+            engine: nemotron_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
             id: "deepseek-v41",
             family: "DeepSeek-V4.1 (CSA2's shared compressed attention, lagged mHC, Engram, mixture of experts)",
             weights: Weights::Random(deepseek_v41_random),
@@ -5376,7 +5386,7 @@ pub const LEVEL_HB_OPEN: [(&str, &str); 0] = [];
 /// families whose experts a release stacks in one tensor a layer, at the levels a save of them a pack an expert gives (`pack::walk`): Granite Swash's
 /// stacks as stored, Ergo's turned (each expert's output normed by its own weight), Inkling's interleaved (beside the experts every token takes), and
 /// Intern-S2's banks several layers read.
-const LEVEL_BLOCK_CASES: [&str; 7] = ["qwen35", "gemma4", "nemotron-h", "granite-moe", "ergo", "inkling", "intern"];
+const LEVEL_BLOCK_CASES: [&str; 8] = ["qwen35", "gemma4", "nemotron-h", "nemotron-puzzle", "granite-moe", "ergo", "inkling", "intern"];
 
 /// A mixture-of-experts case's model in `dir` with every matrix as `dir` holds it: the release's lossless, or a hummingbird directory's
 /// experts in their codes. (GLM-5.3-Flash's logits case runs its experts at a block level; here they are lossless, as kindcheck loads them.)
@@ -8560,7 +8570,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
         "glm" => crate::dynamic::glm::load(dir, &DynOpts { layout: Some(Layout::Tiered), ..o.clone() }, level_layout(level)?.unwrap_or(Layout::Int6))?,
         // (its experts at the level asked: the lossless one where none is)
-        "nemotron" => crate::dynamic::nemotron::load(dir, o, level_layout(level)?.unwrap_or(Layout::Tiered))?,
+        "nemotron" | "nemotron-puzzle" => crate::dynamic::nemotron::load(dir, o, level_layout(level)?.unwrap_or(Layout::Tiered))?,
         // (DeepSeek-V4 and V4.1: one loader of the compressed attention's lowering)
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load(dir, o)?,
         "qwen4x" | "qwen4x-s2" => crate::dynamic::qwen4x::load(dir, o)?,
@@ -8572,7 +8582,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         other => {
             return err(format!(
-                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, ernie or a family of described layers"
+                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, nemotron-puzzle, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, ernie or a family of described layers"
             ))
         }
     })
@@ -8687,6 +8697,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "glm-dsa" => glm_dsa_random(dir),
         "glm-dsa-f8" => glm_dsa_f8_random(dir),
         "nemotron" => crate::kcheck_nh::random(dir, 0, 16),
+        "nemotron-puzzle" => crate::kcheck_nh::random_puzzle(dir),
         "deepseek-v4" => crate::dsv4_ref::random(dir, None),
         "deepseek-v41" => deepseek_v41_random(dir),
         "qwen4x" => qwen4x_random(dir),
@@ -8698,7 +8709,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         other => match cases().into_iter().find(|c| c.id == other).map(|c| c.weights) {
             Some(Weights::Random(make)) => make(dir),
             _ => err(format!(
-                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, ernie or another random case of `cases` (each + q4: its tables on the host at 4 bits)"
+                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, nemotron-puzzle, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, ernie or another random case of `cases` (each + q4: its tables on the host at 4 bits)"
             )),
         },
     }
