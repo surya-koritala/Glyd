@@ -4916,6 +4916,7 @@ mod tests {
             let (add, add_blk) = (format!("{:?}", Op::Add { x: Slot::D }), format!("{:?}", Op::Add { x: Slot::Blk }));
             let tail = |l: usize| names(&d.layers[l])[names(&d.layers[l]).len() - 2..].to_vec();
             match between {
+                Between::Messages { .. } => unreachable!("not one of the three"),
                 Between::FinalNorm => {
                     assert_eq!(first(0)[..2], [add.clone(), norm(Slot::X, w1, Slot::H)]);
                     for p in [1, 2] {

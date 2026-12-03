@@ -274,6 +274,13 @@ impl Depth {
         input
     }
 
+    /// The sources of the messages a looped run's next pass reads (`kinds::Between::Messages`), from the state a pass left: the groups it closed after
+    /// its first (`before` groups were closed when the run was entered, and the pass's first is the residual it was entered with, every pass's alike),
+    /// then its open group's partial sum, the residual it left.
+    pub fn bank(&self, before: usize) -> Vec<Vec<f32>> {
+        self.sources.iter().skip(before + 1).chain(self.partial.as_ref()).cloned().collect()
+    }
+
     /// The block's output added to the partial sum (the output itself where a group just started).
     pub fn add(&mut self, o: &[f32]) {
         self.partial = Some(match self.partial.take() {
@@ -337,7 +344,7 @@ impl RefModel {
         // (a final norm with no weight names no tensor, Dory's: it holds none)
         let final_norm = if d.final_norm.is_empty() { Vec::new() } else { get(src, &d.final_norm)?.1 };
         let layers = match &d.looped {
-            Some(lp) => Self::passes(lp, layers, &desc, &final_norm)?,
+            Some(lp) => Self::passes(lp, layers, &desc, &final_norm, &p)?,
             None => layers,
         };
         Ok(RefModel { final_norm, embed, head, layers, desc, p, record: None, order: d.order(), before: Vec::new() })
@@ -374,16 +381,45 @@ impl RefModel {
     /// run's last, of the pass before), a run with a block that names another by its place (keys and values shared from a block, a compressed
     /// attention's shared parts, a bank of experts), with residual streams, or with a depth mix, whose rules span blocks, and a block after the run
     /// that names one of the run or after it by its place (its place among the layers that run is another).
-    fn passes(lp: &crate::runtime::kinds::Looped, layers: Vec<RefLayer>, desc: &ModelDesc, final_norm: &[f32]) -> Result<Vec<RefLayer>> {
-        use crate::runtime::kinds::{Between, Comp, Indexer, Looped};
+    ///
+    /// A run on the depth mix is the one whose later passes start again from its entry and read messages (`Between::Messages`, Inkling 2 Mini's), and
+    /// that form is of no other run: every block of the run on the normed depth mix, an attention or a feed-forward, the run's first block one that
+    /// opens a group of layers, after a block or more. Its first block of each pass says so (`RefLayer::restarts`), and each block of a later pass holds
+    /// its messages' queries (`RefLayer::messages`), rows of the model's roles `msg_queries` and `msg_kv_queries` (`p`): the run's layer i (an attention's
+    /// block and a feed-forward's) reads rows 2i and 2i + 1 of the first as its attention's queries' and its feed-forward's, and of the second as its
+    /// keys' and its values'.
+    fn passes(lp: &crate::runtime::kinds::Looped, layers: Vec<RefLayer>, desc: &ModelDesc, final_norm: &[f32], p: &Params) -> Result<Vec<RefLayer>> {
+        use crate::runtime::kinds::{Between, Comp, DepthMixP, Indexer, Looped};
         lp.held_by(layers.len())?;
         if let Some(why) = lp.unbuilt() {
             return err(why);
         }
+        let messages = matches!(lp.between, Between::Messages { .. });
+        if messages {
+            let (a, b) = lp.blocks;
+            let normed = |l: &RefLayer| matches!(l.block.residual, Residual::DepthMix(DepthMixP { normed: true, .. }));
+            let pairs = layers[a..b]
+                .chunks(2)
+                .all(|c| matches!(c, [x, y] if matches!(x.block.body, Body::Mixer(Mixer::Attention(_))) && matches!(y.block.body, Body::Ffn(_))));
+            let opens = matches!(layers[a].block.residual, Residual::DepthMix(DepthMixP { starts: true, .. }));
+            if a == 0 || !layers[a..b].iter().all(normed) || !pairs || !opens {
+                return err(format!(
+                    "looped depth over blocks {a}..{b} whose later passes read messages: a run of layers of an attention and a feed-forward on the normed \
+                     depth mix, after a block or more, its first block opening a group of layers"
+                ));
+            }
+            let d = desc.hidden;
+            for r in ["msg_queries", "msg_kv_queries"] {
+                if p.opt(r).map(<[f32]>::len) != Some((b - a) * d) {
+                    return err(format!("looped depth over blocks {a}..{b} whose later passes read messages: the model's role {r} is not [{}, {d}]", b - a));
+                }
+            }
+        }
         let shared = |l: &RefLayer| matches!(&l.block.body, Body::Mixer(Mixer::Mla(Mla { indexer: Some(Indexer { shared: true, .. }), .. })));
         let by_place = |l: &RefLayer| l.kv_from().is_some() || matches!(&l.block.body, Body::Mixer(Mixer::Compressed(Comp { share: Some(_), .. })));
         for (b, l) in layers.iter().enumerate().take(lp.blocks.1).skip(lp.blocks.0) {
-            if by_place(l) || l.width() != l.hidden || matches!(l.block.residual, Residual::DepthMix(_) | Residual::Parallel) {
+            let mixed = matches!(l.block.residual, Residual::DepthMix(_));
+            if by_place(l) || l.width() != l.hidden || mixed != messages || l.block.residual == Residual::Parallel {
                 return err(format!(
                     "looped depth over block {b} ({:?}, {:?}): a block that reads another's by its place, residual streams, a depth mix or a parallel \
                      block in a looped run is not run yet",
@@ -426,6 +462,19 @@ impl RefModel {
             // (every pass, the first too, starts from the final norm of the residual plus the entry's: the run's first block, `RefLayer::enter`)
             if lp.between == Between::FinalNormPlusEntry && b == lp.blocks.0 {
                 l.enters = Some((desc.final_norm, final_norm.to_vec(), pass == 0));
+            }
+            // (passes that start again from the entry and read messages: the run's first block of each pass, and a later pass's blocks' queries)
+            if messages && b == lp.blocks.0 {
+                l.restarts = Some(pass == 0);
+            }
+            if messages && pass > 0 {
+                let (d, i) = (desc.hidden, (b - lp.blocks.0) / 2);
+                let row = |role: &str, r: usize| p.vec(role).map(|v| v[r * d..][..d].to_vec());
+                let q = match l.block.body {
+                    Body::Mixer(_) => [row("msg_queries", 2 * i)?, row("msg_kv_queries", 2 * i)?, row("msg_kv_queries", 2 * i + 1)?].concat(),
+                    _ => row("msg_queries", 2 * i + 1)?,
+                };
+                l.messages = Some((q, desc.final_norm.eps));
             }
             out.push(l);
         }
@@ -553,6 +602,10 @@ impl RefModel {
         let mut parallel: Option<Vec<Vec<f32>>> = None;
         // (each token's entry of a looped run that starts every pass from it: the first pass's start takes it, `RefLayer::enter`)
         let mut entries: Vec<Option<Vec<f32>>> = vec![None; tokens.len()];
+        // (a looped run whose later passes start again from its entry and read messages, `Between::Messages`: each token's depth state as the run's
+        // first pass found it, and the sources of the messages its pass reads, which the pass before left)
+        let mut kept: Vec<Option<Depth>> = vec![None; tokens.len()];
+        let mut banks: Vec<Vec<Vec<f32>>> = vec![Vec::new(); tokens.len()];
         // (the normed inputs of the blocks a later block reads, `Moe::input_of`: each token's, held when the block runs)
         let sources: std::collections::BTreeSet<usize> = self.layers.iter().filter_map(RefLayer::input_of).collect();
         let mut held: std::collections::BTreeMap<usize, Vec<Vec<f32>>> = std::collections::BTreeMap::new();
@@ -662,11 +715,24 @@ impl RefModel {
             let (wn, wp) = l.mix_weights(open).map_err(|e| e.context(format!("block {b}")))?;
             let queries = l.mix_queries();
             for (t, dt) in depth.iter_mut().enumerate() {
+                // (a pass's start of a run whose later passes start again from its entry: the first keeps the state; a later one takes its messages'
+                // sources from the state the pass before left, and puts the kept state back)
+                match (l.restarts, &kept[t]) {
+                    (Some(true), _) => kept[t] = Some(dt.clone()),
+                    (Some(false), Some(k)) => {
+                        banks[t] = dt.bank(k.sources.len());
+                        *dt = k.clone();
+                    }
+                    (Some(false), None) => return err(format!("block {b}: a later pass of a looped run that starts again from its entry, before its first")),
+                    (None, _) => {}
+                }
                 // (Inkling 2's form: the normed mix by each of the block's queries, `wn` their rows)
                 let input = match dm.normed {
                     true => dt.input_normed(dm.starts, &wn, queries, d),
                     false => dt.input(dm.starts, &wn, &wp, l.block.norm_in.eps),
                 };
+                // (a later pass's block: its inputs through the message gates)
+                let input = l.gated(&input, &banks[t]).map_err(|e| e.context(format!("block {b}")))?;
                 let o = l.output(seqs[t], pos[t], tokens[t], &input)?;
                 dt.add(&o);
             }
@@ -1273,7 +1339,7 @@ mod tests {
         use crate::runtime::kinds::{Between, Looped, PassCache};
         let looped = |lp: Looped| -> Result<RefModel> {
             let mut m = parallel_model(false);
-            m.layers = RefModel::passes(&lp, std::mem::take(&mut m.layers), &m.desc, &m.final_norm)?;
+            m.layers = RefModel::passes(&lp, std::mem::take(&mut m.layers), &m.desc, &m.final_norm, &m.p)?;
             Ok(m)
         };
         let rms = Norm::rms(1e-6);
@@ -1339,9 +1405,191 @@ mod tests {
         if let Body::Mixer(Mixer::Attention(a)) = &mut shares.layers[2].block.body {
             a.kv_from = Some(0);
         }
-        let e = RefModel::passes(&Looped::whole(4, 2, Between::AsIs), shares.layers, &shares.desc, &shares.final_norm).map(|_| ()).unwrap_err().msg;
+        let e = RefModel::passes(&Looped::whole(4, 2, Between::AsIs), shares.layers, &shares.desc, &shares.final_norm, &shares.p).map(|_| ()).unwrap_err().msg;
         assert!(e.contains("reads another's by its place"), "{e}");
         assert_eq!(Looped { blocks: (2, 4), ..Looped::whole(6, 2, Between::AsIs) }.order(6), [(0, 0), (1, 0), (2, 0), (3, 0), (2, 1), (3, 1), (4, 0), (5, 0)]);
+    }
+
+    /// A model of four layers of an attention and a gated MLP on the normed depth mix, a group a layer, for a run with messages
+    /// (`Between::Messages`): the parallel model's parts, layer 2's attention of three inputs (three mixes, a norm each), every layer of layers 1 and 2
+    /// with gates of rank 3 (the attention's three and the MLP's), and the model's queries of the messages. `gates` 0 makes every gate's two last
+    /// products zero: a gate that hands its input on.
+    fn messages_model(gates: f32) -> RefModel {
+        use crate::runtime::kinds::{DepthMixP, Mixer};
+        let (two, rank) = (parallel_model(false), 3);
+        let mut layers = Vec::new();
+        for l in 0..4 {
+            for (j, src) in two.layers[2 * (l % 2)..][..2].iter().enumerate() {
+                let (mut block, mut p) = (src.block.clone(), Params::new());
+                for (role, w) in &src.p.t {
+                    p.put(
+                        role,
+                        &w.shape,
+                        fill(&format!("msg{l}.{j}.{role}"), w.len(), if role == "norm_in" { 0.5 } else { -0.5 }, if role == "norm_in" { 1.5 } else { 0.5 }),
+                    );
+                }
+                let three = l == 2 && j == 0;
+                if let (true, Body::Mixer(Mixer::Attention(a))) = (three, &mut block.body) {
+                    a.kv_in = true;
+                    p.put("k_in_norm", &[D], fill("msg.kn", D, 0.5, 1.5));
+                    p.put("v_in_norm", &[D], fill("msg.vn", D, 0.5, 1.5));
+                }
+                let queries = if three { 3 } else { 1 };
+                block.residual = Residual::DepthMix(DepthMixP { starts: j == 0, normed: true, queries });
+                if l > 0 || j == 1 {
+                    p.put("mix_query", &[queries, D], fill(&format!("msg{l}.{j}.mix"), queries * D, -2.0, 2.0));
+                }
+                if l == 1 || l == 2 {
+                    for g in if j == 0 { &["msg", "msg_k", "msg_v"][..] } else { &["msg"][..] } {
+                        p.put(&format!("{g}_down"), &[rank, 2 * D], fill(&format!("msg{l}.{j}.{g}.down"), rank * 2 * D, -0.5, 0.5));
+                        p.put(&format!("{g}_forget"), &[D, rank], fill(&format!("msg{l}.{j}.{g}.forget"), D * rank, -gates, gates));
+                        p.put(&format!("{g}_gain"), &[D, rank], fill(&format!("msg{l}.{j}.{g}.gain"), D * rank, -gates, gates));
+                    }
+                }
+                layers.push(RefLayer::new(block, D, p));
+            }
+        }
+        let mut m = two;
+        m.desc.blocks = layers.iter().map(|l| l.block.clone()).collect();
+        m.desc.head.collapse = Collapse::NormedMix;
+        m.p.put("out_mix_query", &[D], fill("msg.out", D, -2.0, 2.0));
+        m.p.put("msg_queries", &[4, D], fill("msg.q", 4 * D, -2.0, 2.0));
+        m.p.put("msg_kv_queries", &[4, D], fill("msg.kv", 4 * D, -2.0, 2.0));
+        m.layers = layers;
+        m
+    }
+
+    /// Inkling 2 Mini's looped run (`Between::Messages`) by hand, on a model of four layers on the normed depth mix whose layers 1 and 2 run three times.
+    /// A token's first pass is the model's with no loop. Each later pass starts from the depth mix's state as layer 1 found it (the embedding a source,
+    /// layer 0's output the open group), and every input of its layers takes a message: the normed mix, by a row of the model's queries, of the one
+    /// group the pass before closed after its first (layer 1's output) and the residual it left (layer 2's). Layer 1's attention reads one mix, so its
+    /// three inputs are that mix through three gates, under its one norm; layer 2's reads three mixes, each through its own gate and its own norm; a
+    /// feed-forward's one mix goes through one gate. The gate is written out: the two normed and rounded to bf16 side by side, the first product
+    /// rounded to bf16, one minus the tanh of the second times the input plus the tanh of the third times the message. The logits are the model's,
+    /// in a batch and a token at a time. With gates that hand their input on (products of zeros) the model is the hand's with no message, which is not
+    /// the gated one: the messages change the logits. Refused: a run from the model's first block, and one that does not start where a group does.
+    #[test]
+    fn a_run_with_messages_starts_each_pass_again_and_gates_a_message_into_every_input() {
+        use super::super::attention::{step_valued, KvCache};
+        use crate::runtime::kinds::{Attn, Between, Looped, Mixer, PassCache};
+        let lp = Looped { blocks: (2, 6), passes: 3, between: Between::Messages { rank: 3 }, cache: PassCache::Own };
+        let looped = |gates: f32| -> RefModel {
+            let mut m = messages_model(gates);
+            m.layers = RefModel::passes(&lp, std::mem::take(&mut m.layers), &m.desc, &m.final_norm, &m.p).unwrap_or_else(|e| panic!("{}", e.msg));
+            m
+        };
+        let rms = Norm::rms(1e-6);
+        let tokens = [3u32, 7, 1, 5];
+        // (the normed mix by hand: each source over its RMS, scored by the query over sqrt(D), the softmax's weights of the normed sources)
+        let mix = |srcs: &[&Vec<f32>], q: &[f32]| -> Vec<f32> {
+            let n: Vec<Vec<f32>> =
+                srcs.iter().map(|v| v.iter().map(|x| x / (v.iter().map(|x| x * x).sum::<f32>() / D as f32 + 1e-6).sqrt()).collect()).collect();
+            let s: Vec<f32> = n.iter().map(|v| v.iter().zip(q).map(|(a, b)| a * b).sum::<f32>() / (D as f32).sqrt()).collect();
+            let top = s.iter().copied().fold(f32::MIN, f32::max);
+            let z: f32 = s.iter().map(|x| (x - top).exp()).sum();
+            (0..D).map(|i| n.iter().zip(&s).map(|(v, x)| (x - top).exp() / z * v[i]).sum()).collect()
+        };
+        // (the gate by hand)
+        let gate = |h: &[f32], m: &[f32], p: &Params, g: &str| -> Vec<f32> {
+            let unit = |v: &[f32]| {
+                v.iter().map(|x| crate::runtime::reference::bf16(x / (v.iter().map(|x| x * x).sum::<f32>() / D as f32 + 1e-6).sqrt())).collect::<Vec<f32>>()
+            };
+            let pair = [unit(h), unit(m)].concat();
+            let w = |role: &str| p.vec(&format!("{g}_{role}")).unwrap();
+            let low: Vec<f32> =
+                w("down").chunks(2 * D).map(|r| crate::runtime::reference::bf16(r.iter().zip(&pair).map(|(a, b)| a * b).sum::<f32>())).collect();
+            let of = |m: &[f32], i: usize| m[i * low.len()..][..low.len()].iter().zip(&low).map(|(a, b)| a * b).sum::<f32>().tanh();
+            (0..D).map(|i| (1.0 - of(w("forget"), i)) * h[i] + of(w("gain"), i) * m[i]).collect()
+        };
+        let by_hand = |with: bool, gates: f32| -> Vec<Vec<f32>> {
+            let hand = messages_model(gates);
+            let mut caches: Vec<Vec<KvCache>> = (0..3).map(|_| (0..4).map(|_| KvCache::default()).collect()).collect();
+            let mut out = Vec::new();
+            for (t, &id) in tokens.iter().enumerate() {
+                let (mut sources, mut partial): (Vec<Vec<f32>>, Vec<f32>) = (Vec::new(), hand.embed_row(id as usize));
+                let mut layer = |sources: &mut Vec<Vec<f32>>, partial: &mut Vec<f32>, l: usize, pass: usize, bank: Option<&[Vec<f32>]>| {
+                    let (ab, fb) = (&hand.layers[2 * l], &hand.layers[2 * l + 1]);
+                    let Body::Mixer(Mixer::Attention(a)) = &ab.block.body else { unreachable!() };
+                    let all = |s: &Vec<Vec<f32>>, p: &Vec<f32>| s.iter().chain([p]).cloned().collect::<Vec<Vec<f32>>>();
+                    let now = all(sources, partial);
+                    let now: Vec<&Vec<f32>> = now.iter().collect();
+                    let mut inputs: Vec<Vec<f32>> = match (sources.is_empty(), a.kv_in) {
+                        (true, _) => vec![partial.clone()],
+                        (false, false) => vec![mix(&now, ab.p.vec("mix_query").unwrap())],
+                        (false, true) => ab.p.vec("mix_query").unwrap().chunks(D).map(|q| mix(&now, q)).collect(),
+                    };
+                    // (the layer opens a group: the open one closes)
+                    sources.push(partial.clone());
+                    let (rows, kv) = (hand.p.vec("msg_queries").unwrap(), hand.p.vec("msg_kv_queries").unwrap());
+                    let i = l.wrapping_sub(1);
+                    if let Some(bank) = bank {
+                        let bank: Vec<&Vec<f32>> = bank.iter().collect();
+                        let qs = [&rows[2 * i * D..][..D], &kv[2 * i * D..][..D], &kv[(2 * i + 1) * D..][..D]];
+                        inputs = (0..3).map(|s| gate(&inputs[s.min(inputs.len() - 1)], &mix(&bank, qs[s]), &ab.p, ["msg", "msg_k", "msg_v"][s])).collect();
+                    }
+                    let roles = if a.kv_in { ["norm_in", "k_in_norm", "v_in_norm"] } else { ["norm_in"; 3] };
+                    let h: Vec<f32> = inputs.iter().zip(roles).flat_map(|(x, r)| norm(&rms, x, ab.p.opt(r), None)).collect();
+                    let o = step_valued(&Attn { kv_in: inputs.len() == 3, ..a.clone() }, &ab.p, &mut caches[pass][l], None, &h, None, t as u32).unwrap();
+                    *partial = o;
+                    let now = all(sources, partial);
+                    let now: Vec<&Vec<f32>> = now.iter().collect();
+                    let mut input = mix(&now, fb.p.vec("mix_query").unwrap());
+                    if let Some(bank) = bank {
+                        let bank: Vec<&Vec<f32>> = bank.iter().collect();
+                        input = gate(&input, &mix(&bank, &rows[(2 * i + 1) * D..][..D]), &fb.p, "msg");
+                    }
+                    let f = ffn::mlp(&mlp(), &fb.p, "", &norm(&rms, &input, fb.p.opt("norm_in"), None)).unwrap();
+                    partial.iter_mut().zip(&f).for_each(|(p, f)| *p += f);
+                };
+                layer(&mut sources, &mut partial, 0, 0, None);
+                let kept = (sources.clone(), partial.clone());
+                let mut bank: Option<Vec<Vec<f32>>> = None;
+                for pass in 0..3 {
+                    if pass > 0 {
+                        // (the pass before's groups after its first, then the residual it left; the state put back)
+                        bank = Some(sources[kept.0.len() + 1..].iter().chain([&partial]).cloned().collect());
+                        assert_eq!(bank.as_ref().unwrap().len(), 2);
+                        (sources, partial) = kept.clone();
+                    }
+                    for l in 1..3 {
+                        layer(&mut sources, &mut partial, l, pass, bank.as_deref().filter(|_| with));
+                    }
+                }
+                layer(&mut sources, &mut partial, 3, 0, None);
+                let now: Vec<&Vec<f32>> = sources.iter().chain([&partial]).collect();
+                let y = norm(&rms, &mix(&now, hand.p.vec("out_mix_query").unwrap()), Some(&hand.final_norm), None);
+                out.push(matvec_w(hand.head_w(), D, &y));
+            }
+            out
+        };
+        let near = |a: &[Vec<f32>], b: &[Vec<f32>]| a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let mut m = looped(0.5);
+        assert_eq!(m.layers.len(), 16);
+        assert_eq!(m.bytes(), messages_model(0.5).bytes(), "the weights once");
+        let got = m.forward(&tokens, 0).unwrap();
+        let hand = by_hand(true, 0.5);
+        assert!(near(&got, &hand) < 2e-5, "the model's logits against the hand's: {}", near(&got, &hand));
+        let mut stepped = looped(0.5);
+        for (t, &id) in tokens.iter().enumerate() {
+            assert_eq!(stepped.forward(&[id], t as u32).unwrap()[0], got[t], "token {t} alone");
+        }
+        // (gates that hand their input on: the passes with no message, which the messages are not)
+        let open = looped(0.0).forward(&tokens, 0).unwrap();
+        let none = by_hand(false, 0.0);
+        assert!(near(&open, &none) < 2e-5, "gates of zeros against the hand's with no message: {}", near(&open, &none));
+        assert!(near(&by_hand(false, 0.5), &hand) > 1e-2, "the messages change the logits");
+        let refused = |lp: Looped, words: &str| {
+            let m = messages_model(0.5);
+            let e = RefModel::passes(&lp, m.layers, &m.desc, &m.final_norm, &m.p).map(|_| ()).unwrap_err().msg;
+            assert!(e.contains(words), "{words}: {e}");
+        };
+        refused(Looped { blocks: (0, 4), ..lp }, "after a block or more");
+        refused(Looped { blocks: (3, 7), ..lp }, "its first block opening a group");
+        refused(Looped { between: Between::AsIs, ..lp }, "a depth mix");
+        let mut short = messages_model(0.5);
+        short.p.put("msg_queries", &[2, D], vec![0.0; 2 * D]);
+        let e = RefModel::passes(&lp, short.layers, &short.desc, &short.final_norm, &short.p).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("msg_queries is not [4, 8]"), "{e}");
     }
 
     /// Lagged mHC (DeepSeek-V4.1): a block's input is the streams weighed by the previous block's own input weights, the first block's by

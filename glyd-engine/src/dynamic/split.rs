@@ -1204,8 +1204,11 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }
     // (looped depth is the dense lowering's (`lower::dense`), the normalized layers' (`ngpt::RUNS`) and the latent attention's on plain residuals
     // (`PLAIN_RUNS`, `lower::latent_moe`))
-    if d.looped.is_some() {
-        if let Some(p) = open(crate::runtime::kinds::Looped::NOT_RUN) {
+    // (passes that start again from the run's entry and read messages of the pass before are Inkling 2's lowering's alone, `inkling2::RUNS`)
+    if let Some(lp) = &d.looped {
+        use crate::runtime::kinds::{Between, Looped};
+        let part = if matches!(lp.between, Between::Messages { .. }) { Looped::MESSAGES_NOT_RUN } else { Looped::NOT_RUN };
+        if let Some(p) = open(part) {
             return Some(p);
         }
     }

@@ -427,7 +427,7 @@ extern "C" __global__ void __launch_bounds__(256) rmsnorm_in(const bf16* x, cons
 // t's eight-value chunks t and t + 512 (16-byte loads), the sources read four at a time with every source's sums in registers, each sum a warp's butterfly
 // and then the warps' in order. One kernel where four ran before (the add, the mix on one SM reading a source at a time, the push, the norm): a launch
 // and a pass over the rows in place of four. D a multiple of 8, up to 8,192.
-// With `normed` (Inkling 2's block attention residuals, `DepthMixP::normed`; 0: Kimi-K3's form above): each score times 1 / sqrt(D) as well, and where there is a
+// With the normed form (`mode` & 1: Inkling 2's block attention residuals, `DepthMixP::normed`; 0: Kimi-K3's form above): each score times 1 / sqrt(D) as well, and where there is a
 // source (nb > 0) each source and the partial sum weighed normed, its value times its RMS's factor (the same eps) in the mix; with none the mix is the partial sum.
 #define DM_SOURCES 16  // a depth mix's sources at most (Kimi-K3: 9)
 #define DM_T 512
@@ -451,13 +451,19 @@ __device__ __forceinline__ void dm_store(bf16* r, int t, int D, int j, const flo
     for (int e = 0; e < 8; e++) h[e] = f2b(v[e]);
     *(uint4*)(r + c) = q;
 }
+// `mode`'s bits: 1 the normed form (above); DM_RAW, no norm after the mix: y is the mix itself, rounded (w is read and not used), the input of a gate that
+// norms after it (`msg_gate`); DM_ROWS, the partial sum's rows are rs apart as the sources' are, x a column of the sources' own rows (a message's sources: the
+// groups a pass closed and, last in the row, the residual it left).
+#define DM_RAW 2
+#define DM_ROWS 4
 extern "C" __global__ void __launch_bounds__(DM_T) depth_mix(const bf16* blk, long long rs, int nb, bf16* x, const bf16* o, const bf16* wn, const bf16* wp, bf16* push, const bf16* w, bf16* y, int ys, int D, float eps,
-                                                              int plus1, int normed) {
+                                                              int plus1, int mode) {
     const size_t i = blockIdx.x;
     const int tid = threadIdx.x, wi = tid >> 5, lane = tid & 31;
+    const int normed = mode & 1;
     __shared__ float red[DM_T / 32][2 * DM_SOURCES];
     __shared__ float tot[2 * DM_SOURCES];
-    bf16* xr = x + i * D;
+    bf16* xr = x + i * ((mode & DM_ROWS) ? (size_t)rs : (size_t)D);
     const bf16* br = blk + i * rs;
     float u[DM_CH][8], p[DM_CH][8], ww[DM_CH][8];
     {
@@ -581,6 +587,11 @@ extern "C" __global__ void __launch_bounds__(DM_T) depth_mix(const bf16* blk, lo
             dm_store(xr, tid, D, j, p[j]);
         }
     }
+    if (mode & DM_RAW) {
+#pragma unroll
+        for (int j = 0; j < DM_CH; j++) dm_store(y + i * ys, tid, D, j, acc[j]);
+        return;
+    }
     const float r = rsqrtf(block_sum(ss) / D + eps);
 #pragma unroll
     for (int j = 0; j < DM_CH; j++) {
@@ -588,5 +599,97 @@ extern "C" __global__ void __launch_bounds__(DM_T) depth_mix(const bf16* blk, lo
 #pragma unroll
         for (int e = 0; e < 8; e++) h[e] = plus1 ? acc[j][e] * r * (1.f + ww[j][e]) : ww[j][e] * b2f(f2b(acc[j][e] * r));
         dm_store(y + i * ys, tid, D, j, h);
+    }
+}
+
+// The message gate of a later pass's input and the norm after it (Inkling 2 Mini's, `kinds::Between::Messages`; the CPU reference's `message_gate`), a block a
+// row of 512 threads as the depth mix's: h (rows hs apart) the input a mix made and m (ms apart) its message, each D values. The two are normed by their RMS with
+// no weight (eps) and rounded; g = down [n(h), n(m)] (down bf16 [rank, 2 D], a sum a warp then the warps' in order), rounded; a value of the output is
+// (1 - tanh(forget_c . g)) h_c + tanh(gain_c . g) m_c in fp32 (forget and gain bf16 [D, rank]); y (ys apart) = the RMS norm of that by w, the normed value
+// rounded, times the weight, rounded again, as the depth mix's own norm. D a multiple of 8, up to 8,192; rank up to MG_RANK.
+#define MG_RANK 128
+extern "C" __global__ void __launch_bounds__(DM_T) msg_gate(const bf16* h, int hs, const bf16* m, int ms, const bf16* down, const bf16* forget, const bf16* gain, const bf16* w, bf16* y, int ys, int D, int rank,
+                                                             float eps) {
+    const size_t i = blockIdx.x;
+    const int tid = threadIdx.x, wi = tid >> 5, lane = tid & 31;
+    __shared__ float red[DM_T / 32][MG_RANK];
+    __shared__ float g[MG_RANK];
+    float a[DM_CH][8], b[DM_CH][8];
+    dm_load(h + i * hs, tid, D, a);
+    dm_load(m + i * ms, tid, D, b);
+    float sa = 0.f, sb = 0.f;
+#pragma unroll
+    for (int j = 0; j < DM_CH; j++)
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+            sa = fmaf(a[j][e], a[j][e], sa);
+            sb = fmaf(b[j][e], b[j][e], sb);
+        }
+    sa = warp_sum(sa);
+    sb = warp_sum(sb);
+    if (lane == 0) red[wi][0] = sa, red[wi][1] = sb;
+    __syncthreads();
+    float ta = 0.f, tb = 0.f;
+    for (int k = 0; k < DM_T / 32; k++) ta += red[k][0], tb += red[k][1];
+    __syncthreads();
+    const float ra = rsqrtf(ta / D + eps), rb = rsqrtf(tb / D + eps);
+    float an[DM_CH][8], bn[DM_CH][8];
+#pragma unroll
+    for (int j = 0; j < DM_CH; j++)
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+            an[j][e] = b2f(f2b(a[j][e] * ra));
+            bn[j][e] = b2f(f2b(b[j][e] * rb));
+        }
+    for (int r = 0; r < rank; r++) {
+        float da[DM_CH][8], db[DM_CH][8];
+        dm_load(down + (size_t)r * 2 * D, tid, D, da);
+        dm_load(down + (size_t)r * 2 * D + D, tid, D, db);
+        float s = 0.f;
+#pragma unroll
+        for (int j = 0; j < DM_CH; j++)
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+                s = fmaf(da[j][e], an[j][e], s);
+                s = fmaf(db[j][e], bn[j][e], s);
+            }
+        s = warp_sum(s);
+        if (lane == 0) red[wi][r] = s;
+    }
+    __syncthreads();
+    if (tid < rank) {
+        float t = 0.f;
+        for (int k = 0; k < DM_T / 32; k++) t += red[k][tid];
+        g[tid] = b2f(f2b(t));
+    }
+    __syncthreads();
+    float out[DM_CH][8], ww[DM_CH][8], ss = 0.f;
+    dm_load(w, tid, D, ww);
+#pragma unroll
+    for (int j = 0; j < DM_CH; j++)
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+            const int c = (tid + DM_T * j) * 8 + e;
+            float v = 0.f;
+            if (c < D) {
+                const bf16* fr = forget + (size_t)c * rank;
+                const bf16* gr = gain + (size_t)c * rank;
+                float f = 0.f, q = 0.f;
+                for (int r = 0; r < rank; r++) {
+                    f = fmaf(b2f(fr[r]), g[r], f);
+                    q = fmaf(b2f(gr[r]), g[r], q);
+                }
+                v = (1.f - tanhf(f)) * a[j][e] + tanhf(q) * b[j][e];
+            }
+            out[j][e] = v;
+            ss = fmaf(v, v, ss);
+        }
+    const float rr = rsqrtf(block_sum(ss) / D + eps);
+#pragma unroll
+    for (int j = 0; j < DM_CH; j++) {
+        float o[8];
+#pragma unroll
+        for (int e = 0; e < 8; e++) o[e] = ww[j][e] * b2f(f2b(out[j][e] * rr));
+        dm_store(y + i * ys, tid, D, j, o);
     }
 }

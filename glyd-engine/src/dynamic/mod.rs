@@ -521,6 +521,45 @@ pub enum Op {
         mix: DepthMixOp,
         y: Slot,
     },
+    /// A block's start in the depth mix with no norm after it: `mix`'s add, mix and push as `DepthMix` does them, and the mix itself, rounded, into `y`
+    /// in the place of its norm into H (`mix.w` is not read): the input of a later pass's block before its message gates (`MsgGate`, which norms).
+    DepthMixRaw {
+        mix: DepthMixOp,
+        y: Slot,
+    },
+    /// A message of a later pass of a looped run (`kinds::Between::Messages`, Inkling 2 Mini's): the normed depth mix, by the query `q` (small, a row
+    /// of the hidden width), of the `nb` sources a row of `bank` holds side by side (the groups the pass before closed after its first, then the
+    /// residual it left), the mix itself, rounded, into `y`. `ones` is the small tensor of ones (the mix's kernel's projection).
+    MsgMix {
+        bank: Slot,
+        nb: usize,
+        q: usize,
+        ones: usize,
+        y: Slot,
+    },
+    /// A message gate and the norm after it (kernels/residual.cu `msg_gate`): the input `h` (a mix, `DepthMixRaw`) and its message `m` (`MsgMix`)
+    /// through the gate of `rank` (small `down` bf16 [rank, 2 hidden], `forget` and `gain` bf16 [hidden, rank]), then the RMS norm by the small `w`
+    /// at `eps` into `y`: an input of the block's body (H; an attention's keys' and values' Hq and Kv).
+    MsgGate {
+        h: Slot,
+        m: Slot,
+        down: usize,
+        forget: usize,
+        gain: usize,
+        rank: usize,
+        w: usize,
+        eps: f32,
+        y: Slot,
+    },
+    /// The end of a pass, but the last, of a looped run with messages (`kinds::Between::Messages`): X = bf16(X + O), the residual the pass leaves;
+    /// the next pass's messages' sources kept in `bank`, a row's side by side (groups `first + 1..last` of Blk, the ones the pass closed after its
+    /// first, then X); then X = group `first` of Blk, the residual the run was entered with, which the next pass's first block mixes as the open
+    /// group and closes again (the same values into the same place).
+    PassEnd {
+        bank: Slot,
+        first: usize,
+        last: usize,
+    },
     /// The plain residual (`Residual::Add`): X = bf16(X + x).
     Add {
         x: Slot,
@@ -4021,7 +4060,7 @@ impl Dyn {
                     p.d.width(Slot::H),
                     hd,
                     m.eps,
-                    (m.plus1, m.normed),
+                    (m.plus1, m.normed as i32),
                     nu,
                 )?;
                 self.mark("depth mix and norm")
@@ -4048,10 +4087,92 @@ impl Dyn {
                     p.d.width(y),
                     hd,
                     m.eps,
-                    (m.plus1, m.normed),
+                    (m.plus1, m.normed as i32),
                     nu,
                 )?;
                 self.mark("depth mix and norm into a slot")
+            }
+            Op::DepthMixRaw { mix: m, y } => {
+                let (blk, hd) = (p.slot(Slot::Blk), hid as usize);
+                let o = if m.add { p.slot(Slot::O) } else { 0 };
+                let at = m.push.map_or(0, |b| blk + (b * hd * 2) as u64);
+                let (wn, wp, w) = (p.small[m.w_n].ptr, p.small[m.w_p].ptr, p.small[m.w].ptr);
+                let mode = m.normed as i32 | crate::dynamic::residual::DM_RAW;
+                self.kres.depth_mix(
+                    s,
+                    blk,
+                    p.d.width(Slot::Blk),
+                    m.nb,
+                    p.slot(Slot::X),
+                    o,
+                    (wn, wp),
+                    at,
+                    w,
+                    p.slot(y),
+                    p.d.width(y),
+                    hd,
+                    m.eps,
+                    (false, mode),
+                    nu,
+                )?;
+                self.mark("depth mix into a gate")
+            }
+            Op::MsgMix { bank, nb, q, ones, y } => {
+                // (the sources but the last as the mix's sources, the last as its partial sum, a column of the same rows)
+                let (b, hd) = (p.slot(bank), hid as usize);
+                if nb < 2 || p.d.width(bank) != nb * hd {
+                    return err(format!("a message of {nb} sources from rows of {} values, where two or more sources of {hd} are", p.d.width(bank)));
+                }
+                let (wn, wp) = (p.small[q].ptr, p.small[ones].ptr);
+                let mode = 1 | crate::dynamic::residual::DM_RAW | crate::dynamic::residual::DM_ROWS;
+                let last = b + ((nb - 1) * hd * 2) as u64;
+                self.kres.depth_mix(
+                    s,
+                    b,
+                    p.d.width(bank),
+                    nb - 1,
+                    last,
+                    0,
+                    (wn, wp),
+                    0,
+                    wp,
+                    p.slot(y),
+                    p.d.width(y),
+                    hd,
+                    crate::runtime::kinds::NORMED_MIX_EPS,
+                    (false, mode),
+                    nu,
+                )?;
+                self.mark("message mix")
+            }
+            Op::MsgGate { h, m, down, forget, gain, rank, w, eps, y } => {
+                let weights = (p.small[down].ptr, p.small[forget].ptr, p.small[gain].ptr);
+                self.kres.msg_gate(
+                    s,
+                    (p.slot(h), p.d.width(h)),
+                    (p.slot(m), p.d.width(m)),
+                    weights,
+                    p.small[w].ptr,
+                    (p.slot(y), p.d.width(y)),
+                    (hid as usize, rank),
+                    eps,
+                    nu,
+                )?;
+                self.mark("message gate and norm")
+            }
+            Op::PassEnd { bank, first, last } => {
+                let (blk, bw, x, hd) = (p.slot(Slot::Blk), p.d.width(Slot::Blk), p.slot(Slot::X), hid as usize);
+                let (to, tw, groups) = (p.slot(bank), p.d.width(bank), last.saturating_sub(first + 1));
+                if last <= first || last * hd > bw || tw != (groups + 1) * hd {
+                    return err(format!("a pass's end over groups {first}..{last} of {} into rows of {tw} values, of a width of {hd}", bw / hd.max(1)));
+                }
+                self.kres.add(s, x, p.slot(Slot::O), n * hd)?;
+                if groups > 0 {
+                    self.kern.parts_rows(s, blk + (2 * (first + 1) * hd) as u64, bw, to, tw, groups * hd, n)?;
+                }
+                self.kern.parts_rows(s, x, hd, to + (2 * groups * hd) as u64, tw, hd, n)?;
+                self.kern.parts_rows(s, blk + (2 * first * hd) as u64, bw, x, hd, hd, n)?;
+                self.mark("a looped pass's end")
             }
             Op::Add { x } => {
                 self.kres.add(s, p.slot(Slot::X), p.slot(x), n * hid as usize)?;
@@ -4077,7 +4198,7 @@ impl Dyn {
                     hd,
                     hd,
                     m.eps,
-                    (m.plus1, m.normed),
+                    (m.plus1, m.normed as i32),
                     1,
                 )?;
                 p.moe[block].early(self, h)?;

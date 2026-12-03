@@ -32,7 +32,28 @@ pub const RUNS: &[&str] = &[
     crate::runtime::kinds::ConvRes::NOT_RUN,
     super::split::DEINTERLEAVED_NOT_RUN,
     crate::runtime::kinds::Head::MASK_NOT_RUN,
+    crate::runtime::kinds::Looped::MESSAGES_NOT_RUN,
 ];
+
+/// The products of an attention that reads three inputs, by the input each reads (their operations' names): a full layer's, and a looped sliding
+/// layer's, whose three are its one input in the first pass and that input through three message gates in a later one (`later_pass`).
+const Q_PRODUCTS: &str = "attention: the queries' input's products";
+const K_PRODUCTS: &str = "attention: the keys' input's products";
+const V_PRODUCTS: &str = "attention: the values' input's products";
+
+/// The slots of a looped run's messages (`kinds::Between::Messages`), which no other operation of the layout uses: the messages' sources a row keeps
+/// from the pass before (`Op::PassEnd`), a block's mix before its gates (`Op::DepthMixRaw`), and its message (`Op::MsgMix`).
+pub(crate) const BANK: Slot = Slot::Qr;
+const RAW: Slot = Slot::Gu;
+const MSG: Slot = Slot::Iw;
+
+/// A looped layer's messages' small tensors: its four queries (the attention's queries', keys' and values', then the experts'), and each one's gate
+/// (its first product, then the two after it).
+#[derive(Clone, Copy)]
+struct Messages {
+    queries: [usize; 4],
+    gates: [[usize; 3]; 4],
+}
 
 /// The model in `dir`, every layer on the options' GPU.
 pub fn load(dir: &Path, o: &Opts) -> Result<Dyn> {
@@ -64,7 +85,22 @@ pub fn ends(dir: &Path, m: &ModelConfig) -> Result<(usize, Vec<i64>)> {
 /// on its GPU, or in the expert cache as `caching` says where it is given, as AliceAI's (`alice::stage`). No GPU has run this layout.
 pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
     let (kinds, label, eos, max_pos) = config(dir, m)?;
+    // (looped depth, the Mini size's: the whole model on one GPU, every expert there; the lowering lists the run's layers again for each later pass, so
+    // the engine's stage is every layer that runs, and its experts the description's blocks, read once)
+    if kinds.looped.is_some() {
+        use crate::runtime::kinds::Looped;
+        let layers = kinds.desc.blocks.len() / 2;
+        let words = match caching {
+            Some(_) => Some(Looped::CACHED_NOT_RUN),
+            None if (st.layers, st.first, st.last) != ((0, layers), true, true) => Some(Looped::SPLIT_NOT_RUN),
+            None => None,
+        };
+        if let Some(w) = words {
+            return err(format!("{label}: {w}"));
+        }
+    }
     let d = lower(&kinds, eos, max_pos, &st).map_err(|e| e.context(&label))?;
+    let run = if kinds.looped.is_some() { Stage::whole(d.layers.len()) } else { st };
     if caching.is_some() && super::experts::of_layers(&kinds, st.layers, 2).next().is_none() {
         return err(format!("{label}: it has no experts to keep in the expert cache"));
     }
@@ -90,8 +126,8 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
             })
             .collect()
     };
-    let placing = Placing { across: false, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
-    Dyn::new_placed(dir, m, d, None, st, o, &experts, &placing).map_err(|e| e.context(&label))
+    let placing = Placing { across: false, ram: crate::dense_ram::Placer::last(run.layers.0, run.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
+    Dyn::new_placed(dir, m, d, None, run, o, &experts, &placing).map_err(|e| e.context(&label))
 }
 
 /// The description `d` lowered for stage `st` (layers `st.layers`, the last stage's head): see the module's words. Refused by name: a part no operation of
@@ -181,6 +217,42 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
     if starts.first() != Some(&true) || groups > 15 {
         return err(format!("{what}: {groups} groups of layers, the first layer opening one or not: the depth mix takes up to 15, from the first layer"));
     }
+    // (the Mini size's looped run, `kinds::Between::Messages`: whole layers after the first, from a layer that opens a group, two groups or more (a
+    // message mixes the groups a pass closed after its first with the residual it left), the whole model in one stage)
+    let run = match &d.looped {
+        None => None,
+        Some(lp) => {
+            use crate::runtime::kinds::{Between, Looped};
+            lp.held_by(m.blocks.len()).map_err(|e| e.context(what))?;
+            if let Some(why) = lp.unbuilt() {
+                return err(format!("{what}: {why}"));
+            }
+            let Between::Messages { rank } = lp.between else { return err(format!("{what}: {}", Looped::NOT_RUN)) };
+            if (st.layers, st.first, st.last) != ((0, layers), true, true) {
+                return err(format!("{what}: {}", Looped::SPLIT_NOT_RUN));
+            }
+            let (la, lb) = (lp.blocks.0 / 2, lp.blocks.1 / 2);
+            let closed = starts[la..lb].iter().filter(|&&s| s).count();
+            if lp.blocks.0 % 2 != 0 || lp.blocks.1 % 2 != 0 || la == 0 || !starts[la] || rank > super::residual::MG_RANK {
+                return err(format!(
+                    "{what}: looped depth over blocks {}..{} through gates of rank {rank}, where a run is whole layers after the first, from a layer that \
+                     opens a group, and a gate's rank is up to {}",
+                    lp.blocks.0,
+                    lp.blocks.1,
+                    super::residual::MG_RANK
+                ));
+            }
+            if closed < 2 {
+                return err(format!(
+                    "{what}: looped depth over one group of layers (layers {la}..{lb}), whose messages are the one residual a pass leaves, which is not run \
+                     yet: a run of two groups or more is"
+                ));
+            }
+            Some((la, lb, lp.passes, rank))
+        }
+    };
+    let in_run = |l: usize| run.is_some_and(|(la, lb, ..)| (la..lb).contains(&l));
+    let mut messages: Vec<Messages> = Vec::new();
     let (mut mats, mut small, mut forms) = (Vec::new(), Vec::<String>::new(), Vec::new());
     let name = |small: &mut Vec<String>, n: String| -> usize {
         small.push(n);
@@ -267,9 +339,9 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
             kv_w = kv_w.max(wb);
             three = true;
             ops.extend([
-                Op::Linear { w: m0, x: Slot::H, y: Slot::Mix, name: "attention: the queries' input's products" },
-                Op::Linear { w: m0 + 1, x: Slot::Hq, y: Slot::Cp, name: "attention: the keys' input's products" },
-                Op::Linear { w: m0 + 2, x: Slot::Kv, y: Slot::Iq, name: "attention: the values' input's products" },
+                Op::Linear { w: m0, x: Slot::H, y: Slot::Mix, name: Q_PRODUCTS },
+                Op::Linear { w: m0 + 1, x: Slot::Hq, y: Slot::Cp, name: K_PRODUCTS },
+                Op::Linear { w: m0 + 2, x: Slot::Kv, y: Slot::Iq, name: V_PRODUCTS },
                 Op::Cols { from: Slot::Mix, from_row: wa, from_at: 0, to: Slot::Proj, to_row: stride, to_at: 0, width: wq },
                 Op::Cols { from: Slot::Mix, from_row: wa, from_at: wq, to: Slot::Proj, to_row: stride, to_at: gate.off, width: wa - wq },
                 Op::Cols { from: Slot::Cp, from_row: wb, from_at: 0, to: Slot::Proj, to_row: stride, to_at: k_off, width: kv },
@@ -286,12 +358,37 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
         } else {
             let q = query(&mut small, &mut forms, ar, 0)?;
             ops.push(Op::DepthMix(mix(l > st.layers.0, before, q, push, norm_in)));
-            let all = item(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?, one(ar, "g")?, one(ar, "rel")?, one(ar, "sink_proj")?], &shape)?;
-            if all.rows != stride {
-                return err(format!("{what}: layer {l}'s product of {} rows, where the attention reads {stride} a row", all.rows));
+            if in_run(l) {
+                // (a looped layer: its products three matrices by the input each reads, as a full layer's, so that a later pass's three gated inputs
+                // read the same matrices; in the first pass the three inputs are the one)
+                let (qa, kb, vc) = (
+                    item(vec![one(ar, "q")?, one(ar, "g")?, one(ar, "rel")?, one(ar, "sink_proj")?], &shape)?,
+                    item(vec![one(ar, "k")?], &shape)?,
+                    item(vec![one(ar, "v")?], &shape)?,
+                );
+                let (wa, wq) = (qa.rows, nq * hd);
+                if wa != wq + (stride - gate.off) || kb.rows != kv || vc.rows != kv {
+                    return err(format!("{what}: layer {l}'s products of {wa}, {} and {} rows, where the attention reads {stride} a row", kb.rows, vc.rows));
+                }
+                mats.extend([qa, kb, vc]);
+                (a_w, kv_w, three) = (a_w.max(wa), kv_w.max(kv), true);
+                ops.extend([
+                    Op::Linear { w: m0, x: Slot::H, y: Slot::Mix, name: Q_PRODUCTS },
+                    Op::Linear { w: m0 + 1, x: Slot::H, y: Slot::Cp, name: K_PRODUCTS },
+                    Op::Linear { w: m0 + 2, x: Slot::H, y: Slot::Iq, name: V_PRODUCTS },
+                    Op::Cols { from: Slot::Mix, from_row: wa, from_at: 0, to: Slot::Proj, to_row: stride, to_at: 0, width: wq },
+                    Op::Cols { from: Slot::Mix, from_row: wa, from_at: wq, to: Slot::Proj, to_row: stride, to_at: gate.off, width: wa - wq },
+                    Op::Cols { from: Slot::Cp, from_row: kv, from_at: 0, to: Slot::Proj, to_row: stride, to_at: k_off, width: kv },
+                    Op::Cols { from: Slot::Iq, from_row: kv, from_at: 0, to: Slot::Proj, to_row: stride, to_at: v_off, width: kv },
+                ]);
+            } else {
+                let all = item(vec![one(ar, "q")?, one(ar, "k")?, one(ar, "v")?, one(ar, "g")?, one(ar, "rel")?, one(ar, "sink_proj")?], &shape)?;
+                if all.rows != stride {
+                    return err(format!("{what}: layer {l}'s product of {} rows, where the attention reads {stride} a row", all.rows));
+                }
+                mats.push(all);
+                ops.push(Op::Linear { w: m0, x: Slot::H, y: Slot::Proj, name: "attention: the products" });
             }
-            mats.push(all);
-            ops.push(Op::Linear { w: m0, x: Slot::H, y: Slot::Proj, name: "attention: the products" });
             // (the keys' and values' convolutions side by side, their taps the two tensors joined, one state)
             let w = name(&mut small, format!("{}|{}", one(ar, "k_conv")?, one(ar, "v_conv")?));
             forms.push((w, SmallForm::Joined));
@@ -336,6 +433,43 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
             ops.push(Op::Add { x: Slot::O });
         }
         ops_all.push(ops);
+        // (a looped layer's messages: its queries, rows of the model's two tensors, and its four gates' products)
+        if let Some((la, ..)) = run.filter(|_| in_run(l)) {
+            let mut row = |r: &str, at: usize| -> Result<usize> {
+                let i = name(&mut small, one(&d.extra, r)?);
+                forms.push((i, SmallForm::Row(at, h)));
+                Ok(i)
+            };
+            let i = l - la;
+            let queries = [row("msg_queries", 2 * i)?, row("msg_kv_queries", 2 * i)?, row("msg_kv_queries", 2 * i + 1)?, row("msg_queries", 2 * i + 1)?];
+            let mut gate = |roles: &[(String, Source)], g: &str| -> Result<[usize; 3]> {
+                let part = |small: &mut Vec<String>, end: &str| one(roles, &format!("{g}_{end}")).map(|n| name(small, n));
+                Ok([part(&mut small, "down")?, part(&mut small, "forget")?, part(&mut small, "gain")?])
+            };
+            messages.push(Messages { queries, gates: [gate(ar, "msg")?, gate(ar, "msg_k")?, gate(ar, "msg_v")?, gate(fr, "msg")?] });
+        }
+    }
+    // (the run's later passes, after its first and before the layers after it: `later_pass`; each pass but the last ends by keeping the messages'
+    // sources and putting the run's entry back, `Op::PassEnd`)
+    if let Some((la, lb, passes, rank)) = run {
+        let count = |to: usize| starts[..to].iter().filter(|&&s| s).count();
+        let (first, last) = (count(la), count(lb));
+        let mut later: Vec<Vec<Op>> = Vec::with_capacity((passes - 1) * (lb - la));
+        for _ in 1..passes {
+            for l in la..lb {
+                let msg = messages[l - la];
+                later.push(later_pass(&ops_all[l], l == la, a_slide(m, l), &msg, (rank, last - first, ones, eps), &mut rings, &mut states)?);
+            }
+        }
+        let end = Op::PassEnd { bank: BANK, first, last };
+        ops_all[lb - 1].push(end.clone());
+        let per = lb - la;
+        for pass in 1..passes - 1 {
+            later[pass * per - 1].push(end.clone());
+        }
+        let after = ops_all.split_off(lb);
+        ops_all.extend(later);
+        ops_all.extend(after);
     }
     if st.last {
         let q = match role(&d.extra, "out_mix_query") {
@@ -379,6 +513,9 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
         (Slot::Mix, a_w),
         (Slot::Cp, kv_w),
         (Slot::Iq, kv_w),
+        (BANK, run.map_or(0, |(la, lb, ..)| starts[la..lb].iter().filter(|&&s| s).count() * h)),
+        (RAW, if run.is_some() { h } else { 0 }),
+        (MSG, if run.is_some() { h } else { 0 }),
     ] {
         widths[s as usize] = w;
     }
@@ -417,10 +554,86 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
     })
 }
 
+/// Whether layer `l`'s attention is a sliding one (one input, a window).
+fn a_slide(m: &crate::runtime::kinds::ModelDesc, l: usize) -> bool {
+    use crate::runtime::kinds::{Body, Mixer};
+    matches!(&m.blocks[2 * l].body, Body::Mixer(Mixer::Attention(a)) if !a.kv_in)
+}
+
+/// A looped layer's operations in a later pass (`kinds::Between::Messages`), from its first pass's (`first`, before any `Op::PassEnd`), over the same
+/// matrices and small tensors:
+/// - each mix is the mix with no norm (`Op::DepthMixRaw`, into `RAW`), then for each input it makes the input's message (`Op::MsgMix`, into `MSG`) and
+///   its gate with the norm the mix had (`Op::MsgGate`): a sliding layer's attention's one mix makes its three inputs (H, Hq, Kv: the queries', the
+///   keys' and the values', under its one norm), a full layer's three mixes one each, and the experts' mix theirs (H);
+/// - the keys' and the values' products read Hq and Kv;
+/// - the attention has a ring of its own and each convolution a state of its own, of the first pass's shapes (a pass's keys, values and
+///   convolutions are its own: `kinds::PassCache::Own`);
+/// - where the layer is the run's `start`, its first mix adds nothing: the pass before ended by its add (`Op::PassEnd`).
+///
+/// `shape`: the gates' rank, the messages' sources, the small tensor of ones and the norms' epsilon.
+#[allow(clippy::too_many_arguments)]
+fn later_pass(
+    first: &[Op],
+    start: bool,
+    sliding: bool,
+    msg: &Messages,
+    shape: (usize, usize, usize, f32),
+    rings: &mut Vec<super::Ring>,
+    states: &mut Vec<usize>,
+) -> Result<Vec<Op>> {
+    let (rank, nb, ones, eps) = shape;
+    let mut out = Vec::with_capacity(first.len() + 12);
+    let mut mixes = 0;
+    let gated = |out: &mut Vec<Op>, mix: super::DepthMixOp, inputs: &[(usize, Slot)]| {
+        out.push(Op::DepthMixRaw { mix, y: RAW });
+        for &(s, y) in inputs {
+            let [down, forget, gain] = msg.gates[s];
+            out.push(Op::MsgMix { bank: BANK, nb, q: msg.queries[s], ones, y: MSG });
+            out.push(Op::MsgGate { h: RAW, m: MSG, down, forget, gain, rank, w: mix.w, eps, y });
+        }
+    };
+    for op in first {
+        match *op {
+            // (the attention's first mix, then the experts')
+            Op::DepthMix(mut mix) => {
+                mix.add &= !(start && mixes == 0);
+                match (mixes, sliding) {
+                    (0, true) => gated(&mut out, mix, &[(0, Slot::H), (1, Slot::Hq), (2, Slot::Kv)]),
+                    (0, false) => gated(&mut out, mix, &[(0, Slot::H)]),
+                    (1, _) => gated(&mut out, mix, &[(3, Slot::H)]),
+                    _ => return err(format!("{FAMILY}: a looped layer of more than two blocks' mixes")),
+                }
+                mixes += 1;
+            }
+            Op::DepthMixInto { mix, y: y @ (Slot::Hq | Slot::Kv) } if mixes == 1 && !sliding => gated(&mut out, mix, &[(if y == Slot::Hq { 1 } else { 2 }, y)]),
+            Op::Linear { w, y, name, .. } if name == K_PRODUCTS => out.push(Op::Linear { w, x: Slot::Hq, y, name }),
+            Op::Linear { w, y, name, .. } if name == V_PRODUCTS => out.push(Op::Linear { w, x: Slot::Kv, y, name }),
+            Op::Attn(ref a) => {
+                rings.push(rings[a.ring].clone());
+                out.push(Op::Attn(super::attn::AttnOp { ring: rings.len() - 1, ..a.clone() }));
+            }
+            Op::ConvRes { x, row, at, d, w, state, taps, div } => {
+                states.push(states[state]);
+                out.push(Op::ConvRes { x, row, at, d, w, state: states.len() - 1, taps, div });
+            }
+            Op::ConvDyn { x, row, at, d, heads, w, dy, dy_row, dy_at, state, taps, div } => {
+                states.push(states[state]);
+                out.push(Op::ConvDyn { x, row, at, d, heads, w, dy, dy_row, dy_at, state: states.len() - 1, taps, div });
+            }
+            ref op if op.rings().is_empty() && op.states().is_empty() && !matches!(op, Op::DepthMixInto { .. } | Op::PassEnd { .. }) => out.push(op.clone()),
+            ref op => return err(format!("{FAMILY}: looped depth over {}, which no pass of its own is made for", super::rows::op_name(op))),
+        }
+    }
+    if mixes != 2 {
+        return err(format!("{FAMILY}: a looped layer of {mixes} blocks' mixes, where an attention's and its experts' are"));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{Op, Slot, SmallForm};
-    use super::lower;
+    use super::{lower, BANK, MSG, RAW};
 
     /// Inkling 2's layers lower (its small model's config, tests/fixtures/inkling2_tiny_manifest.json): the embedding normed in place by its own weight;
     /// a sliding layer's attention: its mix (layer 0's of no query, the embedding, which closes the first group), its six products one matrix, the keys'
@@ -484,5 +697,106 @@ mod tests {
         let r = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
         let low = lower(&r, Vec::new(), 4096, &super::super::Stage::whole(48)).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((low.layers.len(), r.scales.len()), (48, 96));
+    }
+
+    /// Inkling 2 Mini's looped run lowers (its small model's config, tests/fixtures/inkling2_mini_tiny_manifest.json: eight layers in groups of two,
+    /// layers 2 to 6 three times): sixteen layers run, the first pass's and the layers outside the run as a model with no loop has them, but that a
+    /// looped sliding layer's products are three matrices that all read H. A later pass's layer is the first pass's over the same matrices: each mix
+    /// with no norm, then a message and a gate an input (a sliding layer's attention three of its one mix, into H, Hq and Kv under its one norm; a full
+    /// layer's three mixes one each under their own; the experts' one), the messages of the two sources a pass keeps, by rows 2i and 2i + 1 of the
+    /// model's two tensors of queries; the keys' and values' products on Hq and Kv; a ring and convolution states of its own. The run's first layer of
+    /// a later pass adds nothing, and each pass but the last ends by keeping the messages' sources and putting the entry back. Refused: a stage that is
+    /// not the whole model, and a run of one group.
+    #[test]
+    fn inkling2_minis_looped_run_lowers() {
+        use super::super::Stage;
+        use crate::runtime::kinds::Looped;
+        let m: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/inkling2_mini_tiny_manifest.json")).unwrap();
+        let c: serde_json::Value = serde_json::from_str(m["config"].as_str().unwrap()).unwrap();
+        let k = crate::runtime::describe::describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+        let d = lower(&k, Vec::new(), 4096, &Stage::whole(8)).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(format!("{d:?}"), format!("{:?}", super::super::split::lowered_described(&k, 8, 4096).unwrap()), "the planner's lowering is this one");
+        // (the layers as they run: 0, 1, the run three times, 6, 7; a ring a layer and a pass)
+        let order = [0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7];
+        assert_eq!((d.layers.len(), d.rings.len()), (16, 16));
+        let rings: Vec<usize> = d.layers.iter().map(|ops| ops.iter().find_map(|o| if let Op::Attn(a) = o { Some(a.ring) } else { None }).unwrap()).collect();
+        assert_eq!(rings, [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 6, 7], "a later pass's rings after every first pass's");
+        let states: Vec<usize> = d
+            .layers
+            .iter()
+            .flat_map(|ops| ops.iter().filter_map(|o| if let Op::ConvRes { state, .. } | Op::ConvDyn { state, .. } = o { Some(*state) } else { None }))
+            .collect();
+        let mut sorted = states.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            (states.len(), sorted.len(), d.states.len()),
+            (sorted.len(), d.states.len(), 4 * 3 + 4 * 4 + 2 * (2 * 3 + 2 * 4)),
+            "a state is one layer's of one pass"
+        );
+        assert_eq!((d.widths[BANK as usize], d.widths[RAW as usize], d.widths[MSG as usize], d.widths[Slot::Blk as usize]), (2 * 256, 256, 256, 4 * 256));
+        let row = |w: usize| d.forms.iter().find(|(i, _)| *i == w).map(|x| x.1);
+        let mats = |ops: &[Op]| ops.iter().filter_map(|o| if let Op::Linear { w, x, .. } = o { Some((*w, *x)) } else { None }).collect::<Vec<_>>();
+        for (at, (&l, ops)) in order.iter().zip(&d.layers).enumerate() {
+            let (pass, full, looped) = (if (6..14).contains(&at) { (at - 2) / 4 } else { 0 }, l % 2 == 1, (2..6).contains(&l));
+            let end = matches!(ops.last(), Some(Op::PassEnd { bank: BANK, first: 1, last: 3 }));
+            assert_eq!(end, at == 5 || at == 9, "layer {at}: a pass but the last ends at the run's last layer");
+            let gates: Vec<(usize, Slot)> =
+                ops.iter().filter_map(|o| if let Op::MsgGate { down, y, h: RAW, m: MSG, rank: 16, .. } = o { Some((*down, *y)) } else { None }).collect();
+            if pass == 0 {
+                assert!(gates.is_empty() && matches!(ops[0], Op::DepthMix(q) if q.add == (at > 0)), "layer {at}: {:?}", ops[0]);
+                // (a looped sliding layer's three matrices on H; a full layer's on H, Hq and Kv; any other sliding layer's one)
+                let products: Vec<Slot> = mats(ops).iter().take(if looped || full { 3 } else { 1 }).map(|x| x.1).collect();
+                let want = if full {
+                    vec![Slot::H, Slot::Hq, Slot::Kv]
+                } else if looped {
+                    vec![Slot::H; 3]
+                } else {
+                    vec![Slot::H]
+                };
+                assert_eq!(products, want, "layer {at}");
+                continue;
+            }
+            // (a later pass: the first pass's matrices, small tensors and experts)
+            let first = &d.layers[l];
+            assert_eq!(mats(ops).iter().map(|x| x.0).collect::<Vec<_>>(), mats(first).iter().map(|x| x.0).collect::<Vec<_>>(), "layer {at}: the matrices once");
+            assert_eq!(mats(ops)[..3].iter().map(|x| x.1).collect::<Vec<_>>(), [Slot::H, Slot::Hq, Slot::Kv], "layer {at}");
+            let moe = |ops: &[Op]| ops.iter().find_map(|o| if let Op::Moe(x) = o { Some(format!("{x:?}")) } else { None });
+            assert_eq!(moe(ops), moe(first), "layer {at}: the same block of experts");
+            assert!(!ops.iter().any(|o| matches!(o, Op::DepthMix(_) | Op::DepthMixInto { .. })), "layer {at}: every mix through a gate");
+            let raws: Vec<(bool, Option<usize>)> =
+                ops.iter().filter_map(|o| if let Op::DepthMixRaw { mix, y: RAW } = o { Some((mix.add, mix.push)) } else { None }).collect();
+            let opens = (l % 2 == 0).then_some(l / 2);
+            let want = if full { vec![(true, None), (false, None), (false, None), (true, None)] } else { vec![(l != 2, opens), (true, None)] };
+            assert_eq!(raws, want, "layer {at}: the run's first layer of a later pass adds nothing");
+            assert_eq!(gates.iter().map(|g| g.1).collect::<Vec<_>>(), [Slot::H, Slot::Hq, Slot::Kv, Slot::H], "layer {at}");
+            let parts = ["attn.down", "k.down", "v.down", "mlp.down"];
+            for (g, part) in gates.iter().zip(parts) {
+                assert_eq!(d.small[g.0], format!("model.llm.layers.{l}.controllers.{part}_weight"), "layer {at}");
+            }
+            let norms: Vec<&str> =
+                ops.iter().filter_map(|o| if let Op::MsgGate { w, .. } = o { Some(d.small[*w].rsplit('.').nth(1).unwrap()) } else { None }).collect();
+            let want = if full { ["q_input_norm", "k_input_norm", "v_input_norm", "mlp_norm"] } else { ["attn_norm", "attn_norm", "attn_norm", "mlp_norm"] };
+            assert_eq!(norms, want, "layer {at}: a sliding layer's three inputs under its one norm");
+            let queries: Vec<(&str, Option<SmallForm>)> = ops
+                .iter()
+                .filter_map(|o| if let Op::MsgMix { bank: BANK, nb: 2, q, y: MSG, .. } = o { Some((d.small[*q].as_str(), row(*q))) } else { None })
+                .collect();
+            let (q, kv, i) = ("model.llm.middle_cycle_cross_pass_queries", "model.llm.middle_cycle_cross_pass_kv_queries", l - 2);
+            let r = |n: usize| Some(SmallForm::Row(n, 256));
+            assert_eq!(queries, [(q, r(2 * i)), (kv, r(2 * i)), (kv, r(2 * i + 1)), (q, r(2 * i + 1))], "layer {at}");
+        }
+        let Some(Op::DepthMix(last)) = d.layers[15].last() else { panic!("no final mix") };
+        assert!(last.normed && last.add && last.nb == 4 && d.small[last.w_n].ends_with("output_query"));
+        let refused = |k: &crate::runtime::describe::Described, st: Stage, words: &str| {
+            let e = lower(k, Vec::new(), 4096, &st).map(|_| ()).unwrap_err().msg;
+            assert!(e.contains(words), "{words}: {e}");
+        };
+        refused(&k, Stage { layers: (0, 4), first: true, last: false }, Looped::SPLIT_NOT_RUN);
+        let mut one = c.clone();
+        one["text_config"]["loop_config"]["core_end"] = 4.into();
+        refused(&crate::runtime::describe::describe(&one).unwrap(), Stage::whole(8), "looped depth over one group of layers");
+        // (and no other lowering runs the form)
+        assert_eq!(super::super::split::not_run(&k), Some(Looped::MESSAGES_NOT_RUN));
     }
 }

@@ -18,6 +18,8 @@ pub(crate) fn residual_op(op: &Op) -> bool {
         Op::NormGate { .. } => true,
         Op::Streams | Op::StreamsPre { .. } | Op::StreamsPost { .. } | Op::StreamsHead { .. } => true,
         Op::DepthMix(_) | Op::DepthMixInto { .. } | Op::Add { .. } | Op::MoeEarly { .. } => true,
+        // (a later pass's inputs through their message gates, Inkling 2 Mini's: the residual's, as the mixes they follow)
+        Op::DepthMixRaw { .. } | Op::MsgMix { .. } | Op::MsgGate { .. } | Op::PassEnd { .. } => true,
         // (the normalized residual's step, a blend of the residual with the block's normed output in place: `dynamic::ngpt`; a value residual's blend of the
         // block's input is its body's)
         Op::Blend { x, .. } => x == Slot::X,

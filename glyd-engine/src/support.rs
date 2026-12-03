@@ -68,7 +68,8 @@ pub enum Family {
     /// description's own (src/dynamic/inkling2.rs `stage`), at penguin, the row's one level. As released its experts are FP8 (E4M3) in stacks of
     /// interleaved rows with a byte's power-of-two scale a run of 32 of a row, which the loader decodes to bf16 an expert at a time as it reads them, each
     /// weight the release's own value, then puts the halves back (`dynamic::experts::Stacked`). Its vision tower and its draft layers are left by name; its
-    /// Mini size (`inkling2_loop`) is no family of this row.
+    /// Mini size (`inkling2_loop`) is the same layers with its middle ones looped (`kinds::Between::Messages`), run by the same loader from a bf16
+    /// copy; as released its experts are stored by modelopt, which its description refuses (`describe::INKLING2_MODELOPT_NOT_READ`).
     Ling,
     DeepSeekV4,
     /// DeepSeek-V4.1 (`deepseek_v41`: CSA2's compressed attention sharing its parts across layers, lagged mHC, Engram): penguin on the dynamic route, on one

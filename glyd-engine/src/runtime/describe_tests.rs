@@ -7493,8 +7493,7 @@ fn inkling2_describes_its_release() {
 /// `layer_types`, else `local_layer_ids`, else every layer but each sixth; the groups of the residuals' mix by `n_layers_per_attn_res_block`; the experts'
 /// width by `intermediate_size` or its other name; the first layer's attention reads the embedding (no query), a full layer three mixes, every other block
 /// one; the clips, the temperature's floor and the caps as given. It refuses in words a part transformers builds whatever its key says turned off, shared
-/// experts, a tied head, a key it does not know, the experts' width by two names that differ, and another stored format than the release's; and the Mini
-/// size by its looped layers.
+/// experts, a tied head, a key it does not know, the experts' width by two names that differ, and another stored format than the release's.
 #[test]
 fn inkling2_reads_its_config_as_transformers_does() {
     use super::kinds::{Body, DepthMixP, L2Clip, Mixer, Residual};
@@ -7567,11 +7566,98 @@ fn inkling2_reads_its_config_as_transformers_does() {
     assert_eq!(fp8.scales.get("model.llm.layers.3.mlp.experts.w2_weight").map(String::as_str), Some("model.llm.layers.3.mlp.experts.w2_weight_scale"));
     q["quantization_config"]["modules_to_not_convert"] = serde_json::json!(["model.llm.unembed"]);
     refused(q, "the release's FP8 matrices are its experts' alone");
-    // (the Mini size, by its wrapper's type and its text model's: refused by its looped layers)
-    let mut mini = base.clone();
-    mini["model_type"] = "inkling2_loop".into();
-    mini["text_config"]["model_type"] = "inkling2_loop_text".into();
-    refused(mini, super::describe::INKLING2_LOOP_NOT_DESCRIBED);
+}
+
+/// Inkling 2 Mini (`inkling2_loop`; its small model's config, tests/fixtures/inkling2_mini_tiny_manifest.json): Inkling 2's layers, and its looped run
+/// by the release's `loop_config` or by the keys transformers' class reads, the two agreeing where both are given. The run is the layers' blocks
+/// (`kinds::Looped`, layers 2 to 6: blocks 4 to 12) in three passes with `Between::Messages` of the gate's rank; a layer of the run names its four
+/// gates (the attention's block three, the experts' block one) by the release's `controllers`, a layer outside it none, and the model names the
+/// messages' queries, each [2 layers of the run, hidden]. Every tensor of the small model is read. Its classes' own defaults where a key is not
+/// given (24 heads, a floor of 8,192, 128 experts of 1,152; a run of layers 6 to 18 in 3 passes at rank 64). A run that runs once is no loop. Refused in
+/// words: a run that is not whole groups of layers after the first, a key of `loop_config` it does not know, `is_varloop`, two names of one value
+/// that differ, and the release's stored form (modelopt's).
+#[test]
+fn inkling2_mini_reads_its_looped_layers() {
+    use super::kinds::{Between, Body, Looped, Mixer, PassCache};
+    let m: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/inkling2_mini_tiny_manifest.json")).unwrap();
+    let base: serde_json::Value = serde_json::from_str(m["config"].as_str().unwrap()).unwrap();
+    let with = |keys: serde_json::Value| {
+        let mut c = base.clone();
+        for (k, v) in keys.as_object().unwrap() {
+            let t = c["text_config"].as_object_mut().unwrap();
+            match v {
+                serde_json::Value::Null => t.remove(k),
+                v => t.insert(k.clone(), v.clone()),
+            };
+        }
+        c
+    };
+    let lp =
+        |a: usize, b: usize, passes: usize, rank: usize| Looped { blocks: (2 * a, 2 * b), passes, between: Between::Messages { rank }, cache: PassCache::Own };
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let tensors: std::collections::BTreeSet<String> = m["tensors"].as_array().unwrap().iter().map(|e| e[0].as_str().unwrap().to_string()).collect();
+    d.check(&tensors, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(d.names().len(), tensors.len(), "every tensor of the small model is read");
+    assert_eq!((d.desc.blocks.len(), d.looped), (16, Some(lp(2, 6, 3, 16))));
+    assert_eq!(d.order().len(), 32);
+    let tensor = |b: usize, role: &str| d.blocks[b].iter().find(|(r, _)| r == role).map(|(_, s)| s.names().join(","));
+    assert_eq!(tensor(4, "msg_down").as_deref(), Some("model.llm.layers.2.controllers.attn.down_weight"));
+    assert_eq!(tensor(4, "msg_k_forget").as_deref(), Some("model.llm.layers.2.controllers.k.forget_weight"));
+    assert_eq!(tensor(6, "msg_v_gain").as_deref(), Some("model.llm.layers.3.controllers.v.gain_weight"));
+    assert_eq!(tensor(11, "msg_gain").as_deref(), Some("model.llm.layers.5.controllers.mlp.gain_weight"));
+    assert_eq!(
+        (tensor(5, "msg_k_down"), tensor(2, "msg_down"), tensor(3, "msg_down"), tensor(12, "msg_down"), tensor(13, "msg_down")),
+        (None, None, None, None, None)
+    );
+    assert_eq!(d.blocks.iter().flatten().filter(|(r, _)| r.starts_with("msg")).count(), 4 * (9 + 3));
+    let extra = |role: &str| d.extra.iter().find(|(r, _)| r == role).map(|(_, s)| s.names().join(","));
+    assert_eq!(extra("msg_queries").as_deref(), Some("model.llm.middle_cycle_cross_pass_queries"));
+    assert_eq!(extra("msg_kv_queries").as_deref(), Some("model.llm.middle_cycle_cross_pass_kv_queries"));
+    assert_eq!(d.shapes.get("model.llm.middle_cycle_cross_pass_kv_queries"), Some(&vec![8, 256]));
+    assert_eq!(d.shapes.get("model.llm.layers.4.controllers.k.down_weight"), Some(&vec![16, 512]));
+    assert_eq!(d.shapes.get("model.llm.layers.4.controllers.mlp.forget_weight"), Some(&vec![256, 16]));
+    // (transformers' keys in the place of the release's, and both where they agree; the class's defaults with neither)
+    let keys = serde_json::json!({"loop_config": null, "loop_layer_index_start": 4, "loop_layer_index_end": 6, "loop_num_passes": 2, "loop_gate_rank": 8});
+    assert_eq!(describe(&with(keys)).unwrap().looped, Some(lp(4, 6, 2, 8)));
+    assert_eq!(describe(&with(serde_json::json!({"loop_layer_index_start": 2, "loop_gate_rank": 16}))).unwrap().looped, Some(lp(2, 6, 3, 16)));
+    let wide = with(serde_json::json!({"loop_config": null, "num_hidden_layers": 24, "n_layers_per_attn_res_block": 6, "local_layer_ids": null,
+        "num_attention_heads": null, "swa_num_attention_heads": null, "log_scaling_n_floor": null, "intermediate_size": null, "n_routed_experts": null}));
+    let wide = describe(&wide).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(wide.looped, Some(lp(6, 18, 3, 64)));
+    let (Body::Mixer(Mixer::Attention(sl)), Body::Mixer(Mixer::Attention(fl)), Body::Ffn(super::kinds::Ffn::Moe(e))) =
+        (&wide.desc.blocks[0].body, &wide.desc.blocks[10].body, &wide.desc.blocks[1].body)
+    else {
+        panic!()
+    };
+    assert_eq!((sl.heads, fl.heads, fl.log_scale, e.experts), (24, 24, Some((0.5, 8192.0)), 128));
+    assert_eq!(wide.shapes.get("model.llm.layers.0.mlp.experts.w2_weight"), Some(&vec![128, 256, 1152]));
+    // (a run that runs once is no loop: Inkling 2's layers, and no gate or query read)
+    let once =
+        describe(&with(serde_json::json!({"loop_config": {"core_start": 2, "core_end": 6, "num_passes": 1, "gate_rank": 16, "is_varloop": false}}))).unwrap();
+    assert_eq!(once.looped, None);
+    assert!(!once.blocks.iter().flatten().chain(&once.extra).any(|(r, _)| r.starts_with("msg")));
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    let loop_of = |a: usize, b: usize, passes: usize, rank: usize, var: bool| {
+        with(serde_json::json!({"loop_config": {"core_start": a, "core_end": b, "num_passes": passes, "gate_rank": rank, "is_varloop": var}}))
+    };
+    for (a, b, passes, rank) in [(0, 4, 3, 16), (3, 6, 3, 16), (2, 5, 3, 16), (2, 10, 3, 16), (4, 4, 3, 16), (2, 6, 0, 16), (2, 6, 3, 0)] {
+        refused(loop_of(a, b, passes, rank, false), "whole groups of 2 layers after the first");
+    }
+    refused(loop_of(2, 6, 3, 16, true), "is_varloop = true");
+    refused(with(serde_json::json!({"loop_num_passes": 2})), "num_passes = 3 beside loop_num_passes = 2");
+    refused(with(serde_json::json!({"loop_config": {"core_start": 2, "core_end": 6, "num_passes": 3, "gate_rank": 16, "is_varloop": false, "zz": 1}})), "zz");
+    refused(with(serde_json::json!({"loop_config": 3})), "is not an object");
+    let mut stored = base.clone();
+    stored["quantization_config"] = serde_json::json!({"quant_method": "modelopt", "quant_algo": "NVFP4"});
+    refused(stored, super::describe::INKLING2_MODELOPT_NOT_READ);
+    // (the other size has no loop, whatever keys it is given)
+    let mut small = base.clone();
+    small["model_type"] = "inkling2".into();
+    small["text_config"]["model_type"] = "inkling2_text".into();
+    refused(small, "loop_config");
 }
 
 /// The Inkling builder reads a config as transformers' reader does: the sliding layers by `layer_types`, else `local_layer_ids`, else every layer but each
@@ -7654,11 +7740,6 @@ fn inkling_reads_its_config_as_transformers_does() {
     refused(with(serde_json::json!({"tie_word_embeddings": true})), "tied");
     refused(with(serde_json::json!({"hidden_act": "gelu"})), "hidden_act");
     refused(with(serde_json::json!({"zz_new": 1})), "zz_new");
-    // (Inkling 2's Mini size, by its wrapper's type and its text model's: refused by its looped layers)
-    let mut c = with(serde_json::json!({"final_logit_softcapping": 30.0, "qk_l2_clip_threshold": 22.63}));
-    c["model_type"] = "inkling2_loop".into();
-    c["text_config"]["model_type"] = "inkling2_loop_text".into();
-    refused(c, super::describe::INKLING2_LOOP_NOT_DESCRIBED);
 }
 
 /// LongCat-Flash-Chat as released (its recorded header; its config names no model type, its architecture `LongcatFlashForCausalLM` does): 28 layers of
