@@ -29,7 +29,7 @@ held 305 MiB before each start and 11,653 MiB with the model loaded.
 - Five starts for each of the two lengths and the two settings, 20 starts and 80 conversations in all (`scripts/kv_all.sh 5`), the GPU lock given back between starts.
 - The time to the first token is the client's: from the request's first byte to the first streamed chunk that carries text, on the same machine over loopback.
 
-That the blocks left and came back is the server's own count: `/stats` `kv_host` before and after each part is in every record of `kv-ttft.jsonl`. With the tier on, the
+That the blocks left and came back is the server's own count: `/stats` `kv_host` before and after each part is in every record of `kv-ttft-1024.jsonl` and `kv-ttft-4096.jsonl`. With the tier on, the
 four other conversations of the first measured conversation of a start (16,915 to 17,179 prompt tokens) stored 1,057 to 1,072 blocks on the host, and its second turn
 was given 61 to 64 blocks back at 1k (`returned`; its first turn's 984 to 1,035 tokens are 61 to 64 whole blocks of 16); at 4k every second turn was given 245 to 250
 back (first turns of 3,932 to 4,017 tokens: every whole block). With the tier
@@ -37,7 +37,7 @@ off `/stats` has no `kv_host` and the second turn takes as long as a first turn 
 
 ## The second turn's first token
 
-Median, least to most, and the count; seconds. `summary.txt` has every value (`scripts/summary.py kv-ttft.jsonl`).
+Median, least to most, and the count; seconds. `summary.txt` has every value (`cat kv-ttft-1024.jsonl kv-ttft-4096.jsonl > kv-ttft.jsonl`, then `scripts/summary.py kv-ttft.jsonl`).
 
 | prefix | second turn | tier off | tier on | blocks copied back |
 | :--- | :--- | ---: | ---: | ---: |
@@ -98,7 +98,7 @@ record, on the machine named there (it reports 60 GiB). Long conversations (4k) 
 
 ## Files
 
-- `kv-ttft.jsonl`: one record a conversation (tag `on|off-LENGTH-START`): both turns' times and usage, the other conversations' prompt tokens, `/stats` (prompt tokens,
+- `kv-ttft-1024.jsonl`, `kv-ttft-4096.jsonl` (the run's one file, `kv-ttft.jsonl`, parted by prefix length): one record a conversation (tag `on|off-LENGTH-START`): both turns' times and usage, the other conversations' prompt tokens, `/stats` (prompt tokens,
   prompt-pass time, `kv_host`) before and after each part. `summary.txt`: the figures above from it.
 - `runs.log`: each start's containers, GPU memory and load average, and the client's lines. `serve-on-4096-1.log`: one server's start (its plan).
 - `larger-tier-16gib.jsonl`, `larger-tier-16gib.log`: the start with a 16 GiB tier.
