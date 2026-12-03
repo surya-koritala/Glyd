@@ -159,10 +159,9 @@ pub enum Family {
     /// experts beside shared ones in the others. Such a model's passes run eager (no graph holds a prompt's length), its keys and values in bf16 rings,
     /// on one GPU with no draft model. Its SAM and CLIP vision encoders and its projector are left by name: it reads no images. Its second release
     /// (`unlimited-ocr`) is described and runs at no level: its DASH sparse attention is the CPU reference's alone, and the lowering refuses it at each
-    /// level in its name (`kinds::Dash::NOT_RUN`). Step5 (`step5_vl`, or its text model `step5` alone) runs within the positions where its full
-    /// layers' indexer over closed regions keeps every key (`kinds::Indexer::regions_whole`: 4,104 as released), its full layers then the attention
-    /// over every key; the lowering holds it to them, the planner's context is theirs at most, and a longer one is refused in words
-    /// (`dynamic::lower::whole_within`). The release's routed experts, stacks in FP8 with an fp32 scale a block of each expert's matrix, are held as
+    /// level in its name (`kinds::Dash::NOT_RUN`). Step5 (`step5_vl`, or its text model `step5` alone) runs with its full layers' sparse
+    /// attention: their indexer over closed regions keeps, a key-value head, the best regions by their summaries' scores and the query's own
+    /// (`dynamic::picked::IdxRegions`), and the attention reads the masks of them. The release's routed experts, stacks in FP8 with an fp32 scale a block of each expert's matrix, are held as
     /// released at penguin (`dynamic::experts::F8`), and a block level of them is refused in words
     /// (`dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY`). Its vision encoder, its projector and its draft layers are left by
     /// name: it reads no images.

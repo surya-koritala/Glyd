@@ -78,6 +78,12 @@ pub enum IdxKeys {
     /// query's own block and the `local` - 1 before it among them; a list a head, as a mask of the blocks (src/dynamic/picked.rs `KeptRun`), which the attention
     /// after it reads (`AttnOp::kept`).
     BlockMax { ring: usize, local: usize },
+    /// A ring of the closed regions' summaries (a region's the rows of its positions: `Op::IdxRegions`'s), scored a key-value head by its `per` index
+    /// heads' weighted scores (`runtime::kinds::IndexForm::Regions`, Step5's): the pick's `heads` the key-value heads, its `ratio` the positions a region,
+    /// its `top_k` the closed regions a head keeps, the query's own kept beside them; the heads' weights at the end of the index product's row in Qr (`row`
+    /// wide, after the queries, the key and the gate); a list a head, as the block-max indexer's mask (`picked::KeptRun`), which the attention after it
+    /// reads (`AttnOp::kept`).
+    Regions { ring: usize, per: usize, row: usize },
 }
 
 /// The sparse-attention indexer's pick (`runtime::kinds::Indexer`), every family's: for each query, the score of each complete entry of `ratio` tokens that it can
@@ -218,7 +224,7 @@ impl MlaIndexer {
     /// The ring of its keys.
     pub fn ring(&self) -> usize {
         match self.pick.keys {
-            IdxKeys::Ring(r) | IdxKeys::Entries(r) | IdxKeys::Pools(r) | IdxKeys::BlockMax { ring: r, .. } => r,
+            IdxKeys::Ring(r) | IdxKeys::Entries(r) | IdxKeys::Pools(r) | IdxKeys::BlockMax { ring: r, .. } | IdxKeys::Regions { ring: r, .. } => r,
         }
     }
 }

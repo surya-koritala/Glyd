@@ -3,9 +3,8 @@
   attention over every key. The bound is the description's own numbers, the kept regions and the query's own times a region's positions (4,104 as
   released: 512 and one, of 8); the dense lowering runs the full layers so and holds the model to those positions, and a test holds the CPU
   reference's own choices to the bound on both sides (every key at each position below it, a region left out at it).
-- `glyd fit` plans such a model at that context at most and says so (it runs up to N tokens of context in this release, a longer one waits on the
-  sparse layers' kernels); a `--context` past it is refused in the words of any context past a model's, and the loader refuses a longer context in
-  words before it loads anything. Nothing is cut short silently.
+- Past that bound the layer is the sparse attention itself, which the executor runs too (see the entry on Step5's sparse attention): no context
+  is refused for it.
 - The experts' loader reads a role held as stacks that are the parts of each expert's matrix (the family's gate and up stacks), each expert's rows of
   the one then of the other, by their ranges of the files. The lossy levels come through the stacked-experts saves, a pack an expert: a save of the
   small model at kestrel, linnet and wren loads as its source does (the loader reads a saved member that is rows of a stack by its rows).

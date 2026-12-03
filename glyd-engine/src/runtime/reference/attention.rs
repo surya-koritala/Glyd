@@ -231,21 +231,42 @@ pub fn region_choices(ix: &Indexer, groups: usize, c: &KvCache, q: &[f32], w: &[
         summary.push(region_summary(&keys, &gates));
     }
     let regions: Vec<usize> = closed.keys().copied().collect();
-    let by = 1.0 / (per as f32).sqrt();
     // (the closed regions as a record's pools, where an entry is its position: regions 0 .. pos / block, each of `block` entries)
     let whole = c.pos.iter().enumerate().all(|(i, &p)| p as usize == i) && regions.len() == own;
     let mut out = Vec::with_capacity(groups);
     for g in 0..groups {
-        let score: Vec<f32> =
-            summary.iter().map(|s| (0..per).map(|i| g * per + i).map(|h| w[h] * by * dot(&q[h * dim..][..dim], s).max(0.0)).sum::<f32>()).collect();
-        let mut ord: Vec<usize> = (0..regions.len()).collect();
-        ord.sort_by(|&x, &y| score[y].total_cmp(&score[x]).then(x.cmp(&y)));
-        let kept: Vec<usize> = ord.iter().take(keep).map(|&i| regions[i]).collect();
+        let (score, kept) = region_scores(per, dim, keep, &q[g * per * dim..][..per * dim], &w[g * per..][..per], &summary);
+        let kept: Vec<usize> = kept.into_iter().map(|i| regions[i]).collect();
         let picks: Vec<usize> = (0..c.pos.len()).filter(|&t| at(t) <= pos as usize && (at(t) / b == own || kept.contains(&(at(t) / b)))).collect();
         let judged = if whole { score.clone() } else { Vec::new() };
         out.push(Picked { picks: picks.clone(), own: picks, gap: super::ffn::margin(&score, keep), score: judged, block: b });
     }
     Ok(out)
+}
+
+/// One key-value head's scores of the closed regions' `summary` and the `keep` it keeps (`region_choices`' rule): region j scores
+/// sum_h w_h per^-0.5 relu(q_h . summary_j) over the head's `per` index heads (`q` their queries of `dim` each, `w` their weights); the best `keep`,
+/// equal scores the earlier region first, in the order kept.
+fn region_scores(per: usize, dim: usize, keep: usize, q: &[f32], w: &[f32], summary: &[Vec<f32>]) -> (Vec<f32>, Vec<usize>) {
+    let by = 1.0 / (per as f32).sqrt();
+    let score: Vec<f32> = summary.iter().map(|s| (0..per).map(|h| w[h] * by * dot(&q[h * dim..][..dim], s).max(0.0)).sum::<f32>()).collect();
+    let mut ord: Vec<usize> = (0..summary.len()).collect();
+    ord.sort_by(|&x, &y| score[y].total_cmp(&score[x]).then(x.cmp(&y)));
+    ord.truncate(keep);
+    (score, ord)
+}
+
+/// `region_choices`' rule for one key-value head on another engine's inputs (`dynamic::PickTrace` of a regions pick): the head's index queries `q`
+/// (its `w.len()` heads of `ix.head_dim`, normed and turned), their weights `w`, and the summaries `summary` of the closed regions as that engine
+/// held them, region j the positions j block .. (j + 1) block of a sequence from 0; for the query at `pos`, among the regions closed before its
+/// own. The positions it attends to, as `region_choices` records them: what a check judges that engine's pick by.
+pub fn regions_on(ix: &Indexer, q: &[f32], w: &[f32], summary: &[Vec<f32>], pos: usize) -> super::mla::Picked {
+    let (b, dim, per) = (ix.block.max(1), ix.head_dim, w.len());
+    let (own, keep) = (pos / b, ix.top_k / b);
+    let closed = &summary[..own.min(summary.len())];
+    let (score, kept) = region_scores(per, dim, keep, q, w, closed);
+    let picks: Vec<usize> = (0..=pos).filter(|&j| j / b == own || kept.contains(&(j / b))).collect();
+    super::mla::Picked { picks: picks.clone(), own: picks, gap: super::ffn::margin(&score, keep), score, block: b }
 }
 
 /// The bound DASH's router holds its values and scores to (the readers' activation clamp).
@@ -1994,6 +2015,15 @@ mod tests {
         assert_eq!((got[0].score.clone(), got[1].score.clone()), (vec![4.0, 0.0, 0.0], vec![0.0, 3.0, 2.0]));
         assert_eq!((got[0].gap, got[1].gap, got[0].block), (1.0, 1.0 / 3.0, 2));
         assert!(got.iter().all(|r| r.picks == r.own));
+        // (the same rule a key-value head on another engine's inputs, `regions_on`: the head's queries and weights and the closed regions' summaries
+        // give the head's own record; summaries past the regions closed before the query are not read)
+        let sums: Vec<Vec<f32>> = [[2.0, 0.0], [0.0, 3.0], [-3.0, 2.0], [7.0, 7.0]].iter().map(|s: &[f32; 2]| s.to_vec()).collect();
+        for (g, rec) in got.iter().enumerate() {
+            let on = regions_on(&ix, &q[2 * g..][..2], &w[g..][..1], &sums, 6);
+            assert_eq!((&on.own, &on.picks, &on.score, on.gap, on.block), (&rec.own, &rec.picks, &rec.score, rec.gap, rec.block), "head {g}");
+        }
+        assert_eq!(regions_on(&ix, &q, &w, &sums, 5).own, [0, 1, 4, 5]);
+        assert_eq!(regions_on(&ix, &q[..2], &w[..1], &sums[..1], 3).own, [0, 1, 2, 3]);
         // (a weight below 0: the region its head scored best is its worst, and of the two at 0 the earlier is kept)
         let got = region_choices(&ix, 2, &c, &q, &[-1.0, 1.0], 6).unwrap();
         assert_eq!((got[0].own.clone(), got[0].score.clone()), (vec![2, 3, 6], vec![-2.0, 0.0, 0.0]));
