@@ -148,8 +148,9 @@ pub enum Family {
     /// token the model writes attends to the whole prompt and to its last positions: the attention over the whole context reading a mask a row, written
     /// from the row's position and its sequence's prompt length, which the scheduler tells the step), a dense MLP in the first layer and softmax-routed
     /// experts beside shared ones in the others. Such a model's passes run eager (no graph holds a prompt's length), its keys and values in bf16 rings,
-    /// on one GPU with no draft model. Its SAM and CLIP vision encoders and its projector are left by name: it reads no images. Its second release's
-    /// sparse attention is refused by name.
+    /// on one GPU with no draft model. Its SAM and CLIP vision encoders and its projector are left by name: it reads no images. Its second release
+    /// (`unlimited-ocr`) is described and runs at no level: its DASH sparse attention is the CPU reference's alone, and the lowering refuses it at each
+    /// level in its name (`kinds::Dash::NOT_RUN`).
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its

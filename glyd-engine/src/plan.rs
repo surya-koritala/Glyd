@@ -6968,6 +6968,30 @@ mod tests {
         assert_eq!(fits, vec![("penguin".to_string(), 32_768, penguin); 5]);
     }
 
+    /// Unlimited OCR's second release, by its recorded header: its model type is the described layers' row's, and no level of it is sized or planned.
+    /// `run` refuses each level, and `fit` each of its four options on every preset GPU, by the one part the executor does not run, in DASH's name.
+    #[test]
+    fn unlimited_ocr_2_is_refused_at_every_level_in_dashs_name() {
+        use crate::runtime::kinds::Dash;
+        use crate::weights::Layout;
+        let name = "Unlimited-OCR-2";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
+        for l in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+            let e = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).map(|_| ()).unwrap_err();
+            assert!(e.what.contains(Dash::NOT_RUN), "{l:?}: {}", e.what);
+        }
+        let dir = model_dir("released-dash", name, &text);
+        header.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        for machine in ["rtx4060-laptop", "rtx4080s", "rtx4090", "l4", "h100"] {
+            let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+            assert!(plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none(), "{machine}: {plan:?}");
+            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains(Dash::NOT_RUN))), "{machine}: {plan:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     /// Alpamayo 2 as released, by its recorded headers, is a family of described layers sized as the text model of its vision-language model, its vision tower
     /// and its action expert held at no level. Edge: 5.30 GB of files (0.40 GB of them the action expert), 3.93 GB of bf16 in its text model; its weights at
     /// penguin, kestrel, linnet and wren 2.65, 1.60, 1.36 and 1.11 GB, no state, a token's keys and values 28 layers of 8 heads of 128 (114,688 bytes in bf16,

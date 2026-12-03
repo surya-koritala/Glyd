@@ -647,7 +647,8 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 /// for a release in one: MiniMax M3's `minimax_m3_vl`, whose text model names none, Muse Glimmer's `muse_glimmer`, Cosmos3-Edge's `cosmos3_edge`,
 /// whose checkpoint is the release's unified one, North's `cohere_compass`, Apertus 1.5's `apertus1p5`, and Granite Speech's, Granite Docling's and
 /// Granite Vision's, `granite_speech`, `granite_docling` and `granite4_vision`, each text model the dense Granite layout's, and Unlimited OCR's
-/// `unlimited_ocr`).
+/// `unlimited_ocr`). Unlimited OCR's second release's type, `unlimited-ocr`, is in the list for its row's words alone: its description is the whole of
+/// it, and the dense lowering refuses it at every level by the part it does not run, DASH sparse attention (`kinds::Dash::NOT_RUN`).
 pub const LAYERS: &[&str] = &[
     "domynedge",
     "granite",
@@ -677,6 +678,7 @@ pub const LAYERS: &[&str] = &[
     "alpamayo2_super",
     "ergo",
     "unlimited_ocr",
+    "unlimited-ocr",
 ];
 
 /// The description of the model whose `config.json` is `cfg`.
@@ -791,8 +793,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "granite4_vision" => return granite4_vision(c),
         // (Unlimited OCR by its wrapper's type, its text model alone)
         "unlimited_ocr" => return unlimited_ocr(c),
-        // (Unlimited-OCR-2's type: refused by the part no layer kind holds, its sparse attention)
-        "unlimited-ocr" => return err(format!("{}: {UNLIMITED_OCR_NOT_DESCRIBED}", c.model_type)),
+        // (its second release's type: the same text layers, their attention DASH sparse attention)
+        "unlimited-ocr" => return unlimited_ocr(c),
         // (Step5 by its wrapper's type or its text model's: refused by the part no layer kind holds, its full layers' sparse attention)
         "step5_vl" | "step5" => return err(format!("{}: {STEP5_NOT_DESCRIBED}", c.model_type)),
         _ => {}
@@ -1506,13 +1508,165 @@ pub const ERGO_MXFP4_NOT_DESCRIBED: &str = "the MXFP4 release's routed experts, 
      power-of-two scale a run of 32 of a row (`up_proj` and `down_proj` beside `up_proj_scale` and `down_proj_scale`), a stored form the description \
      does not name yet: it reads the MXFP8 release's (FP8 E4M3, a byte's scale a run of 32), and no loader reads experts stacked quantized";
 
-/// The refusal of Unlimited-OCR-2 (Baidu's second document model: `unlimited-ocr`, UnlimitedOCRForCausalLM; and a config of the first release's type,
-/// `unlimited_ocr`, that names its sparse attention). Its text model's layers are the first release's, which `unlimited_ocr` describes (DeepSeek-V2's
-/// with plain multi-head attention, a dense first layer then experts, the window that keeps the prompt: `kinds::Attn::prompt_kept`); its sparse attention
-/// is the part no layer kind holds yet, named here. Its vision encoders (SAM and CLIP) and projector are the towers a model of the kinds leaves.
-pub const UNLIMITED_OCR_NOT_DESCRIBED: &str = "Unlimited-OCR-2's DASH sparse attention, which no layer kind holds yet (`sparse_attention_config`: a block \
-     router of its own query and key products a layer, normed by one plus a weight, with a head class, choosing blocks of `sparse_block_size` keys by \
-     entmax beside the first and the local blocks, and an indexer beside it; its rotary laid out by the prompt's pages, which needs an image a page)";
+/// DASH sparse attention's settings (`sparse_attention_config` of Unlimited OCR's second release) for a model of `layers` layers of heads of `hd`: the
+/// attention's rotary, each layer's router (`kinds::Dash`) and the local window in positions. Read as the family's two readers read them (vLLM's
+/// `dash_attention` and its config's checks, SGLang's `dash_router`, `_rope_from_cfg` and `dash_stage0`), with the default both give a key; a key
+/// their defaults differ on must be said (`dash_topk_blocks`, `sparse_rope_page_pairs`, `sparse_main_rope_tok_freq_mode`, and the scale and the floor
+/// where no list a layer gives them).
+///  - what must be so, as vLLM's reader holds it: `use_sparse_attention` true, `training_stage` "dash", `dash_stage0` "head_cls" (a block's summary
+///    weighed by the learned vector), `dash_router` "entmax_topk_perlayer", both rotary modes "page2d" with no page span, `dash_image_only` and
+///    `image_bucket_constraint` true, every layer sparse (`sparse_attention_freq`), one router head (`sparse_num_index_heads`) of the attention's head
+///    width (`sparse_index_dim`);
+///  - the blocks: `sparse_block_size` positions, `sparse_local_block` of them the local window, `dash_topk_blocks` remote ones read of the 16 best the
+///    entmax is over (`dash_infer_topm`, which SGLang reads and vLLM fixes at 16: 16 or unsaid);
+///  - the scores' scale and the prior's floor a layer (`dash_scale_per_layer`, `dash_floor_per_layer`, a value a sparse layer in order; else
+///    `dash_scaling_factor` and `dash_prior_floor`), `dash_sigma` (1);
+///  - the rotary: of a head's pairs the last `sparse_rope_page_pairs` turn by the page (`sparse_rope_page_theta`, 256; `sparse_rope_page_mod`, 0) and
+///    the others by the position within the page at `sparse_rope_tok_theta` (10,000), their exponents i / (the pairs that turn by position)
+///    ("resample") or 2 i / head ("truncate"), the attention's (`sparse_main_rope_tok_freq_mode`) and the router's (`sparse_rope_tok_freq_mode`,
+///    "resample" where unsaid) the same: the router turns by the attention's rotary. `kinds::Rope` holds the position's pairs, the page's with no
+///    frequency (page 0, a prompt of text alone).
+/// Read by neither reader, left by name: `sparse_rope_theta`, `sparse_topk_blocks` and `sparse_init_block` (an earlier indexer's), the training's
+/// (`kl_chunk_size`, `kl_log_interval`, `kl_loss_weight`, `use_kl_loss`), the implementations' (`dash_query_chunk`, `dash_use_triton`,
+/// `use_flex_attention`, `use_xformers`) and the image tokens a page (`per_page_image_tokens`, with the image's and the marker's token ids: the
+/// pages', which a prompt of text alone has none of).
+fn unlimited_ocr_dash(o: &Map<String, Value>, mt: &str, layers: usize, hd: usize, eps: f32) -> Result<(Rope, Vec<Indexer>, usize)> {
+    let s = Keys::new(o, &format!("{mt}: sparse_attention_config"));
+    for key in [
+        "sparse_rope_theta",
+        "sparse_topk_blocks",
+        "sparse_init_block",
+        "kl_chunk_size",
+        "kl_log_interval",
+        "kl_loss_weight",
+        "use_kl_loss",
+        "dash_query_chunk",
+        "dash_use_triton",
+        "use_flex_attention",
+        "use_xformers",
+        "per_page_image_tokens",
+    ] {
+        s.raw(key);
+    }
+    let must = |key: &str, want: Value| -> Result<()> {
+        match s.raw(key) {
+            Some(v) if *v == want => Ok(()),
+            v => err(format!(
+                "{}: {key} = {} is not supported (only {want}: the family's DASH sparse attention as its readers run it)",
+                s.what,
+                v.unwrap_or(&Value::Null)
+            )),
+        }
+    };
+    must("use_sparse_attention", Value::Bool(true))?;
+    must("training_stage", Value::from("dash"))?;
+    must("dash_stage0", Value::from("head_cls"))?;
+    s.expect("dash_router", &Value::from("entmax_topk_perlayer"))?;
+    must("sparse_main_rope_mode", Value::from("page2d"))?;
+    must("sparse_rope_mode", Value::from("page2d"))?;
+    if s.opt_usize("sparse_rope_page_span")?.unwrap_or(0) != 0 {
+        return err(format!("{}: sparse_rope_page_span is not supported other than 0 (positions within a page as they are)", s.what));
+    }
+    must("dash_image_only", Value::Bool(true))?;
+    must("image_bucket_constraint", Value::Bool(true))?;
+    let freq = per_layer(&s, "sparse_attention_freq", layers)?;
+    if let Some(l) = freq.iter().position(|v| v.as_u64().is_none_or(|x| x == 0)) {
+        return err(format!("{}: sparse_attention_freq[{l}] = {} is not supported: DASH in every layer", s.what, freq[l]));
+    }
+    let (heads, idim) = (s.opt_usize("sparse_num_index_heads")?.unwrap_or(1), s.opt_usize("sparse_index_dim")?.unwrap_or(128));
+    if heads != 1 || idim != hd {
+        return err(format!("{}: a router of {heads} heads of {idim} beside attention heads of {hd} is not supported: one head, as wide", s.what));
+    }
+    // (a key the two readers default differently is one the config must say)
+    let said = |key: &str| format!("{}: no {key}, which the family's readers give different defaults", s.what);
+    let (block, local) = (s.usize("sparse_block_size")?, s.usize("sparse_local_block")?);
+    let keep = s.opt_usize("dash_topk_blocks")?.ok_or_else(|| Error(said("dash_topk_blocks")))?;
+    const TOP_M: usize = 16;
+    if s.opt_usize("dash_infer_topm")?.is_some_and(|m| m != 0 && m != TOP_M) {
+        return err(format!("{}: dash_infer_topm is not supported other than {TOP_M}, which one of the family's readers fixes", s.what));
+    }
+    let sigma = s.opt_f64("dash_sigma")?.unwrap_or(1.0);
+    if block == 0 || local == 0 || keep == 0 || keep > TOP_M || !(sigma > 0.0) {
+        return err(format!(
+            "{}: blocks of {block} positions, {local} of them local, {keep} remote ones read of the {TOP_M} best, sigma {sigma}: each at least 1, sigma above 0",
+            s.what
+        ));
+    }
+    // (a value a sparse layer in order, every layer sparse: layer l's is the l-th; else the one for all)
+    let by_layer = |list: &str, one: &str| -> Result<Vec<f64>> {
+        let all = s.opt_f64(one)?;
+        match s.raw(list).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+            Some(_) => per_layer(&s, list, layers)?
+                .iter()
+                .enumerate()
+                .map(|(l, v)| v.as_f64().ok_or_else(|| Error(format!("{}: {list}[{l}] = {v} is not a number", s.what))))
+                .collect(),
+            None => Ok(vec![all.ok_or_else(|| Error(said(one)))?; layers]),
+        }
+    };
+    let (scale, floor) = (by_layer("dash_scale_per_layer", "dash_scaling_factor")?, by_layer("dash_floor_per_layer", "dash_prior_floor")?);
+    if let Some(l) = (0..layers).find(|&l| !(scale[l].is_finite() && floor[l] > 0.0 && floor[l].is_finite())) {
+        return err(format!("{}: layer {l}'s scale {} and floor {}: a number, and a floor above 0", s.what, scale[l], floor[l]));
+    }
+    // the rotary
+    let pairs = s.opt_usize("sparse_rope_page_pairs")?.ok_or_else(|| Error(said("sparse_rope_page_pairs")))?;
+    if pairs == 0 || pairs >= hd / 2 {
+        return err(format!("{}: sparse_rope_page_pairs = {pairs} of a head's {} pairs: at least 1, and a pair left for the positions", s.what, hd / 2));
+    }
+    let mode = |key: &str, unsaid: Option<&str>| -> Result<bool> {
+        match s.str(key)?.or(unsaid) {
+            Some("truncate") => Ok(true),
+            Some("resample") => Ok(false),
+            Some(m) => err(format!("{}: {key} {m:?} is not supported (truncate or resample)", s.what)),
+            None => Err(Error(said(key))),
+        }
+    };
+    let (main, index) = (mode("sparse_main_rope_tok_freq_mode", None)?, mode("sparse_rope_tok_freq_mode", Some("resample"))?);
+    if main != index {
+        return err(format!(
+            "{}: the attention's rotary's exponents ({}) are not the router's ({}), which is not supported: the router turns by the attention's rotary",
+            s.what,
+            if main { "truncate" } else { "resample" },
+            if index { "truncate" } else { "resample" }
+        ));
+    }
+    let tok = hd / 2 - pairs;
+    let rp = Rope {
+        theta: s.opt_f64("sparse_rope_tok_theta")?.unwrap_or(10_000.0),
+        dim: hd,
+        freqs: tok,
+        freq_dim: if main { hd } else { 2 * tok },
+        style: RopeStyle::Half,
+        scaling: RopeScaling::None,
+        mrope: None,
+    };
+    let pages = PageAxis { pairs, theta: s.opt_f64("sparse_rope_page_theta")?.unwrap_or(256.0), modulo: s.opt_usize("sparse_rope_page_mod")?.unwrap_or(0) };
+    s.finish()?;
+    let routers = (0..layers)
+        .map(|l| Indexer {
+            heads: 1,
+            head_dim: idim,
+            top_k: keep * block,
+            block,
+            shared: false,
+            form: IndexForm::Dash(Dash {
+                norm: Norm::rms_plus_one(eps),
+                local,
+                top_m: TOP_M,
+                scale: scale[l] as f32,
+                floor: floor[l] as f32,
+                sigma: sigma as f32,
+                pages,
+                image_only: true,
+            }),
+            rope: 0,
+            rope_style: None,
+            q_in: None,
+            pos_scale: false,
+        })
+        .collect();
+    Ok((rp, routers, local * block))
+}
 
 /// Unlimited OCR's text model (`unlimited_ocr`, UnlimitedOCRForCausalLM: baidu/Unlimited-OCR), as vLLM's and SGLang's readers compute it (their
 /// DeepSeek-V2 decoder with plain multi-head attention under the release's wrapper; the release's config class is DeepSeek-V2's, whose defaults these
@@ -1534,19 +1688,29 @@ pub const UNLIMITED_OCR_NOT_DESCRIBED: &str = "Unlimited-OCR-2's DASH sparse att
 ///    reader does not: at 1 the two agree);
 ///  - the embedding as it is, the final norm, the head a matrix of its own (`lm_head` true, `rm_head` false; `tie_word_embeddings` false).
 /// Left unread, by name: the SAM and CLIP vision encoders, the projector into the text model's width and the two vectors a page's rows and views end with
-/// (`vision_config`, `projector_config`, `tile_tag`, `global_view_pos`, `candidate_resolutions`): it reads no images. Unlimited-OCR-2's sparse attention
-/// (`sparse_attention_config`) is refused by name.
+/// (`vision_config`, `projector_config`, `tile_tag`, `global_view_pos`, `candidate_resolutions`): it reads no images.
+///
+/// The second release (`unlimited-ocr`, baidu/Unlimited-OCR-2; told by its `sparse_attention_config`, as vLLM's reader tells it) has the same layers,
+/// their attention DASH sparse attention (`unlimited_ocr_dash`, `kinds::Dash`): a router a layer, the rotary DASH's own (the config's `rope_theta` and
+/// `rope_scaling` are then read by no attention), the window the local one. Its checkpoint also holds, a layer, the products and norms of an earlier
+/// indexer (`self_attn.indexer.`), which both readers drop where the router is there: left by name.
 fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
     let mt = c.model_type.as_str();
     if c.nested {
         return err(format!("{mt}: a text model in text_config, where the release keeps its text model's keys in language_config and at the top"));
     }
-    if c.top.get("sparse_attention_config").is_some_and(|v| !v.is_null()) {
-        return err(format!("{mt}: {UNLIMITED_OCR_NOT_DESCRIBED}"));
-    }
+    let sparse = match c.top.get("sparse_attention_config").filter(|v| !v.is_null()) {
+        None if mt == "unlimited-ocr" => {
+            return err(format!("{mt}: no sparse_attention_config, where the release's attention is DASH sparse attention (its router's settings)"))
+        }
+        None => None,
+        Some(Value::Object(o)) => Some(o),
+        Some(v) => return err(format!("{mt}: sparse_attention_config = {v} is not a config")),
+    };
     // (the text model's keys: `language_config`'s, then the top's that it does not say; one both say must be the same, but the keys that say nothing of
     // the model's shape, which name the two classes)
     let mut tc = c.top.clone();
+    tc.remove("sparse_attention_config");
     match tc.remove("language_config") {
         None | Some(Value::Null) => {}
         Some(Value::Object(lc)) => {
@@ -1595,17 +1759,43 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
     }
     let hd = d / heads;
     let max_pos = k.opt_usize("max_position_embeddings")?;
-    let rp = legacy_rope(&k, hd, max_pos)?;
-    // (the window: every key that says it, the same)
-    const WINDOW: [&str; 3] = ["sliding_window_size", "sliding_window", "rswa_window"];
-    let said: Vec<(&str, usize)> =
-        WINDOW.iter().map(|&key| Ok(k.opt_usize(key)?.map(|w| (key, w)))).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
-    let window = match said.first() {
-        None => return err(format!("{mt}: no sliding_window_size: the family's attention is over a window that keeps the prompt")),
-        Some(&(_, w)) if w == 0 || said.iter().any(|&(_, x)| x != w) => {
+    // (DASH: the rotary and a router a layer are its own; the config's rotary keys are then read by no attention)
+    let dash = match sparse {
+        Some(o) => {
+            for key in ["rope_theta", "rope_scaling"] {
+                k.raw(key);
+            }
+            Some(unlimited_ocr_dash(o, mt, layers, hd, eps)?)
+        }
+        None => None,
+    };
+    let rp = match &dash {
+        Some((rp, _, _)) => rp.clone(),
+        None => legacy_rope(&k, hd, max_pos)?,
+    };
+    // (the window: every key that says it, the same; the second release says its ring's too)
+    const WINDOW: [&str; 4] = ["sliding_window_size", "sliding_window", "rswa_window", "_ring_window"];
+    let said: Vec<(&str, usize)> = WINDOW[..if dash.is_some() { 4 } else { 3 }]
+        .iter()
+        .map(|&key| Ok(k.opt_usize(key)?.map(|w| (key, w))))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let window = match (said.first(), &dash) {
+        // (DASH: the window that keeps the prompt is its local window, vLLM's default where no key says it; another is no reader's)
+        (_, Some((_, _, local))) if said.iter().any(|&(_, x)| x != *local) => {
+            return err(format!(
+                "{mt}: a window of {said:?} is not supported beside DASH's local window of {local} positions (sparse_local_block blocks of \
+                 sparse_block_size): a token the model writes is read through that window alone"
+            ));
+        }
+        (_, Some((_, _, local))) => *local,
+        (None, None) => return err(format!("{mt}: no sliding_window_size: the family's attention is over a window that keeps the prompt")),
+        (Some(&(_, w)), None) if w == 0 || said.iter().any(|&(_, x)| x != w) => {
             return err(format!("{mt}: a window of {said:?}: one count of positions, at least 1, where more than one key says it"));
         }
-        Some(&(_, w)) => w,
+        (Some(&(_, w)), None) => w,
     };
     // the feed-forward
     let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
@@ -1671,7 +1861,7 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
     let shared_inter = moe_inter * n_shared;
     let n = Norm::rms(eps);
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
-    let cv = &names::UNLIMITED_OCR;
+    let cv = if dash.is_some() { &names::UNLIMITED_OCR_2 } else { &names::UNLIMITED_OCR };
     let prefix = "model.";
     for l in 0..layers {
         let a = Attn {
@@ -1690,7 +1880,7 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
             bias: false,
             scale: (hd as f32).powf(-0.5),
             k_eq_v: false,
-            indexer: None,
+            indexer: dash.as_ref().map(|(_, ix, _)| ix[l].clone()),
             rounding: AttnRounding::F32,
             kv_from: None,
             v_scale: 1.0,
@@ -1709,9 +1899,27 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
             prompt_kept: true,
         };
         let p = cv.layer(prefix, l);
-        let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
+        let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
         let (q, kvw) = (heads * hd, kv * hd);
-        shape_roles(&mut shapes, &ar, &[("norm_in", vec![d]), ("q", vec![q, d]), ("k", vec![kvw, d]), ("v", vec![kvw, d]), ("o", vec![d, q])]);
+        if dash.is_some() {
+            ar.extend(names::roles(part::DASH_ROUTER, &p, 0, all));
+        }
+        shape_roles(
+            &mut shapes,
+            &ar,
+            &[
+                ("norm_in", vec![d]),
+                ("q", vec![q, d]),
+                ("k", vec![kvw, d]),
+                ("v", vec![kvw, d]),
+                ("o", vec![d, q]),
+                ("index_q", vec![hd, d]),
+                ("index_k", vec![hd, d]),
+                ("index_q_norm", vec![hd]),
+                ("index_k_norm", vec![hd]),
+                ("index_cls", vec![hd]),
+            ],
+        );
         blocks.push(Block { norm_in: n, body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: Residual::Add });
         roles.push(ar);
         let (fr, body) = match &moe {

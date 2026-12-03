@@ -316,6 +316,10 @@ impl AttnOp {
         if nk == 0 || nq % nk != 0 || nq / nk > MAX_G {
             return err(format!("{nq} query heads over {nk} key-value heads: the kernels take up to {MAX_G} a key-value head"));
         }
+        // (DASH's router and its biased blocks: no operation of any lowering)
+        if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, kinds::IndexForm::Dash(_))) {
+            return err(format!("attention: {}", kinds::Dash::NOT_RUN));
+        }
         if a.sinks || a.bias || a.indexer.is_some() {
             return err("attention with sinks, a bias or an indexer: not an operation of this executor (a sparse attention's is `picked` or `kept`)");
         }

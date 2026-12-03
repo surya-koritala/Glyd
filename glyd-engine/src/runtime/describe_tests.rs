@@ -8260,25 +8260,236 @@ fn unlimited_ocr_refuses_what_it_does_not_take_by_name() {
     assert!(describe(&nested).unwrap_err().msg.contains("language_config and at the top"));
 }
 
-/// Unlimited-OCR-2 (`unlimited-ocr`, its config's shape's keys) is refused by the part no layer kind holds, its DASH sparse attention; so is a config of
-/// the first release's type that names one. The first release's own parts, which the kinds hold, are not in the words.
+/// Unlimited OCR's second release: baidu/Unlimited-OCR-2 (its recorded header, type `unlimited-ocr`) describes as the first's 12 layers under the
+/// same names, each attention DASH sparse attention: 10 heads of 128 over 10 key heads, the scores x 1 / sqrt(128), the window that keeps the prompt
+/// the local one (4 blocks of 32 positions: 128, which `sliding_window_size` and `_ring_window` say too); the rotary DASH's own at page 0, 63 of a
+/// head's 64 pairs turned by the position at base 10,000 with exponents over those 63 ("resample") and the last, the page's, with no frequency (the
+/// config's `rope_theta` 500,000 and its YaRN scaling are read by no attention); a router of one head of 128 a layer, normed by one plus a weight at
+/// 1e-6, reading 12 remote blocks of the 16 best, its scale 128 and its floor 1e-4 in every layer, sigma 1, one page pair at base 256 folded modulo
+/// 2, the remote blocks an image's of the query's page where any is. The feed-forwards are the first release's. Every tensor read is the
+/// checkpoint's at its shape: the first release's and five of the router's a layer. Left by name: the towers, and a layer's four tensors of the
+/// earlier indexer the readers drop. No lowering takes it: the part it lacks is DASH's, by name.
 #[test]
-fn unlimited_ocr_2_is_refused_by_its_sparse_attention() {
-    for mt in ["unlimited-ocr", "unlimited_ocr"] {
-        let cfg = serde_json::json!({
-            "architectures": ["UnlimitedOCRForCausalLM"], "model_type": mt, "hidden_size": 1280, "num_hidden_layers": 12, "num_attention_heads": 10,
-            "num_key_value_heads": 10, "use_mla": false, "qk_nope_head_dim": 0, "qk_rope_head_dim": 0, "v_head_dim": 128, "n_routed_experts": 64,
-            "n_shared_experts": 2, "num_experts_per_tok": 6, "first_k_dense_replace": 1, "sliding_window_size": 128, "vocab_size": 129280,
-            "vision_config": {"model_type": "vision", "image_size": 1024}, "projector_config": {"model_type": "mlp_projector", "n_embed": 1280},
-            "sliding_window": null, "_ring_window": 128, "sparse_attention_config": {"use_sparse_attention": true, "sparse_block_size": 32},
-        });
-        let e = describe(&cfg).unwrap_err().msg;
-        assert_eq!(e, format!("{mt}: {}", super::describe::UNLIMITED_OCR_NOT_DESCRIBED));
-        assert!(e.contains("DASH sparse attention") && !e.contains("keeps the prompt"), "{e}");
+fn unlimited_ocr_2_describes_its_dash_attention_and_leaves_its_towers() {
+    use super::kinds::{Body, Dash, Ffn, IndexForm, Mixer, Norm, PageAxis, RopeScaling, RopeStyle};
+    let h = fixture("headers/Unlimited-OCR-2.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.head.tied, d.head.as_deref()), (24, 1280, 129_280, false, Some("lm_head.weight")));
+    assert_eq!(
+        (d.embed.as_str(), d.final_norm.as_str(), d.convention, d.desc.final_norm.eps, d.desc.vision.is_none()),
+        ("model.embed_tokens.weight", "model.norm.weight", "Unlimited OCR (DASH)", 1e-6, true)
+    );
+    let dash = Dash {
+        norm: Norm::rms_plus_one(1e-6),
+        local: 4,
+        top_m: 16,
+        scale: 128.0,
+        floor: 1e-4,
+        sigma: 1.0,
+        pages: PageAxis { pairs: 1, theta: 256.0, modulo: 2 },
+        image_only: true,
+    };
+    for (l, b) in d.desc.blocks.iter().step_by(2).enumerate() {
+        let Body::Mixer(Mixer::Attention(a)) = &b.body else { panic!("layer {l}: {:?}", b.body) };
+        let r = a.rope.as_ref().unwrap();
+        assert_eq!((a.heads, a.kv_heads, a.head_dim, a.v_head_dim, a.window, a.prompt_kept), (10, 10, 128, 128, Some(128), true), "layer {l}");
+        assert_eq!((a.scale, a.sinks, a.bias, a.q_norm.is_none(), a.k_norm.is_none(), a.gate.is_none()), (128f32.powf(-0.5), false, false, true, true, true));
+        assert_eq!(
+            (r.theta, r.dim, r.freqs, r.freq_dim, &r.scaling, r.style, r.mrope),
+            (1e4, 128, 63, 126, &RopeScaling::None, RopeStyle::Half, None),
+            "layer {l}"
+        );
+        let ix = a.indexer.as_ref().unwrap();
+        assert_eq!(
+            (ix.heads, ix.head_dim, ix.top_k, ix.block, ix.shared, ix.rope, ix.form),
+            (1, 128, 12 * 32, 32, false, 0, IndexForm::Dash(dash)),
+            "layer {l}"
+        );
     }
-    // (the second release's type with no sparse attention named is refused all the same: its type is the release's)
-    let bare = serde_json::json!({"model_type": "unlimited-ocr", "hidden_size": 1280, "sliding_window_size": 128});
-    assert_eq!(describe(&bare).unwrap_err().msg, format!("unlimited-ocr: {}", super::describe::UNLIMITED_OCR_NOT_DESCRIBED));
+    assert_eq!(d.desc.rope.as_ref().map(|r| (r.theta, r.freqs, r.freq_dim)), Some((1e4, 63, 126)));
+    // (the feed-forwards: the first layer dense, the others 64 experts, 6 a token)
+    for (l, b) in d.desc.blocks.iter().skip(1).step_by(2).enumerate() {
+        match (&b.body, l) {
+            (Body::Ffn(Ffn::Mlp(_)), 0) => {}
+            (Body::Ffn(Ffn::Moe(m)), 1..) => assert_eq!((m.experts, m.router.top_k, m.router.renorm, m.shared.is_some()), (64, 6, false, true)),
+            (other, _) => panic!("layer {l}: {other:?}"),
+        }
+    }
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let (have, read) = (header_names(&h), d.names());
+    for r in table.rows.iter().filter(|r| read.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (the first release's tensors, and five of the router's a layer)
+    assert_eq!((read.len(), have.len()), (3 + 12 * 6 + 3 + 11 * (1 + 3 + 64 * 3) + 12 * 5, 2819));
+    assert_eq!(d.shapes["model.layers.0.self_attn.dash_router.q_proj.weight"], vec![128, 1280]);
+    assert_eq!(d.shapes["model.layers.11.self_attn.dash_router.k_proj.weight"], vec![128, 1280]);
+    for part in ["q_norm.weight", "k_norm.weight", "head_cls"] {
+        assert_eq!(d.shapes[&format!("model.layers.5.self_attn.dash_router.{part}")], vec![128], "{part}");
+    }
+    let left: Vec<&String> = have.iter().filter(|n| !read.contains(*n)).collect();
+    let parts = ["model.sam_model.", "model.vision_model.", "model.projector.", "model.image_newline", "model.view_seperator"];
+    let earlier = |n: &str| ["q_proj", "k_proj", "q_norm", "k_norm"].iter().any(|p| n.ends_with(&format!(".self_attn.indexer.{p}.weight")));
+    assert!(left.iter().all(|n| parts.iter().any(|p| n.starts_with(p)) || earlier(n)), "{left:?}");
+    assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [179, 294, 2, 1, 1]);
+    assert_eq!(left.iter().filter(|n| earlier(n)).count(), 12 * 4);
+    // (its type is the described layers' row's, for the row's words: every lowering refuses it by DASH's name, `plan.rs` holds what `fit` says)
+    assert_eq!(crate::runtime::config::ModelConfig::from_value(&cfg).unwrap().family(), Some(crate::support::Family::Layers));
+    assert_eq!(crate::dynamic::split::not_run(&d), Some(Dash::NOT_RUN));
+    // (the first release is as it was: no router, its own rotary)
+    let first: serde_json::Value = serde_json::from_str(fixture("headers/Unlimited-OCR.json")["config"].as_str().unwrap()).unwrap();
+    let f = describe(&first).unwrap();
+    assert!(f.convention == "Unlimited OCR" && f.desc.rope.as_ref().is_some_and(|r| r.freqs == 64 && r.freq_dim == 128));
+}
+
+/// The small DASH model's config (the logits checks' random one's, tests/fixtures/unlimited_ocr_2_tiny_manifest.json) with `keys` over its
+/// `sparse_attention_config` (a null takes a key out) and `top` over its top.
+fn unlimited_ocr_2_tiny(keys: serde_json::Value, top: serde_json::Value) -> serde_json::Value {
+    let mut c: serde_json::Value = serde_json::from_str(fixture("unlimited_ocr_2_tiny_manifest.json")["config"].as_str().unwrap()).unwrap();
+    let sp = c["sparse_attention_config"].as_object_mut().unwrap();
+    for (k, v) in keys.as_object().unwrap() {
+        if v.is_null() {
+            sp.remove(k);
+        } else {
+            sp.insert(k.clone(), v.clone());
+        }
+    }
+    c.as_object_mut().unwrap().extend(top.as_object().unwrap().clone());
+    c
+}
+
+/// DASH's settings as the family's readers read them. The small model's: blocks of 4 positions, 2 the window (8 positions, the window that keeps the
+/// prompt), 3 remote blocks read of 16, a scale and a floor a layer from the lists (layer l's the l-th), one page pair. A key both readers default the
+/// same way may be left out (the router's width and head count, sigma, the rotary's bases and fold, the router's exponents); with no list a layer the
+/// scale and floor are the one for all; "truncate" exponents are over the head; the first release's type with the settings is described the same; the
+/// window's keys may all be left out (the local window, vLLM's default).
+#[test]
+fn unlimited_ocr_2s_settings_are_its_readers() {
+    use super::kinds::{Body, Dash, IndexForm, Mixer, PageAxis};
+    let j = |v: serde_json::Value| v;
+    let none = || serde_json::json!({});
+    let routers = |c: &serde_json::Value| -> Vec<(super::kinds::Attn, Dash)> {
+        let d = describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+        d.desc
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.body {
+                Body::Mixer(Mixer::Attention(a)) => match a.indexer.as_ref().map(|ix| ix.form) {
+                    Some(IndexForm::Dash(x)) => Some((a.clone(), x)),
+                    other => panic!("{other:?}"),
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    let own = routers(&unlimited_ocr_2_tiny(none(), none()));
+    assert_eq!(own.len(), 4);
+    assert_eq!(own.iter().map(|(_, x)| (x.scale, x.floor)).collect::<Vec<_>>(), vec![(16.0, 1e-4), (12.0, 1e-3), (20.0, 1e-4), (16.0, 1e-2)]);
+    for (a, x) in &own {
+        let (ix, r) = (a.indexer.as_ref().unwrap(), a.rope.as_ref().unwrap());
+        assert_eq!((a.window, a.prompt_kept, ix.heads, ix.head_dim, ix.block, ix.top_k), (Some(8), true, 1, 128, 4, 12));
+        assert_eq!((x.local, x.top_m, x.sigma, x.pages, x.image_only), (2, 16, 1.0, PageAxis { pairs: 1, theta: 256.0, modulo: 2 }, true));
+        assert_eq!((r.theta, r.dim, r.freqs, r.freq_dim), (1e4, 128, 63, 126));
+    }
+    // (the keys both readers default alike, left out)
+    let bare = routers(&unlimited_ocr_2_tiny(
+        j(serde_json::json!({"sparse_index_dim": null, "sparse_num_index_heads": null, "dash_sigma": null, "sparse_rope_tok_theta": null,
+            "sparse_rope_page_theta": null, "sparse_rope_page_mod": null, "sparse_rope_tok_freq_mode": null, "dash_router": null, "sparse_rope_page_span": null})),
+        none(),
+    ));
+    assert_eq!(bare[0].1, Dash { pages: PageAxis { pairs: 1, theta: 256.0, modulo: 0 }, ..own[0].1 });
+    assert_eq!(bare[0].0.rope, own[0].0.rope);
+    // (no list a layer: the one for all)
+    let flat = routers(&unlimited_ocr_2_tiny(
+        j(serde_json::json!({"dash_scale_per_layer": null, "dash_floor_per_layer": [], "dash_scaling_factor": 24.0, "dash_prior_floor": 0.5})),
+        none(),
+    ));
+    assert!(flat.iter().all(|(_, x)| (x.scale, x.floor) == (24.0, 0.5)));
+    // (the exponents over the head, three page pairs, other bases, 16 said)
+    let other = routers(&unlimited_ocr_2_tiny(
+        j(serde_json::json!({"sparse_main_rope_tok_freq_mode": "truncate", "sparse_rope_tok_freq_mode": "truncate", "sparse_rope_page_pairs": 3,
+            "sparse_rope_tok_theta": 500.0, "sparse_rope_page_theta": 64.0, "sparse_rope_page_mod": 0, "dash_infer_topm": 16, "dash_sigma": 2.0})),
+        none(),
+    ));
+    let r = other[0].0.rope.as_ref().unwrap();
+    assert_eq!((r.theta, r.dim, r.freqs, r.freq_dim), (500.0, 128, 61, 128));
+    assert_eq!((other[0].1.pages, other[0].1.sigma), (PageAxis { pairs: 3, theta: 64.0, modulo: 0 }, 2.0));
+    // (the first release's type with the settings; no key that says the window)
+    assert_eq!(routers(&unlimited_ocr_2_tiny(none(), j(serde_json::json!({"model_type": "unlimited_ocr"}))))[1].1, own[1].1);
+    let mut unsaid = unlimited_ocr_2_tiny(none(), j(serde_json::json!({"sliding_window_size": null, "_ring_window": null})));
+    unsaid["language_config"].as_object_mut().unwrap().remove("sliding_window_size");
+    assert_eq!(routers(&unsaid)[0].0.window, Some(8));
+    // (the config's own rotary keys are read by no attention: a YaRN scaling moves nothing)
+    let yarn = serde_json::json!({"rope_theta": 500000.0, "rope_scaling": {"type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}});
+    let mut scaled = unlimited_ocr_2_tiny(none(), yarn.clone());
+    scaled["language_config"].as_object_mut().unwrap().extend(yarn.as_object().unwrap().clone());
+    assert_eq!(routers(&scaled)[0].0.rope, own[0].0.rope);
+}
+
+/// What the second release's builder does not take is refused in words that name it: a setting vLLM's reader requires otherwise or unsaid, a layer
+/// with no DASH, a router of another width or more heads, a key the two readers default differently left out (the blocks read, the page pairs, the
+/// attention's exponents, the scale or the floor with no list), an entmax over another count than 16, the attention's exponents not the router's,
+/// lists of another length, a window that is not the local one, a key of the settings nobody knows, and the release's type with no settings.
+#[test]
+fn unlimited_ocr_2_refuses_what_it_does_not_take_by_name() {
+    let refused = |keys: serde_json::Value, top: serde_json::Value, word: &str| {
+        let e = describe(&unlimited_ocr_2_tiny(keys, top)).map(|_| ()).unwrap_err().msg;
+        assert!(e.starts_with("unlimited-ocr: ") && e.contains(word), "{word}: {e}");
+    };
+    let none = || serde_json::json!({});
+    for (keys, word) in [
+        (serde_json::json!({"use_sparse_attention": false}), "sparse_attention_config: use_sparse_attention = false is not supported (only true"),
+        (serde_json::json!({"training_stage": "warmup"}), "training_stage = \"warmup\""),
+        (serde_json::json!({"dash_stage0": "indexer"}), "dash_stage0 = \"indexer\""),
+        (serde_json::json!({"dash_stage0": null}), "dash_stage0 = null"),
+        (serde_json::json!({"dash_router": "sinkhorn"}), "dash_router"),
+        (serde_json::json!({"sparse_main_rope_mode": "1d"}), "sparse_main_rope_mode"),
+        (serde_json::json!({"sparse_rope_mode": null}), "sparse_rope_mode = null"),
+        (serde_json::json!({"sparse_rope_page_span": 64}), "sparse_rope_page_span"),
+        (serde_json::json!({"dash_image_only": false}), "dash_image_only"),
+        (serde_json::json!({"image_bucket_constraint": false}), "image_bucket_constraint"),
+        (serde_json::json!({"sparse_attention_freq": [1, 0, 1, 1]}), "sparse_attention_freq[1] = 0 is not supported: DASH in every layer"),
+        (serde_json::json!({"sparse_attention_freq": [1, 1]}), "sparse_attention_freq has 2 entries for 4 layers"),
+        (serde_json::json!({"sparse_index_dim": 64}), "a router of 1 heads of 64 beside attention heads of 128"),
+        (serde_json::json!({"sparse_num_index_heads": 2}), "a router of 2 heads"),
+        (serde_json::json!({"dash_topk_blocks": null}), "no dash_topk_blocks, which the family's readers give different defaults"),
+        (serde_json::json!({"sparse_rope_page_pairs": null}), "no sparse_rope_page_pairs, which the family's readers give different defaults"),
+        (serde_json::json!({"sparse_main_rope_tok_freq_mode": null}), "no sparse_main_rope_tok_freq_mode"),
+        (serde_json::json!({"dash_scale_per_layer": null, "dash_scaling_factor": null}), "no dash_scaling_factor"),
+        (serde_json::json!({"dash_floor_per_layer": null, "dash_prior_floor": null}), "no dash_prior_floor"),
+        (serde_json::json!({"dash_scale_per_layer": [16.0]}), "dash_scale_per_layer has 1 entries for 4 layers"),
+        (serde_json::json!({"dash_floor_per_layer": [0.1, 0.0, 0.1, 0.1]}), "layer 1's scale 12 and floor 0"),
+        (serde_json::json!({"dash_infer_topm": 8}), "dash_infer_topm is not supported other than 16"),
+        (serde_json::json!({"dash_topk_blocks": 17}), "17 remote ones read of the 16 best"),
+        (serde_json::json!({"sparse_local_block": 0}), "0 of them local"),
+        (serde_json::json!({"dash_sigma": 0.0}), "sigma 0"),
+        (serde_json::json!({"sparse_rope_page_pairs": 64}), "sparse_rope_page_pairs = 64 of a head's 64 pairs"),
+        (serde_json::json!({"sparse_main_rope_tok_freq_mode": "truncate"}), "the attention's rotary's exponents (truncate) are not the router's (resample)"),
+        (serde_json::json!({"sparse_rope_tok_freq_mode": "linear"}), "sparse_rope_tok_freq_mode \"linear\""),
+        (
+            serde_json::json!({"sparse_block_size": 8}),
+            "a window of [(\"sliding_window_size\", 8), (\"_ring_window\", 8)] is not supported beside DASH's local window of 16",
+        ),
+        (serde_json::json!({"zz_router_setting": 1}), "sparse_attention_config: config key zz_router_setting"),
+    ] {
+        refused(keys, none(), word);
+    }
+    refused(none(), serde_json::json!({"_ring_window": 128}), "is not supported beside DASH's local window of 8 positions");
+    refused(none(), serde_json::json!({"rswa_window": 0}), "(\"rswa_window\", 0)");
+    refused(none(), serde_json::json!({"sparse_attention_config": 3}), "sparse_attention_config = 3 is not a config");
+    refused(none(), serde_json::json!({"zz_image_mode": 1}), "config key zz_image_mode");
+    // (the release's type with no settings: its attention is DASH's; the first release's type with none is the first release)
+    refused(none(), serde_json::json!({"sparse_attention_config": null}), "no sparse_attention_config");
+    let mut first = unlimited_ocr_2_tiny(none(), serde_json::json!({"sparse_attention_config": null, "model_type": "unlimited_ocr"}));
+    first.as_object_mut().unwrap().remove("_ring_window");
+    let d = describe(&first).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(d.convention, "Unlimited OCR");
+    // (and the ring's key is the second release's alone: the first release's builder does not know it)
+    let ring = unlimited_ocr_2_tiny(none(), serde_json::json!({"sparse_attention_config": null, "model_type": "unlimited_ocr"}));
+    assert!(describe(&ring).unwrap_err().msg.contains("config key _ring_window"));
 }
 
 /// Step5 (Step-5-Preview's wrapper and its text model alone, their shape's keys) is refused by the part no layer kind holds: its full layers' sparse

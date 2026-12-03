@@ -126,6 +126,25 @@ pub const UNLIMITED_OCR: Convention = Convention {
     ..HF
 };
 
+/// Unlimited OCR's second release's (`unlimited-ocr`): the first's, and beside each layer's router (`self_attn.dash_router.`) the products and norms
+/// of an earlier indexer (`self_attn.indexer.{q,k}_proj`, `{q,k}_norm`), which the family's readers drop where the router is there (SGLang's says they
+/// are zeroed and would shadow the router's): no part of the model reads them.
+pub const UNLIMITED_OCR_2: Convention = Convention {
+    name: "Unlimited OCR (DASH)",
+    unread: &[
+        "model.sam_model.",
+        "model.vision_model.",
+        "model.projector.",
+        "model.image_newline",
+        "model.view_seperator",
+        "*.self_attn.indexer.q_proj.weight",
+        "*.self_attn.indexer.k_proj.weight",
+        "*.self_attn.indexer.q_norm.weight",
+        "*.self_attn.indexer.k_norm.weight",
+    ],
+    ..HF
+};
+
 /// MiMo V2's: Hugging Face's, with its audio encoder, the speech codes' embeddings and the vision tower, which the text model does not run. Its draft
 /// layers (`model.mtp.layers.`) are read as draft heads.
 pub const MIMO: Convention = Convention { name: "MiMo V2", unread: &["audio_encoder.", "speech_embeddings.", "visual."], ..HF };
@@ -670,6 +689,16 @@ pub mod part {
     /// A draft head's own roles (`kinds::MtpInput::Joined`).
     pub const MIMO_MTP: Roles =
         &[("eh_proj", "eh_proj.weight"), ("norm_embed", "enorm.weight"), ("norm_hidden", "hnorm.weight"), ("final_norm", "final_layernorm.weight")];
+
+    // ---- Unlimited OCR's second release: DASH's router beside the Llama-style attention
+    /// The router's query and key products, their norms and the vector that weighs a block's keys.
+    pub const DASH_ROUTER: Roles = &[
+        ("index_q", "self_attn.dash_router.q_proj.weight"),
+        ("index_k", "self_attn.dash_router.k_proj.weight"),
+        ("index_q_norm", "self_attn.dash_router.q_norm.weight"),
+        ("index_k_norm", "self_attn.dash_router.k_norm.weight"),
+        ("index_cls", "self_attn.dash_router.head_cls"),
+    ];
 
     // ---- MiniMax M3: Llama-style attention with the block indexer's products and norms beside it; Mixtral's names for the experts
     /// Attention with q and k norms a head and, on a sparse layer, the indexer's queries, its one key and their norms.

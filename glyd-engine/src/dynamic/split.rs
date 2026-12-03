@@ -1131,6 +1131,10 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     }) {
         return Some(Indexer::GROUPED_NOT_RUN);
     }
+    // (DASH's router and its attention over biased blocks have no operation: no lowering runs them)
+    if mixer(&|m| matches!(m, Mixer::Attention(a) if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, crate::runtime::kinds::IndexForm::Dash(_))))) {
+        return Some(crate::runtime::kinds::Dash::NOT_RUN);
+    }
     // (the normalized residual and its parts are the normalized layers' lowering's alone, `dynamic::ngpt`)
     use crate::runtime::kinds::{Attn, Head, Mlp};
     if blocks().any(|b| matches!(b.residual, Residual::Lerp { .. })) {

@@ -588,6 +588,9 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             // product of the block's input, the queries' rows then the key's; a token's raw key and its normed and turned one are rings after the attention's)
             let sparse = match &a.indexer {
                 None => None,
+                Some(crate::runtime::kinds::Indexer { form: IndexForm::Dash(_), .. }) => {
+                    return err(format!("{what}: layer {l}: {}", crate::runtime::kinds::Dash::NOT_RUN))
+                }
                 Some(ix) => {
                     let IndexForm::Max { norm: inorm, local } = ix.form else {
                         return err(format!(
@@ -6320,6 +6323,66 @@ mod tests {
             assert!(d.forms.contains(&(numbers, super::super::SmallForm::Joined)), "{l}");
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// Unlimited OCR's second release, its small model (the logits checks' random one) and the release (the recorded header): the description reads
+    /// every tensor of the manifest at the manifest's shape, the router's five a layer among them, and no lowering takes it: the dense lowering and
+    /// the table of what each lowering runs refuse it by DASH's name, whatever parts a lowering names as its own, and so does the attention's
+    /// operation as a lowering makes it. With the routers taken out the lowering names DASH's rotary, whose table it has not either; with the plain
+    /// rotary too the description is the first release's, which lowers.
+    #[test]
+    fn unlimited_ocr_2_is_refused_by_every_lowering_in_dashs_name() {
+        use crate::runtime::kinds::Dash;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/unlimited_ocr_2_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(kinds.names(), have);
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        assert_eq!(have.iter().filter(|n| n.contains(".self_attn.dash_router.")).count(), 4 * 5);
+        let (released, _) = header("Unlimited-OCR-2.json");
+        let rk = crate::runtime::describe::describe(&serde_json::from_str(&released).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        for (d, max_pos) in [(&kinds, 4096), (&rk, 131_072)] {
+            let e = dense(d, vec![1], max_pos).map(|_| ()).unwrap_err().msg;
+            assert_eq!(e, Dash::NOT_RUN);
+            use super::super::split::{runs, runs_with, DENSE_RUNS, ERNIE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS};
+            for own in [&[][..], DENSE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS, ERNIE_RUNS] {
+                assert_eq!(runs_with(d, own).unwrap_err().msg, Dash::NOT_RUN);
+            }
+            assert_eq!(runs(d).unwrap_err().msg, Dash::NOT_RUN);
+        }
+        let Body::Mixer(Mixer::Attention(a)) = &kinds.desc.blocks[0].body else { panic!() };
+        assert_eq!(AttnOp::of(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg, format!("attention: {}", Dash::NOT_RUN));
+        // (the operations of a window that keeps the prompt and of the block-max indexer's masks are not its either)
+        assert!(AttnOp::prompt_kept(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg.contains("an indexer (true)"));
+        assert!(AttnOp::kept(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg.contains("no block-max indexer"));
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+        // (the routers taken out, the next part the executor lacks is DASH's rotary, its exponents over the pairs that turn by position; with the
+        // plain rotary too, the layers are the first release's, which the dense lowering takes)
+        let mut first = kinds.clone();
+        for (b, roles) in first.desc.blocks.iter_mut().zip(first.blocks.iter_mut()) {
+            if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
+                a.indexer = None;
+                roles.retain(|(r, _)| !r.starts_with("index_"));
+            }
+        }
+        let e = dense(&first, vec![1], 4096).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("layer 0's rope is Rope { theta: 10000.0, dim: 128, freqs: 63, freq_dim: 126"), "{e}");
+        let plain = crate::runtime::kinds::Rope::plain(1e4, 128);
+        first.desc.rope = Some(plain.clone());
+        for b in first.desc.blocks.iter_mut() {
+            if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
+                a.rope = Some(plain.clone());
+            }
+        }
+        let d = dense(&first, vec![1], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 4, 0); 4]);
     }
 
     /// Unlimited OCR's small model (the logits checks' random one) and its release (the recorded header): the description reads every tensor of the

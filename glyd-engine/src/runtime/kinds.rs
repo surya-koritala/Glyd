@@ -415,6 +415,81 @@ pub enum IndexForm {
     /// On the executor: `dynamic::lower::dense`'s sparse attention (kernels/qwen4x.cu `qx_ix_max`, a mask of the blocks an index head keeps, which the
     /// attention kind's warp kernels read).
     Max { norm: Norm, local: usize },
+    /// Unlimited OCR's DASH sparse attention (its second release's `sparse_attention_config`): a router of one head beside the attention (`Dash`).
+    Dash(Dash),
+}
+
+/// DASH sparse attention's router (Unlimited OCR's second release), as the family's two readers compute it (vLLM's `dash_attention`, SGLang's
+/// `unlimited_ocr_v2` backend). The indexer has one head of `head_dim`, the attention's head width.
+///
+/// A token's router query and key are two products of the block's normed input (roles `index_q`, `index_k` [head_dim, hidden]), each normed by `norm`
+/// (an RMS norm times one plus its weight: roles `index_q_norm`, `index_k_norm` [head_dim]), held to +-1e4, and turned at the token's own position by
+/// the attention's rotary; the cache holds each token's turned key. A learned vector weighs a block's keys (role `index_cls` [head_dim]).
+///
+/// Blocks are of `Indexer::block` POSITIONS (position p is in block p / block). A block's summary is the weighted mean of its keys, the weights the
+/// softmax over those keys of (key . index_cls) / sqrt(head_dim) held to +-1e4. For the query at position p, the LOCAL window is the last
+/// `local` x block positions, p among them; a block b is REMOTE where b <= p / block - `local` (so every key of it is at or before p). The query scores
+/// each remote block (query . summary) / sqrt(head_dim), held to +-1e4, times `scale` / sqrt(head_dim). Of the remote blocks the `top_m` of the best
+/// scores are kept (equal scores: the earlier), x their scores: z = (x - max x) / 2, their prior the 1.5-entmax of them, max(z - tau, 0)^2 with tau the
+/// threshold at which the priors sum to 1 (by the sorted values' running mean and mean square, in f32). The best `Indexer::top_k / block` of them by
+/// score are the blocks the query reads, each with a bias (ln max(prior, `floor`) - the mean of those logs over the blocks read) / `sigma`: a block of
+/// prior 0 is read all the same, at the floor.
+///
+/// The attention is then ONE softmax a head over: the keys of the blocks read that are at positions <= p - `local` x block, each score plus its block's
+/// bias, and the keys of the local window, with none (a key of a block read that is in the window is the window's). Nothing else is attended to. While
+/// p / block < `local` there is no remote block and this is the attention over every key.
+///
+/// With the attention's window that keeps the prompt (`Attn::prompt_kept`, its window the local one: the family's output window, vLLM's `rswa_window`),
+/// the keys a token the model writes left behind its window are no remote keys: a block is remote only where it holds a key of the prompt (b x block <
+/// P, the prompt's length), its summary is of its prompt's keys alone, and its keys from P on are read by no query but through a local window.
+///
+/// Where the two readers differ, this is: the entmax over the `top_m` best blocks (vLLM's, which says the release's own code does so; SGLang's is over
+/// every candidate block, the same priors while no more than `top_m` take part); only the prompt's keys remote (vLLM's default, the window the
+/// release's `_ring_window` and `sliding_window_size` say; SGLang's reads written keys remotely too, which is this kind with no window); the router's
+/// normed values held to +-1e4 (vLLM's; SGLang's norm has no clamp); the entmax's threshold by the sorted running sums in f32 (vLLM's; SGLang's a
+/// bisection). Both round the router's queries and keys to bf16; here they are f32, as the rest of the family's description is.
+///
+/// PAGES. The readers' rotary has two axes: of a head's `head_dim / 2` pairs the first turn by the token's position within its page and the last
+/// `pages.pairs` by its page (theta `pages.theta`, the page folded modulo `pages.modulo` where that is not 0), a page being an image the prompt holds
+/// after a `<PAGE>` marker; and where `image_only`, a query's remote blocks are those that hold an image token of the query's own page where any does.
+/// A prompt of text alone has no page: every token is in page 0 and its position within it is its position in the sequence (SGLang's reader, which
+/// says so and warns that such coordinates are not the training's; vLLM's refuses such a prompt), so the page pairs do not turn (the attention's
+/// `Rope` gives them no frequency) and every remote block is a candidate. That is the whole of what the CPU reference computes: the page coordinates
+/// of a prompt with images are the vision towers' work, and an image is refused until they are read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dash {
+    /// The router's norm of its queries and keys (roles `index_q_norm`, `index_k_norm`).
+    pub norm: Norm,
+    /// The local window, in blocks (`sparse_local_block`).
+    pub local: usize,
+    /// The remote blocks the 1.5-entmax is over, the best by score (the readers' inference top-M, 16).
+    pub top_m: usize,
+    /// The scores' scale before the entmax, over sqrt(head_dim) (`dash_scale_per_layer`, the layer's).
+    pub scale: f32,
+    /// The least prior a block read is biased by (`dash_floor_per_layer`, the layer's).
+    pub floor: f32,
+    /// The divisor of the centred log priors (`dash_sigma`).
+    pub sigma: f32,
+    /// The rotary's page axis.
+    pub pages: PageAxis,
+    /// A query's remote blocks are those holding an image token of its page, where any does (`dash_image_only` with `image_bucket_constraint`).
+    pub image_only: bool,
+}
+
+/// The page axis of DASH's rotary (`Dash`): the last `pairs` pairs of a head turn by the token's page at `theta`, the page modulo `modulo` (0: as it is).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageAxis {
+    pub pairs: usize,
+    pub theta: f64,
+    pub modulo: usize,
+}
+
+impl Dash {
+    /// The refusal of DASH sparse attention by every lowering: the CPU reference computes it (`reference::attention::dash_picks`), the executor has no
+    /// operation for its router (a block's summary, the entmax of the best blocks), no attention whose kept keys take a bias a block, and no table of
+    /// its rotary (exponents over the pairs that turn by position, the page's pairs with no frequency).
+    pub const NOT_RUN: &'static str = "DASH sparse attention (a router that reads the best remote blocks of keys by the 1.5-entmax of their summaries' \
+                                       scores, each with a bias of its log prior, beside a local window), which the executor does not run yet";
 }
 
 impl IndexForm {
