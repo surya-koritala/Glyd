@@ -153,6 +153,13 @@ pub enum Family {
     /// FP8 (E4M3) stacked a layer [experts, out, in] with a byte's power-of-two scale a run of 32 of a row, are decoded to bf16 an expert at a time as the
     /// loader and the packer read them, each weight the release's own value (`dynamic::experts::Stacked`, glyd-gpu's save); its MXFP4 release's, 4-bit
     /// codes (E2M1) two a byte stacked the same way with the same scales, are decoded so too. The release is 2.2 TB of bf16, which no one GPU holds.
+    /// Unlimited OCR is one, by its wrapper's model type (`unlimited_ocr`), its text model alone: plain attention over a window that keeps the prompt (a
+    /// token the model writes attends to the whole prompt and to its last positions: the attention over the whole context reading a mask a row, written
+    /// from the row's position and its sequence's prompt length, which the scheduler tells the step), a dense MLP in the first layer and softmax-routed
+    /// experts beside shared ones in the others. Such a model's passes run eager (no graph holds a prompt's length), its keys and values in bf16 rings,
+    /// on one GPU with no draft model. Its SAM and CLIP vision encoders and its projector are left by name: it reads no images. Its second release
+    /// (`unlimited-ocr`) is described and runs at no level: its DASH sparse attention is the CPU reference's alone, and the lowering refuses it at each
+    /// level in its name (`kinds::Dash::NOT_RUN`).
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its

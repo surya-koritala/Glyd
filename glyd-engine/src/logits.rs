@@ -918,18 +918,61 @@ fn described_cpu(dir: &Path) -> Result<Box<dyn Run>> {
 
 /// `described_cpu` of the description `edit` changes (a test's: another rounding point, say).
 fn described_cpu_with(dir: &Path, edit: fn(&mut crate::runtime::describe::Described)) -> Result<Box<dyn Run>> {
-    let d = dir.to_path_buf();
-    let load = move || {
-        let mut m = ref_model_with(&d, edit)?;
-        let mut pos = 0u32;
-        Ok(move |t: u32| {
-            let l = m.forward(&[t], pos).unwrap_or_else(|e| panic!("the reference at position {pos}: {}", e.msg)).pop().expect("a token's logits");
-            pos += 1;
-            l
-        })
-    };
-    let source = "the model's description (src/runtime/describe.rs) on the CPU reference of the layer kinds (src/runtime/reference)";
-    Ok(Box::new(CpuRef { load: Box::new(load), m: None, last: Vec::new(), source }))
+    Ok(Box::new(KindsRef { dir: dir.to_path_buf(), edit, m: None, pos: 0, told: false, last: Vec::new() }))
+}
+
+/// The CPU reference of the layer kinds on a model's description, a token at a time (`described_cpu`): a prompt is its tokens one after another, and
+/// the first token stepped after them is the first the model wrote, which says where the sequence's prompt ended (`RefModel::prompt_is`: the tokens
+/// run before it), as the executor's first step outside the scheduler does (`Dyn::step_with`). An attention whose window keeps the prompt reads it;
+/// no other kind does.
+struct KindsRef {
+    dir: std::path::PathBuf,
+    edit: fn(&mut crate::runtime::describe::Described),
+    m: Option<crate::runtime::reference::model::RefModel>,
+    pos: u32,
+    told: bool,
+    last: Vec<f32>,
+}
+
+impl KindsRef {
+    fn token(&mut self, t: u32) -> Result<()> {
+        if self.m.is_none() {
+            Run::reset(self)?;
+        }
+        let pos = self.pos;
+        let m = self.m.as_mut().expect("a model, loaded above");
+        self.last = m.forward(&[t], pos).unwrap_or_else(|e| panic!("the reference at position {pos}: {}", e.msg)).pop().expect("a token's logits");
+        self.pos += 1;
+        Ok(())
+    }
+}
+
+impl Run for KindsRef {
+    fn describe(&self) -> String {
+        "the model's description (src/runtime/describe.rs) on the CPU reference of the layer kinds (src/runtime/reference)".into()
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.m = Some(ref_model_with(&self.dir, self.edit)?);
+        (self.pos, self.told) = (0, false);
+        Ok(())
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
+        tokens.iter().try_for_each(|&t| self.token(t))
+    }
+    fn step(&mut self, t: u32) -> Result<()> {
+        if !self.told {
+            if self.m.is_none() {
+                Run::reset(self)?;
+            }
+            let pos = self.pos;
+            self.m.as_mut().expect("a model, loaded above").prompt_is(Some(pos));
+            self.told = true;
+        }
+        self.token(t)
+    }
+    fn logits(&mut self) -> Result<Vec<f32>> {
+        Ok(self.last.clone())
+    }
 }
 
 /// The CPU reference of the layer kinds on a fixture's tokens, as `drive` runs an engine (the prompt and each decode token; then, from a reset, the long
@@ -1114,6 +1157,8 @@ fn ref_pass(
         m.layers[b].seqs.insert(0, st);
     }
     let mut out = RefRun { rows: Vec::new(), routed: Vec::new(), picked: Vec::new(), indexers: mla.iter().map(|(_, ix)| ix.clone()).collect() };
+    // (the sequence's prompt: its tokens up to the first row asked, the prompt's last; the ones after are those the model wrote, a step each)
+    m.prompt_is(Some(rows_from as u32 + 1));
     for (i, &t) in tokens.iter().enumerate() {
         let l = m.forward(&[t], i as u32)?.pop().ok_or_else(|| Error("a token without logits".into()))?;
         if i >= rows_from {
@@ -2452,6 +2497,31 @@ pub fn longcat_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/longcat_tiny_manifest.json"), out, seed, true, "LongCat-Flash model")
 }
 
+/// Unlimited OCR's small text model (four layers 512 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; 4 heads of 128 over 4
+/// key heads with the plain rotary over the head, every layer's attention over a window of 2 positions that keeps the prompt; the first layer's
+/// feed-forward the gated MLP of 1024, the others' 16 experts of 128, 4 a token by the softmax of the router's logits, not divided by their sum, beside
+/// two shared experts held as one MLP of 256 added in full; the release's wrapper's keys, its text model's in `language_config` and at the top): the
+/// family's case, no release's. The fixed tokens' 12 steps after a prompt of 24 cross the window: from the third written token on, keys between the
+/// prompt and the window are masked. Its seed is `UNLIMITED_OCR_SEED`.
+pub fn unlimited_ocr_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/unlimited_ocr_tiny_manifest.json"), out, UNLIMITED_OCR_SEED, true, "Unlimited OCR text model")
+}
+
+/// The seed of `unlimited_ocr_random`'s draw.
+pub const UNLIMITED_OCR_SEED: u64 = 0x2026_1202_0000_0001;
+
+/// Unlimited OCR's second release's small text model (`unlimited_ocr_random`'s layers under the release's type, `unlimited-ocr`, each attention DASH
+/// sparse attention: a router of one head of 128 a layer, blocks of 4 positions, 2 of them the local window, 3 remote blocks read of the 16 best, a
+/// scale and a floor a layer, the rotary DASH's own with one page pair; the window that keeps the prompt the local one, 8 positions): the family's
+/// case, no release's. The fixed tokens' prompt of 24 has remote blocks from its ninth token on, its 12 steps read the prompt's blocks alone remotely,
+/// and the long prompt of 150 has more remote blocks than the 16 the entmax is over. Its seed is `UNLIMITED_OCR_2_SEED`.
+pub fn unlimited_ocr_2_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/unlimited_ocr_2_tiny_manifest.json"), out, UNLIMITED_OCR_2_SEED, true, "Unlimited OCR text model (DASH)")
+}
+
+/// The seed of `unlimited_ocr_2_random`'s draw.
+pub const UNLIMITED_OCR_2_SEED: u64 = 0x2026_1202_0000_0002;
+
 /// Kolibri-1's small model (four layers 512 wide, a vocabulary of 4096, a head of its own; 4 query and 2 key-value heads of 128, the queries and keys normed
 /// with a weight, each part between two norms: the first and third layers windowed to 8 positions with the plain rotary, the second and fourth over the
 /// whole context with no positions; every layer's feed-forward 8 experts of 128 chosen by the router's logits plus a choice bias, the best 2 weighed by
@@ -3392,7 +3462,14 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         let cols = *shape.last().unwrap_or(&1) as usize;
         // (a layer's norms an index each, LongCat-Flash's `input_layernorm.0.weight`, are norms too)
         let indexed_norm = ["_layernorm.0.weight", "_layernorm.1.weight"].iter().any(|k| name.ends_with(k));
-        let vals: Vec<f32> = if name.ends_with("norm.weight")
+        let vals: Vec<f32> = if name.contains(".dash_router.") && name.ends_with("_norm.weight") {
+            // (DASH's router's norms are times one plus their weight, trained about 0: a tenth either way)
+            (0..n).map(|_| ((u01() - 0.5) * 0.2) as f32).collect()
+        } else if name.ends_with(".dash_router.head_cls") {
+            // (and the vector that weighs a block's keys: about 1 a channel, so that a key's logit, its normed values' sum over the width's root, is about 1
+            // and a block's summary is no mean)
+            (0..n).map(|_| gauss(&mut u01) as f32).collect()
+        } else if name.ends_with("norm.weight")
             || name.ends_with("layernorm.weight")
             || indexed_norm
             || ["hc_norm", "norm_key", "norm_query", "norm_conv", "pre_fc_norm", "lookup_per_head_norms"].iter().any(|k| name.contains(k))
@@ -3783,6 +3860,17 @@ fn dense_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     boxed(crate::dynamic::dense::load(dir, &dyn_opts(level_layout(level)?)))
 }
 
+/// The engine of a model whose attention is DASH sparse attention: none yet. The dense lowering refuses the model by the part's name
+/// (`kinds::Dash::NOT_RUN`), and logitscheck then skips the case's levels (`NOT_ON_EXECUTOR`); any other refusal, and a model the lowering takes, is
+/// an error here, so that the case is not skipped for another reason and is given its engine when the lowering runs it.
+fn dash_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
+    match crate::dynamic::dense::lowered(dir) {
+        Err(e) if e.msg.contains(crate::runtime::kinds::Dash::NOT_RUN) => err(format!("{NOT_ON_EXECUTOR}: {}", e.msg)),
+        Err(e) => Err(e),
+        Ok(_) => err("DASH sparse attention lowers now: give the case the dense loader's engine (`dense_engine`)"),
+    }
+}
+
 /// Every case: a model of the family's layout with its layer kinds, at random (a fixed seed) and small: only models released in the last six months are tested, and those that are recent are larger than a 16 GB card holds.
 pub fn cases() -> Vec<Case> {
     vec![
@@ -3928,6 +4016,29 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             // (no router and no indexer: no choice to keep from a tie)
             on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "unlimited-ocr",
+            family: "Unlimited OCR (plain attention over a window that keeps the prompt, a dense MLP then softmax-routed experts beside shared ones)",
+            weights: Weights::Random(unlimited_ocr_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 4 experts of 16 by the softmax of their logits: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "unlimited-ocr-2",
+            family: "Unlimited OCR, its second release (DASH sparse attention: a router that reads the best remote blocks by their entmax prior, each with a bias, beside a local window)",
+            weights: Weights::Random(unlimited_ocr_2_random),
+            engine: dash_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 4 experts of 16 by the softmax of their logits, and its attentions' routers their blocks: near ties that a bf16 engine
+            // takes either way)
+            on_choices: Some(ref_drive),
             also: None,
         },
         Case {
@@ -6288,6 +6399,45 @@ mod tests {
     /// (qwen35's, 1.04e-5 in KL mean against 1.0e-5, left with its draw of 2026-11-26: `qwen35_random`'s head, 3.1e-6.)
     const NOISE_FLOOR_OPEN: [(&str, &str); 0] = [];
 
+    /// The second Unlimited OCR release's case reads what DASH is: on its fixed tokens (a prompt of 24, then 12 steps, the sequence's prompt said at
+    /// the first step), every layer's router reads remote blocks from the ninth token on (blocks of 4 positions, the last 8 positions the window),
+    /// 3 at most, and never a key the model wrote but through the window; in every layer some row leaves a remote block out and some row's blocks
+    /// take biases that are not 0, among them a block read at the floor (a prior of 0).
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_dash_case_reads_remote_blocks_with_their_biases() {
+        use crate::runtime::kinds::{Body, Mixer};
+        let dir = std::env::temp_dir().join(format!("glyd-dash-case-{}", std::process::id()));
+        unlimited_ocr_2_random(&dir).unwrap();
+        let mut m = ref_model(&dir).unwrap();
+        let (prompt, decode, _) = standard_tokens(4096);
+        let attns: Vec<usize> = (0..m.layers.len()).filter(|&b| matches!(m.layers[b].block.body, Body::Mixer(Mixer::Attention(_)))).collect();
+        assert_eq!(attns.len(), 4);
+        let (mut left_out, mut biased, mut floored) = (vec![0; 4], vec![0; 4], vec![0; 4]);
+        for (pos, &t) in prompt.iter().chain(&decode).enumerate() {
+            if pos == prompt.len() {
+                m.prompt_is(Some(pos as u32));
+            }
+            m.forward(&[t], pos as u32).unwrap();
+            for (i, &b) in attns.iter().enumerate() {
+                let read = m.layers[b].kv_cache(0).unwrap().dash.as_ref().unwrap_or_else(|| panic!("layer {i} at {pos}: no router's record"));
+                let remote = (pos / 4).saturating_sub(1).min(prompt.len() / 4);
+                assert_eq!(read.blocks.len(), remote.min(3), "layer {i} at {pos}");
+                assert!(read.picks.iter().all(|&j| j < prompt.len() || pos - j < 8) && read.picks.ends_with(&[pos]), "layer {i} at {pos}: {:?}", read.picks);
+                // (the window's positions, and before them every key of the blocks read that is behind the window and the prompt's)
+                let behind = |j: usize| j + 8 <= pos && j < prompt.len();
+                let want: Vec<usize> = (0..=pos).filter(|&j| pos - j < 8 || (behind(j) && read.blocks.iter().any(|r| r.0 == j / 4))).collect();
+                assert_eq!(read.picks, want, "layer {i} at {pos}");
+                left_out[i] += usize::from(remote > read.blocks.len());
+                biased[i] += usize::from(read.bias.iter().any(|&x| x != 0.0));
+                floored[i] += usize::from(read.blocks.iter().any(|r| r.1 == 0.0));
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        println!("rows that leave a block out {left_out:?}, with biases {biased:?}, with a block at the floor {floored:?}");
+        assert!(left_out.iter().all(|&n| n >= 16) && biased.iter().all(|&n| n >= 16) && floored.iter().all(|&n| n >= 1), "{left_out:?} {biased:?} {floored:?}");
+    }
+
     /// Every case a CPU reference holds is well conditioned for its bound: its noise floor (`noise_floor`) is at most a tenth of its reference
     /// fixture's bound, in KL mean and max, the best token kept where the bound asks it. A random case whose draw cannot tell a fault from rounding
     /// (Gemma 4's were 3e-4 to 1.1e-3 against a bound of 1e-4, Muse's 1.2e-4 from its scores' scale) fails here, and its draw is fixed, not its
@@ -7287,6 +7437,10 @@ mod tests {
         }
         fn eos(&self) -> Vec<i64> {
             Vec::new()
+        }
+        fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
+            self.m[slot as usize].prompt_is(Some(n as u32));
+            Ok(())
         }
         fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<crate::sched::Sample>> {
             let mut sample = None;

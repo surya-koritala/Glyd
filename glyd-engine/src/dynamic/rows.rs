@@ -1220,6 +1220,7 @@ impl Dyn {
     /// Sequence `slot` empty again: no tokens, its states zeroed (its cache is overwritten as it runs). A slot swapped out: after the copy that reads its states.
     pub(super) fn empty(&mut self, slot: usize) -> Result<()> {
         self.unsettled_wait(slot)?;
+        self.prompt_is(slot, None);
         if let Some(m) = self.snap_n.get_mut(slot) {
             *m = 0;
         }
@@ -1781,7 +1782,10 @@ impl Dyn {
             self.gaps = Some(Gaps::new()?);
         }
         let Some(e) = self.big.mats[self.big.d.embed].packed_opt().map(|p| p.pack) else { return Ok(()) };
+        // (not a model whose attention's window keeps the prompt: its masks are made of what the host holds of each row's sequence when a step is launched,
+        // one step after another)
         if !crate::sched::overlap_forced()
+            || super::keeps_prompt(&self.big.d)
             || !ModelStep::one_step(self)
             || !self.big.moe.iter().all(|b| !b.reads_host() && (b.resident().is_some() || b.graphable()))
             || self.big.ram.is_some()
@@ -2433,6 +2437,21 @@ impl ModelStep for Dyn {
     }
     fn eos(&self) -> Vec<i64> {
         self.big.d.eos.clone()
+    }
+    fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
+        // (what an attention whose window keeps the prompt masks a row's keys by, `Dyn::prompt_is`: a sequence run again from its tokens, or copied back
+        // from the host, is told again, its prompt's length and not what it wrote)
+        match usize::try_from(slot) {
+            Ok(slot) => self.prompt_is(slot, Some(n)),
+            Err(_) if super::keeps_prompt(&self.big.d) => {
+                return err(format!(
+                    "{}: a sequence in no slot, whose prompt's length its passes are not told",
+                    crate::runtime::kinds::Attn::PROMPT_KEPT_NOT_RUN
+                ))
+            }
+            Err(_) => {}
+        }
+        Ok(())
     }
     fn images(&mut self, slot: i32, prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<()> {
         match self.vis.as_mut() {

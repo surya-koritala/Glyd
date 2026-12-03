@@ -215,6 +215,7 @@ fn muse_attention_against_muse_ref() {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let mut p = Params::new();
         for (i, (role, shape)) in

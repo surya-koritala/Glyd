@@ -2010,6 +2010,7 @@ mod tests {
             "dory",
             "inkling",
             "ergo",
+            "unlimited-ocr",
         ];
         let (mut differ, mut types, mut refused, mut joined) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for case in cases {
@@ -2023,9 +2024,10 @@ mod tests {
             types.push(model_type);
         }
         let _ = std::fs::remove_dir_all(&root);
-        // (every family of the row has its case here but Aion's)
+        // (every family of the row has its case here but Aion's, and Unlimited OCR's second release's type, whose model no lowering takes yet: there is
+        // no loader's save of it to hold)
         let unseen: Vec<&str> = crate::runtime::describe::LAYERS.iter().copied().filter(|t| !types.iter().any(|x| x == t)).collect();
-        assert_eq!(unseen, ["aion_instruct"], "a family of the described layers' row with no case here");
+        assert_eq!(unseen, ["aion_instruct", "unlimited-ocr"], "a family of the described layers' row with no case here");
         assert!(differ.is_empty(), "saves that do not load as their sources:\n{}", differ.join("\n"));
         // (LFM's two attention layers at each block level: q, k and v as saved, the gate and the zero rows joined to them; and at penguin, whose save in the
         // tiered layout is made from the description too (`plain_plan`), LFM's and Muse Glimmer's: Beam's is refused there, its routers fp32 as released)
