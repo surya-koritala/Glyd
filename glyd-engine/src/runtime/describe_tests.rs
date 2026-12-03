@@ -2677,6 +2677,23 @@ fn dots3_note_describes_its_two_sorts_of_latent_attention() {
     }
 }
 
+/// Hy4's first release (tencent/Hy4-preview's config, its shape's keys), alone and under its vision-language wrapper's type, is refused by the part no
+/// layer kind holds in its form: the indexer with a key a token whose trailing channels turn.
+#[test]
+fn hy4s_first_release_is_refused_by_its_indexer() {
+    for mt in ["hy_v4", "hy_v4_vl"] {
+        let cfg = serde_json::json!({
+            "architectures": ["HYV4ForCausalLM"], "model_type": mt, "hidden_size": 6144, "num_hidden_layers": 78, "num_attention_heads": 64,
+            "q_lora_rank": 2048, "kv_lora_rank": 512, "qk_nope_head_dim": 192, "qk_rope_head_dim": 64, "v_head_dim": 256, "index_topk": 2048,
+            "index_head_dim": 128, "index_n_heads": 32, "hc_mult": 4, "hc_magnitude": 2.0, "n_routed_experts": 256, "num_experts_per_tok": 8,
+            "num_nextn_predict_layers": 1, "vocab_size": 120832,
+        });
+        let e = describe(&cfg).unwrap_err().msg;
+        assert_eq!(e, format!("{mt}: {}", super::describe::HY4_INDEXER_NOT_DESCRIBED));
+        assert!(e.contains("TRAILING `qk_rope_head_dim` channels") && e.contains("\"shared\""), "{e}");
+    }
+}
+
 /// Granite Switch (granite-switch-4.1-8b's config, its shape's keys) is refused by the part no layer kind holds: the control-token LoRA switch.
 #[test]
 fn granite_switch_is_refused_by_its_switch() {

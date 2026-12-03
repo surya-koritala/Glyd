@@ -850,6 +850,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "nemotron_h" => return nemotron_h(tc),
         "ernie5_5_moe" => return ernie5_5(tc),
         "hy_v4_flash" => return hy4_flash(c),
+        // (Hy4's first release, alone or under its vision-language wrapper: refused by the indexer no kind holds in its form)
+        "hy_v4" | "hy_v4_vl" => return err(format!("{}: {HY4_INDEXER_NOT_DESCRIBED}", c.model_type)),
         // (Cosmos3-Edge by its wrapper's type, its checkpoint the release's unified one: the text model's names have no prefix)
         "cosmos3_edge" => return cosmos3_edge(c),
         // (North by its wrapper's type, its text model Cohere2's: `cohere_compass_text`)
@@ -11989,6 +11991,18 @@ fn hy4_mla(w: (usize, usize, usize, usize), lora: (usize, usize), rope: Rope, ep
         k_rope_norm: None,
     }
 }
+
+/// The refusal of Hy4's first release (`hy_v4`, `HYV4ForCausalLM`, and its vision-language wrapper `hy_v4_vl`: tencent/Hy4-preview, 78 layers of 6144).
+/// Its layers are Hy4 Flash's without the sliding layers, the compressed indexer and the n-gram memory, and all but one part is a kind the engine has:
+/// the latent attention with a sink a head and its gated output (`hy4_mla`), residual streams that keep apart with their magnitude (`StreamsP::apart`),
+/// the hyper-head (`Collapse::Weighted`: the weights' product of the streams as they are, then the norm's factor, sigmoid, plus `hc_eps`; read against
+/// transformers' `HYV4HyperHead`, which is that form), sigmoid routing with a bias for the choice, and SwiGLU experts held to `swiglu_limit`. The part
+/// that is not is named here. The family's readers also differ on that indexer's key norm: transformers norms at `rms_norm_eps`, vLLM at 1e-6.
+pub const HY4_INDEXER_NOT_DESCRIBED: &str = "Hy4's layers, whose indexer no layer kind holds in its form yet: a key a token (`indexer.wk`, a LayerNorm \
+     with a bias) and queries from the attention's query latent (`indexer.wq_b`), each with its TRAILING `qk_rope_head_dim` channels turned in \
+     interleaved pairs, where the gated indexer kind turns a head's first channels; the best `index_topk` tokens kept, and a layer whose \
+     `indexer_types` entry is \"shared\" reading the picks of the last \"full\" layer before it, on residual streams that keep apart. Its draft \
+     layer (`model.mtp_layers`, `num_nextn_predict_layers`) holds the same indexer";
 
 /// The epsilon of the norms in Hy4 Flash's n-gram memory's gate (a stream's, a key's): the readers' `nn.RMSNorm` with no eps on bf16 values, which is
 /// bf16's machine epsilon, 2^-7 (SGLang names it: `torch.finfo(torch.bfloat16).eps`).
