@@ -41,6 +41,10 @@ pub(crate) struct KernQx {
     ix_cmp: crate::kt::qx_ix_cmp,
     /// (the block-max indexer's pick: a mask of the blocks each row's key-value heads attend to)
     ix_max: crate::kt::qx_ix_max,
+    /// (the indexer over closed regions: its queries, a token's key and gate; a closed region's summary; the pick's masks)
+    rg_prep: crate::kt::qx_rg_prep,
+    rg_sum: crate::kt::qx_rg_sum,
+    rg_pick: crate::kt::qx_rg_pick,
     attn_sel: crate::kt::qx_attn_sel,
     /// (the gated merge of a split attention's parts: the attention kind's, src/dynamic/attn.rs)
     merge: crate::kt::attn_merge,
@@ -81,6 +85,9 @@ impl KernQx {
             ix_prep: dev.typed()?,
             ix_cmp: dev.typed()?,
             ix_max: dev.typed()?,
+            rg_prep: dev.typed()?,
+            rg_sum: dev.typed()?,
+            rg_pick: dev.typed()?,
             attn_sel: dev.typed()?,
             merge: dev.typed()?,
         })
@@ -380,6 +387,88 @@ impl KernQx {
         }
         launch!(self.ix_max, [n as u32, ih as u32, 1], [256, 1, 1], s;
             iq, pk.0, pk.1, pk.2 as i64, pos, scores, mask, ih as i32, dim as i32, block as i32, keep as i32, local as i32, nb as i32, words as i32)
+    }
+
+    /// The regions indexer's queries, key and gate of `n` rows at `pos` (kernels/qwen4x.cu qx_rg_prep): of the rows `x` (`xs` apart: `ih` query heads of `dim`,
+    /// the key, its gate, a weight a head), each query head normed at `eps.0` times `wq` (1 + `wq` where `plus`) and the key by the LayerNorm of `wk` and `bk`
+    /// at `eps.1`, their first `turned` channels turned at the row's position by the rotary of `theta` over those channels; the queries into `iq`
+    /// [n, ih dim] fp32, the key (fp32) and the gate (bf16) into the row of the position of the ring `tk` (its block table and, for a step's rows that decode,
+    /// the entries from a row's table to the next's).
+    ///
+    /// # Safety
+    /// As `hc_norm`; `iq` holds n rows of ih dim fp32; the table names a block for every position in `pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn rg_prep_at(
+        &self,
+        s: Stream,
+        (x, xs): (u64, usize),
+        (wq, wk, bk): (u64, u64, u64),
+        (theta, turned): (f64, usize),
+        pos: u64,
+        iq: u64,
+        tk: (u64, u64, usize),
+        n: usize,
+        (ih, dim): (usize, usize),
+        eps: (f32, f32),
+        plus: bool,
+    ) -> Result<()> {
+        index_fits(dim, 1)?;
+        if ih == 0 || turned == 0 || !turned.is_multiple_of(2) || turned > dim || xs < (ih + 2) * dim + ih {
+            return err(format!("a regions indexer of {ih} heads of {dim}, {turned} channels turned, in rows of {xs}"));
+        }
+        launch!(self.rg_prep, [n as u32, ih as u32 + 1, 1], [dim as u32, 1, 1], s;
+            x, xs as i32, wq, wk, bk, theta, turned as i32, pos, iq, tk.0, tk.1, tk.2 as i64, ih as i32, dim as i32, eps.0, eps.1, plus as i32)
+    }
+
+    /// The summaries of the regions of `block` positions the call's rows close (kernels/qwen4x.cu qx_rg_sum), from the tokens' keys and gates in `tk` into
+    /// `sm` (a region's `dim` fp32 the rows of its positions, `dim` / `block` fp32 each), each ring through its block table. `rows` > 1: a step's rows that decode, a token of a sequence each (n 1), as
+    /// `ix_cmp_at`.
+    ///
+    /// # Safety
+    /// As `hc_norm`; the tables name a block for every position and region the call reads and writes.
+    pub(crate) unsafe fn rg_sum_at(
+        &self,
+        s: Stream,
+        tk: (u64, u64, usize),
+        sm: (u64, u64, usize),
+        pos: u64,
+        (n, rows): (usize, usize),
+        dim: usize,
+        block: usize,
+    ) -> Result<()> {
+        index_fits(dim, block)?;
+        launch!(self.rg_sum, [(n as u32).div_ceil(block as u32) + 1, rows as u32, 1], [dim as u32, 1, 1], s;
+            tk.0, tk.1, tk.2 as i64, sm.0, sm.1, sm.2 as i64, pos, n as i32, dim as i32, block as i32)
+    }
+
+    /// The regions indexer's pick of `n` rows at `pos` (kernels/qwen4x.cu qx_rg_pick): for each row and each of the `groups` key-value heads, the regions of
+    /// `block` positions kept (the `keep` best closed ones by the head's `per` index heads' weighted scores, and the row's own), a bit a region in `mask`
+    /// [n, groups, `words`], from the queries `iq` [n, groups per dim] fp32, the heads' weights `w` (bf16, a row's `ws` after the one before's) and the
+    /// summaries `sm` (their ring, its block table and the entries from a row's table to the next's); `scores` [n, groups, `nb`] fp32 its room.
+    ///
+    /// # Safety
+    /// As `hc_norm`; `mask` and `scores` hold n rows of the sizes above; the table names a block for every region a row sees.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn rg_pick_at(
+        &self,
+        s: Stream,
+        iq: u64,
+        (w, ws): (u64, usize),
+        sm: (u64, u64, usize),
+        pos: u64,
+        scores: u64,
+        mask: u64,
+        n: usize,
+        (groups, per, dim): (usize, usize, usize),
+        (block, keep): (usize, usize),
+        (nb, words): (usize, usize),
+    ) -> Result<()> {
+        index_fits(dim, block)?;
+        if groups == 0 || per == 0 || keep == 0 || nb == 0 || nb > 32 * words {
+            return err(format!("a regions indexer of {groups} groups of {per} heads keeping {keep} regions of {nb} in a mask of {words} words"));
+        }
+        launch!(self.rg_pick, [n as u32, groups as u32, 1], [256, 1, 1], s;
+            iq, w, ws as i32, sm.0, sm.1, sm.2 as i64, pos, scores, mask, groups as i32, per as i32, dim as i32, block as i32, keep as i32, nb as i32, words as i32)
     }
 
     /// The gated attention of the n rows over the tokens sel/cnt picked (in `splits` parts merged by attn_merge where more than one: `part` holds n nq splits 258

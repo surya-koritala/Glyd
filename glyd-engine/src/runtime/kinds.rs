@@ -380,21 +380,18 @@ impl Indexer {
     pub const GROUPED_NOT_RUN: &'static str =
         "an indexer whose closed groups of tokens are each one key pooled from the tokens' normed keys, beside an attention that is not a latent attention \
          or shared, which the executor does not run yet";
-    /// The refusal of an indexer of the regions form (`IndexForm::Regions`, Step5's sparse attention) where a query may leave a region out: by every
-    /// lowering but the dense one, and by the dense loader for a context past the positions within which the indexer keeps every key
-    /// (`regions_whole`). Within them the dense lowering runs the layer as the attention over every key, which it then is, and holds the model to
-    /// those positions (`dynamic::lower::dense`, `dynamic::dense::load_cached`); the CPU reference computes the kind at any length
-    /// (`reference::attention::region_choices`). What the executor has of the kind past them: the index queries' norm and rotary (its mean-pooled
-    /// and block-max indexers', kernels/qwen4x.cu `qx_ix_prep`, which turns by the table it is given), the masks of blocks of positions a key-value
-    /// head and the attention that reads them (`AttnOp::kept`, kernels/attn.cu). What it lacks: the indexer's four products laid beside the
-    /// attention's; a rotary table of the indexer's own span; a LayerNorm of the key with its bias (`qx_ix_cmp` norms by an RMS norm); rings of each
-    /// token's turned key and gate and of a closed region's summary, with the kernel that makes a summary by the softmax of the gates a channel (a
-    /// latent attention's pooled keys are its own lowering's); and a pick that sums a group's weighted heads over the summaries and writes the masks
-    /// (the mask-writing pick, `qx_ix_max`, scores a block by its best key; the weighted pick, kernels/mla.cu, writes a latent attention's list of
-    /// tokens).
+    /// The refusal of an indexer of the regions form (`IndexForm::Regions`, Step5's sparse attention) by every lowering but the dense one, and by the
+    /// dense one for a layer its kernels do not take (a window or sinks beside the indexer, another layer's keys, a rotary whose frequencies a scaling
+    /// changes, heads that are no multiple of 32). The dense lowering runs the kind at any length (`dynamic::lower::dense`: `Op::IdxRegions`, the
+    /// index queries normed and turned, each token's key by its LayerNorm and its gate into a ring, a closed region's summary into another,
+    /// kernels/qwen4x.cu `qx_rg_prep` and `qx_rg_sum`; `Op::IdxPick` of `IdxKeys::Regions`, `qx_rg_pick`, a mask of the regions a key-value head
+    /// keeps; and the attention that reads the masks, `AttnOp::kept`, kernels/attn.cu), in fp32 from the index product's bf16 values, held to the
+    /// CPU reference (`reference::attention::region_choices`) on its own choices. The masks are the warp kernels' alone, as the block-max
+    /// indexer's: a ring of 12-bit pages is not one of such a layer's, and a pass that verifies a draft's rows refuses a model with one.
     pub const REGIONS_NOT_RUN: &'static str = "an indexer over closed regions of positions (a region's summary its keys weighed a channel by the softmax \
                                                of their gates, each key-value head's index heads keeping the best regions by their weighted scores and \
-                                               the query's own), which the executor does not run yet";
+                                               the query's own), outside the dense lowering of an attention over every key of its own, which the \
+                                               executor does not run yet";
 }
 
 /// The derived form, with `form` said only where it is not the gated form with LayerNorm-ed keys (`IndexForm::LAYER_KEYS`), `rope` only where it
@@ -498,8 +495,8 @@ pub enum IndexForm {
     /// queries they score with in FP8 (E4M3, no scale), and sum a group's four heads in a fixed order: a choice between regions whose scores are near
     /// may be another there.
     ///
-    /// The CPU reference computes it (`reference::attention::region_choices`). On the executor the dense lowering runs it within the positions where
-    /// it keeps every key (`Indexer::regions_whole`), as the attention over every key; past them nothing does (`Indexer::REGIONS_NOT_RUN`).
+    /// The CPU reference computes it (`reference::attention::region_choices`). On the executor the dense lowering runs it (`dynamic::picked`:
+    /// `Op::IdxRegions`, `IdxKeys::Regions`, the attention over the pick's masks); no other lowering does (`Indexer::REGIONS_NOT_RUN`).
     Regions { query: Norm, key: Norm },
 }
 

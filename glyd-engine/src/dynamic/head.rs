@@ -82,7 +82,7 @@ pub(super) fn fits(big: &ModelDesc, h: &ModelDesc) -> Result<()> {
 pub(super) fn shift_rings(d: &mut ModelDesc, by: usize) -> Result<()> {
     let family = d.family;
     let moved = |k: &mut IdxKeys| match k {
-        IdxKeys::Ring(r) | IdxKeys::Entries(r) | IdxKeys::Pools(r) | IdxKeys::BlockMax { ring: r, .. } => *r += by,
+        IdxKeys::Ring(r) | IdxKeys::Entries(r) | IdxKeys::Pools(r) | IdxKeys::BlockMax { ring: r, .. } | IdxKeys::Regions { ring: r, .. } => *r += by,
     };
     for op in std::iter::once(&mut d.first).chain(d.layers.iter_mut().flatten()).chain(d.context.iter_mut()) {
         match op {
@@ -97,7 +97,8 @@ pub(super) fn shift_rings(d: &mut ModelDesc, by: usize) -> Result<()> {
                 }
             }
             Op::IdxMean { keys, pools, .. } => (*keys, *pools) = (*keys + by, *pools + by),
-            Op::IdxPick(IdxPick { keys: IdxKeys::Pools(r) | IdxKeys::BlockMax { ring: r, .. }, .. }) => *r += by,
+            Op::IdxRegions(x) => (x.keys, x.sums) = (x.keys + by, x.sums + by),
+            Op::IdxPick(IdxPick { keys: IdxKeys::Pools(r) | IdxKeys::BlockMax { ring: r, .. } | IdxKeys::Regions { ring: r, .. }, .. }) => *r += by,
             Op::CompKv { ring, .. } | Op::CompAttn { ring, cache: None, .. } => *ring += by,
             op if !op.rings().is_empty() => return err(format!("{family}: a draft head's {} names rings of a kind not moved", super::rows::op_name(op))),
             _ => {}

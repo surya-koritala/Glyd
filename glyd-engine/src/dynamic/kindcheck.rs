@@ -1278,6 +1278,7 @@ pub const CASES: [&str; 67] = [
     "unlimited-ocr",
     "step5",
     "step5-released",
+    "step5-sparse",
     "mellum",
     "lfm3",
     "lfm3-vl",
