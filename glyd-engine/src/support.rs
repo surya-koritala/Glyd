@@ -159,7 +159,9 @@ pub enum Family {
     /// experts beside shared ones in the others. Such a model's passes run eager (no graph holds a prompt's length), its keys and values in bf16 rings,
     /// on one GPU with no draft model. Its SAM and CLIP vision encoders and its projector are left by name: it reads no images. Its second release
     /// (`unlimited-ocr`) is described and runs at no level: its DASH sparse attention is the CPU reference's alone, and the lowering refuses it at each
-    /// level in its name (`kinds::Dash::NOT_RUN`).
+    /// level in its name (`kinds::Dash::NOT_RUN`). Step5 (`step5_vl`, or its text model `step5` alone) is described and runs at no level either: its
+    /// full layers' indexer over closed regions is the CPU reference's alone, and the lowering refuses it at each level in its name
+    /// (`kinds::Indexer::REGIONS_NOT_RUN`). Its vision encoder, its projector and its draft layers are left by name: it reads no images.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its

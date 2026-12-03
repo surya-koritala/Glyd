@@ -145,6 +145,12 @@ pub const UNLIMITED_OCR_2: Convention = Convention {
     ..HF
 };
 
+/// Step5's (its wrapper `step5_vl`, or its text model alone): Hugging Face's, the text model under `model.` and its head `lm_head`; the vision encoder
+/// (`vision_model.`) and its projector into the text model's width (`vit_large_projector.`), which the text model does not run, and a vector a full layer
+/// (`self_attn.ssmax_s`) that the family's readers load and no arithmetic of theirs reads. Its draft layers follow the model's under the same names
+/// (`model.layers.{layers + j}.`): left by the builder, by their numbers.
+pub const STEP5: Convention = Convention { name: "Step5", unread: &["vision_model.", "vit_large_projector.", "*.self_attn.ssmax_s"], ..HF };
+
 /// MiMo V2's: Hugging Face's, with its audio encoder, the speech codes' embeddings and the vision tower, which the text model does not run. Its draft
 /// layers (`model.mtp.layers.`) are read as draft heads.
 pub const MIMO: Convention = Convention { name: "MiMo V2", unread: &["audio_encoder.", "speech_embeddings.", "visual."], ..HF };
@@ -698,6 +704,44 @@ pub mod part {
         ("index_q_norm", "self_attn.dash_router.q_norm.weight"),
         ("index_k_norm", "self_attn.dash_router.k_norm.weight"),
         ("index_cls", "self_attn.dash_router.head_cls"),
+    ];
+
+    // ---- Step5: Llama-style attention with q and k norms a head and a gate of a value a head; on a full layer the sparse indexer's products and norms
+    // beside it; each layer's routed experts three stacks, the shared expert beside the layer's own parts
+    /// Attention with q and k norms and the gate's product (`g` [heads, hidden]).
+    pub const STEP5_ATTN: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("o", "self_attn.o_proj.weight"),
+        ("q_norm", "self_attn.q_norm.weight"),
+        ("k_norm", "self_attn.k_norm.weight"),
+        ("g", "self_attn.g_proj.weight"),
+    ];
+    /// The indexer over closed regions (`IndexForm::Regions`): its queries, its one key, the key's gate, a weight an index head, the queries' norm and
+    /// the key's LayerNorm with its bias.
+    pub const STEP5_INDEXER: Roles = &[
+        ("index_q", "self_attn.sparse_indexer_q.weight"),
+        ("index_k", "self_attn.sparse_indexer_k.weight"),
+        ("index_z", "self_attn.sparse_indexer_z.weight"),
+        ("index_w", "self_attn.sparse_indexer_w.weight"),
+        ("index_q_norm", "self_attn.sparse_indexer_q_norm.weight"),
+        ("index_k_norm", "self_attn.sparse_indexer_k_norm.weight"),
+        ("index_k_norm_bias", "self_attn.sparse_indexer_k_norm.bias"),
+    ];
+    /// Sigmoid-routed experts with a choice bias and one shared expert (the shared one before the routed ones, as `MOE`). The routed experts are three
+    /// stacks a layer, each [experts, rows, cols] as stored: every expert's gate (`moe.gate_proj.weight`), up (`moe.up_proj.weight`) and down
+    /// (`moe.down_proj.weight`); `experts_gate_up` is the first two, each expert's gate rows then its up rows (`Source::Rows` of two stacks).
+    pub const STEP5_MOE: Roles = &[
+        ("norm_in", "post_attention_layernorm.weight"),
+        ("router", "moe.gate.weight"),
+        ("choice_bias", "moe.router_bias"),
+        ("shared_gate", "share_expert.gate_proj.weight"),
+        ("shared_up", "share_expert.up_proj.weight"),
+        ("shared_down", "share_expert.down_proj.weight"),
+        ("experts_gate_up", "moe.gate_proj.weight|moe.up_proj.weight"),
+        ("experts_down", "moe.down_proj.weight"),
     ];
 
     // ---- MiniMax M3: Llama-style attention with the block indexer's products and norms beside it; Mixtral's names for the experts
