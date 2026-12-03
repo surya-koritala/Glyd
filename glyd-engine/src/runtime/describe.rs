@@ -894,6 +894,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "ergo" => ergo(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         // (Granite Switch: refused by the part no layer kind holds, the control-token LoRA switch)
         "granite_switch" => err(format!("{mt}: {GRANITE_SWITCH_NOT_DESCRIBED}")),
+        // (NeoMME: refused as what it is, an encoder that reads the tokens after a token as well as those before)
+        "neomme" => err(format!("{mt}: {NEOMME_ENCODER_NOT_DESCRIBED}")),
         "ricursive" => ricursive(tc, prefix, mt, tied_top),
         "mellum" => layer_typed(tc, prefix, mt, tied_top, &MELLUM),
         "aion_instruct" => layer_typed(tc, prefix, mt, tied_top, &AION),
@@ -1567,6 +1569,16 @@ pub const GRANITE_SWITCH_NOT_DESCRIBED: &str = "Granite Switch's layers, whose p
      adapters, a token's adapter the one its latest control token switched on, as the switch's codebook of counting heads reads it, its gains \
      `control_token_gain` and `ms_memory_gain`; each of the attention's q, k, v and output products and the shared MLP's three that adapter's low-rank \
      product added to the base one; the control tokens embedded as their substitutes)";
+
+/// The refusal of NeoMME (`neomme`, NeoMMEModel, NeoMMEForMaskedLM and NeoMMEForRetrieval: Hcompany/NeoMME-260M and its retriever). It is no model that
+/// writes text: one encoder over text tokens and image patches whose every layer reads both ways (transformers' modular_neomme.py, the only reader:
+/// `is_causal = False`, its masks `create_bidirectional_mask` and `create_bidirectional_sliding_window_mask`), with heads that fill masked tokens or
+/// return vectors to retrieve by. Its layers hold parts no layer kind holds either, named with it.
+pub const NEOMME_ENCODER_NOT_DESCRIBED: &str = "NeoMME is an encoder, not a model that writes text: each layer's attention reads the tokens after a \
+     token as well as those before it (every token on a full layer, `sliding_window` to each side on a sliding one), and its heads fill masked tokens \
+     or return vectors to retrieve by, where the engine computes the next token from the tokens before it. Its layers also hold parts no layer kind \
+     holds yet: a block's input mixed with the first layer's input by two learned weights (`lambdas`), each head's output less tanh(`alpha`) of its \
+     projection on its own unit value, and an embedding table of `embedding_rank` values a token under a projection to the hidden width";
 
 /// The refusal of a DSpark draft model released as a checkpoint of its own (`DSparkDraftModel`: Amazon-FMR/Ergo-dspark, Ergo's, its config of the `qwen3`
 /// type): its layers are kinds the engine has (Qwen3's attention with its queries and keys normed a head, over a window, and a gated MLP) and its form is

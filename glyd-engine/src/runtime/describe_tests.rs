@@ -2694,6 +2694,19 @@ fn hy4s_first_release_is_refused_by_its_indexer() {
     }
 }
 
+/// NeoMME (its class's defaults, its shape's keys) is refused as an encoder that reads both ways, with the parts of its layers no kind holds.
+#[test]
+fn neomme_is_refused_as_an_encoder() {
+    let cfg = serde_json::json!({
+        "architectures": ["NeoMMEForMaskedLM"], "model_type": "neomme", "hidden_size": 1024, "embedding_rank": 256, "num_hidden_layers": 17,
+        "num_attention_heads": 16, "num_key_value_heads": 4, "head_dim": 64, "intermediate_size": 3584, "hidden_act": "relu2", "sliding_window": 256,
+        "vocab_size": 131072,
+    });
+    let e = describe(&cfg).unwrap_err().msg;
+    assert_eq!(e, format!("neomme: {}", super::describe::NEOMME_ENCODER_NOT_DESCRIBED));
+    assert!(e.contains("reads the tokens after a token") && e.contains("`lambdas`"), "{e}");
+}
+
 /// Granite Switch (granite-switch-4.1-8b's config, its shape's keys) is refused by the part no layer kind holds: the control-token LoRA switch.
 #[test]
 fn granite_switch_is_refused_by_its_switch() {
