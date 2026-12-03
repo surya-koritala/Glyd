@@ -408,6 +408,9 @@ impl Seeds {
             "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value><arg_key>days</arg_key><arg_value>2</arg_value></tool_call>",
             "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
             "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Par",
+            // (the families whose replies are turns of a markup of their own: Gemma 4's thought channel and call, Muse's messages)
+            "<|channel>thought\nThe weather.\n<channel|><|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,days:2,opts:{deep:[1,null,true]}}<tool_call|>",
+            " to=self<|message|>The weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
         ];
         for (i, r) in replies.iter().enumerate() {
             self.put("tool_calls", &format!("r{i}"), &cat(&[r.as_bytes(), SEP, &tools]))?;

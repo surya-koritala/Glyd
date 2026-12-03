@@ -273,7 +273,9 @@ fn which_reader() {
     let kind = |src: &str, prompt: &str| ReaderKind::of(Chat::from_template(src).unwrap().row(), prompt);
     assert_eq!(kind(GEMMA4, "<|turn>model\n<|channel>thought\n<channel|>"), Some(ReaderKind::Gemma { in_think: false }));
     assert_eq!(kind(GEMMA4, "<|turn>model\n<|channel>thought\n"), Some(ReaderKind::Gemma { in_think: true }));
-    assert_eq!(kind(MUSE, "<|start|>assistant"), Some(ReaderKind::Muse));
+    assert_eq!(kind(MUSE, "<|start|>assistant"), Some(ReaderKind::Muse { in_think: false, in_answer: false }));
+    assert_eq!(kind(MUSE, "<|start|>assistant to=self<|message|>"), Some(ReaderKind::Muse { in_think: true, in_answer: false }));
+    assert_eq!(kind(MUSE, "<|start|>assistant to=user<|message|>"), Some(ReaderKind::Muse { in_think: false, in_answer: true }));
     assert_eq!(kind(QWEN38, "<think>\n"), None);
     assert_eq!(kind(GLM53, "<|assistant|><think>"), None);
 }
@@ -407,7 +409,12 @@ fn recorded(family: &str) -> (Option<crate::reader::ReaderKind>, Row, bool, Stri
         }
         "muse" => {
             let turn = turn_of(&rendered(MUSE, vec![]));
-            (Some(ReaderKind::Muse), Chat::from_template(MUSE).unwrap().row().clone(), false, upto(&turn, "<|start|>assistant", "</atem:function_calls>"))
+            (
+                Some(ReaderKind::Muse { in_think: false, in_answer: false }),
+                Chat::from_template(MUSE).unwrap().row().clone(),
+                false,
+                upto(&turn, "<|start|>assistant", "</atem:function_calls>"),
+            )
         }
         "kimi" => {
             let turn = turn_of(&rendered(crate::chat::KIMI_CHAT, vec![]));
@@ -780,8 +787,8 @@ fn a_made_up_template_gets_its_calls_read() {
 /// Every family's calls have a grammar in its own markup, Muse's among them (its calls' grammar lets go of the reply after the block, where Muse ends its message with tokens of
 /// its own): the forced call's grammar, from the opening the prompt ends with, and the grammar of a call the model opens itself, from the call's opening mark, take the call as
 /// the family's template writes it, a byte at a time, whole at its end; and a value of the wrong type is refused where it begins (the tool's `days` is an integer). Kimi-K3's
-/// grammar is of its tags as the model writes them (`Row::markup`). Gemma 4's calls, inside its markup of its own, have no grammar yet: its forced calls are opened by the
-/// prompt, its other calls go free.
+/// grammar is of its tags as the model writes them (`Row::markup`), and Gemma 4's of its own call syntax (a function with arguments that are not JSON: the tool's schema
+/// written in that syntax, constrain/func.rs), its keys in the order its template sorts them.
 #[test]
 fn every_family_has_a_grammar_of_its_calls() {
     use crate::constrain::{auto_grammar, forced_grammar, Grammars, Spec};
@@ -829,5 +836,25 @@ fn every_family_has_a_grammar_of_its_calls() {
     let at = after_open.find("days").unwrap();
     let three = at + after_open[at..].find('3').unwrap();
     assert_eq!(takes(&auto, &format!("{}three", &after_open[..three])).0, three, "Kimi-K3: an integer is not text");
-    assert!(Chat::from_template(GEMMA4).unwrap().row().turn.is_some());
+    // (Gemma 4: its call syntax as the model writes it, the forced call's opening the one the prompt ends with: `call:` and the function's name and brace)
+    let chat = Chat::from_template(GEMMA4).unwrap();
+    let row = chat.row().markup();
+    assert!(chat.row().turn.is_some() && matches!(row.call, tools::Shape::Func { .. }));
+    let block = cut(&rendered(GEMMA4, vec![]), row.call.open(), row.call.close()).to_string();
+    let after_open = &block[row.call.open().len()..];
+    let auto = auto_grammar(&tools(), row).unwrap();
+    assert_eq!(takes(&auto, after_open), (after_open.len(), true), "Gemma 4: {after_open:?}\n{auto}");
+    let opening = row.forced(&tools::ToolChoice::Named("plan_trip".into())).unwrap();
+    let rest = block.strip_prefix(&opening).unwrap_or_else(|| panic!("Gemma 4: {block:?} does not begin with {opening:?}"));
+    let forced = forced_grammar(&tools(), Some("plan_trip"), row, &opening).unwrap();
+    assert_eq!(takes(&forced, rest), (rest.len(), true), "Gemma 4: {rest:?}\n{forced}");
+    let opening = row.forced(&tools::ToolChoice::Required).unwrap();
+    let rest = block.strip_prefix(&opening).unwrap();
+    assert_eq!(takes(&forced_grammar(&tools(), None, row, &opening).unwrap(), rest), (rest.len(), true), "Gemma 4: {rest:?}");
+    let at = after_open.find("days").unwrap();
+    let three = at + after_open[at..].find('3').unwrap();
+    assert_eq!(takes(&auto, &format!("{}three", &after_open[..three])).0, three, "Gemma 4: an integer is not text");
+    // (and the call the template writes is the one `write_call` writes, which the grammar's tests are written by)
+    let written = crate::constrain::write_call("plan_trip", &parse(ARGS), "call:", "<|\"|>").unwrap();
+    assert_eq!(format!("{written}<tool_call|>"), after_open);
 }
