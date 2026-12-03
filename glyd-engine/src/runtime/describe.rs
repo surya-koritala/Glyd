@@ -651,13 +651,19 @@ fn rope(p: &Map<String, Value>, head_dim: usize, max_pos: Option<usize>, what: &
     Ok(r)
 }
 
-/// The rope of a config without `rope_parameters`: `rope_theta` and the older `rope_scaling`.
+/// The rope of a config without `rope_parameters`: `rope_theta` and the older `rope_scaling`; the base 10,000 where the config says none.
 fn legacy_rope(k: &Keys, head_dim: usize, max_pos: Option<usize>) -> Result<Rope> {
+    legacy_rope_or(k, head_dim, max_pos, 10_000.0)
+}
+
+/// `legacy_rope` with the base `theta` where the config says none: the family's own class's `default_theta`, where it is not 10,000 and the engines
+/// that serve the family take the class's (LongCat-Flash's 10,000,000; Qwen3-VL's text model's 500,000, Alpamayo 2 Super's).
+fn legacy_rope_or(k: &Keys, head_dim: usize, max_pos: Option<usize>, theta: f64) -> Result<Rope> {
     let mut m = match k.raw("rope_scaling") {
         Some(Value::Object(o)) => o.clone(),
         _ => Map::new(),
     };
-    m.insert("rope_theta".into(), Value::from(k.opt_f64("rope_theta")?.unwrap_or(10_000.0)));
+    m.insert("rope_theta".into(), Value::from(k.opt_f64("rope_theta")?.unwrap_or(theta)));
     if let Some(p) = k.opt_f64("partial_rotary_factor")? {
         m.insert("partial_rotary_factor".into(), Value::from(p));
     }
@@ -977,11 +983,13 @@ fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
     let k = Keys::new(tc, mt);
     let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
     let (heads, kv) = (k.usize("num_attention_heads")?, k.opt_usize("num_key_value_heads")?.unwrap_or(k.usize("num_attention_heads")?));
-    let hd = k.opt_usize("head_dim")?.unwrap_or(d / heads);
+    // (Qwen3-VL's text model, Alpamayo 2 Super's: where the config says none, its class's head of 128 and base of 500,000, which its readers take)
+    let qwen3_vl = mt == "qwen3_vl_text";
+    let hd = k.opt_usize("head_dim")?.unwrap_or(if qwen3_vl { 128 } else { d / heads });
     let max_pos = k.opt_usize("max_position_embeddings")?;
     let rp = match k.raw("rope_parameters") {
         Some(Value::Object(o)) => rope(o, hd, max_pos, &format!("{mt} rope_parameters"))?,
-        _ => legacy_rope(&k, hd, max_pos)?,
+        _ => legacy_rope_or(&k, hd, max_pos, if qwen3_vl { 500_000.0 } else { 10_000.0 })?,
     };
     let bias = k.bool("attention_bias", mt == "qwen2")?;
     k.expect("mlp_bias", &Value::Bool(false))?;
@@ -1101,7 +1109,8 @@ fn nanbeige(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
     const OWN: [&str; 7] =
         ["num_loops", "skip_loop_final_norm", "loop_loss_weights", "loop_share_kv", "enable_double_loop_split", "enable_depth_attention", "kv_channels"];
     let k = Keys::new(tc, mt);
-    let passes = k.opt_usize("num_loops")?.unwrap_or(2);
+    // (must be said: the family's readers default it to 2 and to 1)
+    let passes = k.usize("num_loops")?;
     if passes == 0 {
         return err(format!("{mt}: num_loops = 0, where the layers run once or more"));
     }
@@ -1116,6 +1125,14 @@ fn nanbeige(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         k.expect(key, &Value::Bool(false))?;
     }
     k.expect("hidden_act", &Value::from("silu"))?;
+    // (what the family's readers disagree on is not guessed: the rotary's base where the config says none (50,000 and 10,000), and a bias on the
+    // attention's products, which one reader builds and another never does)
+    if tc.get("rope_theta").is_none_or(Value::is_null) && tc.get("rope_parameters").is_none_or(Value::is_null) {
+        return err(format!("{mt}: no rope_theta, where the family's readers take a base of 50,000 and of 10,000"));
+    }
+    if tc.get("attention_bias").and_then(Value::as_bool) == Some(true) {
+        return err(format!("{mt}: attention_bias = true, which one reader of the family builds and another does not"));
+    }
     // (the Llama keys, the class's values where the config says none)
     let mut plain = tc.clone();
     OWN.iter().for_each(|key| {
@@ -1129,7 +1146,6 @@ fn nanbeige(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         ("num_attention_heads", Value::from(48)),
         ("max_position_embeddings", Value::from(4096)),
         ("rms_norm_eps", Value::from(1e-5)),
-        ("rope_theta", Value::from(50_000.0)),
     ] {
         if plain.get(key).is_none_or(Value::is_null) {
             plain.insert(key.to_string(), v);
@@ -1449,7 +1465,8 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
             return err(format!("{mt}: qk_head_dim = {qh}, where a query head is {nope} + {rd}"));
         }
     }
-    let mut r = legacy_rope(&k, rd, max_pos)?;
+    // (unsaid: the class's base, 10,000,000, as transformers' and SGLang's configs of the family have it)
+    let mut r = legacy_rope_or(&k, rd, max_pos, 10_000_000.0)?;
     r.style = RopeStyle::Interleaved;
     let mut scale = ((nope + rd) as f32).powf(-0.5);
     if let RopeScaling::Yarn { factor, mscale_all_dim: Some(m), .. } = &r.scaling {
@@ -1457,7 +1474,7 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
         scale *= (ms * ms) as f32;
     }
     let (inter, moe_inter) = (k.usize("ffn_hidden_size")?, k.usize("expert_ffn_hidden_size")?);
-    let (ne, nz, top_k) = (k.usize("n_routed_experts")?, k.opt_usize("zero_expert_num")?.unwrap_or(0), k.usize("moe_topk")?);
+    let (ne, nz, top_k) = (k.usize("n_routed_experts")?, k.opt_usize("zero_expert_num")?.unwrap_or(256), k.usize("moe_topk")?);
     if top_k == 0 || top_k > ne + nz {
         return err(format!("{mt}: moe_topk = {top_k} of {ne} experts and {nz} identity ones"));
     }
@@ -2848,7 +2865,8 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
             return err(format!("{mt}: moe_intermediate_size = {m} beside dense_intermediate_size, where intermediate_size is then the experts' width"));
         }
         (Some(di), Some(i), None) => (di, i),
-        (Some(di), None, None) => (di, 3072),
+        // (transformers' class then takes its own `intermediate_size`, 24,576, for the experts')
+        (Some(di), None, None) => (di, 24_576),
         (None, i, m) => (i.unwrap_or(24_576), m.unwrap_or(3072)),
     };
     let (ne, top_k, ns) =
@@ -4309,26 +4327,32 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
 ///    (`Clamp::Gate`); `hidden_act` must be silu;
 ///  - `embed_scale` (unsaid or null: none) multiplies the embedding. The release multiplies its bf16 rows by the number as bf16 holds it, so the
 ///    description's scale is that bf16 (Ripple's 71.554 is 71.5); a reader that multiplies in fp32 uses the number itself.
-/// No biases. The head is its own unless `tie_word_embeddings`. The defaults are the release's configuration class's.
+/// No biases. The head is its own unless `tie_word_embeddings`. `hidden_size`, `num_hidden_layers`, `num_attention_heads` and `intermediate_size` must
+/// be said (the readers' classes default them differently), and a `sliding_window` of 0 is refused (one reader refuses it, another gives it to its
+/// attention as it is).
 fn ricursive(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     let k = Keys::new(tc, mt);
-    let (d, layers) = (k.opt_usize("hidden_size")?.unwrap_or(3072), k.opt_usize("num_hidden_layers")?.unwrap_or(50));
+    // (the width, the depth, the heads and the MLP's width must be said: the readers' classes of the family default them differently)
+    let (d, layers) = (k.usize("hidden_size")?, k.usize("num_hidden_layers")?);
     let vocab = k.opt_usize("vocab_size")?.unwrap_or(100_352);
     let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-6) as f32;
     let tied = k.bool("tie_word_embeddings", tied_top.unwrap_or(false))?;
-    let (heads, kv) = (k.opt_usize("num_attention_heads")?.unwrap_or(48), k.opt_usize("num_key_value_heads")?.unwrap_or(8));
+    let (heads, kv) = (k.usize("num_attention_heads")?, k.opt_usize("num_key_value_heads")?.unwrap_or(8));
     let hd = k.opt_usize("head_dim")?.unwrap_or(128);
     if heads == 0 || kv == 0 || hd == 0 || heads % kv != 0 {
         return err(format!("{mt}: {heads} heads of {hd} over {kv} key heads are not whole heads a key head"));
     }
-    let inter = k.opt_usize("intermediate_size")?.unwrap_or(24_576);
+    let inter = k.usize("intermediate_size")?;
     let max_pos = k.opt_usize("max_position_embeddings")?;
     k.expect("hidden_act", &Value::from("silu"))?;
     let theta = k.opt_f64("rope_theta")?.unwrap_or(10_000.0);
     // (null: a sliding layer sees every position, and still turns; unsaid: the class's 1,024)
     let window = match k.m.get("sliding_window") {
         Some(Value::Null) => k.raw("sliding_window").and(None),
-        _ => Some(k.opt_usize("sliding_window")?.unwrap_or(1024)).filter(|&w| w > 0),
+        _ => match k.opt_usize("sliding_window")?.unwrap_or(1024) {
+            0 => return err(format!("{mt}: sliding_window = 0, which one reader of the family refuses and another gives its attention as it is")),
+            w => Some(w),
+        },
     };
     let sliding: Vec<bool> = match k.raw("layer_types") {
         None => (0..layers).map(|l| l % 5 != 4).collect(),
@@ -6189,7 +6213,11 @@ fn cosmos3_edge_text(
     let (d, layers, vocab, _, tied) = common(&k, tied_top)?;
     let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-5) as f32;
     let (heads, kv) = (k.usize("num_attention_heads")?, k.usize("num_key_value_heads")?);
-    let hd = k.opt_usize("head_dim")?.unwrap_or(d / heads.max(1));
+    // (unsaid: the class's 128; null: hidden / heads, as the class makes it)
+    let hd = match k.m.get("head_dim") {
+        None => 128,
+        _ => k.opt_usize("head_dim")?.unwrap_or(d / heads.max(1)),
+    };
     if heads == 0 || kv == 0 || hd == 0 || heads % kv != 0 {
         return err(format!(
             "{mt}: {heads} heads of {hd} over {kv} key heads (num_attention_heads, head_dim, num_key_value_heads) are not whole heads a key head"
@@ -8668,6 +8696,10 @@ fn dots3_note(c: &ModelConfig) -> Result<Described> {
     // (each layer's sort: transformers' default schedule where the config lists none, full layers indexed unless use_dsa says not)
     let use_dsa = k.bool("use_dsa", true)?;
     let use_sliding = k.bool("use_sliding_window", true)?;
+    // (`use_dsa` false beside layers the config itself names indexed: transformers' class makes them full layers, with no indexer; not guessed here)
+    if !use_dsa && k.m.get("layer_types").and_then(Value::as_array).is_some_and(|t| t.iter().any(|x| x.as_str() == Some("indexed_attention"))) {
+        return err(format!("{mt}: use_dsa = false beside layer_types that name indexed_attention layers: say the layers full_attention, or use_dsa true"));
+    }
     let types: Vec<String> = match k.raw("layer_types") {
         None => (0..layers).map(|i| if !use_sliding || i < 2 || i % 4 == 1 { "full_attention" } else { "sliding_attention" }.to_string()).collect(),
         Some(_) => per_layer(&k, "layer_types", layers)?.iter().map(|t| t.as_str().unwrap_or("").to_string()).collect(),
@@ -8728,7 +8760,15 @@ fn dots3_note(c: &ModelConfig) -> Result<Described> {
         _ => None,
     };
     let (theta, swa_theta) = (k.opt_f64("rope_theta")?.unwrap_or(80_000_000.0), k.opt_f64("swa_rope_theta")?.unwrap_or(50_000.0));
-    k.raw("rope_scaling");
+    // (one rotary for the model, a `rope_parameters` not keyed by layer type or a `rope_scaling`: transformers' class gives it to every layer type, the
+    // sliding ones too, over their own base; no release writes one, and it is not guessed here)
+    let by_type = |o: &Map<String, Value>| ["sliding_attention", "indexed_attention", "full_attention"].iter().any(|t| o.contains_key(*t));
+    if rope_params.is_some_and(|o| !by_type(o)) {
+        return err(format!("{mt}: rope_parameters not keyed by layer type, which transformers' class gives every layer type: say it a layer type"));
+    }
+    if k.raw("rope_scaling").is_some_and(|v| !v.is_null()) {
+        return err(format!("{mt}: a rope_scaling, which transformers' class gives every layer type: say rope_parameters a layer type"));
+    }
     let rope_of = |sliding: bool, rd: usize| -> Result<Rope> {
         let names: &[&str] = if sliding { &["sliding_attention"] } else { &["indexed_attention", "full_attention"] };
         // (by layer type, transformers' form; or one for the model, the full layers', a sliding layer's base its own key's)
@@ -8782,9 +8822,12 @@ fn dots3_note(c: &ModelConfig) -> Result<Described> {
     let dense_inter = k.opt_usize("intermediate_size")?.unwrap_or(13824);
     let moe_inter = k.opt_usize("moe_intermediate_size")?.unwrap_or(1536);
     let n_shared = k.opt_usize("n_shared_experts")?.unwrap_or(1);
-    let shared_inter = match k.opt_usize("shared_experts_intermediate_size")? {
-        Some(s) => s,
-        None => k.opt_usize("moe_shared_expert_intermediate_size")?.unwrap_or(1536),
+    // (two keys of one width: where a config says both they must agree; transformers' class takes the `moe_` one)
+    let shared_inter = match (k.opt_usize("shared_experts_intermediate_size")?, k.opt_usize("moe_shared_expert_intermediate_size")?) {
+        (Some(a), Some(b)) if a != b => {
+            return err(format!("{mt}: shared_experts_intermediate_size = {a} beside moe_shared_expert_intermediate_size = {b}, two keys of one width"));
+        }
+        (a, b) => b.or(a).unwrap_or(1536),
     } * n_shared;
     let ne = k.opt_usize("n_routed_experts")?.unwrap_or(256);
     let (ng, tg) = (k.opt_usize("n_group")?.unwrap_or(1), k.opt_usize("topk_group")?.unwrap_or(1));

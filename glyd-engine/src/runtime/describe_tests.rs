@@ -7075,7 +7075,8 @@ fn nanbeige_describes_its_release() {
 fn nanbeige_reads_its_config_as_the_class_does() {
     use super::kinds::{Between, Body, Looped, Mixer, Norm, Rope};
     let tiny = |keys: serde_json::Value| {
-        let mut c = serde_json::json!({"architectures": ["NanbeigeForCausalLM"], "model_type": "nanbeige"});
+        // (the loops and the rotary's base are said: the family's readers default them differently, so a config without them is refused)
+        let mut c = serde_json::json!({"architectures": ["NanbeigeForCausalLM"], "model_type": "nanbeige", "num_loops": 2, "rope_theta": 50_000.0});
         c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
         c
     };
@@ -9438,4 +9439,135 @@ fn the_inklings_padded_head_rows_are_never_written() {
             assert!(e.contains(&format!("unpadded_vocab_size = {bad} of vocab_size = 4096")), "{name}: {e}");
         }
     }
+}
+
+/// A release's config (its recorded header's), and its text model's keys: the top level's, a `text_config`'s or a policy's `vlm_config`'s.
+fn release_config(name: &str) -> serde_json::Value {
+    serde_json::from_str(fixture(&format!("headers/{name}.json"))["config"].as_str().unwrap()).unwrap()
+}
+
+fn text_keys(c: &mut serde_json::Value) -> &mut serde_json::Map<String, serde_json::Value> {
+    let at = if c.get("vlm_config").is_some() {
+        &mut c["vlm_config"]["text_config"]
+    } else if c.get("text_config").is_some() {
+        &mut c["text_config"]
+    } else {
+        c
+    };
+    at.as_object_mut().unwrap()
+}
+
+/// `c` with the text model's `keys` set, a null taking the key out.
+fn config_with(c: &serde_json::Value, keys: serde_json::Value) -> serde_json::Value {
+    let mut c = c.clone();
+    for (k, v) in keys.as_object().unwrap() {
+        match v {
+            serde_json::Value::Null => text_keys(&mut c).remove(k),
+            v => text_keys(&mut c).insert(k.clone(), v.clone()),
+        };
+    }
+    c
+}
+
+fn described_text(c: &serde_json::Value) -> String {
+    let d = describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+    format!("{:?} {:?}", d.desc, d.shapes)
+}
+
+fn refused_in(c: &serde_json::Value, words: &str) {
+    let e = describe(c).map(|_| ()).unwrap_err().msg;
+    assert!(e.contains(words), "{words}: {e}");
+}
+
+/// LongCat-Flash with a key unsaid is the class's model, as transformers' and SGLang's configs of the family make it: a rotary base of 10,000,000 (not
+/// 10,000) and 256 experts that are the identity (not none).
+#[test]
+fn longcat_unsaid_keys_are_its_classs() {
+    let c = release_config("LongCat-Flash-Chat");
+    let base = config_with(&c, serde_json::json!({"rope_theta": null}));
+    assert_eq!(described_text(&base), described_text(&config_with(&c, serde_json::json!({"rope_theta": 10_000_000.0}))));
+    assert_ne!(described_text(&base), described_text(&config_with(&c, serde_json::json!({"rope_theta": 10_000.0}))));
+    let identity = config_with(&c, serde_json::json!({"zero_expert_num": null}));
+    assert_eq!(described_text(&identity), described_text(&config_with(&c, serde_json::json!({"zero_expert_num": 256}))));
+    assert_ne!(described_text(&identity), described_text(&config_with(&c, serde_json::json!({"zero_expert_num": 0}))));
+}
+
+/// Alpamayo 2 with a key unsaid is its vision-language model's class's: Super's (Qwen3-VL's text model) a rotary base of 500,000 and heads of 128;
+/// Edge's (Cosmos3-Edge's) heads of 128, and hidden / heads where the key is null, as that class makes it.
+#[test]
+fn alpamayo_unsaid_keys_are_its_classes() {
+    let c = release_config("Alpamayo2-Super");
+    let base = config_with(&c, serde_json::json!({"rope_theta": null}));
+    assert_eq!(described_text(&base), described_text(&config_with(&c, serde_json::json!({"rope_theta": 500_000.0}))));
+    assert_ne!(described_text(&base), described_text(&config_with(&c, serde_json::json!({"rope_theta": 10_000.0}))));
+    // (heads of 128 whatever the width: a model 2,560 wide of 64 heads is not one of heads of 40)
+    let narrow = serde_json::json!({"hidden_size": 2560, "head_dim": null});
+    assert_eq!(described_text(&config_with(&c, narrow.clone())), described_text(&config_with(&c, serde_json::json!({"hidden_size": 2560, "head_dim": 128}))));
+    let e = release_config("Alpamayo2-Edge");
+    let unsaid = config_with(&e, serde_json::json!({"hidden_size": 1024, "head_dim": null}));
+    assert_eq!(described_text(&unsaid), described_text(&config_with(&e, serde_json::json!({"hidden_size": 1024, "head_dim": 128}))));
+    let mut null = config_with(&e, serde_json::json!({"hidden_size": 2048}));
+    text_keys(&mut null).insert("head_dim".into(), serde_json::Value::Null);
+    assert_eq!(described_text(&null), described_text(&e));
+}
+
+/// dots3.note: what transformers' class decides for a config that no release writes is refused in words, not guessed: `use_dsa` false beside layers
+/// the config names indexed, one rotary for every layer type (`rope_parameters` not keyed by type, a `rope_scaling`), two keys of the shared experts'
+/// width that disagree. The two keys agreeing, or either alone, are that width.
+#[test]
+fn dots_refuses_what_its_class_alone_decides() {
+    let c = release_config("dots3-note-prev");
+    let layers = c["num_hidden_layers"].as_u64().unwrap() as usize;
+    let mut types = vec!["sliding_attention"; layers];
+    types[0] = "indexed_attention";
+    refused_in(
+        &config_with(&c, serde_json::json!({"use_dsa": false, "layer_types": types})),
+        "use_dsa = false beside layer_types that name indexed_attention layers",
+    );
+    refused_in(
+        &config_with(&c, serde_json::json!({"rope_parameters": {"rope_type": "default", "rope_theta": 1e6}})),
+        "rope_parameters not keyed by layer type",
+    );
+    refused_in(
+        &config_with(&c, serde_json::json!({"rope_scaling": {"rope_type": "default", "rope_theta": 1e6}})),
+        "a rope_scaling, which transformers' class gives every layer type",
+    );
+    let both = |a: u64, b: u64| config_with(&c, serde_json::json!({"shared_experts_intermediate_size": a, "moe_shared_expert_intermediate_size": b}));
+    refused_in(&both(1024, 2048), "shared_experts_intermediate_size = 1024 beside moe_shared_expert_intermediate_size = 2048");
+    let one = config_with(&c, serde_json::json!({"shared_experts_intermediate_size": 1024, "moe_shared_expert_intermediate_size": null}));
+    let other = config_with(&c, serde_json::json!({"shared_experts_intermediate_size": null, "moe_shared_expert_intermediate_size": 1024}));
+    assert_eq!(described_text(&both(1024, 1024)), described_text(&one));
+    assert_eq!(described_text(&one), described_text(&other));
+}
+
+/// Ricursive: the width, the depth, the heads and the MLP's width must be said (the readers' classes default them differently), and a window of 0
+/// is refused (one reader refuses it, another passes it on).
+#[test]
+fn ricursive_requires_what_its_readers_default_differently() {
+    let c = release_config("Ripple-65B-Preview");
+    for key in ["hidden_size", "num_hidden_layers", "num_attention_heads", "intermediate_size"] {
+        let mut keys = serde_json::Map::new();
+        keys.insert(key.into(), serde_json::Value::Null);
+        refused_in(&config_with(&c, serde_json::Value::Object(keys)), &format!("no {key}"));
+    }
+    refused_in(&config_with(&c, serde_json::json!({"sliding_window": 0})), "sliding_window = 0");
+}
+
+/// Nanbeige: the loops and the rotary's base must be said, and a bias on the attention is refused: the family's readers differ on each.
+#[test]
+fn nanbeige_requires_what_its_readers_default_differently() {
+    let c = release_config("Nanbeige4.2-3B");
+    refused_in(&config_with(&c, serde_json::json!({"num_loops": null})), "no num_loops");
+    refused_in(&config_with(&c, serde_json::json!({"rope_theta": null})), "no rope_theta, where the family's readers take a base of 50,000 and of 10,000");
+    refused_in(&config_with(&c, serde_json::json!({"attention_bias": true})), "attention_bias = true");
+}
+
+/// Inkling: a config that gives `dense_intermediate_size` and no `intermediate_size` has experts of the class's own `intermediate_size`, 24,576, as
+/// transformers' class makes them.
+#[test]
+fn inklings_experts_width_unsaid_is_its_classs() {
+    let c = release_config("Inkling-Small");
+    assert!(text_keys(&mut c.clone()).contains_key("dense_intermediate_size"));
+    let unsaid = config_with(&c, serde_json::json!({"intermediate_size": null}));
+    assert_eq!(described_text(&unsaid), described_text(&config_with(&c, serde_json::json!({"intermediate_size": 24_576}))));
 }
