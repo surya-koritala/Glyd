@@ -10075,7 +10075,23 @@ fn ling(c: &ModelConfig) -> Result<Described> {
     let silu = |clamp: Option<Clamp>| Mlp { act: Act::Silu, gated: true, bias: false, clamp, scales: None, norm: None, out_scale: false, conv: None };
     let mtp_layers = k.opt_usize("num_nextn_predict_layers")?.unwrap_or(0);
     k.raw("quantization_config");
-    let fp8 = Fp8::parse(c.top.get("quantization_config").or(tc.get("quantization_config")), mt)?;
+    let quant = c.top.get("quantization_config").or(tc.get("quantization_config"));
+    // (two keys another reader takes for other releases of the family, which name stored forms this builder does not describe: the routed experts
+    // as MXFP4, 4-bit codes under the FP8 names with their scales renamed, and FP8 scales kept as a byte's power of two. Described as the
+    // release's FP8 with a float scale a block they would be read by the wrong rule or stop on a shape: refused by name)
+    if let Some(o) = quant.and_then(Value::as_object) {
+        if let Some(v) = o.get("routed_experts_quant_method").filter(|v| !v.is_null()) {
+            return err(format!(
+                "{mt}: quantization_config.routed_experts_quant_method {v}: routed experts stored in another format than the FP8 beside them are not read"
+            ));
+        }
+        if let Some(v) = o.get("scale_fmt").filter(|v| !v.is_null()) {
+            return err(format!(
+                "{mt}: quantization_config.scale_fmt {v}: FP8 scales in a format of their own (a byte's power of two) are not read; the release's are floats"
+            ));
+        }
+    }
+    let fp8 = Fp8::parse(quant, mt)?;
     let held = |w: &str| fp8.as_ref().is_some_and(|f| f.holds(w));
     let n = twice(eps);
     let (mut shapes, mut scales) = (BTreeMap::new(), BTreeMap::new());

@@ -9702,3 +9702,22 @@ fn hunyuans_absent_swiglu_limit_is_the_readers_ten() {
         assert!(clamps(&edited(Some(0.0.into()))).iter().all(|l| l.is_none()), "{f}");
     }
 }
+
+/// Ling's released config describes; the two keys of the quantization block that another reader takes for other releases of the family (MXFP4
+/// routed experts, FP8 scales stored as a byte's power of two) are refused by name: they were not read, and such a release would have been described
+/// as the FP8 of this one.
+#[test]
+fn lings_other_stored_forms_are_refused_by_name() {
+    let h = fixture("headers/Ling-3.2-air.json");
+    let c: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    let with = |key: &str, v: serde_json::Value| {
+        let mut c = c.clone();
+        let q = if c.get("quantization_config").is_some() { &mut c["quantization_config"] } else { &mut c["text_config"]["quantization_config"] };
+        q.as_object_mut().unwrap().insert(key.into(), v);
+        describe(&c)
+    };
+    assert!(with("routed_experts_quant_method", "mxfp4".into()).err().unwrap().msg.contains("routed_experts_quant_method \"mxfp4\""));
+    assert!(with("scale_fmt", "ue8m0".into()).err().unwrap().msg.contains("scale_fmt \"ue8m0\""));
+    assert!(with("routed_experts_quant_method", serde_json::Value::Null).is_ok() && with("scale_fmt", serde_json::Value::Null).is_ok());
+}
