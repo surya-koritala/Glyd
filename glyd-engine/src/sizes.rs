@@ -55,8 +55,9 @@ pub fn layer_of(name: &str) -> Option<usize> {
 }
 
 /// The first parts of the names of a tower's tensors that say no `vision` in them: Hunyuan's vision tower (`vit.layers.{L}`, `vit.perceive`) and Ling's
-/// projection of its tower's features into the model (`linear_proj.{0,2}`, which its quantization_config leaves out beside `model.visual`).
-const TOWERS: [&str; 2] = ["vit", "linear_proj"];
+/// projection of its tower's features into the model (`linear_proj.{0,2}`, which its quantization_config leaves out beside `model.visual`), and the
+/// Nemotron omni wrapper's projector (`mlp1.{0,1,3}`).
+const TOWERS: [&str; 3] = ["vit", "linear_proj", "mlp1"];
 
 /// Whether the tensor `name` is one routed expert's (a shared expert's is not).
 fn is_routed(name: &str) -> bool {

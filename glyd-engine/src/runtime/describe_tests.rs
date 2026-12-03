@@ -1589,6 +1589,60 @@ fn nemotron_3_5_lightning_describes_and_leaves_its_draft_head() {
     }
 }
 
+/// Nemotron 3.5 Super-VL's release (the recorded header, tests/fixtures/headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json) describes as its text
+/// model alone under the omni wrapper: the config under `llm_config`, 88 layers (40 Mamba-2, 8 attention, 40 of 512 experts in a latent of 1024, 22 a
+/// token), each tensor under `language_model.` at the header's shape. Left by name: the draft head, the RADIO tower, the norm of its features and the
+/// projector. The description is the one the text model's own config gives but for the names. An audio encoder and a text model of another type are
+/// refused; a wrapper's key nobody knows is named.
+#[test]
+fn nemotron_super_vl_describes_its_text_model_under_the_wrapper() {
+    use super::kinds::{Body, Ffn, Mixer};
+    let h = fixture("headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    let count = |f: &dyn Fn(&Body) -> bool| d.desc.blocks.iter().filter(|b| f(&b.body)).count();
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.head.tied), (88, 4096, 131072, false));
+    assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Mamba2(_)))), 40);
+    assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.rope.is_none() && a.heads == 32 && a.kv_heads == 2)), 8);
+    let latent = |m: &super::kinds::Moe| m.latent.as_ref().map(|l| l.dim);
+    assert_eq!(count(&|b| matches!(b, Body::Ffn(Ffn::Moe(m)) if m.experts == 512 && m.router.top_k == 22 && latent(m) == Some(1024))), 40);
+    assert!(d.desc.vision.is_none(), "it reads no image");
+    let left = ["language_model.mtp.", "vision_model.", "vision_projector.", "mlp1."].map(String::from);
+    assert_eq!((d.mtp_layers, d.desc.mtp.len(), d.unread.as_slice()), (1, 0, &left[..]));
+    assert_eq!((d.embed.as_str(), d.head.as_deref()), ("language_model.backbone.embeddings.weight", Some("language_model.lm_head.weight")));
+    assert_eq!(d.final_norm, "language_model.backbone.norm_f.weight");
+    let have = header_names(&h);
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let parts = |p: &str| have.iter().filter(|n| n.starts_with(p)).count();
+    assert_eq!((parts("language_model.mtp."), parts("vision_model."), parts("vision_projector."), parts("mlp1.")), (1040, 391, 2, 3));
+    let named = d.names();
+    assert!(have.iter().all(|n| named.contains(n) || left.iter().any(|p| n.starts_with(p.as_str()))));
+    let held = header_tensors(&h);
+    assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), named, "a shape for every tensor described");
+    for (n, want) in &d.shapes {
+        assert_eq!(&held[n].1, want, "{n}");
+    }
+    // (the text model's own config describes the same blocks: the wrapper changes the names and nothing else)
+    let mut alone = cfg["llm_config"].clone();
+    alone["num_hidden_layers"] = 88.into();
+    let a = describe(&alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(format!("{:?}", a.desc), format!("{:?}", d.desc));
+    assert_eq!(a.embed, "backbone.embeddings.weight");
+    // (transformers' key for the text model reads as the release's)
+    let mut renamed = cfg.clone();
+    let llm = renamed.as_object_mut().unwrap().remove("llm_config").unwrap();
+    renamed["text_config"] = llm;
+    assert_eq!(format!("{:?}", describe(&renamed).unwrap().desc), format!("{:?}", d.desc));
+    let refused = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = cfg.clone();
+        edit(&mut c);
+        describe(&c).unwrap_err().msg
+    };
+    let audio = refused(&|c| c["sound_config"] = serde_json::json!({"model_type": "parakeet_encoder"}));
+    assert_eq!(audio, format!("nemotron_h_omni: {}", super::describe::NEMOTRON_OMNI_AUDIO_NOT_READ));
+    assert!(refused(&|c| c["image_grid"] = 3.into()).contains("image_grid"));
+}
+
 /// The tiny Qwen3.8-Flash-Next of tests/fixtures/qwen4x_tiny_manifest.json (the tensors transformers saved for that config: Ibis's random model of the `qwen4x`
 /// logits case is made from it): its config describes exactly those tensors, each at its saved shape.
 #[test]

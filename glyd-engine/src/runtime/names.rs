@@ -325,6 +325,19 @@ pub const NEMOTRON: Convention = Convention {
     unread: &["mtp."],
 };
 
+/// The Nemotron omni wrapper's (`nemotron_h_omni`: Nemotron 3.5 Super-VL): Nemotron-H's, the text model under `language_model.`; the RADIO vision tower
+/// (`vision_model.`), the norm of its features (`vision_projector.`) and its projector (`mlp1.`), which the text model does not run, and the text
+/// model's draft head (`language_model.mtp.`).
+pub const NEMOTRON_OMNI: Convention = Convention {
+    name: "Nemotron-H (omni wrapper)",
+    layers: "language_model.backbone.layers.",
+    embed: "language_model.backbone.embeddings.weight",
+    final_norm: "language_model.backbone.norm_f.weight",
+    head: "language_model.lm_head.weight",
+    extra: &[],
+    unread: &["language_model.mtp.", "vision_model.", "vision_projector.", "mlp1."],
+};
+
 /// Dory's (`backbone.`): Nemotron-H's layout, each of its layers one block (an attention's or an MLP's, `mixer.` the block's body), no final norm's
 /// tensor (the final norm has no weight), the logits' scale a vocabulary entry beside the head (`lm_head.logit_scale`).
 pub const DORY: Convention = Convention {

@@ -455,6 +455,14 @@
     "plan": "177571f6bb9e5f4d",
     "family": "NemotronH"
   },
+  "headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json": {
+    "blocks": 88,
+    "tensors": 41643,
+    "kinds": "b4abbc3efab21433",
+    "weights": "6a70bb6ab024b79a",
+    "plan": "dd7e1bb9dd78f44e",
+    "family": "NemotronH"
+  },
   "headers/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json": {
     "blocks": 72,
     "tensors": 507,

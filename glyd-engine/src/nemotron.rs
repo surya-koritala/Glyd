@@ -72,7 +72,16 @@ pub struct ConfigNemotronH {
     pub mtp_layers: usize,
     /// What the tensor names of the layers, the embedding and the final norm begin with.
     pub prefix: &'static str,
+    /// What every tensor name of the model begins with: nothing, or `language_model.` under the omni wrapper (Nemotron 3.5 Super-VL), whose head and
+    /// draft head are beside the layers under it.
+    pub root: &'static str,
 }
+
+/// The text model's place under the omni wrapper (`nemotron_h_omni`).
+const WRAPPED: &str = "language_model.";
+
+/// The wrapper's parts the text model does not run: the RADIO vision tower, the norm of its features and its projector.
+const WRAPPER_PARTS: [&str; 3] = ["vision_model.", "vision_projector.", "mlp1."];
 
 /// The tensors of a checkpoint this engine does not load: the MTP head's.
 pub fn skipped(name: &str) -> bool {
@@ -160,11 +169,20 @@ impl ConfigNemotronH {
     /// `parse` of a config.json parsed once (`ModelConfig`).
     pub fn of(c: &ModelConfig, label: &str, generation: Option<&str>) -> Result<ConfigNemotronH> {
         use crate::runtime::config::Given;
-        if c.arch != "NemotronHForCausalLM" {
-            return err(format!("{label}: {}: not a NemotronH model", c.arch));
+        // (under the omni wrapper the text model's own architecture and type say what it is: Nemotron 3.5 Super-VL's `llm_config`)
+        let wrapped = c.nested && c.model_type == crate::runtime::config::LLM_CONFIG_WRAPPER;
+        let (arch, mt) = match wrapped {
+            true => (c.text.get("architectures").and_then(|a| a.get(0)).and_then(|a| a.as_str()).unwrap_or(""), c.text_type.as_str()),
+            false => (c.arch.as_str(), c.model_type.as_str()),
+        };
+        if arch != "NemotronHForCausalLM" {
+            return err(format!("{label}: {arch}: not a NemotronH model"));
         }
-        if !c.model_type.is_empty() && c.model_type != "nemotron_h" {
-            return err(format!("{label}: the model is {:?}, where a NemotronH has nemotron_h", c.model_type));
+        if !mt.is_empty() && mt != "nemotron_h" {
+            return err(format!("{label}: the model is {mt:?}, where a NemotronH has nemotron_h"));
+        }
+        if wrapped && ["sound_config", "audio_config"].iter().any(|key| c.top.get(*key).is_some_and(|v| !v.is_null())) {
+            return err(format!("{label}: {}", crate::runtime::describe::NEMOTRON_OMNI_AUDIO_NOT_READ));
         }
         let (s, k): (&crate::runtime::config::Shared, Keys) = (&c.shared, c.own(label)?);
         let need = |v: Option<usize>, key: &str| ModelConfig::need(v, label, key);
@@ -284,7 +302,8 @@ impl ConfigNemotronH {
             head_dim,
             moe,
             mtp_layers: s.num_nextn_predict_layers.unwrap_or(0),
-            prefix: "backbone.",
+            root: if wrapped { WRAPPED } else { "" },
+            prefix: if wrapped { "language_model.backbone." } else { "backbone." },
         })
     }
 
@@ -319,6 +338,11 @@ impl ConfigNemotronH {
     /// what softplus and exp amplify, so a level may want them kept bf16 (a row range of the tensor read apart, or a saver that splits it) once a level's quality asks.
     pub fn in_rows(&self) -> usize {
         self.inner() + self.conv_dim() + self.m_heads
+    }
+
+    /// The tensors of this model's checkpoint the engine does not load: the MTP head's, and under the omni wrapper the vision tower's and its projector's.
+    pub fn skips(&self, name: &str) -> bool {
+        name.strip_prefix(self.root).is_some_and(skipped) || (!self.root.is_empty() && WRAPPER_PARTS.iter().any(|p| name.starts_with(p)))
     }
 
     fn layer_name(&self, l: usize) -> String {
@@ -416,7 +440,7 @@ impl ConfigNemotronH {
         let mut out: Vec<Pack35> = (0..self.layers).flat_map(|l| self.layer_packs(l).into_iter().chain(self.expert_packs(l))).collect();
         out.push(Pack35 { key: "embed".into(), parts: vec![(format!("{}embeddings.weight", self.prefix), self.vocab)], cols: self.hidden });
         if !self.tie {
-            out.push(Pack35 { key: "lm_head".into(), parts: vec![("lm_head.weight".into(), self.vocab)], cols: self.hidden });
+            out.push(Pack35 { key: "lm_head".into(), parts: vec![(format!("{}lm_head.weight", self.root), self.vocab)], cols: self.hidden });
         }
         out
     }
@@ -515,7 +539,7 @@ impl ConfigNemotronH {
             if wanted.contains(n.as_str()) || buffers.contains(n) || signs.contains(n) {
                 continue;
             }
-            if skipped(n) {
+            if self.skips(n) {
                 left_out += 1;
             } else {
                 bad.push(format!("{n}: not a tensor of this model"));
@@ -547,6 +571,47 @@ pub(crate) mod tests {
 
     pub(crate) fn parse() -> ConfigNemotronH {
         ConfigNemotronH::parse(text(), "nemotron", None).unwrap()
+    }
+
+    /// Nemotron 3.5 Super-VL's release (its recorded header) is read as its text model under the omni wrapper: the config under `llm_config`, the layers
+    /// counted from their list of types, every tensor of the text model under `language_model.` there at its type and shape, and the draft head, the
+    /// vision tower, the norm of its features and its projector left. A release with an audio encoder, and a text model of another type, are refused.
+    #[test]
+    fn the_omni_wrappers_text_model_is_read_under_its_names() {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json");
+        let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let cfg = h["config"].as_str().unwrap();
+        let c = ConfigNemotronH::parse(cfg, "x", None).unwrap();
+        assert_eq!((c.root, c.prefix, c.layers, c.hidden, c.vocab, c.mtp_layers), ("language_model.", "language_model.backbone.", 88, 4096, 131072, 1));
+        assert_eq!((c.layers_of(NhKind::Mamba), c.layers_of(NhKind::Attention), c.layers_of(NhKind::Moe)), (40, 8, 40));
+        assert_eq!((c.moe.experts, c.moe.top_k, c.moe.inter, c.moe.shared_inter, c.moe.latent, c.eos.clone()), (512, 22, 2688, 5376, 1024, vec![11]));
+        let head = c.packs().into_iter().find(|p| p.key == "lm_head").unwrap();
+        assert_eq!(head.parts, vec![("language_model.lm_head.weight".to_string(), 131072)]);
+        let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+        let have: Vec<(String, String, Vec<u64>)> = table.rows.iter().map(|r| (r.name.clone(), r.dtype.clone(), r.shape.clone())).collect();
+        // (left: the draft head's 1040 tensors, the tower's 391, the two of the norm of its features, the projector's three)
+        assert_eq!(c.check(&have, &HashSet::new()).unwrap(), 1040 + 391 + 2 + 3);
+        assert!(
+            c.skips("language_model.mtp.layers.0.norm.weight")
+                && c.skips("vision_model.radio_model.model.blocks.0.attn.qkv.weight")
+                && c.skips("mlp1.1.weight")
+        );
+        assert!(!c.skips("mtp.layers.0.norm.weight") && !c.skips("language_model.lm_head.weight"));
+        // (a checkpoint of the text model alone names no tower: its tensors are not this model's)
+        let plain = parse();
+        assert_eq!((plain.root, plain.prefix), ("", "backbone."));
+        assert!(plain.skips("mtp.layers.0.norm.weight") && !plain.skips("vision_model.x") && !plain.skips("language_model.mtp.layers.0.norm.weight"));
+        // (the same config under transformers' key)
+        let mut v: serde_json::Value = serde_json::from_str(cfg).unwrap();
+        let llm = v.as_object_mut().unwrap().remove("llm_config").unwrap();
+        v["text_config"] = llm;
+        assert_eq!(ConfigNemotronH::parse(&v.to_string(), "x", None).unwrap().prefix, "language_model.backbone.");
+        let mut audio = v.clone();
+        audio["sound_config"] = serde_json::json!({"model_type": "parakeet_encoder"});
+        assert!(ConfigNemotronH::parse(&audio.to_string(), "x", None).unwrap_err().msg.contains("an audio encoder beside the text model"));
+        let mut other = v.clone();
+        other["text_config"]["model_type"] = "nemotron_h_puzzle".into();
+        assert!(ConfigNemotronH::parse(&other.to_string(), "x", None).unwrap_err().msg.contains("where a NemotronH has nemotron_h"));
     }
 
     /// The config with `edit` applied to its top-level keys, as text.

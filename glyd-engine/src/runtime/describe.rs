@@ -847,7 +847,9 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "muse_glimmer" => return muse_glimmer(c),
         "deepseek_v4" => return deepseek_v4(tc),
         "deepseek_v41" => return deepseek_v41(c),
-        "nemotron_h" => return nemotron_h(tc),
+        "nemotron_h" => return nemotron_h(tc, &names::NEMOTRON),
+        // (Nemotron 3.5 Super-VL by its wrapper's type, its text model alone)
+        "nemotron_h_omni" => return nemotron_omni(c),
         "ernie5_5_moe" => return ernie5_5(tc),
         "hy_v4_flash" => return hy4_flash(c),
         // (Hy4's first release, alone or under its vision-language wrapper: refused by the indexer no kind holds in its form)
@@ -12639,12 +12641,75 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     Ok(out)
 }
 
+/// The refusal of a Nemotron omni wrapper (`nemotron_h_omni`) whose release holds an audio encoder (`sound_config`, transformers' `audio_config`): the
+/// wrapper's names leave the vision tower and its projector, and an audio encoder's tensors are not among them.
+pub const NEMOTRON_OMNI_AUDIO_NOT_READ: &str = "an audio encoder beside the text model (sound_config, or audio_config), whose tensors the wrapper's names \
+     do not leave: only a release of the text model, the RADIO vision tower and its projector is read";
+
+/// Nemotron 3.5 Super-VL (`nemotron_h_omni`, NemotronH_Omni_Reasoning_V3: NVIDIA-Nemotron-3.5-Super-VL-120B-A12B), its text model alone: a `nemotron_h`
+/// model (`nemotron_h`, the builder Nemotron 3's releases take) under the release's names (`names::NEMOTRON_OMNI`: `language_model.`). The release holds
+/// the text model's config under `llm_config`, which transformers' class reads as `text_config`'s older name (configuration_nemotron_h_omni.py); either
+/// key is read (`ModelConfig`). A prompt of text is the text model's own computation: the wrapper puts an image's features in the place of its
+/// placeholder tokens' embeddings and changes nothing else (transformers' modular_nemotron_h_omni.py; vLLM's and SGLang's nano_nemotron_vl.py), and the
+/// text model has no position embedding for an image to take part in. Left unread, by name: the RADIO vision tower (`vision_model.`, `vision_config`)
+/// the norm of its features (`vision_projector.`) and its projector (`mlp1.`), with the wrapper's keys of an image's, a video's and a sound's path, and the text model's draft head
+/// (`language_model.mtp.`). It reads no image. A release with an audio encoder is refused (`NEMOTRON_OMNI_AUDIO_NOT_READ`), and a text model of another
+/// type is refused by its type.
+fn nemotron_omni(c: &ModelConfig) -> Result<Described> {
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
+    if !c.nested || mt != "nemotron_h" {
+        return err(format!("{top}: a text model of type {mt:?}, where its llm_config (or text_config) is a nemotron_h model"));
+    }
+    if ["sound_config", "audio_config"].iter().any(|key| c.top.get(*key).is_some_and(|v| !v.is_null())) {
+        return err(format!("{top}: {NEMOTRON_OMNI_AUDIO_NOT_READ}"));
+    }
+    top_keys(&c.top, top, NEMOTRON_OMNI_KEYS)?;
+    nemotron_h(&c.text, &names::NEMOTRON_OMNI)
+}
+
+/// The Nemotron omni wrapper's own keys (`nemotron_omni`), which the text model does not read: the text model's and the towers' configs, under the
+/// releases' names and transformers'; the placeholder tokens; the image's tiling, normalization and pixel shuffle; the projector's widths; the video
+/// sampling; the chat template's and the processor's names.
+const NEMOTRON_OMNI_KEYS: &[&str] = &[
+    "llm_config",
+    "text_config",
+    "vision_config",
+    "sound_config",
+    "audio_config",
+    "img_context_token",
+    "img_context_token_id",
+    "image_token_id",
+    "video_context_token",
+    "video_context_token_id",
+    "video_token_id",
+    "sound_context_token",
+    "sound_context_token_id",
+    "audio_token_id",
+    "downsample_ratio",
+    "force_image_size",
+    "image_tag_type",
+    "norm_mean",
+    "norm_std",
+    "patch_size",
+    "processor_class",
+    "projector_hidden_size",
+    "ps_version",
+    "template",
+    "tie_word_embeddings",
+    "use_thumbnail",
+    "video_pruning_rate",
+    "video_temporal_patch_size",
+    "vit_hidden_size",
+    "vision_hidden_size",
+    "vision_final_layernorm",
+];
+
 /// Nemotron 3 (`nemotron_h`, `NemotronHForCausalLM`): a layer is one block, `x + mixer(norm(x))`, its mixer named by the pattern:
 /// Mamba-2 (`M`), attention without any position embedding (`*`), or a mixture of experts (`E`) whose routed experts run in a latent
 /// (two projections around them; none where `moe_latent_size` is null) with a shared expert on the full vector. The router is
 /// DeepSeek-V3's: sigmoid scores, a bias for the choice, the chosen scores normed and times `routed_scaling_factor`. The pattern is
 /// `hybrid_override_pattern`, or a list of types (`layers_block_type`). The draft head (`mtp.*`, `mtp_layers_block_type`) is counted and left unread: see below.
-fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
+fn nemotron_h(tc: &Map<String, Value>, cv: &Convention) -> Result<Described> {
     let k = Keys::new(tc, "nemotron_h");
     let (d, vocab) = (k.usize("hidden_size")?, k.usize("vocab_size")?);
     let tied = k.bool("tie_word_embeddings", false)?;
@@ -12848,7 +12913,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
     let n = Norm::rms(eps);
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
     for (l, c) in kinds.iter().enumerate() {
-        let p = names::NEMOTRON.layer("", l);
+        let p = cv.layer("", l);
         // (the shapes: each matrix [rows, columns] as the heads and widths make it, each norm, bias and per-head value its width)
         let (body, r, want) = match (c, &mamba, &moe) {
             ('M', Some(mb), _) => {
@@ -12905,7 +12970,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
         vision: None,
         rope: None,
     };
-    let mut out = finish(&k, desc, &names::NEMOTRON, "", roles, mtp_layers)?;
+    let mut out = finish(&k, desc, cv, "", roles, mtp_layers)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
     shapes.insert(out.final_norm.clone(), vec![d]);
     if let Some(h) = &out.head {
