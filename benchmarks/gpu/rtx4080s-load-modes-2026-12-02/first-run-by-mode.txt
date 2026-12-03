@@ -1,0 +1,81 @@
+== auto 2026-12-03T04:21:53Z
+containers at the start: 
+305 MiB, 0 %
+ 23:21:53 up 5 days,  8:41,  3 users,  load average: 2.10, 2.64, 5.59
+Mem:           62408        4831       19118         159       39005       57577
+8192
+auto-cold-1: mode auto, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 5.06 s; 9.05 GiB of the files in the page cache after the load; RSS 1576888 kB, locked 0 kB; [15.188, 15.181] ms a token; load: {"mode": "auto", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+auto-warm-1: mode auto, page cache warm (9.05 GiB of 9.05 GiB held before): ready in 4.27 s; 9.05 GiB of the files in the page cache after the load; RSS 1581240 kB, locked 0 kB; [15.185, 15.186] ms a token; load: {"mode": "auto", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+auto-cold-2: mode auto, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 5.65 s; 9.05 GiB of the files in the page cache after the load; RSS 1585832 kB, locked 0 kB; [15.227, 15.202] ms a token; load: {"mode": "auto", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+auto-warm-2: mode auto, page cache warm (9.05 GiB of 9.05 GiB held before): ready in 4.39 s; 9.05 GiB of the files in the page cache after the load; RSS 1562276 kB, locked 0 kB; [15.182, 15.173] ms a token; load: {"mode": "auto", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+auto-cold-3: mode auto, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 5.16 s; 9.05 GiB of the files in the page cache after the load; RSS 1596104 kB, locked 0 kB; [15.21, 15.191] ms a token; load: {"mode": "auto", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+auto-warm-3: mode auto, page cache warm (9.05 GiB of 9.05 GiB held before): ready in 4.29 s; 9.05 GiB of the files in the page cache after the load; RSS 1513808 kB, locked 0 kB; [15.183, 15.181] ms a token; load: {"mode": "auto", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+containers at the end: measure-lm 
+305 MiB
+Mem:           62408       13434        8952         238       40648       48974
+== end 2026-12-03T04:22:54Z
+
+== mmap 2026-12-03T04:22:54Z
+containers at the start: 
+305 MiB, 72 %
+ 23:22:54 up 5 days,  8:42,  3 users,  load average: 7.39, 4.12, 5.92
+Mem:           62408       13481        8905         238       40647       48927
+8192
+mmap-cold-1: mode mmap, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 5.24 s; 9.05 GiB of the files in the page cache after the load; RSS 1552812 kB, locked 0 kB; [15.186, 15.183] ms a token; load: {"mode": "mmap", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+mmap-warm-1: mode mmap, page cache warm (9.05 GiB of 9.05 GiB held before): ready in 4.3 s; 9.05 GiB of the files in the page cache after the load; RSS 1584000 kB, locked 0 kB; [15.185, 15.184] ms a token; load: {"mode": "mmap", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+mmap-cold-2: mode mmap, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 5.37 s; 9.05 GiB of the files in the page cache after the load; RSS 1581372 kB, locked 0 kB; [15.183, 15.183] ms a token; load: {"mode": "mmap", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+mmap-warm-2: mode mmap, page cache warm (9.05 GiB of 9.05 GiB held before): ready in 4.49 s; 9.05 GiB of the files in the page cache after the load; RSS 1551396 kB, locked 0 kB; [15.178, 15.184] ms a token; load: {"mode": "mmap", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+mmap-cold-3: mode mmap, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 5.54 s; 9.05 GiB of the files in the page cache after the load; RSS 1519004 kB, locked 0 kB; [15.195, 15.181] ms a token; load: {"mode": "mmap", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+mmap-warm-3: mode mmap, page cache warm (9.05 GiB of 9.05 GiB held before): ready in 4.47 s; 9.05 GiB of the files in the page cache after the load; RSS 1563656 kB, locked 0 kB; [15.184, 15.181] ms a token; load: {"mode": "mmap", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+containers at the end: measure-lm 
+305 MiB
+Mem:           62408       10287       12205         238       40541       52121
+== end 2026-12-03T04:23:56Z
+
+== lock 2026-12-03T04:23:56Z
+containers at the start: 
+305 MiB, 0 %
+ 23:23:56 up 5 days,  8:43,  3 users,  load average: 10.01, 5.52, 6.28
+Mem:           62408       10314       12178         238       40541       52094
+8192
+lock-cold-1: mode lock, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 5.7 s; 9.05 GiB of the files in the page cache after the load; RSS 1552992 kB, locked 0 kB; [15.218, 15.193] ms a token; load: {"mode": "lock", "uncached": false, "lock": true, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+lock-warm-1: mode lock, page cache warm (9.05 GiB of 9.05 GiB held before): ready in 4.78 s; 9.05 GiB of the files in the page cache after the load; RSS 1543688 kB, locked 0 kB; [15.186, 15.188] ms a token; load: {"mode": "lock", "uncached": false, "lock": true, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+lock-cold-2: mode lock, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 5.95 s; 9.05 GiB of the files in the page cache after the load; RSS 1544584 kB, locked 0 kB; [15.413, 15.339] ms a token; load: {"mode": "lock", "uncached": false, "lock": true, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+lock-warm-2: mode lock, page cache warm (9.05 GiB of 9.05 GiB held before): ready in 4.54 s; 9.05 GiB of the files in the page cache after the load; RSS 1554580 kB, locked 0 kB; [15.591, 15.5] ms a token; load: {"mode": "lock", "uncached": false, "lock": true, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+lock-cold-3: mode lock, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 5.76 s; 8.84 GiB of the files in the page cache after the load; RSS 1519624 kB, locked 0 kB; [15.638, 15.313] ms a token; load: {"mode": "lock", "uncached": false, "lock": true, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+lock-warm-3: mode lock, page cache warm (9.05 GiB of 9.05 GiB held before): ready in 4.68 s; 9.05 GiB of the files in the page cache after the load; RSS 1513000 kB, locked 0 kB; [15.195, 15.237] ms a token; load: {"mode": "lock", "uncached": false, "lock": true, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+containers at the end: measure-lm 
+565 MiB
+Mem:           62408        8285       13210         249       41653       54123
+== end 2026-12-03T04:25:00Z
+
+== direct 2026-12-03T04:25:00Z
+containers at the start: 
+565 MiB, 100 %
+ 23:25:00 up 5 days,  8:45,  3 users,  load average: 15.30, 7.88, 7.04
+Mem:           62408        8107       14034         249       41007       54301
+8192
+direct-cold-1: mode direct, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 5.07 s; 0.00 GiB of the files in the page cache after the load; RSS 1547420 kB, locked 0 kB; [15.224, 15.249] ms a token; load: {"mode": "direct", "uncached": true, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+direct-warm-1: mode direct, page cache warm (9.05 GiB of 9.05 GiB held before): ready in 5.16 s; 0.00 GiB of the files in the page cache after the load; RSS 1581408 kB, locked 0 kB; [15.248, 15.218] ms a token; load: {"mode": "direct", "uncached": true, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+direct-cold-2: mode direct, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 4.94 s; 0.00 GiB of the files in the page cache after the load; RSS 1572480 kB, locked 0 kB; [15.246, 15.252] ms a token; load: {"mode": "direct", "uncached": true, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+direct-warm-2: mode direct, page cache warm (8.98 GiB of 9.05 GiB held before): ready in 5.27 s; 0.00 GiB of the files in the page cache after the load; RSS 1540356 kB, locked 0 kB; [15.266, 15.269] ms a token; load: {"mode": "direct", "uncached": true, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+direct-cold-3: mode direct, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 5.53 s; 0.00 GiB of the files in the page cache after the load; RSS 1516768 kB, locked 0 kB; [15.253, 15.273] ms a token; load: {"mode": "direct", "uncached": true, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+direct-warm-3: mode direct, page cache warm (9.05 GiB of 9.05 GiB held before): ready in 5.89 s; 0.00 GiB of the files in the page cache after the load; RSS 1584660 kB, locked 0 kB; [15.249, 15.261] ms a token; load: {"mode": "direct", "uncached": true, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": 8388608, "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)", "warnings": []}
+containers at the end: measure-lm 
+565 MiB
+Mem:           62408       15578       15682         247       31905       46829
+== end 2026-12-03T04:26:16Z
+
+== lock-nolimit 2026-12-03T04:26:16Z
+containers at the start: 
+565 MiB, 0 %
+ 23:26:16 up 5 days,  8:46,  3 users,  load average: 27.74, 13.19, 8.95
+Mem:           62408       15591       15669         247       31905       46817
+unlimited
+lock-nolimit-cold-1: mode lock, page cache cold (0.00 GiB of 9.05 GiB held before): ready in 6.09 s; 9.05 GiB of the files in the page cache after the load; RSS 1547380 kB, locked 0 kB; [15.243, 15.247] ms a token; load: {"mode": "lock", "uncached": false, "lock": true, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": null, "lock_limit": "none: RLIMIT_MEMLOCK is unlimited", "warnings": []}
+lock-nolimit-warm-1: mode lock, page cache warm (9.05 GiB of 9.05 GiB held before): ready in 5.03 s; 9.05 GiB of the files in the page cache after the load; RSS 1538264 kB, locked 0 kB; [15.256, 15.252] ms a token; load: {"mode": "lock", "uncached": false, "lock": true, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 4096, "lock_limit_bytes": null, "lock_limit": "none: RLIMIT_MEMLOCK is unlimited", "warnings": []}
+containers at the end: measure-lm 
+565 MiB
+Mem:           62408       14765        6813         247       41587       47643
+== end 2026-12-03T04:26:38Z
+
