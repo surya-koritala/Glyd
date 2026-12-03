@@ -253,6 +253,11 @@ jobs:
           for c in gemma4 qwen35 dense; do GLYD_ENGINE_BATCH_PREFILL=0 "$E" samplecheck "$c" --users 8 --vocab 0; done
           # (prompts together and 64 users: every request the host's draws; the replies like alone counted)
           "$E" samplecheck gemma4 --users 64 --vocab 0
+      - name: A prompt's log-probabilities against the CPU reference (random Gemma 4, Qwen3.5-layout and plain dense models, prompt_logprobs through the scheduler; logits.rs promptlpcheck, #576)
+        run: |
+          # (one log-probability for each of the prompt's tokens after the first, each the engine's own row's; the rows they are read from within the kind's bound of the CPU f32
+          # reference's; a second run of the same text, its prompt then in the cache, the same bits)
+          for c in gemma4 qwen35 dense; do "$E" promptlpcheck "$c"; done
       - name: Nemotron-H's developer tools on the executor (a random M*ME model made here, nhtoy with and without the decode graph, nhoffload through the expert cache, kcheck_nh.rs)
         run: |
           d="$RUNNER_TEMP/nh"

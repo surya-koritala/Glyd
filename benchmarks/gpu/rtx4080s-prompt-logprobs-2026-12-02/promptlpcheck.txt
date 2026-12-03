@@ -1,0 +1,24 @@
+== 2026-12-03T04:26:47Z; containers at the start: 
+NVIDIA GeForce RTX 4080 SUPER, 595.99.02, 565 MiB
+$ glyd-engine promptlpcheck gemma4
+/tmp/glyd-promptlpcheck-gemma4-29: a random Gemma 4, 57 tensors, 31 MB
+PASS 47 log-probabilities of the prompt's tokens, each with its 5 likeliest: 1.34e-8 at most from the engine's own rows' (1e-5)
+PASS the rows they are read from against the model's description (src/runtime/describe.rs) on the CPU reference of the layer kinds (src/runtime/reference) (KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%): KL mean 1.320e-6, max 2.658e-6; the best token the reference's at 46 of 46 places with a clear lead; the prompt's tokens' log-probabilities 1.565e-2 from the reference's at most, 4.511e-3 on average
+PASS a second run of the same text: 47 log-probabilities, their sum -393.288450 against the first's -393.288450
+promptlpcheck gemma4: PASS
+exit 0
+$ glyd-engine promptlpcheck qwen35
+/tmp/glyd-promptlpcheck-qwen35-2496: a random Qwen3.5-family, 55 tensors, 174 MB
+PASS 47 log-probabilities of the prompt's tokens, each with its 5 likeliest: 9.68e-9 at most from the engine's own rows' (1e-5)
+PASS the rows they are read from against the model's description (src/runtime/describe.rs) on the CPU reference of the layer kinds (src/runtime/reference) (KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%): KL mean 8.836e-6, max 2.878e-5; the best token the reference's at 32 of 32 places with a clear lead; the prompt's tokens' log-probabilities 5.214e-2 from the reference's at most, 1.241e-2 on average
+PASS a second run of the same text: 47 log-probabilities, their sum -408.416786 against the first's -408.416786
+promptlpcheck qwen35: PASS
+exit 0
+$ glyd-engine promptlpcheck dense
+/tmp/glyd-promptlpcheck-dense-18123: a random plain dense model, 47 tensors, 143 MB
+PASS 47 log-probabilities of the prompt's tokens, each with its 5 likeliest: 1.32e-8 at most from the engine's own rows' (1e-5)
+PASS the rows they are read from against the model's description (src/runtime/describe.rs) on the CPU reference of the layer kinds (src/runtime/reference) (KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%): KL mean 5.593e-6, max 1.296e-5; the best token the reference's at 35 of 35 places with a clear lead; the prompt's tokens' log-probabilities 1.512e-2 from the reference's at most, 5.916e-3 on average
+PASS a second run of the same text: 47 log-probabilities, their sum -416.515377 against the first's -416.515377
+promptlpcheck dense: PASS
+exit 0
+== end 2026-12-03T04:26:53Z
