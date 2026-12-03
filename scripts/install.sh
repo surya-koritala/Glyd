@@ -21,6 +21,9 @@
 #                     is signed by the release workflow that built it (Sigstore, keyless: docs/verify-releases.md); this installer checks that with cosign
 #                     (yours if you have one, else cosign $COSIGN_VERSION, downloaded and checked against its sha256) and stops on a tarball that is not signed
 #                     by the release workflow that built it, at that release's tag. An earlier release has no signature: it says so and goes on with the sha256.
+#   HTTPS_PROXY, NO_PROXY, CURL_CA_BUNDLE   curl's own: a proxy, the hosts past it, and a company's certificate authority (a PEM file). cosign reads HTTPS_PROXY and
+#                     SSL_CERT_FILE. With no network at all: GLYD_RELEASE_URL=file:///DIR with the release's files in DIR, and GLYD_SKIP_VERIFY=1 once their
+#                     signatures were checked where there is a network (docs/guide/src/corporate-networks.md)
 #   GLYD_NO_SERVICE   1: leave out the background service that the engine install sets up (a user unit of this account, 127.0.0.1:11434; docs/service.md)
 set -eu
 

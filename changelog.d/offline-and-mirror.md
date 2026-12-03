@@ -1,0 +1,2 @@
+- `--offline` on any command, `GLYD_OFFLINE=1` (and `offline = true` in the config file), or the Hub's `HF_HUB_OFFLINE=1`: nothing is asked of the network. A model that is on the computer runs; one that is not is refused with what to copy where: `glyd pull` it on a computer with a connection, then copy its folder `models--ORG--NAME` into the Hub's cache here.
+- `HF_ENDPOINT` (a mirror of the Hub) is read in one place for every command, `glyd login` included.

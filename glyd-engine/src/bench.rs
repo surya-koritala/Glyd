@@ -164,12 +164,12 @@ struct Req {
     error: Option<String>,
 }
 
-pub(crate) fn agent() -> ureq::Agent {
-    ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(1800))).build())
+pub(crate) fn agent() -> crate::net::Client {
+    crate::net::Client::new(|b| b.timeout_global(Some(Duration::from_secs(1800))))
 }
 
 /// One streamed chat completion of a prompt of the kind (`send`).
-fn one(agent: &ureq::Agent, url: &str, model: &str, kind: &str, seed: u64, max_tokens: usize) -> Req {
+fn one(agent: &crate::net::Client, url: &str, model: &str, kind: &str, seed: u64, max_tokens: usize) -> Req {
     match prompt(kind, seed) {
         Ok(content) => send(agent, url, model, &json!([{"role": "user", "content": content}]), max_tokens).0,
         Err(e) => Req { error: Some(e.msg), ..Req::default() },
@@ -178,7 +178,7 @@ fn one(agent: &ureq::Agent, url: &str, model: &str, kind: &str, seed: u64, max_t
 
 /// A conversation of `turns` turns that begins with a prompt of the kind: each turn sends the messages so far and gets a reply, and the next adds that reply and a short question of its
 /// own (different for every seed and turn). The turns' requests in order; a turn that fails ends the conversation there.
-fn converse(agent: &ureq::Agent, url: &str, model: &str, kind: &str, seed: u64, turns: usize, max_tokens: usize) -> Vec<Req> {
+fn converse(agent: &crate::net::Client, url: &str, model: &str, kind: &str, seed: u64, turns: usize, max_tokens: usize) -> Vec<Req> {
     let content = match prompt(kind, seed) {
         Ok(c) => c,
         Err(e) => return vec![Req { error: Some(e.msg), ..Req::default() }],
@@ -202,13 +202,13 @@ fn converse(agent: &ureq::Agent, url: &str, model: &str, kind: &str, seed: u64, 
 }
 
 /// One streamed chat completion of `messages`: the time to the first content, each gap between chunks, the tokens (the server's usage, else the chunks); and the reply's text.
-fn send(agent: &ureq::Agent, url: &str, model: &str, messages: &Value, max_tokens: usize) -> (Req, String) {
+fn send(agent: &crate::net::Client, url: &str, model: &str, messages: &Value, max_tokens: usize) -> (Req, String) {
     let mut out = Req::default();
     let mut text = String::new();
     let body = json!({"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0, "stream": true,
         "stream_options": {"include_usage": true}, "chat_template_kwargs": {"enable_thinking": false}});
     let t0 = Instant::now();
-    let mut resp = match agent.post(&format!("{url}/v1/chat/completions")).header("Content-Type", "application/json").send(body.to_string()) {
+    let mut resp = match agent.post(&format!("{url}/v1/chat/completions")).and_then(|r| r.header("Content-Type", "application/json").send(body.to_string())) {
         Ok(r) => r,
         Err(e) => {
             out.error = Some(e.to_string());
@@ -300,7 +300,7 @@ struct Round {
 }
 
 /// The `n` requests of a round, in the order they are begun: at once, or each `gap` after the one before (`kind_parts`).
-fn requests(agent: &ureq::Agent, url: &str, model: &str, kind: &str, n: usize, seed: &mut u64, max_tokens: usize) -> Vec<Req> {
+fn requests(agent: &crate::net::Client, url: &str, model: &str, kind: &str, n: usize, seed: &mut u64, max_tokens: usize) -> Vec<Req> {
     let seeds: Vec<u64> = (0..n)
         .map(|_| {
             *seed += 1;
@@ -327,7 +327,7 @@ fn requests(agent: &ureq::Agent, url: &str, model: &str, kind: &str, n: usize, s
     })
 }
 
-fn round(agent: &ureq::Agent, url: &str, model: &str, kind: &str, n: usize, seed: &mut u64, max_tokens: usize) -> Round {
+fn round(agent: &crate::net::Client, url: &str, model: &str, kind: &str, n: usize, seed: &mut u64, max_tokens: usize) -> Round {
     let reqs = requests(agent, url, model, kind, n, seed, max_tokens);
     // (requests begun one after another: their prompts are not one pass, and prompt tokens over the slowest first token is no rate)
     let at_once = kind_parts(kind).is_ok_and(|k| k.gap.is_zero() && k.turns == 1);
@@ -643,7 +643,7 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
                 std::fs::read_to_string(&log).unwrap_or_default().lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             return err(format!("serve {model} stopped ({status}):\n{tail}"));
         }
-        if ureq::get(&format!("{}/v1/models", server.url)).call().is_ok() {
+        if crate::net::get(&format!("{}/v1/models", server.url)).and_then(|r| r.call()).is_ok() {
             return Ok(server);
         }
         if up.elapsed() > Duration::from_secs(1800) {
@@ -654,7 +654,7 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
 }
 
 pub(crate) fn get_json(url: &str) -> Option<Value> {
-    let mut r = ureq::get(url).call().ok()?;
+    let mut r = crate::net::get(url).and_then(|r| r.call()).ok()?;
     serde_json::from_str(&r.body_mut().read_to_string().ok()?).ok()
 }
 
@@ -937,9 +937,9 @@ pub(crate) fn same_number(a: &str, b: &str) -> bool {
 
 /// `--eval gsm8k[:N]`: the first N (30) problems of GSM8K's test split (read from the Hub's datasets server, MIT license), each asked of the server at temperature 0 with eight at once; the share whose last number is the
 /// answer after "####". Not a benchmark of the model's reasoning, a check that a change did not make it worse: the same problems every time.
-fn gsm8k(agent: &ureq::Agent, url: &str, model: &str, n: usize) -> Value {
-    let rows = ureq::get(&format!("https://datasets-server.huggingface.co/rows?dataset=openai/gsm8k&config=main&split=test&offset=0&length={n}"))
-        .call()
+fn gsm8k(agent: &crate::net::Client, url: &str, model: &str, n: usize) -> Value {
+    let rows = crate::net::get(&format!("https://datasets-server.huggingface.co/rows?dataset=openai/gsm8k&config=main&split=test&offset=0&length={n}"))
+        .and_then(|r| r.call())
         .ok()
         .and_then(|mut r| r.body_mut().read_to_string().ok())
         .and_then(|t| serde_json::from_str::<Value>(&t).ok());
@@ -972,13 +972,12 @@ fn gsm8k(agent: &ureq::Agent, url: &str, model: &str, n: usize) -> Value {
 }
 
 /// One chat completion at temperature 0, thinking off, not streamed: the reply's text (None where the request failed).
-pub(crate) fn ask(agent: &ureq::Agent, url: &str, model: &str, content: &str, max_tokens: usize) -> Option<String> {
+pub(crate) fn ask(agent: &crate::net::Client, url: &str, model: &str, content: &str, max_tokens: usize) -> Option<String> {
     let body = json!({"model": model, "messages": [{"role": "user", "content": content}], "max_tokens": max_tokens, "temperature": 0, "stream": false,
         "chat_template_kwargs": {"enable_thinking": false}});
     agent
         .post(&format!("{url}/v1/chat/completions"))
-        .header("Content-Type", "application/json")
-        .send(body.to_string())
+        .and_then(|r| r.header("Content-Type", "application/json").send(body.to_string()))
         .ok()
         .and_then(|mut r| r.body_mut().read_to_string().ok())
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -1005,7 +1004,7 @@ const PREFIXES: usize = 48;
 const TOP: usize = 20;
 
 /// Each prefix of PASSAGE as a raw completion of one token at temperature 0, its top 20 log-probabilities: rows of [token, logprob] pairs. A prefix that fails is an empty row.
-fn next_token_rows(agent: &ureq::Agent, url: &str, model: &str) -> Value {
+fn next_token_rows(agent: &crate::net::Client, url: &str, model: &str) -> Value {
     next_token_rows_of(agent, url, model, PASSAGE, PREFIXES)
 }
 
@@ -1034,7 +1033,7 @@ pub(crate) fn first_top(v: &Value) -> Option<Vec<Value>> {
 }
 
 /// Each of `count` prefixes of `text` (`prefixes`) as a raw completion of one token at temperature 0, its top 20 log-probabilities: rows of [token, logprob] pairs. A prefix that fails is an empty row.
-pub(crate) fn next_token_rows_of(agent: &ureq::Agent, url: &str, model: &str, text: &str, count: usize) -> Value {
+pub(crate) fn next_token_rows_of(agent: &crate::net::Client, url: &str, model: &str, text: &str, count: usize) -> Value {
     let (cuts, first, step) = prefixes(text, count);
     let rows: Vec<Value> = cuts
         .iter()
@@ -1042,8 +1041,7 @@ pub(crate) fn next_token_rows_of(agent: &ureq::Agent, url: &str, model: &str, te
             let body = json!({"model": model, "prompt": p, "max_tokens": 1, "temperature": 0, "logprobs": TOP});
             let pairs = agent
                 .post(&format!("{url}/v1/completions"))
-                .header("Content-Type", "application/json")
-                .send(body.to_string())
+                .and_then(|r| r.header("Content-Type", "application/json").send(body.to_string()))
                 .ok()
                 .and_then(|mut r| r.body_mut().read_to_string().ok())
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())

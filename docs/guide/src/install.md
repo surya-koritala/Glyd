@@ -47,6 +47,11 @@ the program, CUDA 13's and CUDA 12's, and the driver's version picks; where a zi
 `glyd doctor`. No administrator rights. `$env:GLYD_RELEASE_URL` (a mirror or a folder), `$env:GLYD_VERSION`, `$env:GLYD_HOME` and `$env:GLYD_NO_PATH = '1'`
 change where it reads from and writes to.
 
+## Behind a proxy, or with no network
+
+The scripts work through a proxy (`HTTPS_PROXY`) and with a company's certificate authority (`CURL_CA_BUNDLE`), and install from a folder of downloaded files
+on a computer with no network (`GLYD_RELEASE_URL`). [Proxies, company certificates and no network](corporate-networks.md) has the commands.
+
 ## Unsigned downloads
 
 The Windows and macOS programs of a release are not code-signed or notarized: the certificates are the owner's to get ([#223](https://github.com/surya-koritala/Glyd/issues/223)).

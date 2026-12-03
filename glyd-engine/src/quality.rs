@@ -259,7 +259,7 @@ pub fn long(lengths: &[usize]) -> Vec<Item> {
 }
 
 /// The items' replies from the server, eight at once (as GSM8K's are), in the items' order: (the reply's last number, whether it is the answer).
-fn answer(agent: &ureq::Agent, url: &str, model: &str, items: &[Item]) -> Vec<(Option<String>, bool)> {
+fn answer(agent: &crate::net::Client, url: &str, model: &str, items: &[Item]) -> Vec<(Option<String>, bool)> {
     let next = AtomicUsize::new(0);
     let out: Vec<std::sync::Mutex<(Option<String>, bool)>> = items.iter().map(|_| std::sync::Mutex::new((None, false))).collect();
     std::thread::scope(|s| {

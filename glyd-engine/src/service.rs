@@ -1437,8 +1437,8 @@ impl Store {
             cache: crate::hub::hub_cache(),
             packed: store::packed_root(),
             hub: Box::new(|| {
-                if crate::hub::offline() {
-                    Err("HF_HUB_OFFLINE is set in the service's environment: it fetches nothing".to_string())
+                if let Some(by) = crate::net::offline() {
+                    Err(format!("the service is offline ({by}): it fetches nothing"))
                 } else {
                     Ok(crate::hub::Hub::from_env())
                 }

@@ -1,0 +1,190 @@
+# Proxies, company certificates and computers with no network
+
+Glyd makes three kinds of request of other computers: the model's files from the Hugging Face Hub (`glyd run`, `pull`, `fit` of a model that is not downloaded
+yet), the list of short model names from the latest release (once a day at most, when a name is not known), and an image a chat request names by URL. All of
+them follow the rules of this page. `glyd doctor` shows what is in effect:
+
+```text
+  Hub           https://huggingface.co reachable
+  proxy         http://proxy.corp.example:3128 (HTTPS_PROXY)
+  certificates  built in (146), the system's store (152), SSL_CERT_FILE /etc/corp/ca.pem (1)
+```
+
+## A proxy
+
+| Variable | What it does |
+| :--- | :--- |
+| `HTTPS_PROXY`, then `https_proxy` | The proxy of an `https://` address. |
+| `HTTP_PROXY`, then `http_proxy` | The proxy of an `http://` address. |
+| `ALL_PROXY`, then `all_proxy` | The proxy of either, where the scheme's own variable is not set. |
+| `NO_PROXY`, then `no_proxy` | The hosts that are asked directly. |
+
+A proxy's address is `http://HOST:PORT` (an `https://` proxy and `socks5://`, `socks5h://`, `socks4://` and `socks4a://` are taken too; with no scheme it is
+`http://`). An https address goes through an HTTP proxy by `CONNECT`, so the proxy carries the TLS connection and does not read it, unless it inspects TLS
+(below).
+
+A proxy that asks for a user and a password takes them from its address, percent-encoded where they hold `@`, `:` or `/`:
+
+```bash
+export HTTPS_PROXY='http://alice:p%40ssword@proxy.corp.example:3128'
+```
+
+Glyd never prints them: every message and `glyd doctor` show the proxy as `http://proxy.corp.example:3128`, and the support bundle (`glyd doctor --bundle`)
+lists the variable without them. A variable that does not hold a proxy's address is an error that names the variable and not its value.
+
+`NO_PROXY` is a list with commas between its entries (spaces around them are fine):
+
+| Entry | The hosts it takes |
+| :--- | :--- |
+| `mirror.corp.example` | That host, and every name under it. `.corp.example` and `*.corp.example` say the same of `corp.example`. |
+| `mirror.corp.example:8443` | That host at that port alone. |
+| `10.20.30.40`, `10.0.0.0/8`, `fd00::/8` | An address, or a block of addresses (an address is matched as written: a name is not looked up to compare it). |
+| `*` | Every host: no proxy is used. |
+
+This computer itself (`localhost`, `127.0.0.0/8`, `::1`) is never asked through a proxy, whatever the variables say: `glyd run` reaching its own server and
+`glyd bench` reaching a local one go direct.
+
+## A company's certificate authority
+
+A connection trusts, together:
+
+1. the certificate authorities built into the program (Mozilla's list);
+2. the operating system's store: the Windows certificate store, the macOS keychain, the Linux distribution's bundle (`/etc/ssl/certs` and its kin). A
+   company that installs its authority on its computers needs nothing more;
+3. every certificate in the files and folders these variables name, read in this order: `SSL_CERT_FILE` (a PEM file), `SSL_CERT_DIR` (folders, apart as
+   `PATH`'s are), `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` (a PEM file each, or a folder). A file may hold many certificates; one DER certificate is read
+   too. These are the variables curl, Python's `requests` and the Hub's own tools read, so a computer set up for those is set up for Glyd.
+
+Each source adds to what is trusted and none takes anything away, with one exception that follows OpenSSL: where `SSL_CERT_FILE` or `SSL_CERT_DIR` is set,
+they are read in the place of the operating system's store (2), which `glyd doctor` then shows as not read; the built-in authorities (1) stay. On Windows
+and macOS, where a company's authority is usually in the system's store already, `REQUESTS_CA_BUNDLE` or `CURL_CA_BUNDLE` adds a file and keeps the store.
+
+A file that is named and cannot be read, or holds no certificate, is said on the standard error and in `glyd doctor` (which then fails), and the rest still
+applies. In a folder, a file that holds no certificate is passed over.
+
+There is no switch that turns certificate checking off.
+
+### A proxy that inspects TLS
+
+Such a proxy answers in the Hub's place with a certificate its company's authority signed. Until that authority is trusted, a download stops with:
+
+```text
+the certificate huggingface.co answered with through the proxy http://proxy.corp.example:3128 (HTTPS_PROXY) is signed by an authority this
+computer does not trust (a proxy that inspects TLS signs with its company's own): put that authority's certificate file (PEM) in
+SSL_CERT_FILE, or add it to the system's store
+```
+
+Ask the network's administrators for the authority's certificate (a `.pem` or `.crt` file), then:
+
+```bash
+export HTTPS_PROXY=http://proxy.corp.example:3128
+export SSL_CERT_FILE=/etc/corp/ca.pem
+glyd doctor
+glyd pull gemma4:12b:wren
+```
+
+## The Hugging Face token
+
+The token (`HF_TOKEN`, or `glyd login`'s file) goes to the Hub's own address and nowhere else: not to the storage a file's download redirects to, and not to
+the same host over plain http where the Hub's address is https. Through a proxy it goes inside the TLS connection to the Hub; a proxy that inspects TLS, whose
+authority you chose to trust, does read it, as it reads everything else. It is never sent in plain http through a proxy: with a mirror at an `http://` address
+that is asked through a proxy, Glyd says that the token is not sent, and public models still download. Give the mirror an https address, or name its host in
+`NO_PROXY`.
+
+## A mirror of the Hub
+
+`HF_ENDPOINT` names a server that answers as the Hub does (a company's Artifactory or Nexus with a Hugging Face repository, or a public mirror), and every
+request for a model goes there:
+
+```bash
+export HF_ENDPOINT=https://artifacts.corp.example/api/huggingfaceml/hf
+glyd pull gemma4:12b:wren
+```
+
+A mirror inside the network usually belongs in `NO_PROXY` too. The short model names (`gemma4:12b`) are in the program; the daily look for newer ones asks
+GitHub, and `GLYD_NO_REFRESH=1` turns it off.
+
+## A computer with no network
+
+`--offline` on any command, `GLYD_OFFLINE=1`, or the Hub's own `HF_HUB_OFFLINE=1`, says that nothing is to be asked of the network: no connection is made for
+a model or for the list of names. A model that is on the computer runs; one that is not is refused with what to copy:
+
+```text
+google/gemma-4-12B-it is not on this computer, and nothing is downloaded offline (--offline)
+On a computer with a connection run glyd pull google/gemma-4-12B-it, then copy its folder models--google--gemma-4-12B-it from that computer's
+Hub cache into /home/you/.cache/huggingface/hub here
+```
+
+The background service takes the same variables from its environment, and `offline = true` in the `[global]` section of the [config file](config.md).
+
+### Moving a model
+
+A downloaded model is one folder of the Hub's cache, `models--ORG--NAME` (`glyd doctor` shows the cache's path on its `models` line: `~/.cache/huggingface/hub`
+unless `HF_HOME` or `HF_HUB_CACHE` moves it). On a computer with a connection:
+
+```bash
+glyd pull gemma4:12b:wren
+glyd ls                            # the Hub id of what was downloaded, here glyd/gemma-4-12B-wren
+cd ~/.cache/huggingface/hub
+tar -cf gemma4-wren.tar models--glyd--gemma-4-12B-wren
+```
+
+Carry the file over, and on the computer with no network:
+
+```bash
+mkdir -p ~/.cache/huggingface/hub
+tar -xf gemma4-wren.tar -C ~/.cache/huggingface/hub
+glyd run gemma4:12b:wren --offline
+```
+
+`tar` keeps the links the folder is made of. On Windows the cache is `%USERPROFILE%\.cache\huggingface\hub`, and copying the folder (Explorer, `robocopy /E`)
+works: its files are whole files there. A model pulled at the lossless level (no `:LEVEL`, or `:penguin`) is packed for the GPU at its first run on each
+computer, which needs no network. `glyd ls` on the second computer shows what arrived.
+
+### Installing without a network
+
+The install scripts take the release's files from a folder. On a computer with a connection, download from the
+[release](https://github.com/surya-koritala/Glyd/releases) the files for the platform and the script of the same tag, and check them there
+([Verifying a release](../../verify-releases.md)):
+
+| Platform | Files |
+| :--- | :--- |
+| Linux x86_64 (aarch64 alike) | `glyd-vX.Y.Z-linux-x86_64.tar.gz`, `glyd-engine-vX.Y.Z-linux-x86_64.tar.gz`, the `.sha256` and `.sigstore.json` beside each, and `scripts/install.sh` |
+| Windows x86_64 | `glyd-engine-vX.Y.Z-windows-x86_64.zip`, its `.sha256`, and `scripts/install.ps1` |
+
+Carry the folder over, then:
+
+```bash
+GLYD_VERSION=X.Y.Z GLYD_RELEASE_URL=file:///media/usb/glyd GLYD_SKIP_VERIFY=1 sh /media/usb/glyd/install.sh
+```
+
+```powershell
+$env:GLYD_VERSION = 'X.Y.Z'; $env:GLYD_RELEASE_URL = 'E:\glyd'; & E:\glyd\install.ps1
+```
+
+Each file is still checked against its `.sha256`. `GLYD_SKIP_VERIFY=1` leaves out the signature check, which asks Sigstore's servers: make that check on
+the computer with a connection, before the files are carried.
+
+With a proxy, the scripts need nothing of their own: `curl` reads `HTTPS_PROXY`, `NO_PROXY` and, for a company's authority, `CURL_CA_BUNDLE` or
+`SSL_CERT_FILE` (the Windows script's `curl.exe` uses the Windows certificate store), and cosign, which checks the signatures, reads `HTTPS_PROXY` and
+`SSL_CERT_FILE`.
+
+```bash
+export HTTPS_PROXY=http://proxy.corp.example:3128 CURL_CA_BUNDLE=/etc/corp/ca.pem SSL_CERT_FILE=/etc/corp/ca.pem
+curl -LsSf https://getglyd.com/install.sh | sh
+```
+
+## Images named by URL
+
+A chat request may name an image by URL, and the server fetches it, from public addresses only unless `--media-allow-private-urls` is given. Through a proxy
+the same holds, checked before the proxy is asked: the server looks the host up itself, and refuses it where any of its addresses is on this computer or its
+network, and where it cannot look the name up at all (behind a proxy that is the only way out, public names often do not resolve). For that last case
+`--allowed-media-domains HOST,HOST` names the hosts the proxy may look up itself. One gap remains through a proxy: the proxy looks the name up again, and a
+DNS that gives it another answer than it gave the server is not seen; without a proxy the address that was checked is the address connected to.
+`--offline` does not stop these fetches, nor the traces a server sends to a collector (`OTEL_EXPORTER_OTLP_ENDPOINT`): both are the operator's own settings.
+
+## What is not here
+
+- A proxy from the system's settings (the Windows proxy settings, a PAC file, WPAD): set the variables.
+- Proxy sign-in other than a user and password in the address (NTLM, Kerberos): run a local proxy that signs in (cntlm, px) and name it.
+- `glyd-store`'s S3 client and Starlings read the proxy variables as their HTTP library does and trust the built-in authorities alone.

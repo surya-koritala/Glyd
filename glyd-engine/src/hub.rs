@@ -1,7 +1,8 @@
 //! The Hugging Face Hub, for a model that is not on this machine yet: the repo's files listed, then downloaded into the cache `huggingface_hub` keeps (`$HF_HUB_CACHE`, `models--ORG--NAME/` with
 //! `blobs/`, `snapshots/<commit>/` and `refs/`), so that every tool on the machine shares one copy. A large file comes as ranges on several connections, is kept where it stopped (a run again
 //! goes on from there) and is checked by size and, where the Hub gives it, by SHA-256. The token (HF_TOKEN, or the file `hf login` wrote) goes to the Hub's own host only, never to the
-//! storage a file redirects to.
+//! storage a file redirects to, and never in plain http through a proxy (`token_goes`). The Hub is HF_ENDPOINT's where a mirror is named; the proxy, the certificate
+//! authorities and the offline switch are src/net.rs's, and offline nothing here asks anything.
 
 use crate::os::FileExt;
 use glyd_gpu::json::Value;
@@ -79,9 +80,9 @@ pub struct Hub {
     endpoint: String,
     token: Option<String>,
     /// Connections as the system routes them (IPv6 first, where the name has an address of it).
-    agent: ureq::Agent,
+    agent: crate::net::Client,
     /// The same, to IPv4 addresses only.
-    agent4: ureq::Agent,
+    agent4: crate::net::Client,
     /// Whether every request goes by IPv4: GLYD_IPV4=1 says so, and so does an IPv6 request that failed where IPv4 then worked (see `send`).
     v4: AtomicBool,
     cache: PathBuf,
@@ -98,6 +99,9 @@ pub fn hub_cache() -> PathBuf {
     let home = var("HF_HOME").unwrap_or_else(|| var("XDG_CACHE_HOME").unwrap_or_else(|| Path::new(&crate::os::home()).join(".cache")).join("huggingface"));
     home.join("hub")
 }
+
+/// Whether the note of a token that was not sent (`Hub::token_goes`) has been said.
+static TOKEN_HELD_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A token given as a flag (`--hf-token TOKEN`): it comes before the environment's and the saved login's.
 static TOKEN_FLAG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -139,9 +143,37 @@ fn env_on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "True" | "yes"))
 }
 
-/// Whether HF_HUB_OFFLINE asks for no network at all.
+/// Whether nothing is to be asked of the network: `--offline`, GLYD_OFFLINE or HF_HUB_OFFLINE (src/net.rs).
 pub fn offline() -> bool {
-    env_on("HF_HUB_OFFLINE")
+    crate::net::offline().is_some()
+}
+
+/// The Hub's address: HF_ENDPOINT (a mirror) where it is set, else huggingface.co.
+pub fn endpoint() -> String {
+    std::env::var("HF_ENDPOINT")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "https://huggingface.co".to_string())
+}
+
+/// The folder of a repo in the Hub's cache `cache`: what is copied to a computer with no network (`models--ORG--NAME`).
+pub fn repo_folder(cache: &Path, repo: &str) -> PathBuf {
+    cache.join(format!("models--{}", repo.replace('/', "--")))
+}
+
+/// A model that is not on this computer, offline: what asked for no network, and what to copy where.
+pub fn offline_refusal(model: &str) -> (String, String) {
+    let by = crate::net::offline().unwrap_or("HF_HUB_OFFLINE");
+    let folder = repo_folder(&hub_cache(), model);
+    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    (
+        format!("{model} is not on this computer, and nothing is downloaded offline ({by})"),
+        format!(
+            "On a computer with a connection run glyd pull {model}, then copy its folder {name} from that computer's Hub cache into {} here",
+            folder.parent().unwrap_or(Path::new(".")).display()
+        ),
+    )
 }
 
 fn host_of(url: &str) -> &str {
@@ -210,30 +242,21 @@ impl Hub {
     /// The Hub as the environment names it (HF_ENDPOINT, the token, the cache); `GLYD_DOWNLOAD_THREADS` connections for a large file (8); GLYD_IPV4=1 for IPv4 alone.
     pub fn from_env() -> Hub {
         let threads = crate::tune!("GLYD_DOWNLOAD_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(8usize);
-        let hub = Hub::new(
-            &std::env::var("HF_ENDPOINT").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "https://huggingface.co".to_string()),
-            token(),
-            hub_cache(),
-            RANGE,
-            threads,
-        );
+        let hub = Hub::new(&endpoint(), token(), hub_cache(), RANGE, threads);
         hub.v4.store(env_on("GLYD_IPV4"), Ordering::Relaxed);
         hub
     }
 
     pub fn new(endpoint: &str, token: Option<String>, cache: PathBuf, range: u64, threads: usize) -> Hub {
         let agent = |family| {
-            ureq::Agent::new_with_config(
-                ureq::Agent::config_builder()
-                    .ip_family(family)
+            crate::net::Client::new(move |b| {
+                b.ip_family(family)
                     .http_status_as_error(false)
                     .max_redirects(0)
                     .timeout_connect(Some(Duration::from_secs(15)))
                     .timeout_recv_response(Some(Duration::from_secs(60)))
                     .timeout_recv_body(Some(Duration::from_secs(60)))
-                    .user_agent(concat!("glyd-engine/", env!("CARGO_PKG_VERSION")))
-                    .build(),
-            )
+            })
         };
         Hub {
             endpoint: endpoint.trim_end_matches('/').to_string(),
@@ -255,19 +278,47 @@ impl Hub {
         self.token.is_some()
     }
 
-    /// One GET with its headers. Over IPv4 alone once `v4` says so. Otherwise as the system routes it, and where that fails (no connection, no answer before the timeout, a connection reset: a
+    /// Whether the token goes with a request to `url`: to the Hub's own address alone (its scheme, host and port: not the storage a file redirects to, and not the
+    /// same host in plain http where the Hub is https), and never in plain http through a proxy, which would read it.
+    fn token_goes(&self, url: &str, proxied: bool) -> bool {
+        match (crate::net::parts(&self.endpoint), crate::net::parts(url)) {
+            (Some(hub), Some(to)) if hub == to => {
+                let plain_through_proxy = !to.0 && proxied;
+                if plain_through_proxy && self.token.is_some() && !TOKEN_HELD_SAID.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "glyd: the Hugging Face token is not sent: {} is plain http and is asked through a proxy, which would read it (an https address for the mirror, or its host in NO_PROXY, sends it)",
+                        crate::net::shown(&self.endpoint)
+                    );
+                }
+                !plain_through_proxy
+            }
+            _ => false,
+        }
+    }
+
+    /// One GET with its headers, and the token where it goes (`token_goes`), direct or through the environment's proxy for the address (src/net.rs). Over IPv4
+    /// alone once `v4` says so. Otherwise as the system routes it, and where that fails (no connection, no answer before the timeout, a connection reset: a
     /// network that reaches the Hub over IPv6 but not the storage it redirects to does all three) once more over IPv4; if that works, IPv4 is the way for the rest of the run. A failure on both
-    /// is the first one's (a machine with no IPv4 address to try says nothing of what went wrong).
+    /// is the first one's (a machine with no IPv4 address to try says nothing of what went wrong). Offline, nothing is asked.
     fn send(&self, url: &str, headers: &[(&str, String)]) -> Res<ureq::http::Response<ureq::Body>> {
-        let once = |agent: &ureq::Agent| {
-            let mut req = agent.get(url);
+        if let Some(by) = crate::net::offline() {
+            return Err(other(format!("offline ({by}): {} is not asked", crate::net::shown(url))));
+        }
+        let via = crate::net::route(url).map_err(other)?;
+        let auth = self.token.as_ref().filter(|_| self.token_goes(url, via.is_some())).map(|t| format!("Bearer {t}"));
+        let once = |client: &crate::net::Client| {
+            let mut req = client.agent(via.as_ref()).get(url);
             for (k, v) in headers {
                 req = req.header(*k, v);
             }
+            if let Some(a) = &auth {
+                req = req.header("Authorization", a);
+            }
             req.call()
         };
+        let said = |e: ureq::Error| net(crate::net::why(&e, url, via.as_ref()));
         if self.v4.load(Ordering::Relaxed) {
-            return once(&self.agent4).map_err(net);
+            return once(&self.agent4).map_err(said);
         }
         match once(&self.agent) {
             Ok(resp) => Ok(resp),
@@ -278,20 +329,16 @@ impl Hub {
                     }
                     Ok(resp)
                 }
-                Err(_) => Err(net(first)),
+                Err(_) => Err(said(first)),
             },
         }
     }
 
     /// A GET, the redirects followed by hand: the token only to the host it was meant for.
     fn get(&self, url: &str, range: Option<(u64, u64)>) -> Res<ureq::http::Response<ureq::Body>> {
-        let home = host_of(&self.endpoint).to_string();
         let mut url = url.to_string();
         for _ in 0..6 {
             let mut headers = Vec::new();
-            if let (Some(t), true) = (&self.token, host_of(&url) == home) {
-                headers.push(("Authorization", format!("Bearer {t}")));
-            }
             if let Some((a, b)) = range {
                 headers.push(("Range", format!("bytes={a}-{b}")));
             }
@@ -380,7 +427,7 @@ impl Hub {
     }
 
     fn repo_dir(&self, repo: &str) -> PathBuf {
-        self.cache.join(format!("models--{}", repo.replace('/', "--")))
+        repo_folder(&self.cache, repo)
     }
 
     /// The snapshot directory of `remote` (its files linked in as they complete).
@@ -525,11 +572,7 @@ impl Hub {
         let home = host_of(&self.endpoint).to_string();
         let mut url = self.resolve_url(remote, e);
         for _ in 0..6 {
-            let mut headers = vec![("Range", "bytes=0-0".to_string())];
-            if let (Some(t), true) = (&self.token, host_of(&url) == home) {
-                headers.push(("Authorization", format!("Bearer {t}")));
-            }
-            let resp = self.send(&url, &headers)?;
+            let resp = self.send(&url, &[("Range", "bytes=0-0".to_string())])?;
             let s = resp.status().as_u16();
             if matches!(s, 301 | 302 | 303 | 307 | 308) {
                 let loc = resp.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| other("a redirect without a place to go"))?;
@@ -1230,9 +1273,7 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_ipv6_request_is_made_again_over_ipv4_and_ipv4_stays() {
         let (m, mut hub, dir) = mock();
-        hub.agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder().ip_family(ureq::config::IpFamily::Ipv6Only).http_status_as_error(false).max_redirects(0).build(),
-        );
+        hub.agent = crate::net::Client::new(|b| b.ip_family(ureq::config::IpFamily::Ipv6Only).http_status_as_error(false).max_redirects(0));
         assert!(!hub.v4.load(Ordering::Relaxed));
         let remote = hub.list("org/model", "main").unwrap();
         assert!(hub.v4.load(Ordering::Relaxed), "a request that failed over the system's route and worked over IPv4 makes IPv4 the way");

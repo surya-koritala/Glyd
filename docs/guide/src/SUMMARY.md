@@ -9,6 +9,7 @@
 - [Connecting tools](tools.md)
 - [Several GPUs and Starlings](multi-gpu.md)
 - [Ibis: a big MoE on one GPU](ibis.md)
+- [Proxies, company certificates and no network](corporate-networks.md)
 - [Troubleshooting](troubleshooting.md)
 - [API reference](api.md)
 - [The background service](service.md)

@@ -382,6 +382,12 @@ pub const FLAGS: &[Flag] = &[
     )
     .model("8 GiB, within what the computer has free after the experts' memory"),
     Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off"),
+    Flag::new(
+        "offline",
+        "",
+        "ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where (HF_HUB_OFFLINE=1 says the same)",
+    )
+    .global("off"),
 ];
 
 pub const CMDS: &[Cmd] = &[
@@ -391,7 +397,7 @@ pub const CMDS: &[Cmd] = &[
         summary: "chat with a model in the terminal and at one URL",
         detail: "MODEL is a short name (gemma4, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless, the default), kestrel, linnet, wren or hummingbird. \
                  --prompt TEXT answers once and exits. Where the service is running the chat goes through it.",
-        flags: &["context", "users", "devices", "port", "host", "load-mode"],
+        flags: &["context", "users", "devices", "port", "host", "load-mode", "offline"],
     },
     Cmd {
         name: "serve",
@@ -460,6 +466,7 @@ pub const CMDS: &[Cmd] = &[
             "load-mode",
             "kv-host-memory",
             "yes",
+            "offline",
         ],
     },
     Cmd {
@@ -467,8 +474,8 @@ pub const CMDS: &[Cmd] = &[
         args: "MODEL[:LEVEL]",
         summary: "download a model by name or Hub id",
         detail: "The level's pre-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel; a gated model says where to accept \
-                 its licence and to run glyd login.",
-        flags: &[],
+                 its licence and to run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: docs/guide/src/corporate-networks.md.",
+        flags: &["offline"],
     },
     Cmd { name: "ls", args: "", summary: "the models downloaded, with their level and size on disk", detail: "The packed copies made for this GPU are totalled below.", flags: &["json", "all"] },
     Cmd {

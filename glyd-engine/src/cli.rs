@@ -2700,7 +2700,7 @@ pub fn login(_a: &Args) -> i32 {
     if token.is_empty() {
         return fail(&ui, &Refusal::new("no token was given", "Run glyd login again and paste one"));
     }
-    let h = Hub::new(h_endpoint().as_str(), Some(token.clone()), hub::hub_cache(), 1 << 20, 1);
+    let h = Hub::new(hub::endpoint().as_str(), Some(token.clone()), hub::hub_cache(), 1 << 20, 1);
     match h.whoami() {
         Ok(who) => match hub::save_token(&token) {
             Ok(p) => {
@@ -2714,10 +2714,6 @@ pub fn login(_a: &Args) -> i32 {
         }
         Err(e) => fail(&ui, &Refusal::new(format!("cannot reach the Hugging Face Hub ({e})"), "Check the network connection and run this again")),
     }
-}
-
-fn h_endpoint() -> String {
-    std::env::var("HF_ENDPOINT").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "https://huggingface.co".to_string())
 }
 
 #[cfg(test)]
@@ -3624,8 +3620,11 @@ mod tests {
         assert_eq!(at(&["fit", model, "--users", "8"]), eight);
         assert!(at(&["fit", model]).users == 1 && at(&["fit", model]).draft > 0);
         // (run, serve and preflight alike: Gemma 4 without a tag is penguin, with one the level asked; so is a plain dense decoder, on the executor too)
-        assert_eq!(run_level(model, None).unwrap(), Some(Layout::Tiered));
-        assert_eq!(run_level(model, Some(Layout::Int4)).unwrap(), Some(Layout::Int4));
+        // (the config in a directory: by its Hub name this asked the Hub for the file where no cache held it, and one answer that did not come failed the test)
+        let gemma = dir_with("run-level-gemma4", text);
+        let gemma = gemma.to_str().unwrap();
+        assert_eq!(run_level(gemma, None).unwrap(), Some(Layout::Tiered));
+        assert_eq!(run_level(gemma, Some(Layout::Int4)).unwrap(), Some(Layout::Int4));
         let dense = dir_with("run-level-dense", DENSE);
         assert_eq!(run_level(dense.to_str().unwrap(), None).unwrap(), Some(Layout::Tiered));
     }

@@ -103,7 +103,7 @@ fn the_names_are_listed_and_an_update_that_cannot_be_fetched_says_why() {
     // offline (HF_HUB_OFFLINE): nothing is fetched, and a name that is none does not try
     let o = run(&g, &["names", "update"], &d, &[("HF_HUB_OFFLINE", "1")]);
     assert_eq!(o.status.code(), Some(1));
-    assert!(text(&o.stderr).contains("HF_HUB_OFFLINE is set"), "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("offline (HF_HUB_OFFLINE): nothing is fetched"), "{}", text(&o.stderr));
     let o = run(&g, &["pull", "nosuchmodel"], &d, &[("HF_HUB_OFFLINE", "1")]);
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o.stderr).contains("no such model name"), "{}", text(&o.stderr));

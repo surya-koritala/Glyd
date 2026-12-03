@@ -151,7 +151,7 @@ fn measure(a: &Args, repo: &Path, out: &Path) -> Result<()> {
         .map_err(|e| Error(e.to_string()))?;
     let result = (|| -> Result<String> {
         let t0 = Instant::now();
-        while ureq::get(&format!("{url}/health")).call().map_or(true, |r| r.status() != 200) {
+        while crate::net::get(&format!("{url}/health")).and_then(|r| r.call()).map_or(true, |r| r.status() != 200) {
             if let Ok(Some(s)) = child.try_wait() {
                 return Err(Error(format!("serve stopped ({s}): {}", log.display())));
             }
@@ -301,8 +301,8 @@ fn gb(dir: &Path, skip: Option<&str>) -> f64 {
 
 /// The source's license as the Hub's model page has it (`cardData.license`, which a gated model shows too), else as its README's front matter says, else "other".
 fn license(model: &str) -> String {
-    let hub = ureq::get(&format!("https://huggingface.co/api/models/{model}"))
-        .call()
+    let hub = crate::net::get(&format!("https://huggingface.co/api/models/{model}"))
+        .and_then(|r| r.call())
         .ok()
         .and_then(|r| r.into_body().read_to_string().ok())
         .and_then(|t| json::parse(&t).ok());

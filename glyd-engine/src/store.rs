@@ -101,7 +101,8 @@ pub fn hub_plan_as(model: &str, ui: &RefCell<Ui>, exact: bool) -> Done<(Hub, Rem
         ));
     }
     if hub::offline() {
-        return Err(Refusal::new(format!("{model} is not downloaded, and HF_HUB_OFFLINE is set"), "Unset HF_HUB_OFFLINE to download it"));
+        let (what, fix) = hub::offline_refusal(model);
+        return Err(Refusal::new(what, fix));
     }
     ui.borrow_mut().status("Reading the model's details...");
     plan_on(Hub::from_env(), model, exact)

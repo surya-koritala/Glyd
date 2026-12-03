@@ -195,6 +195,11 @@ pub fn fetch(url: &str) -> Result<Vec<u8>> {
 
 /// `fetch` with the media settings `m`: its hosts (each hop's), its private addresses, its time for the whole fetch and its bytes.
 pub fn fetch_with(url: &str, m: &Media) -> Result<Vec<u8>> {
+    fetch_routed(url, m, &crate::net::route)
+}
+
+/// `fetch_with`, each hop's address through the proxy `route` gives it (the environment's, `net::route`; a test's).
+fn fetch_routed(url: &str, m: &Media, route: &dyn Fn(&str) -> std::result::Result<Option<crate::net::Via>, String>) -> Result<Vec<u8>> {
     let url = url.trim();
     if let Some(rest) = url.strip_prefix("data:") {
         let (meta, data) = rest.split_once(',').ok_or_else(|| Error("a data URL with no data".into()))?;
@@ -213,22 +218,32 @@ pub fn fetch_with(url: &str, m: &Media) -> Result<Vec<u8>> {
     }
     // (redirects followed here, one at a time, so that every hop's host is checked)
     // (the addresses a name resolves to are checked where the connection is made, not in an earlier lookup: a name whose DNS answers a public address to the check and a private one to the connection (DNS rebinding) is not let through)
-    let config =
-        ureq::Agent::config_builder().timeout_global(Some(m.timeout)).max_redirects(0).user_agent(concat!("glyd-engine/", env!("CARGO_PKG_VERSION"))).build();
-    let connector = ureq::unversioned::transport::DefaultConnector::new();
-    let resolver = ureq::unversioned::resolver::DefaultResolver::default();
-    let agent =
-        if m.allow_private { ureq::Agent::with_parts(config, connector, resolver) } else { ureq::Agent::with_parts(config, connector, PublicOnly(resolver)) };
+    // (through the environment's proxy for each hop's address, src/net.rs: the proxy then looks the name up, so the check where the connection is made
+    // (`PublicOnly`) is of a direct connection alone, and through a proxy the check is `public_host`'s, before the request: the name is looked up here, every
+    // address must be public, and a name this computer cannot look up is refused unless the operator's list of hosts names it. What stays open through a
+    // proxy: the proxy looks the name up again, and a DNS that answers it otherwise than it answered here is not seen)
+    let agent_to = |via: Option<&crate::net::Via>| -> ureq::Agent {
+        let config = crate::net::base(via).timeout_global(Some(m.timeout)).max_redirects(0).build();
+        let connector = ureq::unversioned::transport::DefaultConnector::new();
+        let resolver = ureq::unversioned::resolver::DefaultResolver::default();
+        if m.allow_private || via.is_some() {
+            ureq::Agent::with_parts(config, connector, resolver)
+        } else {
+            ureq::Agent::with_parts(config, connector, PublicOnly(resolver))
+        }
+    };
     let mut at = url.to_string();
     for _ in 0..6 {
+        let via = route(&at).map_err(Error)?;
         let host = host_of(&at)?.0.to_ascii_lowercase();
         // (vLLM's allow-list of hosts, in its words: each hop's, so that a redirect does not leave it)
         if !m.domains.is_empty() && !m.domains.contains(&host) {
             return err(format!("The URL must be from one of the allowed domains: {:?}. Input URL domain: {host}", m.domains));
         }
         if !m.allow_private {
-            public_host(&at)?;
+            public_host(&at, via.is_some(), !m.domains.is_empty())?;
         }
+        let agent = agent_to(via.as_ref());
         let mut r = agent.get(&at).call().map_err(|e| Error(format!("the image at {at}: {e}")))?;
         if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             let to = r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -291,10 +306,22 @@ fn host_of(url: &str) -> Result<(&str, u16)> {
     Ok((host, port))
 }
 
-/// Refuses an http(s) URL unless every address its host resolves to is public (`public_ip`).
-fn public_host(url: &str) -> Result<()> {
+/// Refuses an http(s) URL unless every address its host resolves to is public (`public_ip`). `proxied`: the request goes through a proxy. A name this computer
+/// cannot look up is refused there too, since nothing would have checked where it leads, unless `listed`: the operator's list of hosts (--allowed-media-domains)
+/// names it, and the proxy looks it up.
+fn public_host(url: &str, proxied: bool, listed: bool) -> Result<()> {
     let (host, port) = host_of(url)?;
-    let addrs: Vec<IpAddr> = (host, port).to_socket_addrs().map_err(|e| Error(format!("the host of {url}: {e}")))?.map(|a| a.ip()).collect();
+    let addrs: Vec<IpAddr> = match (host, port).to_socket_addrs() {
+        Ok(a) => a.map(|a| a.ip()).collect(),
+        Err(_) if proxied && listed && host.parse::<IpAddr>().is_err() => return Ok(()),
+        Err(_) if proxied => {
+            return err(format!(
+                "the image at {url}: this computer cannot look up its host, and through a proxy an image is fetched only from a host that was checked here \
+                 (--allowed-media-domains names the hosts the proxy may look up itself; --media-allow-private-urls fetches from any)"
+            ))
+        }
+        Err(e) => return err(format!("the host of {url}: {e}")),
+    };
     if addrs.is_empty() || addrs.iter().any(|&ip| !public_ip(ip)) {
         return err(format!("the image at {url}: a host on this computer or its network (only public addresses are fetched)"));
     }
@@ -991,6 +1018,48 @@ mod tests {
         assert!(within(16, &m).is_ok() && within(17, &m).unwrap_err().to_string().contains("At most 16 image(s) may be provided in one prompt."));
     }
 
+    /// Behind a proxy an image URL is fetched only from a host that was checked here: one that names this computer or its network, or that this computer cannot
+    /// look up, is refused and the proxy is never asked; a host of the operator's list that cannot be looked up here is the proxy's to look up.
+    #[test]
+    fn behind_a_proxy_an_image_is_fetched_only_from_a_checked_host() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let n = asked.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                n.fetch_add(1, Ordering::SeqCst);
+                let _ = c.read(&mut [0u8; 4096]);
+                let _ = c.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let route = move |url: &str| crate::net::route_with(url, &|k| matches!(k, "HTTP_PROXY" | "HTTPS_PROXY").then(|| proxy.clone()));
+        let m = Media { timeout: std::time::Duration::from_secs(5), ..Media::default() };
+        for url in [
+            "http://127.0.0.1:9/a.png",
+            "http://localhost/a.png",
+            "http://10.0.0.5/a.png",
+            "https://192.168.1.1/a.png",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[fd00::1]/a.png",
+            "https://no-such-host.invalid/a.png",
+        ] {
+            let e = fetch_routed(url, &m, &route).unwrap_err().to_string();
+            assert!(e.contains("only public addresses") || e.contains("cannot look up its host"), "{url}: {e}");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "the proxy was asked for a host that was not checked");
+        // (the operator's list names a host this computer cannot look up: the proxy is asked, and here it refuses)
+        let listed = Media { domains: vec!["no-such-host.invalid".into()], ..m.clone() };
+        assert!(fetch_routed("http://no-such-host.invalid/a.png", &listed, &route).is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // (a private address is refused whatever the list says)
+        let listed = Media { domains: vec!["10.0.0.5".into()], ..m };
+        assert!(fetch_routed("http://10.0.0.5/a.png", &listed, &route).unwrap_err().to_string().contains("only public addresses"));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn only_public_hosts_are_fetched() {
         for ip in [
@@ -1020,12 +1089,24 @@ mod tests {
         for ip in ["8.8.8.8", "93.184.216.34", "2606:4700::1111", "2a00:1450:4001::1"] {
             assert!(public_ip(ip.parse().unwrap()), "{ip}");
         }
-        assert!(public_host("http://localhost/a.png").is_err());
-        assert!(public_host("http://127.0.0.1:8080/a.png").is_err());
-        assert!(public_host("http://[::1]/a.png").is_err());
-        assert!(public_host("http://user@169.254.169.254/latest/meta-data").is_err());
-        assert!(public_host("http://10.0.0.1:99999/x").is_err());
-        assert!(public_host("http:///x").is_err());
+        assert!(public_host("http://localhost/a.png", false, false).is_err());
+        assert!(public_host("http://127.0.0.1:8080/a.png", false, false).is_err());
+        assert!(public_host("http://[::1]/a.png", false, false).is_err());
+        assert!(public_host("http://user@169.254.169.254/latest/meta-data", false, false).is_err());
+        assert!(public_host("http://10.0.0.1:99999/x", false, false).is_err());
+        assert!(public_host("http:///x", false, false).is_err());
+        // (through a proxy: an address is checked all the same, and so is a name this computer can look up; one it cannot is the proxy's to answer)
+        for listed in [false, true] {
+            assert!(public_host("http://10.0.0.1/x", true, listed).is_err());
+            assert!(public_host("http://localhost/a.png", true, listed).is_err());
+            assert!(public_host("http://[::1]/a.png", true, listed).is_err());
+        }
+        // (a name this computer cannot look up: refused, in words that say what lets it through; the operator's list of hosts does)
+        let e = public_host("http://no-such-host.invalid/a.png", true, false).unwrap_err().to_string();
+        assert!(e.contains("cannot look up its host") && e.contains("--allowed-media-domains"), "{e}");
+        assert!(public_host("http://no-such-host.invalid/a.png", true, true).is_ok());
+        assert!(public_host("http://no-such-host.invalid/a.png", false, false).is_err());
+        assert!(public_host("http://no-such-host.invalid/a.png", false, true).is_err());
         assert!(fetch("file:///etc/passwd").is_err());
     }
 
