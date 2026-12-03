@@ -86,7 +86,10 @@ impl KeptRun {
     pub(super) fn new(d: &ModelDesc, ch: usize, positions: usize) -> Result<Option<KeptRun>> {
         let picks: Vec<&IdxPick> =
             d.layers.iter().flatten().filter_map(|op| if let Op::IdxPick(x) = op { Some(x) } else { None }).filter(|x| KeptRun::takes(x)).collect();
-        if picks.is_empty() {
+        // (the attentions whose window keeps the prompt: their masks a bit a position for each key-value head, and no scores, `AttnOp::prompt_kept`)
+        let prompts: Vec<&AttnOp> =
+            d.layers.iter().flatten().filter_map(|op| if let Op::Attn(a) = op { Some(a) } else { None }).filter(|a| a.prompt_kept.is_some()).collect();
+        if picks.is_empty() && prompts.is_empty() {
             return Ok(None);
         }
         let (mut words, mut most) = (0, 0);
@@ -94,13 +97,21 @@ impl KeptRun {
             let (nb, w) = KeptRun::shape(positions, x.ratio);
             (words, most) = (words.max(x.heads * w), most.max(x.heads * nb));
         }
-        Ok(Some(KeptRun { mask: Buf::zeroed(ch * words * 4)?, scores: Buf::zeroed(ch * most * 4)?, rows: ch, words, most, positions }))
+        for a in &prompts {
+            words = words.max(a.nk * KeptRun::shape(positions, 1).1);
+        }
+        Ok(Some(KeptRun { mask: Buf::zeroed(ch * words * 4)?, scores: Buf::zeroed((ch * most * 4).max(4))?, rows: ch, words, most, positions }))
     }
 
     /// The masks and scores of `n` rows from row `row0` of a pick of `heads` heads over blocks of `block` positions: refused where the room does not hold them.
     pub(super) fn at(&self, heads: usize, block: usize, row0: usize, n: usize) -> Result<KeptAt> {
+        self.at_scored(heads, block, row0, n, true)
+    }
+
+    /// `at`; with `scored` false, the masks alone, of an operation that makes no scores (a window that keeps the prompt: `Dyn::prompt_masks`).
+    pub(super) fn at_scored(&self, heads: usize, block: usize, row0: usize, n: usize, scored: bool) -> Result<KeptAt> {
         let (nb, words) = KeptRun::shape(self.positions, block);
-        if row0 + n > self.rows || heads * words > self.words || heads * nb > self.most {
+        if row0 + n > self.rows || heads * words > self.words || (scored && heads * nb > self.most) {
             return err(format!(
                 "the block-max indexer's masks of rows {row0} to {} of {heads} heads over {nb} blocks: the room holds {} rows of {} mask words and {} scores",
                 row0 + n,
@@ -217,7 +228,8 @@ impl Dyn {
     /// `row0` of the pass: their address and a head's words, for the kernels' arguments.
     pub(super) fn kept_at(&self, a: &AttnOp, block: usize, row0: usize, n: usize) -> Result<(u64, usize)> {
         let r = self.kept.as_ref().ok_or_else(|| Error("an attention over a block-max indexer's picks in a model loaded without their room".into()))?;
-        let at = r.at(a.nk, block, row0, n)?;
+        // (a window that keeps the prompt reads masks and no scores)
+        let at = r.at_scored(a.nk, block, row0, n, a.prompt_kept.is_none())?;
         Ok((at.mask, at.words))
     }
 

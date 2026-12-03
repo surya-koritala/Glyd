@@ -984,6 +984,16 @@ impl RefLayer {
         }
     }
 
+    /// The sequence's prompt is its first `n` tokens (None: it has not ended, every token so far is its): told to an attention whose window keeps the
+    /// prompt (`Attn::prompt_kept`), whose cache holds it (`attention::KvCache::prompt`); nothing for any other block.
+    pub fn prompt_is(&mut self, seq: u32, n: Option<u32>) {
+        if matches!(&self.block.body, Body::Mixer(Mixer::Attention(a)) if a.prompt_kept) {
+            if let SeqState::Attention(c) = self.seqs.entry(seq).or_insert_with(|| SeqState::Attention(attention::KvCache::default())) {
+                c.prompt = n;
+            }
+        }
+    }
+
     /// The sequence's attention cache in this block, where it has one.
     pub fn kv_cache(&self, seq: u32) -> Option<&attention::KvCache> {
         match self.seqs.get(&seq) {

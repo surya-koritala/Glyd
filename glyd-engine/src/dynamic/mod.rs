@@ -2139,7 +2139,11 @@ pub struct Dyn {
     row_routes: std::cell::RefCell<Option<std::collections::HashMap<(usize, usize), Vec<RowRoute>>>>,
     picks: Option<picked::PickRun>,
     /// The block-max indexers' room (`IdxKeys::BlockMax`): each row's masks of the blocks its key-value heads attend to, and the scores they are made of.
+    /// And the room of the masks of a window that keeps the prompt (`attn::AttnOp::prompt_kept`), a bit a position.
     kept: Option<picked::KeptRun>,
+    /// Each sequence's prompt length, by slot, as it was last told (`prompt_is`): what an attention whose window keeps the prompt reads when a pass is
+    /// launched (`prompt_of`). A slot it does not hold, or `usize::MAX`: not told, every token of the sequence is the prompt's.
+    prompts: Vec<usize>,
     /// The latent attentions' scratch, where the model has one.
     mla: Option<mla::MlaRun>,
     /// A verify pass's room (made at the first one), whether a pass is one, and the last chunk's (start, rows) where it was one (`rewind` goes back in it).
@@ -2247,11 +2251,19 @@ struct Seq {
     gmarks: Vec<(&'static str, Ev)>,
 }
 
+/// Whether a description has an attention whose window keeps the prompt (`attn::AttnOp::prompt_kept`): a model whose passes read each row's sequence's
+/// prompt length from the host (`Dyn::prompt_is`).
+pub(crate) fn keeps_prompt(d: &ModelDesc) -> bool {
+    d.layers.iter().flatten().any(|op| matches!(op, Op::Attn(a) if a.prompt_kept.is_some()))
+}
+
 /// The first operation a verify pass (`Dyn::verify_rows`) cannot run as a decode step runs each row, or `Dyn::rewind` cannot go back in: a mixture of experts (its
 /// product groups the pass's rows), a cache or state other than the attention kind's rings (the rows past the kept ones are written over) and the gated delta
 /// rule's (its convolution and recurrence run again over the kept rows). None: the description verifies.
 fn unverifiable_op(d: &ModelDesc) -> Option<&Op> {
     std::iter::once(&d.first).chain(d.layers.iter().flatten()).find(|op| match op {
+        // (an attention whose window keeps the prompt: its masks are a pass's rows' in the pass's order, of what the host holds of each row's sequence)
+        Op::Attn(a) if a.prompt_kept.is_some() => true,
         // (`rewind` goes back in their states: the delta rule's and its convolution's, the n-gram embedding's last tokens and convolution, the compressors' open
         // windows (their rows pooled again over the kept rows' products))
         Op::GdnConv { .. } | Op::GdnDelta { .. } | Op::NgramRows(_) | Op::NgramAdd(_) | Op::Compress { .. } => false,
@@ -3078,6 +3090,18 @@ impl Dyn {
         });
         let kqx = if qx { Some(crate::kern::qwen4x::KernQx::load(&dev)?) } else { None };
         let picks = picked::PickRun::new(d, ch)?;
+        // (a window that keeps the prompt: each row's mask is made of its sequence's prompt length as the host holds it when the pass is launched, which a
+        // draft model's passes, a stage of a model cut over GPUs and a group of GPUs are not told)
+        if keeps_prompt(d) && (draft.is_some() || !whole || tp::comm().is_some()) {
+            return err(format!(
+                "{}: {}: with a draft model ({}), its layers cut over GPUs ({}) or a group of GPUs ({}); it runs on one GPU, alone",
+                d.family,
+                crate::runtime::kinds::Attn::PROMPT_KEPT_NOT_RUN,
+                draft.is_some(),
+                !whole,
+                tp::comm().is_some()
+            ));
+        }
         // (masks for every position a sequence can hold: the positions the rotary's tables are made for)
         let kept = picked::KeptRun::new(d, ch, (ctx + ch + 16).min(d.max_pos))?;
         let ones = if moes().any(|m| m.weigh_act) {
@@ -3207,6 +3231,7 @@ impl Dyn {
             row_routes: std::cell::RefCell::new(None),
             picks,
             kept,
+            prompts: Vec::new(),
             mla,
             verify: None,
             verifying: std::cell::Cell::new(false),
@@ -3263,8 +3288,10 @@ impl Dyn {
         if let Some(c) = tp::comm() {
             c.barrier()?;
         }
-        // (a block that reads the router's choices on the host, an expert cache's, is not captured)
-        if o.graph && e.big.moe.iter().all(|b| !b.reads_host() && (b.resident().is_some() || b.graphable())) {
+        // (a block that reads the router's choices on the host, an expert cache's, is not captured; nor a model whose attention's window keeps the prompt,
+        // whose masks are made of each row's prompt length as the host holds it when a pass is launched: every pass of it is eager, the pieces' and the
+        // decode rows' graphs with it, which are taken where this one is)
+        if o.graph && !keeps_prompt(&e.big.d) && e.big.moe.iter().all(|b| !b.reads_host() && (b.resident().is_some() || b.graphable())) {
             e.capture_graph()?;
             e.rgraph_on = true;
         }
@@ -3325,6 +3352,7 @@ impl Dyn {
         self.dev.make_current()?;
         self.n = 0;
         self.pending = None;
+        self.prompt_is(self.seq, None);
         self.head_reset();
         for b in &self.states {
             b.fill_async(0, self.dev.stream)?;
@@ -4963,6 +4991,24 @@ impl Dyn {
         Ok(logit - l[0])
     }
 
+    /// The sequence in `slot` runs a request whose prompt is its first `n` tokens (None: not said, every token is the prompt's): what an attention whose
+    /// window keeps the prompt masks a row's keys by (`attn::AttnOp::prompt_kept`), read when a pass is launched, so it is told before the pass of the first
+    /// token past the prompt. The scheduler's step is told each time a sequence takes a slot (`ModelStep::prompt_len`). A sequence run outside the
+    /// scheduler is not told: what `prefill` is given is its prompt, and its first `step`, the first token the model wrote, says so (`step_with`: the
+    /// tokens the cache holds then); `reset` and a slot emptied forget it. Nothing else of the engine reads it: a model with no such attention computes
+    /// what it did.
+    pub fn prompt_is(&mut self, slot: usize, n: Option<usize>) {
+        if slot >= self.prompts.len() {
+            self.prompts.resize(slot + 1, usize::MAX);
+        }
+        self.prompts[slot] = n.unwrap_or(usize::MAX);
+    }
+
+    /// The prompt length of the sequence in `slot` as it was last told (`prompt_is`); `usize::MAX` where it was not: every token is the prompt's.
+    pub(crate) fn prompt_of(&self, slot: usize) -> usize {
+        self.prompts.get(slot).copied().unwrap_or(usize::MAX)
+    }
+
     /// The prompt after the tokens already in the cache, in chunks; the token that follows it.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Sample> {
         self.dev.make_current()?;
@@ -5051,6 +5097,10 @@ impl Dyn {
             return err("the cache is full");
         }
         let timed = prof::begin();
+        // (a sequence whose prompt's length nobody said, one run outside the scheduler: the tokens it holds are its prompt, and this one the first written)
+        if self.prompt_of(self.seq) == usize::MAX {
+            self.prompt_is(self.seq, Some(self.n));
+        }
         if hold {
             self.hold_blocks(self.n + 1)?;
         }

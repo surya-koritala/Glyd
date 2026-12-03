@@ -2,12 +2,14 @@
 //! learned sinks, a score soft-cap, a factor on the values, an output gate (a value a channel, or one a head), and the rounding points of `kinds::AttnRounding`. Query head h reads KV head
 //! h / (heads / kv_heads). One token at a time against the sequence's cache; a prompt is its tokens in order. With Ibis's indexer
 //! (`IndexForm::Mean`) a query attends only to the tokens it picks (`mean_picks`); with MiniMax M3's (`IndexForm::Max`) each KV head's queries attend
-//! only to the tokens of the blocks that head's index query keeps (`max_picks`).
+//! only to the tokens of the blocks that head's index query keeps (`max_picks`). A window that keeps the prompt (`Attn::prompt_kept`) reads the sequence's
+//! prompt length from its cache (`KvCache::prompt`). With DASH's router (`IndexForm::Dash`) a query attends to its local window and to the remote blocks the router reads, each
+//! with a bias (`dash_picks`).
 
 use super::Libm;
 use super::{act, bf16, dot, norm::norm, rope, softmax, Params};
 use crate::ffi::{err, Result};
-use crate::runtime::kinds::{Attn, AttnRounding, GateFrom, IndexForm, Indexer, L2Clip, Norm, Rope};
+use crate::runtime::kinds::{Attn, AttnRounding, Dash, GateFrom, IndexForm, Indexer, L2Clip, Norm, Rope};
 
 /// A sequence's keys and values in one layer, each after its norm and rope, with their positions; with an indexer, each token's indexer key (Ibis's:
 /// raw; the block-max indexer's: normed and rotated at the token's position), and how near the last query's picks were to another (`ffn::margin`).
@@ -27,6 +29,22 @@ pub struct KvCache {
     pub kconv: Vec<f32>,
     pub vconv: Vec<f32>,
     pub oconv: Vec<f32>,
+    /// How many of the sequence's first tokens are its prompt's, which an attention whose window keeps the prompt reads (`Attn::prompt_kept`; no other
+    /// does): the positions before it are attended to from any later one. None: not said, the prompt has not ended, and every token is the prompt's
+    /// (each attends to all before it). Whoever runs the sequence says it once the prompt's tokens are known (`RefLayer::prompt_is`).
+    pub prompt: Option<u32>,
+    /// With DASH's router (`IndexForm::Dash`): what the sequence's last query read (`DashRead`: its keys, their biases, the blocks and their priors).
+    pub dash: Option<DashRead>,
+}
+
+/// Whether the query at position `pos` attends to the key at position `key` (at or before it) under the attention's window: every key with none; the last
+/// `window` positions, the query's own among them; and where the window keeps the prompt (`Attn::prompt_kept`), the keys of the sequence's prompt too
+/// (`prompt` its length; None: every token so far is the prompt's).
+pub fn in_window(a: &Attn, prompt: Option<u32>, pos: u32, key: u32) -> bool {
+    match a.window {
+        None => true,
+        Some(w) => pos - key < w as u32 || (a.prompt_kept && prompt.is_none_or(|p| key < p)),
+    }
 }
 
 /// A rope and its angles at a step (`rope::inv_freq_at`).
@@ -141,6 +159,122 @@ pub fn max_choices(ix: &Indexer, local: usize, c: &KvCache, seen: &[usize], q: &
         out.push(Picked { picks: picks.clone(), own: picks, gap, score: judged, block: b });
     }
     Ok(out)
+}
+
+/// The bound DASH's router holds its values and scores to (the readers' activation clamp).
+pub const DASH_CLAMP: f32 = 1e4;
+
+/// The 1.5-entmax of the scores `x` (`kinds::Dash`): z = (x - max x) / 2, then max(z - tau, 0)^2 with tau the threshold at which they sum to 1, found
+/// as the readers find it: over the values sorted from the largest, at each count k the running mean m and mean square s give
+/// tau_k = m - sqrt(max((1 - k (s - m^2)) / k, 0)); the support is the count of k with tau_k <= the k-th value (at least 1), and tau the support's. In f32.
+pub fn entmax15(x: &[f32]) -> Vec<f32> {
+    let top = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let z: Vec<f32> = x.iter().map(|&v| (v - top) / 2.0).collect();
+    let mut sorted = z.clone();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let (mut sum, mut sq, mut support, mut taus) = (0f32, 0f32, 0usize, Vec::with_capacity(z.len()));
+    for (i, &v) in sorted.iter().enumerate() {
+        let k = (i + 1) as f32;
+        sum += v;
+        sq += v * v;
+        let (mean, mean_sq) = (sum / k, sq / k);
+        let tau = mean - ((1.0 - k * (mean_sq - mean * mean)) / k).max(0.0).sqrt();
+        support += usize::from(tau <= v);
+        taus.push(tau);
+    }
+    let Some(&tau) = taus.get(support.max(1) - 1) else { return Vec::new() };
+    z.iter().map(|&v| (v - tau).max(0.0) * (v - tau).max(0.0)).collect()
+}
+
+/// A block's summary of DASH's router (`kinds::Dash`): the weighted mean of its `keys` (each a token's normed and turned router key), the weights the
+/// softmax over them of (key . `cls`) / sqrt(dim) held to +-`DASH_CLAMP`, their sum held to 1e-6 at least. In f32.
+pub fn dash_summary(keys: &[&[f32]], cls: &[f32]) -> Vec<f32> {
+    let inv = 1.0 / (cls.len() as f32).sqrt();
+    let logit: Vec<f32> = keys.iter().map(|k| (dot(k, cls) * inv).clamp(-DASH_CLAMP, DASH_CLAMP)).collect();
+    let top = logit.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let e: Vec<f32> = logit.iter().map(|&l| (l - top).lexp()).collect();
+    let total = e.iter().sum::<f32>().max(1e-6);
+    (0..cls.len()).map(|ch| keys.iter().zip(&e).map(|(k, &w)| w / total * k[ch]).sum::<f32>()).collect()
+}
+
+/// The remote blocks DASH's router reads of the `scored` ones ((block, its summary's score held to +-`DASH_CLAMP`), `kinds::Dash`), `keep` at most:
+/// each (block, prior, bias), in the blocks' order. The scores times `scale` / sqrt(`dim`); the `top_m` best (equal scores: the earlier block) take
+/// their 1.5-entmax prior; the `keep` best of those are read, each with the bias (ln max(prior, floor) - the mean of those logs) / sigma. With them, how
+/// near the choice was to another (`ffn::margin` of the scaled scores at `top_m` and, among those, at `keep`: the lesser).
+pub fn dash_route(d: &Dash, dim: usize, keep: usize, scored: &[(usize, f32)]) -> (Vec<(usize, f32, f32)>, f32) {
+    let by = d.scale / (dim as f32).sqrt();
+    let mut x: Vec<(usize, f32)> = scored.iter().map(|&(b, s)| (b, s * by)).collect();
+    let all: Vec<f32> = x.iter().map(|v| v.1).collect();
+    x.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    x.truncate(d.top_m);
+    let top: Vec<f32> = x.iter().map(|v| v.1).collect();
+    let prior = entmax15(&top);
+    let n = keep.min(x.len());
+    let logp: Vec<f32> = prior[..n].iter().map(|&p| p.max(d.floor).lln()).collect();
+    let mean = logp.iter().sum::<f32>() / n.max(1) as f32;
+    let mut read: Vec<(usize, f32, f32)> = (0..n).map(|i| (x[i].0, prior[i], (logp[i] - mean) / d.sigma)).collect();
+    read.sort_by_key(|r| r.0);
+    (read, super::ffn::margin(&all, d.top_m).min(super::ffn::margin(&top, keep)))
+}
+
+/// What the query at `pos` attends to with DASH (`kinds::Dash`, `ix` its indexer; `q` the query's normed and turned router query, the cache's `ikey`
+/// each token's normed and turned router key, `cls` the role `index_cls`): the cache entries, in order, each with the bias its score takes (a remote
+/// block's; 0 in the local window); the blocks read as `dash_route` gives them; and how near the choice was to another. `prompt`: the length of the
+/// sequence's prompt where the attention's window keeps it (the keys from it on are no remote keys); None: every key at or before the query may be one.
+#[derive(Debug)]
+pub struct DashRead {
+    pub picks: Vec<usize>,
+    pub bias: Vec<f32>,
+    pub blocks: Vec<(usize, f32, f32)>,
+    pub gap: f32,
+}
+
+pub fn dash_picks(ix: &Indexer, d: &Dash, cls: &[f32], c: &KvCache, q: &[f32], pos: u32, prompt: Option<u32>) -> Result<DashRead> {
+    let (b, dim) = (ix.block, ix.head_dim);
+    let keep = ix.top_k / b.max(1);
+    if b == 0 || keep == 0 || d.local == 0 || d.top_m < keep || !(d.sigma > 0.0) || !(d.floor > 0.0) || ix.top_k % b != 0 {
+        return err(format!("attention: a DASH router of {ix:?}: blocks of a position or more, a local block or more, whole blocks read, no more than its entmax is over, a sigma and a floor above 0"));
+    }
+    if c.ikey.len() != c.pos.len() || q.len() != dim || cls.len() != dim || ix.heads != 1 {
+        return err(format!(
+            "attention: a DASH router of {} heads, {} query values and {} of its block weights of {dim}, {} keys for {} tokens: one head",
+            ix.heads,
+            q.len(),
+            cls.len(),
+            c.ikey.len(),
+            c.pos.len()
+        ));
+    }
+    let (p, local) = (pos as usize, d.local * b);
+    let at = |t: usize| c.pos[t] as usize;
+    // (the keys a remote block is made of: at or before the query, and of the prompt where the window keeps it)
+    let remote = |t: usize| at(t) <= p && prompt.is_none_or(|n| at(t) < n as usize);
+    let mut by_block: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    if p / b >= d.local {
+        for t in (0..c.pos.len()).filter(|&t| remote(t) && at(t) / b <= p / b - d.local) {
+            by_block.entry(at(t) / b).or_default().push(t);
+        }
+    }
+    let inv = 1.0 / (dim as f32).sqrt();
+    let scored: Vec<(usize, f32)> = by_block
+        .iter()
+        .map(|(&j, toks)| {
+            let keys: Vec<&[f32]> = toks.iter().map(|&t| &c.ikey[t][..]).collect();
+            (j, (dot(q, &dash_summary(&keys, cls)) * inv).clamp(-DASH_CLAMP, DASH_CLAMP))
+        })
+        .collect();
+    let (blocks, gap) = dash_route(d, dim, keep, &scored);
+    let (mut picks, mut bias) = (Vec::new(), Vec::new());
+    for t in (0..c.pos.len()).filter(|&t| at(t) <= p) {
+        if p - at(t) < local {
+            picks.push(t);
+            bias.push(0.0);
+        } else if let Some(r) = blocks.iter().find(|r| r.0 == at(t) / b).filter(|_| remote(t)) {
+            picks.push(t);
+            bias.push(r.2);
+        }
+    }
+    Ok(DashRead { picks, bias, blocks, gap })
 }
 
 /// The rope on `x` at `pos`: in bf16 arithmetic where `rope16`, else in f32 then rounded by `r16`.
@@ -431,10 +565,50 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         }
         _ => None,
     };
+    // (DASH's router: its query and this token's key, each from its own product, normed by one plus a weight, held to the clamp and turned at this
+    // token's position by the attention's rotary; f32 throughout, whatever the attention's rounding)
+    let idash = match &a.indexer {
+        Some(ix @ Indexer { form: IndexForm::Dash(d), .. }) => {
+            let dim = ix.head_dim;
+            let Some((r, (inv, af))) = &rot else {
+                return err("attention: a DASH router with no rotary: its queries and keys turn by the attention's");
+            };
+            let windowed = match (a.window, a.prompt_kept) {
+                (None, false) => false,
+                (Some(w), true) if w == d.local * ix.block => true,
+                (w, kept) => {
+                    return err(format!(
+                        "attention: a DASH router of {} local blocks of {} under a window of {w:?} (the prompt kept {kept}): no window, or its local window \
+                         as the window that keeps the prompt",
+                        d.local, ix.block
+                    ))
+                }
+            };
+            if store.is_some() || a.sinks || a.token_sinks || a.rel.is_some() || a.softcap.is_some() || dim != hd || r.dim != hd {
+                return err(format!(
+                    "attention: a DASH router of {dim} beside heads of {hd} under a rotary of {}, with sinks, relative logits, a soft-cap or another \
+                     block's keys: its queries and keys are a head wide and turn as the attention's, whose scores take the blocks' biases alone",
+                    r.dim
+                ));
+            }
+            let (mut q, mut key) = (p.prod("index_q", h)?, p.prod("index_k", h)?);
+            if q.len() != dim || key.len() != dim {
+                return err(format!("attention: a DASH router's products of {} and {} values for one head of {dim}", q.len(), key.len()));
+            }
+            for (x, role) in [(&mut q, "index_q_norm"), (&mut key, "index_k_norm")] {
+                let y = norm(&d.norm, x, Some(p.vec(role)?), None);
+                x.iter_mut().zip(y).for_each(|(h, y)| *h = y.clamp(-DASH_CLAMP, DASH_CLAMP));
+                rope::apply(r, inv, *af, x, pos);
+            }
+            c.ikey.push(key);
+            Some((ix, d, q, windowed))
+        }
+        _ => None,
+    };
     // (the indexer's queries, normed and rotated as the attention's, and this token's raw key, from one product)
     let iq = match &a.indexer {
         None => None,
-        Some(_) if imax.is_some() => None,
+        Some(_) if imax.is_some() || idash.is_some() => None,
         Some(ix) => {
             let IndexForm::Mean { norm: inorm } = ix.form else {
                 return err(
@@ -472,10 +646,36 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         Some(st) => st,
         None => &*c,
     };
-    let seen: Vec<usize> = (0..src.pos.len()).filter(|&j| src.pos[j] <= pos && a.window.is_none_or(|w| pos - src.pos[j] < w as u32)).collect();
+    if a.prompt_kept && (a.window.is_none() || store.is_some() || (a.indexer.is_some() && idash.is_none())) {
+        return err(format!(
+            "attention: a window that keeps the prompt with a window of {:?}, another block's keys and values {}, an indexer {}: it is a window's option, over \
+             keys of its own that no indexer picks among",
+            a.window,
+            store.is_some(),
+            a.indexer.is_some()
+        ));
+    }
+    let seen: Vec<usize> = (0..src.pos.len()).filter(|&j| src.pos[j] <= pos && in_window(a, src.prompt, pos, src.pos[j])).collect();
     // (the tokens attended to: one list for every head, or with the block-max indexer a list a KV head)
     let mut records = None;
+    // (DASH: the local window and the remote blocks its router reads, each remote key with its block's bias; the keys from the prompt's end on are
+    // remote to no query where the window keeps the prompt)
+    let (mut biases, mut dash_read): (Option<Vec<f32>>, Option<DashRead>) = (None, None);
+    let dash = match &idash {
+        Some((ix, d, q, windowed)) => {
+            let read = dash_picks(ix, d, p.vec("index_cls")?, src, q, pos, src.prompt.filter(|_| *windowed))?;
+            if read.picks.iter().any(|j| !seen.contains(j)) {
+                return err(format!("attention: a DASH router's keys at position {pos} that its window does not hold"));
+            }
+            biases = Some(read.bias.clone());
+            let out = (vec![read.picks.clone()], read.gap);
+            dash_read = Some(read);
+            Some(out)
+        }
+        None => None,
+    };
     let (picked, margin) = match (iq, imax) {
+        _ if dash.is_some() => dash.unwrap_or_default(),
         (Some((ix, inorm, q)), _) => {
             let (seen, margin) = mean_picks(ix, &inorm, p, src, &seen, &q, &rot, &r16, rope16)?;
             (vec![seen], margin)
@@ -512,8 +712,14 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         let qh = &q[head * hd..][..hd];
         let mut s: Vec<f32> = seen
             .iter()
-            .map(|&j| {
+            .enumerate()
+            .map(|(at, &j)| {
                 let x = r_score(r_score(dot(qh, &src.k[j][kv * hd..][..hd])) * scale);
+                // (DASH: a remote key's score plus its block's bias, in f32; any other attention's score as it is)
+                let x = match &biases {
+                    Some(b) => x + b[at],
+                    None => x,
+                };
                 let x = match a.softcap {
                     Some(cap) => r_score(cap * (x / cap).ltanh()),
                     None => x,
@@ -564,6 +770,9 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         out = norm(n, &out, None, None).into_iter().map(r16).collect();
     }
     c.margin = margin;
+    if dash_read.is_some() {
+        c.dash = dash_read;
+    }
     // (each KV head's record of this query, where a check reads them)
     if let (Some(each), Some(kept)) = (records, c.picked.as_mut()) {
         kept.resize_with(each.len().max(kept.len()), Vec::new);
@@ -621,6 +830,7 @@ mod tests {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let mut p = Params::new();
         let bfv = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<_>>();
@@ -636,6 +846,78 @@ mod tests {
         let mut c = KvCache::default();
         let x = fill("attn.input", tokens * hidden, -1.0, 1.0);
         (0..tokens).flat_map(|t| step(a, p, &mut c, &x[t * hidden..][..hidden], t as u32).unwrap()).collect()
+    }
+
+    /// A window that keeps the prompt, by hand: eight tokens, the first three the prompt's, a window of two. The keys each row attends to are the list
+    /// written out here (a prompt's row: every token up to its own; a written row: the prompt, then its last two positions, its own among them; rows 5,
+    /// 6 and 7 have masked keys between), and each row's output is, bit for bit, the attention over the whole context on a cache that holds those keys
+    /// alone. So the prompt's rows are the plain attention's; so are the rows written while fewer than the window's tokens are (rows 3 and 4); and
+    /// until the prompt's length is said every row is. The plain window, which forgets the prompt, is another function from row 2 on. At each rounding.
+    /// With no window, beside another block's keys and values or beside an indexer the option is refused.
+    #[test]
+    fn a_window_that_keeps_the_prompt_by_hand() {
+        let (nh, nk, hd, hidden, tokens, prompt, window) = (4, 2, 8, 16, 8usize, 3u32, 2usize);
+        let kept: [&[usize]; 8] = [&[0], &[0, 1], &[0, 1, 2], &[0, 1, 2, 3], &[0, 1, 2, 3, 4], &[0, 1, 2, 4, 5], &[0, 1, 2, 5, 6], &[0, 1, 2, 6, 7]];
+        for rounding in [AttnRounding::F32, AttnRounding::Flash] {
+            let (whole, p) = layer(nh, nk, hd, hidden);
+            let whole = Attn { rounding, ..whole };
+            let a = Attn { window: Some(window), prompt_kept: true, ..whole.clone() };
+            let x = fill("attn.input", tokens * hidden, -1.0, 1.0);
+            let row = |t: usize| &x[t * hidden..][..hidden];
+            // (the rule itself, key by key)
+            for (t, keys) in kept.iter().enumerate() {
+                let got: Vec<usize> = (0..=t).filter(|&j| in_window(&a, Some(prompt), t as u32, j as u32)).collect();
+                assert_eq!(got, *keys, "row {t}");
+                assert!((0..=t).all(|j| in_window(&a, None, t as u32, j as u32)), "row {t}, the prompt not ended");
+            }
+            // (the whole context's rows, and every token's key and value as a cache holds them)
+            let mut all = KvCache::default();
+            let plain: Vec<Vec<f32>> = (0..tokens).map(|t| step(&whole, &p, &mut all, row(t), t as u32).unwrap()).collect();
+            // (each row on a cache of the keys the list gives it, its own pushed by the step)
+            let by_hand = |t: usize| {
+                let mut c = KvCache::default();
+                for &j in kept[t].iter().filter(|&&j| j != t) {
+                    (c.pos.push(all.pos[j]), c.k.push(all.k[j].clone()), c.v.push(all.v[j].clone()));
+                }
+                step(&whole, &p, &mut c, row(t), t as u32).unwrap()
+            };
+            let mut c = KvCache { prompt: Some(prompt), ..KvCache::default() };
+            let got: Vec<Vec<f32>> = (0..tokens).map(|t| step(&a, &p, &mut c, row(t), t as u32).unwrap()).collect();
+            for t in 0..tokens {
+                assert_eq!(got[t], by_hand(t), "{rounding:?}, row {t}");
+                assert_eq!(got[t] == plain[t], t < prompt as usize + window, "{rounding:?}, row {t} against the whole context");
+            }
+            // (every key is cached, the masked ones too: a later row of a longer window would read them)
+            assert_eq!((c.pos.len(), &c.k, &c.v), (tokens, &all.k, &all.v));
+            // (the prompt not ended: the whole context, at every row)
+            let mut open = KvCache::default();
+            assert!((0..tokens).all(|t| step(&a, &p, &mut open, row(t), t as u32).unwrap() == plain[t]), "{rounding:?}");
+            // (said after its tokens ran, as a prompt run a token at a time says it: the rows after read it)
+            let mut late = KvCache::default();
+            for t in 0..tokens {
+                if t == prompt as usize {
+                    late.prompt = Some(prompt);
+                }
+                assert_eq!(step(&a, &p, &mut late, row(t), t as u32).unwrap(), got[t], "{rounding:?}, row {t}");
+            }
+            // (the plain window forgets the prompt: its rows 0 and 1 see what the option's do, and from row 2 on it is another function)
+            let forgets = Attn { prompt_kept: false, ..a.clone() };
+            let mut cw = KvCache { prompt: Some(prompt), ..KvCache::default() };
+            let slid: Vec<Vec<f32>> = (0..tokens).map(|t| step(&forgets, &p, &mut cw, row(t), t as u32).unwrap()).collect();
+            assert!((0..tokens).all(|t| (slid[t] == got[t]) == (t < window)), "{rounding:?}");
+        }
+        // (what it is not)
+        let (whole, p) = layer(nh, nk, hd, hidden);
+        let x = fill("attn.input", hidden, -1.0, 1.0);
+        let no_window = Attn { prompt_kept: true, ..whole.clone() };
+        let e = step(&no_window, &p, &mut KvCache::default(), &x, 0).unwrap_err();
+        assert!(e.msg.contains("a window that keeps the prompt") && e.msg.contains("a window of None"), "{}", e.msg);
+        let shares = Attn { window: Some(window), prompt_kept: true, kv_from: Some(0), ..whole.clone() };
+        let e = step_with(&shares, &p, &mut KvCache::default(), Some(&KvCache::default()), &x, 0).unwrap_err();
+        assert!(e.msg.contains("another block's keys and values true"), "{}", e.msg);
+        // (its description says the option only where it is set)
+        assert!(format!("{:?}", Attn { window: Some(window), prompt_kept: true, ..whole.clone() }).ends_with("prompt_kept: true }"));
+        assert!(!format!("{whole:?}").contains("prompt_kept"));
     }
 
     /// A value residual by hand. The first token attends to itself alone, so each head's output is its key-value head's values: the output is `o` of
@@ -1219,5 +1501,293 @@ mod tests {
         // (a `g` of a value a channel under a gate of a value a head)
         let mut c = KvCache::default();
         assert!(step(&a, &own, &mut c, &fill("attn.input", hidden, -1.0, 1.0), 0).unwrap_err().msg.contains("output gate"));
+    }
+
+    /// DASH's router's kind for the tests: blocks of `block` positions, `local` of them the window, `keep` remote blocks read of the `top_m` best.
+    fn dash_ix(dim: usize, block: usize, local: usize, keep: usize, top_m: usize, scale: f32, floor: f32, sigma: f32) -> (Indexer, Dash) {
+        use crate::runtime::kinds::PageAxis;
+        let pages = PageAxis { pairs: 1, theta: 256.0, modulo: 2 };
+        let d = Dash { norm: Norm::rms_plus_one(1e-6), local, top_m, scale, floor, sigma, pages, image_only: true };
+        let ix = Indexer {
+            heads: 1,
+            head_dim: dim,
+            top_k: keep * block,
+            block,
+            shared: false,
+            form: IndexForm::Dash(d),
+            rope: 0,
+            rope_style: None,
+            q_in: None,
+            pos_scale: false,
+        };
+        (ix, d)
+    }
+
+    /// The 1.5-entmax on vectors worked by hand. Scores 0 and -2 are z = 0 and -1: at one value tau = 0 - sqrt(1) = -1; at two, mean -1/2 and mean
+    /// square 1/2, tau = -1/2 - sqrt((1 - 2/4) / 2) = -1, which the second value still reaches: the priors are (0 + 1)^2 and 0. Two equal scores share
+    /// it. Scores 3, 2 and -1 are z = 0, -1/2 and -2: at two values tau = -1/4 - sqrt(0.4375) = -0.911438, at three the root's argument is below 0 and
+    /// tau = -5/6, above -2: a support of two, priors 0.911438^2 and 0.411438^2, which sum to 1. The order of the scores is no part of it.
+    #[test]
+    fn the_entmax_by_hand() {
+        assert_eq!(entmax15(&[0.0, -2.0]), vec![1.0, 0.0]);
+        assert_eq!(entmax15(&[7.0]), vec![1.0]);
+        assert!(entmax15(&[]).is_empty());
+        let even = entmax15(&[1.5, 1.5]);
+        assert!((even[0] - 0.5).abs() < 1e-6 && even[0] == even[1], "{even:?}");
+        let p = entmax15(&[3.0, 2.0, -1.0]);
+        assert!((p[0] - 0.830_719).abs() < 1e-5 && (p[1] - 0.169_281).abs() < 1e-5 && p[2] == 0.0, "{p:?}");
+        assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        let turned = entmax15(&[-1.0, 3.0, 2.0]);
+        assert_eq!(turned, vec![p[2], p[0], p[1]]);
+        // (a wide support: eight scores a hundredth apart all take part, and sum to 1)
+        let wide = entmax15(&(0..8).map(|i| i as f32 * 0.01).collect::<Vec<_>>());
+        assert!(wide.iter().all(|&v| v > 0.0) && wide.windows(2).all(|w| w[0] < w[1]) && (wide.iter().sum::<f32>() - 1.0).abs() < 1e-5, "{wide:?}");
+    }
+
+    /// A block's summary by hand, in four channels with the weighing vector (2, 0, 0, 0): the keys (2, 1, 0, 0) and (0, 0, 1, 0) have the logits
+    /// 2 x 2 / sqrt(4) = 2 and 0, the weights 1 / (1 + e^-2) = 0.880797 and 0.119203. One key is its own summary; a vector of zeros means the keys; and
+    /// logits past the clamp are held to it (4e5 and 2e5 both 1e4: the mean).
+    #[test]
+    fn a_dash_blocks_summary_by_hand() {
+        let (a, b) = ([2.0f32, 1.0, 0.0, 0.0], [0.0f32, 0.0, 1.0, 0.0]);
+        let got = dash_summary(&[&a, &b], &[2.0, 0.0, 0.0, 0.0]);
+        for (g, w) in got.iter().zip([1.761_594, 0.880_797, 0.119_203, 0.0]) {
+            assert!((g - w).abs() < 1e-6, "{got:?}");
+        }
+        assert_eq!(dash_summary(&[&a], &[2.0, 0.0, 0.0, 0.0]), a.to_vec());
+        assert_eq!(dash_summary(&[&a, &b], &[0.0; 4]), vec![1.0, 0.5, 0.5, 0.0]);
+        let (far, nearer) = ([4e5f32, 0.0, 0.0, 0.0], [2e5f32, 0.0, 0.0, 0.0]);
+        assert_eq!(dash_summary(&[&far, &nearer], &[2.0, 0.0, 0.0, 0.0]), vec![3e5, 0.0, 0.0, 0.0]);
+    }
+
+    /// The router's choice of blocks by hand, in heads of 4 with a scale of 4 (the scores times 4 / sqrt(4) = 2). Blocks 0 to 3 score 1.5, 1, -5 and
+    /// -0.5: 3, 2, -10 and -1. The entmax is over the three best (blocks 0, 1 and 3: `the_entmax_by_hand`'s 3, 2 and -1), priors 0.830719, 0.169281 and
+    /// 0. Two read: blocks 0 and 1, their logs -0.185464 and -1.776196 about their mean, over a sigma of 2: +-0.397683. Three read: block 3 at the
+    /// floor 1e-4, a log of -9.210340; the mean -3.724000, the biases 1.769268, 0.973902 and -2.743170. The choice is as near to another as block 3
+    /// is to block 2 at the cut of three (9 in 10), nearer than the second to the third at the cut of two (3 in 3). Equal scores keep the earlier block.
+    #[test]
+    fn the_dash_router_reads_the_best_blocks_by_hand() {
+        let scored = [(0, 1.5f32), (1, 1.0), (2, -5.0), (3, -0.5)];
+        let (_, d) = dash_ix(4, 2, 1, 2, 3, 4.0, 1e-4, 2.0);
+        let (read, gap) = dash_route(&d, 4, 2, &scored);
+        assert_eq!(read.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1]);
+        assert!((read[0].1 - 0.830_719).abs() < 1e-5 && (read[1].1 - 0.169_281).abs() < 1e-5, "{read:?}");
+        assert!((read[0].2 - 0.397_683).abs() < 1e-5 && (read[1].2 + 0.397_683).abs() < 1e-5, "{read:?}");
+        assert_eq!(gap, 0.9);
+        let (three, _) = dash_route(&d, 4, 3, &scored);
+        assert_eq!(three.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1, 3]);
+        for (r, want) in three.iter().zip([1.769_268f32, 0.973_902, -2.743_170]) {
+            assert!((r.2 - want).abs() < 1e-5, "{three:?}");
+        }
+        assert_eq!(three[2].1, 0.0);
+        // (the biases of the blocks read are about 0: they move no score together)
+        assert!(three.iter().map(|r| r.2).sum::<f32>().abs() < 1e-5);
+        // (fewer blocks than are read: each is, and one alone has no bias)
+        let (one, gap) = dash_route(&d, 4, 2, &scored[..1]);
+        assert_eq!((one, gap), (vec![(0, 1.0, 0.0)], f32::INFINITY));
+        assert_eq!(dash_route(&d, 4, 2, &[]).0, Vec::new());
+        // (equal scores: the earlier blocks)
+        let (_, two) = dash_ix(4, 2, 1, 2, 2, 4.0, 1e-4, 2.0);
+        let even = dash_route(&two, 4, 2, &[(0, 1.0), (1, 1.0), (2, 1.0)]).0;
+        assert_eq!(even.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    /// A row's keys and biases by hand: keys of two channels, the first 1, 3, 5, 5, -2, 0, 9, 9 at positions 0 to 7 and the second 0, blocks of 2
+    /// positions, one of them the local window, a weighing vector of zeros (a block's summary its keys' mean: 2, 5, -1, 9) and a scale of 2 (a score is
+    /// the summary times the query over sqrt(2), times 2 / sqrt(2): the summary itself for the query (1, 0)).
+    ///  - the query at position 7: its window positions 6 and 7; blocks 0, 1 and 2 remote (block 3 is its own). The two best, blocks 1 and 0 (5 and 2:
+    ///    z = 0 and -1.5, a support of one), have priors 1 and 0. One read: block 1, no bias. Two read, at a floor of 0.01: the logs 0 and -4.60517
+    ///    about -2.302585, so block 1's keys take +2.302585 and block 0's -2.302585;
+    ///  - the query (-1, 0) at position 6: its window positions 5 and 6. Block 2 (positions 4 and 5) is the best (1), then block 0 (-2): position 4 is
+    ///    read as block 2's, with its bias, and position 5 as the window's, with none;
+    ///  - a prompt of 3 tokens where the window keeps it: block 1's summary is of position 2 alone (5), block 2 holds no key of the prompt and is no
+    ///    remote block, and position 3, which the model wrote, is read by no query past its window;
+    ///  - while the query is in the first local block there is nothing remote.
+    #[test]
+    fn a_dash_rows_keys_and_biases_by_hand() {
+        let firsts = [1.0f32, 3.0, 5.0, 5.0, -2.0, 0.0, 9.0, 9.0];
+        let c = KvCache { pos: (0..8).collect(), ikey: firsts.iter().map(|&a| vec![a, 0.0]).collect(), ..KvCache::default() };
+        let cls = [0.0f32, 0.0];
+        let ln100 = 100f32.lln();
+        let (one, d1) = dash_ix(2, 2, 1, 1, 2, 2.0, 0.01, 1.0);
+        let r = dash_picks(&one, &d1, &cls, &c, &[1.0, 0.0], 7, None).unwrap();
+        assert_eq!((r.picks, r.bias, r.blocks), (vec![2, 3, 6, 7], vec![0.0; 4], vec![(1, 1.0, 0.0)]));
+        let (two, d2) = dash_ix(2, 2, 1, 2, 2, 2.0, 0.01, 1.0);
+        let r = dash_picks(&two, &d2, &cls, &c, &[1.0, 0.0], 7, None).unwrap();
+        assert_eq!(r.picks, vec![0, 1, 2, 3, 6, 7]);
+        for (b, want) in r.bias.iter().zip([-0.5, -0.5, 0.5, 0.5, 0.0, 0.0]) {
+            assert!((b - want * ln100).abs() < 1e-5, "{:?}", r.bias);
+        }
+        assert_eq!(r.blocks.iter().map(|b| (b.0, b.1)).collect::<Vec<_>>(), vec![(0, 0.0), (1, 1.0)]);
+        // (blocks 1 and 0 lead block 2 by 2 - -1 in the largest score, 5)
+        assert!((r.gap - 0.6).abs() < 1e-6, "{}", r.gap);
+        // (a block read that reaches into the window: its key there is the window's)
+        let r = dash_picks(&two, &d2, &cls, &c, &[-1.0, 0.0], 6, None).unwrap();
+        assert_eq!(r.picks, vec![0, 1, 4, 5, 6]);
+        for (b, want) in r.bias.iter().zip([-0.5, -0.5, 0.5, 0.0, 0.0]) {
+            assert!((b - want * ln100).abs() < 1e-5, "{:?}", r.bias);
+        }
+        // (the prompt kept: its keys alone are remote)
+        let r = dash_picks(&two, &d2, &cls, &c, &[1.0, 0.0], 7, Some(3)).unwrap();
+        assert_eq!(r.picks, vec![0, 1, 2, 6, 7]);
+        assert_eq!(r.blocks.iter().map(|b| (b.0, b.1)).collect::<Vec<_>>(), vec![(0, 0.0), (1, 1.0)]);
+        for (b, want) in r.bias.iter().zip([-0.5, -0.5, 0.5, 0.0, 0.0]) {
+            assert!((b - want * ln100).abs() < 1e-5, "{:?}", r.bias);
+        }
+        // (a prompt that ends inside the first block: one remote block, of one key)
+        let r = dash_picks(&two, &d2, &cls, &c, &[1.0, 0.0], 7, Some(1)).unwrap();
+        assert_eq!((r.picks, r.bias, r.blocks), (vec![0, 6, 7], vec![0.0; 3], vec![(0, 1.0, 0.0)]));
+        // (nothing remote yet: every key at or before the query, and no choice)
+        let r = dash_picks(&two, &d2, &cls, &c, &[1.0, 0.0], 1, None).unwrap();
+        assert_eq!((r.picks, r.bias, r.blocks.len(), r.gap), (vec![0, 1], vec![0.0; 2], 0, f32::INFINITY));
+        // (two local blocks: at position 7 blocks 0 and 1 are remote, positions 4 to 7 the window)
+        let (wide, dw) = dash_ix(2, 2, 2, 1, 2, 2.0, 0.01, 1.0);
+        let r = dash_picks(&wide, &dw, &cls, &c, &[1.0, 0.0], 7, None).unwrap();
+        assert_eq!((r.picks, r.blocks), (vec![2, 3, 4, 5, 6, 7], vec![(1, 1.0, 0.0)]));
+        // (what is no router: more than one head, more read than the entmax is over, no local block)
+        let heads = Indexer { heads: 2, ..two.clone() };
+        assert!(dash_picks(&heads, &d2, &cls, &c, &[1.0, 0.0], 7, None).unwrap_err().msg.contains("one head"));
+        let (many, dm) = dash_ix(2, 2, 1, 3, 2, 2.0, 0.01, 1.0);
+        assert!(dash_picks(&many, &dm, &cls, &c, &[1.0, 0.0], 7, None).is_err());
+        let (none, dn) = dash_ix(2, 2, 0, 1, 2, 2.0, 0.01, 1.0);
+        assert!(dash_picks(&none, &dn, &cls, &c, &[1.0, 0.0], 7, None).is_err());
+    }
+
+    /// DASH's rotary at page 0 is a rotary by position of the stated frequencies: of a head of 8, three pairs turn at 10,000^(-i / 3) (the exponents
+    /// over the pairs that turn by position, "resample") or 10,000^(-2 i / 8) ("truncate"), and the fourth, the page's, does not turn. So the six
+    /// channels of the first three pairs are the plain rotary of a head of 6 where the exponents are over those pairs, and channels 3 and 7 are as
+    /// they were.
+    #[test]
+    fn the_dash_rotary_at_page_0_is_the_rotary_by_position() {
+        use crate::runtime::kinds::{RopeScaling, RopeStyle};
+        let of = |freq_dim: usize| Rope { theta: 1e4, dim: 8, freqs: 3, freq_dim, style: RopeStyle::Half, scaling: RopeScaling::None, mrope: None };
+        let (inv, af) = rope::inv_freq(&of(6));
+        let third = (1e4f64).lpowf(-1.0 / 3.0);
+        assert_eq!((inv.clone(), af), (vec![1.0, third as f32, (third * third) as f32, 0.0], 1.0));
+        assert_eq!(rope::inv_freq(&of(8)).0, vec![1.0, 0.1, 0.01, 0.0]);
+        let x = fill("dash.rope", 8, -1.0, 1.0);
+        let mut y = x.clone();
+        rope::apply(&of(6), &inv, af, &mut y, 5);
+        let plain = Rope::plain(1e4, 6);
+        let mut six = vec![x[0], x[1], x[2], x[4], x[5], x[6]];
+        let (pi, pa) = rope::inv_freq(&plain);
+        rope::apply(&plain, &pi, pa, &mut six, 5);
+        assert_eq!(vec![y[0], y[1], y[2], y[4], y[5], y[6]], six);
+        assert_eq!((y[3], y[7]), (x[3], x[7]));
+        assert!(y[0] != x[0] && y[2] != x[2]);
+    }
+
+    /// DASH on a layer, against its parts written out. Fourteen tokens, 4 heads over 2 key heads of 8, blocks of 2 positions, two of them the window
+    /// (4 positions), 2 remote blocks read of the 3 best.
+    ///  - each token's router key in the cache is its product, normed by one plus the weight and turned at its position by the attention's rotary;
+    ///  - while a row is in the first two blocks nothing is remote, and its output is the attention's over the whole context, bit for bit;
+    ///  - every row's output is the softmax a head over the keys `dash_picks` gives it, each score plus its bias, written out here from the cache's
+    ///    keys and values and the row's own turned queries;
+    ///  - with a sigma past any log the biases move no score and a row is, bit for bit, the attention over the whole context on a cache of the keys read alone;
+    ///  - where the window keeps the prompt (7 tokens) a written row reads no written key past its window, and the rows of the prompt are as with no
+    ///    window; until the prompt's length is said every row is.
+    /// A window that is not the local one, sinks and a router of another width are refused.
+    #[test]
+    fn dash_attention_by_hand() {
+        use crate::runtime::kinds::{RopeScaling, RopeStyle};
+        let (nh, nk, hd, hidden, tokens, prompt) = (4usize, 2usize, 8usize, 16usize, 14usize, 7u32);
+        let (base, mut p) = layer(nh, nk, hd, hidden);
+        let r = Rope { theta: 1e4, dim: hd, freqs: hd / 2 - 1, freq_dim: hd - 2, style: RopeStyle::Half, scaling: RopeScaling::None, mrope: None };
+        let whole = Attn { q_norm: None, k_norm: None, v_norm: None, rope: Some(r.clone()), ..base };
+        for (role, lo, hi) in [("index_q", -0.3, 0.3), ("index_k", -0.3, 0.3)] {
+            p.put(role, &[hd, hidden], fill(&format!("dash.{role}"), hd * hidden, lo, hi));
+        }
+        p.put("index_q_norm", &[hd], fill("dash.index_q_norm", hd, -0.1, 0.1));
+        p.put("index_k_norm", &[hd], fill("dash.index_k_norm", hd, -0.1, 0.1));
+        p.put("index_cls", &[hd], fill("dash.index_cls", hd, -1.0, 1.0));
+        let (ix, d) = dash_ix(hd, 2, 2, 2, 3, 6.0, 1e-3, 1.0);
+        let a = Attn { indexer: Some(ix.clone()), ..whole.clone() };
+        let x = fill("attn.input", tokens * hidden, -1.0, 1.0);
+        let row = |t: usize| &x[t * hidden..][..hidden];
+        let mut all = KvCache::default();
+        let plain: Vec<Vec<f32>> = (0..tokens).map(|t| step(&whole, &p, &mut all, row(t), t as u32).unwrap()).collect();
+        let mut c = KvCache::default();
+        let got: Vec<Vec<f32>> = (0..tokens).map(|t| step(&a, &p, &mut c, row(t), t as u32).unwrap()).collect();
+        assert_eq!((&c.k, &c.v, c.ikey.len()), (&all.k, &all.v, tokens));
+        // (a token's router key, and a row's router query)
+        let routed = |role: &str, t: usize| {
+            let mut v = norm(&d.norm, &p.prod(role, row(t)).unwrap(), p.opt(&format!("{role}_norm")), None);
+            let (inv, af) = rope::inv_freq_at(&r, t as u32 + 1);
+            rope::apply(&r, &inv, af, &mut v, t as u32);
+            v
+        };
+        for t in 0..tokens {
+            assert_eq!(c.ikey[t], routed("index_k", t), "token {t}'s router key");
+        }
+        // (a row written out: the softmax a head over the keys read, each score plus its bias)
+        let by_hand = |t: usize, read: &DashRead| {
+            let mut q = p.prod("q", row(t)).unwrap();
+            let (inv, af) = rope::inv_freq_at(&r, t as u32 + 1);
+            q.chunks_mut(hd).for_each(|h| rope::apply(&r, &inv, af, h, t as u32));
+            let mut out = Vec::new();
+            for head in 0..nh {
+                let kv = head / (nh / nk);
+                let mut s: Vec<f32> =
+                    read.picks.iter().zip(&read.bias).map(|(&j, &b)| dot(&q[head * hd..][..hd], &all.k[j][kv * hd..][..hd]) * whole.scale + b).collect();
+                softmax(&mut s);
+                out.extend((0..hd).map(|ch| read.picks.iter().zip(&s).map(|(&j, &w)| w * all.v[j][kv * hd + ch]).sum::<f32>()));
+            }
+            p.prod("o", &out).unwrap()
+        };
+        let (mut biased, mut left_out) = (0, 0);
+        for t in 0..tokens {
+            let read = dash_picks(&ix, &d, p.vec("index_cls").unwrap(), &c, &routed("index_q", t), t as u32, None).unwrap();
+            assert_eq!(read.blocks.len(), (t / 2).saturating_sub(1).min(2), "row {t}");
+            assert_eq!(got[t] == plain[t], t < 4 || read.picks.len() == t + 1 && read.bias.iter().all(|&b| b == 0.0), "row {t} against the whole context");
+            crate::runtime::reference::testing::assert_close(&got[t], &by_hand(t, &read), 1e-5, &format!("row {t}"));
+            biased += usize::from(read.bias.iter().any(|&b| b != 0.0));
+            left_out += usize::from(read.picks.len() < t + 1);
+        }
+        assert!(biased >= 6 && left_out >= 4, "{biased} rows with a bias, {left_out} with keys left out");
+        // (no bias: the attention over the whole context on the keys read alone, bit for bit)
+        let (flat_ix, flat) = dash_ix(hd, 2, 2, 2, 3, 6.0, 1e-3, 1e38);
+        let unbiased = Attn { indexer: Some(flat_ix.clone()), ..whole.clone() };
+        let mut cu = KvCache::default();
+        for t in 0..tokens {
+            let o = step(&unbiased, &p, &mut cu, row(t), t as u32).unwrap();
+            let read = dash_picks(&flat_ix, &flat, p.vec("index_cls").unwrap(), &cu, &routed("index_q", t), t as u32, None).unwrap();
+            // (a bias below any score's last bit)
+            assert!(read.bias.iter().all(|&b| b.abs() < 1e-30), "row {t}: {:?}", read.bias);
+            let mut alone = KvCache::default();
+            for &j in read.picks.iter().filter(|&&j| j != t) {
+                (alone.pos.push(all.pos[j]), alone.k.push(all.k[j].clone()), alone.v.push(all.v[j].clone()));
+            }
+            assert_eq!(o, step(&whole, &p, &mut alone, row(t), t as u32).unwrap(), "row {t}");
+        }
+        // (the window that keeps the prompt, the local one)
+        let kept = Attn { window: Some(4), prompt_kept: true, ..a.clone() };
+        let mut ck = KvCache { prompt: Some(prompt), ..KvCache::default() };
+        let mut differs = 0;
+        for t in 0..tokens {
+            let o = step(&kept, &p, &mut ck, row(t), t as u32).unwrap();
+            let read = dash_picks(&ix, &d, p.vec("index_cls").unwrap(), &ck, &routed("index_q", t), t as u32, Some(prompt)).unwrap();
+            assert!(read.picks.iter().all(|&j| j < prompt as usize || t - j < 4), "row {t}: {:?}", read.picks);
+            crate::runtime::reference::testing::assert_close(&o, &by_hand(t, &read), 1e-5, &format!("row {t}, the prompt kept"));
+            // (rows 0 to 9: their remote blocks, up to block 2, are whole blocks of the prompt; row 10's block 3 holds position 7, a written key)
+            if t < 10 {
+                assert_eq!(o, got[t], "row {t}: no remote block holds a written key yet");
+            }
+            differs += usize::from(o != got[t]);
+        }
+        assert!(differs >= 1, "no row read a written key remotely with no window");
+        let mut open = KvCache::default();
+        assert!((0..tokens).all(|t| step(&kept, &p, &mut open, row(t), t as u32).unwrap() == got[t]), "the prompt not ended");
+        // (what it is not)
+        let refused = |a: Attn, word: &str| {
+            let e = step(&a, &p, &mut KvCache::default(), row(0), 0).unwrap_err().msg;
+            assert!(e.contains(word), "{word}: {e}");
+        };
+        refused(Attn { window: Some(6), prompt_kept: true, ..a.clone() }, "under a window of Some(6)");
+        refused(Attn { window: Some(4), ..a.clone() }, "the prompt kept false");
+        refused(Attn { sinks: true, ..a.clone() }, "with sinks");
+        refused(Attn { rope: None, ..a.clone() }, "no rotary");
+        refused(Attn { indexer: Some(Indexer { head_dim: 4, ..ix.clone() }), ..a.clone() }, "a DASH router of 4 beside heads of 8");
+        // (a description says the form where it is set, and the other forms' read as they did)
+        assert!(format!("{a:?}").contains("form: Dash(Dash { norm:") && !format!("{whole:?}").contains("Dash"));
     }
 }

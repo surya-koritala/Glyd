@@ -388,6 +388,7 @@ mod tests {
             kv_dyn: false,
             token_sinks: false,
             kv_in: false,
+            prompt_kept: false,
         };
         let block = Block {
             norm_in: Norm::rms_plus_one(1e-6),
