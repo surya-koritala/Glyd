@@ -647,9 +647,13 @@ impl Dyn {
     }
 
     /// The engine's stream made to wait for the copies out that still read the blocks taken since the last call (`Pages::take_fence`): before the step that writes them.
-    /// And the named blocks taken since, copied to the host tier where it is on (`host_out`, #569), before that step too.
+    /// And the named blocks taken since are noted as owed to the host tier where it is on (`host_note`, #569): the step that writes one copies it first
+    /// (`host_before`), and whatever else writes a block taken copies all that is owed before it does (`host_out`: a shared start's copy, a swap's copy back, a
+    /// copy back from the tier, the 12-bit pools' clearing). What is owed is copied here for as long as the step before still runs (`host_spare`: a pass's
+    /// worth at most), so that a long prompt's passes each copy the blocks the next takes beside the pass in flight.
     pub(super) fn fence_wait(&mut self) -> Result<()> {
-        self.host_out()?;
+        self.host_note()?;
+        self.host_spare(self.chunk / BLOCK)?;
         let Some(pg) = self.paged.as_mut() else { return Ok(()) };
         let f = pg.pages.take_fence();
         match self.swap.as_mut() {

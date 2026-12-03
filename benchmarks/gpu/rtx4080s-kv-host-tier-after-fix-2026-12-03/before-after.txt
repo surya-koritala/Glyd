@@ -1,0 +1,40 @@
+
+prefix 1024
+
+| turn | tier off, before | tier off, after | tier on, before | tier on, after |
+| :--- | ---: | ---: | ---: | ---: |
+| turn 2, blocks still on the GPU | 0.036 (0.036 to 0.038, n=5) | 0.036 (0.036 to 0.037, n=5) | 0.036 (0.036 to 0.036, n=5) | 0.036 (0.036 to 0.037, n=5) |
+| turn 2 after the others, conversation 1 of a start | 0.288 (0.285 to 0.296, n=5) | 0.288 (0.286 to 0.297, n=5) | 0.396 (0.386 to 0.406, n=5) | 0.204 (0.197 to 0.220, n=5) |
+| turn 2 after the others, conversation 2 of a start | 0.286 (0.278 to 0.288, n=5) | 0.286 (0.279 to 0.289, n=5) | 0.370 (0.367 to 0.381, n=5) | 0.144 (0.142 to 0.150, n=5) |
+| turn 2 after the others, conversation 3 of a start | 0.286 (0.277 to 0.297, n=5) | 0.287 (0.278 to 0.298, n=5) | 0.367 (0.367 to 0.372, n=5) | 0.143 (0.123 to 0.146, n=5) |
+| turn 2 after the others, blocks copied back | none | none | 0.396 (0.386 to 0.406, n=5) | 0.146 (0.123 to 0.220, n=15) |
+| turn 2 after the others, none copied back | none | none | 0.369 (0.367 to 0.381, n=10) | none |
+| turn 2 after the others, all | 0.286 (0.277 to 0.297, n=15) | 0.287 (0.278 to 0.298, n=15) | 0.372 (0.367 to 0.406, n=15) | 0.146 (0.123 to 0.220, n=15) |
+| turn 1, the conversation with nothing between its turns | 0.262 (0.262 to 0.263, n=5) | 0.263 (0.262 to 0.263, n=5) | 0.262 (0.261 to 0.285, n=5) | 0.262 (0.261 to 0.285, n=5) |
+| turn 1, conversation 1 of a start | 0.262 (0.262 to 0.287, n=5) | 0.263 (0.262 to 0.288, n=5) | 0.265 (0.262 to 0.291, n=5) | 0.263 (0.261 to 0.286, n=5) |
+| turn 1, conversation 2 of a start | 0.262 (0.261 to 0.263, n=5) | 0.262 (0.262 to 0.263, n=5) | 0.351 (0.346 to 0.376, n=5) | 0.265 (0.264 to 0.286, n=5) |
+| turn 1, conversation 3 of a start | 0.262 (0.261 to 0.285, n=5) | 0.263 (0.262 to 0.286, n=5) | 0.341 (0.340 to 0.342, n=5) | 0.262 (0.261 to 0.263, n=5) |
+| turn 1, all | 0.262 (0.261 to 0.287, n=20) | 0.263 (0.262 to 0.288, n=20) | 0.315 (0.261 to 0.376, n=20) | 0.263 (0.261 to 0.286, n=20) |
+
+after, tier on: blocks copied back in turn 2 by conversation of a start: [61, 63, 64, 62, 63]; [63, 62, 62, 62, 64]; [61, 62, 62, 62, 62]
+after, tier on, /stats kv_host at the end of each start (declined, waited, owed, out and back bytes a second): 0, 1172, 0, 3463427496, 4312758366; 0, 1172, 0, 3633725969, 4274368551; 0, 1163, 0, 3649100144, 4444897253; 0, 1167, 0, 3746862227, 4396411242; 0, 1187, 0, 3484925134, 4582699301
+
+prefix 4096
+
+| turn | tier off, before | tier off, after | tier on, before | tier on, after |
+| :--- | ---: | ---: | ---: | ---: |
+| turn 2, blocks still on the GPU | 0.044 (0.036 to 0.044, n=5) | 0.044 (0.037 to 0.045, n=5) | 0.048 (0.047 to 0.050, n=5) | 0.045 (0.044 to 0.045, n=5) |
+| turn 2 after the others, conversation 1 of a start | 1.148 (1.147 to 1.150, n=5) | 1.152 (1.151 to 1.155, n=5) | 0.739 (0.733 to 0.743, n=5) | 0.238 (0.232 to 0.263, n=5) |
+| turn 2 after the others, conversation 2 of a start | 1.148 (1.125 to 1.149, n=5) | 1.155 (1.132 to 1.157, n=5) | 0.487 (0.484 to 0.488, n=5) | 0.176 (0.171 to 0.180, n=5) |
+| turn 2 after the others, conversation 3 of a start | 1.150 (1.125 to 1.152, n=5) | 1.156 (1.132 to 1.158, n=5) | 0.305 (0.304 to 0.309, n=5) | 0.176 (0.176 to 0.183, n=5) |
+| turn 2 after the others, blocks copied back | none | none | 0.487 (0.304 to 0.743, n=15) | 0.177 (0.171 to 0.263, n=15) |
+| turn 2 after the others, none copied back | none | none | none | none |
+| turn 2 after the others, all | 1.148 (1.125 to 1.152, n=15) | 1.155 (1.132 to 1.158, n=15) | 0.487 (0.304 to 0.743, n=15) | 0.177 (0.171 to 0.263, n=15) |
+| turn 1, the conversation with nothing between its turns | 1.146 (1.123 to 1.147, n=5) | 1.147 (1.123 to 1.149, n=5) | 1.472 (1.442 to 1.473, n=5) | 1.148 (1.124 to 1.149, n=5) |
+| turn 1, conversation 1 of a start | 1.123 (1.122 to 1.148, n=5) | 1.124 (1.123 to 1.148, n=5) | 1.820 (1.808 to 1.854, n=5) | 1.128 (1.126 to 1.152, n=5) |
+| turn 1, conversation 2 of a start | 1.124 (1.123 to 1.147, n=5) | 1.128 (1.124 to 1.151, n=5) | 1.462 (1.438 to 1.468, n=5) | 1.150 (1.124 to 1.151, n=5) |
+| turn 1, conversation 3 of a start | 1.124 (1.123 to 1.147, n=5) | 1.130 (1.125 to 1.148, n=5) | 1.437 (1.436 to 1.462, n=5) | 1.127 (1.123 to 1.151, n=5) |
+| turn 1, all | 1.124 (1.122 to 1.148, n=20) | 1.129 (1.123 to 1.151, n=20) | 1.466 (1.436 to 1.854, n=20) | 1.148 (1.123 to 1.152, n=20) |
+
+after, tier on: blocks copied back in turn 2 by conversation of a start: [245, 247, 246, 249, 249]; [249, 247, 247, 250, 248]; [248, 246, 245, 248, 246]
+after, tier on, /stats kv_host at the end of each start (declined, waited, owed, out and back bytes a second): 0, 1245, 0, 4170570494, 3930553325; 0, 1242, 0, 4097310584, 4043326266; 0, 1239, 0, 4456395611, 3999913987; 0, 1235, 0, 4304275678, 4024419692; 0, 1232, 0, 4024375723, 3994026207
