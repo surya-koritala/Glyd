@@ -7824,6 +7824,10 @@ fn with_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     Ok(d)
 }
 
+/// The refusal of a Gemma 4 config whose `layer_types` does not end in a full attention (the description's and the family reader's, `gemma4::ConfigG4`).
+pub const LAST_LAYER_NOT_FULL: &str =
+    "the last of layer_types is not full_attention: transformers runs the last layer as a full attention whatever the list says, with tensors of that shape";
+
 fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     let k = Keys::new(tc, mt);
     // (transformers' Gemma 4 ties the head to the embedding unless the config says otherwise, where Llama and Qwen default to a head of their own)
@@ -7836,7 +7840,8 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         None => None,
     };
     let per_first = |key: &str| per.and_then(|o| o.values().find_map(|v| v.get(key).and_then(|x| x.as_u64()))).map(|x| x as usize);
-    let ghd = k.opt_usize("global_head_dim")?.or(per_first("head_dim")).unwrap_or(hd);
+    // (with neither, the config class's own: 512, whatever the sliding layers' head is)
+    let ghd = k.opt_usize("global_head_dim")?.or(per_first("head_dim")).unwrap_or(if per.is_some() { hd } else { 512 });
     let k_eq_v = k.bool("attention_k_eq_v", false)?;
     let gkv = if k_eq_v { k.opt_usize("num_global_key_value_heads")?.or(per_first("num_key_value_heads")).unwrap_or(kv) } else { kv };
     k.opt_usize("num_global_key_value_heads")?;
@@ -7879,6 +7884,10 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         .collect();
     if types.len() != layers {
         return err(format!("{mt}: {} layer_types for {layers} layers", types.len()));
+    }
+    // (transformers' config class makes the last layer a full attention whatever the list says: a list that ends otherwise is not the model it runs)
+    if types.last().is_some_and(|t| t != "full_attention") {
+        return err(format!("{mt}: {LAST_LAYER_NOT_FULL}"));
     }
     let (sl, gl) = (rope_of("sliding_attention", hd)?, rope_of("full_attention", ghd)?);
     // transformers writes the global layers' head dim and KV heads again per layer; they must agree

@@ -525,7 +525,10 @@ impl RefModel {
                 let keep = self.before.len().saturating_sub(g.order - 1);
                 self.before.drain(..keep);
             }
-            row.iter_mut().for_each(|x| *x *= e.scale);
+            // (the factor in the activations' type, bf16, before the product: transformers casts Gemma's sqrt(hidden) to the weights' type, and a
+            // number a bf16 tensor is multiplied by is taken in bf16; the GPU lowering rounds it the same, `lower::bf16_round`)
+            let scale = super::bf16(e.scale);
+            row.iter_mut().for_each(|x| *x *= scale);
             if let Some(nm) = e.norm {
                 row = norm(&nm, &row, self.p.opt("embed_norm"), None);
             }

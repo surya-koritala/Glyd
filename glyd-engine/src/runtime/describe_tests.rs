@@ -314,6 +314,53 @@ fn released_gemma4_config() {
     assert!(d.head.is_none());
 }
 
+/// Gemma 4's config as transformers' class reads it, in the description and in the family's reader (`gemma4::ConfigG4`) alike: a config a newer
+/// transformers saved again, with `per_layer_config` in place of `global_head_dim` and `num_global_key_value_heads`, is the release's; with neither the
+/// global head is the class's 512; and a `layer_types` that does not end in a full attention, which the class overrides, is refused in words.
+#[test]
+fn gemma4_config_as_its_class_reads_it() {
+    use super::kinds::*;
+    use crate::gemma4::ConfigG4;
+    let release = fixture("gemma4_12b_config.json");
+    let globals = |c: &serde_json::Value| -> Vec<(usize, usize)> {
+        let d = describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+        let all = d.desc.blocks.iter().filter_map(|b| if let Body::Mixer(Mixer::Attention(a)) = &b.body { Some(a) } else { None });
+        all.filter(|a| a.window.is_none()).map(|a| (a.head_dim, a.kv_heads)).collect()
+    };
+    let family = |c: &serde_json::Value| ConfigG4::parse(&c.to_string(), None, false).map(|g| (g.head_dim, g.global_head_dim, g.kv_heads, g.global_kv_heads));
+    let (was, was_family) = (globals(&release), family(&release).unwrap());
+    assert!(!was.is_empty() && was.iter().all(|&x| x == (512, 1)));
+    assert_eq!(was_family, (256, 512, 8, 1));
+    // (saved again: the two keys gone, an entry a full layer)
+    let mut saved = release.clone();
+    let t = saved["text_config"].as_object_mut().unwrap();
+    t.remove("global_head_dim");
+    t.remove("num_global_key_value_heads");
+    let per: serde_json::Map<String, serde_json::Value> = t["layer_types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.as_str() == Some("full_attention"))
+        .map(|(l, _)| (l.to_string(), serde_json::json!({"head_dim": 512, "num_key_value_heads": 1})))
+        .collect();
+    let mut bare = saved.clone();
+    saved["text_config"]["per_layer_config"] = per.into();
+    assert_eq!(globals(&saved), was);
+    assert_eq!(family(&saved).unwrap(), was_family);
+    // (neither: the class's 512, the sliding layers' key-value heads)
+    assert!(globals(&bare).iter().all(|&x| x == (512, 8)));
+    assert_eq!(family(&bare).unwrap(), (256, 512, 8, 8));
+    bare["text_config"]["head_dim"] = 128.into();
+    assert!(globals(&bare).iter().all(|&x| x.0 == 512));
+    // (the last layer)
+    let mut ends = release.clone();
+    let types = ends["text_config"]["layer_types"].as_array_mut().unwrap();
+    *types.last_mut().unwrap() = "sliding_attention".into();
+    assert!(describe(&ends).err().unwrap().msg.contains("the last of layer_types is not full_attention"));
+    assert!(family(&ends).err().unwrap().msg.contains("the last of layer_types is not full_attention"));
+}
+
 /// KV sharing and the double-wide MLP (E2B, E4B): the last `num_kv_shared_layers` layers' attentions read the keys and values of the last earlier layer of
 /// their type (`Attn::kv_from`, that layer's attention block), name no k, v or k norm (a checkpoint's are left unread), and their MLPs are twice as wide.
 #[test]
