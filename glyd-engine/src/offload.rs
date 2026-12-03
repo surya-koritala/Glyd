@@ -716,17 +716,20 @@ pub struct CachePlan {
     /// The bytes of the experts the computer's memory holds (pinned): all of them, `host_bytes`, unless the Hummingbird level is given less (`--host-memory`: the rest stay in the packed directory and are read as the router
     /// asks for them, `Tier`).
     pub ram: u64,
+    /// Where the layers' experts are not all alike (each its own count and an expert's bytes: a puzzle Nemotron-H's): every expert's bytes and the bytes the places take on the GPU, each counted a layer. `experts` is then
+    /// the most a layer has and `expert_bytes` the largest layer's. None: every layer `experts` of `expert_bytes`.
+    pub own: Option<(u64, u64)>,
 }
 
 impl CachePlan {
     /// The GPU's memory the cache takes.
     pub fn gpu_bytes(&self) -> u64 {
-        (self.layers * self.slots) as u64 * self.expert_bytes
+        self.own.map_or((self.layers * self.slots) as u64 * self.expert_bytes, |o| o.1)
     }
 
     /// The bytes of the experts of all the layers.
     pub fn host_bytes(&self) -> u64 {
-        (self.layers * self.experts) as u64 * self.expert_bytes
+        self.own.map_or((self.layers * self.experts) as u64 * self.expert_bytes, |o| o.0)
     }
 
     /// The bytes of the experts that stay in the packed directory (none where the computer's memory holds them all).
@@ -4254,6 +4257,7 @@ mod tests {
                 dense: vec![0; layers],
                 base: 0,
                 ram: Vec::new(),
+                own: Vec::new(),
                 moe: vec![true; layers],
                 place,
                 experts,
@@ -4271,11 +4275,11 @@ mod tests {
         assert_eq!(places_for(3 * gib, 40, one, 512, 44), None, "21 places are fewer than a step's choices and as many again");
         assert_eq!(places_for(3 * gib, 40, one, 512, 22), None, "and fewer than a step's 22 choices");
         assert_eq!(places_for(4 * gib, 40, one, 512, 22), Some(28));
-        let p = CachePlan { layers: 40, experts: 512, slots: 106, expert_bytes: one, in_place: false, ram: 40 * 512 * one };
+        let p = CachePlan { layers: 40, experts: 512, slots: 106, expert_bytes: one, in_place: false, ram: 40 * 512 * one, own: None };
         assert_eq!((p.gpu_bytes(), p.host_bytes()), (40 * 106 * one, 40 * 512 * one));
         // the host's half is the first matrices again: half the experts' bytes, so the computer needs 1.5 times the experts' and a margin (wren: 59.1 GiB of experts, 29.5 of the half)
         assert_eq!(p.host_half_bytes(), p.host_bytes() / 2);
-        let wren = CachePlan { layers: 40, experts: 512, slots: 52, expert_bytes: 3_096_576, in_place: false, ram: 40 * 512 * 3_096_576 };
+        let wren = CachePlan { layers: 40, experts: 512, slots: 52, expert_bytes: 3_096_576, in_place: false, ram: 40 * 512 * 3_096_576, own: None };
         let margin = 6 * gib;
         assert!((wren.host_half_bytes() as f64 / gib as f64 - 29.53).abs() < 0.01);
         assert!(!wren.host_half_fits(Some(88 * gib), margin) && wren.host_half_fits(Some(95 * gib), margin) && wren.host_half_fits(None, margin));

@@ -1057,6 +1057,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyd-net"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "ureq",
+ "webpki-root-certs",
+]
+
+[[package]]
 name = "glyd-preflate"
 version = "0.7.6"
 dependencies = [
@@ -1075,9 +1086,12 @@ name = "glyd-store"
 version = "0.35.1"
 dependencies = [
  "glyd",
+ "glyd-net",
  "hmac",
+ "rustls-native-certs",
  "sha2",
  "ureq",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -2512,6 +2526,7 @@ dependencies = [
 name = "starlings-adapters"
 version = "0.1.0"
 dependencies = [
+ "glyd-net",
  "nvml-wrapper",
  "process-wrap",
  "rustix",
@@ -2533,6 +2548,7 @@ dependencies = [
  "base64 0.23.1",
  "ctrlc",
  "dirs",
+ "glyd-net",
  "httparse",
  "mdns-sd",
  "rusqlite",
@@ -2577,6 +2593,7 @@ name = "starlings-security"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "glyd-net",
  "httparse",
  "if-addrs",
  "interprocess",

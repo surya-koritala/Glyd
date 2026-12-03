@@ -22,6 +22,12 @@ name = "webpki-roots"
 version = "=1.0.10"
 allow = ["CDLA-Permissive-2.0"]
 
+# The built-in certificate authorities as certificates (glyd-net: joined with the system's store and a company's own), the same data as webpki-roots.
+[[licenses.exceptions]]
+name = "webpki-root-certs"
+version = "=1.0.12"
+allow = ["CDLA-Permissive-2.0"]
+
 [[licenses.exceptions]]
 name = "winx"
 version = "=0.36.4"

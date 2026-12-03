@@ -31,9 +31,13 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 socket2 = "0.6.5"
 if-addrs = { version = "0.15.0", features = ["link-local"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+# the Hub client's proxy, certificate authorities and offline switch (the one client of the repository's programs)
+glyd-net.workspace = true
 cap-std = "4.0"
 
 [dev-dependencies]
+# a proxy that inspects TLS, made in the test (catalog/hub.rs)
+glyd-net = { workspace = true, features = ["testing"] }
 starlings-adapters.workspace = true
 tempfile = "3"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }

@@ -369,9 +369,13 @@ pub fn cache_for(spec: Option<&str>, dir: &Path, level: Layout, cfg: &ConfigNemo
         Some(g) => {
             let gib: f64 =
                 g.parse().ok().filter(|v: &f64| v.is_finite() && *v > 0.0).ok_or_else(|| Error(format!("--expert-cache {g}: not a number of GiB")))?;
-            let plan =
-                crate::plan::sizing::budget_cache(&crate::runtime::config::ModelConfig::load(dir)?, level, (gib * (1u64 << 30) as f64) as u64, cfg.moe.top_k)?;
-            Ok(Some(plan.ok_or_else(|| Error(format!("--expert-cache {g}: fewer than {} experts a layer fit", cfg.moe.top_k)))?))
+            let plan = crate::plan::sizing::budget_cache(
+                &crate::runtime::config::ModelConfig::load(dir)?,
+                level,
+                (gib * (1u64 << 30) as f64) as u64,
+                cfg.top_k_most(),
+            )?;
+            Ok(Some(plan.ok_or_else(|| Error(format!("--expert-cache {g}: fewer than {} experts a layer fit", cfg.top_k_most())))?))
         }
     }
 }
@@ -536,8 +540,8 @@ pub fn offload(dir: &Path, outd: &Path, slots: &[usize], host: Option<Offload>, 
             ids[p..total].iter().take(8).copied().collect(),
         ),
     ];
-    // the prefill and the steps: the logits after each (bf16 words) and the tokens chosen; `hints` (the store, the layers it holds, the experts of a layer) put experts in the places between steps
-    let run = |e: &mut dyn Pass, prompt: &[u32], steps: &[u32], hints: Option<(&ExpertStore, usize, usize)>| -> Result<(Vec<u16>, Vec<u32>)> {
+    // the prefill and the steps: the logits after each (bf16 words) and the tokens chosen; `hints` (the store and the experts of each layer of experts, 0 where every one is on the GPU and the store holds none) put experts in the places between steps
+    let run = |e: &mut dyn Pass, prompt: &[u32], steps: &[u32], hints: Option<(&ExpertStore, &[usize])>| -> Result<(Vec<u16>, Vec<u32>)> {
         e.reset()?;
         let (mut logits, mut tokens) = (Vec::<u16>::new(), Vec::<u32>::new());
         let grab = |e: &dyn Pass, logits: &mut Vec<u16>| -> Result<()> {
@@ -548,8 +552,8 @@ pub fn offload(dir: &Path, outd: &Path, slots: &[usize], host: Option<Offload>, 
         grab(e, &mut logits)?;
         let mut r = 0x9E37_79B9_7F4A_7C15u64;
         for &id in steps {
-            if let Some((store, layers, experts)) = hints {
-                for l in 0..layers {
+            if let Some((store, counts)) = hints {
+                for (l, &experts) in counts.iter().enumerate().filter(|(_, &n)| n > 0) {
                     let want: Vec<u16> = (0..experts / 2)
                         .map(|_| {
                             r ^= r << 13;
@@ -618,7 +622,11 @@ pub fn offload(dir: &Path, outd: &Path, slots: &[usize], host: Option<Offload>, 
                 store.set_offload(o);
             }
             let mut e = load_cached(dir, &o(true), level, Some((n, &store)), whole(&cfg))?;
-            let (experts, layers) = (cfg.moe.experts, cfg.layers_of(NhKind::Moe) * if hummingbird { 2 } else { 1 });
+            // (each layer of the cache and its experts: a layer's own count, a Hummingbird directory's two widths two layers of it; a layer of no more
+            // experts than places has them all on the GPU, none in the store)
+            let counts: Vec<usize> = cfg.moes().flat_map(|(_, m)| vec![m.experts; if hummingbird { 2 } else { 1 }]).collect();
+            let (experts, layers) = (counts.iter().copied().max().unwrap_or(0), counts.len());
+            let counts: Vec<usize> = counts.into_iter().map(|c| if hummingbird || c > n { c } else { 0 }).collect();
             println!("{n} places a layer of {experts}: {}", e.describe());
             // (a graph where every expert is on the GPU alone: blocks that read the router's choices on the host are not captured)
             if (n < experts) == e.has_graph() {
@@ -630,7 +638,7 @@ pub fn offload(dir: &Path, outd: &Path, slots: &[usize], host: Option<Offload>, 
             }
             let hinted = n < experts;
             for (pass, hints) in [("first pass", false), ("second pass, the cache warm", false), ("with hints between the steps", hinted)] {
-                let got = run(&mut e, prompt, steps, hints.then_some((&*store, layers, experts)))?;
+                let got = run(&mut e, prompt, steps, hints.then_some((&*store, &counts[..])))?;
                 ok &= verdict(&format!("{n} places, {pass}"), &got, &reference);
             }
             if hinted {
@@ -684,7 +692,7 @@ pub fn offload(dir: &Path, outd: &Path, slots: &[usize], host: Option<Offload>, 
 }
 
 /// The tiny model's passes (what `offload`'s `run` does with a prompt and steps).
-type Run<'a> = &'a dyn Fn(&mut dyn Pass, &[u32], &[u32], Option<(&crate::offload::ExpertStore, usize, usize)>) -> Result<(Vec<u16>, Vec<u32>)>;
+type Run<'a> = &'a dyn Fn(&mut dyn Pass, &[u32], &[u32], Option<(&crate::offload::ExpertStore, &[usize])>) -> Result<(Vec<u16>, Vec<u32>)>;
 
 /// The cache of `n` places run through its passes twice (see `offload`'s `memory`): with every expert in the computer's memory and with `budget` bytes of the directory's `all` bytes of experts, in `mode` with the planner's times
 /// held; true if every pass of the second is the first's to the bit and it read experts from the packed directory.
@@ -733,10 +741,11 @@ fn on_disk(
         store.set_host_memory(bytes.map(|bytes| HostMemory { bytes, total: all }));
         let cfg = ConfigNemotronH::load(dir)?;
         let mut e = crate::dynamic::nemotron::load_cached(dir, o, level, Some((n, &store)), crate::dynamic::Stage::whole(cfg.layers))?;
-        let (experts, layers) = (cfg.moe.experts, cfg.layers_of(NhKind::Moe) * 2);
+        let counts: Vec<usize> = cfg.moes().flat_map(|(_, m)| [m.experts; 2]).collect();
+        let layers = counts.len();
         let mut passes = Vec::new();
         for (pass, hints) in [("first pass", false), ("second pass, the cache warm", false), ("with hints between the steps", true)] {
-            passes.push((pass, run(&mut e, prompt, steps, hints.then_some((&*store, layers, experts)))?));
+            passes.push((pass, run(&mut e, prompt, steps, hints.then_some((&*store, &counts[..])))?));
         }
         // (a predictor that expects a layer's experts to be the ones the layer before it chose: places taken and copies queued, and experts read, while a call is under way)
         store.set_predictor(move |l, chosen| vec![((l + 1) % layers, chosen.to_vec()), ((l + 2) % layers, chosen.iter().rev().copied().collect())]);
@@ -791,7 +800,9 @@ pub fn disk(dir: &Path, reads: usize, depth: usize) -> Result<()> {
         x ^= x << 17;
         x
     };
-    let picks: Vec<(usize, usize)> = (0..reads.max(1)).map(|_| ((next() % layers.len() as u64) as usize, (next() % c.moe.experts as u64) as usize)).collect();
+    let picks: Vec<(usize, usize)> = (0..reads.max(1))
+        .map(|_| ((next() % layers.len() as u64) as usize, (next() % c.moe_alike().map_or(1, |m| m.experts.max(1)) as u64) as usize))
+        .collect();
     // (a thread's scratch holds an expert's bytes as a slot does)
     thread_local! {
         static SCRATCH: RefCell<(Vec<u8>, Vec<u8>)> = const { RefCell::new((Vec::new(), Vec::new())) };
@@ -1049,9 +1060,9 @@ mod tests {
         let (_, m) = v7_manifest(&out).unwrap().unwrap();
         let layers: Vec<_> = (0..c.layers).filter(|&l| c.kinds[l] == NhKind::Moe).map(|l| c.hb_names(l)).collect();
         let total = crate::moe_hb::experts_bytes(&m, &layers).unwrap();
-        let at = |bits| crate::moe_hb::HbPlace::new(bits, c.moe.inter, c.moe.latent).unwrap().bytes();
+        let at = |bits| crate::moe_hb::HbPlace::new(bits, c.moe_alike().unwrap().inter, c.moe.latent).unwrap().bytes();
         assert_eq!(total, 3 * (6 * at(3) + 10 * at(2)));
-        let mut plan = CachePlan { layers: 3, experts: 16, slots: 4, expert_bytes: total / 48, in_place: true, ram: total };
+        let mut plan = CachePlan { layers: 3, experts: 16, slots: 4, expert_bytes: total / 48, in_place: true, ram: total, own: None };
         let args = |extra: &[&str]| crate::args::Args::from(["generate".to_string(), "x".to_string()].into_iter().chain(extra.iter().map(|s| s.to_string())));
         host_budget(&args(&["--host-memory", "0.0003"]), &mut plan).unwrap();
         assert_eq!(plan.ram, (0.0003 * (1u64 << 30) as f64) as u64);
@@ -1075,8 +1086,34 @@ pub fn random(out: &Path, latent: usize, experts: usize) -> Result<()> {
         "num_key_value_heads": 2, "head_dim": 128, "n_routed_experts": {experts}, "num_experts_per_tok": 6, "moe_intermediate_size": 1856, "moe_shared_expert_intermediate_size": 3712, "moe_latent_size": {lat},
         "routed_scaling_factor": 2.5, "norm_topk_prob": true, "n_group": 1, "topk_group": 1, "n_shared_experts": 1, "mlp_hidden_act": "relu2", "tie_word_embeddings": false, "eos_token_id": 2}}"#
     );
-    let c = ConfigNemotronH::parse(&text, "random", None)?;
-    let mut r = 0x2026_1017_0000_0001u64;
+    random_of(out, &text, 0x2026_1017_0000_0001)
+}
+
+/// `nhrandom OUT --puzzle`: a random puzzle Nemotron-H under the omni wrapper, Nemotron 3.5 Bolt's kind at the widths of `random`: six layers "ME*EME" whose
+/// three mixture-of-experts layers each have their own count of experts, width and count a token, as `block_configs` gives a layer (16 experts 1,856 wide, 6 a
+/// token; 24 of 1,280, 4; 12 of 1,856, 5), in a latent of 512; the text model's tensors under `language_model.`, no tower's. What `nhtoy`, `nhoffload` and
+/// the logits case `nemotron-puzzle` run.
+pub fn random_puzzle(out: &Path) -> Result<()> {
+    random_of(out, PUZZLE, 0x2026_1203_0000_0001)
+}
+
+/// The config of `random_puzzle`'s model.
+pub const PUZZLE: &str = r#"{"architectures": ["NemotronH_Omni_Reasoning_V3"], "model_type": "nemotron_h_omni", "tie_word_embeddings": false, "eos_token_id": 2,
+    "llm_config": {"architectures": ["NemotronHPuzzleForCausalLM"], "model_type": "nemotron_h_puzzle", "hidden_size": 2688, "num_hidden_layers": 6,
+    "layers_block_type": ["mamba", "moe", "attention", "moe", "mamba", "moe"],
+    "block_configs": [{"block_type": "mamba"}, {"block_type": "moe", "n_routed_experts": 16, "moe_intermediate_size": 1856, "num_experts_per_tok": 6},
+    {"block_type": "attention"}, {"block_type": "moe", "n_routed_experts": 24, "moe_intermediate_size": 1280, "num_experts_per_tok": 4},
+    {"block_type": "mamba"}, {"block_type": "moe", "n_routed_experts": 12, "moe_intermediate_size": 1856, "num_experts_per_tok": 5}],
+    "blockwise_members": ["block_type", "n_routed_experts", "moe_intermediate_size", "num_experts_per_tok"], "vocab_size": 4096, "layer_norm_epsilon": 1e-5,
+    "max_position_embeddings": 8192, "mamba_num_heads": 64, "mamba_head_dim": 64, "n_groups": 8, "ssm_state_size": 128, "conv_kernel": 4,
+    "num_attention_heads": 32, "num_key_value_heads": 2, "head_dim": 128, "num_experts": 24, "moe_shared_expert_intermediate_size": 3712,
+    "moe_latent_size": 512, "routed_scaling_factor": 2.5, "norm_topk_prob": true, "n_group": 1, "topk_group": 1, "n_shared_experts": 1,
+    "mlp_hidden_act": "relu2", "hidden_act": "relu2", "scoring_func": "sigmoid", "use_qk_norm": false, "tie_word_embeddings": false, "eos_token_id": 2}}"#;
+
+/// The model of the config `text` in `out`, every tensor its reader loads (`ConfigNemotronH::packs` and `kept`, in their order) in its dtype and shape, random from `seed`.
+fn random_of(out: &Path, text: &str, seed: u64) -> Result<()> {
+    let c = ConfigNemotronH::parse(text, "random", None)?;
+    let mut r = seed;
     let mut uni = |a: f32, b: f32| {
         r ^= r << 13;
         r ^= r >> 7;
@@ -1118,7 +1155,7 @@ pub fn random(out: &Path, latent: usize, experts: usize) -> Result<()> {
         tensors.push((t.name.clone(), t.dtype, t.shape.clone(), bytes));
     }
     io(std::fs::create_dir_all(out))?;
-    io(std::fs::write(out.join("config.json"), &text))?;
+    io(std::fs::write(out.join("config.json"), text))?;
     let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), &b[..])).collect();
     crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "pt".to_string())], &refs)?;
     println!(

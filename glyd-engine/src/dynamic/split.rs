@@ -1098,21 +1098,6 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
     if apart && blocks().any(|b| matches!(&b.body, Body::Mixer(m) if !matches!(m, Mixer::Mla(_)))) {
         return Some(StreamsP::APART_NOT_RUN);
     }
-    // (Mamba-2 layers run on the Nemotron-H loader alone, which holds one set of experts' sizes for every layer: a puzzle's layers differ)
-    if blocks().any(|b| matches!(&b.body, Body::Mixer(Mixer::Mamba2(_)))) {
-        let mut sorts = d.desc.blocks.iter().zip(&d.blocks).filter_map(|(b, roles)| match &b.body {
-            Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) => {
-                let up = roles.iter().find(|(r, _)| r == "experts_up").and_then(|(_, s)| s.names().first().and_then(|n| d.shapes.get(n)));
-                Some((m, up))
-            }
-            _ => None,
-        });
-        if let Some(first) = sorts.next() {
-            if sorts.any(|x| x != first) {
-                return Some(crate::runtime::kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN);
-            }
-        }
-    }
     if d.desc.head.correction {
         if let Some(p) = open(crate::runtime::kinds::Head::CORRECTION_NOT_RUN) {
             return Some(p);
