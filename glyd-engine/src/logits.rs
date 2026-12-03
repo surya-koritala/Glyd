@@ -8044,7 +8044,8 @@ mod tests {
             ("powf", 0x71b8_385c_743f_d916),
             ("dense", 0x243e_67d2_85e8_3078),
             ("qwen35", 0x0be1_53a3_628b_566b),
-            ("gemma4", 0x27fc_d538_8554_e908),
+            // (Gemma 4's since 2026-12-03: the reference takes the embedding's factor in bf16, as the model does)
+            ("gemma4", 0xcfee_5ba0_5909_0f81),
         ];
         assert_eq!(got, want.iter().map(|(n, h)| (n.to_string(), *h)).collect::<Vec<_>>());
     }

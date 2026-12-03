@@ -318,7 +318,8 @@ pub struct Indexer {
     pub shared: bool,
     pub form: IndexForm,
     /// The gated form's rotary: the first `rope` channels of each query head and of each token's key rotated to their positions by the attention's rotary
-    /// (the full-size GLM's indexer, its `qk_rope_head_dim`); 0: none (GLM-5.3-Flash, Kimi-K3.1, DeepSeek-V4). The mean form's
+    /// (the full-size GLM's indexer, its `qk_rope_head_dim`); 0: none (GLM-5.3-Flash, Kimi-K3.1). A compressed attention's indexer (DeepSeek-V4's, V4.1's) says 0
+    /// here and is turned all the same: its queries and its entries' keys by the layer's own rotary, on its trailing channels. The mean form's
     /// queries and pools are rotated as `IndexForm::Mean` says, whatever this is. The grouped form's: the TRAILING `rope` channels of each query head and
     /// of each group's key (`IndexForm::Grouped`).
     pub rope: usize,
@@ -610,7 +611,7 @@ pub enum AttnRounding {
 /// MHA, GQA, MQA attention.
 ///
 /// Roles: `q` [heads * head_dim (x2 with an `InQuery` gate), hidden], `k` [kv_heads * head_dim, hidden], `v` [kv_heads * v_head_dim,
-/// hidden] (absent with `k_eq_v`), `o` [hidden, heads * v_head_dim]; `q_bias`, `k_bias`, `v_bias` with `bias`; `q_norm`, `k_norm`
+/// hidden] (absent with `k_eq_v`), `o` [hidden, heads * v_head_dim]; `q_bias`, `k_bias`, `v_bias` with `bias` (and `o_bias` [hidden] where the family's class puts one on the output product too); `q_norm`, `k_norm`
 /// [head_dim] where those norms have a weight; `g` with an `Own` gate ([heads, hidden] with a `Head` one); `sinks` [heads] with `sinks`. With
 /// `kv_from` no `k`, `v`, `k_norm`. With an `OwnBias` gate, `g` and `g_head_bias` [heads] (not `g_bias`, which is a bias a row of the product `g`). With `v_res`,
 /// `v_res` [1].
