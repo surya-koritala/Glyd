@@ -187,9 +187,11 @@ struct Pool {
     cooling: Vec<u32>,
     hit: u64,
     /// #569: whether the named blocks this pool takes for another use or drops are told as leaving (the host tier is on), the blocks so told since
-    /// `Pages::take_leaving` (block, name), and each block whose bytes were copied to the host with its name while this pool kept it (not copied again as it goes).
+    /// `Pages::take_leaving` (block, name, and the token its taker holds it for: `at`, which a growth sets as it takes each block), and each block whose
+    /// bytes were copied to the host with its name while this pool kept it (not copied again as it goes).
     hosted: bool,
-    leaving: Vec<(u32, u128)>,
+    leaving: Vec<(u32, u128, usize)>,
+    at: usize,
     sent: Vec<bool>,
 }
 
@@ -213,6 +215,7 @@ impl Pool {
             hit: 0,
             hosted: false,
             leaving: Vec::new(),
+            at: 0,
             sent: vec![false; n as usize],
         }
     }
@@ -220,7 +223,7 @@ impl Pool {
     fn leave(&mut self, b: u32) {
         let key = self.name[b as usize];
         if self.hosted && key != 0 && !self.sent[b as usize] {
-            self.leaving.push((b, key));
+            self.leaving.push((b, key, self.at));
         }
     }
     /// Blocks that can be had now: the free, and the named ones no sequence holds.
@@ -283,11 +286,13 @@ impl Pool {
 }
 
 /// #569: a named block leaving the pools (`Pages::take_leaving`): its name, and its block in every group that holds the name now (group, block), each of whose
-/// bytes is the name's until the step that writes the one taken.
+/// bytes is the name's until the step that writes the one taken; and the first token of its taker's that a block of it was taken for (0 where it was not
+/// taken for a sequence's growth): the order in which a prompt's passes write the blocks it took.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leaving {
     pub key: u128,
     pub blocks: Vec<(usize, u32)>,
+    pub at: usize,
 }
 
 /// #569: an entry a sequence taking a start lacks in the pools (`Pages::lacks`): its group, its table entry, and the index among the start's names of the name
@@ -421,10 +426,13 @@ impl Pages {
             }
             for b in from..hi {
                 if self.tabs[slot][g][b] == 0 {
+                    // (the token the block is taken for: the passes write a prompt's blocks in that order, and the host tier's copies go in it)
+                    self.pools[g].at = b * self.pools[g].covers;
                     self.tabs[slot][g][b] = self.pools[g].take().expect("counted above");
                     self.mark(slot, g, b);
                 }
             }
+            self.pools[g].at = 0;
         }
         true
     }
@@ -645,12 +653,13 @@ impl Pages {
     }
 
     /// #569: the host tier is on (`on`): the named blocks the pools take for another use or drop are told as leaving from now on (`take_leaving`); off, not.
+    /// Either way it starts with nothing: no block is told and not copied, none is marked as the host's.
     pub fn host_keep(&mut self, on: bool) {
         for p in &mut self.pools {
             p.hosted = on;
-            if !on {
-                p.leaving.clear();
-            }
+            // (a tier turned on is a new one, and one turned off is gone: nothing told is still to copy, and no block's bytes are the host's)
+            p.leaving.clear();
+            p.sent.fill(false);
         }
     }
 
@@ -660,12 +669,15 @@ impl Pages {
     pub fn take_leaving(&mut self) -> Vec<Leaving> {
         let mut out: Vec<Leaving> = Vec::new();
         for g in 0..self.pools.len() {
-            for (b, key) in std::mem::take(&mut self.pools[g].leaving) {
+            for (b, key, at) in std::mem::take(&mut self.pools[g].leaving) {
                 // (a group's block of the name once: the first told)
                 match out.iter_mut().find(|l| l.key == key) {
                     Some(l) if l.blocks.iter().any(|x| x.0 == g) => {}
-                    Some(l) => l.blocks.push((g, b)),
-                    None => out.push(Leaving { key, blocks: vec![(g, b)] }),
+                    Some(l) => {
+                        l.blocks.push((g, b));
+                        l.at = l.at.min(at);
+                    }
+                    None => out.push(Leaving { key, blocks: vec![(g, b)], at }),
                 }
             }
         }
@@ -685,6 +697,104 @@ impl Pages {
             l.blocks.sort_unstable();
         }
         out
+    }
+
+    /// #569: group `g`'s blocks in the order it would give them out past its free ones: the named blocks no one holds, the oldest first, then those the
+    /// sequences `slots` alone hold, each one's last first (a sequence gives its blocks up so when it ends: `release`), the first of `slots` first.
+    fn next_out<'a>(&'a self, g: usize, slots: &'a [usize]) -> impl Iterator<Item = u32> + 'a {
+        let p = &self.pools[g];
+        let ends = slots.iter().flat_map(move |&s| self.tabs[s][g].iter().rev().copied().filter(move |&b| b != 0 && p.refs[b as usize] == 1));
+        p.idle.values().copied().chain(ends)
+    }
+
+    /// #569: the named blocks the pools would give out next, told as `take_leaving` tells those taken, before they are: in each group, of the `need` blocks
+    /// a growth takes first (the free ones, then `next_out`'s: the named ones no one holds, then the ends of the sequences `slots`, which give theirs up
+    /// next), the named ones whose bytes the host does not have; `most` names at most, the groups in the order `first` gives them (the caller's: the
+    /// group whose blocks are the most bytes first, a first pass that finds one of those not copied waiting the longest for it), each group's first to go
+    /// first, each with its block in every group that holds the name and has not sent it. Each block told is marked as sent: it stays named and found,
+    /// and when it is taken it is not told again (a named block is never written again, whoever holds it). The executor copies them to the host beside
+    /// the steps it runs (src/dynamic/kvhost.rs), so that the first pass of the next prompt takes blocks whose bytes are on the host already and waits
+    /// for no copy. Nothing where the tier is off.
+    pub fn clean_next(&mut self, slots: &[usize], most: usize, need: usize, first: &[usize]) -> Vec<Leaving> {
+        let mut out: Vec<Leaving> = Vec::new();
+        let groups = self.pools.len();
+        for &g in first.iter().filter(|&&g| g < groups) {
+            let p = &self.pools[g];
+            let n = if p.hosted { need.saturating_sub(p.free.len() + p.cooling.len()) } else { 0 };
+            let next: Vec<(u32, u128)> =
+                self.next_out(g, slots).take(n).filter(|&b| !p.sent[b as usize] && p.name[b as usize] != 0).map(|b| (b, p.name[b as usize])).collect();
+            for (b, key) in next {
+                if out.len() == most {
+                    break;
+                }
+                if !out.iter().any(|l| l.key == key) {
+                    self.pools[g].sent[b as usize] = true;
+                    out.push(Leaving { key, blocks: vec![(g, b)], at: 0 });
+                }
+            }
+        }
+        for l in &mut out {
+            for g in 0..self.pools.len() {
+                if l.blocks.iter().any(|x| x.0 == g) {
+                    continue;
+                }
+                let p = &mut self.pools[g];
+                if let Some(&b) = p.index.get(&l.key) {
+                    if !p.sent[b as usize] {
+                        p.sent[b as usize] = true;
+                        l.blocks.push((g, b));
+                    }
+                }
+            }
+            l.blocks.sort_unstable();
+        }
+        out
+    }
+
+    /// #569: the host tier no longer holds the blocks named `keys` (it let them go for room): a block the pools hold by one of them is no longer marked as
+    /// sent, so that it is copied again when it leaves.
+    pub fn host_dropped(&mut self, keys: &[u128]) {
+        for p in &mut self.pools {
+            for k in keys {
+                if let Some(&b) = p.index.get(k) {
+                    p.sent[b as usize] = false;
+                }
+            }
+        }
+    }
+
+    /// #569: block `b` of group `g` holds, under its name, bytes the host tier has (it was just copied back from there): marked as sent, not copied again as
+    /// it goes.
+    pub fn sent(&mut self, g: usize, b: u32) {
+        let p = &mut self.pools[g];
+        if p.name[b as usize] != 0 {
+            p.sent[b as usize] = true;
+        }
+    }
+
+    /// #569: the names whose blocks would be told as leaving if group `g` gave out `takes[g]` blocks now (`next_out`'s order, the sequences `slots` giving
+    /// theirs up as the blocks no one holds run out), each with the groups whose block of it would go to the host with it (a bit a group): what a copy back
+    /// of that many blocks has copied to the host first. A name two groups would give up is said once. And the blocks each group is short of even so.
+    pub fn displaced(&self, takes: &[usize], slots: &[usize]) -> (Vec<(u128, u64)>, Vec<usize>) {
+        let (mut out, mut short): (Vec<(u128, u64)>, Vec<usize>) = (Vec::new(), vec![0; self.pools.len()]);
+        for (g, p) in self.pools.iter().enumerate() {
+            if !p.hosted {
+                continue;
+            }
+            let n = takes.get(g).copied().unwrap_or(0).saturating_sub(p.free.len() + p.cooling.len());
+            short[g] = n.saturating_sub(self.next_out(g, slots).count());
+            for b in self.next_out(g, slots).take(n).filter(|&b| !p.sent[b as usize] && p.name[b as usize] != 0) {
+                let key = p.name[b as usize];
+                if out.iter().any(|x| x.0 == key) {
+                    continue;
+                }
+                let also = (0..self.pools.len())
+                    .filter(|&h| h != g && self.pools[h].index.get(&key).is_some_and(|&c| !self.pools[h].sent[c as usize]))
+                    .fold(1u64 << g, |m, h| m | 1 << h);
+                out.push((key, also));
+            }
+        }
+        (out, short)
     }
 
     /// The names no block is found by any more since the last call (a block named so was taken for another use), each once: the cache's removed blocks
@@ -901,6 +1011,56 @@ mod tests {
         p.release(1);
         p.host_keep(false);
         assert!(p.grow(0, 48) && p.take_gone().contains(&555) && p.take_leaving().is_empty());
+    }
+
+    /// #569: the blocks a growth takes next are told ahead of their going, once (`clean_next`): past the free ones, the oldest named blocks no one holds, then
+    /// the end of a sequence that still holds its blocks and gives them up next, each with its block in every group; a block told so is not told again when
+    /// it is taken. `displaced` says what a number of takes would send to the host, and how many blocks a group is short of. A name the host tier let go is
+    /// told again, and a block taken for a growth is told with the token it was taken for.
+    #[test]
+    fn the_blocks_given_out_next_are_told_ahead_once() {
+        let key = |l: &Leaving| (l.key, l.blocks.iter().map(|x| x.0).collect::<Vec<_>>());
+        let mut p = Pages::new(&[9, 9], &[None, None], 3, 1024);
+        // (off: nothing is told ahead)
+        assert!(p.grow(0, 96));
+        (0..6).for_each(|b| p.name(0, b, 100 + b as u128));
+        assert!(p.clean_next(&[0], 8, 8, &[0, 1]).is_empty());
+        p.host_keep(true);
+        // the sequence holds its six blocks, and two are free: of the four a growth takes first, the two it gives up first, its last, in both groups; once
+        let told = p.clean_next(&[0], 8, 4, &[0, 1]);
+        assert_eq!(told.iter().map(key).collect::<Vec<_>>(), vec![(105, vec![0, 1]), (104, vec![0, 1])]);
+        assert!(p.clean_next(&[0], 8, 4, &[0, 1]).is_empty() && p.clean_next(&[], 8, 8, &[0, 1]).is_empty());
+        // (a block another sequence holds too is not this one's to give up: of all eight, the three not told yet that it alone holds)
+        assert_eq!((p.adopt(1, &[100], 0), p.clean_next(&[0], 8, 8, &[1, 0]).iter().map(|l| l.key).collect::<Vec<_>>()), (16, vec![103, 102, 101]));
+        p.release(1);
+        p.release(0);
+        // given up, the last first: of the seven blocks a growth takes first, two are free and five were told; the eighth, 100, is told with them, and once
+        assert!(p.clean_next(&[], 8, 7, &[0, 1]).is_empty());
+        // what takes of each group would send to the host: six, nothing (two free, four told); eight, 100 in both groups; ten of one, two short as well
+        assert_eq!(p.displaced(&[6, 6], &[]), (Vec::new(), vec![0, 0]));
+        assert_eq!(p.displaced(&[8, 8], &[]), (vec![(100, 3)], vec![0, 0]));
+        assert_eq!(p.displaced(&[10, 0], &[]).1, vec![2, 0]);
+        // a growth of six blocks takes them: none is told as leaving, their bytes being the host's already
+        assert!(p.grow(2, 96) && p.take_leaving().is_empty());
+        // (what the two blocks left and the sequence that holds six would give: of nine, 101 and 100, then the six of the sequence, none named; one short)
+        assert_eq!(p.displaced(&[9, 0], &[2]), (vec![(100, 3)], vec![1, 0]));
+        // the host tier let 101 go after it was told ahead: told again as it is taken, with 100, which never was
+        p.host_dropped(&[101, 999]);
+        assert!(p.grow(1, 32));
+        // (each with the token its taker holds it for: the growth's first block took 101, the older, its second 100)
+        let mut left: Vec<(u128, usize)> = p.take_leaving().iter().map(|l| (l.key, l.at)).collect();
+        left.sort_unstable();
+        assert_eq!(left, vec![(100, BLOCK), (101, 0)]);
+        // a block copied back from the host under its name is the host's still (`sent`): not told as it goes
+        p.release(1);
+        p.release(2);
+        assert!(p.hold_named(0, &[700, 701], 2, 0));
+        let lacks = p.lacks(&[700, 701], 2, 0);
+        let fresh = p.take_named(0, &[700, 701], &lacks).unwrap();
+        p.take_leaving();
+        fresh.iter().for_each(|&(g, b, _)| p.sent(g, b));
+        p.release(0);
+        assert!(p.grow(1, 128) && p.take_leaving().is_empty() && p.take_gone().contains(&700));
     }
 
     /// The names taken off blocks that were taken for another use are told once (src/kv_events.rs: the cache's removed blocks); a block given up keeps its name.

@@ -303,8 +303,35 @@ pub trait ModelStep {
     /// named as they were: the tokens it then holds. Where the copies reach no further than it holds by name, the start it holds alone (`adopt`). None, the slot
     /// still empty and nothing changed: it has no room for the copies now beside what its sequences hold (a kept one's blocks are no one's to take until its slot is
     /// emptied): the caller gives room and asks again, or takes `adopt`.
-    fn adopt_host(&mut self, slot: i32, keys: &[u128], _blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<Option<usize>> {
+    fn adopt_host(&mut self, slot: i32, keys: &[u128], _blocks: &[(u128, Arc<crate::kv_host::HostBlock>)]) -> Result<Option<usize>> {
         self.adopt(slot, keys).map(Some)
+    }
+    /// A slot step may copy a named block it lets go to the host later than it lets it go, before the step that writes over it and beside the steps it runs
+    /// (the description executor's: src/dynamic/kvhost.rs), so that the request that took the block does not wait for the copy; `host_spilled` gives a block
+    /// once it is copied. `host_settle`: the blocks named among `keys` whose copy is still owed, copied now (a prompt that begins with them is being let in).
+    fn host_settle(&mut self, _keys: &[u128]) -> Result<()> {
+        Ok(())
+    }
+    /// Whether the block named `key` is let go and its copy to the host still owed (`host_spilled` will give it).
+    fn host_owes(&self, _key: u128) -> bool {
+        false
+    }
+    /// The host tier let the blocks named `keys` go for room: a block of one of those names that the step holds, and held as on the host already (copied
+    /// back from it, or copied ahead), is copied again when it is let go.
+    fn host_dropped(&mut self, _keys: &[u128]) {}
+    /// The sequences that give their blocks up next, the first first (the scheduler's kept ones, the oldest first, then those writing their replies): a step
+    /// that copies blocks to the host ahead of their going copies the ends of the first of these beside its steps, so that the prompt that takes their
+    /// blocks finds them copied.
+    fn host_ahead(&mut self, _slots: &[i32]) {}
+    /// What copying back the start `host_reach` gave (`tokens` of the start named `keys`) moves: the bytes copied back, and the bytes of the blocks the copies
+    /// take the place of, which are copied to the host first. None: the step does not say (each block priced at `host_block_bytes`, both ways).
+    fn host_price(&self, _keys: &[u128], _tokens: usize) -> Option<(usize, usize)> {
+        None
+    }
+    /// The step's own copies to the host and back: the blocks whose copy is still owed, those a step waited for, and the rates they have gone at. None: it
+    /// does not make them.
+    fn host_copies(&self) -> Option<crate::kv_host::Copies> {
+        None
     }
     /// A slot step that can keep a finished sequence in its slot for a request that begins with its tokens (`resume`): a conversation's next turn, which sends the turns before it again.
     /// False: a finished sequence's slot is emptied at once.
@@ -680,8 +707,26 @@ impl ModelStep for &mut dyn ModelStep {
     fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
         (**self).host_reach(keys, host)
     }
-    fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<Option<usize>> {
+    fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, Arc<crate::kv_host::HostBlock>)]) -> Result<Option<usize>> {
         (**self).adopt_host(slot, keys, blocks)
+    }
+    fn host_settle(&mut self, keys: &[u128]) -> Result<()> {
+        (**self).host_settle(keys)
+    }
+    fn host_owes(&self, key: u128) -> bool {
+        (**self).host_owes(key)
+    }
+    fn host_dropped(&mut self, keys: &[u128]) {
+        (**self).host_dropped(keys)
+    }
+    fn host_ahead(&mut self, slots: &[i32]) {
+        (**self).host_ahead(slots)
+    }
+    fn host_price(&self, keys: &[u128], tokens: usize) -> Option<(usize, usize)> {
+        (**self).host_price(keys, tokens)
+    }
+    fn host_copies(&self) -> Option<crate::kv_host::Copies> {
+        (**self).host_copies()
     }
     fn keeps(&self) -> bool {
         (**self).keeps()
@@ -1184,16 +1229,17 @@ pub struct Sched<B: ModelStep> {
     rounds: u64,
 }
 
-/// The scheduler's host tier of KV pages: the store, the bytes a block takes there, and the bytes copied back and their seconds (the rate a copy back is priced at).
+/// The scheduler's host tier of KV pages: the store, the bytes a block takes there, and the rates of the copies the scheduler makes itself (shared pages'
+/// blocks: `spill`, `copy_back`; a slot step's are its own, `ModelStep::host_copies`), which a copy back is priced at.
 struct HostTier {
     store: crate::kv_host::HostPages,
     bytes: usize,
-    copied: f64,
-    secs: f64,
+    rates: crate::kv_host::Rates,
     /// A slot step's blocks named to it (`ModelStep::name`) while it finds them by those names: each one's parent, whether it holds a reply's tokens and its tokens,
     /// for the store and the cache's events when the step copies it to the host as it lets it go (`ModelStep::host_spilled`). Each goes as the step says it no
-    /// longer finds the name (`ModelStep::take_removed`).
+    /// longer finds the name (`ModelStep::take_removed`), or, where the step still owes the block's copy then (`ModelStep::host_owes`), when it comes (`late`).
     named: std::collections::HashMap<u128, Named>,
+    late: std::collections::HashMap<u128, Named>,
 }
 
 /// A slot step's named block, as the host tier keeps it (`HostTier::named`).
@@ -1201,17 +1247,6 @@ struct Named {
     parent: Option<u128>,
     reply: bool,
     toks: [u32; PAGE],
-}
-
-impl HostTier {
-    /// The copies' rate in bytes a second: measured on those so far, the planner's link before any (`plan::LINK_GBS`).
-    fn rate(&self) -> f64 {
-        if self.secs > 0.0 {
-            self.copied / self.secs
-        } else {
-            crate::plan::LINK_GBS * 1e9
-        }
-    }
 }
 
 impl<B: ModelStep> Sched<B> {
@@ -1312,7 +1347,13 @@ impl<B: ModelStep> Sched<B> {
                 if slots {
                     self.be.host_spill(true);
                 }
-                self.host = Some(HostTier { store: crate::kv_host::HostPages::new(limit), bytes, copied: 0.0, secs: 0.0, named: Default::default() });
+                self.host = Some(HostTier {
+                    store: crate::kv_host::HostPages::new(limit),
+                    bytes,
+                    rates: Default::default(),
+                    named: Default::default(),
+                    late: Default::default(),
+                });
                 g.limit.store(limit, Relaxed);
                 return self;
             }
@@ -1706,6 +1747,8 @@ impl<B: ModelStep> Sched<B> {
         self.rt.figures.kv_pages_held.store(pages.saturating_sub(self.available()) as u64, Relaxed);
         if let Some(h) = &self.host {
             self.rt.figures.kv_host.set(&h.store);
+            let copies = self.be.host_copies().unwrap_or(crate::kv_host::Copies { rates: h.rates, ..Default::default() });
+            self.rt.figures.kv_host.set_copies(&copies);
         }
         for (a, v) in self.rt.sched.iter().zip([
             st.prompt,
@@ -2071,9 +2114,11 @@ impl<B: ModelStep> Sched<B> {
             h.store.touch(sp.key);
             return Ok(());
         }
+        let t = std::time::Instant::now();
         let Some(block) = self.be.host_block(page)? else { return Ok(()) };
         let part = if sp.reply { crate::kv_host::Part::Reply } else { crate::kv_host::Part::Prompt };
         let h = self.host.as_mut().expect("on");
+        h.rates.out(block.size() as usize, t.elapsed().as_secs_f64());
         if h.store.put(sp.key, sp.parent, part, block).unwrap_or(false) {
             if self.rt.kv_events.is_some() {
                 let medium = crate::kv_events::Medium::Cpu;
@@ -2084,51 +2129,84 @@ impl<B: ModelStep> Sched<B> {
     }
 
     /// The named blocks a slot step copied to the host as it let them go (`ModelStep::host_spilled`) kept in the host tier, each with its parent and part as it was
-    /// named (`HostTier::named`), where the tier is on and does not hold it already (a block it holds is touched); one the store refuses is let go as before.
+    /// named (`HostTier::named`; `late` where the step no longer found the name when its copy came), where the tier is on and does not hold it already (a
+    /// block it holds is touched); one the store refuses is let go as before.
     fn host_keep(&mut self) {
         let Some(h) = self.host.as_mut().filter(|_| self.free.is_some()) else { return };
         for (key, block) in self.be.host_spilled() {
+            let late = h.late.remove(&key);
             if h.store.contains(key) {
                 h.store.touch(key);
                 continue;
             }
-            let meta = h.named.get(&key);
+            let meta = h.named.get(&key).or(late.as_ref());
             let (parent, part) = meta
                 .map_or((None, crate::kv_host::Part::Prompt), |m| (m.parent, if m.reply { crate::kv_host::Part::Reply } else { crate::kv_host::Part::Prompt }));
+            let tokens = meta.map_or_else(Vec::new, |m| m.toks.to_vec());
             if h.store.put(key, parent, part, block).unwrap_or(false) && self.rt.kv_events.is_some() {
-                let tokens = meta.map_or_else(Vec::new, |m| m.toks.to_vec());
                 self.kv_out.push(crate::kv_events::Event::Stored { blocks: vec![key], parent, tokens, medium: crate::kv_events::Medium::Cpu });
             }
         }
     }
 
     /// With the host tier on a slot step that finds blocks by name: the tokens of the start named `keys` the step would hold with the blocks the store holds copied
-    /// back (`ModelStep::host_reach`), and those blocks (their indices among `keys`), where that is more than the step holds by name now and the copy costs less than
-    /// running their tokens again (`kv_host::pays`).
-    fn host_reach(&self, keys: &[u128]) -> Option<(usize, Vec<usize>)> {
+    /// back (`ModelStep::host_reach`), and those blocks (their indices among `keys`), where that is more than the step holds by name now; and whether the copy is
+    /// priced under running their tokens again (`kv_host::pays`): the bytes the step says it moves, back and of the blocks the copies take the place of
+    /// (`ModelStep::host_price`), at the rates its copies have gone at (`ModelStep::host_copies`), against the tokens the copy saves at the rate the prompt
+    /// passes have run at. None: the host holds nothing more of it.
+    fn host_weigh(&self, keys: &[u128]) -> Option<(usize, Vec<usize>, bool)> {
         let h = self.host.as_ref().filter(|h| self.free.is_some() && h.store.blocks() > 0)?;
         if keys.is_empty() {
             return None;
         }
         let (n, want) = self.be.host_reach(keys, &|k| h.store.peek(k));
-        let paid = crate::kv_host::pays(want.len(), h.bytes, h.rate(), self.stats.pass_tokens, self.stats.pass_ns);
-        (!want.is_empty() && n > self.be.held_by_name(keys) && paid).then_some((n, want))
+        let gpu = self.be.held_by_name(keys);
+        if want.is_empty() || n <= gpu {
+            return None;
+        }
+        let (back, out) = self.be.host_price(keys, n).unwrap_or((want.len() * h.bytes, want.len() * h.bytes));
+        let rates = self.be.host_copies().map_or(h.rates, |c| c.rates);
+        let copy = rates.secs(back, out);
+        let paid = crate::kv_host::pays(copy, n - gpu, self.stats.pass_tokens, self.stats.pass_ns);
+        if self.trace {
+            eprintln!(
+                "sched {:.4} host tier: {} blocks back for {} tokens ({gpu} on the GPU): {back} bytes back and {out} out at {:.3e} and {:.3e} bytes/s, {:?} s; the prompts ran {} tokens in {} ns: {}",
+                crate::monitor::clock(),
+                want.len(),
+                n,
+                rates.back_rate().unwrap_or(0.0),
+                rates.out_rate().unwrap_or(0.0),
+                copy,
+                self.stats.pass_tokens,
+                self.stats.pass_ns,
+                if paid { "copied back" } else { "run again" }
+            );
+        }
+        Some((n, want, paid))
     }
 
     /// The tokens of the start named `keys` a slot step finds by name: on the GPU (`held_by_name`), or with the host tier's blocks copied back where that pays
-    /// (`host_reach`).
+    /// (`host_weigh`).
     fn held_named(&self, keys: &[u128]) -> usize {
         let gpu = self.be.held_by_name(keys);
-        self.host_reach(keys).map_or(gpu, |(n, _)| n.max(gpu))
+        self.host_weigh(keys).filter(|x| x.2).map_or(gpu, |(n, _, _)| n.max(gpu))
     }
 
     /// The empty slot `slot` given the longest start of `tokens` (whose full blocks are named `keys`) the step finds by name (`adopt`), with the host tier's blocks of
-    /// it copied back first where that pays (`host_reach`, `ModelStep::adopt_host`): the tokens it holds. The blocks copied back are counted as returned, and kept
-    /// named for when the step lets them go again. Where the step has no room for the copies beside what the kept sequences hold, those give theirs up, the oldest
+    /// it copied back first where that pays (`host_weigh`, `ModelStep::adopt_host`): the tokens it holds. The blocks copied back are counted as returned, and kept
+    /// named for when the step lets them go again; a copy priced out is counted as declined, and costs the request nothing: the store's blocks are not touched,
+    /// and its prompt runs as with the tier off. Where the step has no room for the copies beside what the kept sequences hold, those give theirs up, the oldest
     /// first, as they do for a prompt's room (`admit_slot`: the prompt's tokens take those blocks whether they are copied back or run again); with none left to
     /// give, the start the step holds by name alone.
     fn adopt_named(&mut self, slot: i32, keys: &[u128], tokens: &[u32]) -> Result<usize> {
-        let Some((reach, want)) = self.host_reach(keys) else { return self.be.adopt(slot, keys) };
+        let (reach, want) = match self.host_weigh(keys) {
+            Some((reach, want, true)) => (reach, want),
+            Some(_) => {
+                self.host.as_mut().expect("on").store.stats.declined += 1;
+                return self.be.adopt(slot, keys);
+            }
+            None => return self.be.adopt(slot, keys),
+        };
         let h = self.host.as_mut().expect("on");
         h.store.tick();
         let names: Vec<u128> = want.iter().map(|&i| keys[i]).collect();
@@ -2137,12 +2215,11 @@ impl<B: ModelStep> Sched<B> {
             h.store.unreturned(got.len());
             return self.be.adopt(slot, keys);
         }
-        let blocks: Vec<(u128, crate::kv_host::HostBlock)> = names.iter().copied().zip(got).collect();
-        let mut t = std::time::Instant::now();
+        let blocks: Vec<(u128, Arc<crate::kv_host::HostBlock>)> = names.iter().copied().zip(got).collect();
         let held = loop {
             match self.be.adopt_host(slot, keys, &blocks)? {
                 Some(held) => break held,
-                None if self.drop_kept()? => t = std::time::Instant::now(),
+                None if self.drop_kept()? => {}
                 None => break self.be.adopt(slot, keys)?,
             }
         };
@@ -2152,8 +2229,6 @@ impl<B: ModelStep> Sched<B> {
             h.store.unreturned(blocks.len());
             return Ok(held);
         }
-        let bytes: u64 = blocks.iter().map(|b| b.1.size()).sum();
-        (h.copied, h.secs) = (h.copied + bytes as f64, h.secs + t.elapsed().as_secs_f64());
         for &i in &want {
             if let Ok(toks) = tokens[i * PAGE..(i + 1) * PAGE].try_into() {
                 h.named.entry(keys[i]).or_insert(Named { parent: i.checked_sub(1).map(|p| keys[p]), reply: false, toks });
@@ -2163,7 +2238,7 @@ impl<B: ModelStep> Sched<B> {
     }
 
     /// The blocks of `s`'s prompt after the `pages` the GPU's cache gave it (of its first `most`, in the scope whose chains begin at `root`) that the host tier holds,
-    /// copied back into pages of their own and given to the cache, where copying them costs less than running their tokens again (`kv_host::pays`): the pages are
+    /// copied back into pages of their own and given to the cache, where copying them is priced under running their tokens again (`kv_host::pays`): the pages are
     /// added to `pages`. The admission's check left room for the whole prompt.
     fn copy_back(&mut self, s: &Seq, root: u128, most: usize, pages: &mut Vec<i32>) -> Result<()> {
         let names = block_names(root, &s.tokens[..most * PAGE]);
@@ -2171,7 +2246,12 @@ impl<B: ModelStep> Sched<B> {
         let h = self.host.as_mut().expect("on");
         h.store.tick();
         let n = h.store.resume(&names[have..], false);
-        if n == 0 || !crate::kv_host::pays(n, h.bytes, h.rate(), self.stats.pass_tokens, self.stats.pass_ns) {
+        if n == 0 {
+            return Ok(());
+        }
+        // (each block's bytes back, and as many out first: a page a copy takes may hold a block that goes to the host)
+        if !crate::kv_host::pays(h.rates.secs(n * h.bytes, n * h.bytes), n * PAGE, self.stats.pass_tokens, self.stats.pass_ns) {
+            h.store.stats.declined += 1;
             return Ok(());
         }
         let blocks = h.store.take(&names[have..have + n]);
@@ -2188,8 +2268,7 @@ impl<B: ModelStep> Sched<B> {
                 self.be.release(&freed)?;
                 break;
             }
-            let h = self.host.as_mut().expect("on");
-            (h.copied, h.secs) = (h.copied + b.size() as f64, h.secs + t.elapsed().as_secs_f64());
+            self.host.as_mut().expect("on").rates.back(b.size() as usize, t.elapsed().as_secs_f64());
             let prev = if k == 0 { root } else { names[k - 1] };
             self.pager.publish_in(p, prev, &s.tokens[k * PAGE..(k + 1) * PAGE], k == 0, (k + 1) * PAGE > s.prompt);
             pages.push(p);
@@ -2216,6 +2295,11 @@ impl<B: ModelStep> Sched<B> {
             self.waiting[k].head_names = Some(v);
         }
         let keys = self.waiting[k].head_names.clone().unwrap_or_default();
+        if self.host.is_some() && !keys.is_empty() {
+            // (the blocks of this start the step let go and has not copied to the host yet: copied now, so that the store is asked for what it will hold)
+            self.be.host_settle(&keys)?;
+            self.host_keep();
+        }
         let Some((slot, held)) = self.take_slot(&self.waiting[k].tokens.clone(), self.waiting[k].salt, &keys)? else { return Ok(false) };
         // (room for the whole prompt and a token after it now: an admitted prompt runs; where there is none the kept sequences give theirs up, the oldest first, then it waits for
         // the running ones, and with nothing running it never fits)
@@ -2651,11 +2735,24 @@ impl<B: ModelStep> Sched<B> {
         let removed = self.be.take_removed();
         if let Some(h) = self.host.as_mut() {
             for k in &removed {
-                h.named.remove(k);
+                // (a block whose copy the step still owes: what it was named with is kept until the copy comes)
+                match h.named.remove(k) {
+                    Some(m) if self.be.host_owes(*k) => drop(h.late.insert(*k, m)),
+                    _ => {}
+                }
             }
         }
-        // (the host tier's blocks evicted for room: no longer found on the host)
+        // (the host tier's blocks evicted for room: no longer found on the host, and the step's blocks of those names no longer held as copied there)
         let off_host = self.host.as_mut().map_or(Vec::new(), |h| h.store.take_removed());
+        if !off_host.is_empty() && self.free.is_some() {
+            self.be.host_dropped(&off_host);
+        }
+        if self.host.is_some() && self.free.is_some() {
+            // (whose blocks go next: the kept sequences', the oldest first, then those of the sequences writing their replies)
+            let next: Vec<i32> =
+                self.kept.iter().map(|k| k.slot).chain(self.active.iter().filter(|s| !s.prefilling && s.pages.len() == 1).map(|s| s.pages[0])).collect();
+            self.be.host_ahead(&next);
+        }
         if let Some(log) = &self.rt.kv_events {
             let mut ev = Vec::with_capacity(self.kv_out.len() + 2);
             if !removed.is_empty() {
@@ -5347,6 +5444,14 @@ pub(crate) mod tests {
         pub hosting: bool,
         pub spilled: Vec<(u128, crate::kv_host::HostBlock)>,
         pub back: usize,
+        /// The executor's copies as it makes them now: with `late`, a block let go is `owed` and copied (given by `host_spilled`) only when the scheduler asks
+        /// for its name (`host_settle`); the rates it says its copies went at and what it says a copy back moves (`host_copies`,
+        /// `host_price`: None, as a step that does not say); and the names the host tier told it it no longer holds (`host_dropped`).
+        pub late: bool,
+        pub owed: Vec<(u128, crate::kv_host::HostBlock)>,
+        pub rates: Option<crate::kv_host::Rates>,
+        pub price: Option<(usize, usize)>,
+        pub host_gone: Vec<u128>,
         /// The copies back refused for room (`adopt_host` with a `budget` the other slots hold).
         pub no_room: usize,
         /// Swapping (`swap_out`, `swap_in`): the host's copies by ticket (a room and its mark), the tokens the host's area holds at most (0: the step cannot swap), the bytes a token takes and the
@@ -5430,6 +5535,11 @@ pub(crate) mod tests {
                 name_order: VecDeque::new(),
                 hosting: false,
                 spilled: Vec::new(),
+                late: false,
+                owed: Vec::new(),
+                rates: None,
+                price: None,
+                host_gone: Vec::new(),
                 no_room: 0,
                 back: 0,
                 host: Default::default(),
@@ -5796,7 +5906,12 @@ pub(crate) mod tests {
                 let toks = self.named.remove(&k).expect("a name kept");
                 if self.hosting {
                     let bytes = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
-                    self.spilled.push((k, crate::kv_host::HostBlock { form: crate::kv_host::Form::Bf16, bytes, states: None }));
+                    let block = (k, crate::kv_host::HostBlock { form: crate::kv_host::Form::Bf16, bytes, states: None });
+                    if self.late {
+                        self.owed.push(block)
+                    } else {
+                        self.spilled.push(block)
+                    }
                 }
                 self.removed.push(k);
             }
@@ -5811,11 +5926,29 @@ pub(crate) mod tests {
         fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
             std::mem::take(&mut self.spilled)
         }
+        fn host_settle(&mut self, keys: &[u128]) -> Result<()> {
+            let (now, later) = std::mem::take(&mut self.owed).into_iter().partition(|o| keys.contains(&o.0));
+            self.owed = later;
+            self.spilled.extend::<Vec<_>>(now);
+            Ok(())
+        }
+        fn host_owes(&self, key: u128) -> bool {
+            self.owed.iter().any(|o| o.0 == key)
+        }
+        fn host_dropped(&mut self, keys: &[u128]) {
+            self.host_gone.extend_from_slice(keys);
+        }
+        fn host_price(&self, _keys: &[u128], _tokens: usize) -> Option<(usize, usize)> {
+            self.price
+        }
+        fn host_copies(&self) -> Option<crate::kv_host::Copies> {
+            self.rates.map(|rates| crate::kv_host::Copies { owed: self.owed.len(), waited: 0, rates })
+        }
         fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
             let n = keys.iter().take_while(|&&k| self.named.contains_key(&k) || host(k).is_some()).count();
             (n * PAGE, (0..n).filter(|&i| !self.named.contains_key(&keys[i])).collect())
         }
-        fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<Option<usize>> {
+        fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, Arc<crate::kv_host::HostBlock>)]) -> Result<Option<usize>> {
             // (rooms of a budget, as the executor's pools are: a copy takes a block of its own, and what the other slots hold, a kept sequence's too, is not to take)
             if let Some(budget) = self.budget {
                 if self.held.iter().sum::<usize>() + blocks.len() * PAGE > budget {
@@ -6547,6 +6680,159 @@ pub(crate) mod tests {
         assert_eq!(ask_in(&mut s, &next, 12, 0), (reference(&next, 12), 5 * PAGE as u32));
         assert_eq!((s.be.ran - ran, s.be.back, s.be.no_room), (next.len() - 5 * PAGE, 5, 1));
         assert_eq!(s.host.as_ref().unwrap().store.stats.returned, 5);
+    }
+
+    /// #569, a step that copies a block to the host after it lets it go (the description executor: beside the steps it runs, so that the request that took the
+    /// block does not wait for the copy). Each block is still kept as it was named, with its parent and its tokens, though the step no longer found the name
+    /// when its copy came; and a conversation that comes back while its blocks' copies are owed has them copied first (`host_settle`), finds them all and goes
+    /// on with the same tokens. What it was named with waits for no copy that never comes.
+    #[test]
+    fn a_block_copied_to_the_host_after_its_name_went_is_kept_as_it_was_named() {
+        use crate::kv_events::{Event, Medium};
+        let rt = Context::with_kv_events();
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.name_cap, f.late) = (true, Some(8), true);
+        let mut s = Sched::new(f, 2).in_context(rt.clone()).host_tier(1 << 20);
+        let p = prompt(1, 64);
+        let (tx, rx) = channel();
+        s.submit(Submit {
+            prompt: p.clone(),
+            reply: reply(20),
+            out: tx,
+            abort: Arc::new(AtomicBool::new(false)),
+            resumed: Default::default(),
+            cached: Default::default(),
+            created: Default::default(),
+            salt: 0,
+            pin: 0,
+            priority: 0,
+            images: Vec::new(),
+        });
+        run(&mut s);
+        let r = collect(&rx).0;
+        let kept = crate::kv::block_names(crate::kv::block_root(0), &[&p[..], &r[..r.len() - 1]].concat());
+        // two other conversations take both slots (the first's, kept, is emptied for the second) and are stepped until the first's names have left the step:
+        // their copies are owed, the store holds none of them, and what each was named with waits for its copy
+        let mut others = Vec::new();
+        for k in 2..4 {
+            let (tx, rx) = channel();
+            s.submit(Submit {
+                prompt: prompt(k, 100),
+                reply: reply(20),
+                out: tx,
+                abort: Arc::new(AtomicBool::new(false)),
+                resumed: Default::default(),
+                cached: Default::default(),
+                created: Default::default(),
+                salt: 0,
+                pin: 0,
+                priority: 0,
+                images: Vec::new(),
+            });
+            others.push((k, rx));
+        }
+        while kept.iter().any(|k| s.be.named.contains_key(k)) {
+            assert!(!s.idle(), "the first conversation's names never left the step");
+            s.tick().unwrap();
+        }
+        let h = s.host.as_ref().unwrap();
+        assert!(
+            !s.idle() && kept.iter().all(|k| s.be.host_owes(*k)) && h.store.run(&kept) == 0 && kept.iter().all(|k| h.late.contains_key(k)),
+            "owed, and named late"
+        );
+        // the first comes back while they are owed: copied first, found, copied back; the same tokens as the turn whose blocks never left
+        let next: Vec<u32> = [&p[..], &r[..], &prompt(5, 10)[..]].concat();
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        assert_eq!(ask_in(&mut s, &next, 12, 0), (reference(&next, 12), 5 * PAGE as u32));
+        for (k, rx) in &others {
+            assert_eq!(collect(rx).0, reference(&prompt(*k, 100), 20));
+        }
+        let h = s.host.as_ref().unwrap();
+        assert_eq!((s.be.back, h.store.stats.returned, h.store.run(&kept)), (5, 5, 5));
+        // what a block was named with is kept for as long as its copy is owed, and no longer
+        assert!(
+            h.late.keys().all(|k| s.be.host_owes(*k)) && kept.iter().all(|k| !h.late.contains_key(k)),
+            "{} owed, {} named late",
+            s.be.owed.len(),
+            h.late.len()
+        );
+        // each of the first's blocks was stored on the host with its parent and its tokens
+        let (batches, _, _) = rt.kv_events.as_ref().unwrap().since(0, std::time::Duration::ZERO);
+        let events: Vec<&Event> = batches.iter().flat_map(|b| b.events.iter()).collect();
+        let tokens: Vec<u32> = [&p[..], &r[..]].concat();
+        for (i, k) in kept.iter().enumerate() {
+            let stored = events.iter().any(|e| match e {
+                Event::Stored { blocks, parent, tokens: t, medium: Medium::Cpu } => {
+                    blocks == &[*k] && *parent == i.checked_sub(1).map(|j| kept[j]) && t[..] == tokens[i * PAGE..(i + 1) * PAGE]
+                }
+                _ => false,
+            });
+            assert!(stored, "block {i} stored on the host as it was named");
+        }
+    }
+
+    /// #569, the price of a copy back: at the rates the step says its copies have gone at, for the bytes it says the copy moves (back, and to the host first
+    /// for the blocks whose place it takes), against the tokens it saves at the rate the prompt passes ran at. A copy priced over that is declined, and the
+    /// turn is the turn with the tier off: every token run, no block taken from the store or given to the step, nothing counted as returned; /stats counts
+    /// the copy declined. The same turn at rates that make the copy cheap is copied back. (The measured case this is for: a 1,000-token prefix of gemma-4-12B
+    /// on an RTX 4080 SUPER, priced at the planner's 25 GB/s where its copies ran at 1.4, was copied back in 0.40 s where running it again took 0.29 s.)
+    #[test]
+    fn a_copy_back_priced_over_its_recompute_is_declined_and_costs_nothing() {
+        let turn = |rates: crate::kv_host::Rates, price: Option<(usize, usize)>| {
+            let rt = Context::new();
+            let mut f = SlotFake::new(2, 512, 16);
+            (f.keeps, f.name_cap, f.rates, f.price) = (true, Some(8), Some(rates), price);
+            let mut s = Sched::new(f, 2).in_context(rt.clone()).host_tier(1 << 20);
+            let p = prompt(1, 64);
+            let (r, _) = ask_in(&mut s, &p, 20, 0);
+            for k in 2..4 {
+                ask_in(&mut s, &prompt(k, 100), 20, 0);
+            }
+            let next: Vec<u32> = [&p[..], &r[..], &prompt(5, 10)[..]].concat();
+            // (prompts at 1,000 tokens a second: the five blocks' 80 tokens are 80 ms to run again, and a copy is taken under 64 ms)
+            (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+            let ran = s.be.ran;
+            let (reply, found) = ask_in(&mut s, &next, 12, 0);
+            assert_eq!(reply, reference(&next, 12));
+            s.gauges();
+            let stats: serde_json::Value = serde_json::from_str(&stats_json_of(&rt)).unwrap();
+            let st = s.host.as_ref().unwrap().store.stats;
+            (found, s.be.ran - ran, s.be.back, st.returned, st.declined, stats["kv_host"].clone(), next.len())
+        };
+        // 320 bytes back at 4,000 bytes a second: 80 ms, over 64: declined
+        let mut slow = crate::kv_host::Rates::default();
+        slow.out(4000, 1.0);
+        let (found, ran, back, returned, declined, stats, all) = turn(slow, None);
+        assert_eq!((found, ran, back, returned, declined), (0, all, 0, 0, 1));
+        assert_eq!((stats["declined"].as_u64(), stats["returned"].as_u64(), stats["out_bytes_per_s"].as_u64()), (Some(1), Some(0), Some(4000)));
+        // the same bytes at 8,000 a second, but as many again to copy out first for the blocks whose place they take (the step's own count): 80 ms, declined
+        let mut mid = crate::kv_host::Rates::default();
+        mid.out(8000, 1.0);
+        assert_eq!(turn(mid, Some((320, 320))).4, 1);
+        // with nothing to copy out first, 40 ms: copied back, the tokens after the five blocks run
+        let (found, ran, back, returned, declined, _, all) = turn(mid, Some((320, 0)));
+        assert_eq!((found, ran, back, returned, declined), (5 * PAGE as u32, all - 5 * PAGE, 5, 5, 0));
+        // a step that does not say what a copy moves is priced at a block's bytes both ways: at 8,000 a second 80 ms, declined; at 80,000, taken
+        assert_eq!(turn(mid, None).4, 1);
+        let mut fast = crate::kv_host::Rates::default();
+        fast.out(80_000, 1.0);
+        assert_eq!(turn(fast, None).3, 5);
+    }
+
+    /// #569: a block the host tier lets go for room is told to the step (`host_dropped`), which may hold a block of that name as on the host already and
+    /// would then let it go without a copy.
+    #[test]
+    fn the_step_is_told_the_names_the_host_tier_lets_go() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.name_cap) = (true, Some(8));
+        // (three blocks' room: the conversation's five and the others' each push earlier ones out)
+        let mut s = Sched::new(f, 2).in_context(Context::new()).host_tier(3 * 4 * PAGE as u64);
+        for k in 1..4 {
+            ask_in(&mut s, &prompt(k, 100), 20, 0);
+        }
+        let st = s.host.as_ref().unwrap().store.stats;
+        assert!(st.evicted > 0 && s.be.host_gone.len() as u64 == st.evicted, "{} evicted, {} told", st.evicted, s.be.host_gone.len());
+        assert!(s.be.host_gone.iter().all(|k| !s.host.as_ref().unwrap().store.contains(*k)));
     }
 
     /// #569: the host tier holds no more than its limit: the conversation's blocks come to it from the end of its chain back, and where three fit, the three that begin it
