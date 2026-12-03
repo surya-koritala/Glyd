@@ -1112,20 +1112,38 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" 'http://127.0.0.1:8238/v1/glyd/
 
 A conversation that goes idle leaves its KV blocks in the GPU's cache until another request needs the room. With the host tier, a block that leaves the GPU so
 is kept in the computer's memory by its name (the same name as in the events above), in the form the GPU held it (bf16 pages as their bytes, lossless 12-bit
-pages as they are), and a request that begins with it has it copied back where the copy costs less than running its tokens again (the rule a swap is priced by:
-its bytes at the link's measured rate against its tokens at the rate the prompts have run at). The blocks come back bit for bit: the conversation goes on with
-the tokens it would have had if they had never left (`a_conversation_whose_pages_left_the_gpu_comes_back_from_the_host`).
+pages as they are), and a request that begins with it has it copied back where the copy is priced under running its tokens again. The blocks come back bit
+for bit: the conversation goes on with the tokens it would have had if they had never left (`a_conversation_whose_pages_left_the_gpu_comes_back_from_the_host`).
+The usage counts the tokens of blocks copied back among those found in the cache (`prompt_tokens_details.cached_tokens`, `cache_read_input_tokens`), as it
+counts those found on the GPU, and tells them by the same rule (a request with a `cache_salt`, or a server told its callers are one user with
+`GLYD_ENGINE_CACHED_USAGE=1`: Endpoints, above; a request with neither is told no count, whatever it found).
 
+- The price of a copy back is of this server's own measurements, none of them a constant of the hardware: the bytes the copy moves (the blocks the GPU lacks,
+  and the blocks the copies would take the place of, which go to the host first) at the rates its copies to the host and back have gone at (measured on a
+  block as the tier is turned on, then on every copy), against the tokens the copy saves at the rate the prompt passes have run at. A copy is taken where it
+  is priced under four fifths of the recompute (`kv_host::pays`, `a_copy_back_priced_over_its_recompute_is_declined_and_costs_nothing`). One that is declined
+  costs the request nothing: the store is not touched and the prompt runs as with the tier off. (A rule that priced the first copy of a start at the link's
+  nominal 25 GB/s copied a 1,000-token prefix back in 0.40 s on an RTX 4080 SUPER where running it again took 0.29 s:
+  benchmarks/gpu/rtx4080s-kv-host-tier-2026-12-02.)
 - `--kv-host-memory GIB` (`GLYD_KV_HOST_MEMORY`, `kv_host_memory` in the config file; `glyd service` passes it to each model) bounds it: 8 GiB where it is not
   set, and never more than the computer has free after the experts' memory less 6 GiB for the system; 0 turns it off. The store never holds more than that.
 - Eviction is by bytes: a block goes only where no block after it is held, so a system prompt several conversations share stays while any of them is held, and
   a chain goes from its end back (the tails of old answers first); the least recently used goes first, and of blocks of the same age a reply's before a prompt's.
 - A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
-- `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...}`,
+- `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...,
+  "declined":...,"owed":...,"waited":...,"out_bytes_per_s":...,"back_bytes_per_s":...}` (`declined`: copies back not made for their price; `owed`: blocks taken
+  whose copy to the host is still to be made; `waited`: blocks a step waited for the copy of before it wrote them; the rates the copies have gone at, 0 before any),
   or `{"state":"off","why":"..."}`; `/metrics` has `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` (gauges),
   `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total` and `glyd_kv_host_evictions_total` (counters) where it is on.
 - On the description executor (every family served today) a block leaves the GPU when its pools take a named block that no sequence holds for another
-  request's tokens, or drop it for room in the 12-bit pools: it is copied to the host first, before the step that writes over it. What goes is every layer
+  request's tokens, or drop it for room in the 12-bit pools: it is copied to the host before the step that writes over it. The request that takes the block
+  does not wait for the copy where it can be helped: a block taken is owed to the host, each step copies first only the owed blocks it is about to write,
+  and the rest are copied while a step's work runs on the GPU, each copy begun only where it is expected to end before the step does (by what the copies and
+  the steps have taken on this GPU) and none beside the step that gives a prompt's first token; a long prompt's passes copy the blocks of the next pass
+  beside the pass in flight. The first pass after the engine was idle has no step to run beside, so the blocks the pools would give out next (a pass's of
+  each layer group: the oldest that wait by name, then the ends of the conversations that give theirs up next) are copied ahead beside the decode steps and
+  the passes that end no prompt; a first pass that takes blocks not yet copied waits for those it writes, a pass's blocks of each layer group at most
+  (`waited` counts the blocks copied by the step that wrote them). Blocks in 12-bit pages are copied as they are taken, as before. What goes is every layer
   group's copy of the block that holds its name then: a ring in bf16 pages as its bytes (a ring of keys alone, a latent cache's or compressed entries', its
   keys), a ring in lossless 12-bit pages as the page is (its escape chunks and its raw slab with it), and, for a model with recurrent states (Gated DeltaNet,
   Mamba-2, Kimi delta attention, short convolutions, DeepSeek-V4's compressors), the states after the block's last token where the block ends a boundary whose
@@ -1140,8 +1158,10 @@ the tokens it would have had if they had never left (`a_conversation_whose_pages
   not kept, `GLYD_ENGINE_KEEP=0` or `GLYD_ENGINE_BATCH_PREFILL=0`; a drafted model; a recurrent model with no pool of states at boundaries). Its blocks then leave the GPU as before.
 - `glyd fit MODEL --kv-host-memory GIB` counts the tier in the computer's memory: what `serve` gives it after the plan's weights there, and the memory the
   plan holds in all (`fit --json`'s `kv_host`: `asked_bytes`, `bytes`, `host_bytes`, `ram_free_bytes`).
-- Still to come (#569): preemption by swap (#328) keeping its pages in the same store, and the time to the first token of a resumed conversation on a GPU.
-  A block copied back and let go again is copied out again even where the store still holds it.
+- A block copied back is the host's still: it is not copied out again when it leaves the GPU, unless the tier let it go for room meanwhile.
+- Measured on an RTX 4080 SUPER with gemma-4-12B (benchmarks/gpu/rtx4080s-kv-host-tier-2026-12-02 as it first was, and
+  benchmarks/gpu/rtx4080s-kv-host-tier-after-fix-2026-12-03 with the copies made as above).
+- Still to come (#569): preemption by swap (#328) keeping its pages in the same store.
 
 ## The scheduler
 

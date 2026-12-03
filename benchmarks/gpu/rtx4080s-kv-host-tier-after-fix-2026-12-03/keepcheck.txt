@@ -1,0 +1,24 @@
+gemma4 at penguin: a chunk 64, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 0; a prompt of 64, others of 336; experts computed on the host: false
+PASS the first conversation's blocks left the GPU for the others' (34 blocks stored on the host) and its second turn found 80 of its 96 prompt tokens (it should 80), 5 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 80 of 83): the first token for token, the second token for token
+keepcheck gemma4 --kv-host: PASS
+qwen35 at penguin: a chunk 64, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 32; a prompt of 64, others of 336; experts computed on the host: false
+PASS the first conversation's blocks left the GPU for the others' (28 blocks stored on the host) and its second turn found 64 of its 96 prompt tokens (it should 64), 4 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 64 of 83): the first token for token, the second token for token
+keepcheck qwen35 --kv-host: PASS
+dense at penguin: a chunk 64, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 0; a prompt of 64, others of 336; experts computed on the host: false
+PASS the first conversation's blocks left the GPU for the others' (28 blocks stored on the host) and its second turn found 80 of its 96 prompt tokens (it should 80), 5 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 80 of 83): the first token for token, the second token for token
+keepcheck dense --kv-host: PASS
+kimi at penguin: a chunk 64, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 32; a prompt of 64, others of 336; experts computed on the host: false
+PASS the first conversation's blocks left the GPU for the others' (28 blocks stored on the host) and its second turn found 64 of its 96 prompt tokens (it should 64), 4 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 64 of 83): the first token for token, the second token for token
+keepcheck kimi --kv-host: PASS
+gemma4 at penguin, keys and values in 12-bit pages: a chunk 64, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 0; a prompt of 64, others of 336; experts computed on the host: false
+PASS the first conversation's blocks left the GPU for the others' (27 blocks stored on the host) and its second turn found 80 of its 96 prompt tokens (it should 80), 5 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 80 of 83): the first token for token, the second token for token
+keepcheck gemma4 --kv-host: PASS
+qwen35 at penguin, keys and values in 12-bit pages: a chunk 64, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 32; a prompt of 64, others of 336; experts computed on the host: false
+PASS the first conversation's blocks left the GPU for the others' (24 blocks stored on the host) and its second turn found 64 of its 96 prompt tokens (it should 64), 4 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 64 of 83): the first token for token, the second token for token
+keepcheck qwen35 --kv-host: PASS

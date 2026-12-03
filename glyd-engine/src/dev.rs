@@ -806,6 +806,35 @@ impl Buf {
         })
     }
 
+    /// `write` with no wait for the copy to be complete on the device (the driver may return from a small copy of pageable memory before it is): for many
+    /// writes one after another, complete once `writes_done` returns.
+    pub fn write_later(&self, offset: usize, data: &[u8]) -> Result<()> {
+        if offset.checked_add(data.len()).is_none_or(|end| end > self.len) {
+            return err(format!("a write of {} bytes at {offset}, past the buffer's {}", data.len(), self.len));
+        }
+        // SAFETY: the bytes of `data` to as many of this buffer's (checked above), in its context.
+        in_ctx(self.ctx, || unsafe { D::h2d(self.at + offset as u64, data.as_ptr() as *const c_void, data.len()) })
+    }
+
+    /// The writes `write_later` made of this buffer's context are complete.
+    pub fn writes_done(&self) -> Result<()> {
+        in_ctx(self.ctx, settle)
+    }
+
+    /// `n` of the buffer's bytes at `offset` appended to `out` (synchronously, as `read`), which is not passed over first: a block of megabytes read part by
+    /// part into the vector that keeps it is written once.
+    pub fn read_onto(&self, offset: usize, n: usize, out: &mut Vec<u8>) -> Result<()> {
+        if offset.checked_add(n).is_none_or(|end| end > self.len) {
+            return err(format!("a read of {n} bytes at {offset}, past the buffer's {}", self.len));
+        }
+        out.reserve(n);
+        // SAFETY: n of this buffer's bytes (checked above) to the n bytes past the vector's length, which the reserve above made its own, in its context.
+        in_ctx(self.ctx, || unsafe { D::d2h(out.as_mut_ptr().add(out.len()) as *mut c_void, self.at + offset as u64, n) })?;
+        // SAFETY: the copy wrote the n bytes past the length, within the capacity.
+        unsafe { out.set_len(out.len() + n) };
+        Ok(())
+    }
+
     /// The buffer's bytes at `offset` into `out` (synchronously; the work queued on the stream is waited for by the caller).
     pub fn read<T: Plain>(&self, offset: usize, out: &mut [T]) -> Result<()> {
         let n = std::mem::size_of_val(out);

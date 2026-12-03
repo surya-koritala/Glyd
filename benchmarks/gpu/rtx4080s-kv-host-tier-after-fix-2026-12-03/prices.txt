@@ -1,0 +1,6 @@
+host tier: 64 blocks back for 1024 tokens (0 on the GPU): 352321536 bytes back and 159647204 out at 4.379e9 and 1.910e9 bytes/s, Some(0.16404558676633665) s; the prompts ran 20146 tokens in 5464349061 ns: copied back
+host tier: 63 blocks back for 1008 tokens (0 on the GPU): 346816512 bytes back and 159647204 out at 4.360e9 and 2.753e9 bytes/s, Some(0.1375295998064352) s; the prompts ran 38325 tokens in 9400712361 ns: copied back
+host tier: 62 blocks back for 992 tokens (0 on the GPU): 341311488 bytes back and 154142128 out at 4.359e9 and 3.518e9 bytes/s, Some(0.12210464880699878) s; the prompts ran 56392 tokens in 13361565704 ns: copied back
+host tier: 247 blocks back for 3952 tokens (0 on the GPU): 400293888 bytes back and 165152280 out at 4.287e9 and 1.737e9 bytes/s, Some(0.18846739351140002) s; the prompts ran 26039 tokens in 6424355107 ns: copied back
+host tier: 248 blocks back for 3968 tokens (0 on the GPU): 400556032 bytes back and 165414472 out at 3.959e9 and 3.218e9 bytes/s, Some(0.15258992600352006) s; the prompts ran 47175 tokens in 10572151651 ns: copied back
+host tier: 247 blocks back for 3952 tokens (0 on the GPU): 400293888 bytes back and 165414472 out at 3.960e9 and 4.205e9 bytes/s, Some(0.1404340108889546) s; the prompts ran 68190 tokens in 14871892465 ns: copied back

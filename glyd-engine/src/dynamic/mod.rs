@@ -2214,8 +2214,8 @@ pub struct Dyn {
     lossless: Option<kvpages::Lossless>,
     /// The host's swap area for paged sequences sent back for room, and its copies (R4d: src/dynamic/swap.rs); None: they are run again from their tokens.
     swap: Option<swap::Swap>,
-    /// The host tier of KV pages where the scheduler keeps one (#569: src/dynamic/kvhost.rs): the shape of this engine's blocks there, and those copied out and not
-    /// taken yet. None: the named blocks the pools let go are gone.
+    /// The host tier of KV pages where the scheduler keeps one (#569: src/dynamic/kvhost.rs): the shape of this engine's blocks there, those copied out and not
+    /// taken yet, and those owed. None: the named blocks the pools let go are gone.
     host_kv: Option<kvhost::HostKv>,
     /// A served model's room for steps launched before the step before them is read (src/dynamic/rows.rs `Lanes`, `ModelStep::overlaps`); None: a step runs to its end.
     lanes: Option<rows::Lanes>,
@@ -4512,6 +4512,8 @@ impl Dyn {
             copy_d2h_async(self.host.ptr, self.big.tok.ptr, 4, self.dev.stream)?;
             copy_d2h_async((self.host.ptr as *mut u8).add(8) as *mut _, self.big.val.ptr, 4, self.dev.stream)?;
         }
+        // (the step's work is queued: the host tier's copies it may make beside it, before the wait, #569)
+        self.host_window()?;
         self.dev.sync()?;
         // SAFETY: the pinned bytes were just written.
         let (token, logit) = unsafe { (*(self.host.ptr as *const i32), *((self.host.ptr as *const u8).add(8) as *const f32)) };
@@ -4969,6 +4971,8 @@ impl Dyn {
     /// The last pass's head on its last `rows` rows (`stage_rows`' head): each row's greedy token and its logit, and where `words` the rows' logits as
     /// bf16 words, row after row.
     pub fn head_out(&self, rows: usize, words: bool) -> Result<HeadOut> {
+        // (the step's work is queued: the host tier's copies it may make beside it, before the wait, #569)
+        self.host_window()?;
         self.dev.sync()?;
         let (mut tok, mut val) = (vec![0i32; rows], vec![0f32; rows]);
         self.big.tok.read(0, &mut tok)?;
@@ -5059,7 +5063,8 @@ impl Dyn {
         if self.paged.is_some() && !crate::sched::ModelStep::grow(self, self.seq as i32, upto)? {
             return err(format!("the paged cache has no block left for token {upto} of the sequence"));
         }
-        Ok(())
+        // (a sequence run outside the scheduler's steps: what the host tier is owed of the blocks taken is copied before the pass that writes them, #569)
+        self.host_out()
     }
 
     /// The expert caches' stores the engine's layers have experts in (src/offload.rs `ExpertStore`), each once.

@@ -2,7 +2,8 @@
 //! the form the GPU held them in, so that a conversation that comes back after its pages left the GPU has them copied back instead of computed again from its tokens.
 //!
 //! One store (`HostPages`), bounded by bytes, is the one place KV pages are held off the GPU: the scheduler puts a finished conversation's blocks in it as the GPU's
-//! pages are taken for others (`sched::Sched::host_tier`) and takes a prompt's run of them back where the copy costs less than its recompute (`pays`). On shared
+//! pages are taken for others (`sched::Sched::host_tier`) and takes a prompt's run of them back where the copy costs less than its recompute (`pays`, at the rates
+//! this run's own copies and prompt passes have gone at: `Rates`). On shared
 //! pages the scheduler takes the pages back itself; the description executor, whose pools take its named blocks for others inside it, copies each to the host
 //! as it goes and back into its pools for a start that finds it here (src/dynamic/kvhost.rs: `ModelStep::host_spilled`, `host_reach`, `adopt_host`). Preemption by
 //! swap (#328), sleep (#451) and the offload tiers of #202 are to keep their pages here too: a block that must not go while a sequence waits on it is pinned (`pin`).
@@ -16,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 
 /// Why the tier is off for a step that does not copy its blocks to the host (`sched::ModelStep::host_block_bytes`): one whose keys and values are not in the
 /// description executor's pages (a model in stages over GPUs, every layer across them, or one sequence at a time).
@@ -56,7 +58,7 @@ pub enum Part {
 }
 
 struct Entry {
-    block: HostBlock,
+    block: Arc<HostBlock>,
     parent: Option<u128>,
     part: Part,
     depth: u32,
@@ -67,11 +69,13 @@ struct Entry {
 /// What the store has done since it was made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostStats {
-    /// Blocks put in, blocks copied back out for a prompt, blocks evicted for room, and blocks refused (bigger than the store, or no room that could be made).
+    /// Blocks put in, blocks copied back out for a prompt, blocks evicted for room, and blocks refused (bigger than the store, or no room that could be made);
+    /// and the copies back not made because they were priced above running their tokens again (`pays`: a copy, not a block).
     pub stored: u64,
     pub returned: u64,
     pub evicted: u64,
     pub refused: u64,
+    pub declined: u64,
 }
 
 /// The host tier's blocks by name, within `limit` bytes.
@@ -110,7 +114,7 @@ impl HostPages {
 
     /// Block `key` as it is held, where it is: looked at, not touched nor counted (a step reads which groups and states it has before the copy back is priced).
     pub fn peek(&self, key: u128) -> Option<&HostBlock> {
-        self.map.get(&key).map(|e| &e.block)
+        self.map.get(&key).map(|e| &*e.block)
     }
 
     /// The next round: what is put or taken from now on is newer than what was before (the age eviction weighs).
@@ -141,7 +145,7 @@ impl HostPages {
             *self.kids.entry(p).or_insert(0) += 1;
         }
         self.held += size;
-        self.map.insert(key, Entry { block, parent, part, depth, used: self.clock, pinned: false });
+        self.map.insert(key, Entry { block: Arc::new(block), parent, part, depth, used: self.clock, pinned: false });
         self.stats.stored += 1;
         Ok(true)
     }
@@ -174,10 +178,12 @@ impl HostPages {
         (1..=run).rev().find(|&j| self.map[&keys[j - 1]].block.states.is_some()).unwrap_or(0)
     }
 
-    /// The blocks of `keys` (each held: `run` says how many) copied out to be loaded, touched as used now and counted as returned.
-    pub fn take(&mut self, keys: &[u128]) -> Vec<HostBlock> {
+    /// The blocks of `keys` (each held: `run` says how many) given out to be loaded, touched as used now and counted as returned. Each is the store's own block,
+    /// shared, not a copy of its bytes (a copy of a conversation's blocks was a second pass over them before the one that loads them); one the store lets go
+    /// while it is being loaded lives until the load drops it.
+    pub fn take(&mut self, keys: &[u128]) -> Vec<Arc<HostBlock>> {
         let clock = self.clock;
-        let out: Vec<HostBlock> = keys
+        let out: Vec<Arc<HostBlock>> = keys
             .iter()
             .filter_map(|k| {
                 let e = self.map.get_mut(k)?;
@@ -197,7 +203,7 @@ impl HostPages {
     }
 
     /// Block `key` taken out of the store, where it is held.
-    pub fn remove(&mut self, key: u128) -> Option<HostBlock> {
+    pub fn remove(&mut self, key: u128) -> Option<Arc<HostBlock>> {
         let e = self.map.remove(&key)?;
         self.held -= e.block.size();
         if let Some(p) = e.parent {
@@ -249,18 +255,92 @@ pub fn asked(a: &crate::args::Args) -> crate::ui::Done<Option<u64>> {
     }
 }
 
-/// Whether copying `blocks` blocks of `bytes` each back from the host at `rate` bytes a second takes less time than running their tokens again at the rate the prompt
-/// passes have run at (`pass_tokens` in `pass_ns`; none run yet: the copy is taken), the rule a swap is priced by (`sched::Sched::swap_pays`).
-pub fn pays(blocks: usize, bytes: usize, rate: f64, pass_tokens: u64, pass_ns: u64) -> bool {
+/// The share of a recompute's time a copy back may take and still be taken: a copy priced at more is declined. The prices are of rates measured on other
+/// copies and passes, and a copy back that turns out no faster than the tokens it saved has made its turn slower than the tier being off would have.
+pub const MARGIN: f64 = 0.8;
+
+/// The rates a copy back is priced at, measured on this run's own copies (the description executor measures a block's as the tier is turned on, before any
+/// request: src/dynamic/kvhost.rs): the bytes copied to the host and back so far and the seconds they took, each over its last copies (`count` halves both
+/// once they pass `WINDOW` seconds, so that the first copies of a start, into memory the system had yet to give, do not weigh on the price for as long as
+/// the server runs).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rates {
+    pub out: (f64, f64),
+    pub back: (f64, f64),
+}
+
+/// A step's own copies to the host and back (`sched::ModelStep::host_copies`): the blocks whose copy to the host is still owed, the blocks a step waited for
+/// the copy of before it could write them (the rest were copied beside a step's work, or ahead), and the rates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Copies {
+    pub owed: usize,
+    pub waited: u64,
+    pub rates: Rates,
+}
+
+/// The seconds of copies a rate is taken over (`Rates`).
+const WINDOW: f64 = 2.0;
+
+impl Rates {
+    fn count(sum: &mut (f64, f64), bytes: usize, secs: f64) {
+        if bytes == 0 || secs <= 0.0 {
+            return;
+        }
+        *sum = (sum.0 + bytes as f64, sum.1 + secs);
+        if sum.1 > WINDOW {
+            *sum = (sum.0 / 2.0, sum.1 / 2.0);
+        }
+    }
+
+    /// `bytes` copied to the host in `secs`.
+    pub fn out(&mut self, bytes: usize, secs: f64) {
+        Rates::count(&mut self.out, bytes, secs);
+    }
+
+    /// `bytes` copied back from the host in `secs`.
+    pub fn back(&mut self, bytes: usize, secs: f64) {
+        Rates::count(&mut self.back, bytes, secs);
+    }
+
+    /// Bytes a second to the host, None before any copy.
+    pub fn out_rate(&self) -> Option<f64> {
+        (self.out.1 > 0.0).then(|| self.out.0 / self.out.1)
+    }
+
+    /// Bytes a second back from the host: measured on the copies back so far; before the first, the rate the copies to the host have gone at (a block is on the
+    /// host only after one, through the same memory and the same link). None before any copy either way.
+    pub fn back_rate(&self) -> Option<f64> {
+        if self.back.1 > 0.0 {
+            Some(self.back.0 / self.back.1)
+        } else {
+            self.out_rate()
+        }
+    }
+
+    /// The seconds a copy back of `back` bytes takes, with the copy to the host of the `out` bytes its blocks take the place of, which comes first: None
+    /// before any copy was measured.
+    pub fn secs(&self, back: usize, out: usize) -> Option<f64> {
+        let b = back as f64 / self.back_rate()?.max(1.0);
+        Some(if out == 0 { b } else { b + out as f64 / self.out_rate().or(self.back_rate())?.max(1.0) })
+    }
+}
+
+/// Whether a copy back from the host priced at `copy` seconds (`Rates::secs`; None: no copy was measured yet, which no block on the host of a served model
+/// leaves so) is taken rather than its `tokens` tokens run again, at the rate this run's prompt passes have gone at (`pass_tokens` in `pass_ns`): where it takes
+/// less than `MARGIN` of the recompute. With no prompt pass or no copy measured there is nothing to weigh, and the copy is taken.
+pub fn pays(copy: Option<f64>, tokens: usize, pass_tokens: u64, pass_ns: u64) -> bool {
+    let Some(copy) = copy else { return true };
     if pass_tokens == 0 {
         return true;
     }
-    let again = (blocks * crate::kv::PAGE) as f64 * pass_ns as f64 / pass_tokens as f64 * 1e-9;
-    (blocks * bytes) as f64 / rate.max(1.0) < again
+    let again = tokens as f64 * pass_ns as f64 / pass_tokens as f64 * 1e-9;
+    copy < MARGIN * again
 }
 
 /// The host tier's figures as the scheduler's rounds leave them (one scheduler a context), for /stats and /metrics: the limit (0: off), the bytes and blocks held,
-/// and the blocks stored, returned and evicted since the start; with why the tier is off where a model's engine cannot copy its blocks to the host.
+/// and the blocks stored, returned and evicted since the start; the copies back declined for their price, the blocks whose copy to the host is still owed,
+/// those a step waited for the copy of, and the rates the copies have gone at (bytes a second, 0 before any); with why the tier is off where a model's engine
+/// cannot copy its blocks to the host.
 pub struct Gauges {
     pub limit: AtomicU64,
     pub held: AtomicU64,
@@ -269,6 +349,11 @@ pub struct Gauges {
     pub returned: AtomicU64,
     pub evicted: AtomicU64,
     pub refused: AtomicU64,
+    pub declined: AtomicU64,
+    pub owed: AtomicU64,
+    pub waited: AtomicU64,
+    pub out_rate: AtomicU64,
+    pub back_rate: AtomicU64,
     pub off: std::sync::OnceLock<String>,
 }
 
@@ -288,6 +373,11 @@ impl Gauges {
             returned: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            declined: AtomicU64::new(0),
+            owed: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
+            out_rate: AtomicU64::new(0),
+            back_rate: AtomicU64::new(0),
             off: std::sync::OnceLock::new(),
         }
     }
@@ -301,6 +391,15 @@ impl Gauges {
         self.returned.store(h.stats.returned, Relaxed);
         self.evicted.store(h.stats.evicted, Relaxed);
         self.refused.store(h.stats.refused, Relaxed);
+        self.declined.store(h.stats.declined, Relaxed);
+    }
+
+    /// The copies' side of the figures.
+    pub fn set_copies(&self, c: &Copies) {
+        self.owed.store(c.owed as u64, Relaxed);
+        self.waited.store(c.waited, Relaxed);
+        self.out_rate.store(c.rates.out_rate().unwrap_or(0.0) as u64, Relaxed);
+        self.back_rate.store(if c.rates.back.1 > 0.0 { c.rates.back.0 / c.rates.back.1 } else { 0.0 } as u64, Relaxed);
     }
 
     /// /stats' `kv_host` field (with its leading comma), where the tier is on or says why it is off; nothing where it was not asked for.
@@ -313,13 +412,18 @@ impl Gauges {
             return String::new();
         }
         format!(
-            ",\"kv_host\":{{\"state\":\"on\",\"limit_bytes\":{limit},\"held_bytes\":{},\"blocks\":{},\"stored\":{},\"returned\":{},\"evicted\":{},\"refused\":{}}}",
+            ",\"kv_host\":{{\"state\":\"on\",\"limit_bytes\":{limit},\"held_bytes\":{},\"blocks\":{},\"stored\":{},\"returned\":{},\"evicted\":{},\"refused\":{},\"declined\":{},\"owed\":{},\"waited\":{},\"out_bytes_per_s\":{},\"back_bytes_per_s\":{}}}",
             self.held.load(Relaxed),
             self.blocks.load(Relaxed),
             self.stored.load(Relaxed),
             self.returned.load(Relaxed),
             self.evicted.load(Relaxed),
-            self.refused.load(Relaxed)
+            self.refused.load(Relaxed),
+            self.declined.load(Relaxed),
+            self.owed.load(Relaxed),
+            self.waited.load(Relaxed),
+            self.out_rate.load(Relaxed),
+            self.back_rate.load(Relaxed)
         )
     }
 }
@@ -367,7 +471,7 @@ mod tests {
         let keys = chain(0, 5, 2);
         let mine = HostBlock { form: Form::Lossless12, bytes: (0..=255u8).cycle().take(777).collect(), states: Some(vec![7; 64]) };
         h.put(keys[0], None, Part::Prompt, mine.clone()).unwrap();
-        assert_eq!((h.run(&keys), h.take(&keys[..1])), (1, vec![mine]));
+        assert_eq!((h.run(&keys), h.take(&keys[..1])), (1, vec![Arc::new(mine)]));
     }
 
     /// Eviction takes a chain from its end back, the least recently used first: a system prompt several conversations share stays while any of them is held, an old
@@ -428,13 +532,51 @@ mod tests {
         assert_eq!((h.resume(&mine, false), h.resume(&mine, true), h.resume(&mine[2..], true)), (4, 2, 0));
     }
 
-    /// The copy back is taken where it costs less than running the tokens again, at the rates seen; with no prompt pass run yet, it is taken.
+    /// The copy back is taken where it is priced under `MARGIN` of running its tokens again, at the rates this run's copies and passes have gone at; with no
+    /// prompt pass or no copy measured, it is taken. The figures of the measured case are an RTX 4080 SUPER's with gemma-4-12B, of the engine as it was
+    /// with timers around its copies (benchmarks/gpu/rtx4080s-kv-host-tier-after-fix-2026-12-03, `before-timers-1024.log`): the planner's 25 GB/s of the
+    /// link, which the rule took before its first copy, priced a 1,000-token prefix at 14 ms where its copy took 257 ms and its recompute 205 ms.
     #[test]
     fn a_copy_back_is_taken_where_it_costs_less_than_a_recompute() {
-        // (4 blocks of 1 MiB at 25 GB/s: 0.17 ms; 64 tokens at 1,000 a second: 64 ms)
-        assert!(pays(4, 1 << 20, 25e9, 1000, 1_000_000_000));
+        // (4 blocks of 1 MiB in 0.17 ms; 64 tokens at 1,000 a second: 64 ms)
+        assert!(pays(Some(0.00017), 64, 1000, 1_000_000_000));
         // (at 10,000,000 tokens a second the tokens take 6.4 us: the copy does not pay)
-        assert!(!pays(4, 1 << 20, 25e9, 10_000_000, 1_000_000_000));
-        assert!(pays(4, 1 << 20, 25e9, 0, 0));
+        assert!(!pays(Some(0.00017), 64, 10_000_000, 1_000_000_000));
+        assert!(pays(Some(0.00017), 64, 0, 0) && pays(None, 64, 1000, 1_000_000_000));
+        // the margin: a copy as long as the recompute is declined, one just over four fifths of it too, one under that taken
+        assert!(!pays(Some(0.064), 64, 1000, 1_000_000_000) && !pays(Some(0.052), 64, 1000, 1_000_000_000) && pays(Some(0.05), 64, 1000, 1_000_000_000));
+        // the measured case: 64 blocks of 5,505,076 bytes, 1,024 tokens at 20,146 tokens in 4.039 s (205 ms). At the rates measured, 4.5 GB/s back and
+        // 1.9 GB/s out for the blocks whose place it takes, 264 ms: declined. With nothing to copy out first, 78 ms: taken.
+        let (bytes, mut r) = (64 * 5_505_076usize, Rates::default());
+        assert_eq!((r.secs(bytes, bytes), r.out_rate(), r.back_rate()), (None, None, None));
+        r.out(176_160_768, 0.0911);
+        // (before any copy back, the copies to the host price it: the first spills of the run)
+        let first = r.secs(bytes, 0).unwrap();
+        assert!((first - bytes as f64 / (176_160_768.0 / 0.0911)).abs() < 1e-9 && r.back_rate() == r.out_rate());
+        r.back(352_324_864, 0.0789);
+        let (with, alone) = (r.secs(bytes, bytes).unwrap(), r.secs(bytes, 0).unwrap());
+        assert!((0.25..0.28).contains(&with) && (0.07..0.09).contains(&alone), "{with} {alone}");
+        assert!(!pays(Some(with), 1024, 20_146, 4_039_117_937) && pays(Some(alone), 1024, 20_146, 4_039_117_937));
+        // the planner's constant said 14 ms, and took it
+        assert!(pays(Some(bytes as f64 / 25e9), 1024, 20_146, 4_039_117_937));
+    }
+
+    /// A rate is of the last copies: once more than a window of seconds is counted, both sums halve, so slow first copies stop weighing; a copy of no bytes or
+    /// no time changes nothing.
+    #[test]
+    fn a_rate_is_of_the_last_copies() {
+        let mut r = Rates::default();
+        r.out(0, 1.0);
+        r.out(100, 0.0);
+        assert_eq!(r.out_rate(), None);
+        // slow copies first (1 GB/s for 2 s), then fast ones (4 GB/s)
+        for _ in 0..20 {
+            r.out(100_000_000, 0.1);
+        }
+        assert!((r.out_rate().unwrap() - 1e9).abs() < 1e3 && r.out.1 <= WINDOW + 0.1);
+        for _ in 0..200 {
+            r.out(400_000_000, 0.1);
+        }
+        assert!(r.out_rate().unwrap() > 3.9e9, "{:?}", r.out_rate());
     }
 }

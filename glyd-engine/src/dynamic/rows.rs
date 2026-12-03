@@ -2466,7 +2466,9 @@ impl ModelStep for Dyn {
             return err(format!("a chunk at {start} of sequence {slot}, which holds {}", self.seq_n(slot)));
         }
         let timed = super::prof::begin();
+        self.host_before(&[(slot, start, tokens.len())], last)?;
         let r = self.chunk_alone(slot, tokens, last)?;
+        self.host_window()?;
         self.kv12_stepped();
         self.cands.fresh(last as usize);
         self.end_expert_step()?;
@@ -2493,9 +2495,11 @@ impl ModelStep for Dyn {
                 return err(format!("a chunk at {} of sequence {}, which holds {}", j.start, j.pages[0], self.seq_n(j.pages[0] as usize)));
             }
         }
+        self.host_before(&jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())).collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
         let jobs: Vec<(usize, &[u32], bool)> = jobs.iter().map(|j| (j.pages[0] as usize, j.tokens, j.last)).collect();
         let timed = super::prof::begin();
         let r = self.pass(&jobs)?;
+        self.host_window()?;
         self.kv12_stepped();
         self.cands.fresh(jobs.iter().filter(|j| j.2).count());
         self.end_expert_step()?;
@@ -2515,7 +2519,10 @@ impl ModelStep for Dyn {
             return Ok((ModelStep::decode(self, rows)?, Vec::new()));
         }
         let (p, timed) = (StepProf::begin(), super::prof::begin());
+        let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
+        self.host_before(&writes.collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
         let r = self.round_rows(rows, jobs);
+        self.host_window()?;
         self.kv12_stepped();
         let prompt = jobs.iter().map(|j| j.tokens.len()).sum();
         self.step_times(p, rows.len(), prompt, None);
@@ -2526,7 +2533,9 @@ impl ModelStep for Dyn {
     }
     fn decode(&mut self, rows: &[Row]) -> Result<Vec<Sample>> {
         let (p, timed) = (StepProf::begin(), super::prof::begin());
+        self.host_before(&rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).collect::<Vec<_>>(), false)?;
         let r = self.decode_rows(rows);
+        self.host_window()?;
         self.kv12_stepped();
         self.step_times(p, rows.len(), 0, None);
         self.cands.fresh(rows.len());
@@ -2549,7 +2558,11 @@ impl ModelStep for Dyn {
             }
             return Ok(crate::sched::Launched { done: Some(ModelStep::round(self, rows, jobs)?), tag: 0 });
         }
-        self.queue_step(rows, jobs)
+        let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
+        self.host_before(&writes.collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
+        let l = self.queue_step(rows, jobs)?;
+        self.host_window()?;
+        Ok(l)
     }
     fn finish(&mut self, l: crate::sched::Launched) -> Result<crate::sched::Samples> {
         match l.done {
@@ -2714,6 +2727,8 @@ impl ModelStep for Dyn {
             return err(format!("a token at {} of a sequence that holds {}", row.pos, self.n));
         }
         let (p, timed) = (StepProf::begin(), super::prof::begin());
+        // (a round of drafts writes the blocks it grows into itself: what the host tier is owed is copied first, #569)
+        self.host_out()?;
         let toks = self.spec_round(row.token, sampler)?;
         self.step_times(p, 1, 0, None);
         self.cands.fresh(0);
@@ -2977,12 +2992,30 @@ impl ModelStep for Dyn {
         self.host_on(on);
     }
     fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
-        self.host_kv.as_mut().map_or_else(Vec::new, |h| std::mem::take(&mut h.out))
+        self.host_made()
+    }
+    fn host_settle(&mut self, keys: &[u128]) -> Result<()> {
+        self.host_settle_of(keys)
+    }
+    fn host_owes(&self, key: u128) -> bool {
+        self.host_owed(key)
+    }
+    fn host_dropped(&mut self, keys: &[u128]) {
+        self.host_dropped_of(keys)
+    }
+    fn host_ahead(&mut self, slots: &[i32]) {
+        self.host_ahead_of(slots)
+    }
+    fn host_price(&self, keys: &[u128], tokens: usize) -> Option<(usize, usize)> {
+        self.host_price_of(keys, tokens)
+    }
+    fn host_copies(&self) -> Option<crate::kv_host::Copies> {
+        self.host_figures()
     }
     fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
         self.host_reach_of(keys, host)
     }
-    fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, crate::kv_host::HostBlock)]) -> Result<Option<usize>> {
+    fn adopt_host(&mut self, slot: i32, keys: &[u128], blocks: &[(u128, std::sync::Arc<crate::kv_host::HostBlock>)]) -> Result<Option<usize>> {
         self.adopt_host_of(slot as usize, keys, blocks)
     }
 }
