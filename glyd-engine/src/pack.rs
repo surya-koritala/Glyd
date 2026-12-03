@@ -1999,6 +1999,7 @@ mod tests {
             "mimo",
             "minimax",
             "cosmos",
+            "cosmos-nano",
             "alpamayo-edge",
             "alpamayo-super",
             "cohere2-moe",

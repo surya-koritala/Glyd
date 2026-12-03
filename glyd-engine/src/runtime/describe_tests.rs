@@ -6565,6 +6565,53 @@ fn cosmos3_edge_describes_its_text_model_and_leaves_its_tower_and_generator() {
     assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
 }
 
+/// Cosmos3-Nano: the release (its recorded header: the tensors of the shards its root index names in `transformer/` and `vision_encoder/`) describes
+/// as its text model alone, Qwen3-VL's: 36 layers of 4096, each an attention of 32 heads over 8 of 128 with its queries and keys normed a head and
+/// the gated SiLU MLP of 12288, the rotary M-RoPE of sections 24, 20 and 20 at base 5e6 over the whole head, a head of its own. The tensors are the
+/// unified checkpoint's (no prefix, diffusers' names for the attention), each at the header's shape; the vision encoder and the generator's tensors
+/// are left by name, and the checkpoint is read whole. A text model of another type is refused, and a wrapper's key nobody knows is named.
+#[test]
+fn cosmos3_nano_describes_its_text_model_in_the_unified_checkpoint() {
+    use super::kinds::{Act, Body, Ffn, Mixer};
+    let h = fixture("headers/Cosmos3-Nano.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.convention), (72, false, 4096, 151_936, "Cosmos3-Nano"));
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        assert!(b.norm_out.is_none() && b.norm_in.eps == 1e-6, "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => {
+                assert_eq!((a.heads, a.kv_heads, a.head_dim, a.window, a.bias), (32, 8, 128, None, false), "block {i}");
+                assert!(a.q_norm.is_some() && a.k_norm.is_some() && a.gate.is_none(), "block {i}");
+                let r = a.rope.clone().unwrap();
+                assert_eq!((r.mrope, r.theta, r.dim), (Some([24, 20, 20]), 5e6, 128), "block {i}");
+            }
+            Body::Ffn(Ffn::Mlp(m)) => assert!(i % 2 == 1 && m.gated && m.act == Act::Silu && !m.bias, "block {i}"),
+            _ => panic!("block {i} is no kind of the layout"),
+        }
+    }
+    assert!(d.desc.vision.is_none(), "it reads no image");
+    assert_eq!((d.embed.as_str(), d.final_norm.as_str(), d.head.as_deref()), ("embed_tokens.weight", "norm.weight", Some("lm_head.weight")));
+    let (have, held, named) = (header_names(&h), header_tensors(&h), d.names());
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (36 layers of 11 tensors, the embedding, the final norm and the head)
+    assert_eq!((named.len(), have.len()), (36 * 11 + 3, 1165));
+    assert!(named.contains("layers.35.self_attn.norm_q.weight") && named.contains("layers.0.self_attn.to_out.weight"));
+    assert!(!named.iter().any(|n| n.contains("moe_gen") || n.contains("add_") || n.starts_with("blocks.")));
+    assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), named, "a shape for every tensor described");
+    for (n, want) in &d.shapes {
+        assert_eq!(&held[n].1, want, "{n}");
+    }
+    let refused = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = cfg.clone();
+        edit(&mut c);
+        describe(&c).unwrap_err().msg
+    };
+    assert!(refused(&|c| c["text_config"]["model_type"] = "qwen3".into()).contains("where its text_config is a qwen3_vl_text model"));
+    assert!(refused(&|c| c["image_grid"] = 3.into()).contains("image_grid"));
+    assert!(refused(&|c| c["text_config"]["attention_gate"] = true.into()).contains("attention_gate"));
+}
+
 /// A small config of Cosmos3-Edge's wrapper: heads of 128 (4 over 2), a text model 512 wide, and `keys` over its text config.
 fn cosmos_tiny(keys: serde_json::Value) -> serde_json::Value {
     let mut c = serde_json::json!({

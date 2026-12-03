@@ -740,6 +740,7 @@ pub const LAYERS: &[&str] = &[
     "muse_glimmer",
     "flint",
     "cosmos3_edge",
+    "cosmos3_omni",
     "cohere2_moe",
     "cohere_compass",
     "kolibri1",
@@ -857,6 +858,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "hy_v4" | "hy_v4_vl" => return err(format!("{}: {HY4_INDEXER_NOT_DESCRIBED}", c.model_type)),
         // (Cosmos3-Edge by its wrapper's type, its checkpoint the release's unified one: the text model's names have no prefix)
         "cosmos3_edge" => return cosmos3_edge(c),
+        // (Cosmos3-Nano by its wrapper's type, its text model Qwen3-VL's in the release's unified checkpoint)
+        "cosmos3_omni" => return cosmos3_omni(c),
         // (North by its wrapper's type, its text model Cohere2's: `cohere_compass_text`)
         "cohere_compass" => return cohere_compass(c),
         // (Apertus 1.5 by its wrapper's type, its text model's alone too)
@@ -966,6 +969,12 @@ fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
 /// `llama`'s reading under the convention `cv` (Alpamayo 2 Super's vision-language model's: its text model Qwen3-VL's, `qwen3_vl_text`, which has
 /// Qwen3's q and k norms).
 fn llama_in(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, cv: &Convention) -> Result<Described> {
+    llama_parts(tc, prefix, mt, tied_top, cv, part::ATTN)
+}
+
+/// `llama_in` with a layer's attention named by the table `attn` (its norm, q, k, v and o, their biases and the q and k norms): Hugging Face's
+/// (`part::ATTN`), or diffusers' as Cosmos3-Nano's unified checkpoint has them (`part::COSMOS_QK_ATTN`).
+fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, cv: &Convention, attn: names::Roles) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
     let (heads, kv) = (k.usize("num_attention_heads")?, k.opt_usize("num_key_value_heads")?.unwrap_or(k.usize("num_attention_heads")?));
@@ -1028,7 +1037,7 @@ fn llama_in(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         };
         let p = cv.layer(prefix, l);
         let (ar, fr) = (
-            names::roles(part::ATTN, &p, 0, |r| (bias || !r.ends_with("_bias")) && (qk_norm || !matches!(r, "q_norm" | "k_norm"))),
+            names::roles(attn, &p, 0, |r| (bias || !r.ends_with("_bias")) && (qk_norm || !matches!(r, "q_norm" | "k_norm"))),
             names::roles(part::MLP, &p, 0, all),
         );
         // (the shapes: each matrix [rows, columns] as the heads and widths make it, each norm and bias its width)
@@ -6019,6 +6028,37 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
     top_keys(&c.top, top, &["text_config", "vision_config", "projector_config", "projector_hidden_size", "tie_word_embeddings", "allow_patterns_overrides"])?;
     let tied_top = c.top.get("tie_word_embeddings").and_then(Value::as_bool);
     cosmos3_edge_text(&c.text, mt, tied_top, &names::COSMOS, "", (part::COSMOS_ATTN, part::COSMOS_MLP))
+}
+
+/// Cosmos3-Nano (the wrapper `cosmos3_omni`, the release's Cosmos3ForConditionalGeneration, over a `qwen3_vl_text` model), its text model alone:
+/// Qwen3-VL's, which is Qwen3's layers as `llama` reads them (an attention with its queries and keys normed a head, the gated SiLU MLP, RMS norms, the
+/// rotary M-RoPE in interleaved sections, which a text's tokens turn by as the plain rotary) in the release's unified checkpoint (`names::COSMOS_NANO`:
+/// no prefix, the attention's products and its two norms under diffusers' names, `part::COSMOS_QK_ATTN`). That is how the family's two readers take it:
+/// each serves the release as Qwen3-VL after renaming `to_q`, `to_k`, `to_v`, `to_out`, `norm_q` and `norm_k` and dropping the generator's tensors
+/// (vLLM's models/cosmos3.py `hf_to_vllm_mapper`, SGLang's models/cosmos3.py). Left unread, by name: the vision encoder, its merger and its deepstack
+/// mergers (`vision_config`), and the diffusion generator the text model's shards hold beside it, with its sound and action projections. `model` is
+/// the generator's training config and `allow_patterns_overrides` says which files of the repo a serving engine downloads: neither says anything of
+/// the text model.
+fn cosmos3_omni(c: &ModelConfig) -> Result<Described> {
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
+    if !c.nested || mt != "qwen3_vl_text" {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is a qwen3_vl_text model"));
+    }
+    let known = [
+        "text_config",
+        "vision_config",
+        "image_token_id",
+        "video_token_id",
+        "vision_start_token_id",
+        "vision_end_token_id",
+        "tie_word_embeddings",
+        "allow_patterns_overrides",
+        "model",
+    ];
+    top_keys(&c.top, top, &known)?;
+    // (the wrapper's class has a head of its own where the key is absent)
+    let tied_top = Some(c.top.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false));
+    llama_parts(&c.text, "", mt, tied_top, &names::COSMOS_NANO, part::COSMOS_QK_ATTN)
 }
 
 /// A text model of Cosmos3-Edge's layout (`cosmos3_edge_text`, as `cosmos3_edge` says it), its tensors under the convention `cv` at `prefix`, a layer's

@@ -259,6 +259,42 @@ pub const COSMOS: Convention = Convention {
     ],
 };
 
+/// Cosmos3-Nano's (its unified checkpoint, the layout of Cosmos3-Edge's): no prefix, a layer's attention under diffusers' names with its q and k norms
+/// (`part::COSMOS_QK_ATTN`) and Hugging Face's gated MLP. Left unread: the vision encoder, whose tensors are at the top of the names (`blocks.`,
+/// `patch_embed.`, `pos_embed.`, `merger.`, `deepstack_merger_list.`), and the diffusion generator the text model's shards hold beside it: a layer's own
+/// norms and MLP (`*_moe_gen`), its attention's products and norms, the final norm of its own, its projections in and out, its time embedder and its
+/// sound and action projections.
+pub const COSMOS_NANO: Convention = Convention {
+    name: "Cosmos3-Nano",
+    unread: &[
+        "blocks.",
+        "patch_embed.",
+        "pos_embed.",
+        "merger.",
+        "deepstack_merger_list.",
+        "proj_in.",
+        "proj_out.",
+        "time_embedder.",
+        "audio_proj_in.",
+        "audio_proj_out.",
+        "audio_modality_embed",
+        "action_proj_in.",
+        "action_proj_out.",
+        "action_modality_embed",
+        "*_moe_gen.weight",
+        "*.mlp_moe_gen.gate_proj.weight",
+        "*.mlp_moe_gen.up_proj.weight",
+        "*.mlp_moe_gen.down_proj.weight",
+        "*.self_attn.add_q_proj.weight",
+        "*.self_attn.add_k_proj.weight",
+        "*.self_attn.add_v_proj.weight",
+        "*.self_attn.to_add_out.weight",
+        "*.self_attn.norm_added_q.weight",
+        "*.self_attn.norm_added_k.weight",
+    ],
+    ..COSMOS
+};
+
 /// Kimi-K3's (the `kimi_linear` text model under `language_model.`), with the depth mix's output roles.
 pub const KIMI: Convention = Convention {
     name: "Kimi linear",
@@ -409,6 +445,20 @@ pub mod part {
         ("k", "self_attn.to_k.weight"),
         ("v", "self_attn.to_v.weight"),
         ("o", "self_attn.to_out.weight"),
+    ];
+    /// Cosmos3-Nano's attention under the same names, with a bias each product where a config has them and its queries' and keys' norms a head
+    /// (`norm_q`, `norm_k`: the text model's own, Qwen3's).
+    pub const COSMOS_QK_ATTN: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("q", "self_attn.to_q.weight"),
+        ("q_bias", "self_attn.to_q.bias"),
+        ("k", "self_attn.to_k.weight"),
+        ("k_bias", "self_attn.to_k.bias"),
+        ("v", "self_attn.to_v.weight"),
+        ("v_bias", "self_attn.to_v.bias"),
+        ("o", "self_attn.to_out.weight"),
+        ("q_norm", "self_attn.norm_q.weight"),
+        ("k_norm", "self_attn.norm_k.weight"),
     ];
     /// The MLP of two products after the attention's norm: `up` (transformers' `fc1`), the activation, `down` (`fc2`).
     pub const COSMOS_MLP: Roles = &[("norm_in", "post_attention_layernorm.weight"), ("up", "mlp.up_proj.weight"), ("down", "mlp.down_proj.weight")];

@@ -239,6 +239,14 @@
     "plan": "0dca3f86e8f1245a",
     "family": "Layers"
   },
+  "headers/Cosmos3-Nano.json": {
+    "blocks": 72,
+    "tensors": 399,
+    "kinds": "faa74877b82bc522",
+    "weights": "ede8ff14ed51c897",
+    "plan": "40a9d6f4142480b2",
+    "family": "Layers"
+  },
   "headers/DeepSeek-V4-Flash-0731.json": {
     "blocks": 86,
     "tensors": 72317,
