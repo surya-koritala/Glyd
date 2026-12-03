@@ -25,6 +25,17 @@ fn print(value: &impl serde::Serialize) -> Result<()> {
         .and_then(|()| out.write_all(b"\n"))
         .map_err(|_| "OUTPUT_UNAVAILABLE".into())
 }
+/// The provider's client, unless the offline switch is set (GLYD_OFFLINE=1, HF_HUB_OFFLINE=1):
+/// then nothing is asked of it, and the refusal names the variable. A cluster's own machines
+/// are not the provider: offline stops nothing between them.
+fn provider() -> Result<Hub> {
+    if let Some(by) = glyd_net::offline() {
+        return Err(format!(
+            "OFFLINE: {by} is set, so the model provider is not asked; starlings model import takes files that are on this computer"
+        ));
+    }
+    Hub::new(None).map_err(security)
+}
 pub fn run(mut paths: Paths, args: &[OsString]) -> Result<()> {
     match args {
         [command, model] if command == "files-digest" => {
@@ -108,8 +119,7 @@ pub fn run(mut paths: Paths, args: &[OsString]) -> Result<()> {
         }
         [command, repository, revision] if command == "resolve" => {
             return print(
-                &Hub::new(None)
-                    .map_err(security)?
+                &provider()?
                     .resolve(
                         repository.to_str().ok_or(USAGE)?,
                         revision.to_str().ok_or(USAGE)?,
@@ -203,8 +213,7 @@ pub fn run(mut paths: Paths, args: &[OsString]) -> Result<()> {
             print(&serde_json::json!({"ready":true,"inference_validated":false}))
         }
         [command, id] if command == "fetch" => {
-            Hub::new(None)
-                .map_err(security)?
+            provider()?
                 .fetch(&mut catalog, &digest(id)?)
                 .map_err(security)?;
             print(&serde_json::json!({"ready":true,"inference_validated":false}))

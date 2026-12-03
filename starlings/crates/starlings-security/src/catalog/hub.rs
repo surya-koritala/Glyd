@@ -1,4 +1,10 @@
-//! Explicit Hub access; offline catalog operations never construct this client.
+//! Explicit Hub access; offline catalog operations never construct this client, and with the
+//! offline switch set (`--offline` is the engine's; GLYD_OFFLINE=1 or HF_HUB_OFFLINE=1 here) it is
+//! not constructed at all. Requests go by the rules of `glyd-net`, as every program's here do:
+//! through the proxy the environment names, by CONNECT, so that a proxy carries the TLS
+//! connection and the token inside it, and trusting the certificate authorities the system and
+//! SSL_CERT_FILE and its kin name beside the built-in ones. The allowlist of hosts and the rule
+//! that only https is asked are this file's own and are not loosened by either.
 use super::{Catalog, read_bounded, validate_repository};
 use crate::{Error, Result};
 use starlings_protocol::{Digest, ModelSource, parse_json};
@@ -6,7 +12,7 @@ use std::time::{Duration, Instant};
 use ureq::http::Uri;
 
 pub struct Hub {
-    agent: ureq::Agent,
+    client: glyd_net::Client,
     // Never Debug/log provider credentials or signed redirect URLs.
     token: Option<String>,
 }
@@ -17,14 +23,11 @@ impl Hub {
         }) {
             return Err(Error::Invalid);
         }
-        let config = ureq::Agent::config_builder()
-            .https_only(true)
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(60)))
-            .build();
+        if glyd_net::offline().is_some() {
+            return Err(Error::Denied);
+        }
         Ok(Self {
-            agent: config.into(),
+            client: glyd_net::Client::new(settings),
             token,
         })
     }
@@ -110,9 +113,12 @@ impl Hub {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or(Error::Expired)?;
+            // (direct, or through the proxy of this address: a variable that holds no proxy's
+            // address is a transport failure, like a proxy that does not answer)
             let mut request = self
-                .agent
+                .client
                 .get(url.as_str())
+                .map_err(|_| Error::Transport)?
                 .header("Accept-Encoding", "identity");
             if uri.host() == Some("huggingface.co")
                 && let Some(token) = &self.token
@@ -155,6 +161,14 @@ impl Hub {
         }
         Err(Error::Capacity)
     }
+}
+
+/// The settings of every request: https alone, redirects followed by `get` (each one checked),
+/// a minute for the whole request.
+fn settings(b: glyd_net::Builder) -> glyd_net::Builder {
+    b.https_only(true)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(60)))
 }
 
 fn approved_url(url: &str) -> Result<Uri> {
@@ -240,10 +254,11 @@ mod tests {
                 .unwrap())
         }
         let hub = Hub {
-            agent: ureq::Agent::config_builder()
-                .middleware(response)
-                .build()
-                .into(),
+            client: glyd_net::Client::with(
+                &glyd_net::Roots::built_in_and(&[]),
+                Box::new(|_| Ok(None)),
+                |b| b.middleware(response),
+            ),
             token: Some("test-secret".into()),
         };
         let mut response = hub
@@ -283,5 +298,65 @@ mod tests {
             "a".repeat(40)
         );
         assert!(resolved_source("other/model", &bytes).is_err());
+    }
+    /// A network whose proxy inspects TLS, made here (glyd-net's test proxy, its authority made
+    /// on the spot, in front of a server on this computer that answers as the Hub): the Hub is
+    /// resolved through the proxy once the proxy's authority is trusted, the proxy is given its
+    /// user and password and the Hub the token, inside TLS; with the built-in authorities alone
+    /// the proxy's certificate is refused and nothing is asked of the Hub. Nothing of the
+    /// process's environment is set and no real network is asked.
+    #[test]
+    fn the_hub_is_resolved_through_an_inspecting_proxy_once_its_authority_is_trusted() {
+        use glyd_net::testing::{base64, proxy, server};
+        let record = serde_json::json!({"id":"test/model", "sha":"b".repeat(40), "createdAt":"2026-10-01T00:00:00Z"});
+        let body = serde_json::to_vec(&record).unwrap();
+        let hub_server = server(move |_| ("200 OK".into(), Vec::new(), body.clone()));
+        let p = proxy(
+            hub_server.port,
+            &["huggingface.co"],
+            Some(("alice", "s3cr3t-Pw0rd")),
+        );
+        let hub = |roots: &glyd_net::Roots| Hub {
+            client: glyd_net::Client::with(roots, p.router(p.address(), ""), settings),
+            token: Some("test-secret".into()),
+        };
+        // the built-in authorities alone: refused, as a transport failure that names nothing
+        let refused = hub(&glyd_net::Roots::built_in_and(&[]))
+            .resolve("test/model", "main")
+            .unwrap_err();
+        assert!(matches!(refused, Error::Transport));
+        for hidden in ["alice", "s3cr3t", "test-secret"] {
+            assert!(!format!("{refused} {refused:?}").contains(hidden));
+        }
+        assert!(hub_server.asked.lock().unwrap().is_empty());
+        // the proxy's authority trusted: resolved, through the proxy
+        let source = hub(&p.roots()).resolve("test/model", "main").unwrap();
+        assert_eq!(source.revision, "b".repeat(40));
+        let asked = hub_server.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].target, "/api/models/test/model/revision/main");
+        assert_eq!(asked[0].header("authorization"), Some("Bearer test-secret"));
+        let connects = p.connects.lock().unwrap().clone();
+        let login = format!("Basic {}", base64(b"alice:s3cr3t-Pw0rd"));
+        assert!(
+            connects
+                .iter()
+                .all(|(target, auth)| target == "huggingface.co:443"
+                    && auth.as_deref() == Some(login.as_str()))
+        );
+        // a proxy variable that holds no proxy's address is a transport failure, not a direct request
+        let broken = Hub {
+            client: glyd_net::Client::with(
+                &p.roots(),
+                Box::new(|_| Err("HTTPS_PROXY does not hold a proxy's address".into())),
+                settings,
+            ),
+            token: None,
+        };
+        assert!(matches!(
+            broken.resolve("test/model", "main"),
+            Err(Error::Transport)
+        ));
+        assert_eq!(hub_server.asked.lock().unwrap().len(), 1);
     }
 }

@@ -459,3 +459,31 @@ fn offline_preview_is_bounded_strict_and_does_not_admit() {
     }
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
 }
+
+/// With the offline switch set, the provider is not asked: `model resolve` is refused with the
+/// variable's name before any client is made. (The proxy named here answers nothing: a request
+/// would fail otherwise, with another message.)
+#[test]
+fn offline_the_model_provider_is_not_asked() {
+    let home = tempfile::tempdir().unwrap();
+    for variable in ["GLYD_OFFLINE", "HF_HUB_OFFLINE"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_starlings"))
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env_remove("GLYD_OFFLINE")
+            .env_remove("HF_HUB_OFFLINE")
+            .env(variable, "1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .args(["model", "resolve", "test/model", "main"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{said}");
+        assert!(result.stdout.is_empty());
+        assert!(
+            said.contains(&format!("OFFLINE: {variable} is set")),
+            "{said}"
+        );
+    }
+}
