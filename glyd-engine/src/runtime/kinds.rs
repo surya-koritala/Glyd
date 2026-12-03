@@ -356,10 +356,19 @@ impl Indexer {
         }
     }
 
-    /// The refusal of a gated indexer whose rotary turns the trailing channels of its queries and keys (`Indexer::rope_tail`, Hy4's first release):
-    /// the CPU reference computes it, the executor's indexer turns a head's first channels.
-    pub const ROPE_TAIL_NOT_RUN: &'static str = "an indexer of a key a token whose rotary turns the trailing channels of its queries and keys, which the \
-                                                 executor does not run yet";
+    /// The positions of a sequence within which an indexer whose key norm's epsilon the family's readers differ on (`key_eps_other`) keeps every key,
+    /// so that the readers are one model: a query with `n` keys at or before it keeps them all while their complete pools, n / block, number no more
+    /// than the `top_k / block` it keeps (`reference::mla::picks`), which is n < (top_k / block + 1) block. None where the readers agree.
+    pub fn eps_whole(&self) -> Option<usize> {
+        let b = self.block.max(1);
+        self.key_eps_other.map(|_| (self.top_k / b + 1) * b - 1)
+    }
+
+    /// The refusal of a gated indexer whose rotary turns the trailing channels of its queries and keys (`Indexer::rope_tail`, Hy4's first release) by a
+    /// lowering that does not run one: the CPU reference computes it, and the executor runs it in a model of the latent attention on streams that do
+    /// not mix (`dynamic::lower::latent_streams`: the rotary at the channels' offset, `MlaRot::tail`).
+    pub const ROPE_TAIL_NOT_RUN: &'static str = "an indexer of a key a token whose rotary turns the trailing channels of its queries and keys, outside a \
+                                                 model of the latent attention on streams that do not mix, which the executor does not run yet";
     /// The refusal of a position past those where an indexer whose key norm's epsilon its readers differ on keeps every key (`Indexer::key_eps_other`).
     pub const KEY_EPS_APART: &'static str = "past the positions where the indexer keeps every key, the family's readers norm its keys at two epsilons \
                                              (transformers at rms_norm_eps, vLLM at 1e-6) and their picks are not one model's";

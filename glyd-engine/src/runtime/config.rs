@@ -334,7 +334,7 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         _ if m == "deepseek_v4" => Family::DeepSeekV4,
         _ if m == "deepseek_v41" => Family::DeepSeekV41,
         _ if m == "ernie5_5_moe" => Family::Ernie,
-        // (Hy4's first release beside it, alone or under its wrapper: the same layers with an indexer the executor does not run yet, refused by name)
+        // (Hy4's first release beside it, alone or under its wrapper: the same layers with an indexer of a key a token whose trailing channels turn)
         _ if m == "hy_v4_flash" || m == "hy_v4" || m == "hy_v4_vl" => Family::Hunyuan,
         _ if m == "qwen4_exp" => Family::FlashNext,
         _ if m.starts_with("gemma4") || nested.is_some_and(|t| t.starts_with("gemma4")) => Family::Gemma4,

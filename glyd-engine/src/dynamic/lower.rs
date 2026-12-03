@@ -253,21 +253,41 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 /// The positions a model with indexers over closed regions (`IndexForm::Regions`, Step5's) is held to by the dense lowering: the fewest of its
 /// indexers' (`Indexer::regions_whole`: within them each keeps every key, and its layer is the attention over every key, which is how the lowering
 /// runs it). None for a model with no such indexer. What the planner caps such a model's context at, and what the dense loader refuses a context past.
+///
+/// A latent attention's gated indexer whose key norm's epsilon the family's readers differ on (`Indexer::key_eps_other`, Hy4's first release's) holds
+/// its model so too (`Indexer::eps_whole`: within those positions it keeps every key and the readers are one model; `whole_why` says which bound a
+/// model's is): the lowering of the latent attention on streams caps the context there, and its loader refuses one past it.
 pub fn whole_within(d: &Described) -> Option<usize> {
-    let of = |b: &crate::runtime::kinds::Block| match &b.body {
-        Body::Mixer(Mixer::Attention(a)) => a.indexer.as_ref().and_then(crate::runtime::kinds::Indexer::regions_whole),
+    wholes(d).map(|x| x.0).min()
+}
+
+/// Each indexer's positions of `whole_within`, with whether the bound is the readers' epsilons' (else the regions').
+fn wholes(d: &Described) -> impl Iterator<Item = (usize, bool)> + '_ {
+    d.desc.blocks.iter().filter_map(|b| match &b.body {
+        Body::Mixer(Mixer::Attention(a)) => a.indexer.as_ref().and_then(crate::runtime::kinds::Indexer::regions_whole).map(|n| (n, false)),
+        Body::Mixer(Mixer::Mla(a)) => a.indexer.as_ref().and_then(crate::runtime::kinds::Indexer::eps_whole).map(|n| (n, true)),
         _ => None,
-    };
-    d.desc.blocks.iter().filter_map(of).min()
+    })
+}
+
+/// Why a model `whole_within` holds to its positions is not run past them: its indexers over regions are not (`Indexer::REGIONS_NOT_RUN`), or its
+/// readers norm its indexer's keys at two epsilons (`Indexer::KEY_EPS_APART`). The bound's own reason, the fewest positions'.
+pub fn whole_why(d: &Described) -> &'static str {
+    match wholes(d).min() {
+        Some((_, true)) => crate::runtime::kinds::Indexer::KEY_EPS_APART,
+        _ => crate::runtime::kinds::Indexer::REGIONS_NOT_RUN,
+    }
 }
 
 /// The refusal of a context past the positions `whole_within` holds a model to, in the words `fit`, `run` and the loader give: `asked` tokens where it
-/// runs up to `most`.
-pub fn past_whole(asked: usize, most: usize) -> String {
+/// runs up to `most`, and why not further (`whole_why`).
+pub fn past_whole(asked: usize, most: usize, why: &str) -> String {
+    if why == crate::runtime::kinds::Indexer::KEY_EPS_APART {
+        return format!("{asked} tokens of context, where the model runs up to {most} in this release (its indexers keep every key that far; {why})");
+    }
     format!(
         "{asked} tokens of context, where the model runs up to {most} in this release (its sparse layers attend to every key that far; past it they \
-         are {})",
-        crate::runtime::kinds::Indexer::REGIONS_NOT_RUN
+         are {why})"
     )
 }
 
@@ -3525,7 +3545,9 @@ pub(crate) const LATENT_STREAMS: &str = "a latent attention model on streams tha
 /// `enable_lm_head_fp32`) they are that product rounded once. What the executor does not run is refused by name: an indexer of groups a later layer
 /// shares (`split::not_run`, before anything else is read), and a window beside an indexer's picks (`MlaOp::of`).
 pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> Result<ModelDesc> {
-    super::split::runs(d)?;
+    super::split::runs_with(d, super::split::STREAMS_RUNS)?;
+    // (an indexer whose key norm's epsilon its readers differ on, Hy4's first release's: the model is held to the positions where it keeps every key)
+    let max_pos = whole_within(d).map_or(max_pos, |n| n.min(max_pos));
     use super::mla::{MlaIn, MlaOp};
     use super::ngram::{NgramAdd, NgramNormed, NgramRows};
     use super::residual::HC_N;
@@ -3631,6 +3653,8 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
     let (mut mats, mut small, mut rings, mut ops_all) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut forms, mut states, mut tables) = (Vec::new(), Vec::new(), Vec::new());
     let (mut n_mats, mut n_small, mut n_moe, mut inter, mut latent, mut memory_w) = (0, 0, 0, 0, 0, 0);
+    // (the pick the latent attention before a layer leaves, for a `shared` one: its shape, and whether it ran in this stage)
+    let mut lender: Option<(super::IdxPick, bool)> = None;
     for (l, &(memory, ai)) in at.iter().enumerate() {
         let (ab, fb) = (&m.blocks[ai], &m.blocks[ai + 1]);
         let (a, f) = (&d.blocks[ai], &d.blocks[ai + 1]);
@@ -3707,8 +3731,23 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
         let m0 = n_mats;
         // (pools of tokens give the query's own pool's tokens after the best pools')
         let tail = x.indexer.as_ref().is_some_and(|i| i.block > 1);
-        let op = MlaOp::of(&kind, MlaIn::Fused { w: m0 }, m0 + 1, m0 + 2, n_small + 5, rings.len(), tail, table)
+        let mut op = MlaOp::of(&kind, MlaIn::Fused { w: m0 }, m0 + 1, m0 + 2, n_small + 5, rings.len(), tail, table)
             .map_err(|e| e.context(format!("{what}: layer {l}")))?;
+        // (a shared indexer's picks are the ones the latent attention before it made, of the same pick (its keys the lender's ring), in this stage: Hy4's
+        // first release's layers whose `indexer_types` entry is "shared")
+        if let (Some(p), Some((q, _))) = (op.lent.as_mut(), &lender) {
+            p.keys = q.keys;
+        }
+        match (&op.lent, &lender) {
+            (Some(p), Some((q, here))) if p == q && (*here || !mine) => {}
+            (Some(p), Some((q, _))) if p != q => return err(format!("{what}: layer {l} takes picks of {p:?} from a layer whose are {q:?}")),
+            (Some(_), Some(_)) => return err(split_apart_picks(l)),
+            (Some(_), None) => return err(format!("{what}: layer {l}'s indexer is shared, with no latent attention with an indexer before it")),
+            (None, _) => {}
+        }
+        if let Some(p) = op.indexer.as_ref().map(|x| x.pick.clone()).or(op.lent.clone()) {
+            lender = Some((p, mine || lender.as_ref().is_some_and(|x| x.1 && op.lent.is_some())));
+        }
         // (the feed-forward: a dense MLP's activation with its SwiGLU limit; None: a block of experts, in a latent of its own projections where it has one)
         let mlp_act = match &fb.body {
             Body::Ffn(Ffn::Mlp(mlp)) => {
@@ -6501,7 +6540,7 @@ mod tests {
         let m = dense(&bf16, vec![1], 1 << 20).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!(format!("{as_released:?}"), format!("{m:?}"));
         assert_eq!((whole_within(&bf16), m.max_pos, m.layers.len()), (Some(4104), 4104, 92));
-        assert!(past_whole(4105, 4104).starts_with("4105 tokens of context, where the model runs up to 4104 in this release"));
+        assert!(past_whole(4105, 4104, whole_why(&bf16)).starts_with("4105 tokens of context, where the model runs up to 4104 in this release"));
     }
 
     /// A context past the positions Step5's small model is held to is refused by the dense loader in words, before anything is loaded: 1,025 where it
@@ -6514,7 +6553,7 @@ mod tests {
         let o = super::super::Opts { ctx: 1025, chunk: 64, graph: false, device: 0, layout: None };
         let e = super::super::dense::load(&dir, &o).map(|_| ()).unwrap_err().msg;
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(e.contains(&past_whole(1025, 1024)) && e.contains(crate::runtime::kinds::Indexer::REGIONS_NOT_RUN), "{e}");
+        assert!(e.contains(&past_whole(1025, 1024, crate::runtime::kinds::Indexer::REGIONS_NOT_RUN)), "{e}");
     }
 
     /// Unlimited OCR's second release, its small model (the logits checks' random one) and the release (the recorded header): the description reads
@@ -7095,6 +7134,46 @@ mod tests {
             assert_eq!(c.router.flags(), 128 | 1 | 2 | (2 << 8) | (1 << 16), "{ix:?}");
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::GlmDsa));
+    }
+
+    /// Hy4's first release's small model: the lowering of the latent attention on streams that do not mix takes its indexer of a key a token, whose
+    /// rotary turns the trailing channels of its queries and keys (`MlaRot::tail`: the attention's 64 channels of the indexer's 128), on the layers whose
+    /// indexer is their own; the layers whose indexer is shared hold none and take the picks of the last such layer before them (`MlaOp::lent`, its keys'
+    /// ring), and a stage that begins at one of them is refused in words. Its epsilon is 1e-6, the readers' one: no bound of its positions. The release
+    /// (its recorded header, 1e-5) is held to the positions where its indexer keeps every key, 2,048, by the lowering, in the words of the readers' two
+    /// epsilons.
+    #[test]
+    fn the_random_hy4_lowers_its_trailing_rotary_and_lent_picks() {
+        use super::super::Stage;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |f: &str| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures").join(f)).unwrap()).unwrap() };
+        let config = |f: &str| -> serde_json::Value { serde_json::from_str(read(f)["config"].as_str().unwrap()).unwrap() };
+        let kinds = crate::runtime::describe::describe(&config("hy4_tiny_manifest.json")).unwrap_or_else(|e| panic!("{}", e.msg));
+        let d = latent_streams(&kinds, vec![2], 4096, &Stage::whole(4)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let mla: Vec<&super::super::mla::MlaOp> = d.layers.iter().flatten().filter_map(|op| if let Op::Mla(a) = op { Some(a) } else { None }).collect();
+        assert_eq!(mla.len(), 4);
+        for (l, a) in mla.iter().enumerate() {
+            let own = l < 2;
+            assert_eq!((a.indexer.is_some(), a.lent.is_some()), (own, !own), "layer {l}");
+            assert_eq!(a.rot.map(|r| (r.index, r.tail)), Some(if own { (64, true) } else { (0, false) }), "layer {l}");
+        }
+        let pick = &mla[1].indexer.as_ref().unwrap().pick;
+        assert_eq!((pick.top_k, pick.ratio, mla[1].indexer.as_ref().unwrap().dim), (12, 1, 128));
+        assert_eq!((mla[2].lent.as_ref(), mla[3].lent.as_ref()), (Some(pick), Some(pick)));
+        assert_eq!((whole_within(&kinds), d.max_pos), (None, 4096));
+        let apart = latent_streams(&kinds, vec![2], 4096, &Stage { layers: (2, 4), first: false, last: true }).unwrap_err().msg;
+        assert_eq!(apart, split_apart_picks(2));
+        latent_streams(&kinds, vec![2], 4096, &Stage { layers: (1, 4), first: false, last: true }).unwrap_or_else(|e| panic!("{}", e.msg));
+        // (the release: its epsilon is not the other reader's)
+        let release = crate::runtime::describe::describe(&config("headers/Hy4-preview.json")).unwrap_or_else(|e| panic!("{}", e.msg));
+        let why = crate::runtime::kinds::Indexer::KEY_EPS_APART;
+        assert_eq!((whole_within(&release), whole_why(&release)), (Some(2048), why));
+        let low = latent_streams(&release, vec![2], 131072, &Stage::whole(release.desc.blocks.len() / 2)).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(low.max_pos, 2048);
+        assert!(
+            past_whole(4096, 2048, why).starts_with("4096 tokens of context, where the model runs up to 2048 in this release")
+                && past_whole(1, 1, why).contains(why)
+        );
     }
 
     /// LongCat-Flash-Lite's small model: the first layer begins with the averaged n-gram embedding's operations, the embedding's own run

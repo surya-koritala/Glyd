@@ -1034,6 +1034,10 @@ pub const ERNIE_RUNS: &[&str] = &[
     crate::runtime::kinds::Indexer::ROPE_STYLE_NOT_RUN,
 ];
 
+/// The parts the lowering of the latent attention on streams that do not mix runs alone (`lower::latent_streams`): a gated indexer of a key a token
+/// whose rotary turns the trailing channels of its queries and keys (`MlaRot::tail`, Hy4's first release's).
+pub const STREAMS_RUNS: &[&str] = &[crate::runtime::kinds::Indexer::ROPE_TAIL_NOT_RUN];
+
 /// The parts the lowering of the latent attention on plain residuals runs beside ERNIE's (`lower::latent_moe`): a block's gated RMS norm (`Op::NormGate`,
 /// A.X-K2's), a latent attention's indexer's rotary in halves (`MlaOp::of_halves`, DeepSeek-V3.2's indexer as A.X-K2 has it), LongCat-Flash's
 /// experts that are the identity (`moe::Router::zero`), experts on an earlier block's normed input (`lower::SHORTCUT`) and latents scaled after their norms
@@ -1061,13 +1065,16 @@ pub const GATED_DELTA_RUNS: &[&str] = &[crate::runtime::kinds::Moe::BANK_NOT_RUN
 pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> Option<&'static str> {
     use crate::runtime::describe::Source;
     let open = |part: &'static str| (!own.contains(&part)).then_some(part);
-    // (a gated indexer whose rotary turns the trailing channels, Hy4's first release's: no lowering's)
+    // (a gated indexer whose rotary turns the trailing channels, Hy4's first release's: the lowering's of the latent attention on streams that do not
+    // mix, `STREAMS_RUNS`)
     let tail = |b: &crate::runtime::kinds::Block| {
         use crate::runtime::kinds::{Body, Mixer};
         matches!(&b.body, Body::Mixer(Mixer::Mla(x)) if x.indexer.as_ref().is_some_and(|ix| ix.rope_tail))
     };
     if d.desc.blocks.iter().any(tail) {
-        return Some(crate::runtime::kinds::Indexer::ROPE_TAIL_NOT_RUN);
+        if let Some(p) = open(crate::runtime::kinds::Indexer::ROPE_TAIL_NOT_RUN) {
+            return Some(p);
+        }
     }
     // (hashed n-gram tables averaged with the word embedding, LongCat-Flash-Lite's: the plain residuals' latent lowering's (`PLAIN_RUNS`); asked before
     // the other parts, so that the refusal names it)
@@ -1433,8 +1440,16 @@ fn lowering(d: &crate::runtime::describe::Described) -> Result<Lowering> {
         && linear(LinearKind::GatedDeltaNet)
         && !linear(LinearKind::KimiDelta)
         && !mixer(&|m| matches!(m, Mixer::Compressed(_) | Mixer::Mamba2(_) | Mixer::Mla(_)));
+    // (the latent attention on streams that do not mix, an n-gram memory beside them or none: its lowering's parts, `STREAMS_RUNS`)
+    let latent_streams = mixer(&|m| matches!(m, Mixer::Mla(_)))
+        && !mixer(&|m| matches!(m, Mixer::Compressed(_) | Mixer::Mamba2(_)))
+        && !linear(LinearKind::KimiDelta)
+        && !linear(LinearKind::GatedDeltaNet)
+        && blocks.iter().filter(|b| !matches!(b.body, Body::Ngram(_))).all(|b| matches!(&b.residual, Residual::Streams(s) if s.apart.is_some()));
     let own: &[&str] = if latent_plain {
         PLAIN_RUNS
+    } else if latent_streams {
+        STREAMS_RUNS
     } else if inkling2 {
         super::inkling2::RUNS
     } else if gated_delta {

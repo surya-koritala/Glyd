@@ -112,10 +112,6 @@ pub const NOT_KINDCHECKED: &[(&str, &str)] = &[
         "unlimited-ocr-2",
         "its attention is DASH sparse attention, which the executor does not run yet (`kinds::Dash::NOT_RUN`): there is no executor's block to hold to the CPU reference, and its logits case is the reference's alone",
     ),
-    (
-        "hy4",
-        "its indexer turns the trailing channels of its queries and keys, which the executor does not run yet (`kinds::Indexer::ROPE_TAIL_NOT_RUN`): there is no executor's block to hold to the CPU reference, and its logits case is the reference's alone",
-    ),
 ];
 
 /// The cases whose small model holds tensors its description does not read, each with why. Any other may not: a save holds only what a description reads,

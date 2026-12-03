@@ -12197,8 +12197,9 @@ const HY4_SPARSE: &[&str] = &["deepseek_sparse_attention", "indexed_attention", 
 /// every fourth layer from layer 1 are full, the class's default). The readers differ on the key norm's epsilon, transformers' `rms_norm_eps` and
 /// vLLM's 1e-6: the kind holds transformers', and where the config's is not 1e-6 it names the other (`Indexer::key_eps_other`), so that the CPU
 /// reference refuses a position past those where every key is kept. The draft layer (`model.mtp_layers.`, whatever `num_nextn_predict_layers`
-/// says) is left by name: it holds the same indexer and no reader of the family runs it. Every lowering refuses the model by its indexer's rotary
-/// (`Indexer::ROPE_TAIL_NOT_RUN`).
+/// says) is left by name: it holds the same indexer and no reader of the family runs it. The lowering of the latent attention on streams that do
+/// not mix runs the model (`lower::latent_streams`: the indexer's rotary at its trailing channels, the shared layers' picks lent), within the positions
+/// where its indexer keeps every key where the epsilons differ (`lower::whole_within`).
 fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     let preview = c.model_type != "hy_v4_flash" && c.text_type != "hy_v4_flash";
     let (mt, tc) = (if preview { "hy_v4" } else { "hy_v4_flash" }, &c.text);

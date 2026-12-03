@@ -9,9 +9,17 @@
   transformers', and where the config's epsilon is not 1e-6 (the release's is 1e-5) it names the other: the two read the same while the indexer keeps
   every key, the first `index_topk` positions (2,048 in the release), and the CPU reference refuses a position past them in words. A config whose
   epsilon is 1e-6 has no such bound.
-- The executor does not run it yet: `glyd run` and `glyd fit` refuse the model in the indexer's name at every level. What is missing is the
-  indexer's rotary on a head's trailing channels in the latent attention's indexer operations (they turn the first), a layer that takes another's
-  picks in the lowering of streams that do not mix, and the positions' bound in the planner and the loader where the epsilons differ. No GPU has
-  run any part of it; its logits case is the CPU reference's alone, and the GPU job skips it by name.
+- The executor runs it at penguin (`glyd run`, `glyd serve`): the lowering of the latent attention on streams that do not mix takes its indexer. The
+  indexer's rotary turns the trailing channels of each query head and of each key by the launches that turned a head's first, at the channels'
+  offset (no kernel changed); a layer whose indexer is shared holds none and attends to the picks of the last layer with one of its own, which a
+  split of the layers over GPUs keeps in its stage (a cut between them is refused in words). The draft layer stays left by name.
+- Where the two epsilons differ, the model runs within the positions where its indexer keeps every key and no further: the lowering makes its tables
+  for those positions, the loader refuses a longer context in the words of the two epsilons, and `glyd fit` plans within them and says so (the
+  release: 2,048 tokens of context).
+- A GPU ran it (an RTX 4080 SUPER, the small model, whose epsilon is 1e-6 and whose indexers keep 12 tokens, so that they pick): `kindcheck` holds
+  each block to the CPU reference (the latent attentions within 8.8e-3 of the reference's largest value under a bound of 2e-2, the indexers' picks the
+  reference's on every row of the same input, on the layers with an indexer and those that take another's); `logitscheck` holds its logits to the
+  reference's fixture on the engine's own choices; `usercheck` at four sequences gives each reply as alone, token for token. The release itself has
+  not been run, nor a position past its bound.
 - A config of this type that sets a key of Hy4 Flash's own (the compressed indexer, the sliding layers, the n-gram memory, the drafter, the norms
   after a block) is refused by that key. The wrapper `hy_v4_vl` is read by the same builder; no release of it has been read against it.

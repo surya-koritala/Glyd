@@ -261,7 +261,7 @@ mod tests {
     /// operation of every layer is in one piece: the description's blocks, in order, are the executor's runs.
     #[test]
     fn every_block_is_a_piece_of_its_kind() {
-        const CASES: [&str; 21] = [
+        const CASES: [&str; 22] = [
             "gemma4",
             "gemma4-kv",
             "dense",
@@ -275,6 +275,7 @@ mod tests {
             "longcat",
             "longcat-lite",
             "hunyuan",
+            "hy4",
             "kimi",
             "kimi-dsa",
             "deepseek-v4",
