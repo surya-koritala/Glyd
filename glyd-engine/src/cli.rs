@@ -362,7 +362,7 @@ pub(crate) fn shape_checks(name: &str, cfg: &Config, fit: &LoadPlan) -> Done<()>
 /// The bytes of the packed copy a first run writes into the engine's cache: `pack` (the plan's weights), and none where the copy is made already (a glyd-v7 save at
 /// the layout in the model's place in the cache).
 fn first_run_pack_bytes(pack: u64, layout: Layout, source: Option<&Source>) -> u64 {
-    let made = source.is_some_and(|s| store::cached_pack(&store::packed_dir(s, layout), layout));
+    let made = source.is_some_and(|s| store::saved(&store::packed_dir(s, layout), layout));
     if made {
         0
     } else {
@@ -3382,6 +3382,41 @@ mod tests {
         crate::logits::random_model("granite", &granite).unwrap();
         assert_eq!(dynamic_family(granite.to_str().unwrap()), None);
         assert_eq!(crate::pack::tiered_unsaved(&granite, &model_config(granite.to_str().unwrap()).unwrap()), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Penguin through the run path (`level_dir`, what `run`, `serve` and `prepare` load from) of small random models of the described layers' row
+    /// with routed experts: the release's own directory, read as stored, and no save. The row's loader reads a release's experts at the lossless level
+    /// from its own tensors alone (`dynamic::experts`), so a save of them, which the packer does make where an expert is a tensor of its own
+    /// (Unlimited OCR's two releases, Mellum's, Cohere's with experts), ended a run at the first expert asked for, while the checks that load the
+    /// release's directory themselves passed. Every random case of the logits checks' table of this row with experts was swept so once: 17 cases, of
+    /// which the packer planned such a save for six (these four, Flint's and Kolibri's); the others' experts are stacked or stored in a form it does
+    /// not save, and were read as stored already (Granite Swash's with experts here).
+    #[cfg(feature = "dev")]
+    #[test]
+    fn penguin_of_a_described_release_with_experts_is_read_as_stored() {
+        use crate::runtime::kinds::{Body, Ffn};
+        let root = std::env::temp_dir().join(format!("glyd-experts-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ui = RefCell::new(Ui::silent());
+        let g = gpu("NVIDIA GeForce RTX 4080 SUPER", (8, 9), 15);
+        // (whether the packer plans a save of the case's experts, a tensor each: where it does not, the release was read as stored before too)
+        const SWEEP: [(&str, bool); 5] = [("unlimited-ocr", true), ("unlimited-ocr-2", true), ("mellum", true), ("cohere2-moe", true), ("granite-moe", false)];
+        for (case, an_expert_a_tensor) in SWEEP {
+            let dir = root.join(case);
+            crate::logits::random_model(case, &dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let model = dir.to_str().unwrap();
+            let c = model_config(model).unwrap();
+            assert!(dynamic_family(model).is_none() && c.family().and_then(|f| crate::support::row(f).saves).is_some_and(|s| s.plain && !s.penguin), "{case}");
+            let (d, _) = crate::runtime::describe::describe_dir_of(&dir, &c).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            assert!(d.desc.blocks.iter().any(|b| matches!(&b.body, Body::Ffn(Ffn::Moe(_)))), "{case}: routed experts");
+            // (the packer does plan a save of an expert a tensor, and the run does not take it)
+            let why = crate::pack::tiered_unsaved(&dir, &c).unwrap_or_else(|| panic!("{case}: a save of its experts, which no loader reads"));
+            assert_eq!(why == crate::pack::EXPERTS_READ_AS_STORED, an_expert_a_tensor, "{case}: {why}");
+            let at = level_dir(&args(&["run", model]), model, Layout::Tiered, &g, std::slice::from_ref(&g), &ui).unwrap_or_else(|r| panic!("{case}: {r}"));
+            assert_eq!(at, (dir.clone(), None, Layout::Tiered), "{case}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

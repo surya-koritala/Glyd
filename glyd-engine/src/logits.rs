@@ -5613,9 +5613,12 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "glm" | "glm-dsa" | "glm-dsa-f8" => include_str!("../tests/fixtures/chat_glm53_tools.jinja"),
             "kimi" | "kimi-dsa" => crate::chat::KIMI_CHAT,
             "deepseek-v41" => include_str!("../tests/fixtures/chat_deepseek_v41.jinja"),
+            // (cases of the described layers' row, served for a completion through the run path at penguin: no template of the family's is made, each
+            // message's text on a line)
+            "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" => SERVED_PLAIN,
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, deepseek-v41; not {id})"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, deepseek-v41), and granite, unlimited-ocr, unlimited-ocr-2, mellum and cohere2-moe with a plain one; not {id}"
                 ))
             }
         };
@@ -5623,6 +5626,9 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
     }
     Ok(())
 }
+
+/// The chat template `logitsmodel --servable` writes for a case whose family's own is not made: each message's text on a line.
+const SERVED_PLAIN: &str = "{% for message in messages %}{{ message['content'] }}\n{% endfor %}";
 
 /// A sidecar `hot/` beside the experts of the codes pack in `dir/pack` (`cb_random::write_side`, as a release's pack has its hottest experts again in other
 /// formats: `CbPack::with_side`): every layer's odd-numbered experts drawn again at random as three-bit codebook rows, which the expert cache's places hold in

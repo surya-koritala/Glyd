@@ -266,6 +266,13 @@ pub fn cached_pack(dir: &Path, layout: Layout) -> bool {
     matches!(crate::weights::v7_manifest(dir), Ok(Some((l, _))) if l == layout)
 }
 
+/// Whether `dir` holds the save a run reads at `layout` from the cache, whole: a glyd-v7 save in the layout (`cached_pack`), or at penguin the lossless
+/// glyd-v4 save in the tiered layout with the embedding packed beside it, which is what the packer makes of a family whose row saves no glyd-v7 penguin
+/// (the described layers' row: `pack::run_of`). Counting the second as not there packed such a model again at every start.
+pub fn saved(dir: &Path, layout: Layout) -> bool {
+    cached_pack(dir, layout) || (layout == Layout::Tiered && is_packed(dir) && matches!(crate::weights::lossless_manifest(dir), Ok(Some(_))))
+}
+
 /// A failure of what the engine does for itself (its cache, its packing, its tables), which the other runner does not need: the status that hands the model to it.
 fn cannot(e: impl std::fmt::Display) -> Refusal {
     Refusal::unsupported(e.to_string(), "")
@@ -282,8 +289,9 @@ pub fn pack(source: &Source, model: &str, config: &crate::runtime::config::Model
     let dir = packed_dir(source, layout);
     // (a packed copy of a format this glyd does not read is made again, once; a level's is a glyd-v7 directory, which a rename puts in its place whole: penguin's too, the
     // executor's, where the 12-bit layout and the compact one are glyd-v4 saves with the embedding beside them)
+    // (and penguin of a row that saves no glyd-v7 one, the described layers': the tiered layout's glyd-v4 save, `saved`)
     let v7 = !matches!(layout, Layout::Twelve | Layout::Compact);
-    let have = |d: &Path| if v7 { cached_pack(d, layout) } else { is_packed(d) };
+    let have = |d: &Path| if v7 { saved(d, layout) } else { is_packed(d) };
     if have(&dir) {
         return Ok(dir);
     }
@@ -450,6 +458,28 @@ mod tests {
         std::fs::write(dir.join("glyd.json"), "{\"format\": \"glyd-v7\", \"layout\": \"i4\", \"level\": \"wren\", \"packs\": {}}").unwrap();
         assert!(cached_pack(&dir, Layout::Int4) && !cached_pack(&dir, Layout::Int5) && !cached_pack(&dir, Layout::Int3));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Penguin of a family whose row saves no glyd-v7 one (the described layers': dense Granite's small model) is a glyd-v4 save in the tiered layout,
+    /// as `pack::run_of` makes it into the cache: `saved` finds it, so a second start reads it and packs nothing; it is no glyd-v7 pack (`cached_pack`),
+    /// and no other level's save.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_cached_lossless_save_of_the_described_row_is_found() {
+        let root = std::env::temp_dir().join(format!("glyd-engine-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (model, out) = (root.join("granite"), root.join("out"));
+        crate::logits::random_model("granite", &model).unwrap();
+        let config = crate::runtime::config::ModelConfig::load(&model).unwrap();
+        let source = Source { dir: model.clone(), repo: "granite".into(), revision: None };
+        assert!(!saved(&out, Layout::Tiered));
+        crate::pack::run_of(&source, Some(&config), None, &out, 2, Layout::Tiered, true).unwrap();
+        assert!(crate::weights::v7_manifest(&out).unwrap().is_none() && !cached_pack(&out, Layout::Tiered), "a glyd-v4 save");
+        assert!(saved(&out, Layout::Tiered) && !saved(&out, Layout::Int6) && !saved(&model, Layout::Tiered));
+        // (a save without the embedding beside it is not whole)
+        std::fs::remove_file(out.join("engine.safetensors")).unwrap();
+        assert!(!saved(&out, Layout::Tiered));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

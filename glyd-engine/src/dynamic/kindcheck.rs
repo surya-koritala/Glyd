@@ -1,4 +1,4 @@
-//! `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR | --dir MODEL] [--chain | --sequence [--tokens T,T,...]]` (R2, #135): every layer kind the families' descriptions hold, run by the executor's CUDA
+//! `kindcheck [CASE...] [--prompt N] [--steps N] [--ctx N] [--chunk N] [--scratch DIR | --dir MODEL] [--chain | --sequence [--tokens T,T,...]]` (R2, #135): every layer kind the families' descriptions hold, run by the executor's CUDA
 //! kernels against its CPU f32 reference (`runtime::reference`), kind by kind, on each logits case's random model (Gemma 4, the Qwen3.5 layout,
 //! the plain dense block, the Mamba-2 layout, Muse Spark, Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, DeepSeek-V4.1, Qwen3.8-Flash-Next, ERNIE 5.5) at the lossless level.
 //! With lagged mHC (DeepSeek-V4.1's) each layer's pass is given the weights its first block takes as well (the first layer's one-hot, another's at
@@ -1086,7 +1086,15 @@ enum Passes {
 
 /// A case's model made (its logits case's random one), loaded lossless, described and loaded on the reference; every layer through `pass`, a pass
 /// (the prompt's rows, then each step's) at a time, in a model's order.
-fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, given: Option<&[u32]>) -> Result<Vec<Line>> {
+fn case(
+    id: &'static str,
+    dir: &Path,
+    prompt: usize,
+    steps: usize,
+    how: Passes,
+    given: Option<&[u32]>,
+    sizes: (Option<usize>, Option<usize>),
+) -> Result<Vec<Line>> {
     let chain = how == Passes::Chain;
     let c = crate::logits::find_case(id)?;
     if !dir.join("config.json").exists() {
@@ -1096,7 +1104,9 @@ fn case(id: &'static str, dir: &Path, prompt: usize, steps: usize, how: Passes, 
         }
     }
     // (--chain: the logits cases' options, a context of 1,024 and the GPU's layout at the lossless level)
-    let o = Opts { ctx: if chain { 1024 } else { 256 }, chunk: 64, graph: false, device: 0, layout: if chain { None } else { Some(Layout::Tiered) } };
+    // (--ctx N, --chunk N: a longer prompt than the 64 rows of one pass, for an attention that reads past a window: a sparse one's remote blocks)
+    let (ctx, chunk) = (sizes.0.unwrap_or(if chain { 1024 } else { 256 }), sizes.1.unwrap_or(64));
+    let o = Opts { ctx, chunk, graph: false, device: 0, layout: if chain { None } else { Some(Layout::Tiered) } };
     let mut dy = match id {
         // (its logits case runs the experts lossy; here the lossless level's)
         "glm" => super::glm::load(dir, &o, Layout::Tiered)?,
@@ -1334,7 +1344,7 @@ pub const CASES: &[&str] = &[
     "ernie",
 ];
 
-/// `kindcheck [CASE...] [--prompt N] [--steps N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
+/// `kindcheck [CASE...] [--prompt N] [--steps N] [--ctx N] [--chunk N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
 pub fn run(a: &crate::args::Args) -> Result<()> {
     let want: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
     if let Some(w) = want.iter().find(|w| !CASES.contains(w)) {
@@ -1354,6 +1364,10 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         }
         prompt = t.len() - steps;
     }
+    // (--ctx N and --chunk N: the cache's positions and a pass's rows, in place of 256 (1,024 with --chain) and 64: the prompt is one pass, so a prompt
+    // an attention reads remote blocks of, past its local window, takes a chunk of its length)
+    let size = |k: &str| a.flag(k).map(|_| a.num(k, 0usize)).transpose();
+    let sizes = (size("ctx")?, size("chunk")?);
     if a.flag("dir").is_some() && want.len() != 1 {
         return err("--dir: the model of the one case asked".to_string());
     }
@@ -1375,7 +1389,7 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     let mut all: Vec<Line> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for id in ids {
-        match case(id, &a.flag("dir").map_or(scratch.join(id), PathBuf::from), prompt, steps, how, given.as_deref()) {
+        match case(id, &a.flag("dir").map_or(scratch.join(id), PathBuf::from), prompt, steps, how, given.as_deref(), sizes) {
             Ok(l) => all.extend(l),
             Err(e) => {
                 println!("FAIL {id}: {}", e.msg);

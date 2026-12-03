@@ -273,6 +273,10 @@ pub(crate) fn walk(
 /// (`Described::experts_stacked`, Granite Swash's): a level's save holds them a pack an expert (`walk`, `Described::as_saved`), these saves do not yet.
 pub(crate) const STACKED_NOT_SAVED: &str = "a save of experts stacked in one tensor a layer, which the packer does not write yet";
 
+/// Why penguin of a release of the described layers' row with routed experts is its own files and no save (`tiered_unsaved`).
+pub(crate) const EXPERTS_READ_AS_STORED: &str =
+    "routed experts, which this row's loader reads at the lossless level from the release as stored and from no save";
+
 /// Where the member `m` of a pack is read from in the checkpoint, where it is not a module's weight under its own name (`Pack35::saved`): a member named by
 /// where its rows are (`weights::rows_member`: an expert's rows of a stack of them all), stored turned (`weights::turned_member`) or with its rows two
 /// halves interleaved (`weights::halves_member`), or a tensor the checkpoint holds as fp32 (`f32`, rounded to bf16 once as it is read): glyd-gpu's
@@ -448,14 +452,25 @@ fn plain(layout: Layout) -> bool {
 /// Why the packer makes no lossless save in the tiered layout of the release in `dir` (its config.json parsed once: `c`), of a family whose penguin is
 /// such a save packed once into the cache (`Saves::plain` and not `Saves::penguin`: the described layers' row): `plain_level_plan`'s refusal, in its
 /// words (experts stacked in one tensor a layer, a matrix stored turned or interleaved, a tensor of another type than bf16 where the save holds the
-/// release's bf16). Such a release's penguin is its own files, read as stored by its loader, which packs each matrix as it loads (`cli::level_dir`).
-/// None where the packer makes the save, or the family's penguin is no such save.
+/// release's bf16), or that the save would not be read: a release with routed experts, a tensor an expert, which the packer saves and the row's loader
+/// does not read (`EXPERTS_READ_AS_STORED`; Unlimited OCR's). Such a release's penguin is its own files, read as stored by its loader, which packs each
+/// matrix as it loads (`cli::level_dir`). None where the run reads the packer's save, or the family's penguin is no such save.
 pub(crate) fn tiered_unsaved(dir: &Path, c: &ModelConfig) -> Option<String> {
     let form = saves_of(c)?;
     if !form.plain || form.penguin {
         return None;
     }
-    plain_level_plan(dir, Layout::Tiered, Some(c), None).err().map(|e| e.msg)
+    if let Err(e) = plain_level_plan(dir, Layout::Tiered, Some(c), None) {
+        return Some(e.msg);
+    }
+    // (routed experts a tensor each, which the packer does save: the loader of this row reads a release's experts at the lossless level from its own
+    // tensors and from no save, `dynamic::experts`, so a run from the save ended at the first expert it asked for)
+    let (d, _) = crate::runtime::describe::describe_dir_of(dir, c).ok()?;
+    d.desc
+        .blocks
+        .iter()
+        .any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(_))))
+        .then(|| EXPERTS_READ_AS_STORED.to_string())
 }
 
 /// The save plan of the model in `dir` in a layout no level's plan covers (`plain`), where the support table's row of its family says the packer makes these
