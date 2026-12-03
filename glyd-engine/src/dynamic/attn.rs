@@ -197,8 +197,8 @@ pub struct AttnOp {
     /// The projection's rows are stored in this many shards, `stride` / `shards` apart, each its query heads, then its key heads, then its value heads (a fused
     /// q-k-v matrix as MiMo stores it, `sharded`): `k_off` and `v_off` are then into a shard. 1: every query head, then every key head, then every value head.
     pub shards: usize,
-    /// The attention over the blocks a block-max indexer's pick before it kept (`Op::IdxPick` with `IdxKeys::BlockMax`: `IndexForm::Max`, MiniMax's), blocks of this
-    /// many positions: each key-value head's query heads score the keys of the blocks its index head's mask holds, and no other (`picked::KeptRun`; kernels/attn.cu
+    /// The attention over the blocks a block-max indexer's pick before it kept (`Op::IdxPick` with `IdxKeys::BlockMax`: `IndexForm::Max`, MiniMax's; or the
+    /// regions a regions indexer's pick kept, `IdxKeys::Regions`: `IndexForm::Regions`, Step5's), blocks of this many positions: each key-value head's query heads score the keys of the blocks its index head's mask holds, and no other (`picked::KeptRun`; kernels/attn.cu
     /// `at_kept`). The warp kernels alone read the mask (`warp_only`).
     pub kept: Option<usize>,
     /// The queries scaled a channel after the preparation (`kinds::Attn::q_chan`, Dory's): the small tensor, fp32 [2 nq d] as `Op::Blend` reads its
@@ -320,8 +320,7 @@ impl AttnOp {
         if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, kinds::IndexForm::Dash(_))) {
             return err(format!("attention: {}", kinds::Dash::NOT_RUN));
         }
-        // (nor has the indexer over closed regions, Step5's: the dense lowering hands this operation its layer with no indexer, within the positions
-        // where it keeps every key)
+        // (the indexer over closed regions, Step5's, is `kept`'s operation, which the dense lowering makes: any other lowering refuses it here)
         if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, kinds::IndexForm::Regions { .. })) {
             return err(format!("attention: {}", kinds::Indexer::REGIONS_NOT_RUN));
         }
@@ -504,29 +503,42 @@ impl AttnOp {
 
     /// The operation of a sparse attention whose indexer keeps blocks by their best key, a choice a key-value head (`a` with an `IndexForm::Max` indexer), over
     /// the masks the indexer's pick before it makes (`kept`); the rest as `of`. An index head a key-value head, over the whole context: a window, sinks and
-    /// another indexer are not this operation's.
+    /// another indexer are not this operation's. And of one whose indexer keeps closed regions by their summaries (`IndexForm::Regions`, Step5's): the same
+    /// masks, a bit a region, written by that indexer's pick, a whole group of index heads a key-value head.
     pub fn kept(a: &kinds::Attn, src: Slot, ring: usize, table: Option<usize>, qk: Option<(usize, usize)>) -> Result<AttnOp> {
-        let Some(ix @ kinds::Indexer { form: kinds::IndexForm::Max { local, .. }, .. }) = a.indexer.as_ref() else {
-            return err("an attention with no block-max indexer");
+        let ix = match a.indexer.as_ref() {
+            Some(ix @ kinds::Indexer { form: kinds::IndexForm::Max { local, .. }, .. }) => {
+                let keep = ix.top_k / ix.block.max(1);
+                if ix.heads != a.kv_heads
+                    || ix.block == 0
+                    || keep == 0
+                    || *local == 0
+                    || *local > keep
+                    || ix.shared
+                    || ix.rope_style.is_some()
+                    || ix.q_in.is_some()
+                    || ix.pos_scale
+                {
+                    return err(format!(
+                        "a block-max indexer of {ix:?} for {} key-value heads: an index head a key-value head, blocks of a position or more, the query's own among those kept",
+                        a.kv_heads
+                    ));
+                }
+                ix
+            }
+            Some(ix @ kinds::Indexer { form: kinds::IndexForm::Regions { .. }, .. }) => {
+                if a.kv_heads == 0 || ix.heads % a.kv_heads != 0 || ix.block == 0 || ix.top_k < ix.block || ix.top_k % ix.block != 0 || ix.shared {
+                    return err(format!(
+                        "a regions indexer of {ix:?} for {} key-value heads: whole groups of index heads a key-value head, whole regions of a position or more kept",
+                        a.kv_heads
+                    ));
+                }
+                ix
+            }
+            _ => return err("an attention with no block-max indexer nor one over closed regions"),
         };
-        let keep = ix.top_k / ix.block.max(1);
-        if ix.heads != a.kv_heads
-            || ix.block == 0
-            || keep == 0
-            || *local == 0
-            || *local > keep
-            || ix.shared
-            || ix.rope_style.is_some()
-            || ix.q_in.is_some()
-            || ix.pos_scale
-        {
-            return err(format!(
-                "a block-max indexer of {ix:?} for {} key-value heads: an index head a key-value head, blocks of a position or more, the query's own among those kept",
-                a.kv_heads
-            ));
-        }
         if a.window.is_some() || a.sinks {
-            return err(format!("a block-max indexer on an attention with a window ({:?}) or sinks: not an operation of this executor", a.window));
+            return err(format!("an indexer that keeps blocks on an attention with a window ({:?}) or sinks: not an operation of this executor", a.window));
         }
         let mut x = AttnOp::of(&kinds::Attn { indexer: None, ..a.clone() }, src, ring, table, qk)?;
         x.kept = Some(ix.block);

@@ -52,8 +52,8 @@ pub fn load_of(dir: &Path, m: &ModelConfig, o: &Opts) -> Result<Dyn> {
 pub fn load_cached(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
     let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
     let (eos, max_pos) = ends(dir, m);
-    // (a model the lowering holds to the positions within which its sparse layers attend to every key: a longer context is refused here, in words,
-    // before anything is loaded; the tables and the rings are made for those positions and no more)
+    // (a model a lowering holds to the positions within which its indexers keep every key, `lower::whole_within`: a longer context is refused here,
+    // in words, before anything is loaded)
     if let Some(most) = super::lower::whole_within(&kinds).filter(|&most| o.ctx > most) {
         return crate::ffi::err(format!("{label}: {}", super::lower::past_whole(o.ctx, most, super::lower::whole_why(&kinds))));
     }

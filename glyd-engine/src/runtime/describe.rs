@@ -721,8 +721,7 @@ pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
 /// Granite Vision's, `granite_speech`, `granite_docling` and `granite4_vision`, each text model the dense Granite layout's, and Unlimited OCR's
 /// `unlimited_ocr`). Unlimited OCR's second release's type, `unlimited-ocr`, is in the list for its row's words alone: its description is the whole of
 /// it, and the dense lowering refuses it at every level by the part it does not run, DASH sparse attention (`kinds::Dash::NOT_RUN`). Step5's two
-/// types, `step5_vl` and `step5`, are the dense lowering's within the positions where its full layers' indexer keeps every key
-/// (`dynamic::lower::whole_within`).
+/// types, `step5_vl` and `step5`, are the dense lowering's, its full layers' indexer over closed regions with them (`dynamic::picked::IdxRegions`).
 pub const LAYERS: &[&str] = &[
     "domynedge",
     "granite",

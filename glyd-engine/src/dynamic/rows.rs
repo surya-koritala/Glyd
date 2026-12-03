@@ -144,6 +144,7 @@ pub(super) fn takes_lead(op: &Op) -> bool {
                 | Op::IdxPick(_)
                 | Op::CompAttn { .. }
                 | Op::IdxMean { .. }
+                | Op::IdxRegions(_)
                 | Op::NgramRows(_)
                 | Op::NgramAdd(_)
         )
@@ -462,6 +463,7 @@ pub(super) fn pages_all(d: &super::ModelDesc) -> bool {
                     | Op::IdxPick(_)
                     | Op::CompAttn { .. }
                     | Op::IdxMean { .. }
+                    | Op::IdxRegions(_)
             )
     }) && d.layers.iter().flatten().any(|op| !op.rings().is_empty())
 }
@@ -770,6 +772,7 @@ fn by_sequence(op: &Op) -> bool {
             | Op::IdxPick(_)
             | Op::CompAttn { .. }
             | Op::IdxMean { .. }
+            | Op::IdxRegions(_)
             | Op::NgramRows(_)
             | Op::NgramAdd(_)
     )

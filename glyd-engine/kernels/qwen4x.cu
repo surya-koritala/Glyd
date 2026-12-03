@@ -617,6 +617,146 @@ extern "C" __global__ void __launch_bounds__(256) qx_ix_max(const bf16* iq, cons
     }
 }
 
+// ---- the indexer over closed regions (`IndexForm::Regions`, Step5's sparse attention) ------------------------------------------------------------------------------
+// In fp32 from the products' bf16 values, as the CPU reference of the kind computes it (no rounding between its operations, each product and sum its own: no
+// fused multiply-add). A token's row of the ring tk: its key, ID fp32, then its gate, ID bf16 (6 ID bytes).
+//
+// The indexer's rows x [n, xs]: IH query heads of ID, the token's key (ID), its gate (ID), a weight an index head (IH). Each query head by the RMS norm at eps_q
+// times its weight wq [ID] (1 + wq where `plus`), the key by the LayerNorm of wk and bk [ID] at eps_k (the mean and the biased variance of its ID values); the
+// first R channels of each then turned at the row's position p, pair k (channels k and k + R / 2) by the angle p theta^(-2k / R) (the frequency in fp64, rounded;
+// the angle fp32; its cos and sin in fp64, rounded). The queries into iq [n, IH ID] fp32; the key and the gate into the row of position p of tk (through the row's
+// block table, ml_row_tab). A row at a negative position (a graph's padding row) turns nothing and writes no key. Block (row, head; head IH the key), ID threads.
+extern "C" __global__ void qx_rg_prep(const bf16* x, int xs, const bf16* wq, const bf16* wk, const bf16* bk, double theta, int R, const int* pos, float* iq, unsigned char* tk, const int* ttab,
+                                      long long tts, int IH, int ID, float eps_q, float eps_k, int plus) {
+    const int t = blockIdx.x, hh = blockIdx.y, i = threadIdx.x, p = pos[t];
+    const bf16* r = x + (size_t)t * xs;
+    __shared__ float nrm[1024];
+    const float a = b2f(r[(size_t)hh * ID + i]);
+    if (hh < IH) {
+        const float s = 1.f / sqrtf(block_sum(__fmul_rn(a, a)) / (float)ID + eps_q);
+        nrm[i] = __fmul_rn(__fmul_rn(a, s), plus ? 1.f + b2f(wq[i]) : b2f(wq[i]));
+    } else {
+        const float mu = block_sum(a) / (float)ID, d = a - mu;
+        const float s = 1.f / sqrtf(block_sum(__fmul_rn(d, d)) / (float)ID + eps_k);
+        nrm[i] = __fadd_rn(__fmul_rn(__fmul_rn(d, s), b2f(wk[i])), b2f(bk[i]));
+    }
+    __syncthreads();
+    float o = nrm[i];
+    if (i < R && p >= 0) {
+        const int half = R / 2, k = i < half ? i : i - half;
+        const float inv = (float)(1.0 / pow(theta, (double)(2 * k) / (double)R)), ang = __fmul_rn((float)p, inv);
+        const float c = (float)cos((double)ang), sv = (float)sin((double)ang);
+        o = i < half ? __fsub_rn(__fmul_rn(nrm[i], c), __fmul_rn(nrm[i + half], sv)) : __fadd_rn(__fmul_rn(nrm[i], c), __fmul_rn(nrm[i - half], sv));
+    }
+    if (hh < IH) {
+        iq[((size_t)t * IH + hh) * ID + i] = o;
+        return;
+    }
+    if (p < 0) return;
+    unsigned char* row = tk + ml_place(ml_row_tab(ttab, tts, t), p) * (size_t)(6 * ID);
+    reinterpret_cast<float*>(row)[i] = o;
+    reinterpret_cast<bf16*>(row + 4 * (size_t)ID)[i] = r[(size_t)(IH + 1) * ID + i];
+}
+
+// The summaries of the regions of B positions that the call's rows (at pos[0] .. pos[n-1], consecutive) close: region b's, a channel at a time, the sum of its B
+// tokens' keys weighed by the softmax over those tokens of their gates in that channel (each channel's gates shifted by its own largest; the tokens in the order of
+// their positions), into sm, ID fp32 a region: a ring of ID / B fp32 a position, region b's summary the rows of its B positions (B divides the 16 positions of a
+// block of the sequence's table, so a region's rows are in one block, the block its tokens' keys are written in: a sequence that shares another's first blocks has
+// the summaries of the regions closed in them). A block a region from pos[0] / B on (grid ceil(n / B) + 1); one whose last token is past the call's last row is
+// left to the call that closes it. ID threads. Grid y: a step's rows that decode, a sequence's each (n 1), as qx_ix_cmp's.
+extern "C" __global__ void qx_rg_sum(const unsigned char* tk, const int* ttab, long long tts, float* sm, const int* stab, long long sts, const int* pos, int n, int ID, int B) {
+    pos += blockIdx.y;
+    ttab = ml_row_tab(ttab, tts, blockIdx.y);
+    stab = ml_row_tab(stab, sts, blockIdx.y);
+    if (pos[0] < 0) return;
+    const int b = pos[0] / B + blockIdx.x, i = threadIdx.x;
+    if (B * b + B - 1 > pos[n - 1]) return;
+    const auto row = [&](int j) { return tk + ml_place(ttab, B * b + j) * (size_t)(6 * ID); };
+    const auto gate = [&](int j) { return b2f(reinterpret_cast<const bf16*>(row(j) + 4 * (size_t)ID)[i]); };
+    float top = -INFINITY;
+    for (int j = 0; j < B; j++) top = fmaxf(top, gate(j));
+    float total = 0.f, sum = 0.f;
+    for (int j = 0; j < B; j++) {
+        const float e = expf(gate(j) - top);
+        total = __fadd_rn(total, e);
+        sum = __fadd_rn(sum, __fmul_rn(e, reinterpret_cast<const float*>(row(j))[i]));
+    }
+    sm[ml_place(stab, B * b) * (size_t)(ID / B) + i] = sum / total;
+}
+
+// The regions indexer's pick: for row t at position p = pos[t] and key-value head g, which regions of B positions the head's queries attend to, as the mask of a
+// bit a region that qx_ix_max writes, m [n, G, W] words, which the attention kind's warp kernels read (attn.cu at_kept). The regions closed before the row's own
+// are 0 .. p / B - 1. While they number no more than K every one is kept. Else region b's score is the sum over the head's `per` index heads h (g per .. g per +
+// per - 1) of (w_h per^-0.5) relu(q_h . summary_b): iq [n, G per ID] fp32 the normed and turned queries qx_rg_prep made, w the heads' weights (bf16, row t's at
+// w + t ws), sm the summaries qx_rg_sum made, region b's at the rows of its positions (through the row's block table where it has one); a dot product summed in the channels' order, the
+// heads in theirs. The K best are kept: K rounds, each taking the largest score left, the earlier region of equal ones. The row's own region is kept whatever it
+// would score. sc [n, G, NB] fp32 is the scores' room (a taken region's score is then -inf). Block (row, head), 256 threads, as qx_ix_max. A padding row (a
+// negative position), and a row whose regions are more than NB or than the mask's bits (neither is launched: the host refuses a context past the room), keep
+// nothing.
+extern "C" __global__ void __launch_bounds__(256) qx_rg_pick(const float* iq, const bf16* w, int ws, const float* sm, const int* stab, long long sts, const int* pos, float* sc, unsigned* m,
+                                                             int G, int per, int ID, int B, int K, int NB, int W) {
+    __shared__ float s_v[256];
+    __shared__ int s_b[256];
+    const int t = blockIdx.x, g = blockIdx.y, i = threadIdx.x, T = blockDim.x, p = pos[t];
+    unsigned* mk = m + ((size_t)t * G + g) * W;
+    for (int x = i; x < W; x += T) mk[x] = 0u;
+    if (p < 0) return;
+    const int own = p / B, nb = own + 1;
+    if (nb > NB || nb > 32 * W) return;
+    if (own <= K) {
+        for (int x = i; x < W; x += T) {
+            const int left = nb - 32 * x;
+            mk[x] = left >= 32 ? 0xffffffffu : left > 0 ? (1u << left) - 1u : 0u;
+        }
+        return;
+    }
+    stab = ml_row_tab(stab, sts, t);
+    const float* q = iq + ((size_t)t * G + g) * per * ID;
+    const bf16* wt = w + (size_t)t * ws + (size_t)g * per;
+    const float by = 1.f / sqrtf((float)per);
+    float* s = sc + ((size_t)t * G + g) * NB;
+    for (int b = i; b < own; b += T) {
+        const float* k = sm + ml_place(stab, B * b) * (size_t)(ID / B);
+        float v = 0.f;
+        for (int h = 0; h < per; h++) {
+            float d = 0.f;
+            for (int c = 0; c < ID; c++) d = __fadd_rn(d, __fmul_rn(q[(size_t)h * ID + c], k[c]));
+            v = __fadd_rn(v, __fmul_rn(__fmul_rn(b2f(wt[h]), by), fmaxf(d, 0.f)));
+        }
+        s[b] = v;
+    }
+    for (int r = 0; r < K; r++) {
+        __syncthreads();  // (the scores are written, and the round before's choice is out of them)
+        float bv = -INFINITY;
+        int bb = -1;
+        for (int b = i; b < own; b += T) {
+            const float v = s[b];
+            if (v > bv) {
+                bv = v;
+                bb = b;
+            }
+        }
+        s_v[i] = bv;
+        s_b[i] = bb;
+        __syncthreads();
+        if (i == 0) {
+            float v = -INFINITY;
+            int b = -1;
+            for (int j = 0; j < T; j++)
+                if (s_b[j] >= 0 && (b < 0 || s_v[j] > v || (s_v[j] == v && s_b[j] < b))) {
+                    v = s_v[j];
+                    b = s_b[j];
+                }
+            if (b >= 0) {
+                mk[b >> 5] |= 1u << (b & 31);
+                s[b] = -INFINITY;
+            }
+        }
+    }
+    __syncthreads();
+    if (i == 0) mk[own >> 5] |= 1u << (own & 31);
+}
+
 // conv_silu (qwen35.cu) for a prompt chunk with a thread a channel and QX_CT of the rows (grid (ceil(C / 256), ceil(n / QX_CT))), the same arithmetic for each output: conv_silu's single pass over the rows with a
 // thread a channel had 40 blocks for Qwen's 10,240 channels. The state st [3, C] (the inputs before the chunk, the oldest first) is only read here; qx_conv_state moves it on after.
 #define QX_CT 16

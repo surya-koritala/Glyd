@@ -631,6 +631,16 @@ impl Shape {
                 (hf * hq * d * gate + 2.0 * hf * kv * d + hq * d * hf, 2.0 * kv * d * 2.0)
             }
         };
+        // (an indexer over closed regions beside a full layer's keys and values, Step5's `sparse_config`: a token's key in fp32 and its gate in bf16, and a
+        // region's summary in fp32 over its positions, as the dense lowering's rings hold them (`dynamic::picked::IdxRegions`); bf16 pages or 12-bit ones)
+        let regions = match c.text.get("sparse_config").filter(|v| v.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)) {
+            Some(v) => {
+                let n = |k: &str, or: u64| v.get(k).and_then(serde_json::Value::as_u64).unwrap_or(or);
+                let (dim, block) = (n("proxy_dim", 256), n("region_block_size", 8).max(1));
+                (6 * dim + 4 * dim / block) as f64
+            }
+            None => 0.0,
+        };
         let (lk_heads, lk_dim, lv_heads) = (f(s.linear_num_key_heads).unwrap_or(16.0), f(s.linear_key_head_dim), f(s.linear_num_value_heads).unwrap_or(32.0));
         let (lk, lv) = (lk_heads * lk_dim.unwrap_or(128.0), lv_heads * f(s.linear_value_head_dim).or(lk_dim).unwrap_or(128.0));
         let (m_heads, m_hd, m_state, m_groups) =
@@ -677,7 +687,7 @@ impl Shape {
                         if sliding {
                             (sh.kv_sliding, sh.kv12_sliding) = (sh.kv_sliding + kv, sh.kv12_sliding + b);
                         } else {
-                            (sh.kv_full, sh.kv12_full) = (sh.kv_full + kv, sh.kv12_full + b);
+                            (sh.kv_full, sh.kv12_full) = (sh.kv_full + kv + regions, sh.kv12_full + b + regions);
                         }
                     }
                 }
@@ -2924,8 +2934,8 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     }
     let sh = shape_of(model, &config).map_err(|e| Refusal::unsupported(format!("{name}: {e}"), ""))?;
     let mut sh = if takes_twelve(a, &sh) { sh.in_twelve() } else { sh };
-    // (a model whose sparse layers the executor runs within the positions where they attend to every key, `dynamic::lower::whole_within`: its longest
-    // context here is those positions, a longer one is refused below in the words of any context past a model's, and the plan says why)
+    // (a model a lowering runs only within the positions where its indexers keep every key, `dynamic::lower::whole_within`: its longest context here
+    // is those positions, a longer one is refused below in the words of any context past a model's, and the plan says why)
     let described = crate::runtime::describe::describe_config(&config).ok();
     let whole = described.as_ref().and_then(crate::dynamic::lower::whole_within);
     if let Some(most) = whole {
@@ -2938,15 +2948,11 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let ask = Ask { level, context, users, family: Some(fam), qat: levels::is_qat(model), positions };
     let mut p = plan(&sh, &machine, ask);
     if let Some(most) = whole {
-        // (why not further: its indexers over regions wait on their kernels, or its readers norm its indexer's keys at two epsilons past there)
-        let eps = described.as_ref().is_some_and(|d| crate::dynamic::lower::whole_why(d) == crate::runtime::kinds::Indexer::KEY_EPS_APART);
-        p.notes.push(match eps {
-            true => format!(
-                "{name} runs up to {most} tokens of context in this release: its indexers keep every key that far, and past it the family's readers \
-                 norm their keys at two epsilons and pick apart"
-            ),
-            false => format!("{name} runs up to {most} tokens of context in this release: a longer context waits on its sparse layers' kernels"),
-        });
+        // (why not further: its readers norm its indexer's keys at two epsilons past there)
+        p.notes.push(format!(
+            "{name} runs up to {most} tokens of context in this release: its indexers keep every key that far, and past it the family's readers norm \
+             their keys at two epsilons and pick apart"
+        ));
     }
     let mut refusal = None;
     // where run's own sizing covers the family: the plan `run` would load at each level, or the refusal it would give (the same functions: `sizing::size`)
@@ -7119,12 +7125,11 @@ mod tests {
     /// Step5 as released, by its recorded header: its model type is the described layers' row's, and its routed experts (stacks in FP8 with an fp32
     /// scale a block of each expert's matrix) are held as released at penguin alone: `run` refuses each block level in those words, and `fit` the
     /// three on every preset GPU; penguin is sized with those stacks as stored (their FP8 bytes at the FP8 format's share and their scales, not
-    /// bf16 matrices), 554.3 GB of weights, its context the bound, and no preset GPU holds it (`fit` says it takes about 519.0 GiB). The same
-    /// config with no quantization (the model in bf16, which is what the small case is) is sized: its longest context
-    /// the 4,104 positions within which its sparse layers attend to every key (regions of 8, the 512 best and the query's own), a context past them
-    /// refused in the words of any context past a model's, and `fit` says the bound and why.
+    /// bf16 matrices), 554.3 GB of weights, its context the model's own (1,048,576: its sparse layers run at any length, their indexer over closed
+    /// regions on the executor), and no preset GPU holds it (`fit` says what it takes). The same config with no quantization (the model in bf16,
+    /// which is what the small case is) is sized at the same context, and one past it is refused in the words of any context past a model's.
     #[test]
-    fn step5_is_held_to_the_positions_its_sparse_layers_keep_every_key_within() {
+    fn step5_is_sized_at_its_own_context_with_its_stacks_as_stored() {
         use crate::weights::Layout;
         let words = crate::dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY;
         let name = "Step-5-Preview";
@@ -7135,7 +7140,7 @@ mod tests {
             assert!(e.what.contains(words), "{l:?}: {}", e.what);
         }
         let lv = sizing::level_of(&args(&["run", "m"]), "m", name, Layout::Tiered, &mc(&text), None, None, None).unwrap_or_else(|e| panic!("{e:?}"));
-        assert_eq!(lv.max_pos, 4104);
+        assert_eq!(lv.max_pos, 1 << 20);
         // (its 85 layers of FP8 stacks as stored: 352 experts of 3 x 1536 x 4096 bytes at the FP8 format's share and their scales, 508.4 GB of the
         // 554.3; sized as bf16 matrices at penguin they were 762.4 GB of 808.3)
         let packs = crate::pack::described(&crate::runtime::describe::describe_config(&mc(&text)).unwrap(), &sizing::lowered(name, &mc(&text), 4104).unwrap())
@@ -7152,21 +7157,21 @@ mod tests {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert!(plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none(), "{machine}: {plan:?}");
             let why = |level: &str| plan.options.iter().find(|o| o.level == level).and_then(|o| o.why.clone()).unwrap_or_default();
-            assert!(why("penguin").contains("at the penguin level takes about 519.0 GiB of GPU memory at 4096 tokens"), "{machine}: {plan:?}");
+            assert!(why("penguin").contains("at the penguin level takes about 519.2 GiB of GPU memory at 4096 tokens"), "{machine}: {}", why("penguin"));
             assert!(["kestrel", "linnet", "wren"].iter().all(|l| why(l).contains(words)), "{machine}: {plan:?}");
-            assert!(plan.notes.iter().any(|n| n.contains("runs up to 4104 tokens of context in this release")), "{machine}: {:?}", plan.notes);
+            assert!(!plan.notes.iter().any(|n| n.contains("tokens of context in this release")), "{machine}: {:?}", plan.notes);
         }
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
-        // (in bf16: sized, its context the bound)
+        // (in bf16: sized, its context the model's)
         let mut cfg: serde_json::Value = serde_json::from_str(&text).unwrap();
         cfg.as_object_mut().unwrap().remove("quantization_config");
         let bf16 = cfg.to_string();
         let lv = sizing::level_of(&args(&["run", "m"]), "m", name, Layout::Tiered, &mc(&bf16), None, None, None).unwrap_or_else(|e| panic!("{e:?}"));
-        assert_eq!(lv.max_pos, 4104);
-        assert!(sizing::level_of(&args(&["run", "m"]), "m", name, Layout::Tiered, &mc(&bf16), None, None, Some(4104)).is_ok());
+        assert_eq!(lv.max_pos, 1 << 20);
+        assert!(sizing::level_of(&args(&["run", "m"]), "m", name, Layout::Tiered, &mc(&bf16), None, None, Some(8192)).is_ok());
         let dir = model_dir("bf16-step5", name, &bf16);
-        let e = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "h100", "--context", "4105"])).map(|_| ()).unwrap_err();
-        assert!(e.what.contains("takes at most 4104 tokens of context here, and 4105 were asked for"), "{}", e.what);
+        let e = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "h100", "--context", "1048577"])).map(|_| ()).unwrap_err();
+        assert!(e.what.contains("takes at most 1048576 tokens of context here, and 1048577 were asked for"), "{}", e.what);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

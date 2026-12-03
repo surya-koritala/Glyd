@@ -9,11 +9,42 @@
 //! token (the index queries normed and turned; each token's key normed and turned at its own position, its pool's key), `Op::IdxPick` with `IdxKeys::BlockMax`
 //! (kernels/qwen4x.cu `qx_ix_max`: a mask of the blocks each index head keeps, `KeptRun`), then the attention kind's own operation reading the mask
 //! (`AttnOp::kept`: the warp kernels, kernels/attn.cu `at_kept`), each key-value head's query heads over the tokens of its index head's blocks.
+//!
+//! And the sparse attention whose indexer keeps closed regions of positions by their summaries (`IndexForm::Regions`, Step5's): `Op::IdxRegions` (kernels/qwen4x.cu
+//! `qx_rg_prep`: the index queries normed and turned, each token's key normed by its LayerNorm and turned, and its gate; `qx_rg_sum`: the summary of each region
+//! the call's rows close), `Op::IdxPick` with `IdxKeys::Regions` (`qx_rg_pick`: each key-value head's group of index heads keeps the best closed regions by their
+//! weighted scores and the query's own, in the block-max indexer's masks, `KeptRun`), then the same attention over the masks (`AttnOp::kept`). In fp32 from the
+//! index product's bf16 values, as the CPU reference of the kind; a token's key and gate and a region's summary are rings, paged as every attention's (the
+//! summaries' a row a position, so that every ring's block is the same positions').
 
 use super::attn::AttnOp;
 use super::{Dyn, IdxKeys, IdxPick, ModelDesc, Op, Part, Slot};
 use crate::dev::Buf;
 use crate::ffi::{err, Error, Result};
+
+/// The indexer over closed regions (`runtime::kinds::IndexForm::Regions`, Step5's) as `Op::IdxRegions` runs it on the index product's rows in Qr (`row` wide:
+/// `heads` query heads of `dim`, the token's key, its gate, a weight a head, then the zero rows the product is padded with): each query head by the RMS norm at
+/// `eps.0` times the small tensor `q_norm` (1 + it where `q_plus`), the key by the LayerNorm of `k_norm` and `k_bias` at `eps.1` (the three bf16 [dim]), the
+/// first `turned` channels of each turned at the token's position by the rotary of `theta` over those channels alone; the queries into Iq (fp32, `heads` `dim` a
+/// row), the key (fp32) and the gate (bf16) into ring `keys` (a token a row of 3 `dim` bf16 values' room), and the summary of each region of `block` positions the
+/// call's rows close into ring `sums` (`dim` fp32 a region, held as a ring of `dim` / `block` fp32 a position: a region's summary is its positions' rows, in
+/// the block of the sequence's pages its tokens are in, `block` dividing a block's positions).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IdxRegions {
+    pub heads: usize,
+    pub dim: usize,
+    pub block: usize,
+    pub row: usize,
+    pub q_norm: usize,
+    pub q_plus: bool,
+    pub k_norm: usize,
+    pub k_bias: usize,
+    pub theta: f64,
+    pub turned: usize,
+    pub eps: (f32, f32),
+    pub keys: usize,
+    pub sums: usize,
+}
 
 /// The picks' room for a chunk's rows: the pools' scores [rows, emax] fp32, each row's picked tokens [rows, sk] and their count, and a head weight of one for each
 /// of the indexer's heads (the unweighted scores read the same row for every query).
@@ -70,9 +101,9 @@ pub(super) struct KeptAt {
 }
 
 impl KeptRun {
-    /// Whether `x` is a block-max pick.
+    /// Whether `x` is a pick that writes masks: the block-max indexer's, or the regions indexer's (a mask a key-value head, a bit a region).
     pub(super) fn takes(x: &IdxPick) -> bool {
-        matches!(x.keys, IdxKeys::BlockMax { .. })
+        matches!(x.keys, IdxKeys::BlockMax { .. } | IdxKeys::Regions { .. })
     }
 
     /// The blocks of `block` positions a context of `positions` has, and the words of a mask of them.
@@ -221,6 +252,129 @@ impl Dyn {
             (at.nb, at.words),
         )?;
         self.trace_kept(p, l, x, &at, rows, pos, p.slot(Slot::Iq), ring)?;
+        self.mark("indexer: picks")
+    }
+
+    /// `Dyn::trace_picks`' record of a regions pick `x` of layer `l` on the `n` rows whose masks are `at`'s, at positions `pos`: a record a key-value head
+    /// (`PickTrace::head`), each row's picks the positions its mask holds up to its own, in order, with the head's group of index queries of each row (`iq`:
+    /// n rows of every head's queries, fp32), its heads' weights (`w`: bf16, a row's `ws` values after the one before's) and the summaries of the regions closed
+    /// before the pass's last row, as the pick read them: what a check judges the pick on (`reference::attention::regions_on`). A pass of one sequence in
+    /// order, its ring unpaged, as every traced pick's.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn trace_regions(&self, p: &Part, l: usize, x: &IdxPick, at: &KeptAt, n: usize, pos: u64, iq: u64, (w, ws): (u64, usize)) -> Result<()> {
+        if !std::ptr::eq(p, &self.big) || self.pick_trace.borrow().is_none() {
+            return Ok(());
+        }
+        let IdxKeys::Regions { ring, per, .. } = x.keys else { return err("not a regions indexer") };
+        if !self.parts.is_empty() {
+            return err(format!("layer {l}: picks traced on a pass of one sequence (this one: {})", self.parts.len()));
+        }
+        let (dim, ih) = (x.dim(), x.heads * per);
+        let (mut places, mut mask) = (vec![0i32; n], vec![0u32; n * x.heads * at.words]);
+        let (mut q32, mut w16) = (vec![0f32; n * ih * dim], vec![0u16; n * ws]);
+        self.dev.sync()?;
+        // SAFETY: the n positions the pick read, its n rows' masks (`KeptRun::at` checked the room holds them), the n rows of the heads' queries and of the
+        // index product it read, into host memory of those sizes; the stream is synchronized after.
+        crate::dev::copy_d2h_async(places.as_mut_ptr() as *mut _, pos, n * 4, self.dev.stream)?;
+        crate::dev::copy_d2h_async(mask.as_mut_ptr() as *mut _, at.mask, mask.len() * 4, self.dev.stream)?;
+        crate::dev::copy_d2h_async(q32.as_mut_ptr() as *mut _, iq, q32.len() * 4, self.dev.stream)?;
+        crate::dev::copy_d2h_async(w16.as_mut_ptr() as *mut _, w, w16.len() * 2, self.dev.stream)?;
+        self.dev.sync()?;
+        if places.iter().any(|&q| q < 0) || places.windows(2).any(|w| w[1] != w[0] + 1) {
+            return err(format!("layer {l}: picks traced on rows at positions {places:?}, where a pass's rows are one sequence's in order"));
+        }
+        if self.table_of(self.seq, ring) != 0 {
+            return err(format!("layer {l}: picks traced on a paged ring of region summaries"));
+        }
+        let block = x.ratio.max(1);
+        let closed = places.last().map_or(0, |&q| q as usize) / block;
+        // (a summary is `dim` fp32 values, read as the bf16 pairs the ring is made of)
+        let mut s16 = vec![0u16; closed * 2 * dim];
+        self.kc.read(self.ring_off[ring].0 as usize, &mut s16)?;
+        let keys: Vec<Vec<f32>> = s16.chunks(2 * dim).map(|r| r.chunks(2).map(|h| f32::from_bits(h[0] as u32 | (h[1] as u32) << 16)).collect()).collect();
+        let b16 = |h: u16| f32::from_bits((h as u32) << 16);
+        for h in 0..x.heads {
+            let picks = places
+                .iter()
+                .enumerate()
+                .map(|(t, &q)| {
+                    let m = &mask[(t * x.heads + h) * at.words..][..at.words];
+                    (0..=q as usize).filter(|j| m.get((j / block) >> 5).is_some_and(|w| (w >> ((j / block) & 31)) & 1 == 1)).collect()
+                })
+                .collect();
+            let rec = super::mla::PickTrace {
+                layer: l,
+                head: h,
+                pos: places.iter().map(|&q| q as usize).collect(),
+                picks,
+                q: (0..n).map(|t| q32[(t * ih + h * per) * dim..][..per * dim].to_vec()).collect(),
+                w: (0..n).map(|t| w16[t * ws + (ih + 2) * dim + h * per..][..per].iter().map(|&v| b16(v)).collect()).collect(),
+                keys: keys.clone(),
+                inside: vec![None; n],
+                window: 0,
+            };
+            if let Some(t) = self.pick_trace.borrow_mut().as_mut() {
+                t.push(rec);
+            }
+        }
+        Ok(())
+    }
+
+    /// `Op::IdxRegions` on n rows of one sequence at positions `pos`: the queries into Iq, each row's key and gate into the tokens' ring, then the summaries
+    /// of the regions those rows close.
+    pub(super) unsafe fn idx_regions(&self, p: &Part, x: &IdxRegions, n: usize, pos: u64) -> Result<()> {
+        let k = self.kqx.as_ref().ok_or_else(|| Error("an indexer in a model loaded without its kernels".into()))?;
+        let s = self.dev.stream;
+        let qr = p.slot(Slot::Qr) + self.rows_before(x.row);
+        let iq = p.slot(Slot::Iq) + self.rows_before(2 * x.heads * x.dim);
+        let (tk, sm) = ((self.cache(x.keys).0, self.table(x.keys), 0), (self.cache(x.sums).0, self.table(x.sums), 0));
+        let small = (p.small[x.q_norm].ptr, p.small[x.k_norm].ptr, p.small[x.k_bias].ptr);
+        k.rg_prep_at(s, (qr, x.row), small, (x.theta, x.turned), pos, iq, tk, n, (x.heads, x.dim), x.eps, x.q_plus)?;
+        k.rg_sum_at(s, tk, sm, pos, (n, 1), x.dim, x.block)?;
+        self.mark("indexer: queries, keys and regions")
+    }
+
+    /// `Op::IdxRegions` on the pass's first `rows` rows, each a decode row of its own sequence (`Dyn::lead`), at positions `pos`: one launch of each kernel for
+    /// all of them, each row's key and gate and the region its token closes through its own block tables (`rows::RowTabs`).
+    pub(super) unsafe fn idx_regions_lead(&self, p: &Part, x: &IdxRegions, rows: usize, pos: u64) -> Result<()> {
+        let k = self.kqx.as_ref().ok_or_else(|| Error("an indexer in a model loaded without its kernels".into()))?;
+        let s = self.dev.stream;
+        let (tk, sm) = (self.lead_ring(x.keys), self.lead_ring(x.sums));
+        let small = (p.small[x.q_norm].ptr, p.small[x.k_norm].ptr, p.small[x.k_bias].ptr);
+        k.rg_prep_at(s, (p.slot(Slot::Qr), x.row), small, (x.theta, x.turned), pos, p.slot(Slot::Iq), tk, rows, (x.heads, x.dim), x.eps, x.q_plus)?;
+        k.rg_sum_at(s, tk, sm, pos, (1, rows), x.dim, x.block)?;
+        self.mark("indexer: queries, keys and regions")
+    }
+
+    /// `Op::IdxPick` with `IdxKeys::Regions` of layer `l` on n rows of one sequence at positions `pos`: each row's masks into the room at the sequence's rows
+    /// (and each row's picks kept where a check traces them, `trace_regions`).
+    pub(super) unsafe fn idx_pick_regions(&self, p: &Part, l: usize, x: &IdxPick, n: usize, pos: u64) -> Result<()> {
+        let k = self.kqx.as_ref().ok_or_else(|| Error("an indexer in a model loaded without its kernels".into()))?;
+        let r = self.kept.as_ref().ok_or_else(|| Error("a regions indexer's pick in a model loaded without its room".into()))?;
+        let IdxKeys::Regions { ring, per, row } = x.keys else { return err("not a regions indexer") };
+        let at = r.at(x.heads, x.ratio, self.rows_before(1) as usize / 2, n)?;
+        let (ih, dim) = (x.heads * per, x.dim());
+        let iq = p.slot(Slot::Iq) + self.rows_before(2 * ih * dim);
+        let qr = p.slot(Slot::Qr) + self.rows_before(row);
+        let w = (qr + (2 * (ih + 2) * dim) as u64, row);
+        let sums = (self.cache(ring).0, self.table(ring), 0);
+        k.rg_pick_at(self.dev.stream, iq, w, sums, pos, at.scores, at.mask, n, (x.heads, per, dim), (x.ratio, x.top_k), (at.nb, at.words))?;
+        self.trace_regions(p, l, x, &at, n, pos, iq, (qr, row))?;
+        self.mark("indexer: picks")
+    }
+
+    /// `Op::IdxPick` with `IdxKeys::Regions` of layer `l` on the pass's first `rows` rows, each a decode row of its own sequence (`Dyn::lead`), at positions
+    /// `pos`: one launch, each row's summaries through its own block table (`rows::RowTabs`), its masks at its place in the pass.
+    pub(super) unsafe fn pick_regions_lead(&self, p: &Part, l: usize, x: &IdxPick, rows: usize, pos: u64) -> Result<()> {
+        let k = self.kqx.as_ref().ok_or_else(|| Error("an indexer in a model loaded without its kernels".into()))?;
+        let r = self.kept.as_ref().ok_or_else(|| Error("a regions indexer's pick in a model loaded without its room".into()))?;
+        let IdxKeys::Regions { ring, per, row } = x.keys else { return err("not a regions indexer") };
+        let at = r.at(x.heads, x.ratio, 0, rows)?;
+        let (ih, dim) = (x.heads * per, x.dim());
+        let (iq, qr) = (p.slot(Slot::Iq), p.slot(Slot::Qr));
+        let w = (qr + (2 * (ih + 2) * dim) as u64, row);
+        k.rg_pick_at(self.dev.stream, iq, w, self.lead_ring(ring), pos, at.scores, at.mask, rows, (x.heads, per, dim), (x.ratio, x.top_k), (at.nb, at.words))?;
+        self.trace_regions(p, l, x, &at, rows, pos, iq, (qr, row))?;
         self.mark("indexer: picks")
     }
 
