@@ -1082,6 +1082,41 @@ fn deepseek_v41_flashs_weight_map_is_its_index() {
     }
 }
 
+/// Kimi-K3's norm epsilons are the release's own model file's: the latent attention's two latent norms are built with no epsilon and take the norm
+/// class's default, 1e-6, whatever `rms_norm_eps` says (the reference engines give them the config's); the delta attention's output norm is given
+/// `rms_norm_eps`. Held on the released config (1e-5) and on one whose `rms_norm_eps` is another number: the latents' stay at 1e-6, the delta
+/// attention's follows the config, and the GPU operation's epsilon is the description's.
+#[test]
+fn kimis_latent_norms_are_at_the_releases_epsilon_whatever_the_configs() {
+    use super::kinds::*;
+    let h = fixture("headers/Kimi-K3.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    assert_eq!(base["text_config"]["rms_norm_eps"].as_f64(), Some(1e-5));
+    assert_eq!(crate::kimi::LATENT_NORM_EPS, 1e-6);
+    for model_eps in [1e-5f64, 3e-5] {
+        let mut c = base.clone();
+        c["text_config"]["rms_norm_eps"] = model_eps.into();
+        let d = describe(&c).unwrap();
+        let (mut latent, mut delta) = (0, 0);
+        for b in &d.desc.blocks {
+            match &b.body {
+                Body::Mixer(Mixer::Mla(m)) => {
+                    assert_eq!((m.q_norm.eps, m.kv_norm.eps), (1e-6, 1e-6), "rms_norm_eps {model_eps}");
+                    latent += 1;
+                }
+                Body::Mixer(Mixer::Linear(l)) => {
+                    assert_eq!(l.norm_eps, model_eps as f32);
+                    delta += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((latent, delta), (24, 69));
+        let op = crate::dynamic::kimi::latent(&crate::kimi::ConfigKimi::parse(&c.to_string(), "c", None).unwrap());
+        assert_eq!(op.eps, 1e-6);
+    }
+}
+
 /// #333, Kimi-K3.1: its sparse attention (`text_config.dsa_config`, the keys of vLLM's `KimiLinearDSAConfig`; the release's own, at its own numbers, is held to
 /// its index by `kimi_k31_pros_weight_map_is_its_index`) on Kimi-K3's released config: each latent attention layer it names takes the sparse attention's indexer of a key a token in the gated form, its
 /// keys RMS-normed at the model's eps (LayerNorm-ed with a bias where `index_k_norm_type` says so), and reads the indexer's tensors; the delta attention layers

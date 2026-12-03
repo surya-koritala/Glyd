@@ -9489,7 +9489,8 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         conv: lk.usize("short_conv_kernel_size")?,
         decay: Decay::Bounded(lk.f64("gate_lower_bound")? as f32),
         gate_act: Act::Sigmoid,
-        norm_eps: 1e-5,
+        // (the release gives the delta attention's output norm `config.rms_norm_eps`, as the GPU operation takes it)
+        norm_eps: eps,
         state_f32: true,
     };
     lk.finish()?;
@@ -9504,8 +9505,8 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         rope_dim: rd,
         v_dim: k.usize("v_head_dim")?,
         rope: None,
-        q_norm: twice(1e-6),
-        kv_norm: twice(1e-6),
+        q_norm: twice(crate::kimi::LATENT_NORM_EPS),
+        kv_norm: twice(crate::kimi::LATENT_NORM_EPS),
         gate: Some(OutGate { act: Act::Sigmoid, from: GateFrom::Own, norm: None }),
         scale: ((nope + rd) as f32).powf(-0.5),
         absorbed: true,
