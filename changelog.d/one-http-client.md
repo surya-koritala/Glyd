@@ -1,0 +1,1 @@
+- One HTTP client for every program of the repository: the proxy, certificate and offline rules of the engine are the `glyd-net` crate, which `glyd-store` and Starlings ask through, and a test reads every crate's sources so that none builds a client of its own. The guide's page on proxies and company certificates covers S3 stores and clusters.

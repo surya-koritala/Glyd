@@ -399,4 +399,7 @@ jobs:
         run: |
           cargo publish -p glyd || echo "glyd: already published or refused"
           sleep 60
+          # (glyd-store asks S3 through glyd-net, the one HTTP client of the repository's programs: published before it, once for each of its versions)
+          cargo publish -p glyd-net || echo "glyd-net: already published or refused"
+          sleep 60
           cargo publish -p glyd-store || echo "glyd-store: already published or refused"

@@ -1057,6 +1057,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyd-net"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "ureq",
+ "webpki-root-certs",
+]
+
+[[package]]
 name = "glyd-preflate"
 version = "0.7.6"
 dependencies = [
