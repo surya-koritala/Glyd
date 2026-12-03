@@ -918,7 +918,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "dory" => dory(tc, mt, tied_top),
         // (Inkling by its text model's type where the config is its text model's alone; its release's names no text type, below)
         "inkling_text" => inkling(c),
-        // (Inkling 2, by its wrapper's type or its text model's; its Mini size refused by the looped layers no kind holds)
+        // (Inkling 2, by its wrapper's type or its text model's; its Mini size's looped layers with it)
         t if INKLING2.contains(&t) || INKLING2.contains(&c.model_type.as_str()) => inkling2(c),
         "" if c.nested && INKLING.contains(&c.model_type.as_str()) => inkling(c),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
@@ -2692,13 +2692,13 @@ fn step5(c: &ModelConfig) -> Result<Described> {
 /// Inkling 2's model types (Inkling-2-Small: `inkling2`; Inkling-2-Mini, its looped layers: `inkling2_loop`), and their text models' types.
 pub const INKLING2: &[&str] = &["inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text"];
 
-/// The refusal of Inkling 2's Mini size (`inkling2_loop`, `inkling2_loop_text`): its layers are Inkling 2's (`inkling2`), which the kinds hold, but its
-/// looped run is not `kinds::Looped`'s, named here.
-pub const INKLING2_LOOP_NOT_DESCRIBED: &str =
-    "Inkling 2 Mini's looped layers, whose form no layer kind holds yet: each pass after the first starts again from the residual and the sources the run \
-     was entered with, and each of its layers' query, key, value and feed-forward inputs takes a message from the previous pass (a mix by attention of \
-     the groups that pass closed and its last residual, a learned query each) through a gate of rank 64 (the input times one minus a tanh, plus the \
-     message times another, of a product of the two normed side by side)";
+/// The refusal of Inkling 2 Mini's stored form (`quantization_config`'s `quant_method` "modelopt", `quant_algo` "NVFP4"): the experts of its first
+/// twenty layers are NVFP4 as modelopt writes it and those of its last four MXFP8, and the config names neither the layers nor the scales.
+pub const INKLING2_MODELOPT_NOT_READ: &str =
+    "experts stored by modelopt as NVFP4 (two 4-bit codes a byte, an E4M3 scale a run of 16 of a row in X_scale, and an fp32 factor an expert, X_amax over \
+     X_outer_scale_denominator) on some layers and as MXFP8 on the others, which no loader reads yet: a weight is its code times its run's scale, exact \
+     in bf16, times its expert's factor, which is not, so the factor has to be held beside the experts and applied in their products, which no \
+     operation of the experts does; a bf16 copy of the release (every tensor BF16 or F32 under the release's names, no quantization_config) runs";
 
 /// Inkling (`inkling_mm_model`, whose `text_config` names no type; Inkling and Inkling-Small), its text model read as transformers' `inkling` reads the
 /// release's config, and SGLang's and vLLM's readers with it. A layer is two blocks, each after an RMS norm (`attn_norm`, `mlp_norm`) and added plainly:
@@ -3027,14 +3027,21 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
 /// `n_shared_experts` 0; `q_bias`, `o_bias`, `pre_norm_pre_affine`, `final_norm_pre_affine` false. `unpadded_vocab_size` is read and not applied. Stored
 /// formats (`quantization_config`): the release's `fp8` of a scale a run of 32 columns of a row (`weight_block_size` [1, 32], `scale_fmt` ue8m0) on the
 /// experts alone (`modules_to_not_convert` the attention and the head), each stack's scales beside it (`X_scale`). Left unread, by name: the vision tower
-/// (`model.visual.`) and the draft layers (`mtp_config`: `layers.`, `markov_head.` and their own tensors at the top). The Mini size (`inkling2_loop`) is
-/// refused by its looped layers (`INKLING2_LOOP_NOT_DESCRIBED`).
+/// (`model.visual.`) and the draft layers (`mtp_config`: `layers.`, `markov_head.` and their own tensors at the top).
+///
+/// The Mini size (`inkling2_loop`, transformers' `Inkling2LoopTextConfig`: 24 heads, a floor of 8,192, 128 experts of 1,152 where a key is not given)
+/// loops its middle layers (`loop_config`'s `core_start` to `core_end`, 6 to 18, in `num_passes`, 3; transformers' `loop_layer_index_start`,
+/// `loop_layer_index_end`, `loop_num_passes`; whole groups of the depth mix's layers, after the first): `kinds::Looped` over those layers' blocks with
+/// `Between::Messages` of `gate_rank` (64; `loop_gate_rank`). A looped layer's gates are `controllers.{attn,k,v,mlp}.{down,forget,gain}_weight` (the
+/// attention block's roles `msg_`, `msg_k_`, `msg_v_` and the experts' block's `msg_`), and the messages' queries the model's roles `msg_queries`
+/// and `msg_kv_queries` (`middle_cycle_cross_pass_queries`, `middle_cycle_cross_pass_kv_queries`, each [2 layers of the run, hidden]: transformers'
+/// `Inkling2LoopMergeMessageQueries` reads a layer's two rows of the first as its queries' and its feed-forward's, of the second as its keys' and its
+/// values'). `is_varloop` true is refused, and the release's stored form (`INKLING2_MODELOPT_NOT_READ`).
 fn inkling2(c: &ModelConfig) -> Result<Described> {
-    use crate::runtime::kinds::{DepthMixP, L2Clip};
+    use crate::runtime::kinds::{Between, DepthMixP, L2Clip, Looped, PassCache};
     let (tc, mt) = (&c.text, if c.nested { c.model_type.as_str() } else { c.text_type.as_str() });
-    if c.model_type.starts_with("inkling2_loop") || c.text_type.starts_with("inkling2_loop") {
-        return err(format!("{}: {INKLING2_LOOP_NOT_DESCRIBED}", c.model_type));
-    }
+    // (the Mini size: its classes' own defaults, and its looped layers)
+    let mini = c.model_type.starts_with("inkling2_loop") || c.text_type.starts_with("inkling2_loop");
     if c.nested {
         top_keys(&c.top, mt, &["text_config", "vision_config", "mtp_config", "quantization_config", "tie_word_embeddings"])?;
     }
@@ -3060,10 +3067,13 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
         }
     }
     k.opt_usize("model_max_length")?;
-    let (heads, kv, hd) =
-        (k.opt_usize("num_attention_heads")?.unwrap_or(48), k.opt_usize("num_key_value_heads")?.unwrap_or(8), k.opt_usize("head_dim")?.unwrap_or(128));
+    let (heads, kv, hd) = (
+        k.opt_usize("num_attention_heads")?.unwrap_or(if mini { 24 } else { 48 }),
+        k.opt_usize("num_key_value_heads")?.unwrap_or(8),
+        k.opt_usize("head_dim")?.unwrap_or(128),
+    );
     let (sheads, skv, shd) = (
-        k.opt_usize("swa_num_attention_heads")?.unwrap_or(48),
+        k.opt_usize("swa_num_attention_heads")?.unwrap_or(if mini { 24 } else { 48 }),
         k.opt_usize("swa_num_key_value_heads")?.unwrap_or(8),
         k.opt_usize("swa_head_dim")?.unwrap_or(128),
     );
@@ -3074,7 +3084,7 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
     }
     let window = k.opt_usize("sliding_window_size")?.unwrap_or(1024);
     let (d_rel, extent) = (k.opt_usize("d_rel")?.unwrap_or(16), k.opt_usize("rel_extent")?.unwrap_or(1024));
-    let floor = k.opt_f64("log_scaling_n_floor")?.unwrap_or(128_000.0);
+    let floor = k.opt_f64("log_scaling_n_floor")?.unwrap_or(if mini { 8192.0 } else { 128_000.0 });
     let alpha = k.opt_f64("log_scaling_alpha")?.unwrap_or(0.1);
     let (qk_clip, rel_clip) = (k.opt_f64("qk_l2_clip_threshold")?.unwrap_or(22.627_416_997_969_522), k.opt_f64("rel_l2_clip_threshold")?.unwrap_or(8.0));
     let group = k.opt_usize("n_layers_per_attn_res_block")?.unwrap_or(6);
@@ -3129,9 +3139,9 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
         (Some(a), Some(b)) if a != b => {
             return err(format!("{mt}: intermediate_size = {a} beside moe_intermediate_size = {b}, two names of the experts' width"))
         }
-        (a, b) => a.or(b).unwrap_or(2304),
+        (a, b) => a.or(b).unwrap_or(if mini { 1152 } else { 2304 }),
     };
-    let (ne, top_k) = (k.opt_usize("n_routed_experts")?.unwrap_or(384), k.opt_usize("num_experts_per_tok")?.unwrap_or(8));
+    let (ne, top_k) = (k.opt_usize("n_routed_experts")?.unwrap_or(if mini { 128 } else { 384 }), k.opt_usize("num_experts_per_tok")?.unwrap_or(8));
     if top_k == 0 || top_k > ne {
         return err(format!("{mt}: num_experts_per_tok = {top_k} of {ne} experts"));
     }
@@ -3143,12 +3153,53 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
     }
     // (the draft layers: counted, their tensors left)
     let mtp_layers = c.top.get("mtp_config").and_then(|m| m.get("num_hidden_layers")).and_then(Value::as_u64).unwrap_or(0) as usize;
+    // (the Mini size's looped layers: the release's `loop_config`, or the keys transformers' class reads; the other size has none)
+    let looped = match mini {
+        false => None,
+        true => {
+            let what = format!("{mt}: loop_config");
+            let given = match k.raw("loop_config") {
+                None => None,
+                Some(Value::Object(o)) => Some(o),
+                Some(v) => return err(format!("{what} = {v} is not an object")),
+            };
+            let lk = given.map(|o| Keys::new(o, &what));
+            // (a key of `loop_config`, else transformers' key of the text model, else its class's default; the two names of one value agree)
+            let read = |inner: &str, outer: &str, default: usize| -> Result<usize> {
+                let (a, b) = (lk.as_ref().map(|l| l.opt_usize(inner)).transpose()?.flatten(), k.opt_usize(outer)?);
+                match (a, b) {
+                    (Some(a), Some(b)) if a != b => err(format!("{what}: {inner} = {a} beside {outer} = {b}, two names of one value")),
+                    (a, b) => Ok(a.or(b).unwrap_or(default)),
+                }
+            };
+            let (a, b) = (read("core_start", "loop_layer_index_start", 6)?, read("core_end", "loop_layer_index_end", 18)?);
+            let (passes, rank) = (read("num_passes", "loop_num_passes", 3)?, read("gate_rank", "loop_gate_rank", 64)?);
+            if let Some(l) = &lk {
+                // (a checkpoint served at another number of passes than its own, which no released one is)
+                if l.bool("is_varloop", false)? {
+                    return err(format!("{what}: is_varloop = true, a loop served at a number of passes that is not the checkpoint's, which is not built"));
+                }
+                l.finish()?;
+            }
+            if a == 0 || a >= b || b > n || a % group != 0 || b % group != 0 || passes == 0 || rank == 0 {
+                return err(format!(
+                    "{what}: layers {a}..{b} of {n} in {passes} passes through gates of rank {rank}, where the run is whole groups of {group} layers after \
+                     the first, run once or more, and a gate has a rank"
+                ));
+            }
+            // (a run that runs once is no loop: its layers are the other size's, and its gates and queries are read by nothing)
+            (passes > 1).then_some((a, b, passes, rank))
+        }
+    };
     // (the stored formats: the release's FP8 experts, a byte's power-of-two scale a run of 32 of a row)
     let fp8_experts = match c.top.get("quantization_config").or(k.raw("quantization_config")) {
         None => false,
         Some(q) => {
             let what = format!("{mt}: quantization_config");
             let Some(o) = q.as_object() else { return err(format!("{what} = {q} is not an object")) };
+            if o.get("quant_method").and_then(Value::as_str) == Some("modelopt") {
+                return err(format!("{what} {q}: {INKLING2_MODELOPT_NOT_READ}"));
+            }
             let qk = Keys::new(o, &what);
             qk.expect("quant_method", &Value::from("fp8"))?;
             qk.expect("activation_scheme", &Value::from("dynamic"))?;
@@ -3229,6 +3280,19 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
         if l > 0 {
             ar.push(("mix_query".into(), Source::Tensor(format!("model.llm.attn_res.attn_queries.{}", l - 1))));
         }
+        // (a looped layer's message gates, which its later passes read: the attention's three)
+        let in_run = looped.filter(|&(a, b, ..)| (a..b).contains(&l));
+        if let Some((.., rank)) = in_run {
+            for (role, part) in [("msg", "attn"), ("msg_k", "k"), ("msg_v", "v")] {
+                for (end, name, shape) in
+                    [("down", "down_weight", vec![rank, 2 * d]), ("forget", "forget_weight", vec![d, rank]), ("gain", "gain_weight", vec![d, rank])]
+                {
+                    let t = format!("{p}.controllers.{part}.{name}");
+                    shapes.insert(t.clone(), shape);
+                    ar.push((format!("{role}_{end}"), Source::Tensor(t)));
+                }
+            }
+        }
         let (q, kvw) = (nq * hdl, nk * hdl);
         let mix = if sl { vec![d] } else { vec![3, d] };
         shape_roles(
@@ -3263,6 +3327,15 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
         roles.push(ar);
         let mut fr = names::roles(part::INKLING2_MOE, &p, 0, all);
         fr.push(("mix_query".into(), Source::Tensor(format!("model.llm.attn_res.mlp_queries.{l}"))));
+        if let Some((.., rank)) = in_run {
+            for (end, name, shape) in
+                [("down", "down_weight", vec![rank, 2 * d]), ("forget", "forget_weight", vec![d, rank]), ("gain", "gain_weight", vec![d, rank])]
+            {
+                let t = format!("{p}.controllers.mlp.{name}");
+                shapes.insert(t.clone(), shape);
+                fr.push((format!("msg_{end}"), Source::Tensor(t)));
+            }
+        }
         shape_roles(
             &mut shapes,
             &fr,
@@ -3329,6 +3402,14 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
         shapes.insert(h.clone(), vec![vocab, d]);
     }
     shapes.extend(out.extra.iter().flat_map(|(_, s)| s.names()).map(|nm| (nm, vec![d])));
+    // (the looped run, of blocks: a layer is two; the messages' queries the model's own, two rows a layer of the run in each tensor)
+    if let Some((a, b, passes, rank)) = looped {
+        for (role, t) in [("msg_queries", "model.llm.middle_cycle_cross_pass_queries"), ("msg_kv_queries", "model.llm.middle_cycle_cross_pass_kv_queries")] {
+            shapes.insert(t.to_string(), vec![2 * (b - a), d]);
+            out.extra.push((role.into(), Source::Tensor(t.into())));
+        }
+        out.looped = Some(Looped { blocks: (2 * a, 2 * b), passes, between: Between::Messages { rank }, cache: PassCache::Own });
+    }
     (out.shapes, out.scales) = (shapes, scales);
     Ok(out)
 }

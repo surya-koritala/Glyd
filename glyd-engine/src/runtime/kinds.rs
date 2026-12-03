@@ -2305,6 +2305,19 @@ pub enum Between {
     /// model of the normalized residual (`Residual::Lerp`: `dynamic::ngpt`, the entry's norm kept in a slot of its own) and in one of the latent
     /// attention on plain residuals (`lower::latent_moe`, the same slot); the dense lowering of plain layers refuses it (`Looped::PLUS_ENTRY_NOT_RUN`).
     FinalNormPlusEntry,
+    /// Every pass after the first starts again from where the run was entered, and reads the pass before through messages (Inkling 2 Mini's, a run of
+    /// blocks on the normed depth mix, `DepthMixP::normed`, that starts where a group of layers does): the depth mix's state, its sources and its open
+    /// group's partial sum, is put back as the run's first block found it, so a pass's blocks mix the groups closed before the run and that pass's own.
+    /// Each block of a later pass then takes a message an input: the normed mix (the depth mix's function, a learned query a message) of the groups the
+    /// pass before closed after its first (the first is the residual the run was entered with, every pass's alike) and of the residual it left. An
+    /// attention's block takes three, its queries', keys' and values' (the model's roles `msg_queries` [2 blocks of the run's layers, hidden]: a layer's
+    /// rows 2i and 2i + 1 its attention's queries' and its feed-forward's; `msg_kv_queries`, the same shape: its keys' and its values'), each into
+    /// the input its mix made (the one mix where the block reads one, which then reads three inputs under its one norm; each of the three where it reads
+    /// three), and a feed-forward's block one. An input h and its message m go through a gate of `rank`: g = down [n(h), n(m)], n the RMS norm with no
+    /// weight at the model's epsilon, the pair rounded where the model's activations are and g too; the input becomes (1 - tanh(forget g)) h + tanh(gain
+    /// g) m in fp32, which the block's norm then reads (roles `msg_down` [rank, 2 hidden], `msg_forget` and `msg_gain` [hidden, rank]; an attention's
+    /// keys' and values' gates `msg_k_down`, `msg_k_forget`, `msg_k_gain` and `msg_v_down`, `msg_v_forget`, `msg_v_gain`). The first pass reads no message.
+    Messages { rank: usize },
 }
 
 /// What a pass of a looped run holds of a sequence's past (`Looped::cache`).
@@ -2347,6 +2360,11 @@ impl Looped {
     /// takes that pass's picks.
     pub const SHARED_FIRST_NOT_RUN: &'static str = "looped depth whose run starts at a latent attention that takes the picks of the layer before it (a \
                                                     shared indexer), which is not run yet";
+
+    /// The refusal of passes that start again from the run's entry and read messages of the pass before (`Between::Messages`) by a lowering that does
+    /// not run them: the CPU reference computes them, and the executor runs them in Inkling 2's layout (`dynamic::inkling2`).
+    pub const MESSAGES_NOT_RUN: &'static str = "looped depth whose later passes start again from the run's entry and take gated messages from the pass \
+                                                before, outside Inkling 2's layout, which the executor does not run yet";
 
     /// The loop over every block of a model of `blocks` blocks.
     pub fn whole(blocks: usize, passes: usize, between: Between) -> Looped {

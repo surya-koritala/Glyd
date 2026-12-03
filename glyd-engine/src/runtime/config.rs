@@ -321,8 +321,8 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         // (AliceAI beside it: groups of layers of the Kimi delta attention closed by an attention, with experts, penguin on the dynamic route by its description)
         _ if m == "alice_ai" => Family::Ling,
         // (Inkling 2 beside them: an attention and experts on the normed depth mix, its block attention residuals, penguin on the dynamic route by its
-        // description; its Mini size, `inkling2_loop`, is no family: its description refuses its looped layers)
-        _ if m == "inkling2" || m == "inkling2_text" => Family::Ling,
+        // description; its Mini size, `inkling2_loop`, with it: the same layers, its middle ones looped)
+        _ if matches!(m, "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text") => Family::Ling,
         // (LongCat-Flash by its architecture: its configs name no model type; Flash-Lite beside it, the same layers after a hashed n-gram
         // embedding averaged with the word one, the embedding's own operations; Flash-Lite-Sparse's architecture describes no layers and is no family)
         _ if a == "LongcatFlashForCausalLM" || a == "LongcatFlashNgramForCausalLM" => Family::LongCat,

@@ -643,6 +643,16 @@ fn roles(b: &Block) -> Vec<String> {
         "k_in_norm",
         "v_in_norm",
         "mix_query",
+        // (a later pass's message gates, Inkling 2 Mini's: `kinds::Between::Messages`)
+        "msg_down",
+        "msg_forget",
+        "msg_gain",
+        "msg_k_down",
+        "msg_k_forget",
+        "msg_k_gain",
+        "msg_v_down",
+        "msg_v_forget",
+        "msg_v_gain",
     ];
     let mut r: Vec<String> = Vec::new();
     for p in prods {
@@ -833,6 +843,29 @@ pub fn normed_mix(sources: &[&[f32]], q: &[f32], eps: f32) -> Vec<f32> {
     (0..d).map(|i| normed.iter().zip(&s).map(|(v, &a)| a as f64 * v[i] as f64).sum::<f64>() as f32).collect()
 }
 
+/// Inkling 2 Mini's message gate (`kinds::Between::Messages`; transformers' `Inkling2LoopMessageGate`): an input `h` of a later pass's block and its
+/// message `m` become (1 - tanh(forget g)) h + tanh(gain g) m, g = down [n(h), n(m)], n the RMS norm with no weight at `eps`. The norms are fp32 and
+/// the pair is rounded to bf16, which the release's bf16 product `down` [rank, 2 hidden] reads, and g is that product's bf16 output; `forget` and `gain`
+/// [hidden, rank] are fp32 products of g, and the tanh and the sum fp32.
+pub fn message_gate(h: &[f32], m: &[f32], down: W, forget: W, gain: W, eps: f32) -> Result<Vec<f32>> {
+    let d = h.len();
+    if m.len() != d || d == 0 || down.len() % (2 * d) != 0 || down.is_empty() {
+        return err(format!("a message gate of an input of {d} values, a message of {} and a first product of {}", m.len(), down.len()));
+    }
+    let rank = down.len() / (2 * d);
+    if forget.len() != d * rank || gain.len() != d * rank {
+        return err(format!("a message gate of rank {rank} with products of {} and {} values, where each is {d} x {rank}", forget.len(), gain.len()));
+    }
+    let unit = |v: &[f32]| {
+        let r = 1.0 / (v.iter().map(|x| x * x).sum::<f32>() / d as f32 + eps).sqrt();
+        v.iter().map(move |x| bf16(x * r)).collect::<Vec<f32>>()
+    };
+    let pair: Vec<f32> = unit(h).into_iter().chain(unit(m)).collect();
+    let g: Vec<f32> = matvec_w(down, 2 * d, &pair).into_iter().map(bf16).collect();
+    let (f, a) = (matvec_w(forget, rank, &g), matvec_w(gain, rank, &g));
+    Ok((0..d).map(|i| (1.0 - f[i].ltanh()) * h[i] + a[i].ltanh() * m[i]).collect())
+}
+
 /// mHC's weights of one token's block output: the output's over the streams, and the streams' mixing.
 pub type Hc = (Vec<f32>, Vec<Vec<f32>>);
 
@@ -876,6 +909,13 @@ pub struct RefLayer {
     /// (`kinds::Between::FinalNormPlusEntry`): the model's final norm, its weight (empty where it has none) and whether this is the first pass, which
     /// takes the entry, the final norm of the residual it is handed (`enter`). None elsewhere.
     pub enters: Option<(crate::runtime::kinds::Norm, Vec<f32>, bool)>,
+    /// Where the block starts a pass of a looped run whose later passes start again from its entry (`kinds::Between::Messages`): whether the pass is
+    /// the first, which keeps the depth mix's state as it finds it; a later pass takes the messages' sources from the state the pass before left and
+    /// puts the kept state back (`RefModel::forward_seen`). None elsewhere.
+    pub restarts: Option<bool>,
+    /// A block of a later pass of such a run: its messages' queries, a row of the hidden width each (an attention's queries', keys' and values'; a
+    /// feed-forward's one), and the gates' epsilon (the model's). Its inputs go through the gates with its messages (`gated`). None elsewhere.
+    pub messages: Option<(Vec<f32>, f32)>,
 }
 
 impl RefLayer {
@@ -921,7 +961,42 @@ impl RefLayer {
             pass: 0,
             after: None,
             enters: None,
+            restarts: None,
+            messages: None,
         }
+    }
+
+    /// The inputs of a later pass's block through its message gates (`messages`; `kinds::Between::Messages`), before the block's norm: `input` as the
+    /// depth mix made it (one mix, or an attention's three side by side) and `bank`, the messages' sources (the groups the pass before closed after its
+    /// first, then the residual it left). A message is the normed mix of the bank by its query (`normed_mix`). An attention's block gives three inputs
+    /// side by side, the queries', the keys' and the values' (gates `msg`, `msg_k`, `msg_v`): of its one mix each where it reads one, of its three
+    /// otherwise; a feed-forward's block one (gate `msg`). The input as it is where the block reads no message.
+    pub fn gated(&self, input: &[f32], bank: &[Vec<f32>]) -> Result<Vec<f32>> {
+        let Some((queries, eps)) = &self.messages else { return Ok(input.to_vec()) };
+        let d = self.hidden;
+        let gates: &[&str] = match self.block.body {
+            Body::Mixer(Mixer::Attention(_)) => &["msg", "msg_k", "msg_v"],
+            Body::Ffn(_) => &["msg"],
+            _ => return err(format!("a message into {:?}, where an attention or a feed-forward reads one", self.block.body)),
+        };
+        if queries.len() != gates.len() * d || !(input.len() == d || input.len() == gates.len() * d) || bank.is_empty() {
+            return err(format!(
+                "{} messages of {} sources by queries of {} values into an input of {}, of a hidden width of {d}",
+                gates.len(),
+                bank.len(),
+                queries.len(),
+                input.len()
+            ));
+        }
+        let all: Vec<&[f32]> = bank.iter().map(|s| &s[..]).collect();
+        let mut out = Vec::with_capacity(gates.len() * d);
+        for (i, g) in gates.iter().enumerate() {
+            let m = normed_mix(&all, &queries[i * d..][..d], crate::runtime::kinds::NORMED_MIX_EPS);
+            let h = if input.len() == d { input } else { &input[i * d..][..d] };
+            let (down, forget, gain) = (self.p.w(&format!("{g}_down"))?, self.p.w(&format!("{g}_forget"))?, self.p.w(&format!("{g}_gain"))?);
+            out.extend(message_gate(h, &m, down, forget, gain, *eps)?);
+        }
+        Ok(out)
     }
 
     /// The start of a pass of a looped run that starts every pass from its entry (`enters`), on one token's residual `xt`, before the block's own work:
@@ -1024,6 +1099,14 @@ impl RefLayer {
                 };
                 let st = self.seqs.entry(seq).or_insert_with(|| SeqState::Attention(attention::KvCache::default()));
                 let SeqState::Attention(c) = st else { return err("a sequence's state is not an attention cache") };
+                // (a later pass's attention whose three inputs took a message each reads them as one of three inputs does: `messages`)
+                let three;
+                let a = if self.messages.is_some() && !a.kv_in && h.len() == 3 * self.hidden {
+                    three = crate::runtime::kinds::Attn { kv_in: true, ..a.clone() };
+                    &three
+                } else {
+                    a
+                };
                 let y = attention::step_valued(a, p, c, shared, h, x0.as_deref(), pos);
                 self.margin = c.margin;
                 y
@@ -1289,6 +1372,10 @@ impl RefLayer {
                 .zip(["norm_in", "k_in_norm", "v_in_norm"])
                 .flat_map(|(x, role)| norm::norm(&self.block.norm_in, x, self.p.opt(role), None))
                 .collect(),
+            // (a later pass's attention of one mix whose three inputs took a message each, Inkling 2 Mini's sliding layers: the three under its one norm)
+            (_, Body::Mixer(Mixer::Attention(_))) if self.messages.is_some() && input.len() == 3 * self.hidden => {
+                input.chunks(self.hidden).flat_map(|x| norm::norm(&self.block.norm_in, x, self.p.opt("norm_in"), None)).collect()
+            }
             (_, Body::Ngram(_)) => norm_groups(&self.block.norm_in, input, self.p.opt("norm_in"), self.hidden),
             _ => self.gate_of("norm_in", &self.block.norm_in, norm::norm(&self.block.norm_in, input, self.p.opt("norm_in"), self.p.opt("norm_in_bias"))),
         }
@@ -1403,6 +1490,38 @@ mod tests {
     use super::testing::{assert_close, Fixture};
     use super::*;
     use crate::runtime::kinds::{Decay, Linear, LinearKind, Norm};
+
+    /// The message gate by hand (`message_gate`, Inkling 2 Mini's): an input and a message of four values through a gate of rank 2. The two are normed by
+    /// their RMS (no weight) and rounded to bf16, side by side; the first product's two values are rounded to bf16; the input keeps one minus the tanh of
+    /// its row of the second product, and the message comes in by the tanh of its row of the third. With the two last products of zeros the gate hands
+    /// the input on, whatever the message; a gate whose forget row is large drops the input, and one whose gain row is large takes the message whole.
+    #[test]
+    fn the_message_gate_by_hand() {
+        let (h, m) = ([1.0f32, -2.0, 0.5, 3.0], [0.25f32, 4.0, -1.0, 2.0]);
+        let down = [0.5f32, -0.25, 0.125, 1.0, -0.5, 0.75, 0.25, -1.0, 1.0, 0.5, -0.75, 0.25, 0.125, -0.125, 0.5, 0.25];
+        let forget = [0.5f32, -1.0, 0.25, 0.75, -0.5, 0.5, 1.0, 0.125];
+        let gain = [-0.25f32, 0.5, 1.0, -0.75, 0.5, 0.25, -1.0, 0.5];
+        let got = message_gate(&h, &m, W::F32(&down), W::F32(&forget), W::F32(&gain), 1e-6).unwrap();
+        // (by hand: the RMS of h is sqrt(14.25 / 4), of m sqrt(21.0625 / 4))
+        let (rh, rm) = ((14.25f32 / 4.0 + 1e-6).sqrt(), (21.0625f32 / 4.0 + 1e-6).sqrt());
+        let pair: Vec<f32> = h.iter().map(|x| bf16(x / rh)).chain(m.iter().map(|x| bf16(x / rm))).collect();
+        let g: Vec<f32> = (0..2).map(|r| bf16((0..8).map(|c| down[r * 8 + c] * pair[c]).sum())).collect();
+        for i in 0..4 {
+            let (f, a) = ((forget[2 * i] * g[0] + forget[2 * i + 1] * g[1]).tanh(), (gain[2 * i] * g[0] + gain[2 * i + 1] * g[1]).tanh());
+            let want = (1.0 - f) * h[i] + a * m[i];
+            assert!((got[i] - want).abs() < 1e-5, "value {i}: {} against {want}", got[i]);
+            assert!(f.abs() > 0.01 && a.abs() > 0.01, "value {i}: a gate that does something");
+        }
+        let zeros = [0f32; 8];
+        assert_eq!(message_gate(&h, &m, W::F32(&down), W::F32(&zeros), W::F32(&zeros), 1e-6).unwrap(), h, "a gate of zeros hands the input on");
+        let big: Vec<f32> = g.iter().cycle().take(8).map(|x| 100.0 * x.signum()).collect();
+        let dropped = message_gate(&h, &m, W::F32(&down), W::F32(&big), W::F32(&zeros), 1e-6).unwrap();
+        assert!(dropped.iter().all(|x| x.abs() < 1e-5), "a forget of one drops the input: {dropped:?}");
+        let taken = message_gate(&h, &m, W::F32(&down), W::F32(&big), W::F32(&big), 1e-6).unwrap();
+        assert!(taken.iter().zip(&m).all(|(a, b)| (a - b).abs() < 1e-5), "and a gain of one takes the message: {taken:?}");
+        assert!(message_gate(&h, &m[..3], W::F32(&down), W::F32(&forget), W::F32(&gain), 1e-6).is_err());
+        assert!(message_gate(&h, &m, W::F32(&down), W::F32(&forget[..6]), W::F32(&gain), 1e-6).is_err());
+    }
 
     /// The low-rank mix of the heads' outputs (`head_mix`): o <- (I + V U^T) o over the head axis. By hand for two heads at rank 1; against the second
     /// formulation, the heads' matrix I + V U^T made first and applied to each channel's column, for three heads at rank 2; nothing with a V of zero, to
