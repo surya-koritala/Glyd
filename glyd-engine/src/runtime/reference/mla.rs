@@ -107,6 +107,9 @@ fn index_turn(ix: &Indexer, rot: &Option<(&Rope, (Vec<f32>, f32))>, x: &mut [f32
     }
     match rot {
         Some((r, (inv, af))) if r.dim == ix.rope && x.len() >= r.dim => {
+            // (the trailing channels where the indexer turns those, Hy4's first release's: `Indexer::rope_tail`)
+            let at = if ix.rope_tail { x.len() - r.dim } else { 0 };
+            let x = &mut x[at..];
             // (the indexer's own pairing of its channels, where it is not the attention's: the same angles)
             match ix.rope_style.filter(|st| *st != r.style) {
                 Some(style) => rope::apply(&Rope { style, ..(*r).clone() }, inv, *af, x, pos),
@@ -144,6 +147,10 @@ pub fn picks(
     let (pools, keep) = (seen.len() / b, ix.top_k / b);
     if pools <= keep {
         return Ok(Picked { picks: seen.to_vec(), own: seen.to_vec(), gap: f32::INFINITY, score: Vec::new(), block: b });
+    }
+    // (readers that norm the keys at two epsilons agree while every key is kept, above; here they would pick apart)
+    if ix.key_eps_other.is_some() {
+        return err(format!("MLA: {} keys before a query whose indexer keeps {}: {}", seen.len(), ix.top_k, Indexer::KEY_EPS_APART));
     }
     if ix.shared || c.ikey.len() != c.lat.len() {
         return err("MLA: a shared indexer reuses the previous layer's picks, which the reference does not hold");
@@ -604,6 +611,43 @@ pub fn step_with(m: &Mla, p: &Params, c: &mut LatentCache, shared: Option<&Laten
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An indexer that turns its trailing channels (`Indexer::rope_tail`, Hy4's first release's) turns the last `rope` of a head as one that turns the
+    /// first turns those, and leaves the others; and one whose readers norm its keys at two epsilons refuses to pick once a key would be left out.
+    #[test]
+    fn an_indexers_trailing_rotary_turns_the_last_channels() {
+        use crate::runtime::kinds::RopeStyle;
+        let r = Rope { style: RopeStyle::Interleaved, ..Rope::plain(10000.0, 8) };
+        let ix = |tail: bool| Indexer {
+            heads: 2,
+            head_dim: 12,
+            top_k: 2,
+            block: 1,
+            shared: false,
+            form: IndexForm::LAYER_KEYS,
+            rope: 8,
+            rope_style: None,
+            q_in: None,
+            pos_scale: false,
+            rope_tail: tail,
+            key_eps_other: None,
+        };
+        let x: Vec<f32> = (0..12).map(|i| 0.25 * i as f32 - 1.0).collect();
+        let at = rope::inv_freq_at(&r, 6);
+        let rot = Some((&r, at));
+        let (mut first, mut last, mut tail) = (x.clone(), x.clone(), x[4..].to_vec());
+        index_turn(&ix(false), &rot, &mut first, 5).unwrap();
+        index_turn(&ix(true), &rot, &mut last, 5).unwrap();
+        index_turn(&ix(false), &rot, &mut tail, 5).unwrap();
+        assert_eq!((&last[..4], &last[4..]), (&x[..4], &tail[..]));
+        assert_eq!(&first[8..], &x[8..]);
+        assert!(first[..8] != x[..8] && last[4..] != x[4..]);
+        let apart = Indexer { key_eps_other: Some(1e-6), ..ix(true) };
+        let (p, c) = (Params::new(), LatentCache::default());
+        assert!(picks(&apart, &p, &c, &[0, 1], None, &[], &|_, _| Ok(())).is_ok());
+        let e = picks(&apart, &p, &c, &[0, 1, 2], None, &[], &|_, _| Ok(())).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(Indexer::KEY_EPS_APART), "{e}");
+    }
     use crate::runtime::kinds::Norm;
     use crate::runtime::reference::testing::{fill, rel};
 
@@ -621,6 +665,8 @@ mod tests {
             rope: 0,
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
             rope_style: None,
         };
         let m = Mla {
@@ -1644,6 +1690,8 @@ mod tests {
             rope: 4,
             q_in: Some(ln),
             pos_scale: true,
+            rope_tail: false,
+            key_eps_other: None,
             rope_style: None,
         };
         let m = Mla { indexer: Some(ix.clone()), ..m0.clone() };
@@ -1746,6 +1794,8 @@ mod tests {
             rope: 4,
             q_in: Some(ln),
             pos_scale: true,
+            rope_tail: false,
+            key_eps_other: None,
             rope_style: Some(RopeStyle::Half),
         };
         for (role, shape) in [("indexer_wq_b", [16, D]), ("indexer_wk", [8, D]), ("indexer_weights", [2, D])] {

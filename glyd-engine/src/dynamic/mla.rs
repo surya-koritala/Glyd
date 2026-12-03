@@ -1756,6 +1756,8 @@ mod tests {
                 rope_style: None,
                 q_in: None,
                 pos_scale: false,
+                rope_tail: false,
+                key_eps_other: None,
             }),
             head_mix: 0,
             sinks: false,

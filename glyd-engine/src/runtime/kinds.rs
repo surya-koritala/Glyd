@@ -332,6 +332,14 @@ pub struct Indexer {
     /// The gated form's queries scaled by their position before their rotary: head h's values times `indexer_scale_s`[h] ln(pos + 1) + `indexer_scale_b`[h]
     /// (roles [heads]; pos the query's position, the first token's 0), as `Mla::pos_scale` scales the attention's (Mistral Large's).
     pub pos_scale: bool,
+    /// The gated form's rotary on the TRAILING `rope` channels of each query head and of each token's key, where it is otherwise on the first (Hy4's
+    /// first release: transformers' `HYV4Indexer`, "the later portion instead of the first").
+    pub rope_tail: bool,
+    /// Another reader's epsilon of the key's norm where the family's readers differ on it (`IndexForm::Gated`'s `key` holds transformers'; Hy4's first
+    /// release: transformers norms a key at `rms_norm_eps`, vLLM at 1e-6). The two read the same wherever the indexer keeps every key, which is the
+    /// first `top_k` positions of a sequence; past them the keys' norms, so the scores and the picks, are a reader's own, and the CPU reference refuses
+    /// the position in these words (`Indexer::KEY_EPS_APART`). None: the readers agree (the config's epsilon is the other's too).
+    pub key_eps_other: Option<f32>,
 }
 
 impl Indexer {
@@ -348,6 +356,13 @@ impl Indexer {
         }
     }
 
+    /// The refusal of a gated indexer whose rotary turns the trailing channels of its queries and keys (`Indexer::rope_tail`, Hy4's first release):
+    /// the CPU reference computes it, the executor's indexer turns a head's first channels.
+    pub const ROPE_TAIL_NOT_RUN: &'static str = "an indexer of a key a token whose rotary turns the trailing channels of its queries and keys, which the \
+                                                 executor does not run yet";
+    /// The refusal of a position past those where an indexer whose key norm's epsilon its readers differ on keeps every key (`Indexer::key_eps_other`).
+    pub const KEY_EPS_APART: &'static str = "past the positions where the indexer keeps every key, the family's readers norm its keys at two epsilons \
+                                             (transformers at rms_norm_eps, vLLM at 1e-6) and their picks are not one model's";
     /// The refusal of an indexer whose rotary pairs its channels otherwise than its attention's: the CPU reference computes it, the executor turns the
     /// indexer's channels by the attention's table.
     pub const ROPE_STYLE_NOT_RUN: &'static str = "an indexer's rotary of another pairing than its attention's, which the executor does not run yet";
@@ -394,6 +409,12 @@ impl std::fmt::Debug for Indexer {
         }
         if self.pos_scale {
             s.field("pos_scale", &self.pos_scale);
+        }
+        if self.rope_tail {
+            s.field("rope_tail", &self.rope_tail);
+        }
+        if let Some(e) = &self.key_eps_other {
+            s.field("key_eps_other", e);
         }
         s.finish()
     }
@@ -1963,9 +1984,42 @@ pub struct Embed {
     pub per_layer: Option<PerLayerIn>,
     /// Where its table is held (`TableAt`).
     pub table: TableAt,
+    /// Hashed n-gram tables averaged with the token's row (LongCat-Flash-Lite's): `NgramMean`.
+    pub ngram: Option<NgramMean>,
 }
 
-/// The derived form, with `per_layer` said only where it is set and `table` only where it is not `Gpu`: the other descriptions read as they did before the
+/// A hashed n-gram embedding averaged with the word embedding (LongCat-Flash-Lite's): `splits` tables for each order o of 2..=`order`, table i = (o - 2)
+/// `splits` + j of `base` + 2 i + 1 rows, each row hidden / ((order - 1) splits) values with a projection of its own to the hidden width. A token t with the
+/// tokens t_1, t_2, ... before it in its sequence reads row (t + sum over d of 1..o of t_d (`radix`^d mod rows)) mod rows of each table of order o, the sum
+/// in int64; the walk back stops at the sequence's start and before an earlier token `eos` (that token and those before it add nothing; a token that is
+/// `eos` itself reads its own n-grams, as SGLang's kernel and unsloth's reader take it; vLLM's kernel gives that token row 0 of every table). The
+/// embedding is (word + sum over the tables of projection_i row_i) / (1 + (order - 1) splits), before the embedding's scale and norm. Roles of the model
+/// (`Described::extra`): `ngram` [the tables' rows summed, hidden / tables] (the tables stacked in order), `ngram_proj` [tables hidden, hidden / tables]
+/// (the projections stacked in order). A sequence's state: its last `order` - 1 tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NgramMean {
+    pub order: usize,
+    pub splits: usize,
+    pub base: u64,
+    pub radix: u64,
+    pub eos: u32,
+    /// Where the tables are held (`TableAt`).
+    pub table: TableAt,
+}
+
+impl NgramMean {
+    /// The refusal of the averaged n-gram embedding by every lowering: the CPU reference computes it (`reference::ngram::mean`); the executor's n-gram rows
+    /// hash by another rule on the GPU and end in a gated add to the streams, and its embedding is the tokens' rows alone.
+    pub const NOT_RUN: &'static str = "a hashed n-gram embedding averaged with the word embedding (a table an order and a split, each row projected), \
+                                       which the executor does not run yet";
+
+    /// The tables: (order - 1) splits.
+    pub fn tables(&self) -> usize {
+        (self.order - 1) * self.splits
+    }
+}
+
+/// The derived form, with `per_layer` and `ngram` said only where they are set and `table` only where it is not `Gpu`: the other descriptions read as they did before the
 /// fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Embed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1976,6 +2030,9 @@ impl std::fmt::Debug for Embed {
         }
         if self.table != TableAt::Gpu {
             s.field("table", &self.table);
+        }
+        if let Some(g) = &self.ngram {
+            s.field("ngram", g);
         }
         s.finish()
     }

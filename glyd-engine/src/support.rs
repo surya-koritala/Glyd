@@ -1167,8 +1167,9 @@ mod tests {
         let d = crate::runtime::describe::describe(&serde_json::from_str(v).unwrap()).unwrap();
         assert!(crate::dynamic::split::loader(&d).is_ok());
         assert_eq!((crate::dynamic::lower::latent_layer(&d).unwrap(), d.unread.clone()), ((5, Some(1)), vec!["model.mtp.".to_string()]));
-        let lite = v.replace("LongcatFlashForCausalLM", "LongcatFlashNgramForCausalLM");
-        assert!(family(&lite, "l").unwrap_err().what.contains("it has no description of it"));
+        // (Flash-Lite-Sparse's architecture is no family: its description refuses its indexer)
+        let sparse = v.replace("LongcatFlashForCausalLM", "LongcatCausalLM");
+        assert!(family(&sparse, "l").unwrap_err().what.contains("it has no description of it"));
     }
 
     /// What the one-GPU route's lossy levels read of a row besides the description is the row's (`Lossy`): the rows sized on one GPU have it and no other row;

@@ -295,6 +295,8 @@ pub struct RefModel {
     /// Each layer's description block and pass, as `layers` run them (`describe::Described::order`: a looped run's blocks again for each later pass).
     /// Empty where a model was put together by hand, whose layers are its blocks once.
     pub order: Vec<(usize, usize)>,
+    /// The sequence's last tokens, which an averaged n-gram embedding reads (`kinds::NgramMean`: the last `order` - 1; empty where the model has none).
+    pub before: Vec<u32>,
 }
 
 impl RefModel {
@@ -335,7 +337,7 @@ impl RefModel {
             Some(lp) => Self::passes(lp, layers, &desc, &final_norm)?,
             None => layers,
         };
-        Ok(RefModel { final_norm, embed, head, layers, desc, p, record: None, order: d.order() })
+        Ok(RefModel { final_norm, embed, head, layers, desc, p, record: None, order: d.order(), before: Vec::new() })
     }
 
     /// Each layer's description block and pass (`order`; a model put together by hand: its blocks once, each its own).
@@ -509,13 +511,21 @@ impl RefModel {
     /// partial sums, which this does not show.)
     pub fn forward_seen(&mut self, tokens: &[u32], start: u32, seen: &mut dyn FnMut(&mut [f32])) -> Result<Vec<Vec<f32>>> {
         let (d, v, n) = (self.desc.hidden, self.desc.vocab, self.desc.embed.streams.max(1));
-        let e = &self.desc.embed;
+        let e = self.desc.embed;
         let mut x: Vec<f32> = Vec::with_capacity(tokens.len() * n * d);
         for &t in tokens {
             if t as usize >= v {
                 return err(format!("token {t} past the vocabulary of {v}"));
             }
-            let mut row: Vec<f32> = self.embed_row(t as usize).into_iter().map(|x| x * e.scale).collect();
+            let mut row = self.embed_row(t as usize);
+            // (hashed n-gram tables averaged with the token's row, LongCat-Flash-Lite's: the sequence's last tokens its state)
+            if let Some(g) = e.ngram {
+                row = super::ngram::mean(&g, &self.p, &self.before, t, &row)?;
+                self.before.push(t);
+                let keep = self.before.len().saturating_sub(g.order - 1);
+                self.before.drain(..keep);
+            }
+            row.iter_mut().for_each(|x| *x *= e.scale);
             if let Some(nm) = e.norm {
                 row = norm(&nm, &row, self.p.opt("embed_norm"), None);
             }
@@ -880,7 +890,7 @@ mod tests {
         let desc = ModelDesc {
             hidden: D,
             vocab: 16,
-            embed: Embed { scale: 1.0, norm: None, streams: N, per_layer: None, table: TableAt::Gpu },
+            embed: Embed { scale: 1.0, norm: None, streams: N, per_layer: None, table: TableAt::Gpu, ngram: None },
             blocks: layers.iter().map(|l| l.block.clone()).collect(),
             final_norm: Norm::rms(1e-6),
             head: Head { tied: false, softcap: None, scale: 1.0, collapse, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -896,6 +906,7 @@ mod tests {
             layers,
             p: Params::new(),
             record: None,
+            before: Vec::new(),
             order: Vec::new(),
         }
     }
@@ -1026,7 +1037,7 @@ mod tests {
         let desc = ModelDesc {
             hidden: D,
             vocab: 16,
-            embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+            embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
             blocks: layers.iter().map(|l| l.block.clone()).collect(),
             final_norm: Norm::rms(1e-6),
             head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -1042,6 +1053,7 @@ mod tests {
             layers,
             p: Params::new(),
             record: None,
+            before: Vec::new(),
             order: Vec::new(),
         }
     }

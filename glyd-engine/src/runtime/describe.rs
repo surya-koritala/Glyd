@@ -854,8 +854,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "nemotron_h_omni" => return nemotron_omni(c),
         "ernie5_5_moe" => return ernie5_5(tc),
         "hy_v4_flash" => return hy4_flash(c),
-        // (Hy4's first release, alone or under its vision-language wrapper: refused by the indexer no kind holds in its form)
-        "hy_v4" | "hy_v4_vl" => return err(format!("{}: {HY4_INDEXER_NOT_DESCRIBED}", c.model_type)),
+        // (Hy4's first release, alone or under its vision-language wrapper: Flash's builder without Flash's parts, its indexer a key a token)
+        "hy_v4" | "hy_v4_vl" => return hy4_flash(c),
         // (Cosmos3-Edge by its wrapper's type, its checkpoint the release's unified one: the text model's names have no prefix)
         "cosmos3_edge" => return cosmos3_edge(c),
         // (Cosmos3-Nano by its wrapper's type, its text model Qwen3-VL's in the release's unified checkpoint)
@@ -1067,7 +1067,7 @@ fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -1335,7 +1335,7 @@ fn dory(tc: &Map<String, Value>, mt: &str, tied_top: Option<bool>) -> Result<Des
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: l2,
         // (the product's bf16 output, then each logit times its entry's scale in fp32)
@@ -1370,10 +1370,14 @@ fn dory(tc: &Map<String, Value>, mt: &str, tied_top: Option<bool>) -> Result<Des
 /// Flash-Lite-Sparse (Flash-Lite with an indexer of its own on each layer's first attention, its keys `oe_*`).
 pub const LONGCAT: &[&str] = &["LongcatFlashForCausalLM", "LongcatFlashNgramForCausalLM", "LongcatCausalLM"];
 
-/// The refusal of LongCat's hashed n-gram embedding (Flash-Lite and Flash-Lite-Sparse): no kind of the engine holds it yet.
-pub const LONGCAT_NGRAM_NOT_DESCRIBED: &str =
-    "a hashed n-gram embedding averaged with the word embedding (LongCat-Flash-Lite's: a table an order and a split, \
-                                               each row projected), which no layer kind holds yet";
+/// The refusal of LongCat-Flash-Lite-Sparse (`LongcatCausalLM`): Flash-Lite's layers and n-gram embedding (which the kinds hold, `kinds::NgramMean`) with
+/// an indexer on each layer's first attention that none of the family's readers computes: unsloth's reader runs every key and keeps the indexer's tensors
+/// to load and save, SGLang's loads the checkpoint as Flash's with no indexer, vLLM has no reader of it. What the indexer keeps past `index_topk` keys is
+/// then written nowhere the description could be held to.
+pub const LONGCAT_SPARSE_NOT_DESCRIBED: &str =
+    "LongCat-Flash-Lite-Sparse's layers, whose indexer no reader computes: an indexer on each layer's first latent attention \
+     (`self_attn.0.indexer`: `index_n_heads` heads of `index_head_dim`, the `index_topk` best keys kept), which the family's readers load and \
+     never run (they attend to every key), so the keys it keeps are written in no reader";
 
 /// LongCat-Flash (`LongcatFlashForCausalLM`; LongCat-Flash-Chat), read as transformers' `longcat_flash` and vLLM's and SGLang's readers read the release's
 /// config. A layer of the checkpoint (`num_layers` of them) is five blocks, in the order they add to the residual:
@@ -1389,13 +1393,16 @@ pub const LONGCAT_NGRAM_NOT_DESCRIBED: &str =
 ///    `mla_scale_q_lora` and `mla_scale_kv_lora`, which transformers takes as true whatever they say: false is refused), the rotary on `qk_rope_head_dim`
 ///    channels in interleaved pairs at `rope_theta` (yarn where `rope_scaling` says, the scores' factor times its mscale squared).
 /// Every norm is the release's RMS norm (the normed value cast to bf16, then times the weight: `Rounding::Twice`), and the head's logits are its bf16
-/// product's. The head is its own matrix unless the config ties it; `model.mtp.` (a draft layer) is not read. Flash-Lite and Flash-Lite-Sparse are refused by
-/// the kind they add (`LONGCAT_NGRAM_NOT_DESCRIBED`), as is `num_hidden_layers` (which transformers takes for twice the layers and SGLang for the layers)
+/// product's. The head is its own matrix unless the config ties it; `model.mtp.` (a draft layer) is not read. Flash-Lite
+/// (`LongcatFlashNgramForCausalLM`) is the same layers after a hashed n-gram embedding averaged with the word embedding (`Embed::ngram`,
+/// `kinds::NgramMean`: `ngram_vocab_size_ratio`, `emb_neighbor_num`, `emb_split_num`; its tables `ngram_embeddings.embedders.{i}` and their projections
+/// `ngram_embeddings.post_projs.{i}`), which the CPU reference computes and every lowering refuses (`NgramMean::NOT_RUN`). Flash-Lite-Sparse is refused by
+/// its indexer (`LONGCAT_SPARSE_NOT_DESCRIBED`), as is `num_hidden_layers` (which transformers takes for twice the layers and SGLang for the layers)
 /// and `attention_method` other than MLA.
 fn longcat_flash(c: &ModelConfig) -> Result<Described> {
     let (tc, prefix, mt) = (&c.text, c.prefix(), c.arch.as_str());
-    if mt != "LongcatFlashForCausalLM" {
-        return err(format!("{mt}: {LONGCAT_NGRAM_NOT_DESCRIBED}"));
+    if mt == "LongcatCausalLM" {
+        return err(format!("{mt}: {LONGCAT_SPARSE_NOT_DESCRIBED}"));
     }
     let k = Keys::new(tc, mt);
     if k.raw("num_hidden_layers").is_some() {
@@ -1497,6 +1504,34 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
         learned_scale: false,
     };
     let qw = heads * (nope + rd);
+    // (Flash-Lite's hashed n-gram embedding, vLLM's `NgramEmbedding` and SGLang's: `emb_split_num` tables for each order up to `emb_neighbor_num`, table
+    // i of ratio vocab + 2 i + 1 rows; the hash's radix the vocabulary, a walk back ending before an earlier end token)
+    let lite = mt == "LongcatFlashNgramForCausalLM";
+    let ngram = match (lite, k.opt_f64("ngram_vocab_size_ratio")?, k.opt_usize("emb_neighbor_num")?, k.opt_usize("emb_split_num")?) {
+        (false, None, None, None) => None,
+        (true, Some(ratio), Some(order), Some(splits)) => {
+            let base = ratio * vocab as f64;
+            let tables = order.max(1).saturating_sub(1).saturating_mul(splits);
+            if order < 2 || order > 64 || splits == 0 || tables > 4096 || d % tables != 0 || base < 1.0 || base.fract() != 0.0 || base >= (1u64 << 30) as f64 {
+                return err(format!(
+                    "{mt}: an n-gram embedding of {splits} tables for each order up to {order} over {ratio} times the vocabulary, in a width of {d}: \
+                     whole tables of whole rows, each a whole part of the width"
+                ));
+            }
+            let eos = match k.raw("eos_token_id") {
+                Some(Value::Array(a)) => a.first().and_then(Value::as_u64),
+                Some(v) => v.as_u64(),
+                None => None,
+            };
+            let eos = eos.ok_or_else(|| Error(format!("{mt}: an n-gram embedding and no eos_token_id")))? as u32;
+            // (its tables read by rows on the host: the release's are 12 of about 10.2M rows of 256 in bf16, about 63 GB)
+            Some(NgramMean { order, splits, base: base as u64, radix: vocab as u64, eos, table: TableAt::Host })
+        }
+        (true, ..) => {
+            return err(format!("{mt}: an n-gram embedding without ngram_vocab_size_ratio, emb_neighbor_num and emb_split_num, which its readers size it by"))
+        }
+        (false, ..) => return err(format!("{mt}: n-gram embedding keys in a model whose architecture has no n-gram embedding")),
+    };
     let (mut blocks, mut roles, mut shapes) = (Vec::with_capacity(5 * layers), Vec::with_capacity(5 * layers), BTreeMap::new());
     for l in 0..layers {
         let p = names::HF.layer(prefix, l);
@@ -1552,7 +1587,7 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram },
         blocks,
         final_norm: n,
         // (its head a bf16 Linear: the logits rounded once)
@@ -1566,6 +1601,17 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
     shapes.insert(out.final_norm.clone(), vec![d]);
     if let Some(h) = &out.head {
         shapes.insert(h.clone(), vec![vocab, d]);
+    }
+    if let Some(g) = &ngram {
+        // (the tables and their projections, a tensor a table: the roles are each the tables' stacked in order)
+        let (at, tables) = (format!("{prefix}ngram_embeddings"), g.tables());
+        for (role, pat) in part::LONGCAT_NGRAM {
+            let src = names::shards(pat, &at, tables);
+            for (i, nm) in src.names().into_iter().enumerate() {
+                shapes.insert(nm, if *role == "ngram" { vec![(g.base + 2 * i as u64 + 1) as usize, d / tables] } else { vec![d, d / tables] });
+            }
+            out.extra.push((role.to_string(), src));
+        }
     }
     out.shapes = shapes;
     out.unread = vec![format!("{prefix}mtp.")];
@@ -1759,6 +1805,8 @@ fn unlimited_ocr_dash(o: &Map<String, Value>, mt: &str, layers: usize, hd: usize
             rope_style: None,
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
         })
         .collect();
     Ok((rp, routers, local * block))
@@ -2049,7 +2097,7 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -2136,6 +2184,8 @@ fn step5_sparse(o: &Map<String, Value>, mt: &str, kv: usize, qn: Norm, eps: f32)
         rope_style: None,
         q_in: None,
         pos_scale: false,
+        rope_tail: false,
+        key_eps_other: None,
     })
 }
 
@@ -2620,7 +2670,7 @@ fn step5(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -2922,7 +2972,7 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: Some(rms), streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: Some(rms), streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: rms,
         // (the final normed state divided by the width's multiplier before the head's bf16 product: the logits times its inverse, rounded once)
@@ -3256,7 +3306,7 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: Some(rms), streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: Some(rms), streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: rms,
         // (the head's bf16 product as f32, then its soft-cap in f32)
@@ -3405,7 +3455,7 @@ fn domyn_edge(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -3637,7 +3687,7 @@ fn granite_swash(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Opti
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: embed_x, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: embed_x, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
         head: Head { tied, softcap: None, scale: 1.0 / logits_div, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -3855,7 +3905,7 @@ fn granite_dense(
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: embed_x, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: embed_x, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
         head: Head { tied, softcap: None, scale: 1.0 / logits_div, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -4168,7 +4218,7 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
         head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -4331,7 +4381,7 @@ fn ricursive(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -4533,7 +4583,7 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -4721,7 +4771,7 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -4938,7 +4988,7 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: norm,
         head: Head {
@@ -5097,7 +5147,7 @@ fn apertus1p5(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab: out,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -5289,7 +5339,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -5515,7 +5565,7 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -5931,7 +5981,7 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: embed_x, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: embed_x, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -6152,7 +6202,7 @@ fn cosmos3_edge_text(
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -6372,7 +6422,7 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: norm,
         head: Head {
@@ -6544,6 +6594,8 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
                     rope_style: None,
                     q_in: None,
                     pos_scale: false,
+                    rope_tail: false,
+                    key_eps_other: None,
                 }),
             )
         }
@@ -6741,7 +6793,7 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -6996,7 +7048,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: pn,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -7231,7 +7283,7 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: pn,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::DepthMix, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -7314,6 +7366,8 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                 rope_style: None,
                 q_in: None,
                 pos_scale: false,
+                rope_tail: false,
+                key_eps_other: None,
             })
         }
         [None, None, None, None, None] => None,
@@ -7598,7 +7652,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: hc, per_layer: None, table: if tied { TableAt::Gpu } else { TableAt::Host } },
+        embed: Embed { scale: 1.0, norm: None, streams: hc, per_layer: None, table: if tied { TableAt::Gpu } else { TableAt::Host }, ngram: None },
         blocks,
         final_norm: pn,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::GatedMix, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -7912,7 +7966,7 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: (d as f32).sqrt(), norm: None, streams: 1, per_layer, table: TableAt::Gpu },
+        embed: Embed { scale: (d as f32).sqrt(), norm: None, streams: 1, per_layer, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         // (the release's head is bf16: transformers soft-caps `lm_head`'s bf16 logits by three bf16 operations)
@@ -8325,6 +8379,8 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
                         rope: turned,
                         q_in: None,
                         pos_scale: false,
+                        rope_tail: false,
+                        key_eps_other: None,
                         rope_style: None,
                     })
                 }
@@ -8425,7 +8481,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: streams.map_or(1, |s| s.streams), per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: streams.map_or(1, |s| s.streams), per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         // (the logits in bf16: the release's lm_head is a bf16 product, its output the logits (modeling_glm5_next.py, modeling_glm_moe_dsa.py))
@@ -8685,6 +8741,8 @@ fn dots3_note(c: &ModelConfig) -> Result<Described> {
             rope: s.rope,
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
             rope_style: None,
         });
         let mut r = names::roles(part::NORM_IN, &p, 0, all);
@@ -8771,7 +8829,7 @@ fn dots3_note(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::Once, correction: false, vocab_scale: None },
@@ -9002,7 +9060,7 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         // (the product's bf16 output, then the cap in fp32)
@@ -9164,6 +9222,8 @@ fn axk2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
             rope_style: Some(RopeStyle::Half),
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
         }),
         head_mix: 0,
         sinks: false,
@@ -9320,7 +9380,7 @@ fn axk2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         // (the logits in bf16: the release's lm_head is a bf16 product, its output the logits)
@@ -9497,6 +9557,8 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
                 rope_style: None,
                 q_in: None,
                 pos_scale: false,
+                rope_tail: false,
+                key_eps_other: None,
             };
             dk.finish()?;
             Some((on, ix))
@@ -9647,7 +9709,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::DepthMix, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -10073,7 +10135,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         // (the logits in bf16: the release's lm_head is a bf16 product, its output the logits)
@@ -10411,6 +10473,8 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
                 rope: if turns { rd } else { 0 },
                 q_in: Some(layer_norm),
                 pos_scale: true,
+                rope_tail: false,
+                key_eps_other: None,
                 rope_style: None,
             }),
             pos_scale: true,
@@ -10477,7 +10541,7 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         // (the logits in the model's type, as transformers' head makes them: the product's bf16 output, then the cap's division, tanh and product)
@@ -10637,7 +10701,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: Some(bare), streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: Some(bare), streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
         // (the release's head is bf16: its product, the output multiplier's product and the soft-cap's three operations each rounded, as muse_ref.rs and the
@@ -10786,7 +10850,7 @@ fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: Some(bare), streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: Some(bare), streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
         head: Head {
@@ -10985,6 +11049,8 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
                 rope_style: None,
                 q_in: None,
                 pos_scale: false,
+                rope_tail: false,
+                key_eps_other: None,
             }),
             norm_eps: eps,
             ape: true,
@@ -11060,7 +11126,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: streams.streams, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: streams.streams, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: Norm::rms(eps),
         head: Head {
@@ -11389,6 +11455,8 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
                 rope_style: None,
                 q_in: None,
                 pos_scale: false,
+                rope_tail: false,
+                key_eps_other: None,
             }),
             norm_eps: eps,
             ape: false,
@@ -11461,7 +11529,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: streams.streams, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: streams.streams, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: rn,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::LastPre, rounding: Rounding::F32, correction: false, vocab_scale: None },
@@ -11838,6 +11906,8 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
             rope_style: Some(RopeStyle::Half),
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
         }),
         head_mix: mh / 4,
         sinks: true,
@@ -11996,7 +12066,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: hc, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: hc, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: norm,
         head: Head {
@@ -12080,18 +12150,6 @@ fn hy4_mla(w: (usize, usize, usize, usize), lora: (usize, usize), rope: Rope, ep
     }
 }
 
-/// The refusal of Hy4's first release (`hy_v4`, `HYV4ForCausalLM`, and its vision-language wrapper `hy_v4_vl`: tencent/Hy4-preview, 78 layers of 6144).
-/// Its layers are Hy4 Flash's without the sliding layers, the compressed indexer and the n-gram memory, and all but one part is a kind the engine has:
-/// the latent attention with a sink a head and its gated output (`hy4_mla`), residual streams that keep apart with their magnitude (`StreamsP::apart`),
-/// the hyper-head (`Collapse::Weighted`: the weights' product of the streams as they are, then the norm's factor, sigmoid, plus `hc_eps`; read against
-/// transformers' `HYV4HyperHead`, which is that form), sigmoid routing with a bias for the choice, and SwiGLU experts held to `swiglu_limit`. The part
-/// that is not is named here. The family's readers also differ on that indexer's key norm: transformers norms at `rms_norm_eps`, vLLM at 1e-6.
-pub const HY4_INDEXER_NOT_DESCRIBED: &str = "Hy4's layers, whose indexer no layer kind holds in its form yet: a key a token (`indexer.wk`, a LayerNorm \
-     with a bias) and queries from the attention's query latent (`indexer.wq_b`), each with its TRAILING `qk_rope_head_dim` channels turned in \
-     interleaved pairs, where the gated indexer kind turns a head's first channels; the best `index_topk` tokens kept, and a layer whose \
-     `indexer_types` entry is \"shared\" reading the picks of the last \"full\" layer before it, on residual streams that keep apart. Its draft \
-     layer (`model.mtp_layers`, `num_nextn_predict_layers`) holds the same indexer";
-
 /// The epsilon of the norms in Hy4 Flash's n-gram memory's gate (a stream's, a key's): the readers' `nn.RMSNorm` with no eps on bf16 values, which is
 /// bf16's machine epsilon, 2^-7 (SGLang names it: `torch.finfo(torch.bfloat16).eps`).
 const HY4_GATE_EPS: f32 = 0.0078125;
@@ -12129,8 +12187,21 @@ const HY4_SPARSE: &[&str] = &["deepseek_sparse_attention", "indexed_attention", 
 /// but for the streams (rounded once, where the readers cast their fp32 results). The readers round to bf16 in places the kinds do not say: each
 /// product's output and each norm's, the gate's sigmoid, the n-gram memory's normed rows, keys and gate, and the indexer's keys and queries, which
 /// they also turn by a Hadamard transform and quantize to FP8 before scoring.
+///
+/// Hy4's first release (`hy_v4`, `HYV4ForCausalLM`, and under its vision-language wrapper `hy_v4_vl`: tencent/Hy4-preview) is this builder's too, read
+/// as transformers' models/hy_v4 reads it: Flash's layers without the sliding layers, the n-gram memory, the experts' latent and the norms after a
+/// block (a config that sets a key of Flash's own is refused by that key), and with another indexer, a key a token (`IndexForm::Gated`:
+/// `self_attn.indexer`, `index_n_heads` heads of `index_head_dim`, the best `index_topk` tokens kept): the key normed by a LayerNorm with a bias, the
+/// queries from the query latent, each head's and each key's TRAILING `qk_rope_head_dim` channels turned in interleaved pairs (`Indexer::rope_tail`).
+/// A layer whose `indexer_types` entry is "shared" holds no indexer and takes the picks of the last "full" layer before it (unsaid: layer 0 and
+/// every fourth layer from layer 1 are full, the class's default). The readers differ on the key norm's epsilon, transformers' `rms_norm_eps` and
+/// vLLM's 1e-6: the kind holds transformers', and where the config's is not 1e-6 it names the other (`Indexer::key_eps_other`), so that the CPU
+/// reference refuses a position past those where every key is kept. The draft layer (`model.mtp_layers.`, whatever `num_nextn_predict_layers`
+/// says) is left by name: it holds the same indexer and no reader of the family runs it. Every lowering refuses the model by its indexer's rotary
+/// (`Indexer::ROPE_TAIL_NOT_RUN`).
 fn hy4_flash(c: &ModelConfig) -> Result<Described> {
-    let (mt, tc) = ("hy_v4_flash", &c.text);
+    let preview = c.model_type != "hy_v4_flash" && c.text_type != "hy_v4_flash";
+    let (mt, tc) = (if preview { "hy_v4" } else { "hy_v4_flash" }, &c.text);
     let k = Keys::new(tc, mt);
     // (the drafter's keys are the top level's, which is the text model's own where the config is not nested)
     let top = Keys::new(&c.top, mt);
@@ -12147,6 +12218,21 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     let tied = k.bool("tie_word_embeddings", false)?;
     if d == 0 || layers == 0 || vocab == 0 || eps <= 0.0 {
         return err(format!("{mt}: {layers} layers of {d} over a vocabulary of {vocab}, rms_norm_eps {eps}"));
+    }
+    if preview {
+        // (Hy4 Flash's own keys, which transformers' `hy_v4` class does not read: a config that sets one is another model than its reader runs)
+        let flash = |key: &str| {
+            ["compressed_indexer_", "engram_", "swa_", "dfly_"].iter().any(|p| key.starts_with(p))
+                || ["use_compressed_indexer", "sliding_window", "window_size", "sandwich_norm", "dsa_skip_attn_post_norm", "routed_expert_hidden_size"]
+                    .contains(&key)
+        };
+        if let Some((key, _)) = tc.iter().find(|(key, v)| flash(key) && !v.is_null()) {
+            return err(format!("{mt}: {key}, a key of Hy4 Flash's that the reader of `hy_v4` does not read"));
+        }
+        // (the class sets these from the other keys whatever the config says: the key heads, a query head's width, the turned channels; a loss's weight)
+        for key in ["num_key_value_heads", "qk_head_dim", "head_dim", "mtp_loss_factor"] {
+            k.raw(key);
+        }
     }
     // (the settings the readers ask for by value, or compute one form of: models/hy_v4_flash/configs.py `validate_flash_config`, nvidia/attention.py,
     // configs/hy_v4_flash.py `_validate`. gate_lora_rank, o_lora_rank, gate_groups, o_groups: the gate and the output are one product each. full_nope:
@@ -12199,6 +12285,11 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
         ("return_max_logit", Value::Bool(true)),
         ("use_grouped_mm", Value::Bool(false)),
     ] {
+        // (Hy4's first release says bitwise_backward_align false, a key no reader of it reads)
+        if preview && key == "bitwise_backward_align" {
+            k.raw(key);
+            continue;
+        }
         k.expect(key, &want)?;
     }
     // (the training's alone: a loss's weight, the sinks' and the tables' initial values; a key the readers drop before they read the rest)
@@ -12234,6 +12325,8 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
         ("num_key_value_heads", heads, "num_attention_heads: a key and a value a head, from the one latent"),
     ] {
         match k.opt_usize(key)? {
+            // (Hy4's first release: transformers' class sets the key heads, a query head's width and the turned channels from the other keys)
+            Some(_) if preview && !key.starts_with("swa_") => {}
             Some(v) if v != want => return err(format!("{mt}: {key} = {v} is not supported (only {want}, {why})")),
             _ => {}
         }
@@ -12261,13 +12354,32 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
             t.iter().enumerate().map(sort).collect::<Result<_>>()?
         }
     };
+    if preview && sliding.iter().any(|&s| s) {
+        return err(format!("{mt}: a sliding_attention layer, which is Hy4 Flash's (`hy_v4_flash`)"));
+    }
     // (the same list as numbers, which no reader reads: 1 a sliding layer)
     if counts(&k, "swa_pattern")?.is_some_and(|p| p.len() != layers || p.iter().zip(&sliding).any(|(&p, &s)| p != s as usize)) {
         return err(format!("{mt}: swa_pattern is not layer_types' (1 where a layer is sliding_attention, 0 where it is not)"));
     }
-    // (a layer with the indexer picks for itself: the Flash readers have no layer that takes another's picks)
-    if names("indexer_types")?.is_some_and(|t| t.len() != layers || t.iter().any(|x| *x != "full")) {
-        return err(format!("{mt}: indexer_types is not \"full\" for each of the {layers} layers (a layer that shares another's picks is not read)"));
+    // (which layers pick for themselves. Flash: every one, its readers have no layer that takes another's picks. Hy4's first release: a "shared"
+    // layer takes the picks of the last "full" layer before it; unsaid, transformers' class makes layer 0 and every fourth layer from layer 1 full)
+    let lends: Vec<bool> = match names("indexer_types")? {
+        Some(t) if !preview && (t.len() != layers || t.iter().any(|x| *x != "full")) => {
+            return err(format!("{mt}: indexer_types is not \"full\" for each of the {layers} layers (a layer that shares another's picks is not read)"))
+        }
+        Some(t) if t.len() != layers => return err(format!("{mt}: {} indexer_types for {layers} layers", t.len())),
+        Some(t) => {
+            let sort = |(l, x): (usize, &&str)| match *x {
+                "full" => Ok(true),
+                "shared" => Ok(false),
+                x => err(format!("{mt}: layer {l}'s indexer is of type {x:?} (only full and shared)")),
+            };
+            t.iter().enumerate().map(sort).collect::<Result<_>>()?
+        }
+        None => (0..layers).map(|l| !preview || l == 0 || (l - 1) % 4 == 0).collect(),
+    };
+    if lends.first() == Some(&false) {
+        return err(format!("{mt}: layer 0's indexer is shared, with no layer before it whose picks it could take"));
     }
     let window = k.opt_usize("sliding_window")?.unwrap_or(512);
     if window == 0 {
@@ -12339,14 +12451,18 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
         k.opt_usize("compressed_indexer_candidate_topk")?.unwrap_or(2048),
     );
     // (the heads of an indexer with a key a token, which Flash does not build)
-    k.opt_usize("index_n_heads")?;
+    // (Hy4's first release's indexer: `index_n_heads` heads, a key a token, the best `index_topk` tokens kept; Flash's readers do not read the key)
+    let token_heads = k.opt_usize("index_n_heads")?.unwrap_or(16);
+    if preview && (token_heads == 0 || token_heads > 64 || itop == 0) {
+        return err(format!("{mt}: an indexer of {token_heads} heads (1 to 64) that keeps {itop} tokens"));
+    }
     if ![2, 4, 8, 16].contains(&ratio) {
         return err(format!("{mt}: compressed_indexer_compress_ratio = {ratio} is not supported (only 2, 4, 8 or 16 tokens a group)"));
     }
     if iheads == 0 || iheads > 64 || gtop < 2 {
         return err(format!("{mt}: a compressed indexer of {iheads} heads (1 to 64) that keeps {gtop} groups (2 at least: one is the query's own)"));
     }
-    if ctop != gtop * ratio || itop != gtop * ratio {
+    if !preview && (ctop != gtop * ratio || itop != gtop * ratio) {
         return err(format!(
             "{mt}: index_topk = {itop} and compressed_indexer_candidate_topk = {ctop}, where both are compressed_indexer_group_topk x compressed_indexer_compress_ratio ({})",
             gtop * ratio
@@ -12392,10 +12508,12 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
         ));
     }
     // (with sandwich_norm each block's output is normed before the residual; dsa_skip_attn_post_norm leaves the attention's of the layers with the indexer out)
-    let (sandwich, skip_post) = (k.bool("sandwich_norm", true)?, k.bool("dsa_skip_attn_post_norm", false)?);
+    let (sandwich, skip_post) = (k.bool("sandwich_norm", !preview)?, k.bool("dsa_skip_attn_post_norm", false)?);
     let fp32_head = k.bool("enable_lm_head_fp32", true)?;
     // (draft layers after the model's, DeepSeek-V3's: the release has none, and the readers' classes differ where the key is absent, one and none)
     match k.opt_usize("num_nextn_predict_layers")? {
+        // (Hy4's first release: its draft layer is left by name, whatever the count)
+        _ if preview => {}
         Some(0) => {}
         Some(n) => return err(format!("{mt}: num_nextn_predict_layers = {n} is not supported (only 0: a draft layer after the model's is not read)")),
         None => return err(format!("{mt}: no num_nextn_predict_layers (0 in the release; its readers' classes have one and none where it is absent)")),
@@ -12559,9 +12677,29 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
         rope_style: None,
         q_in: None,
         pos_scale: false,
+        rope_tail: false,
+        key_eps_other: None,
+    };
+    // (Hy4's first release's: a key a token normed by a LayerNorm with a bias at the model's epsilon (transformers' `HYV4Indexer`; vLLM's at 1e-6,
+    // named where the two differ), the queries from the query latent, each head's and each key's trailing `rd` channels turned)
+    let token_indexer = |shared: bool| Indexer {
+        heads: token_heads,
+        head_dim: idim,
+        top_k: itop,
+        block: 1,
+        shared,
+        form: IndexForm::Gated { key: Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps, rounding: Rounding::F32 } },
+        rope: rd,
+        rope_style: None,
+        q_in: None,
+        pos_scale: false,
+        rope_tail: true,
+        key_eps_other: (eps != 1e-6).then_some(1e-6),
     };
     let [sparse_rope, sliding_rope] = ropes;
-    let sparse_attn = sparse_rope.map(|r| hy4_mla((heads, nope, rd, vd), (q_lora, kv_lora), r, eps, None, Some(indexer)));
+    let sparse = |ix: Indexer| sparse_rope.clone().map(|r| hy4_mla((heads, nope, rd, vd), (q_lora, kv_lora), r, eps, None, Some(ix)));
+    let (sparse_attn, shared_attn) = if preview { (sparse(token_indexer(false)), sparse(token_indexer(true))) } else { (sparse(indexer), None) };
+    let iheads = if preview { token_heads } else { iheads };
     let sliding_attn = sliding_rope.map(|r| hy4_mla(swa, (q_lora, kv_lora), r, eps, Some(window), None));
     let dense_mlp = Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };
     let moe = Moe {
@@ -12612,6 +12750,7 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
             ("norm_out", vec![d]),
             ("indexer_wk", vec![idim, d]),
             ("indexer_k_norm", vec![idim]),
+            ("indexer_k_norm_bias", vec![idim]),
             ("indexer_pool_value", vec![idim, idim]),
             ("indexer_pool_gate", vec![idim, idim]),
             ("indexer_pool_ape", vec![ratio, idim]),
@@ -12657,12 +12796,19 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
             blocks.push(Block { norm_in: n.norm, body: Body::Ngram(n), norm_out: None, residual: Residual::Add });
             roles.push(r);
         }
-        let attn = if sliding[l] { &sliding_attn } else { &sparse_attn };
+        let attn = match (sliding[l], lends[l]) {
+            (true, _) => &sliding_attn,
+            (false, true) => &sparse_attn,
+            (false, false) => &shared_attn,
+        };
         let Some(attn) = attn.clone() else { return err(format!("{mt}: layer {l}'s sort of attention has no rotary")) };
         // (the norm of the attention's output, which dsa_skip_attn_post_norm leaves out of the layers with the indexer)
         let post = sandwich && (sliding[l] || !skip_post);
         let mut r = names::roles(part::HY_MLA, &p, 0, |x| x != "norm_out" || post);
-        if !sliding[l] {
+        // (the indexer's tensors: Flash's compressed one's; the first release's on the layers that pick for themselves)
+        if preview && lends[l] {
+            r.extend(names::roles(part::HY_INDEXER_TOKEN, &p, 0, all));
+        } else if !preview && !sliding[l] {
             r.extend(names::roles(part::HY_INDEXER, &p, 0, all));
         }
         r.extend(names::roles(part::HY_HC_ATTN, &p, 0, all));
@@ -12688,7 +12834,7 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: hc, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: hc, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: norm,
         // (the logits' product summed in fp32 from the model's bf16 state and weights; without enable_lm_head_fp32 it is the model's type's)
@@ -12712,6 +12858,11 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     }
     shapes.insert(out.final_norm.clone(), vec![d]);
     out.shapes = shapes;
+    if preview {
+        // (the first release has no drafter of Flash's; its draft layer is the one part left beside a wrapper's tower)
+        out.unread.retain(|p| !p.contains("dfly_layers"));
+        out.unread.push("model.mtp_layers.".to_string());
+    }
     Ok(out)
 }
 
@@ -13114,7 +13265,7 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Desc
     let desc = ModelDesc {
         hidden: d,
         vocab,
-        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+        embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
         blocks,
         final_norm: n,
         head: Head { tied, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },

@@ -1828,8 +1828,20 @@ mod tests {
         // (the block-max indexer, a choice a KV head: neither the plain attention's operation nor the kernel of the picks', but `kept`'s, which reads the
         // pick's masks on the warp kernels alone: no 12-bit pages, no library decode)
         let form = kinds::IndexForm::Max { norm: Norm::rms_plus_one(1e-6), local: 1 };
-        let ix =
-            kinds::Indexer { heads: 2, head_dim: 128, top_k: 2048, block: 128, shared: false, form, rope: 0, rope_style: None, q_in: None, pos_scale: false };
+        let ix = kinds::Indexer {
+            heads: 2,
+            head_dim: 128,
+            top_k: 2048,
+            block: 128,
+            shared: false,
+            form,
+            rope: 0,
+            rope_style: None,
+            q_in: None,
+            pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
+        };
         let sparse = Attn { indexer: Some(ix.clone()), ..kind(128, None) };
         for got in [AttnOp::of(&sparse, Slot::Mix, 0, Some(0), Some((2, 3))), AttnOp::picked(&sparse, Slot::Mix, 0, Some(0), Some((2, 3)))] {
             let Err(e) = got else { panic!("a block-max indexer, and taken") };

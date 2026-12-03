@@ -705,6 +705,8 @@ pub mod part {
         ("o", "o_proj.weight"),
     ];
     /// A dense MLP under `mlps.{0,1}` (its norm before it is the layer's `post_attention_layernorm.{0,1}`).
+    /// Flash-Lite's n-gram embedding under `ngram_embeddings`: a table and a projection a table number (`{S}`), each role those stacked (`shards`).
+    pub const LONGCAT_NGRAM: Roles = &[("ngram", "embedders.{S}.weight"), ("ngram_proj", "post_projs.{S}.weight")];
     pub const LONGCAT_MLP: Roles = &[("gate", "gate_proj.weight"), ("up", "up_proj.weight"), ("down", "down_proj.weight")];
     /// The block of experts: its router (`classifier`, the routed experts' rows then the identity ones') with the choice bias, the routed experts.
     pub const LONGCAT_MOE: Roles = &[
@@ -1528,6 +1530,15 @@ pub mod part {
         ("indexer_pool_norm", "self_attn.compressed_indexer.key_norm.weight"),
         ("indexer_wq_b", "self_attn.compressed_indexer.query_projection.weight"),
         ("indexer_weights", "self_attn.compressed_indexer.head_weight_projection.weight"),
+    ];
+    /// Hy4's first release's indexer (`IndexForm::Gated`, a key a token): the key's product and its LayerNorm, the queries' product of the query
+    /// latent, the heads' weights.
+    pub const HY_INDEXER_TOKEN: Roles = &[
+        ("indexer_wk", "self_attn.indexer.wk.weight"),
+        ("indexer_k_norm", "self_attn.indexer.k_norm.weight"),
+        ("indexer_k_norm_bias", "self_attn.indexer.k_norm.bias"),
+        ("indexer_wq_b", "self_attn.indexer.wq_b.weight"),
+        ("indexer_weights", "self_attn.indexer.weights_proj.weight"),
     ];
     /// The streams that do not mix, around a block (`StreamsP::apart`).
     pub const HY_HC_ATTN: Roles =

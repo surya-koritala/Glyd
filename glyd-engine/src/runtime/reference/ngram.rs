@@ -9,7 +9,7 @@
 use super::Libm;
 use super::{dot, norm_groups, sigmoid, silu, Params};
 use crate::ffi::{err, Result};
-use crate::runtime::kinds::{Ngram, NgramForm};
+use crate::runtime::kinds::{Ngram, NgramForm, NgramMean};
 
 const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -183,6 +183,64 @@ pub fn ids(n: &Ngram, mult: &[u64], sizes: &[u64], offsets: &[u64], ctx: &[u32])
     out
 }
 
+/// The averaged n-gram embedding's tables (`kinds::NgramMean`): each table's rows, `base` + 2 i + 1, and its offset among the tables stacked.
+pub fn mean_tables(g: &NgramMean) -> (Vec<u64>, Vec<u64>) {
+    let sizes: Vec<u64> = (0..g.tables() as u64).map(|i| g.base + 2 * i + 1).collect();
+    let offsets = sizes.iter().scan(0u64, |acc, &s| Some(std::mem::replace(acc, *acc + s))).collect();
+    (sizes, offsets)
+}
+
+/// The averaged n-gram embedding's rows of token `t` after the sequence's tokens `before` (the last `order` - 1 at least, oldest first), table by table,
+/// each at its table's offset: (t + sum over d of 1..o of t_d (radix^d mod rows)) mod rows for a table of order o, the walk back ending at the sequence's
+/// start and before an earlier `eos`. Every term is below 2^62 (a token, a radix and a table below 2^31: `mean` refuses the others), so the int64 sum of
+/// the readers is this one.
+pub fn mean_ids(g: &NgramMean, before: &[u32], t: u32) -> Vec<u64> {
+    let (sizes, offsets) = mean_tables(g);
+    // (the tokens the walk reads: d places back, up to the first that is the end token or past the start)
+    let back: Vec<u64> = (1..g.order).map_while(|d| before.len().checked_sub(d).map(|i| before[i]).filter(|&v| v != g.eos)).map(u64::from).collect();
+    let mut out = Vec::with_capacity(sizes.len());
+    for (i, (&rows, &at)) in sizes.iter().zip(&offsets).enumerate() {
+        let o = 2 + i / g.splits;
+        let (mut id, mut power) = (t as u64 % rows, 1u64);
+        for &v in back.iter().take(o - 1) {
+            power = power * (g.radix % rows) % rows;
+            id = (id + v * power) % rows;
+        }
+        out.push(id + at);
+    }
+    out
+}
+
+/// The averaged n-gram embedding of token `t` (`kinds::NgramMean`): `word`, its row of the embedding, plus each table's row through its projection, one
+/// table after another, the sum divided by the terms' count. `before`: the sequence's tokens before it.
+pub fn mean(g: &NgramMean, p: &Params, before: &[u32], t: u32, word: &[f32]) -> Result<Vec<f32>> {
+    let (d, tables) = (word.len(), g.tables());
+    let get = |role: &str| p.t.get(role).ok_or_else(|| crate::ffi::Error(format!("no weight for role {role}")));
+    let (table, proj) = (get("ngram")?, get("ngram_proj")?);
+    let (sizes, _) = mean_tables(g);
+    let row = if tables > 0 { d / tables } else { 0 };
+    let total = sizes.iter().sum::<u64>() as usize;
+    if g.order < 2 || g.splits == 0 || row * tables != d || table.shape[..] != [total, row] || proj.shape[..] != [tables * d, row] {
+        return err(format!(
+            "n-gram embedding: {tables} tables of {total} rows in all for a width of {d}, where the tables are {:?} and the projections {:?}",
+            table.shape, proj.shape
+        ));
+    }
+    if g.radix >= 1 << 31 || sizes.iter().any(|&s| s >= 1 << 31) {
+        return err(format!("n-gram embedding: a radix of {} over tables of up to {} rows, where both are below 2^31", g.radix, sizes[tables - 1]));
+    }
+    let mut x = word.to_vec();
+    for (i, id) in mean_ids(g, before, t).into_iter().enumerate() {
+        let r = table.w().row(id as usize * row, row);
+        for (c, x) in x.iter_mut().enumerate() {
+            *x += dot(&proj.w().row((i * d + c) * row, row), &r);
+        }
+    }
+    let n = (1 + tables) as f32;
+    x.iter_mut().for_each(|x| *x /= n);
+    Ok(x)
+}
+
 /// A sequence's state in an n-gram layer: its tokens so far (the last `order` - 1 kept) and the convolution's inputs of the last (conv - 1)
 /// dilation positions (oldest first, zeros before the sequence).
 pub struct NgramState {
@@ -333,6 +391,45 @@ fn normed_step(n: &Ngram, p: &Params, q: &[f32], e: &mut [f32], row: usize, d: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The averaged n-gram embedding's rows by hand (`mean_ids`): table i of base + 2 i + 1 rows; a token alone reads its own id in every table; with tokens
+    /// before it each order o adds the d-th one back times radix^d mod rows for d below o; the walk stops before an earlier end token, which itself reads
+    /// its own n-grams. And the embedding (`mean`): the word row plus each table's row through its projection, over the terms' count.
+    #[test]
+    fn the_averaged_n_gram_embedding_is_its_readers_by_hand() {
+        use crate::runtime::kinds::TableAt;
+        use crate::runtime::reference::testing::fill;
+        let g = NgramMean { order: 3, splits: 2, base: 20, radix: 7, eos: 2, table: TableAt::Host };
+        assert_eq!(mean_tables(&g), (vec![21, 23, 25, 27], vec![0, 21, 44, 69]));
+        assert_eq!(mean_ids(&g, &[], 5), [5, 21 + 5, 44 + 5, 69 + 5]);
+        // (orders 2, 2, 3, 3: 5 + 6 x 7 = 47; and 47 + 4 x (49 mod rows))
+        let want: [u64; 4] = [47 % 21, 21 + 47 % 23, 44 + (47 + 4 * (49 % 25)) % 25, 69 + (47 + 4 * (49 % 27)) % 27];
+        assert_eq!(mean_ids(&g, &[9, 4, 6], 5), want);
+        // (an end token one back: nothing before the token is read; two back: the token between them alone; the end token itself reads back)
+        assert_eq!(mean_ids(&g, &[4, 2], 5), mean_ids(&g, &[], 5));
+        assert_eq!(mean_ids(&g, &[2, 6], 5), [47 % 21, 21 + 47 % 23, 44 + 47 % 25, 69 + 47 % 27]);
+        assert_eq!(mean_ids(&g, &[4, 6], 2), [(2 + 42) % 21, 21 + 44 % 23, 44 + (44 + 4 * (49 % 25)) % 25, 69 + (44 + 4 * (49 % 27)) % 27]);
+        // (a radix past a table's rows: its powers mod the rows)
+        let wide = NgramMean { radix: 4096, ..g };
+        assert_eq!(mean_ids(&wide, &[4, 6], 5)[2], 44 + (5 + 6 * (4096 % 25) + 4 * ((4096u64 * 4096) % 25)) % 25);
+        let (d, row, total) = (8, 2, 21 + 23 + 25 + 27);
+        let mut p = Params::new();
+        p.put("ngram", &[total, row], fill("ngram", total * row, -1.0, 1.0));
+        p.put("ngram_proj", &[4 * d, row], fill("proj", 4 * d * row, -1.0, 1.0));
+        let word = fill("word", d, -1.0, 1.0);
+        let got = mean(&g, &p, &[9, 4, 6], 5, &word).unwrap();
+        let (t, pr) = (p.vec("ngram").unwrap(), p.vec("ngram_proj").unwrap());
+        for c in 0..d {
+            let mut x = word[c];
+            for (i, &id) in want.iter().enumerate() {
+                x += (0..row).map(|k| pr[(i * d + c) * row + k] * t[id as usize * row + k]).sum::<f32>();
+            }
+            assert!((got[c] - x / 5.0).abs() <= 1e-6 * x.abs().max(1.0), "channel {c}: {} and {}", got[c], x / 5.0);
+        }
+        // (tables that are not the kind's are refused)
+        p.put("ngram", &[total + 1, row], fill("ngram", (total + 1) * row, -1.0, 1.0));
+        assert!(mean(&g, &p, &[], 5, &word).unwrap_err().msg.contains("n-gram embedding: 4 tables"));
+    }
     use crate::runtime::kinds::Norm;
     use crate::runtime::reference::testing::fill;
 
