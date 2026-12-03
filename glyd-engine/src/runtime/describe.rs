@@ -4893,6 +4893,10 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
     let (experts, top_k) = (k.opt_usize("num_experts")?.unwrap_or(8), k.opt_usize("num_experts_per_tok")?.unwrap_or(2));
     let shared_n = k.opt_usize("num_shared_experts")?.unwrap_or(0);
     let max_pos = k.opt_usize("max_position_embeddings")?;
+    // (absent: the class's 4096. Null is another thing in the class, sliding layers with no window and no rotary, which is not described: refused)
+    if tc.get("sliding_window").is_some_and(Value::is_null) {
+        return err(format!("{mt}: sliding_window is null: say the window (an absent key is the class's 4096; a null one is no window, which is not read)"));
+    }
     let window = k.opt_usize("sliding_window")?.unwrap_or(4096);
     let first_dense = k.opt_usize("first_k_dense_replace")?.unwrap_or(0);
     let (pattern, prefix_pattern) = (k.opt_usize("sliding_window_pattern")?.unwrap_or(4), k.opt_usize("prefix_dense_sliding_window_pattern")?.unwrap_or(1));
@@ -7159,7 +7163,15 @@ fn minicpm_v(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Describ
 fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
-    let (heads, kv, hd) = (k.usize("num_attention_heads")?, k.usize("num_key_value_heads")?, k.opt_usize("head_dim")?.unwrap_or(QWEN35_HEAD));
+    // (no default for the head's width or the rotary's share of it: the family's one reader takes hidden / heads and the whole head where a config
+    // leaves them out, the layout's own classes 256 and a quarter. The release says both; a config that does not is refused, not guessed at)
+    let (heads, kv, hd) = (k.usize("num_attention_heads")?, k.usize("num_key_value_heads")?, k.usize("head_dim")?);
+    let said = |m: Option<&Value>| m.and_then(|v| v.get("partial_rotary_factor")).is_some_and(|v| !v.is_null());
+    if !tc.get("partial_rotary_factor").is_some_and(|v| !v.is_null()) && !said(tc.get("rope_parameters")) && !said(tc.get("rope_scaling")) {
+        return err(format!(
+            "{mt}: no partial_rotary_factor: the share of a head the rotary turns is not said (its reader takes the whole head, the layout's classes a quarter)"
+        ));
+    }
     let max_pos = k.opt_usize("max_position_embeddings")?;
     let rp = standard_rope_of(&k, hd, max_pos, Some(QWEN35_PARTIAL))?;
     let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
@@ -8976,7 +8988,9 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
         match k.raw("rope_parameters") {
             None | Some(Value::Null) => Ok(default),
             Some(Value::Object(o)) => match o.get(ty) {
-                None | Some(Value::Null) => Ok(None),
+                // (a layer type left out of a `rope_parameters` that is given: the class reads the type's entry and stops; null says none)
+                None => err(format!("{mt}: rope_parameters has no {ty}: say its rotary's parameters, or null for none")),
+                Some(Value::Null) => Ok(None),
                 Some(Value::Object(p)) => rope(p, hd, max_pos, &format!("{mt} rope_parameters.{ty}")).map(Some),
                 Some(v) => err(format!("{mt}: rope_parameters.{ty} = {v} is not a rotary's parameters or null")),
             },
@@ -11884,7 +11898,8 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
     if ty != "yarn" {
         return err(format!("{mt}: rope_scaling of type {ty} is not supported (only yarn)"));
     }
-    comp_m.insert("rope_theta".into(), Value::from(k.opt_f64("compress_rope_theta")?.unwrap_or(160_000.0)));
+    // (no default: the family's reader reads `compress_rope_theta` and `first_k_dense_replace` with none and stops on a config without them)
+    comp_m.insert("rope_theta".into(), Value::from(k.f64("compress_rope_theta")?));
     comp_m.entry("attention_factor").or_insert(Value::from(1.0));
     let mut comp_rope = rope(&comp_m, rd, k.opt_usize("max_position_embeddings")?, &format!("{mt} rope_scaling"))?;
     comp_rope.style = RopeStyle::Interleaved;
@@ -11928,7 +11943,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         return err(format!("{mt}: {hc} residual streams, {hc_iters} Sinkhorn passes, hc_eps {hc_eps}"));
     }
     // the feed-forward
-    let dense = k.opt_usize("first_k_dense_replace")?.unwrap_or(0).min(layers);
+    let dense = k.usize("first_k_dense_replace")?.min(layers);
     let (inter, moe_inter, latent) = (k.usize("intermediate_size")?, k.usize("moe_intermediate_size")?, k.usize("moe_latent_size")?);
     let (ne, top_k) = (k.usize("n_routed_experts")?, k.usize("num_experts_per_tok")?);
     // (the routed weights' factor where it is not learned; the release learns one an expert, `gate.routed_scaling_factor_param`, and its reader does not read this)

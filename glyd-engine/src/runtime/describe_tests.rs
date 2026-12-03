@@ -9747,3 +9747,52 @@ fn minimax_fp8_scales_are_read_under_either_name() {
     d.check(&newer, false).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(d.check(&newer, true).is_ok(), released.check(&have, true).is_ok());
 }
+
+/// Four families' keys that were given a default no reader of the family agrees on, or read where a reader stops: each is refused in words on the
+/// release's config with the key removed (or nulled), and the release's own config describes.
+#[test]
+fn a_key_no_reader_defaults_alike_is_refused_where_it_is_left_out() {
+    let config = |f: &str| -> serde_json::Value { serde_json::from_str(fixture(f)["config"].as_str().unwrap()).unwrap() };
+    let refused = |c: &serde_json::Value, what: &str| {
+        let e = describe(c).err().unwrap_or_else(|| panic!("not refused: {what}")).msg;
+        assert!(e.contains(what), "{e}");
+    };
+    // AliceAI: the head's width and the rotary's share of it
+    let alice = config("headers/AliceAI-Foundation-80B-A3B-Base.json");
+    describe(&alice).unwrap_or_else(|e| panic!("{}", e.msg));
+    for (key, what) in [("head_dim", "no head_dim"), ("partial_rotary_factor", "no partial_rotary_factor")] {
+        let mut c = alice.clone();
+        c.as_object_mut().unwrap().remove(key).unwrap();
+        refused(&c, what);
+    }
+    // ERNIE: the compressing layers' rotary base and the count of dense layers
+    let ernie = config("headers/ERNIE-5.5-Flash-Preview-BF16.json");
+    describe(&ernie).unwrap_or_else(|e| panic!("{}", e.msg));
+    for key in ["compress_rope_theta", "first_k_dense_replace"] {
+        let mut c = ernie.clone();
+        c.as_object_mut().unwrap().remove(key).unwrap();
+        refused(&c, &format!("no {key}"));
+    }
+    // Beam: a layer type left out of rope_parameters (null still says none: the release's full layers)
+    let beam = config("headers/Beam-1.0-501B-A23B.json");
+    describe(&beam).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(beam["rope_parameters"]["full_attention"].is_null());
+    for ty in ["full_attention", "sliding_attention"] {
+        let mut c = beam.clone();
+        c["rope_parameters"].as_object_mut().unwrap().remove(ty).unwrap();
+        refused(&c, &format!("rope_parameters has no {ty}"));
+    }
+    // Cohere: a null window (an absent one is the class's 4096)
+    describe(&cohere2_moe_tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    refused(&cohere2_moe_tiny(serde_json::json!({"sliding_window": null})), "sliding_window is null");
+    let mut absent = cohere2_moe_tiny(serde_json::json!({}));
+    absent.as_object_mut().unwrap().remove("sliding_window");
+    let d = describe(&absent).unwrap_or_else(|e| panic!("{}", e.msg));
+    let windows: BTreeSet<Option<usize>> = d
+        .desc
+        .blocks
+        .iter()
+        .filter_map(|b| if let super::kinds::Body::Mixer(super::kinds::Mixer::Attention(a)) = &b.body { Some(a.window) } else { None })
+        .collect();
+    assert!(windows.iter().flatten().all(|&w| w == 4097 || w == 4096), "{windows:?}");
+}
