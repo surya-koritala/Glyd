@@ -9721,3 +9721,29 @@ fn lings_other_stored_forms_are_refused_by_name() {
     assert!(with("scale_fmt", "ue8m0".into()).err().unwrap().msg.contains("scale_fmt \"ue8m0\""));
     assert!(with("routed_experts_quant_method", serde_json::Value::Null).is_ok() && with("scale_fmt", serde_json::Value::Null).is_ok());
 }
+
+/// MiniMax M3's FP8 scales under either name: `X.weight_scale_inv` as released, or `X.weight_scale` as a newer export of the same format names the
+/// same tensor (a byte's power of two a run of 32, what a code is multiplied by under both names). A description held to a checkpoint's index reads
+/// the name the checkpoint holds, every FP8 product's; the routed experts' NVFP4 scales, which are `weight_scale` in both, are as they were.
+#[test]
+fn minimax_fp8_scales_are_read_under_either_name() {
+    let h = fixture("headers/MiniMax-M3.1-Flash.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let have = header_names(&h);
+    let released = super::describe::describe_held(&cfg, &have).unwrap_or_else(|e| panic!("{}", e.msg));
+    let fp8: Vec<&String> = released.scales.values().filter(|n| n.ends_with(".weight_scale_inv")).collect();
+    assert!(!fp8.is_empty() && fp8.iter().all(|n| have.contains(*n)));
+    assert_eq!(describe(&cfg).unwrap().scales, released.scales, "the config alone names the released form");
+    // (the newer export: each FP8 scale renamed)
+    let newer: BTreeSet<String> = have.iter().map(|n| n.strip_suffix(".weight_scale_inv").map_or(n.clone(), |x| format!("{x}.weight_scale"))).collect();
+    let d = super::describe::describe_held(&cfg, &newer).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(!d.scales.values().any(|n| n.ends_with("_scale_inv")));
+    assert!(d.scales.values().all(|n| newer.contains(n)), "every scale named is in the checkpoint");
+    let renamed = |m: &std::collections::BTreeMap<String, String>| -> std::collections::BTreeMap<String, String> {
+        m.iter().map(|(k, v)| (k.clone(), v.strip_suffix(".weight_scale_inv").map_or(v.clone(), |x| format!("{x}.weight_scale")))).collect()
+    };
+    assert_eq!(d.scales, renamed(&released.scales));
+    released.check(&have, false).unwrap_or_else(|e| panic!("{}", e.msg));
+    d.check(&newer, false).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(d.check(&newer, true).is_ok(), released.check(&have, true).is_ok());
+}

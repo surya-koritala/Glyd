@@ -922,7 +922,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         t if INKLING2.contains(&t) || INKLING2.contains(&c.model_type.as_str()) => inkling2(c),
         "" if c.nested && INKLING.contains(&c.model_type.as_str()) => inkling(c),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
-        "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c),
+        "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c, have),
         // (LongCat-Flash's configs name no model type: its architecture tells the family apart)
         "" if LONGCAT.contains(&c.arch.as_str()) => longcat_flash(c),
         "" if c.nested && !c.model_type.is_empty() => err(format!("model_type {} has no description builder yet", c.model_type)),
@@ -6533,7 +6533,7 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
 /// are not square, so `fp8_block` says none.
 /// Left unread, by name: the vision tower, its projector and the patch merger (`vision_config` and the wrapper's keys of the image's path;
 /// `names::MINIMAX`), and the release's draft model, which is a checkpoint of its own beside this one (`dspark/`).
-fn minimax_m3(c: &ModelConfig) -> Result<Described> {
+fn minimax_m3(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
     let (mt, tc) = (c.model_type.as_str(), &c.text);
     const IMAGE: [&str; 11] = [
         "vision_config",
@@ -6832,7 +6832,12 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
         for (role, src) in ar.iter().chain(&fr) {
             if let (true, Source::Tensor(w), Some(q)) = (FP8.contains(&role.as_str()), src, &quant) {
                 if !q.leaves(w) {
-                    scales.insert(w.clone(), format!("{w}_scale_inv"));
+                    // (the scale's name: `X.weight_scale_inv` as released; a newer export of the same format names the same tensor
+                    // `X.weight_scale` (SGLang's loader takes either as the one parameter). Under both names it is what a code is multiplied
+                    // by, a byte's 2^(b - 127): the name a checkpoint holds is the one read, the released one where it holds neither or both)
+                    let (inv, plain) = (format!("{w}_scale_inv"), format!("{w}_scale"));
+                    let renamed = have.is_some_and(|h| !h.contains(&inv) && h.contains(&plain));
+                    scales.insert(w.clone(), if renamed { plain } else { inv });
                 }
             }
         }
