@@ -109,6 +109,10 @@ pub const NOT_KINDCHECKED: &[(&str, &str)] = &[
         "its experts are read from a codes pack at two bits, not from the checkpoint the CPU reference of the layer kinds reads: its logits case holds the expert cache",
     ),
     (
+        "step5",
+        "its full layers' indexer is over closed regions, which the executor does not run yet (`kinds::Indexer::REGIONS_NOT_RUN`): there is no executor's block to hold to the CPU reference, and its logits case is the reference's alone",
+    ),
+    (
         "unlimited-ocr-2",
         "its attention is DASH sparse attention, which the executor does not run yet (`kinds::Dash::NOT_RUN`): there is no executor's block to hold to the CPU reference, and its logits case is the reference's alone",
     ),

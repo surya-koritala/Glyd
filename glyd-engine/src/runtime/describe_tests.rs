@@ -8554,21 +8554,327 @@ fn unlimited_ocr_2_refuses_what_it_does_not_take_by_name() {
     assert!(describe(&ring).unwrap_err().msg.contains("config key _ring_window"));
 }
 
-/// Step5 (Step-5-Preview's wrapper and its text model alone, their shape's keys) is refused by the part no layer kind holds: its full layers' sparse
-/// attention over keys compressed a block.
+/// Step5 as released: stepfun-ai/Step-5-Preview (its recorded header, the wrapper `step5_vl` over a `step5` text model) describes as 92 layers under
+/// Hugging Face's names, three sliding then one full, each an attention then a feed-forward on RMS norms times one plus their weight at 1e-5. Every
+/// attention has 64 heads of 192 over 4 key-value heads, its queries and keys normed a head, the scores x 1 / sqrt(192) and a gate of a value a head; a
+/// sliding layer a window of 512 and the rotary over the whole head at theta 10,000; a full layer no window, the rotary over a third of the head (64
+/// channels) at 10,000,000, the release's llama3 scaling of factor 1 described as none, and the indexer over closed regions: 16 index heads of 256
+/// whose first 32 channels turn, regions of 8 positions, the 512 best kept, the queries normed as every norm and the key by a LayerNorm. The first
+/// three layers and the last are the gated MLP of 13,824, the 88 between 352 sigmoid-routed experts of 1,536, 8 a token, with a choice bias, their
+/// scores divided by their sum and times 3, beside a shared expert of 1,536; every SwiGLU held to 7 on its activated gate. The routed experts are
+/// three stacks a layer, the gate's and the up's read as each expert's gate rows then its up rows; layers 3 to 87's are FP8 with a scale a block of
+/// 128 of each expert's matrix, layers 88 to 90's bf16, as the config's list says. Every tensor read is the checkpoint's at its shape. Left by name:
+/// the vision encoder, its projector, a full layer's `ssmax_s`, and the three draft layers after the model's. No lowering takes it: the part it
+/// lacks is the regions indexer's, by name.
 #[test]
-fn step5_is_refused_by_its_full_layers_sparse_attention() {
-    let text = serde_json::json!({
-        "model_type": "step5", "hidden_size": 4096, "num_hidden_layers": 92, "num_attention_heads": 64, "num_attention_groups": 4, "head_dim": 192,
-        "sliding_window": 512, "moe_num_experts": 352, "moe_top_k": 8, "vocab_size": 128896,
-        "sparse_config": {"enabled": true, "proxy_dim": 256, "sparse_indexer_num_heads": 16, "topk": 512, "region_block_size": 8, "compression_method": "csa_block_compress"},
-    });
-    let wrapped = serde_json::json!({"architectures": ["Step5ForConditionalGeneration"], "model_type": "step5_vl", "image_token_id": 128001, "text_config": text.clone()});
-    for (mt, cfg) in [("step5_vl", wrapped), ("step5", text)] {
-        let e = describe(&cfg).unwrap_err().msg;
-        assert_eq!(e, format!("{mt}: {}", super::describe::STEP5_NOT_DESCRIBED));
-        assert!(e.contains("csa_block_compress"), "{e}");
+fn step5_describes_its_layers_and_leaves_its_towers() {
+    use super::describe::{stack_members, Source};
+    use super::kinds::Rounding;
+    use super::kinds::{Act, Body, Clamp, Ffn, GateFrom, IndexForm, Indexer, Mixer, Norm, NormKind, NormWeight, OutGate, RopeScaling, RopeStyle, RouterScore};
+    let h = fixture("headers/Step-5-Preview.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.head.tied, d.head.as_deref()), (184, 4096, 128_896, false, Some("lm_head.weight")));
+    let n = Norm::rms_plus_one(1e-5);
+    assert_eq!(
+        (d.embed.as_str(), d.final_norm.as_str(), d.convention, d.desc.final_norm, d.desc.vision.is_none(), d.mtp_layers, d.desc.mtp.len()),
+        ("model.embed_tokens.weight", "model.norm.weight", "Step5", n, true, 3, 0)
+    );
+    let regions = IndexForm::Regions { query: n, key: Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps: 1e-5, rounding: Rounding::F32 } };
+    let limit = Some(Clamp::Activated(7.0));
+    for l in 0..92 {
+        let full = l % 4 == 3;
+        let (ab, fb) = (&d.desc.blocks[2 * l], &d.desc.blocks[2 * l + 1]);
+        assert_eq!((ab.norm_in, fb.norm_in, ab.norm_out, fb.norm_out), (n, n, None, None), "layer {l}");
+        let Body::Mixer(Mixer::Attention(a)) = &ab.body else { panic!("layer {l}: {:?}", ab.body) };
+        assert_eq!((a.heads, a.kv_heads, a.head_dim, a.v_head_dim, a.window), (64, 4, 192, 192, (!full).then_some(512)), "layer {l}");
+        assert_eq!((a.q_norm, a.k_norm, a.v_norm, a.scale, a.sinks, a.bias), (Some(n), Some(n), None, 192f32.powf(-0.5), false, false), "layer {l}");
+        assert_eq!(a.gate, Some(OutGate { act: Act::Sigmoid, from: GateFrom::Head, norm: None }), "layer {l}");
+        let r = a.rope.as_ref().unwrap();
+        let want = if full { (1e7, 64, 32, 64) } else { (1e4, 192, 96, 192) };
+        assert_eq!(
+            (r.theta, r.dim, r.freqs, r.freq_dim, &r.scaling, r.style, r.mrope),
+            (want.0, want.1, want.2, want.3, &RopeScaling::None, RopeStyle::Half, None)
+        );
+        match (&a.indexer, full) {
+            (None, false) => {}
+            (Some(ix), true) => assert_eq!(
+                ix,
+                &Indexer {
+                    heads: 16,
+                    head_dim: 256,
+                    top_k: 512 * 8,
+                    block: 8,
+                    shared: false,
+                    form: regions,
+                    rope: 32,
+                    rope_style: None,
+                    q_in: None,
+                    pos_scale: false
+                },
+                "layer {l}"
+            ),
+            (other, _) => panic!("layer {l}: {other:?}"),
+        }
+        match (&fb.body, (3..=90).contains(&l)) {
+            (Body::Ffn(Ffn::Mlp(m)), false) => assert_eq!((m.act, m.gated, m.bias, m.clamp), (Act::Silu, true, false, limit), "layer {l}"),
+            (Body::Ffn(Ffn::Moe(m)), true) => {
+                let r = &m.router;
+                assert_eq!(
+                    (m.experts, r.top_k, r.score, r.bias, r.renorm, r.scale, r.groups),
+                    (352, 8, RouterScore::Sigmoid, true, true, 3.0, None),
+                    "layer {l}"
+                );
+                assert_eq!((m.expert.clamp, m.shared.map(|s| s.clamp), m.shared_gate, m.sink), (limit, Some(limit), false, 0), "layer {l}");
+            }
+            (other, _) => panic!("layer {l}: {other:?}"),
+        }
     }
+    assert_eq!(d.desc.rope.as_ref().map(|r| (r.theta, r.dim)), Some((1e4, 192)));
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let (have, read) = (header_names(&h), d.names());
+    for r in table.rows.iter().filter(|r| read.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (the model's three, a layer's attention's eight, a full layer's indexer's seven, a dense layer's four, a layer of experts' nine, and a scale for
+    // each FP8 stack)
+    assert_eq!((read.len(), have.len()), (3 + 92 * 8 + 23 * 7 + 4 * 4 + 88 * 9 + 85 * 3, 2704));
+    // (the experts' stacks: the gate's and the up's one role, each expert's rows of the one then of the other; the FP8 layers' scales)
+    let role = |l: usize, r: &str| d.blocks[2 * l + 1].iter().find(|(x, _)| x == r).map(|(_, s)| s.clone()).unwrap();
+    let (gate, up, down) =
+        ("model.layers.3.moe.gate_proj.weight".to_string(), "model.layers.3.moe.up_proj.weight".to_string(), "model.layers.3.moe.down_proj.weight".to_string());
+    assert!(matches!(role(3, "experts_gate_up"), Source::Rows(v) if v == [gate.clone(), up.clone()]));
+    assert!(matches!(role(3, "experts_down"), Source::Tensor(t) if t == down));
+    assert_eq!((&d.shapes[&gate], &d.shapes[&up], &d.shapes[&down]), (&vec![352, 1536, 4096], &vec![352, 1536, 4096], &vec![352, 4096, 1536]));
+    let shape = |name: &str| d.shapes.get(name).cloned();
+    let each = stack_members(&role(3, "experts_gate_up"), &shape, 352).unwrap().unwrap();
+    assert_eq!((each.len(), each[0].clone()), (352, vec![format!("{gate}[0..1536]"), format!("{up}[0..1536]")]));
+    assert_eq!(each[351], vec![format!("{gate}[539136..540672]"), format!("{up}[539136..540672]")]);
+    assert_eq!(crate::weights::member_shape(&each[7][1], &shape), Some((1536, 4096)));
+    assert!(stack_members(&role(3, "experts_gate_up"), &shape, 351).unwrap_err().msg.contains("where the matrices of 351 experts are stacked"));
+    assert!(d.experts_stacked());
+    assert_eq!((d.fp8_block, d.scales.len()), (Some(128), 85 * 3));
+    assert_eq!(d.scales[&gate], format!("{gate}_scale_inv"));
+    assert_eq!((&d.shapes[&format!("{gate}_scale_inv")], &d.shapes[&format!("{down}_scale_inv")]), (&vec![352, 12, 32], &vec![352, 32, 12]));
+    assert!((88..=90).all(|l| ["gate", "up", "down"].iter().all(|m| !d.scales.contains_key(&format!("model.layers.{l}.moe.{m}_proj.weight")))));
+    assert_eq!(d.shapes["model.layers.91.self_attn.sparse_indexer_q.weight"], vec![4096, 4096]);
+    assert_eq!(d.shapes["model.layers.3.self_attn.sparse_indexer_w.weight"], vec![16, 4096]);
+    // (what is left, by name)
+    let left: Vec<&String> = have.iter().filter(|n| !read.contains(*n)).collect();
+    let parts = ["vision_model.", "vit_large_projector.", "model.layers.92.", "model.layers.93.", "model.layers.94."];
+    assert!(left.iter().all(|n| parts.iter().any(|p| n.starts_with(p)) || n.ends_with(".self_attn.ssmax_s")), "{left:?}");
+    assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [666, 1, 17, 17, 17]);
+    assert_eq!(left.iter().filter(|n| n.ends_with(".self_attn.ssmax_s")).count(), 23);
+    // (its type is the described layers' row's, for the row's words: every lowering refuses it by the indexer's name, `plan.rs` holds what `fit` says)
+    assert_eq!(crate::runtime::config::ModelConfig::from_value(&cfg).unwrap().family(), Some(crate::support::Family::Layers));
+    assert_eq!(crate::dynamic::split::not_run(&d), Some(Indexer::REGIONS_NOT_RUN));
+    // (the text model alone, its type its own: the same layers; its stacks' formats are the wrapper's key's, which it has not)
+    let alone = describe(&cfg["text_config"]).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(format!("{:?}", alone.desc), format!("{:?}", d.desc));
+    assert!(alone.scales.is_empty() && alone.blocks.len() == d.blocks.len());
+}
+
+/// The small Step5 model's config (the logits checks' random one's, tests/fixtures/step5_tiny_manifest.json) with `text` over its text model's keys,
+/// `sparse` over its `sparse_config`'s and `top` over the wrapper's (a null takes a key out).
+fn step5_tiny(text: serde_json::Value, sparse: serde_json::Value, top: serde_json::Value) -> serde_json::Value {
+    let mut c: serde_json::Value = serde_json::from_str(fixture("step5_tiny_manifest.json")["config"].as_str().unwrap()).unwrap();
+    let over = |m: &mut serde_json::Map<String, serde_json::Value>, keys: &serde_json::Value| {
+        for (k, v) in keys.as_object().unwrap() {
+            if v.is_null() {
+                m.remove(k);
+            } else {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+    };
+    over(c["text_config"]["sparse_config"].as_object_mut().unwrap(), &sparse);
+    over(c["text_config"].as_object_mut().unwrap(), &text);
+    over(c.as_object_mut().unwrap(), &top);
+    c
+}
+
+/// Step5's settings as the family's readers read them. The small model's: layers sliding, full, sliding, full; a sliding layer 4 heads over a window
+/// of 8, a full one 8 heads and the indexer (8 index heads of 64, 16 channels turned, regions of 4, the 2 best kept); experts in layers 1 and 2. The
+/// defaults are vLLM's class's. Where the family's two readers take a setting from different keys, or one refuses what the other runs differently, the
+/// config must say one thing; what a reader's kernels alone are written for is not held.
+#[test]
+fn step5s_settings_are_its_readers() {
+    use super::kinds::{Attn, Body, Clamp, Ffn, IndexForm, Mixer, RopeScaling};
+    let none = || serde_json::json!({});
+    let j = |v: serde_json::Value| v;
+    let attns = |c: &serde_json::Value| -> Vec<Attn> {
+        let d = describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+        d.desc.blocks.iter().filter_map(|b| if let Body::Mixer(Mixer::Attention(a)) = &b.body { Some(a.clone()) } else { None }).collect()
+    };
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).err().unwrap_or_else(|| panic!("described, where refused in the words {words:?}")).msg;
+        assert!(e.contains(words), "{e}");
+    };
+    let own = attns(&step5_tiny(none(), none(), none()));
+    assert_eq!(
+        own.iter().map(|a| (a.heads, a.kv_heads, a.head_dim, a.window)).collect::<Vec<_>>(),
+        [(4, 4, 64, Some(8)), (8, 4, 64, None), (4, 4, 64, Some(8)), (8, 4, 64, None)]
+    );
+    assert_eq!(
+        own.iter().map(|a| a.rope.as_ref().map(|r| (r.theta, r.dim, r.freqs))).collect::<Vec<_>>(),
+        [Some((1e4, 64, 32)), Some((1e7, 32, 16)), Some((1e4, 64, 32)), Some((1e7, 32, 16))]
+    );
+    assert!(own.iter().all(|a| a.rope.as_ref().is_some_and(|r| r.scaling == RopeScaling::None)));
+    for (l, a) in own.iter().enumerate() {
+        match (&a.indexer, l % 2) {
+            (None, 0) => {}
+            (Some(ix), 1) => {
+                assert_eq!((ix.heads, ix.head_dim, ix.top_k, ix.block, ix.rope, matches!(ix.form, IndexForm::Regions { .. })), (8, 64, 8, 4, 16, true))
+            }
+            (other, _) => panic!("layer {l}: {other:?}"),
+        }
+    }
+    let d = describe(&step5_tiny(none(), none(), none())).unwrap();
+    assert_eq!(
+        d.desc.blocks.iter().map(|b| matches!(b.body, Body::Ffn(Ffn::Moe(_)))).collect::<Vec<_>>(),
+        [false, false, false, true, false, true, false, false]
+    );
+    assert!(d.scales.is_empty() && d.fp8_block.is_none() && d.mtp_layers == 0 && d.experts_stacked());
+    // (the layer types: required, and the name vLLM saves the whole list under says the same)
+    refused(step5_tiny(j(serde_json::json!({"layer_types": null})), none(), none()), "no layer_types");
+    let saved = serde_json::json!(["sliding_attention", "full_attention", "sliding_attention", "full_attention", "full_attention"]);
+    assert_eq!(attns(&step5_tiny(j(serde_json::json!({"layer_types": null, "layer_types_with_mtp": saved.clone()})), none(), none())), own);
+    refused(
+        step5_tiny(j(serde_json::json!({"layer_types_with_mtp": ["full_attention", "full_attention", "full_attention", "full_attention"]})), none(), none()),
+        "name the model's 4 layers differently",
+    );
+    refused(
+        step5_tiny(j(serde_json::json!({"layer_types": ["sliding_attention", "full_attention"]})), none(), none()),
+        "layer_types has 2 entries for 4 layers",
+    );
+    refused(step5_tiny(j(serde_json::json!({"sliding_window": null})), none(), none()), "sliding_window = None");
+    // (the sliding layers' heads: any of the three keys, the same where more than one says them; none: the model's)
+    let alike = j(serde_json::json!({"num_sliding_attention_heads": null, "attention_other_setting": null, "swa_num_attention_heads": 4}));
+    assert_eq!(attns(&step5_tiny(alike, none(), none())), own);
+    let unsaid = j(serde_json::json!({"num_sliding_attention_heads": null, "attention_other_setting": null, "head_dim_sliding_attention": null}));
+    assert!(attns(&step5_tiny(unsaid, none(), none())).iter().all(|a| a.heads == 8));
+    refused(
+        step5_tiny(j(serde_json::json!({"swa_num_attention_heads": 8})), none(), none()),
+        "swa_num_attention_heads = 8 beside num_sliding_attention_heads = 4",
+    );
+    let wide = serde_json::json!({"attention_type": "sliding_attention", "num_attention_heads": 4, "num_attention_groups": 4, "head_dim": 128});
+    refused(step5_tiny(j(serde_json::json!({"attention_other_setting": wide})), none(), none()), "head_dim = 128 beside the model's head_dim of Some(64)");
+    let full = serde_json::json!({"attention_type": "full_attention", "num_attention_heads": 4});
+    refused(step5_tiny(j(serde_json::json!({"attention_other_setting": full})), none(), none()), "attention_type = \"full_attention\" is not supported");
+    refused(
+        step5_tiny(j(serde_json::json!({"num_attention_groups_full_attention": 2})), none(), none()),
+        "num_attention_groups_full_attention = 2 is not supported (only 4)",
+    );
+    refused(step5_tiny(j(serde_json::json!({"zero_centered": false})), none(), none()), "zero_centered = false is not supported");
+    // (the rotary: a part of the head that is no whole even number of channels is refused; a scaling that moves a frequency stays, on the full
+    // layers alone, which `yarn_only_types` names; a layer with no positions has none, and a full layer's indexer needs them)
+    refused(
+        step5_tiny(j(serde_json::json!({"partial_rotary_factors": [1.0, 0.3, 1.0, 0.5]})), none(), none()),
+        "layer 1's rotary over 0.3 of a head of 64 (19 channels",
+    );
+    let twice =
+        serde_json::json!({"rope_type": "llama3", "factor": 2.0, "original_max_position_embeddings": 32768, "low_freq_factor": 1.0, "high_freq_factor": 32.0});
+    let scaled = attns(&step5_tiny(j(serde_json::json!({"rope_scaling": twice})), none(), none()));
+    assert_eq!(scaled.iter().map(|a| a.rope.as_ref().unwrap().scaling.name()).collect::<Vec<_>>(), ["default", "llama3", "default", "llama3"]);
+    let everywhere = attns(&step5_tiny(j(serde_json::json!({"rope_scaling": twice, "yarn_only_types": null})), none(), none()));
+    assert!(everywhere.iter().all(|a| a.rope.as_ref().unwrap().scaling.name() == "llama3"));
+    // (a scaling kept from the full layers: one reader turns their indexer by it all the same; one that moves no frequency is no such difference)
+    let sliding_only = serde_json::json!({"rope_scaling": twice, "yarn_only_types": ["sliding_attention"]});
+    refused(step5_tiny(sliding_only, none(), none()), "a rotary scaling that yarn_only_types keeps from the full layers");
+    assert_eq!(attns(&step5_tiny(j(serde_json::json!({"yarn_only_types": ["sliding_attention"]})), none(), none())), own);
+    let still = attns(&step5_tiny(j(serde_json::json!({"use_rope_layers": [false, true, true, true], "rope_theta": 500.0})), none(), none()));
+    assert_eq!(still.iter().map(|a| a.rope.as_ref().map(|r| r.theta)).collect::<Vec<_>>(), [None, Some(500.0), Some(500.0), Some(500.0)]);
+    refused(
+        step5_tiny(j(serde_json::json!({"use_rope_layers": [true, false, true, true]})), none(), none()),
+        "layer 1 is a full layer with the sparse indexer and no rotary",
+    );
+    // (the gate, where the config has none)
+    assert!(attns(&step5_tiny(j(serde_json::json!({"use_head_wise_attn_gate": null})), none(), none())).iter().all(|a| a.gate.is_none()));
+    // (the sparse section: no section, full layers over every key; the checkpoint's name for the groups or the reader's; the settings held)
+    assert!(attns(&step5_tiny(j(serde_json::json!({"sparse_config": null})), none(), none())).iter().all(|a| a.indexer.is_none()));
+    assert_eq!(attns(&step5_tiny(none(), j(serde_json::json!({"num_provider_groups": 2, "index_tp_size": 4})), none())), own);
+    refused(step5_tiny(none(), j(serde_json::json!({"num_provider_groups": 2})), none()), "8 index heads in 2 groups beside 4 key-value heads");
+    refused(step5_tiny(none(), j(serde_json::json!({"softmax_variant": "ssmax"})), none()), "softmax_variant is not supported");
+    refused(step5_tiny(none(), j(serde_json::json!({"enabled": false})), none()), "enabled = false is not supported");
+    refused(step5_tiny(none(), j(serde_json::json!({"apply_to_layer_types": ["sliding_attention"]})), none()), "apply_to_layer_types");
+    refused(
+        step5_tiny(none(), j(serde_json::json!({"sparse_indexer_k_norm_type": "rmsnorm"})), none()),
+        "sparse_indexer_k_norm_type = \"rmsnorm\" is not supported",
+    );
+    refused(step5_tiny(none(), j(serde_json::json!({"sparse_indexer_softmax_variant": "entmax"})), none()), "sparse_indexer_softmax_variant \"entmax\"");
+    refused(step5_tiny(none(), j(serde_json::json!({"sparse_indexer_rope_dim": 15})), none()), "15 channels turned");
+    refused(step5_tiny(none(), j(serde_json::json!({"dsa_gate": true})), none()), "config key dsa_gate");
+    refused(step5_tiny(j(serde_json::json!({"step5_sparse_config": {"enabled": true}})), none(), none()), "step5_sparse_config is not supported");
+    let bare = serde_json::json!({"sparse_indexer_softmax_variant": null, "sparse_indexer_ssmax_s_granularity": null, "sparse_indexer_use_rope": null,
+        "compression_method": null, "attention_impl": null, "apply_to_layer_types": null, "enabled": null, "sparse_indexer_num_k_heads": null});
+    assert_eq!(attns(&step5_tiny(none(), bare, none())), own);
+    // (the experts' layers: the string's, which the list repeats; the list alone is one reader's)
+    refused(step5_tiny(j(serde_json::json!({"moe_layers_enum": null})), none(), none()), "moe_layer_list with no moe_layers_enum");
+    refused(step5_tiny(j(serde_json::json!({"moe_layers_enum": "1,3"})), none(), none()), "moe_layers_enum and moe_layer_list name different layers");
+    let first = describe(&step5_tiny(j(serde_json::json!({"moe_layers_enum": null, "moe_layer_list": null})), none(), none())).unwrap();
+    assert_eq!(first.desc.blocks.iter().skip(1).step_by(2).map(|b| matches!(b.body, Body::Ffn(Ffn::Moe(_)))).collect::<Vec<_>>(), [false, true, true, true]);
+    refused(step5_tiny(j(serde_json::json!({"use_moe_router_bias": null})), none(), none()), "use_moe_router_bias is not true");
+    refused(step5_tiny(j(serde_json::json!({"need_fp32_gate": false})), none(), none()), "need_fp32_gate is not true");
+    refused(step5_tiny(j(serde_json::json!({"num_experts_per_tok": 2})), none(), none()), "num_experts_per_tok = 2 is not supported (only 4)");
+    refused(step5_tiny(j(serde_json::json!({"moe_router_activation": "softmax"})), none(), none()), "moe_router_activation");
+    // (the limits: 0 and null are none, a list covers every layer; the routed experts' and the shared one's are two lists)
+    let limits =
+        describe(&step5_tiny(j(serde_json::json!({"swiglu_limits": [7.0, 0, 5.0, 7.0], "swiglu_limits_shared": [null, 6.0, 7.0, 0.0]})), none(), none()))
+            .unwrap();
+    let clamps: Vec<_> = limits
+        .desc
+        .blocks
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|b| match &b.body {
+            Body::Ffn(Ffn::Mlp(m)) => (None, m.clamp),
+            Body::Ffn(Ffn::Moe(m)) => (Some(m.expert.clamp), m.shared.and_then(|s| s.clamp)),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        clamps,
+        [(None, None), (Some(None), Some(Clamp::Activated(6.0))), (Some(Some(Clamp::Activated(5.0))), Some(Clamp::Activated(7.0))), (None, None)]
+    );
+    refused(step5_tiny(j(serde_json::json!({"swiglu_limits_shared": [7.0]})), none(), none()), "swiglu_limits_shared has 1 entries for 4 layers");
+    // (draft layers after the model's: counted and left by their numbers, the lists a layer running on over them)
+    let drafts = serde_json::json!({"num_nextn_predict_layers": 2, "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention",
+        "full_attention", "full_attention"], "rope_theta": [10000.0, 10000000.0, 10000.0, 10000000.0, 10000.0, 10000.0], "moe_layers_enum": "1,2,5", "moe_layer_list": [1, 2, 5]});
+    let dd = describe(&step5_tiny(drafts, none(), none())).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((dd.mtp_layers, dd.desc.blocks.len(), dd.desc.mtp.len()), (2, 8, 0));
+    assert!(
+        dd.unread.contains(&"model.layers.4.".to_string())
+            && dd.unread.contains(&"model.layers.5.".to_string())
+            && !dd.unread.contains(&"model.layers.3.".to_string())
+    );
+    refused(step5_tiny(j(serde_json::json!({"moe_layers_enum": "1,2,4", "moe_layer_list": [1, 2, 4]})), none(), none()), "moe_layers_enum names layer 4 of 4");
+    // (the stored formats: a layer's stacks FP8 with a scale a block of each expert's matrix, but those the list names by vLLM's names of them)
+    let quant = serde_json::json!({"quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128],
+        "modules_to_not_convert": ["model.layers.2.moe.experts.w13_weight", "vision_model.transformer.resblocks.0.attn.q_proj"]}});
+    let q = describe(&step5_tiny(none(), none(), quant)).unwrap_or_else(|e| panic!("{}", e.msg));
+    let mut scaled: Vec<&str> = q.scales.keys().map(String::as_str).collect();
+    scaled.sort_unstable();
+    assert_eq!(
+        scaled,
+        [
+            "model.layers.1.moe.down_proj.weight",
+            "model.layers.1.moe.gate_proj.weight",
+            "model.layers.1.moe.up_proj.weight",
+            "model.layers.2.moe.down_proj.weight"
+        ]
+    );
+    assert_eq!(
+        (&q.shapes["model.layers.1.moe.gate_proj.weight_scale_inv"], &q.shapes["model.layers.2.moe.down_proj.weight_scale_inv"], q.fp8_block),
+        (&vec![16, 1, 4], &vec![16, 4, 1], Some(128))
+    );
+    let odd = serde_json::json!({"quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [96, 96]}});
+    refused(step5_tiny(none(), none(), odd), "in FP8 blocks of 96");
+    // (the wrapper's keys: a key of its own that nobody knows is named)
+    refused(step5_tiny(none(), none(), j(serde_json::json!({"audio_config": {}}))), "config key audio_config");
+    refused(step5_tiny(j(serde_json::json!({"tie_word_embeddings": true})), none(), none()), "tie_word_embeddings = true is not supported");
 }
 
 /// Alpamayo 2 (its two releases' recorded headers) describes the text model of its vision-language model alone, under `vlm.model.language_model.` with its

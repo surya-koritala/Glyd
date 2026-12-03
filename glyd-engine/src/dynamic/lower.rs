@@ -591,6 +591,9 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 Some(crate::runtime::kinds::Indexer { form: IndexForm::Dash(_), .. }) => {
                     return err(format!("{what}: layer {l}: {}", crate::runtime::kinds::Dash::NOT_RUN))
                 }
+                Some(crate::runtime::kinds::Indexer { form: IndexForm::Regions { .. }, .. }) => {
+                    return err(format!("{what}: layer {l}: {}", crate::runtime::kinds::Indexer::REGIONS_NOT_RUN))
+                }
                 Some(ix) => {
                     let IndexForm::Max { norm: inorm, local } = ix.form else {
                         return err(format!(
@@ -6317,6 +6320,59 @@ mod tests {
             assert!(d.forms.contains(&(numbers, super::super::SmallForm::Joined)), "{l}");
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+    }
+
+    /// Step5, its small model (the logits checks' random one) and the release (the recorded header): the description reads every tensor of the
+    /// manifest at the manifest's shape, the indexer's seven a full layer among them, and no lowering takes it: the dense lowering and the table of
+    /// what each lowering runs refuse it by the regions indexer's name, whatever parts a lowering names as its own, and so does the attention's
+    /// operation as a lowering makes it; the operation over the block-max indexer's masks is not its either. With the indexers taken out, and nothing
+    /// else changed, the dense lowering takes both: every other part of the family is one it lowers (the sliding layers' own heads and windows, a
+    /// rotary a layer, the gate a head, the experts with their choice bias beside the shared one, the limits on the activated gates), so the indexer
+    /// is the one part between the family and the executor's operations. (While a query's closed regions number no more than it keeps, 4,104
+    /// positions as released, the layer with its indexer is that attention over every key: `reference::attention`'s test of the layer holds it.)
+    #[test]
+    fn step5_is_refused_by_every_lowering_in_the_regions_indexers_name() {
+        use crate::runtime::kinds::Indexer;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/step5_tiny_manifest.json")).unwrap()).unwrap();
+        let text = manifest["config"].as_str().unwrap();
+        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(kinds.names(), have);
+        for t in manifest["tensors"].as_array().unwrap() {
+            let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+            assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
+        }
+        assert_eq!(have.iter().filter(|n| n.contains(".self_attn.sparse_indexer_")).count(), 2 * 7);
+        let (released, _) = header("Step-5-Preview.json");
+        let rk = crate::runtime::describe::describe(&serde_json::from_str(&released).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        for (d, max_pos) in [(&kinds, 4096), (&rk, 131_072)] {
+            let e = dense(d, vec![1], max_pos).map(|_| ()).unwrap_err().msg;
+            assert_eq!(e, Indexer::REGIONS_NOT_RUN);
+            use super::super::split::{runs, runs_with, DENSE_RUNS, ERNIE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS};
+            for own in [&[][..], DENSE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS, ERNIE_RUNS] {
+                assert_eq!(runs_with(d, own).unwrap_err().msg, Indexer::REGIONS_NOT_RUN);
+            }
+            assert_eq!(runs(d).unwrap_err().msg, Indexer::REGIONS_NOT_RUN);
+        }
+        let Body::Mixer(Mixer::Attention(a)) = &kinds.desc.blocks[2].body else { panic!() };
+        assert_eq!(AttnOp::of(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg, format!("attention: {}", Indexer::REGIONS_NOT_RUN));
+        assert!(AttnOp::kept(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg.contains("no block-max indexer"));
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+        // (the indexers taken out: the layers the dense lowering takes, the small model's and the release's)
+        for (d, max_pos, layers) in [(&kinds, 4096, 4), (&rk, 131_072, 92)] {
+            let mut whole = d.clone();
+            for (b, roles) in whole.desc.blocks.iter_mut().zip(whole.blocks.iter_mut()) {
+                if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
+                    a.indexer = None;
+                    roles.retain(|(r, _)| !r.starts_with("index_"));
+                }
+            }
+            let m = dense(&whole, vec![1], max_pos).unwrap_or_else(|e| panic!("{}", e.msg));
+            assert_eq!(m.layers.len(), layers);
+        }
     }
 
     /// Unlimited OCR's second release, its small model (the logits checks' random one) and the release (the recorded header): the description reads

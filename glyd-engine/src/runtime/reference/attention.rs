@@ -4,12 +4,13 @@
 //! (`IndexForm::Mean`) a query attends only to the tokens it picks (`mean_picks`); with MiniMax M3's (`IndexForm::Max`) each KV head's queries attend
 //! only to the tokens of the blocks that head's index query keeps (`max_picks`). A window that keeps the prompt (`Attn::prompt_kept`) reads the sequence's
 //! prompt length from its cache (`KvCache::prompt`). With DASH's router (`IndexForm::Dash`) a query attends to its local window and to the remote blocks the router reads, each
-//! with a bias (`dash_picks`).
+//! with a bias (`dash_picks`). With Step5's indexer (`IndexForm::Regions`) each KV head's queries attend to the query's own region of positions and to
+//! the closed regions that head's index heads keep by their summaries' weighted scores (`region_choices`).
 
 use super::Libm;
 use super::{act, bf16, dot, norm::norm, rope, softmax, Params};
 use crate::ffi::{err, Result};
-use crate::runtime::kinds::{Attn, AttnRounding, Dash, GateFrom, IndexForm, Indexer, L2Clip, Norm, Rope};
+use crate::runtime::kinds::{Attn, AttnRounding, Dash, GateFrom, IndexForm, Indexer, L2Clip, Norm, NormKind, NormWeight, Rope, RopeStyle};
 
 /// A sequence's keys and values in one layer, each after its norm and rope, with their positions; with an indexer, each token's indexer key (Ibis's:
 /// raw; the block-max indexer's: normed and rotated at the token's position), and how near the last query's picks were to another (`ffn::margin`).
@@ -22,6 +23,9 @@ pub struct KvCache {
     pub k: Vec<Vec<f32>>,
     pub v: Vec<Vec<f32>>,
     pub ikey: Vec<Vec<f32>>,
+    /// With the regions indexer (`IndexForm::Regions`): each token's gate, a value a channel of its key, as its product made it (a region's summary is
+    /// its keys weighed by the softmax of these, `region_summary`). Empty with any other indexer.
+    pub igate: Vec<Vec<f32>>,
     pub margin: f32,
     pub take: Vec<std::collections::VecDeque<Vec<usize>>>,
     pub picked: Option<Vec<Vec<super::mla::Picked>>>,
@@ -157,6 +161,89 @@ pub fn max_choices(ix: &Indexer, local: usize, c: &KvCache, seen: &[usize], q: &
         // (a block kept whatever it scores is above every other in a judge's eyes: a choice without it is no near tie)
         let judged = (0..whole).map(|j| if forced(j) { f32::INFINITY } else { score[j] }).collect();
         out.push(Picked { picks: picks.clone(), own: picks, gap, score: judged, block: b });
+    }
+    Ok(out)
+}
+
+/// A closed region's summary of the regions indexer (`IndexForm::Regions`): a channel at a time, the sum of its tokens' `keys` (each normed and turned at
+/// its own position) weighed by the softmax over those tokens of their `gates`' values in that channel, the tokens in the order of their positions. In
+/// f32, each channel's gates shifted by its own largest. (The family's readers shift every channel by the region's largest gate of any channel and hold
+/// the sum of the weights to 1e-20 at least: the same softmax, but for a channel whose gates are all some hundred below that largest one, whose weights
+/// are 0 there and its summary with them.)
+pub fn region_summary(keys: &[&[f32]], gates: &[&[f32]]) -> Vec<f32> {
+    let dim = keys.first().map_or(0, |k| k.len());
+    (0..dim)
+        .map(|ch| {
+            let top = gates.iter().map(|g| g[ch]).fold(f32::NEG_INFINITY, f32::max);
+            let e: Vec<f32> = gates.iter().map(|g| (g[ch] - top).lexp()).collect();
+            let total: f32 = e.iter().sum();
+            keys.iter().zip(&e).map(|(k, &w)| w * k[ch]).sum::<f32>() / total
+        })
+        .collect()
+}
+
+/// Which of the cache's entries each KV head's queries attend to with the regions indexer (`IndexForm::Regions`, `ix`; `groups` the attention's KV
+/// heads): for the token at `pos`, `q` its normed and turned index queries and `w` its heads' weights as their product made them; the cache's `ikey`
+/// and `igate` every token's turned key and gate, this token's among them. A token is in region position / `block`; the regions before the query's own
+/// are closed, each one key (`region_summary`). Group g (index heads g heads / groups .. (g + 1) heads / groups) scores a closed region by
+/// sum_h w_h (heads / groups)^-0.5 relu(q_h . summary), keeps the `top_k / block` best (every one while they number no more; equal scores keep the
+/// earlier region) and the query's own region whatever it would score: the entries at or before `pos` of those regions, in order.
+///
+/// A record a group (`mla::Picked`): the entries it keeps (`own`, and `picks` the same), how near its choice of closed regions was to another (`gap`;
+/// infinite where every one is kept) and, where the sequence's entries are its positions from 0 on, each closed region's score, so that another choice
+/// of closed regions is judged by them (`Picked::margin_between`); the query's own region, whole or not, is no pool of the record: its entries are
+/// past the pools, and in every choice.
+pub fn region_choices(ix: &Indexer, groups: usize, c: &KvCache, q: &[f32], w: &[f32], pos: u32) -> Result<Vec<super::mla::Picked>> {
+    use super::mla::Picked;
+    let (b, dim) = (ix.block, ix.head_dim);
+    if b == 0 || groups == 0 || ix.heads % groups != 0 || ix.top_k == 0 || ix.top_k % b != 0 {
+        return err(format!(
+            "attention: a regions indexer of {} heads for {groups} KV heads that keeps {} tokens in regions of {b}: whole groups of heads, whole regions, \
+             one at least",
+            ix.heads, ix.top_k
+        ));
+    }
+    if c.ikey.len() != c.pos.len() || c.igate.len() != c.pos.len() || q.len() != ix.heads * dim || w.len() != ix.heads {
+        return err(format!(
+            "attention: a regions indexer of {} query values and {} weights for {} heads of {dim}, {} keys and {} gates for {} tokens",
+            q.len(),
+            w.len(),
+            ix.heads,
+            c.ikey.len(),
+            c.igate.len(),
+            c.pos.len()
+        ));
+    }
+    let (per, keep, own) = (ix.heads / groups, ix.top_k / b, pos as usize / b);
+    let at = |t: usize| c.pos[t] as usize;
+    // (the closed regions before the query's own, each its tokens in the order of their positions)
+    let mut closed: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    for t in (0..c.pos.len()).filter(|&t| at(t) / b < own) {
+        closed.entry(at(t) / b).or_default().push(t);
+    }
+    let mut summary = Vec::with_capacity(closed.len());
+    for (r, toks) in closed.iter_mut() {
+        toks.sort_by_key(|&t| at(t));
+        if toks.len() != b || toks.iter().enumerate().any(|(i, &t)| at(t) != r * b + i) {
+            return err(format!("attention: region {r} before position {pos} holds {} keys, where a closed region is its {b} positions' keys", toks.len()));
+        }
+        let (keys, gates): (Vec<&[f32]>, Vec<&[f32]>) = toks.iter().map(|&t| (&c.ikey[t][..], &c.igate[t][..])).unzip();
+        summary.push(region_summary(&keys, &gates));
+    }
+    let regions: Vec<usize> = closed.keys().copied().collect();
+    let by = 1.0 / (per as f32).sqrt();
+    // (the closed regions as a record's pools, where an entry is its position: regions 0 .. pos / block, each of `block` entries)
+    let whole = c.pos.iter().enumerate().all(|(i, &p)| p as usize == i) && regions.len() == own;
+    let mut out = Vec::with_capacity(groups);
+    for g in 0..groups {
+        let score: Vec<f32> =
+            summary.iter().map(|s| (0..per).map(|i| g * per + i).map(|h| w[h] * by * dot(&q[h * dim..][..dim], s).max(0.0)).sum::<f32>()).collect();
+        let mut ord: Vec<usize> = (0..regions.len()).collect();
+        ord.sort_by(|&x, &y| score[y].total_cmp(&score[x]).then(x.cmp(&y)));
+        let kept: Vec<usize> = ord.iter().take(keep).map(|&i| regions[i]).collect();
+        let picks: Vec<usize> = (0..c.pos.len()).filter(|&t| at(t) <= pos as usize && (at(t) / b == own || kept.contains(&(at(t) / b)))).collect();
+        let judged = if whole { score.clone() } else { Vec::new() };
+        out.push(Picked { picks: picks.clone(), own: picks, gap: super::ffn::margin(&score, keep), score: judged, block: b });
     }
     Ok(out)
 }
@@ -605,10 +692,59 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         }
         _ => None,
     };
+    // (the regions indexer, Step5's: its queries, this token's key and gate and its heads' weights, four products of the block's input; each query head
+    // and the key normed, their first channels turned at this token's position by a rotary of the attention's theta and scaling over those channels
+    // alone; f32 throughout, whatever the attention's rounding)
+    let iregion = match &a.indexer {
+        Some(ix @ Indexer { form: IndexForm::Regions { query, key }, .. }) => {
+            let dim = ix.head_dim;
+            let Some(ar) = a.rope.as_ref() else {
+                return err("attention: a regions indexer with no rotary: its queries and keys turn by a rotary of the attention's theta");
+            };
+            if store.is_some() || a.window.is_some() || ix.heads % nk != 0 || ix.rope == 0 || ix.rope % 2 != 0 || ix.rope > dim || ix.shared {
+                return err(format!(
+                    "attention: a regions indexer of {} heads of {dim}, {} channels turned, for {nk} KV heads under a window of {:?}, another block's keys \
+                     {} or another layer's picks {}: whole groups of index heads a KV head, pairs of channels turned, over every key of its own",
+                    ix.heads,
+                    ix.rope,
+                    a.window,
+                    store.is_some(),
+                    ix.shared
+                ));
+            }
+            let ir = Rope { dim: ix.rope, freqs: ix.rope / 2, freq_dim: ix.rope, style: RopeStyle::Half, mrope: None, ..ar.clone() };
+            let (inv, af) = rope::inv_freq_at(&ir, pos + 1);
+            let (mut q, key_raw, gate, w) = (p.prod("index_q", h)?, p.prod("index_k", h)?, p.prod("index_z", h)?, p.prod("index_w", h)?);
+            if q.len() != ix.heads * dim || key_raw.len() != dim || gate.len() != dim || w.len() != ix.heads {
+                return err(format!(
+                    "attention: a regions indexer's products of {}, {}, {} and {} values for {} heads of {dim}, one key, its gate and a weight a head",
+                    q.len(),
+                    key_raw.len(),
+                    gate.len(),
+                    w.len(),
+                    ix.heads
+                ));
+            }
+            let weight = |n: &Norm, role: &str| -> Result<Option<&[f32]>> { Ok(if n.weight == NormWeight::None { None } else { Some(p.vec(role)?) }) };
+            let qw = weight(query, "index_q_norm")?;
+            for head in q.chunks_mut(dim) {
+                let y = norm(query, head, qw, None);
+                head.copy_from_slice(&y);
+                rope::apply(&ir, &inv, af, head, pos);
+            }
+            let bias = if key.kind == NormKind::Layer { Some(p.vec("index_k_norm_bias")?) } else { None };
+            let mut k = norm(key, &key_raw, weight(key, "index_k_norm")?, bias);
+            rope::apply(&ir, &inv, af, &mut k, pos);
+            c.ikey.push(k);
+            c.igate.push(gate);
+            Some((ix, q, w))
+        }
+        _ => None,
+    };
     // (the indexer's queries, normed and rotated as the attention's, and this token's raw key, from one product)
     let iq = match &a.indexer {
         None => None,
-        Some(_) if imax.is_some() || idash.is_some() => None,
+        Some(_) if imax.is_some() || idash.is_some() || iregion.is_some() => None,
         Some(ix) => {
             let IndexForm::Mean { norm: inorm } = ix.form else {
                 return err(
@@ -637,10 +773,10 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         c.k.push(k);
         c.v.push(v);
     }
-    // (a check's picks for this query, a list a KV head, in the place of the block-max indexer's own)
-    let given: Vec<Option<Vec<usize>>> = match &imax {
-        Some(_) => (0..nk).map(|h| c.take.get_mut(h).and_then(|t| t.pop_front()).filter(|t| !t.is_empty())).collect(),
-        None => Vec::new(),
+    // (a check's picks for this query, a list a KV head, in the place of the block-max indexer's own, or of the regions indexer's)
+    let given: Vec<Option<Vec<usize>>> = match imax.is_some() || iregion.is_some() {
+        true => (0..nk).map(|h| c.take.get_mut(h).and_then(|t| t.pop_front()).filter(|t| !t.is_empty())).collect(),
+        false => Vec::new(),
     };
     let src: &KvCache = match store {
         Some(st) => st,
@@ -674,14 +810,19 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         }
         None => None,
     };
-    let (picked, margin) = match (iq, imax) {
+    // (a choice a KV head: the block-max indexer's, or the regions indexer's)
+    let by_head = match (imax, iregion) {
+        (Some((ix, local, q)), _) => Some(max_choices(ix, local, src, &seen, &q, pos)?),
+        (None, Some((ix, q, w))) => Some(region_choices(ix, nk, src, &q, &w, pos)?),
+        (None, None) => None,
+    };
+    let (picked, margin) = match (iq, by_head) {
         _ if dash.is_some() => dash.unwrap_or_default(),
         (Some((ix, inorm, q)), _) => {
             let (seen, margin) = mean_picks(ix, &inorm, p, src, &seen, &q, &rot, &r16, rope16)?;
             (vec![seen], margin)
         }
-        (None, Some((ix, local, q))) => {
-            let mut each = max_choices(ix, local, src, &seen, &q, pos)?;
+        (None, Some(mut each)) => {
             for (h, (rec, t)) in each.iter_mut().zip(given).enumerate() {
                 if let Some(t) = t {
                     if t.iter().any(|j| !seen.contains(j)) || t.windows(2).any(|w| w[0] >= w[1]) {
@@ -1789,5 +1930,196 @@ mod tests {
         refused(Attn { indexer: Some(Indexer { head_dim: 4, ..ix.clone() }), ..a.clone() }, "a DASH router of 4 beside heads of 8");
         // (a description says the form where it is set, and the other forms' read as they did)
         assert!(format!("{a:?}").contains("form: Dash(Dash { norm:") && !format!("{whole:?}").contains("Dash"));
+    }
+
+    /// The regions indexer (`IndexForm::Regions`, Step5's) of `heads` index heads of `dim` whose first `rope` channels turn, regions of `block`
+    /// positions, the `keep` best kept: the queries normed by one plus a weight, the key by a LayerNorm.
+    fn regions(heads: usize, dim: usize, rope: usize, block: usize, keep: usize) -> Indexer {
+        let key = Norm { kind: NormKind::Layer, weight: NormWeight::Plain, eps: 1e-5, rounding: crate::runtime::kinds::Rounding::F32 };
+        Indexer {
+            heads,
+            head_dim: dim,
+            top_k: keep * block,
+            block,
+            shared: false,
+            form: IndexForm::Regions { query: Norm::rms_plus_one(1e-5), key },
+            rope,
+            rope_style: None,
+            q_in: None,
+            pos_scale: false,
+        }
+    }
+
+    /// A closed region's summary by hand: a channel at a time the keys weighed by the softmax of their gates in that channel. Equal gates, the keys'
+    /// mean; a gate ln 3 above the other, a quarter and three quarters; a gate far below the other, the other key alone, whatever the largest gate of
+    /// another channel is.
+    #[test]
+    fn a_regions_summary_by_hand() {
+        let keys: [&[f32]; 2] = [&[1.0, 2.0, -8.0], &[3.0, 6.0, 4.0]];
+        let gates: [&[f32]; 2] = [&[0.5, 0.0, 300.0], &[0.5, 3f32.lln(), 0.0]];
+        let got = region_summary(&keys, &gates);
+        assert_eq!((got[0], got[2]), (2.0, -8.0));
+        assert!((got[1] - (0.25 * 2.0 + 0.75 * 6.0)).abs() < 1e-6, "{got:?}");
+        // (one key: itself)
+        assert_eq!(region_summary(&keys[..1], &gates[..1]), keys[0]);
+    }
+
+    /// The regions indexer's choice by hand: regions of 2 positions, 2 index heads of 2, one a key-value head, the best closed region kept beside the
+    /// query's own. Seven tokens: regions 0, 1 and 2 are closed (their summaries the keys' means, the gates all 0: [2, 0], [0, 3] and [-3, 2]) and the
+    /// query at position 6 is alone in region 3. Head 0's query is [1, 0] with a weight of 2: its scores are 4, 0 and 2 relu(-3) = 0, so it keeps
+    /// region 0. Head 1's is [0, 1] with a weight of 1: 0, 3 and 2, so it keeps region 1, its choice a third of its largest score from another. A
+    /// weight below 0 turns head 0's best score into its worst: it then keeps the earlier of the two regions that score 0. A gate ln 3 above its
+    /// region's other moves that region's summary. With room for every closed region all are kept and no choice is near another. The records' scores are
+    /// the closed regions', the query's own never among them, whole or not. A region before the query's with a key missing is refused.
+    #[test]
+    fn the_regions_indexers_choice_by_hand() {
+        let ix = regions(2, 2, 2, 2, 1);
+        let ikey: Vec<Vec<f32>> =
+            [[1.0, 0.0], [3.0, 0.0], [0.0, 1.0], [0.0, 5.0], [-4.0, 2.0], [-2.0, 2.0], [9.0, 9.0]].iter().map(|k: &[f32; 2]| k.to_vec()).collect();
+        let cache = |n: usize| KvCache { pos: (0..n as u32).collect(), ikey: ikey[..n].to_vec(), igate: vec![vec![0.0; 2]; n], ..Default::default() };
+        let (q, w) = ([1.0f32, 0.0, 0.0, 1.0], [2.0f32, 1.0]);
+        let c = cache(7);
+        let got = region_choices(&ix, 2, &c, &q, &w, 6).unwrap();
+        assert_eq!((got[0].own.clone(), got[1].own.clone()), (vec![0, 1, 6], vec![2, 3, 6]));
+        assert_eq!((got[0].score.clone(), got[1].score.clone()), (vec![4.0, 0.0, 0.0], vec![0.0, 3.0, 2.0]));
+        assert_eq!((got[0].gap, got[1].gap, got[0].block), (1.0, 1.0 / 3.0, 2));
+        assert!(got.iter().all(|r| r.picks == r.own));
+        // (a weight below 0: the region its head scored best is its worst, and of the two at 0 the earlier is kept)
+        let got = region_choices(&ix, 2, &c, &q, &[-1.0, 1.0], 6).unwrap();
+        assert_eq!((got[0].own.clone(), got[0].score.clone()), (vec![2, 3, 6], vec![-2.0, 0.0, 0.0]));
+        // (the two heads one group: their weighted scores add, each times 2^-0.5; regions 0 and 1 score 4 and 3 over the root, and 0 is kept)
+        let one = region_choices(&ix, 1, &c, &q, &w, 6).unwrap();
+        let by = 1.0 / 2f32.sqrt();
+        assert_eq!((one.len(), one[0].own.clone(), one[0].score.clone()), (1, vec![0, 1, 6], vec![2.0 * by * 2.0, by * 3.0, by * 2.0]));
+        // (a gate: token 1's first channel ln 3 above token 0's, so region 0's summary is [2.5, 0] and head 0 scores it 5)
+        let mut gated = cache(7);
+        gated.igate[1][0] = 3f32.lln();
+        assert!((region_choices(&ix, 2, &gated, &q, &w, 6).unwrap()[0].score[0] - 5.0).abs() < 1e-6);
+        // (the query's own region whole: no pool of the record all the same, and another choice of closed regions is judged by their scores)
+        let got = region_choices(&ix, 2, &cache(6), &q, &w, 5).unwrap();
+        assert_eq!((got[1].own.clone(), got[1].score.clone()), (vec![2, 3, 4, 5], vec![0.0, 3.0]));
+        assert_eq!((got[1].margin_between(&[0, 1, 4, 5]), got[1].margin_between(&[2, 3, 4, 5])), (1.0, 0.0));
+        assert!(got[1].margin_between(&[0, 1, 2, 3]).is_nan());
+        // (room for every closed region: all kept, no choice near another)
+        let all = region_choices(&Indexer { top_k: 6, ..ix.clone() }, 2, &c, &q, &w, 6).unwrap();
+        assert!(all.iter().all(|r| r.own == [0, 1, 2, 3, 4, 5, 6] && r.gap == f32::INFINITY));
+        // (the first region's rows: nothing closed before them)
+        assert_eq!(region_choices(&ix, 2, &cache(2), &q, &w, 1).unwrap()[0].own, vec![0, 1]);
+        // (what it is not)
+        let short = KvCache { pos: vec![1, 2, 3], ikey: ikey[..3].to_vec(), igate: vec![vec![0.0; 2]; 3], ..Default::default() };
+        assert!(region_choices(&ix, 2, &short, &q, &w, 3).unwrap_err().msg.contains("region 0 before position 3 holds 1 keys"));
+        assert!(region_choices(&Indexer { heads: 3, ..ix.clone() }, 2, &c, &q, &w, 6).unwrap_err().msg.contains("whole groups of heads"));
+        assert!(region_choices(&ix, 2, &KvCache { igate: Vec::new(), ..cache(7) }, &q, &w, 6).unwrap_err().msg.contains("0 gates for 7 tokens"));
+    }
+
+    /// A layer with the regions indexer against its parts. Four heads of 8 over two key-value heads, a gate a head, the output product the identity
+    /// (so a row's output is its heads' outputs side by side); four index heads of 8, two a key-value head, their first 4 channels turned, regions of 2
+    /// positions, the best one kept beside the query's own. Each row's index queries, key, gate and weights are made here from the products, the
+    /// norms and a rotary of the attention's theta over 4 channels (not the attention's own, which spans the head); each closed region's summary by the
+    /// plain exponentials; each group's choice by its scores. A row's output is then, bit for bit and a key-value head at a time, the attention with
+    /// no indexer on a cache of the keys that group kept; while one region at most is closed (the first four rows) that is the attention over every
+    /// key, and later rows leave regions out. The cache holds every token's key and gate, and the records are the choices made here. Under a window,
+    /// with no rotary, or with index heads that are no whole groups, the layer is refused.
+    #[test]
+    fn a_layer_with_the_regions_indexer_against_its_parts() {
+        let (nh, nk, hd, hidden, tokens) = (4usize, 2usize, 8usize, 32usize, 11usize);
+        let (plain, mut p) = layer(nh, nk, hd, hidden);
+        let plain = Attn { gate: Some(OutGate { act: crate::runtime::kinds::Act::Sigmoid, from: GateFrom::Head, norm: None }), ..plain };
+        p.put("o", &[hidden, hidden], (0..hidden * hidden).map(|i| if i / hidden == i % hidden { 1.0 } else { 0.0 }).collect());
+        p.put("g", &[nh, hidden], fill("regions.g", nh * hidden, -0.2, 0.2));
+        let ix = regions(4, 8, 4, 2, 1);
+        for (role, rows) in [("index_q", 4 * 8), ("index_k", 8), ("index_z", 8), ("index_w", 4)] {
+            p.put(role, &[rows, hidden], fill(&format!("regions.{role}"), rows * hidden, -0.3, 0.3));
+        }
+        p.put("index_q_norm", &[8], fill("regions.qn", 8, -0.5, 0.5));
+        p.put("index_k_norm", &[8], fill("regions.kn", 8, 0.5, 1.5));
+        p.put("index_k_norm_bias", &[8], fill("regions.kb", 8, -0.1, 0.1));
+        let a = Attn { indexer: Some(ix.clone()), ..plain.clone() };
+        let x = fill("regions.input", tokens * hidden, -1.0, 1.0);
+        let row = |t: usize| &x[t * hidden..][..hidden];
+        // (every token's key and value as the attention holds them, and the attention over every key)
+        let mut all = KvCache::default();
+        let whole: Vec<Vec<f32>> = (0..tokens).map(|t| step(&plain, &p, &mut all, row(t), t as u32).unwrap()).collect();
+        // (the indexer's parts, made here)
+        let IndexForm::Regions { query, key } = ix.form else { unreachable!() };
+        let turn = Rope::plain(1e4, 4);
+        let (inv, af) = rope::inv_freq(&turn);
+        let (mut keys, mut gates, mut queries, mut weights) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for t in 0..tokens {
+            let mut q = p.prod("index_q", row(t)).unwrap();
+            for head in q.chunks_mut(8) {
+                let y = norm(&query, head, Some(p.vec("index_q_norm").unwrap()), None);
+                head.copy_from_slice(&y);
+                rope::apply(&turn, &inv, af, head, t as u32);
+            }
+            let mut k = norm(&key, &p.prod("index_k", row(t)).unwrap(), Some(p.vec("index_k_norm").unwrap()), Some(p.vec("index_k_norm_bias").unwrap()));
+            rope::apply(&turn, &inv, af, &mut k, t as u32);
+            (keys.push(k), gates.push(p.prod("index_z", row(t)).unwrap()), queries.push(q), weights.push(p.prod("index_w", row(t)).unwrap()));
+        }
+        let summary = |r: usize| -> Vec<f32> {
+            (0..8)
+                .map(|ch| {
+                    let e: Vec<f32> = (0..2).map(|i| gates[2 * r + i][ch].lexp()).collect();
+                    (e[0] * keys[2 * r][ch] + e[1] * keys[2 * r + 1][ch]) / (e[0] + e[1])
+                })
+                .collect()
+        };
+        let chosen = |t: usize, g: usize| -> Vec<usize> {
+            let score = |r: usize| -> f32 {
+                let s = summary(r);
+                (0..2).map(|i| 2 * g + i).map(|h| weights[t][h] / 2f32.sqrt() * dot(&queries[t][h * 8..][..8], &s).max(0.0)).sum()
+            };
+            let best = (0..t / 2).max_by(|&x, &y| score(x).total_cmp(&score(y)).then(y.cmp(&x)));
+            (0..=t).filter(|&j| j / 2 == t / 2 || Some(j / 2) == best).collect()
+        };
+        let mut c = KvCache { picked: Some(vec![Vec::new(); nk]), ..KvCache::default() };
+        let mut left_out = 0;
+        for t in 0..tokens {
+            let got = step(&a, &p, &mut c, row(t), t as u32).unwrap();
+            for g in 0..nk {
+                let picks = chosen(t, g);
+                assert_eq!(c.picked.as_ref().unwrap()[g][t].own, picks, "row {t}, key-value head {g}");
+                let mut part = KvCache::default();
+                for &j in picks.iter().filter(|&&j| j != t) {
+                    (part.pos.push(all.pos[j]), part.k.push(all.k[j].clone()), part.v.push(all.v[j].clone()));
+                }
+                let want = step(&plain, &p, &mut part, row(t), t as u32).unwrap();
+                assert_eq!(got[g * 16..][..16], want[g * 16..][..16], "row {t}, key-value head {g}");
+                left_out += usize::from(picks.len() <= t);
+            }
+            assert_eq!(got == whole[t], t < 4 || (0..nk).all(|g| chosen(t, g).len() == t + 1), "row {t} against every key");
+            assert_eq!((&c.ikey[t], &c.igate[t]), (&keys[t], &gates[t]), "row {t}: the cache's key and gate");
+        }
+        assert!(left_out >= 12, "{left_out} choices leave a region out");
+        assert_eq!((c.k, c.v, c.ikey.len(), c.igate.len()), (all.k, all.v, tokens, tokens));
+        // (a check's picks in the place of a group's own: taken for that key-value head, the other's its own)
+        let mut given = KvCache { take: vec![Default::default(); nk], picked: Some(vec![Vec::new(); nk]), ..KvCache::default() };
+        for t in 0..6 {
+            if t == 5 {
+                given.take[1].push_back(vec![0, 1, 2, 3, 4, 5]);
+            } else {
+                given.take.iter_mut().for_each(|q| q.push_back(Vec::new()));
+            }
+            if t == 5 {
+                given.take[0].push_back(Vec::new());
+            }
+            let got = step(&a, &p, &mut given, row(t), t as u32).unwrap();
+            if t == 5 {
+                assert_eq!((&got[16..], &got[..16] != &whole[t][..16]), (&whole[t][16..], chosen(t, 0).len() < 6));
+                let rec = &given.picked.as_ref().unwrap()[1][t];
+                assert_eq!((rec.picks.clone(), rec.own.clone()), (vec![0, 1, 2, 3, 4, 5], chosen(t, 1)));
+            }
+        }
+        // (what it is not)
+        let refused = |a: Attn, words: &str| {
+            let e = step(&a, &p, &mut KvCache::default(), row(0), 0).unwrap_err();
+            assert!(e.msg.contains(words), "{}", e.msg);
+        };
+        refused(Attn { window: Some(4), ..a.clone() }, "under a window of Some(4)");
+        refused(Attn { rope: None, ..a.clone() }, "a regions indexer with no rotary");
+        refused(Attn { indexer: Some(Indexer { heads: 3, ..ix.clone() }), ..a.clone() }, "a regions indexer of 3 heads of 8");
+        refused(Attn { indexer: Some(Indexer { rope: 3, ..ix.clone() }), ..a.clone() }, "3 channels turned");
+        // (a description says the form where it is set)
+        assert!(format!("{a:?}").contains("form: Regions { query:") && !format!("{plain:?}").contains("Regions"));
     }
 }
