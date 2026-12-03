@@ -7571,8 +7571,58 @@ fn longcat_flash_describes_its_release() {
     assert_eq!(crate::support::family(text, "LongCat-Flash-Chat").unwrap(), crate::support::Family::LongCat);
 }
 
-/// The LongCat-Flash builder refuses in words what its readers read apart or what no kind holds: Flash-Lite's and Flash-Lite-Sparse's n-gram
-/// embedding (by their architectures), `num_hidden_layers`, a scale of the latents turned off, an attention other than the latent one, a draft key
+/// LongCat-Flash-Lite by its recorded header (meituan-longcat/LongCat-Flash-Lite, `LongcatFlashNgramForCausalLM`): LongCat-Flash's five blocks a layer
+/// after the averaged n-gram embedding, its tables' sizes and the projections' shapes the checkpoint's, every tensor read but the draft layer's; every
+/// lowering refuses it in the embedding's name, and its family is LongCat-Flash's. The small model's config (the logits checks') describes the same kind;
+/// an n-gram embedding whose tables do not divide the width, of a ratio that makes no whole table, or with no end token is refused in words.
+#[test]
+fn longcat_flash_lite_describes_its_n_gram_embedding() {
+    use super::kinds::{NgramMean, TableAt};
+    let h = fixture("headers/LongCat-Flash-Lite.json");
+    let text = h["config"].as_str().unwrap();
+    let c: serde_json::Value = serde_json::from_str(text).unwrap();
+    let d = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    let (vocab, hidden) = (c["vocab_size"].as_u64().unwrap(), c["hidden_size"].as_u64().unwrap() as usize);
+    let g = d.desc.embed.ngram.expect("an n-gram embedding");
+    let (order, splits) = (c["emb_neighbor_num"].as_u64().unwrap() as usize, c["emb_split_num"].as_u64().unwrap() as usize);
+    let base = (c["ngram_vocab_size_ratio"].as_f64().unwrap() * vocab as f64) as u64;
+    let eos = c["eos_token_id"].as_u64().unwrap() as u32;
+    assert_eq!(g, NgramMean { order, splits, base, radix: vocab, eos, table: TableAt::Host });
+    assert_eq!((d.desc.blocks.len() % 5, d.desc.embed.table), (0, TableAt::Gpu));
+    let roles: Vec<(&str, usize)> = d.extra.iter().map(|(r, s)| (r.as_str(), s.names().len())).collect();
+    assert_eq!(roles, [("ngram", g.tables()), ("ngram_proj", g.tables())]);
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    let last = format!("model.ngram_embeddings.embedders.{}.weight", g.tables() - 1);
+    assert_eq!(d.shapes[&last], vec![(base + 2 * g.tables() as u64 - 1) as usize, hidden / g.tables()]);
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(have.iter().filter(|n| !d.names().contains(*n)).all(|n| n.starts_with("model.mtp.")));
+    assert_eq!(crate::dynamic::split::not_run(&d), Some(NgramMean::NOT_RUN));
+    assert_eq!(crate::dynamic::split::not_run_except(&d, crate::dynamic::split::PLAIN_RUNS), Some(NgramMean::NOT_RUN));
+    assert!(crate::dynamic::split::loader(&d).map(|_| ()).unwrap_err().msg.contains(NgramMean::NOT_RUN));
+    assert_eq!(crate::support::family(text, "LongCat-Flash-Lite").unwrap(), crate::support::Family::LongCat);
+    // (the small model: 2 tables for each order of 2 to 5 over twice its vocabulary)
+    let tiny: serde_json::Value = serde_json::from_str(fixture("longcat_lite_tiny_manifest.json")["config"].as_str().unwrap()).unwrap();
+    let t = describe(&tiny).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(t.desc.embed.ngram, Some(NgramMean { order: 5, splits: 2, base: 8192, radix: 4096, eos: 2, table: TableAt::Host }));
+    let with = |keys: serde_json::Value| {
+        let mut c = tiny.clone();
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        describe(&c).map(|_| ()).unwrap_err().msg
+    };
+    assert!(with(serde_json::json!({"emb_split_num": 3})).contains("each a whole part of the width"));
+    assert!(with(serde_json::json!({"ngram_vocab_size_ratio": 0.3})).contains("whole tables of whole rows"));
+    assert!(with(serde_json::json!({"emb_neighbor_num": 1})).contains("an n-gram embedding of 2 tables for each order up to 1"));
+    assert!(with(serde_json::json!({"eos_token_id": null})).contains("no eos_token_id"));
+    assert!(with(serde_json::json!({"oe_split_num": 2})).contains("oe_split_num"));
+}
+
+/// The LongCat-Flash builder refuses in words what its readers read apart or what no kind holds: Flash-Lite-Sparse's indexer (by its architecture),
+/// Flash-Lite's n-gram embedding without its keys and those keys in a model without it, `num_hidden_layers`, a scale of the latents turned off, an attention other than the latent one, a draft key
 /// left alone; unsaid, the routed experts' scale is 6 and no identity expert is a model without them.
 #[test]
 fn longcat_flash_reads_its_config_as_its_readers_agree() {
@@ -7594,8 +7644,9 @@ fn longcat_flash_reads_its_config_as_its_readers_agree() {
         let e = describe(&c).map(|_| ()).unwrap_err().msg;
         assert!(e.contains(words), "{words}: {e}");
     };
-    refused(with(serde_json::json!({"architectures": ["LongcatFlashNgramForCausalLM"]})), super::describe::LONGCAT_NGRAM_NOT_DESCRIBED);
-    refused(with(serde_json::json!({"architectures": ["LongcatCausalLM"]})), super::describe::LONGCAT_NGRAM_NOT_DESCRIBED);
+    refused(with(serde_json::json!({"architectures": ["LongcatFlashNgramForCausalLM"]})), "without ngram_vocab_size_ratio");
+    refused(with(serde_json::json!({"architectures": ["LongcatCausalLM"]})), super::describe::LONGCAT_SPARSE_NOT_DESCRIBED);
+    refused(with(serde_json::json!({"ngram_vocab_size_ratio": 2})), "whose architecture has no n-gram embedding");
     refused(with(serde_json::json!({"num_hidden_layers": 4})), "num_hidden_layers");
     refused(with(serde_json::json!({"mla_scale_kv_lora": false})), "mla_scale_kv_lora = false");
     refused(with(serde_json::json!({"attention_method": "LSA"})), "attention_method");

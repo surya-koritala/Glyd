@@ -2524,6 +2524,17 @@ pub fn longcat_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/longcat_tiny_manifest.json"), out, seed, true, "LongCat-Flash model")
 }
 
+/// LongCat-Flash-Lite's small model (`longcat_random`'s layers under the release's architecture, `LongcatFlashNgramForCausalLM`, after its hashed n-gram
+/// embedding: 2 tables for each order of 2 to 5, table i of 2 x 4096 + 2 i + 1 rows of 32, each with a projection to the width of 256, averaged with the
+/// word embedding): the family's case, no release's. The fixed tokens begin with the end token (2), so the walk back of the tokens after it stops there.
+/// Its seed is `LONGCAT_LITE_SEED`.
+pub fn longcat_lite_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/longcat_lite_tiny_manifest.json"), out, LONGCAT_LITE_SEED, true, "LongCat-Flash-Lite model")
+}
+
+/// The seed of `longcat_lite_random`'s draw.
+pub const LONGCAT_LITE_SEED: u64 = 0x2026_1203_0000_0c48;
+
 /// Unlimited OCR's small text model (four layers 512 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; 4 heads of 128 over 4
 /// key heads with the plain rotary over the head, every layer's attention over a window of 2 positions that keeps the prompt; the first layer's
 /// feed-forward the gated MLP of 1024, the others' 16 experts of 128, 4 a token by the softmax of the router's logits, not divided by their sum, beside
@@ -3957,6 +3968,18 @@ fn dash_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
     }
 }
 
+/// The engine of a model whose embedding is averaged with hashed n-gram tables (LongCat-Flash-Lite's): none yet. Every lowering refuses the model by the
+/// part's name (`kinds::NgramMean::NOT_RUN`, `split::not_run`), and logitscheck then skips the case's levels (`NOT_ON_EXECUTOR`); a description that is
+/// refused by another part, or by none, is an error here, so that the case is given its engine when a lowering runs it.
+fn ngram_mean_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
+    let (d, _) = crate::runtime::describe::describe_dir(dir)?;
+    match crate::dynamic::split::not_run(&d) {
+        Some(p) if p == crate::runtime::kinds::NgramMean::NOT_RUN => err(format!("{NOT_ON_EXECUTOR}: {p}")),
+        Some(p) => err(format!("refused by another part than its n-gram embedding: {p}")),
+        None => err("the averaged n-gram embedding lowers now: give the case the latent attention's engine (`glm_dsa_engine`)"),
+    }
+}
+
 /// Every case: a model of the family's layout with its layer kinds, at random (a fixed seed) and small: only models released in the last six months are tested, and those that are recent are larger than a 16 GB card holds.
 pub fn cases() -> Vec<Case> {
     vec![
@@ -4420,6 +4443,17 @@ pub fn cases() -> Vec<Case> {
             family: "LongCat-Flash (two latent attentions and two MLPs a layer, their latents scaled after their norms; experts on the first MLP's normed input added last, among them experts that are the identity)",
             weights: Weights::Random(longcat_random),
             engine: glm_dsa_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 3 experts of 12 by a softmax: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "longcat-lite",
+            family: "LongCat-Flash-Lite (LongCat-Flash's layers after a hashed n-gram embedding averaged with the word embedding: a table an order and a split, each row projected)",
+            weights: Weights::Random(longcat_lite_random),
+            engine: ngram_mean_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 3 experts of 12 by a softmax: near ties that a bf16 engine takes either way)

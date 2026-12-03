@@ -407,6 +407,14 @@
     "plan": "f72856f09c261a07",
     "family": "LongCat"
   },
+  "headers/LongCat-Flash-Lite.json": {
+    "blocks": 70,
+    "tensors": 11143,
+    "kinds": "ceec9777a3e881a6",
+    "weights": "10e87d8ee38e7964",
+    "plan": "52b4f90b5e8f1e62",
+    "family": "LongCat"
+  },
   "headers/Mellum2.1-12B-A2.5B-Instruct.json": {
     "blocks": 56,
     "tensors": 5631,

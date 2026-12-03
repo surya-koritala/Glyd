@@ -449,7 +449,7 @@ mod tests {
         let desc = ModelDesc {
             hidden: D,
             vocab: 32,
-            embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu },
+            embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
             blocks: layers.iter().map(|l| l.block.clone()).collect(),
             final_norm: Norm::rms(1e-6),
             head: Head {
@@ -473,6 +473,7 @@ mod tests {
             layers,
             p: Params::new(),
             record: None,
+            before: Vec::new(),
             order: Vec::new(),
         };
         let tokens: Vec<u32> = (0..14).map(|t| (t * 7 + 3) % 32).collect();

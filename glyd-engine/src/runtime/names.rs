@@ -705,6 +705,8 @@ pub mod part {
         ("o", "o_proj.weight"),
     ];
     /// A dense MLP under `mlps.{0,1}` (its norm before it is the layer's `post_attention_layernorm.{0,1}`).
+    /// Flash-Lite's n-gram embedding under `ngram_embeddings`: a table and a projection a table number (`{S}`), each role those stacked (`shards`).
+    pub const LONGCAT_NGRAM: Roles = &[("ngram", "embedders.{S}.weight"), ("ngram_proj", "post_projs.{S}.weight")];
     pub const LONGCAT_MLP: Roles = &[("gate", "gate_proj.weight"), ("up", "up_proj.weight"), ("down", "down_proj.weight")];
     /// The block of experts: its router (`classifier`, the routed experts' rows then the identity ones') with the choice bias, the routed experts.
     pub const LONGCAT_MOE: Roles = &[

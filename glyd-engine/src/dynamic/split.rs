@@ -1059,6 +1059,10 @@ pub const GATED_DELTA_RUNS: &[&str] = &[crate::runtime::kinds::Moe::BANK_NOT_RUN
 pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> Option<&'static str> {
     use crate::runtime::describe::Source;
     let open = |part: &'static str| (!own.contains(&part)).then_some(part);
+    // (hashed n-gram tables averaged with the word embedding, LongCat-Flash-Lite's: no lowering's; asked first, so that the refusal names it)
+    if d.desc.embed.ngram.is_some() {
+        return Some(crate::runtime::kinds::NgramMean::NOT_RUN);
+    }
     let heads = d.mtp.iter().flat_map(|(blocks, own)| blocks.iter().chain(std::iter::once(own)));
     let mut roles = d.blocks.iter().chain(std::iter::once(&d.extra)).chain(heads).flatten();
     if roles.any(|(r, s)| matches!(s, Source::Transposed(_)) || (r == "hc_scale" && matches!(s, Source::Rows(_)))) {
