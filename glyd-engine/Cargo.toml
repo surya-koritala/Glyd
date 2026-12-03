@@ -25,10 +25,10 @@ tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 sha2 = "0.11"
 # the CPU reference's exp, log, tanh, powf, sin and cos (src/runtime/reference): musl's, in Rust, the same bits on every computer, where each system's libm rounds some values otherwise
 libm = "0.2.16"
-# every outbound request (src/net.rs): `socks-proxy` for an ALL_PROXY that names a SOCKS proxy (the feature has no crates of its own)
+# every outbound request (src/net.rs, which is glyd-net/src/net.rs taken by its path: the engine is outside the dependency policy, deny.toml, and an edge to
+# the glyd-net crate would take that crate out of the policy's sight). `socks-proxy` for an ALL_PROXY that names a SOCKS proxy (the feature has no crates of
+# its own); the operating system's certificate store read as certificates, and the built-in roots as certificates too
 ureq = { version = "3", features = ["socks-proxy"] }
-# the certificate authorities a connection trusts beside the built-in ones (src/net.rs): the operating system's store, read as certificates, and the built-in
-# roots as certificates too (ureq's own built-in set is trust anchors, which cannot be joined with a list)
 rustls-native-certs = "0.8"
 webpki-root-certs = "1"
 llguidance = { version = "1.9.1", default-features = false, features = ["lark", "referencing", "ahash"] }

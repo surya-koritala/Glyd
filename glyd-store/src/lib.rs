@@ -305,6 +305,11 @@ impl Backend for LocalBackend {
     }
 }
 
+/// The network rules of the S3 client (the proxy the environment names, the certificate authorities a connection trusts): a copy of glyd-net/src/net.rs,
+/// the one set of rules of the repository's programs, kept in this crate's own sources because this crate is published and that one is not. Not every
+/// rule has a use here (the offline switch is the engine's).
+#[allow(dead_code)]
+mod net;
 pub mod s3;
 pub use s3::S3Backend;
 

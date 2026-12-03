@@ -1,0 +1,27 @@
+[package]
+name = "glyd-net"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "The one HTTP client of Glyd's programs: the proxy the environment names, the certificate authorities a connection trusts (the built-in ones, the system's store, the files SSL_CERT_FILE and its kin name) and the offline switch"
+repository = "https://github.com/surya-koritala/Glyd"
+license = "Apache-2.0"
+# Not published: a crate that is (glyd-store) carries a copy of src/net.rs in its own sources, which tests/one_client.rs holds equal to this one.
+publish = false
+
+[features]
+# A proxy that inspects TLS, with a certificate authority made on the spot, for the tests of the crates that ask through this one (src/testing.rs).
+testing = ["dep:rcgen", "dep:rustls"]
+
+[dependencies]
+# (`socks-proxy` for an ALL_PROXY that names a SOCKS proxy: the feature has no crates of its own)
+ureq = { version = "3.4.2", default-features = false, features = ["rustls", "socks-proxy"] }
+# the certificate authorities a connection trusts beside the built-in ones: the operating system's store, read as certificates, and the built-in roots as
+# certificates too (ureq's own built-in set is trust anchors, which cannot be joined with a list)
+rustls-native-certs = "0.8"
+webpki-root-certs = "1"
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "crypto"], optional = true }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+
+[lints]
+workspace = true

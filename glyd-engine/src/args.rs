@@ -45,6 +45,7 @@ const SWITCHES: &[&str] = &[
     "gpu",
     "fp8",
     "real",
+    "puzzle",
     "predict",
     "load",
     "no-gpu",
