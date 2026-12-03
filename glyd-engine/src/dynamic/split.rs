@@ -1211,6 +1211,12 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
+    // (entries the head never writes: the dense lowering and Inkling 2's mask them, `ModelDesc::masked`)
+    if d.desc.head.masked.is_some() {
+        if let Some(p) = open(Head::MASK_NOT_RUN) {
+            return Some(p);
+        }
+    }
     // (looped depth is the dense lowering's (`lower::dense`), the normalized layers' (`ngpt::RUNS`) and the latent attention's on plain residuals
     // (`PLAIN_RUNS`, `lower::latent_moe`))
     if d.looped.is_some() {
@@ -1342,6 +1348,7 @@ pub const DENSE_RUNS: &[&str] = &[
     crate::runtime::kinds::Router::LEARNED_SCALE_NOT_RUN,
     DEINTERLEAVED_NOT_RUN,
     crate::runtime::kinds::Attn::PROMPT_KEPT_NOT_RUN,
+    crate::runtime::kinds::Head::MASK_NOT_RUN,
 ];
 
 /// The refusal of a matrix whose rows the checkpoint stores as two halves interleaved (`describe::Source::Deinterleaved`, Inkling's gate and up) by a

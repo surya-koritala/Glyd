@@ -2093,11 +2093,20 @@ impl Head {
     pub const CORRECTION_NOT_RUN: &'static str = "the logits' four-part correction, which the executor does not run yet";
     /// The refusal of logits scaled a vocabulary entry (`vocab_scale`) by a lowering whose head does not scale them: the CPU reference computes it, the
     /// executor's head scales them in a model of the normalized residual (`dynamic::ngpt`).
+    /// Vocabulary entries [from, to) the model never writes: their logits are `Head::MASKED` after everything else of the head, so no sampler picks one
+    /// and none has a probability. Inkling's and Inkling 2's rows past `unpadded_vocab_size` (the head's padding, which transformers' and llama.cpp's
+    /// readers drop), Alpamayo 2 Super's trajectory tokens (prompts hold them; vLLM's reader masks their logits). None elsewhere.
+    pub masked: Option<(u32, u32)>,
     pub const VOCAB_SCALE_NOT_RUN: &'static str =
         "the logits scaled a vocabulary entry, outside a model of the normalized residual, which the executor does not run yet";
 }
+    /// A masked entry's logit (`masked`): the bf16 value of the bytes fe fe, -1.984375 x 2^126, which the executor writes with a byte fill over the
+    /// entries' logits. Its probability is 0 in f32 beside any logit a head makes, and it is a number, where a log-probability must be one.
+    pub const MASKED: f32 = f32::from_bits(0xfefe_0000);
+    /// The refusal of a head with masked entries (`masked`) by a lowering that does not mask them: the dense lowering and Inkling 2's do.
+    pub const MASK_NOT_RUN: &'static str = "vocabulary entries the head never writes, which this layout of the executor does not mask yet";
 
-/// The derived form, with `rounding` said only where the logits round and `correction` only where they are corrected: the other heads' descriptions
+/// The derived form, with `rounding` said only where the logits round, `correction` only where they are corrected and `masked` only where entries are: the other heads' descriptions
 /// read as they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Head {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2119,6 +2128,9 @@ impl std::fmt::Debug for Head {
 /// The residual stream(s) into the final norm.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Collapse {
+        if let Some(m) = &self.masked {
+            s.field("masked", m);
+        }
     /// The one stream.
     None,
     /// The streams' mean (GLM-5.3-Flash).

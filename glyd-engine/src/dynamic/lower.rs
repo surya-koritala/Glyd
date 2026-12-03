@@ -216,6 +216,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         stored: Default::default(),
         correction: None,
         logit_chan: None,
+        masked: None,
     })
 }
 
@@ -1585,6 +1586,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         stored: d.stored(),
         correction: None,
         logit_chan: None,
+        masked: m.head.masked,
     })
 }
 
@@ -1891,6 +1893,7 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
         stored: Default::default(),
         correction: None,
         logit_chan: None,
+        masked: None,
     })
 }
 
@@ -2350,6 +2353,7 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
         stored: Default::default(),
         correction: None,
         logit_chan: None,
+        masked: None,
     })
 }
 
@@ -2520,6 +2524,7 @@ pub fn nemotron(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage)
         stored: Default::default(),
         correction: None,
         logit_chan: None,
+        masked: None,
     })
 }
 
@@ -2693,6 +2698,7 @@ pub fn muse(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> 
         stored: Default::default(),
         correction: None,
         logit_chan: None,
+        masked: None,
     })
 }
 
@@ -3559,6 +3565,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
         stored: d.stored(),
         correction: None,
         logit_chan: None,
+        masked: None,
     })
 }
 
@@ -4125,6 +4132,7 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
         stored: Default::default(),
         correction: None,
         logit_chan: None,
+        masked: None,
     })
 }
 
@@ -4572,6 +4580,7 @@ pub fn depth_gated(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Sta
         stored: Default::default(),
         correction: None,
         logit_chan: None,
+        masked: None,
     })
 }
 
@@ -5405,6 +5414,10 @@ mod tests {
         assert_eq!(format!("{d:?}"), format!("{:?}", super::super::split::lowered_described(&k, 4, 4096).unwrap()), "the planner's lowering is the dense one");
         let Op::RmsNorm { x: Slot::X, w, y: Slot::X, weight: NormW::Plain, .. } = d.first else { panic!("{:?}", d.first) };
         assert_eq!(d.small[w], "model.llm.embed_norm.weight");
+        // (the head's rows past the unpadded vocabulary are filled, `ModelDesc::masked`; a lowering that masks none refuses the description by the part's name)
+        assert_eq!(d.masked, Some((4000, 4096)));
+        let refusal = super::super::split::runs_with(&k, super::super::split::PLAIN_RUNS).unwrap_err().msg;
+        assert_eq!(refusal, crate::runtime::kinds::Head::MASK_NOT_RUN);
         // (a state a convolution: the keys' and values' channels, the output's and the feed-forward's 256, each its last 3 inputs, fp32)
         let kv = |l: usize| if l % 2 == 0 { 256 } else { 128 };
         let want: Vec<usize> = (0..4).flat_map(|l| [kv(l) * 3 * 4, 256 * 3 * 4, 256 * 3 * 4]).collect();

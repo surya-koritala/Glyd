@@ -479,5 +479,6 @@ pub(crate) fn kimi_desc(k: &KimiDims, ls: &[KimiLayer], starts: &[bool], st: &St
         stored: Default::default(),
         correction: None,
         logit_chan: None,
+        masked: None,
     }
 }

@@ -9366,3 +9366,37 @@ fn a_save_names_each_stacked_experts_rows() {
         assert!(stacks >= forms, "{manifest}: {stacks} stacks");
     }
 }
+
+/// The entries a head never writes (`Head::masked`), as each family's readers leave them out: Inkling's and Inkling 2's rows past `unpadded_vocab_size`
+/// (transformers cuts the logits there; llama.cpp's vocabulary ends there), from the releases' configs and the small models'; none where the key is
+/// unsaid or says the whole vocabulary; a size of none or past the vocabulary refused. The description's text says the range only where there is one.
+#[test]
+fn the_inklings_padded_head_rows_are_never_written() {
+    for name in ["Inkling", "Inkling-Small", "Inkling-2-Small-MXFP8"] {
+        let cfg: serde_json::Value = serde_json::from_str(fixture(&format!("headers/{name}.json"))["config"].as_str().unwrap()).unwrap();
+        let d = describe(&cfg).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!((d.desc.vocab, d.desc.head.masked), (201_024, Some((200_058, 201_024))), "{name}");
+        assert!(format!("{:?}", d.desc.head).contains("masked: (200058, 201024)"), "{name}");
+    }
+    for name in ["inkling_tiny_manifest.json", "inkling2_tiny_manifest.json"] {
+        let cfg: serde_json::Value = serde_json::from_str(fixture(name)["config"].as_str().unwrap()).unwrap();
+        assert_eq!(describe(&cfg).unwrap_or_else(|e| panic!("{name}: {}", e.msg)).desc.head.masked, Some((4000, 4096)), "{name}");
+        let with = |v: serde_json::Value| {
+            let mut c = cfg.clone();
+            let t = c["text_config"].as_object_mut().unwrap();
+            match v {
+                serde_json::Value::Null => t.remove("unpadded_vocab_size"),
+                v => t.insert("unpadded_vocab_size".into(), v),
+            };
+            describe(&c)
+        };
+        for whole in [serde_json::Value::Null, 4096.into()] {
+            let d = with(whole).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+            assert!(d.desc.head.masked.is_none() && !format!("{:?}", d.desc.head).contains("masked"), "{name}");
+        }
+        for bad in [0, 4097] {
+            let e = with(bad.into()).map(|_| ()).unwrap_err().msg;
+            assert!(e.contains(&format!("unpadded_vocab_size = {bad} of vocab_size = 4096")), "{name}: {e}");
+        }
+    }
+}

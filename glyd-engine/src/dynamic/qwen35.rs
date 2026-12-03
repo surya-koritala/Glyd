@@ -326,6 +326,7 @@ pub fn describe(c: &crate::qwen35::Config35, st: &Stage) -> Result<ModelDesc> {
         stored: Default::default(),
         correction: None,
         logit_chan: None,
+        masked: None,
     })
 }
 
