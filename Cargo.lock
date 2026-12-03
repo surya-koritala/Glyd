@@ -2524,6 +2524,7 @@ dependencies = [
 name = "starlings-adapters"
 version = "0.1.0"
 dependencies = [
+ "glyd-net",
  "nvml-wrapper",
  "process-wrap",
  "rustix",
@@ -2545,6 +2546,7 @@ dependencies = [
  "base64 0.23.1",
  "ctrlc",
  "dirs",
+ "glyd-net",
  "httparse",
  "mdns-sd",
  "rusqlite",
@@ -2589,6 +2591,7 @@ name = "starlings-security"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "glyd-net",
  "httparse",
  "if-addrs",
  "interprocess",

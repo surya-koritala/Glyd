@@ -144,6 +144,32 @@ files were inspected and `deny.toml` permits only those exact package versions.
 No advisory/source checks are disabled. GLY-205 must retain applicable license
 texts/notices before any distribution; this does not select the project license.
 
+## Provider access behind a proxy (issue 252)
+
+Starlings' provider client (`catalog/hub.rs`) asks through `glyd-net`, the one HTTP
+client of the repository's programs, so that it follows the proxy the environment
+names and trusts a company's certificate authority as the engine and the store do.
+The requests to an adapter's own process and to a cluster's own addresses take
+`glyd-net`'s `direct` settings (no proxy, plain http), as they did.
+
+| Dependency | Locked version | Declared license | Purpose |
+| --- | --- | --- | --- |
+| glyd-net (this repository) | 0.1.0 | Apache-2.0 | Proxy selection, certificate authorities, the offline switch; forbids unsafe code |
+| [rustls-native-certs](https://github.com/rustls/rustls-native-certs) | 0.8.5 | Apache-2.0 OR ISC OR MIT | Reads the operating system's certificate store |
+| [webpki-root-certs](https://github.com/rustls/webpki-roots) | 1.0.12 | CDLA-Permissive-2.0 | The built-in authorities as certificates, joined with the system's and a company's |
+| [openssl-probe](https://github.com/rustls/openssl-probe) | 0.2.2 | MIT OR Apache-2.0 | Finds a Linux distribution's certificate bundle (through rustls-native-certs) |
+| [schannel](https://github.com/steffengy/schannel-rs) | 0.1.30 | MIT | The Windows certificate store (through rustls-native-certs) |
+| [security-framework](https://github.com/kornelski/rust-security-framework) | 3.7.0 | MIT OR Apache-2.0 | The macOS keychain (through rustls-native-certs) |
+
+`webpki-root-certs` is the same Mozilla data as `webpki-roots`, in the form that can
+be joined with other certificates, under the same CDLA-Permissive-2.0 terms;
+`deny.toml` permits that exact version. Certificate checking is not loosened: the
+provider allowlist, https-only requests and redirect checks of `catalog/hub.rs` are
+unchanged, a proxy is reached by CONNECT so that the TLS connection and the token in
+it end at the provider (or at a proxy whose authority the operator chose to trust),
+and no setting turns verification off. Node-to-node traffic does not use this
+client: it is Starlings' own mutual TLS under the cluster's authority.
+
 ## M2 host probes
 
 [sysinfo 0.39.6](https://docs.rs/sysinfo/0.39.6/sysinfo/) (MIT) supplies read-only

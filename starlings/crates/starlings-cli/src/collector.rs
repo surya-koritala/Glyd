@@ -478,8 +478,7 @@ impl Attempt<'_> {
             cancel,
             ..
         } = self;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .proxy(None)
+        let agent: ureq::Agent = glyd_net::direct()
             .max_redirects(0)
             .http_status_as_error(false)
             .max_response_header_size(16 * 1024)

@@ -27,6 +27,8 @@ starlings-adapters.workspace = true
 
 mdns-sd = { version = "=0.22.0", default-features = false }
 ureq = { version = "3.4.2", default-features = false }
+# the settings of a request to a cluster's own address: never through a proxy (the one client of the repository's programs)
+glyd-net.workspace = true
 base64 = "0.23.1"
 httparse = "1.10.1"
 
