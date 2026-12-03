@@ -593,7 +593,11 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 Some(r) if r.mrope.is_some() && m.vision.is_some() => {
                     return err(format!("{what}: layer {l}'s rotary is M-RoPE of sections {:?} beside a vision tower: {MROPE_IMAGES_NOT_RUN}", r.mrope));
                 }
-                Some(r) if r.freq_dim != r.dim || matches!(r.scaling, RopeScaling::DynamicNtk { .. } | RopeScaling::LongRope { .. }) => {
+                // (DASH's rotary, below: a table of its own frequencies, the pairs that turn by position at exponents over them alone or over the head)
+                Some(r)
+                    if (r.freq_dim != r.dim && !a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, IndexForm::Dash(_))))
+                        || matches!(r.scaling, RopeScaling::DynamicNtk { .. } | RopeScaling::LongRope { .. }) =>
+                {
                     return err(format!(
                     "{what}: layer {l}'s rope is {r:?}, where the executor's tables are the plain rotary's or one scaled the same at every length (linear, yarn, llama3)"
                 ));
@@ -603,7 +607,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 // tower, `Dyn::set_images`)
                 Some(r) => {
                     // (a scaled rotary: the frequencies and the factor the reference makes of the kind, a table of them)
-                    let scaled = (r.scaling != RopeScaling::None).then(|| crate::runtime::reference::rope::inv_freq(r));
+                    // (and DASH's rotary where its exponents are over the pairs that turn alone: the frequencies the reference makes of the kind)
+                    let scaled = (r.scaling != RopeScaling::None || r.freq_dim != r.dim).then(|| crate::runtime::reference::rope::inv_freq(r));
                     let t = Rope { theta: r.theta, dim: r.dim, pairs: r.freqs, trig64: false, scaled, learned: None };
                     Some(match ropes.iter().position(|x| (x.theta, x.dim, x.pairs) == (t.theta, t.dim, t.pairs) && x.scaled == t.scaled) {
                         Some(i) => i,
@@ -640,9 +645,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             // product of the block's input, the queries' rows then the key's; a token's raw key and its normed and turned one are rings after the attention's)
             let sparse = match &a.indexer {
                 None => None,
-                Some(crate::runtime::kinds::Indexer { form: IndexForm::Dash(_), .. }) => {
-                    return err(format!("{what}: layer {l}: {}", crate::runtime::kinds::Dash::NOT_RUN))
-                }
+                // (DASH's router, Unlimited OCR's second release's: its own operations, `dash` below)
+                Some(crate::runtime::kinds::Indexer { form: IndexForm::Dash(_), .. }) => None,
                 // (the indexer over closed regions, Step5's: its own operations, `regions` below)
                 Some(crate::runtime::kinds::Indexer { form: IndexForm::Regions { .. }, .. }) => None,
                 Some(ix) => {
@@ -726,7 +730,49 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 }
                 _ => None,
             };
+            // (DASH sparse attention: the router's query and a key a token are two products of the block's input, stacked as one (rows the library packs: zero
+            // rows after them); a token's router key and a block's summary are rings after the attention's. In fp32, as the reference of the kind; the
+            // rotary the attention's, which the kernel makes of its theta: the pairs that turn by position, the page's pairs not turned (a prompt of text
+            // is all of page 0; an image is refused with the towers the model does not read). A query's remote blocks are every one behind its local
+            // window: `image_only` asks for the blocks of its page's image tokens where it has any, and a prompt of text has none)
+            let dash = match &a.indexer {
+                Some(ix @ crate::runtime::kinds::Indexer { form: IndexForm::Dash(d), .. }) => {
+                    let Some(r) = a.rope.as_ref() else {
+                        return err(format!("{what}: layer {l}'s DASH router with no rotary: its queries and keys turn by the attention's"));
+                    };
+                    let span = crate::kern::qwen4x::dash_span(ix.block);
+                    if d.norm.kind != NormKind::Rms
+                        || d.norm.weight != NormWeight::PlusOne
+                        || span.is_none_or(|s| crate::kern::qwen4x::dash_fits(ix.head_dim, ix.block, s).is_err())
+                        || ix.top_k / ix.block.max(1) == 0
+                        || d.top_m > crate::kern::qwen4x::DASH_TOP_M
+                        || !(d.floor > 0.0 && d.sigma > 0.0 && d.scale.is_finite())
+                        || r.dim != ix.head_dim
+                        || r.freqs > r.dim / 2
+                        || r.freqs + d.pages.pairs != r.dim / 2
+                        || r.style != crate::runtime::kinds::RopeStyle::Half
+                        || r.scaling != RopeScaling::None
+                        || r.mrope.is_some()
+                        || m.vision.is_some()
+                    {
+                        return err(format!(
+                            "{what}: layer {l}'s DASH router of {ix:?} under a rotary of {r:?} (a vision tower {}): the kernels take a (1 + w) RMS norm, a head of a \
+                             multiple of 32 up to 1,024, blocks of up to {} positions that divide a page's 16 or are a multiple of them, up to {} blocks under \
+                             the entmax, a rotary in halves with no scaling whose pairs are the positions' and the page's, and a prompt of text ({})",
+                            m.vision.is_some(),
+                            crate::kern::qwen4x::DASH_BLOCK,
+                            crate::kern::qwen4x::DASH_TOP_M,
+                            crate::runtime::kinds::Dash::NOT_RUN
+                        ));
+                    }
+                    Some((ix, *d, r.clone(), span.unwrap_or(1)))
+                }
+                _ => None,
+            };
             let mut attn = match (a.sinks, sparse.is_some() || regions.is_some()) {
+                // (DASH: the attention over the masks and the biases its router's pick writes, `AttnOp::dash`; its window, where it has one, is the local
+                // one that keeps the prompt, which the pick is told)
+                _ if dash.is_some() => AttnOp::dash(a, Slot::Proj, ring, table, qk).map_err(|e| e.context(&format!("{what}: layer {l}")))?,
                 // (a window that keeps the prompt, Unlimited OCR's: the attention over the whole context reading the masks its own kernel writes of each
                 // row's prompt and window, `AttnOp::prompt_kept`)
                 _ if a.prompt_kept => AttnOp::prompt_kept(a, Slot::Proj, ring, table, qk).map_err(|e| e.context(&format!("{what}: layer {l}")))?,
@@ -884,6 +930,74 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                     }),
                 ]);
                 index_w = ((ih + 1) * idim, ih * idim);
+            }
+            if let Some((ix, d, r, span)) = dash {
+                let idim = ix.head_dim;
+                let index = padded(vec![one(ar, "index_q")?, one(ar, "index_k")?], &shape, 64)?;
+                if index.rows != (2 * idim).div_ceil(64) * 64 {
+                    return err(format!("{what}: layer {l}'s router's query and key are {} rows, where two of {idim} are {}", index.rows, 2 * idim));
+                }
+                let row = index.rows;
+                mats.push(index);
+                // (the norms' weights and the vector that weighs a block's keys as the kernels read them, bf16, whatever the release stores them in)
+                let mut rounded = |small: &mut Vec<String>, r: &str| -> Result<usize> {
+                    let i = name(small, one(ar, r)?);
+                    forms.push((i, SmallForm::Rounded));
+                    Ok(i)
+                };
+                let (q_norm, k_norm, cls) = (rounded(&mut small, "index_q_norm")?, rounded(&mut small, "index_k_norm")?, rounded(&mut small, "index_cls")?);
+                // (a token's router key in fp32: 2 idim bf16 values' room; a block's summary idim fp32, held in the rows of its last `span` positions,
+                // which one block of the pages holds: every ring's block is then the same positions', shared and found by name as the keys' and the
+                // values' are, and a summary is in the block of the token that closes it)
+                rings.extend([Ring::keys(2 * idim, 1, 0), Ring::keys(2 * idim / span, 1, 0)]);
+                let (keys, sums) = (ring + 1, ring + 2);
+                ops.extend([
+                    Op::Linear { w: mats.len() - 1, x: Slot::H, y: Slot::Qr, name: "indexer: product" },
+                    Op::IdxDash(super::picked::IdxDash {
+                        dim: idim,
+                        block: ix.block,
+                        span,
+                        row,
+                        q_norm,
+                        k_norm,
+                        cls,
+                        theta: r.theta,
+                        freq_dim: r.freq_dim,
+                        turned: r.freqs,
+                        eps: d.norm.eps,
+                        keys,
+                        sums,
+                    }),
+                    Op::IdxPick(super::IdxPick {
+                        heads: 1,
+                        ratio: ix.block,
+                        top_k: ix.top_k / ix.block,
+                        expand: true,
+                        tail: false,
+                        wscale: 1.0,
+                        score: super::IdxScore::F32 { dim: idim, scale: 1.0 },
+                        keys: super::IdxKeys::Dash {
+                            ring: sums,
+                            keys,
+                            cls,
+                            route: super::picked::DashRoute {
+                                nk: a.kv_heads,
+                                local: d.local,
+                                top_m: d.top_m,
+                                by: d.scale / (idim as f32).sqrt(),
+                                floor: d.floor,
+                                sigma: d.sigma,
+                                span,
+                                windowed: a.prompt_kept,
+                            },
+                        },
+                        weighted: false,
+                        cand: None,
+                        own: true,
+                    }),
+                ]);
+                // (the query in fp32: two bf16 values' room each)
+                index_w = (row, 2 * idim);
             }
             if let Some((ix, query, key, theta)) = regions {
                 let (ih, idim) = (ix.heads, ix.head_dim);
@@ -6673,12 +6787,16 @@ mod tests {
     }
 
     /// Unlimited OCR's second release, its small model (the logits checks' random one) and the release (the recorded header): the description reads
-    /// every tensor of the manifest at the manifest's shape, the router's five a layer among them, and no lowering takes it: the dense lowering and
-    /// the table of what each lowering runs refuse it by DASH's name, whatever parts a lowering names as its own, and so does the attention's
-    /// operation as a lowering makes it. With the routers taken out the lowering names DASH's rotary, whose table it has not either; with the plain
-    /// rotary too the description is the first release's, which lowers.
+    /// every tensor of the manifest at the manifest's shape, the router's five a layer among them. The dense lowering takes it with DASH sparse
+    /// attention: a layer is its q, k and v product, the router's product (the query's rows, the key's, then zero rows to rows that pack), the
+    /// router's queries, keys and blocks (`Op::IdxDash`), the pick that reads the best remote blocks with their biases (`IdxKeys::Dash`), and the
+    /// attention over the pick's masks and biases (`AttnOp::dash`), with a ring of the tokens' router keys and one of the blocks' summaries after its
+    /// keys and values, and one table of DASH's rotary (the pairs that turn by position, at the frequencies the kind's reference makes). The pick is
+    /// told a sequence's prompt (`keeps_prompt`: no graph is captured, no 12-bit pages). Every other lowering refuses the model by DASH's name, and
+    /// so does the attention's own operation given the kind as it is. With the routers taken out the lowering names DASH's rotary, which is the
+    /// router's layers' alone; with the plain rotary too the description is the first release's, which lowers.
     #[test]
-    fn unlimited_ocr_2_is_refused_by_every_lowering_in_dashs_name() {
+    fn unlimited_ocr_2_lowers_with_its_dash_router() {
         use crate::runtime::kinds::Dash;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let manifest: serde_json::Value =
@@ -6695,23 +6813,73 @@ mod tests {
         assert_eq!(have.iter().filter(|n| n.contains(".self_attn.dash_router.")).count(), 4 * 5);
         let (released, _) = header("Unlimited-OCR-2.json");
         let rk = crate::runtime::describe::describe(&serde_json::from_str(&released).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
-        for (d, max_pos) in [(&kinds, 4096), (&rk, 131_072)] {
-            let e = dense(d, vec![1], max_pos).map(|_| ()).unwrap_err().msg;
-            assert_eq!(e, Dash::NOT_RUN);
+        let names = |ops: &[Op]| ops.iter().map(super::super::rows::op_name).collect::<Vec<_>>();
+        // (head, key-value heads, block, the rows of a summary, remote blocks read, the local window in blocks, the pairs that turn, their exponents' span)
+        for (d, max_pos, layers, (hd, nk, block, span, keep, local, turned, freq_dim)) in
+            [(&kinds, 4096, 4, (128, 4, 4, 4, 3, 2, 63, 126)), (&rk, 131_072, 12, (128, 10, 32, 16, 12, 4, 63, 126))]
+        {
             use super::super::split::{runs, runs_with, DENSE_RUNS, ERNIE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS};
-            for own in [&[][..], DENSE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS, ERNIE_RUNS] {
+            assert!(runs_with(d, DENSE_RUNS).is_ok());
+            for own in [&[][..], GATED_DELTA_RUNS, PLAIN_RUNS, ERNIE_RUNS] {
                 assert_eq!(runs_with(d, own).unwrap_err().msg, Dash::NOT_RUN);
             }
             assert_eq!(runs(d).unwrap_err().msg, Dash::NOT_RUN);
+            let m = dense(d, vec![1], max_pos).unwrap_or_else(|e| panic!("{}", e.msg));
+            assert_eq!((m.max_pos, m.layers.len(), m.rings.len()), (max_pos, layers, 3 * layers));
+            assert_eq!(m.ropes.iter().map(|r| (r.theta, r.dim, r.pairs)).collect::<Vec<_>>(), [(1e4, hd, turned)]);
+            assert_eq!(m.ropes[0].scaled.is_some(), freq_dim != hd);
+            assert!(super::super::keeps_prompt(&m) && super::super::kv12::shapes(&m).iter().all(Option::is_none));
+            assert_eq!((m.width(Slot::Qr), m.width(Slot::Iq)), ((2 * hd).div_ceil(64) * 64, 2 * hd));
+            for (l, ops) in m.layers.iter().enumerate() {
+                let at = names(ops).iter().position(|n| *n == "IdxDash").unwrap_or_else(|| panic!("layer {l}: {:?}", names(ops)));
+                assert_eq!(names(ops)[at - 2..at + 4], ["Linear", "Linear", "IdxDash", "IdxPick", "Attn", "Linear"], "layer {l}");
+                let (Op::IdxDash(x), Op::IdxPick(p), Op::Attn(a)) = (&ops[at], &ops[at + 1], &ops[at + 2]) else { panic!("layer {l}") };
+                assert_eq!((a.dash, a.window, a.kept, a.prompt_kept, a.nk, a.d), (Some((block, local * block)), 0, None, None, nk, hd), "layer {l}");
+                assert_eq!((a.warp_only(), a.lib_decode(), a.rope.map(|r| (r.span, r.pairs))), (true, false, Some((hd, turned))), "layer {l}");
+                assert_eq!(
+                    (x.dim, x.block, x.span, x.row, x.theta, x.freq_dim, x.turned, x.eps),
+                    (hd, block, span, (2 * hd).div_ceil(64) * 64, 1e4, freq_dim, turned, 1e-6),
+                    "layer {l}"
+                );
+                assert_eq!((x.keys, x.sums), (a.ring + 1, a.ring + 2), "layer {l}");
+                let shape = |r: &Ring| (r.d, r.nk, r.window, r.values, r.ratio);
+                assert_eq!(
+                    (shape(&m.rings[a.ring]), shape(&m.rings[x.keys]), shape(&m.rings[x.sums])),
+                    ((hd, nk, 0, true, 1), (2 * hd, 1, 0, false, 1), (2 * hd / span, 1, 0, false, 1)),
+                    "layer {l}"
+                );
+                assert_eq!((p.heads, p.ratio, p.top_k, p.dim(), p.weighted), (1, block, keep, hd, false), "layer {l}");
+                let super::super::IdxKeys::Dash { ring, keys, cls, route } = p.keys else { panic!("layer {l}: {:?}", p.keys) };
+                assert_eq!((ring, keys, cls), (x.sums, x.keys, x.cls), "layer {l}");
+                assert_eq!((route.nk, route.local, route.top_m, route.sigma, route.span, route.windowed), (nk, local, 16, 1.0, span, true), "layer {l}");
+                let Body::Mixer(Mixer::Attention(kind)) = &d.desc.blocks[2 * l].body else { panic!("layer {l}") };
+                let Some(crate::runtime::kinds::IndexForm::Dash(dk)) = kind.indexer.as_ref().map(|ix| ix.form) else { panic!("layer {l}") };
+                assert_eq!((route.by, route.floor), (dk.scale / (hd as f32).sqrt(), dk.floor), "layer {l}");
+                // (the norms' weights and the vector that weighs a block's keys as the kernels read them, bf16)
+                for i in [x.q_norm, x.k_norm, x.cls] {
+                    assert!(
+                        m.small[i].contains(".self_attn.dash_router.") && m.forms.contains(&(i, super::super::SmallForm::Rounded)),
+                        "layer {l}: {}",
+                        m.small[i]
+                    );
+                }
+            }
         }
         let Body::Mixer(Mixer::Attention(a)) = &kinds.desc.blocks[0].body else { panic!() };
         assert_eq!(AttnOp::of(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg, format!("attention: {}", Dash::NOT_RUN));
         // (the operations of a window that keeps the prompt and of the block-max indexer's masks are not its either)
         assert!(AttnOp::prompt_kept(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg.contains("an indexer (true)"));
         assert!(AttnOp::kept(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg.contains("no block-max indexer"));
+        // (nor is DASH's a window of another length, or one that does not keep the prompt)
+        for edit in [|a: &mut crate::runtime::kinds::Attn| a.window = Some(12), |a: &mut crate::runtime::kinds::Attn| a.prompt_kept = false] {
+            let mut other = a.clone();
+            edit(&mut other);
+            let e = AttnOp::dash(&other, Slot::Proj, 0, Some(0), None).unwrap_err().msg;
+            assert!(e.contains("no window or the local one as the window that keeps the prompt"), "{e}");
+        }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
-        // (the routers taken out, the next part the executor lacks is DASH's rotary, its exponents over the pairs that turn by position; with the
-        // plain rotary too, the layers are the first release's, which the dense lowering takes)
+        // (the routers taken out, the lowering names DASH's rotary, its exponents over the pairs that turn by position: a table the router's layers
+        // alone are given; with the plain rotary too, the layers are the first release's, which the dense lowering takes)
         let mut first = kinds.clone();
         for (b, roles) in first.desc.blocks.iter_mut().zip(first.blocks.iter_mut()) {
             if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {

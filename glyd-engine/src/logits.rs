@@ -582,8 +582,18 @@ pub fn picks_apart(picked: &[Vec<crate::runtime::reference::mla::Picked>], picks
                 crate::runtime::kinds::IndexForm::Regions { .. } => {
                     (!e.q.is_empty() && e.keys.len() >= e.pos / b).then(|| crate::runtime::reference::attention::regions_on(ix, &e.q, &e.w, &e.keys, e.pos))
                 }
+                // (DASH's router's blocks: the reference's router on the engine's own router query, its vector that weighs a block's keys and its
+                // tokens' router keys, as traced, under the prompt length its pick was told)
+                crate::runtime::kinds::IndexForm::Dash(d) => (!e.q.is_empty() && e.keys.len() > e.pos)
+                    .then(|| {
+                        let prompt = e.inside.as_ref().and_then(|v| v.first().copied());
+                        crate::runtime::reference::attention::dash_on(ix, &d, &e.q, &e.w, &e.keys, e.pos, prompt)
+                    })
+                    .flatten(),
                 _ => Some(pick_on(ix, e, &e.w)),
             };
+            // (a DASH router's picks are its blocks: a pool each)
+            let b = if matches!(ix.form, crate::runtime::kinds::IndexForm::Dash(_)) { 1 } else { b };
             let pools = |a: &[usize], z: &[usize]| {
                 let n = r.score.len().max(on.as_ref().map_or(0, |on| on.score.len()));
                 let mut p: Vec<usize> = a.iter().filter(|x| !z.contains(x) && **x < n * b).map(|x| x / b).collect();
@@ -1095,6 +1105,8 @@ fn ref_indexed_blocks(m: &crate::runtime::reference::model::RefModel) -> Vec<(us
             Body::Mixer(Mixer::Attention(a)) => match &a.indexer {
                 Some(ix @ Indexer { form: IndexForm::Max { .. }, .. }) => vec![(b, ix.clone()); ix.heads],
                 Some(ix @ Indexer { form: IndexForm::Regions { .. }, .. }) => vec![(b, ix.clone()); a.kv_heads],
+                // (DASH's router: one choice for every head, of the remote blocks it reads, a pool a block)
+                Some(ix @ Indexer { form: IndexForm::Dash(_), .. }) => vec![(b, ix.clone())],
                 _ => Vec::new(),
             },
             _ => Vec::new(),
@@ -3993,17 +4005,6 @@ fn dense_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     boxed(crate::dynamic::dense::load(dir, &dyn_opts(level_layout(level)?)))
 }
 
-/// The engine of a model whose attention is DASH sparse attention: none yet. The dense lowering refuses the model by the part's name
-/// (`kinds::Dash::NOT_RUN`), and logitscheck then skips the case's levels (`NOT_ON_EXECUTOR`); any other refusal, and a model the lowering takes, is
-/// an error here, so that the case is not skipped for another reason and is given its engine when the lowering runs it.
-fn dash_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
-    match crate::dynamic::dense::lowered(dir) {
-        Err(e) if e.msg.contains(crate::runtime::kinds::Dash::NOT_RUN) => err(format!("{NOT_ON_EXECUTOR}: {}", e.msg)),
-        Err(e) => Err(e),
-        Ok(_) => err("DASH sparse attention lowers now: give the case the dense loader's engine (`dense_engine`)"),
-    }
-}
-
 /// Every case: a model of the family's layout with its layer kinds, at random (a fixed seed) and small: only models released in the last six months are tested, and those that are recent are larger than a 16 GB card holds.
 pub fn cases() -> Vec<Case> {
     vec![
@@ -4176,7 +4177,7 @@ pub fn cases() -> Vec<Case> {
             id: "unlimited-ocr-2",
             family: "Unlimited OCR, its second release (DASH sparse attention: a router that reads the best remote blocks by their entmax prior, each with a bias, beside a local window)",
             weights: Weights::Random(unlimited_ocr_2_random),
-            engine: dash_engine,
+            engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 4 experts of 16 by the softmax of their logits, and its attentions' routers their blocks: near ties that a bf16 engine
@@ -10023,6 +10024,10 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
     if !cuts && marks {
         let unit = e.whole_start();
         e.ask_state_every(if unit % 32 == 0 { unit } else { 2 * unit });
+    }
+    // (a model whose attention's window keeps the prompt: nothing of it is kept or found, said in words; there is nothing to check)
+    if crate::dynamic::keeps_prompt(e.desc()) {
+        return err(format!("keepcheck {case}: {}", crate::runtime::kinds::Attn::PROMPT_KEPT_NOT_KEPT));
     }
     let Some((k, s)) = e.as_step(3)? else { return err(format!("{case}: no scheduler's step")) };
     if k < 3 || !s.keeps() {

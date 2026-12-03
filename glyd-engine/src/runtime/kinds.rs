@@ -537,6 +537,9 @@ pub enum IndexForm {
 /// says so and warns that such coordinates are not the training's; vLLM's refuses such a prompt), so the page pairs do not turn (the attention's
 /// `Rope` gives them no frequency) and every remote block is a candidate. That is the whole of what the CPU reference computes: the page coordinates
 /// of a prompt with images are the vision towers' work, and an image is refused until they are read.
+///
+/// On the executor the dense lowering runs it (`dynamic::picked`: `Op::IdxDash`, `IdxKeys::Dash`, the attention over the pick's masks and biases,
+/// `AttnOp::dash`); no other lowering does (`Dash::NOT_RUN`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dash {
     /// The router's norm of its queries and keys (roles `index_q_norm`, `index_k_norm`).
@@ -566,11 +569,19 @@ pub struct PageAxis {
 }
 
 impl Dash {
-    /// The refusal of DASH sparse attention by every lowering: the CPU reference computes it (`reference::attention::dash_picks`), the executor has no
-    /// operation for its router (a block's summary, the entmax of the best blocks), no attention whose kept keys take a bias a block, and no table of
-    /// its rotary (exponents over the pairs that turn by position, the page's pairs with no frequency).
+    /// The refusal of DASH sparse attention by every lowering but the dense one, and by the dense one for a layer its kernels do not take (a router
+    /// that is not one head a head wide, blocks of positions that neither divide a page's 16 nor are a multiple of them, a window that is not the
+    /// local one keeping the prompt, sinks, relative logits or a soft-cap beside it, a rotary with a scaling, a vision tower). The dense lowering runs
+    /// the kind for a prompt of text (`dynamic::lower::dense`: `Op::IdxDash`, the router's query and each token's key normed, held to the clamp and
+    /// turned, a block's summary into a ring, kernels/qwen4x.cu `qx_ds_prep` and `qx_ds_sum`; `Op::IdxPick` of `IdxKeys::Dash`, `qx_ds_pick`, the
+    /// blocks read by the entmax of the best scores, a mask of the keys a row reads and a bias a block; and the attention that reads them,
+    /// `AttnOp::dash`, kernels/attn.cu `AttnArgs::pbias`), in fp32 from the router's product's bf16 values, held to the CPU reference
+    /// (`reference::attention::dash_picks`) on its own choices. The masks and the biases are the warp kernels' alone: no ring of 12-bit pages, and
+    /// under the window that keeps the prompt the pick is told each sequence's prompt length, so no graph is captured, no draft model runs beside it
+    /// and it runs on one GPU. The page coordinates of a prompt with images are the vision towers' work: an image is refused.
     pub const NOT_RUN: &'static str = "DASH sparse attention (a router that reads the best remote blocks of keys by the 1.5-entmax of their summaries' \
-                                       scores, each with a bias of its log prior, beside a local window), which the executor does not run yet";
+                                       scores, each with a bias of its log prior, beside a local window), outside the dense lowering of a prompt of \
+                                       text, which the executor does not run yet";
 }
 
 impl IndexForm {
@@ -818,6 +829,14 @@ impl Attn {
     /// mask it writes of each row's prompt and window, `AttnOp::prompt_kept`), on one GPU with no draft model (`Dyn::build`).
     pub const PROMPT_KEPT_NOT_RUN: &'static str = "an attention whose window keeps the prompt (a token the model writes attends to the whole prompt and to \
                                                    its last positions, the keys between masked), which the executor does not run yet";
+
+    /// Why a model with a window that keeps the prompt keeps no finished sequence in its slot and finds no start in the cache (the scheduler's step,
+    /// `dynamic::rows`: `keeps`, `shares_starts`; what `keepcheck` says of such a case): what a token computed turns on where its sequence's prompt
+    /// ended. A token the model wrote read the prompt and its last positions alone (and, with DASH, the prompt's blocks alone remotely); as a token of
+    /// a later request's prompt it reads every key before it. A cache of the first is not the second's, so each request runs its prompt whole.
+    pub const PROMPT_KEPT_NOT_KEPT: &'static str = "a model whose attention's window keeps the prompt keeps no finished sequence and finds no start in \
+                                                    its cache: a token it wrote read the prompt and its last positions alone, which is not what a later \
+                                                    request's prompt's token reads, so each request runs its prompt whole";
 }
 
 /// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale`, `o_norm`, `rel`, `log_scale`, `conv`, `clip`, `kv_dyn`, `token_sinks`, `kv_in` and `prompt_kept` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as

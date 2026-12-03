@@ -8677,7 +8677,7 @@ fn unlimited_ocr_refuses_what_it_does_not_take_by_name() {
 /// 1e-6, reading 12 remote blocks of the 16 best, its scale 128 and its floor 1e-4 in every layer, sigma 1, one page pair at base 256 folded modulo
 /// 2, the remote blocks an image's of the query's page where any is. The feed-forwards are the first release's. Every tensor read is the
 /// checkpoint's at its shape: the first release's and five of the router's a layer. Left by name: the towers, and a layer's four tensors of the
-/// earlier indexer the readers drop. No lowering takes it: the part it lacks is DASH's, by name.
+/// earlier indexer the readers drop. The dense lowering takes it; any other names DASH as the part it lacks.
 #[test]
 fn unlimited_ocr_2_describes_its_dash_attention_and_leaves_its_towers() {
     use super::kinds::{Body, Dash, Ffn, IndexForm, Mixer, Norm, PageAxis, RopeScaling, RopeStyle};
@@ -8745,7 +8745,7 @@ fn unlimited_ocr_2_describes_its_dash_attention_and_leaves_its_towers() {
     assert!(left.iter().all(|n| parts.iter().any(|p| n.starts_with(p)) || earlier(n)), "{left:?}");
     assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [179, 294, 2, 1, 1]);
     assert_eq!(left.iter().filter(|n| earlier(n)).count(), 12 * 4);
-    // (its type is the described layers' row's, for the row's words: every lowering refuses it by DASH's name, `plan.rs` holds what `fit` says)
+    // (its type is the described layers' row's: the dense lowering runs it, and every other refuses it by DASH's name; `plan.rs` holds what `fit` says)
     assert_eq!(crate::runtime::config::ModelConfig::from_value(&cfg).unwrap().family(), Some(crate::support::Family::Layers));
     assert_eq!(crate::dynamic::split::not_run(&d), Some(Dash::NOT_RUN));
     // (the first release is as it was: no router, its own rotary)

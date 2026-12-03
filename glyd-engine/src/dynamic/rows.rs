@@ -145,6 +145,7 @@ pub(super) fn takes_lead(op: &Op) -> bool {
                 | Op::CompAttn { .. }
                 | Op::IdxMean { .. }
                 | Op::IdxRegions(_)
+                | Op::IdxDash(_)
                 | Op::NgramRows(_)
                 | Op::NgramAdd(_)
         )
@@ -464,6 +465,7 @@ pub(super) fn pages_all(d: &super::ModelDesc) -> bool {
                     | Op::CompAttn { .. }
                     | Op::IdxMean { .. }
                     | Op::IdxRegions(_)
+                    | Op::IdxDash(_)
             )
     }) && d.layers.iter().flatten().any(|op| !op.rings().is_empty())
 }
@@ -773,6 +775,7 @@ fn by_sequence(op: &Op) -> bool {
             | Op::CompAttn { .. }
             | Op::IdxMean { .. }
             | Op::IdxRegions(_)
+            | Op::IdxDash(_)
             | Op::NgramRows(_)
             | Op::NgramAdd(_)
     )
@@ -2717,8 +2720,10 @@ impl ModelStep for Dyn {
     /// A finished sequence stays in its slot for the conversation's next turn. Not with GLYD_ENGINE_KEEP=0 (its slot is emptied at once, as before), nor with
     /// GLYD_ENGINE_BATCH_PREFILL=0, where every reply is to be the reply alone bit for bit: a turn that goes on in a kept slot runs the rest of its prompt in a pass of fewer rows
     /// than the whole prompt's, which is another kernel's (the module's note).
+    /// Nor a model whose attention's window keeps the prompt (`kinds::Attn::PROMPT_KEPT_NOT_KEPT`): the keys and values of a token it wrote are not those of
+    /// the same token in a later request's prompt.
     fn keeps(&self) -> bool {
-        marks_kept() && self.draft.is_none()
+        marks_kept() && self.draft.is_none() && !super::keeps_prompt(&self.big.d)
     }
     /// A drafted model's decode of its one sequence: a drafting round (`spec_round`), as a reply alone runs it.
     fn draft(&mut self, row: &Row, sampler: Option<&mut crate::sampler::Sampler>) -> Result<Option<Vec<u32>>> {
@@ -2741,8 +2746,10 @@ impl ModelStep for Dyn {
     }
     /// Full blocks are found by name where the keys and values are paged (`Pages::name`, `Pages::adopt`): where nothing of a sequence is a state, a start of any whole
     /// number of blocks; a model with recurrent states and the pool of them (`named`), a start that ends at a boundary whose states are kept.
+    /// Not a model whose attention's window keeps the prompt (`kinds::Attn::PROMPT_KEPT_NOT_KEPT`): a block's keys and values turn on where the prompt of the
+    /// sequence that wrote them ended.
     fn shares_starts(&self) -> bool {
-        self.paged.is_some() && (self.cuts() || self.pooled())
+        self.paged.is_some() && (self.cuts() || self.pooled()) && !super::keeps_prompt(&self.big.d)
     }
     fn snap_every(&self) -> usize {
         if self.paged.is_some() && !self.cuts() && self.pooled() {
