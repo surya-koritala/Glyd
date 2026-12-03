@@ -1450,6 +1450,16 @@ impl<B: ModelStep> Sched<B> {
     }
 
     /// `in_context` of a scheduler that is already at work for a server (`server::work_with` gives it the server's).
+    /// `ids` are end tokens too, beside the engine's own (its config's): the tokenizer's end token and the chat template's end of turn
+    /// (`Tok::turn_ends`), which a reply ends at as it ends at the others (not with `ignore_eos`, and not before `min_tokens`).
+    pub fn end_also(&mut self, ids: &[u32]) {
+        for &id in ids {
+            if !self.eos.contains(&(id as i64)) {
+                self.eos.push(id as i64);
+            }
+        }
+    }
+
     pub fn set_context(&mut self, rt: Arc<Context>) {
         self.rt = rt;
     }

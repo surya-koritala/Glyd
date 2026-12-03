@@ -7,8 +7,12 @@ use tokenizers::Tokenizer;
 
 pub struct Tok {
     t: Tokenizer,
-    /// The end-of-sequence ids of the model's generation_config.json and config.json (empty where the directory has none).
+    /// The end-of-sequence ids of the model's generation_config.json and config.json, and the tokenizer's own end token (`own_end`).
     ends: Vec<u32>,
+    /// The tokenizer's own end token, as tokenizer_config.json names it (`eos_token`), where it has one in the vocabulary: a reply ends at it whatever
+    /// the config's end tokens are, as vLLM ends one (a release whose config names `<|endoftext|>` alone and whose tokenizer's end is the chat
+    /// template's turn end, `<|im_end|>`: Qwen3.5-0.8B's, with no generation_config.json).
+    own_end: Option<u32>,
     /// What constrained decoding needs of the tokenizer, made at the first request that asks (see `grammars`).
     grammars: std::sync::OnceLock<std::result::Result<std::sync::Arc<crate::constrain::Grammars>, String>>,
     /// DRY's breakers as tokens, by the list of breakers they were found for (`breakers`): the last few lists.
@@ -45,18 +49,35 @@ impl Tok {
     /// The tokenizer `t` of `dir`, its end tokens read from the directory's config.json `config` (None where it has none that reads).
     fn with_config(t: Tokenizer, dir: &Path, config: Option<&ModelConfig>) -> Tok {
         let mut ends = ends_of(dir, config);
-        if ends.is_empty() {
-            // (the tokenizer's own end token, as tokenizer_config.json names it)
-            let name = std::fs::read_to_string(dir.join("tokenizer_config.json")).ok().and_then(|t| glyd_gpu::json::parse(&t).ok()).and_then(|c| {
-                match c.get("eos_token") {
-                    Some(glyd_gpu::json::Value::String(s)) => Some(s.clone()),
-                    Some(o) => o.get("content").and_then(glyd_gpu::json::Value::as_str).map(str::to_string),
-                    None => None,
-                }
-            });
-            ends.extend(name.and_then(|n| t.token_to_id(&n)));
-        }
-        Tok { t, ends, grammars: std::sync::OnceLock::new(), breakers: Default::default(), specials: std::sync::OnceLock::new() }
+        // (the tokenizer's own end token, as tokenizer_config.json names it: an end beside the config's, and the one end where the config has none)
+        let name = std::fs::read_to_string(dir.join("tokenizer_config.json")).ok().and_then(|t| glyd_gpu::json::parse(&t).ok()).and_then(|c| {
+            match c.get("eos_token") {
+                Some(glyd_gpu::json::Value::String(s)) => Some(s.clone()),
+                Some(o) => o.get("content").and_then(glyd_gpu::json::Value::as_str).map(str::to_string),
+                None => None,
+            }
+        });
+        let own_end = name.and_then(|n| t.token_to_id(&n));
+        ends.extend(own_end.filter(|e| !ends.contains(e)));
+        Tok { t, ends, own_end, grammars: std::sync::OnceLock::new(), breakers: Default::default(), specials: std::sync::OnceLock::new() }
+    }
+
+    /// The tokens a reply ends at besides the engine's own end tokens (its config's): the tokenizer's own end token (`own_end`), and the token the
+    /// chat template ends an assistant's turn with (`Chat::turn_end`'s first token, where it is a special token the template writes nowhere inside a
+    /// turn: `<|im_end|>`, `<turn|>`; not Kimi-K3's `<|close|>`, `Chat::writes_within_turn`). The
+    /// reference engines end a reply at these: vLLM at the tokenizer's end token as well as generation_config.json's, llama.cpp at every
+    /// end-of-turn token of the vocabulary. Without them a chat of a release whose config names another end ran past its turn's end.
+    pub fn turn_ends(&self, chat: Option<&crate::chat::Chat>) -> Vec<u32> {
+        let mut out: Vec<u32> = self.own_end.into_iter().collect();
+        let turn = chat.and_then(|c| {
+            let end = c.turn_end()?;
+            let first = *self.encode_with(&end, false).ok()?.first()?;
+            // (a special token the turn's end begins with, and one the template writes nowhere inside a turn: a mark that closes a part of one is not it)
+            let (name, _) = self.special_tokens().iter().find(|(_, id)| *id == first)?;
+            (end.starts_with(name.as_str()) && !c.writes_within_turn(name)).then_some(first)
+        });
+        out.extend(turn.filter(|t| !out.contains(t)));
+        out
     }
 
     /// The token grammars are compiled against: the byte strings of the tokenizer's tokens, as wide as the model's rows of logits (`vocab`: the padding after the tokenizer's tokens is never chosen), and the end

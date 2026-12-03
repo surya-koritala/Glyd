@@ -827,6 +827,28 @@ impl Chat {
         self.render_json(&messages, &o).map_err(|e| e.to_string())
     }
 
+    /// What the template writes after an assistant's reply to end its turn (`<|im_end|>` and a new line; `<turn|>` and a new line): the probe
+    /// conversation rendered with a reply and a turn of the user's after it, and what stands between the reply and that turn's start as the template
+    /// writes a first user's turn. None where the reply is not found in the render, or nothing follows it. A model writes this when its reply is done,
+    /// so its first token is one a chat ends at (`Tok::turn_ends`), whatever the config's end tokens are.
+    pub fn turn_end(&self) -> Option<String> {
+        let t = self.probe(&[], None, "glyd_probe_answer", true).ok()?;
+        let after = &t[t.find("glyd_probe_answer")? + "glyd_probe_answer".len()..];
+        let end = after.trim_start();
+        (!end.is_empty() && !end.starts_with("glyd_probe")).then(|| end.to_string())
+    }
+
+    /// Whether the template writes `mark` inside an assistant's turn, before its reply: between the probe's thinking and its answer. Such a mark closes
+    /// a part of a turn and not the turn (Kimi-K3's `<|close|>`, which closes the thinking and the response alike), so a reply does not end at it.
+    /// False where the template writes no thinking of a turn.
+    pub fn writes_within_turn(&self, mark: &str) -> bool {
+        let Ok(t) = self.probe(&[], Some(PROBE_THOUGHT), "glyd_probe_answer", false) else { return false };
+        match (t.find(PROBE_THOUGHT), t.find("glyd_probe_answer")) {
+            (Some(a), Some(b)) if a + PROBE_THOUGHT.len() <= b => t[a + PROBE_THOUGHT.len()..b].contains(mark),
+            _ => false,
+        }
+    }
+
     /// A row of the table of tool-call and reasoning parsers made from the template itself, as llama.cpp works out a template's markup: the template is rendered with a call in
     /// the assistant's turn and without it, and the difference is the call as the template writes it; the probe's name, keys and values in it set apart the call's marks and
     /// its shape (a JSON object; functions of parameters, their values typed by the tool's schema or by a flag that differs between a text and a number; keys and values), and a
@@ -1000,6 +1022,33 @@ mod tests {
     const SMALL: &str = "{%- for message in messages %}\n    {%- if message.role == 'system' and loop.first %}\n        {{- '<|im_start|>system\\n' + message.content + '<|im_end|>\\n' }}\n    {%- elif message.role == 'user' %}\n        {{- '<|im_start|>user\\n' + message.content + '<|im_end|>\\n' }}\n    {%- else %}\n        {{- '<|im_start|>assistant\\n' + message.content.strip('\\n') + '<|im_end|>\\n' }}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n    {%- if enable_thinking is defined and enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- endif %}\n{%- endif %}";
 
     /// A template that loops without end in all but name runs out of fuel and is an error (it held the process for minutes), and one of a big conversation still renders.
+    /// What each family's own chat template writes to end an assistant's turn (the fixtures the repository holds, and Kimi-K3's built in): the mark a
+    /// chat reply ends at (`Tok::turn_ends`). Kimi-K3's `<|close|>` closes its thinking too, so it is no end of a turn.
+    #[test]
+    fn each_templates_end_of_turn() {
+        let qwen3 = json::parse(include_str!("../tests/fixtures/chat_qwen3.json")).unwrap();
+        let qwen3 = qwen3.get("template").unwrap().as_str().unwrap().to_string();
+        for (family, template, mark, within) in [
+            ("Qwen3", qwen3.as_str(), "<|im_end|>", false),
+            ("Qwen3.5", include_str!("../tests/fixtures/chat_qwen35_tools.jinja"), "<|im_end|>", false),
+            ("Qwen3.8", include_str!("../tests/fixtures/chat_qwen38_tools.jinja"), "<|im_end|>", false),
+            ("Gemma 4", include_str!("../tests/fixtures/chat_gemma4_tools.jinja"), "<turn|>", false),
+            ("GLM-5.3", include_str!("../tests/fixtures/chat_glm53_tools.jinja"), "<|user|>", false),
+            ("DeepSeek-V4.1", include_str!("../tests/fixtures/chat_deepseek_v41.jinja"), "<｜end▁of▁sentence｜>", false),
+            ("Nemotron 3", include_str!("../tests/fixtures/chat_nemotron3_tools.jinja"), "<|im_end|>", false),
+            ("Ergo", include_str!("../tests/fixtures/chat_ergo.jinja"), "<ctrl100>", false),
+            ("Muse", include_str!("../tests/fixtures/chat_muse_atem.jinja"), "<|eot|>", false),
+            ("Kimi-K3", KIMI_CHAT, "<|close|>", true),
+        ] {
+            let c = Chat::from_template(template).unwrap();
+            let end = c.turn_end().unwrap_or_else(|| panic!("{family}: no end of a turn"));
+            assert!(end.starts_with(mark), "{family}: {end:?}");
+            assert_eq!(c.writes_within_turn(mark), within, "{family}");
+        }
+        // (a template that writes nothing after a reply has no end of a turn)
+        assert_eq!(Chat::from_template("{% for m in messages %}{{ m.content }}{% endfor %}").unwrap().turn_end(), None);
+    }
+
     #[test]
     fn a_template_that_loops_for_hours_is_refused() {
         let spin = Chat::from_template("{% for a in range(99999) %}{% for b in range(99999) %}{% endfor %}{% endfor %}x").unwrap();

@@ -4751,6 +4751,8 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
     // (the scheduler's figures and its sequences' counts go where the server's own do: the model's runtime context)
     let rt = shared.rt.clone();
     sched.set_context(rt.clone());
+    // (a reply ends at the tokenizer's end token and at the chat template's end of turn too, whatever the config's end tokens are)
+    sched.end_also(&shared.tok.turn_ends(shared.chat.as_ref()));
     describe(&shared);
     // A thread of its own takes the jobs off the queue as they come: the requests' threads (which parse, tokenize and apply the chat template) start at once, and not at the end of the prompt pass or decode
     // step the scheduler is in (20 ms of every first token with eight requests at once), and the sequences they make are passed on; the scheduler takes them in at its next round.
@@ -7427,11 +7429,16 @@ pub(crate) mod tests {
 
     /// `serve_script` with the chat template given.
     pub(crate) fn serve_script_with(reply: &str, template: &str) -> std::net::SocketAddr {
+        serve_script_marked(reply, template, "<|im_end|>")
+    }
+
+    /// `serve_script_with` where the reply's special token is `mark` (a piece of its own, and a special token of the tokenizer).
+    pub(crate) fn serve_script_marked(reply: &str, template: &str, mark: &str) -> std::net::SocketAddr {
         // (a special token of the reply is a piece of its own)
         let mut pieces: Vec<String> = Vec::new();
-        for (k, part) in reply.split("<|im_end|>").enumerate() {
+        for (k, part) in reply.split(mark).enumerate() {
             if k > 0 {
-                pieces.push("<|im_end|>".to_string());
+                pieces.push(mark.to_string());
             }
             let chars: Vec<char> = part.chars().collect();
             pieces.extend(chars.chunks(4).map(|c| c.iter().collect::<String>()));
@@ -7449,7 +7456,7 @@ pub(crate) mod tests {
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         let window = f.store.len() * crate::kv::PAGE;
         let shared = Arc::new(Shared {
-            tok: crate::tok::tests::toy(&refs),
+            tok: crate::tok::tests::toy_with(&refs, &[mark]),
             chat: Some(Chat::from_template(template).unwrap()),
             name: "fake".into(),
             defaults: Params { temperature: 0.0, ..Params::default() },
@@ -7463,6 +7470,52 @@ pub(crate) mod tests {
         let addr = listen("127.0.0.1:0", "fake", window, None, false, tx.clone()).unwrap();
         std::thread::spawn(move || work_with(&mut Sched::new(f, 4), shared, &rx, &tx));
         addr
+    }
+
+    /// A chat reply ends where the model's own chat template ends a turn, for every family's template the repository holds: the engine's end token here
+    /// is another (the fake's, as Qwen3.5-0.8B's config names `<|endoftext|>` and its template ends a turn with `<|im_end|>`), the model writes the
+    /// template's end of turn and then more, and the reply is the text before it, finished by `stop`, its usage counting the end token: what vLLM
+    /// answers. Before this a reply ran on to the config's end token. A plain completion ends there too, and not with `ignore_eos`. Kimi-K3's
+    /// `<|close|>` closes a part of a turn and ends no reply.
+    #[test]
+    fn a_chat_ends_at_its_templates_end_of_turn() {
+        let chat = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":6,"temperature":0}"#;
+        let reply = |addr, path: &str, body: &str| {
+            let (st, text) = call(addr, path, body);
+            assert_eq!(st, 200, "{text}");
+            let d = json::parse(&text).unwrap();
+            let c = at(&d, &["choices", "0"]).clone();
+            // (the reply's text: a chat's content, or its thinking where the template's prompt opens the thinking and the reply is all of it)
+            let said = |m: &Value| ["content", "reasoning_content"].iter().filter_map(|k| m.get(k)?.as_str()).find(|t| !t.is_empty()).map(str::to_string);
+            let text = c.get("message").map_or_else(|| at(&c, &["text"]).as_str().map(str::to_string), said);
+            (text, at(&c, &["finish_reason"]).as_str().map(str::to_string), at(&d, &["usage", "completion_tokens"]).as_i64())
+        };
+        let qwen3 = qwen3_template();
+        for (family, template, mark) in [
+            ("Qwen3", qwen3.as_str(), "<|im_end|>"),
+            ("Qwen3.5", qwen35_template(), "<|im_end|>"),
+            ("Qwen3.8", include_str!("../tests/fixtures/chat_qwen38_tools.jinja"), "<|im_end|>"),
+            ("Gemma 4", gemma_template(), "<turn|>"),
+            ("GLM-5.3", include_str!("../tests/fixtures/chat_glm53_tools.jinja"), "<|user|>"),
+            ("DeepSeek-V4.1", include_str!("../tests/fixtures/chat_deepseek_v41.jinja"), "<｜end▁of▁sentence｜>"),
+            ("Nemotron 3", include_str!("../tests/fixtures/chat_nemotron3_tools.jinja"), "<|im_end|>"),
+            ("Ergo", include_str!("../tests/fixtures/chat_ergo.jinja"), "<ctrl100>"),
+            ("Muse", include_str!("../tests/fixtures/chat_muse_atem.jinja"), "<|eot|>"),
+        ] {
+            let addr = serve_script_marked(&format!("abcd{mark}wxyz"), template, mark);
+            let (text, finish, made) = reply(addr, "/v1/chat/completions", chat);
+            assert_eq!((finish.as_deref(), made), (Some("stop"), Some(2)), "{family}");
+            // (Muse's reply is read by its own markup, which this script does not write: its count and its finish say where it ended)
+            assert!(text.as_deref() == Some("abcd") || family == "Muse", "{family}: {text:?}");
+            let (text, finish, made) = reply(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":6,"temperature":0}"#);
+            assert_eq!((finish.as_deref(), made), (Some("stop"), Some(2)), "{family}: a completion");
+            assert!(text.as_deref() == Some("abcd") || family == "Muse", "{family}: a completion: {text:?}");
+            let (_, finish, made) = reply(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":6,"temperature":0,"ignore_eos":true}"#);
+            assert_eq!((finish.as_deref(), made), (Some("length"), Some(6)), "{family}: ignore_eos");
+        }
+        let addr = serve_script_marked("abcd<|close|>wxyz", crate::chat::KIMI_CHAT, "<|close|>");
+        let (text, _, made) = reply(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":6,"temperature":0}"#);
+        assert!(text.as_deref().is_some_and(|t| t.ends_with("wxyz")) && made > Some(2), "Kimi-K3: a mark inside a turn: {text:?} {made:?}");
     }
 
     /// A streamed chat answer put together: (thinking, content, the calls as (id, name, arguments) by index, the finish reasons, the usage's completion tokens).
@@ -8654,14 +8707,15 @@ pub(crate) mod tests {
     /// prompt, its prompts given in each way vLLM takes them (each a choice of its own, with its index), its default length, the id of the request, and a template that is not given the generation prompt.
     #[test]
     fn fields_that_shape_a_reply() {
-        let addr = serve_script("Hello world END and more<|im_end|> tail");
+        // (a special token that is not the template's end of a turn, where the reply would end: `a_chat_ends_at_its_templates_end_of_turn`)
+        let addr = serve_script_marked("Hello world END and more<|file_sep|> tail", &qwen3_template(), "<|file_sep|>");
         let text = |extra: &str| -> String {
             let (st, body) = call(addr, "/v1/completions", &format!("{{\"prompt\":\"hi\",\"max_tokens\":100,\"temperature\":0{extra}}}"));
             assert_eq!(st, 200, "{body}");
             at(&json::parse(&body).unwrap(), &["choices", "0", "text"]).as_str().unwrap().to_string()
         };
         assert_eq!(text(""), "Hello world END and more tail", "the special token is left out of the text");
-        assert_eq!(text(",\"skip_special_tokens\":false"), "Hello world END and more<|im_end|> tail");
+        assert_eq!(text(",\"skip_special_tokens\":false"), "Hello world END and more<|file_sep|> tail");
         assert_eq!(text(",\"stop\":[\"END\"]"), "Hello world ");
         assert_eq!(text(",\"stop\":[\"END\"],\"include_stop_str_in_output\":true"), "Hello world END");
         assert_eq!(text(",\"echo\":true,\"stop\":[\"END\"]"), "hiHello world ");
