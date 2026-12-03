@@ -894,8 +894,8 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             ergo_moe = Some((sh_w, si, shared_norm, norm_w, n.eps, ones));
             xc_w = m.hidden;
         }
-        // (experts stored quantized in one stack a layer, the MXFP8 release's: read by the scales the description names, each expert's rows decoded to bf16
-        // as they are read, `experts::Stacked`)
+        // (experts stored quantized in one stack a layer, the MXFP8 release's FP8 and the MXFP4 release's 4-bit codes: read by the scales the description
+        // names, each expert's rows decoded to bf16 as they are read, `experts::Stacked`)
         let inter = if experts {
             // (experts stored as packed 4-bit codes with a byte's scale a run, MiMo's as released: read by the scales the description names,
             // `experts::Held::stored`, each matrix the bf16 it stands for; Ergo's shared expert's width, its activation's own columns in M)
@@ -6541,7 +6541,7 @@ mod tests {
     /// (`SmallForm::ResGate`, alpha and beta of the one tensor); the first layer's MLP up, relu(x)^2, down; the others' shared expert (up, relu(x)^2, down,
     /// its norm) into D, the experts normed by their own weights (`MoeOp::out_norm`, fp32) into O, then O plus D (`Op::Blend` of ones). Every norm's
     /// weight, fp32 as released, is held as bf16 (`SmallForm::Rounded`); the final norm the last layer's last operation. The release lowers whole by
-    /// its header, its MXFP8 release to the same operations (its stacks read by their scales). It is a family of described layers.
+    /// its header, its MXFP8 and MXFP4 releases to the same operations (their stacks read by their scales). It is a family of described layers.
     #[test]
     fn the_random_ergo_lowers_with_its_gates_and_normed_experts() {
         use super::super::SmallForm::{Const, ResGate, Rounded};
@@ -6631,6 +6631,12 @@ mod tests {
         let fp8 = dense(&release("Ergo-mxfp8.json"), vec![1], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!(format!("{:?}", fp8.layers), format!("{:?}", low.layers), "the MXFP8 release's operations the bf16 one's");
         super::super::split::lowered_described(&release("Ergo-mxfp8.json"), 64, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        // (and the MXFP4 one, its stacks' codes two a byte: the matrices' own shapes in its description)
+        let h = crate::runtime::describe_tests::ergo_mxfp4_header();
+        let fp4 = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
+        let low4 = dense(&fp4, vec![1], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(format!("{:?}", low4.layers), format!("{:?}", low.layers), "the MXFP4 release's operations the bf16 one's");
+        super::super::split::lowered_described(&fp4, 64, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
     }
 
     /// A residual of two factors a block (`Residual::Mixed`, Beam's) on the dense lowering, in a model whose parts are each between two norms (Kolibri-1's

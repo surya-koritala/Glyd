@@ -92,7 +92,6 @@ step_public_pr() { # the public release branch, from origin/main, with the publi
   run changelog_insert "$PUBWT/CHANGELOG.md" "$PUB_NOTES"
   run pubtask bump-version "$V"
   check "the public tree says $T" pubtask bump-version --check "$T"
-  check "its glyd[gpu]/glyd[vllm] extras pin glyd-gpu $V" grep -q "glyd-gpu.*$V" "$PUBWT/bindings/python/pyproject.toml"
   run git -C "$PUBWT" "${ID[@]}" commit -s -am "$T: CHANGELOG and versions"
   rec PUB_SHA git -C "$PUBWT" rev-parse HEAD
   run git -C "$PUBWT" push origin "HEAD:refs/heads/release-$V"

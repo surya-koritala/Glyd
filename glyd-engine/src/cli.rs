@@ -383,8 +383,9 @@ fn first_run_checks(name: &str, pack: u64, layout: Layout, source: Option<&Sourc
 
 /// The directory a level's engine reads MODEL from at `layout` on `gpu`, made ready (a run's steps before its load, and all of `glyd prepare`): a glyd-v7 directory as
 /// it is; else the pack in the cache or the pre-packed repo (`pre_packed`); else the model, downloaded where it is not here and packed once into the cache, its plan
-/// made (`plan_level`) and the disks checked before anything is fetched. The directory, the glyd-v7 directory it is, and the layout as packed (wren of a QAT
-/// checkpoint is the exact four-bit one).
+/// made (`plan_level`) and the disks checked before anything is fetched; penguin of a release the packer makes no lossless save of (`pack::tiered_unsaved`:
+/// experts stacked in one tensor a layer, Granite Swash's with experts, Ergo's, Inkling's) is the release's directory, read as stored, and nothing is packed.
+/// The directory, the glyd-v7 directory it is (none for a release read as stored), and the layout as packed (wren of a QAT checkpoint is the exact four-bit one).
 fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui: &RefCell<Ui>) -> Done<(PathBuf, Option<PathBuf>, Layout)> {
     let name = short_name(model);
     let mut packed = v7_layout(model)?.map(|_| PathBuf::from(model));
@@ -417,6 +418,11 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         // (the layout as packed: wren of a QAT checkpoint is the exact four-bit one)
         let layout = v7_level(model, v7_manifest(d).map_err(cannot)?.map(|m| m.0), Some(layout))?.unwrap_or(layout);
         return Ok((dir, packed, layout));
+    }
+    // (penguin of a release the packer makes no lossless save of, experts stacked in one tensor a layer or a matrix stored turned, interleaved or in
+    // another type than bf16: the release's own files, read as stored, each matrix packed as it loads; nothing is written to the cache)
+    if layout == Layout::Tiered && crate::pack::tiered_unsaved(&dir, &*model_config(model)?).is_some() {
+        return Ok((dir, None, layout));
     }
     if layout == Layout::Hummingbird {
         return Err(Refusal::unsupported(
@@ -3331,6 +3337,52 @@ mod tests {
         ] {
             assert_eq!(lossy_route(family, layout), lossy, "{family} {layout:?}");
         }
+    }
+
+    /// The path each level takes for the families whose releases stack a layer's experts in one tensor a matrix, by the logits checks' small models.
+    /// Granite Swash with experts, Ergo and Inkling are of the described layers' row, on the one-GPU path at every level: penguin is the release's own
+    /// directory, read as stored (`level_dir` packs nothing: the packer makes no lossless save of stacked experts, `pack::tiered_unsaved`), and kestrel,
+    /// linnet and wren are a save packed once, which the packer plans. Intern-S2, of the Qwen3.5 layout's row, runs penguin on the dynamic route (its
+    /// release as stored) and the lossy levels from a save. Dense Granite, of the described layers' row too, keeps its penguin save.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_path_of_each_level_of_a_release_with_stacked_experts() {
+        let root = std::env::temp_dir().join(format!("glyd-stacked-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ui = RefCell::new(Ui::silent());
+        let g = gpu("NVIDIA GeForce RTX 4080 SUPER", (8, 9), 15);
+        let lossy = [Layout::Int6, Layout::Int5, Layout::Int4];
+        for (case, family) in [("granite-moe", None), ("ergo", None), ("inkling", None), ("intern", Some("Qwen3.5"))] {
+            let dir = root.join(case);
+            crate::logits::random_model(case, &dir).unwrap();
+            let model = dir.to_str().unwrap();
+            let c = model_config(model).unwrap();
+            assert_eq!(dynamic_family(model), family, "{case}");
+            match family {
+                // (the dynamic route at penguin, which reads the release as stored and saves nothing; the one-GPU path at the lossy levels)
+                Some(f) => {
+                    assert!(!lossy_route(f, Layout::Tiered) && lossy.iter().all(|&l| lossy_route(f, l)), "{case}");
+                    assert_eq!(crate::pack::tiered_unsaved(&dir, &c), None, "{case}: its penguin is no save of the packer's");
+                }
+                // (the one-GPU path at every level: penguin the release's directory, nothing packed)
+                None => {
+                    let why = crate::pack::tiered_unsaved(&dir, &c).unwrap_or_else(|| panic!("{case}: a lossless save of stacked experts"));
+                    assert!(why.ends_with(crate::pack::STACKED_NOT_SAVED), "{case}: {why}");
+                    let at =
+                        level_dir(&args(&["run", model]), model, Layout::Tiered, &g, std::slice::from_ref(&g), &ui).unwrap_or_else(|r| panic!("{case}: {r}"));
+                    assert_eq!(at, (dir.clone(), None, Layout::Tiered), "{case}");
+                }
+            }
+            for l in lossy {
+                assert!(crate::pack::level_plan(&dir, l, Some(&c), None).unwrap_or_else(|e| panic!("{case}: {}", e.msg)).is_some(), "{case} at {}", l.name());
+            }
+        }
+        // (a release of the row the packer does save lossless keeps that save: dense Granite's)
+        let granite = root.join("granite");
+        crate::logits::random_model("granite", &granite).unwrap();
+        assert_eq!(dynamic_family(granite.to_str().unwrap()), None);
+        assert_eq!(crate::pack::tiered_unsaved(&granite, &model_config(granite.to_str().unwrap()).unwrap()), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

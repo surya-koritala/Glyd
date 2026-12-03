@@ -488,13 +488,21 @@ mod tests {
     }
 
     /// Each level is said as `glyd fit` and `glyd run` say it (Ergo's recorded headers): Ergo-bf16 and Ergo-mxfp8 (its experts FP8 stacked a layer, which
-    /// the loader decodes an expert at a time) run at their row's four levels, each lossy one a save of their experts a pack an expert.
+    /// the loader decodes an expert at a time) run at their row's four levels, each lossy one a save of their experts a pack an expert; and so does
+    /// Ergo, the MXFP4 release (its experts 4-bit codes two a byte, decoded the same way; its header as its intake read it,
+    /// `describe_tests::ergo_mxfp4_header`), read whole, its scales among what it reads.
     #[test]
     fn a_release_is_said_level_by_level_as_fit_says_it() {
-        for name in ["Ergo-bf16", "Ergo-mxfp8"] {
-            let (config, table, repo) = recorded(&format!("{name}.json"));
+        for name in ["Ergo-bf16", "Ergo-mxfp8", "Ergo"] {
+            let (config, table, repo) = if name == "Ergo" {
+                let h = crate::runtime::describe_tests::ergo_mxfp4_header();
+                (h["config"].as_str().unwrap().to_string(), Table::expand(&sizes::groups_of(&h).unwrap()), h["repo"].as_str().unwrap().to_string())
+            } else {
+                recorded(&format!("{name}.json"))
+            };
             let r = inspect(&repo, &config, &table).unwrap();
-            assert!(r.ok() && r.levels() == ["penguin", "kestrel", "linnet", "wren"], "{name}: {:?}", r.runs);
+            assert!(r.ok() && r.levels() == ["penguin", "kestrel", "linnet", "wren"], "{name}: {:?} {:?} {:?} {:?}", r.runs, r.refusal, r.not_read, r.missing);
+            assert_eq!((r.read, r.tensors), (table.rows.len(), table.rows.len()), "{name}");
             let page = render(&repo, &r);
             assert!(page.contains("\n  penguin      runs\n  kestrel      runs\n  linnet       runs\n  wren         runs\n"), "{name}: {page}");
         }
