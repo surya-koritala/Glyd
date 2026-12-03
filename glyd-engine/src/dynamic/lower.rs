@@ -250,6 +250,42 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 /// in turn (`Op::Add`) and the next layer's norm, or the final one, of the residual into H (`Op::LayerNorm`, its bias a small tensor of zeros), which the head
 /// reads. A
 /// kind this lowering does not take (a bias, a rope with scaling, a norm or activation of another kind) is refused, named.
+/// The positions a model with indexers over closed regions (`IndexForm::Regions`, Step5's) is held to by the dense lowering: the fewest of its
+/// indexers' (`Indexer::regions_whole`: within them each keeps every key, and its layer is the attention over every key, which is how the lowering
+/// runs it). None for a model with no such indexer. What the planner caps such a model's context at, and what the dense loader refuses a context past.
+pub fn whole_within(d: &Described) -> Option<usize> {
+    let of = |b: &crate::runtime::kinds::Block| match &b.body {
+        Body::Mixer(Mixer::Attention(a)) => a.indexer.as_ref().and_then(crate::runtime::kinds::Indexer::regions_whole),
+        _ => None,
+    };
+    d.desc.blocks.iter().filter_map(of).min()
+}
+
+/// The refusal of a context past the positions `whole_within` holds a model to, in the words `fit`, `run` and the loader give: `asked` tokens where it
+/// runs up to `most`.
+pub fn past_whole(asked: usize, most: usize) -> String {
+    format!(
+        "{asked} tokens of context, where the model runs up to {most} in this release (its sparse layers attend to every key that far; past it they \
+         are {})",
+        crate::runtime::kinds::Indexer::REGIONS_NOT_RUN
+    )
+}
+
+/// The refusal of routed experts stacked a layer in FP8 with an fp32 scale a block of each expert's matrix (Step-5-Preview's layers 3 to 87:
+/// `moe.gate_proj.weight` with `weight_scale_inv` [experts, rows / 128, cols / 128]). A weight is its code's E4M3 value times its block's scale, a
+/// product that bf16 does not hold exactly where the scale is no power of two (the stacks with a byte's power-of-two scale, which the loader decodes
+/// to bf16, are exact there); the release's own reader multiplies in FP8 with the scales in the product. The executor's FP8 product reads a matrix
+/// with such scales (`glyd_gpu::f8`), not yet an expert's rows of a stack of them, and the experts' loader has no FP8 holding of a stack.
+pub const STACKED_F8_BLOCKS_NOT_RUN: &str = "routed experts stacked a layer in FP8 with an fp32 scale a block (a weight its code times a scale that \
+                                             bf16 does not hold exactly), which the executor's experts do not read yet";
+
+/// Whether the description names fp32 block scales for a stack of routed experts (`STACKED_F8_BLOCKS_NOT_RUN`): a config that says its matrices are
+/// FP8 in blocks (`Described::fp8_block`) and scales for a tensor of experts stacked.
+pub fn stacked_f8_blocks(d: &Described) -> bool {
+    let stack = |n: &String| d.scales.contains_key(n) && d.shapes.get(n).is_some_and(|s| s.len() == 3);
+    d.fp8_block.is_some() && d.blocks.iter().flatten().any(|(r, s)| r.starts_with("experts_") && s.names().iter().any(stack))
+}
+
 pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     use super::SmallForm;
     use crate::runtime::kinds::{Act, Collapse, IndexForm, NormKind, NormWeight, Residual, RopeScaling};
@@ -258,6 +294,11 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         return super::ngpt::lower(d, eos, max_pos);
     }
     super::split::runs_with(d, super::split::DENSE_RUNS)?;
+    if stacked_f8_blocks(d) {
+        return err(STACKED_F8_BLOCKS_NOT_RUN);
+    }
+    // (a model held to the positions within which its indexers over closed regions keep every key: its longest context here)
+    let max_pos = whole_within(d).map_or(max_pos, |n| n.min(max_pos));
     let m = &d.desc;
     let what = super::dense::FAMILY;
     if m.blocks.len() % 2 != 0 || m.blocks.is_empty() {
@@ -434,6 +475,16 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             Body::Mixer(Mixer::ShortConv(_)) => None,
             b => return err(format!("{what}: layer {l}'s first block is {b:?}, not attention nor a short convolution")),
         };
+        // (an indexer over closed regions, Step5's: within the positions where it keeps every key (`Indexer::regions_whole`) its layer is the attention
+        // over every key, lowered so, its indexer's tensors read by nothing; the model is held to those positions below, `whole_within`)
+        let every_key = match a.and_then(|a| a.indexer.as_ref().map(|ix| (a, ix))) {
+            Some((a, ix)) if matches!(ix.form, IndexForm::Regions { .. }) => match ix.regions_whole() {
+                Some(_) if a.window.is_none() && !a.prompt_kept && a.kv_from.is_none() => Some(crate::runtime::kinds::Attn { indexer: None, ..a.clone() }),
+                _ => return err(format!("{what}: layer {l}: {}", crate::runtime::kinds::Indexer::REGIONS_NOT_RUN)),
+            },
+            _ => None,
+        };
+        let a = every_key.as_ref().or(a);
         // (the feed-forward: the gated SiLU MLP, or a mixture of experts, the layer's block of them in `Op::Moe`'s order: `experts::of_layers`)
         // (`own_act`: a dense MLP whose activation is an operation of its own between its two products, `Op::GatedAct`: the gpt-oss SwiGLU, MiniMax's; or
         // relu(x)^2 with no gate, Cosmos3-Edge's (up, relu^2, down: `moe::Act::Relu2`, the experts' kernel's mode that reads its first product's `inter`
@@ -590,9 +641,6 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 None => None,
                 Some(crate::runtime::kinds::Indexer { form: IndexForm::Dash(_), .. }) => {
                     return err(format!("{what}: layer {l}: {}", crate::runtime::kinds::Dash::NOT_RUN))
-                }
-                Some(crate::runtime::kinds::Indexer { form: IndexForm::Regions { .. }, .. }) => {
-                    return err(format!("{what}: layer {l}: {}", crate::runtime::kinds::Indexer::REGIONS_NOT_RUN))
                 }
                 Some(ix) => {
                     let IndexForm::Max { norm: inorm, local } = ix.form else {
@@ -6322,16 +6370,15 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
-    /// Step5, its small model (the logits checks' random one) and the release (the recorded header): the description reads every tensor of the
-    /// manifest at the manifest's shape, the indexer's seven a full layer among them, and no lowering takes it: the dense lowering and the table of
-    /// what each lowering runs refuse it by the regions indexer's name, whatever parts a lowering names as its own, and so does the attention's
-    /// operation as a lowering makes it; the operation over the block-max indexer's masks is not its either. With the indexers taken out, and nothing
-    /// else changed, the dense lowering takes both: every other part of the family is one it lowers (the sliding layers' own heads and windows, a
-    /// rotary a layer, the gate a head, the experts with their choice bias beside the shared one, the limits on the activated gates), so the indexer
-    /// is the one part between the family and the executor's operations. (While a query's closed regions number no more than it keeps, 4,104
-    /// positions as released, the layer with its indexer is that attention over every key: `reference::attention`'s test of the layer holds it.)
+    /// Step5, its small model (the logits checks' random one) and the release (the recorded header). The description reads every tensor of the
+    /// manifest at the manifest's shape, the indexer's seven a full layer among them. The dense lowering takes the small model as the same model with
+    /// no indexers, its full layers the attention over every key, held to the positions within which the indexers keep every key (regions of 4,
+    /// the 255 best and the query's own: 1,024; a model whose own longest context is shorter keeps its own); the indexers' tensors are read by no
+    /// operation. Every other lowering refuses it by the regions indexer's name, and so does the attention's own operation given the kind as it is.
+    /// The release is refused by the form its routed experts are stored in; the same description with no stored formats lowers, held to 4,104
+    /// positions. A full layer under a window is no such layer and is refused by the indexer's name.
     #[test]
-    fn step5_is_refused_by_every_lowering_in_the_regions_indexers_name() {
+    fn step5_lowers_as_attention_over_every_key_within_the_positions_its_indexers_keep_every_key() {
         use crate::runtime::kinds::Indexer;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let manifest: serde_json::Value =
@@ -6346,23 +6393,7 @@ mod tests {
             assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
         }
         assert_eq!(have.iter().filter(|n| n.contains(".self_attn.sparse_indexer_")).count(), 2 * 7);
-        let (released, _) = header("Step-5-Preview.json");
-        let rk = crate::runtime::describe::describe(&serde_json::from_str(&released).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
-        for (d, max_pos) in [(&kinds, 4096), (&rk, 131_072)] {
-            let e = dense(d, vec![1], max_pos).map(|_| ()).unwrap_err().msg;
-            assert_eq!(e, Indexer::REGIONS_NOT_RUN);
-            use super::super::split::{runs, runs_with, DENSE_RUNS, ERNIE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS};
-            for own in [&[][..], DENSE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS, ERNIE_RUNS] {
-                assert_eq!(runs_with(d, own).unwrap_err().msg, Indexer::REGIONS_NOT_RUN);
-            }
-            assert_eq!(runs(d).unwrap_err().msg, Indexer::REGIONS_NOT_RUN);
-        }
-        let Body::Mixer(Mixer::Attention(a)) = &kinds.desc.blocks[2].body else { panic!() };
-        assert_eq!(AttnOp::of(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg, format!("attention: {}", Indexer::REGIONS_NOT_RUN));
-        assert!(AttnOp::kept(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg.contains("no block-max indexer"));
-        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
-        // (the indexers taken out: the layers the dense lowering takes, the small model's and the release's)
-        for (d, max_pos, layers) in [(&kinds, 4096, 4), (&rk, 131_072, 92)] {
+        let without = |d: &Described| {
             let mut whole = d.clone();
             for (b, roles) in whole.desc.blocks.iter_mut().zip(whole.blocks.iter_mut()) {
                 if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
@@ -6370,9 +6401,52 @@ mod tests {
                     roles.retain(|(r, _)| !r.starts_with("index_"));
                 }
             }
-            let m = dense(&whole, vec![1], max_pos).unwrap_or_else(|e| panic!("{}", e.msg));
-            assert_eq!(m.layers.len(), layers);
+            whole
+        };
+        assert_eq!((whole_within(&kinds), whole_within(&without(&kinds))), (Some(1024), None));
+        let m = dense(&kinds, vec![1], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((m.max_pos, m.layers.len()), (1024, 4));
+        assert_eq!(format!("{m:?}"), format!("{:?}", dense(&without(&kinds), vec![1], 1024).unwrap()));
+        assert!(!format!("{m:?}").contains("sparse_indexer"));
+        assert_eq!(dense(&kinds, vec![1], 512).unwrap().max_pos, 512);
+        use super::super::split::{runs_with, DENSE_RUNS, ERNIE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS};
+        assert!(runs_with(&kinds, DENSE_RUNS).is_ok());
+        for own in [&[][..], GATED_DELTA_RUNS, PLAIN_RUNS, ERNIE_RUNS] {
+            assert_eq!(runs_with(&kinds, own).unwrap_err().msg, Indexer::REGIONS_NOT_RUN);
         }
+        let Body::Mixer(Mixer::Attention(a)) = &kinds.desc.blocks[2].body else { panic!() };
+        assert_eq!(AttnOp::of(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg, format!("attention: {}", Indexer::REGIONS_NOT_RUN));
+        assert!(AttnOp::kept(a, Slot::Proj, 0, Some(0), None).unwrap_err().msg.contains("no block-max indexer"));
+        assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+        // (a full layer under a window: its keys are not every key)
+        let mut windowed = kinds.clone();
+        if let Body::Mixer(Mixer::Attention(a)) = &mut windowed.desc.blocks[2].body {
+            a.window = Some(8);
+        }
+        assert!(dense(&windowed, vec![1], 4096).unwrap_err().msg.ends_with(Indexer::REGIONS_NOT_RUN));
+        // (the release: refused by its experts' stored form; in bf16, the same layers held to 4,104 positions)
+        let (released, _) = header("Step-5-Preview.json");
+        let rk = crate::runtime::describe::describe(&serde_json::from_str(&released).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(stacked_f8_blocks(&rk) && !stacked_f8_blocks(&kinds));
+        assert_eq!(dense(&rk, vec![1], 1 << 20).map(|_| ()).unwrap_err().msg, STACKED_F8_BLOCKS_NOT_RUN);
+        let mut bf16 = rk.clone();
+        (bf16.scales.clear(), bf16.fp8_block = None);
+        let m = dense(&bf16, vec![1], 1 << 20).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((whole_within(&bf16), m.max_pos, m.layers.len()), (Some(4104), 4104, 92));
+        assert!(past_whole(4105, 4104).starts_with("4105 tokens of context, where the model runs up to 4104 in this release"));
+    }
+
+    /// A context past the positions Step5's small model is held to is refused by the dense loader in words, before anything is loaded: 1,025 where it
+    /// runs up to 1,024.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_context_past_the_positions_step5_is_held_to_is_refused_by_its_loader() {
+        let dir = std::env::temp_dir().join(format!("glyd-step5-past-{}", std::process::id()));
+        crate::logits::step5_random(&dir).unwrap();
+        let o = super::super::Opts { ctx: 1025, chunk: 64, graph: false, device: 0, layout: None };
+        let e = super::super::dense::load(&dir, &o).map(|_| ()).unwrap_err().msg;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(e.contains(&past_whole(1025, 1024)) && e.contains(crate::runtime::kinds::Indexer::REGIONS_NOT_RUN), "{e}");
     }
 
     /// Unlimited OCR's second release, its small model (the logits checks' random one) and the release (the recorded header): the description reads

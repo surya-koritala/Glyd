@@ -8696,7 +8696,7 @@ fn step5_tiny(text: serde_json::Value, sparse: serde_json::Value, top: serde_jso
 }
 
 /// Step5's settings as the family's readers read them. The small model's: layers sliding, full, sliding, full; a sliding layer 4 heads over a window
-/// of 8, a full one 8 heads and the indexer (8 index heads of 64, 16 channels turned, regions of 4, the 2 best kept); experts in layers 1 and 2. The
+/// of 8, a full one 8 heads and the indexer (8 index heads of 64, 16 channels turned, regions of 4, the 255 best kept); experts in layers 1 and 2. The
 /// defaults are vLLM's class's. Where the family's two readers take a setting from different keys, or one refuses what the other runs differently, the
 /// config must say one thing; what a reader's kernels alone are written for is not held.
 #[test]
@@ -8726,7 +8726,7 @@ fn step5s_settings_are_its_readers() {
         match (&a.indexer, l % 2) {
             (None, 0) => {}
             (Some(ix), 1) => {
-                assert_eq!((ix.heads, ix.head_dim, ix.top_k, ix.block, ix.rope, matches!(ix.form, IndexForm::Regions { .. })), (8, 64, 8, 4, 16, true))
+                assert_eq!((ix.heads, ix.head_dim, ix.top_k, ix.block, ix.rope, matches!(ix.form, IndexForm::Regions { .. })), (8, 64, 255 * 4, 4, 16, true))
             }
             (other, _) => panic!("layer {l}: {other:?}"),
         }
