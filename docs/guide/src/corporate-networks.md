@@ -56,7 +56,8 @@ A connection trusts, together:
    too. These are the variables curl, Python's `requests` and the Hub's own tools read, so a computer set up for those is set up for Glyd.
 
 Each source adds to what is trusted and none takes anything away, with one exception that follows OpenSSL: where `SSL_CERT_FILE` or `SSL_CERT_DIR` is set,
-they are read in the place of the operating system's store (2); the built-in authorities (1) stay.
+they are read in the place of the operating system's store (2), which `glyd doctor` then shows as not read; the built-in authorities (1) stay. On Windows
+and macOS, where a company's authority is usually in the system's store already, `REQUESTS_CA_BUNDLE` or `CURL_CA_BUNDLE` adds a file and keeps the store.
 
 A file that is named and cannot be read, or holds no certificate, is said on the standard error and in `glyd doctor` (which then fails), and the rest still
 applies. In a folder, a file that holds no certificate is passed over.

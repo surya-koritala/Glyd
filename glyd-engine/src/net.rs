@@ -254,10 +254,17 @@ pub fn roots_with(env: Env, system: &dyn Fn() -> (Vec<Vec<u8>>, Vec<String>)) ->
     let mut certs: Vec<Certificate<'static>> = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|c| Certificate::from_der(c.as_ref()).to_owned()).collect();
     let mut sources = vec![("built in".to_string(), certs.len())];
     let mut problems = Vec::new();
-    let (os, os_problems) = system();
-    sources.push(("the system's store".to_string(), os.len()));
-    problems.extend(os_problems.into_iter().map(|p| format!("the system's certificate store: {p}")));
-    certs.extend(os.iter().map(|d| Certificate::from_der(d).to_owned()));
+    // (where SSL_CERT_FILE or SSL_CERT_DIR is set they stand in the system's store's place, as OpenSSL reads them and as the store's reader does: the store
+    // is not asked, and they are read below, where what is wrong with them is said once)
+    match ["SSL_CERT_FILE", "SSL_CERT_DIR"].into_iter().find(|k| env(k).is_some_and(|v| !v.trim().is_empty())) {
+        Some(var) => sources.push((format!("the system's store is not read: {var} stands in its place"), 0)),
+        None => {
+            let (os, os_problems) = system();
+            sources.push(("the system's store".to_string(), os.len()));
+            problems.extend(os_problems.into_iter().map(|p| format!("the system's certificate store: {p}")));
+            certs.extend(os.iter().map(|d| Certificate::from_der(d).to_owned()));
+        }
+    }
     for var in CA_VARS {
         let Some(value) = env(var).filter(|v| !v.trim().is_empty()) else { continue };
         // (SSL_CERT_DIR is a list of folders, apart as PATH's are; the others name one file, or a folder)
@@ -283,8 +290,8 @@ pub fn roots_with(env: Env, system: &dyn Fn() -> (Vec<Vec<u8>>, Vec<String>)) ->
     Roots { certs: Arc::new(certs), sources, problems }
 }
 
-/// The operating system's store: Windows' and macOS's own, a Linux distribution's bundle. (Where SSL_CERT_FILE or SSL_CERT_DIR is set this reads those in the
-/// store's place, as OpenSSL does; they are read by `roots_with` either way, and the built-in roots are always there.)
+/// The operating system's store: Windows' and macOS's own, a Linux distribution's bundle. (This reader takes SSL_CERT_FILE and SSL_CERT_DIR in the store's
+/// place where they are set, so `roots_with` does not ask it then.)
 fn system_store() -> (Vec<Vec<u8>>, Vec<String>) {
     let r = rustls_native_certs::load_native_certs();
     (r.certs.iter().map(|c| c.as_ref().to_vec()).collect(), r.errors.iter().map(|e| e.to_string()).collect())
@@ -529,16 +536,22 @@ mod tests {
         let dirs = std::env::join_paths([d.join("dir"), d.join("no-such-dir")]).unwrap().to_string_lossy().into_owned();
         let vars = [("SSL_CERT_FILE", p("two.pem")), ("SSL_CERT_DIR", dirs), ("REQUESTS_CA_BUNDLE", p("one.der")), ("CURL_CA_BUNDLE", p("missing.pem"))];
         let r = roots_with(&|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()), &system);
-        assert_eq!(r.certs.len(), n + 1 + 2 + 1 + 1);
+        // (SSL_CERT_FILE and SSL_CERT_DIR stand in the system's store's place: it is not read, and says so)
+        assert_eq!(r.certs.len(), n + 2 + 1 + 1);
         let counts: Vec<usize> = r.sources.iter().map(|s| s.1).collect();
-        assert_eq!(counts, [n, 1, 2, 1, 1], "{:?}", r.sources);
+        assert_eq!(counts, [n, 0, 2, 1, 1], "{:?}", r.sources);
+        assert_eq!(r.sources[1].0, "the system's store is not read: SSL_CERT_FILE stands in its place");
         assert!(
             r.sources[2].0.starts_with("SSL_CERT_FILE ") && r.sources[3].0.starts_with("SSL_CERT_DIR ") && r.sources[4].0.starts_with("REQUESTS_CA_BUNDLE ")
         );
-        assert_eq!(r.problems.len(), 3, "{:?}", r.problems);
-        assert!(r.problems[0].starts_with("the system's certificate store: one entry"));
-        assert!(r.problems[1].starts_with("SSL_CERT_DIR names ") && r.problems[1].contains("no-such-dir") && r.problems[1].contains("is not a folder"));
-        assert!(r.problems[2].starts_with("CURL_CA_BUNDLE names ") && r.problems[2].contains("cannot be read"), "{}", r.problems[2]);
+        assert_eq!(r.problems.len(), 2, "{:?}", r.problems);
+        assert!(r.problems[0].starts_with("SSL_CERT_DIR names ") && r.problems[0].contains("no-such-dir") && r.problems[0].contains("is not a folder"));
+        assert!(r.problems[1].starts_with("CURL_CA_BUNDLE names ") && r.problems[1].contains("cannot be read"), "{}", r.problems[1]);
+        // (the other two variables add to the system's store, which is read, and what it could not read is said)
+        let bundle = p("one.der");
+        let r = roots_with(&|k| (k == "REQUESTS_CA_BUNDLE").then(|| bundle.clone()), &system);
+        assert_eq!(r.sources.iter().map(|s| s.1).collect::<Vec<_>>(), [n, 1, 1], "{:?}", r.sources);
+        assert_eq!(r.problems, ["the system's certificate store: one entry was not read"]);
         // (a file with no certificate in it: a key, plain text; a variable that is set and empty names nothing)
         for (file, why) in [("key.pem", "holds no certificate"), ("text.pem", "holds no certificate")] {
             let path = p(file);
