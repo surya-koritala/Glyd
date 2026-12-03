@@ -9332,6 +9332,25 @@ fn a_save_names_each_stacked_experts_rows() {
         let shape = |n: &str| d.shapes.get(n).cloned();
         let mut stacks = 0;
         for (b, blk) in d.desc.blocks.iter().enumerate() {
+/// Alpamayo 2 Super's trajectory tokens are a prompt's alone: `traj_vocab_size` entries from the lower of `traj_ids`'s `history_id0` and `future_id0`
+/// are never written (`Head::masked`, the range vLLM's reader masks), in the release and the small model; a config with no such ids masks nothing, as
+/// that reader; a range that leaves the vocabulary is refused. Alpamayo 2 Edge, which no reader masks, is left as it was.
+#[test]
+fn alpamayo_2_supers_trajectory_tokens_are_never_written() {
+    let config = |name: &str| -> serde_json::Value { serde_json::from_str(fixture(name)["config"].as_str().unwrap()).unwrap() };
+    let release = config("headers/Alpamayo2-Super.json");
+    assert_eq!(describe(&release).unwrap().desc.head.masked, Some((151_669, 155_669)));
+    assert_eq!(describe(&config("alpamayo2_super_tiny_manifest.json")).unwrap().desc.head.masked, Some((2048, 4048)));
+    assert_eq!(describe(&config("headers/Alpamayo2-Edge.json")).unwrap().desc.head.masked, None);
+    let mut none = release.clone();
+    none["traj_ids"].as_object_mut().unwrap().remove("future_id0");
+    assert_eq!(describe(&none).unwrap().desc.head.masked, None);
+    let mut past = release.clone();
+    past["traj_vocab_size"] = 5000.into();
+    let e = describe(&past).map(|_| ()).unwrap_err().msg;
+    assert!(e.contains("alpamayo2_super: 5000 trajectory tokens from id 151669, in a vocabulary of 155776"), "{e}");
+}
+
             let Body::Ffn(Ffn::Moe(m)) = &blk.body else { continue };
             for ((r, s), (r2, s2)) in d.blocks[b].iter().zip(&saved.blocks[b]) {
                 assert_eq!(r, r2);

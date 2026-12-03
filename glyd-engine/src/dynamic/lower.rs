@@ -6292,6 +6292,8 @@ mod tests {
             assert_eq!(d.ropes.iter().map(|r| (r.theta, r.dim, r.pairs)).collect::<Vec<_>>(), [(theta, 128, 64)], "{case}");
             assert!(d.layers.iter().all(|ops| ops.iter().any(mlp)), "{case}");
             assert_eq!(crate::runtime::config::ModelConfig::parse(&text).unwrap().family(), Some(crate::support::Family::Layers), "{case}");
+            // (Super's trajectory tokens are never written; Edge's head is as the model makes it)
+            assert_eq!(d.masked, (case == "alpamayo-super").then_some((2048, 4048)), "{case}");
         }
     }
 

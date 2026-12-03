@@ -218,7 +218,7 @@
   "headers/Alpamayo2-Super.json": {
     "blocks": 128,
     "tensors": 707,
-    "kinds": "d67f81311bd483ff",
+    "kinds": "b465ae8f27e9dc53",
     "weights": "c82e9060213b78d7",
     "plan": "a551b6b306c98dd7",
     "family": "Layers"

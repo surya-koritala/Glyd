@@ -6285,8 +6285,10 @@ pub const ALPAMAYO2: &[&str] = &["alpamayo2_edge", "alpamayo2_super"];
 ///    text's hidden states at an image's tokens, have no place in a prompt of text.
 /// Left unread, by name: the vision tower and its projector, and the action expert (`expert_config`: a flow-matching trajectory decoder of its own
 /// layers, `enable_expert`, `cotrain_*`), with the trajectory tokens' tokenizers and ids (`traj_ids`, `*_traj_tokenizer_cfg`, `*_vocab_size`,
-/// `tokens_per_*`), the processor's frames and pixels and training's loss weights. vLLM masks the trajectory tokens' logits (`traj_ids`'s ranges) so that
-/// a reply never samples one; the description holds the head's logits as the model makes them, every token's.
+/// `tokens_per_*`), the processor's frames and pixels and training's loss weights. Super's trajectory tokens (`traj_vocab_size` ids from the lower of
+/// `traj_ids`'s `history_id0` and `future_id0`) are a prompt's alone: vLLM's reader masks their logits so that a reply never samples one, and so does
+/// the description (`Head::masked`); a config that gives no such ids masks nothing, as that reader. Edge's are left as the model makes them: no reader
+/// of it says which it masks.
 fn alpamayo2(c: &ModelConfig) -> Result<Described> {
     let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
     let (vlm_type, text_type) = if top == "alpamayo2_edge" { ("cosmos3_edge", "cosmos3_edge_text") } else { ("qwen3_vl", "qwen3_vl_text") };
@@ -6326,9 +6328,8 @@ fn alpamayo2(c: &ModelConfig) -> Result<Described> {
     top_keys(&c.top, top, &known)?;
     top_keys(vlm, &format!("{top}: vlm_config"), &["text_config", "vision_config", "projector_hidden_size", "tie_word_embeddings"])?;
     let tied_top = vlm.get("tie_word_embeddings").and_then(Value::as_bool);
-    match top {
-        "alpamayo2_edge" => cosmos3_edge_text(&c.text, mt, tied_top, &names::ALPAMAYO, c.prefix(), (part::ATTN, part::FC_MLP)),
-        _ => llama_in(&c.text, c.prefix(), mt, tied_top, &names::ALPAMAYO),
+    if top == "alpamayo2_edge" {
+        return cosmos3_edge_text(&c.text, mt, tied_top, &names::ALPAMAYO, c.prefix(), (part::ATTN, part::FC_MLP));
     }
 }
 
@@ -6343,6 +6344,17 @@ fn alpamayo2(c: &ModelConfig) -> Result<Described> {
 ///    whole head, its pairs (i, i + head / 2) (Qwen3-VL's `rotate_half`; `is_neox_style` true), M-RoPE of sections `mrope_section` (unsaid: [24, 20, 20],
 ///    the class's) interleaved; null: no positions (NoPE). A text token's three positions are one, at which M-RoPE is the plain rotary. A `rope_theta` or a
 ///    `rope_type` beside the types' entries is the release's dangling key, which transformers drops and vLLM never reads;
+    let mut out = llama_in(&c.text, c.prefix(), mt, tied_top, &names::ALPAMAYO)?;
+    let id = |key: &str| c.top.get("traj_ids").and_then(|t| t.get(key)).and_then(Value::as_u64);
+    if let (Some(h), Some(f)) = (id("history_id0"), id("future_id0")) {
+        let size = c.top.get("traj_vocab_size").and_then(Value::as_u64).ok_or_else(|| Error(format!("{top}: traj_ids with no traj_vocab_size")))?;
+        let (from, to) = (h.min(f), h.min(f) + size);
+        if size == 0 || to > out.desc.vocab as u64 {
+            return err(format!("{top}: {size} trajectory tokens from id {from}, in a vocabulary of {}", out.desc.vocab));
+        }
+        out.desc.head.masked = Some((from as u32, to as u32));
+    }
+    Ok(out)
 ///  - the logits times `logit_scale` (unsaid: 1); the head the embedding unless `tie_word_embeddings` says not (true as released).
 /// `score_shift_a` and `score_shift_b` must be null: no reader reads them. `pooling` is the sequence classifier's choice of rows (bos, eos, mean), nothing of
 /// the language model: not read. Left unread, by name: the vision tower (`vision_config`: Qwen3-VL's, its patch embedding, blocks and merger, and the
@@ -6496,6 +6508,7 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
     }
     out.shapes = shapes;
     Ok(out)
+            masked: None,
 }
 
 /// MiniMax M3 (the wrapper `minimax_m3_vl`, MiniMaxM3SparseForConditionalGeneration, whose `text_config` names no model type of its own): a pre-norm decoder
@@ -6508,7 +6521,6 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
 ///    `qk_norm_type` "per_head" norms each query and key head with one weight of `head_dim` (the other types, one vector a layer and a weight a head, are
 ///    not described; `use_qk_norm` is read by no code and must not say false); `attention_output_gate` is read by no code and must be false;
 ///  - the rotary: plain, base `rope_theta` (unsaid: 10,000 in SGLang, 5,000,000 in transformers' class; SGLang's is taken), on the first `rotary_dim`
-            masked: None,
 ///    channels of a head (unsaid: the whole head), paired (i, i + rotary_dim / 2); `partial_rotary_factor`, which transformers reads in its place, must say
 ///    the same span;
 ///  - `sparse_attention_config`: `sparse_attention_freq` says a layer 1 (sparse) or 0; a sparse layer has the block-max indexer (`IndexForm::Max`):
@@ -8580,6 +8592,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
     if let Some(h) = &out.head {
         shapes.insert(h.clone(), vec![vocab, d]);
     }
+            masked: None,
     out.shapes = shapes;
     // (the draft layers follow the model's, under the same names: the ones described as heads are read)
     out.unread.extend((drafts..mtp_layers).map(|i| format!("{}.", names::HF.layer(prefix, layers + i))));
@@ -8592,7 +8605,6 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
 /// or `dots3_note_text` alone), read as transformers' Dots3NoteTextConfig and Dots3NoteTextModel read it (DeepSeek-V3's latent attention, GLM-5's indexer,
 /// DeepSeek-V3.2's experts):
 ///  - `layer_types` a layer: "sliding_attention" (a window of `sliding_window_size` positions, its own among them: the release's 513; transformers'
-            masked: None,
 ///    `sliding_window`, 512 where neither is said), or "full_attention" / "indexed_attention" (the whole context through GLM-5's indexer: `index_n_heads`
 ///    heads of `index_head_dim`, the best `index_topk` tokens, its keys LayerNorm-ed with a bias, its first `qk_rope_head_dim` channels turned; with
 ///    `use_dsa` false a full layer has none). Unsaid: the first two layers and every fourth from the second full, the others sliding;
@@ -9162,6 +9174,7 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
 /// out by name, and the head); not the routers (bf16 parameters), the norms or the embedding.
 const AXK2_FP8: &[&str] = &[
     "q_a",
+            masked: None,
     "q_b",
     "kv_a",
     "kv_b",
@@ -9174,7 +9187,6 @@ const AXK2_FP8: &[&str] = &[
     "down",
     "shared_gate",
     "shared_up",
-            masked: None,
     "shared_down",
     "experts_gate_up",
     "experts_down",
@@ -10984,6 +10996,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let (d, layers, vocab, eps, tied) = common(&k, None)?;
     let max_pos = k.opt_usize("max_position_embeddings")?;
+            masked: None,
     k.expect("hidden_act", &Value::from("silu"))?;
     k.expect("attention_bias", &Value::Bool(false))?;
     k.expect("mlp_bias", &Value::Bool(false))?;
@@ -10996,7 +11009,6 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
     k.raw("architectures");
     let released = k.m.contains_key("compress_ratios");
     let fp4 = k.str("expert_dtype")? == Some("fp4");
-            masked: None,
     let fp8_block = Fp8::parse(k.raw("quantization_config"), mt)?.map(|f| f.block);
     let fp8 = fp8_block.is_some();
     let (heads, hd, rd) = (k.usize("num_attention_heads")?, k.usize("head_dim")?, k.usize("qk_rope_head_dim")?);
@@ -11262,6 +11274,7 @@ const DSPARK_LAYERS: usize = 3;
 
 /// A DeepSeek release's DSpark drafter (`dspark_*` keys; `kinds::DSpark`), where the config has one: `layers` draft layers, each the model's
 /// decoder layer with the window alone (the attention `window` with the model's own form, the feed-forward `moe`) on the model's residual rule,
+            masked: None,
 /// drafting `dspark_block_size` tokens from main_x of `dspark_target_layer_ids`; a Markov head of `dspark_markov_rank` and a confidence head.
 fn dspark_head(k: &Keys, layers: usize, window: Comp, moe: Moe, residual: Residual, norm: Norm) -> Result<Option<MtpHead>> {
     let Some(block) = k.opt_usize("dspark_block_size")? else { return Ok(None) };
@@ -11274,7 +11287,6 @@ fn dspark_head(k: &Keys, layers: usize, window: Comp, moe: Moe, residual: Residu
         DSpark { block, noise: k.usize("dspark_noise_token_id")? as u32, targets, markov_rank: k.usize("dspark_markov_rank")?, confidence: true, after: false };
     let b = |body: Body| Block { norm_in: norm, body, norm_out: None, residual: residual.clone() };
     let blocks = (0..layers).flat_map(|_| [b(Body::Mixer(Mixer::Compressed(window.clone()))), b(Body::Ffn(Ffn::Moe(moe.clone())))]).collect();
-            masked: None,
     Ok(Some(MtpHead { blocks, norm_embed: norm, norm_hidden: norm, final_norm: norm, dspark: Some(dspark), input: MtpInput::Joined }))
 }
 
@@ -12214,6 +12226,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
             ("confidence", vec![1, d + ds.markov_rank]),
             ("final_norm", vec![d]),
         ];
+            masked: None,
         shape_sources(&mut shapes, &own, &[own_shapes.to_vec(), head_shapes.to_vec()].concat());
         out.mtp = vec![(stages, own)];
     }
@@ -12226,7 +12239,6 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
 /// head, each channel of the heads' outputs times the sigmoid of a product of the block's input (`self_attn.linear_gate`). A sliding layer's has the
 /// `window` and no indexer; a layer with the indexer no window.
 ///
-            masked: None,
 /// The sink is `Mla::sinks` as it stands: the readers hand the fp32 `learnable_sink_param` to their sparse kernel, which multiplies a head's output by
 /// exp(lse) / (exp(lse) + exp(sink)), lse over the scaled scores (vLLM models/hy_v4/nvidia/flashmla_sparse.py): one more logit in the softmax, the value
 /// as it is, which weighs nothing. The window is `Mla::window` with no indexer: both readers give a sliding layer's query the tokens
@@ -12986,6 +12998,7 @@ pub const NEMOTRON_OMNI_AUDIO_NOT_READ: &str = "an audio encoder beside the text
 /// model (`nemotron_h`, the builder Nemotron 3's releases take) under the release's names (`names::NEMOTRON_OMNI`: `language_model.`). The release holds
 /// the text model's config under `llm_config`, which transformers' class reads as `text_config`'s older name (configuration_nemotron_h_omni.py); either
 /// key is read (`ModelConfig`). A prompt of text is the text model's own computation: the wrapper puts an image's features in the place of its
+            masked: None,
 /// placeholder tokens' embeddings and changes nothing else (transformers' modular_nemotron_h_omni.py; vLLM's and SGLang's nano_nemotron_vl.py), and the
 /// text model has no position embedding for an image to take part in. Left unread, by name: the RADIO vision tower (`vision_model.`, `vision_config`)
 /// the norm of its features (`vision_projector.`) and its projector (`mlp1.`), with the wrapper's keys of an image's, a video's and a sound's path, and the text model's draft head
@@ -12998,7 +13011,6 @@ fn nemotron_omni(c: &ModelConfig) -> Result<Described> {
     }
     if ["sound_config", "audio_config"].iter().any(|key| c.top.get(*key).is_some_and(|v| !v.is_null())) {
         return err(format!("{top}: {NEMOTRON_OMNI_AUDIO_NOT_READ}"));
-            masked: None,
     }
     top_keys(&c.top, top, NEMOTRON_OMNI_KEYS)?;
     nemotron_h(&c.text, &names::NEMOTRON_OMNI, mt)
