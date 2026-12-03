@@ -1,0 +1,96 @@
+## Glyd at penguin, first start (the pack made) and second (the pack there): the end of the server log
+tr: misaligned [:upper:] and/or [:lower:] construct
+There is no pre-packed download of Unlimited-OCR-2 at the penguin level: downloading the model and packing it here, once.
+Packing Unlimited-OCR-2 for this GPU (mma), once: /w/home/.cache/glyd/engine/baidu--Unlimited-OCR-2-cb16b920-mma
+Packing Unlimited-OCR-2: 20% (1.0 GB of 4.0 GB)
+Packing Unlimited-OCR-2: 50% (2.2 GB of 4.0 GB)
+Packing Unlimited-OCR-2: 80% (3.3 GB of 4.0 GB)
+Packing Unlimited-OCR-2: 100% (4.0 GB of 4.0 GB)
+Packed in 3s (4.3 GB).
+Unlimited-OCR-2: about 3.7 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 5.5 GiB of bf16.
+glyd: /w/home/.cache/glyd/engine/baidu--Unlimited-OCR-2-cb16b920-mma/config.json: /w/home/.cache/glyd/engine/baidu--Unlimited-OCR-2-cb16b920-mma: no tensor model.layers.1.mlp.experts.0.gate_proj.weight and no pack model.layers.1.mlp.experts.0.gate_proj.
+--
+tr: misaligned [:upper:] and/or [:lower:] construct
+There is no pre-packed download of Unlimited-OCR-2 at the penguin level: downloading the model and packing it here, once.
+The packed copy of Unlimited-OCR-2 is of a format this glyd does not read (the earlier dense engine's, or glyd 0.27's): packing it again for this GPU (mma), once: /w/home/.cache/glyd/engine/baidu--Unlimited-OCR-2-cb16b920-mma
+Packing Unlimited-OCR-2: 10% (690 MB of 4.0 GB)
+Packing Unlimited-OCR-2: 50% (2.2 GB of 4.0 GB)
+Packing Unlimited-OCR-2: 90% (3.6 GB of 4.0 GB)
+Packing Unlimited-OCR-2: 100% (4.0 GB of 4.0 GB)
+Packed in 3s (4.3 GB).
+Unlimited-OCR-2: about 3.7 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 5.5 GiB of bf16.
+glyd: /w/home/.cache/glyd/engine/baidu--Unlimited-OCR-2-cb16b920-mma/config.json: /w/home/.cache/glyd/engine/baidu--Unlimited-OCR-2-cb16b920-mma: no tensor model.layers.1.mlp.experts.0.gate_proj.weight and no pack model.layers.1.mlp.experts.0.gate_proj.
+
+## vLLM 0.30.0 (transformers 5.18.0), the lines of the error
+(APIServer pid=1) ERROR 12-03 20:48:28 [repo_utils.py:119] Error parsing config for /cache/hf/hub/models--baidu--Unlimited-OCR-2/snapshots/cb16b920ec2249c4b280f3aa67942e00b5099122: 'UnlimitedOCRConfig' object has no attribute 'max_position_embeddings', retrying 1 of 2
+(APIServer pid=1) ERROR 12-03 20:48:30 [repo_utils.py:117] Error parsing config for /cache/hf/hub/models--baidu--Unlimited-OCR-2/snapshots/cb16b920ec2249c4b280f3aa67942e00b5099122: 'UnlimitedOCRConfig' object has no attribute 'max_position_embeddings'
+(APIServer pid=1)   File "ENV/lib/python3.12/site-packages/transformers/modeling_rope_utils.py", line 780, in convert_rope_params_to_dict
+(APIServer pid=1)     self.standardize_rope_params()
+(APIServer pid=1)   File "ENV/lib/python3.12/site-packages/transformers/modeling_rope_utils.py", line 820, in standardize_rope_params
+(APIServer pid=1) AttributeError: 'UnlimitedOCRConfig' object has no attribute 'max_position_embeddings'
+
+## The release tensor names, digits as N, counted (2,819 tensors; the towers left out)
+    704 model.layers.N.mlp.experts.N.up_proj.weight
+    704 model.layers.N.mlp.experts.N.gate_proj.weight
+    704 model.layers.N.mlp.experts.N.down_proj.weight
+     12 model.layers.N.self_attn.v_proj.weight
+     12 model.layers.N.self_attn.q_proj.weight
+     12 model.layers.N.self_attn.o_proj.weight
+     12 model.layers.N.self_attn.k_proj.weight
+     12 model.layers.N.self_attn.indexer.q_proj.weight
+     12 model.layers.N.self_attn.indexer.q_norm.weight
+     12 model.layers.N.self_attn.indexer.k_proj.weight
+     12 model.layers.N.self_attn.indexer.k_norm.weight
+     12 model.layers.N.self_attn.dash_router.q_proj.weight
+     12 model.layers.N.self_attn.dash_router.q_norm.weight
+     12 model.layers.N.self_attn.dash_router.k_proj.weight
+     12 model.layers.N.self_attn.dash_router.k_norm.weight
+     12 model.layers.N.self_attn.dash_router.head_cls
+     12 model.layers.N.post_attention_layernorm.weight
+     12 model.layers.N.input_layernorm.weight
+     11 model.layers.N.mlp.shared_experts.up_proj.weight
+     11 model.layers.N.mlp.shared_experts.gate_proj.weight
+     11 model.layers.N.mlp.shared_experts.down_proj.weight
+     11 model.layers.N.mlp.gate.weight
+      1 model.view_seperator
+      1 model.projector.layers.weight
+      1 model.projector.layers.bias
+      1 model.norm.weight
+      1 model.layers.N.mlp.up_proj.weight
+      1 model.layers.N.mlp.gate_proj.weight
+      1 model.layers.N.mlp.down_proj.weight
+      1 model.image_newline
+      1 model.embed_tokens.weight
+      1 lm_head.weight
+
+## The names under model.layers.1 in the penguin pack that Glyd made (experts 1 to 63 left out)
+model.layers.1.input_layernorm.weight
+model.layers.1.mlp.experts.0.down_proj.glyd_block_base
+model.layers.1.mlp.experts.0.down_proj.glyd_blocks
+model.layers.1.mlp.experts.0.down_proj.glyd_data
+model.layers.1.mlp.experts.0.gate_proj.glyd_block_base
+model.layers.1.mlp.experts.0.gate_proj.glyd_blocks
+model.layers.1.mlp.experts.0.gate_proj.glyd_data
+model.layers.1.mlp.gate.weight
+model.layers.1.mlp.shared_experts.down_proj.glyd_block_base
+model.layers.1.mlp.shared_experts.down_proj.glyd_blocks
+model.layers.1.mlp.shared_experts.down_proj.glyd_data
+model.layers.1.mlp.shared_experts.gate_proj.glyd_block_base
+model.layers.1.mlp.shared_experts.gate_proj.glyd_blocks
+model.layers.1.mlp.shared_experts.gate_proj.glyd_data
+model.layers.1.post_attention_layernorm.weight
+model.layers.1.self_attn.dash_router.head_cls
+model.layers.1.self_attn.dash_router.k_norm.weight
+model.layers.1.self_attn.dash_router.k_proj.weight
+model.layers.1.self_attn.dash_router.q_norm.weight
+model.layers.1.self_attn.dash_router.q_proj.weight
+model.layers.1.self_attn.o_proj.glyd_block_base
+model.layers.1.self_attn.o_proj.glyd_blocks
+model.layers.1.self_attn.o_proj.glyd_data
+model.layers.1.self_attn.q_proj.glyd_block_base
+model.layers.1.self_attn.q_proj.glyd_blocks
+model.layers.1.self_attn.q_proj.glyd_data
+
+## glyd.json of that pack: the pack entries under model.layers.1.mlp.experts.0
+{"pack":"model.layers.1.mlp.experts.0.gate_proj","layout":"mma","shape":[1792,1280],"tensors":["model.layers.1.mlp.experts.0.gate_proj.weight","model.layers.1.mlp.experts.0.up_proj.weight"]}
+{"pack":"model.layers.1.mlp.experts.0.down_proj","layout":"mma","shape":[1280,896],"tensors":["model.layers.1.mlp.experts.0.down_proj.weight"]}

@@ -1,0 +1,6 @@
+$ glyd-engine kindcheck unlimited-ocr-2 --dir /cache/hf/hub/models--baidu--Unlimited-OCR-2/snapshots/cb16b920ec2249c4b280f3aa67942e00b5099122 --scratch /w/kc --prompt 1024 --steps 4
+start 2026-12-03T20:50:42Z; containers: ; gpu: 305 MiB
+FAIL unlimited-ocr-2: a prompt of 1024 and 4 steps: a chunk of 64 and a cache of 256
+the worst of each kind (the largest difference over the reference's largest magnitude):
+glyd-engine: kindcheck: 1 not within bounds: unlimited-ocr-2: a prompt of 1024 and 4 steps: a chunk of 64 and a cache of 256
+exit 1; seconds 16.8

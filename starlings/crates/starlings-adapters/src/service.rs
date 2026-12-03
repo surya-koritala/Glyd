@@ -343,8 +343,7 @@ impl Service {
         Ok(Self {
             config,
             key,
-            agent: ureq::Agent::config_builder()
-                .proxy(None)
+            agent: glyd_net::direct()
                 .max_redirects(0)
                 .http_status_as_error(false)
                 .max_response_header_size(16 * 1024)

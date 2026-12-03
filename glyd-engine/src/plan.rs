@@ -448,6 +448,11 @@ pub struct Shape {
     /// Intern-S2-Mobius's): `routed` is theirs, once, and a token reads `topk` of a bank's in each of the `moe_layers` (`routed_active`). 0: every layer of
     /// experts holds its own.
     pub banks: usize,
+    /// Where the layers of experts are not all alike (a puzzle Nemotron-H's `block_configs`): the routed experts' weights a token reads, each layer's own
+    /// count a token of its own experts' width, and all of them (`routed_share`), both as the config's shapes count them; a token reads that share of
+    /// `routed` (`routed_active`), and `experts` and `topk` are the most a layer has. 0: every layer `topk` of `experts`.
+    pub routed_read: f64,
+    pub routed_share: f64,
 }
 
 /// The derived form, with `banks` said only where it is set: the other models' shapes read as they did before the field (the digests of
@@ -464,6 +469,9 @@ impl std::fmt::Debug for Shape {
         s.field("mtp", &self.mtp).field("tables", &self.tables);
         if self.banks != 0 {
             s.field("banks", &self.banks);
+        }
+        if self.routed_read != 0.0 {
+            s.field("routed_read", &self.routed_read).field("routed_share", &self.routed_share);
         }
         s.finish()
     }
@@ -513,6 +521,9 @@ impl Shape {
             0.0
         } else if self.banks > 0 {
             self.routed * self.topk as f64 / self.experts as f64 * self.moe_layers as f64 / self.banks as f64
+        } else if self.routed_read > 0.0 && self.routed_share > 0.0 {
+            // (layers that differ: each layer's own count a token of its own experts, the share the config's shapes give of the routed weights)
+            self.routed * self.routed_read / self.routed_share
         } else {
             self.routed * self.topk as f64 / self.experts as f64
         }
@@ -569,6 +580,15 @@ impl Shape {
         let tied = s.tie_word_embeddings.unwrap_or(false);
         // the layers' kinds: layer_types, Nemotron-H's pattern, else every layer full attention
         let pattern = s.hybrid_override_pattern.clone();
+        // (a puzzle Nemotron-H's `block_configs`, Nemotron 3.5 Bolt's: a dict a layer with its type and, for a layer of experts, its own count of
+        // experts, their width inside and how many a token takes, in the place of the config's keys)
+        let dicts: Option<Vec<&serde_json::Map<String, serde_json::Value>>> = c
+            .text
+            .get("block_configs")
+            .filter(|_| c.text.get("model_type").and_then(serde_json::Value::as_str) == Some("nemotron_h_puzzle"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|a| a.iter().map(serde_json::Value::as_object).collect())
+            .filter(|d: &Vec<_>| d.len() == layers);
         let kinds: Vec<String> = if let Some(p) = &pattern {
             p.chars()
                 .map(|c| {
@@ -583,9 +603,21 @@ impl Shape {
                 .collect()
         } else if let Some(a) = &s.layer_types {
             a.clone()
+        } else if let Some(d) = &dicts {
+            // (a puzzle's layers by their dicts' types)
+            d.iter()
+                .map(|b| match b.get("block_type").and_then(serde_json::Value::as_str) {
+                    Some("mamba" | "linear_attention") => "mamba",
+                    Some("moe") => "moe",
+                    _ => "full_attention",
+                })
+                .map(str::to_string)
+                .collect()
         } else {
             vec!["full_attention".to_string(); layers]
         };
+        // (the layers' kinds say which have experts: Nemotron-H's pattern, a puzzle's dicts)
+        let by_kind = pattern.is_some() || dicts.is_some();
         let (experts, topk) = (s.experts(), s.top_k());
         let moe_inter = f(s.moe_intermediate_size).unwrap_or(0.0);
         let shared_inter =
@@ -652,6 +684,7 @@ impl Shape {
         // entry of every r tokens, its indexer's entry of every 4 beside it where r is 4)
         let ratios: Option<Vec<usize>> =
             c.text.get("compress_ratios").and_then(serde_json::Value::as_array).map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect());
+        let mut own_seen = false;
         for (i, kind) in kinds.iter().enumerate() {
             match kind.as_str() {
                 "linear_attention" => {
@@ -665,7 +698,7 @@ impl Shape {
                 }
                 k if k.contains("attention") => {
                     let sliding = k.contains("sliding") && sh.window > 0;
-                    let global = !sliding && pattern.is_none() && s.global_head_dim.is_some();
+                    let global = !sliding && !by_kind && s.global_head_dim.is_some();
                     let (p, kv) = attention(global);
                     sh.dense += p;
                     if let Some(r) = &ratios {
@@ -695,9 +728,20 @@ impl Shape {
             }
             // the MLP of the layer: Nemotron-H's 'E' a mixture of experts and '-' a dense MLP (its 'M' and '*' none);
             // elsewhere a mixture of experts past first_k_dense_replace where the model has experts, else a dense MLP
-            let moe = experts > 0 && if pattern.is_some() { kind == "moe" } else { i >= first_dense };
-            let mlp = if pattern.is_some() { kind == "mlp" } else { !moe };
-            if moe {
+            let moe = experts > 0 && if by_kind { kind == "moe" } else { i >= first_dense };
+            let mlp = if by_kind { kind == "mlp" } else { !moe };
+            if let Some(d) = dicts.as_ref().filter(|_| moe) {
+                // (a puzzle's layer: its own count of experts, their width and how many a token takes, the config's where its dict has none)
+                let own = |key: &str, base: f64| d[i].get(key).and_then(serde_json::Value::as_f64).unwrap_or(base);
+                let (n, k, inter) = (own("n_routed_experts", experts as f64), own("num_experts_per_tok", topk as f64), own("moe_intermediate_size", moe_inter));
+                sh.moe_layers += 1;
+                sh.routed += n * gated * expert_width * inter;
+                sh.routed_read += k * gated * expert_width * inter;
+                sh.dense += gated * hf * shared_inter + hf * n + if latent > 0.0 { 2.0 * hf * latent } else { 0.0 };
+                (sh.experts, sh.topk) =
+                    (if own_seen { sh.experts.max(n as usize) } else { n as usize }, if own_seen { sh.topk.max(k as usize) } else { k as usize });
+                own_seen = true;
+            } else if moe {
                 sh.moe_layers += 1;
                 sh.routed += experts as f64 * gated * expert_width * moe_inter;
                 sh.dense += gated * hf * shared_inter + hf * experts as f64 + if latent > 0.0 { 2.0 * hf * latent } else { 0.0 };
@@ -708,6 +752,9 @@ impl Shape {
                 };
                 sh.dense += gated * hf * inter;
             }
+        }
+        if own_seen {
+            sh.routed_share = sh.routed;
         }
         // (banks several layers read, where the config's description has them (`kinds::Moe::experts_from`, Intern-S2-Mobius's; asked of a config with a key
         // that counts blocks): the routed experts and their routers are the banks' holders' alone, once, and every layer of experts reads a token's `topk` of
@@ -3545,10 +3592,33 @@ pub mod sizing {
         least: usize,
         may_start: &[bool],
     ) -> Option<(Vec<usize>, Vec<i32>, Vec<usize>)> {
+        places_plan_own(dense, base, moe, room, expert, experts, least, may_start, &[])
+    }
+
+    /// `places_plan_at` where the layers' experts differ (`own`: each layer's count of experts and an expert's bytes, a puzzle Nemotron-H's; empty: every
+    /// layer `experts` of `expert` bytes, and the plan is `places_plan_at`'s to the byte): p places a layer take, in each layer, the bytes of the lesser of
+    /// p and the layer's count of its own experts (a layer of no more experts than places holds them all), and a stage's places are the most its GPU's
+    /// room holds so counted, as many as the layer of the most experts has at most.
+    #[allow(clippy::too_many_arguments)]
+    pub fn places_plan_own(
+        dense: &[u64],
+        base: u64,
+        moe: &[bool],
+        room: &[(i32, u64)],
+        expert: u64,
+        experts: usize,
+        least: usize,
+        may_start: &[bool],
+        own: &[(usize, u64)],
+    ) -> Option<(Vec<usize>, Vec<i32>, Vec<usize>)> {
         let n = dense.len();
         let firsts: Vec<usize> = (0..n).filter(|&l| l == 0 || may_start.get(l).copied().unwrap_or(true)).collect();
         let group = |i: usize| firsts[i]..firsts.get(i + 1).copied().unwrap_or(n);
-        let foot = |i: usize, p: u64| group(i).map(|l| dense[l] + if moe[l] { p * expert } else { 0 }).sum::<u64>();
+        let held_by = |l: usize, p: u64| match own.get(l) {
+            Some(&(count, bytes)) => p.min(count as u64) * bytes,
+            None => p * expert,
+        };
+        let foot = |i: usize, p: u64| group(i).map(|l| dense[l] + if moe[l] { held_by(l, p) } else { 0 }).sum::<u64>();
         // (the groups of layers in order, each GPU filled to its room, with p places a layer: where each stage starts; None where the GPUs do not hold them)
         let assign = |p: u64| -> Option<Vec<usize>> {
             let (mut starts, mut g, mut used) = (vec![0usize], 0usize, base / 2);
@@ -3581,6 +3651,21 @@ pub mod sizing {
         let mut places = Vec::new();
         for (k, w) in bounds.windows(2).enumerate() {
             let held = dense[w[0]..w[1]].iter().sum::<u64>() + if k == 0 { base / 2 } else { 0 } + if k + 1 == stages { base - base / 2 } else { 0 };
+            if !own.is_empty() && moe[w[0]..w[1]].contains(&true) {
+                // (each layer its own: the most places whose bytes, counted a layer, the room left holds)
+                let (left, fits) = (room[k].1.saturating_sub(held), |p: u64| (w[0]..w[1]).filter(|&l| moe[l]).map(|l| held_by(l, p)).sum::<u64>());
+                let (mut a, mut b) = (lo, experts as u64);
+                while a < b {
+                    let mid = (a + b).div_ceil(2);
+                    if fits(mid) <= left {
+                        a = mid;
+                    } else {
+                        b = mid - 1;
+                    }
+                }
+                places.push(a as usize);
+                continue;
+            }
             let layers = moe[w[0]..w[1]].iter().filter(|&&m| m).count().max(1) as u64;
             places.push(((room[k].1.saturating_sub(held) / (layers * expert.max(1))) as usize).clamp(lo as usize, experts));
         }
@@ -3601,7 +3686,24 @@ pub mod sizing {
         ram: &[u64],
         may_start: &[bool],
     ) -> Option<(Vec<usize>, Vec<i32>, Vec<usize>, usize, u64)> {
-        if let Some((c, d, p)) = places_plan_at(dense, base, moe, room, expert, experts, least, may_start) {
+        places_plan_dense_own(dense, base, moe, room, expert, experts, least, ram, may_start, &[])
+    }
+
+    /// `places_plan_dense` where the layers' experts differ (`own`, as `places_plan_own` takes it; empty: `places_plan_dense`'s plan).
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn places_plan_dense_own(
+        dense: &[u64],
+        base: u64,
+        moe: &[bool],
+        room: &[(i32, u64)],
+        expert: u64,
+        experts: usize,
+        least: usize,
+        ram: &[u64],
+        may_start: &[bool],
+        own: &[(usize, u64)],
+    ) -> Option<(Vec<usize>, Vec<i32>, Vec<usize>, usize, u64)> {
+        if let Some((c, d, p)) = places_plan_own(dense, base, moe, room, expert, experts, least, may_start, own) {
             return Some((c, d, p, 0, 0));
         }
         if room.len() != 1 || ram.len() != dense.len() {
@@ -3617,7 +3719,7 @@ pub mod sizing {
             }
             let mut d = dense.to_vec();
             d[from..].iter_mut().zip(&moved).for_each(|(x, m)| *x -= m);
-            places_plan(&d, base + slot, moe, room, expert, experts, least).map(|(c, dv, p)| (c, dv, p, k, moved.iter().sum::<u64>() - slot))
+            places_plan_own(&d, base + slot, moe, room, expert, experts, least, &[], own).map(|(c, dv, p)| (c, dv, p, k, moved.iter().sum::<u64>() - slot))
         })
     }
 
@@ -4751,7 +4853,7 @@ pub mod sizing {
                     why = format!("--host-memory {}: the computer has {} free and keeps {} of them for the system", gib(ram), gib(h), gib(HOST_MARGIN))
                 }
                 Err(_) => {
-                    let need = src.base + src.dense.iter().sum::<u64>() + seq + fixed + (src.layers() * least) as u64 * src.place;
+                    let need = src.base + src.dense.iter().sum::<u64>() + seq + fixed + src.places_bytes(0..src.moe.len(), least);
                     why = format!(
                         "with its experts in the computer's memory it needs at least {} of GPU memory at {ctx} tokens of context (and {} of the computer's), and they have {} free",
                         gib(need),
@@ -4853,20 +4955,9 @@ pub mod sizing {
         let seq = kv.iter().sum::<u64>();
         let routed: Vec<u64> = cut.whole.iter().zip(&cut.dense).map(|(w, d)| w.saturating_sub(*d)).collect();
         let (gpu_bytes, experts, places, per_layer, host_bytes) = match &cached {
-            Some((src, k)) => (
-                k.on_gpus.saturating_sub(seq),
-                Some(crate::offload::CachePlan {
-                    layers: src.layers(),
-                    experts: src.experts,
-                    slots: k.places.iter().min().copied().unwrap_or(0),
-                    expert_bytes: src.place,
-                    in_place: false,
-                    ram: k.ram,
-                }),
-                k.places.clone(),
-                k.experts,
-                k.all,
-            ),
+            Some((src, k)) => {
+                (k.on_gpus.saturating_sub(seq), Some(src.plan(k.places.iter().min().copied().unwrap_or(0), false, k.ram)), k.places.clone(), k.experts, k.all)
+            }
             None => (lv.weights, None, Vec::new(), 0, 0),
         };
         LoadPlan {
@@ -4922,12 +5013,12 @@ pub mod sizing {
         asked_host: Option<u64>,
         gpu: &str,
     ) -> Result<CachePlan, String> {
-        let (layers, k) = (src.layers(), src.top_k);
+        let k = src.top_k;
         // (the weights besides the experts: each layer's and the rest)
         let held = src.base + src.dense.iter().sum::<u64>();
         let rest = held + LOSSY_WORK + reserve_of(free) + kv;
         let least = if cache.is_some() { k } else { 2 * k };
-        let need = rest + (layers * least) as u64 * src.place;
+        let need = rest + src.places_bytes(0..src.moe.len(), least);
         if let Some(b) = cache.filter(|&b| rest.saturating_add(b) > free) {
             return Err(format!(
                 "a cache of {} for the experts and the {} the rest of the model takes are more than the {gpu}'s {} free",
@@ -4937,19 +5028,12 @@ pub mod sizing {
             ));
         }
         let room = cache.map_or(free.saturating_sub(LOSSY_WORK + reserve_of(free)), |b| held + kv + b);
-        let (host_need, least_ram) = (src.all + HOST_MARGIN, (layers * 2 * k) as u64 * src.place);
+        let (host_need, least_ram) = (src.all + HOST_MARGIN, src.places_bytes(0..src.moe.len(), 2 * k));
         let ask = CacheAsk { least: Some(least), ram_least: Some(2 * k), host_memory: asked_host };
         let mut kvs = vec![0; src.dense.len().max(1)];
         kvs[0] = kv;
         match expert_cache_with(src, ask, &[(0, room)], &kvs, host) {
-            Ok(c) => Ok(CachePlan {
-                layers,
-                experts: src.experts,
-                slots: c.places.first().copied().unwrap_or(0),
-                expert_bytes: src.place,
-                in_place: layout == Layout::Hummingbird,
-                ram: c.ram,
-            }),
+            Ok(c) => Ok(src.plan(c.places.first().copied().unwrap_or(0), layout == Layout::Hummingbird, c.ram)),
             Err(CacheShort::Gpu) => Err(format!(
                 "with its experts in the computer's memory it needs at least {} of GPU memory (and {} of the computer's)",
                 gib(need),
@@ -4988,6 +5072,10 @@ pub mod sizing {
         /// Whether its loader holds every expert lossless on the GPU at penguin (the dense engine's, `dynamic::dense`: the described layers'), so a place
         /// has bytes at that level too; set by the level's sizing (`level_of`).
         lossless: bool,
+        /// Each layer's own count of experts, their width inside and the width they read, where the layers of experts are not all alike (a puzzle
+        /// Nemotron-H's `block_configs`: Nemotron 3.5 Bolt's); empty where they are, and `experts`, `inter` and `width` are every layer's. Where they
+        /// differ `experts` is the most a layer has, and `inter` and `width` the last layer's.
+        own: Vec<Option<(usize, usize, usize)>>,
     }
 
     impl MoeShape {
@@ -4997,7 +5085,19 @@ pub mod sizing {
             use crate::runtime::describe::Source;
             use crate::runtime::kinds::{Body, Ffn};
             let (nl, nb) = (m.layers().unwrap_or(0), d.desc.blocks.len().max(1));
-            let mut x = MoeShape { moe: vec![false; nl], experts: 0, top_k: 0, inter: 0, width: 0, gated: false, latent: 0, scaled: false, lossless: false };
+            let mut x = MoeShape {
+                moe: vec![false; nl],
+                experts: 0,
+                top_k: 0,
+                inter: 0,
+                width: 0,
+                gated: false,
+                latent: 0,
+                scaled: false,
+                lossless: false,
+                own: Vec::new(),
+            };
+            let mut own = vec![None; nl];
             let mut seen = false;
             for (b, (blk, roles)) in d.desc.blocks.iter().zip(&d.blocks).enumerate() {
                 let Body::Ffn(Ffn::Moe(e)) = &blk.body else { continue };
@@ -5022,6 +5122,9 @@ pub mod sizing {
                 });
                 if let Some((w, i)) = down {
                     (x.width, x.inter) = (w, i);
+                    if let Some(o) = own.get_mut(b * nl / nb) {
+                        *o = Some((e.experts, i, w));
+                    }
                 }
                 // (stored quantized: every matrix of an expert, the first's as each's, with its scales)
                 let scaled = roles.iter().filter(|(r, _)| r.starts_with("experts_")).all(|(_, s)| match s {
@@ -5031,7 +5134,32 @@ pub mod sizing {
                 x.scaled = scaled && (x.scaled || !seen);
                 seen = true;
             }
+            // (layers that are not all alike: each its own, where every layer of experts gave its shape)
+            let mut sorts = own.iter().flatten();
+            let first = sorts.next();
+            if sorts.any(|o| Some(o) != first) && x.moe.iter().zip(&own).all(|(&m, o)| m == o.is_some()) {
+                x.own = own;
+            }
             x.moe.contains(&true).then_some(x)
+        }
+
+        /// Whether its layers of experts are not all alike: each sized by its own count and widths.
+        pub(crate) fn differ(&self) -> bool {
+            !self.own.is_empty()
+        }
+
+        /// Each layer's count of experts and an expert's bytes at `layout` where the layers differ (none where it has no experts); empty where they are
+        /// all alike.
+        pub(crate) fn places_own(&self, layout: Layout) -> crate::ffi::Result<Vec<(usize, u64)>> {
+            self.own
+                .iter()
+                .map(|o| match *o {
+                    Some((experts, inter, width)) => {
+                        Ok((experts, MoeShape { experts, inter, width, own: Vec::new(), moe: Vec::new(), ..*self }.place(layout)?))
+                    }
+                    None => Ok((0, 0)),
+                })
+                .collect()
         }
 
         /// An expert's bytes at `layout`, a place of the cache: its two matrices as the block layout packs them (`moe::expert_strides`; the second in its row
@@ -5039,6 +5167,8 @@ pub mod sizing {
         /// at any other layout an error that says so.
         pub(crate) fn place(&self, layout: Layout) -> crate::ffi::Result<u64> {
             let tag = match layout {
+                // (its packs, its directory's index and its places hold one count and one width for every layer)
+                Layout::Hummingbird if self.differ() => return crate::ffi::err(crate::runtime::kinds::Mamba2::MOE_LAYERS_DIFFER_HB_NOT_RUN),
                 Layout::Hummingbird if !(self.latent.is_power_of_two() && (128..=1024).contains(&self.latent)) => {
                     return crate::ffi::err(format!(
                         "the hummingbird level takes experts on a latent of 128 to 1,024; this model's experts read its width of {}",
@@ -5088,14 +5218,22 @@ pub mod sizing {
         /// (`stage_starts`), so the rule cuts them into stages as the dynamic route's; at the hummingbird level the disk holds the experts the computer's memory
         /// does not.
         pub(crate) fn cache_of(&self, m: &ModelConfig, layout: Layout, weights: u64, dense: &[u64]) -> crate::ffi::Result<CacheOf> {
-            let (nl, place) = (self.moe.len(), self.place(layout)?);
-            let all = (self.moe.iter().filter(|&&f| f).count() * self.experts) as u64 * place;
+            let (nl, own) = (self.moe.len(), self.places_own(layout)?);
+            // (layers that differ: a place the largest layer's, every expert's bytes each layer's own)
+            let (place, all) = match own.is_empty() {
+                true => {
+                    let place = self.place(layout)?;
+                    (place, (self.moe.iter().filter(|&&f| f).count() * self.experts) as u64 * place)
+                }
+                false => (own.iter().map(|o| o.1).max().unwrap_or(0), own.iter().map(|&(n, b)| n as u64 * b).sum()),
+            };
             let dense = if dense.len() == nl { dense.to_vec() } else { vec![0; nl] };
             Ok(CacheOf {
                 base: weights.saturating_sub(all).saturating_sub(dense.iter().sum()),
                 dense,
                 ram: Vec::new(),
                 moe: self.moe.clone(),
+                own,
                 place,
                 experts: self.experts,
                 top_k: self.top_k,
@@ -5115,14 +5253,9 @@ pub mod sizing {
         let x = MoeShape::of(&d, m).ok_or_else(|| crate::ffi::Error("no experts to cache".into()))?;
         let src = x.cache_of(m, layout, 0, &[])?;
         let ask = CacheAsk { least: Some(least), ram_least: None, host_memory: None };
-        Ok(expert_cache_with(&src, ask, &[(0, budget)], &[], None).ok().map(|c| CachePlan {
-            layers: src.layers(),
-            experts: src.experts,
-            slots: c.places.first().copied().unwrap_or(0),
-            expert_bytes: src.place,
-            in_place: layout == Layout::Hummingbird,
-            ram: src.all,
-        }))
+        Ok(expert_cache_with(&src, ask, &[(0, budget)], &[], None)
+            .ok()
+            .map(|c| src.plan(c.places.first().copied().unwrap_or(0), layout == Layout::Hummingbird, src.all)))
     }
 
     /// What an expert cache is planned from, read by one rule whatever the source of its experts and whatever the route (`expert_cache_with`: a release's,
@@ -5138,6 +5271,9 @@ pub mod sizing {
         pub base: u64,
         pub ram: Vec<u64>,
         pub moe: Vec<bool>,
+        /// Each layer's count of experts and an expert's bytes where the layers of experts are not all alike (`MoeShape::places_own`; none where a layer
+        /// has no experts): `place` is then the largest layer's and `experts` the most a layer has. Empty: every layer `experts` of `place` bytes.
+        pub own: Vec<(usize, u64)>,
         pub place: u64,
         pub experts: usize,
         pub top_k: usize,
@@ -5150,7 +5286,23 @@ pub mod sizing {
     impl CacheOf {
         /// A token's experts in every layer of experts: the least the places of a layer hold.
         pub(crate) fn token_bytes(&self) -> u64 {
-            self.layers() as u64 * self.top_k.max(1) as u64 * self.place
+            self.places_bytes(0..self.moe.len(), self.top_k.max(1))
+        }
+
+        /// The bytes `p` places a layer take in the layers `of`: a place's bytes in each layer of experts; where the layers differ (`own`), each layer's
+        /// own, the lesser of `p` and its count of experts (a layer of no more experts than places holds them all).
+        pub(crate) fn places_bytes(&self, of: std::ops::Range<usize>, p: usize) -> u64 {
+            match self.own.is_empty() {
+                true => self.moe[of].iter().filter(|&&m| m).count() as u64 * p as u64 * self.place,
+                false => of.filter(|&l| self.moe[l]).map(|l| p.min(self.own[l].0) as u64 * self.own[l].1).sum(),
+            }
+        }
+
+        /// A cache's plan of `slots` places a layer holding `ram` of its experts' bytes in the computer's memory (`offload::CachePlan`): where the layers
+        /// differ, with every expert's bytes and the places' counted a layer.
+        pub(crate) fn plan(&self, slots: usize, in_place: bool, ram: u64) -> CachePlan {
+            let own = (!self.own.is_empty()).then(|| (self.all, self.places_bytes(0..self.moe.len(), slots)));
+            CachePlan { layers: self.layers(), experts: self.experts, slots, expert_bytes: self.place, in_place, ram, own }
         }
 
         /// The layers of experts.
@@ -5211,7 +5363,7 @@ pub mod sizing {
         if let Some(h) = host.filter(|&h| c.disk && ask.host_memory.is_some() && ram.saturating_add(HOST_MARGIN) > h) {
             return Err(CacheShort::Asked { ram, free: h });
         }
-        let least_ram = c.layers() as u64 * ask.ram_least.unwrap_or(c.top_k).max(1) as u64 * c.place;
+        let least_ram = c.places_bytes(0..c.moe.len(), ask.ram_least.unwrap_or(c.top_k).max(1));
         if c.disk && ram < least_ram {
             return Err(CacheShort::Held { ram, least: least_ram });
         }
@@ -5228,11 +5380,9 @@ pub mod sizing {
         let one: Vec<(i32, u64)> = room.iter().copied().min_by_key(|r| r.1).into_iter().collect();
         let (at, ram_of) = if n > 1 { (&one[..], &[][..]) } else { (room, &c.ram[..]) };
         let (cuts, devices, places, held, freed) =
-            crate::dynamic::split::places_plan_dense(&dense, c.base, &c.moe, at, c.place, c.experts, least, ram_of, &c.starts).ok_or(CacheShort::Gpu)?;
+            places_plan_dense_own(&dense, c.base, &c.moe, at, c.place, c.experts, least, ram_of, &c.starts, &c.own).ok_or(CacheShort::Gpu)?;
         let bounds: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain(std::iter::once(nl)).collect();
-        let on_gpus = dense.iter().sum::<u64>() - freed
-            + c.base
-            + bounds.windows(2).zip(&places).map(|(w, &p)| c.moe[w[0]..w[1]].iter().filter(|&&m| m).count() as u64 * p as u64 * c.place).sum::<u64>();
+        let on_gpus = dense.iter().sum::<u64>() - freed + c.base + bounds.windows(2).zip(&places).map(|(w, &p)| c.places_bytes(w[0]..w[1], p)).sum::<u64>();
         if n > 1 {
             let p = places.first().copied().unwrap_or(0);
             return Ok(Cached {
@@ -5311,6 +5461,7 @@ pub mod sizing {
             base,
             ram,
             moe: x.moe.clone(),
+            own: Vec::new(),
             place,
             experts: x.experts,
             top_k: x.top_k,
@@ -5371,7 +5522,7 @@ pub mod sizing {
         let family = crate::dynamic::split::family_in(m).unwrap_or("");
         let ram = crate::dynamic::split::ram_bytes(dir, nl, family, crate::dynamic::split::CODED_PCT, bf16).map_err(cannot)?;
         let place = all / count.max(1) as u64;
-        Ok(CacheOf { dense, base, ram, moe, place, experts, top_k: sh.topk, all, disk: true, across: 1, starts: stage_starts(m, nl) })
+        Ok(CacheOf { dense, base, ram, moe, own: Vec::new(), place, experts, top_k: sh.topk, all, disk: true, across: 1, starts: stage_starts(m, nl) })
     }
 
     /// A release's experts as the cache takes them, each the same bytes (src/tiering.rs, R12: DeepSeek-V4's FP4 experts; GLM-5.3-Flash's FP8 ones, each packed on
@@ -5410,7 +5561,7 @@ pub mod sizing {
         let family = crate::dynamic::split::family_in(m).unwrap_or("");
         let ram = crate::dynamic::split::ram_bytes_table(table, nl, family, crate::dynamic::split::CODED_PCT, bf16);
         let place = all / (layers * experts).max(1) as u64;
-        Ok(CacheOf { dense, base, ram, moe, place, experts, top_k: sh.topk, all, disk: false, across: 1, starts: stage_starts(m, nl) })
+        Ok(CacheOf { dense, base, ram, moe, own: Vec::new(), place, experts, top_k: sh.topk, all, disk: false, across: 1, starts: stage_starts(m, nl) })
     }
 
     /// The plan `run` loads a model of a row whose experts come from a codes pack at the hummingbird level (`ExpertCache::Codes`: src/moe_cb.rs; the pack in
@@ -5515,6 +5666,7 @@ pub mod sizing {
             dense,
             base: base + vision,
             ram: Vec::new(),
+            own: Vec::new(),
             moe: (0..nl).map(|l| cb.has(l)).collect(),
             place: (0..nl).map(|l| cb.place_bytes(l)).max().unwrap_or(1) as u64,
             experts: (0..nl).filter_map(|l| cb.kept(l).map(<[usize]>::len)).min().unwrap_or(1),
@@ -5679,6 +5831,7 @@ pub mod sizing {
                 expert_bytes: src.all / (nl * src.experts).max(1) as u64,
                 in_place: true,
                 ram: cache.ram,
+                own: None,
             }),
             spread: Some(crate::plan::Spread {
                 cuts: cache.cuts,
@@ -5710,8 +5863,15 @@ pub mod sizing {
         for (i, w) in bounds.windows(2).enumerate() {
             let r = *room.get(i).ok_or(CacheShort::Gpu)?;
             let base = if i == 0 { src.base / 2 } else { 0 } + if i + 1 == parts { src.base - src.base / 2 } else { 0 };
-            let part =
-                CacheOf { dense: src.dense[w[0]..w[1]].to_vec(), base, ram: Vec::new(), moe: src.moe[w[0]..w[1]].to_vec(), starts: Vec::new(), ..src.clone() };
+            let part = CacheOf {
+                dense: src.dense[w[0]..w[1]].to_vec(),
+                base,
+                ram: Vec::new(),
+                moe: src.moe[w[0]..w[1]].to_vec(),
+                own: src.own.get(w[0]..w[1]).map(<[_]>::to_vec).unwrap_or_default(),
+                starts: Vec::new(),
+                ..src.clone()
+            };
             let c = expert_cache_with(&part, ask, &[r], &one[w[0]..w[1]], host)?;
             if !c.cuts.is_empty() {
                 return Err(CacheShort::Gpu);
@@ -6260,6 +6420,7 @@ pub mod sizing {
                 expert_bytes: k.all / (layers * k.experts).max(1) as u64,
                 in_place: true,
                 ram: k.ram,
+                own: None,
             }
         });
         // (each stage's layers' experts: a hummingbird directory's files, else the table's expert tensors)
@@ -6475,6 +6636,7 @@ mod tests {
                 dense,
                 base,
                 ram,
+                own: Vec::new(),
                 moe: c.moe.clone(),
                 place,
                 experts: e.experts,
@@ -11541,8 +11703,15 @@ mod tests {
         assert_eq!(l.steps.iter().map(|s| (s.kind, s.cost_pct, s.confirm)).collect::<Vec<_>>(), vec![(StepKind::ShorterContext, 0.0, false)]);
         assert!(l.text().contains("1. shorter context: 4096 tokens where 32768 were wanted (no change in speed)"), "{}", l.text());
         // experts in the computer's memory: a cache of a few places is far slower than the GPU alone, a cache of most of them is not
-        let cache =
-            |slots: usize| crate::offload::CachePlan { layers: 40, experts: 512, slots, expert_bytes: 3 << 20, in_place: false, ram: 40 * 512 * (3 << 20) };
+        let cache = |slots: usize| crate::offload::CachePlan {
+            layers: 40,
+            experts: 512,
+            slots,
+            expert_bytes: 3 << 20,
+            in_place: false,
+            ram: 40 * 512 * (3 << 20),
+            own: None,
+        };
         let tight = LoadPlan { experts: Some(cache(26)), ..base.clone() };
         let roomy = LoadPlan { experts: Some(cache(500)), ..base.clone() };
         let l = go("linnet", base.context, vec![("linnet", Ok(Some(tight)))]);
@@ -11796,6 +11965,138 @@ mod tests {
                     .unwrap_err();
                 assert!(r.what.contains(&format!("at the {level} level takes about")) && r.what.contains("GiB of GPU memory"), "{preset} {level}: {}", r.what);
             }
+        }
+    }
+
+    /// Layers of experts planned a layer by their own numbers (`places_plan_own`, `CacheOf::own`) are the plan they had where the layers are all alike:
+    /// with every layer's own count and bytes the model's one count and one size, the cuts, the GPUs, the places and the bytes are `places_plan_at`'s and
+    /// `expert_cache_with`'s of the model sized by one set, on one GPU and several, with dense layers in the computer's memory and without, and a plan's
+    /// GPU and host bytes are the same numbers (Nemotron 3 Super's config at each block level). Where the layers differ, the places are the most whose
+    /// bytes, each layer's own and no more than the layer has experts, the GPU's room holds: one more place does not fit.
+    #[test]
+    fn layers_of_experts_all_alike_are_planned_as_before() {
+        use crate::weights::Layout;
+        let (dense, moe) = (vec![10u64; 8], (0..8).map(|l| l > 0).collect::<Vec<_>>());
+        let alike: Vec<(usize, u64)> = moe.iter().map(|&m| if m { (64, 2) } else { (0, 0) }).collect();
+        let ram = vec![6u64; 8];
+        let rooms: [&[(i32, u64)]; 7] =
+            [&[(0, 100)], &[(0, 100), (1, 100)], &[(0, 70), (1, 60), (2, 90)], &[(0, 50), (1, 50)], &[(0, 10_000)], &[(0, 97)], &[(0, 12), (1, 300)]];
+        for room in rooms {
+            for least in [1, 4, 9] {
+                for may in [vec![], vec![true, false, true, true, false, false, true, false]] {
+                    let own = sizing::places_plan_own(&dense, 4, &moe, room, 2, 64, least, &may, &alike);
+                    assert_eq!(own, sizing::places_plan_at(&dense, 4, &moe, room, 2, 64, least, &may), "{room:?}, at least {least}");
+                    let own = sizing::places_plan_dense_own(&dense, 4, &moe, room, 2, 64, least, &ram, &may, &alike);
+                    assert_eq!(own, sizing::places_plan_dense(&dense, 4, &moe, room, 2, 64, least, &ram, &may), "{room:?}, at least {least}");
+                }
+            }
+        }
+        // (layers that differ: of 3 experts of 2 bytes and of 64 of 5, on one GPU)
+        let own = [(0, 0), (3, 2), (64, 5), (3, 2), (64, 5), (64, 2), (3, 5), (64, 5)];
+        let held = |p: u64| (1..8).map(|l| p.min(own[l].0 as u64) * own[l].1).sum::<u64>();
+        let (cuts, _, places) = sizing::places_plan_own(&dense, 4, &moe, &[(0, 400)], 5, 64, 4, &[], &own).unwrap();
+        let p = places[0] as u64;
+        assert!(cuts.is_empty() && 84 + held(p) <= 400 && 84 + held(p + 1) > 400 && p > 4, "{p} places");
+        // (the three layers of 3 experts hold them all; by the largest expert's bytes and the most experts for every layer, fewer places would fit)
+        assert_eq!((p, held(p)), (17, 6 + 6 + 15 + 3 * 17 * 5 + 17 * 2));
+        let (_, _, by_most) = sizing::places_plan_at(&dense, 4, &moe, &[(0, 400)], 5, 64, 4, &[]).unwrap();
+        assert!(by_most[0] < places[0], "{by_most:?}");
+        // (a real model whose layers are alike, each layer given its own numbers: the same cache and the same plan's bytes)
+        let c = mc(&fixture("nemotron_h_config.json"));
+        let d = crate::runtime::describe::describe_config(&c).unwrap();
+        let x = sizing::MoeShape::of(&d, &c).unwrap();
+        assert!(!x.differ());
+        for layout in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let one = x.cache_of(&c, layout, 80 << 30, &[]).unwrap();
+            assert!(one.own.is_empty());
+            let each = sizing::CacheOf { own: one.moe.iter().map(|&m| if m { (one.experts, one.place) } else { (0, 0) }).collect(), ..one.clone() };
+            for free in [16u64, 24, 48, 80] {
+                let ask = sizing::CacheAsk { least: Some(one.top_k), ram_least: None, host_memory: None };
+                let (a, b) =
+                    (sizing::expert_cache_with(&one, ask, &[(0, free << 30)], &[], None), sizing::expert_cache_with(&each, ask, &[(0, free << 30)], &[], None));
+                assert_eq!(format!("{a:?}"), format!("{b:?}"), "{layout:?}, {free} GiB");
+                if let (Ok(a), Ok(_)) = (a, b) {
+                    let (p, q) = (one.plan(a.places[0], false, a.ram), each.plan(a.places[0], false, a.ram));
+                    assert_eq!((p.own, q.own), (None, Some((p.host_bytes(), p.gpu_bytes()))), "{layout:?}, {free} GiB");
+                    assert_eq!((p.host_bytes(), p.gpu_bytes(), one.token_bytes()), (q.host_bytes(), q.gpu_bytes(), each.token_bytes()));
+                }
+            }
+        }
+    }
+
+    /// Nemotron 3.5 Bolt's release (its recorded header: 88 layers, 40 of experts, 240 to 496 a layer, 1,536 to 2,560 wide, 9 a token) is sized a layer by
+    /// its own experts at each block level: each layer's count the header's count of its experts and a place of it the level's codes and scales of the
+    /// two matrices the header lists for an expert of that layer, every expert's bytes their sum, the level's weights those and the rest of the model,
+    /// and the bytes it is packed from the header's bytes of the text model's tensors. On a GPU that does not hold a level, the cache's places are a number a
+    /// layer, its bytes each layer's own (no more places than the layer has experts), inside what the GPU has free, and every expert is in the
+    /// computer's memory: the plans `fit` gives a 16 GB and a 24 GB card at linnet and wren. The hummingbird level is refused in words.
+    #[test]
+    fn nemotron_bolt_is_sized_a_layer_by_its_own_experts() {
+        use crate::weights::Layout;
+        let name = "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16";
+        let (text, header) = recorded_release(name);
+        let c = mc(&text);
+        let x = sizing::MoeShape::of(&crate::runtime::describe::describe_config(&c).unwrap(), &c).unwrap();
+        assert!(x.differ());
+        let a = args(&["run", "nvidia/B"]);
+        let ups = |l: usize| {
+            let p = format!("language_model.backbone.layers.{l}.mixer.experts.");
+            header.rows.iter().filter(|r| r.name.starts_with(&p) && r.name.ends_with(".up_proj.weight")).collect::<Vec<_>>()
+        };
+        let read: u64 = header.rows.iter().filter(|r| r.name.starts_with("language_model.")).map(|r| r.bytes).sum();
+        let mut sources = Vec::new();
+        for (layout, tag) in [(Layout::Int6, glyd_gpu::pack::INT6_TAG), (Layout::Int5, glyd_gpu::pack::INT5_TAG), (Layout::Int4, glyd_gpu::pack::INT4_TAG)] {
+            let lv = sizing::level_of(&a, "nvidia/B", name, layout, &c, None, None, None).unwrap();
+            let src = lv.experts.clone().unwrap().unwrap();
+            let (mut all, mut largest) = (0, 0);
+            for l in 0..88 {
+                let want = match ups(l).first() {
+                    Some(r) => {
+                        let (inter, w) = (r.shape[0] as usize, r.shape[1] as usize);
+                        let (u, d) = (crate::moe::expert_strides(tag, inter, w).unwrap(), crate::moe::expert_strides(tag, w, inter).unwrap());
+                        (ups(l).len(), u.0 + u.1 + d.0 + d.1)
+                    }
+                    None => (0, 0),
+                };
+                assert_eq!((src.own[l], src.moe[l]), (want, want.0 > 0), "layer {l} at {layout:?}");
+                (all, largest) = (all + want.0 as u64 * want.1, largest.max(want.1));
+            }
+            assert_eq!((src.all, src.place, src.experts, src.top_k, src.layers()), (all, largest, 496, 9, 40), "{layout:?}");
+            assert_eq!(lv.weights, src.base + src.dense.iter().sum::<u64>() + src.all, "{layout:?}");
+            assert_eq!(src.places_bytes(0..88, 496), src.all, "{layout:?}: places for the most experts hold every expert");
+            assert_eq!(src.places_bytes(0..88, 9), src.token_bytes(), "{layout:?}");
+            // (as released: the header's bytes of the tensors the text model reads)
+            assert_eq!((lv.bf16, read), (148_085_469_184, 148_085_469_184), "{layout:?}");
+            sources.push((layout, src));
+        }
+        // (the shape `fit` prints: 74.0 billion parameters, and a token reads each layer's own 9 of its own experts, 1.69 billion of the routed ones)
+        let sh = Shape::from_config(&text).unwrap().with_table(&header);
+        assert_eq!((sh.layers, sh.moe_layers, sh.experts, sh.topk, sh.routed), (88, 40, 496, 9, 66_144_174_080.0));
+        assert!(
+            (sh.routed_active() - 1_693_974_528.0).abs() < 1.0 && (sh.params() / 1e9 - 74.04).abs() < 0.01 && (sh.active() / 1e9 - 9.59).abs() < 0.01,
+            "{sh:?}"
+        );
+        let alike = Shape::from_config(&fixture("nemotron_h_config.json")).unwrap();
+        assert_eq!((alike.routed_read, alike.routed_share, alike.routed_active()), (0.0, 0.0, alike.routed * 22.0 / 512.0));
+        let no = sizing::level_of(&a, "nvidia/B", name, Layout::Hummingbird, &c, None, None, None).map(|_| ()).unwrap_err();
+        assert!(no.what.contains("at the hummingbird level, whose packs and places hold one count and one width for every layer"), "{}", no.what);
+        // (a card that does not hold the level: places a layer, each layer's own bytes)
+        for (layout, src) in sources.iter().filter(|s| s.0 != Layout::Int6) {
+            let mut before = 0;
+            for (free, slots) in [(15.2f64, [61, 65]), (23.0, [126, 144])] {
+                let p =
+                    sizing::lossy_plan_with(&a, "nvidia/B", *layout, &c, None, (free * (1u64 << 30) as f64) as u64, "NVIDIA RTX 4090", None, Some(56 << 30))
+                        .unwrap();
+                let k = p.experts.expect("a cache");
+                assert_eq!(k.slots, slots[(*layout == Layout::Int4) as usize], "{layout:?}, {free} GiB free");
+                assert_eq!((k.layers, k.experts, k.expert_bytes, k.ram), (40, 496, src.place, src.all), "{layout:?}");
+                assert_eq!((k.host_bytes(), k.gpu_bytes()), (src.all, src.places_bytes(0..88, k.slots)), "{layout:?}");
+                assert!(k.gpu_bytes() < (k.layers * k.slots) as u64 * k.expert_bytes && k.gpu_bytes() > before, "{layout:?}: each layer's own bytes");
+                assert!(p.weights - k.host_bytes() + k.gpu_bytes() < (free * (1u64 << 30) as f64) as u64, "{layout:?}: inside what is free");
+                before = k.gpu_bytes();
+            }
+            let short = sizing::lossy_plan_with(&a, "nvidia/B", *layout, &c, None, 23 << 30, "NVIDIA RTX 4090", None, Some(30 << 30)).unwrap_err();
+            assert!(short.what.contains("of the computer's memory"), "{}", short.what);
         }
     }
 

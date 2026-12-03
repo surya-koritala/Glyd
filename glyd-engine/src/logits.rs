@@ -4705,6 +4705,22 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "nemotron-puzzle",
+            family: "Nemotron-H puzzle under the omni wrapper (each mixture-of-experts layer its own count of experts, width and count a token, in a latent)",
+            weights: Weights::Random(crate::kcheck_nh::random_puzzle),
+            engine: nemotron_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (held on its routers' choices, as a case with free routers must be: on the fixture's 186 tokens the reference's routers leave eleven
+            // choices within 1e-3 of the next expert, the least 2.3e-5 (the layer of 24 experts, the long prompt's token 110: scores of 0.772204 and
+            // 0.772183), which a bf16 engine takes either way. On an L4 one row was 1.9e-3 of KL from the reference and the others within the
+            // bound; an RTX 4080 SUPER took ten choices the other way, the last decode row 8.3e-3 from the reference's own choices and 9.8e-6
+            // from the reference taking the engine's (the layer of 24: expert 20 for 8, their scores 1.2e-4 apart), every one the reference
+            // router's own choice on the engine's input. The floor test's storage roundings move none of them on the rows it holds)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
             id: "deepseek-v41",
             family: "DeepSeek-V4.1 (CSA2's shared compressed attention, lagged mHC, Engram, mixture of experts)",
             weights: Weights::Random(deepseek_v41_random),
@@ -5334,6 +5350,23 @@ fn layer_lines(new: &[Vec<f32>], cpu: &[Vec<f32>]) {
 /// `gemma4_shaped_random`'s, whose scores and head are well conditioned: they hold this one as upper bounds.)
 pub const LEVEL_KL: [(&str, f64, f64); 3] = [("kestrel", 0.006, 0.015), ("linnet", 0.025, 0.05), ("wren", 0.09, 0.14)];
 pub const LEVEL_KL_GEMMA4: [(&str, f64, f64); 3] = [("kestrel", 0.045, 0.21), ("linnet", 0.075, 0.21), ("wren", 0.19, 0.46)];
+/// The puzzle Nemotron-H's (`nemotron-puzzle`): the shared thresholds at linnet and wren, its own at kestrel. Its routers are free here, and a lossy
+/// level takes some of their near ties another way than penguin does (the reference leaves eleven choices of the fixture's tokens within 1e-3 of the
+/// next expert): such a row is 3e-3 to 2e-2 of KL from penguin's whatever the level, where the level's own rounding is 2e-4 to 8e-4 a row at
+/// kestrel. Measured on an RTX 4080 SUPER, 2026-12-03 (mean/max): kestrel 3.08e-3/1.36e-2 (four rows of the 14 with a choice apart: 1.36e-2, 8.5e-3,
+/// 1.36e-2, 3.2e-3), linnet 3.77e-3/1.35e-2, wren 6.41e-3/1.93e-2. The shared kestrel thresholds (6e-3, 1.5e-2) leave that run a tenth of its max
+/// and are under the row wren's run had (1.93e-2), which another GPU's kestrel may have as well: kestrel's are about twice the measured mean and
+/// twice the largest such row seen at any level.
+pub const LEVEL_KL_PUZZLE: [(&str, f64, f64); 3] = [("kestrel", 0.0065, 0.04), ("linnet", 0.025, 0.05), ("wren", 0.09, 0.14)];
+
+/// The block levels' thresholds of a case (`levelcheck`, `level_bound`).
+fn level_kl(case: &str) -> &'static [(&'static str, f64, f64)] {
+    match case {
+        c if c.starts_with("gemma4") => &LEVEL_KL_GEMMA4,
+        "nemotron-puzzle" => &LEVEL_KL_PUZZLE,
+        _ => &LEVEL_KL,
+    }
+}
 
 /// The kind's lossless bound against the CPU reference of the layer kinds, the one every described case's fixture holds at penguin
 /// (`tests::the_kinds_bound_is_every_described_fixtures`): KL mean 1e-4, max 2.5e-4 (`BESIDE_KL`), the best token the reference's at 85% of the rows
@@ -5347,8 +5380,7 @@ pub fn level_bound(case: &str, level: &str) -> Result<Bound> {
     if level == "penguin" {
         return Ok(KIND_BOUND);
     }
-    let table: &[(&str, f64, f64)] = if case.starts_with("gemma4") { &LEVEL_KL_GEMMA4 } else { &LEVEL_KL };
-    table
+    level_kl(case)
         .iter()
         .find(|x| x.0 == level)
         .map(|&(_, mean, max)| Bound::Kl { mean, max, top1: 0.0 })
@@ -5412,7 +5444,7 @@ pub const LEVEL_HB_OPEN: [(&str, &str); 0] = [];
 /// families whose experts a release stacks in one tensor a layer, at the levels a save of them a pack an expert gives (`pack::walk`): Granite Swash's
 /// stacks as stored, Ergo's turned (each expert's output normed by its own weight), Inkling's interleaved (beside the experts every token takes), and
 /// Intern-S2's banks several layers read.
-const LEVEL_BLOCK_CASES: [&str; 7] = ["qwen35", "gemma4", "nemotron-h", "granite-moe", "ergo", "inkling", "intern"];
+const LEVEL_BLOCK_CASES: [&str; 8] = ["qwen35", "gemma4", "nemotron-h", "nemotron-puzzle", "granite-moe", "ergo", "inkling", "intern"];
 
 /// A mixture-of-experts case's model in `dir` with every matrix as `dir` holds it: the release's lossless, or a hummingbird directory's
 /// experts in their codes. (GLM-5.3-Flash's logits case runs its experts at a block level; here they are lossless, as kindcheck loads them.)
@@ -5439,7 +5471,7 @@ fn hummingbird_dir(dir: &Path, out: &Path) -> Result<()> {
 /// `levelcheck [CASE...] [--level L] [--scratch DIR]`: each family on its random model at penguin and at each lossy level it runs, the
 /// same tokens as its R7 fixture, and the KL of the lossy level's rows from penguin's against the level's threshold: Qwen3.5, Gemma 4, the
 /// state-space case and the families of experts stacked a layer (Granite Swash, Ergo, Inkling, Intern-S2: `LEVEL_BLOCK_CASES`) at kestrel,
-/// linnet and wren (`LEVEL_KL`, `LEVEL_KL_GEMMA4` for Gemma 4); DeepSeek-V4, Muse Spark, Kimi-K3 and
+/// linnet and wren (`LEVEL_KL`, `LEVEL_KL_GEMMA4` for Gemma 4, `LEVEL_KL_PUZZLE` for the puzzle Nemotron-H); DeepSeek-V4, Muse Spark, Kimi-K3 and
 /// GLM-5.3-Flash at hummingbird (`LEVEL_KL_HB`, the directory made here). Exit 1 where one is past its threshold, or does not load: a
 /// level that does not run is not one within its threshold. A family of `LEVEL_HB_OPEN` (none now) is printed as not held, with what
 /// stops it, and fails the day it runs without a threshold.
@@ -5457,8 +5489,7 @@ pub fn level_check(a: &crate::args::Args) -> Result<()> {
         let hb = LEVEL_KL_HB.iter().find(|x| x.0 == id).map(|x| (x.1, x.2)).or(open.map(|_| (f64::NAN, f64::NAN)));
         let levels: Vec<(&str, f64, f64)> = match hb {
             Some((mean, max)) => vec![("hummingbird", mean, max)],
-            None if id == "gemma4" => LEVEL_KL_GEMMA4.to_vec(),
-            None => LEVEL_KL.to_vec(),
+            None => level_kl(id).to_vec(),
         };
         let levels: Vec<(&str, f64, f64)> = levels.into_iter().filter(|l| only_level.is_none_or(|o| o == l.0)).collect();
         if levels.is_empty() {
@@ -7710,6 +7741,8 @@ mod tests {
         assert_eq!(level_bound("dense", "penguin").unwrap(), KIND_BOUND);
         assert_eq!(level_bound("gemma4", "wren").unwrap(), Bound::Kl { mean: 0.19, max: 0.46, top1: 0.0 });
         assert_eq!(level_bound("nemotron", "kestrel").unwrap(), Bound::Kl { mean: 0.006, max: 0.015, top1: 0.0 });
+        assert_eq!(level_bound("nemotron-puzzle", "kestrel").unwrap(), Bound::Kl { mean: 0.0065, max: 0.04, top1: 0.0 });
+        assert_eq!(level_bound("nemotron-puzzle", "wren").unwrap(), level_bound("nemotron", "wren").unwrap());
         assert!(level_bound("dense", "hummingbird").is_err());
     }
 
@@ -8011,7 +8044,8 @@ mod tests {
             ("powf", 0x71b8_385c_743f_d916),
             ("dense", 0x243e_67d2_85e8_3078),
             ("qwen35", 0x0be1_53a3_628b_566b),
-            ("gemma4", 0x27fc_d538_8554_e908),
+            // (Gemma 4's since 2026-12-03: the reference takes the embedding's factor in bf16, as the model does)
+            ("gemma4", 0xcfee_5ba0_5909_0f81),
         ];
         assert_eq!(got, want.iter().map(|(n, h)| (n.to_string(), *h)).collect::<Vec<_>>());
     }
@@ -8648,7 +8682,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
         "glm" => crate::dynamic::glm::load(dir, &DynOpts { layout: Some(Layout::Tiered), ..o.clone() }, level_layout(level)?.unwrap_or(Layout::Int6))?,
         // (its experts at the level asked: the lossless one where none is)
-        "nemotron" => crate::dynamic::nemotron::load(dir, o, level_layout(level)?.unwrap_or(Layout::Tiered))?,
+        "nemotron" | "nemotron-puzzle" => crate::dynamic::nemotron::load(dir, o, level_layout(level)?.unwrap_or(Layout::Tiered))?,
         // (DeepSeek-V4 and V4.1: one loader of the compressed attention's lowering)
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load(dir, o)?,
         "qwen4x" | "qwen4x-s2" => crate::dynamic::qwen4x::load(dir, o)?,
@@ -8660,7 +8694,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         other => {
             return err(format!(
-                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, ernie or a family of described layers"
+                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, nemotron-puzzle, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, ernie or a family of described layers"
             ))
         }
     })
@@ -8775,6 +8809,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "glm-dsa" => glm_dsa_random(dir),
         "glm-dsa-f8" => glm_dsa_f8_random(dir),
         "nemotron" => crate::kcheck_nh::random(dir, 0, 16),
+        "nemotron-puzzle" => crate::kcheck_nh::random_puzzle(dir),
         "deepseek-v4" => crate::dsv4_ref::random(dir, None),
         "deepseek-v41" => deepseek_v41_random(dir),
         "qwen4x" => qwen4x_random(dir),
@@ -8786,7 +8821,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         other => match cases().into_iter().find(|c| c.id == other).map(|c| c.weights) {
             Some(Weights::Random(make)) => make(dir),
             _ => err(format!(
-                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, ernie or another random case of `cases` (each + q4: its tables on the host at 4 bits)"
+                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, nemotron-puzzle, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, ernie or another random case of `cases` (each + q4: its tables on the host at 4 bits)"
             )),
         },
     }

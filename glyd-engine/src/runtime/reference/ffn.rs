@@ -666,6 +666,90 @@ mod tests {
         assert!(moe_taking(&m, &q, &x, 0, None).is_err());
     }
 
+    /// A puzzle Nemotron-H's layers of experts, each by its own numbers, by hand: a config whose `block_configs` gives its first layer 5 experts 4 wide,
+    /// 2 a token, and its third 3 experts 6 wide, 1 a token, in one latent of 4 with one shared expert 5 wide (Nemotron 3.5 Bolt's kind of layers at
+    /// toy sizes). The description gives each layer its own block, and each block's output is, by hand: the chosen experts by their sigmoid scores plus
+    /// the choice bias, each weighed by its score over the chosen ones' sum times the router's scale; the input projected into the latent; each chosen
+    /// expert's up product, relu(x)^2 and down product there; their weighted sum projected back; the shared expert on the full vector added. A layer
+    /// run with the other's count a token gives another output.
+    #[test]
+    fn a_puzzles_layers_of_experts_each_by_its_own_numbers_by_hand() {
+        use crate::runtime::kinds::{Body, Ffn};
+        use crate::runtime::reference::{matvec, testing::fill};
+        let cfg: serde_json::Value = serde_json::from_str(
+            r#"{"architectures": ["NemotronHPuzzleForCausalLM"], "model_type": "nemotron_h_puzzle", "hidden_size": 8, "num_hidden_layers": 3,
+            "layers_block_type": ["moe", "mamba", "moe"],
+            "block_configs": [{"block_type": "moe", "n_routed_experts": 5, "moe_intermediate_size": 4, "num_experts_per_tok": 2}, {"block_type": "mamba"},
+            {"block_type": "moe", "n_routed_experts": 3, "moe_intermediate_size": 6, "num_experts_per_tok": 1}],
+            "vocab_size": 16, "layer_norm_epsilon": 1e-5, "max_position_embeddings": 64, "mamba_num_heads": 2, "mamba_head_dim": 4, "n_groups": 1,
+            "ssm_state_size": 4, "conv_kernel": 4, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 4,
+            "moe_shared_expert_intermediate_size": 5, "moe_latent_size": 4, "routed_scaling_factor": 2.5, "norm_topk_prob": true, "n_group": 1,
+            "topk_group": 1, "n_shared_experts": 1, "mlp_hidden_act": "relu2", "tie_word_embeddings": false, "eos_token_id": 2}"#,
+        )
+        .unwrap();
+        let d = crate::runtime::describe::describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+        let moes: Vec<&Moe> = d
+            .desc
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.body {
+                Body::Ffn(Ffn::Moe(m)) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moes.iter().map(|m| (m.experts, m.router.top_k, m.latent.as_ref().map(|l| l.dim))).collect::<Vec<_>>(), [(5, 2, Some(4)), (3, 1, Some(4))]);
+        let (h, lat, si) = (8, 4, 5);
+        let x = fill("puzzle.x", h, -1.0, 1.0);
+        let relu2 = |v: f32| v.max(0.0) * v.max(0.0);
+        let mut outs = Vec::new();
+        // (each layer: its width inside, and the expert its choice bias puts first)
+        for (k, (inter, forced)) in [(4usize, 3usize), (6, 2)].into_iter().enumerate() {
+            let (m, ne) = (moes[k], moes[k].experts);
+            let f = |role: &str, n: usize| fill(&format!("puzzle.{k}.{role}"), n, -0.8, 0.8);
+            let (router, down_l, up_l) = (f("router", ne * h), f("latent_down", lat * h), f("latent_up", h * lat));
+            let (s_up, s_down, e_up, e_down) =
+                (f("shared_up", si * h), f("shared_down", h * si), f("experts_up", ne * inter * lat), f("experts_down", ne * lat * inter));
+            let bias: Vec<f32> = (0..ne).map(|e| if e == forced { 3.0 } else { 0.0 }).collect();
+            let mut p = Params::new();
+            p.put("router", &[ne, h], router.clone());
+            p.put("choice_bias", &[ne], bias);
+            p.put("latent_down", &[lat, h], down_l.clone());
+            p.put("latent_up", &[h, lat], up_l.clone());
+            p.put("shared_up", &[si, h], s_up.clone());
+            p.put("shared_down", &[h, si], s_down.clone());
+            p.put("experts_up", &[ne, inter, lat], e_up.clone());
+            p.put("experts_down", &[ne, lat, inter], e_down.clone());
+            let (y, c) = moe_taking(m, &p, &x, 0, None).unwrap();
+            // (the choice: the expert of the bias, then the best other scores, as many as the layer's own count a token)
+            let score: Vec<f32> = matvec(&router, h, &x).into_iter().map(sigmoid).collect();
+            let mut others: Vec<usize> = (0..ne).filter(|&e| e != forced).collect();
+            others.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
+            let ids: Vec<usize> = std::iter::once(forced).chain(others.into_iter().take(m.router.top_k - 1)).collect();
+            assert_eq!(c.ids, ids, "layer {k}");
+            let sum: f32 = ids.iter().map(|&e| score[e]).sum();
+            let z = matvec(&down_l, h, &x);
+            let mut routed = vec![0f32; lat];
+            for (&e, &w) in ids.iter().zip(&c.w) {
+                assert!((w - score[e] / (sum + 1e-20) * 2.5).abs() < 1e-6, "layer {k}, expert {e}: {w}");
+                let mid: Vec<f32> = matvec(&e_up[e * inter * lat..][..inter * lat], lat, &z).into_iter().map(relu2).collect();
+                let o = matvec(&e_down[e * lat * inter..][..lat * inter], inter, &mid);
+                routed.iter_mut().zip(&o).for_each(|(a, v)| *a += w * v);
+            }
+            let back = matvec(&up_l, lat, &routed);
+            let mid: Vec<f32> = matvec(&s_up, h, &x).into_iter().map(relu2).collect();
+            let shared = matvec(&s_down, si, &mid);
+            for (i, (got, want)) in y.iter().zip(back.iter().zip(&shared).map(|(a, b)| a + b)).enumerate() {
+                assert!((got - want).abs() < 1e-5 * want.abs().max(1.0), "layer {k}, channel {i}: {got}, by hand {want}");
+            }
+            // (the other layer's count a token on this layer's weights is another output: the count is the layer's own)
+            let other = Moe { router: Router { top_k: 3 - m.router.top_k, ..m.router.clone() }, ..m.clone() };
+            let (y2, c2) = moe_taking(&other, &p, &x, 0, None).unwrap();
+            assert!(c2.ids.len() != c.ids.len() && y2.iter().zip(&y).any(|(a, b)| (a - b).abs() > 1e-4), "layer {k}");
+            outs.push(y);
+        }
+        assert_eq!((outs[0].len(), outs[1].len()), (h, h));
+    }
+
     /// A softmax over the chosen logits alone (`RouterScore::SoftmaxChosen`, Cohere2 MoE's): the top k of the raw logits, weighed by exp(l - the largest)
     /// over the chosen ones' sum, by hand; the softmax over every expert renormalised over the chosen is the same weights within f32's rounding, and not
     /// renormalised is another function; the margin is of the raw logits. A choice bias, hash routing or two routers are refused.

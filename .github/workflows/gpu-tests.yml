@@ -269,7 +269,7 @@ jobs:
           # (one log-probability for each of the prompt's tokens after the first, each the engine's own row's; the rows they are read from within the kind's bound of the CPU f32
           # reference's; a second run of the same text, its prompt then in the cache, the same bits)
           for c in gemma4 qwen35 dense; do "$E" promptlpcheck "$c"; done
-      - name: Nemotron-H's developer tools on the executor (a random M*ME model made here, nhtoy with and without the decode graph, nhoffload through the expert cache, kcheck_nh.rs)
+      - name: Nemotron-H's developer tools on the executor (a random M*ME model made here, and a random puzzle one under the omni wrapper whose layers of experts each have their own count, width and count a token; nhtoy with and without the decode graph, nhoffload through the expert cache, kcheck_nh.rs)
         run: |
           d="$RUNNER_TEMP/nh"
           rm -rf "$d" && mkdir -p "$d/io"
@@ -278,6 +278,11 @@ jobs:
           seq 1 12 > "$d/io/ids.txt"
           "$E" nhtoy "$d/model" "$d/io"
           "$E" nhoffload "$d/model" "$d/io"
+          # (the puzzle: layers of 16, 24 and 12 experts. 3 and 8 places are fewer than every layer's experts; 14 hold every expert of the layer of 12
+          # on the GPU beside two layers in the cache)
+          "$E" nhrandom "$d/puzzle" --puzzle
+          "$E" nhtoy "$d/puzzle" "$d/io"
+          "$E" nhoffload "$d/puzzle" "$d/io" --slots 3,8,14
           rm -rf "$d"
       - name: The expert cache against every expert on the GPU (R12 and hummingbird; random DeepSeek-V4, GLM-5.3-Flash, Muse Spark, Kimi-K3, Qwen3.5-with-experts and GLM-5.3 models; tiering.rs tiercheck)
         run: |

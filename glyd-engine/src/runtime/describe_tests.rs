@@ -314,6 +314,53 @@ fn released_gemma4_config() {
     assert!(d.head.is_none());
 }
 
+/// Gemma 4's config as transformers' class reads it, in the description and in the family's reader (`gemma4::ConfigG4`) alike: a config a newer
+/// transformers saved again, with `per_layer_config` in place of `global_head_dim` and `num_global_key_value_heads`, is the release's; with neither the
+/// global head is the class's 512; and a `layer_types` that does not end in a full attention, which the class overrides, is refused in words.
+#[test]
+fn gemma4_config_as_its_class_reads_it() {
+    use super::kinds::*;
+    use crate::gemma4::ConfigG4;
+    let release = fixture("gemma4_12b_config.json");
+    let globals = |c: &serde_json::Value| -> Vec<(usize, usize)> {
+        let d = describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+        let all = d.desc.blocks.iter().filter_map(|b| if let Body::Mixer(Mixer::Attention(a)) = &b.body { Some(a) } else { None });
+        all.filter(|a| a.window.is_none()).map(|a| (a.head_dim, a.kv_heads)).collect()
+    };
+    let family = |c: &serde_json::Value| ConfigG4::parse(&c.to_string(), None, false).map(|g| (g.head_dim, g.global_head_dim, g.kv_heads, g.global_kv_heads));
+    let (was, was_family) = (globals(&release), family(&release).unwrap());
+    assert!(!was.is_empty() && was.iter().all(|&x| x == (512, 1)));
+    assert_eq!(was_family, (256, 512, 8, 1));
+    // (saved again: the two keys gone, an entry a full layer)
+    let mut saved = release.clone();
+    let t = saved["text_config"].as_object_mut().unwrap();
+    t.remove("global_head_dim");
+    t.remove("num_global_key_value_heads");
+    let per: serde_json::Map<String, serde_json::Value> = t["layer_types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.as_str() == Some("full_attention"))
+        .map(|(l, _)| (l.to_string(), serde_json::json!({"head_dim": 512, "num_key_value_heads": 1})))
+        .collect();
+    let mut bare = saved.clone();
+    saved["text_config"]["per_layer_config"] = per.into();
+    assert_eq!(globals(&saved), was);
+    assert_eq!(family(&saved).unwrap(), was_family);
+    // (neither: the class's 512, the sliding layers' key-value heads)
+    assert!(globals(&bare).iter().all(|&x| x == (512, 8)));
+    assert_eq!(family(&bare).unwrap(), (256, 512, 8, 8));
+    bare["text_config"]["head_dim"] = 128.into();
+    assert!(globals(&bare).iter().all(|&x| x.0 == 512));
+    // (the last layer)
+    let mut ends = release.clone();
+    let types = ends["text_config"]["layer_types"].as_array_mut().unwrap();
+    *types.last_mut().unwrap() = "sliding_attention".into();
+    assert!(describe(&ends).err().unwrap().msg.contains("the last of layer_types is not full_attention"));
+    assert!(family(&ends).err().unwrap().msg.contains("the last of layer_types is not full_attention"));
+}
+
 /// KV sharing and the double-wide MLP (E2B, E4B): the last `num_kv_shared_layers` layers' attentions read the keys and values of the last earlier layer of
 /// their type (`Attn::kv_from`, that layer's attention block), name no k, v or k norm (a checkpoint's are left unread), and their MLPs are twice as wide.
 #[test]
@@ -1082,6 +1129,41 @@ fn deepseek_v41_flashs_weight_map_is_its_index() {
     }
 }
 
+/// Kimi-K3's norm epsilons are the release's own model file's: the latent attention's two latent norms are built with no epsilon and take the norm
+/// class's default, 1e-6, whatever `rms_norm_eps` says (the reference engines give them the config's); the delta attention's output norm is given
+/// `rms_norm_eps`. Held on the released config (1e-5) and on one whose `rms_norm_eps` is another number: the latents' stay at 1e-6, the delta
+/// attention's follows the config, and the GPU operation's epsilon is the description's.
+#[test]
+fn kimis_latent_norms_are_at_the_releases_epsilon_whatever_the_configs() {
+    use super::kinds::*;
+    let h = fixture("headers/Kimi-K3.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    assert_eq!(base["text_config"]["rms_norm_eps"].as_f64(), Some(1e-5));
+    assert_eq!(crate::kimi::LATENT_NORM_EPS, 1e-6);
+    for model_eps in [1e-5f64, 3e-5] {
+        let mut c = base.clone();
+        c["text_config"]["rms_norm_eps"] = model_eps.into();
+        let d = describe(&c).unwrap();
+        let (mut latent, mut delta) = (0, 0);
+        for b in &d.desc.blocks {
+            match &b.body {
+                Body::Mixer(Mixer::Mla(m)) => {
+                    assert_eq!((m.q_norm.eps, m.kv_norm.eps), (1e-6, 1e-6), "rms_norm_eps {model_eps}");
+                    latent += 1;
+                }
+                Body::Mixer(Mixer::Linear(l)) => {
+                    assert_eq!(l.norm_eps, model_eps as f32);
+                    delta += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((latent, delta), (24, 69));
+        let op = crate::dynamic::kimi::latent(&crate::kimi::ConfigKimi::parse(&c.to_string(), "c", None).unwrap());
+        assert_eq!(op.eps, 1e-6);
+    }
+}
+
 /// #333, Kimi-K3.1: its sparse attention (`text_config.dsa_config`, the keys of vLLM's `KimiLinearDSAConfig`; the release's own, at its own numbers, is held to
 /// its index by `kimi_k31_pros_weight_map_is_its_index`) on Kimi-K3's released config: each latent attention layer it names takes the sparse attention's indexer of a key a token in the gated form, its
 /// keys RMS-normed at the model's eps (LayerNorm-ed with a bias where `index_k_norm_type` says so), and reads the indexer's tensors; the delta attention layers
@@ -1648,8 +1730,8 @@ fn nemotron_super_vl_describes_its_text_model_under_the_wrapper() {
 /// Nemotron 3.5 Bolt's released config (tests/fixtures/nemotron_bolt_config.json: the omni wrapper over a puzzle text model) describes with each
 /// mixture-of-experts layer its own: of its 88 layers the 40 of experts hold 240, 304, 368, 432 or 496 of them, 1536 to 2560 wide, 9 a token, as its
 /// `block_configs` say a layer, and the description names exactly the experts each layer has (the counts by width are the release's checkpoint's, as
-/// intake read its headers: 240 of 1536, 3024 of 2048, 5072 of 2304, 5488 of 2560, each an up and a down). It is no family: `fit` and `run` refuse it
-/// by the part the loader of Mamba-2 layers does not run. A layer's dict that is of another type than the pattern's, or sets a key that is not read a
+/// intake read its headers: 240 of 1536, 3024 of 2048, 5072 of 2304, 5488 of 2560, each an up and a down). It is the Nemotron-H family's, and
+/// nothing of it is refused by a part: every level but hummingbird takes each layer by its own numbers. A layer's dict that is of another type than the pattern's, or sets a key that is not read a
 /// layer, is refused by name; a plain `nemotron_h` config does not read `block_configs`.
 #[test]
 fn nemotron_bolt_describes_each_layers_own_experts() {
@@ -1681,19 +1763,15 @@ fn nemotron_bolt_describes_each_layers_own_experts() {
     assert_eq!(by_width.into_iter().collect::<Vec<_>>(), [(1536, 240), (2048, 3024), (2304, 5072), (2560, 5488)]);
     assert_eq!(d.unread.len(), 4);
     assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), d.names(), "a shape for every tensor described");
-    // (no family takes it, and the refusal names the part)
-    assert!(crate::runtime::config::ModelConfig::from_value(&cfg).unwrap().family().is_none());
-    assert_eq!(crate::dynamic::split::not_run(&d), Some(super::kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN));
-    let refusal = crate::support::family(&text, "Bolt").unwrap_err();
-    assert!(format!("{refusal:?}").contains("mixture-of-experts layers that are not all alike"), "{refusal:?}");
+    // (the family's, under the wrapper and alone, and no part of it is refused)
+    assert_eq!(crate::runtime::config::ModelConfig::from_value(&cfg).unwrap().family(), Some(crate::support::Family::NemotronH));
+    assert_eq!(crate::dynamic::split::not_run(&d), None);
+    assert!(crate::support::family(&text, "Bolt").is_ok());
+    assert_eq!(crate::runtime::config::ModelConfig::from_value(&cfg["llm_config"]).unwrap().family(), Some(crate::support::Family::NemotronH));
     // (the text model's config alone, under its own names)
     let mut alone = cfg["llm_config"].clone();
     let a = describe(&alone).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!((format!("{:?}", a.desc) == format!("{:?}", d.desc), a.embed.as_str()), (true, "backbone.embeddings.weight"));
-    // (Nemotron 3.5 Super-VL's layers are all alike: the same rule does not refuse them)
-    let h = fixture("headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json");
-    let alike = describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
-    assert_eq!(crate::dynamic::split::not_run(&alike), None);
     let refused = |edit: &dyn Fn(&mut serde_json::Value)| {
         let mut c = alone.clone();
         edit(&mut c);
@@ -9570,4 +9648,352 @@ fn inklings_experts_width_unsaid_is_its_classs() {
     assert!(text_keys(&mut c.clone()).contains_key("dense_intermediate_size"));
     let unsaid = config_with(&c, serde_json::json!({"intermediate_size": null}));
     assert_eq!(described_text(&unsaid), described_text(&config_with(&c, serde_json::json!({"intermediate_size": 24_576}))));
+}
+
+/// A key a config leaves out is read as the family's own config class reads it where the reference engines run that default, and is refused in words
+/// where they differ or have none: never a default of the engine's own. Each is held on a released config, or a small one, with the key removed.
+mod absent_keys {
+    use super::super::describe::describe;
+    use super::super::kinds::*;
+    use super::fixture;
+    use serde_json::{json, Value};
+
+    /// `c`'s text config (the whole of a config with none).
+    fn text(c: &mut Value) -> &mut serde_json::Map<String, Value> {
+        if c.get("text_config").is_some() {
+            c["text_config"].as_object_mut().unwrap()
+        } else {
+            c.as_object_mut().unwrap()
+        }
+    }
+
+    fn without(mut c: Value, keys: &[&str]) -> Value {
+        for k in keys {
+            text(&mut c).remove(*k);
+        }
+        c
+    }
+
+    fn with(mut c: Value, key: &str, v: Value) -> Value {
+        text(&mut c).insert(key.to_string(), v);
+        c
+    }
+
+    fn refused(c: &Value, what: &str) {
+        let e = describe(c).err().unwrap_or_else(|| panic!("not refused: {what}")).msg;
+        assert!(e.contains(what), "{e}");
+    }
+
+    /// The routers' scales and the experts' clamps of a description, a block of experts each.
+    fn experts(c: &Value) -> Vec<(f32, Option<Clamp>)> {
+        let d = describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+        d.desc.blocks.iter().filter_map(|b| if let Body::Ffn(Ffn::Moe(m)) = &b.body { Some((m.router.scale, m.expert.clamp)) } else { None }).collect()
+    }
+
+    /// The layers' attentions of a description.
+    fn attentions(c: &Value) -> Vec<Attn> {
+        let d = describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+        d.desc.blocks.iter().filter_map(|b| if let Body::Mixer(Mixer::Attention(a)) = &b.body { Some(a.clone()) } else { None }).collect()
+    }
+
+    /// GLM-5.3-Flash: `routed_scaling_factor` 2.5 and `swiglu_limit` 10 (`Glm5NextTextConfig`'s), and with no `layer_types` and no
+    /// `linear_attn_config` the delta attention on every layer but each fourth.
+    #[test]
+    fn glm53_flash() {
+        let c = fixture("glm5_next_config.json");
+        let was = experts(&c);
+        assert!(!was.is_empty() && was.iter().all(|(s, l)| *s == 2.5 && matches!(l, Some(Clamp::Gate(x)) if *x == 10.0)));
+        let now = experts(&without(c.clone(), &["routed_scaling_factor", "swiglu_limit"]));
+        assert!(now.len() == was.len() && now.iter().all(|(s, l)| *s == 2.5 && matches!(l, Some(Clamp::Gate(x)) if *x == 10.0)));
+        let kinds = |c: &Value| -> Vec<bool> {
+            let d = describe(c).unwrap_or_else(|e| panic!("{}", e.msg));
+            d.desc.blocks.iter().filter_map(|b| if let Body::Mixer(m) = &b.body { Some(matches!(m, Mixer::Linear(_))) } else { None }).collect()
+        };
+        // (the release's own schedule is the class's: its `layer_types` and its `linear_attn_config` say what the absent keys read as)
+        let released = kinds(&c);
+        assert_eq!(released, (0..released.len()).map(|l| l % 4 != 3).collect::<Vec<_>>());
+        // (neither schedule: transformers' flat keys for the delta attention's sizes, no `layer_types`, no `linear_attn_config`)
+        let block = c["text_config"]["linear_attn_config"].clone();
+        let mut bare = without(c.clone(), &["layer_types", "linear_attn_config"]);
+        for (flat, key) in [("linear_num_heads", "num_heads"), ("linear_head_dim", "head_dim"), ("linear_conv_kernel_dim", "short_conv_kernel_size")] {
+            bare = with(bare, flat, block[key].clone());
+        }
+        assert_eq!(kinds(&bare), released);
+        // (the release's block with its lists of layers gone: the same)
+        let mut listless = without(c, &["layer_types"]);
+        let lac = text(&mut listless).get_mut("linear_attn_config").and_then(Value::as_object_mut).unwrap();
+        lac.remove("kda_layers");
+        lac.remove("full_attn_layers");
+        assert_eq!(kinds(&listless), released);
+    }
+
+    /// GLM-5 and GLM-5.3 (`glm_moe_dsa`): `routed_scaling_factor` 2.5 (`GlmMoeDsaConfig`'s); the class has no clamp.
+    #[test]
+    fn glm5() {
+        let c = fixture("glm_moe_dsa_config.json");
+        let now = experts(&without(c.clone(), &["routed_scaling_factor"]));
+        assert!(!now.is_empty() && now.iter().all(|(s, l)| *s == 2.5 && l.is_none()));
+        assert!(experts(&with(c, "routed_scaling_factor", json!(1.0))).iter().all(|(s, _)| *s == 1.0));
+    }
+
+    /// DeepSeek-V4.1 has no config class in transformers and its readers no shared default: a config without the router's scale or the clamp is refused.
+    #[test]
+    fn deepseek_v41() {
+        let c = fixture("deepseek_v41_config.json");
+        assert!(!experts(&c).is_empty());
+        refused(&without(c.clone(), &["routed_scaling_factor"]), "no routed_scaling_factor");
+        refused(&without(c, &["swiglu_limit"]), "no swiglu_limit");
+    }
+
+    fn dense(mt: &str) -> Value {
+        json!({"model_type": mt, "hidden_size": 128, "num_hidden_layers": 2, "num_attention_heads": 64, "num_key_value_heads": 16, "head_dim": 4,
+            "intermediate_size": 96, "vocab_size": 61, "max_position_embeddings": 4096, "sliding_window": null})
+    }
+
+    /// The dense reading's heads: an absent `num_key_value_heads` is 32 in Qwen2's and Qwen3's classes and 8 in Mistral's, a null one and Llama's the
+    /// heads' count; an absent `head_dim` is 128 in Qwen3's class and hidden / heads in the others.
+    #[test]
+    fn dense_heads() {
+        let heads = |c: &Value| attentions(c).iter().map(|a| (a.kv_heads, a.head_dim)).collect::<Vec<_>>();
+        for (mt, kv) in [("qwen3", 32), ("qwen2", 32), ("mistral", 8), ("llama", 64)] {
+            assert_eq!(heads(&dense(mt)), [(16, 4); 2], "{mt}");
+            assert_eq!(heads(&without(dense(mt), &["num_key_value_heads"])), [(kv, 4); 2], "{mt}");
+            assert_eq!(heads(&with(dense(mt), "num_key_value_heads", Value::Null)), [(64, 4); 2], "{mt}");
+            let hd = if mt == "qwen3" { 128 } else { 2 };
+            assert_eq!(heads(&without(dense(mt), &["head_dim"])), [(16, hd); 2], "{mt}");
+        }
+    }
+
+    /// The dense reading's windows. Qwen: none where `use_sliding_window` is false, whatever `layer_types` says; with it, the layers from
+    /// `max_window_layers` (or the sliding ones of `layer_types`), and a config that leaves `sliding_window` or the layers out is refused. Mistral: a
+    /// number is every layer's window, null none, and an absent key is refused (its class reads 4096, other readers none).
+    #[test]
+    fn dense_windows() {
+        let windows = |c: &Value| attentions(c).iter().map(|a| a.window).collect::<Vec<_>>();
+        let sliding = json!(["sliding_attention", "sliding_attention"]);
+        for mt in ["qwen2", "qwen3"] {
+            let c = with(dense(mt), "sliding_window", json!(32));
+            assert_eq!(windows(&with(c.clone(), "layer_types", sliding.clone())), [None, None], "{mt}");
+            assert_eq!(windows(&with(with(c.clone(), "layer_types", sliding.clone()), "use_sliding_window", json!(false))), [None, None], "{mt}");
+            let on = with(c, "use_sliding_window", json!(true));
+            assert_eq!(windows(&with(on.clone(), "max_window_layers", json!(1))), [None, Some(32)], "{mt}");
+            assert_eq!(windows(&with(on.clone(), "layer_types", sliding.clone())), [Some(32), Some(32)], "{mt}");
+            refused(&on, "no max_window_layers");
+            refused(&without(with(on.clone(), "max_window_layers", json!(1)), &["sliding_window"]), "no sliding_window");
+            assert_eq!(windows(&with(with(on, "max_window_layers", json!(1)), "sliding_window", Value::Null)), [None, None], "{mt}");
+        }
+        assert_eq!(windows(&dense("mistral")), [None, None]);
+        assert_eq!(windows(&with(dense("mistral"), "sliding_window", json!(32))), [Some(32), Some(32)]);
+        refused(&without(dense("mistral"), &["sliding_window"]), "no sliding_window");
+        // (Llama's class has no window key: none is no window)
+        assert_eq!(windows(&without(dense("llama"), &["sliding_window"])), [None, None]);
+    }
+
+    /// Granite Swash: an absent `num_key_value_heads` is 4 in the dense class (`GraniteSWAConfig`) and the heads' count in the experts' class; a null
+    /// one the heads' count in both.
+    #[test]
+    fn granite_swash() {
+        let kv = |c: &Value| attentions(c).iter().map(|a| a.kv_heads).collect::<Vec<_>>();
+        let c = super::granite_tiny(json!({"num_attention_heads": 8}));
+        assert_eq!(kv(&c), [2, 2]);
+        assert_eq!(kv(&without(c.clone(), &["num_key_value_heads"])), [4, 4]);
+        assert_eq!(kv(&with(c, "num_key_value_heads", Value::Null)), [8, 8]);
+    }
+
+    /// Mellum's and Aion's reading: an absent `num_key_value_heads` is the class's count; a null one is refused.
+    #[test]
+    fn layer_typed() {
+        let c = super::mellum_tiny(json!({}));
+        assert!(describe(&c).is_ok());
+        refused(&with(c, "num_key_value_heads", Value::Null), "num_key_value_heads is null");
+    }
+
+    /// Nemotron-H: an absent `head_dim` is the class's 128, not hidden / heads; the norms' eps is `layer_norm_epsilon`'s, 1e-5 where it is absent,
+    /// and another number under `norm_eps` alone is refused.
+    #[test]
+    fn nemotron_h() {
+        let c = fixture("nemotron_h_config.json");
+        let heads = |c: &Value| attentions(c).iter().map(|a| a.head_dim).collect::<Vec<_>>();
+        let was = heads(&c);
+        assert!(!was.is_empty());
+        let halved = with(without(c.clone(), &["head_dim"]), "num_attention_heads", json!(text(&mut c.clone())["num_attention_heads"].as_u64().unwrap() * 2));
+        assert!(heads(&halved).iter().all(|&h| h == 128));
+        let only = with(without(c.clone(), &["layer_norm_epsilon"]), "norm_eps", json!(1e-6));
+        refused(&only, "with no layer_norm_epsilon");
+        assert!(describe(&with(without(c, &["layer_norm_epsilon"]), "norm_eps", json!(1e-5))).is_ok());
+    }
+}
+
+/// What a description would drop without a word is named or refused. `attention_bias` true in Llama's, Mistral's and Qwen3's classes puts a bias on
+/// the attention's output product as well as on q, k and v: the description names it (the role `o_bias`, which the CPU reference adds to the product
+/// as it does any product's bias), at the width of the model, so a checkpoint's is read; Qwen2's own form has none on o. And DeepSeek-V4.1's Engram
+/// tables in a format other than the release's FP8 (MXFP4 rows, which another reader takes), or under a key of the quantization block that is not
+/// read, are refused by name.
+#[test]
+fn what_would_be_dropped_unread_is_named_or_refused() {
+    use super::kinds::*;
+    let dense = |mt: &str, keys: serde_json::Value| {
+        let mut c = serde_json::json!({"model_type": mt, "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "head_dim": 16, "intermediate_size": 96, "vocab_size": 61, "max_position_embeddings": 4096, "sliding_window": null});
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        describe(&c).unwrap_or_else(|e| panic!("{mt}: {}", e.msg))
+    };
+    let biases = |d: &super::describe::Described| -> Vec<String> {
+        d.names().into_iter().filter(|n| n.contains("layers.1.self_attn.") && n.ends_with(".bias")).map(|n| n.rsplit('.').nth(1).unwrap().to_string()).collect()
+    };
+    for mt in ["llama", "mistral", "qwen3"] {
+        assert!(biases(&dense(mt, serde_json::json!({}))).is_empty(), "{mt}");
+        assert!(biases(&dense(mt, serde_json::json!({"attention_bias": false}))).is_empty(), "{mt}");
+        let d = dense(mt, serde_json::json!({"attention_bias": true}));
+        assert_eq!(biases(&d), ["k_proj", "o_proj", "q_proj", "v_proj"], "{mt}");
+        let o = d.names().into_iter().find(|n| n.ends_with("layers.0.self_attn.o_proj.bias")).unwrap();
+        assert_eq!(d.shapes.get(&o), Some(&vec![64]), "{mt}");
+        assert!(d.desc.blocks.iter().all(|b| !matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if !a.bias)), "{mt}");
+    }
+    assert_eq!(biases(&dense("qwen2", serde_json::json!({}))), ["k_proj", "q_proj", "v_proj"]);
+
+    let v41 = |keys: serde_json::Value| {
+        let mut c = fixture("deepseek_v41_config.json");
+        let q = if c.get("quantization_config").is_some() { &mut c["quantization_config"] } else { &mut c["text_config"]["quantization_config"] };
+        q.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        describe(&c)
+    };
+    let layers = fixture("deepseek_v41_config.json")["text_config"]["engram_layer_ids"].clone();
+    assert!(layers.is_array());
+    assert!(v41(serde_json::json!({})).is_ok());
+    let said =
+        serde_json::json!({"engram_embed_quant": "fp8", "engram_embed_block_size": 32, "engram_embed_scale_dtype": "ue8m0", "engram_embed_layers": layers});
+    v41(said).unwrap_or_else(|e| panic!("{}", e.msg));
+    for (keys, what) in [
+        (serde_json::json!({"engram_embed_quant": "mxfp4"}), "engram_embed_quant \"mxfp4\""),
+        (serde_json::json!({"engram_embed_block_size": 16}), "engram_embed_block_size 16"),
+        (serde_json::json!({"engram_embed_scale_dtype": "float32"}), "engram_embed_scale_dtype"),
+        (serde_json::json!({"engram_embed_layers": [0]}), "engram_embed_layers"),
+        (serde_json::json!({"engram_embed_rows": 4}), "engram_embed_rows is not a key"),
+    ] {
+        let e = v41(keys).err().unwrap_or_else(|| panic!("not refused: {what}")).msg;
+        assert!(e.contains(what), "{e}");
+    }
+}
+
+/// Hunyuan's two releases with `swiglu_limit` removed from their configs: the routed experts are clamped at 10, the default of every reader's config
+/// class, as the released configs say; they ran with no clamp. A limit of 0 is still none.
+#[test]
+fn hunyuans_absent_swiglu_limit_is_the_readers_ten() {
+    use super::kinds::*;
+    for f in ["headers/Hy4-flash.json", "headers/Hy4-preview.json"] {
+        let h = fixture(f);
+        let c: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+        let clamps = |c: &serde_json::Value| -> Vec<Option<Clamp>> {
+            let d = describe(c).unwrap_or_else(|e| panic!("{f}: {}", e.msg));
+            d.desc.blocks.iter().filter_map(|b| if let Body::Ffn(Ffn::Moe(m)) = &b.body { Some(m.expert.clamp) } else { None }).collect()
+        };
+        let edited = |v: Option<serde_json::Value>| {
+            let mut c = c.clone();
+            let t = if c.get("text_config").is_some() { c["text_config"].as_object_mut().unwrap() } else { c.as_object_mut().unwrap() };
+            assert!(t.remove("swiglu_limit").is_some(), "{f}: the release says the key");
+            if let Some(v) = v {
+                t.insert("swiglu_limit".into(), v);
+            }
+            c
+        };
+        let was = clamps(&c);
+        assert!(!was.is_empty() && was.iter().all(|l| l.is_some()), "{f}");
+        assert!(clamps(&edited(None)) == was, "{f}");
+        assert!(clamps(&edited(Some(0.0.into()))).iter().all(|l| l.is_none()), "{f}");
+    }
+}
+
+/// Ling's released config describes; the two keys of the quantization block that another reader takes for other releases of the family (MXFP4
+/// routed experts, FP8 scales stored as a byte's power of two) are refused by name: they were not read, and such a release would have been described
+/// as the FP8 of this one.
+#[test]
+fn lings_other_stored_forms_are_refused_by_name() {
+    let h = fixture("headers/Ling-3.2-air.json");
+    let c: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    let with = |key: &str, v: serde_json::Value| {
+        let mut c = c.clone();
+        let q = if c.get("quantization_config").is_some() { &mut c["quantization_config"] } else { &mut c["text_config"]["quantization_config"] };
+        q.as_object_mut().unwrap().insert(key.into(), v);
+        describe(&c)
+    };
+    assert!(with("routed_experts_quant_method", "mxfp4".into()).err().unwrap().msg.contains("routed_experts_quant_method \"mxfp4\""));
+    assert!(with("scale_fmt", "ue8m0".into()).err().unwrap().msg.contains("scale_fmt \"ue8m0\""));
+    assert!(with("routed_experts_quant_method", serde_json::Value::Null).is_ok() && with("scale_fmt", serde_json::Value::Null).is_ok());
+}
+
+/// MiniMax M3's FP8 scales under either name: `X.weight_scale_inv` as released, or `X.weight_scale` as a newer export of the same format names the
+/// same tensor (a byte's power of two a run of 32, what a code is multiplied by under both names). A description held to a checkpoint's index reads
+/// the name the checkpoint holds, every FP8 product's; the routed experts' NVFP4 scales, which are `weight_scale` in both, are as they were.
+#[test]
+fn minimax_fp8_scales_are_read_under_either_name() {
+    let h = fixture("headers/MiniMax-M3.1-Flash.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let have = header_names(&h);
+    let released = super::describe::describe_held(&cfg, &have).unwrap_or_else(|e| panic!("{}", e.msg));
+    let fp8: Vec<&String> = released.scales.values().filter(|n| n.ends_with(".weight_scale_inv")).collect();
+    assert!(!fp8.is_empty() && fp8.iter().all(|n| have.contains(*n)));
+    assert_eq!(describe(&cfg).unwrap().scales, released.scales, "the config alone names the released form");
+    // (the newer export: each FP8 scale renamed)
+    let newer: BTreeSet<String> = have.iter().map(|n| n.strip_suffix(".weight_scale_inv").map_or(n.clone(), |x| format!("{x}.weight_scale"))).collect();
+    let d = super::describe::describe_held(&cfg, &newer).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(!d.scales.values().any(|n| n.ends_with("_scale_inv")));
+    assert!(d.scales.values().all(|n| newer.contains(n)), "every scale named is in the checkpoint");
+    let renamed = |m: &std::collections::BTreeMap<String, String>| -> std::collections::BTreeMap<String, String> {
+        m.iter().map(|(k, v)| (k.clone(), v.strip_suffix(".weight_scale_inv").map_or(v.clone(), |x| format!("{x}.weight_scale")))).collect()
+    };
+    assert_eq!(d.scales, renamed(&released.scales));
+    released.check(&have, false).unwrap_or_else(|e| panic!("{}", e.msg));
+    d.check(&newer, false).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(d.check(&newer, true).is_ok(), released.check(&have, true).is_ok());
+}
+
+/// Four families' keys that were given a default no reader of the family agrees on, or read where a reader stops: each is refused in words on the
+/// release's config with the key removed (or nulled), and the release's own config describes.
+#[test]
+fn a_key_no_reader_defaults_alike_is_refused_where_it_is_left_out() {
+    let config = |f: &str| -> serde_json::Value { serde_json::from_str(fixture(f)["config"].as_str().unwrap()).unwrap() };
+    let refused = |c: &serde_json::Value, what: &str| {
+        let e = describe(c).err().unwrap_or_else(|| panic!("not refused: {what}")).msg;
+        assert!(e.contains(what), "{e}");
+    };
+    // AliceAI: the head's width and the rotary's share of it
+    let alice = config("headers/AliceAI-Foundation-80B-A3B-Base.json");
+    describe(&alice).unwrap_or_else(|e| panic!("{}", e.msg));
+    for (key, what) in [("head_dim", "no head_dim"), ("partial_rotary_factor", "no partial_rotary_factor")] {
+        let mut c = alice.clone();
+        c.as_object_mut().unwrap().remove(key).unwrap();
+        refused(&c, what);
+    }
+    // ERNIE: the compressing layers' rotary base and the count of dense layers
+    let ernie = config("headers/ERNIE-5.5-Flash-Preview-BF16.json");
+    describe(&ernie).unwrap_or_else(|e| panic!("{}", e.msg));
+    for key in ["compress_rope_theta", "first_k_dense_replace"] {
+        let mut c = ernie.clone();
+        c.as_object_mut().unwrap().remove(key).unwrap();
+        refused(&c, &format!("no {key}"));
+    }
+    // Beam: a layer type left out of rope_parameters (null still says none: the release's full layers)
+    let beam = config("headers/Beam-1.0-501B-A23B.json");
+    describe(&beam).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(beam["rope_parameters"]["full_attention"].is_null());
+    for ty in ["full_attention", "sliding_attention"] {
+        let mut c = beam.clone();
+        c["rope_parameters"].as_object_mut().unwrap().remove(ty).unwrap();
+        refused(&c, &format!("rope_parameters has no {ty}"));
+    }
+    // Cohere: a null window (an absent one is the class's 4096)
+    describe(&cohere2_moe_tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    refused(&cohere2_moe_tiny(serde_json::json!({"sliding_window": null})), "sliding_window is null");
+    let mut absent = cohere2_moe_tiny(serde_json::json!({}));
+    absent.as_object_mut().unwrap().remove("sliding_window");
+    let d = describe(&absent).unwrap_or_else(|e| panic!("{}", e.msg));
+    let windows: BTreeSet<Option<usize>> = d
+        .desc
+        .blocks
+        .iter()
+        .filter_map(|b| if let super::kinds::Body::Mixer(super::kinds::Mixer::Attention(a)) = &b.body { Some(a.window) } else { None })
+        .collect();
+    assert!(windows.iter().flatten().all(|&w| w == 4097 || w == 4096), "{windows:?}");
 }

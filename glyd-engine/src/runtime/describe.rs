@@ -928,7 +928,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         t if INKLING2.contains(&t) || INKLING2.contains(&c.model_type.as_str()) => inkling2(c),
         "" if c.nested && INKLING.contains(&c.model_type.as_str()) => inkling(c),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
-        "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c),
+        "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c, have),
         // (LongCat-Flash's configs name no model type: its architecture tells the family apart)
         "" if LONGCAT.contains(&c.arch.as_str()) => longcat_flash(c),
         "" if c.nested && !c.model_type.is_empty() => err(format!("model_type {} has no description builder yet", c.model_type)),
@@ -982,23 +982,58 @@ fn llama_in(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
 fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, cv: &Convention, attn: names::Roles) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
-    let (heads, kv) = (k.usize("num_attention_heads")?, k.opt_usize("num_key_value_heads")?.unwrap_or(k.usize("num_attention_heads")?));
     // (Qwen3-VL's text model, Alpamayo 2 Super's: where the config says none, its class's head of 128 and base of 500,000, which its readers take)
     let qwen3_vl = mt == "qwen3_vl_text";
-    let hd = k.opt_usize("head_dim")?.unwrap_or(if qwen3_vl { 128 } else { d / heads });
+    let heads = k.usize("num_attention_heads")?;
+    // (a key that is absent reads as the family's own config class does, which is what the reference engines run, their configs being read through
+    // those classes: the key-value heads 32 in Qwen2's and Qwen3's and 8 in Mistral's, the heads' own count where the key is null and in Llama's;
+    // a head of 128 in Qwen3's, hidden / heads in the others)
+    let kv = match (k.opt_usize("num_key_value_heads")?, mt) {
+        (Some(n), _) => n,
+        (None, "qwen2" | "qwen3") if !tc.contains_key("num_key_value_heads") => 32,
+        (None, "mistral") if !tc.contains_key("num_key_value_heads") => 8,
+        (None, _) => heads,
+    };
+    let hd = match k.opt_usize("head_dim")? {
+        Some(n) => n,
+        None if mt == "qwen3" && !tc.contains_key("head_dim") => 128,
+        None if qwen3_vl => 128,
+        None => d / heads,
+    };
     let max_pos = k.opt_usize("max_position_embeddings")?;
     let rp = match k.raw("rope_parameters") {
         Some(Value::Object(o)) => rope(o, hd, max_pos, &format!("{mt} rope_parameters"))?,
         _ => legacy_rope_or(&k, hd, max_pos, if qwen3_vl { 500_000.0 } else { 10_000.0 })?,
     };
     let bias = k.bool("attention_bias", mt == "qwen2")?;
+    // (Qwen2's attention has a bias on q, k and v and none on o. In Llama's, Mistral's and Qwen3's classes `attention_bias` puts one on the output
+    // product too, `o_proj.bias`: the role `o_bias`, named below beside the output product, so that a checkpoint's is read and not left)
+    let o_bias = bias && mt != "qwen2";
     k.expect("mlp_bias", &Value::Bool(false))?;
     let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
     let inter = k.usize("intermediate_size")?;
     // sliding windows: Mistral's `sliding_window` for every layer; Qwen2's past `max_window_layers` when `use_sliding_window`
     let window = k.opt_usize("sliding_window")?;
     let qwen_sliding = k.bool("use_sliding_window", mt == "mistral")?;
-    let max_window_layers = k.opt_usize("max_window_layers")?.unwrap_or(0);
+    let qwen = matches!(mt, "qwen2" | "qwen3" | "qwen3_vl_text");
+    // (Qwen's classes drop the window where `use_sliding_window` is false, whatever `layer_types` says: no layer is windowed then)
+    let window = if qwen && !qwen_sliding { None } else { window };
+    // (a window key left out is refused, not defaulted: the readers differ. transformers' classes read an absent `sliding_window` as 4096 and an
+    // absent `max_window_layers` as 28; vLLM runs Mistral with no window at all and stops on a Qwen whose layers differ in type. A null
+    // `sliding_window` is no window in every one of them)
+    if window.is_none() && !tc.contains_key("sliding_window") && (mt == "mistral" || (qwen && qwen_sliding)) {
+        return err(format!(
+            "{mt}: no sliding_window: its config class reads an absent one as a window of 4096 and other readers as none; say null for no window"
+        ));
+    }
+    let listed = k.raw("layer_types").is_some();
+    let max_window_layers = match k.opt_usize("max_window_layers")? {
+        Some(n) => n,
+        None if qwen && qwen_sliding && window.is_some() && !listed => {
+            return err(format!("{mt}: use_sliding_window with no max_window_layers and no layer_types: which layers are windowed is not said"));
+        }
+        None => 0,
+    };
     let layer_types: Option<Vec<String>> =
         k.raw("layer_types").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
     let qk_norm = mt == "qwen3" || mt == "qwen3_vl_text";
@@ -1043,10 +1078,17 @@ fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             prompt_kept: false,
         };
         let p = cv.layer(prefix, l);
-        let (ar, fr) = (
+        let (mut ar, fr) = (
             names::roles(attn, &p, 0, |r| (bias || !r.ends_with("_bias")) && (qk_norm || !matches!(r, "q_norm" | "k_norm"))),
             names::roles(part::MLP, &p, 0, all),
         );
+        if o_bias {
+            // (the output product's bias under its product's own name: `X.weight`'s is `X.bias`)
+            let at = ar.iter().position(|(r, _)| r == "o").ok_or_else(|| Error(format!("{mt}: an attention with no output product")))?;
+            let Source::Tensor(w) = &ar[at].1 else { return err(format!("{mt}: an output product that is not one tensor, with a bias")) };
+            let b = w.strip_suffix(".weight").map(|x| format!("{x}.bias")).ok_or_else(|| Error(format!("{mt}: {w} with a bias")))?;
+            ar.insert(at + 1, ("o_bias".to_string(), Source::Tensor(b)));
+        }
         // (the shapes: each matrix [rows, columns] as the heads and widths make it, each norm and bias its width)
         let (q, kvw) = (heads * hd, kv * hd);
         shape_roles(
@@ -1061,6 +1103,7 @@ fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
                 ("v", vec![kvw, d]),
                 ("v_bias", vec![kvw]),
                 ("o", vec![d, q]),
+                ("o_bias", vec![d]),
                 ("q_norm", vec![hd]),
                 ("k_norm", vec![hd]),
             ],
@@ -3526,7 +3569,7 @@ fn domyn_edge(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<
 ///  - every layer has a learned logit a head, `sinks`, that takes part in the softmax and attends to nothing (transformers scales the output by
 ///    sigmoid(logsumexp(scores) - sink), which is that softmax);
 ///  - `layer_rope_theta`, where a config has it, is the rotary base a layer, 0 for a layer with no positions; unsaid, every layer has the model's.
-/// The defaults are transformers' configuration class's (`rms_norm_eps` 1e-5, the head tied to the embedding, as many key heads as heads where unsaid).
+/// The defaults are transformers' configuration class's (`rms_norm_eps` 1e-5, the head tied to the embedding, 4 key heads where the key is absent and as many as heads where it is null).
 /// No biases (`attention_bias`, `mlp_bias` false). The mixture of experts of the family (`granitemoe_swa`) is another model type: `granitemoe_swa`.
 fn granite_swa(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     granite_swash(tc, prefix, mt, tied_top, false)
@@ -3552,7 +3595,12 @@ fn granite_swash(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Opti
     let (d, layers, vocab, _, tied) = common(&k, tied_top.or(Some(!moe)))?;
     let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(if moe { 1e-6 } else { 1e-5 }) as f32;
     let heads = k.usize("num_attention_heads")?;
-    let kv = k.opt_usize("num_key_value_heads")?.unwrap_or(heads);
+    // (the classes' own: an absent key is 4 key-value heads in the dense class and the heads' count in the experts'; a null one the heads' count in both)
+    let kv = match k.opt_usize("num_key_value_heads")? {
+        Some(n) => n,
+        None if !moe && !tc.contains_key("num_key_value_heads") => 4,
+        None => heads,
+    };
     if heads == 0 || d % heads != 0 {
         return err(format!("{mt}: hidden_size {d} is not num_attention_heads {heads} heads of one width"));
     }
@@ -4511,6 +4559,10 @@ const AION: LayerTyped = LayerTyped { heads: 24, kv: 8, inter: 8192, window: 204
 fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, f: &LayerTyped) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
+    // (a null `num_key_value_heads` is refused: the class's default is its count where the key is absent, and what a null one means the classes do not say alike)
+    if tc.get("num_key_value_heads").is_some_and(Value::is_null) {
+        return err(format!("{mt}: num_key_value_heads is null: say the count"));
+    }
     let (heads, kv) = (k.opt_usize("num_attention_heads")?.unwrap_or(f.heads), k.opt_usize("num_key_value_heads")?.unwrap_or(f.kv));
     let hd = k.opt_usize("head_dim")?.unwrap_or(128);
     let max_pos = k.opt_usize("max_position_embeddings")?;
@@ -4926,6 +4978,10 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
     let (experts, top_k) = (k.opt_usize("num_experts")?.unwrap_or(8), k.opt_usize("num_experts_per_tok")?.unwrap_or(2));
     let shared_n = k.opt_usize("num_shared_experts")?.unwrap_or(0);
     let max_pos = k.opt_usize("max_position_embeddings")?;
+    // (absent: the class's 4096. Null is another thing in the class, sliding layers with no window and no rotary, which is not described: refused)
+    if tc.get("sliding_window").is_some_and(Value::is_null) {
+        return err(format!("{mt}: sliding_window is null: say the window (an absent key is the class's 4096; a null one is no window, which is not read)"));
+    }
     let window = k.opt_usize("sliding_window")?.unwrap_or(4096);
     let first_dense = k.opt_usize("first_k_dense_replace")?.unwrap_or(0);
     let (pattern, prefix_pattern) = (k.opt_usize("sliding_window_pattern")?.unwrap_or(4), k.opt_usize("prefix_dense_sliding_window_pattern")?.unwrap_or(1));
@@ -6587,7 +6643,7 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
 /// are not square, so `fp8_block` says none.
 /// Left unread, by name: the vision tower, its projector and the patch merger (`vision_config` and the wrapper's keys of the image's path;
 /// `names::MINIMAX`), and the release's draft model, which is a checkpoint of its own beside this one (`dspark/`).
-fn minimax_m3(c: &ModelConfig) -> Result<Described> {
+fn minimax_m3(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
     let (mt, tc) = (c.model_type.as_str(), &c.text);
     const IMAGE: [&str; 11] = [
         "vision_config",
@@ -6887,7 +6943,12 @@ fn minimax_m3(c: &ModelConfig) -> Result<Described> {
         for (role, src) in ar.iter().chain(&fr) {
             if let (true, Source::Tensor(w), Some(q)) = (FP8.contains(&role.as_str()), src, &quant) {
                 if !q.leaves(w) {
-                    scales.insert(w.clone(), format!("{w}_scale_inv"));
+                    // (the scale's name: `X.weight_scale_inv` as released; a newer export of the same format names the same tensor
+                    // `X.weight_scale` (SGLang's loader takes either as the one parameter). Under both names it is what a code is multiplied
+                    // by, a byte's 2^(b - 127): the name a checkpoint holds is the one read, the released one where it holds neither or both)
+                    let (inv, plain) = (format!("{w}_scale_inv"), format!("{w}_scale"));
+                    let renamed = have.is_some_and(|h| !h.contains(&inv) && h.contains(&plain));
+                    scales.insert(w.clone(), if renamed { plain } else { inv });
                 }
             }
         }
@@ -7210,7 +7271,15 @@ fn minicpm_v(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Describ
 fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
-    let (heads, kv, hd) = (k.usize("num_attention_heads")?, k.usize("num_key_value_heads")?, k.opt_usize("head_dim")?.unwrap_or(QWEN35_HEAD));
+    // (no default for the head's width or the rotary's share of it: the family's one reader takes hidden / heads and the whole head where a config
+    // leaves them out, the layout's own classes 256 and a quarter. The release says both; a config that does not is refused, not guessed at)
+    let (heads, kv, hd) = (k.usize("num_attention_heads")?, k.usize("num_key_value_heads")?, k.usize("head_dim")?);
+    let said = |m: Option<&Value>| m.and_then(|v| v.get("partial_rotary_factor")).is_some_and(|v| !v.is_null());
+    if !tc.get("partial_rotary_factor").is_some_and(|v| !v.is_null()) && !said(tc.get("rope_parameters")) && !said(tc.get("rope_scaling")) {
+        return err(format!(
+            "{mt}: no partial_rotary_factor: the share of a head the rotary turns is not said (its reader takes the whole head, the layout's classes a quarter)"
+        ));
+    }
     let max_pos = k.opt_usize("max_position_embeddings")?;
     let rp = standard_rope_of(&k, hd, max_pos, Some(QWEN35_PARTIAL))?;
     let act = act(k.str("hidden_act")?.unwrap_or("silu"))?;
@@ -7911,6 +7980,10 @@ fn with_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     Ok(d)
 }
 
+/// The refusal of a Gemma 4 config whose `layer_types` does not end in a full attention (the description's and the family reader's, `gemma4::ConfigG4`).
+pub const LAST_LAYER_NOT_FULL: &str =
+    "the last of layer_types is not full_attention: transformers runs the last layer as a full attention whatever the list says, with tensors of that shape";
+
 fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     let k = Keys::new(tc, mt);
     // (transformers' Gemma 4 ties the head to the embedding unless the config says otherwise, where Llama and Qwen default to a head of their own)
@@ -7923,7 +7996,8 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         None => None,
     };
     let per_first = |key: &str| per.and_then(|o| o.values().find_map(|v| v.get(key).and_then(|x| x.as_u64()))).map(|x| x as usize);
-    let ghd = k.opt_usize("global_head_dim")?.or(per_first("head_dim")).unwrap_or(hd);
+    // (with neither, the config class's own: 512, whatever the sliding layers' head is)
+    let ghd = k.opt_usize("global_head_dim")?.or(per_first("head_dim")).unwrap_or(if per.is_some() { hd } else { 512 });
     let k_eq_v = k.bool("attention_k_eq_v", false)?;
     let gkv = if k_eq_v { k.opt_usize("num_global_key_value_heads")?.or(per_first("num_key_value_heads")).unwrap_or(kv) } else { kv };
     k.opt_usize("num_global_key_value_heads")?;
@@ -7966,6 +8040,10 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         .collect();
     if types.len() != layers {
         return err(format!("{mt}: {} layer_types for {layers} layers", types.len()));
+    }
+    // (transformers' config class makes the last layer a full attention whatever the list says: a list that ends otherwise is not the model it runs)
+    if types.last().is_some_and(|t| t != "full_attention") {
+        return err(format!("{mt}: {LAST_LAYER_NOT_FULL}"));
     }
     let (sl, gl) = (rope_of("sliding_attention", hd)?, rope_of("full_attention", ghd)?);
     // transformers writes the global layers' head dim and KV heads again per layer; they must agree
@@ -8149,8 +8227,10 @@ impl Fp8 {
     }
 }
 
-/// The layer kinds of a GLM config, from transformers' keys (`layer_types`) or the release's (`linear_attn_config`).
-fn glm_types(k: &Keys, layers: usize, mt: &str) -> Result<Vec<bool>> {
+/// The layer kinds of a GLM config, from transformers' keys (`layer_types`) or the release's (`linear_attn_config`). With neither, the config class's
+/// own schedule: GLM-5.3-Flash's (`flash`) the Kimi delta attention on every layer but each fourth (idx % 4 != 3, as `Glm5NextTextConfig` fills
+/// `layer_types` in, and as the family's reader `glm::ConfigGlm` does); `glm_moe_dsa` has the latent attention alone.
+fn glm_types(k: &Keys, layers: usize, mt: &str, flash: bool) -> Result<Vec<bool>> {
     if let Some(Value::Array(a)) = k.raw("layer_types") {
         let t: Vec<bool> = a
             .iter()
@@ -8165,7 +8245,7 @@ fn glm_types(k: &Keys, layers: usize, mt: &str) -> Result<Vec<bool>> {
         }
         return Ok(t[..layers].to_vec());
     }
-    Ok(vec![false; layers])
+    Ok((0..layers).map(|l| flash && l % 4 != 3).collect())
 }
 
 /// Each layer's indexer, `full` (its own) or `shared` (the picks of the layer before), as transformers' GlmMoeDsaConfig reads them: `indexer_types` where the
@@ -8259,7 +8339,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
     k.expect("moe_router_dtype", &Value::from("float32"))?;
     k.expect("moe_layer_freq", &Value::from(1))?;
     k.opt_usize("ep_size")?;
-    let types = glm_types(&k, layers, mt)?;
+    let types = glm_types(&k, layers, mt, flash)?;
     // the release's linear-attention block (else transformers' keys)
     let lac = match k.raw("linear_attn_config") {
         Some(Value::Object(o)) => Some(o),
@@ -8271,12 +8351,13 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
             None => k.opt_usize(b),
         }
     };
-    let types = if lac.is_some() && k.m.get("layer_types").is_none() {
-        let kda: BTreeSet<u64> =
-            lac.and_then(|o| o.get("kda_layers")).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
-        (0..layers).map(|l| kda.contains(&(l as u64))).collect()
-    } else {
-        types
+    // (the release's block lists the delta attention's layers; a block that does not leaves the class's schedule, `glm_types`)
+    let types = match lac.and_then(|o| o.get("kda_layers")).and_then(|v| v.as_array()) {
+        Some(a) if k.m.get("layer_types").is_none() => {
+            let kda: BTreeSet<u64> = a.iter().filter_map(|x| x.as_u64()).collect();
+            (0..layers).map(|l| kda.contains(&(l as u64))).collect()
+        }
+        _ => types,
     };
     // (the forget gate's lower bound by transformers' rule, `glm::gate_bound`: a key absent and a key null are told apart; none: the softplus decay)
     let given = |v: Option<&Value>, what: &str| -> Result<crate::runtime::config::Given<f64>> {
@@ -8377,7 +8458,9 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
     let mlp_types: Option<Vec<bool>> = k.raw("mlp_layer_types").and_then(|v| v.as_array()).map(|a| a.iter().map(|x| x.as_str() == Some("sparse")).collect());
     let dense_inter = k.usize("intermediate_size")?;
     let moe_inter = k.usize("moe_intermediate_size")?;
-    let clamp = if flash { k.opt_f64("swiglu_limit")?.map(|v| Clamp::Gate(v as f32)) } else { None };
+    // (absent keys at the config classes' defaults, which is what the reference engines run, their configs being read through those classes:
+    // `swiglu_limit` 10 in GLM-5.3-Flash's, `routed_scaling_factor` 2.5 in both)
+    let clamp = if flash { Some(Clamp::Gate(k.opt_f64("swiglu_limit")?.unwrap_or(10.0) as f32)) } else { None };
     let mlp = Mlp { act, gated: true, bias: false, clamp, scales: None, norm: None, out_scale: false, conv: None };
     let ne = k.usize("n_routed_experts")?;
     let ng = k.opt_usize("n_group")?.unwrap_or(1);
@@ -8390,7 +8473,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
             groups: (ng > 1).then_some((ng, tg)),
             top_k: k.usize("num_experts_per_tok")?,
             renorm: k.bool("norm_topk_prob", true)?,
-            scale: k.opt_f64("routed_scaling_factor")?.unwrap_or(1.0) as f32,
+            scale: k.opt_f64("routed_scaling_factor")?.unwrap_or(2.5) as f32,
             hash: false,
             routers: 1,
             expert_scale: false,
@@ -9051,7 +9134,9 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
         match k.raw("rope_parameters") {
             None | Some(Value::Null) => Ok(default),
             Some(Value::Object(o)) => match o.get(ty) {
-                None | Some(Value::Null) => Ok(None),
+                // (a layer type left out of a `rope_parameters` that is given: the class reads the type's entry and stops; null says none)
+                None => err(format!("{mt}: rope_parameters has no {ty}: say its rotary's parameters, or null for none")),
+                Some(Value::Null) => Ok(None),
                 Some(Value::Object(p)) => rope(p, hd, max_pos, &format!("{mt} rope_parameters.{ty}")).map(Some),
                 Some(v) => err(format!("{mt}: rope_parameters.{ty} = {v} is not a rotary's parameters or null")),
             },
@@ -9637,7 +9722,8 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         conv: lk.usize("short_conv_kernel_size")?,
         decay: Decay::Bounded(lk.f64("gate_lower_bound")? as f32),
         gate_act: Act::Sigmoid,
-        norm_eps: 1e-5,
+        // (the release gives the delta attention's output norm `config.rms_norm_eps`, as the GPU operation takes it)
+        norm_eps: eps,
         state_f32: true,
     };
     lk.finish()?;
@@ -9652,8 +9738,8 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         rope_dim: rd,
         v_dim: k.usize("v_head_dim")?,
         rope: None,
-        q_norm: twice(1e-6),
-        kv_norm: twice(1e-6),
+        q_norm: twice(crate::kimi::LATENT_NORM_EPS),
+        kv_norm: twice(crate::kimi::LATENT_NORM_EPS),
         gate: Some(OutGate { act: Act::Sigmoid, from: GateFrom::Own, norm: None }),
         scale: ((nope + rd) as f32).powf(-0.5),
         absorbed: true,
@@ -10168,7 +10254,23 @@ fn ling(c: &ModelConfig) -> Result<Described> {
     let silu = |clamp: Option<Clamp>| Mlp { act: Act::Silu, gated: true, bias: false, clamp, scales: None, norm: None, out_scale: false, conv: None };
     let mtp_layers = k.opt_usize("num_nextn_predict_layers")?.unwrap_or(0);
     k.raw("quantization_config");
-    let fp8 = Fp8::parse(c.top.get("quantization_config").or(tc.get("quantization_config")), mt)?;
+    let quant = c.top.get("quantization_config").or(tc.get("quantization_config"));
+    // (two keys another reader takes for other releases of the family, which name stored forms this builder does not describe: the routed experts
+    // as MXFP4, 4-bit codes under the FP8 names with their scales renamed, and FP8 scales kept as a byte's power of two. Described as the
+    // release's FP8 with a float scale a block they would be read by the wrong rule or stop on a shape: refused by name)
+    if let Some(o) = quant.and_then(Value::as_object) {
+        if let Some(v) = o.get("routed_experts_quant_method").filter(|v| !v.is_null()) {
+            return err(format!(
+                "{mt}: quantization_config.routed_experts_quant_method {v}: routed experts stored in another format than the FP8 beside them are not read"
+            ));
+        }
+        if let Some(v) = o.get("scale_fmt").filter(|v| !v.is_null()) {
+            return err(format!(
+                "{mt}: quantization_config.scale_fmt {v}: FP8 scales in a format of their own (a byte's power of two) are not read; the release's are floats"
+            ));
+        }
+    }
+    let fp8 = Fp8::parse(quant, mt)?;
     let held = |w: &str| fp8.as_ref().is_some_and(|f| f.holds(w));
     let n = twice(eps);
     let (mut shapes, mut scales) = (BTreeMap::new(), BTreeMap::new());
@@ -11428,6 +11530,27 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
     k.expect("engram_block_size", &Value::from(32))?;
     k.expect("num_hash_layers", &Value::from(0))?;
     let q = c.top.get("quantization_config").or(k.raw("quantization_config"));
+    // (the Engram tables' format, said in the quantization_config: FP8 with a power-of-two scale a block of 32 is what is read. Tables of MXFP4,
+    // rows of half the width, are another reader's format and are refused by name, as is any `engram_` key of the block that is not one of these)
+    if let Some(o) = q.and_then(Value::as_object) {
+        for (key, v) in o.iter().filter(|(key, v)| key.starts_with("engram_") && !v.is_null()) {
+            let ok = match key.as_str() {
+                "engram_embed_quant" => *v == "fp8",
+                "engram_embed_block_size" => *v == 32,
+                "engram_embed_scale_dtype" => *v == "ue8m0",
+                "engram_embed_layers" => {
+                    let set = |x: Option<&Value>| x.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect::<BTreeSet<u64>>());
+                    set(Some(v)).is_some() && set(Some(v)) == set(tc.get("engram_layer_ids"))
+                }
+                _ => return err(format!("{mt}: quantization_config.{key} is not a key of the Engram tables' format that is read")),
+            };
+            if !ok {
+                return err(format!(
+                    "{mt}: quantization_config.{key} {v}: the Engram tables are read as FP8 with a power-of-two scale a block of 32, on engram_layer_ids"
+                ));
+            }
+        }
+    }
     let fp8_block = Fp8::parse(
         q.map(|v| {
             let mut o = v.as_object().cloned().unwrap_or_default();
@@ -11447,8 +11570,10 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
     let (ih, idim, itop) = (k.usize("index_n_heads")?, k.usize("index_head_dim")?, k.usize("index_topk")?);
     let (ne, top_k) = (k.usize("n_routed_experts")?, k.usize("num_experts_per_tok")?);
     k.usize("moe_intermediate_size")?;
-    let limit = k.opt_f64("swiglu_limit")?.filter(|&l| l > 0.0).map(|l| l as f32);
-    let scale = k.opt_f64("routed_scaling_factor")?.unwrap_or(1.0) as f32;
+    // (no default for either: the family has no config class in transformers, vLLM reads both keys with none and stops on a config without them,
+    // and another reader's class says 1.5 and 10. A config that leaves one out is refused, not guessed at)
+    let limit = Some(k.f64("swiglu_limit")?).filter(|&l| l > 0.0).map(|l| l as f32);
+    let scale = k.f64("routed_scaling_factor")? as f32;
     let streams = StreamsP {
         streams: k.usize("hc_mult")?,
         sinkhorn_iters: k.opt_usize("hc_sinkhorn_iters")?.unwrap_or(20),
@@ -11966,7 +12091,8 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
     if ty != "yarn" {
         return err(format!("{mt}: rope_scaling of type {ty} is not supported (only yarn)"));
     }
-    comp_m.insert("rope_theta".into(), Value::from(k.opt_f64("compress_rope_theta")?.unwrap_or(160_000.0)));
+    // (no default: the family's reader reads `compress_rope_theta` and `first_k_dense_replace` with none and stops on a config without them)
+    comp_m.insert("rope_theta".into(), Value::from(k.f64("compress_rope_theta")?));
     comp_m.entry("attention_factor").or_insert(Value::from(1.0));
     let mut comp_rope = rope(&comp_m, rd, k.opt_usize("max_position_embeddings")?, &format!("{mt} rope_scaling"))?;
     comp_rope.style = RopeStyle::Interleaved;
@@ -12010,7 +12136,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         return err(format!("{mt}: {hc} residual streams, {hc_iters} Sinkhorn passes, hc_eps {hc_eps}"));
     }
     // the feed-forward
-    let dense = k.opt_usize("first_k_dense_replace")?.unwrap_or(0).min(layers);
+    let dense = k.usize("first_k_dense_replace")?.min(layers);
     let (inter, moe_inter, latent) = (k.usize("intermediate_size")?, k.usize("moe_intermediate_size")?, k.usize("moe_latent_size")?);
     let (ne, top_k) = (k.usize("n_routed_experts")?, k.usize("num_experts_per_tok")?);
     // (the routed weights' factor where it is not learned; the release learns one an expert, `gate.routed_scaling_factor_param`, and its reader does not read this)
@@ -12694,7 +12820,8 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     let scale = k.f64("routed_scaling_factor")?;
     let renorm = k.bool("norm_topk_prob", true)?;
     // (0 or less: no limit)
-    let limit = k.opt_f64("swiglu_limit")?.filter(|&l| l > 0.0);
+    // (absent: 10, the default of every reader's config class (transformers', vLLM's and SGLang's); 0 or less is no clamp)
+    let limit = Some(k.opt_f64("swiglu_limit")?.unwrap_or(10.0)).filter(|&l| l > 0.0);
     if top_k == 0 || top_k > ne || inter == 0 || moe_inter == 0 || latent == Some(0) || scale <= 0.0 {
         return err(format!(
             "{mt}: {top_k} of {ne} experts a token, of {moe_inter} in a latent of {}, {shared} shared, routed_scaling_factor {scale}; a dense MLP of {inter}",
@@ -13134,8 +13261,8 @@ const NEMOTRON_OMNI_KEYS: &[&str] = &[
 /// A puzzle config (`mt` `nemotron_h_puzzle`, NemotronHPuzzleForCausalLM: Nemotron 3.5 Bolt's text model) is the same model with layers that differ:
 /// `block_configs` holds a dict a layer, and a mixture-of-experts layer's dict gives its own count of experts, their width inside and how many a token
 /// takes, in the place of the config's keys (SGLang's configs/nemotron_h.py `get_nemotron_h_config_for_layer`; vLLM's nemotron_h.py calls the same
-/// hook a layer). Each such layer is its own `Moe`. The description holds it and the CPU reference computes it; it is no family, and `glyd fit` and
-/// `glyd run` refuse it by the part the family's loader does not run (`kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN`).
+/// hook a layer). Each such layer is its own `Moe`, and every level but hummingbird takes each by its own numbers
+/// (`kinds::Mamba2::MOE_LAYERS_DIFFER_HB_NOT_RUN`).
 fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Described> {
     let k = Keys::new(tc, "nemotron_h");
     let puzzle = mt == "nemotron_h_puzzle";
@@ -13144,6 +13271,11 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Desc
     // (one eps for the layers' norms, the final norm and the Mamba-2 gated norm; a config with two that differ does not say which is whose)
     let eps = match (k.opt_f64("layer_norm_epsilon")?, k.opt_f64("norm_eps")?) {
         (Some(a), Some(b)) if a != b => return err(format!("nemotron_h: layer_norm_epsilon {a} and norm_eps {b} differ")),
+        // (the reference engines read `layer_norm_epsilon` alone, 1e-5 where it is absent: a config that says another number under `norm_eps` only
+        // would run at 1e-5 in them, so it is refused here, not run at its `norm_eps`)
+        (None, Some(b)) if b != 1e-5 => {
+            return err(format!("nemotron_h: norm_eps {b} with no layer_norm_epsilon, which is the key the norms' eps is read from"))
+        }
         (a, b) => a.or(b),
     };
     // (a puzzle config writes the same eps under a third name)
@@ -13248,7 +13380,8 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Desc
         if heads == 0 || kv == 0 || !heads.is_multiple_of(kv) {
             return err(format!("nemotron_h: {heads} query heads to {kv} KV heads"));
         }
-        let hd = k.opt_usize("head_dim")?.unwrap_or(d / heads);
+        // (the config class's head where the key is absent is 128 whatever the width, not hidden / heads)
+        let hd = k.opt_usize("head_dim")?.unwrap_or(if puzzle { d / heads } else { 128 });
         Attn {
             heads,
             kv_heads: kv,

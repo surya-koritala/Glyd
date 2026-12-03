@@ -30,16 +30,16 @@ pub fn plan(dir: &Path) -> Result<String> {
 
 /// The export held to the model: the shape of the experts' rows, their number, the layers (the export's k-th is the model's k-th mixture-of-experts layer, by its block).
 pub fn check(c: &ConfigNemotronH, ex: &HbExport) -> Result<()> {
-    let m = &c.moe;
-    if (ex.rows, ex.cols, ex.experts) != (m.inter, m.latent, m.experts) {
+    let (m, one) = (&c.moe, c.moe_alike()?);
+    if (ex.rows, ex.cols, ex.experts) != (one.inter, m.latent, one.experts) {
         return err(format!(
             "{}: {} experts of {} neuron rows of {} values, where the model has {} of {} of {}",
             ex.dir.display(),
             ex.experts,
             ex.rows,
             ex.cols,
-            m.experts,
-            m.inter,
+            one.experts,
+            one.inter,
             m.latent
         ));
     }
@@ -87,7 +87,7 @@ pub fn run(model: &str, out: &Path, threads: usize, export: &Path) -> Result<()>
 /// A random export for the model `c` (a tiny one: the files hold every matrix in memory) in `out`, as nemotron_hbr.py writes one: each layer's experts at 3 bits for `share` percent of them (spread over the layer) and at 2 for the
 /// rest, random codes, scales of both signs and ascending codebooks in units of the scale, signs of 1 and 0, from `seed`. The matrices are the export's own; nothing is a fit of the model's weights.
 pub fn toy_export(c: &ConfigNemotronH, out: &Path, seed: u64, share: usize) -> Result<()> {
-    let (m, blocks) = (&c.moe, (0..c.layers).filter(|&l| c.kinds[l] == NhKind::Moe).collect::<Vec<_>>());
+    let (m, one, blocks) = (&c.moe, c.moe_alike()?, (0..c.layers).filter(|&l| c.kinds[l] == NhKind::Moe).collect::<Vec<_>>());
     if m.latent % 32 != 0 || share > 100 {
         return err(format!("a latent of {} and {share} percent of the experts at 3 bits", m.latent));
     }
@@ -104,11 +104,11 @@ pub fn toy_export(c: &ConfigNemotronH, out: &Path, seed: u64, share: usize) -> R
     let mut recs = Vec::new();
     for (k, &block) in blocks.iter().enumerate() {
         // (3 bits for the experts where the running share of `share` percent steps up: that many of a layer's, spread over it)
-        let bits: Vec<u32> = (0..m.experts).map(|e| if (e + 1) * share / 100 > e * share / 100 { 3 } else { 2 }).collect();
+        let bits: Vec<u32> = (0..one.experts).map(|e| if (e + 1) * share / 100 > e * share / 100 { 3 } else { 2 }).collect();
         let mut owned: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
         for (e, &b) in bits.iter().enumerate() {
             for matrix in ["up", "downT"] {
-                let (rows, cols) = (m.inter, m.latent);
+                let (rows, cols) = (one.inter, m.latent);
                 let codes: Vec<u8> = (0..rows * cols).map(|_| (next() % (1 << b)) as u8).collect();
                 let scales: Vec<u16> = (0..rows * cols / 32).map(|_| bf((uniform(next()) - 0.15) * 0.1)).collect();
                 let mut book: Vec<u16> = (0..rows << b).map(|_| bf(uniform(next()) * 2.0 - 1.0)).collect();
@@ -135,9 +135,9 @@ pub fn toy_export(c: &ConfigNemotronH, out: &Path, seed: u64, share: usize) -> R
     let meta = format!(
         "{{\"format\":\"{}\",\"recipe\":\"toy\",\"complete\":true,\"model\":{{\"repo\":null,\"revision\":null}},\"rows\":{},\"row_length\":{},\"block\":32,\"experts\":{},\"moe_layers\":{},\"layers\":[{}]}}",
         glyd_gpu::hbexport::FORMAT,
-        m.inter,
+        one.inter,
         m.latent,
-        m.experts,
+        one.experts,
         blocks.len(),
         recs.join(",")
     );
@@ -240,7 +240,8 @@ pub(crate) mod tests {
             let e = r.unwrap_err().msg;
             assert!(e.contains(what), "{what:?} not in {e:?}");
         };
-        let other = ConfigNemotronH { moe: crate::nemotron::MoeDims { experts: 8, ..c.moe.clone() }, ..c.clone() };
+        let eight = |m: crate::nemotron::MoeLayer| crate::nemotron::MoeLayer { experts: 8, ..m };
+        let other = ConfigNemotronH { moe_layers: c.moe_layers.iter().map(|m| m.map(eight)).collect(), ..c.clone() };
         says("16 experts of 128 neuron rows of 128 values, where the model has 8", check(&other, &ex));
         let short = ConfigNemotronH { kinds: vec![NhKind::Mamba, NhKind::Moe, NhKind::Attention, NhKind::Moe, NhKind::Mamba, NhKind::Mamba], ..c.clone() };
         says("3 mixture-of-experts layers, where the model has 2", check(&short, &ex));

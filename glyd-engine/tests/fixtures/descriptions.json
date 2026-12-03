@@ -76,8 +76,8 @@
     "tensors": 28331,
     "kinds": "c7777cdedb111351",
     "weights": "ca5c2b4fec31bc66",
-    "plan": "077e6d46289ecbb3",
-    "family": "refused: m is a NemotronH_Omni_Reasoning_V3 model whose layers hold Mamba-2 layers beside mixture-of-experts layers that are not all alike (a puzzle Nemotron-H's block_configs: each layer its own count of experts, their width and how many a token takes), where the loader of Mamba-2 layers holds one count and one width for every layer and does not run them yet"
+    "plan": "c8ae44e742c4ade2",
+    "family": "NemotronH"
   },
   "nemotron_h_config.json": {
     "blocks": 88,
@@ -486,6 +486,14 @@
     "weights": "efd3c9653534f7cc",
     "plan": "60460eefb9c352e5",
     "family": "Layers"
+  },
+  "headers/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16.json": {
+    "blocks": 88,
+    "tensors": 28331,
+    "kinds": "c7777cdedb111351",
+    "weights": "ca5c2b4fec31bc66",
+    "plan": "c8ae44e742c4ade2",
+    "family": "NemotronH"
   },
   "headers/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json": {
     "blocks": 52,

@@ -318,7 +318,8 @@ pub struct Indexer {
     pub shared: bool,
     pub form: IndexForm,
     /// The gated form's rotary: the first `rope` channels of each query head and of each token's key rotated to their positions by the attention's rotary
-    /// (the full-size GLM's indexer, its `qk_rope_head_dim`); 0: none (GLM-5.3-Flash, Kimi-K3.1, DeepSeek-V4). The mean form's
+    /// (the full-size GLM's indexer, its `qk_rope_head_dim`); 0: none (GLM-5.3-Flash, Kimi-K3.1). A compressed attention's indexer (DeepSeek-V4's, V4.1's) says 0
+    /// here and is turned all the same: its queries and its entries' keys by the layer's own rotary, on its trailing channels. The mean form's
     /// queries and pools are rotated as `IndexForm::Mean` says, whatever this is. The grouped form's: the TRAILING `rope` channels of each query head and
     /// of each group's key (`IndexForm::Grouped`).
     pub rope: usize,
@@ -610,7 +611,7 @@ pub enum AttnRounding {
 /// MHA, GQA, MQA attention.
 ///
 /// Roles: `q` [heads * head_dim (x2 with an `InQuery` gate), hidden], `k` [kv_heads * head_dim, hidden], `v` [kv_heads * v_head_dim,
-/// hidden] (absent with `k_eq_v`), `o` [hidden, heads * v_head_dim]; `q_bias`, `k_bias`, `v_bias` with `bias`; `q_norm`, `k_norm`
+/// hidden] (absent with `k_eq_v`), `o` [hidden, heads * v_head_dim]; `q_bias`, `k_bias`, `v_bias` with `bias` (and `o_bias` [hidden] where the family's class puts one on the output product too); `q_norm`, `k_norm`
 /// [head_dim] where those norms have a weight; `g` with an `Own` gate ([heads, hidden] with a `Head` one); `sinks` [heads] with `sinks`. With
 /// `kv_from` no `k`, `v`, `k_norm`. With an `OwnBias` gate, `g` and `g_head_bias` [heads] (not `g_bias`, which is a bias a row of the product `g`). With `v_res`,
 /// `v_res` [1].
@@ -1201,14 +1202,13 @@ pub struct Mamba2 {
 }
 
 impl Mamba2 {
-    /// The refusal of a model of Mamba-2 layers whose mixture-of-experts layers are not all alike (a puzzle Nemotron-H's: Nemotron 3.5 Bolt's
-    /// `block_configs`, each layer its own count of experts, their width inside and how many a token takes). The CPU reference computes each block by
-    /// its own kind. The one loader that runs Mamba-2 layers (src/nemotron.rs, and `dynamic::nemotron` over it) holds one count, one width and one
-    /// count a token for every mixture-of-experts layer: its packs, its expert cache's budget, its Hummingbird places and its checks are sized from
-    /// that one set.
-    pub const MOE_LAYERS_DIFFER_NOT_RUN: &'static str = "Mamba-2 layers beside mixture-of-experts layers that are not all alike (a puzzle Nemotron-H's \
-         block_configs: each layer its own count of experts, their width and how many a token takes), where the loader of Mamba-2 layers holds one \
-         count and one width for every layer and does not run them yet";
+    /// The refusal, at the hummingbird level, of a model whose mixture-of-experts layers are not all alike (a puzzle Nemotron-H's: Nemotron 3.5 Bolt's
+    /// `block_configs`, each layer its own count of experts, their width inside and how many a token takes). Every other level takes each layer by its
+    /// own numbers: the description's blocks, the loader's packs, the expert cache's places and the plan's bytes. The hummingbird level's packer
+    /// (src/hbpack.rs), its directory's index and its places (src/moe_hb.rs) hold one count and one width for every layer.
+    pub const MOE_LAYERS_DIFFER_HB_NOT_RUN: &'static str = "mixture-of-experts layers that are not all alike (a puzzle Nemotron-H's block_configs: each \
+         layer its own count of experts, their width and how many a token takes) at the hummingbird level, whose packs and places hold one count and \
+         one width for every layer; penguin and the kestrel, linnet and wren levels take each layer by its own";
 }
 
 /// The gated short convolution (LFM's `conv` layers): one product of the block's input gives three vectors of the hidden width, B, C and x, in that

@@ -156,7 +156,7 @@ pub fn load_stage_hb(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: 
 }
 
 /// Kimi-K3's latent attention as the layer kind's operation (`MlaOp`, its matrices, small tensors and ring at 0: `MlaOp::placed` puts a layer's): q_a, the
-/// output gate and kv_a one product, the q latent's norm KimiRMSNorm (rounded twice, its epsilon 1e-6), every position attended to.
+/// output gate and kv_a one product, the q latent's norm KimiRMSNorm (rounded twice, its epsilon the release's own, `kimi::LATENT_NORM_EPS`), every position attended to.
 pub(crate) fn latent(c: &ConfigKimi) -> MlaOp {
     let m = &c.mla;
     MlaOp {
@@ -176,7 +176,7 @@ pub(crate) fn latent(c: &ConfigKimi) -> MlaOp {
         gate: true,
         head_gate: None,
         scale: ((m.nope + m.rope) as f32).powf(-0.5),
-        eps: 1e-6,
+        eps: crate::kimi::LATENT_NORM_EPS,
         ring: 0,
         indexer: None,
         rot: None,

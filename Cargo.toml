@@ -9,11 +9,13 @@ readme = "README.md"
 keywords = ["compression", "storage", "s3", "zstd", "deduplication"]
 categories = ["compression"]
 license = "Apache-2.0"
-exclude = ["corpus/", "benchmarks/", "docs/codec/benchmarks/", "bindings/", "contrib/", "Formula/", "scripts/", ".github/", "glyd-store/", "gpu/", "glyd-gpu/", "glyd-engine/", "ibis/", "starlings/", "fuzz/", "research/", "tools/", "cards/", "huggingface/", "ckpt/", "xtask/"]
+exclude = ["corpus/", "benchmarks/", "docs/codec/benchmarks/", "bindings/", "contrib/", "Formula/", "scripts/", ".github/", "glyd-store/", "glyd-net/", "gpu/", "glyd-gpu/", "glyd-engine/", "ibis/", "starlings/", "fuzz/", "research/", "tools/", "cards/", "huggingface/", "ckpt/", "xtask/"]
 
 [workspace]
 members = [
     ".", "glyd-store", "glyd-gpu", "glyd-engine",
+    # the one HTTP client of every program here: the proxy, the certificate authorities, the offline switch (glyd-engine, glyd-store and Starlings ask through it)
+    "glyd-net",
     # the repository's own tasks (`cargo xtask`: .cargo/config.toml): the standard library only
     "xtask",
     # Starlings (starlings/crates): edition 2024, rust-version 1.97.1 (the toolchain pinned for the whole workspace), rustfmt defaults (starlings/rustfmt.toml).
@@ -27,6 +29,7 @@ exclude = ["ibis", "fuzz", "starlings/fuzz"]
 starlings-core = { version = "0.1.0", path = "starlings/crates/starlings-core" }
 starlings-protocol = { version = "0.1.0", path = "starlings/crates/starlings-protocol" }
 starlings-adapters = { version = "0.1.0", path = "starlings/crates/starlings-adapters", default-features = false }
+glyd-net = { version = "0.1.0", path = "glyd-net" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
