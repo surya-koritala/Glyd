@@ -1355,6 +1355,8 @@ fn kimi_k31_pros_weight_map_is_its_index() {
         rope_style: None,
         q_in: None,
         pos_scale: false,
+        rope_tail: false,
+        key_eps_other: None,
     };
     let mut latent = 0;
     for (b, was) in d.desc.blocks.iter().zip(&d3.desc.blocks) {
@@ -2798,21 +2800,74 @@ fn dots3_note_describes_its_two_sorts_of_latent_attention() {
     }
 }
 
-/// Hy4's first release (tencent/Hy4-preview's config, its shape's keys), alone and under its vision-language wrapper's type, is refused by the part no
-/// layer kind holds in its form: the indexer with a key a token whose trailing channels turn.
+/// Hy4's first release by its recorded header (tencent/Hy4-preview, `hy_v4`): 78 layers of the latent attention and a feed-forward on four streams that
+/// do not mix, no norm after a block, a dense MLP in layer 0 and experts with no latent in the others; the indexer a key a token whose trailing
+/// channels turn, on the layers `indexer_types` calls full, the others taking the picks of the last one before them and holding no indexer tensor; the
+/// key norm's epsilon the config's (transformers'), with vLLM's named beside it since the two differ. Every tensor is read but the draft layer's,
+/// every shape the checkpoint's; every lowering refuses the model by the indexer's rotary, and its family is Hunyuan's. A config whose epsilon is
+/// 1e-6 names no other; one that sets a key of Hy4 Flash's, or whose first layer shares, is refused in words.
 #[test]
-fn hy4s_first_release_is_refused_by_its_indexer() {
-    for mt in ["hy_v4", "hy_v4_vl"] {
-        let cfg = serde_json::json!({
-            "architectures": ["HYV4ForCausalLM"], "model_type": mt, "hidden_size": 6144, "num_hidden_layers": 78, "num_attention_heads": 64,
-            "q_lora_rank": 2048, "kv_lora_rank": 512, "qk_nope_head_dim": 192, "qk_rope_head_dim": 64, "v_head_dim": 256, "index_topk": 2048,
-            "index_head_dim": 128, "index_n_heads": 32, "hc_mult": 4, "hc_magnitude": 2.0, "n_routed_experts": 256, "num_experts_per_tok": 8,
-            "num_nextn_predict_layers": 1, "vocab_size": 120832,
-        });
-        let e = describe(&cfg).unwrap_err().msg;
-        assert_eq!(e, format!("{mt}: {}", super::describe::HY4_INDEXER_NOT_DESCRIBED));
-        assert!(e.contains("TRAILING `qk_rope_head_dim` channels") && e.contains("\"shared\""), "{e}");
+fn hy4s_first_release_describes_its_indexer_of_a_key_a_token() {
+    use super::kinds::{Body, IndexForm, Indexer, Mixer, NormKind, Residual};
+    let h = fixture("headers/Hy4-preview.json");
+    let text = h["config"].as_str().unwrap();
+    let c: serde_json::Value = serde_json::from_str(text).unwrap();
+    let d = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    let types: Vec<&str> = c["indexer_types"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert_eq!((d.desc.blocks.len(), types.len(), d.desc.embed.streams), (156, 78, 4));
+    for (l, ty) in types.iter().enumerate() {
+        let (a, f) = (&d.desc.blocks[2 * l], &d.desc.blocks[2 * l + 1]);
+        let Body::Mixer(Mixer::Mla(m)) = &a.body else { panic!("layer {l}: {:?}", a.body) };
+        let ix = m.indexer.as_ref().expect("an indexer");
+        let IndexForm::Gated { key } = ix.form else { panic!("layer {l}: {:?}", ix.form) };
+        assert_eq!((ix.heads, ix.head_dim, ix.top_k, ix.block, ix.rope, ix.rope_tail), (32, 128, 2048, 1, 64, true), "layer {l}");
+        assert_eq!((ix.shared, key.kind, key.eps, ix.key_eps_other), (*ty == "shared", NormKind::Layer, 1e-5, Some(1e-6)), "layer {l}");
+        assert_eq!((m.heads, m.nope, m.rope_dim, m.v_dim, m.window, m.sinks), (64, 192, 64, 256, None, true), "layer {l}");
+        assert!(a.norm_out.is_none() && f.norm_out.is_none() && matches!(a.residual, Residual::Streams(s) if s.apart == Some(2.0)), "layer {l}");
+        assert_eq!(matches!(f.body, Body::Ffn(super::kinds::Ffn::Mlp(_))), l == 0, "layer {l}");
+        assert_eq!(d.blocks[2 * l].iter().filter(|(r, _)| r.starts_with("indexer_")).count(), if *ty == "full" { 5 } else { 0 }, "layer {l}");
     }
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(have.iter().filter(|n| !d.names().contains(*n)).all(|n| n.starts_with("model.mtp_layers.")));
+    assert_eq!(crate::dynamic::split::not_run(&d), Some(Indexer::ROPE_TAIL_NOT_RUN));
+    assert!(crate::dynamic::split::loader(&d).map(|_| ()).unwrap_err().msg.contains(Indexer::ROPE_TAIL_NOT_RUN));
+    assert_eq!(crate::support::family(text, "Hy4-preview").unwrap(), crate::support::Family::Hunyuan);
+    // (the small model, whose epsilon is the one both readers norm the keys at)
+    let tiny: serde_json::Value = serde_json::from_str(fixture("hy4_tiny_manifest.json")["config"].as_str().unwrap()).unwrap();
+    let with = |keys: serde_json::Value| {
+        let mut c = tiny.clone();
+        c.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
+        describe(&c)
+    };
+    let picks = |d: &super::describe::Described| -> Vec<(bool, Option<f32>)> {
+        let ix = |b: &super::kinds::Block| match &b.body {
+            Body::Mixer(Mixer::Mla(m)) => m.indexer.as_ref().map(|ix| (ix.shared, ix.key_eps_other)),
+            _ => None,
+        };
+        d.desc.blocks.iter().filter_map(ix).collect()
+    };
+    let t = with(serde_json::json!({})).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(picks(&t), [(false, None), (false, None), (true, None), (true, None)]);
+    assert_eq!(t.unread, ["vit.", "model.mtp_layers."]);
+    // (unsaid, the class's own: layer 0 and every fourth layer from layer 1 pick for themselves)
+    let unsaid = with(serde_json::json!({"indexer_types": null})).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(picks(&unsaid), picks(&t));
+    assert_eq!(picks(&with(serde_json::json!({"rms_norm_eps": 1e-5})).unwrap())[0], (false, Some(1e-6)));
+    let refused = |keys: serde_json::Value, words: &str| {
+        let e = with(keys).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(serde_json::json!({"indexer_types": ["shared", "full", "full", "full"]}), "layer 0's indexer is shared");
+    refused(serde_json::json!({"indexer_types": ["full", "half", "full", "full"]}), "only full and shared");
+    refused(serde_json::json!({"use_compressed_indexer": true}), "a key of Hy4 Flash's");
+    refused(serde_json::json!({"engram_layer_ids": [2]}), "a key of Hy4 Flash's");
+    refused(serde_json::json!({"layer_types": vec!["sliding_attention"; 4]}), "which is Hy4 Flash's");
 }
 
 /// NeoMME (its class's defaults, its shape's keys) is refused as an encoder that reads both ways, with the parts of its layers no kind holds.
@@ -8901,7 +8956,9 @@ fn step5_describes_its_layers_and_leaves_its_towers() {
                     rope: 32,
                     rope_style: None,
                     q_in: None,
-                    pos_scale: false
+                    pos_scale: false,
+                    rope_tail: false,
+                    key_eps_other: None
                 },
                 "layer {l}"
             ),

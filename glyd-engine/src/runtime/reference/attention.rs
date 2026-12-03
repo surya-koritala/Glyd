@@ -1202,6 +1202,8 @@ mod tests {
             rope: 0,
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
             rope_style: None,
         });
         p.put("index_qk", &[48, 32], fill("qsa.qk", 48 * 32, -0.5, 0.5));
@@ -1282,6 +1284,8 @@ mod tests {
             rope_style: None,
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
         };
         let cache = |pos: &[u32], keys: &[f32]| KvCache { pos: pos.to_vec(), ikey: keys.iter().map(|&k| vec![k]).collect(), ..KvCache::default() };
         let keys = [5.0, 0.0, -6.0, 1.0, 9.0, -3.0, -8.0, -9.0];
@@ -1327,6 +1331,8 @@ mod tests {
             rope_style: None,
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
         });
         p.put("index_q", &[32, 32], fill("msa.q", 32 * 32, -0.5, 0.5));
         p.put("index_k", &[16, 32], fill("msa.k", 16 * 32, -0.5, 0.5));
@@ -1660,6 +1666,8 @@ mod tests {
             rope_style: None,
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
         };
         (ix, d)
     }
@@ -1947,6 +1955,8 @@ mod tests {
             rope_style: None,
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
         }
     }
 

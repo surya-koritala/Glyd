@@ -113,6 +113,10 @@ pub const NOT_KINDCHECKED: &[(&str, &str)] = &[
         "its attention is DASH sparse attention, which the executor does not run yet (`kinds::Dash::NOT_RUN`): there is no executor's block to hold to the CPU reference, and its logits case is the reference's alone",
     ),
     (
+        "hy4",
+        "its indexer turns the trailing channels of its queries and keys, which the executor does not run yet (`kinds::Indexer::ROPE_TAIL_NOT_RUN`): there is no executor's block to hold to the CPU reference, and its logits case is the reference's alone",
+    ),
+    (
         "longcat-lite",
         "its embedding is averaged with hashed n-gram tables, which the executor does not run yet (`kinds::NgramMean::NOT_RUN`): there is no executor's embedding to hold to the CPU reference, and its logits case is the reference's alone",
     ),

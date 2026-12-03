@@ -3065,6 +3065,19 @@ pub fn hunyuan_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/hunyuan_tiny_manifest.json"), out, seed, true, "Hunyuan model")
 }
 
+/// Hy4's first release's small model (`hy_v4`: `hunyuan_random`'s layers without the sliding layers, the n-gram memory, the experts' latent and the
+/// norms after a block; every layer the latent attention of 2 heads with a sink a head on four streams that do not mix, layers 0 and 1 with an
+/// indexer of a key a token, 2 heads of 128 whose trailing 64 channels turn, the best 12 tokens kept, layers 2 and 3 taking layer 1's picks; a dense
+/// MLP in layer 0, 8 sigmoid-routed experts of 128 beside a shared one in the others): the family's case, no release's. Its norms' epsilon is 1e-6,
+/// where the family's readers norm the indexer's keys alike, so the fixed tokens' 36 and 150 positions go past the 12 the indexer keeps. Its seed
+/// is `HY4_SEED`.
+pub fn hy4_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/hy4_tiny_manifest.json"), out, HY4_SEED, true, "Hy4 model")
+}
+
+/// The seed of `hy4_random`'s draw.
+pub const HY4_SEED: u64 = 0x2026_1203_0000_0401;
+
 /// AliceAI's small model (four layers 256 wide, a vocabulary of 4096, a head of its own; the first, second and fourth layers the Kimi delta attention,
 /// two heads of 128 with each of q, k and v through its own convolution of 4 taps, the forget gate with no lower bound and both gates two products of
 /// rank 128; the third a gated full attention of two heads of 256 over one key-value head, the rotary on a quarter of a head; every layer's
@@ -3980,6 +3993,19 @@ fn ngram_mean_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
     }
 }
 
+/// The engine of a model whose indexer turns the trailing channels of its queries and keys (Hy4's first release's): none yet. Every lowering refuses
+/// the model by the part's name (`kinds::Indexer::ROPE_TAIL_NOT_RUN`, `split::not_run`), and logitscheck then skips the case's levels
+/// (`NOT_ON_EXECUTOR`); a description refused by another part, or by none, is an error here, so that the case is given its engine when a lowering
+/// runs it.
+fn rope_tail_engine(dir: &Path, _level: &str) -> Result<Box<dyn Run>> {
+    let (d, _) = crate::runtime::describe::describe_dir(dir)?;
+    match crate::dynamic::split::not_run(&d) {
+        Some(p) if p == crate::runtime::kinds::Indexer::ROPE_TAIL_NOT_RUN => err(format!("{NOT_ON_EXECUTOR}: {p}")),
+        Some(p) => err(format!("refused by another part than its indexer's rotary: {p}")),
+        None => err("an indexer that turns its trailing channels lowers now: give the case the streams' loader's engine (`hunyuan`'s)"),
+    }
+}
+
 /// Every case: a model of the family's layout with its layer kinds, at random (a fixed seed) and small: only models released in the last six months are tested, and those that are recent are larger than a 16 GB card holds.
 pub fn cases() -> Vec<Case> {
     vec![
@@ -4446,6 +4472,17 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 3 experts of 12 by a softmax: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "hy4",
+            family: "Hy4's first release (Hunyuan's latent attention on streams that do not mix, its indexer a key a token whose trailing channels turn; layers that take the picks of the last layer with an indexer)",
+            weights: Weights::Random(hy4_random),
+            engine: rope_tail_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by sigmoid scores, and its indexers the best 12 tokens: near ties that a bf16 engine takes either way)
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -5901,6 +5938,8 @@ mod tests {
             rope_style: None,
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
         };
         let keys: Vec<Vec<f32>> = (0..13).map(|t| (0..4).map(|c| (((t * 7 + c * 3) % 11) as f32 - 5.0) * 0.25).collect()).collect();
         let keys = std::rc::Rc::new(keys);
@@ -7368,6 +7407,8 @@ mod tests {
             rope: 0,
             q_in: None,
             pos_scale: false,
+            rope_tail: false,
+            key_eps_other: None,
             rope_style: None,
         };
         // (a key a token, scores rising with its first channel: tokens 3 and 4 the best two of 0..=4, token 2 near token 3 where `near`)

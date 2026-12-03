@@ -1531,6 +1531,15 @@ pub mod part {
         ("indexer_wq_b", "self_attn.compressed_indexer.query_projection.weight"),
         ("indexer_weights", "self_attn.compressed_indexer.head_weight_projection.weight"),
     ];
+    /// Hy4's first release's indexer (`IndexForm::Gated`, a key a token): the key's product and its LayerNorm, the queries' product of the query
+    /// latent, the heads' weights.
+    pub const HY_INDEXER_TOKEN: Roles = &[
+        ("indexer_wk", "self_attn.indexer.wk.weight"),
+        ("indexer_k_norm", "self_attn.indexer.k_norm.weight"),
+        ("indexer_k_norm_bias", "self_attn.indexer.k_norm.bias"),
+        ("indexer_wq_b", "self_attn.indexer.wq_b.weight"),
+        ("indexer_weights", "self_attn.indexer.weights_proj.weight"),
+    ];
     /// The streams that do not mix, around a block (`StreamsP::apart`).
     pub const HY_HC_ATTN: Roles =
         &[("hc_fn", "hc_attn_layer.hc_pre.hc_fn"), ("hc_base", "hc_attn_layer.hc_pre.hc_base"), ("hc_scale", "hc_attn_layer.hc_pre.hc_scale")];

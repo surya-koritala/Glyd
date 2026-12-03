@@ -1059,6 +1059,14 @@ pub const GATED_DELTA_RUNS: &[&str] = &[crate::runtime::kinds::Moe::BANK_NOT_RUN
 pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> Option<&'static str> {
     use crate::runtime::describe::Source;
     let open = |part: &'static str| (!own.contains(&part)).then_some(part);
+    // (a gated indexer whose rotary turns the trailing channels, Hy4's first release's: no lowering's)
+    let tail = |b: &crate::runtime::kinds::Block| {
+        use crate::runtime::kinds::{Body, Mixer};
+        matches!(&b.body, Body::Mixer(Mixer::Mla(x)) if x.indexer.as_ref().is_some_and(|ix| ix.rope_tail))
+    };
+    if d.desc.blocks.iter().any(tail) {
+        return Some(crate::runtime::kinds::Indexer::ROPE_TAIL_NOT_RUN);
+    }
     // (hashed n-gram tables averaged with the word embedding, LongCat-Flash-Lite's: no lowering's; asked first, so that the refusal names it)
     if d.desc.embed.ngram.is_some() {
         return Some(crate::runtime::kinds::NgramMean::NOT_RUN);

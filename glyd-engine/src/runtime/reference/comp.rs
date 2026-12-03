@@ -346,6 +346,8 @@ mod tests {
                 rope_style: None,
                 q_in: None,
                 pos_scale: false,
+                rope_tail: false,
+                key_eps_other: None,
             }),
             norm_eps: 1e-6,
             ape: false,
