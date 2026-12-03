@@ -3620,8 +3620,11 @@ mod tests {
         assert_eq!(at(&["fit", model, "--users", "8"]), eight);
         assert!(at(&["fit", model]).users == 1 && at(&["fit", model]).draft > 0);
         // (run, serve and preflight alike: Gemma 4 without a tag is penguin, with one the level asked; so is a plain dense decoder, on the executor too)
-        assert_eq!(run_level(model, None).unwrap(), Some(Layout::Tiered));
-        assert_eq!(run_level(model, Some(Layout::Int4)).unwrap(), Some(Layout::Int4));
+        // (the config in a directory: by its Hub name this asked the Hub for the file where no cache held it, and one answer that did not come failed the test)
+        let gemma = dir_with("run-level-gemma4", text);
+        let gemma = gemma.to_str().unwrap();
+        assert_eq!(run_level(gemma, None).unwrap(), Some(Layout::Tiered));
+        assert_eq!(run_level(gemma, Some(Layout::Int4)).unwrap(), Some(Layout::Int4));
         let dense = dir_with("run-level-dense", DENSE);
         assert_eq!(run_level(dense.to_str().unwrap(), None).unwrap(), Some(Layout::Tiered));
     }
