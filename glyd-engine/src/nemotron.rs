@@ -1225,6 +1225,72 @@ pub(crate) mod tests {
         assert_eq!(x.signs, "backbone.layers.1.mixer.glyd_rot_signs");
     }
 
+    /// The random puzzle model (`kcheck_nh::random_puzzle`: the omni wrapper over a puzzle text model, its three layers of experts of 16, 24 and 12
+    /// experts, 1,856 and 1,280 wide, 6, 4 and 5 a token) is one this engine takes, each layer by its own numbers from its config to its loader: the
+    /// typed reader's, the description's blocks (each the Moe kind of its own count and count a token, its experts' tensors the reader's packs of that
+    /// layer at their shapes), the experts' block's own checks, the executor's description (the lowering agrees with it, whole and in two stages), and
+    /// the plan's places (each layer's count and an expert's bytes the reader's). Nothing of it is refused by a part.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_random_puzzle_is_one_the_engine_takes() {
+        use crate::dynamic::Stage;
+        use crate::kern::{MAMBA2_HEAD, MAMBA2_STATE};
+        let text = crate::kcheck_nh::PUZZLE;
+        let c = ConfigNemotronH::parse(text, "puzzle", None).unwrap();
+        assert_eq!(c.kinds, [NhKind::Mamba, NhKind::Moe, NhKind::Attention, NhKind::Moe, NhKind::Mamba, NhKind::Moe]);
+        assert_eq!((c.root, c.prefix, c.eos.clone(), c.tie), ("language_model.", "language_model.backbone.", vec![2], false));
+        assert!(c.m_head_dim == MAMBA2_HEAD && c.m_state == MAMBA2_STATE && c.conv_kernel == 4 && c.head_dim == 128 && c.inner() / c.m_groups <= 1024);
+        let own = [
+            (1, MoeLayer { experts: 16, top_k: 6, inter: 1856 }),
+            (3, MoeLayer { experts: 24, top_k: 4, inter: 1280 }),
+            (5, MoeLayer { experts: 12, top_k: 5, inter: 1856 }),
+        ];
+        assert_eq!(c.moes().map(|(l, m)| (l, *m)).collect::<Vec<_>>(), own);
+        assert_eq!((c.moe.clone(), c.top_k_most()), (MoeDims { shared_inter: 3712, latent: 512, scale: 2.5, norm_topk: true }, 6));
+        assert!(c.moe_alike().is_err());
+        let m = crate::runtime::config::mc(text);
+        assert_eq!(m.family(), Some(crate::support::Family::NemotronH));
+        let kinds = crate::runtime::describe::describe_config(&m).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(crate::dynamic::split::not_run(&kinds), None);
+        let blocks: Vec<_> = crate::dynamic::experts::of_layers(&kinds, (0, c.layers), 1).collect();
+        assert_eq!(blocks.iter().map(|b| (b.0.layer, b.0.moe)).collect::<Vec<_>>(), [(1, 0), (3, 1), (5, 2)]);
+        for ((ix, b, roles), (l, want)) in blocks.iter().zip(own) {
+            assert_eq!((ix.layer, b.experts, b.router.top_k, b.latent.as_ref().map(|x| x.dim)), (l, want.experts, want.top_k, Some(512)));
+            crate::dynamic::experts::cfg(b, c.hidden, want.inter).unwrap().check().unwrap();
+            // (its experts' tensors: the reader's packs of the layer, an up and a down an expert, at the layer's own width)
+            let names = |role: &str| roles.iter().find(|(r, _)| r == role).map(|(_, s)| s.names()).unwrap();
+            let packs = c.expert_packs(l);
+            let of = |end: &str| packs.iter().filter(|p| p.key.ends_with(end)).map(|p| p.parts[0].0.clone()).collect::<Vec<_>>();
+            assert_eq!((names("experts_up"), names("experts_down")), (of(".up_proj"), of(".down_proj")), "layer {l}");
+            assert!(
+                names("experts_up").iter().all(|n| kinds.shapes[n] == [want.inter, 512])
+                    && names("experts_down").iter().all(|n| kinds.shapes[n] == [512, want.inter])
+            );
+            assert_eq!(kinds.shapes[&names("router")[0]], [want.experts, c.hidden], "layer {l}");
+        }
+        // (every tensor the description names is one the reader loads, and none more)
+        let read: HashSet<String> = c.packs().iter().flat_map(|p| p.parts.iter().map(|x| x.0.clone())).chain(c.kept().into_iter().map(|t| t.name)).collect();
+        assert_eq!(kinds.names().into_iter().collect::<HashSet<_>>(), read);
+        // (the executor's description, and the lowering held to it, of a directory that holds the config alone)
+        let dir = std::env::temp_dir().join(format!("glyd-nh-puzzle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), text).unwrap();
+        for st in [Stage::whole(c.layers), Stage { layers: (0, 3), first: true, last: false }, Stage { layers: (3, 6), first: false, last: true }] {
+            let d = crate::dynamic::nemotron::lowered(&dir, &c, &st).unwrap_or_else(|e| panic!("{st:?}: {}", e.msg));
+            let moes = d.layers.iter().flatten().filter(|op| matches!(op, crate::dynamic::Op::Moe(_))).count();
+            assert_eq!(moes, (st.layers.0..st.layers.1).filter(|&l| c.kinds[l] == NhKind::Moe).count(), "{st:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // (the plan's places: each layer's own count of experts and an expert's bytes at the level, the reader's)
+        let x = crate::plan::sizing::MoeShape::of(&kinds, &m).unwrap();
+        assert!(x.differ());
+        for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let want: Vec<(usize, u64)> = (0..c.layers).map(|l| c.moe_of(l).map_or((0, 0), |e| (e.experts, c.expert_bytes(l, level).unwrap()))).collect();
+            assert_eq!(x.places_own(level).unwrap(), want, "{level:?}");
+        }
+        assert!(x.place(Layout::Hummingbird).unwrap_err().msg.contains("at the hummingbird level"));
+    }
+
     /// The tiny model `tools/nemotron_ref.py moetoy` builds (its config is the fixture the script's selftest holds it to) is a model this engine runs: the numbers of
     /// its kernels, the Moe kind's block of its description, and every matrix of its mixture-of-experts layers in whole blocks of both block layouts.
     #[test]
