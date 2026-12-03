@@ -413,6 +413,11 @@ pub(super) fn row_wise(op: &Op) -> bool {
             | Op::DepthMix(_)
             // (Inkling 2's: another mix of the rows' sources, a head's clip, columns copied within a row)
             | Op::DepthMixInto { .. }
+            // (Inkling 2 Mini's: a later pass's mixes with no norm, its messages and their gates)
+            | Op::DepthMixRaw { .. }
+            | Op::MsgMix { .. }
+            | Op::MsgGate { .. }
+            | Op::PassEnd { .. }
             | Op::HeadClip { .. }
             | Op::Cols { .. }
             | Op::Add { .. }

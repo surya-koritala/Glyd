@@ -2513,6 +2513,13 @@ pub fn inkling2_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/inkling2_tiny_manifest.json"), out, 0x2026_1201_0000_2553, true, "Inkling 2 model")
 }
 
+/// A small random model of Inkling 2 Mini's layout (`inkling2_loop`): Inkling 2's layers, eight in groups of two, its layers 2 to 6 (a sliding and a full
+/// layer a group, two groups) run three times, each later pass from the run's entry with a message into every input through a gate of rank 16; two
+/// layers before the run and two after it.
+pub fn inkling2_mini_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/inkling2_mini_tiny_manifest.json"), out, 0x2026_1203_0000_2a17, true, "Inkling 2 Mini model")
+}
+
 /// dots3.note's small text model (four layers 256 wide, a vocabulary of 4096, a head of its own drawn at half a head's width; the first and last layers' latent
 /// attention over the whole context through an indexer of 4 heads of 64 keeping 48 tokens, 4 heads of 64 + 64 and values of 64 over latents of 128 and
 /// 128, at base 8e7; the middle two's sliding over 9 positions, 2 heads of 64 + 64 over latents of 128 and 1,024 (the release's sliding layers' width,
@@ -4424,6 +4431,17 @@ pub fn cases() -> Vec<Case> {
             id: "inkling2",
             family: "Inkling 2 (queries, keys and relative states clipped to an L2 length, dynamic short convolutions on the full layers' keys and values, a sink a token, an output gate, three inputs on the full layers, residuals mixed by attention over groups of layers, capped SwiGLU experts, a capped head)",
             weights: Weights::Random(inkling2_random),
+            engine: inkling2_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (its routers take 2 experts of 8 by sigmoid scores plus a choice bias: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "inkling2-mini",
+            family: "Inkling 2 Mini (Inkling 2's layers with the middle ones run three times: each later pass from the run's entry, a message of the pass before into every query, key, value and feed-forward input through a gate)",
+            weights: Weights::Random(inkling2_mini_random),
             engine: inkling2_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -8676,7 +8694,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             crate::dynamic::glm::load_plain(dir, o)?
         }
         "alice" => crate::dynamic::alice::load(dir, o)?,
-        "inkling2" => crate::dynamic::inkling2::load(dir, o)?,
+        "inkling2" | "inkling2-mini" => crate::dynamic::inkling2::load(dir, o)?,
         "hunyuan" | "hy4" => crate::dynamic::hunyuan::load(dir, o)?,
         // (its experts at a lossy level, as its logits case: kestrel where penguin is asked)
         "glm" => crate::dynamic::glm::load(dir, &DynOpts { layout: Some(Layout::Tiered), ..o.clone() }, level_layout(level)?.unwrap_or(Layout::Int6))?,
@@ -8799,6 +8817,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "dory" => dory_random(dir),
         "inkling" => inkling_random(dir),
         "inkling2" => inkling2_random(dir),
+        "inkling2-mini" => inkling2_mini_random(dir),
         "hunyuan" => hunyuan_random(dir),
         "hy4" => hy4_random(dir),
         "muse" => crate::muse_ref::random(dir),

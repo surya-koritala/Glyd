@@ -328,7 +328,38 @@ fn depth_input(blk: &crate::runtime::reference::RefLayer, b: usize, dm: crate::r
 
 /// Whether block `b` of the reference is an attention whose keys and values read inputs of their own (`kinds::Attn::kv_in`): its input is three slots.
 fn three_inputs(m: &RefModel, b: usize) -> bool {
-    matches!(&m.layers[b].block.body, Body::Mixer(crate::runtime::kinds::Mixer::Attention(a)) if a.kv_in)
+    // (and a later pass's attention of a looped run with messages, whose three inputs took a message each: `RefLayer::messages`)
+    matches!(&m.layers[b].block.body, Body::Mixer(crate::runtime::kinds::Mixer::Attention(a)) if a.kv_in || m.layers[b].messages.is_some())
+}
+
+/// The groups of layers the depth mix has closed when the reference's layer `first` runs, as the layers run: a looped run whose later passes start
+/// again from its entry (`RefLayer::restarts`) has, at each later pass's start, the groups it was entered with.
+fn groups_before(m: &RefModel, first: usize) -> usize {
+    let (mut n, mut kept) = (0, 0);
+    for (i, l) in m.layers[..=first.min(m.layers.len() - 1)].iter().enumerate() {
+        match l.restarts {
+            Some(true) => kept = n,
+            Some(false) => n = kept,
+            None => {}
+        }
+        if i < first && matches!(l.block.residual, Residual::DepthMix(dm) if dm.starts) {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// A row's depth mix at the start of a later pass of a looped run with messages, from the state the pass before left (`keep` groups were closed when
+/// the run was entered): the messages' sources (`Depth::bank`), and the state put back as the executor's `Op::PassEnd` leaves it, the group the run's
+/// first layer closed open again (the residual the run was entered with) and the groups after it gone.
+fn restart(dp: &mut Depth, keep: usize) -> Result<Vec<Vec<f32>>> {
+    if dp.sources.len() <= keep {
+        return err(format!("a later pass's start with {} groups closed, where the run was entered with {keep} and closed one or more", dp.sources.len()));
+    }
+    let bank = dp.bank(keep);
+    dp.sources.truncate(keep + 1);
+    dp.partial = dp.sources.pop();
+    Ok(bank)
 }
 
 /// Row `t` of block `b`'s input `h` as `Dyn::kc_input` lays the pass's rows out (each `d` values, or three times that for an attention of three inputs:
@@ -369,6 +400,9 @@ struct Row {
     /// The normed input of a block a later block of the layer reads (`Moe::input_of`, LongCat-Flash's shortcut experts), as the reference made it from
     /// this row's residual: that later block's input, which the executor keeps in `lower::SHORTCUT`.
     held: Option<Vec<f32>>,
+    /// The sources of the messages a later pass of a looped run reads (`kinds::Between::Messages`): the row's own, as the executor keeps them in
+    /// `inkling2::BANK` (made at random for a layer run alone; the pass before's, by `restart`, at a pass's end). Empty elsewhere.
+    bank: Vec<Vec<f32>>,
 }
 
 impl Dyn {
@@ -656,7 +690,11 @@ fn pass(
         return err(format!("layer {l}: a residual of {} values for {n} rows of {sw}", x0.len()));
     }
     let depth = matches!(m.layers[first].block.residual, Residual::DepthMix(_));
-    let (bw, nb) = (dy.kc_width(Slot::Blk), m.layers[..first].iter().filter(|b| matches!(b.block.residual, Residual::DepthMix(dm) if dm.starts)).count());
+    let (bw, nb) = (dy.kc_width(Slot::Blk), groups_before(m, first));
+    // (a looped run's messages' sources, each row's made at random as the slot holds them: a later pass's layers read them)
+    let bank_slot = super::inkling2::BANK;
+    let kw = if m.layers.iter().any(|x| x.messages.is_some()) { dy.kc_width(bank_slot) } else { 0 };
+    let bank: Vec<f32> = rng.v(n * kw).into_iter().map(bf16).collect();
     let mut rows: Vec<Row> = Vec::with_capacity(n);
     // (a model with a value residual holds each row's value source there, the reference's of the row's token: `RefModel::value_source`; a model whose looped
     // passes start from the entry, each row's entry made at random, which a later pass's start reads)
@@ -698,6 +736,9 @@ fn pass(
         if bw > 0 {
             dy.kc_put(Slot::Blk, blk)?;
         }
+        if kw > 0 {
+            dy.kc_put(bank_slot, &bank)?;
+        }
         match &lag {
             Some(w) => dy.kc_put_lag(w),
             None => Ok(()),
@@ -709,7 +750,8 @@ fn pass(
         let dp = depth.then(|| Depth { sources: (0..nb).map(|j| blk[t * bw + j * d..][..d].to_vec()).collect(), partial: Some(x.clone()) });
         let lw = lag.as_ref().map(|w| w[t * 4..][..4].to_vec());
         let entry = entered.then(|| blk[t * bw..][..d].to_vec());
-        rows.push(Row { x, depth: dp, hc: None, lag: lw, normed: None, entry, held: None });
+        let bank = bank[t * kw..][..kw].chunks(d).map(<[f32]>::to_vec).collect();
+        rows.push(Row { x, depth: dp, hc: None, lag: lw, normed: None, entry, held: None, bank });
     }
     let mut got: Got = Vec::new();
     let mut put = |at: String, kind: String, class: Class, v: f32, near: Vec<String>, apart: Vec<String>| got.push((at, kind, class, v, near, apart));
@@ -740,7 +782,10 @@ fn pass(
                     // (a looped pass's start: the residual the final norm of itself plus the entry's, as the executor's first run makes it)
                     blk.enter(&mut r.x, &mut r.entry)?;
                     let input = match (&blk.block.residual, r.depth.as_mut()) {
-                        (Residual::DepthMix(dm), Some(dp)) => depth_input(blk, b, *dm, dp)?,
+                        // (a later pass's block of a looped run with messages: its mixes through the gates with the row's messages)
+                        (Residual::DepthMix(dm), Some(dp)) => {
+                            blk.gated(&depth_input(blk, b, *dm, dp)?, &r.bank).map_err(|e| e.context(format!("block {b}")))?
+                        }
                         // (lagged mHC: weighed by the block before's weights, this block's own kept for the next)
                         (Residual::Streams(s @ StreamsP { lagged: true, .. }), _) => {
                             let (own, post, comb) = hc_weights(s, &blk.p, &r.x)?;
@@ -820,7 +865,16 @@ fn pass(
             }
             let x: Vec<f32> = (0..sw / d).flat_map(|_| row.iter().copied()).collect();
             let dp = depth.then(|| Depth { sources: Vec::new(), partial: Some(row.clone()) });
-            er.push(Row { x, depth: dp, hc: None, lag: lag.as_ref().map(|w| w[t * 4..][..4].to_vec()), normed: None, entry: None, held: None });
+            er.push(Row {
+                x,
+                depth: dp,
+                hc: None,
+                lag: lag.as_ref().map(|w| w[t * 4..][..4].to_vec()),
+                normed: None,
+                entry: None,
+                held: None,
+                bank: Vec::new(),
+            });
         }
         reset(&vec![0.0; n * sw], &vec![0.0; blk.len()])?;
         seam.run(dy, Piece::Embed, None, n, at, tok)?;
@@ -1016,6 +1070,15 @@ fn pass(
             post(m, &mut rows, pb, &o)?;
         }
         let b = (l + 1 < layers).then_some(starts[l + 1]);
+        // (the next layer starts a later pass of a looped run with messages: the layer's last run kept each row's messages' sources and put the run's
+        // entry back, `Op::PassEnd`, as the reference's row does here)
+        if let Some(b) = b.filter(|&b| m.layers[b].restarts == Some(false)) {
+            let keep = groups_before(m, b);
+            for r in rows.iter_mut() {
+                let dp = r.depth.as_mut().ok_or_else(|| Error(format!("block {b}: a later pass's start with no depth mix")))?;
+                r.bank = restart(dp, keep)?;
+            }
+        }
         let v = match b {
             Some(b) if ngram(m, b) => state_rel(&rows)?,
             _ => {
@@ -1321,6 +1384,7 @@ pub const CASES: &[&str] = &[
     "mistral-released",
     "alice",
     "inkling2",
+    "inkling2-mini",
     "axk2",
     "dots3",
     "longcat",
