@@ -6,7 +6,8 @@ rust-version = "1.89"
 description = "The one HTTP client of Glyd's programs: the proxy the environment names, the certificate authorities a connection trusts (the built-in ones, the system's store, the files SSL_CERT_FILE and its kin name) and the offline switch"
 repository = "https://github.com/surya-koritala/Glyd"
 license = "Apache-2.0"
-keywords = ["http", "proxy", "tls"]
+# Not published: a crate that is (glyd-store) carries a copy of src/net.rs in its own sources, which tests/one_client.rs holds equal to this one.
+publish = false
 
 [features]
 # A proxy that inspects TLS, with a certificate authority made on the spot, for the tests of the crates that ask through this one (src/testing.rs).

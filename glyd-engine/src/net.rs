@@ -1,7 +1,8 @@
 //! Every request the engine makes of another computer goes out by the rules of glyd-net/src/net.rs (the proxy the environment names, the certificate
-//! authorities a connection trusts, the offline switch: docs/guide/src/corporate-networks.md), which the store's S3 client and Starlings ask through too, as
-//! the `glyd-net` crate. The engine takes that file by its path (`shared`), as it takes the table of commands, and puts its own name on its requests: no other
-//! file of the engine builds a `ureq` agent (glyd-net's tests/one_client.rs reads the sources of every crate for it).
+//! authorities a connection trusts, the offline switch: docs/guide/src/corporate-networks.md), the one set of rules of the repository's programs: Starlings
+//! asks through the `glyd-net` crate, and the store carries a copy of the file. The engine takes the file by its path (`shared`), as it takes the table of
+//! commands, and puts its own name on its requests: no other file of the engine builds a `ureq` agent (glyd-net's tests/one_client.rs reads the sources of
+//! every crate for it).
 
 /// glyd-net/src/net.rs, the file itself: one code for every program.
 #[path = "../../glyd-net/src/net.rs"]

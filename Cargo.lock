@@ -1088,8 +1088,10 @@ dependencies = [
  "glyd",
  "glyd-net",
  "hmac",
+ "rustls-native-certs",
  "sha2",
  "ureq",
+ "webpki-root-certs",
 ]
 
 [[package]]

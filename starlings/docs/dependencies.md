@@ -154,7 +154,7 @@ The requests to an adapter's own process and to a cluster's own addresses take
 
 | Dependency | Locked version | Declared license | Purpose |
 | --- | --- | --- | --- |
-| glyd-net (this repository) | 0.1.0 | Apache-2.0 | Proxy selection, certificate authorities, the offline switch; forbids unsafe code |
+| glyd-net (this repository; not published to any registry) | 0.1.0 | Apache-2.0 | Proxy selection, certificate authorities, the offline switch; forbids unsafe code |
 | [rustls-native-certs](https://github.com/rustls/rustls-native-certs) | 0.8.5 | Apache-2.0 OR ISC OR MIT | Reads the operating system's certificate store |
 | [webpki-root-certs](https://github.com/rustls/webpki-roots) | 1.0.12 | CDLA-Permissive-2.0 | The built-in authorities as certificates, joined with the system's and a company's |
 | [openssl-probe](https://github.com/rustls/openssl-probe) | 0.2.2 | MIT OR Apache-2.0 | Finds a Linux distribution's certificate bundle (through rustls-native-certs) |

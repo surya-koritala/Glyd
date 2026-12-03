@@ -12,7 +12,7 @@
 //! Not covered: SSO and assume-role profiles; run those through
 //! `aws configure export-credentials --format env` or the environment.
 //!
-//! Requests go by the rules of the `glyd-net` crate, as every program's
+//! Requests go by the rules of `src/net.rs` (the repository's one set of network rules, glyd-net's), as every program's
 //! here do: through the proxy the environment names for the store's
 //! address (`HTTPS_PROXY`, `NO_PROXY`; by CONNECT, so the signature, which
 //! covers the store's host and path, is the same with a proxy and without),
@@ -60,7 +60,7 @@ pub struct S3Backend {
     region: Mutex<String>,
     /// `https://bucket.s3.region.amazonaws.com` or the custom endpoint.
     endpoint: Option<String>,
-    client: glyd_net::Client,
+    client: crate::net::Client,
     creds: Mutex<Option<Credentials>>,
 }
 
@@ -94,7 +94,7 @@ impl S3Backend {
             .ok()
             .or_else(profile_region)
             .unwrap_or_else(|| "us-east-1".to_string());
-        let client = glyd_net::Client::new(settings);
+        let client = crate::net::Client::new(settings);
         Ok(S3Backend {
             bucket: bucket.to_string(),
             prefix: prefix.trim_end_matches('/').to_string(),
@@ -330,7 +330,7 @@ impl S3Backend {
             _ => unreachable!(),
         };
         // (a certificate of an authority that is not trusted, or a proxy that refuses, in words that say what to set: the proxy without its user and password)
-        let mut resp = result.map_err(|e| other(format!("S3 {method} {host}{path}: {}", glyd_net::why(&e, &url, via.as_ref()))))?;
+        let mut resp = result.map_err(|e| other(format!("S3 {method} {host}{path}: {}", crate::net::why(&e, &url, via.as_ref()))))?;
         let status = resp.status().as_u16();
         let headers = resp.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
         let body = if method == "HEAD" {
@@ -445,7 +445,7 @@ impl Backend for S3Backend {
 }
 
 /// The settings of every request to the store: a status is the caller's to read, no redirect is followed.
-fn settings(b: glyd_net::Builder) -> glyd_net::Builder {
+fn settings(b: crate::net::Builder) -> crate::net::Builder {
     b.http_status_as_error(false)
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(10)))
@@ -505,7 +505,7 @@ fn profile_region() -> Option<String> {
 /// The container's or instance's role, through the metadata services.
 fn role_credentials() -> Result<Credentials> {
     // (link-local addresses of the instance itself: asked directly, whatever proxy the environment names)
-    let quick = glyd_net::agent(glyd_net::direct().http_status_as_error(false).timeout_global(Some(Duration::from_secs(2))));
+    let quick = crate::net::agent(crate::net::direct().http_status_as_error(false).timeout_global(Some(Duration::from_secs(2))));
     let text = if let Ok(uri) = std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
         quick
             .get(format!("{ECS_CREDENTIALS}{uri}"))
@@ -783,7 +783,7 @@ mod tests {
     }
 
     /// A store at the custom endpoint `endpoint` with the test's key, asking through `client`; nothing is read from the environment.
-    fn store_at(endpoint: &str, secret: &str, client: glyd_net::Client) -> S3Backend {
+    fn store_at(endpoint: &str, secret: &str, client: crate::net::Client) -> S3Backend {
         S3Backend {
             bucket: "bucket".into(),
             prefix: "run".into(),
@@ -792,6 +792,22 @@ mod tests {
             client,
             creds: Mutex::new(Some(Credentials { key: KEY.into(), secret: secret.into(), token: None, expires: None })),
         }
+    }
+
+    /// The proxies of this crate's own rules (src/net.rs) for a network whose HTTPS_PROXY and HTTP_PROXY are `address` and whose NO_PROXY is `no_proxy`.
+    fn router(address: String, no_proxy: &'static str) -> crate::net::Router {
+        Box::new(move |url| {
+            crate::net::route_with(url, &|k| match k {
+                "HTTPS_PROXY" | "HTTP_PROXY" => Some(address.clone()),
+                "NO_PROXY" => Some(no_proxy.to_string()),
+                _ => None,
+            })
+        })
+    }
+
+    /// The built-in authorities and the test proxy's own.
+    fn roots(proxy: &glyd_net::testing::Proxy) -> crate::net::Roots {
+        crate::net::Roots::built_in_and(std::slice::from_ref(&proxy.authority))
     }
 
     fn no_secrets(message: &str) {
@@ -811,10 +827,10 @@ mod tests {
         let s3 = fake_s3(Some(HOST));
         let proxy = glyd_net::testing::proxy(s3.port, &[HOST], Some((PROXY_USER, PROXY_PASSWORD)));
         let endpoint = format!("https://{HOST}");
-        let through = |roots: &glyd_net::Roots, address: String| glyd_net::Client::with(roots, proxy.router(address, ""), settings);
+        let through = |roots: &crate::net::Roots, address: String| crate::net::Client::with(roots, router(address, ""), settings);
 
         // the built-in authorities alone
-        let untrusted = store_at(&endpoint, SECRET, through(&glyd_net::Roots::built_in_and(&[]), proxy.address()));
+        let untrusted = store_at(&endpoint, SECRET, through(&crate::net::Roots::built_in_and(&[]), proxy.address()));
         let e = untrusted.write("a.bin", b"hello").unwrap_err().to_string();
         assert!(e.contains("signed by an authority this computer does not trust") && e.contains("SSL_CERT_FILE") && e.contains("s3.store.test"), "{e}");
         assert!(e.contains(&format!("through the proxy http://127.0.0.1:{} (HTTPS_PROXY)", proxy.port)), "{e}");
@@ -822,7 +838,7 @@ mod tests {
         assert!(s3.asked.lock().unwrap().is_empty(), "nothing is asked of the store over a connection that is not trusted");
 
         // the proxy's authority trusted: every operation, each request signed for the store's host
-        let store = store_at(&endpoint, SECRET, through(&proxy.roots(), proxy.address()));
+        let store = store_at(&endpoint, SECRET, through(&roots(&proxy), proxy.address()));
         let big: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
         store.write("a.bin", b"hello").unwrap();
         store.write("dir/b with space.bin", &big).unwrap();
@@ -843,21 +859,21 @@ mod tests {
         );
 
         // a key the service does not take: its refusal, with no key in it
-        let wrong = store_at(&endpoint, "not-the-secret-0123456789abcdefghij", through(&proxy.roots(), proxy.address()));
+        let wrong = store_at(&endpoint, "not-the-secret-0123456789abcdefghij", through(&roots(&proxy), proxy.address()));
         let e = wrong.write("c.bin", b"x").unwrap_err().to_string();
         assert!(e.contains("403 SignatureDoesNotMatch"), "{e}");
         assert!(!e.contains("not-the-secret"), "{e}");
         no_secrets(&e);
 
         // a proxy that is given no user and password
-        let bare = store_at(&endpoint, SECRET, through(&proxy.roots(), format!("http://127.0.0.1:{}", proxy.port)));
+        let bare = store_at(&endpoint, SECRET, through(&roots(&proxy), format!("http://127.0.0.1:{}", proxy.port)));
         let e = bare.write("d.bin", b"x").unwrap_err().to_string();
         assert!(e.contains("asks for a user and a password (407)"), "{e}");
         no_secrets(&e);
 
         // NO_PROXY names the store: asked past the proxy (here no DNS answers the name, and the proxy hears nothing more)
         let before = proxy.connections.load(std::sync::atomic::Ordering::SeqCst);
-        let past = store_at(&endpoint, SECRET, glyd_net::Client::with(&proxy.roots(), proxy.router(proxy.address(), ".store.test"), settings));
+        let past = store_at(&endpoint, SECRET, crate::net::Client::with(&roots(&proxy), router(proxy.address(), ".store.test"), settings));
         let e = past.write("e.bin", b"x").unwrap_err().to_string();
         assert!(!e.contains("through the proxy"), "{e}");
         no_secrets(&e);
@@ -869,7 +885,7 @@ mod tests {
     fn a_store_on_this_computer_is_asked_directly() {
         let s3 = fake_s3(None);
         let proxy = glyd_net::testing::proxy(s3.port, &["unused.test"], None);
-        let client = glyd_net::Client::with(&glyd_net::Roots::built_in_and(&[]), proxy.router(proxy.address(), ""), settings);
+        let client = crate::net::Client::with(&crate::net::Roots::built_in_and(&[]), router(proxy.address(), ""), settings);
         let store = store_at(&format!("http://127.0.0.1:{}", s3.port), SECRET, client);
         store.write("a.bin", b"hello").unwrap();
         assert_eq!(store.read("a.bin").unwrap(), b"hello");

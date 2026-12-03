@@ -22,13 +22,15 @@ path = "src/bin/glyd-store.rs"
 glyd = { version = "0.35.1", path = ".." }
 hmac = "0.13"
 sha2 = "0.11"
-ureq = "3"
-# the S3 client's proxy and certificate authorities (the one client of the repository's programs)
-glyd-net = { version = "0.1.0", path = "../glyd-net" }
+# the S3 client's proxy and certificate authorities (src/net.rs, a copy of glyd-net/src/net.rs: this crate is published and glyd-net is not, so it carries
+# the rules in its own sources). `socks-proxy` for an ALL_PROXY that names a SOCKS proxy; the system's certificate store and the built-in roots as certificates
+ureq = { version = "3", features = ["socks-proxy"] }
+rustls-native-certs = "0.8"
+webpki-root-certs = "1"
 
 [dev-dependencies]
-# a proxy that inspects TLS, made in the test (src/s3.rs)
-glyd-net = { version = "0.1.0", path = "../glyd-net", features = ["testing"] }
+# a proxy that inspects TLS, made in the test (src/s3.rs): for tests alone, by its path
+glyd-net = { path = "../glyd-net", features = ["testing"] }
 
 [lints]
 workspace = true
