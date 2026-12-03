@@ -104,8 +104,7 @@ fn run() -> Result<(), &'static str> {
     let mut direct = request.clone();
     direct.model.clone_from(&config.backend_model);
     let direct_body = serde_json::to_vec(&direct).map_err(|_| "INVALID_REQUEST")?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
+    let agent: ureq::Agent = glyd_net::direct()
         .max_redirects(0)
         .max_response_header_size(16 * 1024)
         .timeout_global(Some(Duration::from_millis(u64::from(

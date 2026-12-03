@@ -29,6 +29,8 @@ nvml-wrapper = { version = "=0.13.0", default-features = false }
 
 sysinfo = { version = "0.40.3", default-features = false, features = ["system", "disk", "component"] }
 ureq = { version = "3.4.2", default-features = false }
+# the settings of a request to the adapter's own process: never through a proxy (the one client of the repository's programs)
+glyd-net.workspace = true
 
 time = { workspace = true, features = ["formatting"] }
 uuid = { workspace = true, features = ["v4"] }
