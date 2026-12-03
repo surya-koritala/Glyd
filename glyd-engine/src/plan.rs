@@ -2926,7 +2926,8 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let mut sh = if takes_twelve(a, &sh) { sh.in_twelve() } else { sh };
     // (a model whose sparse layers the executor runs within the positions where they attend to every key, `dynamic::lower::whole_within`: its longest
     // context here is those positions, a longer one is refused below in the words of any context past a model's, and the plan says why)
-    let whole = crate::runtime::describe::describe_config(&config).ok().and_then(|d| crate::dynamic::lower::whole_within(&d));
+    let described = crate::runtime::describe::describe_config(&config).ok();
+    let whole = described.as_ref().and_then(crate::dynamic::lower::whole_within);
     if let Some(most) = whole {
         sh.max_ctx = sh.max_ctx.min(most);
     }
@@ -2937,7 +2938,15 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let ask = Ask { level, context, users, family: Some(fam), qat: levels::is_qat(model), positions };
     let mut p = plan(&sh, &machine, ask);
     if let Some(most) = whole {
-        p.notes.push(format!("{name} runs up to {most} tokens of context in this release: a longer context waits on its sparse layers' kernels"));
+        // (why not further: its indexers over regions wait on their kernels, or its readers norm its indexer's keys at two epsilons past there)
+        let eps = described.as_ref().is_some_and(|d| crate::dynamic::lower::whole_why(d) == crate::runtime::kinds::Indexer::KEY_EPS_APART);
+        p.notes.push(match eps {
+            true => format!(
+                "{name} runs up to {most} tokens of context in this release: its indexers keep every key that far, and past it the family's readers \
+                 norm their keys at two epsilons and pick apart"
+            ),
+            false => format!("{name} runs up to {most} tokens of context in this release: a longer context waits on its sparse layers' kernels"),
+        });
     }
     let mut refusal = None;
     // where run's own sizing covers the family: the plan `run` would load at each level, or the refusal it would give (the same functions: `sizing::size`)
@@ -7088,6 +7097,22 @@ mod tests {
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
             assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains(Dash::NOT_RUN))), "{machine}: {plan:?}");
         }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Hy4's first release, by its recorded header: `fit` plans it within the positions where its indexers keep every key (2,048: its epsilon is not
+    /// the other reader's) and says so in a note, in the words of the readers' two epsilons; a longer context is refused.
+    #[test]
+    fn hy4s_first_release_is_held_to_the_positions_its_indexers_keep_every_key_within() {
+        let name = "Hy4-preview";
+        let (text, header) = recorded_release(name);
+        assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Hunyuan);
+        let dir = model_dir("released-hy4-preview", name, &text);
+        header.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "h100"])).unwrap().plan;
+        let note = "runs up to 2048 tokens of context in this release: its indexers keep every key that far";
+        assert!(plan.notes.iter().any(|n| n.contains(note) && n.contains("two epsilons")), "{:?}", plan.notes);
+        assert!(planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "h100", "--context", "4096"])).is_err());
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

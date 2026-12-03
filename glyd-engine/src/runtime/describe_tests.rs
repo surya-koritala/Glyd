@@ -2836,7 +2836,10 @@ fn hy4s_first_release_describes_its_indexer_of_a_key_a_token() {
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     assert!(have.iter().filter(|n| !d.names().contains(*n)).all(|n| n.starts_with("model.mtp_layers.")));
     assert_eq!(crate::dynamic::split::not_run(&d), Some(Indexer::ROPE_TAIL_NOT_RUN));
-    assert!(crate::dynamic::split::loader(&d).map(|_| ()).unwrap_err().msg.contains(Indexer::ROPE_TAIL_NOT_RUN));
+    // (the lowering of the latent attention on streams that do not mix runs it, no other)
+    assert_eq!(crate::dynamic::split::not_run_except(&d, crate::dynamic::split::STREAMS_RUNS), None);
+    assert_eq!(crate::dynamic::split::not_run_except(&d, crate::dynamic::split::PLAIN_RUNS), Some(Indexer::ROPE_TAIL_NOT_RUN));
+    crate::dynamic::split::loader(&d).map(|_| ()).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(crate::support::family(text, "Hy4-preview").unwrap(), crate::support::Family::Hunyuan);
     // (the small model, whose epsilon is the one both readers norm the keys at)
     let tiny: serde_json::Value = serde_json::from_str(fixture("hy4_tiny_manifest.json")["config"].as_str().unwrap()).unwrap();
@@ -7657,8 +7660,10 @@ fn longcat_flash_lite_describes_its_n_gram_embedding() {
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     assert!(have.iter().filter(|n| !d.names().contains(*n)).all(|n| n.starts_with("model.mtp.")));
     assert_eq!(crate::dynamic::split::not_run(&d), Some(NgramMean::NOT_RUN));
-    assert_eq!(crate::dynamic::split::not_run_except(&d, crate::dynamic::split::PLAIN_RUNS), Some(NgramMean::NOT_RUN));
-    assert!(crate::dynamic::split::loader(&d).map(|_| ()).unwrap_err().msg.contains(NgramMean::NOT_RUN));
+    // (the lowering of the latent attention on plain residuals runs it, no other)
+    assert_eq!(crate::dynamic::split::not_run_except(&d, crate::dynamic::split::PLAIN_RUNS), None);
+    assert_eq!(crate::dynamic::split::not_run_except(&d, crate::dynamic::split::ERNIE_RUNS), Some(NgramMean::NOT_RUN));
+    crate::dynamic::split::loader(&d).map(|_| ()).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(crate::support::family(text, "LongCat-Flash-Lite").unwrap(), crate::support::Family::LongCat);
     // (the small model: 2 tables for each order of 2 to 5 over twice its vocabulary)
     let tiny: serde_json::Value = serde_json::from_str(fixture("longcat_lite_tiny_manifest.json")["config"].as_str().unwrap()).unwrap();

@@ -1396,7 +1396,7 @@ pub const LONGCAT_SPARSE_NOT_DESCRIBED: &str =
 /// product's. The head is its own matrix unless the config ties it; `model.mtp.` (a draft layer) is not read. Flash-Lite
 /// (`LongcatFlashNgramForCausalLM`) is the same layers after a hashed n-gram embedding averaged with the word embedding (`Embed::ngram`,
 /// `kinds::NgramMean`: `ngram_vocab_size_ratio`, `emb_neighbor_num`, `emb_split_num`; its tables `ngram_embeddings.embedders.{i}` and their projections
-/// `ngram_embeddings.post_projs.{i}`), which the CPU reference computes and every lowering refuses (`NgramMean::NOT_RUN`). Flash-Lite-Sparse is refused by
+/// `ngram_embeddings.post_projs.{i}`), which the CPU reference computes and the latent lowering on plain residuals runs, its tables on the host (`lower::latent_moe`). Flash-Lite-Sparse is refused by
 /// its indexer (`LONGCAT_SPARSE_NOT_DESCRIBED`), as is `num_hidden_layers` (which transformers takes for twice the layers and SGLang for the layers)
 /// and `attention_method` other than MLA.
 fn longcat_flash(c: &ModelConfig) -> Result<Described> {
@@ -12197,8 +12197,9 @@ const HY4_SPARSE: &[&str] = &["deepseek_sparse_attention", "indexed_attention", 
 /// every fourth layer from layer 1 are full, the class's default). The readers differ on the key norm's epsilon, transformers' `rms_norm_eps` and
 /// vLLM's 1e-6: the kind holds transformers', and where the config's is not 1e-6 it names the other (`Indexer::key_eps_other`), so that the CPU
 /// reference refuses a position past those where every key is kept. The draft layer (`model.mtp_layers.`, whatever `num_nextn_predict_layers`
-/// says) is left by name: it holds the same indexer and no reader of the family runs it. Every lowering refuses the model by its indexer's rotary
-/// (`Indexer::ROPE_TAIL_NOT_RUN`).
+/// says) is left by name: it holds the same indexer and no reader of the family runs it. The lowering of the latent attention on streams that do
+/// not mix runs the model (`lower::latent_streams`: the indexer's rotary at its trailing channels, the shared layers' picks lent), within the positions
+/// where its indexer keeps every key where the epsilons differ (`lower::whole_within`).
 fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     let preview = c.model_type != "hy_v4_flash" && c.text_type != "hy_v4_flash";
     let (mt, tc) = (if preview { "hy_v4" } else { "hy_v4_flash" }, &c.text);

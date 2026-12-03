@@ -24,6 +24,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
+/// The longest order of an averaged n-gram embedding (`NgramRows::mean`): a sequence's state holds its last `order` - 1 tokens, which the kernels that
+/// move it on hold at most this many of less one (kernels/qwen4x.cu `QX_HIST`).
+pub const MEAN_ORDERS: usize = 9;
+
 /// A check's placement of every table read by rows (0: the description's, 1: the GPU, 2: the host).
 static FORCED: AtomicU8 = AtomicU8::new(0);
 
@@ -45,7 +49,7 @@ pub fn forced() -> Option<TableAt> {
     }
 }
 
-/// The matrices of a lowered description held on the host: its embedding (`embed`, where it is not the head `lm`) as the kinds' `m.embed.table` says, and each
+/// The matrices of a lowered description held on the host (an averaged n-gram embedding's tables are named by their lowering, `lower::latent_moe`): its embedding (`embed`, where it is not the head `lm`) as the kinds' `m.embed.table` says, and each
 /// n-gram block's table as its kind says (`ngram`: the table's matrix and the kind's placement), unless `forced`.
 pub(super) fn held(m: &crate::runtime::kinds::ModelDesc, embed: usize, lm: usize, ngram: &[(usize, TableAt)]) -> Vec<usize> {
     let at = |t: TableAt| forced().unwrap_or(t) == TableAt::Host;
@@ -63,6 +67,10 @@ pub fn host_names(c: &crate::runtime::config::ModelConfig) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if d.head.is_some() && at(d.desc.embed.table) {
         out.push(d.embed.clone());
+    }
+    // (an averaged n-gram embedding's tables, LongCat-Flash-Lite's: the model's role `ngram`)
+    if d.desc.embed.ngram.is_some_and(|g| at(g.table)) {
+        out.extend(mean_names(&d));
     }
     for (b, roles) in d.desc.blocks.iter().zip(&d.blocks) {
         if let Body::Ngram(n) = &b.body {
@@ -92,7 +100,13 @@ pub fn ngram_names(c: &crate::runtime::config::ModelConfig) -> Vec<String> {
         .flat_map(|(_, roles)| roles.iter().filter(|(r, _)| r == "ngram").flat_map(|(_, s)| s.names()))
         .collect();
     let scales: Vec<String> = names.iter().filter_map(|t| d.scales.get(t).cloned()).collect();
-    names.into_iter().chain(scales).collect()
+    let mean = if d.desc.embed.ngram.is_some() { mean_names(&d) } else { Vec::new() };
+    names.into_iter().chain(scales).chain(mean).collect()
+}
+
+/// The tables of a description's averaged n-gram embedding (`kinds::NgramMean`: the model's role `ngram`), by name.
+fn mean_names(d: &crate::runtime::describe::Described) -> Vec<String> {
+    d.extra.iter().filter(|(r, _)| r == "ngram").flat_map(|(_, s)| s.names()).collect()
 }
 
 /// The tensors of `table` the GPUs hold (the planner's table less the tables the description of `c` holds on the host, `host_names`, in either stored
@@ -296,6 +310,20 @@ pub(super) fn ngram_ids(x: &NgramRows, tokens: &[u32], hist: &[i32], mult: &[u64
     out
 }
 
+/// The table rows of `tokens`, n rows of one sequence, of the averaged n-gram embedding (`NgramRows::mean`, `kinds::NgramMean`): each row's ids as the CPU
+/// reference makes them (`reference::ngram::mean_ids`) from the tokens before it, the pass's and before its first row the sequence's last (`hist`: each +
+/// 1, oldest first, 0 none, which the walk back ends at as it does at the sequence's start).
+pub(super) fn mean_row_ids(g: &crate::runtime::kinds::NgramMean, tokens: &[u32], hist: &[i32]) -> Vec<u64> {
+    let mut seq: Vec<u32> = hist.iter().rev().take_while(|&&h| h > 0).map(|&h| (h - 1) as u32).collect();
+    seq.reverse();
+    let mut out = Vec::with_capacity(tokens.len() * g.tables());
+    for &t in tokens {
+        out.extend(crate::runtime::reference::ngram::mean_ids(g, &seq, t));
+        seq.push(t);
+    }
+    out
+}
+
 /// What a stage reads of its tables on the host each pass: the embedding's rows (a chunk's, pinned) where it holds the embedding there, and each n-gram block's
 /// whose table is there (`Staged`).
 pub(super) struct Hosted {
@@ -323,6 +351,22 @@ impl Hosted {
         for op in p.d.layers[layers.0..layers.1].iter().flatten() {
             let Op::NgramRows(x) = op else { continue };
             let Some(t) = p.host_table(x.table) else { continue };
+            // (the averaged embedding's: its tables' sizes and offsets the kind's, no multiplier and no tensor read)
+            if let Some(g) = &x.mean {
+                let (sizes, offsets) = crate::runtime::reference::ngram::mean_tables(g);
+                let radix = g.radix >= 1 << 31 || sizes.iter().any(|&s| s >= 1 << 31);
+                if (g.order, g.splits, g.tables() * x.row * 2) != (x.order, x.per, sizes.len() * t.row_bytes) || !(2..=MEAN_ORDERS).contains(&g.order) || radix
+                {
+                    return err(format!(
+                        "an averaged n-gram embedding of {g:?} read as order {} with {} tables an order of rows of {} values, where its orders are 2 to \
+                         {MEAN_ORDERS}, its radix and its tables below 2^31",
+                        x.order, x.per, x.row
+                    ));
+                }
+                let row = sizes.len() * t.row_bytes;
+                ngram.push(Staged { op: *x, mult: Vec::new(), sizes, offsets, map: None, rows: Pinned::new(chunk * row)? });
+                continue;
+            }
             let read = |i: usize| -> Result<Vec<u64>> {
                 let b = &p.small[x.hash[i]];
                 let mut v = vec![0u64; b.bytes / 8];
@@ -407,7 +451,10 @@ impl Dyn {
                 if let Some(&t) = g.map.as_ref().and_then(|m| tokens[row0..row0 + n].iter().find(|&&t| t as usize >= m.len())) {
                     return err(format!("token {t}: the n-gram block's vocabulary map holds {}", g.map.as_ref().map_or(0, Vec::len)));
                 }
-                let ids = ngram_ids(&g.op, &tokens[row0..row0 + n], &hist, &g.mult, &g.sizes, &g.offsets, g.map.as_deref());
+                let ids = match &g.op.mean {
+                    Some(m) => mean_row_ids(m, &tokens[row0..row0 + n], &hist),
+                    None => ngram_ids(&g.op, &tokens[row0..row0 + n], &hist, &g.mult, &g.sizes, &g.offsets, g.map.as_deref()),
+                };
                 // SAFETY: the pinned rows hold a chunk's (checked above); no copy reads them now (the stream is synchronized).
                 t.gather(&ids, unsafe { std::slice::from_raw_parts_mut((g.rows.ptr as *mut u8).add(row0 * rb), n * rb) })?;
             }
@@ -479,7 +526,19 @@ pub fn rows_cmd(a: &crate::args::Args) -> Result<()> {
                 })
                 .collect();
         }
-        let x = NgramRows { table: 0, hash: [0; 3], hist: 0, per: g.heads, row: cols, eos: g.eos, order: g.order, map: None, segments: true, norm: None };
+        let x = NgramRows {
+            table: 0,
+            hash: [0; 3],
+            hist: 0,
+            per: g.heads,
+            row: cols,
+            eos: g.eos,
+            order: g.order,
+            map: None,
+            segments: true,
+            norm: None,
+            mean: None,
+        };
         let ids = ngram_ids(&x, &tokens, &vec![0; g.order - 1], &mult, &sizes[..heads], &offsets[..heads], None);
         let at = rows.len();
         rows.resize(at + ids.len() * table.row_bytes, 0);
@@ -499,6 +558,39 @@ pub fn rows_cmd(a: &crate::args::Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LongCat-Flash-Lite as released (its recorded header): the planner's tables off the GPU are its 12 n-gram tables, 62.8 GB in the computer's memory as
+    /// stored, and no other tensor (the word embedding and the projections are the GPU's); they are also the tables a token reads rows of.
+    #[test]
+    fn the_averaged_embedding_s_tables_are_counted_off_the_gpu() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/LongCat-Flash-Lite.json");
+        let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root).unwrap()).unwrap();
+        let c = crate::runtime::config::ModelConfig::parse(h["config"].as_str().unwrap()).unwrap();
+        let want: Vec<String> = (0..12).map(|i| format!("model.ngram_embeddings.embedders.{i}.weight")).collect();
+        assert_eq!((host_names(&c), ngram_names(&c)), (want.clone(), want));
+        let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+        let (gpu, host) = off_gpu(&table, &c);
+        assert_eq!(host, (0..12u64).map(|i| (78 * 131072 + 2 * i + 1) * 256 * 2).sum::<u64>());
+        assert_eq!(gpu.rows.len() + 12, table.rows.len());
+        assert!(
+            gpu.rows.iter().any(|r| r.name == "model.ngram_embeddings.post_projs.0.weight") && gpu.rows.iter().any(|r| r.name == "model.embed_tokens.weight")
+        );
+    }
+
+    /// The averaged n-gram embedding's rows on the host (`mean_row_ids`) are the CPU reference's of the whole sequence (`reference::ngram::mean_ids`)
+    /// wherever a pass begins: the tokens before it are its state's (each + 1, 0 where the sequence has none there), end tokens among them.
+    #[test]
+    fn the_averaged_embedding_s_rows_are_the_reference_s_at_any_cut() {
+        use crate::runtime::reference::ngram::mean_ids;
+        let g = crate::runtime::kinds::NgramMean { order: 5, splits: 2, base: 97, radix: 50, eos: 2, table: TableAt::Host };
+        let seq: Vec<u32> = (0..40u32).map(|i| if i % 11 == 7 { 2 } else { (i * 37 + 5) % 50 }).collect();
+        let want: Vec<u64> = (0..seq.len()).flat_map(|i| mean_ids(&g, &seq[..i], seq[i])).collect();
+        let h = g.tables();
+        for cut in 0..seq.len() {
+            let hist: Vec<i32> = (0..g.order - 1).map(|k| cut.checked_sub(g.order - 1 - k).map_or(0, |i| seq[i] as i32 + 1)).collect();
+            assert_eq!(mean_row_ids(&g, &seq[cut..], &hist), want[cut * h..], "from {cut}");
+        }
+    }
 
     /// A table stored at 4 bits beside its name (two shards, one bf16 and one `X.q4`, then zero rows) gathers on the host the bf16 rows the 4-bit rows decode
     /// to (`formats::nf4_row`) and the bf16 shard's as stored, zeros past them; the GPU's reader of the same item (`weights::item_words`) gives those words
@@ -634,6 +726,7 @@ mod tests {
                 map: m.map(|_| 0),
                 segments: n.form == NgramForm::Segmented,
                 norm: None,
+                mean: None,
             };
             let h = sizes.len();
             for cut in 0..seq.len() {

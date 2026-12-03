@@ -185,7 +185,9 @@ pub enum Family {
     /// the first MLP's normed input added last, among them experts that are the identity; bf16 as released, its routers fp32): penguin on the dynamic
     /// route by its description (the latent attention with plain residuals: src/dynamic/glm.rs `stage_plain`, a layer its five blocks), on one GPU or its
     /// layers cut over several, every expert of a stage on its GPU: the expert cache does not place an identity expert (`moe::MoeLayer::with_cache`). Its
-    /// draft layer (`model.mtp.`) is left by name. Flash-Lite and Flash-Lite-Sparse are not this family: their hashed n-gram embedding has no kind.
+    /// draft layer (`model.mtp.`) is left by name. Flash-Lite (`LongcatFlashNgramForCausalLM`) is this family too: the same layers after its hashed n-gram embedding averaged
+    /// with the word embedding, the tables on the host and their rows gathered there a pass (`dynamic::tables`), on the first stage. Flash-Lite-Sparse is not:
+    /// no reader computes its indexer.
     LongCat,
 }
 
