@@ -318,7 +318,8 @@ pub struct Indexer {
     pub shared: bool,
     pub form: IndexForm,
     /// The gated form's rotary: the first `rope` channels of each query head and of each token's key rotated to their positions by the attention's rotary
-    /// (the full-size GLM's indexer, its `qk_rope_head_dim`); 0: none (GLM-5.3-Flash, Kimi-K3.1, DeepSeek-V4). The mean form's
+    /// (the full-size GLM's indexer, its `qk_rope_head_dim`); 0: none (GLM-5.3-Flash, Kimi-K3.1). A compressed attention's indexer (DeepSeek-V4's, V4.1's) says 0
+    /// here and is turned all the same: its queries and its entries' keys by the layer's own rotary, on its trailing channels. The mean form's
     /// queries and pools are rotated as `IndexForm::Mean` says, whatever this is. The grouped form's: the TRAILING `rope` channels of each query head and
     /// of each group's key (`IndexForm::Grouped`).
     pub rope: usize,

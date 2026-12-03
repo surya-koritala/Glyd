@@ -3522,7 +3522,7 @@ fn domyn_edge(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<
 ///  - every layer has a learned logit a head, `sinks`, that takes part in the softmax and attends to nothing (transformers scales the output by
 ///    sigmoid(logsumexp(scores) - sink), which is that softmax);
 ///  - `layer_rope_theta`, where a config has it, is the rotary base a layer, 0 for a layer with no positions; unsaid, every layer has the model's.
-/// The defaults are transformers' configuration class's (`rms_norm_eps` 1e-5, the head tied to the embedding, as many key heads as heads where unsaid).
+/// The defaults are transformers' configuration class's (`rms_norm_eps` 1e-5, the head tied to the embedding, 4 key heads where the key is absent and as many as heads where it is null).
 /// No biases (`attention_bias`, `mlp_bias` false). The mixture of experts of the family (`granitemoe_swa`) is another model type: `granitemoe_swa`.
 fn granite_swa(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     granite_swash(tc, prefix, mt, tied_top, false)
