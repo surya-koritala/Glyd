@@ -162,8 +162,9 @@ pub enum Family {
     /// level in its name (`kinds::Dash::NOT_RUN`). Step5 (`step5_vl`, or its text model `step5` alone) runs within the positions where its full
     /// layers' indexer over closed regions keeps every key (`kinds::Indexer::regions_whole`: 4,104 as released), its full layers then the attention
     /// over every key; the lowering holds it to them, the planner's context is theirs at most, and a longer one is refused in words
-    /// (`dynamic::lower::whole_within`). The release itself is refused at every level by the form its routed experts are stored in, stacks in FP8
-    /// with an fp32 scale a block (`dynamic::lower::STACKED_F8_BLOCKS_NOT_RUN`). Its vision encoder, its projector and its draft layers are left by
+    /// (`dynamic::lower::whole_within`). The release's routed experts, stacks in FP8 with an fp32 scale a block of each expert's matrix, are held as
+    /// released at penguin (`dynamic::experts::F8`), and a block level of them is refused in words
+    /// (`dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY`). Its vision encoder, its projector and its draft layers are left by
     /// name: it reads no images.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own

@@ -271,16 +271,23 @@ pub fn past_whole(asked: usize, most: usize) -> String {
     )
 }
 
-/// The refusal of routed experts stacked a layer in FP8 with an fp32 scale a block of each expert's matrix (Step-5-Preview's layers 3 to 87:
+/// Routed experts stacked a layer in FP8 with an fp32 scale a block of each expert's matrix (Step-5-Preview's layers 3 to 87:
 /// `moe.gate_proj.weight` with `weight_scale_inv` [experts, rows / 128, cols / 128]). A weight is its code's E4M3 value times its block's scale, a
 /// product that bf16 does not hold exactly where the scale is no power of two (the stacks with a byte's power-of-two scale, which the loader decodes
-/// to bf16, are exact there); the release's own reader multiplies in FP8 with the scales in the product. The executor's FP8 product reads a matrix
-/// with such scales (`glyd_gpu::f8`), not yet an expert's rows of a stack of them, and the experts' loader has no FP8 holding of a stack.
-pub const STACKED_F8_BLOCKS_NOT_RUN: &str = "routed experts stacked a layer in FP8 with an fp32 scale a block (a weight its code times a scale that \
-                                             bf16 does not hold exactly), which the executor's experts do not read yet";
+/// to bf16, are exact there); the release's own reader multiplies in FP8 with the scales in the product. The executor holds them as released at
+/// penguin: the experts' FP8 holding reads an expert's rows of each stack and its scales (`dynamic::experts::F8Src::Stacks`), the bytes bit for bit
+/// and the scales in the product (`glyd_gpu::f8`). The refusal of a block level of them: the bf16 nearest each weight is not the release's weight,
+/// and no save of these stacks is made yet.
+pub const STACKED_F8_BLOCKS_PENGUIN_ONLY: &str = "routed experts stacked a layer in FP8 with an fp32 scale a block (a weight its code times a scale \
+                                                  that bf16 does not hold exactly) are held as released, at penguin alone";
 
-/// Whether the description names fp32 block scales for a stack of routed experts (`STACKED_F8_BLOCKS_NOT_RUN`): a config that says its matrices are
-/// FP8 in blocks (`Described::fp8_block`) and scales for a tensor of experts stacked.
+/// The refusal of such stacks at penguin by a loader that gives the experts no FP8 holding (`dynamic::experts::Held::f8`: the dense loader gives
+/// one): they are never decoded to bf16 there.
+pub const STACKED_F8_BLOCKS_NOT_HELD: &str = "routed experts stacked a layer in FP8 with an fp32 scale a block (a weight its code times a scale that \
+                                              bf16 does not hold exactly), which this loader does not hold as released";
+
+/// Whether the description names fp32 block scales for a stack of routed experts (`STACKED_F8_BLOCKS_PENGUIN_ONLY`): a config that says its matrices
+/// are FP8 in blocks (`Described::fp8_block`) and scales for a tensor of experts stacked.
 pub fn stacked_f8_blocks(d: &Described) -> bool {
     let stack = |n: &String| d.scales.contains_key(n) && d.shapes.get(n).is_some_and(|s| s.len() == 3);
     d.fp8_block.is_some() && d.blocks.iter().flatten().any(|(r, s)| r.starts_with("experts_") && s.names().iter().any(stack))
@@ -294,9 +301,6 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         return super::ngpt::lower(d, eos, max_pos);
     }
     super::split::runs_with(d, super::split::DENSE_RUNS)?;
-    if stacked_f8_blocks(d) {
-        return err(STACKED_F8_BLOCKS_NOT_RUN);
-    }
     // (a model held to the positions within which its indexers over closed regions keep every key: its longest context here)
     let max_pos = whole_within(d).map_or(max_pos, |n| n.min(max_pos));
     let m = &d.desc;
@@ -6424,14 +6428,15 @@ mod tests {
             a.window = Some(8);
         }
         assert!(dense(&windowed, vec![1], 4096).unwrap_err().msg.ends_with(Indexer::REGIONS_NOT_RUN));
-        // (the release: refused by its experts' stored form; in bf16, the same layers held to 4,104 positions)
+        // (the release: its experts' stored form is the loader's to hold, the lowering the bf16 model's, held to 4,104 positions)
         let (released, _) = header("Step-5-Preview.json");
         let rk = crate::runtime::describe::describe(&serde_json::from_str(&released).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
         assert!(stacked_f8_blocks(&rk) && !stacked_f8_blocks(&kinds));
-        assert_eq!(dense(&rk, vec![1], 1 << 20).map(|_| ()).unwrap_err().msg, STACKED_F8_BLOCKS_NOT_RUN);
+        let as_released = dense(&rk, vec![1], 1 << 20).unwrap_or_else(|e| panic!("{}", e.msg));
         let mut bf16 = rk.clone();
         (bf16.scales.clear(), bf16.fp8_block = None);
         let m = dense(&bf16, vec![1], 1 << 20).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(format!("{as_released:?}"), format!("{m:?}"));
         assert_eq!((whole_within(&bf16), m.max_pos, m.layers.len()), (Some(4104), 4104, 92));
         assert!(past_whole(4105, 4104).starts_with("4105 tokens of context, where the model runs up to 4104 in this release"));
     }

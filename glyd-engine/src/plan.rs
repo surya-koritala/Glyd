@@ -4458,6 +4458,10 @@ pub mod sizing {
         let refuse = |e: crate::ffi::Error| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix());
         (lossy.reads)(c, gen).map_err(refuse)?;
         let d = crate::runtime::describe::describe_config(c).map_err(refuse)?;
+        // (experts stacked a layer in FP8 with an fp32 scale a block, Step5's release: as released at penguin, no block level of them)
+        if !matches!(layout, Layout::Tiered | Layout::Twelve) && crate::dynamic::lower::stacked_f8_blocks(&d) {
+            return Err(refuse(crate::ffi::Error(crate::dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY.into())));
+        }
         // (a lossy level is a save's: one of experts stacked in one tensor a layer, as stored, turned or with their gate and up rows interleaved (Granite
         // Swash's, Ergo's, Inkling's), holds them a pack an expert, `pack::walk`)
         let max_pos = c.shared.max_position_embeddings.ok_or_else(|| refuse(crate::ffi::Error("no max_position_embeddings".into())))?;
@@ -7060,28 +7064,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
-    /// Step5 as released, by its recorded header: its model type is the described layers' row's, and no level of it is sized or planned yet: `run`
-    /// refuses each level, and `fit` each of its four options on every preset GPU, by the form its routed experts are stored in (stacks in FP8 with an
-    /// fp32 scale a block). The same config with no quantization (the model in bf16, which is what the small case is) is sized: its longest context
+    /// Step5 as released, by its recorded header: its model type is the described layers' row's, and its routed experts (stacks in FP8 with an fp32
+    /// scale a block of each expert's matrix) are held as released at penguin alone: `run` refuses each block level in those words, and `fit` the
+    /// three on every preset GPU; penguin is sized, its context the bound, and no preset GPU holds it (`fit` says how much it takes). The same
+    /// config with no quantization (the model in bf16, which is what the small case is) is sized: its longest context
     /// the 4,104 positions within which its sparse layers attend to every key (regions of 8, the 512 best and the query's own), a context past them
     /// refused in the words of any context past a model's, and `fit` says the bound and why.
     #[test]
     fn step5_is_held_to_the_positions_its_sparse_layers_keep_every_key_within() {
         use crate::weights::Layout;
-        let words = crate::dynamic::lower::STACKED_F8_BLOCKS_NOT_RUN;
+        let words = crate::dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY;
         let name = "Step-5-Preview";
         let (text, header) = recorded_release(name);
         assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
-        for l in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+        for l in [Layout::Int6, Layout::Int5, Layout::Int4] {
             let e = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, None).map(|_| ()).unwrap_err();
             assert!(e.what.contains(words), "{l:?}: {}", e.what);
         }
+        let lv = sizing::level_of(&args(&["run", "m"]), "m", name, Layout::Tiered, &mc(&text), None, None, None).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(lv.max_pos, 4104);
         let dir = model_dir("released-step5", name, &text);
         header.write(&dir.join(crate::sizes::GGUF_TENSORS));
-        for machine in ["rtx4060-laptop", "h100"] {
+        for machine in ["rtx4060-laptop", "rtx4080s", "rtx4090", "l4", "h100"] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert!(plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none(), "{machine}: {plan:?}");
-            assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains(words))), "{machine}: {plan:?}");
+            let why = |level: &str| plan.options.iter().find(|o| o.level == level).and_then(|o| o.why.clone()).unwrap_or_default();
+            assert!(why("penguin").contains("at the penguin level takes about") && why("penguin").contains("GiB of GPU memory"), "{machine}: {plan:?}");
+            assert!(["kestrel", "linnet", "wren"].iter().all(|l| why(l).contains(words)), "{machine}: {plan:?}");
             assert!(plan.notes.iter().any(|n| n.contains("runs up to 4104 tokens of context in this release")), "{machine}: {:?}", plan.notes);
         }
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());

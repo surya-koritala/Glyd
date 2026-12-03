@@ -600,6 +600,10 @@ static PLAIN: Stored = Stored { scales: std::collections::BTreeMap::new(), block
 /// stack of bf16 (a random model's of a release stored quantized too: its description names the scales, its checkpoint holds bf16). An error where
 /// the scales named are not of that form.
 fn stack_scales<'a>(ck: &Checkpoint, st: &'a Stored, n: &str) -> Result<Option<(&'a str, usize, usize, bool)>> {
+    // (FP8 with an fp32 scale a block: held as released by the FP8 holding (`F8Src::Stacks`), never decoded to bf16)
+    if stack_blocks(&st.scales, ck, n).is_some() {
+        return err(format!("{n}: {}", super::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY));
+    }
     let (Some(s), Some((_, t))) = (st.scales.get(n), ck.get(n)) else { return Ok(None) };
     let fp4 = t.dtype == "U8";
     if t.dtype != "F8_E4M3" && !fp4 {
@@ -1216,6 +1220,16 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         },
         _ => None,
     };
+    // (stacks in FP8 with an fp32 scale a block of each expert's matrix, Step5's release: held as released or not at all, never as the bf16 nearest
+    // each weight; a block level of them, and a loader that gives no FP8 holding, are refused in words)
+    let in_blocks = |s: &Stacked| {
+        let named = |n: &&str| stack_blocks(&st.scales, ck, n).is_some() || f8.is_some_and(|f| stack_blocks(f.scales, ck, n).is_some());
+        matches!(s.f8_src(), Some(F8Src::Stacks(names)) if names.iter().any(named))
+    };
+    if f8x.is_none() && (in_blocks(&up) || in_blocks(&down)) {
+        let why = if lossless { super::lower::STACKED_F8_BLOCKS_NOT_HELD } else { super::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY };
+        return err(format!("{}: {why}", up.name()));
+    }
     // (the shared expert: FP8 as released where the experts are, or are a hummingbird directory's codes, and its own matrices are; else packed at the level)
     let mut shared8 = None;
     let shared = match m.shared {
