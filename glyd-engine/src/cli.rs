@@ -486,7 +486,9 @@ fn loaded_report(model: &str, c: &ModelConfig, plan: &LoadPlan, gpus: &[&Gpu], w
     let used = crate::dev::keeping_context(|| gpus.iter().map(|gpu| Dev::probe(gpu.ordinal).map_or(0, |g| gpu.free.saturating_sub(g.free))).sum::<u64>());
     crate::plan::remember_in(&store::cache_root(), model, plan, weights, used);
     // (the replies that follow are measured against the plan's prediction and kept with it: src/plan.rs `observe`)
-    if let Ok(sh) = crate::plan::shape_of(model, c) {
+    if let Ok(mut sh) = crate::plan::shape_of(model, c) {
+        // (a model whose step the planner has no figure for: its runs are its own, not the GPU's)
+        sh.unmodelled = crate::plan::unmodelled_of(c);
         crate::plan::watch_in(&store::cache_root(), model, plan, sh, crate::plan::Machine::probe());
     }
     if let Some(path) = crate::tune!("GLYD_PLAN_REPORT") {
