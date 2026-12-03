@@ -71,6 +71,14 @@
     "plan": "8f4db3b137255b38",
     "family": "GlmDsa"
   },
+  "nemotron_bolt_config.json": {
+    "blocks": 88,
+    "tensors": 28331,
+    "kinds": "c7777cdedb111351",
+    "weights": "ca5c2b4fec31bc66",
+    "plan": "077e6d46289ecbb3",
+    "family": "refused: m is a NemotronH_Omni_Reasoning_V3 model whose layers hold Mamba-2 layers beside mixture-of-experts layers that are not all alike (a puzzle Nemotron-H's block_configs: each layer its own count of experts, their width and how many a token takes), where the loader of Mamba-2 layers holds one count and one width for every layer and does not run them yet"
+  },
   "nemotron_h_config.json": {
     "blocks": 88,
     "tensors": 41643,
@@ -231,6 +239,14 @@
     "plan": "0dca3f86e8f1245a",
     "family": "Layers"
   },
+  "headers/Cosmos3-Nano.json": {
+    "blocks": 72,
+    "tensors": 399,
+    "kinds": "faa74877b82bc522",
+    "weights": "ede8ff14ed51c897",
+    "plan": "40a9d6f4142480b2",
+    "family": "Layers"
+  },
   "headers/DeepSeek-V4-Flash-0731.json": {
     "blocks": 86,
     "tensors": 72317,
@@ -367,6 +383,14 @@
     "plan": "0fa9ead20583f698",
     "family": "Layers"
   },
+  "headers/LFM3-VL-2B.json": {
+    "blocks": 48,
+    "tensors": 286,
+    "kinds": "3dfecceb7c19b868",
+    "weights": "8a26d80bb6bd9ad5",
+    "plan": "c5774f57179d71a1",
+    "family": "Layers"
+  },
   "headers/Ling-3.2-air.json": {
     "blocks": 84,
     "tensors": 127131,
@@ -453,6 +477,14 @@
     "kinds": "a04479e89c38e648",
     "weights": "4e85c6f222c9a171",
     "plan": "177571f6bb9e5f4d",
+    "family": "NemotronH"
+  },
+  "headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json": {
+    "blocks": 88,
+    "tensors": 41643,
+    "kinds": "b4abbc3efab21433",
+    "weights": "6a70bb6ab024b79a",
+    "plan": "dd7e1bb9dd78f44e",
     "family": "NemotronH"
   },
   "headers/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json": {

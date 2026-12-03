@@ -734,11 +734,13 @@ pub const LAYERS: &[&str] = &[
     "mellum",
     "aion_instruct",
     "lfm3",
+    "lfm3_vl",
     "mimo_v2",
     "minimax_m3_vl",
     "muse_glimmer",
     "flint",
     "cosmos3_edge",
+    "cosmos3_omni",
     "cohere2_moe",
     "cohere_compass",
     "kolibri1",
@@ -847,11 +849,17 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "muse_glimmer" => return muse_glimmer(c),
         "deepseek_v4" => return deepseek_v4(tc),
         "deepseek_v41" => return deepseek_v41(c),
-        "nemotron_h" => return nemotron_h(tc),
+        "nemotron_h" | "nemotron_h_puzzle" => return nemotron_h(tc, &names::NEMOTRON, &c.model_type),
+        // (Nemotron 3.5 Super-VL by its wrapper's type, its text model alone)
+        "nemotron_h_omni" => return nemotron_omni(c),
         "ernie5_5_moe" => return ernie5_5(tc),
         "hy_v4_flash" => return hy4_flash(c),
+        // (Hy4's first release, alone or under its vision-language wrapper: refused by the indexer no kind holds in its form)
+        "hy_v4" | "hy_v4_vl" => return err(format!("{}: {HY4_INDEXER_NOT_DESCRIBED}", c.model_type)),
         // (Cosmos3-Edge by its wrapper's type, its checkpoint the release's unified one: the text model's names have no prefix)
         "cosmos3_edge" => return cosmos3_edge(c),
+        // (Cosmos3-Nano by its wrapper's type, its text model Qwen3-VL's in the release's unified checkpoint)
+        "cosmos3_omni" => return cosmos3_omni(c),
         // (North by its wrapper's type, its text model Cohere2's: `cohere_compass_text`)
         "cohere_compass" => return cohere_compass(c),
         // (Apertus 1.5 by its wrapper's type, its text model's alone too)
@@ -871,6 +879,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "unlimited_ocr" => return unlimited_ocr(c),
         // (its second release's type: the same text layers, their attention DASH sparse attention)
         "unlimited-ocr" => return unlimited_ocr(c),
+        // (LFM3-VL by its wrapper's type, its text model the LFM layout's)
+        "lfm3_vl" => return lfm3_vl(c),
         // (Step5 by its wrapper's type or its text model's alone)
         "step5_vl" | "step5" => return step5(c),
         _ => {}
@@ -892,10 +902,12 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "ergo" => ergo(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         // (Granite Switch: refused by the part no layer kind holds, the control-token LoRA switch)
         "granite_switch" => err(format!("{mt}: {GRANITE_SWITCH_NOT_DESCRIBED}")),
+        // (NeoMME: refused as what it is, an encoder that reads the tokens after a token as well as those before)
+        "neomme" => err(format!("{mt}: {NEOMME_ENCODER_NOT_DESCRIBED}")),
         "ricursive" => ricursive(tc, prefix, mt, tied_top),
         "mellum" => layer_typed(tc, prefix, mt, tied_top, &MELLUM),
         "aion_instruct" => layer_typed(tc, prefix, mt, tied_top, &AION),
-        "lfm3" => lfm3(tc, prefix, mt, tied_top),
+        "lfm3" => lfm3(tc, prefix, mt, tied_top, &names::LFM),
         "flint" => flint(tc, prefix, mt, tied_top),
         "cohere2_moe" => cohere2_moe(tc, prefix, mt, tied_top),
         "kolibri1" => kolibri1(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
@@ -957,6 +969,12 @@ fn llama(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
 /// `llama`'s reading under the convention `cv` (Alpamayo 2 Super's vision-language model's: its text model Qwen3-VL's, `qwen3_vl_text`, which has
 /// Qwen3's q and k norms).
 fn llama_in(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, cv: &Convention) -> Result<Described> {
+    llama_parts(tc, prefix, mt, tied_top, cv, part::ATTN)
+}
+
+/// `llama_in` with a layer's attention named by the table `attn` (its norm, q, k, v and o, their biases and the q and k norms): Hugging Face's
+/// (`part::ATTN`), or diffusers' as Cosmos3-Nano's unified checkpoint has them (`part::COSMOS_QK_ATTN`).
+fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, cv: &Convention, attn: names::Roles) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
     let (heads, kv) = (k.usize("num_attention_heads")?, k.opt_usize("num_key_value_heads")?.unwrap_or(k.usize("num_attention_heads")?));
@@ -1019,7 +1037,7 @@ fn llama_in(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         };
         let p = cv.layer(prefix, l);
         let (ar, fr) = (
-            names::roles(part::ATTN, &p, 0, |r| (bias || !r.ends_with("_bias")) && (qk_norm || !matches!(r, "q_norm" | "k_norm"))),
+            names::roles(attn, &p, 0, |r| (bias || !r.ends_with("_bias")) && (qk_norm || !matches!(r, "q_norm" | "k_norm"))),
             names::roles(part::MLP, &p, 0, all),
         );
         // (the shapes: each matrix [rows, columns] as the heads and widths make it, each norm and bias its width)
@@ -1565,6 +1583,16 @@ pub const GRANITE_SWITCH_NOT_DESCRIBED: &str = "Granite Switch's layers, whose p
      adapters, a token's adapter the one its latest control token switched on, as the switch's codebook of counting heads reads it, its gains \
      `control_token_gain` and `ms_memory_gain`; each of the attention's q, k, v and output products and the shared MLP's three that adapter's low-rank \
      product added to the base one; the control tokens embedded as their substitutes)";
+
+/// The refusal of NeoMME (`neomme`, NeoMMEModel, NeoMMEForMaskedLM and NeoMMEForRetrieval: Hcompany/NeoMME-260M and its retriever). It is no model that
+/// writes text: one encoder over text tokens and image patches whose every layer reads both ways (transformers' modular_neomme.py, the only reader:
+/// `is_causal = False`, its masks `create_bidirectional_mask` and `create_bidirectional_sliding_window_mask`), with heads that fill masked tokens or
+/// return vectors to retrieve by. Its layers hold parts no layer kind holds either, named with it.
+pub const NEOMME_ENCODER_NOT_DESCRIBED: &str = "NeoMME is an encoder, not a model that writes text: each layer's attention reads the tokens after a \
+     token as well as those before it (every token on a full layer, `sliding_window` to each side on a sliding one), and its heads fill masked tokens \
+     or return vectors to retrieve by, where the engine computes the next token from the tokens before it. Its layers also hold parts no layer kind \
+     holds yet: a block's input mixed with the first layer's input by two learned weights (`lambdas`), each head's output less tanh(`alpha`) of its \
+     projection on its own unit value, and an embedding table of `embedding_rank` values a token under a projection to the hidden width";
 
 /// The refusal of a DSpark draft model released as a checkpoint of its own (`DSparkDraftModel`: Amazon-FMR/Ergo-dspark, Ergo's, its config of the `qwen3`
 /// type): its layers are kinds the engine has (Qwen3's attention with its queries and keys normed a head, over a window, and a gated MLP) and its form is
@@ -5302,7 +5330,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
 /// The norms are RMS with a weight at `norm_eps` (1e-5 unsaid; `rms_norm_eps` is the same key by the class's attribute map). The norm after the last layer
 /// is named `embedding_norm`. The head is the embedding unless `tie_word_embeddings` (or the older `tie_embedding`) says not. The defaults are the config
 /// class's.
-fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, cv: &Convention) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let (d, layers, vocab) =
         (k.opt_usize("hidden_size")?.unwrap_or(2048), k.opt_usize("num_hidden_layers")?.unwrap_or(24), k.opt_usize("vocab_size")?.unwrap_or(128_000));
@@ -5406,7 +5434,7 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
     let mut first_rope = None;
     for (l, sort) in sorts.iter().enumerate() {
-        let p = names::LFM.layer(prefix, l);
+        let p = cv.layer(prefix, l);
         let (body, mr) = match sort {
             Sort::Conv => {
                 let r = names::roles(part::LFM_CONV, &p, 0, |r| (conv.bias || !r.ends_with("_bias")) && (sandwich || r != "norm_out"));
@@ -5495,7 +5523,7 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
         vision: None,
         rope: first_rope,
     };
-    let mut out = finish(&k, desc, &names::LFM, prefix, roles, 0)?;
+    let mut out = finish(&k, desc, cv, prefix, roles, 0)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
     shapes.insert(out.final_norm.clone(), vec![d]);
     if let Some(h) = &out.head {
@@ -5503,6 +5531,37 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
     }
     out.shapes = shapes;
     Ok(out)
+}
+
+/// LFM3-VL (`lfm3_vl`, Lfm3VlForConditionalGeneration: LiquidAI/LFM3-VL-2B), its text model alone: an `lfm3` model (`lfm3`, the builder LFM3's releases
+/// take) under the wrapper's names (`names::LFM_VL`: `model.language_model.`, the head the embedding where tied, as the release's is). A prompt of text
+/// is the text model's own computation: the wrapper puts an image's or a video's projected features in the place of its placeholder tokens' embeddings
+/// and changes nothing else, and a text token's position is its place in the sequence (transformers' modular_lfm3_vl.py; vLLM's lfm3_vl.py loads the
+/// text model as its own class). Left unread, by name: the vision tower (`model.vision_tower.`, `vision_config`) and its projector
+/// (`model.multi_modal_projector.`), with the wrapper's keys of the placeholder tokens and the projector. It reads no image.
+fn lfm3_vl(c: &ModelConfig) -> Result<Described> {
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
+    if !c.nested || mt != "lfm3" {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is an lfm3 model"));
+    }
+    let known = [
+        "text_config",
+        "vision_config",
+        "image_token_id",
+        "video_token_id",
+        "vision_start_token_id",
+        "vision_end_token_id",
+        "projector_hidden_act",
+        "projector_hidden_size",
+        "projector_bias",
+        "projector_layer_norm_eps",
+        "downsample_factor",
+        "tie_word_embeddings",
+    ];
+    top_keys(&c.top, top, &known)?;
+    // (the wrapper's class ties the head where the key is absent, as the text model's does)
+    let tied_top = c.top.get("tie_word_embeddings").and_then(Value::as_bool);
+    lfm3(&c.text, "model.language_model.", mt, tied_top, &names::LFM_VL)
 }
 
 /// MiMo V2's `quantization_config` as released: FP8 E4M3 matrices in square blocks, each with its scales (`weight_scale_inv`), but the modules of
@@ -5969,6 +6028,37 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
     top_keys(&c.top, top, &["text_config", "vision_config", "projector_config", "projector_hidden_size", "tie_word_embeddings", "allow_patterns_overrides"])?;
     let tied_top = c.top.get("tie_word_embeddings").and_then(Value::as_bool);
     cosmos3_edge_text(&c.text, mt, tied_top, &names::COSMOS, "", (part::COSMOS_ATTN, part::COSMOS_MLP))
+}
+
+/// Cosmos3-Nano (the wrapper `cosmos3_omni`, the release's Cosmos3ForConditionalGeneration, over a `qwen3_vl_text` model), its text model alone:
+/// Qwen3-VL's, which is Qwen3's layers as `llama` reads them (an attention with its queries and keys normed a head, the gated SiLU MLP, RMS norms, the
+/// rotary M-RoPE in interleaved sections, which a text's tokens turn by as the plain rotary) in the release's unified checkpoint (`names::COSMOS_NANO`:
+/// no prefix, the attention's products and its two norms under diffusers' names, `part::COSMOS_QK_ATTN`). That is how the family's two readers take it:
+/// each serves the release as Qwen3-VL after renaming `to_q`, `to_k`, `to_v`, `to_out`, `norm_q` and `norm_k` and dropping the generator's tensors
+/// (vLLM's models/cosmos3.py `hf_to_vllm_mapper`, SGLang's models/cosmos3.py). Left unread, by name: the vision encoder, its merger and its deepstack
+/// mergers (`vision_config`), and the diffusion generator the text model's shards hold beside it, with its sound and action projections. `model` is
+/// the generator's training config and `allow_patterns_overrides` says which files of the repo a serving engine downloads: neither says anything of
+/// the text model.
+fn cosmos3_omni(c: &ModelConfig) -> Result<Described> {
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
+    if !c.nested || mt != "qwen3_vl_text" {
+        return err(format!("{top}: a text model of type {mt:?}, where its text_config is a qwen3_vl_text model"));
+    }
+    let known = [
+        "text_config",
+        "vision_config",
+        "image_token_id",
+        "video_token_id",
+        "vision_start_token_id",
+        "vision_end_token_id",
+        "tie_word_embeddings",
+        "allow_patterns_overrides",
+        "model",
+    ];
+    top_keys(&c.top, top, &known)?;
+    // (the wrapper's class has a head of its own where the key is absent)
+    let tied_top = Some(c.top.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false));
+    llama_parts(&c.text, "", mt, tied_top, &names::COSMOS_NANO, part::COSMOS_QK_ATTN)
 }
 
 /// A text model of Cosmos3-Edge's layout (`cosmos3_edge_text`, as `cosmos3_edge` says it), its tensors under the convention `cv` at `prefix`, a layer's
@@ -11990,6 +12080,18 @@ fn hy4_mla(w: (usize, usize, usize, usize), lora: (usize, usize), rope: Rope, ep
     }
 }
 
+/// The refusal of Hy4's first release (`hy_v4`, `HYV4ForCausalLM`, and its vision-language wrapper `hy_v4_vl`: tencent/Hy4-preview, 78 layers of 6144).
+/// Its layers are Hy4 Flash's without the sliding layers, the compressed indexer and the n-gram memory, and all but one part is a kind the engine has:
+/// the latent attention with a sink a head and its gated output (`hy4_mla`), residual streams that keep apart with their magnitude (`StreamsP::apart`),
+/// the hyper-head (`Collapse::Weighted`: the weights' product of the streams as they are, then the norm's factor, sigmoid, plus `hc_eps`; read against
+/// transformers' `HYV4HyperHead`, which is that form), sigmoid routing with a bias for the choice, and SwiGLU experts held to `swiglu_limit`. The part
+/// that is not is named here. The family's readers also differ on that indexer's key norm: transformers norms at `rms_norm_eps`, vLLM at 1e-6.
+pub const HY4_INDEXER_NOT_DESCRIBED: &str = "Hy4's layers, whose indexer no layer kind holds in its form yet: a key a token (`indexer.wk`, a LayerNorm \
+     with a bias) and queries from the attention's query latent (`indexer.wq_b`), each with its TRAILING `qk_rope_head_dim` channels turned in \
+     interleaved pairs, where the gated indexer kind turns a head's first channels; the best `index_topk` tokens kept, and a layer whose \
+     `indexer_types` entry is \"shared\" reading the picks of the last \"full\" layer before it, on residual streams that keep apart. Its draft \
+     layer (`model.mtp_layers`, `num_nextn_predict_layers`) holds the same indexer";
+
 /// The epsilon of the norms in Hy4 Flash's n-gram memory's gate (a stream's, a key's): the readers' `nn.RMSNorm` with no eps on bf16 values, which is
 /// bf16's machine epsilon, 2^-7 (SGLang names it: `torch.finfo(torch.bfloat16).eps`).
 const HY4_GATE_EPS: f32 = 0.0078125;
@@ -12613,18 +12715,93 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     Ok(out)
 }
 
+/// The refusal of a Nemotron omni wrapper (`nemotron_h_omni`) whose release holds an audio encoder (`sound_config`, transformers' `audio_config`): the
+/// wrapper's names leave the vision tower and its projector, and an audio encoder's tensors are not among them.
+pub const NEMOTRON_OMNI_AUDIO_NOT_READ: &str = "an audio encoder beside the text model (sound_config, or audio_config), whose tensors the wrapper's names \
+     do not leave: only a release of the text model, the RADIO vision tower and its projector is read";
+
+/// Nemotron 3.5 Super-VL (`nemotron_h_omni`, NemotronH_Omni_Reasoning_V3: NVIDIA-Nemotron-3.5-Super-VL-120B-A12B), its text model alone: a `nemotron_h`
+/// model (`nemotron_h`, the builder Nemotron 3's releases take) under the release's names (`names::NEMOTRON_OMNI`: `language_model.`). The release holds
+/// the text model's config under `llm_config`, which transformers' class reads as `text_config`'s older name (configuration_nemotron_h_omni.py); either
+/// key is read (`ModelConfig`). A prompt of text is the text model's own computation: the wrapper puts an image's features in the place of its
+/// placeholder tokens' embeddings and changes nothing else (transformers' modular_nemotron_h_omni.py; vLLM's and SGLang's nano_nemotron_vl.py), and the
+/// text model has no position embedding for an image to take part in. Left unread, by name: the RADIO vision tower (`vision_model.`, `vision_config`)
+/// the norm of its features (`vision_projector.`) and its projector (`mlp1.`), with the wrapper's keys of an image's, a video's and a sound's path, and the text model's draft head
+/// (`language_model.mtp.`). It reads no image. A release with an audio encoder is refused (`NEMOTRON_OMNI_AUDIO_NOT_READ`), and a text model of another
+/// type is refused by its type. Nemotron 3.5 Bolt's is the wrapper over a puzzle text model (`nemotron_h_puzzle`), described the same way.
+fn nemotron_omni(c: &ModelConfig) -> Result<Described> {
+    let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
+    if !c.nested || !["nemotron_h", "nemotron_h_puzzle"].contains(&mt) {
+        return err(format!("{top}: a text model of type {mt:?}, where its llm_config (or text_config) is a nemotron_h or nemotron_h_puzzle model"));
+    }
+    if ["sound_config", "audio_config"].iter().any(|key| c.top.get(*key).is_some_and(|v| !v.is_null())) {
+        return err(format!("{top}: {NEMOTRON_OMNI_AUDIO_NOT_READ}"));
+    }
+    top_keys(&c.top, top, NEMOTRON_OMNI_KEYS)?;
+    nemotron_h(&c.text, &names::NEMOTRON_OMNI, mt)
+}
+
+/// The Nemotron omni wrapper's own keys (`nemotron_omni`), which the text model does not read: the text model's and the towers' configs, under the
+/// releases' names and transformers'; the placeholder tokens; the image's tiling, normalization and pixel shuffle; the projector's widths; the video
+/// sampling; the chat template's and the processor's names.
+const NEMOTRON_OMNI_KEYS: &[&str] = &[
+    "llm_config",
+    "text_config",
+    "vision_config",
+    "sound_config",
+    "audio_config",
+    "img_context_token",
+    "img_context_token_id",
+    "image_token_id",
+    "video_context_token",
+    "video_context_token_id",
+    "video_token_id",
+    "sound_context_token",
+    "sound_context_token_id",
+    "audio_token_id",
+    "downsample_ratio",
+    "force_image_size",
+    "image_tag_type",
+    "norm_mean",
+    "norm_std",
+    "patch_size",
+    "processor_class",
+    "projector_hidden_size",
+    "ps_version",
+    "template",
+    "tie_word_embeddings",
+    "use_thumbnail",
+    "video_pruning_rate",
+    "video_temporal_patch_size",
+    "vit_hidden_size",
+    "vision_hidden_size",
+    "vision_final_layernorm",
+];
+
 /// Nemotron 3 (`nemotron_h`, `NemotronHForCausalLM`): a layer is one block, `x + mixer(norm(x))`, its mixer named by the pattern:
 /// Mamba-2 (`M`), attention without any position embedding (`*`), or a mixture of experts (`E`) whose routed experts run in a latent
 /// (two projections around them; none where `moe_latent_size` is null) with a shared expert on the full vector. The router is
 /// DeepSeek-V3's: sigmoid scores, a bias for the choice, the chosen scores normed and times `routed_scaling_factor`. The pattern is
 /// `hybrid_override_pattern`, or a list of types (`layers_block_type`). The draft head (`mtp.*`, `mtp_layers_block_type`) is counted and left unread: see below.
-fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
+///
+/// A puzzle config (`mt` `nemotron_h_puzzle`, NemotronHPuzzleForCausalLM: Nemotron 3.5 Bolt's text model) is the same model with layers that differ:
+/// `block_configs` holds a dict a layer, and a mixture-of-experts layer's dict gives its own count of experts, their width inside and how many a token
+/// takes, in the place of the config's keys (SGLang's configs/nemotron_h.py `get_nemotron_h_config_for_layer`; vLLM's nemotron_h.py calls the same
+/// hook a layer). Each such layer is its own `Moe`. The description holds it and the CPU reference computes it; it is no family, and `glyd fit` and
+/// `glyd run` refuse it by the part the family's loader does not run (`kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN`).
+fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Described> {
     let k = Keys::new(tc, "nemotron_h");
+    let puzzle = mt == "nemotron_h_puzzle";
     let (d, vocab) = (k.usize("hidden_size")?, k.usize("vocab_size")?);
     let tied = k.bool("tie_word_embeddings", false)?;
     // (one eps for the layers' norms, the final norm and the Mamba-2 gated norm; a config with two that differ does not say which is whose)
     let eps = match (k.opt_f64("layer_norm_epsilon")?, k.opt_f64("norm_eps")?) {
         (Some(a), Some(b)) if a != b => return err(format!("nemotron_h: layer_norm_epsilon {a} and norm_eps {b} differ")),
+        (a, b) => a.or(b),
+    };
+    // (a puzzle config writes the same eps under a third name)
+    let eps = match (eps, if puzzle { k.opt_f64("rms_norm_eps")? } else { None }) {
+        (Some(a), Some(b)) if a != b => return err(format!("nemotron_h: rms_norm_eps {b} and the layers' norm eps {a} differ")),
         (a, b) => a.or(b).unwrap_or(1e-5) as f32,
     };
     let kinds: Vec<char> = if let Some(p) = k.str("hybrid_override_pattern")? {
@@ -12762,17 +12939,74 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
     };
     let moe_keys =
         ["n_routed_experts", "num_experts_per_tok", "moe_intermediate_size", "moe_shared_expert_intermediate_size", "moe_latent_size", "mlp_hidden_act"];
-    // (an expert's width inside and the shared expert's)
-    let mut moe_widths = (0, 0);
-    let moe = if has('E') {
-        let (experts, top_k) = (k.usize("n_routed_experts")?, k.usize("num_experts_per_tok")?);
-        if top_k == 0 || top_k > experts {
-            return err(format!("nemotron_h: {top_k} experts a token of {experts}"));
+    // (a puzzle config's layers: `block_configs` holds a dict a layer whose keys take the place of the config's own for that layer, as the family's
+    // readers apply them (SGLang's `get_nemotron_h_config_for_layer`, the hook vLLM's layers call): the layer's type, which must be the pattern's, and
+    // a mixture-of-experts layer's count of experts, their width inside and how many a token takes. A key of another name is refused by name)
+    let per_layer: Vec<Map<String, Value>> = if puzzle {
+        let Some(list) = k.raw("block_configs").and_then(Value::as_array) else {
+            return err("nemotron_h_puzzle: no block_configs (a dict a layer)");
+        };
+        if list.len() != kinds.len() {
+            return err(format!("nemotron_h_puzzle: {} block_configs for {} layers", list.len(), kinds.len()));
         }
+        let mut out = Vec::new();
+        for (l, (b, kind)) in list.iter().zip(&kinds).enumerate() {
+            let Some(o) = b.as_object() else { return err(format!("nemotron_h_puzzle: block_configs[{l}] = {b} is not a dict")) };
+            let is = match o.get("block_type").and_then(Value::as_str) {
+                Some("mamba" | "linear_attention") => 'M',
+                Some("attention" | "full_attention") => '*',
+                Some("moe") => 'E',
+                other => return err(format!("nemotron_h_puzzle: block_configs[{l}] is of type {other:?} (mamba, attention, moe)")),
+            };
+            if is != *kind {
+                return err(format!("nemotron_h_puzzle: block_configs[{l}] is a layer {is:?}, where the pattern has {kind:?}"));
+            }
+            let own = ["block_type", "n_routed_experts", "moe_intermediate_size", "num_experts_per_tok"];
+            if let Some(key) = o.keys().find(|key| !own.contains(&key.as_str()) || (is != 'E' && *key != "block_type")) {
+                return err(format!(
+                    "nemotron_h_puzzle: block_configs[{l}] sets {key} for a layer {is:?} (only a mixture-of-experts layer's n_routed_experts, \
+                     moe_intermediate_size and num_experts_per_tok are read a layer)"
+                ));
+            }
+            out.push(o.clone());
+        }
+        // (the keys that vary by layer, as the config lists them; the draft head's own dicts and its count, the head left as `mtp.` is; the largest count
+        // of experts under two names; training's weights; the name of the checkpoint's prefix in the framework it was trained in)
+        for x in [
+            "blockwise_members",
+            "mtp_block_configs",
+            "mtp_num_hidden_layers",
+            "num_experts",
+            "num_local_experts",
+            "aux_loss_alpha",
+            "router_aux_loss_coef",
+            "_megatron_bridge_hf_prefix",
+        ] {
+            k.raw(x);
+        }
+        k.expect("scoring_func", &Value::from("sigmoid"))?;
+        k.expect("use_qk_norm", &Value::Bool(false))?;
+        k.expect("hidden_act", &Value::from("relu2"))?;
+        out
+    } else {
+        vec![Map::new(); kinds.len()]
+    };
+    // (a layer's value of a key: its dict's, else the config's own; a mixture-of-experts layer with neither is refused by the key's name)
+    let layer_usize = |l: usize, key: &str, base: Option<usize>| -> Result<usize> {
+        match per_layer[l].get(key) {
+            Some(v) => v.as_u64().map(|x| x as usize).ok_or_else(|| Error(format!("nemotron_h_puzzle: block_configs[{l}]: {key} = {v} is not a count"))),
+            None => base.ok_or_else(|| Error(format!("nemotron_h: no {key}"))),
+        }
+    };
+    // (each mixture-of-experts layer's kind and its experts' width inside; the shared expert's width is the model's)
+    let mut moes: Vec<Option<(Moe, usize)>> = vec![None; kinds.len()];
+    let mut shared_inter = 0;
+    if has('E') {
+        let base = (k.opt_usize("n_routed_experts")?, k.opt_usize("num_experts_per_tok")?, k.opt_usize("moe_intermediate_size")?);
         for g in ["n_group", "topk_group", "n_shared_experts"] {
             k.expect(g, &Value::from(1))?;
         }
-        moe_widths = (k.usize("moe_intermediate_size")?, k.usize("moe_shared_expert_intermediate_size")?);
+        shared_inter = k.usize("moe_shared_expert_intermediate_size")?;
         let mlp = Mlp {
             act: act(k.str("mlp_hidden_act")?.unwrap_or("relu2"))?,
             gated: false,
@@ -12783,48 +13017,57 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
             out_scale: false,
             conv: None,
         };
-        Some(Moe {
-            router: Router {
-                score: RouterScore::Sigmoid,
-                logit_scale: 1.0,
-                bias: true,
-                groups: None,
-                top_k,
-                renorm: k.bool("norm_topk_prob", true)?,
-                scale: k.opt_f64("routed_scaling_factor")?.unwrap_or(1.0) as f32,
-                hash: false,
-                routers: 1,
-                expert_scale: false,
-                bias_on_logits: false,
-                groups_zero: false,
-                learned_scale: false,
-            },
-            experts,
-            expert: mlp,
-            shared: Some(mlp),
-            shared_gate: false,
-            shared_average: false,
-            experts_from: None,
-            latent: k.opt_usize("moe_latent_size")?.filter(|&l| l > 0).map(|dim| Latent { dim, norm_in: None, expert_norm: None, norm_out: None }),
-            zero_experts: 0,
-            input_of: None,
-            sink: 0,
-            out_norm: None,
-            conv: None,
-        })
+        let (renorm, scale) = (k.bool("norm_topk_prob", true)?, k.opt_f64("routed_scaling_factor")?.unwrap_or(1.0) as f32);
+        let latent = k.opt_usize("moe_latent_size")?.filter(|&l| l > 0);
+        for l in (0..kinds.len()).filter(|&l| kinds[l] == 'E') {
+            let (experts, top_k) = (layer_usize(l, "n_routed_experts", base.0)?, layer_usize(l, "num_experts_per_tok", base.1)?);
+            let inter = layer_usize(l, "moe_intermediate_size", base.2)?;
+            if top_k == 0 || top_k > experts || inter == 0 {
+                return err(format!("nemotron_h: layer {l}: {top_k} experts a token of {experts}, each {inter} wide"));
+            }
+            let moe = Moe {
+                router: Router {
+                    score: RouterScore::Sigmoid,
+                    logit_scale: 1.0,
+                    bias: true,
+                    groups: None,
+                    top_k,
+                    renorm,
+                    scale,
+                    hash: false,
+                    routers: 1,
+                    expert_scale: false,
+                    bias_on_logits: false,
+                    groups_zero: false,
+                    learned_scale: false,
+                },
+                experts,
+                expert: mlp,
+                shared: Some(mlp),
+                shared_gate: false,
+                shared_average: false,
+                experts_from: None,
+                latent: latent.map(|dim| Latent { dim, norm_in: None, expert_norm: None, norm_out: None }),
+                zero_experts: 0,
+                input_of: None,
+                sink: 0,
+                out_norm: None,
+                conv: None,
+            };
+            moes[l] = Some((moe, inter));
+        }
     } else {
         for x in moe_keys.iter().chain(&["n_group", "topk_group", "n_shared_experts", "norm_topk_prob", "routed_scaling_factor"]) {
             k.raw(x);
         }
-        None
-    };
+    }
     let mtp_layers = k.opt_usize("num_nextn_predict_layers")?.unwrap_or(0);
     let n = Norm::rms(eps);
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
     for (l, c) in kinds.iter().enumerate() {
-        let p = names::NEMOTRON.layer("", l);
+        let p = cv.layer("", l);
         // (the shapes: each matrix [rows, columns] as the heads and widths make it, each norm, bias and per-head value its width)
-        let (body, r, want) = match (c, &mamba, &moe) {
+        let (body, r, want) = match (c, &mamba, &moes[l]) {
             ('M', Some(mb), _) => {
                 let (nh, inner) = (mb.heads, mb.heads * mb.head_dim);
                 let cd = inner + 2 * mb.groups * mb.state;
@@ -12841,8 +13084,8 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
                 (Body::Mixer(Mixer::Mamba2(mb.clone())), names::roles(part::NH_MAMBA, &p, 0, all), want)
             }
             // (no latent: the experts read the model's width, and there are no projections around them)
-            ('E', _, Some(me)) => {
-                let ((inter, shared), lat) = (moe_widths, me.latent.as_ref().map_or(0, |x| x.dim));
+            ('E', _, Some((me, inter))) => {
+                let ((inter, shared), lat) = ((*inter, shared_inter), me.latent.as_ref().map_or(0, |x| x.dim));
                 let w = if lat > 0 { lat } else { d };
                 let want = vec![
                     ("router", vec![me.experts, d]),
@@ -12879,7 +13122,7 @@ fn nemotron_h(tc: &Map<String, Value>) -> Result<Described> {
         vision: None,
         rope: None,
     };
-    let mut out = finish(&k, desc, &names::NEMOTRON, "", roles, mtp_layers)?;
+    let mut out = finish(&k, desc, cv, "", roles, mtp_layers)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
     shapes.insert(out.final_norm.clone(), vec![d]);
     if let Some(h) = &out.head {

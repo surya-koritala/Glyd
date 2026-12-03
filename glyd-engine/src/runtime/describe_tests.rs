@@ -1589,6 +1589,127 @@ fn nemotron_3_5_lightning_describes_and_leaves_its_draft_head() {
     }
 }
 
+/// Nemotron 3.5 Super-VL's release (the recorded header, tests/fixtures/headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json) describes as its text
+/// model alone under the omni wrapper: the config under `llm_config`, 88 layers (40 Mamba-2, 8 attention, 40 of 512 experts in a latent of 1024, 22 a
+/// token), each tensor under `language_model.` at the header's shape. Left by name: the draft head, the RADIO tower, the norm of its features and the
+/// projector. The description is the one the text model's own config gives but for the names. An audio encoder and a text model of another type are
+/// refused; a wrapper's key nobody knows is named.
+#[test]
+fn nemotron_super_vl_describes_its_text_model_under_the_wrapper() {
+    use super::kinds::{Body, Ffn, Mixer};
+    let h = fixture("headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    let count = |f: &dyn Fn(&Body) -> bool| d.desc.blocks.iter().filter(|b| f(&b.body)).count();
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.head.tied), (88, 4096, 131072, false));
+    assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Mamba2(_)))), 40);
+    assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.rope.is_none() && a.heads == 32 && a.kv_heads == 2)), 8);
+    let latent = |m: &super::kinds::Moe| m.latent.as_ref().map(|l| l.dim);
+    assert_eq!(count(&|b| matches!(b, Body::Ffn(Ffn::Moe(m)) if m.experts == 512 && m.router.top_k == 22 && latent(m) == Some(1024))), 40);
+    assert!(d.desc.vision.is_none(), "it reads no image");
+    let left = ["language_model.mtp.", "vision_model.", "vision_projector.", "mlp1."].map(String::from);
+    assert_eq!((d.mtp_layers, d.desc.mtp.len(), d.unread.as_slice()), (1, 0, &left[..]));
+    assert_eq!((d.embed.as_str(), d.head.as_deref()), ("language_model.backbone.embeddings.weight", Some("language_model.lm_head.weight")));
+    assert_eq!(d.final_norm, "language_model.backbone.norm_f.weight");
+    let have = header_names(&h);
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let parts = |p: &str| have.iter().filter(|n| n.starts_with(p)).count();
+    assert_eq!((parts("language_model.mtp."), parts("vision_model."), parts("vision_projector."), parts("mlp1.")), (1040, 391, 2, 3));
+    let named = d.names();
+    assert!(have.iter().all(|n| named.contains(n) || left.iter().any(|p| n.starts_with(p.as_str()))));
+    let held = header_tensors(&h);
+    assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), named, "a shape for every tensor described");
+    for (n, want) in &d.shapes {
+        assert_eq!(&held[n].1, want, "{n}");
+    }
+    // (the text model's own config describes the same blocks: the wrapper changes the names and nothing else)
+    let mut alone = cfg["llm_config"].clone();
+    alone["num_hidden_layers"] = 88.into();
+    let a = describe(&alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(format!("{:?}", a.desc), format!("{:?}", d.desc));
+    assert_eq!(a.embed, "backbone.embeddings.weight");
+    // (transformers' key for the text model reads as the release's)
+    let mut renamed = cfg.clone();
+    let llm = renamed.as_object_mut().unwrap().remove("llm_config").unwrap();
+    renamed["text_config"] = llm;
+    assert_eq!(format!("{:?}", describe(&renamed).unwrap().desc), format!("{:?}", d.desc));
+    let refused = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = cfg.clone();
+        edit(&mut c);
+        describe(&c).unwrap_err().msg
+    };
+    let audio = refused(&|c| c["sound_config"] = serde_json::json!({"model_type": "parakeet_encoder"}));
+    assert_eq!(audio, format!("nemotron_h_omni: {}", super::describe::NEMOTRON_OMNI_AUDIO_NOT_READ));
+    assert!(refused(&|c| c["image_grid"] = 3.into()).contains("image_grid"));
+}
+
+/// Nemotron 3.5 Bolt's released config (tests/fixtures/nemotron_bolt_config.json: the omni wrapper over a puzzle text model) describes with each
+/// mixture-of-experts layer its own: of its 88 layers the 40 of experts hold 240, 304, 368, 432 or 496 of them, 1536 to 2560 wide, 9 a token, as its
+/// `block_configs` say a layer, and the description names exactly the experts each layer has (the counts by width are the release's checkpoint's, as
+/// intake read its headers: 240 of 1536, 3024 of 2048, 5072 of 2304, 5488 of 2560, each an up and a down). It is no family: `fit` and `run` refuse it
+/// by the part the loader of Mamba-2 layers does not run. A layer's dict that is of another type than the pattern's, or sets a key that is not read a
+/// layer, is refused by name; a plain `nemotron_h` config does not read `block_configs`.
+#[test]
+fn nemotron_bolt_describes_each_layers_own_experts() {
+    use super::kinds::{Body, Ffn, Mixer};
+    let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nemotron_bolt_config.json")).unwrap();
+    let cfg: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.mtp_layers), (88, 4096, 131072, 0));
+    let count = |f: &dyn Fn(&Body) -> bool| d.desc.blocks.iter().filter(|b| f(&b.body)).count();
+    assert_eq!((count(&|b| matches!(b, Body::Mixer(Mixer::Mamba2(_)))), count(&|b| matches!(b, Body::Mixer(Mixer::Attention(_))))), (40, 8));
+    // (each layer of experts: its count and its experts' width as its dict says, 9 a token, in a latent of 1024, the shared expert 5376 wide)
+    let dicts = cfg["llm_config"]["block_configs"].as_array().unwrap();
+    let (mut by_count, mut by_width) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+    for (l, (b, roles)) in d.desc.blocks.iter().zip(&d.blocks).enumerate() {
+        let Body::Ffn(Ffn::Moe(m)) = &b.body else { continue };
+        let (want, inter) = (dicts[l]["n_routed_experts"].as_u64().unwrap() as usize, dicts[l]["moe_intermediate_size"].as_u64().unwrap() as usize);
+        assert_eq!((m.experts, m.router.top_k, m.latent.as_ref().map(|x| x.dim), m.router.scale), (want, 9, Some(1024), 5.0), "layer {l}");
+        let names = |role: &str| roles.iter().find(|(r, _)| r == role).map(|(_, s)| s.names()).unwrap();
+        let (up, down) = (names("experts_up"), names("experts_down"));
+        assert_eq!((up.len(), down.len()), (want, want), "layer {l}");
+        assert!(up.iter().all(|n| d.shapes[n] == [inter, 1024]) && down.iter().all(|n| d.shapes[n] == [1024, inter]), "layer {l}");
+        assert_eq!(up[want - 1], format!("language_model.backbone.layers.{l}.mixer.experts.{}.up_proj.weight", want - 1));
+        assert_eq!(d.shapes[&names("shared_up")[0]], [5376, 4096], "layer {l}");
+        assert_eq!((d.shapes[&names("router")[0]].clone(), d.shapes[&names("choice_bias")[0]].clone()), (vec![want, 4096], vec![want]), "layer {l}");
+        *by_count.entry(want).or_insert(0) += 1;
+        *by_width.entry(inter).or_insert(0) += want;
+    }
+    assert_eq!(by_count.into_iter().collect::<Vec<_>>(), [(240, 12), (304, 6), (368, 9), (432, 10), (496, 3)]);
+    assert_eq!(by_width.into_iter().collect::<Vec<_>>(), [(1536, 240), (2048, 3024), (2304, 5072), (2560, 5488)]);
+    assert_eq!(d.unread.len(), 4);
+    assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), d.names(), "a shape for every tensor described");
+    // (no family takes it, and the refusal names the part)
+    assert!(crate::runtime::config::ModelConfig::from_value(&cfg).unwrap().family().is_none());
+    assert_eq!(crate::dynamic::split::not_run(&d), Some(super::kinds::Mamba2::MOE_LAYERS_DIFFER_NOT_RUN));
+    let refusal = crate::support::family(&text, "Bolt").unwrap_err();
+    assert!(format!("{refusal:?}").contains("mixture-of-experts layers that are not all alike"), "{refusal:?}");
+    // (the text model's config alone, under its own names)
+    let mut alone = cfg["llm_config"].clone();
+    let a = describe(&alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((format!("{:?}", a.desc) == format!("{:?}", d.desc), a.embed.as_str()), (true, "backbone.embeddings.weight"));
+    // (Nemotron 3.5 Super-VL's layers are all alike: the same rule does not refuse them)
+    let h = fixture("headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json");
+    let alike = describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(crate::dynamic::split::not_run(&alike), None);
+    let refused = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = alone.clone();
+        edit(&mut c);
+        describe(&c).unwrap_err().msg
+    };
+    assert!(refused(&|c| c["block_configs"][0]["block_type"] = "moe".into()).contains("block_configs[0] is a layer 'E', where the pattern has 'M'"));
+    assert!(refused(&|c| c["block_configs"][1]["moe_latent_size"] = 512.into()).contains("block_configs[1] sets moe_latent_size"));
+    assert!(refused(&|c| c["block_configs"][0]["n_routed_experts"] = 8.into()).contains("block_configs[0] sets n_routed_experts for a layer 'M'"));
+    assert!(refused(&|c| drop(c["block_configs"].as_array_mut().unwrap().pop())).contains("87 block_configs for 88 layers"));
+    assert!(refused(&|c| c["block_configs"][1]["num_experts_per_tok"] = 999.into()).contains("layer 1: 999 experts a token of 240"));
+    assert!(refused(&|c| c["scoring_func"] = "softmax".into()).contains("scoring_func"));
+    // (a plain config's layers are all the config's own: it needs the three keys, and a list of dicts is a key it does not understand)
+    alone["model_type"] = "nemotron_h".into();
+    assert!(describe(&alone).unwrap_err().msg.contains("no n_routed_experts"));
+    (alone["n_routed_experts"], alone["num_experts_per_tok"], alone["moe_intermediate_size"]) = (240.into(), 9.into(), 2048.into());
+    assert!(describe(&alone).unwrap_err().msg.contains("block_configs"));
+}
+
 /// The tiny Qwen3.8-Flash-Next of tests/fixtures/qwen4x_tiny_manifest.json (the tensors transformers saved for that config: Ibis's random model of the `qwen4x`
 /// logits case is made from it): its config describes exactly those tensors, each at its saved shape.
 #[test]
@@ -2677,6 +2798,36 @@ fn dots3_note_describes_its_two_sorts_of_latent_attention() {
     }
 }
 
+/// Hy4's first release (tencent/Hy4-preview's config, its shape's keys), alone and under its vision-language wrapper's type, is refused by the part no
+/// layer kind holds in its form: the indexer with a key a token whose trailing channels turn.
+#[test]
+fn hy4s_first_release_is_refused_by_its_indexer() {
+    for mt in ["hy_v4", "hy_v4_vl"] {
+        let cfg = serde_json::json!({
+            "architectures": ["HYV4ForCausalLM"], "model_type": mt, "hidden_size": 6144, "num_hidden_layers": 78, "num_attention_heads": 64,
+            "q_lora_rank": 2048, "kv_lora_rank": 512, "qk_nope_head_dim": 192, "qk_rope_head_dim": 64, "v_head_dim": 256, "index_topk": 2048,
+            "index_head_dim": 128, "index_n_heads": 32, "hc_mult": 4, "hc_magnitude": 2.0, "n_routed_experts": 256, "num_experts_per_tok": 8,
+            "num_nextn_predict_layers": 1, "vocab_size": 120832,
+        });
+        let e = describe(&cfg).unwrap_err().msg;
+        assert_eq!(e, format!("{mt}: {}", super::describe::HY4_INDEXER_NOT_DESCRIBED));
+        assert!(e.contains("TRAILING `qk_rope_head_dim` channels") && e.contains("\"shared\""), "{e}");
+    }
+}
+
+/// NeoMME (its class's defaults, its shape's keys) is refused as an encoder that reads both ways, with the parts of its layers no kind holds.
+#[test]
+fn neomme_is_refused_as_an_encoder() {
+    let cfg = serde_json::json!({
+        "architectures": ["NeoMMEForMaskedLM"], "model_type": "neomme", "hidden_size": 1024, "embedding_rank": 256, "num_hidden_layers": 17,
+        "num_attention_heads": 16, "num_key_value_heads": 4, "head_dim": 64, "intermediate_size": 3584, "hidden_act": "relu2", "sliding_window": 256,
+        "vocab_size": 131072,
+    });
+    let e = describe(&cfg).unwrap_err().msg;
+    assert_eq!(e, format!("neomme: {}", super::describe::NEOMME_ENCODER_NOT_DESCRIBED));
+    assert!(e.contains("reads the tokens after a token") && e.contains("`lambdas`"), "{e}");
+}
+
 /// Granite Switch (granite-switch-4.1-8b's config, its shape's keys) is refused by the part no layer kind holds: the control-token LoRA switch.
 #[test]
 fn granite_switch_is_refused_by_its_switch() {
@@ -3521,6 +3672,48 @@ fn lfm3_describes_its_three_sorts_of_layers() {
     }
     assert_eq!(d.shapes.get("model.layers.2.self_attn.gate_proj.weight"), Some(&vec![16, 2048]));
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+}
+
+/// LFM3-VL's release (the recorded header, tests/fixtures/headers/LFM3-VL-2B.json) describes as its text model alone under the wrapper: the blocks an
+/// `lfm3` config of its own gives (24 layers of 2048: 13 gated short convolutions, 6 attentions over the whole context and 5 windowed to 256, the head
+/// the embedding), each tensor under `model.language_model.` at the header's shape. Left by name: the vision tower and its projector. A text model of
+/// another type is refused, and a wrapper's key nobody knows is named.
+#[test]
+fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
+    use super::kinds::{Body, Mixer};
+    let h = fixture("headers/LFM3-VL-2B.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.head.is_none(), d.desc.hidden, d.desc.vocab), (48, true, true, 2048, 128_000));
+    let count = |f: &dyn Fn(&Body) -> bool| d.desc.blocks.iter().filter(|b| f(&b.body)).count();
+    assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::ShortConv(c)) if c.taps == 7 && !c.bias)), 13);
+    assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.window.is_none())), 6);
+    assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.window == Some(256))), 5);
+    assert!(d.desc.vision.is_none(), "it reads no image");
+    let left = ["model.vision_tower.", "model.multi_modal_projector."].map(String::from);
+    assert_eq!(d.unread.as_slice(), &left[..]);
+    assert_eq!((d.embed.as_str(), d.final_norm.as_str()), ("model.language_model.embed_tokens.weight", "model.language_model.embedding_norm.weight"));
+    // (the text model's own config describes the same blocks: the wrapper changes the names and nothing else)
+    let mut alone = cfg["text_config"].clone();
+    alone["architectures"] = serde_json::json!(["Lfm3ForCausalLM"]);
+    let a = describe(&alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(format!("{:?}", a.desc), format!("{:?}", d.desc));
+    assert_eq!(a.embed, "model.embed_tokens.weight");
+    let (have, held, named) = (header_names(&h), header_tensors(&h), d.names());
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let parts = |p: &str| have.iter().filter(|n| n.starts_with(p)).count();
+    assert_eq!((named.len(), parts("model.vision_tower."), parts("model.multi_modal_projector."), have.len()), (286, 132, 6, 424));
+    assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), named, "a shape for every tensor described");
+    for (n, want) in &d.shapes {
+        assert_eq!(&held[n].1, want, "{n}");
+    }
+    let refused = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = cfg.clone();
+        edit(&mut c);
+        describe(&c).unwrap_err().msg
+    };
+    assert!(refused(&|c| c["text_config"]["model_type"] = "lfm2".into()).contains("where its text_config is an lfm3 model"));
+    assert!(refused(&|c| c["image_grid"] = 3.into()).contains("image_grid"));
 }
 
 /// A small config of the LFM layout: heads of 8 (4 over 2), a convolution of 3 taps, the layers' sorts as given, and `keys` over them.
@@ -6370,6 +6563,53 @@ fn cosmos3_edge_describes_its_text_model_and_leaves_its_tower_and_generator() {
     let und = left.iter().filter(|n| n.ends_with(".self_attn.k_norm_und_for_gen.weight")).count();
     assert_eq!((left.len(), tower, und), (443 + 294 + 28, 443, 28));
     assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
+}
+
+/// Cosmos3-Nano: the release (its recorded header: the tensors of the shards its root index names in `transformer/` and `vision_encoder/`) describes
+/// as its text model alone, Qwen3-VL's: 36 layers of 4096, each an attention of 32 heads over 8 of 128 with its queries and keys normed a head and
+/// the gated SiLU MLP of 12288, the rotary M-RoPE of sections 24, 20 and 20 at base 5e6 over the whole head, a head of its own. The tensors are the
+/// unified checkpoint's (no prefix, diffusers' names for the attention), each at the header's shape; the vision encoder and the generator's tensors
+/// are left by name, and the checkpoint is read whole. A text model of another type is refused, and a wrapper's key nobody knows is named.
+#[test]
+fn cosmos3_nano_describes_its_text_model_in_the_unified_checkpoint() {
+    use super::kinds::{Act, Body, Ffn, Mixer};
+    let h = fixture("headers/Cosmos3-Nano.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.convention), (72, false, 4096, 151_936, "Cosmos3-Nano"));
+    for (i, b) in d.desc.blocks.iter().enumerate() {
+        assert!(b.norm_out.is_none() && b.norm_in.eps == 1e-6, "block {i}");
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => {
+                assert_eq!((a.heads, a.kv_heads, a.head_dim, a.window, a.bias), (32, 8, 128, None, false), "block {i}");
+                assert!(a.q_norm.is_some() && a.k_norm.is_some() && a.gate.is_none(), "block {i}");
+                let r = a.rope.clone().unwrap();
+                assert_eq!((r.mrope, r.theta, r.dim), (Some([24, 20, 20]), 5e6, 128), "block {i}");
+            }
+            Body::Ffn(Ffn::Mlp(m)) => assert!(i % 2 == 1 && m.gated && m.act == Act::Silu && !m.bias, "block {i}"),
+            _ => panic!("block {i} is no kind of the layout"),
+        }
+    }
+    assert!(d.desc.vision.is_none(), "it reads no image");
+    assert_eq!((d.embed.as_str(), d.final_norm.as_str(), d.head.as_deref()), ("embed_tokens.weight", "norm.weight", Some("lm_head.weight")));
+    let (have, held, named) = (header_names(&h), header_tensors(&h), d.names());
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (36 layers of 11 tensors, the embedding, the final norm and the head)
+    assert_eq!((named.len(), have.len()), (36 * 11 + 3, 1165));
+    assert!(named.contains("layers.35.self_attn.norm_q.weight") && named.contains("layers.0.self_attn.to_out.weight"));
+    assert!(!named.iter().any(|n| n.contains("moe_gen") || n.contains("add_") || n.starts_with("blocks.")));
+    assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), named, "a shape for every tensor described");
+    for (n, want) in &d.shapes {
+        assert_eq!(&held[n].1, want, "{n}");
+    }
+    let refused = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = cfg.clone();
+        edit(&mut c);
+        describe(&c).unwrap_err().msg
+    };
+    assert!(refused(&|c| c["text_config"]["model_type"] = "qwen3".into()).contains("where its text_config is a qwen3_vl_text model"));
+    assert!(refused(&|c| c["image_grid"] = 3.into()).contains("image_grid"));
+    assert!(refused(&|c| c["text_config"]["attention_gate"] = true.into()).contains("attention_gate"));
 }
 
 /// A small config of Cosmos3-Edge's wrapper: heads of 128 (4 over 2), a text model 512 wide, and `keys` over its text config.

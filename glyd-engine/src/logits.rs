@@ -2331,6 +2331,17 @@ pub fn lfm3_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/lfm3_tiny_manifest.json"), out, 0x2026_1127_0000_0051, true, "LFM model")
 }
 
+/// LFM3-VL's small model, its text model alone: `lfm3_random`'s layers (six layers 512 wide, gated short convolutions beside a full and a sliding
+/// attention, each part between two norms, the head the embedding) under the wrapper's names (`names::LFM_VL`: `model.language_model.`). Its config is
+/// the release's wrapper with a vision tower's keys (a small one's), whose tensors it has none of: the description leaves the tower, and the model
+/// reads no images. The family's case, no release's.
+pub fn lfm3_vl_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/lfm3_vl_tiny_manifest.json"), out, LFM3_VL_SEED, true, "LFM3-VL model")
+}
+
+/// The seed of `lfm3_vl_random`'s draw.
+pub const LFM3_VL_SEED: u64 = 0x2026_1203_0000_0041;
+
 /// Cosmos3-Edge's small model, its text model alone (four layers 512 wide, each an attention over the whole context then the MLP of two products and no gate,
 /// relu(x)^2 between them, 1536 wide; 4 query and 2 key-value heads of 128 with no q or k norm, the rotary M-RoPE of sections 24, 20 and 20 at base 1e8,
 /// which a text's tokens turn by as the plain rotary; the head its own matrix, a vocabulary of 4096), in the release's layout: its one shard in the folder
@@ -2342,6 +2353,19 @@ pub fn cosmos_random(out: &Path) -> Result<()> {
 
 /// The seed of `cosmos_random`'s draw.
 pub const COSMOS_SEED: u64 = 0x2026_1129_0000_0071;
+
+/// Cosmos3-Nano's small model, its text model alone (four layers 512 wide, Qwen3-VL's: 4 query and 2 key-value heads of 128 with their queries and keys
+/// normed a head, the rotary M-RoPE of sections 24, 20 and 20 at base 5e6, which a text's tokens turn by as the plain rotary; the gated SiLU MLP of
+/// 1536; the head its own matrix, a vocabulary of 4096), in the release's layout: its one shard in the folder `transformer/` and the root index naming
+/// it, under the release's names (`names::COSMOS_NANO`: the attention's products and norms as diffusers names them). Its config is the release's
+/// wrapper with a vision tower's keys (a small one's), whose tensors it has none of: the description leaves the tower, and the model reads no images.
+/// The family's case, no release's.
+pub fn cosmos_nano_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/cosmos3_nano_tiny_manifest.json"), out, COSMOS_NANO_SEED, true, "Cosmos3-Nano model")
+}
+
+/// The seed of `cosmos_nano_random`'s draw.
+pub const COSMOS_NANO_SEED: u64 = 0x2026_1203_0000_0073;
 
 /// Muse Glimmer's small model (four layers 512 wide, each part between two norms times (1 + their weight), the norms after a part at an eps of 1e-8 and the
 /// others at 1e-5; the embedding normed with no weight; 4 query and 2 key-value heads of 128, the queries and keys normed with no weight, the queries times
@@ -3529,6 +3553,8 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name.ends_with("norm.weight")
             || name.ends_with("layernorm.weight")
             || indexed_norm
+            // (an attention's q and k norms as diffusers names them, Cosmos3-Nano's)
+            || [".self_attn.norm_q.weight", ".self_attn.norm_k.weight"].iter().any(|k| name.ends_with(k))
             || ["hc_norm", "norm_key", "norm_query", "norm_conv", "pre_fc_norm", "lookup_per_head_norms"].iter().any(|k| name.contains(k))
         {
             let plus = norm_plus.unwrap_or(if name.contains(".linear_attn.norm.") || name.contains(".linear_attn.o_norm.") || dense_norms { 1.0 } else { 0.0 });
@@ -4036,6 +4062,16 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "lfm3-vl",
+            family: "LFM3-VL (its text model alone under the wrapper's names, the vision tower left, on the executor)",
+            weights: Weights::Random(lfm3_vl_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
             id: "muse-glimmer",
             family: "Muse Glimmer (Gemma's four norms times (1 + w) at two eps, a normed embedding, an output gate a channel, a capped head, on the executor)",
             weights: Weights::Random(muse_glimmer_random),
@@ -4204,6 +4240,16 @@ pub fn cases() -> Vec<Case> {
             id: "cosmos",
             family: "Cosmos3-Edge's text model (an MLP of relu(x)^2 with no gate, M-RoPE turned as a text's one position, shards in a folder, on the executor)",
             weights: Weights::Random(cosmos_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "cosmos-nano",
+            family: "Cosmos3-Nano's text model (Qwen3-VL's layers under the unified checkpoint's names, shards in a folder, on the executor)",
+            weights: Weights::Random(cosmos_nano_random),
             engine: dense_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -8448,9 +8494,9 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
         "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" | "intern" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "lfm3-vl" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
-        | "minimax-released" | "cosmos" | "alpamayo-edge" | "alpamayo-super" => {
+        | "minimax-released" | "cosmos" | "cosmos-nano" | "alpamayo-edge" | "alpamayo-super" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,

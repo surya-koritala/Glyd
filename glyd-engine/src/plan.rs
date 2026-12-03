@@ -7250,6 +7250,7 @@ mod tests {
             ("Mellum2.1-12B-A2.5B-Instruct", 28, true, 0),
             ("Aion-1.0-Instruct-2.3B", 28, false, 0),
             ("LFM3-1.7B", 24, false, 13 * 2048 * 6 * 4),
+            ("LFM3-VL-2B", 24, false, 13 * 2048 * 6 * 4),
         ] {
             // (a mixture of experts too: the dense engine holds its experts lossless at penguin, and at the block levels in their layout)
             let levels: &[Layout] = &[Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4];
@@ -7312,6 +7313,7 @@ mod tests {
             ("Mellum2.1-12B-A2.5B-Instruct", "kestrel"),
             ("Aion-1.0-Instruct-2.3B", "penguin"),
             ("LFM3-1.7B", "penguin"),
+            ("LFM3-VL-2B", "penguin"),
         ] {
             let (text, _) = recorded_release(name);
             let dir = model_dir("described", name, &text);
