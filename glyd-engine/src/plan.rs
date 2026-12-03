@@ -2746,6 +2746,9 @@ fn where_(p: &Placement, m: &Machine) -> String {
     }
 }
 
+/// What `planned`'s note of a pack given by its own name says after the name (`text` writes that note first, under the model's line).
+const PACK_NOTE: &str = "is a pack at the";
+
 /// The plan as the terminal shows it.
 pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
     let mut s = String::new();
@@ -2757,6 +2760,10 @@ pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
         format!("dense, {:.1}B parameters{tables}", sh.params() / 1e9)
     };
     s += &format!("{model}: {} ({kind}; up to {} tokens of context)\n", sh.arch, sh.max_ctx);
+    // (a pack given by its own name: said first, `planned`'s note of it)
+    if let Some(n) = p.notes.iter().find(|n| n.contains(PACK_NOTE)) {
+        s += &format!("{n}\n");
+    }
     for (i, d) in m.devices.iter().enumerate() {
         let measured = d.stream.map_or(String::new(), |m| format!(" ({m:.0} measured here)"));
         s += &format!("GPU {i}: {} · {} free of {} · {:.0} GB/s{measured}\n", d.name, gb(d.free), gb(d.total), d.bandwidth);
@@ -2798,7 +2805,7 @@ pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
             }
         }
     }
-    for n in &p.notes {
+    for n in p.notes.iter().filter(|n| !n.contains(PACK_NOTE)) {
         s += &format!("note: {n}\n");
     }
     s += &format!(
@@ -2911,6 +2918,14 @@ pub fn release_levels(
 /// scaled to the index's total. `fit` and `run`'s degrade gate both price the ladder's steps on it.
 pub fn shape_of(model: &str, config: &ModelConfig) -> Result<Shape, String> {
     let sh = Shape::from_model(config)?;
+    // (a pack given by its own name: its files are not its parameters at 16 bits, neither its tensors' sizes nor their sum. The shape is its config's,
+    // scaled to the weights its glyd.json says the packs hold and the tensors kept beside them, where the directory is here)
+    if pack_level(model).is_some() {
+        return Ok(match pack_total(model) {
+            Some(total) => sh.scaled_to(total),
+            None => sh,
+        });
+    }
     Ok(match crate::sizes::Table::find(model) {
         Some(t) => sh.with_table(&t).with_tables(&t, &crate::dynamic::tables::ngram_names(config)),
         None => match index_total(model) {
@@ -2933,6 +2948,21 @@ pub struct Planned {
     pub ladder: Option<Ladder>,
     /// The positions the decode predictions are for (`Ask::positions`).
     pub positions: f64,
+    /// The level of the pack MODEL is, where it is one given by its own name (`pack_level`): the plan is of that level alone.
+    pub packed: Option<&'static str>,
+}
+
+/// The layout of the pack MODEL is, where it is one given by its own name: a glyd-v7 directory (its glyd.json's level), a lossless glyd-v4 one, a
+/// repository whose snapshot in the cache is either, or a `glyd/NAME-LEVEL` repository by its name where it is not here yet (`levels::repo_level`).
+/// None for a release. `run` takes a pack at its own level (`cli::level_dir`); `fit` planned every level of one as if it were a release.
+pub(crate) fn pack_level(model: &str) -> Option<crate::weights::Layout> {
+    let given = std::path::Path::new(model);
+    let dir = if given.join("config.json").exists() { Some(given.to_path_buf()) } else { glyd_gpu::save::Source::find(model).ok().map(|s| s.dir) };
+    dir.and_then(|d| match crate::weights::v7_manifest(&d) {
+        Ok(Some((layout, _))) => Some(layout),
+        _ => crate::weights::lossless_manifest(&d).ok().flatten().map(|_| crate::weights::Layout::Tiered),
+    })
+    .or_else(|| levels::repo_level(model))
 }
 
 /// The words for the keys and values' format, the plan's (`LoadPlan::kv_format`: `fit`'s JSON) and the loaded engine's (`/v1/glyd/info`'s `precision.kv`):
@@ -2957,7 +2987,14 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let given = a.need(1, "MODEL").map_err(|e| Refusal::new(e.msg, "glyd-engine fit MODEL[:LEVEL]"))?;
     let (model, layout) = levels::parse(given, a.has("lossy")).map_err(|e| Refusal::new(e.what, e.fix))?;
     let tagged = levels::split_tag(given).1.is_some() || a.has("lossy");
-    let level = tagged.then(|| layout.map_or("penguin", levels::name_of));
+    // (a pack given by its own name, a glyd-v7 directory or a `glyd/NAME-LEVEL` repository: its level is its own and the plan is of that level alone,
+    // as `run` loads it; another level asked of it is refused in run's words)
+    let packed = pack_level(model);
+    let layout = match packed {
+        Some(_) => crate::cli::v7_level(model, packed, tagged.then(|| layout.unwrap_or(crate::weights::Layout::Tiered)))?,
+        None => layout,
+    };
+    let level = (tagged || packed.is_some()).then(|| layout.map_or("penguin", levels::name_of));
     let machine = match a.flag("machine") {
         None => Machine::probe(),
         Some(n) => match Machine::preset(n) {
@@ -3048,7 +3085,11 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         let lad = ladder(&sh, &machine, fam, model, asked, want, &size);
         (lad.plan.is_some() || lad.refusal.is_some()).then_some(lad)
     });
-    Ok(Planned { model: model.to_string(), name, family: fam, shape: sh, machine, plan: p, refusal, ladder, positions: ask.positions() })
+    let packed = packed.and(level);
+    if let Some(l) = packed {
+        p.notes.insert(0, format!("{model} {PACK_NOTE} {l} level: this is the plan of that level alone, the one `glyd run {model}` loads"));
+    }
+    Ok(Planned { model: model.to_string(), name, family: fam, shape: sh, machine, plan: p, refusal, ladder, positions: ask.positions(), packed })
 }
 
 fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
@@ -3069,6 +3110,7 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
         };
         v["degrade"] = f.ladder.as_ref().map_or(serde_json::Value::Null, Ladder::json);
         v["positions"] = serde_json::json!(f.positions);
+        v["pack_level"] = serde_json::json!(f.packed);
         v["quality"] = quality_json;
         // (this computer's limit of locked memory; none for another machine's plan)
         let limit = (!a.has("machine")).then(crate::os::lock_limit);
@@ -3136,6 +3178,20 @@ fn users_note(asked: usize, lp: &LoadPlan) -> Option<String> {
 }
 
 /// The checkpoint's bytes from model.safetensors.index.json, where it is here or on the Hub.
+/// The bytes the weights of the pack MODEL would take at 16 bits (what a release's index gives as its total, `index_total`): two a weight of every
+/// pack its glyd.json lists (its `shape`), and the bytes of the tensors kept beside the packs as they are. None where the directory is not here, is no
+/// glyd-v7 one, or lists no pack.
+fn pack_total(model: &str) -> Option<f64> {
+    let given = std::path::Path::new(model);
+    let dir = if given.join("config.json").exists() { given.to_path_buf() } else { glyd_gpu::save::Source::find(model).ok()?.dir };
+    let (_, manifest) = crate::weights::v7_manifest(&dir).ok().flatten()?;
+    let Value::Object(packs) = manifest.get("packs")? else { return None };
+    let packed: f64 = packs.iter().filter_map(|(_, e)| e.get("shape").and_then(Value::as_u64s)).map(|s| 2.0 * s.iter().product::<u64>() as f64).sum();
+    let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).ok()?;
+    let kept: f64 = ck.files.iter().flat_map(|f| &f.tensors).filter(|(n, _)| !n.contains(".glyd_")).map(|(_, t)| t.bytes as f64).sum();
+    (packed > 0.0).then_some(packed + kept)
+}
+
 fn index_total(model: &str) -> Option<f64> {
     let file = "model.safetensors.index.json";
     let text = std::fs::read_to_string(std::path::Path::new(model).join(file))

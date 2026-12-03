@@ -104,7 +104,7 @@ fn v7_layout(model: &str) -> Done<Option<Layout>> {
 }
 
 /// The level a run takes where MODEL is a glyd-v7 directory (`have`: its layout): its own where none is asked, else the one asked if it is the same, or refused naming both.
-fn v7_level(model: &str, have: Option<Layout>, asked: Option<Layout>) -> Done<Option<Layout>> {
+pub(crate) fn v7_level(model: &str, have: Option<Layout>, asked: Option<Layout>) -> Done<Option<Layout>> {
     match (have, asked) {
         (Some(h), Some(a)) if h != a && !(h == Layout::Int4H && a == Layout::Int4) => {
             Err(Refusal::new(format!("{model} is packed at the {} level, not :{}", level_name(h), level_name(a)), format!("Run it as it is: glyd run {model}")))
@@ -4357,6 +4357,48 @@ mod tests {
 
     /// #136: `pack` parses the model's config.json once too, a GLM-5.3-Flash release's whose keys do not parse included: it was parsed again there to say which key
     /// (the refusal's words are the same). GLM-5.3-Flash's row runs no block level: its save at kestrel is refused in run's words, from that one parse.
+    /// `fit` of a pack given by its own name (a glyd-v7 directory here; a `glyd/NAME-LEVEL` repository's snapshot is one too) plans the pack's own
+    /// level and no other, says that it is a pack and at which level, and counts the model's parameters from its config (a pack's files are smaller
+    /// than the release's, and scaling the shape to them made a 12B model a 3.4B one that planned at kestrel, of a wren pack). Another level asked of
+    /// it is refused in `run`'s words.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn fit_of_a_pack_plans_the_packs_own_level() {
+        let root = std::env::temp_dir().join(format!("glyd-fit-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (release, pack) = (root.join("release"), root.join("release-wren"));
+        crate::logits::random_model("dense", &release).unwrap();
+        let config = crate::runtime::config::ModelConfig::load(&release).unwrap();
+        let source = Source { dir: release.clone(), repo: "release".into(), revision: None };
+        crate::pack::run_of(&source, Some(&config), None, &pack, 2, Layout::Int4, true).unwrap();
+        let (release, pack) = (release.to_str().unwrap(), pack.to_str().unwrap());
+        let fit = |model: &str| crate::plan::planned(&args(&["fit", model, "--machine", "rtx4080s"]));
+        // the release: every level of its row, no word of a pack
+        let whole = fit(release).unwrap_or_else(|r| panic!("{r}"));
+        assert!(whole.packed.is_none() && whole.plan.options.len() > 1, "{:?}", whole.plan.options.iter().map(|o| o.level).collect::<Vec<_>>());
+        // the pack by its own name: its level alone, said so, the parameters the release's
+        let p = fit(pack).unwrap_or_else(|r| panic!("{r}"));
+        assert_eq!(p.packed, Some("wren"));
+        assert_eq!(p.plan.options.iter().map(|o| o.level).collect::<Vec<_>>(), ["wren"]);
+        assert_eq!(p.plan.chosen.as_ref().map(|c| c.level), Some("wren"));
+        // (the model's parameters, by the weights its packs hold: not its packed files' bytes, which are a quarter of the release's)
+        assert!(
+            (p.shape.params() / whole.shape.params() - 1.0).abs() < 0.01,
+            "{} parameters, where the release has {}",
+            p.shape.params(),
+            whole.shape.params()
+        );
+        let text = crate::plan::text(pack, &p.shape, &p.machine, &p.plan);
+        assert!(text.contains("is a pack at the wren level"), "{text}");
+        // the level it is at asked by a tag: the same plan; another: refused as `run` refuses it
+        assert_eq!(fit(&format!("{pack}:wren")).unwrap_or_else(|r| panic!("{r}")).plan.options.len(), 1);
+        for other in ["kestrel", "penguin"] {
+            let Err(r) = fit(&format!("{pack}:{other}")) else { panic!("{other} of a wren pack") };
+            assert!(r.what.contains("is packed at the wren level") && r.what.ends_with(&format!(":{other}")), "{r}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[cfg(feature = "dev")]
     #[test]
     fn pack_parses_a_models_config_once() {
