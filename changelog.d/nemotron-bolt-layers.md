@@ -2,8 +2,7 @@
   wrapper over a puzzle text model, `nemotron_h_puzzle`) at penguin, kestrel, linnet and wren, each mixture-of-experts layer by its own count of
   experts, their width and how many a token takes, as its `block_configs` say a layer. Before, it was refused in words. The family's reader holds
   those three numbers a layer (the latent, the shared expert and the router's scale are the model's), and the loader's packs, a layer's router and the
-  developer checks read them a layer. No GPU has run it: the pull request's GPU job is the first run of the small model below, and no release of it
-  has been loaded on a GPU.
+  developer checks read them a layer. On a GPU its small model below passes its checks (an RTX 4080 SUPER); no release of it has been loaded on a GPU.
 - The expert cache is planned a layer by its own experts where a model's layers differ: a place of a layer is an expert of that layer's bytes, a layer
   of no more experts than the cache has places holds them all on the GPU, the GPU's bytes are counted a layer, and every expert's bytes are their sum.
   A model whose layers are all alike is planned and saved as before, to the byte. In a plan's JSON `experts_per_layer` is then the most a layer has.
@@ -22,4 +21,8 @@
 - A small puzzle model under the omni wrapper (layers of 16, 24 and 12 experts, 1,856 and 1,280 wide, 6, 4 and 5 a token, Mamba-2 and attention layers
   between) is a case of the logits checks, of `levelcheck` at kestrel, linnet and wren and of `kindcheck` (`nemotron-puzzle`), its fixture the CPU
   reference's; `glyd-engine nhrandom OUT --puzzle` makes it, and the GPU job runs `nhtoy` and `nhoffload` (the expert cache at 3, 8 and 14 places a
-  layer) on it.
+  layer) on it. The case is held on its routers' choices, as the other cases with free routers are: its reference leaves choices within 1e-3 of the
+  next expert, which a bf16 engine takes either way (an L4 and an RTX 4080 SUPER each did, a row 2e-3 and 8e-3 of KL from the reference's own
+  choices), and the engine is within the kind's bound of the reference taking the engine's choices, each of them the reference router's own on the
+  engine's input. Its kestrel threshold from penguin is its own (KL mean 6.5e-3, max 4e-2), since a lossy level takes some of those choices another
+  way than penguin does.
