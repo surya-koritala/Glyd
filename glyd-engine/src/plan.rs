@@ -5830,7 +5830,7 @@ pub mod sizing {
         k: &CodesAsk,
     ) -> Done<LoadPlan> {
         let (ctx, chunk) = (k.ctx, k.chunk);
-        let (nl, hidden, inter) = (c.num("num_hidden_layers").unwrap_or(0), c.num("hidden_size").unwrap_or(0), c.num("moe_intermediate_size").unwrap_or(0));
+        let (nl, hidden, inter) = (c.layers().unwrap_or(0), c.num("hidden_size").unwrap_or(0), c.num("moe_intermediate_size").unwrap_or(0));
         let mut cb = crate::cb_pack::CbPack::open_dims(pack, hidden, inter).map_err(cannot)?;
         for side in &k.sides {
             cb = cb.with_side(side).map_err(cannot)?;
@@ -12369,6 +12369,60 @@ mod tests {
             }
             let short = sizing::lossy_plan_with(&a, "nvidia/B", *layout, &c, None, 23 << 30, "NVIDIA RTX 4090", None, Some(30 << 30)).unwrap_err();
             assert!(short.what.contains("of the computer's memory"), "{}", short.what);
+        }
+    }
+
+    /// Nemotron 3.5 Bolt's release as downloaded packs: its config.json exactly as the Hub serves it (the recorded header's: its layers listed in
+    /// `layers_block_type` and `block_configs`, 88 entries each, and no `num_hidden_layers`) and its tensors' names, types and shapes give the packer a
+    /// plan at each lossy level its row has (kestrel, linnet, wren), over the 88 layers the planner counts, a pack for each matrix of each of its
+    /// 13,824 experts; and the same config with either list alone counts the same. v0.36.0's packer asked the config for `num_hidden_layers` by name
+    /// and stopped (`config.json: no num_hidden_layers`) where `fit` had planned the level.
+    #[test]
+    fn nemotron_bolt_as_downloaded_has_a_pack_plan_at_each_level() {
+        use crate::weights::Layout;
+        let (text, header) = recorded_release("NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16");
+        assert_eq!(text.trim(), fixture("nemotron_bolt_config.json").trim(), "the header's config is the release's file");
+        let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(raw.get("num_hidden_layers").is_none() && raw["llm_config"].get("num_hidden_layers").is_none(), "the release does not count its layers");
+        let dir = model_dir("bolt-pack", "bolt", &text);
+        let mut tensors = String::from("{\"tensors\": {");
+        for (i, r) in header.rows.iter().enumerate() {
+            tensors += &format!("{}\"{}\": [\"{}\", {:?}]", if i == 0 { "" } else { ", " }, r.name, r.dtype, r.shape);
+        }
+        header_only_checkpoint(&dir, &(tensors + "}}"));
+        let c = crate::runtime::config::ModelConfig::load(&dir).unwrap();
+        assert_eq!((c.layers(), c.num("num_hidden_layers")), (Some(88), None));
+        let experts = header.rows.iter().filter(|r| r.name.ends_with(".up_proj.weight") && r.name.contains(".mixer.experts.")).count();
+        assert_eq!(experts, 13_824);
+        let a = args(&["run", "nvidia/B"]);
+        for layout in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let plan = crate::pack::level_plan(&dir, layout, Some(&c), None).unwrap_or_else(|e| panic!("{layout:?}: {}", e.msg)).expect("a planned save");
+            let v: serde_json::Value = serde_json::from_str(&plan).unwrap();
+            let puts = v["puts"].as_array().unwrap();
+            let of = |m: &str| puts.iter().filter(|p| p.to_string().contains(".mixer.experts.") && p.to_string().contains(m)).count();
+            assert!(of("up_proj") >= experts && of("down_proj") >= experts, "{layout:?}: {} and {} of {experts}", of("up_proj"), of("down_proj"));
+            for l in [0, 87] {
+                assert!(plan.contains(&format!("language_model.backbone.layers.{l}.")), "{layout:?}: layer {l}");
+            }
+            // (and the planner sizes the level over the same count)
+            let lv = sizing::level_of(&a, "nvidia/B", "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16", layout, &c, None, None, None).unwrap();
+            assert_eq!(lv.experts.unwrap().unwrap().own.len(), 88, "{layout:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        // (either list alone gives the count; neither, none)
+        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let types = v["llm_config"].as_object_mut().unwrap().remove("layers_block_type").unwrap();
+        assert_eq!(mc(&v.to_string()).layers(), Some(88), "block_configs alone");
+        let llm = v["llm_config"].as_object_mut().unwrap();
+        llm.remove("block_configs");
+        assert_eq!(mc(&v.to_string()).layers(), None);
+        v["llm_config"]["layers_block_type"] = types;
+        assert_eq!(mc(&v.to_string()).layers(), Some(88), "layers_block_type alone");
+        // (the small random model CI packs and loads has the release's shape: no count either)
+        #[cfg(feature = "dev")]
+        {
+            let puzzle = mc(crate::kcheck_nh::PUZZLE);
+            assert_eq!((puzzle.layers(), puzzle.num("num_hidden_layers")), (Some(6), None));
         }
     }
 

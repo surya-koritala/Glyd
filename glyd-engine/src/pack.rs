@@ -362,7 +362,7 @@ fn planned(
         Some(h) => crate::runtime::describe::stacked_rows(&d, h)?,
         None => Rows::new(),
     };
-    let layers = c.num("num_hidden_layers").ok_or_else(|| Error("config.json: no num_hidden_layers".into()))?;
+    let layers = c.layers().ok_or_else(|| Error("config.json: no num_hidden_layers, and no list of its layers to count".into()))?;
     let dims = |n: &str| d.shapes.get(n).cloned().or_else(|| shape(n));
     let groups = walk(&d, layers, &dims, form.parts_last, &|_, _| false)?;
     let q = |n: &str| format!("\"{n}\"");
@@ -521,7 +521,7 @@ fn plain_plan(c: &ModelConfig, d: &Described, info: &dyn Fn(&str) -> Option<(Str
     if d.experts_stacked() {
         return err(STACKED_NOT_SAVED);
     }
-    let layers = c.num("num_hidden_layers").ok_or_else(|| Error("config.json: no num_hidden_layers".into()))?;
+    let layers = c.layers().ok_or_else(|| Error("config.json: no num_hidden_layers, and no list of its layers to count".into()))?;
     let nb = d.desc.blocks.len();
     if layers == 0 || !nb.is_multiple_of(layers) || d.blocks.len() != nb {
         return err(format!("{nb} blocks ({} with roles) over {layers} layers", d.blocks.len()));
