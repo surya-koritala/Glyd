@@ -193,6 +193,8 @@ jobs:
           wait "$server" 2> /dev/null || true
           [ "$status" = 0 ] || tail -40 /tmp/tiny-serve.log
           exit "$status"
+      - name: Penguin through serve of small random models of the described layers' row (the run path, which the checks that load a directory themselves do not take; two starts and a completion each; scripts/ci_serve_small.sh)
+        run: bash scripts/ci_serve_small.sh "$E"
       - name: The 12-bit lossless KV pages of a dense model with recurrent layers between its attention ones (a random Qwen3.5-layout model made here, on the executor; kvpages.rs kv12check, logits.rs usercheck --kv12)
         run: |
           "$E" kv12check --case qwen35

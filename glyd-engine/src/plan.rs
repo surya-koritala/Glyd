@@ -453,6 +453,11 @@ pub struct Shape {
     /// `routed` (`routed_active`), and `experts` and `topk` are the most a layer has. 0: every layer `topk` of `experts`.
     pub routed_read: f64,
     pub routed_share: f64,
+    /// Why the planner has no figure for a decode step of this model (`unmodelled_of`: a kind of layer whose time a step is not its weights' and its
+    /// keys' and values' bytes read and a floor a layer, and that no calibration record has), where it has none: `fit` then gives no speed for it until
+    /// it has run on the GPU, and its runs do not move the GPU's band for other models. Set by `planned` and by the load that watches its runs
+    /// (`cli::loaded_report`), not by `shape_of`; not part of the derived form (`Debug`).
+    pub unmodelled: Option<&'static str>,
 }
 
 /// The derived form, with `banks` said only where it is set: the other models' shapes read as they did before the field (the digests of
@@ -928,6 +933,9 @@ pub struct Candidate {
     pub prefill: Option<f64>,
     /// What the speeds stand on: this model's runs here, this GPU's, its class's records or the other classes' (`Device::basis`).
     pub basis: String,
+    /// Why there is no speed to give (`Shape::unmodelled`), where the model has not run at this level on this GPU: `tok_s`, `range` and `prefill` are
+    /// then the figures' own and are not shown (the text says "no estimate", the JSON null).
+    pub unmodelled: Option<&'static str>,
     /// Why it does not fit, where it does not.
     pub why: Option<String>,
     /// The plan `run` loads, where this path is sized by the loader's own numbers (`sizing::size`): the figures above are its. None: an
@@ -951,6 +959,7 @@ impl Candidate {
             range: (prior * b[0], prior * b[2]),
             prefill: prefill.map(|p| p * d.observed_prefill.unwrap_or(1.0)),
             basis: d.basis(),
+            unmodelled: None,
             why: None,
             load: None,
         }
@@ -959,6 +968,14 @@ impl Candidate {
     /// The speeds as `fit --json` has them.
     fn speed_json(&self, v: &mut serde_json::Value) {
         let r = |x: f64| (x * 10.0).round() / 10.0;
+        // (a model the planner has no figure for, not run here yet: no speed, and why)
+        if let Some(why) = self.unmodelled {
+            for k in ["tokens_per_second", "tokens_per_second_p10", "tokens_per_second_p90", "prefill_tokens_per_second"] {
+                v[k] = serde_json::Value::Null;
+            }
+            v["prediction_basis"] = serde_json::json!(format!("no estimate: {why}"));
+            return;
+        }
         v["tokens_per_second"] = serde_json::json!(r(self.tok_s));
         v["tokens_per_second_p10"] = serde_json::json!(r(self.range.0));
         v["tokens_per_second_p90"] = serde_json::json!(r(self.range.1));
@@ -2600,7 +2617,10 @@ fn ratios_in(root: &std::path::Path, keep: &dyn Fn(&serde_json::Value, &serde_js
 /// What the runs on the GPU `gpu` reached against their predictions, from every plan that loaded on it here: the decode band (`Device::observed`) and the prompts'
 /// median (`Device::observed_prefill`). Runs with a draft model are left out: their tokens a step are not the planner's.
 pub fn observed_on(root: &std::path::Path, gpu: &str) -> (Option<[f64; 3]>, Option<f64>) {
-    let (d, p) = ratios_in(root, &|v, s| v["plan"]["gpu"].as_str() == Some(gpu) && !s["drafted"].as_bool().unwrap_or(false));
+    // (nor those of a model whose step the planner has no figure for: how far it ran from its prediction says nothing of another model's)
+    let (d, p) = ratios_in(root, &|v, s| {
+        v["plan"]["gpu"].as_str() == Some(gpu) && !s["drafted"].as_bool().unwrap_or(false) && !s["unmodelled"].as_bool().unwrap_or(false)
+    });
     (band_of(d), band_of(p).map(|b| b[1]))
 }
 
@@ -2618,6 +2638,9 @@ struct Watch {
     decode: Box<dyn Fn(f64) -> f64 + Send>,
     prefill: Option<f64>,
     drafted: bool,
+    /// The model's step is one the planner has no figure for (`Shape::unmodelled`): its runs are kept for its own predictions and are not among the
+    /// GPU's (`observed_on`), which other models are predicted with.
+    unmodelled: bool,
 }
 
 static WATCH: std::sync::Mutex<Option<Watch>> = std::sync::Mutex::new(None);
@@ -2634,11 +2657,13 @@ fn watch_of(root: &std::path::Path, model: &str, plan: &LoadPlan, sh: Shape, m: 
     let in_vram = plan.experts.is_none() && plan.spread.as_ref().is_none_or(|s| s.host_bytes == 0 && s.dense == 0);
     let prefill = if in_vram { prefill_of(&sh, &m.devices[main]) } else { None };
     let lp = plan.clone();
+    let unmodelled = sh.unmodelled.is_some();
     Some(Watch {
         file: memo_file(root, model, plan.level, &plan.gpu),
         decode: Box::new(move |positions| speed_at(&sh, &m, main, &lp, positions)),
         prefill,
         drafted: plan.draft > 0,
+        unmodelled,
     })
 }
 
@@ -2697,6 +2722,9 @@ pub fn observe(prompt: usize, first_s: f64, made: usize, decode_s: f64) {
 /// `observe` against the plan of `w`.
 fn keep(w: &Watch, prompt: usize, first_s: f64, made: usize, decode_s: f64) {
     let mut s = serde_json::json!({"prompt_tokens": prompt, "made": made, "drafted": w.drafted});
+    if w.unmodelled {
+        s["unmodelled"] = true.into();
+    }
     if made > 16 && decode_s > 0.0 {
         let (rate, positions) = ((made - 1) as f64 / decode_s, prompt as f64 + made as f64 / 2.0);
         let predicted = (w.decode)(positions);
@@ -2746,6 +2774,9 @@ fn where_(p: &Placement, m: &Machine) -> String {
     }
 }
 
+/// What `planned`'s note of a pack given by its own name says after the name (`text` writes that note first, under the model's line).
+const PACK_NOTE: &str = "is a pack at the";
+
 /// The plan as the terminal shows it.
 pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
     let mut s = String::new();
@@ -2757,6 +2788,10 @@ pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
         format!("dense, {:.1}B parameters{tables}", sh.params() / 1e9)
     };
     s += &format!("{model}: {} ({kind}; up to {} tokens of context)\n", sh.arch, sh.max_ctx);
+    // (a pack given by its own name: said first, `planned`'s note of it)
+    if let Some(n) = p.notes.iter().find(|n| n.contains(PACK_NOTE)) {
+        s += &format!("{n}\n");
+    }
     for (i, d) in m.devices.iter().enumerate() {
         let measured = d.stream.map_or(String::new(), |m| format!(" ({m:.0} measured here)"));
         s += &format!("GPU {i}: {} · {} free of {} · {:.0} GB/s{measured}\n", d.name, gb(d.free), gb(d.total), d.bandwidth);
@@ -2764,21 +2799,25 @@ pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
     s += &format!("RAM: {} free · {} cores · backend: {}\n", gb(m.ram_free), m.cores, p.backend);
     match &p.chosen {
         Some(c) => {
-            s += &format!(
-                "Plan: {} ({:.1} bits) · {} · {} tokens of context · ~{:.0} tokens/s ({:.0}-{:.0}){}\n",
-                c.level,
-                c.bits,
-                where_(c.placement.as_ref().unwrap(), m),
-                c.context,
-                c.tok_s,
-                c.range.0,
-                c.range.1,
-                c.prefill.map_or(String::new(), |p| format!(" · prompts ~{p:.0} tokens/s"))
-            );
+            let speed = match c.unmodelled {
+                Some(_) => "no speed estimate".to_string(),
+                None => format!(
+                    "~{:.0} tokens/s ({:.0}-{:.0}){}",
+                    c.tok_s,
+                    c.range.0,
+                    c.range.1,
+                    c.prefill.map_or(String::new(), |p| format!(" · prompts ~{p:.0} tokens/s"))
+                ),
+            };
+            s +=
+                &format!("Plan: {} ({:.1} bits) · {} · {} tokens of context · {speed}\n", c.level, c.bits, where_(c.placement.as_ref().unwrap(), m), c.context);
             if let Some(l) = &c.load {
                 s += &format!("  {}\n", l.text());
             }
-            s += &format!("  speeds: {}\n", c.basis);
+            match c.unmodelled {
+                Some(why) => s += &format!("  speeds: no estimate: {why}; once it has run here at this level, what it measured\n"),
+                None => s += &format!("  speeds: {}\n", c.basis),
+            }
         }
         None => s += "Plan: none fits\n",
     }
@@ -2787,18 +2826,12 @@ pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
         match &o.why {
             Some(w) => s += &format!("  {:<12} {:>9}  does not fit: {w}\n", o.level, gb(o.weights)),
             None => {
-                s += &format!(
-                    "  {:<12} {:>9}  {:>7} ctx  ~{:>4.0} tok/s  {}{mark}\n",
-                    o.level,
-                    gb(o.weights),
-                    o.context,
-                    o.tok_s,
-                    where_(o.placement.as_ref().unwrap(), m)
-                )
+                let speed = if o.unmodelled.is_some() { " no estimate".to_string() } else { format!("~{:>4.0} tok/s", o.tok_s) };
+                s += &format!("  {:<12} {:>9}  {:>7} ctx  {speed}  {}{mark}\n", o.level, gb(o.weights), o.context, where_(o.placement.as_ref().unwrap(), m))
             }
         }
     }
-    for n in &p.notes {
+    for n in p.notes.iter().filter(|n| !n.contains(PACK_NOTE)) {
         s += &format!("note: {n}\n");
     }
     s += &format!(
@@ -2911,6 +2944,14 @@ pub fn release_levels(
 /// scaled to the index's total. `fit` and `run`'s degrade gate both price the ladder's steps on it.
 pub fn shape_of(model: &str, config: &ModelConfig) -> Result<Shape, String> {
     let sh = Shape::from_model(config)?;
+    // (a pack given by its own name: its files are not its parameters at 16 bits, neither its tensors' sizes nor their sum. The shape is its config's,
+    // scaled to the weights its glyd.json says the packs hold and the tensors kept beside them, where the directory is here)
+    if pack_level(model).is_some() {
+        return Ok(match pack_total(model) {
+            Some(total) => sh.scaled_to(total),
+            None => sh,
+        });
+    }
     Ok(match crate::sizes::Table::find(model) {
         Some(t) => sh.with_table(&t).with_tables(&t, &crate::dynamic::tables::ngram_names(config)),
         None => match index_total(model) {
@@ -2919,6 +2960,26 @@ pub fn shape_of(model: &str, config: &ModelConfig) -> Result<Shape, String> {
         },
     })
 }
+
+/// Why a decode step of the model of `config` is not what the planner's figures predict (`Shape::unmodelled`), where it is not: an attention with a
+/// DASH router (Unlimited OCR's second release). The prediction is a step's bytes read over the GPU's rate and a floor a layer, fitted on dense models
+/// and on experts held in the computer's memory. This model's step is mostly neither: on an RTX 4080 SUPER, of the GPU's time of a decode step of the
+/// release at kestrel, the router's picks of the blocks to read were 37% (a time that grows with the blocks, so with the positions), its experts 22%
+/// and its attention 15%, every pass run kernel by kernel (no pass replayed as a graph); the step took 2.3 ms at 213 positions and 2.8 ms at 2,250,
+/// where the figures gave 1.3 ms, and with the GPU's band from other models' runs `fit` said 827 tokens a second where 433 were measured.
+pub fn unmodelled_of(config: &ModelConfig) -> Option<&'static str> {
+    unmodelled_in(&crate::runtime::describe::describe_config(config).ok()?)
+}
+
+/// `unmodelled_of` of a model's description (`fit` has it already).
+fn unmodelled_in(d: &crate::runtime::describe::Described) -> Option<&'static str> {
+    use crate::runtime::kinds::{Body, IndexForm, Mixer};
+    let dash = |b: &crate::runtime::kinds::Block| matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, IndexForm::Dash(_))));
+    d.desc.blocks.iter().any(dash).then_some(DASH_UNMODELLED)
+}
+
+/// `unmodelled_of`'s reason for an attention with a DASH router.
+pub const DASH_UNMODELLED: &str = "its sparse attention's router picks the blocks it reads at every step, a time the planner has no measured figure for";
 
 /// What `fit` works out of its arguments: the model, the machine, the plan, and the refusal `run` would give (its reason, after the plan is printed).
 pub struct Planned {
@@ -2933,6 +2994,21 @@ pub struct Planned {
     pub ladder: Option<Ladder>,
     /// The positions the decode predictions are for (`Ask::positions`).
     pub positions: f64,
+    /// The level of the pack MODEL is, where it is one given by its own name (`pack_level`): the plan is of that level alone.
+    pub packed: Option<&'static str>,
+}
+
+/// The layout of the pack MODEL is, where it is one given by its own name: a glyd-v7 directory (its glyd.json's level), a lossless glyd-v4 one, a
+/// repository whose snapshot in the cache is either, or a `glyd/NAME-LEVEL` repository by its name where it is not here yet (`levels::repo_level`).
+/// None for a release. `run` takes a pack at its own level (`cli::level_dir`); `fit` planned every level of one as if it were a release.
+pub(crate) fn pack_level(model: &str) -> Option<crate::weights::Layout> {
+    let given = std::path::Path::new(model);
+    let dir = if given.join("config.json").exists() { Some(given.to_path_buf()) } else { glyd_gpu::save::Source::find(model).ok().map(|s| s.dir) };
+    dir.and_then(|d| match crate::weights::v7_manifest(&d) {
+        Ok(Some((layout, _))) => Some(layout),
+        _ => crate::weights::lossless_manifest(&d).ok().flatten().map(|_| crate::weights::Layout::Tiered),
+    })
+    .or_else(|| levels::repo_level(model))
 }
 
 /// The words for the keys and values' format, the plan's (`LoadPlan::kv_format`: `fit`'s JSON) and the loaded engine's (`/v1/glyd/info`'s `precision.kv`):
@@ -2957,7 +3033,14 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let given = a.need(1, "MODEL").map_err(|e| Refusal::new(e.msg, "glyd-engine fit MODEL[:LEVEL]"))?;
     let (model, layout) = levels::parse(given, a.has("lossy")).map_err(|e| Refusal::new(e.what, e.fix))?;
     let tagged = levels::split_tag(given).1.is_some() || a.has("lossy");
-    let level = tagged.then(|| layout.map_or("penguin", levels::name_of));
+    // (a pack given by its own name, a glyd-v7 directory or a `glyd/NAME-LEVEL` repository: its level is its own and the plan is of that level alone,
+    // as `run` loads it; another level asked of it is refused in run's words)
+    let packed = pack_level(model);
+    let layout = match packed {
+        Some(_) => crate::cli::v7_level(model, packed, tagged.then(|| layout.unwrap_or(crate::weights::Layout::Tiered)))?,
+        None => layout,
+    };
+    let level = (tagged || packed.is_some()).then(|| layout.map_or("penguin", levels::name_of));
     let machine = match a.flag("machine") {
         None => Machine::probe(),
         Some(n) => match Machine::preset(n) {
@@ -2984,6 +3067,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     // (a model a lowering runs only within the positions where its indexers keep every key, `dynamic::lower::whole_within`: its longest context here
     // is those positions, a longer one is refused below in the words of any context past a model's, and the plan says why)
     let described = crate::runtime::describe::describe_config(&config).ok();
+    sh.unmodelled = described.as_ref().and_then(unmodelled_in);
     let whole = described.as_ref().and_then(crate::dynamic::lower::whole_within);
     if let Some(most) = whole {
         sh.max_ctx = sh.max_ctx.min(most);
@@ -3016,6 +3100,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         }
     }
     // (what this model's own runs here reached at a level, where it ran before: its options' speeds and bands)
+    let mut ran: Vec<&'static str> = Vec::new();
     if probed {
         let root = crate::store::cache_root();
         if let Some(d) = machine.devices.iter().max_by_key(|d| d.free) {
@@ -3023,8 +3108,15 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
                 if let Some((b, n)) = observed_for(&root, model, o.level, &d.name) {
                     (o.tok_s, o.range) = (o.prior * b[1], (o.prior * b[0], o.prior * b[2]));
                     o.basis = format!("measured: {n} replies of this model at this level on this GPU");
+                    ran.push(o.level);
                 }
             }
+        }
+    }
+    // (a model whose step the planner has no figure for: no speed at a level it has not run at here, `Shape::unmodelled`)
+    if let Some(why) = sh.unmodelled {
+        for o in p.options.iter_mut().chain(p.chosen.as_mut()).filter(|o| !ran.contains(&o.level)) {
+            o.unmodelled = Some(why);
         }
     }
     // (the machine's refusal first: `run` checks the GPU before it sizes anything)
@@ -3048,7 +3140,11 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         let lad = ladder(&sh, &machine, fam, model, asked, want, &size);
         (lad.plan.is_some() || lad.refusal.is_some()).then_some(lad)
     });
-    Ok(Planned { model: model.to_string(), name, family: fam, shape: sh, machine, plan: p, refusal, ladder, positions: ask.positions() })
+    let packed = packed.and(level);
+    if let Some(l) = packed {
+        p.notes.insert(0, format!("{model} {PACK_NOTE} {l} level: this is the plan of that level alone, the one `glyd run {model}` loads"));
+    }
+    Ok(Planned { model: model.to_string(), name, family: fam, shape: sh, machine, plan: p, refusal, ladder, positions: ask.positions(), packed })
 }
 
 fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
@@ -3069,6 +3165,7 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
         };
         v["degrade"] = f.ladder.as_ref().map_or(serde_json::Value::Null, Ladder::json);
         v["positions"] = serde_json::json!(f.positions);
+        v["pack_level"] = serde_json::json!(f.packed);
         v["quality"] = quality_json;
         // (this computer's limit of locked memory; none for another machine's plan)
         let limit = (!a.has("machine")).then(crate::os::lock_limit);
@@ -3136,6 +3233,20 @@ fn users_note(asked: usize, lp: &LoadPlan) -> Option<String> {
 }
 
 /// The checkpoint's bytes from model.safetensors.index.json, where it is here or on the Hub.
+/// The bytes the weights of the pack MODEL would take at 16 bits (what a release's index gives as its total, `index_total`): two a weight of every
+/// pack its glyd.json lists (its `shape`), and the bytes of the tensors kept beside the packs as they are. None where the directory is not here, is no
+/// glyd-v7 one, or lists no pack.
+fn pack_total(model: &str) -> Option<f64> {
+    let given = std::path::Path::new(model);
+    let dir = if given.join("config.json").exists() { given.to_path_buf() } else { glyd_gpu::save::Source::find(model).ok()?.dir };
+    let (_, manifest) = crate::weights::v7_manifest(&dir).ok().flatten()?;
+    let Value::Object(packs) = manifest.get("packs")? else { return None };
+    let packed: f64 = packs.iter().filter_map(|(_, e)| e.get("shape").and_then(Value::as_u64s)).map(|s| 2.0 * s.iter().product::<u64>() as f64).sum();
+    let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).ok()?;
+    let kept: f64 = ck.files.iter().flat_map(|f| &f.tensors).filter(|(n, _)| !n.contains(".glyd_")).map(|(_, t)| t.bytes as f64).sum();
+    (packed > 0.0).then_some(packed + kept)
+}
+
 fn index_total(model: &str) -> Option<f64> {
     let file = "model.safetensors.index.json";
     let text = std::fs::read_to_string(std::path::Path::new(model).join(file))
@@ -11296,6 +11407,46 @@ mod tests {
         keep(&watch_of(&root, &model, &drafted, f.shape.clone(), m.clone()).unwrap(), 1000, 0.25, 129, 128.0 / (at_wren * 1.6));
         assert_eq!(observed_on(&root, &lp.gpu).0, band);
         assert!(observed_for(&root, &model, "wren", &lp.gpu).is_some_and(|b| b.0[1] > 1.5));
+        // and so are the runs of a model whose step the planner has no figure for (`Shape::unmodelled`): half its prediction says nothing of another's
+        let apart = LoadPlan { level: "linnet", ..lp.clone() };
+        remember_in(&root, &model, &apart, lp.weights, 0);
+        let unmodelled = Shape { unmodelled: Some(DASH_UNMODELLED), ..f.shape.clone() };
+        let at_linnet = speed_at(&unmodelled, &m, 0, &apart, 1064.5);
+        keep(&watch_of(&root, &model, &apart, unmodelled, m.clone()).unwrap(), 1000, 0.25, 129, 128.0 / (at_linnet * 0.5));
+        assert_eq!(observed_on(&root, &lp.gpu).0, band);
+        assert!(observed_for(&root, &model, "linnet", &lp.gpu).is_some_and(|b| (b.0[1] - 0.5).abs() < 1e-9));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `fit` gives no speed for a model whose decode step its figures do not cover, an attention with a DASH router (Unlimited OCR's second release:
+    /// its small random model here): the plan, its sizes and its level are said as for any model, the speeds "no estimate" with the reason, the
+    /// JSON's null. On an RTX 4080 SUPER the release's own figures were 827, 907 and 1,004 tokens a second at kestrel, linnet and wren where 433,
+    /// 452 and 584 were measured. The family's first release, whose attention reads a window and has no router, keeps its estimate.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn no_speed_is_given_for_a_step_the_figures_do_not_cover() {
+        let root = std::env::temp_dir().join(format!("glyd-plan-unmodelled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fit = |case: &str| {
+            let dir = root.join(case);
+            crate::logits::random_model(case, &dir).unwrap();
+            planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap_or_else(|r| panic!("{case}: {r:?}"))
+        };
+        let f = fit("unlimited-ocr-2");
+        assert_eq!(f.shape.unmodelled, Some(DASH_UNMODELLED));
+        let c = f.plan.chosen.as_ref().expect("a plan");
+        assert!(c.unmodelled.is_some() && !f.plan.options.is_empty() && f.plan.options.iter().all(|o| o.why.is_some() || o.unmodelled.is_some()));
+        let t = text("m", &f.shape, &f.machine, &f.plan);
+        assert!(t.contains("tokens of context · no speed estimate\n") && t.contains("  speeds: no estimate: its sparse attention's router"), "{t}");
+        assert!(!t.contains("tokens/s") && !t.contains("tok/s") && t.contains(" ctx   no estimate  "), "{t}");
+        let j: serde_json::Value = serde_json::from_str(&c.json("m", &f.machine)).unwrap();
+        assert!(j["tokens_per_second"].is_null() && j["tokens_per_second_p90"].is_null() && j["prefill_tokens_per_second"].is_null(), "{j}");
+        assert!(j["prediction_basis"].as_str().is_some_and(|b| b.starts_with("no estimate: ")) && j["weights_bytes"].as_u64().is_some_and(|w| w > 0), "{j}");
+        // (the first release: a window and no router)
+        let first = fit("unlimited-ocr");
+        let c = first.plan.chosen.as_ref().expect("a plan");
+        assert!(first.shape.unmodelled.is_none() && c.unmodelled.is_none() && c.tok_s > 0.0);
+        assert!(text("m", &first.shape, &first.machine, &first.plan).contains("tokens/s"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

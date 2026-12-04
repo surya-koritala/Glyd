@@ -104,7 +104,7 @@ fn v7_layout(model: &str) -> Done<Option<Layout>> {
 }
 
 /// The level a run takes where MODEL is a glyd-v7 directory (`have`: its layout): its own where none is asked, else the one asked if it is the same, or refused naming both.
-fn v7_level(model: &str, have: Option<Layout>, asked: Option<Layout>) -> Done<Option<Layout>> {
+pub(crate) fn v7_level(model: &str, have: Option<Layout>, asked: Option<Layout>) -> Done<Option<Layout>> {
     match (have, asked) {
         (Some(h), Some(a)) if h != a && !(h == Layout::Int4H && a == Layout::Int4) => {
             Err(Refusal::new(format!("{model} is packed at the {} level, not :{}", level_name(h), level_name(a)), format!("Run it as it is: glyd run {model}")))
@@ -362,7 +362,7 @@ pub(crate) fn shape_checks(name: &str, cfg: &Config, fit: &LoadPlan) -> Done<()>
 /// The bytes of the packed copy a first run writes into the engine's cache: `pack` (the plan's weights), and none where the copy is made already (a glyd-v7 save at
 /// the layout in the model's place in the cache).
 fn first_run_pack_bytes(pack: u64, layout: Layout, source: Option<&Source>) -> u64 {
-    let made = source.is_some_and(|s| store::cached_pack(&store::packed_dir(s, layout), layout));
+    let made = source.is_some_and(|s| store::saved(&store::packed_dir(s, layout), layout));
     if made {
         0
     } else {
@@ -486,7 +486,9 @@ fn loaded_report(model: &str, c: &ModelConfig, plan: &LoadPlan, gpus: &[&Gpu], w
     let used = crate::dev::keeping_context(|| gpus.iter().map(|gpu| Dev::probe(gpu.ordinal).map_or(0, |g| gpu.free.saturating_sub(g.free))).sum::<u64>());
     crate::plan::remember_in(&store::cache_root(), model, plan, weights, used);
     // (the replies that follow are measured against the plan's prediction and kept with it: src/plan.rs `observe`)
-    if let Ok(sh) = crate::plan::shape_of(model, c) {
+    if let Ok(mut sh) = crate::plan::shape_of(model, c) {
+        // (a model whose step the planner has no figure for: its runs are its own, not the GPU's)
+        sh.unmodelled = crate::plan::unmodelled_of(c);
         crate::plan::watch_in(&store::cache_root(), model, plan, sh, crate::plan::Machine::probe());
     }
     if let Some(path) = crate::tune!("GLYD_PLAN_REPORT") {
@@ -3385,6 +3387,41 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Penguin through the run path (`level_dir`, what `run`, `serve` and `prepare` load from) of small random models of the described layers' row
+    /// with routed experts: the release's own directory, read as stored, and no save. The row's loader reads a release's experts at the lossless level
+    /// from its own tensors alone (`dynamic::experts`), so a save of them, which the packer does make where an expert is a tensor of its own
+    /// (Unlimited OCR's two releases, Mellum's, Cohere's with experts), ended a run at the first expert asked for, while the checks that load the
+    /// release's directory themselves passed. Every random case of the logits checks' table of this row with experts was swept so once: 17 cases, of
+    /// which the packer planned such a save for six (these four, Flint's and Kolibri's); the others' experts are stacked or stored in a form it does
+    /// not save, and were read as stored already (Granite Swash's with experts here).
+    #[cfg(feature = "dev")]
+    #[test]
+    fn penguin_of_a_described_release_with_experts_is_read_as_stored() {
+        use crate::runtime::kinds::{Body, Ffn};
+        let root = std::env::temp_dir().join(format!("glyd-experts-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ui = RefCell::new(Ui::silent());
+        let g = gpu("NVIDIA GeForce RTX 4080 SUPER", (8, 9), 15);
+        // (whether the packer plans a save of the case's experts, a tensor each: where it does not, the release was read as stored before too)
+        const SWEEP: [(&str, bool); 5] = [("unlimited-ocr", true), ("unlimited-ocr-2", true), ("mellum", true), ("cohere2-moe", true), ("granite-moe", false)];
+        for (case, an_expert_a_tensor) in SWEEP {
+            let dir = root.join(case);
+            crate::logits::random_model(case, &dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let model = dir.to_str().unwrap();
+            let c = model_config(model).unwrap();
+            assert!(dynamic_family(model).is_none() && c.family().and_then(|f| crate::support::row(f).saves).is_some_and(|s| s.plain && !s.penguin), "{case}");
+            let (d, _) = crate::runtime::describe::describe_dir_of(&dir, &c).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            assert!(d.desc.blocks.iter().any(|b| matches!(&b.body, Body::Ffn(Ffn::Moe(_)))), "{case}: routed experts");
+            // (the packer does plan a save of an expert a tensor, and the run does not take it)
+            let why = crate::pack::tiered_unsaved(&dir, &c).unwrap_or_else(|| panic!("{case}: a save of its experts, which no loader reads"));
+            assert_eq!(why == crate::pack::EXPERTS_READ_AS_STORED, an_expert_a_tensor, "{case}: {why}");
+            let at = level_dir(&args(&["run", model]), model, Layout::Tiered, &g, std::slice::from_ref(&g), &ui).unwrap_or_else(|r| panic!("{case}: {r}"));
+            assert_eq!(at, (dir.clone(), None, Layout::Tiered), "{case}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn supports_is_the_kind_of_model_alone() {
         let q = dir_with("supports-q", DENSE);
@@ -4322,6 +4359,48 @@ mod tests {
 
     /// #136: `pack` parses the model's config.json once too, a GLM-5.3-Flash release's whose keys do not parse included: it was parsed again there to say which key
     /// (the refusal's words are the same). GLM-5.3-Flash's row runs no block level: its save at kestrel is refused in run's words, from that one parse.
+    /// `fit` of a pack given by its own name (a glyd-v7 directory here; a `glyd/NAME-LEVEL` repository's snapshot is one too) plans the pack's own
+    /// level and no other, says that it is a pack and at which level, and counts the model's parameters from its config (a pack's files are smaller
+    /// than the release's, and scaling the shape to them made a 12B model a 3.4B one that planned at kestrel, of a wren pack). Another level asked of
+    /// it is refused in `run`'s words.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn fit_of_a_pack_plans_the_packs_own_level() {
+        let root = std::env::temp_dir().join(format!("glyd-fit-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (release, pack) = (root.join("release"), root.join("release-wren"));
+        crate::logits::random_model("dense", &release).unwrap();
+        let config = crate::runtime::config::ModelConfig::load(&release).unwrap();
+        let source = Source { dir: release.clone(), repo: "release".into(), revision: None };
+        crate::pack::run_of(&source, Some(&config), None, &pack, 2, Layout::Int4, true).unwrap();
+        let (release, pack) = (release.to_str().unwrap(), pack.to_str().unwrap());
+        let fit = |model: &str| crate::plan::planned(&args(&["fit", model, "--machine", "rtx4080s"]));
+        // the release: every level of its row, no word of a pack
+        let whole = fit(release).unwrap_or_else(|r| panic!("{r}"));
+        assert!(whole.packed.is_none() && whole.plan.options.len() > 1, "{:?}", whole.plan.options.iter().map(|o| o.level).collect::<Vec<_>>());
+        // the pack by its own name: its level alone, said so, the parameters the release's
+        let p = fit(pack).unwrap_or_else(|r| panic!("{r}"));
+        assert_eq!(p.packed, Some("wren"));
+        assert_eq!(p.plan.options.iter().map(|o| o.level).collect::<Vec<_>>(), ["wren"]);
+        assert_eq!(p.plan.chosen.as_ref().map(|c| c.level), Some("wren"));
+        // (the model's parameters, by the weights its packs hold: not its packed files' bytes, which are a quarter of the release's)
+        assert!(
+            (p.shape.params() / whole.shape.params() - 1.0).abs() < 0.01,
+            "{} parameters, where the release has {}",
+            p.shape.params(),
+            whole.shape.params()
+        );
+        let text = crate::plan::text(pack, &p.shape, &p.machine, &p.plan);
+        assert!(text.contains("is a pack at the wren level"), "{text}");
+        // the level it is at asked by a tag: the same plan; another: refused as `run` refuses it
+        assert_eq!(fit(&format!("{pack}:wren")).unwrap_or_else(|r| panic!("{r}")).plan.options.len(), 1);
+        for other in ["kestrel", "penguin"] {
+            let Err(r) = fit(&format!("{pack}:{other}")) else { panic!("{other} of a wren pack") };
+            assert!(r.what.contains("is packed at the wren level") && r.what.ends_with(&format!(":{other}")), "{r}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[cfg(feature = "dev")]
     #[test]
     fn pack_parses_a_models_config_once() {

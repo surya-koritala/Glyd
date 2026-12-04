@@ -1980,11 +1980,52 @@ fn fim_tokens(tok: &Tok) -> Option<[&'static str; 3]> {
     SETS.into_iter().find(|set| set.iter().all(|t| tok.encode_with(t, false).is_ok_and(|ids| ids.len() == 1 && added.contains(&ids[0]))))
 }
 
+/// The request's messages as the chat template `c` reads them: `tools::template_messages_with`'s (a content of parts flattened to a string, as vLLM
+/// makes it for a template that reads strings), but a message the client gave as parts of text alone handed on as those parts where the template
+/// reads that role's content as a list of typed parts (`Chat::typed_roles`). A string stays a string. This is what transformers'
+/// `apply_chat_template` gives a template, the form the client sent: Gemma 4's template writes `text | trim + ' '` for each part of a system message
+/// and `content | trim` for a string, so the two are different prompts by a token, and Glyd flattened the first into the second. (vLLM hands this
+/// template every content as parts, a plain string too, by its own reading of the template; a string here stays what the template's own branch for
+/// strings writes.) `keep_first` and `keep_last`: the first message where it is a system one, and the last, are left as text (the JSON rule is
+/// appended to the one, and a reply goes on from the other's text).
+pub(crate) fn messages_for(
+    c: Option<&Chat>,
+    v: &Value,
+    images: Option<&mut Vec<String>>,
+    keep_first: bool,
+    keep_last: bool,
+) -> std::result::Result<Vec<Value>, String> {
+    let mut messages = tools::template_messages_with(v, images)?;
+    let typed = c.map_or([false; 3], Chat::typed_roles);
+    if typed == [false; 3] {
+        return Ok(messages);
+    }
+    let n = messages.len();
+    for (i, (m, parts)) in messages.iter_mut().zip(tools::text_parts(v)).enumerate() {
+        let role = match m.get("role").and_then(Value::as_str) {
+            Some("system" | "developer") => 0,
+            Some("user") => 1,
+            Some("assistant") => 2,
+            _ => continue,
+        };
+        if !typed[role] || (keep_first && i == 0 && role == 0) || (keep_last && i + 1 == n) {
+            continue;
+        }
+        if let (Value::Object(pairs), Some(parts)) = (m, parts) {
+            if let Some((_, content)) = pairs.iter_mut().find(|(k, _)| k == "content") {
+                *content = Value::Array(parts);
+            }
+        }
+    }
+    Ok(messages)
+}
+
 /// The text of a chat prompt (the template's, with the tools, and a forced call's opening at its end), whether it ends inside the thinking, and that opening; and its images' URLs in order
 /// where the model reads images (`vision::PREP`).
 fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(String, bool, String, Vec<String>)> {
     let mut urls = Vec::new();
-    let mut messages = tools::template_messages_with(v, crate::vision::PREP.get().map(|_| &mut urls)).map_err(Error)?;
+    let mut messages =
+        messages_for(sh.chat.as_ref(), v, crate::vision::PREP.get().map(|_| &mut urls), json_rule(v).is_some(), api.continuing).map_err(Error)?;
     let standalone = STANDALONE.load(Ordering::Relaxed);
     let Some(c) = sh.chat.as_ref() else {
         // (a model with no template: lines of `role: text`)
@@ -4772,6 +4813,8 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
     // (the scheduler's figures and its sequences' counts go where the server's own do: the model's runtime context)
     let rt = shared.rt.clone();
     sched.set_context(rt.clone());
+    // (a reply ends at the tokenizer's end token and at the chat template's end of turn too, whatever the config's end tokens are)
+    sched.end_also(&shared.tok.turn_ends(shared.chat.as_ref()));
     describe(&shared);
     // A thread of its own takes the jobs off the queue as they come: the requests' threads (which parse, tokenize and apply the chat template) start at once, and not at the end of the prompt pass or decode
     // step the scheduler is in (20 ms of every first token with eight requests at once), and the sequences they make are passed on; the scheduler takes them in at its next round.
@@ -7065,6 +7108,49 @@ pub(crate) mod tests {
 
     const WEATHER: &str = r#"{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}"#;
 
+    /// A message's content reaches the chat template in the form the client gave it, where the template reads both: Gemma 4's own template (the
+    /// fixture) writes a space after each part of a system message given as parts and none after one given as a string, so the two are one token
+    /// apart (236743, a space, before `<turn|>`: the recorded vLLM run's 36 ids against Glyd's 35, vLLM handing this template every content as parts).
+    /// A string is the template's string branch, as transformers renders it; parts are its parts branch, as transformers and vLLM render them: Glyd
+    /// flattened parts to a string. A user's parts are written one after another as the template writes them, not joined by new lines. A template
+    /// that reads strings alone (Qwen3's) still gets the parts' texts joined by new lines, and the JSON rule still goes into a system message's text.
+    #[test]
+    fn content_reaches_the_template_in_the_form_it_was_given() {
+        let shared = |template: &str| Shared {
+            tok: crate::tok::tests::toy(&["x"]),
+            chat: Some(Chat::from_template(template).unwrap()),
+            name: "m".into(),
+            defaults: Params::default(),
+            window: 4096,
+            vocab: 2048,
+            operator: Operator::default(),
+            refused: &[],
+            rt: crate::runtime::context::Context::process().clone(),
+        };
+        let text = |sh: &Shared, system: &str, user: &str, extra: &str| -> String {
+            let v = json::parse(&format!(r#"{{"messages":[{{"role":"system","content":{system}}},{{"role":"user","content":{user}}}]{extra}}}"#)).unwrap();
+            let api = api_of(&v, true, 2048).unwrap();
+            chat_text_of(sh, &v, &api, &request_of(&v, 4096, &Params::default())).unwrap().0
+        };
+        let (string, part) = (r#""Answer in one sentence.""#, r#"[{"type":"text","text":"Answer in one sentence."}]"#);
+        let gemma = shared(gemma_template());
+        assert_eq!(gemma.chat.as_ref().unwrap().typed_roles(), [true, true, true]);
+        let as_string = text(&gemma, string, r#""Why is the sky blue?""#, "");
+        assert!(as_string.starts_with("<|turn>system\nAnswer in one sentence.<turn|>\n<|turn>user\nWhy is the sky blue?<turn|>\n"), "{as_string:?}");
+        let as_parts = text(&gemma, part, r#"[{"type":"text","text":"Why is the sky blue?"}]"#, "");
+        assert!(as_parts.starts_with("<|turn>system\nAnswer in one sentence. <turn|>\n<|turn>user\nWhy is the sky blue?<turn|>\n"), "{as_parts:?}");
+        // (a user's parts as the template writes them, each trimmed and nothing between; a part given as a bare string is a text part)
+        let two = text(&gemma, string, r#"[{"type":"text","text":"Why is "},"the sky blue?"]"#, "");
+        assert!(two.contains("<|turn>user\nWhy isthe sky blue?<turn|>"), "{two:?}");
+        // (the JSON rule is appended to the system message's text, whatever form it came in)
+        let ruled = text(&gemma, part, r#""hi""#, r#","response_format":{"type":"json_object"}"#);
+        assert!(ruled.contains("Answer in one sentence.\n\n") && !ruled.contains("sentence. <turn|>"), "{ruled:?}");
+        // (a template that reads strings alone: the parts' texts joined by new lines, as before)
+        let qwen = shared(&qwen3_template());
+        assert_eq!(qwen.chat.as_ref().unwrap().typed_roles(), [false, false, false]);
+        assert!(text(&qwen, part, r#"[{"type":"text","text":"a"},{"type":"text","text":"b"}]"#, "").contains("<|im_start|>user\na\nb<|im_end|>"));
+    }
+
     /// vLLM's `continue_final_message`: the last message left open as transformers renders it (the turn's end cut where its text ends; a template that strips the
     /// text, cut at the text's own end), no generation prompt (Qwen3's writes a last answer after its empty thinking); with no template, the last line open.
     /// Refused in words: with `add_generation_prompt` true, a value that is not true or false, a call `tool_choice` requires, a grammar, a template that drops it.
@@ -7448,11 +7534,16 @@ pub(crate) mod tests {
 
     /// `serve_script` with the chat template given.
     pub(crate) fn serve_script_with(reply: &str, template: &str) -> std::net::SocketAddr {
+        serve_script_marked(reply, template, "<|im_end|>")
+    }
+
+    /// `serve_script_with` where the reply's special token is `mark` (a piece of its own, and a special token of the tokenizer).
+    pub(crate) fn serve_script_marked(reply: &str, template: &str, mark: &str) -> std::net::SocketAddr {
         // (a special token of the reply is a piece of its own)
         let mut pieces: Vec<String> = Vec::new();
-        for (k, part) in reply.split("<|im_end|>").enumerate() {
+        for (k, part) in reply.split(mark).enumerate() {
             if k > 0 {
-                pieces.push("<|im_end|>".to_string());
+                pieces.push(mark.to_string());
             }
             let chars: Vec<char> = part.chars().collect();
             pieces.extend(chars.chunks(4).map(|c| c.iter().collect::<String>()));
@@ -7470,7 +7561,7 @@ pub(crate) mod tests {
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         let window = f.store.len() * crate::kv::PAGE;
         let shared = Arc::new(Shared {
-            tok: crate::tok::tests::toy(&refs),
+            tok: crate::tok::tests::toy_with(&refs, &[mark]),
             chat: Some(Chat::from_template(template).unwrap()),
             name: "fake".into(),
             defaults: Params { temperature: 0.0, ..Params::default() },
@@ -7484,6 +7575,52 @@ pub(crate) mod tests {
         let addr = listen("127.0.0.1:0", "fake", window, None, false, tx.clone()).unwrap();
         std::thread::spawn(move || work_with(&mut Sched::new(f, 4), shared, &rx, &tx));
         addr
+    }
+
+    /// A chat reply ends where the model's own chat template ends a turn, for every family's template the repository holds: the engine's end token here
+    /// is another (the fake's, as Qwen3.5-0.8B's config names `<|endoftext|>` and its template ends a turn with `<|im_end|>`), the model writes the
+    /// template's end of turn and then more, and the reply is the text before it, finished by `stop`, its usage counting the end token: what vLLM
+    /// answers. Before this a reply ran on to the config's end token. A plain completion ends there too, and not with `ignore_eos`. Kimi-K3's
+    /// `<|close|>` closes a part of a turn and ends no reply.
+    #[test]
+    fn a_chat_ends_at_its_templates_end_of_turn() {
+        let chat = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":6,"temperature":0}"#;
+        let reply = |addr, path: &str, body: &str| {
+            let (st, text) = call(addr, path, body);
+            assert_eq!(st, 200, "{text}");
+            let d = json::parse(&text).unwrap();
+            let c = at(&d, &["choices", "0"]).clone();
+            // (the reply's text: a chat's content, or its thinking where the template's prompt opens the thinking and the reply is all of it)
+            let said = |m: &Value| ["content", "reasoning_content"].iter().filter_map(|k| m.get(k)?.as_str()).find(|t| !t.is_empty()).map(str::to_string);
+            let text = c.get("message").map_or_else(|| at(&c, &["text"]).as_str().map(str::to_string), said);
+            (text, at(&c, &["finish_reason"]).as_str().map(str::to_string), at(&d, &["usage", "completion_tokens"]).as_i64())
+        };
+        let qwen3 = qwen3_template();
+        for (family, template, mark) in [
+            ("Qwen3", qwen3.as_str(), "<|im_end|>"),
+            ("Qwen3.5", qwen35_template(), "<|im_end|>"),
+            ("Qwen3.8", include_str!("../tests/fixtures/chat_qwen38_tools.jinja"), "<|im_end|>"),
+            ("Gemma 4", gemma_template(), "<turn|>"),
+            ("GLM-5.3", include_str!("../tests/fixtures/chat_glm53_tools.jinja"), "<|user|>"),
+            ("DeepSeek-V4.1", include_str!("../tests/fixtures/chat_deepseek_v41.jinja"), "<｜end▁of▁sentence｜>"),
+            ("Nemotron 3", include_str!("../tests/fixtures/chat_nemotron3_tools.jinja"), "<|im_end|>"),
+            ("Ergo", include_str!("../tests/fixtures/chat_ergo.jinja"), "<ctrl100>"),
+            ("Muse", include_str!("../tests/fixtures/chat_muse_atem.jinja"), "<|eot|>"),
+        ] {
+            let addr = serve_script_marked(&format!("abcd{mark}wxyz"), template, mark);
+            let (text, finish, made) = reply(addr, "/v1/chat/completions", chat);
+            assert_eq!((finish.as_deref(), made), (Some("stop"), Some(2)), "{family}");
+            // (Muse's reply is read by its own markup, which this script does not write: its count and its finish say where it ended)
+            assert!(text.as_deref() == Some("abcd") || family == "Muse", "{family}: {text:?}");
+            let (text, finish, made) = reply(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":6,"temperature":0}"#);
+            assert_eq!((finish.as_deref(), made), (Some("stop"), Some(2)), "{family}: a completion");
+            assert!(text.as_deref() == Some("abcd") || family == "Muse", "{family}: a completion: {text:?}");
+            let (_, finish, made) = reply(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":6,"temperature":0,"ignore_eos":true}"#);
+            assert_eq!((finish.as_deref(), made), (Some("length"), Some(6)), "{family}: ignore_eos");
+        }
+        let addr = serve_script_marked("abcd<|close|>wxyz", crate::chat::KIMI_CHAT, "<|close|>");
+        let (text, _, made) = reply(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":6,"temperature":0}"#);
+        assert!(text.as_deref().is_some_and(|t| t.ends_with("wxyz")) && made > Some(2), "Kimi-K3: a mark inside a turn: {text:?} {made:?}");
     }
 
     /// A streamed chat answer put together: (thinking, content, the calls as (id, name, arguments) by index, the finish reasons, the usage's completion tokens).
@@ -8675,14 +8812,15 @@ pub(crate) mod tests {
     /// prompt, its prompts given in each way vLLM takes them (each a choice of its own, with its index), its default length, the id of the request, and a template that is not given the generation prompt.
     #[test]
     fn fields_that_shape_a_reply() {
-        let addr = serve_script("Hello world END and more<|im_end|> tail");
+        // (a special token that is not the template's end of a turn, where the reply would end: `a_chat_ends_at_its_templates_end_of_turn`)
+        let addr = serve_script_marked("Hello world END and more<|file_sep|> tail", &qwen3_template(), "<|file_sep|>");
         let text = |extra: &str| -> String {
             let (st, body) = call(addr, "/v1/completions", &format!("{{\"prompt\":\"hi\",\"max_tokens\":100,\"temperature\":0{extra}}}"));
             assert_eq!(st, 200, "{body}");
             at(&json::parse(&body).unwrap(), &["choices", "0", "text"]).as_str().unwrap().to_string()
         };
         assert_eq!(text(""), "Hello world END and more tail", "the special token is left out of the text");
-        assert_eq!(text(",\"skip_special_tokens\":false"), "Hello world END and more<|im_end|> tail");
+        assert_eq!(text(",\"skip_special_tokens\":false"), "Hello world END and more<|file_sep|> tail");
         assert_eq!(text(",\"stop\":[\"END\"]"), "Hello world ");
         assert_eq!(text(",\"stop\":[\"END\"],\"include_stop_str_in_output\":true"), "Hello world END");
         assert_eq!(text(",\"echo\":true,\"stop\":[\"END\"]"), "hiHello world ");

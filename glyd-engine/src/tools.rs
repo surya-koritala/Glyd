@@ -656,6 +656,26 @@ fn parts_text(parts: &[Value], mut images: Option<&mut Vec<String>>) -> Result<S
     Ok(texts.join(if saw_image { "" } else { "\n" }))
 }
 
+/// Each message of the request that was given as parts of text alone (strings, or `{"type": "text", "text": ...}`; one part or more): those parts, each
+/// as `{"type": "text", "text": ...}`. None for a message given as a string, as nothing, or with a part that is not text (an image's place is written
+/// into the flattened text, `parts_text`).
+pub fn text_parts(v: &Value) -> Vec<Option<Vec<Value>>> {
+    fn part(p: &Value) -> Option<&str> {
+        match p {
+            Value::String(s) => Some(s.as_str()),
+            Value::Object(_) if p.get("type").and_then(Value::as_str).is_none_or(|t| t == "text") => p.get("text").and_then(Value::as_str),
+            _ => None,
+        }
+    }
+    let of = |m: &Value| match m.get("content") {
+        Some(Value::Array(parts)) if !parts.is_empty() => {
+            parts.iter().map(|p| part(p).map(|t| obj(vec![("type", Value::from("text")), ("text", Value::from(t))]))).collect::<Option<Vec<Value>>>()
+        }
+        _ => None,
+    };
+    v.get("messages").and_then(Value::as_array).map(|l| l.iter().map(of).collect()).unwrap_or_default()
+}
+
 /// An image's place in the text as Qwen's chat templates write it: the image's tokens are the one `<|image_pad|>` token repeated (the server's, once the image is read).
 pub const IMAGE_PLACE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
