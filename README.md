@@ -130,7 +130,7 @@ Glyd supports model families, not individual models: any size or fine-tune of th
 | Alpamayo | penguin, kestrel, linnet, wren |
 | Ergo | penguin, kestrel, linnet, wren |
 | Intern | penguin, kestrel, linnet, wren |
-| Unlimited OCR | penguin |
+| Unlimited OCR | penguin, kestrel, linnet, wren |
 | Step | penguin |
 
 The engine tells a family by a model's `config.json`, not by its name.

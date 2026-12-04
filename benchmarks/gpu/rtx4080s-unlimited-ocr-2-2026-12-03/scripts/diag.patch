@@ -1,0 +1,126 @@
+diff --git a/glyd-engine/src/dynamic/kindcheck.rs b/glyd-engine/src/dynamic/kindcheck.rs
+index 90bb52e37..b1a6cb907 100644
+--- a/glyd-engine/src/dynamic/kindcheck.rs
++++ b/glyd-engine/src/dynamic/kindcheck.rs
+@@ -490,6 +490,45 @@ fn picks_of(b: &mut RefLayer, seq: u32) -> Result<(&mut std::collections::VecDeq
+     }
+ }
+ 
++/// A diagnostic: one row of a DASH router, the reference's on its own inputs, the reference's arithmetic on the engine's traced inputs, and how far the inputs are apart.
++#[allow(clippy::too_many_arguments)]
++fn dash_dump(ix: &Indexer, blk: &RefLayer, row: Option<&crate::logits::PickRow>, p: usize, l: usize, b: usize, got: &[f32], want: &[f32]) -> Result<()> {
++    use crate::runtime::reference::attention::{dash_picks, dash_summary, entmax15, KvCache};
++    let crate::runtime::kinds::IndexForm::Dash(dd) = &ix.form else { return Ok(()) };
++    let Some(SeqState::Attention(c)) = blk.seqs.get(&0) else { return err("no attention cache") };
++    let (Some(r), Some(row)) = (c.dash.as_ref(), row) else { return err("no DASH read or no traced row") };
++    let mx = |v: &[f32]| v.iter().fold(0f32, |m, x| m.max(x.abs()));
++    let dif = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
++    let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
++    let dim = ix.head_dim;
++    println!("DASHDUMP L{l} B{b} position {p}: blocks of {}, local {} blocks, read {} of the best {}, scale {} floor {} sigma {}; the reference's prompt {:?}, the engine's {:?}", ix.block, dd.local, ix.top_k / ix.block, dd.top_m, dd.scale, dd.floor, dd.sigma, c.prompt, row.inside);
++    println!("DASHDUMP output row: largest |reference| {:.6e}, largest difference {:.6e}", mx(want), dif(got, want));
++    let cls = blk.p.vec("index_cls")?;
++    println!("DASHDUMP the learned vector: largest |reference| {:.6e}, largest difference {:.3e}", mx(cls), dif(cls, &row.w));
++    println!("DASHDUMP the row's router query: largest |reference| {:.6e}, largest difference {:.3e}, |q|^2 reference {:.6e} engine {:.6e}", mx(&r.q), dif(&r.q, &row.q), dot(&r.q, &r.q), dot(&row.q, &row.q));
++    let ce = KvCache { pos: (0..=p as u32).collect(), ikey: row.keys.get(..=p).ok_or_else(|| Error("keys".into()))?.to_vec(), ..Default::default() };
++    let e = dash_picks(ix, dd, &row.w, &ce, &row.q, p as u32, row.inside.as_ref().map(|v| v[0] as u32))?;
++    let x = dash_picks(ix, dd, cls, &ce, &r.q, p as u32, row.inside.as_ref().map(|v| v[0] as u32))?;
++    let y = dash_picks(ix, dd, cls, c, &row.q, p as u32, c.prompt)?;
++    let inv = 1.0 / (dim as f32).sqrt();
++    for &(j, _) in &r.scores {
++        let kr: Vec<&[f32]> = (j * ix.block..(j + 1) * ix.block).map(|t| &c.ikey[t][..]).collect();
++        let ke: Vec<&[f32]> = (j * ix.block..(j + 1) * ix.block).map(|t| &row.keys[t][..]).collect();
++        let kd = kr.iter().zip(&ke).fold(0f32, |m, (a, b)| m.max(dif(a, b)));
++        let km = kr.iter().fold(0f32, |m, a| m.max(mx(a)));
++        let (sr, se) = (dash_summary(&kr, cls), dash_summary(&ke, &row.w));
++        let lr: Vec<f32> = kr.iter().map(|k| dot(k, cls) * inv).collect();
++        let le: Vec<f32> = ke.iter().map(|k| dot(k, &row.w) * inv).collect();
++        println!("DASHDUMP block {j}: keys largest |reference| {km:.6e}, largest difference {kd:.3e}; key weights' logits reference {:.5} to {:.5}, largest difference {:.3e}; summary largest |reference| {:.6e}, largest difference {:.3e}; raw score (q . summary / sqrt(dim)) reference {:.7e} engine's inputs {:.7e}", lr.iter().fold(f32::INFINITY, |m, v| m.min(*v)), lr.iter().fold(f32::NEG_INFINITY, |m, v| m.max(*v)), dif(&lr, &le), mx(&sr), dif(&sr, &se), dot(&r.q, &sr) * inv, dot(&row.q, &se) * inv);
++    }
++    for (name, v) in [("the reference on its own inputs", r), ("the reference's arithmetic on the engine's query and keys", &e), ("the reference's query on the engine's keys", &x), ("the engine's query on the reference's keys", &y)] {
++        let s: Vec<f32> = v.scores.iter().map(|s| s.1).collect();
++        let top = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
++        println!("DASHDUMP {name}: scaled scores {:?}; z {:?}; entmax {:?}; blocks (block, prior, bias) {:?}; gap {:.3e}", v.scores, s.iter().map(|v| (v - top) / 2.0).collect::<Vec<f32>>(), entmax15(&s), v.blocks, v.gap);
++    }
++    Ok(())
++}
++
+ /// The rows of a body's pass where the engine's indexer picks (`rows`, traced with their inputs) are not the reference's own (`picked`, the reference's
+ /// records of the same rows, taking the engine's picks): each judged by the reference's indexer on the engine's own input (`logits::picks_apart`, the rule
+ /// the logits checks hold an engine to), and named; those whose choice there differs by `NEAR` or more (or that no tie explains: NaN) are returned.
+@@ -964,7 +1003,13 @@ fn pass(
+         // (a latent attention with an indexer of its own: the engine's picks traced with the inputs it made them from, and the reference taking them, so
+         // that each row is compared on the engine's choice and each choice apart is judged on the engine's own input: `indexer_apart`)
+         let ix = own_indexer(&m.layers[b]);
+-        dy.trace_picks(ix.is_some());
++        let dump: Option<(usize, usize)> =
++            std::env::var("GLYD_KINDCHECK_DASH").ok().and_then(|s| s.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))));
++        let dash_here: Option<(Indexer, usize)> = dump.filter(|x| x.0 == l && x.1 >= at && x.1 < at + n).and_then(|x| match &m.layers[b].block.body {
++            Body::Mixer(Mixer::Attention(a)) => a.indexer.clone().filter(|ix| matches!(ix.form, crate::runtime::kinds::IndexForm::Dash(_))).map(|ix| (ix, x.1)),
++            _ => None,
++        });
++        dy.trace_picks(ix.is_some() || dash_here.is_some());
+         seam.run(dy, Piece::Body(b), Some((l, r)), n, at, tok)?;
+         let traced = dy.trace_picks(false);
+         last_ran = false;
+@@ -1005,6 +1050,9 @@ fn pass(
+                 latent_cache(&mut m.layers[b], 0)?.lent = std::iter::once(p[t].clone()).collect();
+             }
+             want.extend(m.body(b, 0, (at + t) as u32, tok[t], row_input(m, b, &h, t, d))?);
++            if let Some((ixd, dp)) = dash_here.as_ref().filter(|x| x.1 == at + t) {
++                dash_dump(ixd, &m.layers[b], rows_picked.get(t), *dp, l, b, &o[t * d..][..d], &want[t * d..][..d])?;
++            }
+             // (a row on the engine's own picks is compared whatever the reference's own margin: none is left out as near a tie)
+             margin.push(if ix.is_some() { f32::INFINITY } else { m.layers[b].margin });
+         }
+diff --git a/glyd-engine/src/dynamic/picked.rs b/glyd-engine/src/dynamic/picked.rs
+index 3aa653916..b7904a039 100644
+--- a/glyd-engine/src/dynamic/picked.rs
++++ b/glyd-engine/src/dynamic/picked.rs
+@@ -476,6 +476,15 @@ impl Dyn {
+         crate::dev::copy_d2h_async(c16.as_mut_ptr() as *mut _, p.small[cls].ptr, c16.len() * 2, self.dev.stream)?;
+         self.dev.sync()?;
+         let weigh: Vec<f32> = c16.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
++        if let Some((dl, dp)) = std::env::var("GLYD_KINDCHECK_DASH").ok().and_then(|s| s.split_once(',').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<i32>().ok()?)))) {
++            if let Some(t) = places.iter().position(|&q| q == dp).filter(|_| dl == l) {
++                let mut sc = vec![0f32; n * at.nb];
++                crate::dev::copy_d2h_async(sc.as_mut_ptr() as *mut _, at.scores, sc.len() * 4, self.dev.stream)?;
++                self.dev.sync()?;
++                let nb = (dp as usize / x.ratio.max(1) + 1).min(at.nb);
++                println!("DASHDUMP layer {l} position {dp}: the engine's bias a block (its room's row, blocks 0 to {}): {:?}", nb - 1, &sc[t * at.nb..][..nb]);
++            }
++        }
+         if places.iter().any(|&q| q < 0) || places.windows(2).any(|w| w[1] != w[0] + 1) {
+             return err(format!("layer {l}: picks traced on rows at positions {places:?}, where a pass's rows are one sequence's in order"));
+         }
+diff --git a/glyd-engine/src/runtime/reference/attention.rs b/glyd-engine/src/runtime/reference/attention.rs
+index 10daf4f2a..00c16f841 100644
+--- a/glyd-engine/src/runtime/reference/attention.rs
++++ b/glyd-engine/src/runtime/reference/attention.rs
+@@ -401,6 +401,7 @@ pub struct DashRead {
+     /// it (times the layer's scale over sqrt(dim)), by block.
+     pub own: Vec<usize>,
+     pub scores: Vec<(usize, f32)>,
++    pub q: Vec<f32>,
+ }
+ 
+ impl DashRead {
+@@ -489,7 +490,7 @@ pub fn dash_picks_taking(
+             bias.push(r.2);
+         }
+     }
+-    Ok(DashRead { picks, bias, blocks, gap, own, scores })
++    Ok(DashRead { picks, bias, blocks, gap, own, scores, q: q.to_vec() })
+ }
+ 
+ /// The rope on `x` at `pos`: in bf16 arithmetic where `rope16`, else in f32 then rounded by `r16`.
+@@ -810,6 +811,9 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
+             if q.len() != dim || key.len() != dim {
+                 return err(format!("attention: a DASH router's products of {} and {} values for one head of {dim}", q.len(), key.len()));
+             }
++            if std::env::var_os("GLYD_REF_DASH_Q16").is_some() {
++                q.iter_mut().chain(key.iter_mut()).for_each(|v| *v = bf16(*v));
++            }
+             for (x, role) in [(&mut q, "index_q_norm"), (&mut key, "index_k_norm")] {
+                 let y = norm(&d.norm, x, Some(p.vec(role)?), None);
+                 x.iter_mut().zip(y).for_each(|(h, y)| *h = y.clamp(-DASH_CLAMP, DASH_CLAMP));

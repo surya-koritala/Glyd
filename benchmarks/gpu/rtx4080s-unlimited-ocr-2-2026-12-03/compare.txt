@@ -1,0 +1,44 @@
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+penguin-1.a | kestrel-1.a | 3/3 | 0/3 | 21/24 | 104 | 0.18143173365477888 | 0.1267014839333811 | 0.8984971990486947 | 1.8768008245063221
+penguin-1.a | linnet-1.a | 3/3 | 0/3 | 19/22 | 84 | 0.3162717362250064 | 0.2219324108614984 | 1.1420966309673357 | 1.1420966309673357
+penguin-1.a | wren-1.a | 3/3 | 0/3 | 7/10 | 31 | 0.6007657311795779 | 0.3132020136014191 | 3.016493701106551 | 3.016493701106551
+kestrel-1.a | linnet-1.a | 3/3 | 0/3 | 16/19 | 74 | 0.30806530411770766 | 0.23700448587770317 | 1.1724744202371742 | 1.1724744202371742
+kestrel-1.a | wren-1.a | 3/3 | 0/3 | 7/10 | 33 | 0.5096237163691053 | 0.2851647750995525 | 2.202192876600229 | 2.202192876600229
+linnet-1.a | wren-1.a | 3/3 | 0/3 | 7/10 | 29 | 0.6409426047748131 | 0.4268564215699904 | 2.3405137871663584 | 2.3405137871663584
+
+## penguin-1.a (A) against kestrel-1.a (B)
+prompt   prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+doc-200  213            yes              64        64        12          13               12/13      0.4085575616666741  9         0.25              0                 -2.5530454191163816  -2.5196566138737158
+doc-2k   2250           yes              64        64        3           4                3/4        1.8768008245063221  2         0.25              0.125             -4.272655358333896   -4.2427099259520595
+doc-9k   10124          yes              64        64        6           7                6/7        0.8984971990486947  6         0.0625            0.8125            -2.4509082002114795  -3.286905399260174
+
+## penguin-1.a (A) against linnet-1.a (B)
+prompt   prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+doc-200  213            yes              64        64        8           9                8/9        0.9533055502179053  8         0.25              0                 -1.9389202576392321  -2.5797258078571375
+doc-2k   2250           yes              64        64        6           7                6/7        1.1214274722679818  4         0.125             0                 -5.083447203894096   -4.825153175295629
+doc-9k   10124          yes              64        64        5           6                5/6        1.1420966309673357  5         0.375             0.5625            -2.5822274772567635  -2.252630846289428
+
+## penguin-1.a (A) against wren-1.a (B)
+prompt   prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+doc-200  213            yes              64        58        1           2                1/2        0.8158253808440037  1         0.8125            0.1875            -3.0301666329704595  -3.033492013814463
+doc-2k   2250           yes              64        64        3           4                3/4        3.016493701106551   2         0.25              0.625             not listed           not listed
+doc-9k   10124          yes              64        64        3           4                3/4        1.6191360801003505  2         0.9375            0.625             not listed           -2.456604800769991
+
+## kestrel-1.a (A) against linnet-1.a (B)
+prompt   prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+doc-200  213            yes              64        64        8           9                8/9        0.9904377165694758  6         0.3125            0                 -1.9129626795400512  -2.5797258078571375
+doc-2k   2250           yes              64        64        3           4                3/4        1.0758209105661294  2         0.125             0.125             -4.2427099259520595  not listed
+doc-9k   10124          yes              64        64        5           6                5/6        1.1724744202371742  5         0.4375            0.5625            -2.612605266526602   -2.252630846289428
+
+## kestrel-1.a (A) against wren-1.a (B)
+prompt   prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+doc-200  213            yes              64        58        1           2                1/2        0.9617405760818194  1         0.875             0.1875            -3.071751437732644   -3.033492013814463
+doc-2k   2250           yes              64        64        3           4                3/4        2.202192876600229   2         0.125             0.625             not listed           not listed
+doc-9k   10124          yes              64        64        3           4                3/4        1.7974762756237652  3         0.625             0.625             -3.5040810763937564  -2.456604800769991
+
+## linnet-1.a (A) against wren-1.a (B)
+prompt   prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+doc-200  213            yes              64        58        1           2                1/2        1.0617215239358089  1         0.75              0.1875            -3.0342704898786543  -3.033492013814463
+doc-2k   2250           yes              64        64        3           4                3/4        2.3405137871663584  2         0.125             0.625             -4.036378872519446   not listed
+doc-9k   10124          yes              64        64        3           4                3/4        1.8205630956054186  3         1.4375            0.625             -3.52716789637541    -2.456604800769991
