@@ -550,10 +550,119 @@ impl File {
     }
 }
 
+// ---- a header on record -----------------------------------------------------------------------------------------------------------------------
+
+/// The longest list and the longest text a recorded header holds whole; a longer one (a vocabulary, its merges and scores) is recorded by its length and
+/// its digest alone.
+const RECORD_LIST: usize = 64;
+const RECORD_TEXT: usize = 24 << 10;
+
+fn record_value(v: &Value) -> serde_json::Value {
+    use serde_json::json;
+    match v {
+        Value::U(u) => json!({ "u": u }),
+        Value::I(i) => json!({ "i": i }),
+        Value::F(f) => json!({ "f": f }),
+        Value::Bool(b) => json!(b),
+        Value::Str(s) if s.len() <= RECORD_TEXT => json!(s),
+        Value::Str(s) => json!({ "text": s.len(), "sha256": hex(&Sha256::digest(s.as_bytes())) }),
+        Value::Array(a) if a.len() <= RECORD_LIST => json!({ "a": a.iter().map(record_value).collect::<Vec<_>>() }),
+        Value::Array(a) => {
+            let mut h = Sha256::new();
+            for x in a {
+                h.update(serde_json::to_string(&record_value(x)).unwrap_or_default());
+                h.update(b"\n");
+            }
+            json!({ "list": a.len(), "sha256": hex(&h.finalize()) })
+        }
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn recorded_value(v: &serde_json::Value) -> Option<Option<Value>> {
+    use serde_json::Value as V;
+    Some(Some(match v {
+        V::Bool(b) => Value::Bool(*b),
+        V::String(s) => Value::Str(s.clone()),
+        V::Object(o) => match o.iter().next()? {
+            (k, x) if k == "u" => Value::U(x.as_u64()?),
+            (k, x) if k == "i" => Value::I(x.as_i64()?),
+            (k, x) if k == "f" => Value::F(x.as_f64()?),
+            (k, x) if k == "a" => Value::Array(x.as_array()?.iter().map(|e| recorded_value(e).flatten()).collect::<Option<Vec<_>>>()?),
+            // (a long list or text: on record by its length and digest, not here)
+            (k, _) if k == "list" || k == "text" || k == "sha256" => return Some(None),
+            _ => return None,
+        },
+        _ => return None,
+    }))
+}
+
+impl Gguf {
+    /// The header on record (tests/fixtures/gguf/NAME.json; `glyd-engine intake FILE.gguf --record DIR` writes it): every metadata key in the file's
+    /// order with its value (a list of more than 64 values or a text of more than 24 KB by its length and its digest: a vocabulary is not a fixture),
+    /// the tensor table (name, ggml's dimensions, type, offset), and the values of the tensors its row's config is read from (`gguf_arch::values_read`:
+    /// a table of rotary frequencies, where `data` gives them). No weights. `file`: the name it is recorded under.
+    pub fn record(&self, file: &str, data: gguf_arch::Data) -> serde_json::Value {
+        // (the values a row's config is read from: a rotary's table of frequencies the converter makes, a number a pair)
+        let values: serde_json::Map<String, serde_json::Value> = gguf_arch::row_for(self)
+            .map(|row| gguf_arch::values_read(row))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|name| Some((name.to_string(), serde_json::json!(data(self.tensor(name)?)?))))
+            .collect();
+        serde_json::json!({
+            "gguf": file, "version": self.version, "alignment": self.alignment, "data_offset": self.data_offset, "bytes": self.file_len,
+            "meta": self.meta.iter().map(|(k, v)| serde_json::json!([k, record_value(v)])).collect::<Vec<_>>(),
+            "tensors": self.tensors.iter().map(|t| serde_json::json!([t.name, t.dims, t.ty, t.offset])).collect::<Vec<_>>(),
+            "values": values,
+        })
+    }
+
+    /// The values a record holds of the tensor `name` (`record`'s `values`: the few a row's config is read from).
+    pub fn recorded_values(v: &serde_json::Value, name: &str) -> Option<Vec<f32>> {
+        v["values"][name].as_array()?.iter().map(|x| x.as_f64().map(|x| x as f32)).collect()
+    }
+
+    /// The header a record holds (`record`), held as a file's is (`parse_header`'s checks of the table against the file's length); the lists and texts
+    /// recorded by their digest are not in it.
+    pub fn from_record(v: &serde_json::Value) -> Result<Gguf> {
+        let bad = |what: &str| Error(format!("not a recorded GGUF header: {what}"));
+        let n = |k: &str| v[k].as_u64().ok_or_else(|| bad(k));
+        let mut meta = Vec::new();
+        for e in v["meta"].as_array().ok_or_else(|| bad("meta"))? {
+            let k = e[0].as_str().ok_or_else(|| bad("a key"))?;
+            if let Some(x) = recorded_value(&e[1]).ok_or_else(|| bad(k))? {
+                meta.push((k.to_string(), x));
+            }
+        }
+        let (alignment, data_offset, file_len) = (n("alignment")?, n("data_offset")?, n("bytes")?);
+        let data = file_len.checked_sub(data_offset).ok_or_else(|| bad("data_offset"))?;
+        let mut tensors = Vec::new();
+        for e in v["tensors"].as_array().ok_or_else(|| bad("tensors"))? {
+            let name = e[0].as_str().ok_or_else(|| bad("a tensor's name"))?.to_string();
+            let dims = e[1].as_array().and_then(|d| d.iter().map(serde_json::Value::as_u64).collect::<Option<Vec<u64>>>()).ok_or_else(|| bad(&name))?;
+            let (ty, offset) = (e[2].as_u64().and_then(|t| u32::try_from(t).ok()).ok_or_else(|| bad(&name))?, e[3].as_u64().ok_or_else(|| bad(&name))?);
+            if dims.is_empty() || dims.len() > MAX_DIMS as usize {
+                return err(format!("{name}: {} dimensions", dims.len()));
+            }
+            let elements = dims.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).ok_or_else(|| Error(format!("{name}: more elements than 2^64")))?;
+            let bytes = type_info(ty).and_then(|(_, block, size)| (elements / block).checked_mul(size));
+            if bytes.is_some_and(|b| offset.checked_add(b).is_none_or(|end| end > data)) {
+                return err(format!("{name}: past the file's {data} bytes of data"));
+            }
+            tensors.push(Tensor { name, dims, ty, offset, bytes, part: 0 });
+        }
+        Ok(Gguf { version: n("version")? as u32, meta, tensors, alignment, data_offset, file_len })
+    }
+}
+
 // ---- what the file is in the engine's terms (src/gguf_arch.rs) -------------------------------------------------------------------------------------
 
 /// A tensor's values as f32 from its bytes `b` of ggml type `ty` (BF16, F16, F32), else None.
-fn floats(ty: u32, b: &[u8]) -> Option<Vec<f32>> {
+pub(crate) fn floats(ty: u32, b: &[u8]) -> Option<Vec<f32>> {
     match ty {
         BF16 => Some(b.chunks_exact(2).map(|x| f32::from_bits((u16::from_le_bytes([x[0], x[1]]) as u32) << 16)).collect()),
         F16 => Some(b.chunks_exact(2).map(|x| f16_to_f32(u16::from_le_bytes([x[0], x[1]]))).collect()),
@@ -1337,6 +1446,32 @@ mod tests {
         assert_eq!(g.types(), vec![("F16".to_string(), 1), ("Q4_0".to_string(), 1)]);
         assert_eq!(g.data_offset % 32, 0);
         assert_eq!(g.data_offset + 384 + 18, bytes.len() as u64);
+    }
+
+    /// A header's record (`Gguf::record`) gives the header back: every key that is not a long list or text with its value, and the tensor table; a
+    /// long list is on record by its length and digest and is not in the header read back; a record whose table passes its file's length is refused.
+    #[test]
+    fn a_recorded_header_is_the_header() {
+        let mut b = Build::new();
+        b.s("general.architecture", "qwen3").u32("qwen3.block_count", 2).f32("qwen3.rope.freq_base", 1e6).ints("qwen3.some.list", &[3, -1, 2]);
+        let long: Vec<String> = (0..RECORD_LIST + 1).map(|i| format!("t{i}")).collect();
+        b.strings("tokenizer.ggml.tokens", &long.iter().map(String::as_str).collect::<Vec<_>>());
+        b.tensor("token_embd.weight", &[4, 3], BF16, &[0; 24]).tensor("output_norm.weight", &[4], F32, &[0; 16]);
+        let g = Gguf::parse(&b.bytes()).unwrap();
+        let v = g.record("tiny.gguf", &|_| None);
+        let text = serde_json::to_string(&v).unwrap();
+        let back = Gguf::from_record(&serde_json::from_str(&text).unwrap()).unwrap();
+        assert_eq!(back.tensors, g.tensors);
+        assert_eq!((back.version, back.alignment, back.data_offset, back.file_len), (g.version, g.alignment, g.data_offset, g.file_len));
+        let kept: Vec<(String, Value)> = g.meta.iter().filter(|(k, _)| k != "tokenizer.ggml.tokens").cloned().collect();
+        assert_eq!(back.meta, kept);
+        let listed = v["meta"].as_array().unwrap().iter().find(|e| e[0] == "tokenizer.ggml.tokens").unwrap();
+        assert_eq!(listed[1]["list"], RECORD_LIST + 1);
+        assert_eq!(listed[1]["sha256"].as_str().map(str::len), Some(64));
+        let mut short = v.clone();
+        short["bytes"] = serde_json::json!(g.data_offset + 8);
+        assert!(Gguf::from_record(&short).unwrap_err().msg.contains("past the file's"));
+        assert!(Gguf::from_record(&serde_json::json!({"meta": []})).is_err());
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //!   glyd-engine intake MODEL [--revision R] [--record DIR]   the first step of adding a model family, or of meeting a new release (src/intake.rs): MODEL (a Hub repo, read by ranges with no weights;
 //!                                                             a directory; a recorded header) against the description builders: whether it describes, every config key not understood, every tensor
 //!                                                             not read or missing, a new family's keys and tensor groups, signs of the layer kinds it needs; --record writes the header fixture
+//!                                                             (MODEL a GGUF file: the row of src/gguf_arch.rs that reads it and the config its metadata makes, or the refusal; --record writes
+//!                                                             its header, metadata and tensor table with no weights, the fixture of tests/fixtures/gguf)
 //!   glyd-engine addfamily [ORG/NAME ...] [--revision R] [--case CASE,...]   the mechanical steps of adding a family (src/addfamily.rs, docs/guide/src/adding-a-family.md): each repo
 //!                                                             taken in and its header recorded in tests/fixtures/headers, every fixture config's missing description record written, every case's
 //!                                                             missing reference fixture recorded from its CPU reference (--case: anew), then what is half added, each a sentence (exit 3 where any)
