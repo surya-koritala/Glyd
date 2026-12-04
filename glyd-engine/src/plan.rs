@@ -1440,11 +1440,12 @@ pub fn score_classes(records: &[serde_json::Value]) -> Vec<(String, Vec<f64>, Ve
 /// The share of expert reads a cache holding a share `f` of the experts serves at one row, f^HIT_EXPONENT: experts are used unevenly and a sequence uses its own again (Ibis: 70-76% at about a quarter;
 /// the routing record benchmarks/moe-skew-2026-10-09's decode traces' least-recently-used places: 61, 73 and 80% at 17, 32 and 46%, where this says 67, 77 and 84: offload.rs's test). A router that chooses uniformly (a random model's) is 1.
 pub const HIT_EXPONENT: f64 = 0.23;
-/// The exponents two records of a release's own reads measured, the least share and the most: 0.29 (benchmarks/moe-skew-2026-10-09's decode traces:
-/// 61, 73 and 80% at 17, 32 and 46% of the experts) and 0.26 (Nemotron 3.5 Bolt served on an RTX 4080 SUPER, 2026-12-04: 56.1% of 1,026,656 reads at 54
-/// places of 496 a layer, 56.5% of 999,527 at 56). `HIT_EXPONENT` says more than both; `fit` gives this range where the misses are copied in, whose
-/// count is the speed.
-pub const HIT_MEASURED: (f64, f64) = (0.29, 0.26);
+/// The exponents the records of a release's own reads measured, a little past the least share and the most: 0.276 to 0.287 in
+/// benchmarks/moe-skew-2026-10-09's decode traces (61, 73 and 80% at 17, 32 and 46% of the experts), and 0.257 to 0.262 for Nemotron 3.5 Bolt served
+/// on an RTX 4080 SUPER on 2026-12-04 (56.1% of 1,026,656 reads at 54 places of 496 a layer and 56.5% of 999,527 at 56; later that day 57.9% of
+/// 1,026,656 at 59 and 56.5% of 978,348 at 56). `HIT_EXPONENT` says more than all of them; `fit` gives this range where the misses are copied in,
+/// whose count is the speed.
+pub const HIT_MEASURED: (f64, f64) = (0.29, 0.25);
 /// Why `fit` gives no speed for a level whose experts the GPU does not hold are copied to it as they are read (`Placement::ExpertsInRam::copied`):
 /// the planner's figures are the computing host's. Nemotron 3.5 Bolt on an RTX 4080 SUPER (2026-12-04) made 21 to 40 tokens a second at wren and
 /// linnet, 1.08 and 1.31 MiB copied an expert read, where those figures said 60 and 55.
@@ -2707,9 +2708,13 @@ pub fn observed_on(root: &std::path::Path, gpu: &str) -> (Option<[f64; 3]>, Opti
 }
 
 /// The decode band of `model` at `level` on `gpu` from its own runs here (its draft model's included), where it has any.
-pub fn observed_for(root: &std::path::Path, model: &str, level: &str, gpu: &str) -> Option<([f64; 3], usize)> {
+/// `copied`: the plan's missed experts are copied in (`COPIED_UNMODELLED`); then only the replies kept as such count (`Watch::copied`): a real reply's,
+/// not the made-up prompt `first_use` times, which an earlier build kept for such a plan too and which runs at another speed than text does (63.5
+/// tokens a second after Nemotron 3.5 Bolt's load at wren on an RTX 4080 SUPER, where its replies to the record's prompts made 24 to 40).
+pub fn observed_for(root: &std::path::Path, model: &str, level: &str, gpu: &str, copied: bool) -> Option<([f64; 3], usize)> {
     let v = recall_in(root, model, level, gpu)?;
-    let x: Vec<f64> = v["observed"].as_array()?.iter().filter(|s| current(s)).filter_map(|s| s["decode_ratio"].as_f64()).collect();
+    let counts = |s: &&serde_json::Value| current(s) && (!copied || s["copied"].as_bool() == Some(true));
+    let x: Vec<f64> = v["observed"].as_array()?.iter().filter(counts).filter_map(|s| s["decode_ratio"].as_f64()).collect();
     let n = x.len();
     band_of(x).map(|b| (b, n))
 }
@@ -2723,6 +2728,9 @@ struct Watch {
     /// The model's step is one the planner has no figure for (`Shape::unmodelled`): its runs are kept for its own predictions and are not among the
     /// GPU's (`observed_on`), which other models are predicted with.
     unmodelled: bool,
+    /// The plan's missed experts are copied to the GPU as they are read (`COPIED_UNMODELLED`): its speed is its text's (which experts a token reads, and
+    /// whether the cache holds them), so `first_use`'s made-up prompt is not timed for it, and its replies are kept marked (`observed_for`).
+    copied: bool,
 }
 
 static WATCH: std::sync::Mutex<Option<Watch>> = std::sync::Mutex::new(None);
@@ -2740,20 +2748,23 @@ fn watch_of(root: &std::path::Path, model: &str, plan: &LoadPlan, sh: Shape, m: 
     let prefill = if in_vram { prefill_of(&sh, &m.devices[main]) } else { None };
     let lp = plan.clone();
     // (and a plan whose missed experts are copied in, `COPIED_UNMODELLED`: its runs are its own, not what another model on this GPU is predicted with)
-    let unmodelled = sh.unmodelled.is_some() || plan.experts.as_ref().is_some_and(|c| c.copies(Some(m.ram_free)));
+    let copied = plan.experts.as_ref().is_some_and(|c| c.copies(Some(m.ram_free)));
+    let unmodelled = sh.unmodelled.is_some() || copied;
     Some(Watch {
         file: memo_file(root, model, plan.level, &plan.gpu),
         decode: Box::new(move |positions| speed_at(&sh, &m, main, &lp, positions)),
         prefill,
         drafted: plan.draft > 0,
         unmodelled,
+        copied,
     })
 }
 
 /// On a model's first load on a GPU (no reply kept with its plan yet: `watch_in`'s), one reply timed right after the load and kept as its first run: a prompt of
 /// up to 512 tokens and 33 made. From then on `fit`, `run` and `serve` predict this model on this GPU from what it measured, not from its class's figures.
 pub fn first_use(e: &mut dyn crate::conv::Gen, vocab: usize) {
-    let file = match WATCH.lock().ok().as_ref().and_then(|g| g.as_ref().map(|w| w.file.clone())) {
+    // (not for a plan whose missed experts are copied in: a made-up prompt's speed is not its text's, `Watch::copied`)
+    let file = match WATCH.lock().ok().as_ref().and_then(|g| g.as_ref().filter(|w| !w.copied).map(|w| w.file.clone())) {
         Some(f) => f,
         None => return,
     };
@@ -2807,6 +2818,9 @@ fn keep(w: &Watch, prompt: usize, first_s: f64, made: usize, decode_s: f64) {
     let mut s = serde_json::json!({"prompt_tokens": prompt, "made": made, "drafted": w.drafted, "figures": figures_id()});
     if w.unmodelled {
         s["unmodelled"] = true.into();
+    }
+    if w.copied {
+        s["copied"] = true.into();
     }
     if made > 16 && decode_s > 0.0 {
         let (rate, positions) = ((made - 1) as f64 / decode_s, prompt as f64 + made as f64 / 2.0);
@@ -2908,6 +2922,9 @@ pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
                 s += &format!("  {}\n", l.text());
             }
             match c.unmodelled {
+                Some(why) if why == COPIED_UNMODELLED => {
+                    s += &format!("  speeds: no estimate: {why}; once `glyd run` has made a reply here at this level, what it measured\n")
+                }
                 Some(why) => s += &format!("  speeds: no estimate: {why}; once it has run here at this level, what it measured\n"),
                 None => s += &format!("  speeds: {}\n", c.basis),
             }
@@ -3198,7 +3215,8 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         let root = crate::store::cache_root();
         if let Some(d) = machine.devices.iter().max_by_key(|d| d.free) {
             for o in p.options.iter_mut().chain(p.chosen.as_mut()) {
-                if let Some((b, n)) = observed_for(&root, model, o.level, &d.name) {
+                let copied = matches!(o.placement, Some(Placement::ExpertsInRam { copied: true, .. }));
+                if let Some((b, n)) = observed_for(&root, model, o.level, &d.name, copied) {
                     (o.tok_s, o.range) = (o.prior * b[1], (o.prior * b[0], o.prior * b[2]));
                     o.basis = format!("measured: {n} replies of this model at this level on this GPU");
                     ran.push(o.level);
@@ -11577,9 +11595,9 @@ mod tests {
         let b0 = m.devices[0].prior.band;
         assert_eq!(Candidate::speeds(100.0, &m.devices[0], None).range, (100.0 * b0[0], 100.0 * b0[2]));
         // the model's own runs, and the plan kept anew keeps them
-        assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu).map(|x| x.0), band);
+        assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu, false).map(|x| x.0), band);
         remember_in(&root, &model, &lp, lp.weights, 1 << 30);
-        assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu).map(|x| x.0), band);
+        assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu, false).map(|x| x.0), band);
         // samples kept against other figures (an earlier build's, which named none, or another's) are not this build's to count: with every sample so,
         // nothing is observed, for the GPU or the model; put back, they are
         let file = memo_file(&root, &model, lp.level, &lp.gpu);
@@ -11595,7 +11613,7 @@ mod tests {
             }
             std::fs::write(&file, v.to_string()).unwrap();
             assert_eq!(observed_on(&root, &lp.gpu), (None, None), "{other:?}");
-            assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu), None, "{other:?}");
+            assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu, false), None, "{other:?}");
         }
         std::fs::write(&file, &text).unwrap();
         assert_eq!(observed_on(&root, &lp.gpu).0, band);
@@ -11605,7 +11623,7 @@ mod tests {
         let at_wren = speed_at(&f.shape, &m, 0, &drafted, 1064.5);
         keep(&watch_of(&root, &model, &drafted, f.shape.clone(), m.clone()).unwrap(), 1000, 0.25, 129, 128.0 / (at_wren * 1.6));
         assert_eq!(observed_on(&root, &lp.gpu).0, band);
-        assert!(observed_for(&root, &model, "wren", &lp.gpu).is_some_and(|b| b.0[1] > 1.5));
+        assert!(observed_for(&root, &model, "wren", &lp.gpu, false).is_some_and(|b| b.0[1] > 1.5));
         // and so are the runs of a model whose step the planner has no figure for (`Shape::unmodelled`): half its prediction says nothing of another's
         let apart = LoadPlan { level: "linnet", ..lp.clone() };
         remember_in(&root, &model, &apart, lp.weights, 0);
@@ -11613,7 +11631,7 @@ mod tests {
         let at_linnet = speed_at(&unmodelled, &m, 0, &apart, 1064.5);
         keep(&watch_of(&root, &model, &apart, unmodelled, m.clone()).unwrap(), 1000, 0.25, 129, 128.0 / (at_linnet * 0.5));
         assert_eq!(observed_on(&root, &lp.gpu).0, band);
-        assert!(observed_for(&root, &model, "linnet", &lp.gpu).is_some_and(|b| (b.0[1] - 0.5).abs() < 1e-9));
+        assert!(observed_for(&root, &model, "linnet", &lp.gpu, false).is_some_and(|b| (b.0[1] - 0.5).abs() < 1e-9));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -12617,10 +12635,30 @@ mod tests {
             assert!(st.unpriced && st.confirm && l.text().contains("slower, by how much is not estimated until it has run here"), "{}", l.text());
             assert!(l.json()["steps"].as_array().unwrap().iter().any(|s| s["kind"] == "experts_in_ram" && s["cost_percent"].is_null()));
         }
-        // (56.0% and 56.5% of the reads were found at 54 and 56 places of 496: inside the range `fit` gives for them)
-        for (places, measured) in [(54.0f64, 0.561), (56.0, 0.565)] {
+        // (what counts as a run of such a plan: a reply kept by its watch, marked; not the made-up prompt a build before this one timed after the
+        // load and kept unmarked, 63.5 tokens a second on the record's machine where the prompts made 24 to 40; and its replies are not the GPU's)
+        let root = std::env::temp_dir().join(format!("glyd-plan-copied-observed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tagged = format!("{model}:wren");
+        let f = planned(&args(&["fit", &tagged, "--users", "1", "--ctx", "4096", "--no-draft", "--machine", "rtx4080s"])).unwrap();
+        let lp = f.plan.chosen.as_ref().unwrap().load.clone().unwrap();
+        remember_in(&root, &tagged, &lp, lp.weights, 0);
+        let w = watch_of(&root, &tagged, &lp, f.shape.clone(), f.machine.clone()).unwrap();
+        assert!(w.copied && w.unmodelled);
+        let predicted = speed_at(&f.shape, &f.machine, 0, &lp, 512.0 + 16.5);
+        keep(&Watch { copied: false, ..watch_of(&root, &tagged, &lp, f.shape.clone(), f.machine.clone()).unwrap() }, 512, 0.5, 33, 32.0 / (predicted * 1.05));
+        assert_eq!(observed_for(&root, &tagged, "wren", &lp.gpu, true), None, "the unmarked reply is no run of a plan that copies");
+        assert!(observed_for(&root, &tagged, "wren", &lp.gpu, false).is_some());
+        keep(&w, 1730, 1.7, 64, 63.0 / (predicted * 0.55));
+        let (band, n) = observed_for(&root, &tagged, "wren", &lp.gpu, true).expect("the marked reply");
+        assert!(n == 1 && band[1] > 0.5 && band[1] < 0.6, "{band:?}");
+        assert_eq!(observed_on(&root, &lp.gpu).0, None, "not among the GPU's runs");
+        let _ = std::fs::remove_dir_all(&root);
+        // (56.1%, 56.5% and 57.9% of the reads were found at 54, 56 and 59 places of 496: inside the range `fit` gives for them, and under the one
+        // figure it gave)
+        for (places, measured) in [(54.0f64, 0.561), (56.0, 0.565), (59.0, 0.579)] {
             let f = places / 496.0;
-            assert!(f.powf(HIT_MEASURED.0) < measured && measured < f.powf(HIT_MEASURED.1) + 0.005 && f.powf(HIT_EXPONENT) > measured + 0.03, "{places}");
+            assert!(f.powf(HIT_MEASURED.0) < measured && measured < f.powf(HIT_MEASURED.1) && f.powf(HIT_EXPONENT) > measured + 0.03, "{places}");
         }
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         // (the CPU computes where the memory holds its copies too)
