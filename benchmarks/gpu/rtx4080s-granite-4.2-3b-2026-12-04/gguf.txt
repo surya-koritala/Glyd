@@ -1,0 +1,4 @@
+$ glyd-engine serve /w/gguf/granite-4.2-3b-bf16.gguf --port 8392 --users 1 --ctx 8192 --no-draft
+glyd: GGUF architecture granite: no family the engine runs has this GGUF form.
+  Run the model's Hugging Face checkpoint (safetensors) instead
+(the server did not come up: runs.log, glyd-gguf; fit of the same file: fit.txt, exit 3)

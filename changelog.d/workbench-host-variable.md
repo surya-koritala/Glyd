@@ -1,1 +1,0 @@
-- `scripts/aws_workbench.sh` reads a machine of your own from `GLYD_WORKBENCH_HOST`, where it read `GLYD_HOST`: since the config file's rule gave every option its variable, `GLYD_HOST` is `glyd serve`'s `--host`, and one name meant both.

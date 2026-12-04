@@ -6,6 +6,1154 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.36.0 — 2026-12-04
+
+- Unlimited OCR's second release: the router of its sparse attention rounds where the family's reader rounds. A router query or key is a bf16 value
+  at three points (its product, its normed value after the clamp, and its rotary: the cos and sin, each of the two products and their sum), with
+  f32 arithmetic between them; everything made of them after (a block's summary, the scores, the entmax, the priors, their logs and the biases) is
+  f32 and rounded nowhere. The CPU reference rounded at none of the three and the GPU's kernel at the product alone. A block whose score lies at
+  the edge of the entmax's support has a bias tens of times steeper in the score than a rounding is large, so the two sides could differ on such a
+  row by more than the layer check's bound: one row of 804 did on the release's own tensors with rows made at random
+  (benchmarks/gpu/rtx4080s-unlimited-ocr-2-2026-12-03). Both now round at the three points and at no other; the small model's fixture is recorded
+  again from the reference, and host tests hold each point by hand and a score at the edge on both sides' arithmetic. The family's output changes
+  with it: where two tokens are a near tie, the one made can be the other.
+- `glyd run`, `serve` and `prepare` at penguin of a release that is read as stored (a release of the described layers' row with routed experts, or with experts stacked in one tensor a layer) say so: `NAME at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.` They printed `There is no pre-packed download of NAME at the penguin level: downloading the model and packing it here, once.` and then neither downloaded a model already on the computer nor packed anything. The line before a download now says only `There is no pre-packed download of NAME at the LEVEL level.`, which is true of a release that is then packed here and of one read as stored (which of the two it is stands in the release's tensor headers, not on the computer before the download); a release that is packed is said to be by the packer's own lines (`Packing NAME for this GPU ...`, `Packed in ...`), as before. On a terminal, the status while such a release loads reads `Reading NAME as stored and loading it onto the GPU...`, where it read `Packing NAME ...`.
+- The line that says a model is ready names its weights where they are not the figure of the plan's line: `Ready in 14s: NAME on the NVIDIA GeForce RTX 4080 SUPER, 1.5 GiB of weights loaded (the plan counted 1.6 GiB), ...`. The two are two counts, and were printed under the same words: the plan sizes the model's matrices from its description before anything is read, and the ready line has the bytes the engine holds on the GPU once the model is loaded. Where both print the same figure the line is as it was (`3.7 GiB of weights`). Found at the wren level of one release (plan 1.6 GiB, ready 1.5 GiB); nothing about what is loaded has changed.
+- A reply ends at the tokenizer's own end token and at the token the model's chat template ends a turn with, as well as at the config's end tokens. Qwen3.5-0.8B, whose `config.json` names `<|endoftext|>` alone, whose release has no `generation_config.json` and whose template ends a turn with `<|im_end|>`, ran two tokens past the end of every chat turn (a line feed and `<|endoftext|>`): the content ended in a line feed and `usage.completion_tokens` was two higher than the reference's. The template's end is found from the template itself, and a mark it also writes inside a turn (Kimi-K3's `<|close|>`) ends nothing.
+- A chat message given as parts of text (`"content": [{"type": "text", "text": ...}]`) reaches a chat template that reads parts as those parts, where it was flattened to a string first; a message given as a string stays a string. This is the form transformers' `apply_chat_template` hands a template. Gemma 4's template writes a space after each part of a system message and none after a string, so a system message given as parts is now the 36 token ids transformers and vLLM make of it, where Glyd made the string's 35. A plain string stays the template's own string form (35 ids, as transformers; vLLM hands this template every content as parts, so its ids for a string are the parts' ones). A template that reads strings alone still gets the parts' texts joined by new lines.
+- `glyd fit` gives no speed for a model whose decode step its figures do not cover, an attention with a DASH router (Unlimited OCR's second release): "no speed estimate" on the plan's line, "no estimate" at each level, the reason under it, and null in `fit --json`. For baidu/Unlimited-OCR-2 on an RTX 4080 SUPER those figures give 827, 907 and 1,004 tokens a second at kestrel, linnet and wren where 433, 452 and 584 were measured: the figures count a step's bytes read and a floor a layer, and over a third of this model's step is its router picking the blocks to read. A level the model has run at on the GPU shows what that run measured, as for any model, and its runs do not move the band the GPU's other models are predicted in.
+- `glyd fit` of a pack given by its own name (a `glyd/NAME-LEVEL` repository, or a packed directory) says that it is a pack and at which level, and plans that level alone, as `glyd run` loads it; another level asked of it is refused in `run`'s words. It planned every level as if the pack were a release, from a parameter count scaled to the pack's smaller files: "Plan: kestrel (23.1 bits)" for a 12B model's wren pack, read as a 3.4B model. `fit --json` has the level as `pack_level`.
+- `glyd run`, `serve` and `prepare` at penguin load a release of the described layers' row whose routed experts are a tensor each (Unlimited OCR's two releases, Mellum's, Flint's, Kolibri's, Cohere's with experts): it was packed into the cache and the load then ended with `no tensor ...experts.0.gate_proj.weight and no pack ...`, because this row's loader reads a release's experts at the lossless level from its own tensors and from no save. Such a release is now read as stored at penguin, as the ones with stacked experts are, and nothing is packed. Of these families Mellum was in the last release; the others are new in this one.
+- A dense release of that row packed at penguin is found in the cache at the next start: it was packed again at every start, with a line saying the copy was "of a format this glyd does not read".
+- The GPU job serves small random models of the row at penguin through `serve`, twice each (`scripts/ci_serve_small.sh`: Granite, both Unlimited OCR releases, Mellum and Cohere with experts; Flint's and Kolibri's are not among them): the checks that load a model's directory themselves do not take this path. `logitsmodel --servable` makes those cases servable, and `kindcheck` takes `--ctx N` and `--chunk N` for a prompt longer than 64 tokens (an attention that reads past its local window).
+- Inkling and Inkling 2: a reply's blocks are read. The family writes a turn as blocks under `<|message_model|>`, each closed by `<|end_message|>`: the
+  thinking after `<|content_thinking|>`, the answer after `<|content_text|>`, a tool call as
+  `NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}`. The thinking is `reasoning_content`, the answer is `content`, and each call is a `tool_calls` entry with its arguments
+  as the model wrote them, whole and streamed (`/v1/glyd/info`'s `tool_calls.reader` says `inkling`).
+- A reply held to a grammar (`response_format`, a JSON schema) begins in a text block the prompt opens, and does not think first.
+- `tool_choice: "required"` and a named function are refused in words for this family for now: it writes a call's name before the call's block,
+  which a forced call's opening does not write yet. `tool_choice: "auto"` is served.
+- Inkling and Inkling 2: the head's rows past `unpadded_vocab_size` (966 of the releases' 201,024) are padding that the family's other readers
+  drop. They are never written: their logits are held at a value whose probability is 0, in the CPU reference and on the GPU alike, so no sampler
+  picks one and none shows among the log-probabilities. A description says the range (`Head::masked`); a size of 0 or past the vocabulary is
+  refused. Inkling 2 Mini's head is padded the same way and masked the same way. The small models have a padded head, and on a GPU they pass the
+  logits check with it (CI's GPU job).
+- A looped model that another layout is given is refused by its loop before its masked head is named.
+- A key a config of one of the new families leaves unsaid is the family's own class's value where the engines that serve the family take it, and
+  is refused in words where the family's readers disagree. No released config is read differently.
+  - LongCat-Flash: `rope_theta` 10,000,000 and `zero_expert_num` 256.
+  - Alpamayo 2 Super: `rope_theta` 500,000 and `head_dim` 128. Alpamayo 2 Edge and Cosmos3-Edge: `head_dim` 128 where unsaid, hidden / heads
+    where null.
+  - Inkling: with `dense_intermediate_size` and no `intermediate_size`, experts 24,576 wide.
+  - Hunyuan: `swiglu_limit` 10 on the routed experts, the default of every reader of the family.
+  - dots3.note refuses `use_dsa: false` beside layers named `indexed_attention`, a `rope_parameters` not keyed by layer type, a `rope_scaling`, and
+    two keys of the shared experts' width that disagree.
+  - Ricursive requires `hidden_size`, `num_hidden_layers`, `num_attention_heads` and `intermediate_size`, and refuses a `sliding_window` of 0.
+  - Nanbeige requires `num_loops` and `rope_theta`, and refuses `attention_bias: true`.
+- A config that leaves a key out is read as the family's own config class reads it, where the reference engines run that default, and is refused
+  in words where they differ or have none. No released config is read differently. What changed for a config written by hand:
+  - GLM-5.3-Flash: an absent `routed_scaling_factor` is 2.5 (was 1.0) and an absent `swiglu_limit` 10 (was no clamp); with no `layer_types` and no
+    list of layers in `linear_attn_config` the delta attention is on every layer but each fourth (was the latent attention on every layer).
+  - GLM-5 and GLM-5.3: an absent `routed_scaling_factor` is 2.5 (was 1.0).
+  - DeepSeek-V4.1: a config with no `routed_scaling_factor` or no `swiglu_limit` is refused (was 1.0 and no clamp).
+  - Qwen2 and Qwen3: no layer is windowed where `use_sliding_window` is false, whatever `layer_types` says; with it true, a config with no
+    `sliding_window`, or with neither `max_window_layers` nor `layer_types`, is refused. An absent `num_key_value_heads` is 32, a null one the
+    heads' count; Qwen3's absent `head_dim` is 128.
+  - Mistral: a config with no `sliding_window` key is refused (say null for no window); an absent `num_key_value_heads` is 8.
+  - Granite Swash, dense: an absent `num_key_value_heads` is 4, a null one the heads' count.
+  - Nemotron-H: an absent `head_dim` is 128; a `norm_eps` other than 1e-5 with no `layer_norm_epsilon` is refused.
+  - Mellum and Aion: a null `num_key_value_heads` is refused.
+- A Gemma 4 config saved again by a newer transformers, which writes `per_layer_config` in place of `global_head_dim` and
+  `num_global_key_value_heads`, loads: the family's reader took it for heads of 256 / 256 and refused it.
+- A Gemma 4 config with neither key has global heads of 512, as its config class does (was the sliding layers' head).
+- A Gemma 4 config whose `layer_types` does not end in a full attention is refused in words: transformers runs the last layer as a full attention
+  whatever the list says.
+- The CPU reference multiplies an embedding by its factor rounded to bf16, as the model and the GPU do (Gemma's sqrt(hidden): 62.0 for a width of
+  3,840, where it kept 61.97). The engine's output does not move; the reference it is checked against does, for a width whose root is not exact in bf16.
+- Keys on whose default no reader of a family agrees are refused where a config leaves them out, in words; every release says them:
+  - AliceAI: `head_dim` and `partial_rotary_factor` (the family's reader takes hidden / heads and the whole head).
+  - ERNIE 5.5: `compress_rope_theta` and `first_k_dense_replace`; its reader stops on a config without them.
+  - Beam: a `rope_parameters` that leaves a layer type out (null says no rotary for the type).
+  - Cohere (`cohere2_moe`): a null `sliding_window` (its class runs such layers with no window).
+- Kimi's delta attention's output norm is described at the config's `rms_norm_eps`, as the release's own model file builds it and as the GPU already
+  ran it; the description and the CPU reference held 1e-5 whatever the config said. The release's is 1e-5, so nothing it computes moves.
+- Kimi's latent attention norms its two latents at 1e-6 because the release's own model file builds them with the norm class's default, not with
+  `rms_norm_eps`; the value is now one named constant with that reason beside it, and a test holds it on a config whose `rms_norm_eps` differs.
+- A Ling config whose quantization block says `routed_experts_quant_method` (MXFP4 routed experts) or `scale_fmt` (FP8 scales stored as a byte's
+  power of two) is refused by name, and is not taken for the FP8 of Ling-3.2-air. The release says neither and loads.
+- A MiniMax M3 checkpoint's FP8 scales are read under either name the format's exports give them, `X.weight_scale_inv` or `X.weight_scale`: the
+  tensor and its arithmetic are the same under both.
+- A Llama, Mistral or Qwen3 config with `attention_bias` true has its attention's output bias (`o_proj.bias`) named in its description beside the
+  biases of q, k and v: those classes put one there too, and it was left unread. Such a model still does not run (the engine refuses biases in
+  the attention, in the same words as before); the CPU reference computes it. Qwen2's own form, a bias on q, k and v alone, is as it was.
+- A DeepSeek-V4.1 config whose quantization block says its Engram tables are not FP8 with a power-of-two scale a block of 32 (`engram_embed_quant`
+  "mxfp4" and the keys beside it) is refused by name; those keys were dropped unread.
+- Nemotron 3.5 Bolt's layout is taken by the Nemotron-H path: `glyd fit` and `glyd run` take `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16` (the omni
+  wrapper over a puzzle text model, `nemotron_h_puzzle`) at penguin, kestrel, linnet and wren, each mixture-of-experts layer by its own count of
+  experts, their width and how many a token takes, as its `block_configs` say a layer. Before, it was refused in words. The family's reader holds
+  those three numbers a layer (the latent, the shared expert and the router's scale are the model's), and the loader's packs, a layer's router and the
+  developer checks read them a layer. On a GPU its small model below passes its checks (an RTX 4080 SUPER, and the L4 of CI's GPU job); no release of it has been loaded on a GPU.
+- The expert cache is planned a layer by its own experts where a model's layers differ: a place of a layer is an expert of that layer's bytes, a layer
+  of no more experts than the cache has places holds them all on the GPU, the GPU's bytes are counted a layer, and every expert's bytes are their sum.
+  A model whose layers are all alike is planned and saved as before, to the byte. In a plan's JSON `experts_per_layer` is then the most a layer has.
+- The hummingbird level is refused in words for a model whose layers of experts are not all alike: its packer's export, its directory's index and its
+  places hold one count and one width for every layer.
+- A recorded header (`glyd-engine intake REPO --record DIR`) holds a group of tensors for each count of experts where a model's layers do not all have
+  the same count; before, one group held the most, and gave a layer of fewer experts tensors it does not have. Headers recorded before read the same.
+  Bolt's header is a fixture: 28,725 tensors, 139.5 GiB, every tensor its description reads there at its shape, the tower and its projector left by
+  name.
+- `glyd fit` sizes Bolt from its header as the text model it runs (74.0 billion parameters, 9.6 billion of them read a token): 99.3 GiB at penguin,
+  56.4 GiB at kestrel, 47.7 GiB at linnet and 41.0 GiB at wren. An H100 or an A100 of 80 GB holds kestrel, linnet and wren whole over 32,768 tokens;
+  eight H100s hold penguin in eight stages, and a DGX Spark holds it whole. An RTX A6000 holds wren whole and runs kestrel and linnet with 279 and 372
+  places a layer; an RTX 4090 runs linnet and wren with 126 and 144 places a layer and an RTX 4080 SUPER with 61 and 65, their experts in the
+  computer's memory (42.4 and 34.7 GiB), where the preset has that much free. The parameters a token reads are counted a layer, each layer's own count
+  a token of its own experts.
+- A small puzzle model under the omni wrapper (layers of 16, 24 and 12 experts, 1,856 and 1,280 wide, 6, 4 and 5 a token, Mamba-2 and attention layers
+  between) is a case of the logits checks, of `levelcheck` at kestrel, linnet and wren and of `kindcheck` (`nemotron-puzzle`), its fixture the CPU
+  reference's; `glyd-engine nhrandom OUT --puzzle` makes it, and the GPU job runs `nhtoy` and `nhoffload` (the expert cache at 3, 8 and 14 places a
+  layer) on it. The case is held on its routers' choices, as the other cases with free routers are: its reference leaves choices within 1e-3 of the
+  next expert, which a bf16 engine takes either way (an L4 and an RTX 4080 SUPER each did, a row 2e-3 and 8e-3 of KL from the reference's own
+  choices), and the engine is within the kind's bound of the reference taking the engine's choices, each of them the reference router's own on the
+  engine's input. Its kestrel threshold from penguin is its own (KL mean 6.5e-3, max 4e-2), since a lossy level takes some of those choices another
+  way than penguin does.
+- One set of network rules for every program of the repository: the proxy, certificate and offline rules of the engine are `glyd-net/src/net.rs`, which Starlings asks through as a crate of the workspace (`glyd-net`, which is not published) and `glyd-store` carries a copy of (`glyd-store` is published to crates.io and takes nothing new from there), and tests hold the copy equal and read every crate's sources so that none builds an HTTP client of its own. The guide's page on proxies and company certificates covers S3 stores and clusters.
+- `glyd-store`'s S3 client follows the same network rules as the engine: the proxy the environment names for the store's address (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` with hosts, blocks of addresses and `*`), and the system's certificate store with the files `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` name beside the built-in authorities. Signed requests pass a proxy unchanged (the signature covers the store's host and path); a store on this computer and the instance metadata services are asked directly; a certificate of an authority that is not trusted and a proxy that asks for a password are said in words, and no message holds the secret key, the access key or a proxy's password.
+- Starlings' `model resolve` and `model fetch` reach the model provider through the proxy the environment names and trust a company's certificate authority (the same variables as the engine), still https only and to its own list of hosts; with `GLYD_OFFLINE=1` or `HF_HUB_OFFLINE=1` they are refused with the variable's name. A cluster's own traffic is unchanged and is never a proxy's: machine to machine is Starlings' mutual TLS, and requests to the cluster's endpoint and to an engine on the same machine go direct.
+- A chat template that asks `tojson` for an indent past 64 spaces a level is refused in words. A template is one of a model's files, and one that asked for
+  millions of spaces a level took the memory of the server at the first nested value it wrote; the `chat_template` fuzz target found it.
+- Hy4's first release (`hy_v4`, and under its vision-language wrapper `hy_v4_vl`: Hy4-preview) is described: Hunyuan's
+  latent attention with a sink a head on four streams that do not mix, a dense MLP in the first layer and sigmoid-routed experts in the others, with
+  no norm after a block and no latent around the experts. Its indexer is a new option of the indexer kind: a key a token and queries from the query
+  latent, each with its trailing `qk_rope_head_dim` channels turned, where the kind turned a head's first channels; the best `index_topk` tokens are
+  kept, and a layer whose `indexer_types` entry is "shared" holds no indexer and takes the picks of the last "full" layer before it. Every tensor of
+  the release is read but its draft layer's (`model.mtp_layers.`, which holds the same indexer and which no reader runs), and every shape is the
+  checkpoint's. The CPU reference computes it, and a small model of it has a reference fixture (`hy4`).
+- The family's readers norm the indexer's keys at two epsilons, transformers at `rms_norm_eps` and vLLM at 1e-6. The description holds
+  transformers', and where the config's epsilon is not 1e-6 (the release's is 1e-5) it names the other: the two read the same while the indexer keeps
+  every key, the first `index_topk` positions (2,048 in the release), and the CPU reference refuses a position past them in words. A config whose
+  epsilon is 1e-6 has no such bound.
+- The executor runs it at penguin (`glyd run`, `glyd serve`): the lowering of the latent attention on streams that do not mix takes its indexer. The
+  indexer's rotary turns the trailing channels of each query head and of each key by the launches that turned a head's first, at the channels'
+  offset (no kernel changed); a layer whose indexer is shared holds none and attends to the picks of the last layer with one of its own, which a
+  split of the layers over GPUs keeps in its stage (a cut between them is refused in words). The draft layer stays left by name.
+- Where the two epsilons differ, the model runs within the positions where its indexer keeps every key and no further: the lowering makes its tables
+  for those positions, the loader refuses a longer context in the words of the two epsilons, and `glyd fit` plans within them and says so (the
+  release: 2,048 tokens of context).
+- A GPU ran it (an RTX 4080 SUPER, the small model, whose epsilon is 1e-6 and whose indexers keep 12 tokens, so that they pick): `kindcheck` holds
+  each block to the CPU reference (the latent attentions within 8.8e-3 of the reference's largest value under a bound of 2e-2, the indexers' picks the
+  reference's on every row of the same input, on the layers with an indexer and those that take another's); `logitscheck` holds its logits to the
+  reference's fixture on the engine's own choices; `usercheck` at four sequences gives each reply as alone, token for token. The release itself has
+  not been run, nor a position past its bound.
+- A config of this type that sets a key of Hy4 Flash's own (the compressed indexer, the sliding layers, the n-gram memory, the drafter, the norms
+  after a block) is refused by that key. The wrapper `hy_v4_vl` is read by the same builder; no release of it has been read against it.
+- LongCat-Flash-Lite (`LongcatFlashNgramForCausalLM`, whose config names no model type) is described: LongCat-Flash's layers after its hashed
+  n-gram embedding, a new part of the embedding kind. For each order of 2 up to `emb_neighbor_num` there are `emb_split_num` tables, table i of
+  `ngram_vocab_size_ratio` times the vocabulary plus 2 i + 1 rows, each row a part of the hidden width with a projection of its own; a token reads
+  one row of each table from itself and the tokens before it (the sum of the tokens times powers of the vocabulary, mod the table's rows), the walk
+  back ending before an earlier end token, and the embedding is the mean of the word row and the projected rows. The release's 12 tables (about
+  63 GB) are held on the host by the description. Every tensor of the release is read but its draft layer's, and every shape is the checkpoint's.
+  The CPU reference computes it, and a small model of it has a reference fixture (`longcat-lite`).
+- The executor runs it at penguin (`glyd run`, `glyd serve`, on one GPU or its layers cut over several): the lowering of the latent attention on plain
+  residuals begins the first layer with the embedding's own operations, before the first norm. The host gathers each pass's rows of the tables (the
+  reference's hash, the sum mod a table's rows, from the pass's tokens and the sequence's last tokens, a state on the GPU), the GPU multiplies each
+  table's row by its projection and adds it to the token's row, each add rounded to bf16, and scales the sum by 1 over the terms: operations the
+  executor had, in a prompt's pass, a step of several sequences' rows and a step's graph alike. The tables are never on the GPU (a placement that
+  asks for them there is refused in words: the kernels' hash is the n-gram blocks'), and the planner counts them in the computer's memory. Orders up
+  to 9 (the release's is 4, the small model's 5).
+- A GPU ran it (an RTX 4080 SUPER, the small model): `kindcheck` holds the embedding to the CPU reference (the embedding into the first block, 1.2e-2 of
+  the reference's largest value under a bound of 2e-2) with every block of its layers; `logitscheck` holds its logits to the reference's fixture (KL
+  mean 2.1e-6, max 3.8e-6); `usercheck` at four sequences gives each reply as alone, logit for logit, graphs on or off. The release itself has not
+  been run: its tables take about 63 GB of the computer's memory, and no machine here held it.
+- Where its readers differ: a token that is the end token reads its own n-grams in SGLang's kernel and unsloth's reader, which the description
+  follows, and row 0 of every table in vLLM's kernel; mlx-lm's reader does not end the walk at an end token at all.
+- LongCat-Flash-Lite-Sparse (`LongcatCausalLM`) is refused by name, by what it adds to Flash-Lite: an indexer on each layer's first attention that
+  none of its readers computes (they load its tensors and attend to every key), and its own names for the n-gram keys and tensors (`oe_*`).
+- Cosmos3-Nano's release (`cosmos3_omni`) runs as its text model alone, a family of the described layers: Qwen3-VL's layers (queries and keys
+  normed a head, the gated MLP, M-RoPE turned as a text's one position) in the release's unified checkpoint, its attention's products and norms
+  under diffusers' names, at penguin, kestrel, linnet and wren. The vision encoder and the diffusion generator's tensors are left by name, and an
+  image is refused, as for any model with no tower loaded.
+- A small random model of the layout in the release's folders is a case of the logits checks (`cosmos-nano`) and of kindcheck. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- LFM3-VL's release (`lfm3_vl`, LiquidAI/LFM3-VL-2B) runs as its text model alone, a family of the described layers: the LFM layout under the
+  wrapper's names (`model.language_model.`), at penguin, kestrel, linnet and wren. The vision tower and its projector are left by name, and an
+  image is refused, as for any model with no tower loaded.
+- A small random model of the layout under the wrapper's names is a case of the logits checks (`lfm3-vl`) and of kindcheck. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- Nemotron 3.5 Super-VL's release (`nemotron_h_omni` over a `nemotron_h` text model) is read as its text model alone: the Nemotron-H row takes it,
+  its config from `llm_config` (the key the release uses for `text_config`), its layers counted from their list of types, its tensors under
+  `language_model.`. `glyd fit` and `glyd run` take it at the levels Nemotron-H has. The RADIO vision tower, the norm of its features, its
+  projector and the text model's draft head are left by name: an image is refused, as for any model with no tower loaded. A release of the wrapper
+  with an audio encoder is refused in words.
+- No GPU has loaded a Super-VL checkpoint. Its layers are Nemotron-H's, which the GPU job checks; a small model under the same wrapper with a puzzle
+  text model (Bolt's layout, `nemotron-puzzle`) passes its checks there; and Super-VL's own names are held to the release's recorded header by tests.
+- NeoMME (`neomme`) is refused in words that say what it is: an encoder whose layers read the tokens after a token as well as those before it,
+  with heads that fill masked tokens or return vectors to retrieve by, and no model that writes text. The words also name the parts of its layers
+  no layer kind holds. Nothing of it is computed, and no GPU has run it.
+- `glyd-engine promptlpcheck CASE` (development): a random model's prompt read for its log-probabilities through the scheduler (`prompt_logprobs`), each held to the
+  engine's own row, the rows to the CPU reference of the layer kinds within the kind's bound, and a second run of the text to the same bits; a step of the GPU job for
+  Gemma 4, the Qwen3.5 layout and the plain dense kind. On the RTX 4080 SUPER: KL at most 2.9e-5 of a bound of 2.5e-4
+  (`benchmarks/gpu/rtx4080s-prompt-logprobs-2026-12-02`).
+- Step5 (`step5_vl`, and its text model `step5` alone: Step-5-Preview) is a family of the described layers, its text model alone: `glyd fit` and
+  `run` take the release at penguin. 92 layers, three sliding then one full, every attention grouped-query with its queries and keys normed a head
+  and a gate of a value a head, the sliding layers over a window with their own head count, a rotary a layer type; a dense MLP in the first three
+  layers and the last, sigmoid-routed experts with a choice bias beside a shared expert in the others, every SwiGLU held to its limit on the
+  activated gate. Its vision encoder, its projector, a vector a full layer that the family's reader loads and never reads, and its three draft
+  layers are left by name: it reads no images.
+- A new form of the indexer kind, the indexer over closed regions (`IndexForm::Regions`), written from vLLM's two readers of the family: index
+  queries, one key a token, a gate a channel of that key and a weight an index head, four products of the layer's input; the queries RMS-normed and
+  the key LayerNormed, their first channels turned by a rotary of the layer's theta over those channels alone; a closed region of positions one key,
+  its tokens' keys weighed a channel by the softmax of their gates; each key-value head's group of index heads keeping the best regions by the sum of
+  its heads' weighted ReLU scores (equal scores the earlier region), and the query's own region whatever it scores. While a query's closed regions
+  number no more than it keeps (4,104 positions as released: 512 regions and the query's own, of 8) the layer is the attention over every key.
+- The indexer rounds as the model does. The release's own code computes the scores on rounded values and says so: the rounding "is part of the
+  semantics and not an optimization we can decline". As the release's `inference/kernel.py` has it: the index products, the norms' weights, each
+  normed value, the rotary's cos and sin and each turned value are bf16; a region's summary is computed in fp32 (every gate less the region's
+  largest, a channel with no weight left 0), rounded to bf16 and that to FP8 (E4M3, no scale; to nearest, ties to even, held to 448), and held so;
+  a query is scored as its E4M3 value; a score is fp32 (products of E4M3 values, the ReLU, the head's weight, the sum over a group's heads) and is
+  not rounded. The key's LayerNorm takes its variance as the release does (the mean square less the mean's square). The kind's text says what is
+  rounded where, and what is not the release's: the order of an fp32 sum its file leaves to its compiler, and a value past FP8's range, which the
+  release does not hold to 448 and Glyd does (no normed value is that large unless a norm's weight is near thirty).
+- Step5's full layers run their sparse attention on the GPU at any length: each full layer's indexer runs by that rule, and the attention reads
+  the masks of the regions kept, as it reads the block-max indexer's. Three new kernels (`qx_rg_prep`, `qx_rg_sum`, `qx_rg_pick`: the queries, keys
+  and gates; a region's summary; the pick); the attention kernels are unchanged. `glyd fit` and `run` plan Step-5-Preview at its own longest
+  context (1,048,576 tokens).
+- A token's key and gate and a region's summary are held beside a full layer's keys and values and are counted: 1,664 bytes a token a full layer
+  as released (a key of 256 in fp32, its gate in bf16, a summary of 256 in fp32 over 8 positions; the values they hold are bf16's and E4M3's).
+  These rings are paged, kept, shared and found by name as the keys and values are: a region's summary lies in the block of its own positions.
+- What does not run such a layer says so in words: every lowering but the dense one; a full layer with a window, sinks or another layer's keys beside
+  its indexer, a rotary whose frequencies a scaling changes, index heads that are no multiple of 32 or regions whose positions do not divide a
+  block of 16. As with the block-max indexer, the masks are the bf16 attention kernels' alone: such a layer's keys and values are not held in 12-bit
+  pages, and a draft model's verifying pass refuses a model with one.
+- A layer's routed experts held as stacks that are the parts of each expert's matrix (the release's `moe.gate_proj.weight` and `moe.up_proj.weight`,
+  each [experts, rows, cols]) are one role of a description: each expert's rows of the one, then of the other. The CPU reference and the experts'
+  loader read them so, by their ranges of the files. A release of these layers in bf16 is planned and loads, and its lossy levels come through the
+  stacked-experts saves, a pack an expert: a save of the small model at kestrel, linnet and wren loads as its source does.
+- Step-5-Preview's routed experts load as released at penguin. In 85 of its 88 layers of experts they are three stacks a layer in FP8 (E4M3) with an
+  fp32 scale a block of 128 x 128 of each expert's matrix; a weight there is its code times a scale that bf16 does not hold exactly, so the stacks are
+  never decoded to bf16. The experts' FP8 holding, which read a tensor an expert, reads an expert's rows of each stack and its rows of the stack's
+  scales by their ranges of the files (the gate's and the up's stacks one role), and holds the bytes bit for bit with the scales in the product,
+  beside the bf16 shared expert, the sigmoid router with its choice bias and the limit on the activated gate. No kernel changed for it: the FP8
+  experts' path already ran each of these. The products take exact activations, as the engine's other FP8 matrices do. The layers the release
+  keeps in bf16 load as bf16.
+- A block level of such stacks (kestrel, linnet, wren) is refused in words by `fit`, `run`, the loader and a save: the bf16 nearest each weight is
+  not the release's weight, and no save of these stacks is made yet.
+- `glyd fit` sizes those stacks as stored: the FP8 format's share of their bytes and their scales, not bf16 matrices. Step-5-Preview's weights at
+  penguin are 554.3 GB (a bf16 sizing gives 808.3); at 4,096 tokens of context it takes about 519.2 GiB of GPU memory, which no preset machine
+  holds (a laptop's RTX 4060, an RTX 4080 SUPER, an RTX 4090, an L4, an H100), and `fit` says so.
+- The CPU reference computes the model at any length and is held by tests written by hand: a region's summary, a group's choice, a layer against
+  its parts (bit for bit the attention over the keys each key-value head's group kept); the rounding of a summary, a query and a score (ties, the
+  largest value, the smallest); and that on 512 tokens the regions kept are not the ones f32 keeps (16 of 64 queries, 13 of them where the f32
+  scores are more than a hundredth of the best apart). It reads a stack of experts in FP8 with its block scales, each expert with its own grid: a
+  weight is the fp32 nearest its code's value times its scale, rounded once (the product is not exact in fp32 where the scale is no power of two;
+  a test holds it to the exact product's rounding), and no bf16 of it.
+- Three small random models are cases of the logits checks and of `kindcheck`, their fixtures the CPU reference's: `step5` (its index heads keep
+  every region at the case's length), `step5-released` (one sparse layer's stacks FP8 with block scales, the other's bf16, as the release mixes
+  them; held on its routers' choices) and `step5-sparse` (2 closed regions of 4 positions kept beside the query's own, so that every key-value
+  head leaves whole regions out from the thirteenth token on; a host test holds that its reference leaves regions out and that the same model
+  attending to every key is ten times past the fixture's bound).
+- An RTX 4080 SUPER ran the three cases: `logitscheck` and `kindcheck` pass (on `step5-sparse` the engine held to the reference on the engine's own
+  choices, each pick apart judged by the reference's rule on the engine's own index queries, weights and summaries: every one the reference's
+  choice there), and `usercheck step5-sparse --users 4` and `keepcheck step5-sparse` (also with the host tier) pass. With the E4M3 rounding left
+  out of the kernels alone both checks fail on `step5-sparse` (36 picks 1e-2 or more from the reference's rule on the engine's own inputs; two
+  attention layers past their bound), and a deliberate fault in the pick (the region after the chosen one kept) fails both. CI's GPU job runs the
+  three cases' logits check and `kindcheck`. No GPU has loaded Step-5-Preview.
+- Gemma 4's tool calls are held by a grammar, at every `--tool-strict` level the other families have. Gemma 4 writes a call in a syntax of its own that is not
+  JSON (`<|tool_call>call:NAME{key:<|"|>text<|"|>,count:3}<tool_call|>`), so the server writes the tool's JSON schema in that syntax: a forced call (`tool_choice`
+  a function or `required`) is held from the opening the prompt ends with, a call the model makes itself from its `<|tool_call>` mark (at `all`, or where a tool
+  says `"strict": true`), and at `function` the envelope alone. Held: `type`, `nullable`, `enum`, `const`, `properties` and `required` (the keys in the order
+  Gemma 4's template writes them), `additionalProperties`, `items`, `prefixItems`, `minItems`, `maxItems`, a number's bounds and `multipleOf`, `anyOf`, `oneOf` of
+  distinct types, and `$ref` into the tool's own parameters. Before, a Gemma 4 call was opened by the prompt and its arguments were the model's own.
+- A request whose Gemma 4 call would be held to a schema the syntax cannot hold is refused, 400, with the tool, the keyword and where it is: `pattern`,
+  `minLength` above 0, `maxLength`, `uniqueItems`, `contains`, `patternProperties`, `propertyNames`, `minProperties`, `maxProperties`, `not`, `if`, `allOf` of
+  several schemas, `additionalProperties` beside listed `properties`, a schema nested more than 64 deep. Such a request was served unheld before; `--tool-strict
+  off` serves it unheld still. `format` holds nothing, as in JSON Schema.
+- `/v1/glyd/info` says `tool_calls.forced: "grammar"` for Gemma 4.
+- Checked on the test engine with Gemma 4's own chat template and a test tokenizer that has its marks as special tokens, and by calls written at random and
+  random walks through the grammar read back by Gemma 4's reader. Not run with a loaded Gemma 4 model or its own tokenizer.
+- Unlimited OCR (`unlimited_ocr`) is described, its text model alone, and joins the described layers: `glyd fit`, `run` and `serve` take it by the
+  dense loader. Its layers are plain multi-head attention with the rotary over the whole head, a dense MLP in the first layer and softmax-routed experts
+  beside shared ones in the others. Its vision encoders (SAM and CLIP), its projector and the two vectors an image's rows and views end with are left
+  by name: it reads no images, and a prompt with one is refused.
+- A new option of the attention kind, a window that keeps the prompt (the family's reference sliding window): a token of the prompt attends to every
+  token before it, and a token the model writes attends to the whole prompt and to its last positions, its own among them; the keys between are
+  masked. The CPU reference computes it from the sequence's prompt length. On the executor it is the attention over the whole context reading a mask a
+  row, which a small kernel writes from the row's position, its sequence's prompt length and the window; the scheduler tells the step each
+  sequence's prompt length as it takes a slot (the whole prompt, also where its log-probabilities are read a step each). Such a model's passes run
+  eager, with no captured graph, its keys and values in bf16 rings, on one GPU with no draft model; any other lowering refuses the option by name.
+- A model whose attention's window keeps the prompt, either release of the family, keeps no finished sequence in its slot and finds no start in
+  its cache: each request runs its prompt whole. A token the model wrote read the prompt and its last positions alone, which is not what the same
+  token reads as part of a later request's prompt, so a conversation's next turn that went on from the first turn's keys and values would not
+  give the reply the same prompt gives alone. `keepcheck` says so for such a case.
+- A small random model of the layout is a case of the logits checks (recorded on the CPU reference) and of `kindcheck` (`unlimited-ocr`). On a
+  GPU it passes both and is served at penguin through `serve` (CI's GPU job); the first release itself has not been loaded on a GPU.
+- A repo that holds its checkpoint twice at its top (`model.safetensors` beside the numbered shards their index names, as this release does) is read
+  once: the shards are read and the other copy is left, in a download too.
+- Unlimited OCR's second release (`unlimited-ocr`) is described, its text model alone: the first release's layers, each attention DASH sparse
+  attention. `glyd fit`, `run` and `serve` take it by the dense loader, at penguin, kestrel, linnet and wren, for a prompt of text. Its vision encoders, its projector and the two
+  vectors are left by name, as the first release's are, and with them the tensors of an earlier indexer that the family's readers drop beside the
+  router.
+- A new form of the indexer kind, DASH's router (`IndexForm::Dash`), written from the family's two readers: a query and a key a token from products of
+  their own, normed by one plus a weight and turned by the attention's rotary; a block's summary the mean of its keys weighed by a learned vector; of
+  the remote blocks' scores the 16 best take a 1.5-entmax prior, the best of those are read, each key with a bias of its block's log prior, in one
+  softmax with the keys of the local window. The window that keeps the prompt is the local one: a token the model writes is read through its window
+  alone, and only the prompt's keys are remote (one reader's default, which the release's own window keys say; the other reads written keys remotely
+  too). Where the two readers default a setting differently the config must say it, and the entmax is over the 16 best blocks as one reader fixes it
+  (the other takes it over every candidate: the same priors while no more than 16 blocks take part).
+- Only a prompt of text is computed: every token is then in page 0, its position the sequence's, and the rotary's page pairs do not turn. That is
+  what one of the family's readers computes for such a prompt, with a warning that it is not the training's layout; the other refuses it. The page
+  coordinates of a prompt with images come with the vision towers; an image is refused until then.
+- The CPU reference computes all of it and is held by tests written by hand (the entmax, a block's summary, a row's keys and biases, the rotary, the
+  attention against its parts). A small random model of the layout is a case of the logits checks and of `kindcheck`, its fixture the CPU
+  reference's: on its fixed tokens every layer's router leaves remote blocks out and reads others with biases that are not 0, which a host test
+  holds.
+- On the executor the dense lowering runs the kind (kernels/qwen4x.cu and kernels/attn.cu), rounded where the reference rounds
+  (`dash-router-rounding.md`): the router's query and each token's key, normed, held to the clamp and turned by the attention's rotary, the key into a ring; a
+  block's summary, made once by the row that closes the block, into another; the pick, which scores the remote blocks, takes the 16 best, gives them
+  their entmax priors and reads the best of those, writing a mask of the keys the row reads (its local window's and the read blocks' keys of the
+  prompt) and a bias a block; and the attention over the masks, a key behind the window taking its block's bias before the softmax. The rotary is a
+  table of its own frequencies: the pairs that turn by position, the page's pair left as it is. The block a prompt ends in is summarised by the
+  pick, of its prompt's keys alone, so a summary in the cache does not depend on where a prompt ends and the rings are paged, kept, shared and found
+  by name as the keys and values are.
+- What does not run it says so in words: every lowering but the dense one; a router that is not one head a head wide, blocks that neither divide a
+  page's 16 positions nor are a multiple of them (64 at most), more than 32 blocks under the entmax, a window that is not the local one keeping
+  the prompt, sinks, relative logits, a soft-cap or a rotary with a scaling beside it, a model with a vision tower. As with the first release's
+  window, the pick is told each sequence's prompt length when a pass is launched: such a model captures no graph, runs on one GPU with no draft
+  model, and its keys and values are not held in 12-bit pages. An image is refused: the model reads none.
+- The small model on a GPU. An RTX 4080 SUPER ran it: `logitscheck` holds the engine to the reference on the engine's own choices (each of the
+  router's choices apart judged by the reference's router on the engine's own router queries and keys: every one the reference's choice there),
+  `kindcheck` holds each layer, and `usercheck` four sequences at once, prompts in one pass or one a pass. The same model with blocks of 32
+  positions (a summary in its block's last 16 rows, as the release's; one remote block read of two, so no bias there) passes `kindcheck` too, and
+  so does a prompt that ends inside a block. A deliberate fault in the pick (the worst blocks taken) and one in the bias (none written) each fail
+  both checks. CI's GPU job runs its logits check and `kindcheck` and serves it at penguin through `serve`.
+- The release on a GPU. baidu/Unlimited-OCR-2 ran on an RTX 4080 SUPER, prompts of text alone
+  (benchmarks/gpu/rtx4080s-real-models-vs-vllm-2026-12-03). `glyd fit` plans it at every level there (penguin 3.7 GiB of weights, 7.8 GiB in all at
+  32,768 tokens of context) and at penguin on every preset GPU, over 32,768 positions (30,052 on an 8 GB card). Kestrel, linnet and wren load
+  and serve, 27 timed requests and none refused: 433, 452 and 584 tokens a second after a prompt of 213 tokens (wren's reply ended at 58 tokens),
+  352, 364 and 377 after 2,250 tokens, and 222, 227 and 232 after 10,124. The three levels part from each other within the first nine tokens on
+  every prompt. The layer check on the release's own tensors takes a prompt of at most 64 tokens there, inside the local window, so it reads no
+  remote block; it passed in two of its three runs (with 48 random tokens it failed: 4 of the 52 rows of one layer's experts past the bound near
+  a tie, more than the check allows). At penguin that record's load failed, a fault fixed since (the entry on penguin of
+  releases whose experts are a tensor each). A later record (benchmarks/gpu/rtx4080s-unlimited-ocr-2-2026-12-03, four users of 32,768 tokens
+  each) holds the release at penguin and at the three lossy levels: ready at penguin in 12.2 s on the first start with nothing packed, 398 to
+  407, 302 to 303 and 202 tokens a second after prompts of 213, 2,250 and 10,124 tokens, the same 64 tokens in every run of a level, and GPU
+  memory within 2% under the plan's sum. There the layer check on the release's tensors takes a longer context: with 800 real tokens and 21
+  remote blocks, 61 of 61 comparisons within bounds; with 800 random rows, one row of 804 in the second layer's attention was past its bound in
+  that record, where a block's score sits at the edge of the entmax's support and the engine rounded the router's products where the CPU
+  reference did not; with the router rounded on both sides as the family's reader rounds (the entry on the router's rounding), that run is 61
+  of 61, by a later run by hand that no record holds. No reference engine at hand reads
+  the release (vLLM 0.30.0 with transformers 5.18.0 ends on its config), so its output is held to nothing outside Glyd.
+- Downloads trust the operating system's certificate store (the Windows store, the macOS keychain, a Linux distribution's bundle) beside the built-in authorities, and every certificate of the files and folders that `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` name: a company's own authority, as a proxy that inspects TLS signs with, needs no more than the variable curl and the Hub's tools already read (`SSL_CERT_FILE` and `SSL_CERT_DIR` stand in the system store's place, as OpenSSL reads them; the other two add to it). A named file that cannot be read or holds no certificate is said, and a certificate signed by an authority that is not trusted is refused with the variable to set. Nothing turns certificate checking off.
+- The guide has a page for networks with a proxy, a company's certificate authority, a mirror of the Hub, or no way out: the variables and their order, how to move a downloaded model to a computer with no network, and how to install there from a folder of the release's files.
+- `glyd doctor` says how the network is reached: the proxy in effect and the variable that names it (without its user and password), where the certificate authorities come from and how many each source gave, the Hub's address (`HF_ENDPOINT`'s for a mirror), and what switched the network off. A proxy variable that holds no proxy's address and a certificate file that cannot be read are failures with their fix; the support bundle lists the proxy and certificate variables, credentials removed.
+- `install.sh` and `install.ps1` say in their headers what they read behind a proxy (`HTTPS_PROXY`, `NO_PROXY`, `CURL_CA_BUNDLE`; cosign's `SSL_CERT_FILE`) and how they install with no network (`GLYD_RELEASE_URL`, a folder of the release's files). The scripts themselves needed no change.
+- `--offline` on any command, `GLYD_OFFLINE=1` (and `offline = true` in the config file), or the Hub's `HF_HUB_OFFLINE=1`: nothing is asked of the network. A model that is on the computer runs; one that is not is refused with what to copy where: `glyd pull` it on a computer with a connection, then copy its folder `models--ORG--NAME` into the Hub's cache here.
+- `HF_ENDPOINT` (a mirror of the Hub) is read in one place for every command, `glyd login` included.
+- Every request goes through the proxy the environment names: `HTTPS_PROXY` for an https address, `HTTP_PROXY` for an http one, then `ALL_PROXY` (capitals, then small letters; `http://`, `https://` and SOCKS proxies), with the user and password of its address where it asks for them, which no message, `glyd doctor` line or support bundle shows. `NO_PROXY` takes hosts and every name under them, addresses, blocks of addresses (`10.0.0.0/8`), a port, and `*`; this computer itself is never asked through a proxy, so `glyd run` reaches its own server with a proxy set. Before, a proxy variable was read the same for every address and `NO_PROXY=example.com` did not cover `hub.example.com`.
+- The Hugging Face token is sent to the Hub's own address alone (its scheme, host and port), and never in plain http through a proxy: with an `http://` mirror asked through one, the token is held back and that is said.
+- An image a chat request names by URL is fetched through the proxy too, from a host the server looked up and found public; behind a proxy a host the server cannot look up is refused unless `--allowed-media-domains` names it.
+- The families whose releases stack a layer's experts in one tensor a matrix run at penguin and at the lossy levels (kestrel, linnet, wren):
+  Granite Swash with experts (its stacks as stored), Ergo (each expert's matrix stored turned), Inkling (its gate and up rows interleaved, beside
+  the experts every token takes) and Intern-S2 (its banks of experts several layers read). At penguin `glyd run`, `serve` and `prepare` read such
+  a release's own files as stored, each matrix packed as it loads, and write nothing to the cache (Intern-S2's penguin is the dynamic route's). At
+  the lossy levels `glyd-engine pack` saves each expert's rows cut from its stack as a pack of its own, as it saves the experts of a release that
+  stores a tensor an expert, and the loaders read those saves by where each expert's rows are in the stack; `glyd fit` plans these levels where
+  they fit (Intern-S2-Mobius at wren on a 24 GB card, granite-swash-3b-a600m at every level on every preset GPU). Ergo's experts, each normed by
+  its own weight, keep their second matrices in the block layout at these levels. The saves of the families that already saved are the same files
+  as before.
+  Checked on a small random model of each layout: the GPU job's `levelcheck` holds kestrel, linnet and wren to the same model at penguin, and on
+  an RTX 4080 SUPER `prepare`, `serve` with one completion of 8 tokens, and `fit` ran at penguin, kestrel and wren. No GPU has loaded a release of
+  these families.
+- The repository's checks and generators that CI runs are Rust, not Python: `cargo xtask gate-docs`, `gen-models` and `gen-reference`
+  build and check the guide's pages (scripts/check_tree.sh and scripts/build_site.sh run them; a contributor needs cargo and mdBook, not python3).
+- The route tables' tool is `cargo xtask route-tables` (tools/autotune/tables.py before), and its checks are xtask's tests: CI's Versions agree job
+  no longer runs Python.
+- The kernels job's register check is `cargo xtask kernel-regs`, and the fuzz seeds are `cargo xtask fuzz-seed` (fuzz/seed.py before; OSS-Fuzz's
+  build.sh runs it too).
+- The `gpu` job's server checks are the engine's own development commands: `glyd-engine concurrentcheck URL` (several users at once against a served
+  model), `glyd-engine opscheck MODEL` (health, readiness, metrics, traces and a graceful drain of a `serve` it starts) and `glyd-engine listeners PID`
+  (the TCP listeners a process holds, on loopback or not); they were scripts/ci_concurrent_check.py, tests/ops_check.py and scripts/listener_scan.py.
+- Starlings' native candidate is checked by `cargo xtask starlings-candidate DIR` (the same refusal codes as scripts/verify-candidate.py), and the
+  beta installer's test is a Rust test of starlings-cli (`cargo test -p starlings-cli --test packaging`). The GPU bench and the Homebrew check read
+  their JSON with jq, and the release's engine build no longer installs Python.
+- scripts/verify_roundtrip.sh corrupts its compressed files with `cargo xtask corrupt IN OUT SEED` (the same mutations for the same seeds as
+  the Python it held), so CI's round trip of the CLI needs no Python.
+- `scripts/aws_workbench.sh` reads a machine of your own from `GLYD_WORKBENCH_HOST`, where it read `GLYD_HOST`: since the config file's rule gave every option its variable, `GLYD_HOST` is `glyd serve`'s `--host`, and one name meant both.
+- `glyd-engine pack` makes its lossless saves in the tiered (`mma`, glyd-v4), 12-bit (`mma12`, glyd-v3) and compact (`a`, glyd-v6) layouts from
+  the model's description, as it makes a level's, not from a table of architectures: every family of the described layers (Granite's wrappers,
+  LFM, Muse Glimmer and the others whose tensors are bf16) is packed in them with no line of its own in the packer, and each such save of a dense
+  model loads as its source. Of a release with routed experts the packer makes these saves too, and the row's loader does not read them: `glyd run`
+  at penguin reads such a release's own files (the entry on penguin of releases whose experts are a tensor each). A save of the plain dense kind
+  and of Granite is the same files as before. A family whose row of the support table does not make these saves (the Qwen3.5 and Nemotron-H
+  layouts, Gemma 4, GLM-5.3-Flash, the dynamic route's families) is refused in the row's words, a release with a tensor that is not bf16 in Glyd's
+  words for it. `glyd-gpu pack` without `--plan` keeps the saves the Python package of the releases before v0.36.0 made, byte for byte, for the
+  architectures it lists, which are frozen.
+- `glyd preflight --costs`, `glyd-engine costs` and the `costs` field of `/v1/glyd/info` describe every model the one-GPU route loads (Gemma 4, the
+  plain dense kind and the described families, besides the Qwen3.5 and Nemotron-H layouts, which had a profile alone): the profile is read from the
+  model's description and its row of the support table, as the planner reads it, not from a list of two families. The Qwen3.5 and Nemotron-H
+  layouts' figures are the same as before. A layer of attention over a window is `sliding_attention` (its ring of the window a sequence's state), a
+  layer of a gated short convolution `short_conv`; the experts of a layer whose feed-forward is a block of experts are counted as experts whatever
+  its mixer is (the Qwen3.5 layout with experts). `glyd-engine costs --load` loads each of them by its one-GPU loader.
+- The GLM layout's lowering (the latent attention on plain residuals, with its indexer and experts) runs a looped span of its layers: each later
+  pass runs the span's layers again over the same weights, held once. Each pass keeps its own keys and values (the latents and the indexer's keys),
+  a shared indexer takes the picks of its own pass, and the same experts are chosen again by each pass. Between passes: nothing, the final norm, or
+  the final norm of the residual plus that of the span's entry. The CPU reference runs the same, and the planner counts the weights once and the
+  keys and values a pass. Such a model runs whole on one GPU with every expert there: its layers cut over GPUs, its experts in the expert cache and
+  a draft head are refused by name. It runs on operations the engine already had (no kernel changed); a small made-up model of the layout with a
+  looped span is a case of the logits checks, recorded on the CPU reference, and of `kindcheck` (`glm-looped`). On a GPU it passes both (CI's GPU job); no
+  release has a looped span of this layout.
+- The lossy levels on one GPU load a model by the loader of its description's layer kinds, from a table beside the one that chooses the loader of a
+  model cut over several GPUs, not by a check of its family in the command line. Nothing a user sees changes: `glyd run` and `glyd serve` load Gemma 4,
+  the plain dense kind and the described families, the Nemotron-H layout and the Qwen3.5 layout at their lossy levels with the same plan, the same
+  loader and the same tokens as before.
+- `glyd-engine intake` says what `glyd fit` and `glyd run` say of a release, level by level: at each level `fit` tries, the release runs (where a
+  machine holds it: how much memory, and on which machine, `glyd fit NAME --machine M` says) or is refused in `fit`'s own words, by the functions
+  `fit` uses (the dynamic route's lowering, a lossy level's description and what the packer saves). It read the support row's levels before. A test
+  holds intake's levels to `fit`'s for every recorded release.
+- The Responses API keeps its finished responses (OpenAI's `store`, true where a request does not say): `previous_response_id` goes on from one (its
+  turns, then the new input, as one chat request: the KV prefix cache finds the earlier turns' blocks), and `GET /v1/responses/{id}`,
+  `GET /v1/responses/{id}/input_items` and `DELETE /v1/responses/{id}` answer in OpenAI's shapes (`POST /v1/responses/{id}/cancel` says a response that
+  was not run in the background cannot be cancelled, as vLLM does). `store: false` keeps nothing. In memory only, and bounded where vLLM's store is not:
+  `--responses-store N` responses (1,024; 0 keeps none), `--responses-store-bytes N` of their text (256 MiB) and `--responses-store-ttl TIME` since one
+  was last used (30m), the one used longest ago going first; each has its `GLYD_` variable and config key, and `glyd service` passes them to each model.
+  A response is found only with the bearer key that made it, and its id is 128 random bits. `conversation`, `background` and `item_reference` are still
+  refused. `/v1/glyd/info` (`info_version` 12) says the bounds in `limits`.
+- `--scheduling-policy fcfs|priority` (vLLM's flag; its `GLYD_` variable and config key, and `glyd service` passes it to each model). `priority` serves
+  the waiting requests by each one's `priority` (vLLM's field, read on `/v1/chat/completions`, `/v1/completions` and `/v1/responses`: an int32, the lower
+  first, 0 where it is not set), then as they came; where the cache runs out the least preferred running request gives its room back (the newest among
+  equals), not the newest; and with `--max-queued-requests` a request that finds the queue full takes the least preferred waiting one's place where it
+  is strictly more preferred (that one ends 503 `The request is aborted by a higher priority request.`, SGLang's words). `fcfs`, the default, is the order
+  of before, and a `priority` other than 0 is refused 400 in words, as vLLM documents. `/v1/glyd/info` (`info_version` 11) says the policy as
+  `limits.scheduling_policy`.
+- Adding a model family is a routine of a few commands (the guide's page "Adding a model family", brought up to date): `glyd-engine intake ORG/NAME`
+  now says how many of a release's tensors its description reads, the parts it leaves by name with their counts, and whether a row of the support
+  table runs it and at which levels (or the refusal `glyd run` would give); with `--record` it says the next step.
+- `glyd-engine addfamily [ORG/NAME ...]` does the mechanical parts in order: each release's header recorded where the tests read it, every fixture
+  config's missing description recorded, every case's missing reference fixture recorded from the CPU reference on the case's seed, then the lists a
+  case's name goes in and everything that is half added, each in a sentence that names the file and what to do (status 3 where anything is).
+- A test, `no_family_is_half_added`, fails in those sentences where a family is half added: a case with no reference fixture or a fixture with no case,
+  a fixture config with no recorded description or a record with no config, a case kindcheck does not run, a case whose small model holds tensors its
+  description does not read, a family README.md lists that no support row runs.
+- A new random case needs no line in the logits checks' model maker or the executor's loader: each finds it by the case table, and a family of
+  described layers is loaded by the dense loader.
+- Granite Vision's text model runs (`granite4_vision`: granite-vision-5.0-4b): it is the dense Granite layout under the release's names, so `glyd fit`, `run`
+  and `serve` take it at penguin, kestrel, linnet and wren on one GPU, loaded by the dense loader, its logits divided by its `logits_scaling` as the
+  release's own code divides them. What runs is the text model alone: the SigLIP vision tower, the image-newline vector and the window Q-Former
+  projectors of the deepstack and spatial features are left by name, so it reads no images.
+- `glyd fit` sizes it as its text model: 6.8 GB of its 8.0 GB of files, at penguin on every preset GPU (over 17,321 tokens on a laptop's RTX 4060).
+- A small random model of it is a case of the logits checks (recorded on the CPU reference) and of `kindcheck` (`granite-vision`). On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- Ergo (`ergo`, ErgoForCausalLM) is a family of the described layers: `glyd fit`, `run` and `serve` take it at penguin, kestrel, linnet and wren, on
+  one GPU. Each layer is an attention, then a feed-forward, each between two norms and added by a gate a channel: the residual times
+  sqrt(1 - b^2) plus the normed output times b, b the sigmoid of the block's own parameter. Its attention takes q, k and v as rows of one stored
+  matrix; three layers in four see a window of 512 positions with the rotary in interleaved pairs, the fourth the whole context with no positions.
+  Its first layer's MLP is dense (relu(x)^2, no gate); the others hold 256 experts of that MLP, 8 a token by sigmoid scores and a choice bias,
+  times 2 sqrt(2), each expert's output normed by its own weight before it is weighed, beside a shared expert normed so.
+- A description can name a matrix, or a stack of experts' matrices, stored transposed (Ergo's router, shared expert and experts are stored
+  [in, out]): the CPU reference and the loader turn each as they read it. An fp32 matrix (Ergo's embedding) and fp32 norm weights are held as bf16.
+- Ergo's router is computed as the model's own code and the engines that serve it compute it: its matrix, stored in fp32, is rounded to bf16 before
+  the product (accumulated in fp32), and each chosen expert's weight is rounded to bf16 after the scale, in the CPU reference and on the GPU alike
+  (the selection kernel's new `MOE_WBF16` flag).
+- On the GPU, each pair's row of the experts' second product is normed by its expert's own weight, weighed and summed in fp32 by one new kernel
+  (`moe_out_norm_sum`, rows up to 8,192 wide); the shared expert is the lowering's own products and norm, added to the sum.
+- Its three releases are read, each at the row's levels. Ergo-bf16 is read as stored. The MXFP8 release (Amazon-FMR/Ergo-mxfp8) holds its routed
+  experts in FP8 (E4M3) stacked a layer [experts, out, in] with a byte's power-of-two scale a run of 32 values of a row; the MXFP4 release
+  (Amazon-FMR/Ergo) holds them as FP4 (E2M1) codes two a byte ([experts, out, in / 2], a row's even column in its byte's low four bits) with the same
+  scales. Both are decoded to bf16 an expert at a time as the loader and the packer read them, each weight the release's own value (the code's
+  value times 2^(scale - 127), exact in bf16), then held as the bf16 release's experts are; their lossy saves read each expert's codes by their
+  scales. The lossy levels are saves of the experts a pack an expert (the entry on stacked experts).
+- Ergo's DSpark draft model (Amazon-FMR/Ergo-dspark, `DSparkDraftModel`) is refused by name, as a drafter released apart from the model it drafts
+  for, which holds no embedding and no head of its own.
+- `glyd fit` sizes Ergo-bf16 from its files' headers, 2,211.4 GB of bf16: penguin needs about 1,393.1 GiB of GPU memory, and `fit` plans it on no
+  preset machine at any level (the row runs on one GPU). The MXFP8 and MXFP4 releases are sized as the bf16 they decode to.
+- A small random model of the layout is a case of the logits checks (recorded on the CPU reference), of `levelcheck` at kestrel, linnet and wren
+  and of `kindcheck`; on a GPU it passes them (CI's GPU job). The stored forms were checked on the same small model written again with its experts
+  stored that way: MXFP8 on the host only, against the bf16 form; MXFP4 on the host (every expert's weights, packs and lossy saves the bf16 form's
+  to the byte) and on an RTX 4080 SUPER, where `glyd serve` of both forms at penguin, kestrel, linnet and wren gave the same 16 tokens and top-5
+  log-probabilities. The MXFP4 release's tensor names, types and shapes are those its header gave. No release of Ergo has been loaded on a GPU, and
+  the CPU reference does not read stacks of codes.
+- `glyd fit` refuses what `glyd run` refuses, in the same words: a model of the dynamic route whose description its loaders do not lower (a shape the
+  kernels do not take, a part no loader runs) is refused by the plan with the lowering's words, where `fit` sized it before by its config's estimate
+  and `run` then refused it at its load. The same holds with no headers to be had (offline, or a directory of its config alone), and for
+  `glyd preflight` before anything is asked of the Hub.
+- A 16-bit GGUF file (BF16, or F16 and F32 where every value is a bf16 value) of more families now runs: Qwen (Qwen3 and the Qwen3.5 layout,
+  dense and with experts), Llama and Mistral's dense decoders, Gemma 4, Granite's layouts with a window (a file whose architecture is
+  `granite_swa`), Domyn Edge, Mellum, Nanbeige, Ricursive, Beam, Flint, Kolibri and LFM. These are held on files built in the tests from each
+  family's small model; the one released GGUF tried, Granite 4.2's own 16-bit file, says its architecture is `granite` and is refused by name
+  ("no family the engine runs has this GGUF form"), so no released GGUF file of these families has been loaded yet. `glyd run`, `serve`, `fit` and the other commands that take a model take the file, a directory of GGUF files or a Hub repo of them, as before
+  for Qwen3. The file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's converter
+  changed undone (query and key rows turned for its rotary, norms stored as 1 + w, value heads reordered, products merged, experts stacked), so the
+  engine describes and loads the file as it does the release. A decay the converter stores as -exp(A_log) (the Qwen3.5 layout's) is read back
+  within an ulp of the release's, and the run says so. The file's tokenizer is read as before (byte-level BPE with a pre-tokenizer the engine
+  knows, or SentencePiece): a GGUF whose tokenizer is of another kind, Gemma 4's own among them, is still refused, naming it.
+- A GGUF of a family whose file cannot be turned back into the release is refused with the reason: Kimi (the attention residuals' norm and
+  projection stored as their product), DeepSeek (FP8 matrices stored as Q8_0, the engram's weights stored as their product), Muse Spark (residual
+  gates stored as clamped sigmoids), Mistral Large (Mistral's own layout, the rotary's alpha stored as exp(-alpha)). The other families the engine
+  runs whose GGUF form is not read yet are refused by name.
+- A GGUF's YaRN or linear rope scaling is read; another kind of rope scaling is refused by name. A quantized GGUF is still refused, naming its types.
+- Granite's dense layout runs: Granite 4.2 (`granite`, GraniteForCausalLM) is a family of the described layers, so `glyd fit`, `run` and `serve` take
+  it at penguin, kestrel, linnet and wren on one GPU, loaded by the dense loader. Its layers are Llama's with Granite's four multipliers: the embedding's,
+  each part's output's before it is added, the scores' in the place of 1 / sqrt(head width), and a divisor of the logits.
+- The text models of Granite Speech (`granite_speech`: granite-speech-5.0-2b) and Granite Docling (`granite_docling`: granite-docling-v2) are that
+  layout under their releases' names and run the same way. What runs is the text model alone: the speech encoder and its projector, the encoder's
+  projection onto the vocabulary in Granite Speech's second file, Granite Docling's vision encoder, its connectors and router, and its three draft
+  layers are left by name, so neither reads audio or images. Granite Speech's logits are divided by its text model's `logits_scaling`, as its text
+  model's own class and vLLM divide them.
+- `glyd fit` sizes each as its text model: Granite 4.2 3B at penguin on every preset GPU; 8B at penguin on a 16 GB card or larger (over 14,065 tokens on
+  an RTX 4080 SUPER) and at wren on a laptop's RTX 4060; 30B at penguin on an H100, linnet on an RTX 4090 and wren on an L4. Granite Speech 5.0 2B (3.7
+  GB of its 5.0 GB of files) and Granite Docling v2 500M and 2B (0.8 and 3.5 GB of 1.2 and 5.4 GB) at penguin on every preset GPU.
+- Granite 4.2's FP8, MXFP4 and NVFP4 releases are refused by their `quantization_config`: the dense loader does not read those formats of this layout.
+- Small random models of the three are cases of the logits checks (recorded on the CPU reference) and of `kindcheck` (`granite`, `granite-speech`,
+  `granite-docling`). On a GPU their small models pass the logits check and `kindcheck` (CI's GPU job); no release of them has been loaded on a GPU.
+- `load_on_startup = true` in a model's section of the config file (llama.cpp's preset key): `glyd service` loads that model when it starts, before a
+  request names it; with `pin = true` it stays.
+- `glyd service --max-queue N` (Ollama's `OLLAMA_MAX_QUEUE`): the most requests that wait for their model, to be loaded or for room; the next is answered
+  503 at once in Ollama's words. `--busy-timeout SECS` (LocalAI's watchdog): a model whose oldest request has run that long is ended and loaded again by
+  the next request. Neither is set by default. Each has its `GLYD_` variable and config key.
+- llama.cpp's router options on `glyd service`: `--no-models-autoload` (a request for a model that is not loaded is refused 400 `model is not loaded`
+  unless its `?autoload=true` says to load it), `--models-memory-margin N` (the MiB a load leaves free beside its model: 768 unless set, as before) and
+  `--stop-timeout SECS` (an unloaded model's program is asked to end and killed only past it: 0 unless set, killed at once as before). Each has its
+  `GLYD_` variable and config key.
+- `--reasoning-budget-message TEXT` (llama.cpp's flag): where a budget ends a reply's thinking, TEXT's tokens are put in before the closing mark and the
+  model goes on from them. None unless set; it has its `GLYD_` variable and config key, and `glyd service` passes it to each model.
+- The scheduler's settings as options, each off unless set: vLLM's `--max-num-active-seqs N` (fewer sequences run at once than `--users`),
+  `--long-prefill-token-threshold N` (a prompt's tokens in a step where another sequence is there), `--prefill-schedule-interval N` (prompts run in one
+  round of every N while a sequence decodes), and TensorRT-LLM's `--batch-wait-timeout-ms N` (new requests start together once as many wait as there are
+  places, or after N ms). Each has its `GLYD_` variable and config key, and `glyd service` passes them to each model.
+- vLLM's streaming flags: `--stream-interval N` (a streamed delta every N tokens where a request names no `stream_interval`, every API's streams),
+  `--enable-force-include-usage` (every stream has the usage, at its end and in each chunk) and `--sse-keep-alive-interval SECS` (the seconds of a chat or
+  completions stream's silence before a `: waiting` comment: 1 where not set, as before; 0 for none). And `--fingerprint-mode full | hash | custom | none`
+  with `--fingerprint-value TEXT`: what a reply's `system_fingerprint` is (`full` where not set, as before; `none` writes null). Each has its `GLYD_`
+  variable and config key, and `glyd service` passes them to each model.
+- `--max-body-bytes N` (TGI's `--payload-limit` is the same flag) sets the most bytes a request's body may be, as it comes and once inflated: 16 MiB
+  where it is not set, as before; past it 413. `/v1/glyd/info`'s `limits.max_body_bytes` says it, and `glyd service` passes it to each model.
+- The operator bounds a model's requests: `--max-in-flight N` (the 8,192 requests in flight, now an option), TGI's `--max-concurrent-requests N` (429
+  `Model is overloaded` at once), SGLang's `--max-queued-requests N` and vLLM's `--max-queued-tokens N` (`--max-num-queued-tokens`) (503 in their words),
+  and SGLang's waiting and running bounds as `--waiting-timeout SECS` and `--running-timeout SECS` (a sequence past one is ended, 503 in SGLang's words).
+  None is set by default but the requests in flight. A refusal carries `Retry-After: 1`, is in the shape of its API, and is counted in
+  `glyd_requests_refused_total` by its own reason (`concurrency`, `queue_full`, `queued_tokens`, `waiting_timeout`, `running_timeout`). Each has its
+  `GLYD_` variable and config key, `glyd service` passes them to each model, and `/v1/glyd/info` (`info_version` 10) says them in `limits`.
+- Alpamayo 2's text model runs: NVIDIA's driving policies Alpamayo 2 Edge and Super (`alpamayo2_edge`, `alpamayo2_super`) are a family of the
+  described layers, so `glyd fit`, `run` and `serve` take them at penguin, kestrel, linnet and wren on one GPU, loaded by the dense loader. What runs
+  is the text model of the policy's vision-language model: Edge's is Cosmos3-Edge's (an MLP of relu(x)^2 with no gate), Super's Qwen3-VL's (Qwen3's
+  layers with their q and k norms); each M-RoPE runs as the plain rotary, which it is at a text token's one position. The vision tower and the action
+  expert are not read: the model reads no images and writes its trajectory only as tokens. A config's text model may sit in a policy's `vlm_config`.
+- `glyd fit` sizes Alpamayo 2 as that text model: Edge's 3.9 GB of bf16 (of 5.3 GB of files) at 2.65 GB at penguin, 1.60 at kestrel, 1.36 at linnet
+  and 1.11 at wren, penguin over 32,768 tokens on a GPU of 16 GB or more; Super's 65.6 GB (of 71.6 GB) at penguin on an H100 and at wren on an RTX
+  4090 or an L4.
+- Small random models of both are cases of the logits checks (recorded on the CPU reference) and of `kindcheck` (`alpamayo-edge`, `alpamayo-super`). On a
+  GPU both pass the logits check and `kindcheck` (CI's GPU job); no release of them has been loaded on a GPU.
+- Alpamayo 2 Super's repository holds Qwen3-VL's tokenizer, and the model's own tokens are added in code by its readers. Glyd adds them the same
+  way as it loads the tokenizer: the 4,000 trajectory tokens `<i0>` to `<i3999>` (ids 151,669 on) and the 29 special tokens after them
+  (`<|traj_history_start|>`, `<|cot_start|>`, `<|question_start|>` ...), and holds the ids to the config's `traj_ids` (a tokenizer on which they
+  differ is refused). Its trajectory tokens are a prompt's alone: their logits are masked, as vLLM's reader masks them, so a reply never samples
+  one (`Head::masked`). A config whose trajectory range leaves the vocabulary is refused. Alpamayo 2 Edge's tokens are not added: no reader of it
+  is published to take their names from.
+- MiniCPM-V's text model runs: MiniCPM-V 4.6 and 4.7 and MiniCPM-OCR (`minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr`) are in the Qwen3.5 layout's
+  row by their wrapper's model type, dense or with experts, so `glyd fit`, `run` and `serve` take them as they take that layout. Their vision tower and
+  the merger into the text model's width are not read: the model reads no images.
+- `glyd fit` sizes MiniCPM-V 4.7 as the text model it runs: the 1B's 2.0 GB of bf16 (of 3.1 GB of files) at penguin on one GPU over 32,768 tokens,
+  from a laptop's RTX 4060 to an H100; the 35B-A3B's 69.3 GB (of 70.4 GB) at penguin on one H100 or A100 of 80 GB, and on an RTX 4080 SUPER with its
+  experts in the computer's memory.
+- A small random model of the layout under MiniCPM-OCR's wrapper is a case of the logits checks (recorded on the CPU reference) and of `kindcheck`
+  (`minicpm`). On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- The operator controls what an image in a request may fetch: `--allowed-media-domains` (vLLM's: only these hosts, each redirect's too),
+  `--media-allow-private-urls` (llama.cpp's: hosts on this computer or its network, never fetched otherwise), `--image-fetch-timeout` and
+  `--max-image-fetch-size` (30 s and 64 MiB unless set), and `--limit-mm-per-prompt '{"image": N}'` (vLLM's; 16 a prompt unless set, refused past it in
+  vLLM's words). Each has its `GLYD_` variable and config key, and `glyd service` passes them to each model.
+- `/v1/glyd/info`'s `limits.max_connections` says the front end's cap, 50,000 open connections, where it said null; the code's notes no longer say there
+  is no cap.
+- A request's W3C `traceparent` header is now its spans' parent: with traces on, its sequences' `glyd.request` spans are in the caller's trace, under the
+  caller's span (a header that is not well formed is not taken).
+- Every answer says its request's id in `X-Request-Id`: the client's own where it is 1 to 128 plain characters (letters, digits, `-_.:`), else the server's
+  number for the request, which a reply's id carries.
+- `glyd serve --access-log` (`GLYD_ACCESS_LOG=1`, `access_log` in the config file) writes a line on the standard error for each request answered: the address,
+  the method and path (no query, header or body: no prompt, no key), the status, the time and the id.
+- A request body may come compressed (`Content-Encoding: gzip` or `deflate`, or SGLang's `x-body-compressed`): it is read as the body it inflates to, and
+  refused (413) where it would inflate past 16 MiB; another coding is 415.
+- A JSON request that gives a Content-Type other than JSON's is refused in vLLM's words; one that gives none, or the form type `curl -d` sends by default, is read as before. Ollama's API takes any.
+- A request names at most 64 stop strings and 128 stop tokens, and a request for a prompt's tokens or their text takes at most twice the context (at least
+  131,072 tokens): past them it is refused in words.
+- `/metrics` has what a router compares engines by: `glyd_queue_prompt_tokens` (prompt tokens still to run before their first tokens),
+  `glyd_queue_prefill_seconds` (an estimate of their time at the rate prompts have run at) and `glyd_batch_tokens` (the tokens running sequences hold), and
+  `glyd_sequences_preempted_total` and `glyd_sequences_swapped_total` (in `/stats` before, not in `/metrics`).
+- `glyd_requests_refused_total` has a `reason` label beside `code`: `key`, `origin`, `secret`, `host`, `timeout`, `body_size`, `header_size`, `malformed`, and
+  a 503's limit (`draining`, `in_flight`, `connections`, `bodies`, `threads`). A query that sums by `code` reads as before.
+- Anthropic (`/v1/messages`), Responses and Ollama requests are found and cancelled by id at `/v1/glyd/requests/ID`, as completions are: the message's
+  `msg_...` id, the response's `resp_...` id, and `ollama-` with an Ollama request's `request_id`. A cancel of an Ollama reply that was shifted past the context
+  now stops the sequence it runs on. SGLang's `/abort_request` ends them too, by id and with no `rid` (an Ollama request by its own `request_id`).
+- `POST /v1/glyd/requests/cancel` cancels every request that runs and answers the status of each; it is held as `/abort_request` with no `rid` is (this
+  computer's own address and the account's secret in `X-Glyd-Auth`).
+- vLLM's grammar options are read from a request's `structured_outputs`, where they were passed over before: `disable_any_whitespace` holds JSON to no white
+  space between its tokens, `disable_additional_properties` closes object schemas that say nothing of other properties, and `enable_in_reasoning` holds the
+  reply to its grammar from its first token, the thinking's too. A value that is not true or false is refused in words.
+- A reply shifted past the context's end through Ollama's API (`"shift": true`) keeps and drops what the request says, as llama.cpp's does: `options.num_keep`
+  (or llama.cpp's `n_keep`) keeps the prompt's first N tokens, the BOS token beside them, -1 the whole prompt; `n_discard` drops N tokens a shift in place of
+  half. A request that names neither keeps its system prompt and drops half the rest.
+- Every streamed reply's head (chat and completions, Messages, Responses, Ollama's lines) says `X-Accel-Buffering: no`, so nginx and proxies like it pass
+  each event on as it comes, and carries `X-Prompt-Tokens` and `X-Validation-Time` (milliseconds to make the prompt), TGI's names.
+- `glyd service`'s `/v1/models` says each model's `status`: `loaded`, `loading` or `unloaded` (mistral.rs's field), a variant's by the server it runs on.
+- Inkling 2 (`inkling2`: Inkling-2-Small) is described from its config and its recorded header, every tensor read at its shape but the vision
+  tower and the draft layers, left by name. Its layers are Inkling's (relative-position logits, a log-scaled temperature on the full layers, short
+  convolutions with their residual), with parts of their own, each a new option of a layer kind and computed by the CPU reference:
+  - queries, keys and relative states clipped to an L2 length after a learned scale (`Attn::clip`); the values normed with no weight;
+  - the convolutions' sums divided by sqrt(taps + 1) (`ConvRes::scaled`), and on the full layers the keys' and values' convolutions dynamic: each
+    token's own taps, a product of its input, beside the static ones, divided by sqrt(2 taps + 1) (`Attn::kv_dyn`);
+  - an attention sink of each token's own product (`Attn::token_sinks`) and an output gate, the sigmoid of a product of the input;
+  - on the full layers, the queries', keys' and values' inputs three mixes of the residual, each normed by its own weight (`Attn::kv_in`);
+  - residuals mixed by attention over groups of six layers (`DepthMixP::normed`, the block attention residuals): every block reads the normed sources'
+    mix by a learned query of its own, and the final norm the mix by the model's (`Collapse::NormedMix`);
+  - experts of the soft-capped SwiGLU (the situ activation), chosen by sigmoid scores and a choice bias; the logits capped at 30.
+- On the executor, Inkling 2 is a lowering of its own (`dynamic::inkling2`, in the Ling row: penguin on the dynamic route):
+  the depth mix kernel takes the normed form (`depth_mix`'s `normed`), the short convolution kernel a divisor (`sc_res`), new kernels run the dynamic
+  convolutions (`sc_dyn`, `sc_dyn_rows`) and the L2 clips (`head_clip`), the attention's warp and parts kernels read a sink a row (`AttnArgs::sink_rs`),
+  and a full layer's three products are laid out in the projection's rows by copies (`Op::Cols`).
+- Inkling 2's release (Inkling-2-Small-MXFP8) loads at penguin: its routed experts, FP8 (E4M3) in stacks whose gate and up rows are interleaved,
+  with a byte's power-of-two scale a run of 32 values of a row, are decoded to bf16 an expert at a time as they are read (each weight the release's
+  own value), their halves put back, then held as bf16 experts are. `glyd fit` sizes such stacks as the bf16 they decode to, their scales on no
+  GPU: on a machine of H100s it plans the release over seven of them with 214 places of its 384 experts a layer. Checked on the host only, against
+  the bf16 form of the same small model: no GPU has loaded this release.
+- Inkling 2 Mini (`inkling2_loop`) runs its looped layers. Its middle layers run three times: each later pass starts again from the residual and
+  the groups of layers the run was entered with, and every query, key, value and feed-forward input of its layers takes a message from the pass
+  before (a mix, by a learned query, of the groups that pass closed and the residual it left) through a gate. The description, the CPU reference
+  and the executor run it at penguin, one GPU, every expert on it; a looped model cut over GPUs or with its experts in the expert cache is refused
+  in words. The release itself is refused, by its stored form: its experts are stored by modelopt (NVFP4 on twenty layers, with an fp32 factor an
+  expert that no operation of the experts applies yet, and MXFP8 on four), which no loader reads; a bf16 copy of it runs.
+- Small random models of both layouts are cases of the logits checks (recorded on the CPU reference) and of `kindcheck` (`inkling2`,
+  `inkling2-mini`). On a GPU both pass them (CI's GPU job), and an RTX 4080 SUPER ran Mini's small model with four users at once and a conversation
+  kept and gone on with. No release of either has been loaded on a GPU.
+- `/v1/glyd/info` has `instance_id`, a random UUID made once a process: a client or a router that sees another knows the server started again, not that it
+  reconnected.
+- `logprob_token_ids` (vLLM's field), refused before, is read with `logprobs` on the chat and completions endpoints: each place's log-probabilities list the
+  chosen token's, then the ids asked for, in place of the likeliest. vLLM's checks hold, in its words (at most 256 ids, each in the vocabulary).
+- `return_token_ids` (vLLM's field), refused before, is read on the chat and completions endpoints: the reply carries its tokens' ids (`token_ids`, the end
+  token that ended it last, as many as `completion_tokens`) and its prompt's (`prompt_token_ids`), whole and streamed, where vLLM places them.
+- A route another server has and Glyd will not (embeddings, rerank, score, audio, images, LoRA and weight updates, sleep, cache resets, sessions, render,
+  native generate, Vertex, Cohere, batches, KServe's tensor routes, and others' operator routes) is answered 501 with one sentence of why and what to use
+  instead, not 404, by `glyd serve` and by `glyd service` (which loads no model for it).
+- SGLang's `POST /parse_function_call` and `POST /separate_reasoning` run the served model's own readers on a text a client gives: the tool calls (each
+  call's `tool_index`, `name` and `parameters`, and the `normal_text` they leave) and the thinking split from the answer (`reasoning_text`, `text`, and the
+  blocks with `return_blocks`), read as the server reads the model's replies. Behind the key; through `glyd service` the body names its `model`.
+- KServe's v2 health and metadata: `GET /v2/health/live`, `GET /v2/health/ready` (400 while the model loads or the server drains, as the protocol has a false)
+  and `GET /v2` (`{"name": "glyd", "version", "extensions": []}`), open as `/health` is, on `glyd serve` and `glyd service`.
+- A 501 answer's status line says `Not Implemented` (it said `Internal Server Error`).
+- `bad_words` (vLLM's field), refused before, is read on the chat and completions endpoints: each word is made tokens as vLLM makes them, and its last
+  token is taken out of a step's row where the reply so far ends with the rest of it. vLLM's bounds hold, in its words (128 words, 1,024 tokens).
+- `glyd serve` answers routes other servers' clients call, in their shapes and behind the key: SageMaker's `POST /invocations` (a body with `messages` is a chat,
+  one with `prompt` a completion; an embedding's `input` is 501) and `/ping` (open, as `/health`), vLLM's `GET /load` (`{"server_load": N}`, the requests in
+  flight) and `GET /tokenizer_info` (the special tokens, the context, the added tokens and the chat template), SGLang's `GET /health_generate` (one token run
+  through the engine: 200, or 503 when it does not come in 20 s), TGI's `POST /chat_tokenize` (the templated chat and each token's text and byte range), and
+  SGLang's `POST /abort_request`.
+- `POST /abort_request` with a `rid` cancels that request as `/v1/glyd/requests/ID/cancel` does; with no `rid`, or `abort_all: true`, it ends every running
+  request, and is then held as `glyd stop` is: from this computer's own address, carrying the account's secret in `X-Glyd-Auth` (403 otherwise).
+- `glyd service` answers `/ping` and `/load` itself, passes `/invocations` and `/chat_tokenize` to the model the body names, and passes an abort to every loaded
+  model (an abort of all carries the account's secret, and the service signs it for each model's port).
+- `continue_final_message` (vLLM's chat field), refused before, is read: the conversation's last message is left open and the reply goes on with it, a prefill
+  of the answer, rendered as transformers renders it (the end of the turn cut where the message's text ends, no generation prompt). With
+  `add_generation_prompt: true`, a call `tool_choice` requires, or a grammar for the reply, it is refused in words.
+- `stream_options.continuous_usage_stats` (vLLM's field), refused before, is read with `include_usage`: every chunk of a streamed chat or completion carries
+  the usage so far (the prompt's tokens and the choice's tokens up to that chunk) in place of `"usage": null`. Without `include_usage` it does nothing, as in vLLM.
+- `stream_interval` (vLLM's request field), refused before, is read on the chat and completions endpoints: a streamed reply sends a delta every N tokens, the
+  first token's at once and the rest with the last chunk, the same text as before. Below 1 is refused in vLLM's words.
+- `GET /info`, `/model_info`, `/get_model_info`, `/server_info`, `/get_server_info` and `/memory_status` answer what `/v1/glyd/info` answers, behind the
+  same key, for the clients of TGI, SGLang and TensorRT-LLM that ask by those names; `glyd service` passes them to a model as it does `/v1/glyd/info`.
+- `--max-logprobs N` (vLLM's flag; `max_logprobs` in the config file, `GLYD_MAX_LOGPROBS`) sets how many likeliest tokens a request's `top_logprobs`,
+  `logprobs` or `prompt_logprobs` may ask for at a place: 20 by default, as before. Past 64 a step of such a request reads the model's whole row. `-1` (the
+  whole vocabulary) is refused at the start with why. `/v1/glyd/info` says the cap in `defaults.max_logprobs`.
+- Ollama's `num_ctx` is read per request: at most the server's context, the request is held to it (a chat too long for it loses its oldest turns, or is
+  refused with `truncate: false`; the reply ends where that context does, or goes on with `shift`). The model is not loaded again: a `num_ctx` past the
+  server's context has the server's, and the reply's last line says so in `num_ctx` (`asked`, `used`). Before, `num_ctx` was ignored.
+- Dynamic temperature (`dynatemp_range`, `dynatemp_exponent`) and adaptive-p (`adaptive_target`, `adaptive_decay`, the sampler `adaptive_p`), by llama.cpp's
+  fields, in a request and in Ollama's `options`: the temperature follows the list's entropy within the range, and adaptive-p draws tokens whose probabilities
+  average its target. Both are off unless set, and adaptive-p runs only where `samplers` names it.
+- `samplers` (and `--samplers`) take a preset: `llama.cpp` is llama.cpp's default order (`edskypmxt`, the temperature last), `glyd` Glyd's default, which is
+  unchanged. llama.cpp's letter `a` names adaptive-p, and `--sampling-seq` and `--sampler-seq` are taken as `--samplers`.
+- A tool call or a thinking whose marks are special tokens of the model's tokenizer is read by the marks' ids, as vLLM's token-id terminals are: such a call is
+  held by its grammar (the grammar writes the mark as its token, and the calls' grammar starts at the opening mark's token), where before it went without one.
+  The same characters written as text are no mark (a reply that writes `<tool_call>` in its answer is that answer, not a call), and a thinking whose closing
+  mark is a special token is split from the answer with `skip_special_tokens` on. `/v1/glyd/info` lists the marks found by their ids in `tool_calls.by_id`
+  (`info_version` 8). The families whose marks are text are read as before.
+- `--tool-strict function` (vLLM's level of the same name) holds every call the model makes to its envelope: the family's markup and a function of the request,
+  its arguments free (a tool that says `"strict": true` has its arguments held to its schema), and a forced call as `forced` does. `docs/serve-api.md` says how
+  Glyd's levels map to vLLM's `auto`, `function` and `parameter`; `--tool-strict auto` and `--tool-strict parameter` are refused at the start with why and the
+  nearest level, since they would hold some calls otherwise than vLLM does.
+- dots3.note (`dots3_note`: dots3-note-prev) is in the GLM-5.3 row by its text model: `glyd fit` and `run` take it at penguin on the dynamic
+  route. Its layers are the latent attention of two sorts: over the whole context through GLM-5's indexer, or sliding over a window of 513 with
+  latents of 1,024, each sort with its own rotary base; both latents are scaled after their norms, the shared key part is RMS-normed before its
+  rotary, and each head's output is gated by a value of its own. The first layer's feed-forward is a dense MLP, the others 256 sigmoid-routed experts
+  beside a shared one. Its vision and audio encoders and its draft layer are left by name.
+- The latent attention's kernel attends over latents of up to 1,024 (512 before), and a model's latent attentions may each turn by a rotary table of
+  their own.
+- A small random model of the layout is a case of the logits checks (recorded on the CPU reference) and of `kindcheck`. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- Granite Switch (`granite_switch`) is refused by name: its control-token LoRA switch (activated-LoRA adapters chosen a token by its latest control
+  token) has no layer kind yet.
+- Granite Swash with experts (`granitemoe_swa`: granite-swash-3b-a600m) is a family of the described layers: `glyd fit`, `run` and `serve` take it at
+  penguin, kestrel, linnet and wren on one GPU. Its layers are the dense Granite Swash's (the embedding, each block's output and the logits scaled, a sink a head, a window of
+  128 on the sliding layers), and each feed-forward is a mixture of experts: the router's best 4 of 48 weighed by the softmax over those alone, the
+  experts stacked a layer as released, beside a shared MLP added in full.
+- A description can name a role as a range of a tensor's rows: the shared MLP's gate and up are the two halves of one stored matrix
+  (`shared_mlp.input_linear`), read whole as the shared expert's first product. A description's check holds every tensor so cut to its rows: no row
+  read twice, none left out.
+- `glyd fit` sizes granite-swash-3b-a600m from its header: penguin 4.1 GB, planned lossless on every preset GPU, and every lossy level
+  there too (the entry on stacked experts).
+- A small random model of the layout is a case of the logits checks (recorded on the CPU reference), of `levelcheck` and of `kindcheck`. On a GPU its small model passes them (CI's GPU job); no release of it has been loaded on a GPU.
+- The host tier of KV pages (#569): the KV blocks of a finished conversation that leave the GPU for another request are kept in the computer's
+  memory by their names, in the form the GPU held them (bf16 pages as their bytes, lossless 12-bit pages with their escape chunks and raw slabs, a
+  recurrent model's states where the block ends a boundary whose states are kept), and copied back bit for bit when the conversation comes back,
+  where the copy costs less than running its tokens again. `--kv-host-memory GIB` (`GLYD_KV_HOST_MEMORY`, `kv_host_memory` in the config file)
+  bounds it: 8 GiB by default, within what the computer has free after the experts' memory; 0 turns it off. Eviction is by bytes, a chain from
+  its end back and the least recently used first, so a system prompt shared by several conversations stays longest; a block is found only in its
+  `cache_salt` scope, and its bytes are read whole against the model (layout, lengths, name, the engine's fingerprint) before they are used.
+- It is on for the families the description executor serves, and off, with the reason said, for a model in stages over GPUs and for an engine
+  that keeps no finished sequence. A block that leaves the GPU for another request's tokens is copied beside the steps the engine runs, before the
+  step that writes over it, and the blocks the next prompt would take are copied ahead beside decode steps. A copy back is priced at the bytes it
+  moves and the rates this server's own copies have gone at (measured on a block when the tier is turned on, then on every copy), and is taken
+  where that is under four fifths of running the tokens again; one that is declined costs nothing. A block copied back is not copied out again
+  when it leaves.
+- `/stats` says the tier's state (`kv_host`: on with its bytes, blocks, returns and evictions, `declined`, `owed`, `waited` and the rates of the
+  copies, `out_bytes_per_s` and `back_bytes_per_s`; or off with why), `/metrics` has `glyd_kv_host_*`, and the cache's events say a block's true
+  tier (`medium`: `gpu` or `cpu`). `glyd fit MODEL --kv-host-memory GIB` counts the tier in the computer's memory beside the plan's weights there
+  (`fit --json`'s `kv_host`).
+- `usage` counts the tokens of blocks copied back from the host as `prompt_tokens_details.cached_tokens` (`cache_read_input_tokens` on the
+  Anthropic endpoint), as it counts those found on the GPU, for a request with a `cache_salt` or on a server started with
+  `GLYD_ENGINE_CACHED_USAGE=1`; a request with neither is told no count (seen on the GPU below: 976 to 1,008 of a 1,000-token prefix, 3,936 to
+  4,016 of a 4,000-token one).
+- Checked on a GPU by `glyd-engine keepcheck CASE --kv-host` (random Gemma 4, Qwen3.5-layout, dense and Kimi-K3 models, bf16 and 12-bit pages, on
+  24 blocks a group; a step of CI's GPU job): the conversation's blocks go to the host and come back, and its replies are those of a run that never
+  lost a block, token for token.
+- Measured on an RTX 4080 SUPER with gemma-4-12B at kestrel (`serve --users 2 --ctx 8192 --no-draft --kv-host-memory 8` against `0`, the same
+  prompts; benchmarks/gpu/rtx4080s-kv-host-tier-after-fix-2026-12-03). First token of a conversation's second turn after its blocks left the GPU:
+  0.146 s at a prefix of about 1,000 tokens (0.123 to 0.220), where running the prefix again takes 0.287 s, and 0.177 s at about 4,000 (0.171 to
+  0.263), where running it again takes 1.155 s. First token of a new prompt, tier on against off on the same documents: +0.3 ms at 1,000 tokens
+  (-0.8 to +3.0 ms, 20 conversations) and +0.1 ms at 4,000 (-7.4 to +6.2 ms). A turn that goes on from blocks still on the GPU: +0.2 ms and
+  +1.1 ms. The tokens after the first: 0.02 to 0.1 ms a token later. A CI job's container ran during 13 of the record's 20 starts; the starts
+  that pair the tier on with the tier off ran alone.
+- Not measured: other models, levels and cards; 12-bit KV pages, which are copied as they are taken; models with recurrent states on a real
+  checkpoint; replies longer than 16 tokens. Not fixed: the first copy back of a server start is slower than the later ones (0.20 s and 0.24 s
+  against 0.14 s and 0.18 s), its displaced blocks going to memory the system has not given yet. A first pass that takes blocks whose copy is
+  still owed waits for those it writes, a pass's blocks of each layer group at most; none did in the measured run. Preemption by swap using the
+  same store is still to come.
+- `glyd service` answers Ollama's `POST /api/show` for a model named by `name`, the field Ollama's earlier clients send, as well as by `model`, as
+  `glyd serve` does. The answer is the named model's own server's (its capabilities, defaults and template).
+- `--load-mode auto|mmap|lock|direct` (`GLYD_LOAD_MODE`, `load_mode` in the config file) on `glyd run`, `serve`, `service` and `fit` says how the weights are
+  read and held. `lock` locks in RAM the weights the computer's memory keeps for the host's reads (the tables read by rows, the experts a codes pack leaves
+  mapped); the experts and dense layers kept there are pinned, and so locked, in every mode. `direct` reads the weights bound for the GPU past the page cache
+  (O_DIRECT on Linux, F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING on Windows) and drops the model's files' pages after the load on Linux. `auto`, the default,
+  reads the GPU's weights past the page cache where the plan keeps weights in the computer's memory, and through it otherwise; it locks nothing.
+- A lock reads the system's limit first (RLIMIT_MEMLOCK, macOS's wired limit, Linux's CAP_IPC_LOCK); one the limit does not hold, or that the system refuses,
+  is a warning that names the limit and how to raise it, and the weights stay mapped: the load goes on. `glyd doctor` says the limit.
+- `glyd fit` says what each mode leaves in the computer's memory (locked, pinned, in the page cache), and `fit --json` has it as `load`.
+- `/v1/glyd/info` says how the weights were read and held (`load`: the mode, its choice, the bytes locked and pinned, the limit and the warnings), under
+  `info_version` 7.
+- Windows reads the experts of the disk tier past the system's cache as Linux and macOS do (FILE_FLAG_NO_BUFFERING).
+- Measured on an RTX 4080 SUPER with gemma-4-12B at kestrel, whose plan puts every weight on the GPU (benchmarks/gpu/rtx4080s-load-modes-2026-12-02;
+  the median of five loads a mode from a cold page cache and five from a warm one). `direct` leaves none of the weights' 9.05 GiB in the page cache
+  and drops what was there; it is ready in 4.52 s from a cold cache where `mmap` takes 4.98 s, and in 4.60 s from a warm one where `mmap` takes
+  4.20 s. `auto` chooses what `mmap` does (4.92 s and 4.20 s). `lock` has nothing to lock on this model (0 bytes) and is `mmap` (4.97 s and 4.19 s).
+  The time a token is the same in all four, 15.18 ms. What `lock` locks, that it stays under memory pressure, and what a low limit does were seen
+  only on a small random model with mapped tables. Not measured: a released model whose plan keeps weights in the computer's memory, other cards,
+  Windows and macOS.
+- `--load-mode` takes llama.cpp's spellings of the same modes, so its users' configs work: `mlock` and `mmap+mlock` as `lock`, `dio` as `direct`. Its
+  `none` (a plain read with no mapping) is refused in words.
+- `prompt_logprobs: N` on the completions and chat APIs: the log-probability of each of the prompt's tokens after the first and the N likeliest at its place, in
+  vLLM's shape (a plain completion's in each choice, a chat's in the reply, `null` first; each token with its `logprob`, `rank` and `decoded_token`). The
+  prompt is read whole, a token a step, since a cached block holds no logits; a streamed request that asks is refused.
+- A plain completion's `echo` with `logprobs` no longer answers 400: its log-probabilities list the prompt's tokens first, by the same path.
+- `--return-tokens-as-token-ids` (`GLYD_RETURN_TOKENS_AS_TOKEN_IDS`, `return_tokens_as_token_ids` in the config file, a model's section too) names every
+  log-probability's token `token_id:N` where a request does not say otherwise; `/v1/glyd/info` says it in `defaults.return_tokens_as_token_ids`
+  (`info_version` 6).
+- Model variants: a name over a model that carries a system prompt, messages before the conversation, sampling defaults, and a Jinja chat template, a context and
+  a number of users for its server, with no weights of its own. `glyd create NAME -f Modelfile` reads Ollama's Modelfile (`FROM`, `PARAMETER`, `SYSTEM`, `MESSAGE`,
+  a Jinja `TEMPLATE`, `LICENSE`; a Go template, `ADAPTER` and a parameter Glyd has no field for are refused by name, with the line), `glyd cp` copies one or gives a
+  model a second name, `glyd show` prints a variant's Modelfile, `glyd rm` takes one out, and `glyd ls` lists them.
+- `glyd serve NAME` of a variant serves its base with its settings, and writes its defaults into each request that does not set them, through the OpenAI,
+  Anthropic and Ollama APIs; `/api/show` says its Modelfile, its parameters, its system prompt and its base.
+- `glyd service` serves variants over their base: two variants of one base load the base once (one that sets a context, users or a template has a server of its
+  own). `/v1/models` and `/api/tags` list each variant, marked, with its base; the service now answers `GET /api/tags` itself. Its `/api/create` and `/api/copy`
+  keep a variant over a downloaded model, with the account's secret, and name a field Glyd does not take in the refusal; `/api/delete` takes one out.
+- `glyd serve` writes nothing in the model store: its `/api/create` and `/api/copy` answer 501 with where to make a variant, and its `/api/delete` removes nothing.
+- `glyd service` manages the models over HTTP: `POST /api/pull` (and `/v1/glyd/pull`) fetches a model from the Hub with its progress as Ollama's clients read
+  it (the size and the disk's room said before a byte is fetched, then each file's `completed` of its `total`; a pull that was cut off goes on where it stopped),
+  `DELETE /api/delete` (and `/v1/glyd/delete`) takes a model out of the store as `glyd rm` does (a model in use is not removed), and `POST /v1/glyd/load` loads one
+  and answers when it is ready.
+- `GET /v1/glyd/events` on the service streams every change: a model `loading`, `ready`, `load_failed`, `unloaded` (and why), `evicted`, and a pull's or a
+  delete's progress.
+- Each of these requests carries the account's secret (`X-Glyd-Auth`, as `glyd stop` sends it) and comes from this computer's own address unless the service is
+  started with `--allow-remote-manage`; a pull over HTTP is off unless it is started with `--allow-pull` (`allow_pull = true` in the config file), and the refusal
+  says how to turn it on. `glyd stop`'s unload, the pins and the shutdown are now refused from another computer too, unless `--allow-remote-manage` is given.
+- Inkling (`inkling_mm_model`: Inkling and Inkling-Small) is a family of the described layers: `glyd fit`, `run` and `serve` take it at penguin, kestrel,
+  linnet and wren, on one GPU with every expert on it. Every sixth layer attends over the whole context and the others over a window, with heads of their own; no rotary, but
+  relative-position logits (each token's own product mixes a learned bank of biases by distance), queries and keys normed a head, and on the full
+  layers a temperature that grows with the log of the position. The keys, the values and the attention's output each pass a short convolution with
+  its residual, and so does each feed-forward's output (four states a sequence, a layer). The first layers' MLP is dense times a learned scalar; the
+  others are experts chosen by sigmoid scores and a choice bias, beside shared experts the router weighs among them, times a learned scalar. Its gate
+  and up are stored with their rows interleaved and put back as they are read. The embedding is normed by its weight, and the head divides the final
+  state by the width's multiplier. Its towers and draft layers are not read.
+- On the GPU, the relative bias and the temperature are added in the attention's warp kernels (such a layer takes no tensor-core prompt kernel, no
+  library decode and no 12-bit pages); the convolutions are kernels of their own (`sc_res`, `sc_res_rows`), each in place over its sequence's
+  state; the shared experts follow the routed ones in the experts' stacks, every token choosing them by a choice bias past any score.
+- `glyd fit` sizes Inkling-Small from its header: penguin about 335.4 GiB on one GPU, and no preset machine has a GPU that holds it at any level,
+  so no plan is made. The expert cache places none of its shared experts, so none of its experts is kept in the computer's memory. Its lossy
+  levels are saves of the experts a pack an expert (the entry on stacked experts).
+- A small random model of the layout is a case of the logits checks (recorded on the CPU reference), of `levelcheck` and of `kindcheck`. On a GPU its small model passes them (CI's GPU job); no release of it has been loaded on a GPU.
+- Tool calls are held to their tools' schemas in every family's markup that has a grammar (the XML of Qwen3.8, GLM-5.3, DeepSeek-V4's DSML, Muse's
+  ATEM, Kimi-K3's tags, Gemma 4's own syntax, and rows derived from a template), the calls a model makes of its own accord too: the grammar starts at a call's opening mark
+  and lets go at its close, so the reply's free text is not masked, and each of several calls is held anew. Muse's and Kimi-K3's forced calls are held
+  now (Kimi-K3's with each call's `index` written as 1). A held call of Kimi-K3's own accord (`tool_choice` auto) is not looked for inside its
+  think channel: the tools' mark written there starts no grammar. Gemma 4's calls have an entry of their own.
+- `--tool-strict off|forced|all` (`tool_strict` in the config file, `GLYD_TOOL_STRICT`) sets how strictly calls are held: `forced` (the default) holds
+  the calls `tool_choice` forces, and others where a tool says `"strict": true`; `all` holds every call, but where every tool says `"strict": false`;
+  `off` holds none. `/v1/glyd/info` says the level in `tool_calls.strict`.
+- A forced call of GLM-5.3 with a text parameter is held to the end of its value as GLM-5.3 writes it (with no new line after it): before, the grammar
+  waited for a new line that never came.
+- A model whose chat template writes its tool calls in a markup no row of the table has still gets tool calls: the server renders the template with a
+  call and without one and derives the row of its calls and its thinking from the difference. `/v1/glyd/info` says whose row reads the calls in
+  `tool_calls.row` (`written` or `derived`, `info_version` 5).
+- A template that takes tools but writes no call the server can read is refused with a sentence that says so, which `/v1/glyd/info` gives in
+  `tool_calls.refused`; its `capabilities` (and `/api/show`'s) no longer list `tools`.
+- One parser reads every family's tool calls and thinking: a family's markup is a row of a table (its calls' shape and marks, how a value is typed, the
+  marks of its thinking), and the opening of a forced call and its grammar come from the same row. A family whose calls are a block in its text is added
+  as a row, with no code ([docs/tool-call-rows.md](docs/tool-call-rows.md)). What every family's replies stream is unchanged, byte for byte.
+- A streamed request with `"return_progress": true` (llama.cpp's field) is told how far its prompt has been read: after each chunk of a long prompt, a chunk of no
+  choices with `prompt_progress` (`total`, `cache`, `processed`, `time_ms`), rising to the prompt's length before the first words; tokens found in the cache count
+  as done at once. The Anthropic stream says it as a `prompt_progress` event, Ollama's as a line with no words. A request that does not ask gets the same bytes as
+  before, and the `: waiting` comment stays.
+- The chat page shows how much of a long prompt has been read while it waits for the answer.
+- A reply can be held to a grammar in GBNF, llama.cpp's form: the `grammar` field on the chat and completions endpoints. The server reads it into the grammar
+  engine it has (llguidance) a character at a time, as llama.cpp reads it; a GBNF text that does not read is refused, 400, with its line, and token references
+  (`<...>`) are refused by name, and so is a grammar whose groups are nested more than 64 deep. vLLM's `guided_grammar` and `structured_outputs.grammar` written in GBNF (`root ::= ...`) are read as GBNF too.
+- `/v1/glyd/info` lists `gbnf` among `reply_forms`.
+- The samplers llama.cpp's clients ask for, by llama.cpp's request fields: DRY (`dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`,
+  `dry_sequence_breakers`), XTC (`xtc_probability`, `xtc_threshold`), locally typical (`typical_p`), top-n-sigma (`top_n_sigma`), Mirostat 1 and 2 (`mirostat`,
+  `mirostat_tau`, `mirostat_eta`) and `repeat_last_n` for the penalties. Ollama's `options` of the same names reach them.
+- A request's `samplers` sets the order the samplers run in (names, or llama.cpp's letters); `--samplers LIST` (`samplers` in the config file, `GLYD_SAMPLERS`)
+  sets the server's. The default is today's order, so a request that names none of the new fields draws the same tokens as before, seed for seed, and greedy
+  decoding is unchanged. `/v1/glyd/info` says the order in `defaults.samplers` (`info_version` 4), `/props` in `params.samplers`.
+- A draw with one of the new samplers, or another order, is made on the host from the row of logits; the others are drawn on the GPU as before.
+- `glyd fit` refuses a config.json whose width or head count no model has, by name, where a hidden size of 1e19 was a crash in the planner's page sizes (found by the config fuzzer).
+- A LongCat-Flash release (`LongcatFlashForCausalLM`, whose config names no model type) is a family of its own: `glyd fit` and `run` take it at
+  penguin on the dynamic route, on one GPU or with its layers cut over several, every expert of a stage on its GPU. Each of its layers is two latent
+  attentions and two MLPs, then the shortcut-connected experts, which read the normed input of the layer's first MLP and add their output after its
+  second. Its experts include ones that are the identity (a chosen one adds its weight times the input), chosen with the routed ones by one softmax
+  of the router's fp32 logits plus a choice bias, unnormalized, times 6; its latent attentions scale their normed latents. Its norms are the release's
+  (the normed value rounded to bf16, then times the weight) and its logits bf16. Its draft layer is not read.
+- On the GPU, the identity experts are routed nowhere by the experts' products and their weights times the input join the routed experts' sum, one
+  rounding in all (one kernel takes two more arguments, `moe_sum_host`). The shortcut's input is a slot of its own, which the first MLP's norm writes
+  and the experts read. The latents' scales multiply their norms' weights at load: exact for the release's query latent's factor of 2, one more
+  rounding of each weight for its key-value latent's factor of sqrt(12).
+- `glyd fit` sizes LongCat-Flash-Chat from its files' headers, 1,121.3 GB of bf16 (560.7B parameters, 32.2B a token): penguin needs about 752.7 GiB of
+  GPU memory, which no machine of the presets has, and the expert cache does not hold identity experts yet, so no expert is kept in the computer's
+  memory and no plan is made.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- A Nemotron-Labs Dory release is a family of the described layers: `glyd fit`, `run` and `serve` take it at penguin, kestrel, linnet and wren on one
+  GPU, loaded by the dense loader. Its layers are the normalized GPT's: every norm is a weightless L2 norm, and each attention's or MLP's output moves
+  the residual toward it at a learned rate a channel. Its queries, its attention's gate and its MLP's gate and up are scaled a channel, and its logits
+  a vocabulary entry. Its middle 20 layers run twice, each pass starting from the norm of the residual plus that of the residual the loop began with,
+  with keys and values for each pass. It runs on operations the engine already had (no kernel changed).
+- `glyd fit` sizes NVIDIA-Nemotron-Labs-Dory1.0-4B from its description, 7.95 GB of bf16 as released: 5.4 GB at penguin, 3.2 GB at kestrel, 2.8 GB at
+  linnet and 2.3 GB at wren. A token's keys and values are 57,344 bytes over the 14 layers that attend to the whole context (its windowed layers hold
+  1,024 positions each). It plans penguin over 32,768 tokens on a GPU of 16 GB or more, and kestrel over as many on a laptop's RTX 4060.
+- Looped depth whose passes each start again from the loop's entry runs, in the CPU reference and on the GPU in a model of these layers. Refused by
+  name: Dory's `recurrent_kv_cache_mode` "last_loop" (the earlier passes reading the last pass's keys and values) and a config whose keys its two
+  readers default differently, left unsaid.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- A reply held to a grammar (`response_format`, `structured_outputs`, `guided_*`, `grammar`) on a model that thinks first now thinks before its answer: no
+  mask while it thinks, and the grammar holds from the token after the closing mark (`</think>`), so the reply has `reasoning_content` and an answer valid
+  against the schema; a thinking budget bounds the wait. Before, the thinking was closed in the prompt. Kimi-K3 thinks by its template's default: after
+  `<|close|>think<|sep|>` the server writes `<|open|>response<|sep|>` and the grammar holds from there. Muse thinks unless told not to: the prompt opens
+  its message to itself, and after `<|eom|>` the server writes `<|start|>assistant to=user<|message|>`. Gemma 4 thinks where the request turns thinking
+  on: the prompt opens its thought channel, as its own template does after a tool's answer. Not so: thinking turned off (`enable_thinking: false`,
+  `--no-think`), a forced tool call, a prompt that does not open the thinking, `structured_outputs.enable_in_reasoning`, and Inkling, whose held reply
+  begins in a text block the prompt opens.
+- Fix: a Muse reply held to a grammar from its first token had no text (the answer followed no message head). The prompt now begins the message to the user.
+- A schema or grammar that fails to compile is kept in the grammar cache with its reason: the same one asked for again is refused without a compile.
+  `/metrics` counts the compiles (`glyd_grammar_compiles_total{outcome}`) and the grammars found in the cache (`glyd_grammar_cache_hits_total`).
+- Kimi-K3's, Gemma 4's and Muse's were checked on the test engine with each family's own chat template and a test tokenizer that has the family's marks as
+  tokens of their own. Not run with a loaded model or the families' own tokenizers.
+- `glyd service` honours a request's `keep_alive` (Ollama's field: `"10m"`, a number of seconds, 0, or a negative for no end) for the model it names, from that
+  request on; a request with none gives the model its own again (its section of the config file, else `--keep-alive`). Two models told different times unload
+  at their own times.
+- Ollama's `/api` requests now go through `glyd service` to the model they name. A chat with no messages, or a generate with no prompt, loads the model and runs
+  nothing; with `keep_alive: 0` it unloads the model and loads nothing. `GET /api/ps` on the service lists each loaded model with its own `expires_at`.
+- `glyd service pin MODEL` and `glyd service unpin MODEL` pin a model while the service runs (beside `pin = true` in the config file): a pinned model is never
+  unloaded when idle, nor to make room for another, nor by a request's `keep_alive: 0`; `glyd stop` still unloads it.
+- `glyd ps` shows `pinned` or `never` where a model does not unload by time, and `/v1/glyd/service` gives each model's `keep_alive_secs`, `expires_at` and
+  `pinned`.
+- A chat longer than the context is answered through Ollama's API (`/api/chat`, `/api/generate`) with its oldest turns dropped, where before it was refused:
+  whole turns, the oldest first, the system prompt and the newest turn always kept, a tool call never parted from its result. `"truncate": false` refuses it as
+  before. The last line says what was dropped (`"truncated": {"messages": M, "tokens": N}`), and `prompt_eval_count` counts the prompt as it ran.
+- The OpenAI and Anthropic APIs still refuse such a chat unless the request asks: `truncate_prompt_tokens` (vLLM's field: -1 for as much as fits, or a number of
+  tokens) and, for a plain prompt, `truncation_side`, which were refused before; the Responses API takes `"truncation": "auto"`. The reply then says what was
+  dropped in the same `truncated` field.
+- Ollama's `"shift": true` (off unless asked for) lets a reply go on past the context's end: the oldest half of what the model has read after the system prompt
+  is dropped and the rest read again. This changes what the model has read; the last line says the tokens dropped (`shifted_tokens`).
+- `sha2` moves to 0.11.3: 0.11.2 was withdrawn from crates.io.
+- Looped depth runs: a model whose layers run more than once over the same weights, pass after pass. A description says which layers loop, how many
+  passes, and what is done to the residual between them. The engine holds the looped weights once, on disk and on the GPU, and keys and values for each
+  pass. It is in the CPU reference and on the GPU, where it uses kernels the engine already had (no kernel changed).
+- A Nanbeige release is a family of the described layers: `glyd fit`, `run` and `serve` take it at penguin, kestrel, linnet and wren on one GPU, loaded
+  by the dense loader. Its Llama layers run `num_loops` times, with the final norm between passes unless `skip_loop_final_norm` is set.
+- `glyd fit` sizes Nanbeige4.2-3B from its description, 8.3 GB of bf16 as released: 5.6 GB at penguin, 3.4 GB at kestrel, 2.9 GB at linnet and 2.4 GB
+  at wren. A token's keys and values are 180,224 bytes, twice a model of its 22 layers with no loop. It plans penguin over 32,768 tokens on a GPU of
+  16 GB or more, and kestrel over 14,477 tokens on a laptop's RTX 4060.
+- A description can loop a section of the layers as well as all of them. A loop runs in the layouts whose entries say so (plain pre-norm layers of
+  one attention and one MLP, as here; Dory's; the GLM layout's latent attention; Inkling 2 Mini's). Refused by name: a loop in any other layout,
+  passes that share the last pass's keys and values, and a loop over layers with a mixer's state.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- `glyd-engine intake` names looped depth as a kind the engine has, and says a release's passes.
+- A request can bound its reply's thinking: `thinking_token_budget` (vLLM's field; llama.cpp's `reasoning_budget_tokens` and `thinking_budget_tokens` too), and
+  the Anthropic API's `thinking.budget_tokens`. After that many tokens of thinking the server puts the family's closing reasoning mark in the reply and the
+  model goes on to its answer. `--reasoning-budget N` (and `reasoning_budget` in the config file, for each model) sets the server's default; 0 is no thinking.
+  A model with no reasoning marks takes the field and ignores it; a request with no budget is answered as before.
+- The usage of a chat reply says the thinking's share of its tokens (`completion_tokens_details.reasoning_tokens`; `output_tokens_details.reasoning_tokens`
+  in the Responses API) on a model whose thinking the server follows.
+- `glyd serve` and `glyd service` read one config file (TOML): a `[global]` section and a `[model."NAME"]` section for each model, with the context, the
+  users, the level, the keep-alive, `pin`, the chat template's file and defaults, and the sampling defaults. It is `glyd/config.toml` in `$XDG_CONFIG_HOME`,
+  else `~/.config` (on Windows `%APPDATA%`), or the file `--config FILE` or `GLYD_CONFIG` names. A key the file does not have stops the start and is named.
+- Every flag of `glyd serve` and `glyd service` in the command table has an environment variable by one rule: `GLYD_` and the flag's name in capitals
+  (`--keep-alive` is `GLYD_KEEP_ALIVE`). One order holds for every setting: the flag, then the environment, then the file, then the default.
+- `glyd config show [serve | service] [MODEL]` prints the merged settings and where each came from (`--json` for a program); `glyd config path`, `glyd config
+  schema` and `glyd config page` print the file's place, its JSON schema (`docs/config.schema.json`, marked unstable until 1.0) and its page (`docs/config.md`).
+- `glyd completion bash | zsh | fish | powershell` prints a shell's completion script, made from the same table of commands and flags.
+- New flags for the sampling a request gets where it names none: `--temperature` (`--temp` as before), `--top-p`, `--top-k`, `--min-p`,
+  `--repetition-penalty`, `--presence-penalty`, `--frequency-penalty`.
+- In `glyd service`, a model's section gives it a keep-alive of its own and `pin = true` keeps it loaded until `glyd stop` names it.
+- `glyd serve` and `glyd service` take the chat template's settings at the start: `--chat-template FILE` serves a Jinja file in place of the model's own
+  template, or gives a model that ships none its template (a file that does not parse stops the start with its line named); `--chat-template-kwargs JSON`
+  sets default template arguments, which a request's `chat_template_kwargs` override key by key (`--no-think` is the argument `enable_thinking: false`);
+  `--reasoning-effort-map JSON` says what the template is given for each `reasoning_effort`, another effort or template arguments.
+- `GET /v1/glyd/info` says whether the chat template is the model's, Glyd's or the operator's (`chat_template.source`) and lists the operator's defaults
+  (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), from `info_version` 3. The `system_fingerprint` changes when one of these defaults does.
+- A Ricursive release (Ripple) is a family of the described layers: `glyd fit`, `run` and `serve` take it at penguin, kestrel, linnet and wren on one
+  GPU, loaded by the dense loader: each part between two norms, attention heads of a width of their own with normed queries and keys, windowed layers
+  with the rotary and whole-context layers with no positions, an output gate of a value a channel, and a gated MLP whose gate and up are held to a
+  limit.
+- A value residual runs: each layer's values are a product of the blend of the layer's input and the scaled embedding, by a learned number a layer. It
+  is in the CPU reference and on the GPU, where it uses kernels the engine already had (no kernel changed).
+- `glyd fit` sizes Ripple-65B-Preview from its description, 129.6 GB of bf16 as released: 87.5 GB at penguin, 52.9 GB at kestrel, 44.8 GB at linnet and
+  36.7 GB at wren. It plans kestrel on an A100 of 80 GB and an H100; a GPU of 24 GB or less holds no level of it.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- `glyd-engine intake` names a value residual as a kind the engine has.
+- An Intern-S2-Mobius release is described: `glyd-engine intake internlm/Intern-S2-Mobius` reads its config and every tensor of its checkpoint, and
+  the CPU reference of the layer kinds computes it. Its layers are the Qwen3.5 layout's, each with its own gated shared expert, and its routers and
+  routed experts are four banks of 2,560 beside the layers, each read by every fourth layer and named once in the description. An optional scale a
+  channel of each part's output (`layer_scale`, which the release does not have) is described too.
+- The executor runs a bank held once: a later layer runs the bank's router and experts on its own normed input and adds its own shared expert, and its
+  block holds that shared expert alone. The selection kernel takes up to 2,560 experts (it took 1,024). `glyd fit` counts each bank once and plans the
+  release at penguin on one GPU that holds it whole (an H100 or an A100 of 80 GB, a DGX Spark); a bank and the layers that read it are not cut over GPUs
+  nor kept in the expert cache, and are refused in those words. At kestrel, linnet and wren a save holds each bank's experts a pack an expert (the entry on
+  stacked experts).
+- A small random model of the layout is a case of the logits checks, of `levelcheck` and of `kindcheck` (`intern`). On a GPU it passes them (CI's
+  GPU job); no release of it has been loaded on a GPU.
+- An AliceAI release is a family of the dynamic route: `glyd fit`, `run` and `serve` take it at penguin, on one GPU or its layers cut over several,
+  its experts on the GPUs or in the computer's memory as released. Its layers are the Kimi delta attention closed by a gated full attention, every
+  feed-forward sigmoid-routed experts beside a gated shared expert, each block's input the depth mix of the groups of layers before it. Its draft
+  layer is left by name. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- The Kimi delta attention's forget gate can have no lower bound (the softplus decay: the delta rule's kernels take a bound of 0 for it), which is how
+  AliceAI's runs; and the depth mix's norm can be times one plus its weight, rounded once (the kernel's new `plus1` argument), beside Kimi-K3's.
+- `glyd fit` plans an AliceAI release from its header, 162.6 GB of files: on a machine of eight H100s its layers cut over seven GPUs with every expert
+  on them; on one GPU of 80 GB with 200 GiB of memory, its experts (103.7 GiB) in the computer's memory with 311 places a layer on the GPU. A card of
+  24 GB or less with 56 GiB of memory holds none.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference on its routers' choices.
+- `GET /v1/glyd/info` says how the model is served: the chat template's text and whether it is the model's own or Glyd's, whether the template takes
+  tools, thinking and a system message, the capabilities, the modalities, the default sampling and output limit, the reader of the model's tool calls and
+  the forms a reply can be held to. The answer carries an `info_version`, raised each time the answer gains fields (the entries that add them say theirs): 12 in this release;
+  `api` stays `glyd-serve/1`.
+- `GET /props` answers the same in the shape llama.cpp's clients read (`default_generation_settings`, `chat_template`, `chat_template_caps`,
+  `total_slots`), behind the API key.
+- `/api/show` has the server's defaults in `parameters` and the chat template's text in `model_info` under `tokenizer.chat_template`; its
+  `capabilities` are the list the info gives.
+- Through `glyd service`, `GET /v1/glyd/info?model=NAME` and `GET /props?model=NAME` are the named model's.
+- Every chat, completion and Responses reply of `glyd serve` has a `system_fingerprint` (`glyd-VERSION-HASH`), in each chunk of a stream too. It is
+  the same across restarts with the same build, model, level and settings, and changes when the level, the chat template, the context or a
+  sampling default does. `/v1/glyd/info` says it, and `glyd service` passes each model's through.
+- `GET /version` answers the build's version with no key, on `glyd serve` and on `glyd service`.
+- `glyd serve` returns a prompt's token ids: `POST /v1/glyd/tokenize` with `"return_tokens": true` answers `tokens` (the ids the engine runs for
+  the request) beside the count, each token's string with `"return_token_strs": true`, and a chat's rendered prompt in `prompt`. Without it the
+  answer is the count alone (`prompt_tokens`, `max_model_len`), as before.
+- `POST /v1/glyd/detokenize` turns a list of token ids back into text.
+- The same endpoints answer at `/tokenize` (always with the ids), `/detokenize` and `/apply-template` for programs written for vLLM and
+  llama.cpp (`content`, `add_special` and `with_pieces` are read). All of them are behind the API key, as `/v1` is.
+- A Beam release is a family of the described layers: `glyd fit`, `run` and `serve` take it at penguin, kestrel, linnet and wren on one GPU, its
+  experts in the computer's memory where the GPU does not hold them. Sliding layers turn with the rotary and full layers run with no positions, their
+  queries scaled by position; the attention's output is gated a channel with a bias a head; each part sits between two norms and is added by a
+  residual of two factors of its depth; its experts are chosen inside the best groups, with no shared expert, and its head is soft-capped. Its
+  routers, fp32 as released, are held as bf16. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- A block's residual can keep the residual times one constant and add the block's output times another, each block its own pair (Beam's
+  depth-scaled residual), on the GPU by the gated residual's operation.
+- An attention's queries can be scaled by their position, (1 + (position + 1) / base)^power, and its output gate can add a bias a head (two new
+  arguments of the attention's preparation kernel and one of its gate).
+- `glyd fit` sizes a Beam release from its description, 1,002.5 GB of bf16: 677.8 GB at penguin, 411.2 GB at kestrel, 348.7 GB at linnet and 286.3 GB
+  at wren. It plans kestrel on a machine of H100s with 1,800 GiB of memory, its experts in the computer's memory.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference on its routers' choices.
+- An A.X-K2 release is a family of the latent attention on plain residuals: `glyd fit`, `run` and `serve` take it at penguin on the dynamic route, on
+  one GPU or its layers cut over several, its experts on the GPUs or in the computer's memory as released. Its products are FP8 with a scale a block
+  of 128 as released, held as they are.
+- A block's norm can be a gated RMS norm on the GPU (the RMS norm, then times the sigmoid of a low-rank product pair of its value), where it ran in the
+  CPU reference alone.
+- A latent attention's queries and its output gate can be one product of the normed and the raw query latent, a head's query values then its gate
+  values, which is how A.X-K2 makes them; and its indexer's rotary can turn its channels in halves beside an attention that turns interleaved pairs.
+- A router can leave the experts of the groups it does not keep at a rank of 0 instead of out of the choice (the experts' selection kernel's new
+  `MOE_GZERO` flag), as A.X-K2's does.
+- `glyd fit` plans an A.X-K2 release from its header, 694.4 GB of files: on a machine of eight H100s with 1,800 GiB of memory, its layers cut over the
+  eight GPUs and its experts (630.2 GiB) in the computer's memory. One GPU of 80 GB or less with 200 GiB of memory holds none.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference on its routers' choices and its
+  indexers' picks. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- Apertus 1.5's text model is a family of the described layers: `glyd fit`, `run` and `serve` take its layout at penguin, kestrel, linnet and wren on
+  one GPU, loaded by the dense loader: attention with its queries and keys normed and the llama3 rotary, and an MLP of no gate whose activation is the
+  xIELU, its four numbers each layer's own. Its head holds the text's rows alone, so a prompt of image or audio codes is refused; its image and audio
+  tokenizers are not read.
+- The xIELU activation runs on the GPU (the experts' kernels' new `moe_xielu`, its numbers read from the model's tensors) and in the CPU reference.
+- `glyd fit` sizes Apertus 1.5's 8B layout from its published config, 17.2 GB of bf16: 11.6 GB at penguin, 7.0 GB at kestrel, 6.0 GB at linnet
+  and 4.9 GB at wren; penguin on an RTX 4090, an RTX 4080 SUPER, an L4 and an H100. The release's weights are gated on the Hub, so its file
+  headers have not been read.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- A Kolibri-1 release runs: `glyd fit`, `run` and `serve` take it at penguin, kestrel, linnet and wren, on one GPU, its experts in the computer's
+  memory where the GPU does not hold them, as a family of the described layers: attention with its queries and keys normed, windowed layers with the
+  rotary and whole-context layers without, each part between two norms, and experts chosen by their router's logits plus a choice bias and weighed by
+  their sigmoid scores, beside a shared expert added in full. Its products and experts are FP8 with a scale a block of 128 as released, read as bf16.
+- A router's choice bias can be added to its logits instead of its scores (the experts' selection kernel's new `MOE_LBIAS` flag), which is how
+  Kolibri-1 chooses its experts.
+- `glyd fit` sizes a Kolibri-1 release from its description, 156.2 GB of bf16: 105.5 GB at penguin, 63.8 GB at kestrel, 54.1 GB at linnet and 44.3 GB
+  at wren. It plans kestrel on an A100 of 80 GB and an H100, and linnet on an RTX 4090 and an RTX 4080 SUPER with its experts in the computer's memory.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference on its routers' choices. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- North's text model runs: `glyd fit`, `run` and `serve` take it at penguin, kestrel, linnet and wren on one GPU, as a family of the described layers
+  loaded by the dense loader. Its layers are Cohere's parallel blocks on LayerNorms with no bias, which the executor now norms with a LayerNorm of its own
+  operation; its windowed layers turn by M-RoPE, the plain rotary at a text token's one position, and its full layers have no positions. It reads no
+  images: its vision tower and the features it adds to the text's layers are not read, and a prompt with an image is refused by name. Its pooling setting,
+  for embeddings, is not read.
+- `glyd fit` sizes North-Micro-Vision-Instruct as the text model it runs, 3.89 GB of bf16 of the 4.97 GB its file holds: 2.63 GB at penguin, 1.59 GB at
+  kestrel, 1.35 GB at linnet and 1.10 GB at wren. It plans penguin over 32,768 tokens on a laptop's RTX 4060, an RTX 4080 SUPER, an RTX 4090, an L4 and an
+  H100.
+- A small random model of the family is a case of the logits checks and of `kindcheck` (`north`), its fixture the CPU reference's. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- Command A+ (Cohere2 MoE) runs: `glyd fit`, `run` and `serve` take it at penguin, kestrel, linnet and wren on one GPU, as a family of the described
+  layers, its experts in the computer's memory where the GPU does not hold them. Each layer is a parallel block, one norm then the attention and the
+  feed-forward from it; the attention's rotary turns interleaved pairs, on the windowed layers and the dense first ones, and the other full layers have
+  no positions; the experts are weighed by the softmax of the chosen logits alone or by their sigmoids, beside a shared expert averaged with them or
+  added. A config the family's readers read two ways is refused by name.
+- `glyd fit` sizes North-Mini-Code-1.0 from its description, 61.0 GB of bf16: 41.2 GB at penguin, 24.9 GB at kestrel, 21.1 GB at linnet and 17.3 GB at
+  wren. It plans penguin on an A100 of 80 GB and an H100, linnet on an RTX 4090 and wren on an L4 with every expert on the GPU, and kestrel on an RTX
+  4080 SUPER with its experts in the computer's memory.
+- A small random model of the family is a case of the logits checks and of `kindcheck`, with the softmax of the chosen logits and an averaged shared
+  expert, held to the CPU reference on its routers' choices. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- A layer may be a parallel block, as Cohere's are: attention and the feed-forward both read one normed input, and both outputs are added to the residual
+  in one step. The CPU reference computes it, and the executor runs it in the families whose description is the whole of them: one norm a layer, the
+  attention and the feed-forward from it, then the residual plus the attention's output plus the feed-forward's, summed in that order as the release's
+  readers sum them, on the operations the engine had. Another route's model with such a block is refused by name.
+- Homebrew 6 loads a formula from a third-party tap only once it is trusted: the install lines say `brew trust --formula surya-koritala/glyd/glyd`
+  before `brew install surya-koritala/glyd/glyd`, and the release's install check trusts it as a user does. Without it, Homebrew 6 refuses the formula
+  ("Refusing to load formula surya-koritala/glyd/glyd from untrusted tap").
+- An LFM model saved by `glyd-engine pack` at kestrel, linnet or wren now loads: its attention layers' gate matrix, which the save keeps in bf16 beside
+  the packed q, k and v, is packed at load and joined to them, as the engine stacks the four. Before, loading such a save failed (q's pack read as the
+  attention's whole product). Models run from the Hub were not affected. Every family on the dense engine is now checked to load from its save as from
+  its source, matrix for matrix.
+- Cosmos3-Edge's text model runs: `glyd fit`, `run` and `serve` take `nvidia/Cosmos3-Edge` at penguin, kestrel, linnet and wren on one GPU, as a
+  family of described layers loaded by the dense loader. Its MLP of two products and no gate, relu(x)^2 between them, runs on the experts' activation
+  kernel's relu-squared mode, and its M-RoPE (base 1e8, sections 24, 20 and 20) runs as the plain rotary over the head, which is what it is at a text
+  token's one position. It reads no images: its SigLIP-2 vision encoder is not read, and a prompt with an image is refused by name. Its diffusion
+  generator, whose tensors its text model's shards hold beside it, is not read either.
+- A checkpoint whose root index names shards in folders of the repo (Cosmos3-Edge's `transformer/` and `vision_encoder/`) is read by that index: the
+  reader opens each shard in a folder inside the model's directory (a path with `..`, a root or a drive is refused, and so is a folder linked out of the
+  directory); `glyd-engine intake`, `fit` and the other header readers follow the index into its folders by ranges; and a download takes only the
+  shards that hold a tensor the model's description reads. For Cosmos3-Edge that is the two shards of `transformer/` (6.7 GB, the generator's 2.85 GB
+  in them, since a shard is fetched whole); the vision encoder's shard (0.98 GB) and the VAE are not downloaded.
+- `glyd fit` sizes Cosmos3-Edge as the text model it runs, 3.89 GB in bf16 of the 7.72 GB its index's shards hold: 2.63 GB at penguin, 1.59 GB at
+  kestrel, 1.35 GB at linnet and 1.10 GB at wren. It plans penguin over 32,768 tokens on an RTX 4080 SUPER, an RTX 4090, an L4 and an H100.
+- A small Cosmos3-Edge model in the release's layout (its shard in a folder, named by the root index) is a case of the logits checks and of
+  `kindcheck` (`cosmos`), its fixture the CPU reference's. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- A Flint release runs: `glyd fit`, `run` and `serve` take it at penguin, kestrel, linnet and wren, on one GPU, its experts in the computer's memory
+  where the GPU does not hold them, as a family of the described layers: attention with its queries and keys normed and a learned sink a head, windowed
+  layers with the rotary and whole-context layers without, dense first layers, then experts chosen by sigmoid scores with no choice bias beside a
+  shared expert added in full. A config that leaves out its lists of layers is refused by name: the family's readers read such a config two ways.
+- `glyd fit` sizes a Flint release from its description, 79.6 GB of bf16: 53.7 GB at penguin, 32.5 GB at kestrel, 27.5 GB at linnet and 22.6 GB at
+  wren. It plans penguin on an A100 of 80 GB, and kestrel on an RTX 4090 and an RTX 4080 SUPER with its experts in the computer's memory.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference on its routers' choices. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- A Muse Glimmer release runs: `glyd fit`, `run` and `serve` take it at penguin, kestrel, linnet and wren, on one GPU, as a family of the described
+  layers. Its text model is read: Gemma's four norms times one plus their weight, those after a part at an epsilon of their own, the embedding normed
+  with no weight, the queries and keys normed with no weight and the queries scaled, each channel of the attention's output gated by a product of its
+  own, windowed layers with the rotary and whole-context layers without, and the logits scaled, then soft-capped. Its vision tower is left by name.
+- `glyd fit` sizes a Muse Glimmer release from its description, 55.7 GB of bf16: 38.5 GB at penguin, 24.4 GB at kestrel, 21.1 GB at linnet and
+  17.8 GB at wren. It plans penguin on an A100 of 80 GB and linnet on an RTX 4090; an RTX 4080 SUPER holds no level.
+- The engine's dense layer takes these forms as described, on the operations it has: a norm after each block at an epsilon of its own, every block's
+  norms times one plus their weight beside a final norm times its weight, an embedding normed with no weight, and an output gate a channel. A small
+  random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
+- A Hunyuan release (Hy4 Flash) runs: `glyd fit`, `run` and `serve` take it at penguin on the executor, its layers in stages over the machine's GPUs
+  where one does not hold it, every expert on the GPUs, the n-gram memory's four tables in the computer's memory (the checkpoint's files mapped, a
+  pass's rows read as it asks for them). It is bf16 as released and read as it is stored. Its drafter and its vision tower are left by name.
+- `glyd fit` sizes a Hunyuan release from its files' headers: 440.5 GB of files, of which the n-gram tables are 126.7 GB (118.0 GiB, in the computer's
+  memory) and 311.2 GB of bf16 the text model's rest; penguin, its only level, holds that on the GPUs in 307.3 GB (286.2 GiB). It plans penguin on a machine of
+  eight H100s, its 42 layers in stages over seven of them, and holds no level on one GPU of 16, 24 or 80 GB. `glyd pack` saves no level of it: no save
+  holds an n-gram memory yet.
+- No GPU has loaded a release yet.
+- An ERNIE 5.5 release runs: `glyd fit`, `run` and `serve` take it at penguin on the executor, its layers in stages over the machine's GPUs where one
+  does not hold it, every expert on the GPUs. It is bf16 as released and read as it is stored. Its DSpark drafter is described and not loaded: the
+  model runs without it, and drafting with it is refused by name (its targets are read after their layers, which the executor does not do yet).
+- `glyd fit` sizes an ERNIE 5.5 release from its files' headers: 599.6 GB of files, 559.6 GB of bf16 without the drafter's 40.0 GB, 403.2 GB
+  (375.5 GiB) at penguin, its only level. It plans penguin on a machine of eight H100s, its 43 layers in stages over seven of them, and holds no
+  level on one GPU of 16, 24 or 80 GB: the expert cache does not hold its experts yet, so none are kept in the computer's memory. `glyd pack` saves
+  no level of it.
+- No GPU has loaded a release yet.
+- A Ling release runs: `glyd fit`, `run` and `serve` take it at penguin, on the engine's executor, its layers cut over a machine's GPUs and its
+  experts in the computer's memory where the GPUs do not hold them. Its FP8 matrices with fp32 block scales are held as released: the delta attention's
+  and the latent attention's products and the dense MLP's as the library's FP8, each latent attention's kv_b as its codes with their scales, the experts
+  and the shared MLP as released, in the expert cache too. It runs without drafting: its draft layer is not read.
+- `glyd fit` plans a Ling release from its files' headers: 129.3 GB of files (0.9 GB of them its vision tower and 3.1 GB its draft layer, neither of
+  which it reads), 248.8 GB in bf16; the GPUs hold its FP8 matrices in a layout of 9 bits a value, more than the files' bytes (140.9 GB on eight
+  H100s, every expert on the GPUs, its layers over seven of them). On one GPU of 80 GB with 200 GB of memory it plans penguin with its experts
+  (112.5 GiB) in the computer's memory; a GPU of 16 or 24 GB with 56 GB of memory holds none.
+- A small Ling model in the release's stored form is read as released at penguin and to the same bytes as its bf16 twin at the block levels, on the
+  host, and is a case of the logits checks and of `kindcheck` (`ling-released`), held to the CPU reference on its routers' choices. No GPU has loaded
+  a release yet.
+- A Mistral Large release runs: `glyd fit`, `run` and `serve` take it at penguin, on the engine's executor, its layers cut over a machine's GPUs and
+  its experts in the computer's memory where the GPUs do not hold them. Its FP8 matrices, whose fp32 block scales are stored under Mistral's own name
+  (`X.qscale_weight`), are read by the name its description gives them and held as released: every product as the library's FP8, the indexer's query
+  product as its codes with their scales, the experts and the shared MLP as released, in the expert cache too. Its files, a consolidated checkpoint
+  (`consolidated.safetensors.index.json` and its `consolidated-*.safetensors` shards), are read by their index as transformers' form is.
+- `glyd fit` plans a Mistral Large release from its files' headers: 1,060.5 GB of files (3.4 GB of them its vision encoder and 4.2 GB its draft
+  model, neither of which it reads), 2,098.7 GB in bf16. On a machine of eight H100s with 1.8 TB of memory it plans penguin, its layers on two GPUs
+  and its experts (958.7 GiB) in the computer's memory; one GPU of 80 GB with 200 GB of memory, or a GPU of 16 or 24 GB, holds none.
+- A small Mistral Large model in the release's stored form is read as released at penguin and to the same bytes as its bf16 twin at the block levels,
+  on the host, and is a case of the logits checks and of `kindcheck` (`mistral-released`), held to the CPU reference on its routers' choices and its
+  indexers' picks. No GPU has loaded a release yet; it runs without drafting.
+- `glyd fit` counts a tower's and a drafter's tensors apart from the model's layers where their names hold `layers.` (a vision tower's
+  `vit.layers.N`, a drafter's `dfly_layers.N`) and where a tower's names say no `vision` (a patch merger's, Ling's projection of its tower's features).
+- A MiniMax M3 release runs: `glyd fit`, `run` and `serve` take it at penguin, kestrel, linnet and wren, on one GPU, its experts in the computer's
+  memory where the GPU does not hold them. Its stored forms are read as released by the scales its description names, and each matrix is decoded on
+  the host to bf16 as it loads, then held lossless at penguin or packed at the level: its products' FP8 with a byte's power-of-two scale a run of 32,
+  its routed experts' NVFP4 (4-bit codes, an FP8 scale a run of 16 and the scales' own fp32 scale), and its fp32 routers, each weight rounded to bf16
+  as the release's serving code holds them by default.
+- `glyd fit` sizes a MiniMax M3 release as the bf16 model its description makes, 852.4 GB, at each level's bits: 575.5 GB at penguin, 348.2 GB at
+  kestrel, 295.0 GB at linnet and 241.7 GB at wren, where the release's files are 250.1 GB. It plans kestrel on a machine of eight H100s with 1.8 TB
+  of memory, its experts in the computer's memory (312.6 GiB) with places of them on one GPU, and holds no level on one GPU of 80 GB with 200 GB of
+  memory or on a GPU of 16 or 24 GB.
+- A small MiniMax model in the release's stored forms loads to the same bytes as its bf16 twin at every level, on the host, and is a case of the logits
+  checks and of `kindcheck` (`minimax-released`), held to the CPU reference on its routers' choices and its index heads' picks. No GPU has loaded a
+  release yet. Its vision tower and its draft model (a checkpoint of its own beside the release's) are not read; `glyd pack` of the release is refused
+  by name (it runs as it is).
+- Hunyuan's n-gram memory runs on the engine's executor: its rows read through the compressed vocabulary the checkpoint holds, each row normed, the
+  keys' and the value's products with their biases, the value normed with its weight and each stream's scale beside its gate; the pad token adds
+  nothing. The small random model of the layout has it on two layers, held to the CPU reference, and an RTX 4080 SUPER holds it there.
+- ERNIE 5.5's layout runs on the engine's executor: compressed and latent attention layers on four residual streams whose norm has its epsilon outside
+  the root, each attention's heads mixed at a low rank and gated by its query latent, the latent layers' sinks and window beside their indexer's picks,
+  two routers whose sigmoid scores add with a learned scale an expert, experts in a latent, the logits corrected in four parts, and the checkpoint's
+  transposed matrices and scalars read as stored. A small random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU
+  reference on its routers' and indexer's choices; an RTX 4080 SUPER held every layer of it and its logits to that reference.
+- The vLLM path is gone: no Python tool, no vLLM plugin, no `glyd-gpu` package on PyPI, and `GLYD_WITH_VLLM` and `GLYD_ENGINE` are not read.
+  `glyd run` and `glyd serve` are Glyd's engine on every machine; a model of a family it does not run yet is refused with exit 3, and
+  `glyd supports MODEL` says so before anything is downloaded.
+- `pip install glyd` installs the `glyd` program itself, a binary wheel for Linux x86_64 and aarch64 and macOS arm64 with no Python code (the
+  Python `glyd` module, its `Store` binding and the `gpu` and `vllm` extras are gone). The engine is not in the wheel: on Linux with an NVIDIA GPU
+  `curl -LsSf https://getglyd.com/install.sh | sh` installs it, and the wheel's `glyd run` says so.
+- On a computer with an earlier release's Python tool, install.sh says so and leaves it: `uv tool uninstall glyd` removes it (where its link
+  holds `~/.local/bin/glyd`, install.sh asks for that before it installs).
+- Hunyuan's layout runs on the engine's executor: the latent attention with a sink a head, over the tokens its compressed indexer picks (each closed
+  group of tokens one key, the best groups and the query's own) or, on the sliding layers, in a window of the last tokens; four residual streams that
+  do not mix, each block's output normed before the streams take it; experts in a latent of their own projections. A small random model of the layout
+  is a case of `kindcheck` and of the logits checks, held to the CPU reference.
+- MiniMax's layout runs on the engine's executor in bf16: norms times one plus their weight, grouped-query attention sparse by the indexer that keeps
+  blocks of positions by their best key (a choice a key head: the query heads of a key head attend to the blocks its index head keeps, the query's own
+  block always among them), the SwiGLU whose gate's sigmoid has a gain and whose up is shifted by 1 (in the dense MLPs, the experts and the shared
+  expert), and sigmoid-routed experts with a choice bias beside a shared expert, their sum scaled. A small random model of the layout is a case of the
+  logits checks and of `kindcheck`, held to the CPU reference on its routers' choices and its index heads' picks.
+- A sparse layer of this kind runs on the attention kind's own kernels and keeps its keys and values in bf16 pages; a window or sinks on such a layer are
+  refused by name. The same SwiGLU with no gate, or with its limit on the activated gate, is refused by name.
+
 ## v0.35.1 — 2026-11-28
 
 - The terminal chat of `glyd run` takes `/exit`, `/quit`, `/?` and a `"""` message that starts and ends on a line with text, says so for a slash word

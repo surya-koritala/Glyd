@@ -1,0 +1,160 @@
+== vllm-bfloat16 (GPU memory in use before the timed runs; the runs; after)
+14764 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0310	91.7
+c-short	2	200	5	128	0.0184	91.7
+c-short	3	200	5	128	0.0180	91.7
+c-code	1	200	17	128	0.0191	91.8
+c-code	2	200	17	128	0.0178	91.8
+c-code	3	200	17	128	0.0170	91.8
+c-list	1	200	15	128	0.0179	91.8
+c-list	2	200	15	128	0.0173	91.8
+c-list	3	200	15	128	0.0169	91.8
+c-long	1	200	1742	128	0.1461	90.7
+c-long	2	200	1742	128	0.0209	90.6
+c-long	3	200	1742	128	0.0210	90.7
+14764 MiB
+== llama-bf16 (GPU memory in use before the timed runs; the runs; after)
+8064 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0290	91.5
+c-short	2	200	5	128	0.0196	91.8
+c-short	3	200	5	128	0.0146	91.8
+c-code	1	200	17	128	0.0855	91.8
+c-code	2	200	17	128	0.0196	91.9
+c-code	3	200	17	128	0.0152	91.9
+c-list	1	200	15	128	0.0241	91.8
+c-list	2	200	15	128	0.0191	91.9
+c-list	3	200	15	128	0.0145	91.7
+c-long	1	200	1742	128	0.1847	89.5
+c-long	2	200	1742	128	0.0184	89.6
+c-long	3	200	1742	128	0.0180	89.7
+8086 MiB
+== glyd-penguin (GPU memory in use before the timed runs; the runs; after)
+6608 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0721	126.3
+c-short	2	200	5	128	0.0127	126.3
+c-short	3	200	5	128	0.0124	126.3
+c-code	1	200	17	128	0.0130	126.2
+c-code	2	200	17	128	0.0120	126.2
+c-code	3	200	17	128	0.0119	126.2
+c-list	1	200	15	128	0.0133	126.2
+c-list	2	200	15	128	0.0135	126.2
+c-list	3	200	15	128	0.0136	126.2
+c-long	1	200	1742	128	0.1593	121.0
+c-long	2	200	1742	128	0.0141	121.0
+c-long	3	200	1742	128	0.0139	121.0
+6608 MiB
+== glyd-penguin-again (GPU memory in use before the timed runs; the runs; after)
+6608 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0135	126.3
+c-short	2	200	5	128	0.0125	126.3
+c-short	3	200	5	128	0.0126	126.3
+c-code	1	200	17	128	0.0130	126.2
+c-code	2	200	17	128	0.0118	126.2
+c-code	3	200	17	128	0.0115	126.2
+c-list	1	200	15	128	0.0132	126.2
+c-list	2	200	15	128	0.0134	126.2
+c-list	3	200	15	128	0.0136	126.2
+c-long	1	200	1742	128	0.1599	120.9
+c-long	2	200	1742	128	0.0137	120.9
+c-long	3	200	1742	128	0.0135	120.9
+6608 MiB
+== glyd-kestrel (GPU memory in use before the timed runs; the runs; after)
+4848 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0096	190.3
+c-short	2	200	5	128	0.0098	190.2
+c-short	3	200	5	128	0.0093	190.3
+c-code	1	200	17	128	0.0103	190.2
+c-code	2	200	17	128	0.0092	190.3
+c-code	3	200	17	128	0.0091	190.2
+c-list	1	200	15	128	0.0106	190.2
+c-list	2	200	15	128	0.0101	190.2
+c-list	3	200	15	128	0.0098	190.2
+c-long	1	200	1742	128	0.1582	178.2
+c-long	2	200	1742	128	0.0111	178.1
+c-long	3	200	1742	128	0.0111	178.2
+4848 MiB
+== glyd-linnet (GPU memory in use before the timed runs; the runs; after)
+4388 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0090	215.5
+c-short	2	200	5	128	0.0089	215.5
+c-short	3	200	5	128	0.0087	215.5
+c-code	1	200	17	128	0.0094	215.3
+c-code	2	200	17	128	0.0089	215.4
+c-code	3	200	17	128	0.0086	215.4
+c-list	1	200	15	128	0.0091	215.4
+c-list	2	200	15	128	0.0091	215.4
+c-list	3	200	15	128	0.0088	215.4
+c-long	1	200	1742	128	0.1573	200.9
+c-long	2	200	1742	128	0.0101	200.9
+c-long	3	200	1742	128	0.0101	200.9
+4388 MiB
+== glyd-wren (GPU memory in use before the timed runs; the runs; after)
+3928 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0084	247.3
+c-short	2	200	5	128	0.0085	247.5
+c-short	3	200	5	128	0.0081	247.4
+c-code	1	200	17	128	0.0087	247.3
+c-code	2	200	17	128	0.0079	247.3
+c-code	3	200	17	128	0.0081	247.3
+c-list	1	200	15	128	0.0085	247.3
+c-list	2	200	15	128	0.0082	247.1
+c-list	3	200	15	128	0.0085	247.1
+c-long	1	200	1742	128	0.1567	228.4
+c-long	2	200	1742	128	0.0100	228.4
+c-long	3	200	1742	128	0.0099	228.4
+3928 MiB
+== glyd-penguin-quiet (GPU memory in use before the timed runs; the runs; after)
+6351 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0126	126.2
+c-short	2	200	5	128	0.0128	126.2
+c-short	3	200	5	128	0.0130	126.2
+c-code	1	200	17	128	0.0134	126.1
+c-code	2	200	17	128	0.0120	126.2
+c-code	3	200	17	128	0.0122	126.1
+c-list	1	200	15	128	0.0136	126.2
+c-list	2	200	15	128	0.0130	126.2
+c-list	3	200	15	128	0.0134	126.2
+c-long	1	200	1742	128	0.1589	120.8
+c-long	2	200	1742	128	0.0143	120.8
+c-long	3	200	1742	128	0.0138	120.8
+6351 MiB
+== vllm-bfloat16-quiet (GPU memory in use before the timed runs; the runs; after)
+14913 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0315	91.7
+c-short	2	200	5	128	0.0187	91.7
+c-short	3	200	5	128	0.0187	91.7
+c-code	1	200	17	128	0.0201	91.8
+c-code	2	200	17	128	0.0180	91.8
+c-code	3	200	17	128	0.0185	91.8
+c-list	1	200	15	128	0.0179	91.7
+c-list	2	200	15	128	0.0188	91.7
+c-list	3	200	15	128	0.0176	91.7
+c-long	1	200	1742	128	0.1471	90.7
+c-long	2	200	1742	128	0.0225	90.7
+c-long	3	200	1742	128	0.0222	90.7
+15029 MiB
+== llama-bf16-quiet (GPU memory in use before the timed runs; the runs; after)
+7807 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0300	91.4
+c-short	2	200	5	128	0.0195	91.9
+c-short	3	200	5	128	0.0147	91.9
+c-code	1	200	17	128	0.0901	91.9
+c-code	2	200	17	128	0.0195	91.9
+c-code	3	200	17	128	0.0154	92.0
+c-list	1	200	15	128	0.0295	91.8
+c-list	2	200	15	128	0.0194	91.7
+c-list	3	200	15	128	0.0152	91.9
+c-long	1	200	1742	128	0.1876	89.7
+c-long	2	200	1742	128	0.0180	89.8
+c-long	3	200	1742	128	0.0175	89.8
+7829 MiB
