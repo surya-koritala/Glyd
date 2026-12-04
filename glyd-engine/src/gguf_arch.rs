@@ -249,7 +249,7 @@ const LLAMA_QK: Names = &[
     ("blk.{L}.attn_k.bias", "model.layers.{L}.self_attn.k_proj.bias", &[Op::Rope("num_key_value_heads")]),
 ];
 
-/// Granite Swash's keys, dense or with experts: Llama's, its window, and the family's four scales (llama.cpp writes each where it is not 0).
+/// Granite Swash's keys, dense or with experts: Llama's and its window (the family's four scales are `GRANITE_SCALES`).
 const GRANITE_KEYS: Keys = &[
     ("hidden_size", Get::U("embedding_length")),
     ("num_hidden_layers", Get::U("block_count")),
@@ -266,6 +266,10 @@ const GRANITE_KEYS: Keys = &[
     ("mlp_bias", Get::Lit("false")),
     ("sliding_window", Get::Uo("attention.sliding_window")),
     ("layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+];
+
+/// Granite's four scales, each where the file gives it (llama.cpp writes each where it is not 0).
+const GRANITE_SCALES: Keys = &[
     ("attention_multiplier", Get::Fo("attention.scale")),
     ("embedding_multiplier", Get::Fo("embedding_scale")),
     ("residual_multiplier", Get::Fo("residual_scale")),
@@ -442,6 +446,20 @@ pub const ROWS: &[Row] = &[
         ],
         refuse: &[],
     },
+    // Granite, dense (`granite`: Granite 4.1 and 4.2): Llama's layer, the queries' and keys' rows turned as Llama's, and the family's four scales, each read
+    // from the file where it holds one (the converter writes a scale that is not 0; one the file does not say is the configuration class's, 1). The
+    // converter drops a config's `head_dim`: the head's width is the width over the heads.
+    Row {
+        archs: &["granite"],
+        when: None,
+        family: "Granite",
+        architecture: "GraniteForCausalLM",
+        model_type: "granite",
+        keys: &[DENSE_KEYS, &[("attention_bias", Get::Lit("false")), ("mlp_bias", Get::Lit("false"))], GRANITE_SCALES],
+        splits: &[],
+        tensors: &[LLAMA_LAYER, DENSE_NORMS, LLAMA_QK],
+        refuse: &[],
+    },
     // Granite Swash with experts (`granite_swa` with routers): the queries' and keys' rows turned as Llama's, the experts and the shared MLP as released
     // (stacked, the shared MLP's gate and up products one tensor under the converter's "up" name). Before the dense row, which has the same architecture.
     Row {
@@ -452,6 +470,7 @@ pub const ROWS: &[Row] = &[
         model_type: "granitemoe_swa",
         keys: &[
             GRANITE_KEYS,
+            GRANITE_SCALES,
             &[
                 ("num_local_experts", Get::U("expert_count")),
                 ("num_experts_per_tok", Get::U("expert_used_count")),
@@ -481,7 +500,7 @@ pub const ROWS: &[Row] = &[
         family: "Granite Swash",
         architecture: "GraniteSWAForCausalLM",
         model_type: "granite_swa",
-        keys: &[GRANITE_KEYS],
+        keys: &[GRANITE_KEYS, GRANITE_SCALES],
         splits: &[],
         tensors: &[LLAMA_LAYER, DENSE_NORMS, LLAMA_QK, GRANITE_SINKS],
         refuse: &[],
@@ -949,6 +968,11 @@ pub fn row(arch: &str) -> Done<&'static Row> {
         return Err(Refusal::unsupported(format!("GGUF architecture {arch} ({family}): the engine does not read it from GGUF: {why}"), fix));
     }
     Err(Refusal::unsupported(format!("GGUF architecture {arch}: no family the engine runs has this GGUF form"), fix))
+}
+
+/// The stored tensors whose values a row's config is read from (`Get::Rotated`'s tables): what a recorded header keeps of the data.
+pub fn values_read(row: &Row) -> Vec<&'static str> {
+    row.keys.iter().flat_map(|g| g.iter()).filter_map(|(_, get)| if let Get::Rotated(t, _) = get { Some(*t) } else { None }).collect()
 }
 
 // ---- the config ----------------------------------------------------------------------------------------------------------------------------------
@@ -2203,6 +2227,86 @@ mod tests {
             Value::String(t) => serde_json::from_str(t).unwrap(),
             c => c.clone(),
         }
+    }
+
+    /// A real file's header on record (tests/fixtures/gguf/NAME.json: `Gguf::record`, its metadata and tensor table as the file holds them, no weights).
+    fn recorded_gguf(name: &str) -> Gguf {
+        recorded_gguf_with(name).0
+    }
+
+    /// The header and the record itself (the values it keeps of the tensors a config is read from: `Gguf::recorded_values`).
+    fn recorded_gguf_with(name: &str) -> (Gguf, Value) {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/gguf/{name}.json"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        (Gguf::from_record(&v).unwrap_or_else(|e| panic!("{name}: {e}")), v)
+    }
+
+    /// A released GGUF's recorded header read by its family's row, against the recorded header of the release it was converted from
+    /// (tests/fixtures/headers/RELEASE.json): the config its metadata makes describes as the release's config does, runs under the same row of the
+    /// support table, and its tensors are the release's, name for name at their shapes. The round trips above write a file by this table's own idea of
+    /// the converter; this is the converter's own file.
+    fn a_recorded_gguf_is_its_release(gguf: &str, release: &str, family: &str) {
+        let (g, record) = recorded_gguf_with(gguf);
+        let (row, mine, outs) = crate::gguf::read(&g, &|t| Gguf::recorded_values(&record, &t.name)).unwrap_or_else(|e| panic!("{gguf}: {}", e.what));
+        assert_eq!(row.family, family, "{gguf}");
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/headers/{release}.json"));
+        let h: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let cfg: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+        let (a, b) =
+            (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{gguf}: {}", e.msg)));
+        assert!(text(&b) == text(&a), "{gguf}: the GGUF's description is not the release's:\n{mine:#}");
+        assert_eq!(
+            crate::support::family(&mine.to_string(), "m").map_err(|r| r.what),
+            crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what),
+            "{gguf}"
+        );
+        let release = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+        let of = |t: &crate::sizes::Table| t.rows.iter().map(|r| (r.name.clone(), r.shape.clone())).collect::<BTreeMap<_, _>>();
+        assert_eq!(of(&crate::sizes::Table::from_gguf(&outs)), of(&release), "{gguf}: the tensors");
+    }
+
+    #[test]
+    fn the_released_granite_gguf_is_its_release() {
+        a_recorded_gguf_is_its_release("granite-4.2-3b-bf16", "granite-4.2-3b", "Granite");
+    }
+
+    #[test]
+    fn the_released_lfm3_gguf_is_its_release() {
+        a_recorded_gguf_is_its_release("LFM3-1.7B-BF16", "LFM3-1.7B", "LFM");
+    }
+
+    /// Granite's four scales are the file's: each one the metadata gives is the config's, whatever it is, and one it does not give is left to the
+    /// configuration class (no key). On the released file's header with each scale changed, then taken out.
+    #[test]
+    fn granites_scales_are_read_from_the_file() {
+        let g = recorded_gguf("granite-4.2-3b-bf16");
+        let row = row_for(&g).unwrap();
+        let scales = [
+            ("granite.attention.scale", "attention_multiplier", 0.0078125),
+            ("granite.embedding_scale", "embedding_multiplier", 12.0),
+            ("granite.residual_scale", "residual_multiplier", 0.25),
+            ("granite.logit_scale", "logits_scaling", 16.0),
+        ];
+        let as_released = config(&g, row, &|_| None).unwrap();
+        for ((_, k, _), want) in scales.iter().zip([0.015625, 1.0, 1.0, 1.0]) {
+            assert_eq!(as_released[*k].as_f64(), Some(want), "{k}");
+        }
+        for (key, k, x) in scales {
+            let mut changed = g.clone();
+            changed.meta.iter_mut().find(|(n, _)| n == key).unwrap().1 = M::F(x);
+            let cfg = config(&changed, row, &|_| None).unwrap();
+            assert_eq!(cfg[k].as_f64(), Some(x), "{k}");
+            for (_, other, _) in scales.iter().filter(|s| s.1 != k) {
+                assert_eq!(cfg[*other], as_released[*other], "{other} with {k} changed");
+            }
+            changed.meta.retain(|(n, _)| n != key);
+            assert!(config(&changed, row, &|_| None).unwrap().get(k).is_none(), "{k} with no {key}");
+        }
+    }
+
+    #[test]
+    fn a_granite_gguf_is_its_release() {
+        round_trip("granite", manifest("granite"), &[], &[], false);
     }
 
     #[test]

@@ -215,6 +215,47 @@ against Glyd's CPU reference, reading the release's tensors (no pack).
 Not found, where the earlier record found something: the chats end at the turn's end token as the references' do; the chat with a system message is
 fed the same 32 ids by all three engines; the first start packs and loads at every level.
 
+## What the findings were traced to (the same day, the same machine, both files fetched again)
+
+Runs of 15:29 to 16:34 UTC on main at 839abe3a6 with the three changes. The card had 305 MiB in use before each run and no other container ran, but
+in the last proof of findings 1 and 2 (16:15 to 16:30): its two sessions and its layer check on the release's tensors ran beside a CI job's container
+that held about 900 MiB of the card, and its whole `kindcheck` and `logitscheck` beside another's.
+
+- **Finding 1, the GGUF file.** The table had no row for the architecture `granite`; it has one. `granite-4.2-3b-bf16.gguf` (sha256 8aad15f3...) at
+  penguin: the prompt ids and the made tokens with their log-probabilities are the safetensors release's byte for byte on 8 of 8 prompts (`cmp` of
+  `ask.sh`'s two files, and `compare.sh`: 359 of 359 places, largest difference 0), and so at kestrel, linnet and wren (each against the release at
+  that level). `fit` plans the file as the release. A second family's released file, `LFM3-1.7B-BF16.gguf` of LiquidAI/LFM3-1.7B-GGUF (3,466,626,336
+  bytes, sha256 39158a79...; chosen as a release of 2026-10-24 from another publisher, of another layout, whose release's header is on record), was
+  read by its row as it stood: it loads and serves at penguin, feeds llama.cpp's prompt ids on 8 of 8 prompts, and has the likeliest token the same at
+  129 of the 130 places compared (the one a tie in Glyd, margin 0.015 in llama.cpp; largest log-probability difference 0.32). The made tokens part
+  early on every prompt because llama.cpp takes the file's `general.sampling.penalty_repeat` (1.1) as its default and Glyd reads no sampling keys of
+  a GGUF: at `c-short` place 2 llama.cpp lists token 597 first and makes its second. Glyd on that file against Glyd on its release was not run (the
+  release was not fetched).
+- **Finding 2, the layer check.** Not the decode path. Positions 800 to 803 run as rows of a prompt of 804 are as far from the f32 reference as when
+  they are decode steps (L5 B10 at 800: 2.79e-2 of its own magnitude as a step, 3.34e-2 as a prompt row; L12 B24 at 802: 5.64e-3 and 3.31e-2), and
+  2,758 of the prompt's 32,000 attention rows are past 2e-2 of their own magnitude (the largest 2.20e-1): a prompt's pass is held to its largest row
+  (L4 B8: 1.230 at position 1, where the steps' rows are 0.23 to 0.36) and a step is a pass of one row. With the split of 804 and one step, two other
+  blocks fail (L3 B6 2.73e-2, L12 B24 5.47e-2). What differs is rounding: the reference was the f32 function, and the engine, like transformers and
+  vLLM in bf16, holds the query, key and value products, the probabilities and the output in bf16, and the rotary's cos and sin as bf16 values.
+
+| The reference's attention | 800 real tokens and 4 steps | Prompt rows past 2e-2 of their own magnitude | Worst step |
+| :--- | :--- | ---: | ---: |
+| f32 (as recorded above) | FAIL, 5 of 201 past the bound | 2,758 of 32,000 (largest 2.20e-1) | 3.39e-2 |
+| bf16 products, probabilities and output | FAIL, 1 of 201 (L5 B10) | 569 (1.01e-1) | 2.77e-2 |
+| those and the rotary's cos and sin as bf16 values | PASS, 201 of 201 | 22 (3.75e-2) | 8.21e-3 |
+
+  With the last (the change made), no bound moved: attention 1.14e-2 (2e-2), MLP 7.64e-3 (1e-2), residual 6.62e-3 (2e-2) in 430 s; the split of 804
+  and one step passes (attention 1.14e-2); 800 random rows pass with attention at 7.84e-3 where it was 1.96e-2; the whole `kindcheck` passes (1,788
+  lines, attention 1.26e-2 over 195 comparisons) and the whole `logitscheck` passes (91 lines, none failed; the four Granite cases' reference
+  fixtures recorded again). The engine's arithmetic was not changed, so the served tokens above stand.
+- **Finding 4, `fit` at penguin.** No calibration record was of a lossless level: the lossless layout's share of the memory rate was a default, 0.72 of
+  the packs'. `plancheck` of the four levels (one user, 8,192 tokens of context, the median of 3): penguin 96.3 predicted and 122.7 made at 997 prompt
+  tokens, 88.3 and 109.6 at 6,811, the lossy levels within 1.4%. With the two penguin runs among the class's records `fit` says 122 tokens a second
+  (110 to 135), and `plancheck` again: penguin 122.1 and 122.7, 109.3 and 109.6; kestrel 180.3 and 182.3; linnet 202.0 and 205.6; wren 229.7 and
+  234.0. Still open, seen in the same runs: prompts are said at 9,061 tokens a second and made 11,036 to 11,307 at 997 tokens (9,942 to 10,067 at
+  6,811), so `plancheck`'s gate still fails on the prompt rate at 997 tokens. And the first of those `plancheck` runs said 12,839 for prompts: the
+  machine's kept runs had multiplied the figure, among them replies whose prompt was already read (0.014 s to the first token of 1,742 tokens).
+
 ## What is not held to anything
 
 - The lossy levels' table, the speeds and the times to ready: reported as measured.

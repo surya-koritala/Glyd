@@ -631,6 +631,10 @@ pub enum AttnRounding {
     /// the scores and their softmax f32, the probabilities rounded to bf16 before they weigh the values, the output rounded, and again after
     /// its norm and its gate (vLLM's; the Qwen3.5 layout, Nemotron-H).
     Flash,
+    /// `Flash` with the rotary's cos and sin bf16 values, as the family's readers in bf16 hold them (transformers' `cos.to(dtype)`, vLLM's
+    /// `cos_sin_cache` in the activations' type) and as the executor's table does: each product and their sum f32, the turned query or key
+    /// rounded once (Granite).
+    FlashTable,
     /// transformers' eager attention in bf16: as `Flash`, the rope in bf16 arithmetic (cos and sin bf16, each product and their sum
     /// rounded), and each score the bf16 of its dot product, times the scale and rounded again (and so through a soft-cap) (Gemma 4).
     Eager,

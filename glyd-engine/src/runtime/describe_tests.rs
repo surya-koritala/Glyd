@@ -3227,7 +3227,8 @@ fn granite_dense_defaults_are_its_config_classes() {
 }
 
 /// The dense Granite layout is Granite Swash's with no window and no sink: one small config read by both builders (Swash's every layer over the whole
-/// context) gives the same layers once Swash's sinks are taken out, and the same tensors but the sinks.
+/// context) gives the same layers once Swash's sinks are taken out, and the same tensors but the sinks. The dense layout's attention names the
+/// rounding points of its bf16 readers (`AttnRounding::FlashTable`: its release's tensors were held to them); Swash's is still the f32 function.
 #[test]
 fn dense_granite_is_granite_swash_with_no_window_and_no_sink() {
     let keys = serde_json::json!({
@@ -3240,8 +3241,8 @@ fn dense_granite_is_granite_swash_with_no_window_and_no_sink() {
     let mut swa = describe(&granite_tiny(swash)).unwrap_or_else(|e| panic!("{}", e.msg));
     for b in swa.desc.blocks.iter_mut() {
         if let super::kinds::Body::Mixer(super::kinds::Mixer::Attention(a)) = &mut b.body {
-            assert!(a.sinks && a.window.is_none());
-            a.sinks = false;
+            assert!(a.sinks && a.window.is_none() && a.rounding == super::kinds::AttnRounding::F32);
+            (a.sinks, a.rounding) = (false, super::kinds::AttnRounding::FlashTable);
         }
     }
     assert_eq!(format!("{:?}", dense.desc), format!("{:?}", swa.desc));
