@@ -505,6 +505,17 @@ impl Params {
         self.has(role) || (self.has(&format!("{role}_a")) && self.has(&format!("{role}_b")))
     }
 
+    /// The dense product `role` on x with the matrix's values rounded to bf16 first, accumulated in fp32 (a router a reader holds in bf16:
+    /// `kinds::Router::rounded`).
+    pub fn prod_rounded(&self, role: &str, x: &[f32]) -> Result<Vec<f32>> {
+        let w = self.t.get(role).ok_or_else(|| Error(format!("no weight for role {role}")))?;
+        if w.shape.len() != 2 || w.shape[1] != x.len() {
+            return err(format!("{role}: shape {:?} on an input of {}", w.shape, x.len()));
+        }
+        let rounded: Vec<f32> = w.f32s().iter().map(|&v| bf16(v)).collect();
+        Ok(matvec(&rounded, x.len(), x))
+    }
+
     /// The product `role` on x (dense [out, in], or `role_b (role_a x)`), plus `role_bias` where there is one.
     pub fn prod(&self, role: &str, x: &[f32]) -> Result<Vec<f32>> {
         let q;

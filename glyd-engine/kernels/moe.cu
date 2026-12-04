@@ -12,6 +12,7 @@
 #define MOE_CHOSEN 32  // with softmax scores and MOE_RENORM: the softmax over the chosen logits alone, the scores exp(l - max) not divided by their sum (Cohere2 MoE's)
 #define MOE_LBIAS 64   // with MOE_SIGMOID: the bias added to the logits for the choice, not to the scores: the k largest of l + bias, weighed by sigmoid(l) (Kolibri-1's)
 #define MOE_GZERO 128  // with groups: an expert of a group not kept has a choice score of 0, not of minus infinity: chosen where fewer than k kept ones are above 0 (A.X-K2's)
+#define MOE_WBF16 16777216  // each chosen weight rounded to bf16 after the scale (a router a reader holds in bf16: Ergo's); bit 24, past the groups' bits
 #define MOE_GROUPS_SHIFT 8  // the flags' bits 8 to 15: the experts' groups, the choice made inside the best of them (0: no groups); at most 32
 #define MOE_KEEP_SHIFT 16   // bits 16 to 23: the groups kept
 #define MOE_SILU 0     // moe_act's modes: silu(gate) up, gelu_tanh(gate) up, relu(x)^2 without a gate
@@ -242,6 +243,7 @@ __device__ __forceinline__ void moe_select_row(const float* row, const float* bi
     float w = (flags & MOE_RENORM) ? sw / (tot + 1e-20f) : sw;
     if (escale && sid >= 0) w *= escale[sid];
     w *= scale;
+    if (flags & MOE_WBF16) w = b2f(f2b(w));
     if (lane < k) {
         ids[(size_t)t * k + lane] = sid;
         wts[(size_t)t * k + lane] = w;

@@ -1,7 +1,7 @@
 //! Families whose replies are turns of a markup of their own, read as the engine's other replies are. A reader sits between a reply's text and the reasoning split and the tool parser behind them
 //! (`conv::Stream`): it turns the family's markup into the shape those two read, the thinking as `<think>` ... `</think>` and each call in the shape of the family's row of the table of parsers
 //! (`tools::Row::call`: a hermes `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`, its arguments written as JSON as they come, or Muse's ATEM block as it is), and drops the rest of the markup.
-//! A family's row names its reader (`tools::Row::turn`): Kimi-K3's tags (`xtml::Xtml`), Gemma 4's channels (`Gemma`) and Muse's messages (`Muse`), all behind `Reader`.
+//! A family's row names its reader (`tools::Row::turn`): Kimi-K3's tags (`xtml::Xtml`), Gemma 4's channels (`Gemma`), Muse's messages (`Muse`) and Inkling's blocks (`Inkling`), all behind `Reader`.
 
 /// A reply's text, read as it comes.
 pub trait Reader: Send {
@@ -33,9 +33,20 @@ impl Reader for crate::xtml::Xtml {
 /// `in_answer`, inside one to the user).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReaderKind {
-    Kimi { in_think: bool },
-    Gemma { in_think: bool },
-    Muse { in_think: bool, in_answer: bool },
+    Kimi {
+        in_think: bool,
+    },
+    Gemma {
+        in_think: bool,
+    },
+    Muse {
+        in_think: bool,
+        in_answer: bool,
+    },
+    /// Inkling's blocks; `in_answer`: the prompt ended inside a text block (`inkling_answer`).
+    Inkling {
+        in_answer: bool,
+    },
 }
 
 impl ReaderKind {
@@ -46,6 +57,8 @@ impl ReaderKind {
             Turn::Kimi => ReaderKind::Kimi { in_think: prompt.ends_with(crate::conv::XTML_THINK) },
             Turn::Gemma => ReaderKind::Gemma { in_think: prompt.ends_with(GEMMA_THINK) },
             Turn::Muse => ReaderKind::Muse { in_think: prompt.ends_with(MUSE_THINK.trim_start()), in_answer: prompt.ends_with(MUSE_ANSWER.trim_start()) },
+            // (inside a text block: the last text mark of the prompt is of a block it did not close, `inkling_answer`)
+            Turn::Inkling => ReaderKind::Inkling { in_answer: prompt.rsplit_once(INK_TEXT).is_some_and(|(_, after)| !after.contains(INK_END)) },
         })
     }
 
@@ -54,6 +67,7 @@ impl ReaderKind {
             ReaderKind::Kimi { in_think } => Box::new(crate::xtml::Xtml::new(in_think)),
             ReaderKind::Gemma { in_think } => Box::new(Gemma::new(in_think)),
             ReaderKind::Muse { in_think, in_answer } => Box::new(Muse::inside(in_think, in_answer)),
+            ReaderKind::Inkling { in_answer } => Box::new(Inkling::inside(in_answer)),
         }
     }
 }
@@ -459,6 +473,234 @@ impl Reader for Muse {
         if self.body.is_some() {
             out.push_str(&std::mem::take(&mut self.buf));
         }
+        out
+    }
+
+    fn prime(&mut self, opening: &str) -> String {
+        self.feed(opening)
+    }
+}
+
+/// What heads every block of an Inkling reply: the model's turn.
+pub const INK_HEADER: &str = "<|message_model|>";
+/// The marks of an Inkling block's content: the thinking, the answer's text, a call.
+pub const INK_THINK: &str = "<|content_thinking|>";
+pub const INK_TEXT: &str = "<|content_text|>";
+pub const INK_CALL: &str = "<|content_invoke_tool_json|>";
+/// What closes every block.
+pub const INK_END: &str = "<|end_message|>";
+/// The family's end of a turn (its end-of-sequence token, where a reply's text holds it).
+const INK_STOP: &str = "<|content_model_end_sampling|>";
+/// The content marks a block opens with: the three above, and the two the release's own response template reads as text.
+const INK_OPENS: [(&str, Block); 5] = [
+    (INK_THINK, Block::Thinking),
+    (INK_TEXT, Block::Text),
+    (INK_CALL, Block::Call),
+    ("<|content_tool_error|>", Block::Text),
+    ("<|content_invoke_tool_text|>", Block::Text),
+];
+
+/// The head of a text block after the prompt `prompt`, as the model would write it: the turn's header where the prompt does not end with it (Inkling's
+/// generation prompt does, Inkling 2's template writes none), and the text's mark. A reply held to a grammar from its first token is given it, since
+/// the grammar would not let the model write it.
+pub fn inkling_answer(prompt: &str) -> String {
+    format!("{}{INK_TEXT}", if prompt.ends_with(INK_HEADER) { "" } else { INK_HEADER })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Block {
+    Thinking,
+    Text,
+    Call,
+}
+
+/// Inkling's and Inkling 2's replies: a turn is blocks, each `<|message_model|>` and a content mark, its body, `<|end_message|>`:
+/// `<|content_thinking|>` the thinking, `<|content_text|>` the answer, and `NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}` a call, its
+/// function's name before the mark too (the release's template and its response template; llama.cpp's reader of the family). The thinking becomes
+/// `<think>` ... `</think>`, the answer is text, and a call is written when its block closes as a hermes one, its arguments the text the model wrote;
+/// the markup is dropped. Text that no block holds (a reply that began with no mark) is the answer's.
+pub struct Inkling {
+    buf: String,
+    /// None: between blocks, reading a header up to its content mark; else the block whose body is read.
+    block: Option<Block>,
+    /// The name a call's header gave it (what the JSON names it wins).
+    name: String,
+    think_open: bool,
+}
+
+impl Inkling {
+    pub fn new() -> Inkling {
+        Inkling::inside(false)
+    }
+
+    /// `in_answer`: the prompt ended inside a text block (`inkling_answer`), which the reply goes on with.
+    pub fn inside(in_answer: bool) -> Inkling {
+        Inkling { buf: String::new(), block: in_answer.then_some(Block::Text), name: String::new(), think_open: false }
+    }
+
+    /// The text of the value of `key` among the members of the JSON object `body`, as it is written; None where `body` is no object with it.
+    fn member<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+        let b = body.as_bytes();
+        let ws = |mut i: usize| {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            i
+        };
+        // (the end of the string that opens at `i`)
+        let string = |mut i: usize| {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            (i < b.len()).then_some(i + 1)
+        };
+        // (the end of the value that begins at `i`: a string, or up to the comma or the brace that ends it at its own depth)
+        let value = |mut i: usize| {
+            let mut depth = 0usize;
+            while i < b.len() {
+                match b[i] {
+                    b'"' => {
+                        i = string(i)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' if depth == 0 => return Some(i),
+                    b'}' | b']' => depth -= 1,
+                    b',' if depth == 0 => return Some(i),
+                    _ => {}
+                }
+                i += 1;
+            }
+            None
+        };
+        let mut i = ws(0);
+        if b.get(i) != Some(&b'{') {
+            return None;
+        }
+        i = ws(i + 1);
+        while b.get(i) == Some(&b'"') {
+            let end = string(i)?;
+            let name = &body[i + 1..end - 1];
+            i = ws(end);
+            if b.get(i) != Some(&b':') {
+                return None;
+            }
+            let from = ws(i + 1);
+            let to = value(from)?;
+            if name == key {
+                return Some(body[from..to].trim_end());
+            }
+            i = ws(to);
+            if b.get(i) == Some(&b',') {
+                i = ws(i + 1);
+            }
+        }
+        None
+    }
+
+    /// A call's block as a hermes call: its name the JSON's (else the header's), its arguments the text of `args` as written. A body that is no such
+    /// object goes on as it is between the marks, for the tool parser to refuse.
+    fn call(&self, body: &str, out: &mut String) {
+        let valid = serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| v.get("args").is_some_and(serde_json::Value::is_object));
+        let args = Inkling::member(body, "args").filter(|_| valid);
+        out.push_str("<tool_call>\n");
+        match args {
+            Some(args) => {
+                let named: Option<String> = Inkling::member(body, "name").and_then(|n| serde_json::from_str(n).ok());
+                let name = named.unwrap_or_else(|| self.name.clone());
+                out.push_str("{\"name\": \"");
+                name.chars().for_each(|c| Gemma::escape(c, out));
+                out.push_str("\", \"arguments\": ");
+                out.push_str(args);
+                out.push('}');
+            }
+            None => out.push_str(body),
+        }
+        out.push_str("\n</tool_call>");
+    }
+
+    fn step(&mut self, out: &mut String) -> bool {
+        match self.block {
+            None => {
+                let open = INK_OPENS.iter().filter_map(|(m, b)| self.buf.find(m).map(|i| (i, *m, *b))).min_by_key(|x| x.0);
+                let stop = self.buf.find(INK_STOP);
+                let Some((i, mark, block)) = open.filter(|o| stop.is_none_or(|s| o.0 < s)) else {
+                    // (the turn's end: dropped with what came before it of a header)
+                    let Some(s) = stop else { return false };
+                    self.buf.drain(..s + INK_STOP.len());
+                    return true;
+                };
+                let header: String = self.buf.drain(..i + mark.len()).collect();
+                let header = &header[..i];
+                self.name = header.rsplit(INK_HEADER).next().unwrap_or("").trim().to_string();
+                if block != Block::Thinking && std::mem::take(&mut self.think_open) {
+                    out.push_str("</think>");
+                }
+                if block == Block::Thinking && !self.think_open {
+                    out.push_str("<think>");
+                    self.think_open = true;
+                }
+                self.block = Some(block);
+                true
+            }
+            Some(block) => {
+                let ends = [INK_END, INK_STOP];
+                let found = ends.iter().filter_map(|m| self.buf.find(m).map(|i| (i, *m))).min_by_key(|&(i, _)| i);
+                let Some((at, mark)) = found else {
+                    // (a call is written when its block closes; the others' text as it comes, but what may begin the closing mark)
+                    if block != Block::Call {
+                        let n = self.buf.len() - Gemma::held(&self.buf, &ends);
+                        let t: String = self.buf.drain(..n).collect();
+                        out.push_str(&t);
+                    }
+                    return false;
+                };
+                let t: String = self.buf.drain(..at + mark.len()).collect();
+                match block {
+                    Block::Call => self.call(&t[..at], out),
+                    _ => out.push_str(&t[..at]),
+                }
+                self.block = None;
+                true
+            }
+        }
+    }
+}
+
+impl Default for Inkling {
+    fn default() -> Inkling {
+        Inkling::new()
+    }
+}
+
+impl Reader for Inkling {
+    fn feed(&mut self, text: &str) -> String {
+        self.buf.push_str(text);
+        let mut out = String::new();
+        while self.step(&mut out) {}
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        let mut out = String::new();
+        let rest = std::mem::take(&mut self.buf);
+        match self.block {
+            // (a call the reply ended inside: what there is of it, for the tool parser)
+            Some(Block::Call) => self.call(&rest, &mut out),
+            Some(_) => out.push_str(&rest),
+            // (text no block holds: the answer's, a header's own mark dropped)
+            None => {
+                let text = rest.replace(INK_HEADER, "");
+                if !text.trim().is_empty() {
+                    if std::mem::take(&mut self.think_open) {
+                        out.push_str("</think>");
+                    }
+                    out.push_str(&text);
+                }
+            }
+        }
+        self.block = None;
         out
     }
 

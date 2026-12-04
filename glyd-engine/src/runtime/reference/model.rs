@@ -213,8 +213,11 @@ impl Logits {
     }
 
     /// The logit of vocabulary entry `v` from the head's product `z`: `one`, with the entry's own factor where the head scales the logits a vocabulary
-    /// entry (`chan`).
+    /// entry (`chan`); `Head::MASKED` for an entry the head never writes (`Head::masked`).
     pub fn one_at(&self, v: usize, z: f32) -> f32 {
+        if self.head.masked.is_some_and(|(from, to)| (from as usize..to as usize).contains(&v)) {
+            return Head::MASKED;
+        }
         let Some(c) = &self.chan else { return self.one(z) };
         let x = logit_scaled(&self.head, z, Some(c.get(v).copied().unwrap_or(f32::NAN)));
         self.fix.as_ref().map_or(x, |(r, t)| correct(&self.head, r, t, x))
@@ -962,7 +965,7 @@ mod tests {
             embed: Embed { scale: 1.0, norm: None, streams: N, per_layer: None, table: TableAt::Gpu, ngram: None },
             blocks: layers.iter().map(|l| l.block.clone()).collect(),
             final_norm: Norm::rms(1e-6),
-            head: Head { tied: false, softcap: None, scale: 1.0, collapse, rounding: Rounding::F32, correction: false, vocab_scale: None },
+            head: Head { tied: false, softcap: None, scale: 1.0, collapse, rounding: Rounding::F32, correction: false, vocab_scale: None, masked: None },
             mtp: Vec::new(),
             vision: None,
             rope: None,
@@ -1109,7 +1112,16 @@ mod tests {
             embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
             blocks: layers.iter().map(|l| l.block.clone()).collect(),
             final_norm: Norm::rms(1e-6),
-            head: Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::None, rounding: Rounding::F32, correction: false, vocab_scale: None },
+            head: Head {
+                tied: false,
+                softcap: None,
+                scale: 1.0,
+                collapse: Collapse::None,
+                rounding: Rounding::F32,
+                correction: false,
+                vocab_scale: None,
+                masked: None,
+            },
             mtp: Vec::new(),
             vision: None,
             rope: None,
@@ -1152,6 +1164,7 @@ mod tests {
                 bias_on_logits: false,
                 groups_zero: false,
                 learned_scale: false,
+                rounded: false,
             },
             experts: ne,
             expert: mlp(),
@@ -1814,7 +1827,8 @@ mod tests {
     #[test]
     fn the_logits_correction_is_the_formula_and_rounds_every_operation_where_the_head_does() {
         use crate::runtime::reference::bf16;
-        let h = |rounding| Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::Mean, rounding, correction: true, vocab_scale: None };
+        let h =
+            |rounding| Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::Mean, rounding, correction: true, vocab_scale: None, masked: None };
         let (r, t) = ([-3.0f32, 5.0, -8.0, 10.0], [0.25f32, -0.125, 0.0625, -0.03125]);
         let f = h(Rounding::F32);
         assert_eq!(correct(&f, &r, &t, 1.0), 1.0);
@@ -1873,7 +1887,16 @@ mod tests {
     #[test]
     fn the_head_rounds_where_it_says() {
         use crate::runtime::reference::bf16;
-        let h = |rounding, scale| Head { tied: true, softcap: Some(30.0), scale, collapse: Collapse::None, rounding, correction: false, vocab_scale: None };
+        let h = |rounding, scale| Head {
+            tied: true,
+            softcap: Some(30.0),
+            scale,
+            collapse: Collapse::None,
+            rounding,
+            correction: false,
+            vocab_scale: None,
+            masked: None,
+        };
         let z = 23.456_79f32;
         assert_eq!(logit(&h(Rounding::F32, 1.0), z), 30.0 * (z / 30.0).ltanh());
         assert_eq!(logit(&h(Rounding::Once, 1.0), z), 30.0 * (bf16(z) / 30.0).ltanh());
@@ -1885,5 +1908,29 @@ mod tests {
         // (no cap: the product, rounded where the head rounds)
         let bare = Head { softcap: None, ..h(Rounding::Twice, 1.0) };
         assert_eq!((logit(&bare, z), logit(&Head { rounding: Rounding::F32, ..bare }, z)), (bf16(z), z));
+    }
+    /// The entries a head never writes (`Head::masked`) are `Head::MASKED` whatever the product, the scale and the cap make of them, and the others are
+    /// as they were; the value is the one a byte fill of fe writes over a bf16 logit, and beside any logit its exp is 0.
+    #[test]
+    fn masked_entries_are_the_fill() {
+        let h = Head {
+            tied: false,
+            softcap: Some(30.0),
+            scale: 0.5,
+            collapse: Collapse::None,
+            rounding: Rounding::Once,
+            correction: false,
+            vocab_scale: None,
+            masked: Some((3, 5)),
+        };
+        let l = Logits { head: h, fix: None, chan: None };
+        let open = Logits { head: Head { masked: None, ..h }, fix: None, chan: None };
+        for v in 0..7 {
+            let z = v as f32 * 9.0 - 20.0;
+            let want = if (3..5).contains(&v) { Head::MASKED } else { open.one_at(v, z) };
+            assert_eq!(l.one_at(v, z).to_bits(), want.to_bits(), "entry {v}");
+        }
+        assert_eq!(Head::MASKED.to_bits() >> 16, 0xfefe);
+        assert_eq!((Head::MASKED, super::super::bf16(Head::MASKED), (Head::MASKED - 30.0).lexp()), (-1.984375 * 2f32.powi(126), Head::MASKED, 0.0));
     }
 }

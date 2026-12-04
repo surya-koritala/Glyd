@@ -36,6 +36,7 @@ const FLAG_TWO: i32 = 16;
 const FLAG_CHOSEN: i32 = 32;
 const FLAG_LBIAS: i32 = 64;
 const FLAG_GZERO: i32 = 128;
+const FLAG_WBF16: i32 = 1 << 24;
 const GROUPS_SHIFT: i32 = 8;
 const KEEP_SHIFT: i32 = 16;
 /// Groups a router's choice takes at most (`Router::groups`): a lane of the selection's warp a group.
@@ -91,6 +92,9 @@ pub struct Router {
     /// products and adds its weight times the layer's input to the sum (`MoeLayer::identity_sum`). Such a router is the release's fp32 product: its
     /// weights fp32 (`MoeWeights::router`), its logits unrounded (`MoeLayer::route_f32`).
     pub zero: usize,
+    /// each chosen weight rounded to bf16 after the scale (`kinds::Router::rounded`, Ergo's: a router its readers hold in bf16; its matrix's values are
+    /// rounded as they are loaded, `dynamic::experts`)
+    pub bf16_weights: bool,
 }
 
 impl Router {
@@ -107,6 +111,7 @@ impl Router {
             bias_on_logits: false,
             groups_zero: false,
             zero: 0,
+            bf16_weights: false,
         }
     }
 
@@ -123,6 +128,7 @@ impl Router {
             bias_on_logits: false,
             groups_zero: false,
             zero: 0,
+            bf16_weights: false,
         }
     }
 
@@ -143,6 +149,7 @@ impl Router {
             | (if self.routers == 2 { FLAG_TWO } else { 0 })
             | (if self.bias_on_logits { FLAG_LBIAS } else { 0 })
             | (if self.groups_zero { FLAG_GZERO } else { 0 })
+            | (if self.bf16_weights { FLAG_WBF16 } else { 0 })
             | self.groups.map_or(0, |(g, keep)| ((g as i32) << GROUPS_SHIFT) | ((keep as i32) << KEEP_SHIFT))
     }
 }
@@ -3218,6 +3225,7 @@ mod tests {
             ("MOE_CHOSEN", FLAG_CHOSEN),
             ("MOE_LBIAS", FLAG_LBIAS),
             ("MOE_GZERO", FLAG_GZERO),
+            ("MOE_WBF16", FLAG_WBF16),
             ("MOE_GROUPS_SHIFT", GROUPS_SHIFT),
             ("MOE_KEEP_SHIFT", KEEP_SHIFT),
         ] {

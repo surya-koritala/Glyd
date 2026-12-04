@@ -462,6 +462,7 @@ mod tests {
                 rounding: crate::runtime::kinds::Rounding::F32,
                 correction: false,
                 vocab_scale: None,
+                masked: None,
             },
             mtp: Vec::new(),
             vision: None,

@@ -797,6 +797,7 @@ mod tests {
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         };
         let m = Moe {
             router,

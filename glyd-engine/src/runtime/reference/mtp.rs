@@ -430,7 +430,16 @@ mod tests {
         let lm = fill("fix.head", V * D, -0.5, 0.5);
         let ctx: Vec<Vec<f32>> = (0..5).map(|t| fill(&format!("fix.ctx{t}"), 2 * D, -1.0, 1.0)).collect();
         let plain = head(4).draft(&ctx, 3, &embed, &lm).unwrap();
-        let hd = Head { tied: false, softcap: None, scale: 1.0, collapse: Collapse::LastPre, rounding: Rounding::Twice, correction: true, vocab_scale: None };
+        let hd = Head {
+            tied: false,
+            softcap: None,
+            scale: 1.0,
+            collapse: Collapse::LastPre,
+            rounding: Rounding::Twice,
+            correction: true,
+            vocab_scale: None,
+            masked: None,
+        };
         let (r, t) = (vec![-0.25f32, 0.25, -0.5, 0.5], vec![0.25f32, -0.125, 0.0625, -0.03125]);
         let mut fixed = head(4);
         fixed.logits = Some(Logits { head: hd, fix: Some((r.clone(), t.clone())), chan: None });

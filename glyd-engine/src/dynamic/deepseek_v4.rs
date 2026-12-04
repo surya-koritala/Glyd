@@ -708,6 +708,7 @@ fn experts(x: &ExpertsAt, ml: &MoeLoad, d: usize, pack: PackFn, dense: DenseFn) 
             bias_on_logits: false,
             groups_zero: false,
             zero: 0,
+            bf16_weights: false,
         },
         act,
     };
