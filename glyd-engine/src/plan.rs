@@ -2601,12 +2601,33 @@ fn band_of(mut x: Vec<f64>) -> Option<[f64; 3]> {
     }
 }
 
+/// The figures a build predicts with, as a kept sample names them (`keep`'s `figures`): a digest of the shipped records and the default figures. A
+/// sample's ratio is of a run to the prediction of the build that kept it, so one kept against other figures says nothing of this build's predictions
+/// and is not counted (`current`): a release that corrects a class's figures does not have its corrected prediction multiplied by how far the old
+/// one was off. (granite-4.2-3b at penguin on an RTX 4080 SUPER: 1.28 against the figures before its runs were among the records.)
+pub fn figures_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(CALIBRATION);
+        h.update(format!("{DEFAULT_CONSTS:?}"));
+        h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+/// Whether a kept sample was measured against this build's figures.
+fn current(sample: &serde_json::Value) -> bool {
+    sample["figures"].as_str() == Some(figures_id())
+}
+
 /// The runs observed with the plans kept in `root` that pass `keep` (a plan and its samples): their decode samples' ratios to their prediction, and their prompts'.
+/// Those kept against this build's figures alone (`current`).
 fn ratios_in(root: &std::path::Path, keep: &dyn Fn(&serde_json::Value, &serde_json::Value) -> bool) -> (Vec<f64>, Vec<f64>) {
     let (mut decode, mut prefill) = (Vec::new(), Vec::new());
     for e in std::fs::read_dir(root.join("plans")).into_iter().flatten().flatten() {
         let Some(v) = std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { continue };
-        for s in v["observed"].as_array().into_iter().flatten().filter(|s| keep(&v, s)) {
+        for s in v["observed"].as_array().into_iter().flatten().filter(|s| current(s) && keep(&v, s)) {
             decode.extend(s["decode_ratio"].as_f64());
             prefill.extend(s["prefill_ratio"].as_f64());
         }
@@ -2627,7 +2648,7 @@ pub fn observed_on(root: &std::path::Path, gpu: &str) -> (Option<[f64; 3]>, Opti
 /// The decode band of `model` at `level` on `gpu` from its own runs here (its draft model's included), where it has any.
 pub fn observed_for(root: &std::path::Path, model: &str, level: &str, gpu: &str) -> Option<([f64; 3], usize)> {
     let v = recall_in(root, model, level, gpu)?;
-    let x: Vec<f64> = v["observed"].as_array()?.iter().filter_map(|s| s["decode_ratio"].as_f64()).collect();
+    let x: Vec<f64> = v["observed"].as_array()?.iter().filter(|s| current(s)).filter_map(|s| s["decode_ratio"].as_f64()).collect();
     let n = x.len();
     band_of(x).map(|b| (b, n))
 }
@@ -2721,7 +2742,7 @@ pub fn observe(prompt: usize, first_s: f64, made: usize, decode_s: f64) {
 
 /// `observe` against the plan of `w`.
 fn keep(w: &Watch, prompt: usize, first_s: f64, made: usize, decode_s: f64) {
-    let mut s = serde_json::json!({"prompt_tokens": prompt, "made": made, "drafted": w.drafted});
+    let mut s = serde_json::json!({"prompt_tokens": prompt, "made": made, "drafted": w.drafted, "figures": figures_id()});
     if w.unmodelled {
         s["unmodelled"] = true.into();
     }
@@ -9091,18 +9112,31 @@ mod tests {
         (gemma_sh, q08_sh)
     }
 
+    /// granite-4.2-3b's shape from its recorded header (the release's own table of tensors, as `fit` reads it).
+    fn granite_shape() -> Shape {
+        let h: serde_json::Value = serde_json::from_str(&fixture("headers/granite-4.2-3b.json")).unwrap();
+        Shape::from_config(h["config"].as_str().unwrap()).unwrap().with_table(&crate::sizes::Table::expand(&header_groups(&h)))
+    }
+
     /// The shipped calibration records (calibration/records.jsonl), with the features the planner reads of them: the RTX 4080 SUPER's runs (two of
     /// 2026-11-23, bench --loads 1k:1 --no-draft, the median of 3; prompts of 936 and 1,002 tokens, 128 made) and the A100 SXM4 40GB's runs at 63bdcdcb
     /// (2026-11-24, bench's gate suite with GLYD_KV=bf16, the median of 3, 128 made: one user and eight on short prompts, one at 1k and 4k; the
     /// prompts of the short loads too short to time a prompt, so their prompt rates are not kept; the rate the A100's probe measured), and the A10's
     /// plancheck runs (15: 8 users, Qwen3.5-0.8B kestrel, gemma-4-12B wren and linnet at 1k, 4k, 8k, 1k for eight and 85% of the context). Only
     /// releases of the last six months: the runs of older releases measured beside them are not kept. `GLYD_WRITE_CALIB=1` writes the file anew; the other machines'
-    /// `plancheck` records are added to it.
+    /// `plancheck` records are added to it. And the RTX 4080 SUPER's plancheck runs of granite-4.2-3b at penguin (2026-12-04: 997 and 6,811 prompt
+    /// tokens, one user, 128 made), the first runs of a lossless level among the records. Their decode alone: their prompt rates (11,038 tokens a
+    /// second at 997 tokens and 9,908 at 6,811, where the class's figures say 9,061) are not kept, because the three prompt figures cannot hold this
+    /// shape and gemma-4-12B's at once (fitted with them, gemma-4-12B's fitted prompt rate is 16% over its run's): the prompt model's error on this
+    /// shape is stated in the benchmark's record and left to a change of that model. The same day's runs at kestrel, linnet and wren, which the
+    /// figures already predicted within 2.3%, are not records either (six more runs of one model would narrow the class's band, the error of one record
+    /// predicted from the others, to that model's own): `the_lossless_layout_reads_at_its_measured_share_on_ada` holds them.
     #[test]
     fn the_shipped_records_are_the_measured_runs() {
         let (gemma_sh, q08_sh) = measured_shapes();
+        let granite_sh = granite_shape();
         let mut lines = String::new();
-        let (g, q) = ("google/gemma-4-12B-it", "Qwen/Qwen3.5-0.8B");
+        let (g, q, gr) = ("google/gemma-4-12B-it", "Qwen/Qwen3.5-0.8B", "ibm-granite/granite-4.2-3b");
         type Run<'a> = (&'a str, &'a Shape, Kind, &'static str, &'a str, f64, usize, f64, Option<f64>);
         let a100: Vec<Run> = vec![
             (g, &gemma_sh, Kind::Gemma4, "wren", "short:1", 38.0, 1, 86.972518, None),
@@ -9148,6 +9182,22 @@ mod tests {
                     (g, &gemma_sh, Kind::Gemma4, "kestrel", "1k:1", 936.0, 1, 63.290554, Some(3579.659425)),
                     (q, &q08_sh, Kind::Qwen35, "kestrel", "1k:1", 1002.0, 1, 561.9, Some(27073.4)),
                     (q, &q08_sh, Kind::Qwen35, "wren", "1k:1", 1002.0, 1, 657.9, Some(27372.1)),
+                ],
+            ),
+            (
+                "2026-12-04",
+                "NVIDIA GeForce RTX 4080 SUPER",
+                "rtx4080s",
+                "sm89",
+                [8, 9],
+                80,
+                682.95,
+                52.3,
+                104.5,
+                "glyd-pc: plancheck --users 1 --ctx 8192 (1k and 85% of the context), the median of 3; decode alone",
+                vec![
+                    (gr, &granite_sh, Kind::Qwen3, "penguin", "1k:1", 997.0, 1, 122.724912, None),
+                    (gr, &granite_sh, Kind::Qwen3, "penguin", "6963t:1", 6811.0, 1, 109.601103, None),
                 ],
             ),
             (
@@ -9281,6 +9331,58 @@ mod tests {
         assert_eq!(prior_for((8, 0)).source, Source::Own);
         assert_eq!(prior_for((9, 0)).source, Source::Others);
         assert_eq!(Machine::preset("h100").unwrap().devices[0].prior, prior_for((9, 0)));
+    }
+
+    /// The lossless layout's share of the rate on Ada is measured, not the default. Until granite-4.2-3b's runs (2026-12-04) no shipped record was of a
+    /// lossless level, so every class's share for the tiered layout was the packs' over `EFF_LOSSLESS` (0.72), and `fit` said 94 tokens a second (85 to
+    /// 104) for that release at penguin on an RTX 4080 SUPER where its runs made 126.1 to 126.3 at prompts of 5 to 17 tokens and 120.8 to 121.0 at 1,742
+    /// (benchmarks/gpu/rtx4080s-granite-4.2-3b-2026-12-04), while the three lossy levels were inside their ranges: the tiered layout reads at the packs'
+    /// share there. With the release's two plancheck runs at penguin among the records, the class's figures predict those runs, the record's own two
+    /// speeds, and the lossy levels' runs of the same day as before.
+    #[test]
+    fn the_lossless_layout_reads_at_its_measured_share_on_ada() {
+        let records = records_of(CALIBRATION);
+        let granite = |r: &serde_json::Value| r["model"] == "ibm-granite/granite-4.2-3b";
+        let before: Vec<serde_json::Value> = records.iter().filter(|r| !granite(r)).cloned().collect();
+        assert!(before.iter().all(|r| r["features"]["lossless"] == false), "the records before it had no lossless run");
+        let (old, new) = (prior_from(&before, "sm89").consts, prior_from(&records, "sm89").consts);
+        assert!((old.wl / old.w - 1.0 / EFF_LOSSLESS).abs() < 1e-9, "the tiered layout's share was the default's: {old:?}");
+        let (sh, m) = (granite_shape(), Machine::preset("rtx4080s").unwrap());
+        // (a run's tokens a second from a class's figures: the plan's features at its positions, the rate the machine measured)
+        let at = |c: Consts, level: &'static str, positions: f64, gbs: f64| -> f64 {
+            let r = serde_json::json!({"stream_gbs": gbs, "users": 1, "features": features(&sh, &m, 0, &loaded(Kind::Qwen3, level, [8, 9]), positions, 1),
+                "measured": {"decode": 1.0}});
+            1.0 / c.decode_s(&rows_of(&[&r]).0[0].0)
+        };
+        // the record's own runs at penguin (680 GB/s measured there): 94 was said; 126.1 to 126.3 and 120.8 to 121.0 were made
+        let said = at(old, "penguin", 1000.0, 680.0);
+        assert!((said - 94.0).abs() < 2.0, "the figures before predict what fit said: {said}");
+        for (positions, made) in [(5.0 + 64.0, 126.2), (1742.0 + 64.0, 120.9)] {
+            let p = at(new, "penguin", positions, 680.0);
+            eprintln!("penguin at {positions} positions: {p:.1} predicted, {made} made ({:+.1}%)", 100.0 * (p / made - 1.0));
+            assert!((p / made - 1.0).abs() < 0.05, "{p} against {made}");
+        }
+        // the plancheck runs of the four levels (683 GB/s; tokens a second at 997 and at 6,811 prompt tokens): each within 5% (penguin's within
+        // 0.4%, the lossy levels' within 1.9%); before, the lossy levels' within 2.3% and penguin's 21% and 23% under
+        for (level, made) in [
+            ("penguin", [122.724912, 109.601103]),
+            ("kestrel", [182.378903, 154.317286]),
+            ("linnet", [205.509755, 170.830785]),
+            ("wren", [234.328178, 190.831994]),
+        ] {
+            for (positions, made) in [997.0 + 64.0, 6811.0 + 64.0].into_iter().zip(made) {
+                let (was, is) = (at(old, level, positions, 682.95), at(new, level, positions, 682.95));
+                eprintln!("{level} at {positions}: {was:.1} before, {is:.1} now, {made:.1} made ({:+.1}%)", 100.0 * (is / made - 1.0));
+                assert!((is / made - 1.0).abs() < 0.05, "{level} {positions}: {is} against {made}");
+                assert_eq!(level == "penguin", (was / made - 1.0).abs() > 0.15, "{level} {positions}: {was} against {made}");
+                assert!(level == "penguin" || (was / made - 1.0).abs() < 0.03, "{level} {positions}: {was} against {made}");
+            }
+        }
+        // (the two penguin runs are the records)
+        let kept: Vec<f64> = records.iter().filter(|r| granite(r)).map(|r| r["measured"]["decode"].as_f64().unwrap()).collect();
+        assert_eq!(kept, [122.724912, 109.601103]);
+        assert!(records.iter().filter(|r| granite(r)).all(|r| r["level"] == "penguin" && r["features"]["lossless"] == true));
+        assert!((new.wl / new.w - 1.0).abs() < 0.1, "the tiered layout reads at the packs' share on Ada: {new:?}");
     }
 
     /// The A100's shipped runs (one user and eight; every one at a lossy level), which the RTX 4080 SUPER's figures predicted far too fast: its own figures
@@ -11400,6 +11502,25 @@ mod tests {
         assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu).map(|x| x.0), band);
         remember_in(&root, &model, &lp, lp.weights, 1 << 30);
         assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu).map(|x| x.0), band);
+        // samples kept against other figures (an earlier build's, which named none, or another's) are not this build's to count: with every sample so,
+        // nothing is observed, for the GPU or the model; put back, they are
+        let file = memo_file(&root, &model, lp.level, &lp.gpu);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(seen.iter().all(|s| s["figures"] == figures_id()) && figures_id().len() == 16);
+        for other in [None, Some("0000000000000000")] {
+            let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            for s in v["observed"].as_array_mut().unwrap() {
+                match other {
+                    Some(id) => s["figures"] = id.into(),
+                    None => drop(s.as_object_mut().unwrap().remove("figures")),
+                }
+            }
+            std::fs::write(&file, v.to_string()).unwrap();
+            assert_eq!(observed_on(&root, &lp.gpu), (None, None), "{other:?}");
+            assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu), None, "{other:?}");
+        }
+        std::fs::write(&file, &text).unwrap();
+        assert_eq!(observed_on(&root, &lp.gpu).0, band);
         // a run with a draft model is its own model's, not the GPU's
         let drafted = LoadPlan { level: "wren", draft: 640 << 20, ..lp.clone() };
         remember_in(&root, &model, &drafted, lp.weights, 0);

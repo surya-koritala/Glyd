@@ -19,6 +19,9 @@
 //!
 //! `--record DIR` writes the recorded header DIR/NAME.json (a Hub repo's alone), the fixture the family's tests hold its description to, and says the
 //! next step (`glyd-engine addfamily`: its description recorded, and what the family still lacks).
+//!
+//! MODEL may also be a GGUF file (`FILE.gguf`): its architecture, the row of `gguf_arch` that reads it and the config its metadata makes, or the refusal;
+//! `--record DIR` then writes the file's header (its metadata and tensor table, no weights: `Gguf::record`), the fixture tests/fixtures/gguf holds.
 //! It ends 0 where the model describes and its checkpoint is read whole, 3 where it does not (the page docs/guide/src/adding-a-family.md says what comes next).
 
 use crate::args::Args;
@@ -408,7 +411,41 @@ pub fn run(a: &Args) -> Result<bool> {
         Some(dir) => Some(Path::new(dir)),
         None => None,
     };
+    if model.ends_with(".gguf") && Path::new(model).is_file() {
+        return gguf_in(Path::new(model), record);
+    }
     take_in(model, revision_of(a), record)
+}
+
+/// A GGUF file taken in: its architecture, the family's row that reads it and the config its metadata makes, or the refusal in the words `fit` and `serve`
+/// give; with `record`, its header recorded there (DIR/NAME.json: `Gguf::record`, no weights), whether or not a row reads it. Whether a row reads it.
+fn gguf_in(path: &Path, record: Option<&Path>) -> Result<bool> {
+    let f = crate::gguf::File::open(path)?;
+    let g = &f.gguf;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    println!("{name}: GGUF version {}, {} metadata keys, {} tensors, {} bytes", g.version, g.meta.len(), g.tensors.len(), g.file_len);
+    println!("  general.architecture: {}", g.str("general.architecture").unwrap_or("(none)"));
+    println!("  tensor types: {}", g.types().iter().map(|(t, n)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
+    let data = |t: &crate::gguf::Tensor| f.data(t).ok().and_then(|b| crate::gguf::floats(t.ty, b));
+    let ok = match crate::gguf::read(g, &data) {
+        Ok((row, cfg, outs)) => {
+            println!("  read as: {} ({}), {} tensors of the release", row.family, row.model_type, outs.len());
+            println!("{}", serde_json::to_string_pretty(&cfg).map_err(|e| Error(e.to_string()))?);
+            true
+        }
+        Err(r) => {
+            println!("  not read: {}", r.what);
+            false
+        }
+    };
+    if let Some(dir) = record {
+        let file = dir.join(format!("{}.json", name.trim_end_matches(".gguf")));
+        std::fs::create_dir_all(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+        std::fs::write(&file, serde_json::to_string(&g.record(&name, &data)).map_err(|e| Error(e.to_string()))?)
+            .map_err(|e| Error(format!("{}: {e}", file.display())))?;
+        println!("Recorded {}", file.display());
+    }
+    Ok(ok)
 }
 
 /// MODEL taken in at `revision`: the report printed and, with `record`, its header recorded there (a Hub repo's alone) and the next step said; whether the
