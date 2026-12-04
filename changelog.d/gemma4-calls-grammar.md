@@ -9,6 +9,5 @@
   several schemas, `additionalProperties` beside listed `properties`, a schema nested more than 64 deep. Such a request was served unheld before; `--tool-strict
   off` serves it unheld still. `format` holds nothing, as in JSON Schema.
 - `/v1/glyd/info` says `tool_calls.forced: "grammar"` for Gemma 4.
-- Fix: a held call of Kimi-K3's own accord (`tool_choice` auto) is not looked for inside its think channel: the tools' mark written there starts no grammar.
 - Checked on the test engine with Gemma 4's own chat template and a test tokenizer that has its marks as special tokens, and by calls written at random and
   random walks through the grammar read back by Gemma 4's reader. Not run with a loaded Gemma 4 model or its own tokenizer.

@@ -1,4 +1,4 @@
-- Hy4's first release (`hy_v4`, and under its vision-language wrapper `hy_v4_vl`: Hy4-preview) is described, where it was refused by name: Hunyuan's
+- Hy4's first release (`hy_v4`, and under its vision-language wrapper `hy_v4_vl`: Hy4-preview) is described: Hunyuan's
   latent attention with a sink a head on four streams that do not mix, a dense MLP in the first layer and sigmoid-routed experts in the others, with
   no norm after a block and no latent around the experts. Its indexer is a new option of the indexer kind: a key a token and queries from the query
   latent, each with its trailing `qk_rope_head_dim` channels turned, where the kind turned a head's first channels; the best `index_topk` tokens are

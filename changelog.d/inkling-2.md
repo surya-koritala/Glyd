@@ -9,12 +9,21 @@
   - residuals mixed by attention over groups of six layers (`DepthMixP::normed`, the block attention residuals): every block reads the normed sources'
     mix by a learned query of its own, and the final norm the mix by the model's (`Collapse::NormedMix`);
   - experts of the soft-capped SwiGLU (the situ activation), chosen by sigmoid scores and a choice bias; the logits capped at 30.
-- On the executor, Inkling 2 is a lowering of its own (`dynamic::inkling2`, in the Ling row: penguin on the dynamic route), every expert on the GPU:
+- On the executor, Inkling 2 is a lowering of its own (`dynamic::inkling2`, in the Ling row: penguin on the dynamic route):
   the depth mix kernel takes the normed form (`depth_mix`'s `normed`), the short convolution kernel a divisor (`sc_res`), new kernels run the dynamic
   convolutions (`sc_dyn`, `sc_dyn_rows`) and the L2 clips (`head_clip`), the attention's warp and parts kernels read a sink a row (`AttnArgs::sink_rs`),
-  and a full layer's three products are laid out in the projection's rows by copies (`Op::Cols`). On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.
-- The release's FP8 experts (a byte's power-of-two scale a run of 32 of a row) are described with their scales; no loader reads them in their stacks of
-  interleaved gate and up rows yet, so `glyd fit` plans none and says so by name.
-- Inkling 2 Mini (`inkling2_loop`) is refused by name: its looped layers start each pass again from the residual the run was entered with and take a
-  message from the previous pass through a gate of rank 64, a form no layer kind holds yet.
-- A small random model of the layout is a case of the logits checks (recorded on the CPU reference) and of `kindcheck`.
+  and a full layer's three products are laid out in the projection's rows by copies (`Op::Cols`).
+- Inkling 2's release (Inkling-2-Small-MXFP8) loads at penguin: its routed experts, FP8 (E4M3) in stacks whose gate and up rows are interleaved,
+  with a byte's power-of-two scale a run of 32 values of a row, are decoded to bf16 an expert at a time as they are read (each weight the release's
+  own value), their halves put back, then held as bf16 experts are. `glyd fit` sizes such stacks as the bf16 they decode to, their scales on no
+  GPU: on a machine of H100s it plans the release over seven of them with 214 places of its 384 experts a layer. Checked on the host only, against
+  the bf16 form of the same small model: no GPU has loaded this release.
+- Inkling 2 Mini (`inkling2_loop`) runs its looped layers. Its middle layers run three times: each later pass starts again from the residual and
+  the groups of layers the run was entered with, and every query, key, value and feed-forward input of its layers takes a message from the pass
+  before (a mix, by a learned query, of the groups that pass closed and the residual it left) through a gate. The description, the CPU reference
+  and the executor run it at penguin, one GPU, every expert on it; a looped model cut over GPUs or with its experts in the expert cache is refused
+  in words. The release itself is refused, by its stored form: its experts are stored by modelopt (NVFP4 on twenty layers, with an fp32 factor an
+  expert that no operation of the experts applies yet, and MXFP8 on four), which no loader reads; a bf16 copy of it runs.
+- Small random models of both layouts are cases of the logits checks (recorded on the CPU reference) and of `kindcheck` (`inkling2`,
+  `inkling2-mini`). On a GPU both pass them (CI's GPU job), and an RTX 4080 SUPER ran Mini's small model with four users at once and a conversation
+  kept and gone on with. No release of either has been loaded on a GPU.
