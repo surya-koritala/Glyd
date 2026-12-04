@@ -1,1 +1,0 @@
-- The guide has a page for networks with a proxy, a company's certificate authority, a mirror of the Hub, or no way out: the variables and their order, how to move a downloaded model to a computer with no network, and how to install there from a folder of the release's files.

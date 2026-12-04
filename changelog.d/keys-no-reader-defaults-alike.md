@@ -1,5 +1,0 @@
-- Keys on whose default no reader of a family agrees are refused where a config leaves them out, in words; every release says them:
-  - AliceAI: `head_dim` and `partial_rotary_factor` (the family's reader takes hidden / heads and the whole head).
-  - ERNIE 5.5: `compress_rope_theta` and `first_k_dense_replace`; its reader stops on a config without them.
-  - Beam: a `rope_parameters` that leaves a layer type out (null says no rotary for the type).
-  - Cohere (`cohere2_moe`): a null `sliding_window` (its class runs such layers with no window).
