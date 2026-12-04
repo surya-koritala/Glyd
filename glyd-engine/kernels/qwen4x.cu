@@ -794,16 +794,19 @@ extern "C" __global__ void __launch_bounds__(256) qx_rg_pick(const float* iq, co
 }
 
 // ---- DASH's router (`IndexForm::Dash`, Unlimited OCR's second release's sparse attention) -------------------------------------------------------------------------
-// In fp32 from the products' bf16 values, as the CPU reference of the kind computes it (each product and sum its own: no fused multiply-add). A token's row of
-// the ring tk: its router key, ID fp32. A block of B positions' summary is ID fp32, held in the rows of the block's last S positions (S the lesser of B and the
+// As the CPU reference of the kind computes it (each product and sum its own: no fused multiply-add), rounded where the family's reader rounds: a router
+// query or key is a bf16 value at three points (its product, its normed value, and its rotary: the cos and sin, each of the two products and their sum),
+// the arithmetic between them fp32; from the turned query and keys on (a block's summary, the scores, the entmax, the priors, their logs and the biases)
+// everything is fp32 and nothing is rounded. A token's row of the ring tk: its router key, ID fp32 (bf16 values). A block of B positions' summary is ID fp32, held in the rows of the block's last S positions (S the lesser of B and the
 // 16 positions of a block of the sequence's table, which holds them side by side), ID / S fp32 each: the rows of the table's block its last token's key is in.
 #define QX_DS_M 32  // the blocks the 1.5-entmax is over, at most
 #define QX_DS_B 64  // the positions of a block, at most
 
-// The router's rows x [n, xs]: the query (ID), then the token's key (ID). Each by the RMS norm at eps times one plus its weight (wq, wk [ID]), held to +-1e4,
-// and turned at the row's position p by the attention's rotary: pair k (channels k and k + ID / 2) of the first F pairs by the angle p theta^(-2k / FD) (the
-// frequency in fp64, rounded; the angle fp32; its cos and sin in fp64, rounded), the pairs from F on not turned (the page's, at page 0). The query into iq
-// [n, ID] fp32; the key into the row of position p of tk (through the row's block table, ml_row_tab). A row at a negative position (a graph's padding row)
+// The router's rows x [n, xs]: the query (ID), then the token's key (ID), the products' bf16 values. Each by the RMS norm at eps times one plus its weight
+// (wq, wk [ID]) in fp32, held to +-1e4 and rounded to bf16, and turned at the row's position p by the attention's rotary in bf16 arithmetic: pair k
+// (channels k and k + ID / 2) of the first F pairs by the angle p theta^(-2k / FD) (the frequency in fp64, rounded to fp32; the angle fp32; its cos and
+// sin in fp64, rounded to bf16), each product of a value and a cos or sin rounded to bf16 and their sum rounded to bf16; the pairs from F on not turned
+// (the page's, at page 0: a cos of 1 and a sin of 0 leave a bf16 value as it is). The query into iq [n, ID] fp32; the key into the row of position p of tk (through the row's block table, ml_row_tab). A row at a negative position (a graph's padding row)
 // turns nothing and writes no key. Block (row, part; part 1 the key), ID threads.
 extern "C" __global__ void qx_ds_prep(const bf16* x, int xs, const bf16* wq, const bf16* wk, double theta, int FD, int F, const int* pos, float* iq, float* tk, const int* ttab, long long tts,
                                       int ID, float eps) {
@@ -811,14 +814,15 @@ extern "C" __global__ void qx_ds_prep(const bf16* x, int xs, const bf16* wq, con
     __shared__ float nrm[1024];
     const float a = b2f(x[(size_t)t * xs + (size_t)hh * ID + i]);
     const float s = 1.f / sqrtf(block_sum(__fmul_rn(a, a)) / (float)ID + eps);
-    nrm[i] = fminf(fmaxf(__fmul_rn(__fmul_rn(a, s), 1.f + b2f((hh ? wk : wq)[i])), -1e4f), 1e4f);
+    nrm[i] = qx_r(fminf(fmaxf(__fmul_rn(__fmul_rn(a, s), 1.f + b2f((hh ? wk : wq)[i])), -1e4f), 1e4f));
     __syncthreads();
     float o = nrm[i];
     const int half = ID / 2, k = i < half ? i : i - half;
     if (k < F && p >= 0) {
         const float inv = (float)(1.0 / pow(theta, (double)(2 * k) / (double)FD)), ang = __fmul_rn((float)p, inv);
-        const float c = (float)cos((double)ang), sv = (float)sin((double)ang);
-        o = i < half ? __fsub_rn(__fmul_rn(nrm[i], c), __fmul_rn(nrm[i + half], sv)) : __fadd_rn(__fmul_rn(nrm[i], c), __fmul_rn(nrm[i - half], sv));
+        const float c = qx_r((float)cos((double)ang)), sv = qx_r((float)sin((double)ang));
+        const float mine = qx_r(__fmul_rn(nrm[i], c)), other = qx_r(__fmul_rn(nrm[i < half ? i + half : i - half], sv));
+        o = qx_r(i < half ? __fsub_rn(mine, other) : __fadd_rn(mine, other));
     }
     if (hh == 0) {
         iq[(size_t)t * ID + i] = o;

@@ -16,8 +16,8 @@
   attention against its parts). A small random model of the layout is a case of the logits checks and of `kindcheck`, its fixture the CPU
   reference's: on its fixed tokens every layer's router leaves remote blocks out and reads others with biases that are not 0, which a host test
   holds.
-- On the executor the dense lowering runs the kind (kernels/qwen4x.cu and kernels/attn.cu), in fp32 from the router's product's bf16 values as the
-  reference does: the router's query and each token's key, normed, held to the clamp and turned by the attention's rotary, the key into a ring; a
+- On the executor the dense lowering runs the kind (kernels/qwen4x.cu and kernels/attn.cu), rounded where the reference rounds
+  (`dash-router-rounding.md`): the router's query and each token's key, normed, held to the clamp and turned by the attention's rotary, the key into a ring; a
   block's summary, made once by the row that closes the block, into another; the pick, which scores the remote blocks, takes the 16 best, gives them
   their entmax priors and reads the best of those, writing a mask of the keys the row reads (its local window's and the read blocks' keys of the
   prompt) and a bias a block; and the attention over the masks, a key behind the window taking its block's bias before the softmax. The rotary is a
@@ -47,7 +47,8 @@
   each) holds the release at penguin and at the three lossy levels: ready at penguin in 12.2 s on the first start with nothing packed, 398 to
   407, 302 to 303 and 202 tokens a second after prompts of 213, 2,250 and 10,124 tokens, the same 64 tokens in every run of a level, and GPU
   memory within 2% under the plan's sum. There the layer check on the release's tensors takes a longer context: with 800 real tokens and 21
-  remote blocks, 61 of 61 comparisons within bounds; with 800 random rows, one row of 804 in the second layer's attention past its bound, where
-  a block's score sits at the edge of the entmax's support and the router's products rounded to bf16 by the engine and not by the CPU
-  reference differ enough to show. No reference engine at hand reads
+  remote blocks, 61 of 61 comparisons within bounds; with 800 random rows, one row of 804 in the second layer's attention was past its bound in
+  that record, where a block's score sits at the edge of the entmax's support and the engine rounded the router's products where the CPU
+  reference did not; with the router rounded on both sides as the family's reader rounds (the entry on the router's rounding), that run is 61
+  of 61, by a later run by hand that no record holds. No reference engine at hand reads
   the release (vLLM 0.30.0 with transformers 5.18.0 ends on its config), so its output is held to nothing outside Glyd.
