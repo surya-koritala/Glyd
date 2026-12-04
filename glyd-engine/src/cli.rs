@@ -1653,6 +1653,16 @@ fn loading_status(name: &str, packed: bool) -> String {
     format!("Reading {name}{} and loading it onto the GPU...", if packed { "" } else { " as stored" })
 }
 
+/// The weights in the line that says a model is ready: the bytes the engine holds on the GPU once loaded, and, where they print as another figure
+/// than the plan's line gave (`LoadPlan::text`: `planned`, sized from the description before the load), both, each named.
+fn weights_said(loaded: u64, planned: u64) -> String {
+    if gib(loaded) == gib(planned) {
+        format!("{} of weights", gib(loaded))
+    } else {
+        format!("{} of weights loaded (the plan counted {})", gib(loaded), gib(planned))
+    }
+}
+
 /// The glyd-v7 directory of MODEL at `layout` that needs no packing here, or None (said in a line where the Hub has none): the pack in the cache, else the pre-packed repo (`packed_repo`) in the Hub cache or downloaded.
 /// A local directory, and a pre-packed repo given by its own name, are not looked up.
 fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<PathBuf>> {
@@ -1791,9 +1801,9 @@ fn load_lossy(
     let distinct = used.iter().map(|g| g.ordinal).collect::<std::collections::BTreeSet<_>>().len();
     let on = if distinct > 1 { format!("{distinct} GPUs") } else { format!("the {}", used.first().map_or(gpu.name.as_str(), |g| g.name.as_str())) };
     let line = format!(
-        "Ready in {}: {name} on {on}, {} of weights, {} tokens of context{}.",
+        "Ready in {}: {name} on {on}, {}, {} tokens of context{}.",
         fmt_time(t0.elapsed().as_secs_f64()),
-        gib(bytes as u64),
+        weights_said(bytes as u64, on_gpu),
         plan.context,
         if served.is_empty() { ", one user at a time" } else { "" }
     );
@@ -3446,6 +3456,19 @@ mod tests {
             let l = line.to_lowercase();
             assert!(!l.contains("packing") && !l.contains("downloading"), "{line}");
         }
+    }
+
+    /// The weights of the line that says a model is ready, against the plan's line before the load. The two are two counts: the plan sizes the
+    /// description's matrices before anything is read (`sizing::level_of`), the ready line has the bytes of the buffers the engine then holds on the
+    /// GPU (`Dyn::weights_bytes`). Where they print the same there is one figure; where they do not (1.6 GiB planned and 1.5 GiB loaded, a real
+    /// model's wren), the ready line gives both and names each.
+    #[test]
+    fn the_ready_line_names_its_weights_where_they_are_not_the_plan_s() {
+        let gib_of = |g: f64| (g * (1u64 << 30) as f64) as u64;
+        assert_eq!(weights_said(gib_of(3.71), gib_of(3.74)), "3.7 GiB of weights");
+        assert_eq!(weights_said(gib_of(1.56), gib_of(1.56)), "1.6 GiB of weights");
+        assert_eq!(weights_said(gib_of(1.54), gib_of(1.56)), "1.5 GiB of weights loaded (the plan counted 1.6 GiB)");
+        assert_eq!(weights_said(gib_of(15.26), gib_of(15.0)), "15.3 GiB of weights loaded (the plan counted 15.0 GiB)");
     }
 
     /// Penguin through the run path (`level_dir`, what `run`, `serve` and `prepare` load from) of small random models of the described layers' row
