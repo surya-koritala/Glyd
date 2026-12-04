@@ -2255,7 +2255,8 @@ pub struct Step {
     pub kind: StepKind,
     pub what: String,
     pub cost_pct: f64,
-    /// Asked about: a cost over `CONFIRM_COST_PCT` of the speed, or any lower level (it is no longer the level asked for).
+    /// Asked about: a cost over `CONFIRM_COST_PCT` of the speed; experts in the computer's memory that are copied to the GPU as they are read (the
+    /// planner's cost is the computing host's); or any lower level (a step only where no level was named).
     pub confirm: bool,
 }
 
@@ -2268,7 +2269,15 @@ pub struct Ladder {
     pub steps: Vec<Step>,
     pub plan: Option<LoadPlan>,
     pub refusal: Option<crate::ui::Refusal>,
+    /// The level was named by the user (a tag, `--lossy`): it is that level or a refusal, never a lower one, with `--yes` or without. Not named, the
+    /// level is the planner's to choose and a lower one is a step.
+    pub named: bool,
+    /// Where a named level does not load: the first lower level that does and its context, for the refusal's words (the user may name it).
+    pub lower: Option<(&'static str, usize)>,
 }
+
+/// Why a named level's ladder has no step to a lower one.
+pub const NAMED_HOLDS: &str = "A level that is named is that level or a refusal, never another, with --yes or without";
 
 /// What this build has not got of the ladder's order.
 pub const UNAVAILABLE: [&str; 1] = ["the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one"];
@@ -2292,6 +2301,8 @@ impl Ladder {
             "level": self.plan.as_ref().map(|p| p.level),
             "context": self.plan.as_ref().map(|p| p.context),
             "needs_confirmation": self.needs_confirmation(),
+            "named": self.named,
+            "lower": self.lower.map(|l| l.0),
             "steps": self.steps.iter().map(|s| serde_json::json!({
                 "kind": match s.kind {
                     StepKind::ShorterContext => "shorter_context",
@@ -2320,7 +2331,12 @@ impl Ladder {
                     s += "  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.\n";
                 }
             }
-            (None, Some(r)) => s += &format!("The ladder, from {} at {} tokens: no step loads it ({}).\n", self.asked, self.context, r.what),
+            (None, Some(r)) => {
+                s += &format!("The ladder, from {} at {} tokens: no step loads it ({}).\n", self.asked, self.context, r.what);
+                if let Some((level, ctx)) = self.lower {
+                    s += &format!("  It loads at the {level} level ({ctx} tokens). {NAMED_HOLDS}: name {level} to run it.\n");
+                }
+            }
             (None, None) => return String::new(),
         }
         for u in UNAVAILABLE {
@@ -2349,12 +2365,17 @@ impl Ladder {
 /// The ladder of MODEL from `asked` at `want_ctx` tokens of context: each level from the one asked for down, asked of the loader's own sizing (`size`: the plan it
 /// loads, or the refusal it gives), the first that loads, and the steps that took it there: the context it had to shorten, the experts it keeps in the computer's
 /// memory and the dense layers it keeps there (each priced by itself, from the planner's model), the lower level. `confirm` marks the steps taken only when asked.
+/// `named`: the user named `asked` (a tag, `--lossy`); then no lower level is a step: the ladder is that level's alone, and where it does not load the first
+/// lower level that does is `lower`, for the refusal to name. Not named (`asked` the planner's choice, or the family's first level), a lower level is a step
+/// that asks first.
+#[allow(clippy::too_many_arguments)]
 pub fn ladder(
     sh: &Shape,
     m: &Machine,
     fam: &crate::support::Support,
     model: &str,
     asked: &'static str,
+    named: bool,
     want_ctx: usize,
     size: &dyn Fn(&'static str, usize) -> Result<Option<LoadPlan>, crate::ui::Refusal>,
 ) -> Ladder {
@@ -2365,11 +2386,12 @@ pub fn ladder(
     // (each level at the context wanted, then shorter ones down to the floor, before the next level: a loader that does not shorten the context itself, Gemma 4's, is
     // taken at the longest that fits)
     let tries: Vec<usize> = std::iter::once(want_ctx).chain(CONTEXTS.iter().rev().copied().filter(|&c| c < want_ctx && c >= PREFERRED_CTX)).collect();
+    let none = |refusal, lower| Ladder { asked, context: want_ctx, steps: vec![], plan: None, refusal, named, lower };
     for &level in &levels[from..] {
         let mut sized = None;
         for &ctx in &tries {
             match size(level, ctx) {
-                Ok(None) => return Ladder { asked, context: want_ctx, steps: vec![], plan: None, refusal },
+                Ok(None) => return none(refusal, None),
                 Err(r) => {
                     refusal.get_or_insert(r);
                 }
@@ -2377,6 +2399,13 @@ pub fn ladder(
                     sized = Some(lp);
                     break;
                 }
+            }
+        }
+        // (a named level that does not load: the first lower one that does is told, not taken)
+        if named && level != asked {
+            match sized {
+                Some(lp) => return none(refusal, Some((lp.level, lp.context))),
+                None => continue,
             }
         }
         match sized {
@@ -2409,7 +2438,9 @@ pub fn ladder(
                             crate::ui::gib(lp.ram_bytes() + lp.disk_bytes())
                         ),
                         cost_pct: cost,
-                        confirm: cost > CONFIRM_COST_PCT,
+                        // (and where the experts the GPU does not hold are copied in, not computed by the CPU: the cost above is the planner's model
+                        // of the computing host, which a copying one does not keep to, so it is no ground to take the step unasked)
+                        confirm: cost > CONFIRM_COST_PCT || lp.experts.as_ref().is_some_and(|c| c.copies(Some(m.ram_free))),
                     });
                 }
                 if let Some((layers, bytes)) = dense.filter(|_| !m.devices.is_empty()) {
@@ -2429,17 +2460,19 @@ pub fn ladder(
                     let (before, after) = (ideal_speed(sh, m, main, asked, fam), ideal_speed(sh, m, main, level, fam));
                     steps.push(Step {
                         kind: StepKind::LowerLevel,
-                        what: format!("lower level: {level} where {asked} was asked for (not the level asked for: smaller weights, not lossless)"),
+                        what: format!(
+                            "lower level: {level} where {asked} does not load (no level was named: the first that loads, smaller weights, not lossless)"
+                        ),
                         cost_pct: if before > 0.0 { (1.0 - after / before) * 100.0 } else { 0.0 },
                         confirm: true,
                     });
                 }
                 steps.sort_by_key(|s| s.kind);
-                return Ladder { asked, context: want_ctx, steps, plan: Some(lp), refusal: None };
+                return Ladder { asked, context: want_ctx, steps, plan: Some(lp), refusal: None, named, lower: None };
             }
         }
     }
-    Ladder { asked, context: want_ctx, steps: vec![], plan: None, refusal }
+    none(refusal, None)
 }
 
 /// An option of the ladder from the plan `run` loads at that level.
@@ -3158,7 +3191,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
             let q = if ctx == want { a.clone() } else { a.with(&["context", "ctx"], ctx.to_string()) };
             sizing::size(&q, model, &config, l, &devs, &target, &*reach, users)
         };
-        let lad = ladder(&sh, &machine, fam, model, asked, want, &size);
+        let lad = ladder(&sh, &machine, fam, model, asked, level.is_some(), want, &size);
         (lad.plan.is_some() || lad.refusal.is_some()).then_some(lad)
     });
     let packed = packed.and(level);
@@ -11958,13 +11991,14 @@ mod tests {
         // (linnet's 78 GiB with its experts in the computer's memory on an 80 GB card: made whole here, the loader's answers are made up below)
         let base = LoadPlan { experts: None, ..f.plan.chosen.as_ref().and_then(|c| c.load.clone()).expect("linnet loads on 80 GB") };
         let name = dir.to_str().unwrap();
+        let named = std::cell::Cell::new(false);
         let go = |asked: &'static str, want: usize, answers: Vec<(&'static str, Result<Option<LoadPlan>, String>)>| {
             let size = |l: &'static str, _ctx: usize| match answers.iter().find(|a| a.0 == l) {
                 Some((_, Ok(p))) => Ok(p.clone()),
                 Some((_, Err(w))) => Err(crate::ui::Refusal::unsupported(w.clone(), "")),
                 None => Err(crate::ui::Refusal::unsupported(format!("no answer for {l}"), "")),
             };
-            ladder(sh, m, fam, name, asked, want, &size)
+            ladder(sh, m, fam, name, asked, named.get(), want, &size)
         };
         // as asked: no step, nothing said
         let l = go("linnet", base.context, vec![("linnet", Ok(Some(base.clone())))]);
@@ -11997,12 +12031,31 @@ mod tests {
         let l = go("linnet", base.context, vec![("linnet", Ok(Some(roomy)))]);
         // (a cache of nearly every expert is the cheaper step, though the host and the GPU meeting in every layer still costs: the planner's calibrated sync)
         assert!(l.steps[0].cost_pct < tight_cost && l.steps[0].cost_pct > 0.0, "{:?} against {tight_cost}", l.steps);
-        // a lower level where the one asked is refused: asked about, whatever it costs, after the context and the experts at that level in the order
+        // a lower level where the first is refused and no level was named: asked about, whatever it costs, after the context and the experts at that
+        // level in the order
         let lower = LoadPlan { level: "wren", context: 8192, experts: Some(cache(500)), ..base.clone() };
-        let l = go("linnet", 32768, vec![("linnet", Err("it needs 90 GiB".into())), ("wren", Ok(Some(lower)))]);
+        let answers = || vec![("linnet", Err("it needs 90 GiB".into())), ("wren", Ok(Some(lower.clone())))];
+        let l = go("linnet", 32768, answers());
         assert_eq!(l.steps.iter().map(|s| s.kind).collect::<Vec<_>>(), vec![StepKind::ShorterContext, StepKind::ExpertsInRam, StepKind::LowerLevel]);
-        assert!(l.steps[2].confirm && l.needs_confirmation() && l.plan.as_ref().unwrap().level == "wren");
+        assert!(l.steps[2].confirm && l.needs_confirmation() && l.plan.as_ref().unwrap().level == "wren" && !l.named && l.lower.is_none());
         assert!(l.report().contains("it loads at the wren level") && l.report().contains("not available: the KV cache's type"), "{}", l.report());
+        assert!(l.text().contains("lower level: wren where linnet does not load (no level was named"), "{}", l.text());
+        // the same answers for a level that was named: no step to another level, no plan; the refusal is the level's own and the lower one is told
+        named.set(true);
+        let l = go("linnet", 32768, answers());
+        assert!(l.named && l.plan.is_none() && l.steps.is_empty() && !l.needs_confirmation() && !l.is_as_asked());
+        assert_eq!((l.lower, l.refusal.as_ref().map(|r| r.what.as_str())), (Some(("wren", 8192)), Some("it needs 90 GiB")));
+        let report = l.report();
+        assert!(
+            report.starts_with("The ladder, from linnet at 32768 tokens: no step loads it (it needs 90 GiB).\n")
+                && report.contains("  It loads at the wren level (8192 tokens). A level that is named is that level or a refusal, never another, with --yes or without: name wren to run it.\n"),
+            "{report}"
+        );
+        assert_eq!((l.json()["named"].as_bool(), l.json()["lower"].as_str(), l.json()["loads"].as_bool()), (Some(true), Some("wren"), Some(false)));
+        // (a named level that loads keeps its own steps: the context, the experts in memory)
+        let l = go("linnet", 32768, vec![("linnet", Ok(Some(short.clone())))]);
+        assert_eq!((l.plan.as_ref().map(|p| p.level), l.steps.len(), l.lower), (Some("linnet"), 1, None));
+        named.set(false);
         // a shorter context before a lower level: a loader that refuses the context wanted and takes a shorter one (Gemma 4's, which does not shorten it itself) is taken at
         // the longest that fits, and below the floor the lower level is
         let at = |most: usize| {
@@ -12013,10 +12066,10 @@ mod tests {
                 _ => Err(crate::ui::Refusal::unsupported(format!("{l} at {ctx} tokens"), "")),
             }
         };
-        let l = ladder(sh, m, fam, name, "linnet", 262144, &at(65536));
+        let l = ladder(sh, m, fam, name, "linnet", false, 262144, &at(65536));
         assert_eq!(l.plan.as_ref().map(|p| (p.level, p.context)), Some(("linnet", 65536)));
         assert_eq!(l.steps.iter().map(|s| s.kind).collect::<Vec<_>>(), vec![StepKind::ShorterContext]);
-        let l = ladder(sh, m, fam, name, "linnet", 262144, &at(4096));
+        let l = ladder(sh, m, fam, name, "linnet", false, 262144, &at(4096));
         assert_eq!(l.plan.as_ref().map(|p| p.level), Some("wren"), "4096 is below the floor of {PREFERRED_CTX}");
         // dense layers in the computer's memory (the dynamic route's plan, src/dense_ram.rs): a step after the experts, priced by itself (their bytes over the link, every token)
         let spread = |dense: usize, dense_bytes: u64| Spread {
@@ -12426,6 +12479,59 @@ mod tests {
         }
     }
 
+    /// A level that is named is that level or a refusal: Nemotron 3.5 Bolt's release (its recorded header), `serve MODEL:LEVEL --users 1 --ctx 4096
+    /// --no-draft` on a 16 GB card (15.2 GiB free) with 57, 49, 46 and 30 GiB of the computer's memory free. v0.36.0 took a lower level with `--yes`
+    /// (kestrel and linnet began packing wren with 46 GiB free, penguin linnet with 49). Named: with 57 GiB each of kestrel, linnet and wren is its own
+    /// level, its one step the experts in the computer's memory, which asks first at all three (they are copied in as they are read: the planner's
+    /// cost of that step is the computing host's); with 46 GiB kestrel and linnet have no plan and the ladder tells wren, the first that loads; penguin
+    /// names kestrel with 57 GiB and linnet with 49; with 30 GiB no level loads and none is told. With no level named, the same answers make the lower
+    /// level a step that asks first.
+    #[test]
+    fn a_named_level_of_the_bolt_release_is_that_level_or_a_refusal() {
+        let name = "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16";
+        let (text, table) = recorded_release(name);
+        let dir = model_dir("bolt-named", name, &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let model = dir.to_str().unwrap();
+        let c = mc(&text);
+        let a = args(&["serve", model, "--users", "1", "--ctx", "4096", "--no-draft"]);
+        let fam = crate::support::row(crate::support::family_in(&c, name).unwrap());
+        let sh = shape_of(model, &c).unwrap();
+        let on = |gib: u64, asked: &'static str, named: bool| {
+            let m = Machine { ram_free: gib << 30, ..Machine::preset("rtx4080s").unwrap() };
+            let (_, target, devs, reach) = sizing_inputs(&m, false).unwrap();
+            let size = |l: &'static str, ctx: usize| sizing::size(&a.with(&["context", "ctx"], ctx.to_string()), model, &c, l, &devs, &target, &*reach, 1);
+            ladder(&sh, &m, fam, model, asked, named, 4096, &size)
+        };
+        for level in ["kestrel", "linnet", "wren"] {
+            let l = on(57, level, true);
+            let p = l.plan.as_ref().unwrap_or_else(|| panic!("{level} with 57 GiB: {:?}", l.refusal));
+            assert_eq!((p.level, p.context, l.lower), (level, 4096, None));
+            assert_eq!(l.steps.iter().map(|s| (s.kind, s.confirm)).collect::<Vec<_>>(), vec![(StepKind::ExpertsInRam, true)], "{level}: {}", l.text());
+            assert!(p.experts.as_ref().is_some_and(|k| k.copies(Some(57 << 30))), "{level}: copied, not computed");
+        }
+        for (gib, level, lower) in
+            [(46, "kestrel", Some("wren")), (46, "linnet", Some("wren")), (57, "penguin", Some("kestrel")), (49, "penguin", Some("linnet"))]
+        {
+            let l = on(gib, level, true);
+            assert!(l.plan.is_none() && l.steps.is_empty() && !l.needs_confirmation(), "{level} with {gib} GiB: {l:?}");
+            assert_eq!(l.lower.map(|x| x.0), lower, "{level} with {gib} GiB");
+            let (r, report) = (l.refusal.as_ref().expect("the level's own refusal"), l.report());
+            assert!(report.contains(&r.what) && report.contains(NAMED_HOLDS) && report.contains(&format!("name {} to run it", lower.unwrap())), "{report}");
+        }
+        let l = on(46, "wren", true);
+        assert_eq!(l.plan.as_ref().map(|p| p.level), Some("wren"));
+        for level in ["kestrel", "linnet", "wren"] {
+            let l = on(30, level, true);
+            assert!(l.plan.is_none() && l.lower.is_none() && l.refusal.as_ref().is_some_and(|r| r.what.contains("of the computer's memory")), "{level}: {l:?}");
+        }
+        // (no level named: a lower level is a step, asked about first)
+        let l = on(46, "kestrel", false);
+        assert_eq!(l.plan.as_ref().map(|p| p.level), Some("wren"));
+        assert!(l.steps.iter().any(|s| s.kind == StepKind::LowerLevel && s.confirm) && l.needs_confirmation(), "{}", l.text());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     /// A snapshot of the planner's own plans (tests/fixtures/plans_p2a.json): each family's fixture, on every preset, at every level this build has, alone and
     /// with --users 4, --context 8192 and 131072; the plan `run` loads, or its refusal in its words. It holds the planner to what it made when the file was last
     /// written, so a change in a plan is seen; it does not compare the planner with any other (the file began as the plans of the per-path planners this one
@@ -12567,13 +12673,20 @@ mod tests {
         assert_eq!(Device::listed("NVIDIA GB10".into(), Vendor::Nvidia, (12, 1), 1, 1, 13000).cublas, None);
     }
 
-    /// `fit` prints the ladder from the level asked for: Gemma 4 12B lossless does not fit a 16 GB card, kestrel does, and the step is a lower level that asks; as JSON too.
+    /// `fit` prints the ladder: Gemma 4 12B lossless does not fit a 16 GB card, kestrel does. With no level named the step is a lower level that asks; with
+    /// penguin named there is no step to another level, and the ladder says where it loads; as JSON too.
     #[test]
     fn fit_shows_every_step_and_the_json_has_them() {
         let dir = model_dir("ladderfit", "gemma-4-12B", &fixture("gemma4_12b_config.json"));
         let f = planned(&args(&["fit", &format!("{}:penguin", dir.to_str().unwrap()), "--machine", "rtx4080s"])).unwrap();
         let l = f.ladder.as_ref().expect("a ladder");
-        assert_eq!(l.asked, "penguin");
+        assert!(l.named && l.plan.is_none() && l.steps.is_empty() && l.lower.is_some_and(|x| x.0 != "penguin"), "{l:?}");
+        let report = l.report();
+        assert!(report.starts_with("The ladder, from penguin at ") && report.contains(": no step loads it (") && report.contains(NAMED_HOLDS), "{report}");
+        assert_eq!((l.json()["loads"].as_bool(), l.json()["named"].as_bool(), l.json()["lower"].as_str()), (Some(false), Some(true), l.lower.map(|x| x.0)));
+        let f = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap();
+        let l = f.ladder.as_ref().expect("a ladder");
+        assert_eq!((l.asked, l.named), ("penguin", false));
         let p = l.plan.as_ref().expect("a lower level loads");
         assert!(p.level != "penguin" && l.steps.iter().any(|s| s.kind == StepKind::LowerLevel && s.confirm), "{:?}", l.steps);
         let report = l.report();

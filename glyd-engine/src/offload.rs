@@ -751,6 +751,13 @@ impl CachePlan {
     pub fn host_half_fits(&self, host: Option<u64>, margin: u64) -> bool {
         self.host_half_bytes() == 0 || host.is_none_or(|h| h >= self.ram + self.host_half_bytes() + margin)
     }
+
+    /// Whether an expert the GPU does not hold is copied to it from the computer's memory as the router asks for it, and not computed by the CPU: where
+    /// the computer's memory (`host` bytes to give) holds the experts and not the host's half besides, with the planner's margin. The one decision: the
+    /// server takes it at the load, and `fit` and the ladder say the same of the machine they plan for.
+    pub fn copies(&self, host: Option<u64>) -> bool {
+        !self.host_half_fits(host, crate::plan::HOST_MARGIN)
+    }
 }
 
 /// `MemAvailable` of a /proc/meminfo's text, in bytes.
