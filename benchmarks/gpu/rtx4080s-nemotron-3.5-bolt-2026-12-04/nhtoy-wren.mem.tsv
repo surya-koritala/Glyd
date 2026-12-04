@@ -1,0 +1,4 @@
+utc	host_avail	swap_free	rss	anon	file	hwm	gpu_mib	load1	others
+18:38:12	50167	7333	28	24	4	31	818	17.32	d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 
+18:38:17	47287	7333	1424	1270	83	2862	8853	16.89	d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 
+18:38:22	46890	7333	2548	2396	83	2931	14573	17.86	d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 

@@ -1,0 +1,13 @@
+$ glyd-engine serve nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:kestrel --users 1 --ctx 4096 --no-draft --port 8397
+start 2026-12-04T18:54:40Z; containers: ; gpu: 305 MiB; MemAvailable: 60153264 kB; disk:   67G
+The ladder, from kestrel at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the linnet level, 4096 tokens, with
+  1. shorter context: 4096 tokens where 32768 were wanted (no change in speed)
+  2. experts in the computer's memory: 42.4 GiB there, a cache of them on the GPU (about 33% slower): asks first (--yes takes it)
+  3. lower level: linnet where kestrel was asked for (not the level asked for: smaller weights, not lossless) (about 13% faster): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+glyd: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 does not load at the kestrel level as asked on this machine; it loads at linnet with the steps above, which need your word.
+  Take them: add --yes (or set GLYD_DEGRADE=yes); or choose the level yourself: glyd run nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:linnet
+exit 3; oom-killed false; seconds 5.4
+end 2026-12-04T18:54:45Z; containers: ; disk:   67G; packs: 57 $W/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i6 
+done

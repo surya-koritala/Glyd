@@ -1,0 +1,12 @@
+file	samples	min_host_avail	min_swap_free	swap_free_first	swap_free_last	max_rss	hwm	max_gpu	max_load1	others
+kindcheck-release	7	54714	7469	7469	7469	3035	4682	15609	2.03	-
+linnet	34	12248	7454	7454	7458	45725	46507	14889	6.99	-
+nhoffload-wren	2	47551	7333	7333	7333	1488	2828	10807	17.15	d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81
+nhtoy-release-cache	28	25127	7469	7469	7526	33292	35367	15735	12.15	-
+nhtoy-wren-cache	11	12742	7331	7391	7331	37438	38069	13526	16.79	d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81
+nhtoy-wren	3	46890	7333	7333	7333	2548	2931	14573	17.86	d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81
+pack-kestrel	29	45290	7458	7458	7458	13585	13585	561	15.14	-
+pack-linnet	40	33240	7311	7311	7416	13272	13272	14609	23.31	d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81
+pack-wren	59	36685	7579	7580	7580	11724	11867	1361	37.83	rounds-pg-build,d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81
+serve-wren-as-released-pack-present	22	7794	7311	7333	7311	37107	38065	14829	12.69	rounds-pg-build,d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81
+wren	29	5027	7388	7580	7388	37133	38029	14576	22.25	d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81

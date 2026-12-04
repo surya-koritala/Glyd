@@ -1,0 +1,14 @@
+$ glyd-engine serve nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:linnet --users 1 --ctx 4096 --no-draft --yes --port 8397
+start 2026-12-04T18:23:09Z; containers: rounds-pg-build d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 ; gpu: 561 MiB; MemAvailable: 48181376 kB; disk:  126G
+The ladder, from linnet at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 4096 tokens, with
+  1. shorter context: 4096 tokens where 32768 were wanted (no change in speed)
+  2. experts in the computer's memory: 34.7 GiB there, a cache of them on the GPU (about 37% slower): asks first (--yes takes it)
+  3. lower level: wren where linnet was asked for (not the level asked for: smaller weights, not lossless) (about 15% faster): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+There is no pre-packed download of NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 at the wren level.
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 for this GPU (i4), once: /w/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i4
+glyd: packing nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 stopped: /hub/models--nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/snapshots/e09a4cedb1787db1760375ee5539f222cae0c672/config.json: config.json: no num_hidden_layers.
+exit 3; oom-killed false; seconds 5.8
+end 2026-12-04T18:23:15Z; containers: rounds-pg-build d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 ; disk:  126G; packs: 
+done

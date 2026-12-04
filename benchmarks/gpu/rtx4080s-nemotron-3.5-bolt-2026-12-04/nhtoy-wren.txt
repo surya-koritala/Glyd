@@ -1,0 +1,6 @@
+$ glyd-engine nhtoy /w/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i4 /w/io
+start 2026-12-04T18:38:12Z; containers: d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 ; gpu: 818 MiB; MemAvailable: 51458364 kB; disk:   84G
+glyd-engine: cuMemAlloc: out of memory (2)
+exit 1; oom-killed false; seconds 15.5
+end 2026-12-04T18:38:27Z; containers: d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 ; disk:   84G; packs: 42 $W/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i4 
+done
