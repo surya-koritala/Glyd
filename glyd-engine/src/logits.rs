@@ -6822,7 +6822,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let v = compare(&fx, bound, &every.rows);
         println!("the attention over every key against the fixture: KL mean {:.2e} max {:.2e}", v.mean_kl, v.max_kl);
-        // (ten times the bound and more: KL mean 1.9e-3 and max 3.9e-3 on this draw, against 1e-4 and 2.5e-4)
+        // (ten times the bound and more: KL mean 1.8e-3 and max 3.8e-3 on this draw, against 1e-4 and 2.5e-4)
         assert!(!v.ok && v.mean_kl > 10.0 * 1e-4 && v.max_kl > 10.0 * 2.5e-4, "KL mean {:.2e} max {:.2e}", v.mean_kl, v.max_kl);
     }
 

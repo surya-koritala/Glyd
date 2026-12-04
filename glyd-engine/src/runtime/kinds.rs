@@ -473,15 +473,17 @@ pub enum IndexForm {
     Max { norm: Norm, local: usize },
     /// Unlimited OCR's DASH sparse attention (its second release's `sparse_attention_config`): a router of one head beside the attention (`Dash`).
     Dash(Dash),
-    /// Step5's sparse attention (its full layers' `sparse_config`, `csa_block_compress`), as vLLM's two readers of the family compute it (its
-    /// `models/step5`, one for each of two GPU makers, the same arithmetic). On a GQA attention, a choice a key-value head.
+    /// Step5's sparse attention (its full layers' `sparse_config`, `csa_block_compress`), as the family's release computes it (the `inference/kernel.py`
+    /// of its repository, whose roundings are the model's: "part of the semantics and not an optimization we can decline"). On a GQA attention, a
+    /// choice a key-value head.
     ///
     /// Four products of the block's normed input, the one the attention's queries read: the `heads` index queries (role `index_q` [heads head_dim,
     /// hidden]), ONE key a token (`index_k` [head_dim, hidden]), a gate a channel of that key (`index_z` [head_dim, hidden]) and a weight an index head
     /// (`index_w` [heads, hidden]). Each query head is normed by `query` (role `index_q_norm` [head_dim]) and the key by `key` (roles `index_k_norm`
-    /// and, a LayerNorm's bias, `index_k_norm_bias`); then the first `Indexer::rope` channels of each are turned at the token's own position, in pairs
-    /// (i, i + rope / 2), by a rotary of the attention's theta and scaling whose span is those channels alone (angle i's frequency theta^(-2i / rope)):
-    /// the indexer's own table, not the attention's. The gate is the product as it is. The cache holds each token's turned key and its gate.
+    /// and, a LayerNorm's bias, `index_k_norm_bias`; its variance the mean square less the mean's square); then the first `Indexer::rope` channels of
+    /// each are turned at the token's own position, in pairs (i, i + rope / 2), by a rotary of the attention's theta and scaling whose span is those
+    /// channels alone (angle i's frequency theta^(-2i / rope)): the indexer's own table, not the attention's. The gate is the product as it is. The
+    /// cache holds each token's turned key and its gate.
     ///
     /// Regions are of `Indexer::block` POSITIONS (position p is in region p / block). A region is closed once the token at its last position is there, and
     /// its summary is then, a channel at a time, the sum of its tokens' keys weighed by the softmax over those tokens of their gates' values in that
@@ -492,9 +494,25 @@ pub enum IndexForm {
     /// heads of key-value head g attend to the tokens at or before p of the regions group g kept, and to no other. The indexer has no values and adds
     /// nothing to the output.
     ///
-    /// This is the f32 form. The readers round the normed and the turned queries and keys and the stored gates to bf16, hold a region's summary and the
-    /// queries they score with in FP8 (E4M3, no scale), and sum a group's four heads in a fixed order: a choice between regions whose scores are near
-    /// may be another there.
+    /// What is rounded, in the release's order, whatever the attention's own rounding:
+    /// - bf16: the four products; the norms' weights and bias; each normed value; the rotary's cos and sin; each turned value (from the rounded normed
+    ///   values and the rounded table, its two products and their sum f32). So a token's key and gate are bf16, and so are a query and a weight.
+    /// - A region's summary: f32 from the bf16 keys and gates (every gate less the region's largest gate of any channel, the weights' sum held to 1e-20
+    ///   at least, a channel with no weight left 0), rounded to bf16 and that bf16 to FP8 (E4M3, no scale). The two roundings are not one: the bf16
+    ///   can land on a point halfway between two E4M3 values that the f32 was to one side of. A summary is held as that E4M3 value.
+    /// - A query: its bf16 to E4M3, when it is scored.
+    /// - f32, never rounded: a score (the products of E4M3 values and their sum over the channels, the relu, the weight times
+    ///   (heads / kv_heads)^-0.5, the sum over a group's heads in the heads' order) and the comparison of scores.
+    ///
+    /// To E4M3 is to the nearest value of the format, a tie to the one whose last fraction bit is 0; one of 2^-10 or less in size is 0 (the values
+    /// below 2^-6 are 2^-9 apart), and the sign is kept (`glyd_gpu::fp8::to_e4m3`). Past the format's range the release's file does not say: it
+    /// holds neither cast to 448, and says of another FP8 cast of its own, which it does hold, that a value just above 448 "would otherwise wrap to
+    /// NaN" (the GPU's conversion that Triton 3.8 compiles a summary's cast to saturates). Here a size of 448 or more is 448. A normed value is
+    /// not of that size unless a norm's weight is near thirty or more (a head of 256 normed is 16 at most before its weight).
+    ///
+    /// Not the release's own: the order of an f32 sum where its file leaves it to its compiler (a region's tokens, a score's channels: here in
+    /// order; a score's products of E4M3 values are mostly exact in f32, and then no order matters), and whether a product and a sum are fused.
+    /// vLLM's readers of the family round at the same points and sum a group's heads in four chains, which is theirs and not the release's.
     ///
     /// The CPU reference computes it (`reference::attention::region_choices`). On the executor the dense lowering runs it (`dynamic::picked`:
     /// `Op::IdxRegions`, `IdxKeys::Regions`, the attention over the pick's masks); no other lowering does (`Indexer::REGIONS_NOT_RUN`).

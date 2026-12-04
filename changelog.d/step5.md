@@ -8,8 +8,7 @@
   queries, one key a token, a gate a channel of that key and a weight an index head, four products of the layer's input; the queries RMS-normed and
   the key LayerNormed, their first channels turned by a rotary of the layer's theta over those channels alone; a closed region of positions one key,
   its tokens' keys weighed a channel by the softmax of their gates; each key-value head's group of index heads keeping the best regions by the sum of
-  its heads' weighted ReLU scores, and the query's own region whatever it scores. It is the f32 form: the readers hold the scored queries and the
-  regions' keys in FP8 and round the rest to bf16, so a choice between regions whose scores are near may be another there. While a query's closed
+  its heads' weighted ReLU scores, and the query's own region whatever it scores. Its roundings are the release's own (bf16 values, a region's key and a scored query in FP8: a later entry). While a query's closed
   regions number no more than it keeps (4,104 positions as released) the layer is the attention over every key.
 - A layer's routed experts held as stacks that are the parts of each expert's matrix (the release's `moe.gate_proj.weight` and `moe.up_proj.weight`,
   each [experts, rows, cols]) are one role of a description: each expert's rows of the one, then of the other. The CPU reference reads them so, and a
