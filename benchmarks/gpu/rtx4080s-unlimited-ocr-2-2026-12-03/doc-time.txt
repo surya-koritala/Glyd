@@ -1,0 +1,72 @@
+## penguin-1
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+doc-200	1	200	213	64	0.0157	407.1
+doc-200	2	200	213	64	0.0157	406.7
+doc-2k	1	200	2250	64	0.0883	302.6
+doc-2k	2	200	2250	64	0.0876	302.5
+doc-9k	1	200	10124	64	0.6418	202.0
+doc-9k	2	200	10124	64	0.6400	202.2
+## penguin-2
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+doc-200	1	200	213	64	0.0162	398.4
+doc-200	2	200	213	64	0.0158	405.2
+doc-2k	1	200	2250	64	0.0885	302.5
+doc-2k	2	200	2250	64	0.0878	302.3
+doc-9k	1	200	10124	64	0.6407	202.1
+doc-9k	2	200	10124	64	0.6399	202.2
+## penguin-3-128
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+doc-200	1	200	213	128	0.0162	345.4
+doc-200	2	200	213	128	0.0158	349.2
+doc-2k	1	200	2250	128	0.0888	294.3
+doc-2k	2	200	2250	128	0.0882	294.4
+doc-9k	1	200	10124	128	0.6433	197.3
+doc-9k	2	200	10124	128	0.6406	197.2
+## kestrel-1
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+doc-200	1	200	213	64	0.0142	515.4
+doc-200	2	200	213	64	0.0137	524.9
+doc-2k	1	200	2250	64	0.0787	364.5
+doc-2k	2	200	2250	64	0.0786	364.8
+doc-9k	1	200	10124	64	0.6023	227.9
+doc-9k	2	200	10124	64	0.6021	227.7
+## kestrel-2
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+doc-200	1	200	213	64	0.0146	513.2
+doc-200	2	200	213	64	0.0140	519.2
+doc-2k	1	200	2250	64	0.0786	364.3
+doc-2k	2	200	2250	64	0.0782	365.1
+doc-9k	1	200	10124	64	0.6015	227.7
+doc-9k	2	200	10124	64	0.6020	227.7
+## linnet-1
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+doc-200	1	200	213	64	0.0135	539.7
+doc-200	2	200	213	64	0.0128	552.0
+doc-2k	1	200	2250	64	0.0777	376.7
+doc-2k	2	200	2250	64	0.0771	376.3
+doc-9k	1	200	10124	64	0.5968	232.7
+doc-9k	2	200	10124	64	0.5965	232.5
+## linnet-2
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+doc-200	1	200	213	64	0.0137	538.5
+doc-200	2	200	213	64	0.0136	545.6
+doc-2k	1	200	2250	64	0.0774	376.7
+doc-2k	2	200	2250	64	0.0771	377.7
+doc-9k	1	200	10124	64	0.5965	232.6
+doc-9k	2	200	10124	64	0.5964	232.5
+## wren-1
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+doc-200	1	200	213	58	0.0139	570.4
+doc-200	2	200	213	58	0.0135	583.3
+doc-2k	1	200	2250	64	0.0771	390.5
+doc-2k	2	200	2250	64	0.0770	389.8
+doc-9k	1	200	10124	64	0.5964	238.1
+doc-9k	2	200	10124	64	0.5947	238.0
+## wren-2
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+doc-200	1	200	213	58	0.0135	567.1
+doc-200	2	200	213	58	0.0135	569.4
+doc-2k	1	200	2250	64	0.0774	390.2
+doc-2k	2	200	2250	64	0.0771	389.7
+doc-9k	1	200	10124	64	0.5974	237.8
+doc-9k	2	200	10124	64	0.5973	237.9

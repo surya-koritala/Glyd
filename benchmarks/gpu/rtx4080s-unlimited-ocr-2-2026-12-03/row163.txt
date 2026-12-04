@@ -1,0 +1,28 @@
+start 2026-12-04T04:54:05Z; containers: ; gpu: 305 MiB; load: 3.49 3.27 2.49
+DASHDUMP layer 1 position 163: the engine's bias a block (its room's row, blocks 0 to 5): [-3.5602992, 3.560299, 0.0, 0.0, 0.0, 0.0]
+DASHDUMP L1 B2 position 163: blocks of 32, local 4 blocks, read 12 of the best 16, scale 128 floor 0.0001 sigma 1; the reference's prompt Some(800), the engine's Some([800])
+DASHDUMP output row: largest |reference| 1.682566e-1, largest difference 1.688944e-2
+DASHDUMP the learned vector: largest |reference| 6.250000e-2, largest difference 0.000e0
+DASHDUMP the row's router query: largest |reference| 2.647430e0, largest difference 5.925e-3, |q|^2 reference 1.138286e2 engine 1.138274e2
+DASHDUMP block 0: keys largest |reference| 4.128733e0, largest difference 9.287e-3; key weights' logits reference -0.06860 to 0.07029, largest difference 7.892e-5; summary largest |reference| 5.577908e-1, largest difference 1.030e-3; raw score (q . summary / sqrt(dim)) reference 4.8626851e-2 engine's inputs 4.8725218e-2
+DASHDUMP block 1: keys largest |reference| 4.887421e0, largest difference 9.794e-3; key weights' logits reference -0.09464 to 0.07051, largest difference 9.536e-5; summary largest |reference| 5.980577e-1, largest difference 7.320e-4; raw score (q . summary / sqrt(dim)) reference 2.2128946e-1 engine's inputs 2.2040671e-1
+DASHDUMP the reference on its own inputs: scaled scores [(0, 0.5501501), (1, 2.503604)]; z [-0.9767269, 0.0]; entmax [0.000529384, 0.99947053]; blocks (block, prior, bias) [(0, 0.000529384, -3.7716334), (1, 0.99947053, 3.7716336)]; gap inf
+DASHDUMP the reference's arithmetic on the engine's query and keys: scaled scores [(0, 0.5512628), (1, 2.4936168)]; z [-0.971177, 0.0]; entmax [0.00080764736, 0.9991924]; blocks (block, prior, bias) [(0, 0.00080764736, -3.5602887), (1, 0.9991924, 3.5602884)]; gap inf
+DASHDUMP the reference's query on the engine's keys: scaled scores [(0, 0.5507443), (1, 2.5000691)]; z [-0.9746624, 0.0]; entmax [0.0006262213, 0.9993738]; blocks (block, prior, bias) [(0, 0.0006262213, -3.6875901), (1, 0.9993738, 3.6875904)]; gap inf
+DASHDUMP the engine's query on the reference's keys: scaled scores [(0, 0.55066574), (1, 2.4971578)]; z [-0.97324604, 0.0]; entmax [0.00069723855, 0.99930274]; blocks (block, prior, bias) [(0, 0.00069723855, -3.6338427), (1, 0.99930274, 3.6338427)]; gap inf
+exit 1; seconds 58.5; containers at the end: ; load: 3.87 3.34 2.56
+## the rows of L1 B2 (each row's largest difference over the pass's scale), the eight largest
+     L1 B2 position 163: 3.04e-2 (margin inf)
+     L1 B2 position 800: 7.79e-3 (margin 3.6e-2)
+     L1 B2 position 802: 5.42e-3 (margin 2.5e-2)
+     L1 B2 position 801: 3.24e-3 (margin 7.2e-3)
+     L1 B2 position 803: 3.12e-3 (margin 4.5e-2)
+     L1 B2 position 240: 2.43e-3 (margin inf)
+     L1 B2 position 0: 2.41e-3 (margin inf)
+     L1 B2 position 164: 2.38e-3 (margin inf)
+FAIL unlimited-ocr-2 L1 B2                  attention: 10 heads over 10 of 128, window 128, a DASH router reading 12 remote blocks of 32, partial rope, scale 0.0884, f32: prompt 3.04e-2, steps 7.79e-3 (bound 2e-2)
+  Attention    3.04e-2 (bound 2e-2) over 12 comparisons: unlimited-ocr-2
+  Mlp          4.67e-3 (bound 1e-2) over 2 comparisons: unlimited-ocr-2
+  Moe          2.00e-2 (bound 2e-2) over 11 comparisons (64 rows past the bound near a tie, not compared): unlimited-ocr-2
+  Residual     7.01e-3 (bound 2e-2) over 36 comparisons: unlimited-ocr-2
+glyd-engine: kindcheck: 1 not within bounds: unlimited-ocr-2 L1 B2 attention: 10 heads over 10 of 128, window 128, a DASH router reading 12 remote blocks of 32, partial rope, scale 0.0884, f32
